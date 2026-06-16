@@ -1,46 +1,47 @@
-# monadc fuzz properties — signal graph v13
+# monadc fuzz properties manifest
 
-This archive is a signal-raising pass over the uploaded properties corpus.
-It keeps the runner-compatible `.fuzz` format, but treats properties as a graph of language atoms.
+This is the living fuzz-property corpus. It intentionally avoids versioned directory names and versioned report names.
+
+## Layout
+
+- `properties/` contains active `.fuzz` properties, grouped by semantic role.
+- `disabled/` contains `.fuzz.disabled` records kept for provenance, future runner features, or merged duplicates.
+- `docs/inventory.json` is the single machine-readable inventory.
+- `docs/graph.tsv` is the single TSV graph/catalog table.
+- `docs/atom_graph.json` is the machine-readable atom graph derived from the TSV and property metadata.
+- `MANIFEST.md` is this single human-readable manifest.
 
 ## Counts
 
-- Active `.fuzz` properties: 2000
-- Disabled `.fuzz.disabled` properties: 583
-- New v13 active/future properties: 627
-- Exact duplicate active properties merged into disabled records: 556
-- Existing properties retrofitted with atom/signal metadata fields: 7521
-- Legacy fixed/no-argument stable smoke properties demoted to experimental: 172
+- Active properties: 2032
+- Disabled properties: 583
+- Total records: 2615
+- Atom nodes: 77
+- Graph rows: 19075
+- New clean graph properties added in this pass: 32
+- Old versioned docs removed: yes
+- `docs/original-manifests/` removed: yes
 
-## New graph metadata
+## Active quality distribution
 
-Each property may now include ignored-by-runner metadata:
+- High signal: 633
+- Medium signal: 1252
+- Low signal: 147
+- Active properties without atom metadata: 0
 
-- `atom:` — the atom proved by a foundation property.
-- `proves:` — semantic atom established by the property.
-- `uses-atoms:` — primitive atoms used by the property.
-- `depends-on:` — stronger atom laws a derived property intentionally relies on.
-- `related-properties:` — concrete properties proving related atoms, e.g. `+` properties link to plus commutativity/associativity/identity.
-- `signal:` — high/medium/low-medium/legacy-smoke/disabled-duplicate/future.
-- `corpus-role:` — atom-foundation, derived-atom-linked, program-semantics, oracle, negative-diagnostic, stress-program, legacy-smoke, etc.
+## Philosophy
 
-The fuzzer ignores these keys today, but the catalog docs use them to build the web.
+The corpus is now treated as a web of language atoms. A foundational property can `proves:` an atom such as `atom.core.plus.commutative`. A derived property that uses `+` inside `if`, `with`, `do`, arrays, strings, or a full program links back with `uses-atoms:` and `depends-on:`. The goal is not only to test isolated facts, but to track which compiler paths rely on which language facts.
 
-## Important docs
+## Validation
 
-- `docs/v13-atom-index.tsv` — atom to property/frequency map.
-- `docs/v13-property-links.tsv` — giant web: property -> atoms -> dependencies -> related properties.
-- `docs/v13-added-properties.tsv` — all new v13 properties.
-- `docs/v13-merge-report.tsv` — exact duplicates moved to disabled records.
-- `docs/v13-quality-report.tsv` — counts and signal distribution.
-- `docs/inventory.json` — machine-readable inventory.
+The archive was validated for:
 
-## Design note
+- required `.fuzz` fields
+- unique active names
+- no versioned docs
+- no versioned semantic directories
+- one inventory, one TSV catalog, one manifest
+- active properties parse with the uploaded fuzzer's `--list-properties --tiers all --inventory none`
+- disabled-inclusive properties parse with `--include-disabled`
 
-This pass intentionally raises average signal instead of only increasing count:
-
-1. It adds atom-foundation properties for core facts like `+` commutativity and identity.
-2. It makes derived properties link to those atom foundations using metadata.
-3. It adds program-kind, oracle, compile-fail, and stress properties using the latest runner fields.
-4. It merges exact duplicates by disabling redundant copies with a `merged-into` pointer.
-5. It keeps corpus coverage, but demotes no-argument fixed smoke tests from default stable to experimental.
