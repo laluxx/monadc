@@ -1,28 +1,27 @@
-;;; Readline.mon --- Pure readline editing core
+;;; LineEditor.mon --- Pure line-editing state transitions
 
 :author "Laluxx"
 :version "0.2.0"
-:keywords "readline terminal emacs editing text sequence"
+:keywords "readline emacs editing text sequence pure"
 
 ;;; Commentary:
 
-;; This module is the testable core of a readline implementation. It models
-;; Emacs-style movement and deletion over character-code lists. Terminal
-;; raw-mode, rendering, escape-sequence decoding, and byte input can layer on
-;; top of these pure operations using System.Posix.Term.
-;;
-;; Ordered prefix, suffix, length, construction, and concatenation behavior is
-;; inherited from Sequence. This module owns only cursor/editing policy and the
-;; byte-oriented terminal boundary; it must not maintain local list algorithms
-;; parallel to the sequence abstraction.
+ This module is the testable core of a readline implementation. It models
+ Emacs-style movement and deletion over character-code lists. Terminal
+ acquisition, raw-mode lifecycle, and byte input live in IO.Readline so this
+ module remains deterministic, freely testable, and memoizable.
+
+ Ordered prefix, suffix, length, construction, and concatenation behavior is
+ inherited from Sequence. This module owns only cursor/editing policy and the
+ editing policy; it must not maintain local list algorithms parallel to the
+ sequence abstraction.
 
 ;;; Code:
 
-import System.Posix.Term
 import Data.Bool
 import Sequence
 
-module Text.Readline
+module Text.LineEditor
   [key-ctrl-a key-ctrl-b key-ctrl-d key-ctrl-e key-ctrl-f
    key-ctrl-k key-ctrl-u key-backspace key-ctrl-backspace key-meta-d
    key-escape key-arrow-left key-arrow-right key-home key-end
@@ -30,8 +29,7 @@ module Text.Readline
    insert-char delete-forward delete-backward
    kill-line-backward kill-line-forward
    kill-word-backward kill-word-forward
-   byte-string decode-escape2 read-key-fd
-   read-line-bytes-fd readLineFd read-line readLine
+   decode-escape2 line-complete?
    apply-key-text apply-key-cursor]
 
 
@@ -70,11 +68,11 @@ define delete-head :: [Int] -> [Int]
 
 
 define word-char? :: Int -> Bool
-  c | (and (>= c 0x30) (<= c 0x39)) -> True
-  c | (and (>= c 0x41) (<= c 0x5a)) -> True
-  c | (and (>= c 0x61) (<= c 0x7a)) -> True
-  c | (= c 0x5f)                    -> True
-  c                                 -> False
+  c | >= 0x30 and <= 0x39 -> True
+    | >= 0x41 and <= 0x5a -> True
+    | >= 0x61 and <= 0x7a -> True
+    | = 0x5f              -> True
+    | otherwise           -> False
 
 
 define drop-forward-word :: [Int] -> [Int]
@@ -141,10 +139,6 @@ define kill-line-forward :: Int -> [Int] -> [Int]
   cursor text -> take text cursor
 
 
-define byte-string :: Int -> String
-  c -> (String (Char c))
-
-
 define apply-key-text :: Int -> Int -> [Int] -> [Int]
   key cursor text | (= key key-ctrl-d)         -> delete-forward cursor text
   key cursor text | (= key key-backspace)      -> delete-backward cursor text
@@ -190,67 +184,11 @@ define decode-escape2 :: Int -> Int -> Int
   second third                                        -> key-escape
 
 
-define read-escape-fd :: Int -> Int
-  fd -> def second (read-char fd)
-        read-escape-after second fd
-
-
-define read-escape-after :: Int -> Int -> Int
-  second fd | (< second 0)    -> key-escape
-  second fd | (= second 0x5b) -> read-bracket-escape second fd
-  second fd                   -> decode-escape2 second 0
-
-
-define read-bracket-escape :: Int -> Int -> Int
-  second fd -> def third (read-char fd)
-               decode-escape2 second third
-
-
-define read-key-fd :: Int -> Int
-  fd -> def c (read-char fd)
-        if c = key-escape then read-escape-fd fd
-        else c
-
-
-define read-line-bytes-fd :: Int -> [Int]
-  fd -> read-line-loop fd 0 []
-
-
-define readLineFd :: Int -> String
-  fd -> byte-string (read-char fd)
-
-
-define read-line-with-saved :: a -> [Int]
-  saved -> def text (read-line-bytes-fd STDIN)
-           def ignored (tty-set-attr STDIN saved)
-           text
-
-
-(define (read-line -> [Int])
-  read-line-with-saved (tty-cbreak-mode STDIN)
-)
-
-
-define readLineWithSaved :: a -> String
-  saved -> def text (readLineFd STDIN)
-           def ignored (tty-set-attr STDIN saved)
-           text
-
-
-(define (readLine -> String)
-  readLineWithSaved (tty-cbreak-mode STDIN)
-)
-
-
-define read-line-loop :: Int -> Int -> [Int] -> [Int]
-  fd cursor text -> read-line-step fd cursor text (read-key-fd fd)
-
-
-define read-line-step :: Int -> Int -> [Int] -> Int -> [Int]
-  fd cursor text key | (< key 0)      -> text
-  fd cursor text key | (= key 0x0a)   -> text
-  fd cursor text key | (= key 0x0d)   -> text
-  fd cursor text key                  -> read-line-loop fd (apply-key-cursor key cursor text) (apply-key-text key cursor text)
+define line-complete? :: Int -> Bool
+  key | < 0       -> True
+      | = 0x0a    -> True
+      | = 0x0d    -> True
+      | otherwise -> False
 
 
 tests
