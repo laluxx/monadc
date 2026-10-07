@@ -317,7 +317,7 @@ QttEffectConstraintResult qtt_effect_constraints_solve(
     if (!certificate) return QTT_EFFECT_CONSTRAINT_OUT_OF_MEMORY;
     certificate->count = set->count;
     certificate->items = set->count
-        ? malloc(set->count * sizeof(*certificate->items)) : NULL;
+        ? calloc(set->count, sizeof(*certificate->items)) : NULL;
     certificate->statuses = set->count
         ? malloc(set->count * sizeof(*certificate->statuses)) : NULL;
     if (set->count && (!certificate->items || !certificate->statuses)) {
@@ -687,8 +687,9 @@ uint64_t qtt_effect_certificate_fingerprint(
 void qtt_effect_certificate_free(
     QttEffectConstraintCertificate *certificate) {
     if (!certificate) return;
-    for (size_t i = 0; i < certificate->count; i++)
-        free(certificate->items[i].trait);
+    if (certificate->items)
+        for (size_t i = 0; i < certificate->count; i++)
+            free(certificate->items[i].trait);
     free(certificate->items);
     free(certificate->statuses);
     free(certificate);

@@ -1,0 +1,176 @@
+;;; Plasma.mon --- Four sines and a palette wheel, the demoscene campfire
+
+:author   "Claude"
+:version  0.1.0
+:keywords terminal plasma truecolor animation sine demoscene
+
+;;; Commentary:
+
+ Plasma is the demoscene's campfire: no state, no physics, just four sine
+ waves added together and pushed through a colour wheel.
+
+     v(x, y, t) = sin(x + t) + sin(y - t) + sin((x + y) + t) + sin(r - t)
+
+ The four ripples interfere; the palette turns the interference pattern into
+ lava.  Because the whole field is a pure function of (column, row, frame),
+ there is nothing to simulate and nothing to forget -- the classic trick of
+ trading a framebuffer for arithmetic.
+
+   ▄▄▄▄      the field renders as truecolor spaces at 60 fps:
+  █████▄▄▄   every cell is one SGR escape and nothing else
+  █████████
+
+ Terminal cells are twice as tall as they are wide, so the vertical
+ frequencies are doubled to keep the blobs round.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Plasma
+  [screen-width screen-height cell-count
+   clamp-byte wave
+   wait-ms do-nanosleep
+   plasma-value cell-text render loop]
+
+include <math.h>
+
+
+;;; Geometry
+
+define screen-width   :: Int 80
+define screen-height  :: Int 24
+define cell-count     :: Int (screen-width * screen-height)
+
+
+;;; Pacing: nanosleep(2) through inline assembly, no libc required.
+
+layout WaitSpec
+  sec  :: Int
+  nsec :: Int
+
+
+define do-nanosleep :: *a -io-> Int
+  request ->
+    asm mov 35 %rax
+        mov request %rdi
+        mov 0 %rsi
+        syscall ret
+
+
+define wait-ms :: Int -io-> Int
+  ms ->
+    def spec (WaitSpec 0 (ms * 1000000))
+    do-nanosleep (&spec)
+
+
+;;; The field: four travelling sines, two of them radial.
+
+define plasma-value :: Int -> Int -> Float -> Float
+  col row phase ->
+    def fx (Float col)
+    def fy ((Float row) * 2.0)
+    def w1 (sin (fx * 0.11 + phase))
+    def w2 (sin (fy * 0.17 - phase * 1.3))
+    def w3 (sin ((fx + fy) * 0.07 + phase * 0.7))
+    def r  (sqrt ((fx - 40.0) * (fx - 40.0) * 0.7 + (fy - 24.0) * (fy - 24.0) * 0.7))
+    def w4 (sin (r * 0.13 - phase))
+    w1 + w2 + w3 + w4
+
+
+;;; Palette: a cosine wheel tuned to vaporwave -- magenta, cyan, violet.
+
+define clamp-byte :: Int -> Int
+  value | < 0       -> 0
+        | > 255     -> 255
+        | otherwise -> value
+
+
+define wave :: Float -> Int
+  t -> (clamp-byte (Int (185.0 * (0.5 + 0.5 * (cos t)))))
+
+
+define join-color :: Int -> Int -> Int -> String
+  r g b ->
+    "\x1b[38;2;" ++ (int->text r) ++ ";" ++ (int->text g) ++ ";" ++ (int->text b) ++ "m"
+
+
+define paint-for :: Float -> Float -> String
+  v phase ->
+    def n (v + 4.0) / 8.0
+    def t (n * 12.566 + phase)
+    join-color (wave t)
+               (wave (t + 2.09439))
+               (wave (t + 4.18879))
+
+
+;;; Animation state and the scan
+
+define frame-counter :: Int 0
+
+
+define advance-frame :: Int -io-> Int
+  _ ->
+    set! frame-counter (frame-counter + 1)
+    frame-counter
+
+
+define phase-of :: Int -> Float
+  frame -> Float frame * 0.09
+
+
+define cell-text :: Int -> Float -> String
+  i phase ->
+    def row (i / screen-width)
+    def col (i % screen-width)
+    paint-for (plasma-value col row phase) (phase * 0.6) ++ " "
+
+
+define row-break :: Int -io-> Int
+  i | (= (% (+ i 1) screen-width) 0) -> write-text stdout "\n"
+  _ -> 0
+
+
+define render :: Int -io-> Int
+  i | (>= i cell-count) -> 0
+  i ->
+    def _ (write-text stdout (cell-text i (phase-of frame-counter)))
+    def _ (row-break i)
+    render (i + 1)
+
+
+define frame-count :: Int 420
+
+
+define loop :: Int -io-> Int
+  0 -> 0
+  n ->
+    def _ (advance-frame 0)
+    def _ (write-text stdout "\x1b[H")
+    def _ (render 0)
+    def _ (wait-ms 16)
+    loop (n - 1)
+
+
+define main :: Int -io-> Int
+  _ ->
+    write-text stdout "\x1b[2J\x1b[?25l"
+    def status (loop frame-count)
+    write-text stdout "\x1b[0m\x1b[?25h\n"
+    0
+
+
+main 0
+
+
+;;; Tests
+| NOTE: bare assertions only -- :name: markers inside a tests block silently
+| disable the whole block in the current compiler.
+
+tests
+  assert-eq (clamp-byte 300) 255 "palette clamps above 255"
+  assert-eq (clamp-byte -3) 0 "palette clamps below 0"
+  assert-eq (wave 0.0) 185 "wave at phase zero is the base amplitude"
+  assert-eq (plasma-value 0 0 0.0) (plasma-value 0 0 0.0) "the field is deterministic"

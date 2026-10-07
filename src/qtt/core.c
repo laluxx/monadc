@@ -428,8 +428,9 @@ void qtt_core_free(QttCoreNode *node) {
         break;
     case QTT_CORE_APPLY:
         qtt_core_free(node->apply.callee);
-        for (size_t i = 0; i < node->apply.argument_count; i++)
-            qtt_core_free(node->apply.arguments[i]);
+        if (node->apply.arguments)
+            for (size_t i = 0; i < node->apply.argument_count; i++)
+                qtt_core_free(node->apply.arguments[i]);
         free(node->apply.arguments);
         break;
     case QTT_CORE_LET:

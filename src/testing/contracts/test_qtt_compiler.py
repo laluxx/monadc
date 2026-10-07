@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class QttCompilerPolicyTests(unittest.TestCase):
     def test_stored_unique_closure_reclaims_result_and_environment(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttStoredClosure)
 (define stored-discard
@@ -74,7 +74,7 @@ class QttCompilerPolicyTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "66")
 
     def test_unique_capturing_closure_moves_and_reclaims_string(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttCapturingClosure)
 (define capture-discard
@@ -118,7 +118,7 @@ class QttCompilerPolicyTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "65")
 
     def test_discarded_lexical_call_result_is_materialized_freed_and_executes(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttLexicalDiscard)
 (define discard
@@ -181,7 +181,7 @@ class QttCompilerPolicyTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "64")
 
     def test_lexical_callable_is_verified_and_executes_from_source(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttLexicalCallable)
 (define run
@@ -224,7 +224,7 @@ class QttCompilerPolicyTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "owned")
 
     def test_tail_recursive_transfer_fixed_point_reaches_source_pipeline(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttRecursiveTransfer)
 (define cycle-a
@@ -356,7 +356,7 @@ int main(void) {
             subprocess.run([str(output)], cwd=ROOT, check=True)
 
     def test_ordinary_hm_pipeline_attaches_grades_independently_of_diagnostics(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define identity
   (lambda ([value : Int] -> Int)
@@ -631,7 +631,7 @@ int main(void) {
             self.assertNotIn("source-grades=", line)
 
     def test_owned_string_replacement_reaches_registered_compiler_pipeline(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-string
   (lambda ([_ : Int] -> String)

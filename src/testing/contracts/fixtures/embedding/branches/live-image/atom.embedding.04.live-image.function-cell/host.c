@@ -8,8 +8,8 @@
 :TEST-CATEGORY 04-live-reflection
 :TEST-SECTION embedding
 :TEST-CONTEXT monadc.context.embedding.public-abi,monadc.context.env.entry
-:TEST-PURPOSE A retained live function cell observes atomic redefinition and exposes editor-grade metadata without changing identity.
-:TEST-ATOM define f -> inspect -> call -> redefine f -> same cell calls new body
+:TEST-PURPOSE A live function cell preserves identity and metadata while frozen imports retain their resolved generation.
+:TEST-ATOM define f -> resolve -> redefine same cell -> old import stays frozen -> fresh resolve calls new body
 :TEST-EXPECT compile, run
 :TEST-COVERAGE embed/embed.c live native cell generation and metadata
 :TEST-USES-ATOM atom.embedding.category.04.live-reflection
@@ -38,7 +38,7 @@ int main(void) {
     monad_runtime_t *runtime;
     monad_thread_t *thread;
     monad_native_registration_t *cell;
-    monad_native_import_t *live;
+    monad_native_import_t *live, *current;
     monad_native_address_t ignored;
     monad_binding_info_t info;
     monad_error_t error;
@@ -62,11 +62,19 @@ int main(void) {
     assert(monad_native_registration_redefine(
         cell, &signature, (monad_native_address_t)second,
         "Updated while the editor is running.", &error) == MONAD_OK);
-    assert(((int64_t (*)(int64_t))monad_native_import_address(live))(1) == 101);
+    /* A retained import pins its exact generation; a fresh lookup observes
+     * the same live cell's newly published implementation. */
+    assert(((int64_t (*)(int64_t))monad_native_import_address(live))(1) == 2);
+    assert(monad_runtime_resolve_native(
+        thread, "editor.transform", &signature, &current, &ignored, &error) ==
+           MONAD_OK);
+    assert(monad_native_import_address(current) == (monad_native_address_t)second);
+    assert(((int64_t (*)(int64_t))monad_native_import_address(current))(1) == 101);
     assert(monad_native_registration_info(cell, &info, &error) == MONAD_OK);
     assert(info.generation == 2);
     assert(strcmp(info.docstring, "Updated while the editor is running.") == 0);
 
+    monad_native_import_release(current);
     monad_native_import_release(live);
     assert(monad_native_registration_release(cell, &error) == MONAD_OK);
     assert(monad_thread_detach(thread, &error) == MONAD_OK);

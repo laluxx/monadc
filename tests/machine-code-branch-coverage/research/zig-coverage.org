@@ -1,0 +1,87 @@
+#+TITLE: Research — Zig's Coverage Implementations (0.14 → 0.17)
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+FILETAGS: :monadc:research:zig:coverage:fuzzing:
+#+PROPERTY: CONTEXT_ID_PREFIX monadc.research.zig-coverage
+
+Survey of Zig's shipped coverage machinery, verified against the Zig
+master sources and release notes as of 2026-10. This is the primary
+design input for the MonadC machine-code branch coverage suite.
+
+* What shipped, and when
+
+The mechanism landed in *Zig 0.14.0 (2025-03-05)* as part of Andrew
+Kelley's integrated fuzz testing (issue [[https://github.com/ziglang/zig/issues/20702][#20702]], extracted from PR #20773).
+It remains the only built-in coverage mechanism through 0.16.0 (2026-04)
+and 0.17.0 (2026-10). It is *fuzzer-oriented*: there is still no
+=zig test --coverage=; the long-standing request [[https://github.com/ziglang/zig/issues/352][#352]] (2017) is open, and
+Codeberg issue [[https://codeberg.org/ziglang/zig/issues/30093][#30093]] (2025-12) confirms LLVM source-based coverage
+flags have no effect under =zig cc=.
+
+* Instrumentation strategy: per-branch-arm coverage points
+
+- [[https://github.com/ziglang/zig/blob/master/src/Air.zig][src/Air.zig]] defines =CoveragePoint = enum(u1) { none, poi }= —
+  "point of interest". Coverage points attach *per conditional-branch
+  arm*: =CondBr.BranchHints= is a packed struct holding =then_cov= /
+  =else_cov= alongside the branch hints. Granularity is branch-arm,
+  not function.
+- [[https://github.com/ziglang/zig/blob/master/src/codegen/llvm.zig][src/codegen/llvm.zig]] =genBody(body, coverage_point)=: for =.poi=
+  when fuzzing is on, Zig emits an *inline 8-bit counter* (load i8, add,
+  store) into a per-function private array placed in section
+  =__sancov_cntrs=, plus the block's =blockaddress= into a constant PC
+  array in =__sancov_pcs1=. Both are sized post-POI-count and put on
+  =llvm.compiler.used=. No runtime registration calls.
+- The LLVM SanitizerCoverage pass is also configured (edge coverage,
+  =TraceCmp= for fuzzing value profiling) but Zig emits its own counters
+  (=Inline8bitCounters=false=, =PCTable=false= in the pass options);
+  =trace-pc-guard= exists only as the C-source/libFuzzer-compat path.
+- Per-function opt-out: the =@disableInstrumentation()= builtin.
+
+* Runtime, file format, reports
+
+- [[https://github.com/ziglang/zig/blob/master/lib/fuzzer.zig][lib/fuzzer.zig]] locates the sections via
+  =__start_/__stop___sancov_cntrs= linker symbols, maps 8-bit counters to
+  a 1-bit seen-bitset (any nonzero byte = hit), and persists
+  *memory-mapped coverage files keyed by =hex(Wyhash(PC vaddrs))=* —
+  content-addressed so different builds never collide. Header
+  (=abi.fuzz.SeenPcsHeader=): =n_runs=, =unique_runs=, =pcs_len=, then
+  1 bit per pc_addr, then the pc_addr array. Since 0.16, files are
+  shared across fuzzing processes via atomic =@atomicRmw(.Or)=.
+- Address→source resolution: the build runner loads =std.debug.Info=
+  and uses [[https://github.com/ziglang/zig/blob/master/lib/std/debug/Coverage.zig][=std.debug.Coverage=]] (a DWARF line-table parser with
+  =resolveAddresses=) to render live red/green source in the web UI
+  (=zig build test --fuzz=, HTTP interface, [[https://ziglang.org/download/0.14.0/release-notes.html][0.14 release notes]]).
+- Offline dumper: [[https://github.com/ziglang/zig/blob/master/tools/dump-cov.zig][tools/dump-cov.zig]] prints one =+/- pc file:line:col=
+  line per PC from a binary + coverage file pair.
+
+* Machine-code testing discipline (0.17)
+
+0.17 standardized *snapshot-based linker testing*: "comparing objdump
+snapshot output, actually running the artifacts, and checking for linker
+errors" (=zig build test-link=, =verifyObjdump=, =-Dlink-snapshot-update=
+to regenerate =.dmp= snapshots, =--redact= to normalize volatile
+addresses). It also shipped a self-hosted =zig objdump=. This is the
+discipline our disassembly census snapshots borrow.
+
+* Hardware coverage: not shipped
+
+An exhaustive sweep (Codeberg/GitHub issues, release notes 0.14–0.17,
+Andrew Kelley's blog, HN, Ziggit) finds *no Intel PT/LBR coverage work
+in Zig*. The likely source of that recollection is honggfuzz's
+PT/LBR feedback ([[https://github.com/google/honggfuzz/blob/master/docs/FeedbackDrivenFuzzing.md][docs]]) and the Zig-ecosystem PT fuzzer
+[[https://github.com/klecko/kvm-fuzz][klecko/kvm-fuzz]] (KVM + libxdc). Our hardware layer is therefore an
+*extension beyond* current Zig practice, sourced from the perf/PT
+ecosystem instead.
+
+* Community fallbacks (for context)
+
+kcov on =zig test -femit-bin= binaries; Callgrind-based line coverage
+via grindcov (25–50× slowdown, line-only).
+
+* Sources
+
+- [[https://github.com/ziglang/zig/issues/20702][ziglang/zig #20702 — integrated fuzz testing]]
+- [[https://ziglang.org/download/0.14.0/release-notes.html][Zig 0.14.0 release notes (Fuzzer section)]]
+- [[https://ziglang.org/download/0.16.0/release-notes.html][Zig 0.16.0 release notes]] · [[https://ziglang.org/download/0.17.0/release-notes.html][0.17.0 release notes (linker snapshots, objdump)]]
+- [[https://github.com/ziglang/zig/blob/master/lib/std/Build/abi.zig][lib/std/Build/abi.zig (SeenPcsHeader / Coverage)]]
+- [[https://github.com/ziglang/zig/issues/352][#352 code coverage request]] · [[https://codeberg.org/ziglang/zig/issues/30093][Codeberg #30093]]

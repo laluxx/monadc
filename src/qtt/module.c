@@ -26,6 +26,72 @@ static const QttFunctionSignature *module_effect_lookup(
         module->signatures, module_id, name);
 }
 
+/*
+ * Strict scalar primitives have no source lambda to derive a contract from.
+ * When a freshly lowered body calls one, intern its call-site canonical
+ * contract into the module signature environment so ownership ANF
+ * verification can resolve the callable.  Contracts derive from the checked
+ * argument types: application head arrows can retain unresolved domain
+ * variables from legacy double instantiation, while checked argument
+ * annotations are concrete.  A call whose argument shapes are not immediate
+ * scalars simply gains no contract and stays unsupported.  Callers must
+ * pass a core whose borrowed source AST is still alive: global names are
+ * borrowed, so retained cores from earlier generations must not be
+ * re-walked.
+ */
+void qtt_module_declare_scalar_primitive_contracts(
+    QttModule *module, const QttCoreNode *core) {
+    if (!module || !core) return;
+    if (core->kind == QTT_CORE_APPLY && core->apply.callee &&
+        core->apply.callee->kind == QTT_CORE_GLOBAL &&
+        core->apply.callee->global.name &&
+        core->apply.argument_count &&
+        core->apply.argument_count <= 64 &&
+        qtt_signature_scalar_primitive_known(
+            core->apply.callee->global.name))
+        (void)qtt_signature_env_intern_scalar_primitive(
+            module->signatures, module->module_id,
+            core->apply.callee->global.name,
+            (const QttCoreNode *const *)core->apply.arguments,
+            core->apply.argument_count, NULL, NULL);
+    switch (core->kind) {
+    case QTT_CORE_LAMBDA:
+        qtt_module_declare_scalar_primitive_contracts(module, core->lambda.body);
+        break;
+    case QTT_CORE_APPLY:
+        qtt_module_declare_scalar_primitive_contracts(module, core->apply.callee);
+        for (size_t i = 0; i < core->apply.argument_count; i++)
+            qtt_module_declare_scalar_primitive_contracts(
+                module, core->apply.arguments[i]);
+        break;
+    case QTT_CORE_LET:
+        qtt_module_declare_scalar_primitive_contracts(module, core->let.value);
+        qtt_module_declare_scalar_primitive_contracts(module, core->let.body);
+        break;
+    case QTT_CORE_IF:
+        qtt_module_declare_scalar_primitive_contracts(
+            module, core->conditional.condition);
+        qtt_module_declare_scalar_primitive_contracts(
+            module, core->conditional.then_branch);
+        qtt_module_declare_scalar_primitive_contracts(
+            module, core->conditional.else_branch);
+        break;
+    case QTT_CORE_SEQUENCE:
+        for (size_t i = 0; i < core->sequence.count; i++)
+            qtt_module_declare_scalar_primitive_contracts(
+                module, core->sequence.items[i]);
+        break;
+    case QTT_CORE_WRITE:
+        qtt_module_declare_scalar_primitive_contracts(module, core->write.value);
+        break;
+    case QTT_CORE_BORROW:
+        qtt_module_declare_scalar_primitive_contracts(module, core->borrow.body);
+        break;
+    default:
+        break;
+    }
+}
+
 QttEffectFixedPoint qtt_module_solve_effects(QttModule *module) {
     QttEffectFixedPoint summary = {0};
     if (!module) return summary;

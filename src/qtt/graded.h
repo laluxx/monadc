@@ -41,6 +41,7 @@ typedef enum {
     QTT_GRADED_PROOF_TYPE_MISMATCH,
     QTT_GRADED_PROOF_CONTEXT_MISMATCH,
     QTT_GRADED_PROOF_DEMAND_MISMATCH,
+    QTT_GRADED_PROOF_OUT_OF_MEMORY,
 } QttGradedProofValidation;
 
 QttGradedCertificate *qtt_graded_check(

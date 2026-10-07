@@ -1,7 +1,10 @@
 import os
+import pty
 import re
+import select
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -44,11 +47,127 @@ class ReplTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(clean_output(result.stdout), "42")
 
+    def test_repl_accepts_a_complete_compilable_module_source_unit(self):
+        source = (
+            ";;; PasteParity.mon --- complete source-unit REPL parity\n\n"
+            ":Author Regression\n\n"
+            ";;; Commentary:\n\n"
+            "                       #\n"
+            "  Documentation and Unicode such as 101₂ are not code.\n\n"
+            ";;; Code:\n\n"
+            "module PasteParity [answer later]\n\n"
+            "define answer :: Int -> Int\n"
+            "  x -> later x\n\n"
+            "define later :: Int -> Int\n"
+            "  x -> x + 1\n\n"
+            "show (answer 41)\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="monadc-repl-parity-") as td:
+            path = Path(td) / "PasteParity.mon"
+            path.write_text(source, encoding="utf-8")
+            compiled = subprocess.run(
+                [str(MONAD), str(path), "-o", str(Path(td) / "PasteParity")],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout)
+
+        result = self.run_repl(source, timeout=30)
+        output = clean_output(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("42", output.splitlines())
+        self.assertNotIn("unexpected character", output)
+        self.assertNotIn("unbound variable", output)
+        self.assertNotIn("ORC lookup failed", output)
+
+    def test_repl_accepts_the_complete_relations_how_to_source_unit(self):
+        source = (ROOT / "how_to" / "Relations.mon").read_text(
+            encoding="utf-8"
+        )
+        result = self.run_repl(source, timeout=60)
+        output = clean_output(result.stdout)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for expected in [
+            "(alice carol)", "(pizza sushi)", "4", "False", "True"
+        ]:
+            self.assertIn(expected, output.splitlines())
+        self.assertNotIn("REPL source-unit input requires", output)
+        self.assertNotIn("unbound variable", output)
+        self.assertNotIn("ORC lookup failed", output)
+
+    def test_repl_recognizes_an_interactively_pasted_source_unit(self):
+        source = (
+            ";;; InteractivePaste.mon --- source-unit paste\n\n"
+            ";;; Commentary:\n"
+            "             ### raw documentation\n"
+            ";;; Code:\n"
+            "module InteractivePaste [answer later]\n"
+            "define answer :: Int -> Int\n"
+            "  x -> later x\n"
+            "define later :: Int -> Int\n"
+            "  x -> x + 1\n"
+            "show (answer 41)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="monadc-repl-paste-") as td:
+            env = os.environ.copy()
+            env["HOME"] = td
+            env["INSIDE_EMACS"] = "1"
+            env["MONAD_NO_PROMPT"] = "1"
+            master, slave = pty.openpty()
+            repl = subprocess.Popen(
+                [str(MONAD), "repl"], env=env, stdin=slave, stdout=slave,
+                stderr=slave, close_fds=True,
+            )
+            os.close(slave)
+            chunks = []
+            try:
+                os.write(master, source.encode())
+                deadline = time.monotonic() + 15
+                output = ""
+                while time.monotonic() < deadline and "42" not in output:
+                    ready, _, _ = select.select([master], [], [], 0.2)
+                    if not ready:
+                        continue
+                    chunks.append(os.read(master, 8192))
+                    output = b"".join(chunks).decode(errors="replace")
+                self.assertIn("42", output, output)
+                self.assertNotIn("unexpected character", output)
+                self.assertNotIn("ORC lookup failed", output)
+                os.write(master, b"show (answer 1)\n")
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and "\r\n2\r\n" not in output:
+                    ready, _, _ = select.select([master], [], [], 0.2)
+                    if ready:
+                        chunks.append(os.read(master, 8192))
+                        output = b"".join(chunks).decode(errors="replace")
+                self.assertIn("\r\n2\r\n", output, output)
+            finally:
+                try:
+                    os.write(master, b"\x04")
+                except OSError:
+                    pass
+                try:
+                    repl.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    repl.terminate()
+                    repl.wait(timeout=3)
+                os.close(master)
+
     def test_repl_bare_integer_expression_prints_one_line(self):
         result = self.run_repl("3 + 3\n")
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(clean_output(result.stdout), "6")
+
+    def test_repl_type_commands_infer_names_and_expressions(self):
+        result = self.run_repl("answer = 42\n:t answer\n:type answer + 1\n")
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        output = clean_output(result.stdout)
+        self.assertIn("answer :: Int", output)
+        self.assertIn("answer + 1 :: Int", output)
 
     def test_repl_applies_core_identity_function_in_wisp_syntax(self):
         result = self.run_repl("id 3\n")
@@ -188,6 +307,23 @@ class ReplTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("42", clean_output(result.stdout).splitlines())
 
+    def test_repl_waits_for_an_indented_typed_value_body(self):
+        source = (
+            "define shades :: [Char]\n"
+            "  list '.' ',' '-' '~' ':' ';' '=' '!' '*' '#' '$' '@'\n"
+            "\n"
+            "define inline-value :: Int 7\n"
+            "show (count shades)\n"
+            "show inline-value\n"
+        )
+        result = self.run_repl(source)
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        output = clean_output(result.stdout)
+        self.assertEqual(output.splitlines(), ["12", "7"])
+        self.assertNotIn("function body cannot be empty", output)
+        self.assertNotIn("runtime crash", output)
+
     def test_repl_function_redefinition_shadows_the_previous_jit_symbol(self):
         result = self.run_repl(
             "define double x -> (x * 2)\n"
@@ -244,6 +380,32 @@ class ReplTests(unittest.TestCase):
         self.assertIn("define", output)
         self.assertIn("quadruple", output)
         self.assertIn("mul", output)
+
+    def test_closed_live_calls_use_native_bodies_and_keep_first_class_generations(self):
+        result = self.run_repl(
+            "(define (raw-answer) 42)\n"
+            "(define (raw-step [x : Int]) (+ x 1))\n"
+            "(define saved-answer raw-answer)\n"
+            "(define [raw-caller :: Int -> Int] "
+            "(lambda ([x : Int]) (+ (raw-answer) (raw-step x))))\n"
+            ":ir raw-caller\n"
+            "(raw-caller 3)\n"
+            "(saved-answer)\n"
+            "(define (raw-answer) 100)\n"
+            "(saved-answer)\n"
+            "(raw-caller 3)\n"
+            "(define [new-caller :: Int -> Int] "
+            "(lambda ([x : Int]) (+ (raw-answer) (raw-step x))))\n"
+            "(new-caller 3)\n"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        output = clean_output(result.stdout)
+        native_ir = output[output.index("define i64"):output.index("}\n") + 1]
+        self.assertRegex(native_ir, r"call i64 @[^ ]*raw-answer")
+        self.assertRegex(native_ir, r"call i64 @[^ ]*raw-step\(i64")
+        for erased_boundary in ("@rt_", "@malloc", "@free", "call ptr"):
+            self.assertNotIn(erased_boundary, native_ir)
+        self.assertEqual(output.splitlines()[-5:], ["46", "42", "42", "46", "104"])
 
     def test_repl_evaluates_general_indented_wisp_application(self):
         result = self.run_repl(

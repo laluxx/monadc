@@ -45,9 +45,9 @@ class ModuleTestArtifactIsolationTests(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
             self.assertEqual(built.returncode, 0, built.stdout[-3000:])
-            self.assertEqual(orphan.read_bytes(), b"not a certified module object")
-            self.assertTrue(list(
-                (home / ".cache/monad/core").glob("*Functor.module.mqti")))
+            self.assertFalse(orphan.exists())
+            self.assertTrue((core / "prelude/Data/Functor.module.mo").is_file())
+            self.assertFalse((core / "prelude/Data/Functor.module.mqti").exists())
 
     def test_test_objects_are_not_reused_by_normal_builds(self):
         with tempfile.TemporaryDirectory(prefix="monadc-mode-cache-") as td:
@@ -75,8 +75,8 @@ class ModuleTestArtifactIsolationTests(unittest.TestCase):
                                  stderr=subprocess.STDOUT, text=True)
             self.assertEqual(run.stdout, "0\n")
             cache = home / ".cache/monad/core"
-            self.assertTrue(list(cache.glob("*.test.module.o")))
-            self.assertTrue(list(cache.glob("*.module.o")))
+            self.assertTrue(list(cache.glob("*.test.module.mo")))
+            self.assertTrue(list(cache.glob("*.module.mo")))
 
 
 if __name__ == "__main__":

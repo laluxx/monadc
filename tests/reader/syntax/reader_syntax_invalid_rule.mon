@@ -1,0 +1,13 @@
+:TEST-ID tests.reader.syntax.invalid-rule
+:TEST-CONTEXT dec.reader.extension-boundary
+:TEST-PURPOSE Malformed reader-syntax rules are diagnosed with the rule grammar.
+:TEST-ATOM A rule without a binding power is rejected with the _OP_ TARGET BINDING-POWER usage text.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC BINDING-POWER
+:TEST-TIER regression
+;;; reader_syntax_invalid_rule.mon --- Invalid reader rules are diagnosed
+
+reader-syntax Formula
+  _->_ implies not-a-binding-power sideways
+
+module Main

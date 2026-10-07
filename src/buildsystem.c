@@ -3,12 +3,14 @@
 //  See buildsystem.h for the section map. This file mirrors it 1:1.
 
 #include "buildsystem.h"
+#include "compat.h"
 #include "module.h"
 #include "reader.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -57,6 +59,33 @@ static char *build_runtime_archive_path(void)
         return bs_xstrdup("libmonad.a");
 
     return bs_xstrdup("/usr/local/lib/libmonad.a");
+}
+
+static char *build_live_archive_path(const char *runtime_archive)
+{
+    const char *configured = getenv("MONAD_LIVE_LIB");
+    if (configured && *configured && bs_file_exists(configured))
+        return bs_xstrdup(configured);
+
+    if (runtime_archive) {
+        const char *name = strrchr(runtime_archive, '/');
+#if defined(_WIN32)
+        const char *backslash = strrchr(runtime_archive, '\\');
+        if (!name || (backslash && backslash > name)) name = backslash;
+#endif
+        name = name ? name + 1 : runtime_archive;
+        if (strcmp(name, "libmonad.a") == 0) {
+            size_t prefix = (size_t)(name - runtime_archive);
+            char *candidate = bs_xmalloc(prefix + strlen("libmonad-live.a") + 1);
+            memcpy(candidate, runtime_archive, prefix);
+            strcpy(candidate + prefix, "libmonad-live.a");
+            if (bs_file_exists(candidate)) return candidate;
+            free(candidate);
+        }
+    }
+    if (bs_file_exists("libmonad-live.a"))
+        return bs_xstrdup("libmonad-live.a");
+    return NULL;
 }
 
 #define BS_GROW(ptr, count, cap, type)                         \
@@ -181,6 +210,7 @@ void build_context_free(BuildContext *ctx)
 
     free(ctx->build_dir);
     free(ctx->cache_path);
+    free(ctx->root_source_path);
     free(ctx);
 }
 
@@ -198,6 +228,15 @@ void build_context_set_verbose(BuildContext *ctx, bool verbose)
 void build_context_set_force_rebuild(BuildContext *ctx, bool force)
 {
     ctx->force_rebuild = force;
+}
+
+void build_context_set_compiler(BuildContext *ctx,
+                                BuildCompileModuleFn compile_module,
+                                void *user_data)
+{
+    if (!ctx) return;
+    ctx->compile_module = compile_module;
+    ctx->compiler_user_data = user_data;
 }
 
 void build_context_add_artifact(BuildContext *ctx, ModuleArtifact *artifact)
@@ -393,6 +432,57 @@ void build_cache_free(BuildCache *cache)
  //  the first declaration that isn't one of those three, since by
  //  language convention all module-level declarations come first.
  //
+static const char *bs_trim_left(const char *line)
+{
+    while (*line == ' ' || *line == '\t') line++;
+    return line;
+}
+
+static bool bs_line_starts(const char *line, const char *word)
+{
+    size_t length = strlen(word);
+    return strncmp(line, word, length) == 0 &&
+           (line[length] == '\0' || isspace((unsigned char)line[length]) ||
+            line[length] == '(' || line[length] == ')');
+}
+
+static char *bs_header_name(const char *line, const char *form,
+                            bool *qualified, bool *for_syntax)
+{
+    const char *p = line;
+    if (*p == '(') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!bs_line_starts(p, form)) return NULL;
+    p += strlen(form);
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (qualified) *qualified = false;
+    if (for_syntax) *for_syntax = false;
+    if (for_syntax && strncmp(p, "for-syntax", 10) == 0 &&
+        (p[10] == ' ' || p[10] == '\t')) {
+        *for_syntax = true;
+        p += 10;
+        while (*p == ' ' || *p == '\t') p++;
+    }
+    if (qualified && strncmp(p, "qualified", 9) == 0 &&
+        (p[9] == ' ' || p[9] == '\t')) {
+        *qualified = true;
+        p += 9;
+        while (*p == ' ' || *p == '\t') p++;
+    }
+
+    const char *start = p;
+    while (isalnum((unsigned char)*p) || *p == '_' || *p == '.') p++;
+    if (p == start) return NULL;
+    char *name = bs_xmalloc((size_t)(p - start) + 1);
+    memcpy(name, start, (size_t)(p - start));
+    name[p - start] = '\0';
+    return name;
+}
+
+/* Header discovery is intentionally lexical.  Wisp metadata and function
+ * bodies are not valid reader input until the compiler has established
+ * arities and syntax scopes. */
 ModuleContext *build_extract_module_context(const char *source_path)
 {
     FILE *f = fopen(source_path, "r");
@@ -408,53 +498,73 @@ ModuleContext *build_extract_module_context(const char *source_path)
     source[got] = '\0';
     fclose(f);
 
-    parser_set_context(source_path, source);
-    ASTList exprs = parse_all(source);
-
     ModuleContext *mod_ctx = module_context_create();
     module_context_set_file(mod_ctx, source_path);
 
-    for (size_t i = 0; i < exprs.count; i++) {
-        AST *expr = exprs.exprs[i];
+    bool saw_header = false;
+    bool in_commentary = false;
+    char *line = source;
+    while (line && *line) {
+        char *next = strchr(line, '\n');
+        if (next) *next = '\0';
+        const char *trimmed = bs_trim_left(line);
 
-        bool is_module = false, is_import = false, is_export = false;
-        if (expr->type == AST_LIST && expr->list.count > 0 &&
-            expr->list.items[0]->type == AST_SYMBOL) {
-            const char *head = expr->list.items[0]->symbol;
-            is_module = strcmp(head, "module") == 0;
-            is_import = strcmp(head, "import") == 0;
-            is_export = strcmp(head, "export") == 0;
-        }
-
-        if (is_module) {
-            ModuleDecl *decl = parse_module_decl(expr);
-            if (decl) module_context_set_decl(mod_ctx, decl);
-        } else if (is_import) {
-            ImportDecl *import = parse_import_decl(expr);
-            if (import) module_context_add_import(mod_ctx, import);
-        } else if (is_export) {
-            ReExportDecl *re = parse_export_decl(expr);
-            if (re) {
-                if (!mod_ctx->decl) {
-                    /* (export ...) with no preceding (module ...): treat
-                       as exporting from an implicit all-export module. */
-                    module_context_set_decl(mod_ctx,
-                        module_decl_create("__Anonymous", EXPORT_ALL));
-                }
-                if (mod_ctx->decl)
-                    module_decl_add_reexport(mod_ctx->decl, re);
-                else
-                    reexport_decl_free(re);
-            }
+        if (strncmp(trimmed, ";;; Commentary:", 15) == 0) {
+            in_commentary = true;
+        } else if (in_commentary) {
+            if (strncmp(trimmed, ";;; Code:", 9) == 0)
+                in_commentary = false;
+        } else if (*trimmed == '\0' || *trimmed == ';' || *trimmed == ':') {
+            /* Comments, blank lines, and Wisp metadata are header noise. */
+        } else if (*trimmed == '[' && saw_header) {
+            /* A multiline Wisp export list belongs to the preceding module. */
         } else {
-            /* First non module/import/export form ends the header. */
-            break;
+            bool qualified = false, for_syntax = false;
+            char *name = NULL;
+            bool is_module = bs_line_starts(trimmed, "module") ||
+                             (trimmed[0] == '(' &&
+                              bs_line_starts(trimmed + 1, "module"));
+            if (is_module)
+                name = bs_header_name(trimmed, "module", NULL, NULL);
+            if (name) {
+                module_context_set_decl(mod_ctx,
+                    module_decl_create(name, EXPORT_ALL));
+                free(name);
+                saw_header = true;
+            } else if (bs_line_starts(trimmed, "import") ||
+                       (trimmed[0] == '(' &&
+                        bs_line_starts(trimmed + 1, "import"))) {
+                name = bs_header_name(trimmed, "import", &qualified,
+                                      &for_syntax);
+                if (name) {
+                    ImportDecl *import = import_decl_create(
+                        name, NULL, qualified ? IMPORT_QUALIFIED : IMPORT_UNQUALIFIED);
+                    import->qualified = qualified;
+                    import->for_syntax = for_syntax;
+                    module_context_add_import(mod_ctx, import);
+                    free(name);
+                    saw_header = true;
+                }
+            } else if (trimmed[0] == '(' &&
+                       bs_line_starts(trimmed + 1, "export")) {
+                /* Re-exports are dependency edges even though they are not
+                 * runtime imports.  Semantic export details are rebuilt by
+                 * compile_one after the graph has been scheduled. */
+                name = bs_header_name(trimmed, "export", NULL, NULL);
+                if (name) {
+                    module_context_add_import(mod_ctx,
+                        import_decl_create(name, NULL, IMPORT_UNQUALIFIED));
+                    free(name);
+                    saw_header = true;
+                }
+            } else {
+                break;
+            }
         }
-    }
 
-    for (size_t i = 0; i < exprs.count; i++)
-        ast_free(exprs.exprs[i]);
-    free(exprs.exprs);
+        if (!next) break;
+        line = next + 1;
+    }
     free(source);
 
     module_context_add_prelude_imports(mod_ctx);
@@ -474,11 +584,6 @@ void build_free_dependency_list(char **deps, size_t count)
 
 
 /// §6  Build execution
-
-// Forward declaration of compile function from main.c.
-// A real build calls this to actually emit an object file; here we keep
-// the hook so main.c can wire in the compiler backend.
-extern void compile_module_to_object(const char *source_path, const char *output_object);
 
 //// Discovery phase
  //
@@ -523,6 +628,9 @@ static bool discover_recursive(BuildContext *build_ctx, const char *module_name,
     ModuleArtifact *artifact = build_context_find_by_source(build_ctx, source_path);
     if (!artifact) {
         artifact = build_artifact_create(module_name, source_path);
+        free(artifact->object_path);
+        artifact->object_path = build_module_name_to_object_path(
+            module_name, build_ctx->build_dir);
         build_context_add_artifact(build_ctx, artifact);
     }
 
@@ -540,8 +648,11 @@ static bool discover_recursive(BuildContext *build_ctx, const char *module_name,
 
     size_t dep_count = 0;
     char **deps = module_dep_list_from_context(mod_ctx, &dep_count);
-    for (size_t i = 0; i < dep_count; i++)
+    for (size_t i = 0; i < dep_count; i++) {
         module_registry_entry_add_dep(entry, deps[i]);
+        if (build_ctx->verbose)
+            printf("  %s -> %s\n", module_name, deps[i]);
+    }
 
     module_registry_add(build_ctx->registry, entry);
 
@@ -564,6 +675,12 @@ static bool discover_recursive(BuildContext *build_ctx, const char *module_name,
  //  timestamps, and the persistent cache), in the topological order
  //  computed earlier. Dependencies are guaranteed to already be compiled.
  //
+static bool default_compile_module(const char *source_path,
+                                   const char *output_object,
+                                   bool is_main_module,
+                                   char **object_path_out,
+                                   void *user_data);
+
 static bool compile_one(BuildContext *build_ctx, const char *module_name)
 {
     ModuleArtifact *artifact = build_context_find_artifact(build_ctx, module_name);
@@ -590,9 +707,41 @@ static bool compile_one(BuildContext *build_ctx, const char *module_name)
     if (build_ctx->verbose)
         printf("[%s] Compiling...\n", module_name);
 
-    /* TODO: wire to the real compiler backend via
-       compile_module_to_object(artifact->source_path, artifact->object_path); */
-    printf("[%s] Compiled to %s\n", module_name, artifact->object_path);
+    if (!build_ctx->compile_module) {
+        fprintf(stderr,
+                "Error: no compiler backend configured for module '%s'\n",
+                module_name);
+        return false;
+    }
+
+    bool is_main_module = build_ctx->root_source_path &&
+        strcmp(build_ctx->root_source_path, artifact->source_path) == 0;
+    char *emitted_path = NULL;
+    if (!build_ctx->compile_module(artifact->source_path,
+                                   artifact->object_path,
+                                   is_main_module,
+                                   &emitted_path,
+                                   build_ctx->compiler_user_data)) {
+        fprintf(stderr, "Error: compiler backend failed for '%s'\n",
+                artifact->source_path);
+        free(emitted_path);
+        return false;
+    }
+    if (emitted_path && *emitted_path &&
+        strcmp(emitted_path, artifact->object_path) != 0) {
+        free(artifact->object_path);
+        artifact->object_path = emitted_path;
+        emitted_path = NULL;
+    }
+    free(emitted_path);
+
+    if (!build_file_exists(artifact->object_path)) {
+        fprintf(stderr, "Error: compiler backend produced no linkable object for '%s'\n",
+                artifact->source_path);
+        return false;
+    }
+    if (build_ctx->verbose)
+        printf("[%s] Compiled to %s\n", module_name, artifact->object_path);
 
     artifact->needs_recompile = false;
     build_artifact_update_times(artifact);
@@ -604,6 +753,9 @@ ModuleArtifact *build_compile_with_deps(BuildContext *build_ctx,
                                          const char *source_path)
 {
     char *module_name = discover_module_name(source_path);
+
+    free(build_ctx->root_source_path);
+    build_ctx->root_source_path = bs_xstrdup(source_path);
 
     bool ok = discover_recursive(build_ctx, module_name, source_path);
     if (!ok) {
@@ -668,8 +820,9 @@ bool build_link_executable(BuildContext *build_ctx,
     }
 
     char *runtime_archive = build_runtime_archive_path();
+    char *live_archive = build_live_archive_path(runtime_archive);
     char llvm_flags[1024] = "";
-    FILE *llvm_pipe = popen("llvm-config --ldflags --libs core orcjit native passes", "r");
+    FILE *llvm_pipe = popen("(llvm-config --ldflags; llvm-config --libs core orcjit native passes; llvm-config --system-libs)", "r");
     if (llvm_pipe) {
         size_t used = fread(llvm_flags, 1, sizeof(llvm_flags) - 1, llvm_pipe);
         pclose(llvm_pipe);
@@ -679,13 +832,22 @@ bool build_link_executable(BuildContext *build_ctx,
                 llvm_flags[i] = ' ';
         }
     }
+    strcat(cmd, "-Wl,--start-group ");
+    if (live_archive) {
+        strcat(cmd, live_archive);
+        strcat(cmd, " ");
+    }
     strcat(cmd, runtime_archive);
+    strcat(cmd, " -Wl,--end-group");
     strcat(cmd, " -o ");
     strcat(cmd, output_name);
     strcat(cmd, " ");
     strcat(cmd, llvm_flags);
     strcat(cmd, " -lm -lgmp");
+    if (live_archive)
+        strcat(cmd, " -lreadline -lclang -rdynamic");
     strcat(cmd, host_no_pie_flag);
+    free(live_archive);
     free(runtime_archive);
 
     if (build_ctx->verbose)
@@ -700,14 +862,35 @@ bool build_link_executable(BuildContext *build_ctx,
     return false;
 }
 
-bool build_project(const char *source_path,
-                   const char *output_name,
-                   bool verbose,
-                   bool force_rebuild)
+bool build_project_with_compiler(const char *source_path,
+                                 const char *output_name,
+                                 bool verbose,
+                                 bool force_rebuild,
+                                 BuildCompileModuleFn compile_module,
+                                 void *user_data)
 {
     BuildContext *ctx = build_context_create();
     build_context_set_verbose(ctx, verbose);
     build_context_set_force_rebuild(ctx, force_rebuild);
+
+    const char *slash = strrchr(output_name, '/');
+#if defined(_WIN32)
+    const char *backslash = strrchr(output_name, '\\');
+    if (!slash || (backslash && backslash > slash)) slash = backslash;
+#endif
+    if (slash) {
+        size_t length = (size_t)(slash - output_name);
+        char *dir = bs_xmalloc(length + 1);
+        memcpy(dir, output_name, length);
+        dir[length] = '\0';
+        build_context_set_build_dir(ctx, dir);
+        free(dir);
+    }
+    if (!compile_module) compile_module = default_compile_module;
+    build_context_set_compiler(ctx, compile_module, user_data);
+
+    if (ctx->build_dir && !build_file_exists(ctx->build_dir))
+        monad_mkdir(ctx->build_dir);
 
     if (!force_rebuild)
         ctx->cache = build_cache_load(ctx->build_dir);
@@ -729,6 +912,35 @@ bool build_project(const char *source_path,
 
     build_context_free(ctx);
     return success;
+}
+
+/* The executable supplies the language compiler.  Keeping this adapter here
+ * preserves the graph driver's standalone/testable callback boundary while
+ * making the legacy entry point useful to embedders that link the full CLI. */
+extern bool compile_module_to_object(const char *source_path,
+                                     const char *output_object,
+                                     bool is_main_module,
+                                     char **object_path_out);
+
+static bool default_compile_module(const char *source_path,
+                                   const char *output_object,
+                                   bool is_main_module,
+                                   char **object_path_out,
+                                   void *user_data)
+{
+    (void)user_data;
+    return compile_module_to_object(source_path, output_object,
+                                    is_main_module, object_path_out);
+}
+
+bool build_project(const char *source_path,
+                   const char *output_name,
+                   bool verbose,
+                   bool force_rebuild)
+{
+    return build_project_with_compiler(source_path, output_name, verbose,
+                                       force_rebuild, default_compile_module,
+                                       NULL);
 }
 
 

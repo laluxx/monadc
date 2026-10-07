@@ -81,6 +81,10 @@ void qtt_demand_derivation_free(QttDemandDerivation *derivation);
 size_t qtt_demand_occurrences(const QttDemandCertificate *certificate,
                               const QttCoreNode *subtree,
                               QttCoreVar var);
+/* Checked form distinguishes an exact zero from proof-construction failure. */
+bool qtt_demand_occurrences_checked(
+    const QttDemandCertificate *certificate, const QttCoreNode *subtree,
+    QttCoreVar var, size_t *occurrences, QttDemandError *error);
 QttQuantity qtt_demand_runtime(
     const QttDemandCertificate *certificate,
     const QttCoreNode *subtree,

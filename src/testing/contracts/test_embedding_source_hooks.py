@@ -17,7 +17,7 @@ class SourceHookTests(unittest.TestCase):
             source_file = directory / "file.mon"
             source_file.write_text("define from-file :: Int\n  7\n")
             installed = subprocess.run(
-                ["make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
+                ["./make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(installed.returncode, 0, installed.stdout)
             executable = directory / "host"

@@ -6,6 +6,9 @@
 
 ;;; Commentary:
 
+ NOTE It would be cool to encode β reduction
+ as an arrow -β-> in the type system.
+
  This file implements the pure untyped λ-calculus as an executable piece of
  mathematics.  The object language has exactly three forms:
 
@@ -47,7 +50,7 @@
 
  β-reduction is the single computational rule:
 
-     (λx. M) N  →β  M[x := N]
+     (λx. M) N  =-β->=  M[x := N]
 
  The reducer uses full normal order: the leftmost outermost redex is selected
  first, and reduction continues beneath abstractions.  By the standardization
@@ -80,7 +83,6 @@ import IO.Readline
 
 module Main
 
-
 ;;; Terms
 
 ;; The abstract syntax is the mathematical grammar itself.
@@ -89,6 +91,13 @@ data Term
   = Variable    String
   | Abstraction String Term
   | Application Term Term
+
+| TODO Make this work
+data (-β->) :: Term -> Term -> Type
+  = BetaRule     :: (Abstraction x body) N -β-> substitute x N body
+  | UnderAbs     :: M -β-> M' -> (Abstraction x M) -β-> (Abstraction x M')
+  | LeftContext  :: M -β-> M' -> (Application M N) -β-> (Application M' N)
+  | RightContext :: N -β-> N' -> (Application M N) -β-> (Application M N')
 
 
 ;;; Finite sets of names
@@ -281,8 +290,8 @@ data Reduction
 
 
 define beta-under-abstraction :: String -> Term -> Reduction -> Reduction
-  binder _ [Contracted body] -> Contracted (Abstraction binder body)
-  binder body [Irreducible _] -> Irreducible (Abstraction binder body)
+  name _ [Contracted body] -> Contracted (Abstraction name body)
+  name body [Irreducible _] -> Irreducible (Abstraction name body)
 
 
 define beta-in-argument :: Term -> Term -> Reduction -> Reduction
@@ -475,12 +484,12 @@ define lambda-parenthesized-close :: Term -> Int -> Int -> [Int] -> ParseReply T
 ;;;; Abstractions
 
 define make-abstraction :: String -> Term -> Term
-  binder body -> Abstraction binder body
+  name body -> Abstraction name body
 
 
 define lambda-after-dot :: String -> Int -> Int -> Int -> [Int] -> ParseReply Term
-  binder _ code offset input ->
-    parser-map (make-abstraction binder) lambda-term code offset input
+  name _ code offset input ->
+    parser-map (make-abstraction name) lambda-term code offset input
 
 
 define lambda-dot-parser :: Int -> Int -> [Int] -> ParseReply Int
@@ -489,10 +498,10 @@ define lambda-dot-parser :: Int -> Int -> [Int] -> ParseReply Int
 
 
 define lambda-after-binder :: String -> Int -> Int -> [Int] -> ParseReply Term
-  binder code offset input ->
+  name code offset input ->
     (parser-bind
       lambda-dot-parser
-      (lambda-after-dot binder)
+      (lambda-after-dot name)
       code offset input)
 
 

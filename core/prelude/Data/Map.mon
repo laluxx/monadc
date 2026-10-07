@@ -87,9 +87,9 @@ method vals :: Map k v -> [v]
 
 
 tests
-  assert-eq (member? {:answer -> 42} :answer) True "Data.Map membership"
-  assert-eq (member? {:answer -> 42} :missing) False "Data.Map missing key"
-  assert-eq (member? (insert {:answer -> 42} :extra 7) :extra) True "Data.Map insert"
-  assert-eq (member? (delete {:answer -> 42, :extra -> 7} :extra) :extra) False "Data.Map delete"
-  assert-eq (show (lookup? {:answer -> 42} :answer)) "42" "Data.Map total lookup present"
-  assert-eq (show (lookup? {:answer -> 42} :missing)) "nil" "Data.Map total lookup absent"
+  assert-eq (member? #{:answer 42} :answer) True "Data.Map membership"
+  assert-eq (member? #{:answer 42} :missing) False "Data.Map missing key"
+  assert-eq (member? (insert #{:answer 42} :extra 7) :extra) True "Data.Map insert"
+  assert-eq (member? (delete #{:answer 42 :extra 7} :extra) :extra) False "Data.Map delete"
+  assert-eq (show (lookup? #{:answer 42} :answer)) "42" "Data.Map total lookup present"
+  assert-eq (show (lookup? #{:answer 42} :missing)) "nil" "Data.Map total lookup absent"

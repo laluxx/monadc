@@ -30,16 +30,16 @@ module Data.Enum
 
 define enum-step-empty? :: Int -> Int -> Int -> Bool
   start next end
-    | (and (> next start) (> start end)) -> True
-    | (and (< next start) (< start end)) -> True
-  _ _ _                                             -> False
+    | (next > start..end) -> True
+    | (next < start..end) -> True
+  _ _ _                   -> False
 
 
 define enum-step-overshoots? :: Int -> Int -> Int -> Bool
   start next end
-    | (and (> next start) (> next end)) -> True
-    | (and (< next start) (< next end)) -> True
-  _ _ _                                             -> False
+    | (next > start..end) -> True
+    | (next < start..end) -> True
+  _ _ _                   -> False
 
 
 ;;; Typeclasses

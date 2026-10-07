@@ -1,6 +1,7 @@
 """Private frontend capsule and shared-library ABI regression."""
 
 from pathlib import Path
+import re
 import subprocess
 import unittest
 
@@ -11,7 +12,7 @@ ATOM = ROOT / "src/testing/contracts/fixtures/embedding/branches/frontend-capsul
 class FrontendCapsuleTests(unittest.TestCase):
     def test_compiler_library_contains_frontend_without_exporting_it(self):
         subprocess.run(
-            ["make", "libmonad-compiler.a", "libmonad-compiler.so"],
+            ["./make", "libmonad-compiler.a", "libmonad-compiler.so"],
             cwd=ROOT, check=True, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -19,10 +20,10 @@ class FrontendCapsuleTests(unittest.TestCase):
             ["ar", "t", "libmonad-compiler.a"], cwd=ROOT, check=True,
             text=True, stdout=subprocess.PIPE).stdout.splitlines()
         expected = {
-            "frontend_features.o", "frontend_macro.o", "frontend_pmatch.o",
-            "frontend_reader.o", "frontend_reader_diagnostic.o",
-            "frontend_reader_syntax.o", "frontend_types.o",
-            "frontend_wisp.o", "frontend_wisp_syntax_policy.o",
+            "features.o", "macro.o", "pmatch.o",
+            "reader.o", "reader_diagnostic.o",
+            "reader_syntax.o", "types.o",
+            "wisp.o", "wisp_syntax_policy.o",
         }
         self.assertTrue(expected.issubset(set(archive)), archive)
 
@@ -33,6 +34,16 @@ class FrontendCapsuleTests(unittest.TestCase):
         exported = [line.rsplit(maxsplit=1)[-1] for line in symbols if line.strip()]
         private = [name for name in exported if not name.startswith("monad_")]
         self.assertEqual(private, [], "private compiler ABI leaked: " + repr(private))
+
+        # The installed shared surface is exactly the union of the public
+        # headers' functions; internal transaction and native-build symbols
+        # stay local so they can evolve without breaking the .so ABI.
+        declared = set()
+        for header in ("embed.h", "monad.h", "compiler.h", "qtt.h"):
+            text = (ROOT / "src/embed/include/monad" / header).read_text()
+            declared.update(re.findall(r"MONAD_API[^;]*?\b(monad_[a-z0-9_]+)\s*\(", text))
+        leaked = [name for name in exported if name not in declared]
+        self.assertEqual(leaked, [], "non-public compiler ABI exported: " + repr(leaked))
 
         self.assertTrue((ATOM / "contract.org").is_file())
 

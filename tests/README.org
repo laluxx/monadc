@@ -1,0 +1,97 @@
+#+TITLE: MonadC Test Suite — Layout and Organization
+#+DATE: 2026-10-06
+#+LAST_MODIFIED: 2026-10-06
+#+LANGUAGE: en
+#+OPTIONS: toc:2 num:t
+#+FILETAGS: :monadc:tests:organization:verification:
+#+PROPERTY: CONTEXT_ID_PREFIX monadc.tests.layout
+
+This file is the canonical map of =tests/=. The runner
+(=src/testing/runner.py=, invoked by =./make test=) discovers every
+=.mon= file under this directory recursively; nothing else about the
+directory tree is load-bearing except the exceptions noted below.
+
+* Discovery rules (authoritative)
+
+1. Discovery walks all of =tests/= recursively for =*.mon=
+   (=runner.py:discover_tests=). Ignored: =.git=, =__pycache__=,
+   =.last-failures=, =.monadc-test-artifacts=, =.pytest_cache=, and
+   emacs lock files.
+2. A fixture is *registered only if its leading comment block contains
+   a* =:TEST-ID <name>= line (format =:TEST-KEY value=; parsing stops at
+   the first non-comment line). Fixtures without =TEST-ID= are silently
+   dropped — unregistered work belongs in [[file:inbox/README.org][=tests/inbox/=]], never loose
+   at a tree root.
+3. The test name is =TEST-ID= minus the =tests.= prefix — *the identity
+   lives in the header, not the path*. Moving a file never changes its
+   name; it changes its menu path (the directory chain) and possibly its
+   section.
+4. Required header keys: =TEST-ID=, =TEST-CONTEXT= (a real context node
+   id), =TEST-PURPOSE=, =TEST-ATOM=, =TEST-EXPECT= (=compile=, =run=,
+   =parse-json=, =fail:<phase>=, comma-separated). Optional:
+   =TEST-TIER=, =TEST-EXPECT-DIAGNOSTIC=, =TEST-EXPECT-JSON-B64=,
+   =TEST-CLI-TARGET= / =TEST-MENU-PATH=, =TEST-SECTION=.
+5. Tiers (defaults in =runner.py:TIER_ORDER=): =regression= (default
+   gate), =known-fail= (red bug witnesses), =future= (aspirational),
+   =generated= (machine output; not shipped).
+
+* Directory taxonomy
+
+| Directory            | Contents                                                                 |
+|----------------------+--------------------------------------------------------------------------|
+| =codegen/branches/=  | compile-and-run atom fixtures in =<group>/<category>/atom.<id>/= dirs (one =.mon= per atom dir, 19 groups: collections, control-flow, numeric, operators, symbol-env, values, ffi-asm, data-layout, wisp-codegen, reflection-quote, smoke-legacy, …) |
+| =codegen/errors/=    | expected =fail:compile= diagnostics, grouped =<category>/atom.<id>/=    |
+| =codegen/types/=     | type-system atoms (HM families under =types/hm/=, dependent types)      |
+| =reader/language/=   | parser atom corpus (former =reader-atoms.tsv=), one fixture per atom    |
+| =reader/sugar/=      | reader sugar transform corpus                                           |
+| =reader/refinement/= | refinement-type parser corpus                                           |
+| =reader/interaction/=| cross-feature parser interaction corpus                                 |
+| =reader/superset/=   | parser superset acceptance corpus                                       |
+| =reader/syntax/=     | user-declared =reader-syntax= extension rules (scope, precedence, conflicts, circumfix, dynamic capacity) |
+| =core/=              | core/prelude library contracts (buffers, collections, text, web, json…) |
+| =wisp/=              | Wisp surface syntax regressions                                         |
+| =web/=               | web/HTML reader and escaping contracts                                  |
+| =configuration/=     | configuration literal reader + public API                               |
+| =parser/=            | higher-order/recursive ADT parser pressure fixtures                     |
+| =modules/=           | module import ABI contracts                                             |
+| =numeric/=           | integer/float family regressions                                        |
+| =type-system/=       | nominal/polymorphic type-system behaviors                               |
+| =typeclass/=         | typeclass resolution contracts                                          |
+| =collections/=       | core Set/collection API integration                                     |
+| =logic/=             | Logic.FirstOrder.Modal public API surface                               |
+| =compiler/=          | foreign-layout/compiler-level behaviors expressed in Wisp               |
+| =qtt/=               | quantitative type theory usage contracts                                |
+| =laws/=              | algebra law sources (=.mon= + =.test.mo= pairs) used by the fuzzing layer |
+| =fixtures/=          | module-import support tree (load-bearing: =MONAD_MODULE_PATH= points here — do not move) |
+| =inbox/=             | *staging for fixtures without =TEST-ID= metadata* — see [[file:inbox/README.org][inbox README]] |
+| =machine-code-branch-coverage/= | state-of-the-art machine-code branch coverage suite — see [[file:machine-code-branch-coverage/README.org][its README]] |
+
+* Conventions
+
+- *Codegen atom dirs*: =tests/codegen/branches/<group>/<category>/atom.<menu.id>/<fixture>.mon=.
+  The atom-directory chain is the CLI menu path for recursive filters
+  (=./make test codegen collections lists=). Group/category names feed
+  the section report (=codegen/branches= section).
+- *One atom per file*: a fixture proves one observable promise. Split
+  bundles rather than grow assertion lists.
+- *Goldens*: sibling =.stdout= / =.json= / =.desugar= files next to the
+  =.mon=; =.mo= files are compiled artifacts (gitignored).
+- *Expected failures*: =TEST-EXPECT: fail:compile= plus
+  =TEST-EXPECT-DIAGNOSTIC: <substring>=; keep these first-class, never
+  delete to make a run green.
+- *New top-level directories* must be added to this table in the same
+  commit. Prefer reusing an existing family before creating one.
+
+* Running
+
+| Command                             | Effect                                  |
+|-------------------------------------+-----------------------------------------|
+| =./make test=                       | build debug + full regression tier + contracts |
+| =./make test codegen collections=   | recursive menu filter                   |
+| =./make test --name <regex>=        | regex over test names                   |
+| =./make test --tier known-fail=     | bug witnesses                           |
+| =./make test --list / --list-targets= | discovery inventory                  |
+| =./make test-mcode-branch-coverage= | machine-code branch coverage suite      |
+
+State artifacts live in =build/test/= (=results.json=,
+=first-failure.org=, =failures/=, =profile.json=).

@@ -14,7 +14,7 @@
 import Data.Bool
 
 module Function
-  [id identity const always flip compose pipe apply applyTo |>
+  [id identity const always flip compose pipe apply applyTo |> dollar $
    before after on argument result
    bothPredicates
    twice thrice repeatApply until]
@@ -40,8 +40,7 @@ define function-test-at-least-10? :: Int -> Bool
   x -> x >= 10
 
 
-define id :: a -> a
-  :alias identity
+define id identity :: a -> a
   :doc "Return X unchanged."
   x -> x
 
@@ -76,10 +75,14 @@ define apply :: (a -> b) -> a -> b
   f x -> f x
 
 
-define applyTo :: a -> (a -> b) -> b
-  :alias |>
+define applyTo |> :: a -> (a -> b) -> b
   :doc "Apply X to F. Useful for left-to-right pipelines."
   x f -> f x
+
+
+define dollar $ :: (a -> b) -> a -> b
+  :doc "Apply F to X with Haskell-style right associativity."
+  f x -> f x
 
 
 define before :: (a -> b) -> (b -> c) -> a -> c
@@ -152,6 +155,8 @@ tests
   :application:
   assert-eq (apply function-test-inc 4) 5 "Function apply"
   assert-eq (applyTo 4 function-test-inc) 5 "Function applyTo"
+  assert-eq (|> 4 function-test-inc) 5 "Function pipe application alias"
+  assert-eq ($ function-test-inc 4) 5 "Function dollar application alias"
 
   :application:
   :transform:

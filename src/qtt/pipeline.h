@@ -52,6 +52,7 @@ typedef struct {
     size_t erased_parameter_count;
     size_t parameter_count;
     size_t body_count;
+    bool out_of_memory;
 } QttShadowResult;
 
 typedef struct QttShadowDemandEvidence {

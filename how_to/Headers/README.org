@@ -1,0 +1,31 @@
+#+title: Monad Headers — Optional Human-Readable Interfaces
+#+options: toc:2 num:t
+
+* Purpose
+
+A =.mh= file is an optional view of a module's exported type declarations.  It
+is generated documentation: compilation continues to use the checked Monad
+source and certified module metadata, so deleting a header never changes a
+program's meaning.
+
+* One source file
+
+#+begin_src sh
+monad header src/Geometry.mon
+#+end_src
+
+This atomically writes =src/Geometry.mh=.  The file contains the module name,
+exported values/functions with their types, and declared nominal types.
+
+* A complete tree
+
+#+begin_src sh
+monad header src
+#+end_src
+
+Directories are traversed recursively.  Every regular =.mon= file receives a
+sibling =.mh= file; paths are processed in deterministic lexical order.
+Symbolic links are not followed during traversal, preventing directory cycles.
+
+Regenerate headers after public API changes.  They are intended for browsing,
+review, and editor presentation—not as a second source of type truth.

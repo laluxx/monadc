@@ -1,5 +1,4 @@
 :TEST-ID tests.codegen.branch.function-hm-const-two-specializations
-:TEST-TIER regression
 :TEST-STATUS passing-baseline-2026-06-15
 :TEST-SUBSET lists
 :TEST-SECTION codegen

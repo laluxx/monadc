@@ -11,7 +11,7 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/frontend-sta
 
 class FrontendParallelTests(unittest.TestCase):
     def test_two_frontends_overlap(self):
-        subprocess.run(["make", "libmonad-compiler.a"], cwd=ROOT, check=True,
+        subprocess.run(["./make", "libmonad-compiler.a"], cwd=ROOT, check=True,
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with tempfile.TemporaryDirectory(prefix="monadc-frontend-parallel-") as directory:
             executable = Path(directory) / "host"

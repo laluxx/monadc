@@ -824,10 +824,9 @@ static bool parse_effect_predicates(
     return *cursor == '\0';
 }
 
-QttInterface *qtt_interface_read(
-    const char *path, QttInterfaceError *error) {
+static QttInterface *qtt_interface_read_file(
+    FILE *file, QttInterfaceError *error) {
     if (error) *error = QTT_INTERFACE_OK;
-    FILE *file = path ? fopen(path, "r") : NULL;
     if (!file) return read_fail(
         NULL, NULL, QTT_INTERFACE_IO_ERROR, error);
     char line[16384];
@@ -1280,4 +1279,26 @@ QttInterface *qtt_interface_read(
             file, interface, QTT_INTERFACE_IO_ERROR, error);
     fclose(file);
     return interface;
+}
+
+QttInterface *qtt_interface_read(
+    const char *path, QttInterfaceError *error) {
+    FILE *file = path ? fopen(path, "r") : NULL;
+    return qtt_interface_read_file(file, error);
+}
+
+QttInterface *qtt_interface_read_memory(
+    const unsigned char *data, size_t size, QttInterfaceError *error) {
+#if defined(_WIN32)
+    (void)data; (void)size;
+    if (error) *error = QTT_INTERFACE_IO_ERROR;
+    return NULL;
+#else
+    if (!data || !size) {
+        if (error) *error = QTT_INTERFACE_IO_ERROR;
+        return NULL;
+    }
+    FILE *file = fmemopen((void *)data, size, "r");
+    return qtt_interface_read_file(file, error);
+#endif
 }

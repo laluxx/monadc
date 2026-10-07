@@ -5,6 +5,7 @@
 #include "../reader_diagnostic.h"
 #include "../wisp.h"
 #include "../qtt/quantity.h"
+#include "include/monad/embed.h"
 
 typedef struct MonadFrontendState MonadFrontendState;
 typedef struct MonadCompilationUnit MonadCompilationUnit;
@@ -46,7 +47,7 @@ typedef struct MonadFrontendDiagnostic {
     int line;
     int column;
     int end_column;
-    char message[512];
+    char message[2048];
 } MonadFrontendDiagnostic;
 
 typedef struct MonadFrontendResult {
@@ -61,6 +62,18 @@ MonadCompilationUnit *monad_compilation_unit_begin(MonadFrontendState *state);
 bool monad_compilation_unit_parse(
     MonadCompilationUnit *unit, const char *source, const char *filename,
     MonadFrontendResult *result);
+bool monad_compilation_unit_add_i64_import(
+    MonadCompilationUnit *unit, const char *name,
+    monad_native_address_t address, monad_native_import_t *lifetime);
+bool monad_compilation_unit_declares_name(
+    const MonadCompilationUnit *unit, const char *name);
+size_t monad_compilation_unit_i64_import_count(
+    const MonadCompilationUnit *unit);
+bool monad_compilation_unit_i64_import_at(
+    const MonadCompilationUnit *unit, size_t index, const char **name,
+    monad_native_address_t *address, monad_native_import_t **lifetime);
+monad_native_import_t *monad_compilation_unit_take_i64_import(
+    MonadCompilationUnit *unit, size_t index);
 bool monad_compilation_unit_infer(
     MonadCompilationUnit *unit, MonadFrontendResult *result);
 bool monad_compilation_unit_inference_committed(
@@ -75,6 +88,7 @@ bool monad_compilation_unit_definition_at(
     const char **docstring);
 bool monad_compilation_unit_definition_quantities(
     const MonadCompilationUnit *unit, size_t index,
+    bool *available,
     const QttQuantity **parameters, size_t *parameter_count,
     const QttQuantity **closures, size_t *closure_count);
 typedef struct MonadQttResourceSummary {

@@ -773,6 +773,8 @@ static void transition_capabilities(
     QttResourceOpKind kind, QttSemanticCapability *before,
     QttSemanticCapability *after,
     QttSemanticCapability *target_after) {
+    *before = QTT_SEMANTIC_CAPABILITY_NONE;
+    *after = QTT_SEMANTIC_CAPABILITY_NONE;
     *target_after = QTT_SEMANTIC_CAPABILITY_NONE;
     switch (kind) {
     case QTT_RESOURCE_ALLOC:

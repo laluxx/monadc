@@ -12,6 +12,29 @@ def is_absolute_path(value: str | os.PathLike[str]) -> bool:
     return Path(raw).is_absolute() or bool(WINDOWS_DRIVE_PATH.match(raw))
 
 
+TESTS = ROOT / "tests"
+
+
+def find_test_asset(name: str | Path) -> Path:
+    """Locate a test asset wherever the suite tree currently keeps it.
+
+    The suite is grouped by area (``tests/core``, ``tests/codegen/...``,
+    ``tests/collections``, ...), so a flat ``tests/<name>`` path goes stale
+    every time a test is regrouped. Resolve by basename across the tree and
+    fail loudly when the asset is genuinely gone, so contract defaults follow
+    the tree instead of pinning one layout.
+    """
+    relative = Path(name)
+    if not relative.is_absolute():
+        exact = TESTS / relative
+        if exact.exists():
+            return exact
+    for candidate in sorted(TESTS.rglob(relative.name)):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(f"test asset not found under tests/: {name}")
+
+
 def resolve_monad_binary(value: str | os.PathLike[str] | None = None) -> Path:
     raw = value or os.environ.get("MONAD_BINARY")
     if raw:

@@ -1543,6 +1543,23 @@ static AST *optimize_expr(Optimizer *opt, AST *ast) {
          * address is taken. */
         return ast;
 
+    case AST_TYPE_SET:
+        for (size_t i = 0; i < ast->type_set.member_count; i++)
+            ast->type_set.members[i] =
+                optimize_expr(opt, ast->type_set.members[i]);
+        return ast;
+
+    case AST_JUDGMENT:
+        ast->judgment.context =
+            optimize_expr(opt, ast->judgment.context);
+        ast->judgment.expression =
+            optimize_expr(opt, ast->judgment.expression);
+        ast->judgment.equal_to =
+            optimize_expr(opt, ast->judgment.equal_to);
+        ast->judgment.claimed_type =
+            optimize_expr(opt, ast->judgment.claimed_type);
+        return ast;
+
     case AST_NUMBER:
     case AST_STRING:
     case AST_PATH:

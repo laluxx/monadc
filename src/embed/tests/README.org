@@ -1,0 +1,114 @@
+* Embedding subsystem regressions
+
+From the compiler checkout, use the build frontend's LLVM-free entrypoint:
+
+#+begin_src sh
+./make test-embed-runtime
+./make test-embed-runtime --sanitize
+./make test-embed-runtime --thread-sanitize
+./make test-embedding
+#+end_src
+
+These commands pass the frontend's CPU/RAM job cap to the standalone gate.
+=value_release_regression.c= additionally covers large car/cdr graphs and shared
+edges on a 128-KiB host thread stack with balanced allocator ownership.
+
+The embedding runtime now has a self-contained build/test gate modeled after
+=glyph/Makefile=.  From =src/embed=:
+
+#+begin_src sh
+make
+make test
+make sanitize
+make thread-sanitize
+make bench
+#+end_src
+
+=make test= builds with C11, =-Wall -Wextra -Wpedantic -Werror= and covers:
+
+- allocator ownership, busy runtime destruction, and thread affinity;
+- deterministic fail-on-N sweeps for facade open/registration/handles, read
+  snapshots, and native image publication/rollback;
+- frozen native generations and QTT-certified module lookup;
+- indexed runtime function/variable registration, deletion/reinsertion,
+  transactional native publication, owner retirement, and concurrent growth;
+- strict/sorted module descriptors, exact direct pointer lookup, one-time
+  initialization, and retained-function unload protection;
+- concurrent once-per-runtime module initialization;
+- editor dynamic values, Lisp-2 value/function cells, and busy teardown;
+- hash-index growth/canonicalization for symbols, host references, and dynamic
+  bindings across thousands of entries;
+- fail-on-N rollback for object-space creation, every heap-backed value kind
+  (large i64, f64, string, symbol, cons, host reference, and procedure), and
+  dynamic value/procedure definition, including clean outputs,
+  invisible failed bindings, balanced wrapped allocations, and same-runtime
+  recovery; dynamic-binding rehash failures are swept at the 16-slot table's
+  75% growth threshold while checking all prior entries remain findable; the
+  native registry also sweeps fail-on-N at its 16-slot growth boundary and
+  checks prior registrations remain callable; symbol and host-reference
+  interning each sweep fail-on-N through their own identity-index rehash while
+  checking old entries remain discoverable without allocation;
+- the generic simple facade and coherent native read snapshots.
+
+=make sanitize= repeats the complete standalone suite with AddressSanitizer and
+UndefinedBehaviorSanitizer.  =make thread-sanitize= repeats it with
+ThreadSanitizer so registry-growth and module-initialization concurrency remain
+part of the executable contract.  =make bench= runs both the editor binding
+lookup and runtime native-registry microbenchmarks; they are intentionally not
+pass/fail performance tests because absolute timings are machine dependent.
+
+The installed SDK contract suite also includes a linker-wrapped source reload
+fixture. It sweeps all 1,829 observed allocations through source preparation,
+parsing, inference, code generation, image staging, and publication. Every
+fail-on-N point reports out-of-memory and preserves the previously published
+callable generation. The count covers allocations routed through the
+executable-linked =malloc/calloc/realloc/free= wrappers; allocations internal
+to shared LLVM/ORC and C++ runtimes are outside this observation domain. The
+fixture does not claim process-wide allocation coverage or diagnostic
+aggregation, which currently returns the first error.
+
+The 2026-10-06 integrated run passes 64 embedding SDK contracts plus 3 QTT
+proof tests. =./make test-embedding= stages the current compiler and embedding
+libraries before running C/C++ fixtures, so no prior library-staging command or
+stale checkout-root archive is required. The allocator regressions also pass
+under the strict, ASan/UBSan, and TSan commands listed above, covering initial
+allocation and rehash growth for dynamic/native bindings and symbol/
+host-reference identity indexes.
+
+The parent embedding suite includes
+=test_embedding_native_backend_differential.py=. It compiles a scalar source
+through batch object emission and the embedding SDK's ORC publication, then
+checks certified signatures and executes the generated object and ORC addresses
+with the same boundary-value vectors. Current coverage includes I8/U8, I16/U16,
+I32/U32, I64/U64, F32, and F64 identities on the current host. Additional target
+configurations and nullary/multi-parameter aggregate shapes remain outside this
+regression's claim.
+
+* Compiler-tree integration check
+
+The compiler-facing half of embedding depends on the complete Monad source tree
+and LLVM.  Its translation units can be syntax/compile checked from this
+subsystem with:
+
+#+begin_src sh
+make integration-check \
+  MONAD_SRC_ROOT=/path/to/monadc/src \
+  LLVM_CFLAGS="$(llvm-config --cflags)"
+#+end_src
+
+The full live-evaluator regression links against the parent build because it
+exercises production compiler libraries rather than the standalone runtime.
+The =test_embedding_live_bindings.py= contract includes it in
+=./make test-embedding=.  It proves that value redefinition preserves the
+original raw scalar storage address and previously compiled readers, rather
+than exporting duplicate getters or replacing the cell.
+
+For a focused run after =./make libs=:
+
+#+begin_src sh
+cc -std=c11 -Wall -Wextra -Werror -pthread -rdynamic \
+  -iquote src -Isrc/include src/embed/tests/live_bindings_regression.c \
+  build/lib/libmonad-live.a build/lib/libmonad-compiler.a \
+  build/lib/libmonad.a -lLLVM-22 -lreadline -lclang -lgmp -ldl -lm -lpthread \
+  -o /tmp/monad-live-bindings && /tmp/monad-live-bindings
+#+end_src

@@ -71,17 +71,6 @@ typedef struct {
     const char *title;
 } Section;
 
-static const Section SECTIONS[] = {
-    {'a', "all",      "All"},
-    {'c', "commands", "Commands"},
-    {'g', "general",  "General"},
-    {'e', "emit",     "Emit"},
-    {'t', "trace",    "Trace"},
-    {'b', "bytecode", "Bytecode"},
-    {'d', "debugger", "Debugger"},
-    {'p', "project",  "Project"},
-};
-
 static const Entry ENTRIES[] = {
     {ENTRY_COMMAND, "commands", 'c', "n", "new", "<name>", "monad new <name>",
      "Create a fresh package", "Scaffolds package.yaml, src/Main.mon, README.md, and .gitignore."},
@@ -99,14 +88,18 @@ static const Entry ENTRIES[] = {
      "Compile stdin jobs in one process", "Reads one <input.mon> TAB <output-path> job per line and compiles them linearly. This is useful for profiling compiler throughput and avoids per-job process startup."},
     {ENTRY_COMMAND, "commands", 'c', "k", "check", "[file.mon]", "monad check file.mon",
      "Type-check only", "Useful for editors because the exit status is the diagnostic result."},
+    {ENTRY_COMMAND, "commands", 'c', "H", "header", "<file.mon|directory>", "monad header <file.mon|directory>",
+     "Generate optional .mh interfaces", "Writes human-readable exported type declarations beside one Monad source, or recursively for every .mon file in a directory."},
     {ENTRY_COMMAND, "commands", 'c', "L", "lint", "[--json|--fix] <path>", "monad lint core",
      "Lint Monad source", "Checks one file or recursively checks every .mon file in a directory."},
     {ENTRY_COMMAND, "commands", 'c', "F", "format", "[--control-flow=<glyph|ascii>] [--docstrings=<inline|glyph>] [--write|--check] <path>", "monad format --control-flow=glyph --docstrings=inline core",
      "Format Monad source", "Deterministically switches control-flow and docstring notation between their canonical styles."},
     {ENTRY_COMMAND, "commands", 'c', "e", "eval", "<code>", "monad eval \"3 + 3\"",
      "Evaluate one expression", "Runs the REPL evaluator once and exits."},
-    {ENTRY_COMMAND, "commands", 'c', "R", "repl", "", "monad repl",
-     "Start the interactive REPL", "Equivalent to monad -i."},
+    {ENTRY_COMMAND, "commands", 'c', "R", "repl", "[--attach PID]", "monad repl [--attach PID]",
+     "Start or attach to a REPL", "Without arguments starts the language REPL. --attach opens the authenticated control session for a live Monad REPL."},
+    {ENTRY_COMMAND, "commands", 'c', "C", "connect", "<PID|ProcessName>", "monad connect <PID|ProcessName>",
+     "Connect to a live Monad process", "Finds an authenticated live endpoint by exact PID or executable name and opens its REPL control session."},
     {ENTRY_COMMAND, "commands", 'c', "j", "jit", "<file.mon>", "monad jit file.mon",
      "Use bytecode JIT path", "Requests the bytecode baseline JIT instead of the normal LLVM path."},
     {ENTRY_COMMAND, "commands", 'c', "d", "debug", "<file.mon>", "monad debug file.mon",
@@ -136,6 +129,8 @@ static const Entry ENTRIES[] = {
      "Increase verbosity", "Adds one level of compile progress output."},
     {ENTRY_FLAG, "general", 'g', "V", "-vv", "", "monad file.mon -vv",
      "Increase verbosity twice", "Adds two levels of compile progress output."},
+    {ENTRY_FLAG, "general", 'g', "T", "--timings", "", "monad file.mon --timings",
+     "Emit phase timings", "Prints stable tab-separated [timing] records for benchmark and profiling tools."},
     {ENTRY_FLAG, "general", 'g', "0", "--verbose=N", "", "monad file.mon --verbose=0",
      "Set verbosity exactly", "Use N from 0 to 9."},
     {ENTRY_FLAG, "general", 'g', "w", "-Wall", "", "monad file.mon -Wall",
@@ -335,9 +330,26 @@ void print_subcommand_menu(const char *subcmd)
     } else if (streq(subcmd, "jit")) {
         section("bytecode flags");
         print_entries_for_section("bytecode");
-    } else if (streq(subcmd, "eval") || streq(subcmd, "repl")) {
+    } else if (streq(subcmd, "eval") || streq(subcmd, "repl") || streq(subcmd, "connect")) {
         section("general flags");
         print_entries_for_section("general");
+        if (streq(subcmd, "repl")) {
+            section("live process");
+            row(YELLOW, "--attach PID", "pause and inspect a live Monad REPL by process ID");
+            row(GREEN, ":status / :threads", "inspect control state and managed threads");
+            row(GREEN, ":bindings", "list source-backed live bindings and their types");
+            row(GREEN, ":pause / :resume / :detach", "control or leave the cooperative attach lease");
+        }
+        if (streq(subcmd, "connect")) {
+            section("target resolution");
+            row(YELLOW, "PID", "connect to that exact live Monad process instance");
+            row(YELLOW, "ProcessName", "connect when exactly one published executable has this name");
+            section("live REPL");
+            row(GREEN, ":t EXPR / :type EXPR", "show an expression's inferred type");
+            row(GREEN, ":status / :threads / :bindings", "inspect the live target context");
+            row(GREEN, ":pause / :stop / :resume", "control persistent execution state");
+            row(GREEN, ":detach", "leave the program running and close the REPL");
+        }
     }
 
     gap();

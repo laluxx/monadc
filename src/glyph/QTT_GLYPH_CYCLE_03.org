@@ -1,0 +1,288 @@
+#+title: Glyph / QTT Convergence — Cycle 03: Typed Hierarchical IR
+#+STARTUP: showeverything
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:glyph:qtt:ir:ssa:ownership:effects:
+
+* Purpose and claim boundary
+
+Cycle 03 moves Glyph from a strict graph container plus generic QTT import view
+into a compiler-usable typed hierarchical IR with a native adapter for Monad's
+actual =QttSemanticFunction= API.
+
+The claim is deliberately narrower than “finished state-of-the-art IR”. Glyph
+now has the structural substrate expected of a serious optimization IR:
+operation schemas, per-instance typed ports, variadic operands/results,
+SSA-style explicit dataflow, hierarchical regions, verified region-role
+interfaces, immutable traversal, proof objects, exact hashing, and a native
+QTT lowering that is gated by both the QTT verifier and the Glyph verifier.
+
+Resource-capability transitions, effect protocols, destructor evidence, call
+contracts, closure fields, and root effect judgments cross the native boundary
+as canonical proof objects in this cycle. They are not yet all executable
+capability/effect edges. In particular, branch-sensitive capability contexts
+remain proof-bearing evidence until Glyph has a checked protocol algebra able
+to reconstruct QTT branch joins without inventing missing authority.
+
+That limitation is intentional. An honest proof frontier is preferable to an
+IR that looks richer by encoding unsound guesses.
+
+* Cycle 03 milestone: QTT becomes a verified producer of real Glyph
+
+The production path is now:
+
+#+begin_example
+QttSemanticFunction
+    |
+    | qtt_semantic_ir_verify(function, source)
+    v
+native Monad adapter  integration/monad_qtt.c       [untrusted producer]
+    |
+    | typed/variadic operation instances
+    | lexical + branch + closure + handler + loan regions
+    | explicit value edges and boundary bindings
+    | canonical evidence objects
+    v
+GlyphBuilder
+    |
+    v
+sealed GlyphGraph
+    |
+    | glyph_verify(graph, registry)
+    v
+published GlyphQttNativeArtifact
+#+end_example
+
+Neither construction nor successful QTT verification is sufficient by itself.
+No native artifact escapes unless the independent Glyph kernel accepts it.
+
+[DEC id:dec.glyph.qtt-trust-boundary-2026-09-30 src:integration/monad_qtt.c,src/verify.c conf:high]
+  QTT remains outside =libglyph.a=. The bridge may depend on Monad headers and
+  rich semantic evidence, but the Glyph kernel remains independently
+  checkable. A QTT change therefore cannot silently enlarge Glyph's trusted
+  computing base.
+
+* Why the schema model changed
+
+The v0.5 schema model required every operation instance to have the exact same
+concrete port payloads and arity. That is too weak for a practical SSA/graph
+IR: polymorphic calls, tuples, applications, captures, phi-like structured
+results, and dialect operations routinely have instance-specific types and
+variadic operand/result lists.
+
+Cycle 03 adds =GlyphSchemaPortGroupDecl= and =GlyphNodePortGroup=.
+
+A schema port group specifies:
+
+- polarity;
+- semantic sort (value/state/capability/loan/effect/resumption/proof);
+- multiplicity and runtime/erased phase;
+- optional dynamic payload identity; and
+- exact or bounded variadic cardinality.
+
+An operation instance then materializes concrete ports while retaining both
+=schema_port_ordinal= and =schema_port_instance=. The verifier re-derives every
+group boundary, cardinality, polarity, fixed facet, and payload constraint from
+the frozen schema registry.
+
+[FIX id:fix.glyph.instance-typed-ports-2026-09-30 date:2026-09-30 by:chatgpt src:include/glyph/glyph.h,src/schema.c,src/builder.c,src/verify.c,tests/test_instance_schema.c conf:high]
+  Glyph operation schemas now support dynamic type payloads and bounded
+  variadic port groups without weakening verification. Legacy exact schemas
+  retain source compatibility through =glyph_schema_registry_add=.
+
+* Structured control is an interface, not decoration
+
+Child-region declarations now have cardinality semantics. With zero flags a
+role is exactly-one. =GLYPH_CHILD_ROLE_OPTIONAL= lowers its minimum to zero;
+=GLYPH_CHILD_ROLE_VARIADIC= removes its upper bound. The verifier counts actual
+child regions owned by each structured operation and rejects missing or excess
+roles.
+
+This matters for QTT =if=, =let=, lambda bodies, borrows, and handlers: a
+structured operation cannot claim a branch/body role in its schema while
+silently omitting the corresponding region.
+
+[FIX id:fix.glyph.structured-role-cardinality-2026-09-30 date:2026-09-30 by:chatgpt src:include/glyph/glyph.h,src/schema.c,src/verify.c,src/diagnostic.c conf:high]
+  Structured-region cardinality is now a trusted verifier fact.
+
+* SSA-grade sealed inspection
+
+The sealed graph was previously much easier to verify than to consume. Cycle 03
+adds immutable descriptors for regions, nodes, ports, edges, boundary bindings,
+exits, attributes, proofs, and source identities, plus schema introspection.
+
+It also adds topology queries:
+
+- =glyph_graph_input_def=;
+- =glyph_graph_output_use_count=; and
+- =glyph_graph_output_use=.
+
+These queries derive answers from explicit edges and intentionally do not trust
+seal-time producer/consumer caches. This keeps inspection aligned with the
+verifier's authority model and makes downstream analysis/passes possible
+without reaching into =glyph_internal.h=.
+
+[FIX id:fix.glyph.sealed-ir-query-api-2026-09-30 date:2026-09-30 by:chatgpt src:include/glyph/glyph.h,src/seal.c,tests/test_kernel.c conf:high]
+  Sealed Glyph is now a usable immutable IR, not merely a verification target.
+
+* Native QTT dialect and lowering
+
+The native bridge compiles against =qtt/semantic_ir.h= rather than reconstructing
+QTT layouts from prose. The uploaded QTT API was used as the compatibility
+contract for this cycle.
+
+** Operation schemas
+
+The adapter registers a frozen QTT dialect containing:
+
+- =qtt.function=
+- =qtt.literal=
+- =qtt.global=
+- =qtt.var=
+- =qtt.lambda=
+- =qtt.apply=
+- =qtt.let=
+- =qtt.if=
+- =qtt.sequence=
+- =qtt.place=
+- =qtt.write=
+- =qtt.borrow=
+- =qtt.perform=
+- =qtt.handle=
+- =qtt.quote=
+
+Types are the canonical =QttTypeId.value= identities already carried by
+Semantic IR. The bridge does not substitute a type fingerprint for TypeId.
+
+** Structural lowering rules
+
+- literals/globals/quotes produce typed value results;
+- variable references are explicit identity operations connected to the
+  binding value;
+- applications use variadic typed operand groups;
+- sequences use variadic item groups;
+- =let= evaluates its value in the parent region, creates a lexical body
+  region, imports captures and the new binder explicitly, and exports the body
+  result;
+- =if= evaluates the condition in the parent, creates independent then/else
+  child regions, imports the exact outer captures used by either arm, and
+  exports each arm through the common structured result;
+- lambdas materialize capture operands and a closure body region; formal
+  parameters become lazy region imports only if referenced by the body;
+- borrow creates a loan-scope region with an explicit base binding;
+- handler computation and clause are separate child regions with explicit
+  capture boundaries; and
+- places, writes, performs, and ordinary value operations remain typed nodes in
+  their containing region.
+
+The adapter walks Core and =QttSemanticNode= in verified preorder and fails if
+source pointer, kind, TypeId, or node count diverges. A semantic-node-to-Glyph
+map is retained in the returned artifact for diagnostics and migration checks.
+
+[FIX id:fix.glyph.native-qtt-adapter-2026-09-30 date:2026-09-30 by:chatgpt src:integration/monad_qtt.c,include/glyph/glyph_qtt_native.h,tests/test_qtt_native.c conf:high]
+  The abstract cycle-2 view is no longer the only QTT path. Glyph now contains
+  a native adapter against Monad's actual Semantic-IR API, while preserving the
+  generic view importer as a useful serialization/testing boundary.
+
+* Proof transport and authority
+
+Every imported proof payload is canonical, versioned, and encoded in big-endian
+scalar form so host ABI padding/endian choices do not become artifact identity.
+Cycle 03 imports:
+
+- quantitative grade evidence plus solved usage when available;
+- destructor and partial-move mask certificates;
+- resource capability transitions;
+- branch capability-edge summaries;
+- call transfer/representation/type/nominal-authority evidence;
+- closure-field storage/exit/destructor evidence; and
+- the root effect judgment fingerprints and constraint result.
+
+Proof objects are attached to the relevant semantic operation when QTT supplies
+a node index, otherwise to the function anchor.
+
+[DEC id:dec.glyph.proof-transport-not-protocol-2026-09-30 src:integration/monad_qtt.c conf:high]
+  Importing a =QttSemanticCapabilityTransition= as canonical proof data does not
+  yet mean Glyph has independently reconstructed the capability transition as a
+  first-class linear protocol edge. Documentation and optimization passes must
+  preserve that distinction.
+
+* Theory alignment
+
+The design direction intentionally combines three bodies of compiler/type
+system work rather than copying one representation wholesale.
+
+** SSA / MLIR-style operation-region-value structure
+
+Glyph's operations own typed ports, regions are hierarchical, values have
+explicit producer/consumer topology, schemas constrain operation interfaces,
+and verification is separated from construction. This follows the practical
+lessons of MLIR's operation/value/region model while retaining Glyph's stronger
+multiplicity, erasure, and proof vocabulary.
+
+Reference: https://mlir.llvm.org/docs/LangRef/
+
+** RVSDG-style structured dependence
+
+Control is represented through nested regions and explicit boundary bindings
+rather than hidden cross-region edges. This keeps lexical/control dependence
+visible and provides a path toward region-local equivalence, hashing, and
+rewrites.
+
+Reference: Reissmann et al., "RVSDG: An Intermediate Representation for
+Optimizing Compilers", ACM TACO 2020.
+
+** Quantitative type/resource evidence
+
+QTT quantities remain binder usage evidence rather than being collapsed into
+ordinary value types. Runtime storage representation and semantic capability
+remain distinct fields. This preserves the separation required by Atkey-style
+quantitative typing and the practical resource discipline demonstrated by
+Idris 2.
+
+References:
+- https://bentnib.org/quantitative-type-theory.pdf
+- https://arxiv.org/abs/2104.00480
+
+* Verification and tests
+
+The default suite now covers five independently built executables:
+
+1. trusted kernel + hostile sealed-graph mutation tests;
+2. generic fail-closed QTT view importer;
+3. deterministic renderers;
+4. dynamic/variadic instance schemas and verifier rechecking; and
+5. native QTT adapter end-to-end lowering plus fail-closed QTT rejection.
+
+=make qtt-native-check QTT_ROOT=/path/to/monad/src= additionally compiles the
+production adapter against the real Monad headers.
+
+For this cycle that check was run against the uploaded =qtt/semantic_ir.h= API.
+Only missing parent-project declarations (=reader.h=, =types.h=, and effect
+headers not included in the QTT archive) were stubbed for header completeness;
+no QTT Semantic-IR structs or function signatures were guessed.
+
+Both =make test= and the CMake/CTest build pass under =-Wall -Wextra -Wpedantic
+-Werror=.
+
+* Remaining proof frontier
+
+The next serious cycle should not add more metadata. It should make the
+remaining semantic authorities executable in Glyph:
+
+- reconstruct capability transitions as first-class =CAPABILITY= / =LOAN=
+  protocol edges with checked before/after state;
+- represent branch capability contexts as explicit structured interfaces and
+  prove extensional join equality using the QTT branch certificates;
+- turn effect rows/handler resumptions into =EFFECT= / =RESUMPTION= protocols,
+  including one-shot versus multi-shot frame policy;
+- introduce canonical serialization + decoder verification;
+- add semantic alpha identity and region Merkle hashes for incremental passes;
+- add verified rewrite transactions and dialect rewrite interfaces;
+- build differential tests against real =QttResourceBlock=, semantic ANF, and
+  drop-mask corpora; and
+- only then begin deleting legacy QTT authority paths or making a backend
+  consume Glyph directly.
+
+[DEC id:dec.glyph.next-cycle-protocol-ir-2026-09-30 src:QTT_GLYPH_CYCLE_03.org conf:high]
+  The next convergence milestone is explicit capability/effect protocol IR and
+  differential parity, not a larger collection of opaque facets.

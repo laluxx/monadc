@@ -2,8 +2,8 @@ include <SDL3/SDL.h>
 
 SDL_Init SDL_INIT_VIDEO
 
-define window SDL_CreateWindow "Hello" 640 480 0
-define renderer SDL_CreateRenderer window nil
+window   = SDL_CreateWindow "Hello" 640 480 0
+renderer = SDL_CreateRenderer window nil
 
 while True
   SDL_SetRenderDrawColor renderer 33 33 33 255

@@ -1,0 +1,246 @@
+;;; Langton.mon --- Two rules, one ant, an emergent highway
+
+:author   "Claude"
+:version  0.1.0
+:keywords terminal langton ant cellular-automata emergence highway
+
+;;; Commentary:
+
+ Langton's ant is the smallest machine that surprises everybody.  It walks
+ a grid following exactly two rules:
+
+     on a white square: flip it black, turn right, step
+     on a black square: flip it white, turn left,  step
+
+ For the first few hundred steps the ant draws "symmetric" squiggle blobs
+ -- seemingly chaotic, always accidentally symmetric.  Then, around step
+ ten thousand, it commits to building a diagonal highway: a repeating
+ 104-step pattern that extends forever.  Nobody has proved this happens
+ from every starting configuration.
+
+       ↓
+      .##.     the first few hundred steps:
+     ##..#     accidental symmetry, no purpose
+      #.#
+       #
+
+ The grid is one list threaded through the loop; the ant is three scalar
+ globals.  The ant's trail is coloured by its direction, so the highway
+ shows as a braided ribbon.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Langton
+  [grid-cols grid-rows grid-size at patch-at
+   ant-step ants render trail-color
+   step-loop wait-ms do-nanosleep]
+
+include <math.h>
+
+
+;;; Geometry
+
+define grid-cols :: Int 80
+define grid-rows :: Int 24
+define grid-size :: Int (grid-cols * grid-rows)
+
+
+;;; Pacing: nanosleep(2) through inline assembly, no libc required.
+
+layout WaitSpec
+  sec  :: Int
+  nsec :: Int
+
+
+define do-nanosleep :: *a -io-> Int
+  request ->
+    asm mov 35 %rax
+        mov request %rdi
+        mov 0 %rsi
+        syscall ret
+
+
+define wait-ms :: Int -io-> Int
+  ms ->
+    def spec (WaitSpec 0 (ms * 1000000))
+    do-nanosleep (&spec)
+
+
+;;; List memory
+
+define at :: [Int] -> Int -> Int
+  [] _ -> 0
+  [cell|_] 0 -> cell
+  [_|rest] index -> (at rest (index - 1))
+
+
+define patch-at :: [Int] -> Int -> Int -> [Int]
+  [] _ _ -> []
+  [_|rest] 0 value -> (prepend value rest)
+  [cell|rest] index value -> (prepend cell (patch-at rest (index - 1) value))
+
+
+;;; The ant: position and heading as scalar globals (0=up 1=right 2=down 3=left)
+
+define ant-x :: Int 40
+define ant-y :: Int 12
+define ant-dir :: Int 1
+
+
+define wrap-x :: Int -> Int
+  x | (< x 0) -> x + grid-cols
+    | (>= x grid-cols) -> x - grid-cols
+    | otherwise -> x
+
+
+define wrap-y :: Int -> Int
+  y | (< y 0) -> y + grid-rows
+    | (>= y grid-rows) -> y - grid-rows
+    | otherwise -> y
+
+
+| Turning: black turns left (dir - 1), white turns right (dir + 1).
+define flip-value :: Int -> Int
+  1 -> 0
+  _ -> 1
+
+
+define turned :: Int -> Int -> Int
+  cell dir | (= cell 1) -> (% (dir + 3) 4)
+           | otherwise -> (% (dir + 1) 4)
+
+
+| One ant step: flip, turn, move.  The grid is threaded as a parameter and
+| returned; the ant's own position is three scalar globals.
+define ant-step :: [Int] -io-> [Int]
+  grid ->
+    def ix ((ant-y * grid-cols) + ant-x)
+    def cell (at grid ix)
+    def flipped (flip-value cell)
+    def new-grid (patch-at grid ix flipped)
+    set! ant-dir (turned cell ant-dir)
+    set! ant-x (wrap-x (+ ant-x (step-dx ant-dir)))
+    set! ant-y (wrap-y (+ ant-y (step-dy ant-dir)))
+    new-grid
+
+
+define step-dx :: Int -> Int
+  dir | (= dir 1) -> 1
+      | (= dir 3) -> 0 - 1
+      | otherwise -> 0
+
+
+define step-dy :: Int -> Int
+  dir | (= dir 0) -> 0 - 1
+      | (= dir 2) -> 1
+      | otherwise -> 0
+
+
+| N steps of ant, one recursive pure-in-grid scan.
+define ants-left :: Int 0
+
+
+define ants :: [Int] -io-> [Int]
+  grid | (<= ants-left 0) -> grid
+       | otherwise ->
+           def next (ant-step grid)
+           set! ants-left (ants-left - 1)
+           ants next
+
+
+;;; Rendering: the deck-as-parameter pattern -- one recursive scan of cells
+| with the cursor index in a scalar global, one write per cell.  The ant
+| paints itself over its cell in bright red; the trail glows green.
+
+define trail-color :: String "\x1b[38;2;70;200;120m"
+
+define render-ix :: Int 0
+
+define row-break :: Int -io-> Int
+  i | (= (% (+ i 1) grid-cols) 0) -> write-text stdout "\n"
+    | otherwise -> 0
+
+define ant-pos :: Int ((12 * grid-cols) + 40)
+
+define trail-glyph :: Int -> String
+  0 -> " "
+  _ -> (trail-color ++ "█")
+
+define ant-glyph :: Int -> String
+  0 -> "\x1b[38;2;255;110;90m^"
+  1 -> "\x1b[38;2;255;110;90m>"
+  2 -> "\x1b[38;2;255;110;90mv"
+  3 -> "\x1b[38;2;255;110;90m<"
+
+define cell-text :: [Int] -> Int -> String
+  grid i | (= i ant-pos) -> (ant-glyph ant-dir)
+         | otherwise -> (trail-glyph (at grid i))
+
+define render-grid :: [Int] -io-> Int
+  grid | (>= render-ix grid-size) -> 0
+       | otherwise ->
+           def _ (write-text stdout (cell-text grid render-ix))
+           def _ (row-break render-ix)
+           set! render-ix (render-ix + 1)
+           render-grid grid
+
+
+define empty-grid :: Int -> [Int]
+  n | (>= n grid-size) -> []
+    | otherwise -> (prepend 0 (empty-grid (n + 1)))
+
+
+;;; The loop
+
+define frames :: Int 320
+define steps-per-frame :: Int 30
+define frame-counter :: Int 0
+
+
+define render-reset :: Int -io-> Int
+  _ ->
+    set! render-ix 0
+    0
+
+
+define step-loop :: [Int] -io-> Int
+  grid | (> frame-counter frames) -> 0
+       | otherwise ->
+           def _ (write-text stdout "\x1b[H")
+           def _ (write-text stdout "\x1b[H")
+           def _ (render-reset 0)
+           def _ (render-grid grid)
+           def _ (wait-ms 30)
+           set! ants-left steps-per-frame
+           set! frame-counter (frame-counter + 1)
+           step-loop (ants grid)
+
+
+define main :: Int -io-> Int
+  _ ->
+    write-text stdout "\x1b[2J\x1b[?25l"
+    def status (step-loop (empty-grid 0))
+    write-text stdout "\x1b[0m\x1b[?25h\n"
+    0
+
+
+main 0
+
+
+;;; Tests
+| NOTE: bare assertions only -- :name: markers inside a tests block silently
+| disable the whole block in the current compiler.
+
+tests
+  assert-eq (turned 0 0) 1 "white turns right: up becomes right"
+  assert-eq (turned 1 1) 0 "black turns left: right becomes up"
+  assert-eq (turned 1 0) 3 "black turns left: up becomes left"
+  assert-eq (turned 0 3) 0 "white turns right: left becomes up"
+  assert-eq (wrap-x -1) 79 "left edge wraps right"
+  assert-eq (wrap-y 24) 0 "bottom edge wraps top"
+  assert-eq (step-dx 1) 1 "right moves east"
+  assert-eq (step-dx (0 - 1)) (0 - 1) "left moves west"

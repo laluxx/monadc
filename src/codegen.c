@@ -41,6 +41,19 @@ static LLVMValueRef emit_call_3(CodegenContext *ctx, LLVMValueRef fn, LLVMTypeRe
 static void emit_runtime_error_val(CodegenContext *ctx, AST *ast, LLVMValueRef msg_val);
 static void emit_runtime_error(CodegenContext *ctx, AST *ast, const char *msg);
 
+static void emit_live_checkpoint(CodegenContext *ctx) {
+    /* Optimized output is the release profile: omit the debugger/control
+     * surface entirely, including every cooperative safe point. */
+    if (!ctx->live_debug) return;
+    LLVMValueRef function = LLVMGetNamedFunction(ctx->module,
+                                                  "__monad_live_checkpoint");
+    LLVMTypeRef type = LLVMFunctionType(
+        LLVMVoidTypeInContext(ctx->context), NULL, 0, 0);
+    if (!function) function = LLVMAddFunction(ctx->module,
+                                              "__monad_live_checkpoint", type);
+    LLVMBuildCall2(ctx->builder, type, function, NULL, 0, "");
+}
+
 static bool g_codegen_trace_enabled = false;
 
 static bool source_name_is_type_variable(const char *name) {
@@ -184,13 +197,46 @@ static LLVMValueRef emit_semantic_type_cast(CodegenContext *ctx,
     } while(0)
 
 
-void codegen_init(CodegenContext *ctx, const char *module_name) {
+static void codegen_init_diagnostic(
+    void *context, const ReaderDiagnostic *diagnostic) {
+    CodegenContext *ctx = context;
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
+             diagnostic && diagnostic->message
+                 ? diagnostic->message : "inference environment initialization failed");
+}
+
+bool codegen_init_checked(CodegenContext *ctx, const char *module_name) {
     memset(ctx, 0, sizeof(*ctx));
     ctx->context = LLVMContextCreate();
     ctx->module = LLVMModuleCreateWithNameInContext(module_name, ctx->context);
     ctx->builder = LLVMCreateBuilderInContext(ctx->context);
     ctx->env = env_create();
-    env_init_infer(ctx->env);
+    if (!ctx->context || !ctx->module || !ctx->builder || !ctx->env) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "out of memory initializing code generation");
+        codegen_dispose(ctx);
+        return false;
+    }
+    ReaderDiagnosticContext diagnostic;
+    reader_diagnostic_context_push(
+        &diagnostic, codegen_init_diagnostic, ctx);
+    if (setjmp(diagnostic.escape) != 0) {
+        codegen_dispose(ctx);
+        return false;
+    }
+    reader_diagnostic_context_arm(&diagnostic);
+    if (!env_init_infer(ctx->env)) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "out of memory initializing inference environment");
+        codegen_dispose(ctx);
+        return false;
+    }
+    if (!reader_diagnostic_context_pop(&diagnostic)) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "could not restore diagnostic context after inference bootstrap");
+        codegen_dispose(ctx);
+        return false;
+    }
     ctx->module_ctx = NULL;
     ctx->is_top_level = false;
     ctx->init_fn = NULL;
@@ -211,12 +257,27 @@ void codegen_init(CodegenContext *ctx, const char *module_name) {
     ctx->tail_position = false;
     ctx->current_closure_abi = false;
     ctx->current_closure_param_count = 0;
+    ctx->live_debug = true;
     // Initialize monomorphization cache
     ctx->mono_cache.entries  = NULL;
     ctx->mono_cache.count    = 0;
     ctx->mono_cache.capacity = 0;
     memset(ctx->error_msg, 0, sizeof(ctx->error_msg));
     ctx->tc_registry = tc_registry_create();
+    if (!ctx->tc_registry) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "out of memory initializing typeclass registry");
+        codegen_dispose(ctx);
+        return false;
+    }
+    return true;
+}
+
+void codegen_init(CodegenContext *ctx, const char *module_name) {
+    if (codegen_init_checked(ctx, module_name)) return;
+    fprintf(stderr, "%s\n", ctx->error_msg[0]
+        ? ctx->error_msg : "code generation initialization failed");
+    exit(1);
 }
 
 /// Monomorphization
@@ -304,8 +365,14 @@ static Type *mono_apply_subst(Type *t, TypeSubst *ts) {
         }
         return t;
     case TYPE_ARROW:
-        return type_arrow(mono_apply_subst(t->arrow_param, ts),
-                          mono_apply_subst(t->arrow_ret,   ts));
+    {
+        Type *arrow = type_arrow(mono_apply_subst(t->arrow_param, ts),
+                                 mono_apply_subst(t->arrow_ret, ts));
+        arrow->arrow_is_nullary = t->arrow_is_nullary;
+        arrow->arrow_effect_name = t->arrow_effect_name
+            ? strdup(t->arrow_effect_name) : NULL;
+        return arrow;
+    }
     case TYPE_LIST: {
         Type **new_types = NULL;
         if (t->list_count > 0) {
@@ -552,6 +619,14 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
     }
 
     if (arg_ast->type == AST_SYMBOL) {
+        /* A lexical/global binding may intentionally shadow the language's
+         * Bool constructor (Glemax's test/report helper is named `True`).
+         * Resolve an actual function binding before treating the spelling as
+         * a nullary Bool literal. */
+        EnvEntry *bound = env_lookup(ctx->env, arg_ast->symbol);
+        if (bound && bound->kind == ENV_FUNC && bound->scheme &&
+            bound->scheme->type)
+            return bound->scheme->type;
         /* Bool literals are nullary constructors, not integer variables.
          * Preserve their source-level type when selecting a polymorphic ABI;
          * falling through to the generic closure path returns an i1 through
@@ -559,7 +634,7 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
         if (!strcmp(arg_ast->symbol, "True") ||
             !strcmp(arg_ast->symbol, "False"))
             return type_bool();
-        EnvEntry *ae = env_lookup(ctx->env, arg_ast->symbol);
+        EnvEntry *ae = bound;
         if (tc_is_method(ctx->tc_registry, arg_ast->symbol)) {
             const char *class_name = tc_method_class(
                 ctx->tc_registry, arg_ast->symbol);
@@ -1227,6 +1302,7 @@ static void codegen_preserve_callable_metadata(
         env_entry_set_source_ast(destination, ast_clone(source->source_ast), true);
     destination->func_ref = source->func_ref;
     destination->is_closure_abi = source->is_closure_abi;
+    destination->closure_env = source->closure_env;
     destination->param_count = source->param_count;
 }
 
@@ -1250,9 +1326,10 @@ static const char *codegen_projection_symbol(AST *expr) {
 static LLVMValueRef codegen_specialize(CodegenContext *ctx,
                                         const char    *fn_name,
                                         EnvEntry      *entry,
-                                        TypeSubst     *ts) {
+                                        TypeSubst     *ts,
+                                        bool local_native) {
     if (!entry || !entry->source_ast) return NULL;
-    if (ts->count == 0) return entry->func_ref; // already concrete
+    if (ts->count == 0 && !local_native) return entry->func_ref;
 
     // Resolve concrete types for each type variable
     Type **concrete = malloc(sizeof(Type*) * ts->count);
@@ -1261,21 +1338,30 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     }
 
     // Build specialized name
-    char *spec_name = mono_make_name(fn_name, concrete, ts->count);
+    char *spec_name;
+    if (local_native) {
+        const char *generation = entry->llvm_name ? entry->llvm_name : fn_name;
+        size_t size = strlen(generation) + sizeof("__monad_raw_");
+        spec_name = malloc(size);
+        snprintf(spec_name, size, "__monad_raw_%s", generation);
+    } else {
+        spec_name = mono_make_name(fn_name, concrete, ts->count);
+    }
 
     // Check if already in current LLVM module
     LLVMValueRef existing = LLVMGetNamedFunction(ctx->module, spec_name);
     if (existing) {
-        mono_cache_insert(&ctx->mono_cache, fn_name, concrete, ts->count,
-                          existing, spec_name);
+        if (!local_native)
+            mono_cache_insert(&ctx->mono_cache, fn_name, concrete, ts->count,
+                              existing, spec_name);
         free(spec_name);
         free(concrete);
         return existing;
     }
 
     // Check cache — may be from a previous REPL module
-    LLVMValueRef cached = mono_cache_lookup(&ctx->mono_cache,
-                                             fn_name, concrete, ts->count);
+    LLVMValueRef cached = local_native ? NULL :
+        mono_cache_lookup(&ctx->mono_cache, fn_name, concrete, ts->count);
     if (cached) {
         // Re-declare as external in the current module
         EnvEntry *ce = env_lookup(ctx->env, spec_name);
@@ -1299,7 +1385,7 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     }
 
     // Get the source AST — must be a (define (name params) body) form
-    AST *source = entry->source_ast;
+    AST *source = local_native ? ast_clone(entry->source_ast) : entry->source_ast;
     if (!source) {
         free(spec_name);
         free(concrete);
@@ -1318,6 +1404,7 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
             lambda = maybe_lambda;
     }
     if (!lambda) {
+        if (local_native) ast_free(source);
         free(spec_name);
         free(concrete);
         return NULL;
@@ -1382,7 +1469,8 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     //
     // the concrete return type of fromMaybe_Arr must come from the substituted
     // scheme/entry return type, not from type_from_name("a").
-    Type *ret_type = mono_apply_subst(entry->return_type, ts);
+    Type *ret_type = mono_apply_subst(local_native && entry->scheme
+        ? mono_fn_return_as_arrow(entry->scheme->type) : entry->return_type, ts);
 
     if (!ret_type || ret_type->kind == TYPE_UNKNOWN ||
         ret_type->kind == TYPE_VAR) {
@@ -1435,7 +1523,15 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     LLVMTypeRef func_type = LLVMFunctionType(ret_llvm, param_types,
                                               total_params, 0);
     LLVMValueRef func     = LLVMAddFunction(ctx->module, spec_name, func_type);
-    LLVMSetLinkage(func, LLVMLinkOnceODRLinkage);
+    LLVMSetLinkage(func, local_native ? LLVMInternalLinkage : LLVMLinkOnceODRLinkage);
+    if (local_native) {
+        /* The private typed companion exists only to retain the first-class
+         * image ABI on the public definition. It must not add a wrapper frame
+         * to closed direct calls, including the image's default<O0> pipeline. */
+        unsigned kind = LLVMGetEnumAttributeKindForName("alwaysinline", 12);
+        LLVMAddAttributeAtIndex(func, LLVMAttributeFunctionIndex,
+            LLVMCreateEnumAttribute(ctx->context, kind, 0));
+    }
 
     // Create the child env FIRST before any insertions.
     // spec_name goes into the OUTER env so the call site can find it
@@ -1445,11 +1541,12 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     Env *spec_outer_env = ctx->env;
     ctx->env = env_create_child(spec_outer_env);
 
-    env_insert_func(spec_outer_env, spec_name,
+    Env *spec_registry = local_native ? ctx->env : spec_outer_env;
+    env_insert_func(spec_registry, spec_name,
                     clone_params(env_params, total_params),
                     total_params, type_clone(ret_type),
                     func, NULL, NULL);
-    EnvEntry *spec_entry = env_lookup(spec_outer_env, spec_name);
+    EnvEntry *spec_entry = env_lookup(spec_registry, spec_name);
     if (spec_entry) {
         spec_entry->lifted_count   = 0;
         spec_entry->is_closure_abi = false;
@@ -1492,6 +1589,16 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     // Codegen body
     CodegenResult body = {NULL, NULL};
     const char *prev = ctx->current_function_name;
+    bool prev_closure_abi = ctx->current_closure_abi;
+    bool prev_tail_position = ctx->tail_position;
+    bool prev_polymorphic = ctx->current_function_polymorphic;
+    int prev_closure_param_count = ctx->current_closure_param_count;
+    if (local_native) {
+        ctx->current_closure_abi = false;
+        ctx->current_closure_param_count = 0;
+        ctx->current_function_polymorphic = false;
+        ctx->tail_position = false;
+    }
     char *owned_current_function_name = strdup(spec_name);
     ctx->current_function_name = owned_current_function_name;
     if (lambda->lambda.body->type == AST_ASM) {
@@ -1526,6 +1633,10 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
         }
     }
     ctx->current_function_name = prev;
+    ctx->current_closure_abi = prev_closure_abi;
+    ctx->current_closure_param_count = prev_closure_param_count;
+    ctx->current_function_polymorphic = prev_polymorphic;
+    ctx->tail_position = prev_tail_position;
     free(owned_current_function_name);
 
     if (!body.value)
@@ -1539,14 +1650,16 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     LLVMTypeRef  dbl     = LLVMDoubleTypeInContext(ctx->context);
     LLVMTypeRef  ptr     = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
 
-    if (ret_type &&
-        (ret_type->kind == TYPE_STRING || ret_type->kind == TYPE_PATH) &&
+    /* A concrete List parameter/return uses the native RuntimeList* ABI,
+     * while source expressions (list, quote, cdr, cons) are boxed
+     * RuntimeValue* values.  Normalize at this typed function boundary.  The
+     * old pointer-to-pointer pass-through made recursive list functions feed
+     * a tagged box back into rt_list_cdr, corrupting the image and turning
+     * harmless operations such as delq into hangs/segfaults. */
+    if (ret_type && ret_type->kind == TYPE_LIST &&
         LLVMGetTypeKind(actual) == LLVMPointerTypeKind) {
-        /* A generic/recursive body may produce a boxed text value even when
-         * the specialization promises concrete native String/Path.  Publish
-         * one representation at the function boundary. */
-        ret_val = emit_call_1(ctx, get_rt_unbox_string(ctx), ptr, ret_val,
-                              "ret_unbox_string");
+        ret_val = emit_call_1(ctx, get_rt_unbox_list(ctx), ptr, ret_val,
+                              "ret_unbox_list");
     } else if (entry->scheme && entry->scheme->quantified_count > 0 &&
         ret_type && ret_type->kind == TYPE_LAYOUT &&
         LLVMGetTypeKind(actual) == LLVMPointerTypeKind) {
@@ -1597,13 +1710,15 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
         LLVMPositionBuilderAtEnd(ctx->builder, saved_block);
 
     // Cache and return
-    mono_cache_insert(&ctx->mono_cache, fn_name, concrete, ts->count,
-                      func, spec_name);
+    if (!local_native)
+        mono_cache_insert(&ctx->mono_cache, fn_name, concrete, ts->count,
+                          func, spec_name);
 
     free(param_types);
     free(env_params);  // Note: names were strdup'd into env
     free(spec_name);
     free(concrete);
+    if (local_native) ast_free(source);
     return func;
 }
 
@@ -1624,9 +1739,10 @@ LLVMValueRef get_fmt_int_no_newline  (CodegenContext *ctx) { return get_or_build
 LLVMValueRef get_fmt_float_no_newline(CodegenContext *ctx) { return get_or_build_fmt(ctx, NULL,            "%.16g",   "fmt_float_nn"); }
 
 void codegen_dispose(CodegenContext *ctx) {
-    LLVMDisposeBuilder(ctx->builder);
-    LLVMDisposeModule(ctx->module);
-    LLVMContextDispose(ctx->context);
+    if (!ctx) return;
+    if (ctx->builder) LLVMDisposeBuilder(ctx->builder);
+    if (ctx->module) LLVMDisposeModule(ctx->module);
+    if (ctx->context) LLVMContextDispose(ctx->context);
     mono_cache_free(&ctx->mono_cache);
     env_free(ctx->env);
     tc_registry_free(ctx->tc_registry);
@@ -2116,12 +2232,18 @@ bool type_is_unsigned(Type *t) { return t && (t->kind == TYPE_BYTE  || t->kind =
 
 static const char *tc_instance_type_name_from_type(Type *t) {
     if (!t) return NULL;
-    if (type_is_integer(t)) return "Int";
-    if (type_is_float(t)) return "Float";
     switch (t->kind) {
     case TYPE_BOOL:   return "Bool";
     case TYPE_STRING: return "String";
     case TYPE_CHAR:   return "Char";
+    /* Char is included in type_is_integer for arithmetic lowering, but it
+     * has its own Eq/Ord instance and must retain that nominal identity for
+     * typeclass dispatch. */
+    default:          break;
+    }
+    if (type_is_integer(t)) return "Int";
+    if (type_is_float(t)) return "Float";
+    switch (t->kind) {
     case TYPE_COLL:
     case TYPE_LIST:
     case TYPE_ARR:    return "Coll";
@@ -2173,6 +2295,12 @@ static const char *tc_instance_type_name_from_ast(CodegenContext *ctx, AST *ast)
             }
         }
         break;
+    case AST_ARRAY:
+        /* Wisp's `[1 2 3]` surface form is an AST_ARRAY, not the canonical
+         * `(list 1 2 3)` AST_LIST.  In a top-level expression the HM pass has
+         * not necessarily annotated that node yet, so retain the same
+         * collection evidence used by the inferred TYPE_ARR path. */
+        return "Coll";
     default:
         break;
     }
@@ -2229,7 +2357,8 @@ static bool codegen_is_cast_target_name(const char *name, Type **out_type) {
     const char *types[] = {
         "Int", "Float", "Char", "Byte", "String", "Hex", "Bin", "Oct",
         "Path", "F32", "I8", "U8", "I16", "U16", "I32", "U32",
-        "I64", "U64", "I128", "U128", NULL
+        "I64", "U64", "I128", "U128",
+        "U8Wrap", "U8Sat", "U8Check", NULL
     };
     for (int i = 0; types[i]; i++) {
         if (strcmp(name, types[i]) == 0) {
@@ -2239,7 +2368,9 @@ static bool codegen_is_cast_target_name(const char *name, Type **out_type) {
     }
 
     Type *t = type_from_name(name);
-    if (t && t->kind == TYPE_INT_ARBITRARY) {
+    if (t && (type_is_integer(t) ||
+              (t->kind == TYPE_OPTIONAL && t->element_type &&
+               type_is_integer(t->element_type)))) {
         if (out_type) *out_type = t;
         return true;
     }
@@ -2787,9 +2918,31 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
 EnvParam *clone_params(EnvParam *src, int count) {
     if (count == 0 || !src) return NULL;
     EnvParam *p = malloc(sizeof(EnvParam) * count);
+    if (!p)
+        READER_ERROR(0, 0, "out of memory while cloning codegen parameters");
     for (int i = 0; i < count; i++) {
         p[i].name = strdup(src[i].name ? src[i].name : "_");
+        p[i].type = NULL;
+        if (!p[i].name) {
+            for (int j = 0; j < i; j++) {
+                free(p[j].name);
+                type_free(p[j].type);
+            }
+            free(p);
+            READER_ERROR(0, 0,
+                         "out of memory while cloning codegen parameter name");
+        }
         p[i].type = type_clone(src[i].type);
+        if (src[i].type && !p[i].type) {
+            free(p[i].name);
+            for (int j = 0; j < i; j++) {
+                free(p[j].name);
+                type_free(p[j].type);
+            }
+            free(p);
+            READER_ERROR(0, 0,
+                         "out of memory while cloning codegen parameter type");
+        }
     }
     return p;
 }
@@ -2972,6 +3125,13 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
         }
     } else if (type->kind == TYPE_PTR) {
         emit_call_2(ctx, printf_fn, i32, LLVMBuildGlobalStringPtr(ctx->builder, newline ? "%p\n" : "%p", "fmt_ptr"), val, "");
+    } else if (type->kind == TYPE_APP && type->app_constructor &&
+               islower((unsigned char)type->app_constructor[0])) {
+        /* An unresolved higher-kinded variable such as `f b` is an erased
+         * runtime value, not a nominal FFI layout.  The runtime tag carries
+         * the concrete collection/ADT representation. */
+        emit_call_1(ctx, get_rt_print_value(ctx), void_t, val, "");
+        if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
     } else if (type->kind == TYPE_LAYOUT || type->kind == TYPE_APP) {
             const char *lay_name = type->kind == TYPE_APP ? type->app_constructor : type->layout_name;
             /* Check if this is an ADT type by looking for constructors */
@@ -3371,6 +3531,25 @@ static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val, Type *typ
         // already a pointer — assume boxed
         return val;
     }
+    /* Bool is represented as a finite-set type (`Bool = {True, False}`) in
+     * source inference, but it must retain its distinct runtime tag when it
+     * crosses the erased closure ABI. */
+    if (type_is_bool(type)) {
+        if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind)
+            return val;
+        LLVMValueRef native = val;
+        LLVMTypeKind kind = LLVMGetTypeKind(LLVMTypeOf(native));
+        if (kind != LLVMIntegerTypeKind)
+            native = LLVMBuildFPToSI(ctx->builder, native,
+                                     LLVMInt32TypeInContext(ctx->context),
+                                     "bool_to_i32");
+        else if (LLVMTypeOf(native) != LLVMInt32TypeInContext(ctx->context))
+            native = LLVMBuildZExtOrBitCast(
+                ctx->builder, native,
+                LLVMInt32TypeInContext(ctx->context), "bool_to_i32");
+        return emit_call_1(ctx, get_rt_value_bool(ctx), ptr, native,
+                           "boxed_bool");
+    }
     switch (type->kind) {
         case TYPE_UNIT:
         case TYPE_INT: case TYPE_HEX: case TYPE_BIN: case TYPE_OCT:
@@ -3394,8 +3573,15 @@ static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val, Type *typ
         case TYPE_PATH:
             return emit_call_1(ctx, get_rt_value_string(ctx), ptr, val, "boxed_str");
         case TYPE_BOOL:
-            return emit_call_1(ctx, get_rt_value_int(ctx), ptr,
-                LLVMBuildZExt(ctx->builder, val, i64, "bool_to_int"), "boxed_bool");
+            /* A live-image binding may carry a Bool through the generic
+             * RuntimeValue* cell (for example Glemax's untyped `f` alias).
+             * It is already boxed at that ABI, so never emit zext on the
+             * pointer.  This keeps source-level aliases ordinary bindings
+             * instead of baking their names into the compiler. */
+            if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind)
+                return val;
+            return emit_call_1(ctx, get_rt_value_bool(ctx), ptr,
+                LLVMBuildZExt(ctx->builder, val, LLVMInt32TypeInContext(ctx->context), "bool_to_i32"), "boxed_bool");
         case TYPE_LAYOUT:
             return emit_call_1(ctx, get_rt_value_opaque(ctx), ptr, val,
                                "boxed_layout");
@@ -3567,6 +3753,27 @@ static LLVMValueRef codegen_unbox_abi_argument(CodegenContext *ctx,
     return boxed;
 }
 
+/* Closure-ABI calls (including embedded host primitives) return a boxed
+ * RuntimeValue*.  Keep the representation conversion in one place so a
+ * primitive published with a concrete scalar return type can safely be used
+ * by typed Monad code. */
+static void codegen_unbox_abi_return(CodegenContext *ctx,
+                                     CodegenResult *result,
+                                     Type *return_type) {
+    if (!result || !result->value || !return_type)
+        return;
+    bool scalar = type_is_integer(return_type) ||
+                  type_is_float(return_type) ||
+                  type_is_bool(return_type) ||
+                  return_type->kind == TYPE_CHAR;
+    if (!scalar || LLVMGetTypeKind(LLVMTypeOf(result->value)) != LLVMPointerTypeKind)
+        return;
+    result->value = codegen_unbox_abi_argument(ctx, result->value,
+                                               return_type);
+    type_free(result->type);
+    result->type = type_clone(return_type);
+}
+
 
 // ─── Wrapper generators ────────────────────────────────────────────────────
 //
@@ -3587,44 +3794,6 @@ static void emit_runtime_error_val(CodegenContext *ctx, AST *ast, LLVMValueRef m
 
 static void emit_runtime_error(CodegenContext *ctx, AST *ast, const char *msg) {
     emit_runtime_error_val(ctx, ast, LLVMBuildGlobalStringPtr(ctx->builder, msg, "err_msg"));
-}
-
-static LLVMValueRef codegen_arity_wrapper(CodegenContext *ctx, LLVMValueRef *out_closure_env, int arity) {
-    LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
-    LLVMTypeRef wrapper_params[] = {ptr, i32, ptr};
-    LLVMTypeRef wrapper_ft = LLVMFunctionType(ptr, wrapper_params, 3, 0);
-
-    static int wrapper_count = 0;
-    char wname[64];
-    snprintf(wname, sizeof(wname), "__wrapper_arity_%d_%d", arity, wrapper_count++);
-
-    LLVMValueRef      wrapper = LLVMAddFunction(ctx->module, wname, wrapper_ft);
-    LLVMBasicBlockRef entry   = LLVMAppendBasicBlockInContext(ctx->context, wrapper, "entry");
-    LLVMBasicBlockRef saved   = LLVMGetInsertBlock(ctx->builder);
-    LLVMPositionBuilderAtEnd(ctx->builder, entry);
-
-    LLVMValueRef env_param  = LLVMGetParam(wrapper, 0);
-    LLVMValueRef args_array = LLVMGetParam(wrapper, 2);
-
-    LLVMValueRef call_fn  = get_rt_closure_calln(ctx);
-    LLVMTypeRef  ft       = LLVMFunctionType(ptr, (LLVMTypeRef[]){ptr, i32, ptr}, 3, 0);
-    LLVMValueRef cargs[]  = {env_param, LLVMConstInt(i32, arity, 0), args_array};
-    LLVMValueRef res      = LLVMBuildCall2(ctx->builder, ft, call_fn, cargs, 3, "res");
-
-    LLVMBuildRet(ctx->builder, res);
-
-    if (saved) LLVMPositionBuilderAtEnd(ctx->builder, saved);
-    *out_closure_env = LLVMConstPointerNull(ptr);
-    return wrapper;
-}
-
-static LLVMValueRef codegen_unary_wrapper(CodegenContext *ctx, LLVMValueRef *out_closure_env) {
-    return codegen_arity_wrapper(ctx, out_closure_env, 1);
-}
-
-static LLVMValueRef codegen_binary_wrapper(CodegenContext *ctx, LLVMValueRef *out_closure_env) {
-    return codegen_arity_wrapper(ctx, out_closure_env, 2);
 }
 
 // Collect free variables in `ast` that are not in `bound_params`.
@@ -4210,6 +4379,11 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 }
             }
             if (!all_nullary) {
+                /* This is a deliberately unsupported auto-derivation case,
+                 * not a source error.  Keep normal compiler output clean;
+                 * expose the limitation when codegen tracing is requested. */
+                if (!g_codegen_trace_enabled)
+                    continue;
                 fprintf(stderr,
                         "warning: deriving Eq for '%s' currently supports nullary constructors only\n",
                         type_name);
@@ -4464,93 +4638,15 @@ void codegen_layout(CodegenContext *ctx, AST *ast) {
 
 static void check_predicate_name(CodegenContext *ctx, const char *name,
                                   Type *return_type, AST *ast) {
-    if (!name || !return_type) return;
-
-    /* Exempt all compiler-generated internal names from predicate checks.
-     * These include typeclass method impls (__impl_*), field accessors
-     * (__field_*), ADT helpers (__adt_*), and any other __ prefix names
-     * generated by the compiler that the user never sees or names.      */
-    if (strncmp(name, "__", 2) == 0) return;
-
-    size_t len = strlen(name);
-    bool ends_with_q  = (len > 0 && name[len - 1] == '?');
-    bool ends_with_qi = (len > 1 && name[len - 2] == '?' && name[len - 1] == '!');
-    bool returns_bool = type_is_bool(return_type);
-
-    if (returns_bool && !ends_with_q && !ends_with_qi) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ returns Bool, making it a "
-                      "predicate — predicate functions must end with '?', "
-                      "rename to ‘%s?’",
-                      parser_get_filename(), ast->line, ast->column,
-                      name, name);
-    }
-    if (!returns_bool && return_type->kind != TYPE_OPTIONAL &&
-        ends_with_q && !ends_with_qi) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ ends with '?' making it "
-                      "is a predicate, but it returns %s — predicates must "
-                      "return Bool, either fix the return type or rename to "
-                      "remove the '?'",
-                      parser_get_filename(), ast->line, ast->column,
-                      name, type_to_string(return_type));
-    }
-}
-
-static bool name_is_impure(const char *name) {
-    if (!name || !*name) return false;
-    return name[strlen(name) - 1] == '!';
-}
-
-
-static void check_purity(CodegenContext *ctx, const char *caller,
-                         const char *callee, AST *ast) {
-    if (!caller || !callee) return;
-    if (!name_is_impure(callee)) return;
-
-    /* Build the suggested impure name for the caller:
-     * foo  -> foo!
-     * foo? -> foo?!  (impure predicate)              */
-    char impure_name[256];
-    snprintf(impure_name, sizeof(impure_name), "%s!", caller);
-
-    bool is_mutation = (strcmp(callee, "set!") == 0);
-
-    if (is_mutation && ast->list.count >= 2) {
-        AST *target = ast->list.items[1];
-        const char *target_name = NULL;
-        char base_name[256] = {0};
-
-        if (target->type == AST_SYMBOL) {
-            const char *dot = strchr(target->symbol, '.');
-            if (dot) {
-                size_t len = dot - target->symbol;
-                strncpy(base_name, target->symbol, len < 255 ? len : 255);
-                target_name = base_name;
-            } else {
-                target_name = target->symbol;
-            }
-        }
-
-        if (target_name && env_is_local(ctx->env, target_name)) {
-            // Allow Mutating a local variable Silently
-            return;
-        }
-
-        if (!name_is_impure(caller) && target_name) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: pure function ‘%s’ mutates "
-                          "global variable ‘%s’ via ‘%s’ — global mutation is "
-                          "a side effect, rename to ‘%s’ to declare it impure",
-                          parser_get_filename(), ast->line, ast->column,
-                          caller, target_name, callee, impure_name);
-        }
-        return;
-    }
-
-    if (!name_is_impure(caller)) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: pure function ‘%s’ calls impure "
-                      "function ‘%s’ — rename to ‘%s’ to declare it impure",
-                      parser_get_filename(), ast->line, ast->column,
-                      caller, callee, impure_name);
-    }
+    /* A function's spelling is not part of its type. Scheme/Emacs APIs
+     * routinely use toggle-*, set-*, and other ordinary names for Bool
+     * commands, while some historical predicates do not end in ?. HM
+     * inference already checks and specializes the actual return type; a
+     * punctuation convention here only prevents source compatibility. */
+    (void)ctx;
+    (void)name;
+    (void)return_type;
+    (void)ast;
 }
 
 // Helper: emit a set conj/disj call.
@@ -4651,6 +4747,24 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
         /* Closure-ABI function — wrap directly without typed trampoline.
          * The function already expects (ptr env, i32 n, ptr args).     */
         LLVMValueRef fn_ptr = LLVMBuildBitCast(ctx->builder, fn_to_wrap, ptr_t, "fn_ptr");
+        if (e->closure_env) {
+            LLVMValueRef clo_fn = get_rt_value_closure_with_context_named(ctx);
+            LLVMTypeRef cp[] = {ptr_t, ptr_t, i32, ptr_t};
+            LLVMTypeRef cft = LLVMFunctionType(ptr_t, cp, 4, 0);
+            LLVMValueRef name_str = LLVMBuildGlobalStringPtr(
+                ctx->builder, e->name ? e->name : "?", "fn_name");
+            LLVMValueRef cargs[] = {
+                fn_ptr,
+                LLVMConstIntToPtr(
+                    LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
+                                 (uint64_t)(uintptr_t)e->closure_env, 0),
+                    ptr_t),
+                LLVMConstInt(i32, declared, 0),
+                name_str
+            };
+            return LLVMBuildCall2(ctx->builder, cft, clo_fn, cargs, 4,
+                                  "closure");
+        }
         LLVMValueRef clo_fn = get_rt_value_closure_named(ctx);
         LLVMTypeRef  cp[]   = {ptr_t, ptr_t, i32, i32, ptr_t};
         LLVMTypeRef  cft    = LLVMFunctionType(ptr_t, cp, 5, 0);
@@ -4659,7 +4773,11 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
         LLVMValueRef name_str = LLVMBuildGlobalStringPtr(ctx->builder, fn_name, "fn_name");
         LLVMValueRef cargs[] = {
             fn_ptr,
-            LLVMConstPointerNull(ptr_t),
+            e->closure_env
+                ? LLVMConstIntToPtr(LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
+                                                  (uint64_t)(uintptr_t)e->closure_env,
+                                                  0), ptr_t)
+                : LLVMConstPointerNull(ptr_t),
             LLVMConstInt(i32, 0, 0),
             LLVMConstInt(i32, declared, 0),
             name_str
@@ -4797,12 +4915,21 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
     LLVMValueRef name_str = LLVMBuildGlobalStringPtr(ctx->builder, fn_name, "fn_name");
     LLVMValueRef cargs[] = {
         fn_ptr,
-        LLVMConstPointerNull(ptr_t),
+        e->closure_env
+            ? LLVMConstIntToPtr(LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
+                                              (uint64_t)(uintptr_t)e->closure_env,
+                                              0), ptr_t)
+            : LLVMConstPointerNull(ptr_t),
         LLVMConstInt(i32, 0, 0),
         LLVMConstInt(i32, declared, 0),
         name_str
     };
     return LLVMBuildCall2(ctx->builder, cft, clo_fn, cargs, 5, "closure");
+}
+
+LLVMValueRef codegen_function_value(CodegenContext *ctx, EnvEntry *entry) {
+    return ctx && entry && entry->func_ref
+        ? wrap_func_as_closure(ctx, entry) : NULL;
 }
 
 static LLVMValueRef resolve_to_closure(CodegenContext *ctx, AST *fn_node) {
@@ -5045,32 +5172,6 @@ static void codegen_orc_dispose(LLVMOrcLLJITRef jit,
         LLVMOrcDisposeThreadSafeContext(tsc);
 }
 
-/* Cache: type_name -> result for already-checked literals */
-typedef struct RefinementCache {
-    char *type_name;
-    long long arg;
-    int result;
-    struct RefinementCache *next;
-} RefinementCache;
-
-static RefinementCache *g_ref_cache = NULL;
-
-static int cache_lookup(const char *type_name, long long arg) {
-    for (RefinementCache *c = g_ref_cache; c; c = c->next)
-        if (strcmp(c->type_name, type_name) == 0 && c->arg == arg)
-            return c->result;
-    return -2; /* not found */
-}
-
-static void cache_insert(const char *type_name, long long arg, int result) {
-    RefinementCache *c = malloc(sizeof(RefinementCache));
-    c->type_name = strdup(type_name);
-    c->arg       = arg;
-    c->result    = result;
-    c->next      = g_ref_cache;
-    g_ref_cache  = c;
-}
-
 static int jit_eval_refinement(CodegenContext *ctx,
                                 const char *type_name,
                                 AST *arg_ast) {
@@ -5170,6 +5271,7 @@ static int jit_eval_refinement(CodegenContext *ctx,
             EnvEntry *je = env_lookup(jit_ctx.env, fname);
             if (je) {
                 je->is_closure_abi = e->is_closure_abi;
+                je->closure_env   = e->closure_env;
                 je->lifted_count   = e->lifted_count;
                 env_entry_set_source_ast(je, e->source_ast, false);
             }
@@ -5802,6 +5904,21 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
 }
 
 static LLVMValueRef codegen_lvalue(CodegenContext *ctx, AST *ast, Type **out_type) {
+     /* Reader indexing is represented as `(nth base index)`, while the
+      * historical lvalue path uses a two-item indexed form.  Normalize the
+      * explicit `nth` spelling here so mutable fixed arrays and fat buffers
+      * share the same address calculation as reads. */
+     if (ast->type == AST_LIST && ast->list.count == 3 &&
+         ast->list.items[0]->type == AST_SYMBOL &&
+         strcmp(ast->list.items[0]->symbol, "nth") == 0) {
+        AST *indexed = ast_new_list();
+        ast_list_append(indexed, ast_clone(ast->list.items[1]));
+        ast_list_append(indexed, ast_clone(ast->list.items[2]));
+        LLVMValueRef result = codegen_lvalue(ctx, indexed, out_type);
+        ast_free(indexed);
+        return result;
+     }
+
      if (ast->type == AST_LIST && ast->list.count == 2) {
         Type *arr_type = NULL;
         /* Recursively resolve the base (e.g. font.chars) to get its memory pointer */
@@ -5951,6 +6068,45 @@ LLVMValueRef codegen_current_fn_zero_value(CodegenContext *ctx) {
     return LLVMConstInt(ret_t, 0, 0);
 }
 
+/* Convert a source value to the single i1 condition used by control forms.
+ * Boxed values need runtime inspection: comparing their pointer address, or
+ * sending a list/symbol through rt_unbox_int, makes every non-scalar value
+ * accidentally false. */
+static LLVMValueRef codegen_truthy_value(CodegenContext *ctx,
+                                         CodegenResult value,
+                                         const char *name) {
+    LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
+    LLVMTypeRef actual = value.value ? LLVMTypeOf(value.value) : NULL;
+    if (!actual)
+        return LLVMConstInt(i1, 0, 0);
+    if (type_is_float(value.type))
+        return LLVMBuildFCmp(
+            ctx->builder, LLVMRealONE, value.value,
+            LLVMConstReal(actual, 0.0), name ? name : "truthy_float");
+    if (actual == i1)
+        return value.value;
+    if (LLVMGetTypeKind(actual) == LLVMPointerTypeKind) {
+        LLVMTypeRef ptr = LLVMPointerType(
+            LLVMInt8TypeInContext(ctx->context), 0);
+        LLVMValueRef boxed = actual == ptr
+            ? value.value
+            : LLVMBuildBitCast(ctx->builder, value.value, ptr,
+                               "truthy_ptr");
+        LLVMValueRef truth = emit_call_1(
+            ctx, get_rt_value_truthy(ctx), i32, boxed,
+            name ? name : "truthy_boxed");
+        return LLVMBuildICmp(
+            ctx->builder, LLVMIntNE, truth,
+            LLVMConstInt(i32, 0, 0), name ? name : "truthy");
+    }
+    if (LLVMGetTypeKind(actual) == LLVMIntegerTypeKind)
+        return LLVMBuildICmp(
+            ctx->builder, LLVMIntNE, value.value,
+            LLVMConstInt(actual, 0, 0), name ? name : "truthy_int");
+    return LLVMConstInt(i1, 1, 0);
+}
+
 static const char *codegen_module_tail_name(const char *name) {
     const char *dot = name ? strrchr(name, '.') : NULL;
     const char *slash = name ? strrchr(name, '/') : NULL;
@@ -6097,6 +6253,12 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
                                           (total_params ? total_params : 1));
         EnvParam *env_params = malloc(sizeof(EnvParam) *
                                       (total_params ? total_params : 1));
+        if (!param_types || !env_params) {
+            free(param_types);
+            free(env_params);
+            READER_ERROR(lambda->line, lambda->column,
+                         "out of memory while predeclaring function parameters");
+        }
 
         bool all_params_unknown = (total_params > 0);
         for (int p = 0; p < total_params; p++) {
@@ -6110,6 +6272,9 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
             } else {
                 ptype = type_unknown();
             }
+            if (!ptype)
+                READER_ERROR(lambda->line, lambda->column,
+                             "out of memory while inferring parameter type");
 
             if (ptype && ptype->kind != TYPE_VAR &&
                 codegen_param_type_needs_usage(ptype) && hm_scheme) {
@@ -6120,6 +6285,9 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
                     codegen_type_is_concrete_value(t->arrow_param)) {
                     type_free(ptype);
                     ptype = type_clone(t->arrow_param);
+                    if (!ptype)
+                        READER_ERROR(lambda->line, lambda->column,
+                                     "out of memory while cloning inferred parameter type");
                 }
             }
 
@@ -6136,6 +6304,9 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
         Type *ret_type = lambda->lambda.return_type
             ? codegen_type_from_annotation_soft(ctx, lambda->lambda.return_type)
             : type_unknown();
+        if (!ret_type)
+            READER_ERROR(lambda->line, lambda->column,
+                         "out of memory while inferring function result type");
         bool ret_was_explicit_var =
             lambda->lambda.return_type &&
             strlen(lambda->lambda.return_type) == 1 &&
@@ -6497,6 +6668,19 @@ static char *codegen_type_method_call_name(CodegenContext *ctx,
     if (!type_name || !*type_name)
         return NULL;
 
+    /* Dependent/type-application paths can preserve the printed application
+     * (`Set a`) instead of the nominal constructor (`Set`).  Method lookup is
+     * constructor-directed, so discard the applied argument spelling here.
+     * This is deliberately local to dispatch; the full type remains intact
+     * for ABI and inference decisions. */
+    char constructor_name[256];
+    size_t constructor_len = strcspn(type_name, " \t(");
+    if (constructor_len == 0 || constructor_len >= sizeof(constructor_name))
+        return NULL;
+    memcpy(constructor_name, type_name, constructor_len);
+    constructor_name[constructor_len] = '\0';
+    type_name = constructor_name;
+
     char candidate[512];
     snprintf(candidate, sizeof(candidate), "%s.%s", type_name, method_name);
 
@@ -6513,7 +6697,6 @@ static char *codegen_type_method_call_name(CodegenContext *ctx,
 static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast, const char *name) {
     CodegenResult result = {NULL, NULL};
     Type *method_result = NULL;
-
     if (name && strncmp(name, "__impl_", 7) == 0) {
         const char *class_start = name + 7;
         const char *class_end = strchr(class_start, '_');
@@ -6567,9 +6750,24 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
     LLVMTypeRef *arg_types = argc > 0 ? malloc(sizeof(LLVMTypeRef) * argc) : NULL;
     LLVMValueRef *args = argc > 0 ? malloc(sizeof(LLVMValueRef) * argc) : NULL;
     EnvParam *params = argc > 0 ? malloc(sizeof(EnvParam) * argc) : NULL;
+    if (argc > 0 && (!arg_types || !args || !params)) {
+        free(arg_types);
+        free(args);
+        free(params);
+        READER_ERROR(ast->line, ast->column,
+                     "out of memory while preparing imported call arguments");
+    }
+
+    /* The imported String semigroup implementation receives its operands
+     * before its body is emitted. Keep nested `show` expressions in value
+     * mode across that ABI boundary; a top-level `show` remains a printer. */
+    bool string_append_call =
+        name && strcmp(name, "__impl_Semigroup_String_append") == 0;
 
     for (int i = 0; i < argc; i++) {
+        if (string_append_call) ctx->string_value_depth++;
         CodegenResult arg = codegen_expr(ctx, ast->list.items[i + 1]);
+        if (string_append_call) ctx->string_value_depth--;
         Type *arg_type = arg.type ? arg.type : type_unknown();
 
         if (!arg.value) {
@@ -6581,6 +6779,29 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
         }
 
         args[i] = arg.value;
+        /* String concatenation accepts Char on either edge.  Optional-return
+         * APIs use the boxed RuntimeValue representation, so convert a
+         * present Char (and nil to the empty string) at the imported instance
+         * ABI boundary instead of interpreting the runtime tag as text. */
+        if (strcmp(name, "__impl_Semigroup_String_append") == 0 &&
+            (arg_type->kind == TYPE_CHAR ||
+             arg_type->kind == TYPE_OPTIONAL)) {
+            LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+            LLVMValueRef codepoint;
+            if (arg_type->kind == TYPE_OPTIONAL) {
+                LLVMValueRef ch = emit_call_1(ctx, get_rt_unbox_char(ctx),
+                                               LLVMInt8TypeInContext(ctx->context),
+                                               args[i], "append_char");
+                codepoint = LLVMBuildZExt(ctx->builder, ch, i64,
+                                          "append_char_codepoint");
+            } else {
+                codepoint = LLVMBuildZExt(ctx->builder, args[i], i64,
+                                          "append_char_codepoint");
+            }
+            args[i] = emit_call_1(ctx, get_rt_char_string(ctx),
+                                  LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0),
+                                  codepoint, "append_char_string");
+        }
         /* Forward-declared Monad/typeclass functions use the uniform boxed
          * collection ABI.  In the REPL an array literal can be emitted before
          * the imported method signature is attached; preserve its runtime
@@ -6644,7 +6865,8 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
             if (parameter_type &&
                 (parameter_type->kind == TYPE_COLL ||
                  parameter_type->kind == TYPE_LIST) &&
-                params[i].type && params[i].type->kind == TYPE_ARR) {
+                params[i].type && params[i].type->kind == TYPE_ARR &&
+                LLVMGetTypeKind(LLVMTypeOf(args[i])) != LLVMPointerTypeKind) {
                 args[i] = codegen_box(ctx, args[i], params[i].type);
             } else if (LLVMGetTypeKind(parameter_llvm) == LLVMPointerTypeKind &&
                 LLVMGetTypeKind(LLVMTypeOf(args[i])) != LLVMPointerTypeKind &&
@@ -6662,10 +6884,25 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
              signature->kind == TYPE_ARROW; i++) {
             Type *parameter_type = signature->arrow_param;
             LLVMTypeRef parameter_llvm = type_to_llvm(ctx, parameter_type);
+            /* Instance implementations are compiled with the uniform
+             * boxed-pointer collection ABI. In the REPL an array literal can
+             * be emitted before the imported method signature is attached, so
+             * the call head's inferred type may still describe the literal's
+             * provisional fixed-size array. Never force that aggregate ABI
+             * onto an __impl_ call; the runtime shape is already boxed. */
+            if (strncmp(name, "__impl_", 7) == 0 &&
+                parameter_type && parameter_type->kind == TYPE_ARR &&
+                LLVMGetTypeKind(parameter_llvm) == LLVMArrayTypeKind &&
+                LLVMGetTypeKind(LLVMTypeOf(args[i])) == LLVMPointerTypeKind &&
+                params[i].type && params[i].type->kind == TYPE_ARR) {
+                parameter_llvm = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+            }
             if (parameter_type &&
                 (parameter_type->kind == TYPE_COLL ||
                  parameter_type->kind == TYPE_LIST) &&
-                params[i].type && params[i].type->kind == TYPE_ARR) {
+                params[i].type && params[i].type->kind == TYPE_ARR &&
+                LLVMGetTypeKind(LLVMTypeOf(args[i])) != LLVMPointerTypeKind) {
                 args[i] = codegen_box(ctx, args[i], params[i].type);
             } else if (LLVMGetTypeKind(parameter_llvm) == LLVMPointerTypeKind &&
                 LLVMGetTypeKind(LLVMTypeOf(args[i])) != LLVMPointerTypeKind &&
@@ -6694,7 +6931,8 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
             LLVMGetParamTypes(actual_fn_type, actual_params);
             for (int i = 0; i < argc; i++) {
                 if (LLVMGetTypeKind(actual_params[i]) == LLVMPointerTypeKind &&
-                    params[i].type && params[i].type->kind == TYPE_ARR) {
+                    params[i].type && params[i].type->kind == TYPE_ARR &&
+                    LLVMGetTypeKind(LLVMTypeOf(args[i])) != LLVMPointerTypeKind) {
                     args[i] = codegen_box(ctx, args[i], params[i].type);
                 } else if (LLVMGetTypeKind(actual_params[i]) == LLVMPointerTypeKind &&
                     LLVMGetTypeKind(LLVMTypeOf(args[i])) != LLVMPointerTypeKind) {
@@ -8175,12 +8413,15 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 for (size_t bucket = 0; bucket < scope->size; bucket++) {
                     for (EnvEntry *entry = scope->buckets[bucket]; entry;
                          entry = entry->next) {
-                        if (!entry->name || entry->module_name ||
+                        bool live_program = entry->module_name &&
+                            strcmp(entry->module_name, "<live-program>") == 0;
+                        if (!entry->name || (entry->module_name && !live_program) ||
                             entry->name[0] == '_' ||
                             strcmp(entry->name, "*context*") == 0 ||
                             (entry->kind != ENV_VAR && entry->kind != ENV_FUNC) ||
-                            !entry->source_ast || entry->source_ast->line <= 0 ||
-                            entry->source_ast->line > ast->line ||
+                            (!live_program &&
+                             (!entry->source_ast || entry->source_ast->line <= 0 ||
+                              entry->source_ast->line > ast->line)) ||
                             env_lookup(ctx->env, entry->name) != entry)
                             continue;
                         Type *binding_type = entry->type
@@ -8269,14 +8510,19 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         }
         size_t finite_ordinal = 0;
         const FiniteTypeSetEntry *finite = NULL;
-        if (ast->inferred_type && ast->inferred_type->kind == TYPE_FINITE_SET) {
+        EnvEntry *term_binding = env_lookup(ctx->env, ast->symbol);
+        if (!(term_binding && (term_binding->kind == ENV_VAR ||
+                               term_binding->kind == ENV_FUNC)) &&
+            ast->inferred_type && ast->inferred_type->kind == TYPE_FINITE_SET) {
             finite = finite_type_set_lookup(ast->inferred_type->finite_name);
             if (!finite_type_set_contains_symbol(ast->inferred_type->finite_name,
                                                  ast->symbol,
                                                  &finite_ordinal))
                 finite = NULL;
         }
-        if (!finite)
+        if (!finite && !(term_binding &&
+                         (term_binding->kind == ENV_VAR ||
+                          term_binding->kind == ENV_FUNC)))
             finite = finite_type_set_lookup_member(ast->symbol, &finite_ordinal);
         if (finite) {
             result.type = type_finite_set(finite->name, finite->member_count);
@@ -8530,9 +8776,14 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 free(mangled);
             }
             /* Nullary definitions are values in Monad source. Referencing one
-             * evaluates it; an explicit function value requires a lambda. */
+             * evaluates it; external live-image imports retain Scheme's
+             * first-class procedure semantics even when their direct ABI is
+             * native. Their adapters are materialized only as values. */
+            bool live_native_import = entry->module_name &&
+                strcmp(entry->module_name, "<live-program>") == 0 &&
+                !entry->source_ast;
             if (entry->param_count == 0 && entry->func_ref &&
-                !entry->is_closure_abi) {
+                !entry->is_closure_abi && !live_native_import) {
                 LLVMTypeRef fn_t = LLVMGlobalGetValueType(entry->func_ref);
                 bool is_void = LLVMGetTypeKind(LLVMGetReturnType(fn_t)) ==
                                LLVMVoidTypeKind;
@@ -8556,16 +8807,6 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             LLVMTypeRef  i32   = LLVMInt32TypeInContext(ctx->context);
             LLVMTypeRef  i64   = LLVMInt64TypeInContext(ctx->context);
             LLVMTypeRef  dbl   = LLVMDoubleTypeInContext(ctx->context);
-
-            static int builtin_wrap_count = 0;
-            char wname[64];
-            snprintf(wname, sizeof(wname), "__builtin_wrap_%s_%d",
-                     ast->symbol, builtin_wrap_count++);
-
-            // Trampoline: (ptr env, ptr a, ptr b) -> ptr
-            LLVMTypeRef  wp[]  = {ptr_t, ptr_t, ptr_t};
-            LLVMTypeRef  wft   = LLVMFunctionType(ptr_t, wp, 3, 0);
-            LLVMValueRef wfunc = LLVMAddFunction(ctx->module, wname, wft);
 
             // env_count=0 means rt_closure_calln will call fn(null, n, args)
             // which matches the builtin trampoline signature (env, a, b) only
@@ -8705,15 +8946,6 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         if (!entry->type) {
             CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ has no type information",
                           parser_get_filename(), ast->line, ast->column, ast->symbol);
-        }
-
-        if (ctx->repl_host_globals && entry->source_ast &&
-            (entry->source_ast->type == AST_NUMBER ||
-             entry->source_ast->type == AST_STRING ||
-             entry->source_ast->type == AST_CHAR)) {
-            CodegenResult literal = codegen_expr(ctx, entry->source_ast);
-            if (literal.value)
-                return literal;
         }
 
         /* fprintf(stderr, "[symbol load] name=‘%s’ entry=%p entry->value=%p is_global=%d\n", */
@@ -9558,7 +9790,6 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             CodegenResult arr_r = codegen_expr(ctx, head);
             CodegenResult idx_r = codegen_expr(ctx, ast->list.items[1]);
             LLVMTypeRef  i64       = LLVMInt64TypeInContext(ctx->context);
-            LLVMTypeRef  ptr_t     = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
             Type        *elem_type = arr_r.type && arr_r.type->arr_element_type
                                    ? arr_r.type->arr_element_type : type_int();
             LLVMTypeRef  elem_llvm = type_to_llvm(ctx, elem_type);
@@ -9786,6 +10017,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     {
                         const char **bound = malloc(sizeof(char*) *
                                              (lambda->lambda.param_count ? lambda->lambda.param_count : 1));
+                        if (!bound)
+                            READER_ERROR(lambda->line, lambda->column,
+                                         "out of memory while collecting lambda bindings");
                         for (int i = 0; i < lambda->lambda.param_count; i++)
                             bound[i] = lambda->lambda.params[i].name;
                         const char *self_name = var_name;
@@ -9803,6 +10037,19 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     bool use_closure_abi =
                         is_inner || captured_count > 0 ||
                         strncmp(var_name, "__anon_", 7) == 0;
+                    bool live_image_function =
+                        ctx->repl_host_globals && !is_inner && !explicit_type;
+
+                    /* Definitions compiled into the persistent Glemax image
+                     * are first-class Lisp values even when their source
+                     * lambda has no explicit type annotation (including a
+                     * zero-argument command).  Keep the uniform boxed closure
+                     * ABI at this boundary; returning a raw typed i64/pointer
+                     * makes the image bridge mistake the procedure for an
+                     * ordinary value and keymap/commandp cannot see it. */
+                    if (ctx->repl_host_globals && is_at_top_level(ctx) &&
+                        !explicit_type)
+                        use_closure_abi = true;
 
            ///// Build parameter types
 
@@ -9815,6 +10062,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                                       (llvm_param_count ? llvm_param_count : 1));
                     EnvParam    *env_params  = malloc(sizeof(EnvParam) *
                                                       (total_params ? total_params : 1));
+                    if (!param_types || !env_params)
+                        READER_ERROR(lambda->line, lambda->column,
+                                     "out of memory while preparing lambda parameter types");
 
                     if (use_closure_abi) {
                         param_types[0] = ptr_t;   // env
@@ -9876,6 +10126,20 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 }
                             }
                             param_type = type_from_name(tname);
+                            /* `{a}` is reader sugar for `Set a`.  Set's
+                             * nominal constructor is registered by
+                             * Data.Set, so the general type-name parser may
+                             * intentionally leave the application unresolved
+                             * while interfaces are being loaded.  Codegen
+                             * still knows the erased runtime representation;
+                             * preserve the element parameter here instead of
+                             * rejecting an otherwise valid polymorphic Set
+                             * argument. */
+                            if (!param_type && strncmp(tname, "Set ", 4) == 0) {
+                                Type *element = type_from_name(tname + 4);
+                                param_type = type_set_of(
+                                    element ? element : type_unknown());
+                            }
                             /* Not a primitive — check ADT/layout registry */
                             if (!param_type || param_type->kind == TYPE_UNKNOWN) {
                                 Type *lay = env_lookup_layout(ctx->env, tname);
@@ -9914,6 +10178,30 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         } else {
                             param_type = type_unknown();
                         }
+                        /* A top-level, unannotated function in the live
+                         * Lisp image receives representation-neutral
+                         * RuntimeValue arguments.  HM may have guessed a
+                         * scalar from one use, but that guess cannot become a
+                         * calling convention: later `setq`/higher-order calls
+                         * are allowed to pass another Lisp value. */
+                        if (live_image_function && !param->type_name) {
+                            type_free(param_type);
+                            param_type = type_unknown();
+                            /* Character predicates are representation-stable
+                             * even in the untyped Lisp lane: operations such
+                             * as `(String ch)` and `char=?` require the
+                             * compiler's native Char value, and HM has
+                             * concrete evidence for that contract.  Keep
+                             * numeric guesses dynamic (a timer interval may
+                             * legitimately be Int or Float at runtime), but
+                             * preserve this non-numeric scalar inference. */
+                            Type *hm_char = lambda_inferred_param_at(
+                                lambda, i);
+                            if (hm_char && hm_char->kind == TYPE_CHAR) {
+                                type_free(param_type);
+                                param_type = type_clone(hm_char);
+                            }
+                        }
                         env_params[i].name = strdup(param->name);
                         env_params[i].type = param_type;
 
@@ -9921,7 +10209,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                          * polymorphic ABI. Usage heuristics must never
                          * specialize it (for example, a key used by member?
                          * is not thereby a Bool). */
-                        if (param_type &&
+                        if (!live_image_function && param_type &&
                             codegen_param_type_needs_usage(param_type) && hm_scheme) {
                             // Use HM-inferred concrete param type if available,
                             // but only for simple ground types (Int, Float, Bool, Char).
@@ -9964,7 +10252,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     /* Refine use_closure_abi: if all params have known types
                      * and there are no captures, use typed ABI even for inner
                      * functions — this makes let/let* work correctly.        */
-                    if (use_closure_abi && captured_count == 0 &&
+                    if (use_closure_abi && !live_image_function && captured_count == 0 &&
                         strncmp(var_name, "__anon_", 7) != 0) {
                         bool all_typed = (total_params > 0);
                         for (int _i = 0; _i < total_params; _i++) {
@@ -9993,6 +10281,12 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
                     if (lambda->lambda.return_type) {
                         ret_type = type_from_name(lambda->lambda.return_type);
+                        if (ret_type && ret_type->kind == TYPE_ARROW &&
+                            ret_type->arrow_is_nullary) {
+                            Type *payload = type_clone(ret_type->arrow_ret);
+                            type_free(ret_type);
+                            ret_type = payload;
+                        }
                         if (!ret_type || ret_type->kind == TYPE_UNKNOWN) {
                             Type *lay = env_lookup_layout(ctx->env, lambda->lambda.return_type);
                             if (lay) {
@@ -10328,7 +10622,14 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     }
 
                     LLVMValueRef self_alloca = NULL;
-                    if (use_closure_abi && ctx->current_function_name != NULL) {
+                    /* A closure with captures must also be bound in the
+                     * surrounding lexical scope, even when that scope is a
+                     * REPL/image wrapper rather than a named function.  If
+                     * we omit this slot, a later call resolves the LLVM
+                     * function directly and supplies a null environment,
+                     * dropping captured values (notably letrec loops). */
+                    if (use_closure_abi &&
+                        (ctx->current_function_name != NULL || captured_count > 0)) {
                         LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                         self_alloca = LLVMBuildAlloca(ctx->builder, ptr_t, var_name);
                         LLVMBuildStore(ctx->builder, LLVMConstPointerNull(ptr_t), self_alloca);
@@ -10354,6 +10655,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
                     Env *saved_env = ctx->env;
                     ctx->env = env_create_child(saved_env);
+                    if (!ctx->env)
+                        READER_ERROR(lambda->line, lambda->column,
+                                     "out of memory while creating lambda environment");
 
                     /* A fully-polymorphic function with no annotations and quantified
                      * type vars should never have its body compiled at definition time.
@@ -10393,6 +10697,15 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         return result;
                     }
 
+                    /* Concrete function entries are cooperative safe points.
+                     * A wake signal can interrupt a blocking foreign syscall;
+                     * retry helpers then pause here before issuing it again.
+                     * Inline-assembly bodies may own their machine-level
+                     * return sequence, so an inserted ordinary call could
+                     * create a stack frame that their `ret` bypasses. */
+                    if (lambda->lambda.body->type != AST_ASM)
+                        emit_live_checkpoint(ctx);
+
                     // env param (index 0 in closure ABI)
                     LLVMValueRef env_llvm_param = NULL;
                     if (use_closure_abi) {
@@ -10400,7 +10713,12 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         LLVMSetValueName2(env_llvm_param, "env", 3);
 
                         // Self-bind the function inside its own body to avoid outer scope access
-                        if (ctx->current_function_name != NULL) {
+                        /* Every closure-ABI body needs a lexical self binding.
+                         * REPL/image wrapper functions have no source-level
+                         * current_function_name yet, but recursive definitions
+                         * in them still must resolve to the current closure
+                         * (with its incoming environment), not an outer slot. */
+                        if (use_closure_abi) {
                             LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                             LLVMValueRef fn_ptr = LLVMBuildBitCast(ctx->builder, func, ptr_t, "fn_ptr");
                             LLVMTypeRef i32t = LLVMInt32TypeInContext(ctx->context);
@@ -10426,17 +10744,59 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             }
                         }
 
-                        /* param 1 = n (ignored), param 2 = args array */
+                        /* Source rest binders collect the flat closure argv
+                         * tail; host callbacks retain their argc/argv ABI. */
+                        LLVMValueRef count_param = LLVMGetParam(func, 1);
                         LLVMValueRef args_param = LLVMGetParam(func, 2);
 
                         for (int i = 0; i < total_params; i++) {
                             if (lambda->lambda.naked) continue;
                             Type        *param_type = env_params[i].type;
+                            if (lambda->lambda.params[i].is_rest) {
+                                LLVMValueRef raw_list = emit_call_0(
+                                    ctx, get_rt_list_new(ctx), ptr_t, "rest_list");
+                                LLVMBasicBlockRef start_block = LLVMGetInsertBlock(ctx->builder);
+                                LLVMBasicBlockRef check_block = LLVMAppendBasicBlockInContext(
+                                    ctx->context, func, "rest_check");
+                                LLVMBasicBlockRef item_block = LLVMAppendBasicBlockInContext(
+                                    ctx->context, func, "rest_item");
+                                LLVMBasicBlockRef done_block = LLVMAppendBasicBlockInContext(
+                                    ctx->context, func, "rest_done");
+                                LLVMBuildBr(ctx->builder, check_block);
+                                LLVMPositionBuilderAtEnd(ctx->builder, check_block);
+                                LLVMValueRef index = LLVMBuildPhi(ctx->builder, i32_t, "rest_index");
+                                LLVMValueRef start_index = LLVMConstInt(i32_t, i, 0);
+                                LLVMAddIncoming(index, &start_index, &start_block, 1);
+                                LLVMValueRef has_item = LLVMBuildICmp(
+                                    ctx->builder, LLVMIntSLT, index, count_param, "rest_has_item");
+                                LLVMBuildCondBr(ctx->builder, has_item, item_block, done_block);
+                                LLVMPositionBuilderAtEnd(ctx->builder, item_block);
+                                LLVMValueRef slot = LLVMBuildGEP2(
+                                    ctx->builder, ptr_t, args_param, &index, 1, "rest_slot");
+                                LLVMValueRef item = LLVMBuildLoad2(
+                                    ctx->builder, ptr_t, slot, "rest_arg");
+                                emit_call_2(ctx, get_rt_list_append(ctx),
+                                            LLVMVoidTypeInContext(ctx->context), raw_list, item, "");
+                                LLVMValueRef next_index = LLVMBuildAdd(
+                                    ctx->builder, index, LLVMConstInt(i32_t, 1, 0), "rest_next");
+                                LLVMBuildBr(ctx->builder, check_block);
+                                LLVMAddIncoming(index, &next_index, &item_block, 1);
+                                LLVMPositionBuilderAtEnd(ctx->builder, done_block);
+                                LLVMValueRef boxed_list = emit_call_1(
+                                    ctx, get_rt_value_list(ctx), ptr_t, raw_list, "boxed_rest_list");
+                                LLVMValueRef alloca = LLVMBuildAlloca(ctx->builder, ptr_t,
+                                    lambda->lambda.params[i].name);
+                                LLVMBuildStore(ctx->builder, boxed_list, alloca);
+                                env_insert(ctx->env, lambda->lambda.params[i].name,
+                                           type_clone(param_type), alloca);
+                                continue;
+                            }
                             /* If param type is unknown, consult the HM scheme.
                              * This handles where-clause lambdas whose params have
                              * no annotation but whose types were fully inferred,
                              * e.g. "improve g -> ..." where g :: Float.          */
-                            if (codegen_param_type_needs_usage(param_type) && hm_scheme) {
+                            if (!live_image_function &&
+                                codegen_param_type_needs_usage(param_type) && hm_scheme) {
                                 Type *t = hm_scheme->type;
                                 for (int j = 0; j < i && t && t->kind == TYPE_ARROW; j++)
                                     t = t->arrow_ret;
@@ -10446,7 +10806,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                     env_params[i].type = type_clone(param_type);
                                 }
                             }
-                            if (codegen_param_type_needs_usage(param_type)) {
+                            if (!live_image_function &&
+                                codegen_param_type_needs_usage(param_type)) {
                                 Type *inferred_param = lambda_inferred_param_at(lambda, i);
                                 if (!inferred_param)
                                     inferred_param = lambda_param_type_from_usage(
@@ -10511,6 +10872,12 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 LLVMValueRef as_i64 = LLVMBuildCall2(ctx->builder, uft,
                                                           get_rt_unbox_int(ctx), &boxed, 1, "ub");
                                 unboxed = LLVMBuildTrunc(ctx->builder, as_i64, i1, "unboxed");
+                            } else if (param_type->kind == TYPE_STRING ||
+                                       param_type->kind == TYPE_PATH) {
+                                LLVMTypeRef uft = LLVMFunctionType(ptr_t, &ptr_t, 1, 0);
+                                unboxed = LLVMBuildCall2(ctx->builder, uft,
+                                              get_rt_unbox_string(ctx), &boxed, 1,
+                                              "unboxed_string");
                             }
 
                             LLVMValueRef alloca = LLVMBuildAlloca(ctx->builder, typed_llvm,
@@ -10754,6 +11121,23 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 body_result.value = LLVMConstInt(
                                     LLVMInt64TypeInContext(ctx->context), 0, 0);
                             }
+                            /* A live-image closure still uses the uniform
+                             * RuntimeValue* ABI, but that does not erase a
+                             * scalar codomain.  Preserve the concrete type
+                             * inferred from its body for callers so an
+                             * unannotated wrapper such as
+                             * `(timer-current-time)` remains Float and
+                             * numeric expressions do not silently truncate
+                             * it through the dynamic integer lane. */
+                            if (ret_type && ret_type->kind == TYPE_UNKNOWN &&
+                                body_result.type &&
+                                (type_is_integer(body_result.type) ||
+                                 type_is_float(body_result.type) ||
+                                 body_result.type->kind == TYPE_CHAR ||
+                                 body_result.type->kind == TYPE_STRING)) {
+                                type_free(ret_type);
+                                ret_type = type_clone(body_result.type);
+                            }
                         }
 
           ///// Coerce return value to declared return type
@@ -10768,16 +11152,6 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                  * higher-order consumer. */
                                 ret_value = codegen_box(ctx, ret_value,
                                     body_result.type ? body_result.type : ret_type);
-                            } else if (ret_type &&
-                                (ret_type->kind == TYPE_STRING ||
-                                 ret_type->kind == TYPE_PATH) &&
-                                LLVMGetTypeKind(LLVMTypeOf(ret_value)) ==
-                                    LLVMPointerTypeKind) {
-                                LLVMTypeRef ptr_t = LLVMPointerType(
-                                    LLVMInt8TypeInContext(ctx->context), 0);
-                                ret_value = emit_call_1(
-                                    ctx, get_rt_unbox_string(ctx), ptr_t,
-                                    ret_value, "ret_unbox_string");
                             }
                             if (LLVMTypeOf(ret_value) != ret_llvm_type)
                                 ret_value = emit_type_cast(ctx, ret_value,
@@ -11109,6 +11483,62 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     explicit_type = NULL;
                 Type *final_type = explicit_type ? explicit_type : inferred_type;
 
+                /* An unannotated top-level binding in the live editor image
+                 * is a Lisp value cell, not a permanently inferred Monad
+                 * scalar.  `setq` may replace it with a value of a different
+                 * representation later (Bool -> closure, list -> string,
+                 * and so on).  Keep the cell on the uniform RuntimeValue*
+                 * ABI, while local bindings and explicitly typed definitions
+                 * remain fully inferred and unboxed.  This is deliberately
+                 * representation-based rather than name-based: Glemax's `t`
+                 * and `f` aliases need no compiler special case. */
+                /* Keep the native lane native.  A live image still needs a
+                 * representation-neutral cell for values that can change
+                 * kind through Lisp `setq`, but an inferred scalar does not
+                 * become dynamic merely because it is top-level.  Integers,
+                 * floats, chars, and strings therefore remain their ordinary
+                 * LLVM values (and the REPL host bridge already knows how to
+                 * read/write those exact widths).  Unannotated
+                 * Lisp booleans remain dynamic because `setq` commonly uses
+                 * `f`/`nil` as an initial value before installing a timer,
+                 * procedure, or other object in the same cell.  Lists,
+                 * procedures, nil/unknown values, and host objects retain the
+                 * dynamic cell below.  This is the two-lane embedding
+                 * contract: raw code on the hot path, a checked dynamic
+                 * boundary only where Lisp representation can vary.
+                 */
+                bool inferred_native_scalar =
+                    inferred_type &&
+                    (type_is_integer(inferred_type) ||
+                     type_is_float(inferred_type) ||
+                     inferred_type->kind == TYPE_CHAR ||
+                     inferred_type->kind == TYPE_STRING);
+                bool live_value_cell =
+                    ctx->repl_host_globals && is_at_top_level(ctx) &&
+                    !explicit_type && !inferred_native_scalar;
+                bool live_host_object_cell =
+                    is_at_top_level(ctx) && !explicit_type &&
+                    value_expr->type == AST_LIST &&
+                    value_expr->list.count > 0 &&
+                    value_expr->list.items[0]->type == AST_SYMBOL &&
+                    (strcmp(value_expr->list.items[0]->symbol,
+                            "make-hash-table") == 0 ||
+                     strcmp(value_expr->list.items[0]->symbol,
+                            "make-sparse-keymap") == 0);
+                /* Scheme-facing list values need the same boxed cell as nil
+                 * and host objects.  A raw RuntimeList* stored in a REPL
+                 * global is later interpreted as a RuntimeValue* by the live
+                 * binding bridge, which silently turns the first list cells
+                 * into nil. */
+                bool live_list_cell =
+                    is_at_top_level(ctx) && !explicit_type &&
+                    value_expr->type == AST_LIST &&
+                    value_expr->list.count > 0 &&
+                    value_expr->list.items[0]->type == AST_SYMBOL &&
+                    strcmp(value_expr->list.items[0]->symbol, "list") == 0;
+                if (live_value_cell || live_host_object_cell || live_list_cell)
+                    final_type = type_unknown();
+
         ///// Array variables
 
                 if (final_type->kind == TYPE_ARR) {
@@ -11226,6 +11656,11 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
                 LLVMTypeRef  llvm_type    = type_to_llvm(ctx, final_type);
                 LLVMValueRef stored_value = value_result.value;
+                if (final_type->kind == TYPE_UNKNOWN &&
+                    value_result.type &&
+                    value_result.type->kind != TYPE_UNKNOWN)
+                    stored_value = codegen_box(ctx, stored_value,
+                                               value_result.type);
                 /* Coerce integer constant to match annotated integer type width */
                 if (final_type->kind == TYPE_U32 || final_type->kind == TYPE_I32) {
                     LLVMTypeRef target_t = type_to_llvm(ctx, final_type);
@@ -11311,6 +11746,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                      * context reflection as well as refinement checks. */
                     env_entry_set_source_ast(evar, ast_clone(value_expr), true);
                 }
+                if (live_value_cell || live_host_object_cell || live_list_cell)
+                    env_hm_register_type(ctx->env, var_name, type_unknown());
 
                 // Optional alias at items[4]
 if (ast->list.count >= 5) {
@@ -11413,10 +11850,11 @@ if (ast->list.count >= 5) {
                     REQUIRE_ARGS(1);
                     CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
                     LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context), i1 = LLVMInt1TypeInContext(ctx->context), ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-                    /* TYPE_COLL is an abstract union (List | Set | Arr), not
-                     * enough evidence to fold a concrete predicate.  Preserve
-                     * runtime tag dispatch for abstract collection values. */
+                    /* Quantified parameters and abstract collections do not
+                     * identify a concrete type. Preserve runtime tag dispatch
+                     * until specialization supplies that evidence. */
                     if (arg.type && arg.type->kind != TYPE_UNKNOWN &&
+                        arg.type->kind != TYPE_VAR &&
                         arg.type->kind != TYPE_COLL) {
                         bool m = false; int t = type_preds[_pi].tag, t2 = type_preds[_pi].tag2;
                         if (t == RT_INT) m = type_is_integer(arg.type) || type_is_bool(arg.type) || (t2 == RT_FLOAT && type_is_float(arg.type));
@@ -11464,13 +11902,19 @@ if (ast->list.count >= 5) {
                     return result;
                 }
 
-                /* Pointer-like value — do the actual null check */
+                /* Pointer-like values use one runtime predicate.  It accepts
+                 * both boxed lists and native typed-list parameters, so an
+                 * unannotated recursive helper still gets proper Scheme nil
+                 * semantics instead of treating the empty-list box as true. */
                 LLVMValueRef val = arg.value;
                 if (LLVMTypeOf(val) != ptr)
                     val = LLVMBuildBitCast(ctx->builder, val, ptr, "nil_cast");
-
-                result.value = LLVMBuildICmp(ctx->builder, LLVMIntEQ, val,
-                                             LLVMConstPointerNull(ptr), "is_nil");
+                LLVMValueRef nilish = emit_call_1(
+                    ctx, get_rt_value_is_nil_or_empty_list(ctx),
+                    LLVMInt32TypeInContext(ctx->context), val,
+                    "is_nil_or_empty");
+                result.value = LLVMBuildTrunc(ctx->builder, nilish, i1,
+                                              "is_nil");
                 result.type  = type_bool();
                 return result;
             }
@@ -11736,6 +12180,42 @@ if (ast->list.count >= 5) {
                 LLVMValueRef layout_val = NULL;
                 Type *layout_type = NULL;
 
+                /* `show` is also the language's text conversion in value
+                 * position.  String append is the first important consumer:
+                 * `"prefix" ++ (show score)` must produce a String, while a
+                 * top-level `show score` remains the printing form below. */
+                if (ctx->string_value_depth > 0) {
+                    CodegenResult value = codegen_expr(ctx, arg);
+                    LLVMTypeRef ptr =
+                        LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+                    if (value.type && type_is_integer(value.type)) {
+                        LLVMValueRef integer = value.value;
+                        LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+                        if (LLVMTypeOf(integer) != i64)
+                            integer = LLVMBuildSExtOrBitCast(
+                                ctx->builder, integer, i64, "show_int_ext");
+                        result.value = emit_call_1(
+                            ctx, get_rt_int_to_string(ctx), ptr, integer,
+                            "show_int_string");
+                        result.type = type_string();
+                        return result;
+                    }
+                    if (value.type && value.type->kind == TYPE_STRING) {
+                        result = value;
+                        return result;
+                    }
+                    if (value.type && value.type->kind == TYPE_CHAR) {
+                        LLVMValueRef codepoint = emit_type_cast(
+                            ctx, value.value,
+                            LLVMInt64TypeInContext(ctx->context));
+                        result.value = emit_call_1(
+                            ctx, get_rt_char_string(ctx), ptr, codepoint,
+                            "show_char_string");
+                        result.type = type_string();
+                        return result;
+                    }
+                }
+
                 // Variadic: (show "format _ string" val1 val2 ...)
                 if (ast->list.count > 2 && arg->type == AST_STRING) {
                     const char *fmt     = arg->string;
@@ -11951,6 +12431,18 @@ if (ast->list.count >= 5) {
             eval_as_expr_show:;
                 // Expression (not a symbol)
                 CodegenResult arg_result = codegen_expr(ctx, arg);
+
+                /* A typeclass implementation can retain a nominal recovery
+                 * type in its lowered environment even though HM has already
+                 * proved the call's concrete collection result.  Printing is
+                 * representation-sensitive, so prefer that call-site proof
+                 * when both representations are pointer-compatible. */
+                if (arg_result.type &&
+                    arg_result.type->kind == TYPE_LAYOUT &&
+                    arg->inferred_type &&
+                    arg->inferred_type->kind == TYPE_COLL) {
+                    arg_result.type = arg->inferred_type;
+                }
 
                 // Arrays from expressions like [1 2 3] or ~[1 2 3]
                 if (arg_result.type && arg_result.type->kind == TYPE_ARR) {
@@ -12563,7 +13055,6 @@ if (ast->list.count >= 5) {
                 REQUIRE_MIN_ARGS(1);
                 LLVMValueRef printf_fn = get_or_declare_printf(ctx);
                 LLVMTypeRef  ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-                LLVMTypeRef  i64_t = LLVMInt64TypeInContext(ctx->context);
 
                 /* Evaluate the message argument */
                 CodegenResult msg_r = codegen_expr(ctx, ast->list.items[1]);
@@ -13253,8 +13744,8 @@ if (ast->list.count >= 5) {
                 LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 CodegenResult lr = codegen_expr(ctx, ast->list.items[1]);
                 LLVMValueRef raw = emit_call_1(ctx, get_rt_unbox_list(ctx), ptr_t, codegen_box(ctx, lr.value, lr.type), "cdr_l");
-                result.value = emit_call_1(ctx, get_rt_value_list(ctx), ptr_t, emit_call_1(ctx, get_rt_list_cdr(ctx), ptr_t, raw, "cdr_raw"), "cdr");
-                result.type = type_list(NULL, 0); return result;
+                result.value = emit_call_1(ctx, get_rt_list_cdr_value(ctx), ptr_t, raw, "cdr_value");
+                result.type = type_unknown(); return result;
             }
 
             if (strcmp(head->symbol, "rt_coll_wrap") == 0) {
@@ -13455,8 +13946,10 @@ if (ast->list.count >= 5) {
 
                 LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+                ctx->string_value_depth++;
                 CodegenResult left_r = codegen_expr(ctx, ast->list.items[1]);
                 CodegenResult right_r = codegen_expr(ctx, ast->list.items[2]);
+                ctx->string_value_depth--;
 
                 /* Core-owned String is semantically [Char], so HM may expose
                  * TYPE_COLL here. Literal syntax still proves the compact C
@@ -13735,8 +14228,23 @@ if (ast->list.count >= 5) {
                 LLVMValueRef  fn      = get_rt_make_list(ctx);
                 LLVMTypeRef   ft_args[] = {i64, ptr};
                 LLVMTypeRef   ft      = LLVMFunctionType(ptr, ft_args, 2, 0);
-                LLVMValueRef  args[]  = {n_r.value, fill};
-                result.value = LLVMBuildCall2(ctx->builder, ft, fn, args, 2, "make_list");
+                /* Untyped parameters are carried as opaque RuntimeValue*
+                 * pointers.  The list runtime consumes an unboxed length;
+                 * normalize both typed integers and dynamic values at this
+                 * boundary instead of emitting an invalid pointer-to-i64
+                 * call. */
+                LLVMValueRef  length = emit_type_cast(ctx, n_r.value, i64);
+                LLVMValueRef  args[]  = {length, fill};
+                LLVMValueRef raw = LLVMBuildCall2(ctx->builder, ft, fn, args, 2,
+                                                  "make_list");
+                /* rt_make_list returns the raw list container.  Values
+                 * crossing the language boundary must carry RT_LIST so
+                 * generic consumers such as write/list predicates can
+                 * unbox them safely. */
+                LLVMValueRef box_fn = get_rt_value_list(ctx);
+                LLVMTypeRef box_ft = LLVMFunctionType(ptr, &ptr, 1, 0);
+                result.value = LLVMBuildCall2(ctx->builder, box_ft, box_fn,
+                                              &raw, 1, "boxed_make_list");
                 result.type  = type_list(NULL, 0);
                 return result;
             }
@@ -13777,6 +14285,9 @@ if (ast->list.count >= 5) {
 
                 CodegenResult val_r = codegen_expr(ctx, ast->list.items[2]);
                 LLVMValueRef stored = val_r.value;
+                if (target_type && target_type->kind == TYPE_UNKNOWN &&
+                    val_r.type && val_r.type->kind != TYPE_UNKNOWN)
+                    stored = codegen_box(ctx, stored, val_r.type);
                 if (ast->list.items[1]->type == AST_LIST &&
                     target_type && target_type->kind == TYPE_LAYOUT &&
                     LLVMGetTypeKind(LLVMTypeOf(stored)) == LLVMPointerTypeKind) {
@@ -13939,27 +14450,36 @@ if (ast->list.count >= 5) {
             bool is_and = strcmp(head->symbol, "and") == 0, is_or = strcmp(head->symbol, "or") == 0;
             if (is_and || is_or) {
                 REQUIRE_MIN_ARGS(2);
-                LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-                LLVMValueRef acc = NULL;
+                LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+                LLVMBasicBlockRef start_block = LLVMGetInsertBlock(ctx->builder);
+                LLVMValueRef func = LLVMGetBasicBlockParent(start_block);
+                LLVMBasicBlockRef done_block = LLVMAppendBasicBlockInContext(
+                    ctx->context, func, is_and ? "and_done" : "or_done");
+                LLVMPositionBuilderAtEnd(ctx->builder, done_block);
+                LLVMValueRef value = LLVMBuildPhi(
+                    ctx->builder, i1, is_and ? "and_result" : "or_result");
+                LLVMPositionBuilderAtEnd(ctx->builder, start_block);
                 for (size_t i = 1; i < ast->list.count; i++) {
                     CodegenResult next = codegen_expr(ctx, ast->list.items[i]);
-                    LLVMValueRef cond;
-                    if (next.type && next.type->kind == TYPE_BOOL) cond = next.value;
-                    else if (type_is_float(next.type)) cond = LLVMBuildFCmp(ctx->builder, LLVMRealONE, next.value, LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0), "cond_f");
-                    else if (LLVMGetTypeKind(LLVMTypeOf(next.value)) == LLVMPointerTypeKind &&
-                             next.type && next.type->kind == TYPE_UNKNOWN) {
-                        LLVMValueRef unboxed = LLVMBuildCall2(ctx->builder,
-                            LLVMFunctionType(LLVMInt64TypeInContext(ctx->context), &ptr, 1, 0),
-                            get_rt_unbox_int(ctx), &next.value, 1, "cond_unbox_int");
-                        cond = LLVMBuildICmp(ctx->builder, LLVMIntNE, unboxed,
-                                             LLVMConstInt(LLVMInt64TypeInContext(ctx->context), 0, 0),
-                                             "cond_boxed");
-                    } else if (next.type && (next.type->kind == TYPE_SET || next.type->kind == TYPE_MAP || next.type->kind == TYPE_LIST))
-                        cond = LLVMBuildICmp(ctx->builder, LLVMIntNE, next.value, LLVMConstNull(ptr), "cond_p");
-                    else cond = LLVMBuildICmp(ctx->builder, LLVMIntNE, next.value, LLVMConstInt(LLVMTypeOf(next.value), 0, 0), "cond_i");
-                    acc = (i == 1) ? cond : (is_and ? LLVMBuildAnd(ctx->builder, acc, cond, "and") : LLVMBuildOr(ctx->builder, acc, cond, "or"));
+                    LLVMValueRef cond = codegen_truthy_value(
+                        ctx, next, is_and ? "and_cond" : "or_cond");
+                    LLVMBasicBlockRef evaluated_block = LLVMGetInsertBlock(ctx->builder);
+                    if (i + 1 == ast->list.count) {
+                        LLVMBuildBr(ctx->builder, done_block);
+                        LLVMAddIncoming(value, &cond, &evaluated_block, 1);
+                    } else {
+                        LLVMBasicBlockRef next_block = LLVMAppendBasicBlockInContext(
+                            ctx->context, func, is_and ? "and_next" : "or_next");
+                        LLVMBuildCondBr(ctx->builder, cond,
+                            is_and ? next_block : done_block,
+                            is_and ? done_block : next_block);
+                        LLVMValueRef decided = LLVMConstInt(i1, is_or, 0);
+                        LLVMAddIncoming(value, &decided, &evaluated_block, 1);
+                        LLVMPositionBuilderAtEnd(ctx->builder, next_block);
+                    }
                 }
-                result.value = acc; result.type = type_bool(); return result;
+                LLVMPositionBuilderAtEnd(ctx->builder, done_block);
+                result.value = value; result.type = type_bool(); return result;
             }
 
             if (strcmp(head->symbol, "begin") == 0) {
@@ -13993,36 +14513,15 @@ if (ast->list.count >= 5) {
                 size_t cond_idx = 1;
                 size_t then_idx = infix_subtype_cond ? 4 : 2;
                 size_t else_idx = infix_subtype_cond ? 5 : 3;
-
-                LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+                LLVMTypeRef ptr = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
 
                 /* Condition */
                 CodegenResult cond_result = infix_subtype_cond
                     ? codegen_subtype_predicate(ctx, ast->list.items[1], ast->list.items[3])
                     : codegen_expr(ctx, ast->list.items[cond_idx]);
-                LLVMValueRef cond_val;
-                if (type_is_float(cond_result.type)) {
-                    LLVMTypeRef float_t = LLVMTypeOf(cond_result.value);
-                    cond_val = LLVMBuildFCmp(ctx->builder, LLVMRealONE,
-                                             cond_result.value,
-                                             LLVMConstReal(float_t, 0.0),
-                                             "ifcond");
-                } else {
-                    LLVMValueRef cond_v = cond_result.value;
-                    LLVMTypeRef  cond_t = LLVMTypeOf(cond_v);
-                    if (LLVMGetTypeKind(cond_t) == LLVMPointerTypeKind) {
-                        /* Boxed bool from closure call — unbox to i64 then compare */
-                        LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
-                        LLVMTypeRef uft   = LLVMFunctionType(i64_t, &cond_t, 1, 0);
-                        cond_v = LLVMBuildCall2(ctx->builder, uft,
-                                     get_rt_unbox_int(ctx), &cond_v, 1, "cond_unbox");
-                        cond_t = i64_t;
-                    }
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE,
-                                             cond_v,
-                                             LLVMConstInt(cond_t, 0, 0),
-                                             "ifcond");
-                }
+                LLVMValueRef cond_val = codegen_truthy_value(
+                    ctx, cond_result, "ifcond");
 
                 LLVMValueRef      func     = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
                 LLVMBasicBlockRef then_bb  = LLVMAppendBasicBlockInContext(ctx->context, func, "then");
@@ -14248,19 +14747,9 @@ if (ast->list.count >= 5) {
                                   parser_get_filename(), ast->line, ast->column);
                 }
                 CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
-                LLVMTypeRef  i1  = LLVMInt1TypeInContext(ctx->context);
-                LLVMValueRef val = arg.value;
-                if (arg.type && arg.type->kind == TYPE_BOOL) {
-                    result.value = LLVMBuildNot(ctx->builder, val, "not");
-                } else if (arg.type && type_is_float(arg.type)) {
-                    LLVMValueRef zero = LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0);
-                    LLVMValueRef cmp  = LLVMBuildFCmp(ctx->builder, LLVMRealOEQ, val, zero, "not_f");
-                    result.value = cmp;
-                } else {
-                    LLVMValueRef zero = LLVMConstInt(LLVMTypeOf(val), 0, 0);
-                    LLVMValueRef cmp  = LLVMBuildICmp(ctx->builder, LLVMIntEQ, val, zero, "not_i");
-                    result.value = cmp;
-                }
+                LLVMValueRef truth = codegen_truthy_value(
+                    ctx, arg, "not_truthy");
+                result.value = LLVMBuildNot(ctx->builder, truth, "not");
                 result.type = type_bool();
                 return result;
             }
@@ -14662,33 +15151,8 @@ if (ast->list.count >= 5) {
                 }
                 LLVMValueRef func = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
                 CodegenResult cond_r = codegen_expr(ctx, ast->list.items[1]);
-                LLVMValueRef cond_val = cond_r.value;
-                LLVMTypeRef i1_t = LLVMInt1TypeInContext(ctx->context);
-                LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
-                LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-
-                if (type_is_float(cond_r.type)) {
-                    cond_val = LLVMBuildFCmp(ctx->builder, LLVMRealONE,
-                                             cond_val,
-                                             LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0),
-                                             "when_cond_f");
-                } else if (LLVMTypeOf(cond_val) == ptr_t) {
-                    LLVMValueRef unboxed = LLVMBuildCall2(ctx->builder,
-                                                          LLVMFunctionType(i64_t, &ptr_t, 1, 0),
-                                                          get_rt_unbox_int(ctx),
-                                                          &cond_val,
-                                                          1,
-                                                          "when_cond_unbox");
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE,
-                                             unboxed,
-                                             LLVMConstInt(i64_t, 0, 0),
-                                             "when_cond_i");
-                } else if (LLVMTypeOf(cond_val) != i1_t) {
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE,
-                                             cond_val,
-                                             LLVMConstInt(LLVMTypeOf(cond_val), 0, 0),
-                                             "when_cond_i");
-                }
+                LLVMValueRef cond_val = codegen_truthy_value(
+                    ctx, cond_r, "when_cond");
 
                 LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "when_then");
                 LLVMBasicBlockRef exit_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "when_exit");
@@ -14705,7 +15169,15 @@ if (ast->list.count >= 5) {
                     LLVMBuildBr(ctx->builder, exit_bb);
 
                 LLVMPositionBuilderAtEnd(ctx->builder, exit_bb);
-                result.value = codegen_current_fn_zero_value(ctx);
+                /* `when` is an effect-like form: when the condition is false
+                 * it still produces Scheme's ordinary nil value.  Returning
+                 * an absent LLVMValueRef here makes any enclosing expression
+                 * (for example `(display (when ...))`) dereference NULL while
+                 * boxing the result. */
+                LLVMTypeRef when_ptr = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+                result.value = emit_call_0(
+                    ctx, get_rt_value_nil(ctx), when_ptr, "when_nil");
                 result.type  = type_unknown();
                 return result;
             }
@@ -14717,33 +15189,10 @@ if (ast->list.count >= 5) {
                 }
                 /* (unless cond body...) = (if (not cond) body...) */
                 CodegenResult cond_r = codegen_expr(ctx, ast->list.items[1]);
-                LLVMValueRef cond_val = cond_r.value;
-                LLVMTypeRef i1_t = LLVMInt1TypeInContext(ctx->context);
-                LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
-                LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-
-                if (type_is_float(cond_r.type)) {
-                    cond_val = LLVMBuildFCmp(ctx->builder, LLVMRealOEQ, cond_val,
-                                             LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0),
-                                             "unless_cond");
-                } else if (LLVMTypeOf(cond_val) == ptr_t) {
-                    LLVMValueRef unboxed = LLVMBuildCall2(ctx->builder,
-                                                          LLVMFunctionType(i64_t, &ptr_t, 1, 0),
-                                                          get_rt_unbox_int(ctx),
-                                                          &cond_val,
-                                                          1,
-                                                          "unless_cond_unbox");
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntEQ,
-                                             unboxed,
-                                             LLVMConstInt(i64_t, 0, 0),
-                                             "unless_cond");
-                } else if (LLVMTypeOf(cond_val) == i1_t) {
-                    cond_val = LLVMBuildNot(ctx->builder, cond_val, "unless_not");
-                } else {
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntEQ, cond_val,
-                                             LLVMConstInt(LLVMTypeOf(cond_val), 0, 0),
-                                             "unless_cond");
-                }
+                LLVMValueRef cond_val = LLVMBuildNot(
+                    ctx->builder,
+                    codegen_truthy_value(ctx, cond_r, "unless_cond"),
+                    "unless_not");
                 LLVMValueRef func     = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
                 LLVMBasicBlockRef then_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "unless_then");
                 LLVMBasicBlockRef exit_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "unless_exit");
@@ -14758,7 +15207,12 @@ if (ast->list.count >= 5) {
                 if (!LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(ctx->builder)))
                     LLVMBuildBr(ctx->builder, exit_bb);
                 LLVMPositionBuilderAtEnd(ctx->builder, exit_bb);
-                result.value = codegen_current_fn_zero_value(ctx);
+                /* See the corresponding `when` branch above.  `unless` must
+                 * remain a normal Scheme expression, not an absent IR value. */
+                LLVMTypeRef unless_ptr = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+                result.value = emit_call_0(
+                    ctx, get_rt_value_nil(ctx), unless_ptr, "unless_nil");
                 result.type  = type_unknown();
                 return result;
             }
@@ -14787,34 +15241,10 @@ if (ast->list.count >= 5) {
 
                 /* Condition */
                 LLVMPositionBuilderAtEnd(ctx->builder, cond_bb);
+                emit_live_checkpoint(ctx);
                 CodegenResult cond_r = codegen_expr(ctx, ast->list.items[1]);
-                LLVMValueRef cond_val = cond_r.value;
-                LLVMTypeRef i1_t = LLVMInt1TypeInContext(ctx->context);
-                LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
-                LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-
-                if (type_is_float(cond_r.type)) {
-                    cond_val = LLVMBuildFCmp(ctx->builder, LLVMRealONE,
-                                             cond_val,
-                                             LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0),
-                                             "while_cond_f");
-                } else if (LLVMTypeOf(cond_val) == ptr_t) {
-                    LLVMValueRef unboxed = LLVMBuildCall2(ctx->builder,
-                                                          LLVMFunctionType(i64_t, &ptr_t, 1, 0),
-                                                          get_rt_unbox_int(ctx),
-                                                          &cond_val,
-                                                          1,
-                                                          "while_cond_unbox");
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE,
-                                             unboxed,
-                                             LLVMConstInt(i64_t, 0, 0),
-                                             "while_cond_i");
-                } else if (LLVMTypeOf(cond_val) != i1_t) {
-                    cond_val = LLVMBuildICmp(ctx->builder, LLVMIntNE,
-                                             cond_val,
-                                             LLVMConstInt(LLVMTypeOf(cond_val), 0, 0),
-                                             "while_cond_i");
-                }
+                LLVMValueRef cond_val = codegen_truthy_value(
+                    ctx, cond_r, "while_cond");
 
                 LLVMBuildCondBr(ctx->builder, cond_val, body_bb, exit_bb);
 
@@ -14985,6 +15415,7 @@ if (ast->list.count >= 5) {
 
                 // Condition
                 LLVMPositionBuilderAtEnd(ctx->builder, cond_bb);
+                emit_live_checkpoint(ctx);
                 LLVMValueRef i_val    = LLVMBuildLoad2(ctx->builder, i64, i_ptr, var_name);
                 LLVMValueRef cond_val = negative_step
                     ? LLVMBuildICmp(ctx->builder, LLVMIntSGT, i_val, end_val, "for_cond")
@@ -15998,7 +16429,6 @@ if (ast->list.count >= 5) {
                     } else {
                         /* Typed ABI */
                         LLVMTypeRef  typed_ft       = LLVMGlobalGetValueType(fn);
-                        LLVMTypeRef  actual_ret     = LLVMGetReturnType(typed_ft);
                         LLVMTypeRef *actual_params  = malloc(sizeof(LLVMTypeRef) * 2);
                         LLVMGetParamTypes(typed_ft, actual_params);
 
@@ -16011,7 +16441,15 @@ if (ast->list.count >= 5) {
                         call_r = LLVMBuildCall2(ctx->builder, typed_ft,
                                                 fn, typed_args, 2, "tc_call");
                         /* Unbox ptr result → i64 → i1 */
-                        if (LLVMGetTypeKind(actual_ret) == LLVMPointerTypeKind) {
+                        /* In opaque-pointer LLVM builds the function type
+                         * recovered from a declaration can lose the return
+                         * pointerness when it crosses a copied typeclass
+                         * registry.  The call's value type is authoritative:
+                         * every boxed Monad value, including Bool returned by
+                         * Eq Char, must be unboxed before it enters a Bool
+                         * expression such as `or`. */
+                        if (LLVMGetTypeKind(LLVMTypeOf(call_r)) ==
+                            LLVMPointerTypeKind) {
                             LLVMTypeRef  uft     = LLVMFunctionType(i64_t, &ptr_t, 1, 0);
                             LLVMValueRef unboxed = LLVMBuildCall2(ctx->builder, uft,
                                                       get_rt_unbox_int(ctx), &call_r, 1, "tc_unbox");
@@ -16079,8 +16517,30 @@ if (ast->list.count >= 5) {
                 lhs_is_ptr_type = lhs_is_ptr_type || lhs_abi_boxed;
                 rhs_is_ptr_type = rhs_is_ptr_type || rhs_abi_boxed;
 
-                /* Collections (set, map, list, ratio): only = and != are defined */
-                if (lhs_is_ptr_type || rhs_is_ptr_type) {
+                /* Collections (set, map, list, ratio): only = and != are
+                 * defined.  An erased numeric value is different: when one
+                 * side is a known Float/Int and the other is a live-image
+                 * RuntimeValue*, preserve the known numeric lane instead of
+                 * routing the comparison through pointer/collection logic. */
+                bool erased_numeric_pair =
+                    lhs.type && rhs.type &&
+                    (((type_is_float(lhs.type) || type_is_integer(lhs.type)) &&
+                      rhs.type->kind == TYPE_UNKNOWN) ||
+                     ((type_is_float(rhs.type) || type_is_integer(rhs.type)) &&
+                      lhs.type->kind == TYPE_UNKNOWN));
+                /* In the live Lisp lane both operands may be erased.  An
+                 * ordering operator must still take the numeric path (which
+                 * unboxes RuntimeValue values); routing it through the
+                 * equality helper silently turned (< a b) into (= a b). */
+                bool dynamic_ordering =
+                    strcmp(op, "=") != 0 && strcmp(op, "!=") != 0 &&
+                    lhs.type && rhs.type &&
+                    (lhs.type->kind == TYPE_UNKNOWN ||
+                     lhs.type->kind == TYPE_VAR ||
+                     rhs.type->kind == TYPE_UNKNOWN ||
+                     rhs.type->kind == TYPE_VAR);
+                if ((lhs_is_ptr_type || rhs_is_ptr_type) &&
+                    !(erased_numeric_pair || dynamic_ordering)) {
                     if (strcmp(op, "=") != 0 && strcmp(op, "!=") != 0) {
                         /* Unbox both sides as integers for ordering comparisons */
                         LLVMTypeRef ptr_ub = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
@@ -16169,18 +16629,34 @@ if (ast->list.count >= 5) {
                 if (lhs.type && (lhs.type->kind == TYPE_UNKNOWN ||
                                  lhs.type->kind == TYPE_LIST    ||
                                  lhs.type->kind == TYPE_COLL)) {
-                    LLVMTypeRef uft = LLVMFunctionType(i64_t, &ptr_t2, 1, 0);
-                    lv = LLVMBuildCall2(ctx->builder, uft,
-                             get_rt_unbox_int(ctx), &lv, 1, "unbox_lhs");
-                    lhs.type = type_int();
+                    if (type_is_float(rhs.type)) {
+                        LLVMTypeRef dbl = LLVMDoubleTypeInContext(ctx->context);
+                        LLVMTypeRef uft = LLVMFunctionType(dbl, &ptr_t2, 1, 0);
+                        lv = LLVMBuildCall2(ctx->builder, uft,
+                                 get_rt_unbox_float(ctx), &lv, 1, "unbox_lhs_float");
+                        lhs.type = type_float();
+                    } else {
+                        LLVMTypeRef uft = LLVMFunctionType(i64_t, &ptr_t2, 1, 0);
+                        lv = LLVMBuildCall2(ctx->builder, uft,
+                                 get_rt_unbox_int(ctx), &lv, 1, "unbox_lhs");
+                        lhs.type = type_int();
+                    }
                 }
                 if (rhs.type && (rhs.type->kind == TYPE_UNKNOWN ||
                                  rhs.type->kind == TYPE_LIST    ||
                                  rhs.type->kind == TYPE_COLL)) {
-                    LLVMTypeRef uft = LLVMFunctionType(i64_t, &ptr_t2, 1, 0);
-                    rv = LLVMBuildCall2(ctx->builder, uft,
-                             get_rt_unbox_int(ctx), &rv, 1, "unbox_rhs");
-                    rhs.type = type_int();
+                    if (type_is_float(lhs.type)) {
+                        LLVMTypeRef dbl = LLVMDoubleTypeInContext(ctx->context);
+                        LLVMTypeRef uft = LLVMFunctionType(dbl, &ptr_t2, 1, 0);
+                        rv = LLVMBuildCall2(ctx->builder, uft,
+                                 get_rt_unbox_float(ctx), &rv, 1, "unbox_rhs_float");
+                        rhs.type = type_float();
+                    } else {
+                        LLVMTypeRef uft = LLVMFunctionType(i64_t, &ptr_t2, 1, 0);
+                        rv = LLVMBuildCall2(ctx->builder, uft,
+                                 get_rt_unbox_int(ctx), &rv, 1, "unbox_rhs");
+                        rhs.type = type_int();
+                    }
                 }
 
                 bool use_float = type_is_float(lhs.type) || type_is_float(rhs.type);
@@ -16662,10 +17138,118 @@ if (ast->list.count >= 5) {
                         else if (strcmp(op, "*") == 0) result_value = LLVMBuildFMul(ctx->builder, lhs_val, rhs_val, "multmp");
                         else if (strcmp(op, "/") == 0) result_value = LLVMBuildFDiv(ctx->builder, lhs_val, rhs_val, "divtmp");
                     } else {
-                        if      (strcmp(op, "+") == 0) result_value = LLVMBuildAdd (ctx->builder, lhs_val, rhs_val, "addtmp");
-                        else if (strcmp(op, "-") == 0) result_value = LLVMBuildSub (ctx->builder, lhs_val, rhs_val, "subtmp");
-                        else if (strcmp(op, "*") == 0) result_value = LLVMBuildMul (ctx->builder, lhs_val, rhs_val, "multmp");
-                        else if (strcmp(op, "/") == 0) result_value = LLVMBuildSDiv(ctx->builder, lhs_val, rhs_val, "divtmp");
+                        bool same_bounded_integer = type_is_integer(result_type) &&
+                            type_is_integer(rhs.type) &&
+                            result_type->kind == rhs.type->kind &&
+                            result_type->kind != TYPE_INT &&
+                            result_type->integer_overflow == rhs.type->integer_overflow;
+                        int policy = same_bounded_integer
+                            ? result_type->integer_overflow
+                            : INTEGER_OVERFLOW_WRAP;
+                        bool is_unsigned = type_is_unsigned(result_type);
+
+                        if (same_bounded_integer &&
+                            policy != INTEGER_OVERFLOW_WRAP &&
+                            strcmp(op, "/") != 0) {
+                            LLVMTypeRef value_t = LLVMTypeOf(lhs_val);
+                            unsigned bits = LLVMGetIntTypeWidth(value_t);
+                            const char *stem = strcmp(op, "+") == 0 ? "add" :
+                                               strcmp(op, "-") == 0 ? "sub" : "mul";
+                            char intrinsic[96];
+                            snprintf(intrinsic, sizeof(intrinsic),
+                                     "llvm.%c%s.with.overflow.i%u",
+                                     is_unsigned ? 'u' : 's', stem, bits);
+                            LLVMTypeRef fields[] = {
+                                value_t,
+                                LLVMInt1TypeInContext(ctx->context)
+                            };
+                            LLVMTypeRef pair_t = LLVMStructTypeInContext(
+                                ctx->context, fields, 2, 0);
+                            LLVMTypeRef params[] = { value_t, value_t };
+                            LLVMTypeRef intrinsic_t = LLVMFunctionType(
+                                pair_t, params, 2, 0);
+                            LLVMValueRef intrinsic_fn = LLVMGetNamedFunction(
+                                ctx->module, intrinsic);
+                            if (!intrinsic_fn)
+                                intrinsic_fn = LLVMAddFunction(ctx->module,
+                                                               intrinsic,
+                                                               intrinsic_t);
+                            LLVMValueRef operands[] = { lhs_val, rhs_val };
+                            LLVMValueRef pair = LLVMBuildCall2(
+                                ctx->builder, intrinsic_t, intrinsic_fn,
+                                operands, 2, "integer_checked_op");
+                            LLVMValueRef narrowed = LLVMBuildExtractValue(
+                                ctx->builder, pair, 0, "integer_result");
+                            LLVMValueRef overflowed = LLVMBuildExtractValue(
+                                ctx->builder, pair, 1, "integer_overflowed");
+
+                            if (policy == INTEGER_OVERFLOW_SATURATE) {
+                                LLVMValueRef all_ones = LLVMConstAllOnes(value_t);
+                                LLVMValueRef zero = LLVMConstNull(value_t);
+                                LLVMValueRef saturation;
+                                if (is_unsigned) {
+                                    saturation = strcmp(op, "-") == 0
+                                        ? zero : all_ones;
+                                } else {
+                                    char min_bits[130];
+                                    char max_bits[130];
+                                    min_bits[0] = '1';
+                                    max_bits[0] = '0';
+                                    for (unsigned bi = 1; bi < bits; bi++) {
+                                        min_bits[bi] = '0';
+                                        max_bits[bi] = '1';
+                                    }
+                                    min_bits[bits] = '\0';
+                                    max_bits[bits] = '\0';
+                                    LLVMValueRef min = LLVMConstIntOfStringAndSize(
+                                        value_t, min_bits, bits, 2);
+                                    LLVMValueRef max = LLVMConstIntOfStringAndSize(
+                                        value_t, max_bits, bits, 2);
+                                    LLVMValueRef lhs_negative = LLVMBuildICmp(
+                                        ctx->builder, LLVMIntSLT, lhs_val, zero,
+                                        "integer_lhs_negative");
+                                    LLVMValueRef negative_result = lhs_negative;
+                                    if (strcmp(op, "*") == 0) {
+                                        LLVMValueRef rhs_negative = LLVMBuildICmp(
+                                            ctx->builder, LLVMIntSLT, rhs_val,
+                                            zero, "integer_rhs_negative");
+                                        negative_result = LLVMBuildXor(
+                                            ctx->builder, lhs_negative,
+                                            rhs_negative,
+                                            "integer_result_negative");
+                                    }
+                                    saturation = LLVMBuildSelect(
+                                        ctx->builder, negative_result,
+                                        min, max, "integer_saturation_bound");
+                                }
+                                result_value = LLVMBuildSelect(
+                                    ctx->builder, overflowed, saturation,
+                                    narrowed, "integer_saturated_result");
+                            } else {
+                                LLVMValueRef fn = LLVMGetBasicBlockParent(
+                                    LLVMGetInsertBlock(ctx->builder));
+                                LLVMBasicBlockRef error_bb =
+                                    LLVMAppendBasicBlockInContext(ctx->context,
+                                        fn, "integer_arithmetic_overflow");
+                                LLVMBasicBlockRef ok_bb =
+                                    LLVMAppendBasicBlockInContext(ctx->context,
+                                        fn, "integer_arithmetic_in_range");
+                                LLVMBuildCondBr(ctx->builder, overflowed,
+                                                error_bb, ok_bb);
+                                LLVMPositionBuilderAtEnd(ctx->builder, error_bb);
+                                emit_runtime_error(ctx, ast,
+                                                   "integer arithmetic overflow");
+                                LLVMPositionBuilderAtEnd(ctx->builder, ok_bb);
+                                result_value = narrowed;
+                            }
+                        } else {
+                            if      (strcmp(op, "+") == 0) result_value = LLVMBuildAdd(ctx->builder, lhs_val, rhs_val, "addtmp");
+                            else if (strcmp(op, "-") == 0) result_value = LLVMBuildSub(ctx->builder, lhs_val, rhs_val, "subtmp");
+                            else if (strcmp(op, "*") == 0) result_value = LLVMBuildMul(ctx->builder, lhs_val, rhs_val, "multmp");
+                            else if (strcmp(op, "/") == 0) result_value = is_unsigned
+                                ? LLVMBuildUDiv(ctx->builder, lhs_val, rhs_val, "udivtmp")
+                                : LLVMBuildSDiv(ctx->builder, lhs_val, rhs_val, "sdivtmp");
+                        }
                     }
 
                     result_type = new_result_type;
@@ -16690,11 +17274,15 @@ if (ast->list.count >= 5) {
                         ctx->module_ctx ? ctx->module_ctx->import_count : 0);
             }
 
+
             EnvEntry *entry = resolve_symbol_with_modules(ctx, head->symbol, head);
             Type *language_cast_type = NULL;
             bool language_cast = ast->list.count == 2 &&
                 codegen_is_cast_target_name(head->symbol,
                                             &language_cast_type);
+
+            char *type_method_call_name =
+                codegen_type_method_call_name(ctx, ast, head->symbol);
 
             if (codegen_import_debug_enabled()) {
                 fprintf(stderr,
@@ -16705,10 +17293,7 @@ if (ast->list.count >= 5) {
                         (entry && entry->type) ? (int)entry->type->kind : -1);
             }
 
-            if (!entry) {
-                char *type_method_call_name =
-                    codegen_type_method_call_name(ctx, ast, head->symbol);
-
+            if (type_method_call_name) {
                 if (codegen_import_debug_enabled()) {
                     fprintf(stderr,
                             "[import-debug] call-site type-method head=%s resolved=%s\n",
@@ -16716,22 +17301,24 @@ if (ast->list.count >= 5) {
                             type_method_call_name ? type_method_call_name : "(null)");
                 }
 
-                if (type_method_call_name) {
-                    EnvEntry *method_entry =
-                        env_lookup(ctx->env, type_method_call_name);
+                EnvEntry *method_entry =
+                    env_lookup(ctx->env, type_method_call_name);
 
-                    if (method_entry) {
-                        entry = method_entry;
-                        free(type_method_call_name);
-                    } else {
-                        CodegenResult method_result =
-                            codegen_forward_declared_call(ctx, ast,
-                                                          type_method_call_name);
-                        free(type_method_call_name);
-                        return method_result;
-                    }
+                if (method_entry) {
+                    /* A concrete receiver is more informative than the
+                     * unqualified generic compatibility binding. */
+                    entry = method_entry;
+                    free(type_method_call_name);
+                    type_method_call_name = NULL;
+                } else if (!entry) {
+                    CodegenResult method_result =
+                        codegen_forward_declared_call(ctx, ast,
+                                                      type_method_call_name);
+                    free(type_method_call_name);
+                    return method_result;
                 }
             }
+            free(type_method_call_name);
 
             if (!entry) {
                 char *imported_call_name =
@@ -16790,7 +17377,7 @@ if (ast->list.count >= 5) {
                 if (!type_name) {
                     const char *inferred_result_type =
                         tc_instance_type_name_from_type(ast->inferred_type);
-                    if (inferred_result_type &&
+                if (inferred_result_type &&
                         tc_find_instance(ctx->tc_registry, cls,
                                          inferred_result_type))
                         type_name = inferred_result_type;
@@ -17738,7 +18325,6 @@ if (ast->list.count >= 5) {
                 }
                 /* Non-nullary — build param types from field_types stored at ctor time.
                  * The constructor function takes Float/Int/etc and returns ptr.        */
-                LLVMTypeRef  ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 /* Re-declare constructor in current module if needed */
                 const char *fname = entry->llvm_name && entry->llvm_name[0]
                     ? entry->llvm_name : LLVMGetValueName(entry->func_ref);
@@ -17816,26 +18402,28 @@ if (ast->list.count >= 5) {
 
       /// Function call
 
-            if (!entry) {
-                char *type_method_call_name =
-                    codegen_type_method_call_name(ctx, ast, head->symbol);
+            char *type_method_call_name_2 =
+                codegen_type_method_call_name(ctx, ast, head->symbol);
 
-                if (type_method_call_name) {
-                    EnvEntry *method_entry =
-                        env_lookup(ctx->env, type_method_call_name);
+            if (type_method_call_name_2) {
+                EnvEntry *method_entry =
+                    env_lookup(ctx->env, type_method_call_name_2);
 
-                    if (method_entry) {
-                        entry = method_entry;
-                        free(type_method_call_name);
-                    } else {
-                        CodegenResult method_result =
-                            codegen_forward_declared_call(ctx, ast,
-                                                          type_method_call_name);
-                        free(type_method_call_name);
-                        return method_result;
-                    }
+                if (method_entry) {
+                    /* Keep the same receiver-directed precedence as the
+                     * ordinary call path above. */
+                    entry = method_entry;
+                    free(type_method_call_name_2);
+                    type_method_call_name_2 = NULL;
+                } else if (!entry) {
+                    CodegenResult method_result =
+                        codegen_forward_declared_call(ctx, ast,
+                                                      type_method_call_name_2);
+                    free(type_method_call_name_2);
+                    return method_result;
                 }
             }
+            free(type_method_call_name_2);
 
             if (!entry && !tc_is_method(ctx->tc_registry, head->symbol)) {
                 char *imported_call_name =
@@ -17928,7 +18516,7 @@ if (ast->list.count >= 5) {
                             for (int _mi = 0; _mi < inst->method_count; _mi++) {
                                 if (strcmp(inst->method_names[_mi], op) == 0) {
                                     const char *impl_name                = NULL;
-                                    char        constructed_name[256];
+                                    char        constructed_name[1024];
                                     snprintf(constructed_name, sizeof(constructed_name),
                                              "__impl_%s_%s_%s", cls, type_name, op);
                                     if (inst->method_symbols[_mi]) {
@@ -18001,15 +18589,99 @@ if (ast->list.count >= 5) {
                 }
 
                 // Find if last param is a rest param
-                bool has_rest                             = (entry->param_count > 0 &&
-                                 entry->source_ast &&
-                                 entry->source_ast->type == AST_LAMBDA &&
-                                 entry->source_ast->lambda.param_count > 0 &&
-                                 entry->source_ast->lambda.params[
-                                     entry->source_ast->lambda.param_count - 1
-                                 ].is_rest);
+                bool has_rest = entry->arity_max < 0 ||
+                    (entry->param_count > 0 && entry->source_ast &&
+                     entry->source_ast->type == AST_LAMBDA &&
+                     entry->source_ast->lambda.param_count > 0 &&
+                     entry->source_ast->lambda.params[
+                         entry->source_ast->lambda.param_count - 1
+                     ].is_rest);
 
                 int required_params = has_rest ? declared_params - 1 : declared_params;
+
+                /* Host closures describe optional arguments in their
+                 * environment arity, but their C-facing closure ABI still
+                 * receives the complete argument vector.  Treat an omitted
+                 * optional slot as an explicit runtime nil instead of
+                 * turning the call into a discarded partial application.
+                 * This is essential for embedded ports such as
+                 * (display value), whose host adapter also accepts an
+                 * optional port. */
+                bool host_optional_call =
+                    entry->is_closure_abi && !has_rest &&
+                    entry->arity_min >= 0 &&
+                    entry->arity_min < declared_params &&
+                    (int)arg_count >= entry->arity_min &&
+                    (int)arg_count < declared_params;
+                if (host_optional_call) {
+                    LLVMTypeRef ptr_t =
+                        LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+                    LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
+                    LLVMTypeRef arr_t = LLVMArrayType(ptr_t, declared_params);
+                    LLVMValueRef arr_ptr = LLVMBuildAlloca(
+                        ctx->builder, arr_t, "host_optional_args");
+                    LLVMValueRef zero = LLVMConstInt(i32, 0, 0);
+                    for (int i = 0; i < declared_params; ++i) {
+                        LLVMValueRef boxed;
+                        if ((size_t)i < arg_count) {
+                            CodegenResult arg = codegen_expr(
+                                ctx, ast->list.items[i + 1]);
+                            boxed = codegen_box(ctx, arg.value, arg.type);
+                        } else {
+                            LLVMTypeRef nil_ft = LLVMFunctionType(ptr_t, NULL, 0, 0);
+                            boxed = LLVMBuildCall2(
+                                ctx->builder, nil_ft, get_rt_value_nil(ctx),
+                                NULL, 0, "host_optional_nil");
+                        }
+                        LLVMValueRef idx = LLVMConstInt(i32, i, 0);
+                        LLVMValueRef idxs[] = {zero, idx};
+                        LLVMValueRef slot = LLVMBuildGEP2(
+                            ctx->builder, arr_t, arr_ptr, idxs, 2,
+                            "host_optional_slot");
+                        LLVMBuildStore(ctx->builder, boxed, slot);
+                    }
+                    LLVMValueRef args_ptr = LLVMBuildBitCast(
+                        ctx->builder, arr_ptr, ptr_t, "host_optional_ptr");
+                    LLVMValueRef env_ptr = entry->closure_env
+                        ? LLVMConstIntToPtr(
+                              LLVMConstInt(
+                                  LLVMInt64TypeInContext(ctx->context),
+                                  (uint64_t)(uintptr_t)entry->closure_env, 0),
+                              ptr_t)
+                        : LLVMConstPointerNull(ptr_t);
+                    LLVMTypeRef host_params[] = {ptr_t, i32, ptr_t};
+                    LLVMTypeRef host_ft = LLVMFunctionType(
+                        ptr_t, host_params, 3, 0);
+                    LLVMValueRef host_args[] = {
+                        env_ptr,
+                        LLVMConstInt(i32, declared_params, 0),
+                        args_ptr,
+                    };
+                    LLVMValueRef host_result = LLVMBuildCall2(
+                        ctx->builder, host_ft, entry->func_ref,
+                        host_args, 3, "host_optional_call");
+                    result.type = entry->return_type
+                        ? type_clone(entry->return_type) : type_unknown();
+                    /* Host closures always return a boxed RuntimeValue*.  A
+                     * published primitive may nevertheless carry a concrete
+                     * Monad return type (for example buffer-size-current ::
+                     * Int).  Unbox at this ABI boundary before handing the
+                     * value to typed LLVM code; returning the pointer while
+                     * claiming Int makes LLVM emit invalid pointer-to-integer
+                     * casts and, worse, causes comparisons to read nonsense.
+                     */
+                    if (entry->return_type &&
+                        (type_is_integer(entry->return_type) ||
+                         type_is_float(entry->return_type) ||
+                         type_is_bool(entry->return_type) ||
+                         entry->return_type->kind == TYPE_CHAR)) {
+                        result.value = codegen_unbox_abi_argument(
+                            ctx, host_result, entry->return_type);
+                    } else {
+                        result.value = host_result;
+                    }
+                    return result;
+                }
 
                 if (!has_rest && (int)arg_count > declared_params) {
                     // Auto-curry: apply declared_params args, then call the
@@ -18120,7 +18792,7 @@ if (ast->list.count >= 5) {
 
 
                 // Partial application — return a closure capturing supplied args
-                if ((int)arg_count < declared_params) {
+                if (!has_rest && (int)arg_count < declared_params) {
                     LLVMTypeRef ptr_t     = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                     LLVMTypeRef i32       = LLVMInt32TypeInContext(ctx->context);
                     int         supplied  = (int)arg_count;
@@ -18137,7 +18809,19 @@ if (ast->list.count >= 5) {
 
                     static int curry_count = 0;
                     char       tname[64];
-                    snprintf(tname, sizeof(tname), "__curry_%d", curry_count++);
+                    /* Cached core objects link beside freshly compiled units,
+                     * so the trampoline name must carry the current module or
+                     * two units emitting __curry_N collide at link time. */
+                    const char *curry_module =
+                        (ctx->module_ctx && ctx->module_ctx->decl &&
+                         ctx->module_ctx->decl->name)
+                            ? ctx->module_ctx->decl->name
+                            : NULL;
+                    if (curry_module && *curry_module)
+                        snprintf(tname, sizeof(tname), "__curry_%s_%d",
+                                 curry_module, curry_count++);
+                    else
+                        snprintf(tname, sizeof(tname), "__curry_%d", curry_count++);
 
                     LLVMTypeRef       tramp_ft    = LLVMFunctionType(ptr_t, tramp_types, tramp_params, 0);
                     LLVMValueRef      tramp       = LLVMAddFunction(ctx->module, tname, tramp_ft);
@@ -18240,9 +18924,10 @@ if (ast->list.count >= 5) {
                     return result;
                 }
 
-                if (entry->scheme && declared_params > 0) {
-                    Type                 **_atypes           = malloc(sizeof(Type*) * declared_params);
-                    for (int _i = 0; _i < declared_params; _i++) {
+                if (entry->scheme && (has_rest ? arg_count : (size_t)declared_params) > 0) {
+                    size_t check_count = has_rest ? arg_count : (size_t)declared_params;
+                    Type                 **_atypes           = malloc(sizeof(Type*) * check_count);
+                    for (size_t _i = 0; _i < check_count; _i++) {
                         AST               *_arg              = ast->list.items[_i + 1];
                         /* Always prefer env lookup for symbols — inferred_type
                          * may be stale or wrong for function-valued symbols   */
@@ -18327,9 +19012,13 @@ if (ast->list.count >= 5) {
                          !strcmp(head->symbol, "Float") ||
                          !strcmp(head->symbol, "Char") ||
                          !strcmp(head->symbol, "String"));
-                    if (!primitive_cast)
+                    bool host_dynamic = entry->is_closure_abi &&
+                        entry->module_name &&
+                        strcmp(entry->module_name, "<live-program>") == 0 &&
+                        !entry->source_ast;
+                    if (!primitive_cast && !host_dynamic)
                         env_hm_check_call(ctx->env, head->symbol, _atypes,
-                                          declared_params,
+                                          (int)check_count,
                                           parser_get_filename(),
                                           ast->list.items[1]->line,
                                           ast->list.items[1]->column);
@@ -18339,6 +19028,55 @@ if (ast->list.count >= 5) {
                 if (!has_rest && arg_count == (size_t)declared_params &&
                     codegen_inline_imported(ctx, ast, entry, &result))
                     return result;
+
+                /* A closed source definition need not inherit the image's
+                 * first-class closure convention at a statically resolved
+                 * call. Keep its public closure generation intact and emit a
+                 * private typed body in this module. Do not persist the helper
+                 * in the environment/cache: source redefinition and ORC module
+                 * lifetimes must not reuse stale specialization evidence. */
+                bool live_closed_scalar = ctx->repl_host_globals &&
+                    entry->kind == ENV_FUNC && entry->is_closure_abi &&
+                    !entry->closure_env && !entry->lifted_count && !has_rest &&
+                    arg_count == (size_t)declared_params && entry->source_ast &&
+                    entry->scheme && !entry->scheme_codegen_evidence_only &&
+                    entry->scheme->quantified_count == 0;
+                Type *live_result = live_closed_scalar
+                    ? mono_fn_return_as_arrow(entry->scheme->type) : NULL;
+                if (!live_result ||
+                    !(live_result->kind == TYPE_INT || live_result->kind == TYPE_FLOAT ||
+                      live_result->kind == TYPE_BOOL || live_result->kind == TYPE_CHAR))
+                    live_closed_scalar = false;
+                for (int i = 0; live_closed_scalar && i < declared_params; ++i) {
+                    Type *formal = arrow_param_at(entry->scheme->type, i);
+                    Type *actual = codegen_call_arg_static_type(ctx, ast->list.items[i + 1]);
+                    if (!formal || !actual ||
+                        !(formal->kind == TYPE_INT || formal->kind == TYPE_FLOAT ||
+                          formal->kind == TYPE_BOOL || formal->kind == TYPE_CHAR) ||
+                        !(actual->kind == TYPE_INT || actual->kind == TYPE_FLOAT ||
+                          actual->kind == TYPE_BOOL || actual->kind == TYPE_CHAR))
+                        live_closed_scalar = false;
+                }
+                if (live_closed_scalar) {
+                    TypeSubst closed = {0};
+                    LLVMValueRef native = codegen_specialize(
+                        ctx, head->symbol, entry, &closed, true);
+                    if (native) {
+                        LLVMValueRef *args = malloc(sizeof(*args) *
+                            (declared_params ? declared_params : 1));
+                        for (int i = 0; i < declared_params; ++i) {
+                            CodegenResult arg = codegen_expr(ctx, ast->list.items[i + 1]);
+                            args[i] = emit_type_cast(ctx, arg.value,
+                                LLVMTypeOf(LLVMGetParam(native, i)));
+                        }
+                        result.value = LLVMBuildCall2(ctx->builder,
+                            LLVMGlobalGetValueType(native), native, args,
+                            declared_params, "native_call");
+                        result.type = type_clone(live_result);
+                        free(args);
+                        return result;
+                    }
+                }
 
                 /* ── Monomorphization: specialize if polymorphic ─────────── */
                 /* Skip mono for functions whose parameters include Arr —
@@ -18422,7 +19160,7 @@ if (ast->list.count >= 5) {
 
                     if (all_concrete) {
                         LLVMValueRef spec_fn = codegen_specialize(ctx,
-                                                  head->symbol, entry, &ts);
+                                                  head->symbol, entry, &ts, false);
                         if (spec_fn) {
 
                             // Look up the specialized entry
@@ -18450,9 +19188,6 @@ if (ast->list.count >= 5) {
                                     // Coerce if needed
                                     LLVMTypeRef    at   = LLVMTypeOf(ar.value);
                                     LLVMTypeRef    et   = call_types[i];
-                                    LLVMTypeRef    i64t = LLVMInt64TypeInContext(ctx->context);
-                                    LLVMTypeRef    dblt = LLVMDoubleTypeInContext(ctx->context);
-                                    LLVMTypeRef    i1t  = LLVMInt1TypeInContext(ctx->context);
                                     if (at != et) {
                                         call_args[i]    = emit_type_cast(ctx, ar.value, et);
                                     }
@@ -18497,6 +19232,109 @@ if (ast->list.count >= 5) {
                 if (entry->is_closure_abi) {
                     LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                     LLVMTypeRef i32   = LLVMInt32TypeInContext(ctx->context);
+
+                    /* A closure-ABI host function with a rest parameter is
+                     * already variadic at the native boundary: its callback
+                     * receives (environment, argc, argv).  Do not truncate
+                     * the source call to the declared HM parameter count
+                     * (required parameters plus one list slot).  Passing the
+                     * complete boxed argument vector preserves Scheme's
+                     * ordinary variadic calling convention for embedded
+                     * primitives such as set-face-attribute and defface. */
+                    if (has_rest) {
+                        size_t host_count = arg_count;
+                        LLVMTypeRef arr_t = LLVMArrayType(
+                            ptr_t, host_count ? (unsigned)host_count : 1);
+                        LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                        LLVMValueRef arr_size = LLVMConstInt(
+                            i64_t, sizeof(void *) * (host_count ? host_count : 1), 0);
+                        LLVMValueRef malloc_fn = LLVMGetNamedFunction(
+                            ctx->module, "malloc");
+                        if (!malloc_fn) {
+                            LLVMTypeRef ft = LLVMFunctionType(ptr_t, &i64_t, 1, 0);
+                            malloc_fn = LLVMAddFunction(ctx->module, "malloc", ft);
+                            LLVMSetLinkage(malloc_fn, LLVMExternalLinkage);
+                        }
+                        LLVMValueRef arr_ptr = LLVMBuildCall2(
+                            ctx->builder,
+                            LLVMFunctionType(ptr_t, &i64_t, 1, 0),
+                            malloc_fn, &arr_size, 1, "host_rest_args");
+                        LLVMValueRef zero = LLVMConstInt(i32, 0, 0);
+                        for (size_t i = 0; i < host_count; ++i) {
+                            CodegenResult ar = codegen_expr(
+                                ctx, ast->list.items[i + 1]);
+                            LLVMValueRef boxed = codegen_box(ctx, ar.value, ar.type);
+                            LLVMValueRef index = LLVMConstInt(i32, (unsigned)i, 0);
+                            LLVMValueRef indexes[] = {zero, index};
+                            LLVMValueRef slot = LLVMBuildGEP2(
+                                ctx->builder, arr_t, arr_ptr, indexes, 2,
+                                "host_rest_slot");
+                            LLVMBuildStore(ctx->builder, boxed, slot);
+                        }
+                        LLVMValueRef args_ptr = host_count
+                            ? LLVMBuildBitCast(ctx->builder, arr_ptr, ptr_t,
+                                               "host_rest_ptr")
+                            : LLVMConstPointerNull(ptr_t);
+                        LLVMValueRef fn_ptr = LLVMBuildBitCast(
+                            ctx->builder, entry->func_ref, ptr_t,
+                            "host_rest_fn");
+                        LLVMValueRef env_ptr;
+                        if (entry->closure_env) {
+                            env_ptr = LLVMConstIntToPtr(
+                                LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
+                                             (uint64_t)(uintptr_t)entry->closure_env,
+                                             0), ptr_t);
+                        } else {
+                            LLVMValueRef current_fn = LLVMGetBasicBlockParent(
+                                LLVMGetInsertBlock(ctx->builder));
+                            bool recursive = ctx->current_function_name &&
+                                strcmp(head->symbol, ctx->current_function_name) == 0 &&
+                                current_fn == entry->func_ref;
+                            env_ptr = recursive
+                                ? LLVMGetParam(current_fn, 0)
+                                : LLVMConstPointerNull(ptr_t);
+                        }
+                        LLVMValueRef closure_fn = get_rt_value_closure_with_context(ctx);
+                        LLVMTypeRef closure_params[] = {ptr_t, ptr_t, i32};
+                        LLVMTypeRef closure_type = LLVMFunctionType(
+                            ptr_t, closure_params, 3, 0);
+                        LLVMValueRef closure_args[] = {
+                            fn_ptr, env_ptr,
+                            LLVMConstInt(i32, declared_params, 0)
+                        };
+                        LLVMValueRef closure = LLVMBuildCall2(
+                            ctx->builder, closure_type, closure_fn,
+                            closure_args, 3, "host_rest_closure");
+                        LLVMValueRef calln = get_rt_closure_calln(ctx);
+                        LLVMTypeRef calln_params[] = {ptr_t, i32, ptr_t};
+                        LLVMTypeRef calln_type = LLVMFunctionType(
+                            ptr_t, calln_params, 3, 0);
+                        LLVMValueRef calln_args[] = {
+                            closure,
+                            LLVMConstInt(i32, (unsigned)host_count, 0),
+                            args_ptr
+                        };
+                        result.value = LLVMBuildCall2(
+                            ctx->builder, calln_type, calln, calln_args, 3,
+                            "host_rest_call");
+                        LLVMValueRef free_fn = LLVMGetNamedFunction(
+                            ctx->module, "free");
+                        if (!free_fn) {
+                            LLVMTypeRef ft = LLVMFunctionType(
+                                LLVMVoidTypeInContext(ctx->context), &ptr_t, 1, 0);
+                            free_fn = LLVMAddFunction(ctx->module, "free", ft);
+                            LLVMSetLinkage(free_fn, LLVMExternalLinkage);
+                        }
+                        LLVMBuildCall2(
+                            ctx->builder,
+                            LLVMFunctionType(LLVMVoidTypeInContext(ctx->context),
+                                             &ptr_t, 1, 0),
+                            free_fn, &arr_ptr, 1, "");
+                        result.type = type_unknown();
+                        codegen_unbox_abi_return(ctx, &result,
+                                                 entry->return_type);
+                        return result;
+                    }
 
                     /* Self-recursive closure call — call directly with current
                      * env pointer instead of going through rt_closure_calln.
@@ -18579,7 +19417,7 @@ if (ast->list.count >= 5) {
                      * instead of re-wrapping func_ref with a null env.        */
                     {
                         EnvEntry         *var_e = env_lookup(ctx->env, head->symbol);
-                        if (var_e && (var_e->kind == ENV_VAR || var_e->kind == ENV_FUNC) && var_e->value &&
+                        if (!has_rest && var_e && (var_e->kind == ENV_VAR || var_e->kind == ENV_FUNC) && var_e->value &&
                             var_e->func_ref && var_e->is_closure_abi) {
                             /* Load the materialized closure RuntimeValue* */
                             LLVMValueRef  clo   = LLVMBuildLoad2(ctx->builder, ptr_t,
@@ -18632,6 +19470,8 @@ if (ast->list.count >= 5) {
                                 LLVMFunctionType(LLVMVoidTypeInContext(ctx->context), &ptr_t, 1, 0),
                                 free_fn, &arr_ptr, 1, "");
                             result.type = type_unknown();
+                            codegen_unbox_abi_return(ctx, &result,
+                                                     entry->return_type);
                             return result;
                         }
                     }
@@ -18639,17 +19479,23 @@ if (ast->list.count >= 5) {
                     /* Wrap function in closure with empty env */
                     LLVMValueRef fn_ptr     = LLVMBuildBitCast(ctx->builder,
                                                             entry->func_ref, ptr_t, "fn_ptr");
-                    LLVMValueRef clo_fn     = get_rt_value_closure(ctx);
-                    LLVMTypeRef  cp[]       = {ptr_t, ptr_t, i32, i32};
-                    LLVMTypeRef  cft        = LLVMFunctionType(ptr_t, cp, 4, 0);
+                    LLVMValueRef clo_fn     = get_rt_value_closure_with_context(ctx);
+                    LLVMTypeRef  cp[]       = {ptr_t, ptr_t, i32};
+                    LLVMTypeRef  cft        = LLVMFunctionType(ptr_t, cp, 3, 0);
                     LLVMValueRef clo_args[] = {
                         fn_ptr,
-                        LLVMConstPointerNull(ptr_t),
-                        LLVMConstInt(i32, 0, 0),
+                        entry->closure_env
+                            ? LLVMConstIntToPtr(
+                                  LLVMConstInt(
+                                      LLVMInt64TypeInContext(ctx->context),
+                                      (uint64_t)(uintptr_t)entry->closure_env,
+                                      0),
+                                  ptr_t)
+                            : LLVMConstPointerNull(ptr_t),
                         LLVMConstInt(i32, declared_params, 0)
                     };
                     LLVMValueRef clo        = LLVMBuildCall2(ctx->builder, cft,
-                                                      clo_fn, clo_args, 4, "direct_clo");
+                                                      clo_fn, clo_args, 3, "direct_clo");
 
                     /* Build args array on heap to avoid dynamic alloca in branches */
                     LLVMTypeRef     arr_t     = LLVMArrayType(ptr_t, declared_params ? declared_params : 1);
@@ -18703,6 +19549,8 @@ if (ast->list.count >= 5) {
                         LLVMFunctionType(LLVMVoidTypeInContext(ctx->context), &ptr_t, 1, 0),
                         free_fn, &arr_ptr_raw, 1, "");
                     result.type = type_unknown();
+                    codegen_unbox_abi_return(ctx, &result,
+                                             entry->return_type);
                     return result;
                 }
 
@@ -18856,6 +19704,16 @@ if (ast->list.count >= 5) {
                             arg_result.type = type_clone(expected_type);
                             arg_result.value = LLVMConstInt(
                                 type_to_llvm(ctx, expected_type), tag, 0);
+                        } else if (finite_arg->type == AST_NUMBER ||
+                                   finite_arg->type == AST_CHAR ||
+                                   finite_arg->type == AST_STRING ||
+                                   finite_arg->type == AST_KEYWORD) {
+                            CODEGEN_ERROR(ctx,
+                                "%s:%d:%d: error: literal %s is not an inhabitant of finite type '%s'",
+                                parser_get_filename(), finite_arg->line,
+                                finite_arg->column,
+                                finite_arg->literal_str ? finite_arg->literal_str : "value",
+                                expected_type->finite_name);
                         }
                     }
 
@@ -18995,7 +19853,6 @@ if (ast->list.count >= 5) {
                             ae->type->kind        == TYPE_ARR && ae->type->arr_is_fat) {
                             LLVMTypeRef  fat_t     = get_arr_fat_type(ctx);
                             LLVMTypeRef  fat_pt    = LLVMPointerType(fat_t, 0);
-                            LLVMTypeRef  ptr_t2    = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                             LLVMValueRef fat_cast  = LLVMBuildBitCast(ctx->builder,
                                                         converted_arg, fat_pt, "fat_cast");
                             converted_arg          = arr_fat_data(ctx, fat_cast,
@@ -19246,7 +20103,38 @@ if (ast->list.count >= 5) {
                           (expected_type->kind == TYPE_LIST ||
                            expected_type->kind == TYPE_COLL ||
                            expected_type->kind == TYPE_ARR)));
-                    if (generic_string_collection) {
+                    AST *ffi_arg_ast = ast->list.items[i + 1];
+                    bool boxed_string_index = false;
+                    if (entry->is_ffi && ffi_arg_ast->type == AST_LIST &&
+                        ffi_arg_ast->list.count == 2 &&
+                        ffi_arg_ast->list.items[0]->type == AST_SYMBOL &&
+                        codegen_ast_was_postfix_index(
+                            ffi_arg_ast, ffi_arg_ast->list.items[0])) {
+                        EnvEntry *collection = env_lookup(
+                            ctx->env, ffi_arg_ast->list.items[0]->symbol);
+                        Type *element = collection && collection->type
+                            ? collection->type->element_type : NULL;
+                        boxed_string_index = element &&
+                            element->kind == TYPE_STRING;
+                    }
+                    if (entry->is_ffi && expected_type &&
+                        (expected_type->kind == TYPE_STRING ||
+                         (boxed_string_index &&
+                          expected_type->kind == TYPE_PTR)) &&
+                        (!actual_type || actual_type->kind == TYPE_UNKNOWN ||
+                         actual_type->kind == TYPE_VAR)) {
+                        /* Generic collection access (and other erased
+                         * expressions) returns a tagged RuntimeValue*.  A C
+                         * `char *` parameter needs the string payload, not the
+                         * address of that box.  The callee's concrete String
+                         * signature is the canonical place to restore the
+                         * erased representation. */
+                        LLVMTypeRef ptr_t = LLVMPointerType(
+                            LLVMInt8TypeInContext(ctx->context), 0);
+                        converted_arg = emit_call_1(
+                            ctx, get_rt_unbox_string(ctx), ptr_t,
+                            converted_arg, "ffi_string");
+                    } else if (generic_string_collection) {
                         LLVMTypeRef ptr_t = LLVMPointerType(
                             LLVMInt8TypeInContext(ctx->context), 0);
                         LLVMValueRef to_list = LLVMGetNamedFunction(
@@ -19292,6 +20180,19 @@ if (ast->list.count >= 5) {
                             converted_arg = ast->list.items[i + 1]->type == AST_STRING
                                 ? codegen_box(ctx, arg_result.value, type_string())
                                 : arg_result.value;
+                        } else if (expected_type->kind == TYPE_LIST) {
+                            /* Typed List parameters are native RuntimeList*
+                             * (type_to_llvm(TYPE_LIST)); list expressions are
+                             * boxed RuntimeValue*.  rt_unbox_list accepts
+                             * either form, so normalize here and keep the
+                             * closure/erased TYPE_COLL ABI unchanged. */
+                            LLVMTypeRef ptr_t = LLVMPointerType(
+                                LLVMInt8TypeInContext(ctx->context), 0);
+                            converted_arg = emit_call_1(
+                                ctx, get_rt_unbox_list(ctx), ptr_t,
+                                codegen_box(ctx, arg_result.value,
+                                            arg_result.type),
+                                "typed_list_arg");
                         } else {
                             converted_arg = codegen_box(ctx, arg_result.value, arg_result.type);
                         }
@@ -19441,8 +20342,19 @@ if (ast->list.count >= 5) {
                             else
                                 converted_arg = arg_result.value;
                         } else if (type_is_integer(expected_type) && actual_type->kind == TYPE_BOOL) {
-                            converted_arg = LLVMBuildZExt(ctx->builder, arg_result.value,
-                                                          type_to_llvm(ctx, expected_type), "bool_to_int");
+                            if (LLVMGetTypeKind(LLVMTypeOf(arg_result.value)) == LLVMIntegerTypeKind) {
+                                converted_arg = LLVMBuildZExt(ctx->builder, arg_result.value,
+                                                              type_to_llvm(ctx, expected_type), "bool_to_int");
+                            } else {
+                                /* Generic live-image Bool cells are boxed
+                                 * pointers even when inference knows their
+                                 * semantic type.  Unbox at the typed ABI
+                                 * boundary instead of zext'ing a pointer. */
+                                converted_arg = emit_call_1(
+                                    ctx, get_rt_unbox_int(ctx),
+                                    type_to_llvm(ctx, expected_type),
+                                    arg_result.value, "bool_unbox_int");
+                            }
                         } else if (expected_type->kind == TYPE_BOOL && type_is_integer(actual_type)) {
                             converted_arg = LLVMBuildICmp(ctx->builder, LLVMIntNE, arg_result.value,
                                                           LLVMConstInt(LLVMTypeOf(arg_result.value), 0, 0),
@@ -19638,10 +20550,6 @@ if (ast->list.count >= 5) {
                     } else {
                         type_free(instantiated_result);
                     }
-                    if (strcmp(head->symbol, "color-to-string") == 0) {
-                        LLVMValueRef _dbg_fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
-                        /* if (_dbg_fn) { fprintf(stderr, "DEBUG call site IR:\n"); LLVMDumpValue(_dbg_fn); } */
-                    }
                     /* Propagate array size from argument if return type is
                      * unsized Arr and first argument is a sized array */
                     if (result.type && result.type->kind == TYPE_ARR &&
@@ -19784,6 +20692,24 @@ if (ast->list.count >= 5) {
 
                     CodegenResult arg_result = codegen_expr(ctx, arg);
                     Type *at = arg_result.type;
+
+                    /* A dynamic Lisp argument is already a RuntimeValue*.
+                     * Let the runtime perform the representation-aware scalar
+                     * conversion (Char/Int/Float/nil) instead of passing that
+                     * pointer to sprintf as though it were an integer. */
+                    if (at && (at->kind == TYPE_UNKNOWN ||
+                               at->kind == TYPE_VAR ||
+                               at->kind == TYPE_FN)) {
+                        LLVMTypeRef ptr_t = LLVMPointerType(
+                            LLVMInt8TypeInContext(ctx->context), 0);
+                        result.type = type_string();
+                        result.value = LLVMBuildCall2(
+                            ctx->builder,
+                            LLVMFunctionType(ptr_t, &ptr_t, 1, 0),
+                            get_rt_unbox_string(ctx), &arg_result.value, 1,
+                            "dynamic_to_string");
+                        return result;
+                    }
 
                     LLVMValueRef fmt_s;
                     LLVMValueRef val_to_print = arg_result.value;
@@ -20113,8 +21039,167 @@ if (ast->list.count >= 5) {
                                           LLVMFloatTypeInContext(ctx->context), "to_f32");
                     result.type  = type_f32();
                     result.value = f32val;
-                } else if (strcmp(cast_target, "I8")  == 0) { result.type = type_i8();   result.value = LLVMBuildTrunc(ctx->builder, as_i64, LLVMInt8TypeInContext(ctx->context), "to_i8");
-                } else if (strcmp(cast_target, "U8")  == 0) { result.type = type_u8();   result.value = LLVMBuildTrunc(ctx->builder, as_i64, LLVMInt8TypeInContext(ctx->context), "to_u8");
+                } else {
+                    char integer_base[16];
+                    int integer_policy = INTEGER_OVERFLOW_TRAP;
+                    bool policy_integer = integer_policy_name_parse(
+                        cast_target, integer_base, sizeof(integer_base),
+                        &integer_policy);
+                    Type *integer_type = cast_target_type;
+                    if (integer_type && integer_type->kind == TYPE_OPTIONAL)
+                        integer_type = integer_type->element_type;
+                    if (policy_integer && integer_type &&
+                        type_is_integer(integer_type) &&
+                        integer_type->kind != TYPE_INT) {
+                        LLVMTypeRef dst = type_to_llvm(ctx, integer_type);
+                        unsigned width = LLVMGetIntTypeWidth(dst);
+                        bool is_unsigned = type_is_unsigned(integer_type);
+                        LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                        LLVMValueRef zero = LLVMConstInt(i64_t, 0, 0);
+                        LLVMValueRef below = LLVMConstInt(LLVMInt1TypeInContext(ctx->context), 0, 0);
+                        LLVMValueRef above = LLVMConstInt(LLVMInt1TypeInContext(ctx->context), 0, 0);
+                        LLVMValueRef min_value = NULL;
+                        LLVMValueRef max_value = NULL;
+
+                        if (is_unsigned) {
+                            min_value = zero;
+                            below = LLVMBuildICmp(ctx->builder, LLVMIntSLT,
+                                                  as_i64, zero, "integer_below");
+                            if (width < 64) {
+                                uint64_t max_u = (UINT64_C(1) << width) - 1;
+                                max_value = LLVMConstInt(i64_t, max_u, 0);
+                                above = LLVMBuildICmp(ctx->builder, LLVMIntSGT,
+                                                      as_i64, max_value,
+                                                      "integer_above");
+                            }
+                        } else if (width < 64) {
+                            int64_t min_s = -(INT64_C(1) << (width - 1));
+                            int64_t max_s =  (INT64_C(1) << (width - 1)) - 1;
+                            min_value = LLVMConstInt(i64_t, (uint64_t)min_s, 1);
+                            max_value = LLVMConstInt(i64_t, (uint64_t)max_s, 1);
+                            below = LLVMBuildICmp(ctx->builder, LLVMIntSLT,
+                                                  as_i64, min_value,
+                                                  "integer_below");
+                            above = LLVMBuildICmp(ctx->builder, LLVMIntSGT,
+                                                  as_i64, max_value,
+                                                  "integer_above");
+                        }
+
+                        LLVMValueRef invalid = LLVMBuildOr(ctx->builder, below,
+                                                           above,
+                                                           "integer_overflow");
+                        if (integer_policy == INTEGER_OVERFLOW_CHECKED) {
+                            LLVMTypeRef ptr_t = LLVMPointerType(
+                                LLVMInt8TypeInContext(ctx->context), 0);
+                            LLVMValueRef boxed = emit_call_1(
+                                ctx, get_rt_value_int(ctx), ptr_t, as_i64,
+                                "integer_checked_value");
+                            LLVMValueRef nil = emit_call_0(
+                                ctx, get_rt_value_nil(ctx), ptr_t,
+                                "integer_checked_nil");
+                            result.type = type_optional(type_clone(integer_type));
+                            result.value = LLVMBuildSelect(ctx->builder, invalid,
+                                                           nil, boxed,
+                                                           "integer_checked");
+                        } else {
+                            LLVMValueRef converted = as_i64;
+                            if (integer_policy == INTEGER_OVERFLOW_SATURATE) {
+                                if (min_value)
+                                    converted = LLVMBuildSelect(ctx->builder,
+                                        below, min_value, converted,
+                                        "integer_sat_low");
+                                if (max_value)
+                                    converted = LLVMBuildSelect(ctx->builder,
+                                        above, max_value, converted,
+                                        "integer_sat_high");
+                            } else if (integer_policy == INTEGER_OVERFLOW_TRAP) {
+                                LLVMValueRef fn = LLVMGetBasicBlockParent(
+                                    LLVMGetInsertBlock(ctx->builder));
+                                LLVMBasicBlockRef error_bb =
+                                    LLVMAppendBasicBlockInContext(ctx->context,
+                                        fn, "integer_overflow");
+                                LLVMBasicBlockRef ok_bb =
+                                    LLVMAppendBasicBlockInContext(ctx->context,
+                                        fn, "integer_in_range");
+                                LLVMBuildCondBr(ctx->builder, invalid,
+                                                error_bb, ok_bb);
+                                LLVMPositionBuilderAtEnd(ctx->builder, error_bb);
+                                emit_runtime_error(ctx, ast,
+                                                   "integer overflow");
+                                LLVMPositionBuilderAtEnd(ctx->builder, ok_bb);
+                            }
+                            result.type = type_clone(integer_type);
+                            result.type->integer_overflow = integer_policy;
+                            result.value = LLVMBuildIntCast2(
+                                ctx->builder, converted, dst,
+                                (!is_unsigned ||
+                                 integer_policy == INTEGER_OVERFLOW_WRAP) ? 1 : 0,
+                                "integer_policy_cast");
+                        }
+                        return result;
+                    }
+                }
+
+                if (strcmp(cast_target, "I8")  == 0) { result.type = type_i8();   result.value = LLVMBuildTrunc(ctx->builder, as_i64, LLVMInt8TypeInContext(ctx->context), "to_i8");
+                } else if (strcmp(cast_target, "U8Wrap") == 0) {
+                    result.type = type_u8();
+                    result.type->integer_overflow = INTEGER_OVERFLOW_WRAP;
+                    result.value = LLVMBuildTrunc(ctx->builder, as_i64,
+                        LLVMInt8TypeInContext(ctx->context), "u8_wrap");
+                } else if (strcmp(cast_target, "U8Sat") == 0) {
+                    LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                    LLVMValueRef zero = LLVMConstInt(i64_t, 0, 0);
+                    LLVMValueRef max = LLVMConstInt(i64_t, 255, 0);
+                    LLVMValueRef below = LLVMBuildICmp(ctx->builder, LLVMIntSLT,
+                                                       as_i64, zero, "u8_sat_below");
+                    LLVMValueRef low_clamped = LLVMBuildSelect(ctx->builder, below,
+                                                               zero, as_i64, "u8_sat_low");
+                    LLVMValueRef above = LLVMBuildICmp(ctx->builder, LLVMIntSGT,
+                                                       low_clamped, max, "u8_sat_above");
+                    LLVMValueRef clamped = LLVMBuildSelect(ctx->builder, above,
+                                                           max, low_clamped, "u8_sat");
+                    result.type = type_u8();
+                    result.type->integer_overflow = INTEGER_OVERFLOW_SATURATE;
+                    result.value = LLVMBuildTrunc(ctx->builder, clamped,
+                        LLVMInt8TypeInContext(ctx->context), "to_u8_sat");
+                } else if (strcmp(cast_target, "U8Check") == 0) {
+                    LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                    LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+                    LLVMValueRef zero = LLVMConstInt(i64_t, 0, 0);
+                    LLVMValueRef max = LLVMConstInt(i64_t, 255, 0);
+                    LLVMValueRef ge = LLVMBuildICmp(ctx->builder, LLVMIntSGE,
+                                                    as_i64, zero, "u8_check_ge");
+                    LLVMValueRef le = LLVMBuildICmp(ctx->builder, LLVMIntSLE,
+                                                    as_i64, max, "u8_check_le");
+                    LLVMValueRef valid = LLVMBuildAnd(ctx->builder, ge, le,
+                                                      "u8_check_valid");
+                    LLVMValueRef boxed = emit_call_1(ctx, get_rt_value_int(ctx),
+                                                     ptr_t, as_i64, "u8_check_value");
+                    LLVMValueRef nil = emit_call_0(ctx, get_rt_value_nil(ctx),
+                                                   ptr_t, "u8_check_nil");
+                    result.type = type_optional(type_u8());
+                    result.value = LLVMBuildSelect(ctx->builder, valid, boxed, nil,
+                                                   "u8_check");
+                } else if (strcmp(cast_target, "U8")  == 0) {
+                    LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                    LLVMValueRef zero = LLVMConstInt(i64_t, 0, 0);
+                    LLVMValueRef max = LLVMConstInt(i64_t, 255, 0);
+                    LLVMValueRef below = LLVMBuildICmp(ctx->builder, LLVMIntSLT,
+                                                       as_i64, zero, "u8_below");
+                    LLVMValueRef above = LLVMBuildICmp(ctx->builder, LLVMIntSGT,
+                                                       as_i64, max, "u8_above");
+                    LLVMValueRef invalid = LLVMBuildOr(ctx->builder, below, above,
+                                                       "u8_overflow");
+                    LLVMValueRef fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
+                    LLVMBasicBlockRef error_bb = LLVMAppendBasicBlockInContext(ctx->context, fn, "u8_overflow");
+                    LLVMBasicBlockRef ok_bb = LLVMAppendBasicBlockInContext(ctx->context, fn, "u8_in_range");
+                    LLVMBuildCondBr(ctx->builder, invalid, error_bb, ok_bb);
+                    LLVMPositionBuilderAtEnd(ctx->builder, error_bb);
+                    emit_runtime_error(ctx, ast, "U8 overflow");
+                    LLVMPositionBuilderAtEnd(ctx->builder, ok_bb);
+                    result.type = type_u8();
+                    result.value = LLVMBuildTrunc(ctx->builder, as_i64,
+                        LLVMInt8TypeInContext(ctx->context), "to_u8");
                 } else if (strcmp(cast_target, "I16") == 0) { result.type = type_i16();  result.value = LLVMBuildTrunc(ctx->builder, as_i64, LLVMInt16TypeInContext(ctx->context), "to_i16");
                 } else if (strcmp(cast_target, "U16") == 0) { result.type = type_u16();  result.value = LLVMBuildTrunc(ctx->builder, as_i64, LLVMInt16TypeInContext(ctx->context), "to_u16");
                 } else if (strcmp(cast_target, "I32") == 0) { result.type = type_i32();  result.value = LLVMBuildTrunc(ctx->builder, as_i64, LLVMInt32TypeInContext(ctx->context), "to_i32");
@@ -20570,7 +21655,6 @@ if (ast->list.count >= 5) {
                 }
                 LLVMValueRef ptr = base.value;
                 if (LLVMGetTypeKind(LLVMTypeOf(ptr)) != LLVMPointerTypeKind) {
-                    LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                     LLVMValueRef tmp = LLVMBuildAlloca(ctx->builder, LLVMTypeOf(ptr), "tmp");
                     LLVMBuildStore(ctx->builder, ptr, tmp);
                     ptr = tmp;
@@ -20999,7 +22083,7 @@ if (ast->list.count >= 5) {
             return result;
         }
 
-        if (!isupper((unsigned char)rname[0])) {
+        if (!isupper((unsigned char)rname[0]) && strcmp(rname, "◯") != 0) {
             CODEGEN_ERROR(ctx, "%s:%d:%d: error: refinement type name ‘%s’ must start uppercase",
                           parser_get_filename(), ast->line, ast->column, rname);
         }
@@ -21023,7 +22107,8 @@ if (ast->list.count >= 5) {
                 /* register the alias name too */
                 type_alias_register(alias_sym, base);
             }
-            printf("Type alias: %s -> %s\n", rname, base);
+            if (g_codegen_trace_enabled)
+                fprintf(stderr, "Type alias: %s -> %s\n", rname, base);
             result.type  = NULL;
             result.value = NULL;
             return result;

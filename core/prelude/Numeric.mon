@@ -112,8 +112,8 @@ class Num a => Ring a where
     x y z ->
       (mul (add x y) z) = (add (mul x z) (mul y z))
 
-  ;; A Ring instance supplies no operations beyond Num. It certifies that the
-  ;; inherited operations satisfy these executable exact-algebra obligations.
+  | A Ring instance supplies no operations beyond Num. It certifies that the
+  | inherited operations satisfy these executable exact-algebra obligations.
 
 
 class (Num a, Eq a) => Integral a where

@@ -30,7 +30,7 @@ class AtomicRedefinitionTests(unittest.TestCase):
             directory = Path(directory)
             prefix = directory / "sdk"
             installed = subprocess.run(
-                ["make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
+                ["./make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(installed.returncode, 0, installed.stdout)
             llvm_flags = subprocess.check_output(

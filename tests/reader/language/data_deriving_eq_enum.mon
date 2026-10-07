@@ -10,4 +10,7 @@
 :TEST-EXPECT-JSON-KEY data_deriving_eq_enum
 :TEST-STATUS unregistered-baseline-2026-06-15
 
-data T = A | B deriving [Eq Enum]
+data T
+  = A
+  | B
+  deriving [Eq Enum]

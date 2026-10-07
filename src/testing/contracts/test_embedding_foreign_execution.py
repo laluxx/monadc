@@ -21,11 +21,11 @@ class ForeignExecutionTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", *flags, "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-iquote", str(ROOT / "src"), "-I", str(ROOT / "embed/include"),
-                 str(FIXTURE / "host.c"), str(ROOT / "qtt/foreign_llvm.c"),
-                 str(ROOT / "qtt/foreign_lowering.c"), str(ROOT / "qtt/resource.c"),
-                 str(ROOT / "qtt/core.c"), str(ROOT / "qtt/place.c"),
-                 str(ROOT / "qtt/quantity.c"), str(ROOT / "libmonad-compiler.a"),
+                 "-iquote", str(ROOT / "src"), "-I", str(ROOT / "src/embed/include"),
+                 str(FIXTURE / "host.c"), str(ROOT / "src/qtt/foreign_llvm.c"),
+                 str(ROOT / "src/qtt/foreign_lowering.c"), str(ROOT / "src/qtt/resource.c"),
+                 str(ROOT / "src/qtt/core.c"), str(ROOT / "src/qtt/place.c"),
+                 str(ROOT / "src/qtt/quantity.c"), str(ROOT / "libmonad-compiler.a"),
                  str(ROOT / "libmonad-embed.a"), *libraries, "-pthread", "-lm", "-rdynamic",
                  "-o", str(executable)], cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)

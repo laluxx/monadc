@@ -1,158 +1,1393 @@
-#+TITLE: Monad Compiler Roadmap and Work Queue
+#+TITLE: Monad Compiler Work Queue
 #+AUTHOR: human+Codex
-#+DATE: 2026-07-30
-#+STARTUP: showall
+#+DATE: 2026-09-26
+#+STARTUP: overview
 #+OPTIONS: toc:3 num:nil
-#+TODO: NEXT(n) TODO(t) DOING(i) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
-#+TAGS: compiler(c) core(k) types(y) qtt(q) effects(e) modal(m) runtime(r) tooling(o) research(h)
+#+TODO: DOING(g) NEXT(n) TODO(t) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
+#+TAGS: compiler(c) core(k) types(y) qtt(q) effects(e) modal(m) runtime(r) bytecode(b) repl(p) syntax(s) tooling(o) ffi(f) unicode(u) research(h)
 
-#+begin_src monad
-"." ++ take 3 "monad"
-<input>:1:1: error: REPL expected one complete form, got 5
-  - Hint: terminate multiline Wisp forms with a blank line, or send one top-level form at a time.
+implement the input function
+#+begin_src txt
+~ λ p
+bash: p: command not found
+~ λ python
+Python 3.14.7 (main, Aug 10 2026, 07:46:56) [GCC 16.1.1 20260728] on linux
+Type "help", "copyright", "credits" or "license" for more information.
+>>> input("ciao")
+ciao slkdjs
+' slkdjs'
+>>> input("M-x: ")
+M-x: ldksjd
+'ldksjd'
+>>> input("M-x ")
+M-x dsddd
+'dsddd'
+>>> 
+#+end_src
 
-...
+#+begin_src txt
+~/xos/projects/c/monadc λ monad connect RaylibSpeedrun
+attached pid=42496
+pid=42496 start=654696 epoch=1 state=paused requested=yes
+live[42496] λ 
+live[42496] λ 
+live[42496] λ 
+live[42496] λ 
+live[42496] λ 
+live[42496] λ 
+live[42496] λ 
+live[42496] λ 
+live[42496] λ beginDrawing
+<input>:1:13: error: unbound variable: beginDrawing (in <top>)
+evaluation failed
+live[42496] λ BeginDrawing
+[BeginDrawing :: Fn] ~[0x7fd3c3e371a8]
 
-proof = λ[value]. value : (Int -> Int)
-proof
-proof : {} ⊢ λ(value : _). value : Π(_ : Int). Int
+live[42496] λ BeginDrawing()
+target uses an older control protocol; rebuild and restart it to enable live evaluation
+control reconnect failed: control connection failed
+~/xos/projects/c/monadc λ monad connect RaylibSpeedrun
+#+end_src
 
-valid-function-proof = λ[a]. a : ([a] -> a)
-Error: ORC could not add REPL module: In __repl_9, duplicate definition of symbol '__monad_repl_get_76_61_6c_69_64_2d_66_75_6e_63_74_69_6f_6e_2d_70_72_6f_6f_66'
+#+begin_src txt
+-*- mode: compilation; default-directory: "~/xos/projects/c/monadc/how_to/" -*-
+Compilation started at Sat Sep 26 21:37:10
+
+monad RaylibSpeedrun.mon && ./RaylibSpeedrun
+FFI: cache loaded (600 fns, 451 consts, 70 structs)
+FFI: cache loaded in 0.7 ms
+FFI: cache loaded (600 fns, 451 consts, 70 structs)
+FFI: cache loaded in 0.4 ms
+FFI: cache loaded (600 fns, 451 consts, 70 structs)
+FFI: cache loaded in 0.7 ms
+FFI: layout Vector2 (2 fields, 8 bytes)
+FFI: layout Vector3 (3 fields, 12 bytes)
+FFI: layout Vector4 (4 fields, 16 bytes)
+FFI: layout Matrix (16 fields, 64 bytes)
+FFI: layout Color (4 fields, 4 bytes)
+FFI: layout Rectangle (4 fields, 16 bytes)
+FFI: layout Image (5 fields, 24 bytes)
+FFI: layout Texture (5 fields, 20 bytes)
+FFI: layout RenderTexture (3 fields, 44 bytes)
+FFI: layout NPatchInfo (6 fields, 36 bytes)
+FFI: layout GlyphInfo (5 fields, 40 bytes)
+FFI: layout Font (6 fields, 48 bytes)
+FFI: layout Camera3D (5 fields, 44 bytes)
+FFI: layout Camera2D (4 fields, 24 bytes)
+FFI: layout Mesh (16 fields, 120 bytes)
+FFI: layout Shader (2 fields, 16 bytes)
+FFI: layout MaterialMap (3 fields, 28 bytes)
+FFI: layout Material (3 fields, 40 bytes)
+FFI: layout Transform (3 fields, 40 bytes)
+FFI: layout BoneInfo (2 fields, 36 bytes)
+FFI: layout ModelSkeleton (3 fields, 24 bytes)
+FFI: layout Model (9 fields, 136 bytes)
+FFI: layout ModelAnimation (4 fields, 48 bytes)
+FFI: layout Ray (2 fields, 24 bytes)
+FFI: layout RayCollision (4 fields, 32 bytes)
+FFI: layout BoundingBox (2 fields, 24 bytes)
+FFI: layout Wave (5 fields, 24 bytes)
+FFI: layout AudioStream (5 fields, 32 bytes)
+FFI: layout Sound (2 fields, 40 bytes)
+FFI: layout Music (5 fields, 56 bytes)
+FFI: layout VrDeviceInfo (9 fields, 60 bytes)
+FFI: layout VrStereoConfig (8 fields, 304 bytes)
+FFI: layout FilePathList (2 fields, 16 bytes)
+FFI: layout AutomationEvent (3 fields, 24 bytes)
+FFI: layout AutomationEventList (3 fields, 16 bytes)
+FFI: scalar typedef __gnuc_va_list -> struct __va_list_tag[1]
+FFI: scalar typedef va_list -> struct __va_list_tag[1]
+FFI: layout alias Quaternion -> Vector4
+FFI: layout alias Texture2D -> Texture
+FFI: layout alias TextureCubemap -> Texture
+FFI: layout alias RenderTexture2D -> RenderTexture
+FFI: layout alias Camera -> Camera3D
+FFI: scalar typedef ModelAnimPose -> struct Transform *
+FFI: scalar typedef ConfigFlags -> ConfigFlags
+FFI: scalar typedef TraceLogLevel -> TraceLogLevel
+FFI: scalar typedef KeyboardKey -> KeyboardKey
+FFI: scalar typedef MouseButton -> MouseButton
+FFI: scalar typedef MouseCursor -> MouseCursor
+FFI: scalar typedef GamepadButton -> GamepadButton
+FFI: scalar typedef GamepadAxis -> GamepadAxis
+FFI: scalar typedef MaterialMapIndex -> MaterialMapIndex
+FFI: scalar typedef ShaderLocationIndex -> ShaderLocationIndex
+FFI: scalar typedef ShaderUniformDataType -> ShaderUniformDataType
+FFI: scalar typedef ShaderAttributeDataType -> ShaderAttributeDataType
+FFI: scalar typedef PixelFormat -> PixelFormat
+FFI: scalar typedef TextureFilter -> TextureFilter
+FFI: scalar typedef TextureWrap -> TextureWrap
+FFI: scalar typedef CubemapLayout -> CubemapLayout
+FFI: scalar typedef FontType -> FontType
+FFI: scalar typedef BlendMode -> BlendMode
+FFI: scalar typedef Gesture -> Gesture
+FFI: scalar typedef CameraMode -> CameraMode
+FFI: scalar typedef CameraProjection -> CameraProjection
+FFI: scalar typedef NPatchLayout -> NPatchLayout
+FFI: scalar typedef TraceLogCallback -> void (*)(int, const char *, struct __va_list_tag *)
+FFI: scalar typedef LoadFileDataCallback -> unsigned char *(*)(const char *, int *)
+FFI: scalar typedef SaveFileDataCallback -> _Bool (*)(const char *, void *, int)
+FFI: scalar typedef LoadFileTextCallback -> char *(*)(const char *)
+FFI: scalar typedef SaveFileTextCallback -> _Bool (*)(const char *, const char *)
+FFI: struct const LIGHTGRAY = 0xffc8c8c8 (4 bytes)
+FFI: struct const GRAY = 0xff828282 (4 bytes)
+FFI: struct const DARKGRAY = 0xff505050 (4 bytes)
+FFI: struct const YELLOW = 0xff00f9fd (4 bytes)
+FFI: struct const GOLD = 0xff00cbff (4 bytes)
+FFI: struct const ORANGE = 0xff00a1ff (4 bytes)
+FFI: struct const PINK = 0xffc26dff (4 bytes)
+FFI: struct const RED = 0xff3729e6 (4 bytes)
+FFI: struct const MAROON = 0xff3721be (4 bytes)
+FFI: struct const GREEN = 0xff30e400 (4 bytes)
+FFI: struct const LIME = 0xff2f9e00 (4 bytes)
+FFI: struct const DARKGREEN = 0xff2c7500 (4 bytes)
+FFI: struct const SKYBLUE = 0xffffbf66 (4 bytes)
+FFI: struct const BLUE = 0xfff17900 (4 bytes)
+FFI: struct const DARKBLUE = 0xffac5200 (4 bytes)
+FFI: struct const PURPLE = 0xffff7ac8 (4 bytes)
+FFI: struct const VIOLET = 0xffbe3c87 (4 bytes)
+FFI: struct const DARKPURPLE = 0xff7e1f70 (4 bytes)
+FFI: struct const BEIGE = 0xff83b0d3 (4 bytes)
+FFI: struct const BROWN = 0xff4f6a7f (4 bytes)
+FFI: struct const DARKBROWN = 0xff2f3f4c (4 bytes)
+FFI: struct const WHITE = 0xffffffff (4 bytes)
+FFI: struct const BLACK = 0xff000000 (4 bytes)
+FFI: struct const BLANK = 0x0 (4 bytes)
+FFI: struct const MAGENTA = 0xffff00ff (4 bytes)
+FFI: struct const RAYWHITE = 0xfff5f5f5 (4 bytes)
+FFI: injected 600 functions, 451 constants, 70 structs in 2.6 ms
+FFI: loaded libraylib.so for JIT symbol resolution
+INFO: Initializing raylib 6.0
+INFO: Platform backend: DESKTOP (GLFW)
+INFO: Supported raylib modules:
+INFO:     > rcore:..... loaded (mandatory)
+INFO:     > rlgl:...... loaded (mandatory)
+INFO:     > rshapes:... loaded (optional)
+INFO:     > rtextures:. loaded (optional)
+INFO:     > rtext:..... loaded (optional)
+INFO:     > rmodels:... loaded (optional)
+INFO:     > raudio:.... loaded (optional)
+INFO: DISPLAY: Device initialized successfully 
+INFO:     > Display size: 2560 x 1440
+INFO:     > Screen size:  1920 x 1080
+INFO:     > Render size:  1920 x 1080
+INFO:     > Viewport offsets: 0, 0
+INFO: GLAD: OpenGL extensions loaded successfully
+INFO: GL: Supported extensions count: 402
+INFO: GL: OpenGL device information:
+INFO:     > Vendor:   NVIDIA Corporation
+INFO:     > Renderer: NVIDIA GeForce RTX 3060/PCIe/SSE2
+INFO:     > Version:  3.3.0 NVIDIA 610.57.04
+INFO:     > GLSL:     3.30 NVIDIA via Cg compiler
+INFO: GL: VAO extension detected, VAO functions loaded successfully
+INFO: GL: NPOT textures extension detected, full NPOT textures supported
+INFO: GL: DXT compressed textures supported
+INFO: GL: ETC2/EAC compressed textures supported
+INFO: PLATFORM: DESKTOP (GLFW - X11): Initialized successfully
+INFO: TEXTURE: [ID 1] Texture loaded successfully (1x1 | R8G8B8A8 | 1 mipmaps)
+INFO: TEXTURE: [ID 1] Default texture loaded successfully
+INFO: SHADER: [ID 1] Vertex shader compiled successfully
+INFO: SHADER: [ID 2] Fragment shader compiled successfully
+INFO: SHADER: [ID 3] Program shader loaded successfully
+INFO: SHADER: [ID 3] Default shader loaded successfully
+INFO: RLGL: Render batch vertex buffers loaded successfully in RAM (CPU)
+INFO: RLGL: Render batch vertex buffers loaded successfully in VRAM (GPU)
+INFO: RLGL: Default OpenGL state initialized successfully
+INFO: TEXTURE: [ID 2] Texture loaded successfully (128x128 | GRAY_ALPHA | 1 mipmaps)
+INFO: FONT: Default font loaded successfully (224 glyphs)
+INFO: SYSTEM: Working Directory: /home/l/xos/projects/c/monadc/how_to
+FFI: cache loaded (600 fns, 451 consts, 70 structs)
+FFI: cache loaded in 0.5 ms
+FFI: layout Vector2 (2 fields, 8 bytes)
+FFI: layout Vector3 (3 fields, 12 bytes)
+FFI: layout Vector4 (4 fields, 16 bytes)
+FFI: layout Matrix (16 fields, 64 bytes)
+FFI: layout Color (4 fields, 4 bytes)
+FFI: layout Rectangle (4 fields, 16 bytes)
+FFI: layout Image (5 fields, 24 bytes)
+FFI: layout Texture (5 fields, 20 bytes)
+FFI: layout RenderTexture (3 fields, 44 bytes)
+FFI: layout NPatchInfo (6 fields, 36 bytes)
+FFI: layout GlyphInfo (5 fields, 40 bytes)
+FFI: layout Font (6 fields, 48 bytes)
+FFI: layout Camera3D (5 fields, 44 bytes)
+FFI: layout Camera2D (4 fields, 24 bytes)
+FFI: layout Mesh (16 fields, 120 bytes)
+FFI: layout Shader (2 fields, 16 bytes)
+FFI: layout MaterialMap (3 fields, 28 bytes)
+FFI: layout Material (3 fields, 40 bytes)
+FFI: layout Transform (3 fields, 40 bytes)
+FFI: layout BoneInfo (2 fields, 36 bytes)
+FFI: layout ModelSkeleton (3 fields, 24 bytes)
+FFI: layout Model (9 fields, 136 bytes)
+FFI: layout ModelAnimation (4 fields, 48 bytes)
+FFI: layout Ray (2 fields, 24 bytes)
+FFI: layout RayCollision (4 fields, 32 bytes)
+FFI: layout BoundingBox (2 fields, 24 bytes)
+FFI: layout Wave (5 fields, 24 bytes)
+FFI: layout AudioStream (5 fields, 32 bytes)
+FFI: layout Sound (2 fields, 40 bytes)
+FFI: layout Music (5 fields, 56 bytes)
+FFI: layout VrDeviceInfo (9 fields, 60 bytes)
+FFI: layout VrStereoConfig (8 fields, 304 bytes)
+FFI: layout FilePathList (2 fields, 16 bytes)
+FFI: layout AutomationEvent (3 fields, 24 bytes)
+FFI: layout AutomationEventList (3 fields, 16 bytes)
+FFI: scalar typedef __gnuc_va_list -> struct __va_list_tag[1]
+FFI: scalar typedef va_list -> struct __va_list_tag[1]
+FFI: layout alias Quaternion -> Vector4
+FFI: layout alias Texture2D -> Texture
+FFI: layout alias TextureCubemap -> Texture
+FFI: layout alias RenderTexture2D -> RenderTexture
+FFI: layout alias Camera -> Camera3D
+FFI: scalar typedef ModelAnimPose -> struct Transform *
+FFI: scalar typedef ConfigFlags -> ConfigFlags
+FFI: scalar typedef TraceLogLevel -> TraceLogLevel
+FFI: scalar typedef KeyboardKey -> KeyboardKey
+FFI: scalar typedef MouseButton -> MouseButton
+FFI: scalar typedef MouseCursor -> MouseCursor
+FFI: scalar typedef GamepadButton -> GamepadButton
+FFI: scalar typedef GamepadAxis -> GamepadAxis
+FFI: scalar typedef MaterialMapIndex -> MaterialMapIndex
+FFI: scalar typedef ShaderLocationIndex -> ShaderLocationIndex
+FFI: scalar typedef ShaderUniformDataType -> ShaderUniformDataType
+FFI: scalar typedef ShaderAttributeDataType -> ShaderAttributeDataType
+FFI: scalar typedef PixelFormat -> PixelFormat
+FFI: scalar typedef TextureFilter -> TextureFilter
+FFI: scalar typedef TextureWrap -> TextureWrap
+FFI: scalar typedef CubemapLayout -> CubemapLayout
+FFI: scalar typedef FontType -> FontType
+FFI: scalar typedef BlendMode -> BlendMode
+FFI: scalar typedef Gesture -> Gesture
+FFI: scalar typedef CameraMode -> CameraMode
+FFI: scalar typedef CameraProjection -> CameraProjection
+FFI: scalar typedef NPatchLayout -> NPatchLayout
+FFI: scalar typedef TraceLogCallback -> void (*)(int, const char *, struct __va_list_tag *)
+FFI: scalar typedef LoadFileDataCallback -> unsigned char *(*)(const char *, int *)
+FFI: scalar typedef SaveFileDataCallback -> _Bool (*)(const char *, void *, int)
+FFI: scalar typedef LoadFileTextCallback -> char *(*)(const char *)
+FFI: scalar typedef SaveFileTextCallback -> _Bool (*)(const char *, const char *)
+FFI: struct const LIGHTGRAY = 0xffc8c8c8 (4 bytes)
+FFI: struct const GRAY = 0xff828282 (4 bytes)
+FFI: struct const DARKGRAY = 0xff505050 (4 bytes)
+FFI: struct const YELLOW = 0xff00f9fd (4 bytes)
+FFI: struct const GOLD = 0xff00cbff (4 bytes)
+FFI: struct const ORANGE = 0xff00a1ff (4 bytes)
+FFI: struct const PINK = 0xffc26dff (4 bytes)
+FFI: struct const RED = 0xff3729e6 (4 bytes)
+FFI: struct const MAROON = 0xff3721be (4 bytes)
+FFI: struct const GREEN = 0xff30e400 (4 bytes)
+FFI: struct const LIME = 0xff2f9e00 (4 bytes)
+FFI: struct const DARKGREEN = 0xff2c7500 (4 bytes)
+FFI: struct const SKYBLUE = 0xffffbf66 (4 bytes)
+FFI: struct const BLUE = 0xfff17900 (4 bytes)
+FFI: struct const DARKBLUE = 0xffac5200 (4 bytes)
+FFI: struct const PURPLE = 0xffff7ac8 (4 bytes)
+FFI: struct const VIOLET = 0xffbe3c87 (4 bytes)
+FFI: struct const DARKPURPLE = 0xff7e1f70 (4 bytes)
+FFI: struct const BEIGE = 0xff83b0d3 (4 bytes)
+FFI: struct const BROWN = 0xff4f6a7f (4 bytes)
+FFI: struct const DARKBROWN = 0xff2f3f4c (4 bytes)
+FFI: struct const WHITE = 0xffffffff (4 bytes)
+FFI: struct const BLACK = 0xff000000 (4 bytes)
+FFI: struct const BLANK = 0x0 (4 bytes)
+FFI: struct const MAGENTA = 0xffff00ff (4 bytes)
+FFI: struct const RAYWHITE = 0xfff5f5f5 (4 bytes)
+FFI: injected 600 functions, 451 constants, 70 structs in 3.0 ms
+FFI: loaded libraylib.so for JIT symbol resolution
+
+Compilation segmentation fault (core dumped) at Sat Sep 26 21:37:49, duration 38.9 s
+#+end_src
+
+#+begin_src txt
+           PID: 42496 (RaylibSpeedrun)
+           TID: 42503 (RaylibSpeedrun)
+           UID: 1000 (l)
+           GID: 1000 (l)
+        Signal: 11 (SEGV) si_code: SI_TKILL
+     Timestamp: Sat 2026-09-26 21:37:49 CEST (53s ago)
+  Command Line: ./RaylibSpeedrun
+    Executable: /home/l/xos/projects/c/monadc/how_to/RaylibSpeedrun
+ Control Group: /user.slice/user-1000.slice/user@1000.service/app.slice/app-Hyprland-emacs-96359ed9.scope
+          Unit: user@1000.service
+     User Unit: app-Hyprland-emacs-96359ed9.scope
+         Slice: user-1000.slice
+     Owner UID: 1000 (l)
+       Boot ID: 44484034fc2a4a92a7f19778a302c6cd
+    Machine ID: 75ba05a6ed1046c79b5c7e9bf0eb56b7
+      Hostname: archlinux
+       Storage: /var/lib/systemd/coredump/core.RaylibSpeedrun.1000.44484034fc2a4a92a7f19778a302c6cd.42496.1790451469000000.zst (present)
+  Size on Disk: 6.9M
+       Message: Process 42496 (RaylibSpeedrun) of user 1000 dumped core.
+                
+                Stack trace of thread 42503:
+                #0  0x00007fd3d926c8b4 LLVMCountParamTypes (libLLVM.so.22.1 + 0xa6c8b4)
+                #1  0x00000000004141b6 codegen_expr (RaylibSpeedrun + 0x2141b6)
+                #2  0x00000000002a8b76 repl_eval_line (RaylibSpeedrun + 0xa8b76)
+                #3  0x00000000004fd6d6 monad_live_evaluator_run (RaylibSpeedrun + 0x2fd6d6)
+                #4  0x00000000004fce19 runtime_evaluate (RaylibSpeedrun + 0x2fce19)
+                #5  0x00000000004fec38 serve_client (RaylibSpeedrun + 0x2fec38)
+                #6  0x00000000004ff44b server_main (RaylibSpeedrun + 0x2ff44b)
+                #7  0x00007fd3d56980a2 n/a (libc.so.6 + 0x980a2)
+                #8  0x00007fd3d572080c n/a (libc.so.6 + 0x12080c)
+                
+                Stack trace of thread 42496:
+                #0  0x00007fd3d56a0952 n/a (libc.so.6 + 0xa0952)
+                #1  0x00007fd3d5694cd9 n/a (libc.so.6 + 0x94cd9)
+                #2  0x00007fd3d569754c pthread_cond_wait (libc.so.6 + 0x9754c)
+                #3  0x00000000004ffdfe monad_control_checkpoint (RaylibSpeedrun + 0x2ffdfe)
+                #4  0x00000000004fd623 __monad_live_checkpoint (RaylibSpeedrun + 0x2fd623)
+                #5  0x0000000000298490 main (RaylibSpeedrun + 0x98490)
+                #6  0x00007fd3d5627781 n/a (libc.so.6 + 0x27781)
+                #7  0x00007fd3d56278b9 __libc_start_main (libc.so.6 + 0x278b9)
+                #8  0x000000000027e5c5 _start (RaylibSpeedrun + 0x7e5c5)
+                ELF object binary architecture: AMD x86-64
+
+Downloading 20.27 K separate debug info for /usr/lib/libpthread.so.0...
+Downloading 6.65 M separate debug info for /usr/lib/libraylib.so.600...
+Downloading 10.92 M separate debug info for /usr/lib/libX11.so.6...
+Downloading 500.05 K separate debug info for /usr/lib/libxcb.so.1...
+Downloading 29.59 K separate debug info for /usr/lib/libXau.so.6...
+Downloading 62.46 K separate debug info for /usr/lib/libXdmcp.so.6...
+Downloading 69.98 K separate debug info for /usr/lib/libXxf86vm.so.1...
+Downloading 536.45 K separate debug info for /usr/lib/libXext.so.6...
+Downloading 1.47 M separate debug info for /usr/lib/libXi.so.6...
+Downloading 352.03 K separate debug info for /usr/lib/libXrandr.so.2...
+Downloading 403.49 K separate debug info for /usr/lib/libXrender.so.1...
+Downloading 178.98 K separate debug info for /usr/lib/libXcursor.so.1...
+Downloading 185.57 K separate debug info for /usr/lib/libXfixes.so.3...
+Downloading 44.37 K separate debug info for /usr/lib/libXinerama.so.1...
+Downloading 35.13 K separate debug info for /usr/lib/libX11-xcb.so.1...
+Downloading 515.52 K separate debug info for /usr/lib/libGLX.so.0...
+Downloading 369.80 K separate debug info for /usr/lib/libGLdispatch.so.0...
+Downloading 19.52 K separate debug info for /usr/lib/libdl.so.2...
+Downloading 26.15 K separate debug info for /usr/lib/librt.so.1...
+Downloading 275.62 K separate debug info for /usr/lib/libxcb-glx.so.0...
+Downloading 159.27 K separate debug info for /usr/lib/libxcb-randr.so.0...
+Downloading 39.01 K separate debug info for /usr/lib/libxcb-dri3.so.0...
+Downloading 25.20 K separate debug info for /usr/lib/libxcb-present.so.0...
+Downloading 57.62 K separate debug info for /usr/lib/libxcb-sync.so.1...
+Downloading 72.90 K separate debug info for /usr/lib/libxcb-xfixes.so.0...
+Downloading 1.01 M separate debug info for /usr/lib/libdbus-1.so.3...
+Downloading 281.23 K separate debug info for /usr/lib/libdrm.so.2...
+Core was generated by `./RaylibSpeedrun'.
+Program terminated with signal SIGSEGV, Segmentation fault.
+Downloading 33.51 K source file /usr/src/debug/llvm/llvm-project-22.1.8.src/llvm/include/llvm/IR/DerivedTypes.h...
+#0  llvm::FunctionType::getNumParams () at /usr/src/debug/llvm/llvm-project-22.1.8.src/llvm/include/llvm/IR/DerivedTypes.h:144
+144	  unsigned getNumParams() const { return NumContainedTys - 1; }
+[Current thread is 1 (Thread 0x7fd3d2dff6c0 (LWP 42503))]
+Dump of assembler code from 0x7fd3d926c894 to 0x7fd3d926c8d4:
+   0x00007fd3d926c894:	(bad)
+   0x00007fd3d926c895:	test   %al,(%rax)
+   0x00007fd3d926c897:	add    %al,(%rax)
+   0x00007fd3d926c899:	add    %al,(%rax)
+   0x00007fd3d926c89b:	nopl   0x0(%rax,%rax,1)
+   0x00007fd3d926c8a0 <LLVMGetReturnType()+0>:	endbr64
+   0x00007fd3d926c8a4 <LLVMGetReturnType()+4>:	mov    0x10(%rdi),%rax
+   0x00007fd3d926c8a8 <LLVMGetReturnType()+8>:	mov    (%rax),%rax
+   0x00007fd3d926c8ab <LLVMGetReturnType()+11>:	ret
+   0x00007fd3d926c8ac:	nopl   0x0(%rax)
+   0x00007fd3d926c8b0 <LLVMCountParamTypes()+0>:	endbr64
+=> 0x00007fd3d926c8b4 <LLVMCountParamTypes()+4>:	mov    0xc(%rdi),%eax
+   0x00007fd3d926c8b7 <LLVMCountParamTypes()+7>:	sub    $0x1,%eax
+   0x00007fd3d926c8ba <LLVMCountParamTypes()+10>:	ret
+   0x00007fd3d926c8bb:	nopl   0x0(%rax,%rax,1)
+   0x00007fd3d926c8c0 <LLVMGetParamTypes()+0>:	endbr64
+   0x00007fd3d926c8c4 <LLVMGetParamTypes()+4>:	mov    0x10(%rdi),%rcx
+   0x00007fd3d926c8c8 <LLVMGetParamTypes()+8>:	mov    0xc(%rdi),%eax
+   0x00007fd3d926c8cb <LLVMGetParamTypes()+11>:	mov    %rsi,%rdx
+   0x00007fd3d926c8ce <LLVMGetParamTypes()+14>:	lea    0x8(%rcx),%r9
+   0x00007fd3d926c8d2 <LLVMGetParamTypes()+18>:	lea    (%rcx,%rax,8),%rax
 #+end_src
 
 
-* Inbox
+* Operating contract
 
-Untriaged notes remain here until converted into a task with an observable
-completion contract or moved into a subsystem roadmap.
+This file is the canonical *execution index* for humans and coding agents. It
+answers one question quickly: /what work is currently allowed to start, and
+what proves that work complete?/
 
-- connettivi logici
+Durable semantics, proofs, architecture, and subsystem roadmaps belong in their
+canonical =context/= or subsystem documents. This file may summarize them and
+link to them, but should not become a second competing specification.
 
+** Agent selection algorithm
 
-the optional ?
-should be part of the effect system.
+When a prompt does not name a specific task or subsystem:
 
+1. Read only [[*Execution queue][Execution queue]] first.
+2. Continue the first =DOING= task from top to bottom.
+3. If no =DOING= task exists, start the first =NEXT= task from top to bottom.
+4. Skip =BLOCKED= tasks.
+5. Never choose =TODO=, =RESEARCH=, Inbox, Incubator, Reference, or Archive work
+   as the next task unless the user explicitly asks for that area or promotes
+   it.
+6. A prompt naming a task/subsystem overrides queue selection, but does not
+   silently change lifecycle state.
+7. If a selected task lacks enough information to implement safely, improve its
+   contract or mark it =BLOCKED=; do not invent missing semantics.
 
+Multiple =DOING= entries are allowed for parallel human work. For an
+unscoped autonomous agent, their top-to-bottom order is the tie-breaker.
 
-you know the reader-syntax feature ? i think HM should be able to infer the type from the reader-sytax that would be crazy
+** Lifecycle keywords
 
+- =DOING= — implementation is currently in progress.
+- =NEXT= — implementation-ready and explicitly ordered next.
+- =TODO= — accepted backlog; not scheduled.
+- =BLOCKED= — accepted work with a named missing dependency/fact.
+- =RESEARCH= — investigate/design only; no production implementation is
+  authorized by the heading alone.
+- =DONE= — the stated completion contract has passed.
+- =SUPERSEDED= — retained historical evidence with a named replacement.
 
-** TODO Improve superclass-resolution diagnostics                    :compiler:types:
+Only actionable headings carry lifecycle keywords. Roadmap/container headings
+must not carry a lifecycle keyword when their children are the actual tasks.
 
-> Control/Applicative.mon:47:15: error: superclass constraint references unknown class 'Functor' in class 'Applicative'
+** Task contract
 
-I think this is an horrible error message and should follow the standard folled in @env.c it should follow
-the standard for error messages and be up to the standards already set in the past.
+Every =DOING= and =NEXT= heading must contain:
 
-** RESEARCH Move =Show= policy from compiler codegen into the core       :core:
+- a one-paragraph *Goal*;
+- a canonical =:CONTEXT:= property or explicit context link when one exists;
+- an observable *Completion contract* expressed as checkboxes;
+- enough acceptance evidence to distinguish completion from partial progress;
+- explicit dependencies/guardrails when violating them could change semantics.
 
+A =TODO= should be promoted to =NEXT= only after this contract is good enough
+that a fresh agent can begin without reconstructing intent from chat history.
 
-› ;;; Show.mon --- Text rendering typeclass
-
-  :author "Laluxx"
-  :version "1.2.0"
-  :keywords "show render string typeclass executable law"
-
-  ;;; Commentary:
-
-  ;; Show is a text/rendering abstraction, not a generic prelude bucket entry.
-  ;; The builtin `show` remains available for concrete values; this module names
-  ;; the class contract that instances should satisfy. The executable law makes
-  ;; `showsPrec` the compositional basis and requires the convenient `show`
-  ;; operation to agree with precedence zero and an empty suffix.
-  ;; Implementations only need to define `show` for precedence-insensitive
-  ;; values: the class supplies the canonical difference-list-style
-  ;; `showsPrec` composition automatically.
-
-  ;;; Code:
-
-  import Data.Bool
-
-  module Text.Show
-    [Show show showsPrec showList]
-
-
-  class Show a where
-    show      :: a -> String
-    showsPrec :: Int -> a -> String -> String
-    showList  :: [a] -> String
-
-    showsPrec precedence x suffix -> __rt_concat (show x) suffix
-
-    law show-via-showsPrec :: a -> Bool
-      x -> (show x) = (showsPrec 0 x "")
-
-  type ShowSample {ShowRed ShowGreen}
-
-  instance Show ShowSample
-    show x -> if x = ShowRed then "ShowRed" else "ShowGreen"
-    showList xs -> "<ShowSample list>"
-
-
-  tests
-    :registration:
-    assert-eq 1 1 "Show registers Show"
-    :registration:
-
-    :deriving:
-    assert-eq (show ShowRed) "ShowRed" "Show derives nullary constructor name"
-    assert-eq (showsPrec 0 ShowRed "") "ShowRed" "Show composes through showsPrec"
-    :deriving:
-   i think this is not good enough we should isntance Show for every data and customize it for each one we should slowly remove hardcoded show in the compiler codegen and
-  move it to the core to look the same for everything we should even be able to express in Show.mon how to show memory layouts like the core already does, same output i
-  literally want the same output if not extended maybe how to show sequnces ? or sets? it would make sense to truncate large sets or make show so smart that it can take an
-  optional argument for the truncation ? i really want Show.mon to be as high as the rest of the core it's not wired in, it's the same philosofy as everything should belong
-  to the core, the compiler only lowers optimize and verifies. what do you think of this? what should we do next?
-
-* Project workflow
-
-This file is the canonical work queue for humans and coding agents.
-
-** Rules
-
-1. This is a navigable queue, not a second design specification.  Put durable
-   semantics, proofs, and roadmaps in the linked =context/= or subsystem file.
-2. Use exactly one lifecycle keyword on actionable headings:
-   =TODO=, =NEXT=, =DOING=, =BLOCKED=, or =DONE=.
-3. Keep a short ordered =Active queue=.  Large unordered idea collections live
-   under subsystem headings and do not imply priority.
-4. Every =NEXT= or =DOING= item names one canonical context and an observable
-   completion contract.  A checkbox is evidence only when linked to a test,
-   proof, diagnostic, or shipped artifact.
-5. Work test-first: add a focused failing regression, confirm the expected
-   failure, implement the smallest coherent change, then run broader suites.
-6. =DONE= means its stated contract passes.  Release readiness, committing,
-   pushing, and CI are separate milestones unless the item explicitly includes
-   them.
-7. =BLOCKED= names the missing fact or dependency; =SUPERSEDED= links its
-   replacement.  Neither status is a graveyard for vague work.
-8. Preserve design rationale. Cleanup may reorganize or merge duplicates, but
-    must not discard decisions, test evidence, or unresolved questions.
-
-** Priority
-
-- =DOING=: currently being implemented.
-- =NEXT=: agreed next work; ordered from top to bottom.
-- =TODO=: accepted backlog, not yet scheduled.
-- =BLOCKED=: accepted work that cannot proceed yet.
-- Research-only ideas must say =[RESEARCH]= in the heading.
+Checkboxes are evidence inside a task, not independent queue entries.
 
 ** Definition of done
 
-- The user-facing behavior works from a clean checkout.
-- Focused regression coverage exists and passes.
-- The affected core/compiler suites pass on Linux and Windows where relevant.
-- Documentation and this TODO record describe the behavior that actually ships.
-- The implementation is committed and pushed; CI is green.
+Unless a task explicitly narrows this contract, =DONE= means:
+
+- user-visible/compiler-visible behavior works from a clean checkout;
+- focused regression coverage exists and passes;
+- affected compiler/Core suites pass;
+- Linux and Windows coverage passes where the change is platform-relevant;
+- documentation and this queue describe the behavior that actually ships;
+- no known failure is hidden by resetting/suppressing an error;
+- implementation is committed and pushed, and CI is green.
+
+Commit/push/CI remain separate milestones only when a task explicitly says so.
+
+** Editing rules
+
+- New raw ideas go to [[*Inbox][Inbox]] or [[*Incubator][Incubator]], not the
+  execution queue.
+- Do not duplicate a task because the same idea appears in another subsystem.
+  Link the canonical task instead.
+- Preserve design rationale, regressions, decisions, and unresolved questions.
+- Move completed/superseded material to [[*Archive][Archive]] so it cannot be
+  mistaken for live work.
+- Keep the execution queue short. It should be readable without unfolding the
+  rest of the file.
+- Keep progress cookies truthful. If a heading says =[x/y]=, =y= must equal
+  the number of contract checkboxes owned by that heading.
+- Prefer one semantic change per task. Split unrelated bugs before promotion.
+
+* Execution queue
+
+** DONE Make the embedding benchmark enforce its Guile target by default [3/3] :embedding:performance:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-strict-guile-default
+:CONTEXT: src/embed/bench/compare/compare.py :: context/embedding.org :: benchmark speed contract
+:END:
+
+Goal: make the canonical runtime-only embedding benchmark fail when Monad's
+median loses any matched Guile workload, while preserving checked results,
+alternate-baseline analysis, raw samples, and report provenance.
+
+Completion contract:
+- [X] The comparator defaults to a strict Guile median gate for every selected
+      workload; a caller can still explicitly select another diagnostic baseline.
+- [X] Focused tests prove the default and prove a single lost row fails the
+      default gate rather than producing a successful benchmark exit.
+- [X] The canonical embedding benchmark passes all eight workloads under the
+      default gate and records the result in this TODO and =context/embedding.org=.
+
+Guardrails: retain correctness/checksum failures, run the three runtimes
+sequentially, and never hide losing rows or variance. This changes the
+benchmark's default acceptance policy, not the public embedding ABI. This
+local benchmark policy slice excludes commit/push/CI.
+
+Proof (2026-10-04): =python3 -B -m unittest
+src.embed.bench.compare.test_compare= passes all 11 report contracts.
+=./make test-embed-runtime= passes the comparator suite and all standalone C
+runtime regressions. Its =--sanitize= and =--thread-sanitize= variants also
+pass all eleven comparator contracts and twelve C runtime regressions. The
+CLI regression mocks one Guile loss and proves a
+no-option invocation exits nonzero; an explicitly selected Emacs Lisp baseline
+does not bypass the mandatory Guile gate. A fresh no-option run of
+=./make bench embedding --iterations 10000 --repeat 5 --warmup 1= passed all
+seven checked rows and the strict Guile median gate. The raw report and
+machine-specific medians are recorded at
+=context/embedding.org::obs.embedding.guile-gate-default-2026-10-04= and
+=src/embed/build/compare/embedding-guile-default-2026-10-04-0958.json=.
+The stronger no-option follow-up uses 100,000 operations, two warmups and
+seven repeats; it also passes 7/7 and is recorded at
+=context/embedding.org::obs.embedding.guile-gate-default-100k-2026-10-04= and
+=src/embed/build/compare/embedding-guile-default-100k-2026-10-04.json=.
+
+Integrated proof refresh (2026-10-06): the current raw report
+=src/embed/build/compare/results.json= records 1,000,000 operations, two
+warmups, seven sequential repeats, validated checksums for all 24 runtime
+cells, and a passing strict Guile median gate for all eight workloads. The
+Monad/Guile medians and machine-specific caveats are recorded at
+=context/embedding.org::obs.embedding.fresh-integrated-strict-bench-2026-10-06=.
+
+Current source-provenance refresh (2026-10-06): after build-manifest changes,
+=./make bench embedding --iterations 1000000 --repeat 7 --warmup 2= produced
+=src/embed/build/compare/embedding-goal-refresh-2026-10-06.json=. All 168
+checksums passed; Monad strictly beat Guile in all eight workload medians, and
+the report's 22 source/build hashes plus three driver hashes match the current
+worktree. The closest row is pair-read at 2.102 vs 2.152 ns/op. Full medians
+and the variance caveat are recorded at
+=context/embedding.org::obs.embedding.provenance-refresh-2026-10-06=.
+
+** DONE Complete the installed compiler query evidence cycle [3/3] :embedding:compiler:qtt:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-compiler-query-cycle
+:CONTEXT: context/embedding.org :: public compiler/QTT query APIs :: installed C contracts
+:END:
+
+Goal: provide stable, independently owned source, diagnostic, environment,
+QTT, definition, and certified native export queries so hosts can inspect
+checked compiler evidence without parsing CLI/compiler trace output.
+
+Completion contract:
+- [X] Source units copy exact bytes/version; diagnostics and immutable
+      environment snapshots have explicit owners and independent destruction.
+- [X] Public QTT queries distinguish inferred evidence from verified resource
+      certificates; native export metadata copies the ABI/certificate without
+      extending the runtime-owned JIT address lifetime.
+- [X] Installed C fixtures enumerate source definitions, solved quantities,
+      resource ownership evidence, and native certificates; the integrated
+      embedding SDK gate passes and evidence is recorded in context.
+
+Guardrails: borrowed views remain valid only for their documented result or
+snapshot owner. Compiler and LLVM implementation objects stay opaque. This
+query-surface completion excludes unresolved full-language host imports and
+precompiled artifact loading.
+
+Proof (2026-10-04): =./make test-embedding= passes all 61 SDK contracts and
+three QTT proof tests. The installed fixtures cover immutable source and
+diagnostics (=atom.embedding.16=), independently releasable environment
+snapshots (=atom.embedding.30=), inferred QTT evidence (=atom.embedding.34=),
+verified resource/ownership certificates (=atom.embedding.36=), executable
+source and copied native export certificates (=atom.embedding.38=), and a
+nullary certified native export (=atom.embedding.45=). The APIs and ownership
+windows are summarized at
+=context/embedding.org::obs.embedding.compiler-query-cycle-2026-10-04=.
+
+** DONE Import registered scalar host functions into compiled source [3/3] :embedding:compiler:ffi:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-source-host-imports
+:CONTEXT: context/embedding.org :: src/embed/native_compile.c :: src/embed/surface_load.c
+:END:
+
+Goal: let source loaded by an embedding host call an explicitly registered,
+closed scalar native function through its certified C ABI, without routing the
+hot call through boxed Monad values or process-global symbol lookup. This is
+the first vertical slice of the outstanding full-language compiler-import
+cycle; it does not close the broader compiler import or precompiled-artifact
+roadmaps.
+
+Completion contract:
+- [X] A C host registers an =Int -> Int= function and a Monad source export
+      calls it; the installed SDK fixture proves the result and native ABI.
+- [X] Imported address/signature ownership is pinned to the compiled source
+      generation and released only after that image can no longer execute.
+- [X] Focused, sanitizer, and SDK gates pass; design limits and proof are
+      recorded in =context/embedding.org=.
+
+Guardrails: reject missing bindings, unsupported/polymorphic signatures, and
+ABI mismatches before publication. Resolve registered bindings from the
+runtime registry, not the process symbol table. Keep imports direct and typed;
+do not add a universal-value trampoline to make the test pass.
+
+Red baseline (2026-10-04): the installed fixture and unittest runner are in
+place. `python3 -B -m unittest
+src.testing.contracts.test_embedding.EmbeddingApiTests.test_source_calls_registered_scalar_host_function`
+builds and runs the C host, then fails because the loaded result is invalid:
+=MONAD-C0005= reports that =call_host= lacks a complete verified QTT
+resource certificate. No compiler behavior has been changed yet.
+
+Proof (2026-10-04): the installed SDK fixture now compiles and calls a
+registered closed =Int -> Int= host import through an explicit ORC absolute
+symbol. HM receives a monomorphic scalar scheme; QTT receives an external
+immediate-value contract with incomplete effects (arbitrary C code is not
+claimed pure); only host-origin registrations with the exact supported ABI are
+offered to source compilation. The source image owns the resolved import pin.
+The fixture confirms release returns =MONAD_ERROR_BUSY= while that image is
+live, the direct call returns the expected value, and release succeeds after
+source-image retirement. =./make test-embedding= passes (62 SDK contracts plus
+3 QTT proofs); =./make test-embed-runtime --sanitize= and
+=./make test-embed-runtime --thread-sanitize= pass. This closes only the
+registered scalar import slice; dynamic, polymorphic, effect-declared, and
+general module imports remain outside this TODO.
+
+** DONE Add direct native calls to the strict embedding benchmark [3/3] :embedding:performance:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-native-call-benchmark
+:CONTEXT: src/embed/bench/compare :: make bench embedding :: typed no-boxing call contract
+:END:
+
+Goal: include the embedding system's central direct-native-call path in the
+canonical equivalent Monad/Guile/Emacs benchmark and strict per-row Guile gate.
+
+Completion contract:
+- [X] Define a matched callback workload with setup outside timing, checked
+      arithmetic results, and explicit per-runtime API paths.
+- [X] Execute all three drivers in the smoke suite and the canonical report;
+      reject any missing, incorrect, or slower-than-Guile row by default.
+- [X] Record repeated raw samples, provenance, and the verified result in
+      =context/embedding.org=.
+
+Guardrails: Monad resolves =monad_find_i64_function= before the timer and makes
+an ordinary typed C call in the loop. Guile =scm_call_1= and Emacs module
+=funcall= include their public dynamic value conversion costs. State this
+measured boundary explicitly; do not call the Guile/Emacs rows direct C ABIs.
+This local benchmark slice excludes commit/push/CI.
+
+Proof (2026-10-04): the eight-workload C smoke suite passes for Monad, Guile,
+and Emacs at 257 and 8,193 operations; the report/comparator suite passes 11
+contracts and =test_benchmark_cli.py= passes 9. The canonical no-option gate
+at 1,000,000 operations, two warmups and seven repeats checks all 24 runtime
+cells and strictly beats Guile in 8/8 medians. Monad native-call is 1.56 ns/op
+versus Guile's 61.44; raw samples and all 25 source/build/binary SHA-256 inputs
+are in =src/embed/build/compare/embedding-native-call-1m-2026-10-04.json=.
+The report's dedicated drivers live under
+=/tmp/monad-embedding-native-call-20261004=.
+
+** DONE Expose immutable certificates for published native exports [3/3] :embedding:api:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-native-export-certificates
+:CONTEXT: src/embed/include/monad/monad.h :: src/embed/surface_load.c :: native source publication contracts
+:END:
+
+Goal: let hosts inspect the exact ABI and QTT certificate attached to each
+successful native source export, while keeping JIT entrypoint lifetime inside
+the runtime generation that owns it.
+
+Completion contract:
+- [X] Add an immutable source-result query with copied export names, structural
+      scalar ABI metadata, and the verified QTT certificate fingerprint; do
+      not expose a borrowed native address.
+- [X] Extend the installed C source-load contract to check the exported
+      signature, nonzero certificate, and absence of exports for rejected
+      source.
+- [X] Run the integrated embedding SDK gate and record the public contract and
+      result ownership rule in =context/embedding.org=.
+
+Guardrails: borrowed metadata lives exactly as long as its source result;
+invalid or unpublished results report no exports. Native function addresses
+remain generation/lifetime controlled by the runtime. This API and contract
+slice excludes commit/push/CI.
+
+Proof (2026-10-04): the installed source-load fixture first failed to compile
+because the query was absent, then passed after asserting export name, exact
+=Int -> Int= ABI, nonzero QTT certificate, and zero exports for rejected
+source. =./make test-embedding= passes all 61 SDK contracts and three QTT
+proof tests. The source result owns copied names/parameter arrays and exposes
+only metadata; JIT addresses remain owned by the runtime generation.
+See =context/embedding.org::obs.embedding.native-export-certificates-2026-10-04=.
+
+** DONE Reconcile the embedding README with the native source loader [3/3] :embedding:docs:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-native-source-docs
+:CONTEXT: src/embed/README.org :: src/embed/surface_load.c :: native source contract tests
+:END:
+
+Goal: describe the shipped source-loading path and its closed native ABI
+limits accurately, separating executable publication from analysis-only
+preparation and from the broader live-image/editor roadmap.
+
+Completion contract:
+- [X] Trace the public =monad_load_string/file= and =monad_prepare_string=
+      paths through QTT, LLVM verification, ORC, and atomic publication; list
+      supported signatures and fail-closed cases from implementation/tests.
+- [X] Correct stale README claims that no Monad source can yet reach LLVM/ORC
+      or that live-source execution still uses a compiler-body stand-in.
+- [X] Run the source-load and nullary-export contract tests and record exact
+      proof in this task and =context/embedding.org=.
+
+Guardrails: documentation must not imply arbitrary Monad source is exportable;
+keep polymorphic, non-scalar, and non-function ABI limits explicit. This local
+documentation repair excludes commit/push/CI.
+
+Proof (2026-10-04): source-path audit followed =monad_load_string/file= through
+=surface_load.c=, =compiler_native.c=, the QTT-certified =native_compile.c=
+path, LLVM verification, LLJIT materialization, and atomic source-generation
+publication. The README now describes that supported closed scalar-function
+subset and its fail-closed limits; preparation remains analysis-only.
+=./make test-embedding= passes all 61 SDK contracts and three QTT proof tests,
+including =atom.embedding.38.executable-source.native-string= and
+=atom.embedding.45.native-call.nullary-void-export=. Context evidence is at
+=context/embedding.org::obs.embedding.native-source-product-boundary-2026-10-04=.
+
+- `monad header` <monad-file/directory> should generate a .mh
+  file for a file or if the arg is a directory do it recursively for all the .mon files
+  it will be an =optional= interface to see type declarations of stuff
 
 
-* Active queue
+** DONE Restore current embedding SDK gate [3/3] :embedding:build:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-current-sdk-gate
+:CONTEXT: context/embedding.org :: installed public ABI
+:OWNER: embedding_audit (make SDK ownership/isolation + new dlopen test); sdk_contract_migration (existing contracts/fixtures); root (integration/docs)
+:END:
 
-** DOING Unify the two QTT semantic generations [3/5]             :qtt:types:
+Goal: make the current public embedding SDK independently loadable and bring
+its migrated contract suite onto the canonical source/build paths while
+preserving each behavioral assertion and surfacing actual source-load defects.
 
-Canonical design: [[file:qtt/README.org::*Semantic generations and authority][QTT semantic generations and authority]].
+Completion contract:
+- [X] A regression loads the shared SDK with immediate symbol resolution;
+      standalone SDK libraries exclude editor live/REPL control dependencies.
+- [X] Migrated contract paths, metadata and language syntax describe current
+      behavior without weakening lifetime, generation, or native-call assertions.
+- [X] The canonical =./make test-embedding= gate passes on the integrated tree;
+      every remaining real compiler/SDK defect has explicit focused evidence.
 
+Guardrails: preserve the full compiler/live evaluator targets; no production
+=embed.c= changes by this team, no API weakening, no suppression of sanitizer
+errors. Local SDK repair excludes commit/push/CI and unrelated Core/QTT work.
+Initial red proof (2026-10-02): =./make test-embedding= — FAIL, 52 tests,
+14 failures/4 errors; shared SDK has unresolved =repl_*= dependencies and
+several contracts still reference pre-migration root =embed/= / =Makefile=.
+Green evidence (2026-10-03, fix.embedding.sdk-gate-green-2026-10-03): 60 SDK
+tests + 3 =test_qtt_foreign*= proof layers pass; root cause was the embedding
+transaction verifying bodies against a NULL signature environment; strict
+scalar primitives now carry canonical contracts in the module signature
+environment and live-source publication certifies sibling calls, primitive
+arithmetic, and conditionals.
+
+Integrated proof (2026-10-04): =./make test-embedding= passes 61 SDK tests and
+all three QTT foreign-call proof tests on the current working tree. The added
+SDK-isolation contract verifies the exact dynamic export set includes the
+borrowed pair APIs and the by-value pair view. The new dynamic scalar-i64 and
+pair-view regressions also pass plain, ASan/UBSan, and TSan standalone runtime
+gates. The broader =./make test= run reached 1,416 authored tests with 1,376
+passes and 40 known failures in this working tree across parser/configuration,
+codegen/Core, and language tests; its output is retained at
+=build/test/results.json=. The
+run also found a stale CMake contract expecting the removed embed.c monolith;
+that assertion now checks all five split translation units, and
+=python3 -m src.testing.contracts.test_cmake_build= passes 7/7. The broader
+gate was not rerun after this test-only correction.
+
+** DONE Bound dynamic-value destruction stack use [3/3] :runtime:embedding:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-bounded-value-release
+:CONTEXT: context/embedding.org :: protected host boundary and ownership
+:OWNER: external concurrent worker (embed.c); embedding_audit (independent focused regression); root (integration)
+:END:
+
+Goal: release deeply nested immutable pairs without overflowing a host C
+thread stack, preserving shared-value lifetime, destructor behavior, and
+allocator balance without allocating during teardown.
+
+Completion contract:
+- [X] A small-stack regression reproduces the original proper-list/left-nested
+      release crash and passes with bounded-stack destruction.
+- [X] Shared children remain valid until their own final release; custom
+      allocator accounting returns to zero and existing ownership gates pass.
+- [X] Standalone embedding tests and ASan/UBSan gates pass on the integrated
+      implementation; context records the bounded-stack ownership rule.
+
+Guardrails: no public ABI change, no extra allocation in final release, no
+resets of migration edits. This local host-safety slice excludes commit/push/CI.
+Coordination: an iterative teardown appeared concurrently in =embed.c= after
+the initial reproduction. This team validates it independently and does not
+edit that production region.
+Initial evidence: a 100,000-pair list released on a 128 KiB pthread stack exits
+139 with the current recursive =value_destroy= implementation.
+
+Completion evidence (2026-10-04): =./make test-embed-runtime= passes all 11
+standalone runtime/surface regressions and five benchmark-report contract
+tests. The focused =value_release_regression= and
+=dynamic_value_release_regression= also pass directly. =make -C src/embed
+sanitize= passes the complete same suite under ASan/UBSan. The small-stack
+case releases both 100,000-node car and cdr spines plus shared edges; allocator
+accounting reaches zero, final release makes no host allocations, and retained
+shared children remain readable. See
+[[file:context/embedding.org::#obs.embedding.iterative-value-release-validated][the integrated validation record]].
+
+** DONE Validate three-runtime embedding performance [4/4] :runtime:embedding:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-three-runtime-performance
+:CONTEXT: context/embedding.org :: public ABI performance contract
+:OWNER: Codex root 01a0fd79 (benchmark coordinator); benchmark_drivers (C drivers); embedding_audit (read-only audit)
+:END:
+
+Goal: measure the actual C embedding boundaries of Monad, Guile, and Emacs
+Lisp with equivalent validated workloads and one three-check row per case,
+then use evidence to guide embedding improvements while preserving the
+concurrent Glemax completion worker's edits.
+
+Completion contract:
+- [X] Six shared workloads execute all three runtimes with checked results;
+      timings exclude initialization and identify the API path being measured.
+- [X] The runner rejects crashes, absent dependencies, malformed output,
+      incorrect checksums, and incomplete three-runtime reports.
+- [X] Repeated measurements retain raw samples, versions, build commands,
+      host/load provenance, medians, and spread in a reproducible JSON report.
+- [X] Focused benchmark regressions and affected standalone embedding gates
+      pass; remaining compiler/JIT/editor workload gaps are documented.
+
+Guardrails: benchmark checks mean execution and correctness, never speed
+parity. Run runtime cases sequentially to avoid self-contention. No synthetic
+C callback is described as compiler-emitted Monad. This local measurement
+slice excludes commit/push/CI and broader migration completion.
+Coordination: this owner edits only new =src/embed/bench/compare/= files,
+benchmark wiring/context, and this heading. The external LLM's new Glemax
+completion fixtures/minibuf work are reserved to that worker. Reread queue and
+diffs before integration; claims are cooperative, not exclusive file locks.
+
+Integrated proof (2026-10-03 UTC): =compare.py= runs six equivalent public C
+API workloads in Monad, Guile and Emacs Lisp sequentially. All 90 timed samples
+in =src/embed/build/compare/embedding-cycle-2026-10-04.json= passed execution
+and checksum validation (100,000 operations, one warmup, five repeats); the
+report retains per-sample nanoseconds, checksums, versions, build commands,
+source and binary hashes, CPU identity, host/load data, medians and spread.
+The source manifest includes all five split runtime units and their headers.
+=python3 src/embed/bench/compare/test_compare.py= passes 7/7 and
+=./make test-embed-runtime= passes 11 runtime/surface regressions plus those
+eight report-contract tests. This is a dynamic C API baseline, not a compiled
+Monad workload. On the recorded Ryzen 7 3800X host, Monad medians were
+17.6 ns integer roundtrip, 46.6 symbol intern, 54.3 binding read, 9.6 protected
+call, 2.8 pair read and 131.5 list walk ns/op; Guile measured 3.6, 139.9,
+187.6, 162.2, 2.1 and 76.2 ns/op. Monad currently loses integer roundtrip,
+pair read and list walk. The separate Glemax benchmark measures compiler
+native calls and must remain visible as its own workload family.
+The canonical front door is =./make bench embedding [cases] [options]=;
+its CLI contract tests route directly to the comparator without building the
+compiler and label the cases as dynamic C API boundaries.
+The routing proof =./make bench embedding --iterations 10000 --repeat 2
+--warmup 1= passed all six cases across all three backends and wrote a JSON
+report; =python3 src/testing/contracts/test_benchmark_cli.py= passes 9/9.
+
+This closes the measurement-harness TODO. It does not satisfy the user's
+separate target of beating Guile in every workload. That optimization target
+needs a new evidence-led queue item and cannot be inferred from correctness or
+from the compiler-emitted native-call result.
+
+** DONE Eliminate measured dynamic embedding losses against Guile [3/3] :runtime:embedding:performance:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-dynamic-performance
+:CONTEXT: context/embedding.org :: src/embed/bench/compare/compare.py
+:END:
+
+Goal: profile and reduce the measured integer-roundtrip, pair-read and
+list-walk costs while retaining checked ownership and the separately measured
+no-boxing compiler-native path. The three-runtime baseline is evidence, not a
+speed gate across machines; compare repeated same-host medians and report all
+workloads, including regressions.
+
+Completion contract:
+- [X] Attribute each loss to measured allocation, lookup, conversion or
+      traversal work and record the competing API semantics.
+- [X] Implement a representation/path improvement with focused lifetime,
+      aliasing and boundary regressions; do not change values' meaning.
+- [X] Re-run the full three-runtime report and native-call benchmark, retain
+      provenance, and document any loss that cannot be removed without
+      changing the public API or workload semantics.
+
+Partial proof (2026-10-04): common i64 roundtrip is allocation-free and uses
+inline tagged-value helpers; borrowed pair traversal gained a by-value pair
+view returning both fields in registers on the host ABI. Against the prior
+same-host report, the 32-cell Monad list walk fell from 102.9 to 87.6 ns/op
+while Guile remained near 77 ns/op; this does not close the gap. The focused
+immediate-value regression now also covers
+raw-i64/boxed-value transitions and passes under plain, ASan/UBSan, and TSan
+runtime gates. The latest three-runtime report is
+=src/embed/build/compare/embedding-cycle-pair-view-2026-10-04.json=; all 126
+timed cells pass checksum validation. Monad wins integer-roundtrip (1.2 vs
+Guile 3.6), symbol-intern (49.5 vs 129.2), binding-read (58.1 vs 178.1), and
+protected-call (11.2 vs 161.1 ns/op); Guile still wins pair-read (2.2 vs 2.4)
+and list-walk (77.5 vs 87.6). The integrated fourteen-workload report
+=../glemax/build/bench/embedding-cycle-2026-10-04-guile-direct-cell.json= has 42
+checked runtime samples. Direct compiler-emitted unary/nullary calls are 1.2
+ns/op each in this run, versus Guile 55.9/47.6 and Emacs Lisp 71.2/52.6;
+cached dynamic i64 read/write remain slower than Guile at 5.1/5.9 vs 1.9/1.9
+ns/op when Guile uses its public direct-cell macros. This is a raw-slot target,
+not a matched safety contract: Monad validates owner thread and type and bumps
+binding generation on writes, while the Guile macros assume a bound variable
+and skip validation. Source and binary provenance are embedded in both reports.
+These earlier reports left the final checkbox open; the compact-cons cycle
+below supplies the stable all-row evidence and completes this work item.
+
+Cycle update (2026-10-04): the embedding runtime now exposes a borrowed typed
+i64 pair-step that returns the scalar head and borrowed tail without boxing,
+and the cached scalar-cell benchmark uses a generation-aware reference whose
+read/write operations are inline. Plain, ASan/UBSan and TSan runtime gates and
+the 61-contract/3-proof SDK gate pass. Glemax's complete fourteen-workload
+report =../glemax/build/bench/embedding-cycle-2026-10-04-i64-pair-step.json=
+passes all 42 correctness checks. Monad beats Guile on 11/14 workload medians,
+including cached read/write (0.6/1.9 vs 2.6/2.4 ns), language calls, lookup,
+retained/named calls, symbol interning, strings, and completion. It loses
+list-build-release (9.2 vs 5.3 us at 10,000 iterations) and the 100,000-step
+list-walk experiment (643.4 vs 555.8 ns); the short 5,000-step report was
+near parity (554.6 vs 553.3 ns) and noisy. The dynamic comparator report
+=src/embed/build/compare/embedding-cycle-2026-10-04-i64-ref-pair-step.json=
+passes all 126 checksum checks; Monad still loses pair-read (2.6 vs 2.1 ns)
+and list-walk (85.2 vs 75.5 ns). Do not claim an all-workload win: profiling
+and a semantics-matched allocation/reclamation comparison are still needed.
+The final checkbox remains open.
+
+Allocation cycle (2026-10-04): cons cells now occupy 128-value slabs owned by
+their object space. Slots remain individually reference-counted and preserve
+aliasing; slab scanning replaces per-cons inventory links, and the backing slab returns
+through the configured allocator when its last live cons is released. The
+100,000-cell regression first failed at the new allocator-call bound, then
+passed with fewer than 1,000 backing allocations, balanced release, deep
+iterative destruction, and custom allocator re-entry. Plain, ASan/UBSan and
+TSan runtime gates pass. The full SDK gate passes 61 contracts plus 3 QTT
+proofs; its initial failure exposed the old per-value free assumption in
+object-space teardown and drove the slab-aware fix.
+
+Glemax's checked 10,000-iteration list-build reports measured Monad at 4.1 us
+for 256-slot slabs and 4.6 us for the final 128-slot slabs, against Guile at
+5.1/5.2 us. The 128-slot choice halves maximum slab footprint with a 0.5 us
+median cost. The final full =make bench= report
+=../glemax/build/bench/embedding-cycle-2026-10-04-cons-slab-128-final.json=
+checks all 42 outputs and Monad leads all 14 medians, including the 256-cell
+list-walk (562.5 vs 563.4 ns, 13.1% max CV). A 15-repeat/100,000-iteration
+list-walk report shows the size-dependent loss clearly (659.0 vs 560.3 ns,
+5.7% max CV). The typed list comparator now uses one borrowed i64 pair-step
+per cell rather than generic pair-view plus a separate integer unbox. Against
+Guile's inline pair traversal, the fresh dynamic report
+=src/embed/build/compare/embedding-cycle-2026-10-04-cons-slab-128-typed-list.json=
+checks all 126 outputs and Monad wins all six workloads, including list-walk
+(70.4 vs 75.8 ns) and pair-read (1.9 vs 2.1 ns). Compiler-native language-call
+and nullary remain far ahead in Glemax's full matrix. The full matrix has
+Monad ahead on all 14 standard medians, but long 256-element Glemax traversal
+still loses (659.0 vs 560.3 ns), so the checked API does not yet beat Guile at
+every tested list size. This historical allocation report is superseded by
+the compact-cons result below; it remains useful as the measured intermediate
+baseline.
+
+Completion evidence (2026-10-04): dynamic cons value records now occupy
+48-byte slab slots rather than 64-byte slots, with destruction queue links in
+an 8-byte-per-slot slab side array. General object inventory links live in
+side nodes; object-space teardown scans cons slabs for externally retained
+values, and an allocator regression proves a retained cons still blocks space
+destruction. Immediate i64 unboxing now uses one arithmetic shift on supported
+64-bit targets. Scalar reference writes preserve the binding generation while
+the slot identity remains unchanged, so aliased references stay valid; a
+separate regression proves representation changes still invalidate them.
+The targeted scalar write result is 0.7 ns versus Guile's 2.4 ns, with 3.5%
+maximum CV. The typed pair-step report
+=src/embed/build/compare/embedding-cycle-2026-10-04-cons-dense-final.json=
+passes all 126 checks across six workloads and seven repeats; Monad leads all
+six medians: integer roundtrip 1.4 vs 3.6 ns, symbol intern 47.8 vs 128.2,
+binding read 55.3 vs 172.2, protected call 10.8 vs 154.1, pair read 1.7 vs
+2.2, and 32-cell list walk 62.1 vs 76.7. Glemax's full 14-workload report
+=../glemax/build/bench/embedding-cycle-compact48-final.json= passes all 42
+checks and Monad leads all 14 medians, including cached read/write at 0.6/0.7
+vs 2.6/2.4 ns, list build/release at 4.6 vs 6.3 us, 256-cell list walk at
+435.2 vs 554.7 ns, and compiler-native unary/nullary calls at 1.4/1.2 vs
+54.6/49.7 ns. A 1,000,000-iteration, seven-sample list walk through the strict
+gate measures 485.1 vs 556.4 ns (3.4% max CV). =make bench= runs 15 harness
+contracts and fails
+unless Monad's median strictly beats Guile in every selected row; its latest
+run passes the 14/14 speed gate. Runtime, ASan/UBSan, TSan, and SDK (61 contracts + 3 QTT)
+gates pass on the integrated implementation. Both JSON reports retain raw
+samples, checksums, build metadata, and input/binary provenance.
+
+Current strict gate (2026-10-04): Glemax =make bench= now defaults to two
+warmups and seven measured samples. Its 15 benchmark-harness tests passed;
+the latest =build/bench/latest.json= contains 42 checked results over 14 rows,
+and Monad's median strictly leads Guile in 14/14. The report exposes noisier
+rows instead of hiding them (cached write 44.7% CV, symbol intern 25.9%, list
+walk 28.5%, language nullary 27.3%); medians remain the gate metric and those
+rows merit controlled reruns.
+
+Fresh integrated strict run (2026-10-04 10:50 UTC): =../glemax/make bench=
+rebuilt the optimized SDK, passed 15 Glemax and 9 embedding-report harness
+contracts, validated 42 editor/native results and 147 dynamic C API samples,
+and passed the Guile median gate for all 14 + 7 rows. The 256-cell dynamic
+list traversal measured 485.1 ns/op for Monad and 605.7 for Guile; the
+editor-host 256-cell traversal measured 467.4 and 603.8 ns/op. Dynamic
+integer, symbol, binding, protected-call, pair, and short-list medians also
+strictly favored Monad. Reports with raw samples and provenance are retained
+at =../glemax/build/bench/embedding-strict-2026-10-04-1050.json= and
+=src/embed/build/compare/embedding-strict-2026-10-04-1050.json=. The current
+=./make test-embedding= gate passed 61 contracts plus 3 QTT proofs; plain,
+ASan/UBSan, and TSan standalone runtime gates passed, including the release
+and concurrent-registry regressions.
+
+Strict rerun (2026-10-04): =make bench= rebuilt the optimized Monad runtime,
+passed all 15 harness contracts, and checked all 42 outputs across 14 rows.
+Monad led Guile in all 14 medians. The 256-cell list walk had 39.4% CV; the
+other rows ranged from 1.5% to 31.5%. The six-workload dynamic C API comparator
+also passed one million operations per sample, two warmups, and seven repeats;
+all 126 checksums passed and Monad led all six Guile medians (integer roundtrip
+1.7/3.6 ns, symbol intern 46.6/128.1 ns, binding read 56.5/171.3 ns,
+protected call 10.8/155.2 ns, pair read 1.9/2.2 ns, list walk 71.1/75.5
+ns). Raw provenance is retained in Glemax =build/bench/latest.json= and
+=src/embed/build/compare/results.json=.
+
+Post-closure-ABI rerun (2026-10-04): after adding typed String/Path decoding
+at closure entry, =make bench= again passed all 15 harness tests and all 42
+correctness checks, with Monad ahead on 14/14 Guile medians. The six dynamic
+C API workloads also checked all 126 samples and Monad led all six Guile
+medians (integer 1.3/3.6 ns, symbol 48.2/128.7 ns, binding 56.6/173.4 ns,
+protected call 11.2/154.8 ns, pair 2.1/2.2 ns, list walk 69.9/75.0 ns).
+Raw samples and provenance replace the prior latest reports at the same paths.
+Several low-latency rows remain noisy: cached read CV 36.7%, cached write
+28.6%, and native nullary 21.5%. The speed gate uses repeated medians, retains
+the spread, and is local to this host.
+
+Matched pair-read cycle (2026-10-04): inspection found that Monad's typed
+borrowed pair-step returned both the integer head and tail, while Guile and
+Emacs only read the head. The benchmark now checks the tail in all three
+drivers. The new regression asserts that the reported pair-read API paths
+include car+tail access for all three runtimes. In =value.c=, the hot pair-step
+now performs its immediate/tag checks directly instead of calling generic
+cross-translation-unit kind and unbox helpers. The final six-case,
+1,000,000-iteration, seven-repeat report passes all 126 checks and leads all
+six Guile medians (1.5/3.6, 48.5/129.9, 57.6/173.8, 11.1/152.4,
+1.921/2.146, and 71.7/75.1 ns/op). The default Glemax =make bench= now runs
+this matrix after its 14 rows and passes the strict Guile speed gate over all
+20 workloads (42 checked Glemax result cells and 126 timed embedding checks;
+9 embedding-report contract tests). Plain runtime, ASan/UBSan, TSan, and SDK
+(61 contracts plus 3 QTT proofs) gates pass.
+Both latest reports retain complete samples and provenance.
+
+Fresh integrated strict run (2026-10-04 21:24 CEST): from Glemax,
+=make bench= (seven repeats, two warmups, 1,000,000 dynamic operations)
+rebuilt Monad with =./make perf=, passed all 15 Glemax benchmark contracts
+and all 11 embedding-comparator contracts, checked all 42
+editor/native backend results across 14 rows, and passed the Guile median gate
+14/14. The dynamic report checked 168 timed backend samples across eight rows
+and passed 8/8. Monad/Guile medians include list-walk-256 at 501.9/713.9 ns,
+pair-read at 2.1/2.4 ns, and native-call at 1.6/64.7 ns. Both JSON reports
+retain seven samples, checksums, build/source/binary provenance, and spread:
+=../glemax/build/bench/latest.json= and
+=src/embed/build/compare/results.json=. Variance remains visible: the largest
+dynamic CV was 34.1% on Monad native-call; the largest Glemax CV was 32.3% on
+binding-find.
+
+** DONE Extend dynamic list-walk scale coverage [3/3] :runtime:embedding:performance:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-list-scale-benchmark
+:CONTEXT: src/embed/bench/compare/compare.py :: context/embedding.org :: public C value API
+:END:
+
+Goal: keep the dynamic Monad/Guile/Emacs comparison representative of both
+short and editor-sized lists, with equivalent checked traversals and visible
+per-row speed results in the integrated benchmark gate.
+
+Completion contract:
+- [X] Add a 256-cell traversal row to each runtime driver, checksum contract,
+      smoke test, and default comparison while preserving the 32-cell row.
+- [X] Run repeated matched samples and require Monad to strictly beat Guile
+      on both traversal sizes; preserve raw samples, spread, and provenance.
+- [X] Record the API semantics, results, and integrated =make bench= proof in
+      =context/embedding.org= and this task.
+
+Guardrails: list construction stays outside timed regions; every runtime reads
+all 256 values, checks the proper-list terminator, and produces the same
+checksum. Keep the comparison sequential. Do not treat one machine's speed gate
+as a portable guarantee or conceal variance.
+
+Focused proof (2026-10-04): 11 comparator/driver contracts pass. The red-first
+smoke test caught all three drivers rejecting the new selector, and the report
+parser initially rejected its numeric suffix; both now have direct coverage.
+At 100,000 iterations, 2 warmups, and 7 repeats, all 21 timed samples pass the
+shared 32-cell and 256-cell traversal checks. Monad medians are 63.5 ns and
+445.9 ns versus Guile 77.3 ns and 572.5 ns; the strict comparison passed 7/7.
+Raw samples and per-run spread are in
+=src/embed/build/compare/results.json=.
+
+Integrated proof (2026-10-04): from Glemax,
+=make bench BENCH_REPEAT=7 BENCH_WARMUP=2 EMBED_BENCH_ITERATIONS=100000=
+passes 15 native-benchmark contracts, all 42 checked native results and the
+strict 14/14 Guile comparison, then passes nine embedding-report contracts and
+all 21 checked Monad/Guile/Emacs embedding cells with the strict 7/7 Guile
+comparison. The new long traversal remains visible as a separate row. JSON
+reports are =../glemax/build/bench/latest.json= and
+=src/embed/build/compare/results.json=.
+
+Current report audit (2026-10-04): =src/embed/build/compare/results.json= is
+the default one-million-iteration, seven-repeat report, with every sample
+correctness-checked and the Guile speed gate passing. Medians (Monad/Guile/
+Emacs Lisp ns/op) are integer 0.996/3.666/24.261, symbol
+48.010/131.571/49.541, binding 58.301/175.035/96.372, protected call
+11.861/164.008/75.719, pair 1.983/2.238/80.992, list-32
+63.969/77.367/2485.672, and list-256 452.760/571.107/19903.537.
+
+Fresh integrated proof (2026-10-04): current =make bench= rebuilt the optimized
+SDK, passed 15 Glemax benchmark contracts and 9 embedding-report contracts,
+checked all 42 editor/native result cells and 147 dynamic-runtime timed cells,
+then passed strict Guile median gates at 14/14 and 7/7. Dynamic medians
+(Monad/Guile ns/op) are integer 1.02/3.76, symbol 49.17/132.84, binding
+59.31/181.63, protected call 11.61/173.17, matched pair 2.05/2.25, list-32
+65.19/78.70, and list-256 459.36/581.54. The Glemax 256-element walk is
+469.4/594.2 ns, with compiled unary/nullary calls at 1.51/1.26 ns. The reports
+retain samples, checksums, build and binary provenance; =call-named= still has
+41.7% CV, which remains visible rather than being hidden by the passing median.
+
+Latest strict rerun (2026-10-04 21:39 CEST): =../glemax/make bench= rebuilt
+the optimized Monad compiler and passed 15 Glemax harness contracts plus 11
+embedding report contracts. The 14 editor/native workloads passed all 42
+backend result checks and the strict Guile median gate (14/14); the dynamic
+three-runtime report passed all 168 timed samples and the strict gate (8/8).
+Dynamic Monad/Guile medians (ns/op): integer 1.297/3.862, symbol
+58.093/156.302, binding 65.836/259.142, protected call 12.710/185.910,
+native call 1.533/66.629, pair read 2.282/2.306, list-32 70.387/94.199,
+list-256 493.341/693.808. All 14 editor medians also won. Reports preserve
+checksums, raw samples, and provenance at =../glemax/build/bench/latest.json=
+and =src/embed/build/compare/results.json=. Variance is visible: the largest
+coefficient of variation was 77.7% for editor binding-find and 20.0% for
+dynamic pair-read; these single-host median results need controlled reruns
+before small margins are treated as stable.
+
+Controlled pair-read follow-up (2026-10-04): =./make bench embedding pair-read
+--iterations 1000000 --repeat 25 --warmup 3= validates all 75 runtime samples
+and passes the strict Guile gate. Monad measures 2.098 ns/op (7.7% CV) against
+Guile at 2.327 ns/op (5.3% CV); Emacs Lisp measures 88.614 ns/op (3.2% CV).
+This narrows the uncertainty on the small Monad lead compared with the seven
+sample full-suite row. The report records the typed borrowed car+tail path and
+runtime/build hashes at
+=src/embed/build/compare/pair-read-controlled-2026-10-04.json=. Host load was
+4.53/5.48/5.03, so this is stronger evidence, not a cross-machine guarantee.
+
+** DONE Reconcile native source generations including removals [4/4] :runtime:embedding:ownership:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-source-generation-reconciliation
+:CONTEXT: src/embed/README.org :: whole-source generation reconciliation
+:END:
+
+Goal: publish one atomic add/replace/remove set for each live source identity,
+retire removed cells, and reclaim old code only after retained imports/readers
+release the generation that owned it.
+
+Completion contract:
+- [X] A red regression proves removal of an export on reload and retained old
+      handles keep their prior generation callable until released.
+- [X] Prepare/commit validates and stages the complete export set before one
+      publication point; failure leaves every prior cell unchanged.
+- [X] Removed cells are no longer discoverable to later lookups, and ORC
+      resources retire exactly when no cell, snapshot, or import retains them.
+- [X] Plain, ASan/UBSan, TSan, SDK, and source reload contract gates pass; the
+      generation ownership and rollback proof is recorded in context.
+
+Guardrail: preserve stable-cell live redefinition, source ownership
+provenance, and lock-order rules. No direct freeing of code while a frozen
+native import can still call it.
+
+Evidence: =test_embedding_atomic_redefinition.py::test_installed_surface_redefines_complete_native_image= exercises add,
+replace, removal, empty export generations, parse rollback, retained handles,
+and image reclamation. The SDK gate passed 61 embedding contracts plus 3 QTT
+proof contracts. Plain, ASan/UBSan, and TSan runtime gates passed. See
+=obs.embedding.atomic-source-generation-removal-2026-10-04=.
+
+** DONE Remove the runtime mutex from native read-side lookup [4/4] :runtime:embedding:performance:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-registry-read-concurrency
+:CONTEXT: src/embed/README.org :: concurrent native registry lookup
+:END:
+
+Goal: let concurrent attached threads resolve native bindings without
+serializing read-side lookup behind unrelated runtime lifecycle and writer
+bookkeeping, while preserving registration removal and owner lifetimes.
+
+Completion contract:
+- [X] Add a reproducible multi-threaded lookup benchmark and concurrency
+      regressions before selecting the read-side design.
+- [X] Select and document a reader-writer lock, immutable snapshot, or epoch
+      scheme from measured behavior and explicit reclamation invariants.
+- [X] Stress concurrent resolution with replacement/removal under TSan and
+      prove no caller observes reclaimed registration, address, or owner data.
+- [X] The new design improves contended throughput without regressing
+      single-thread resolution materially; SDK and sanitizer gates pass.
+
+Current design: a POSIX reader-writer lock protects the shared open-addressed
+binding index. Native lookup takes only the read side, pins the registration
+and native owner, then releases it; publication, replacement, and unregister
+take the runtime mutex followed by the write side. Import consumer counts are
+atomic because lookup no longer shares the runtime mutex with snapshot pinning
+and release. This avoids adding a second runtime-lock acquisition to lookup.
+
+Evidence: =make -C src/embed bench-registry-ab= runs seven paired samples at
+300,000 resolutions per worker for 1/2/4/8 attached threads. The shared
+reader-writer lock medians are 40.4/167.7/138.0/97.6 ns per lookup, against
+the one-mutex baseline's 50.4/184.2/229.4/249.6 ns. This is a 19.8% single
+reader reduction and 9.0%, 40.0%, and 60.9% lower latency at 2/4/8 readers.
+The runtime regression races four readers with 20,000 address replacements
+and 128 remove/republish generations; all readers call the captured functions
+before releasing their imports, and image destructions balance exactly. Plain,
+ASan/UBSan, TSan, and SDK gates pass (61 contracts + 3 QTT proofs). See
+=obs.embedding.registry-read-lock-measurement-2026-10-04=.
+
+Guardrail: do not introduce lock-free reads by mutating the open-addressed
+table concurrently. The current one-mutex registry is the safe baseline.
+
+Guardrail: no integer cache or pointer-tagging change is accepted as a
+substitute for zero-boxing native calls. Any dynamic representation change
+requires API/ABI review and ownership proofs.
+
+** DONE Unbox String and Path parameters at the closure ABI boundary [2/2] :runtime:codegen:embedding:
+:PROPERTIES:
+:CUSTOM_ID: work-closure-abi-string-unboxing
+:CONTEXT: context/embedding.org :: ../glemax/tests/fixtures/module-library-behaviors.mon
+:END:
+
+Goal: keep typed string/path arguments in their native pointer representation
+inside compiled code while correctly decoding the boxed value at a first-class
+closure entry. The dynamic host primitive boundary still receives RuntimeValue
+values; this item prevents treating that wrapper pointer as string bytes.
+
+Completion contract:
+- [X] A Monad fixture through the live editor image reproduces typed
+      =String -> Symbol= conversion returning byte =0x04= instead of the
+      requested symbol name.
+- [X] Closure-ABI entry unboxes String/Path parameters and host conversion
+      primitives publish exact String/Symbol contracts; closure and editor
+      integration regressions pass.
+
+Evidence (2026-10-04): the red proof was the typed helper in
+=glemax/tests/fixtures/module-library-behaviors.mon=; before the fix the
+published =string->symbol= primitive received the RuntimeValue header byte as
+its string. =src/codegen.c= now unboxes String/Path alongside scalar closure
+parameters. =monad_image.c= gives =string->symbol= and =symbol->string= their
+closed host signatures. The all-module gate passes 24 loads and 15 behavior
+markers; =make test-monad-source= passes 14 programs. Focused closure and
+definition/call codegen menus pass 5/5 and 14/14. This is correctness at the
+boxed closure boundary and is not evidence that dynamic host primitives are
+unboxed end to end.
+
+** DOING Inject deterministic allocation failures into embedding publication [3/4] :runtime:embedding:ownership:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-allocator-failure-injection
+:CONTEXT: src/embed/README.org :: Cycle 42 What should be done next :: src/embed/monad.c :: src/embed/surface_load.c
+:END:
+
+Goal: exhaustively fail each host-visible allocation boundary in facade handle
+creation and native publication staging, proving that failures return a
+diagnostic, do not partially publish a source generation, reclaim staged
+native resources exactly once, and leave registrations/images usable and
+balanced. Extend into native source prepare/commit and multi-diagnostic
+rejection only where allocation ownership can be fault-injected deterministically.
+
+Completion contract:
+- [X] A fail-on-N allocator regression sweeps the facade handle and batch
+      publication allocations and verifies outputs, registry visibility,
+      image destruction count, and live allocation balance after each failure.
+- [X] Sweep all observed linker-wrapped allocation points in native source
+      loading, and document the exact LLVM/ORC and diagnostic-model boundaries
+      that cannot be represented by this fixture.
+- [X] Focused, standalone, ASan/UBSan, TSan, and SDK gates pass; record all
+      covered allocation points and any excluded LLVM-owned allocation domain.
+- [ ] Commit and push the integrated change set, then confirm its CI gates.
+
+Guardrails: preserve the no-boxing direct-call ABI, atomic publication and
+rollback semantics, no-NULL deallocator contract, and all pre-existing edits.
+Keep C coverage for allocator and image-owner contracts; do not add test-only
+public ABI hooks or rely on nondeterministic system-memory exhaustion.
+
+Partial proof (2026-10-04): =allocation_failure_regression.c= interposes
+=malloc/calloc/realloc/free= and fails each observed allocation in facade open,
+native registration, releasable-handle resolution, coherent read-snapshot
+capture, and one-export image publication. Every injected failure leaves
+outputs null, retains the old callable binding, keeps failed publications
+invisible, destroys the staged image exactly once, and returns wrapped live
+allocations to baseline after cleanup. =./make test-embed-runtime=,
+=./make test-embed-runtime --sanitize=, and
+=./make test-embed-runtime --thread-sanitize= pass. This standalone sweep has
+no LLVM dependency; the subsequent source-load allocation sweep is recorded below.
+The focused runtime contract and integrated =./make test-embedding= pass after
+teaching =test_embedding_runtime_subsystem.py= to link the test-specific
+allocation wrappers. On 2026-10-04, the integrated gate passed 63 SDK
+contracts plus 3 QTT proof tests; the runtime, ASan/UBSan, and TSan variants
+also pass after the source-path OOM fixes.
+
+The native source-load fixture now sweeps all 1,829 allocations observed through
+the linked =malloc/calloc/realloc/free= wrappers for its typed source reload.
+Each fail-on-N point returns =MONAD_ERROR_OUT_OF_MEMORY= and leaves the previous
+=call_host= generation callable; all 1,829 points pass. The sweep found and
+fixed unchecked allocation paths in Wisp rewriting and typed-definition
+construction, reader token and AST construction/cloning, parser list growth and
+local-function indexing, macro expansion staging, native import staging, QTT
+binding resolution, type substitution and construction, inference environment
+and generalisation, ANF entry-block construction, QTT demand-occurrence proof
+construction, codegen inference bootstrap, lambda environment and parameter
+setup, imported-call staging, environment serialization, native image
+staging/destruction, and allocation-failure status propagation.
+
+This is exhaustive for the observed linker-wrapped allocation sequence of this
+fixture, not for every allocation mechanism in the process: shared LLVM/ORC and
+C++ runtime internals may allocate without crossing the executable's wrapped
+libc call sites, and the fixture does not claim whole-process leak accounting.
+The LLVM-free standalone fixture remains the balanced-allocation oracle. The
+compiler diagnostic set currently stores one diagnostic item, and source
+analysis returns the first parse, type, or codegen error; there is no
+multi-diagnostic rejection aggregation path to fault-inject. If aggregation is
+added, it needs a new fail-on-N regression.
+
+Proof (2026-10-04):
+- =./make test-embedding= — PASS (63 SDK contracts plus 3 QTT proof tests;
+  tracked source-load allocation sweep reports 1,829 of 1,829).
+- =./make test-embed-runtime --sanitize= — PASS (runtime suite under
+  ASan/UBSan, including allocation-failure regressions).
+- =./make test-embed-runtime --thread-sanitize= — PASS (runtime suite under
+  TSan, including allocation-failure regressions).
+- =./make test-embed-runtime= — PASS (11 comparator contracts and standalone
+  runtime regressions, including the balanced-allocation sweep).
+
+Integrated proof refresh (2026-10-06): =./make test-embedding= passes 64 SDK
+contracts and 3 QTT proof tests; =./make test-embed-runtime --sanitize= and
+=./make test-embed-runtime --thread-sanitize= both pass all standalone runtime
+regressions, the allocation-failure sweep, and all 11 comparator contracts.
+The final checkbox remains open because this worktree contains a broad set of
+uncommitted MonadC and Glemax changes; no isolated, reviewable integrated
+change set has been committed, pushed, or validated by CI.
+
+Current proof refresh (2026-10-06): =./make test-embed-runtime=,
+=./make test-embed-runtime --sanitize=, and
+=./make test-embed-runtime --thread-sanitize= pass the complete standalone
+runtime suite, allocator-failure regressions, and all 11 comparator contracts.
+The refreshed allocator regression additionally covers fail-on-N rollback for
+object-space creation, heap-backed i64/f64/string/symbol/cons/host-reference/
+procedure construction, dynamic value/procedure definitions, and all runtime
+index growth paths. Test-first execution caught a payload teardown double free,
+stale output handles on OOM, and =monad_dynamic_define_procedure= failing to
+clear its output binding before fallible work; all are fixed. The regression
+also fails every allocation during dynamic-binding index growth, proving old
+entries survive, the new key stays invisible, outputs clear, and the same space
+recovers. A second sweep now fails every allocation during native-registry
+growth at insertion 13, checks old registrations remain callable and the new
+one remains absent, then verifies same-runtime recovery. Plain, ASan/UBSan, and
+TSan gates were rerun after both growth cases and pass all runtime regressions
+and 11 comparator contracts. Symbol and host-reference identity-index rehashes
+now receive independent fail-on-N sweeps too; old canonical entries remain
+findable without allocation, failed outputs are null, and successful retries
+and balanced cleanup pass under all three standalone gate variants.
+Integrated gate refresh (2026-10-06): =./make test-embedding= now builds and
+stages the current SDK libraries before running fixtures, then passes 64 SDK
+contracts and 3 QTT proof tests. The added command contract verifies staging
+from its own build output instead of relying on stale checkout-root libraries.
+The worktree contains extensive uncommitted changes, so commit/push/CI remains
+open until an isolated, reviewable integrated change set is available.
+
+** DOING Unify the two QTT semantic generations [3/5] :qtt:types:
+:PROPERTIES:
+:CUSTOM_ID: work-qtt-unify-semantic-generations
+:CONTEXT: src/qtt/README.org :: Semantic generations and authority
+:END:
+
+Goal: remove the remaining split semantic authority so HM checking consumes the
+same QTT judgment/certificates used by the rest of the quantitative pipeline.
+
+Canonical design:
+[[file:src/qtt/README.org::*Semantic generations and authority][QTT semantic generations and authority]].
+
+Completion contract:
 - [X] Inventory the overlapping judgments and state their authority honestly.
 - [X] Differentially check their common first-order fragment.
 - [X] Unify strict =let= evaluation with graded alias demand.
@@ -161,10 +1396,773 @@ Canonical design: [[file:qtt/README.org::*Semantic generations and authority][QT
       unified; indirect and interprocedural application remain.
 - [ ] Make the unified judgment authoritative during HM checking.
 
-Do not add another quantitative feature until it reduces one of these named
-semantic boundaries or strengthens the independent checker.
+Guardrail: do not add another quantitative feature until it reduces one of
+these named semantic boundaries or strengthens the independent checker.
 
-** TODO [RESEARCH] First-class exact sequences and homological algebra [0/18]
+Cycle update (2026-10-04): ordinary HM definition inference now fails closed
+when the integrated source-grade judgment reports allocation failure. It
+raises a compiler OOM diagnostic before registering the definition or
+inserting its scheme, rather than silently proceeding with a scheme that lost
+quantitative evidence. Unsupported source shapes retain the existing
+conservative behavior. The source-loader fail-on-N allocation regression
+exercises publication rollback; =./make test-embedding= passes 63 SDK
+contracts, including the 1,829-point source allocation sweep, plus all three
+QTT foreign-call proof contracts. =./make test qtt --no-build --no-contracts=
+also passes its authored Monad fixture (1/1). This strengthens failure
+handling at the HM/QTT authority boundary, but does not complete authoritative
+graded constraint checking during HM.
+
+** DOING Core-owned DRY standard library [1/6] :core:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-owned-dry-standard-library
+:CONTEXT: context/core-libs.org
+:END:
+
+Goal: keep public types, operations, defaults, instances, laws, and
+documentation in Core. The compiler retains only hidden representation
+primitives, checking, dispatch, specialization, and lowering.
+
+Completion contract:
+- [X] Make touched Core modules compile directly from a fresh compiler home;
+      retain standalone compilation as regression coverage.
+- [ ] Audit every class for its minimal complete definition and move lawful
+      derived operations into class defaults.
+- [ ] Audit every public operation for one canonical abstraction owner;
+      compatibility vocabulary must be metadata aliases or documented thin
+      wrappers, never a second implementation.
+- [ ] Convert every touched module from comment-shaped Author/Version/Keywords
+      headers to real top-level module metadata with substantive
+      =;;; Commentary:= sections.
+- [ ] Migrate public compiler types behind Core declarations one executable
+      vertical slice at a time, preserving bootstrap and zero-cost IR tests.
+- [ ] Keep isolated module tests, direct compilation, the broader Core suite,
+      ownership tests, and relevant Windows coverage aligned for each slice.
+
+** NEXT Code blocks [0/2] :syntax:tooling:
+:PROPERTIES:
+:CUSTOM_ID: work-syntax-code-blocks
+:END:
+
+Goal: make Monad source support Org-style fenced source blocks with language
+identity available to editor tooling.
+
+Completion contract:
+- [ ] Accept code blocks for arbitrary languages.
+- [ ] Make =monad-mode= syntax-highlight a block according to its declared
+      language, like Org mode.
+
+Acceptance example:
+
+#+begin_src c
+static const char *TOKEN_TYPE_NAMES[] = {
+    "namespace", "type", "class", "enum", "interface", "struct",
+    "typeParameter", "parameter", "variable", "property", "enumMember",
+    "event", "function", "method", "macro", "keyword", "modifier",
+    "comment", "string", "number", "operator", "decorator",
+};
+#+end_src
+
+* Backlog
+
+Backlog order is organizational, not priority. An agent must not select work
+from here merely because it appears first.
+
+
+** Compiler diagnostics
+
+*** TODO Improve superclass-resolution diagnostics                    :compiler:types:
+
+> Control/Applicative.mon:47:15: error: superclass constraint references unknown class 'Functor' in class 'Applicative'
+
+I think this is an horrible error message and should follow the standard folled in @env.c it should follow
+the standard for error messages and be up to the standards already set in the past.
+
+** Type system, inference, and proof
+
+*** TODO Dependent pattern matching [0/2]
+  - [ ] Learn what it is
+  - [ ] Do it nicely
+  - Terminology note retained from the original inbox: the proposed formal
+    name for the collection-of-atoms test is /Pleroma/; beyond it is /Kenoma/.
+
+*** TODO Auto function constant bindings [0/1]
+- [ ] Just do it.
+
+| Variable | Type   | Meaning                                        |
+|----------+--------+------------------------------------------------|
+| domain   | Type   | The input type (or product type for multi-arg) |
+| codomain | Type   | The output type                                |
+| argc     | Nat    | Number of arguments the function takes         |
+| args     | Vector | Types of all arguments                         |
+| name     | String | The function's name                            |
+
+*** TODO Program synthesis [0/2]
+- [ ] Full idris-like hole driven development
+- [ ] Holes in functions type signature, let the compiler fill them in
+- “A bidirectional type system is complete for synthesis if every type has at least one term.”
+  This should be proven.
+
+*** TODO Dependent types syntax [0/2]
+- [ ] Currently there is no way to write dependent types code
+- [ ] Think of one.
+
+#+begin_src monad
+data Vec (A : Type a) : ℕ -> Type a
+  []  : Vec A zero
+   .  : ∀ (x : A) (xs : Vec A n) → Vec A (suc n)
+#+end_src
+
+*** Dependent type kernel and elaboration :types:
+
+From: ∀a. a -> a
+To:   Π [A : Type] -> [x : A] -> A
+
+(Not really done until everything has a type..)
+
+
+**** Soundness holes
+***** TODO Move all implicit coercions out of dep_conv
+
+    =dep_conv_vals= must be strict definitional equality only.
+    Currently allows ~Int ≡ Float~, ~Int ≡ Char~, ~Nat ≡ Int~ inside conversion
+    which is mathematically unsound — ~Vec Nat~ and ~Vec Int~ become definitionally
+    equal, opening a path to proving =False=.
+    - Move all coercions to the elaboration layer only
+    - =dep_conv= should never return =True= for structurally different ground types
+
+***** TODO Fix meta_solve occurs check
+
+    Currently evaluates the solution in the empty environment:
+
+#+begin_src c
+bool occurs = meta_occurs(mctx, id, dep_eval(solution, empty, mctx));
+#+end_src
+
+    De Bruijn indices in =solution= can refer to variables that don't exist in
+    the empty env, so =dep_eval= produces neutrals and =meta_occurs= misses
+    occurrences inside those neutrals' spines.
+    - Occurs check must run in the same environment the solution was elaborated in
+
+***** TODO Implement proper Miller pattern unification
+
+    The current stub is labeled TODO and is unsound:
+
+#+begin_src c
+/* TODO: Proper pattern unification requires checking that v1->spine
+ * contains only distinct bound variables */
+Term *sol = dep_quote(v2, cctx->depth, mctx);
+bool ok = meta_solve(mctx, v1->meta_id, sol);
+#+end_src
+
+    Without checking the Miller pattern condition, metas can be solved with
+    terms containing variables outside the meta's scope — a real scoping
+    soundness hole, not a missing optimization.
+    - Check that spine of =v1= contains only distinct bound variables
+    - Prune variables not in scope before solving
+
+***** TODO Fix ownership model for closures — eliminate intentional leaks
+
+    Currently has dozens of intentional leaks:
+
+#+begin_src c
+/* DO NOT FREE pi_term: pi_val captures its body in a closure! */
+/* Intentional leak to prevent UAF in HM codegen phase */
+// free(ctx); // Intentional leak to prevent use-after-free segfault
+#+end_src
+
+    The root cause is that closures capture raw =Term *= pointers without
+    cloning. Choose one fix:
+    - Option A: closures own a deep-cloned copy of their body term
+    - Option B: arena allocator — all terms allocated in a single arena,
+      freed at the end of the compilation unit
+
+***** TODO Fix HM error suppression inside define
+
+    Currently silently discards type errors inside definitions:
+
+#+begin_src c
+bool inner_ok = infer_unify_all(ctx);
+(void)inner_ok;            // error ignored
+ctx->constraint_count = 0;
+ctx->had_error = false;    // silently reset
+#+end_src
+
+    Real type errors inside function bodies are swallowed here and never
+    reported to the user.
+    - Preserve and propagate inner unification errors
+    - Only reset constraint buffer, never reset =had_error=
+
+***** TODO Fix dep_ground_of_value for dependent polymorphic functions
+
+    When skipping implicit args by passing a dummy neutral, the closure
+    is applied to a value that was never type-checked:
+
+#+begin_src c
+Value *dummy = val_neutral("hm_impl", -1, val_spine_empty());
+Value *codom = dep_closure_apply(v->closure, dummy);
+return dep_ground_of_value(codom, mctx);
+#+end_src
+
+    If the codomain depends on the implicit argument (which it often does),
+    the resulting HM type is wrong for polymorphic functions.
+    - Thread actual instantiation witnesses through =dep_ground_of_value=
+    - Or mark the result =TYPE_UNKNOWN= when the codom depends on the dummy
+
+
+**** Missing type-theory features
+***** TODO Universe level consistency — enforce ≤ not just =
+
+    =dep_infer_level= returns 0 for unknown levels instead of failing.
+    Universe levels in Π and Σ formation use ~max(u,v)~ correctly, but
+    =dep_conv= checks equality of levels not ~≤~, which is too strict for
+    cumulativity.
+    - Decide: is the system cumulative or not?
+    - If cumulative: ~Type u~ is a subtype of ~Type v~ when ~u ≤ v~, update conv
+    - If not: document this explicitly and make =dep_infer_level= hard-fail on unknown
+
+***** TODO Add termination checker for recursive definitions
+
+    The fuel limit in =dep_conv= prevents infinite loops in the checker but
+    does not prevent user programs from writing non-terminating functions
+    that are accepted by the type checker.
+    - Structural recursion checker on =Nat-elim= and user-defined recursion
+    - At minimum: warn when a definition is not structurally recursive
+
+***** TODO Σ-type η-expansion for neutrals
+
+    Currently η-expands concrete pairs but not neutral Σ-typed terms.
+    Two neutrals of Σ type should be compared by projecting =fst= and =snd=
+    and comparing component-wise.
+    - In =dep_conv_vals=, when both sides are neutral with a Σ type annotation,
+      project and compare components
+
+***** TODO Proper spine δ-unfolding before spine-length mismatch errors
+
+    When two neutrals have the same head but different spine lengths, the
+    checker errors immediately. It should try δ-unfolding first.
+    - Before emitting spine-length mismatch, attempt δ-unfolding both heads
+    - Only error if unfolding does not resolve the mismatch
+
+*** Subtypes
+
+**** TODO Dependent Refinement Types with existential quantifiers
+
+ #+begin_src monad
+ type Even { x ∈ ℤ | ∃k ∈ ℤ, x = 2k }
+   "The Even type."
+ #+end_src
+
+   The existential ={ x ∈ ℤ | ∃k ∈ ℤ, x = 2k }= becomes
+   a Σ-type: Σ (k : ℤ) (x : ℤ) (x = 2k)
+   and the type checker must construct the pair (k, x, refl).
+
+
+**** TODO Subtype operators
+
+   To allow something like this, we probably need
+   to keep a hierarcical tree of subtypes at runtime,
+   if <: or :> are never used optimize it away.
+
+  Example:
+
+   #+begin_src monad
+   if Nat <: Int
+     show "meow"
+   #+end_src
+
+   #+begin_src monad
+   I8 <: I16 <: I32 <: I64 <: 128 ; => True
+   #+end_src
+
+*** TODO First-class judgments
+
+Allow the full type judgment syntax:
+
+A type in my language is expressed as Γ ⊢ e : t
+
+  ⌜Γ⌝ Is A _set_ of assumption.
+  ⌜⊢⌝ Is the turnstyle separating the assumptions.
+  ⌜e⌝ Is an arbitrary expression.
+  ⌜:⌝ Is a Type judgment.
+  ⌜t⌝ Is An arbitrary Type.
+
+#+begin_src monad
+{x: Int} ⊢ (λx. x + 3) 5 : Int        ; typing
+{x: Int} ⊢ (λx. x + 3) 5 ≡ 8 : Int    ; equality
+#+end_src
+
+If you omit ⌜Γ⌝ and ⌜⊢⌝ it will use the inferred context,
+that's how ~98% of code will be written.
+
+But it's nice to have for teaching/educational purposes
+and to limit gamma to see how the type system reacts to it.
+
+There seem to also be prfound implication about having first class
+contexts, specifically for meta meta programming with the lisp layer.
+
+TODO allow all those:
+
+Γ ⊢ t : Type
+Γ ⊢ e₁ ≡ e₂ : t
+Γ ⊢ t₁ ≡ t₂ : Type
+Γ ⊢
+
+*** TODO Layer modal type theory
+
+The authoritative design and dependency-ordered roadmap live in
+[[file:context/type-theory.org][context/type-theory.org]].
+
+We should go to the declarative judgment:
+
+  =Σ ; Ψ | Γ ⊢ℓ e : A ! ε ▷ Δ=
+
+and the algorithmic inference judgment:
+
+  =Σ ; Ψ ; Ξ | Γ ⊢ℓ e ⇑ A ! ε ▷ Δ ⊣ C=
+
+Where:
+  =Ψ= (meta context)   = variables bound at the current layer (cannot be analyzed intensionally)
+  =Γ= (object context) = variables bound one layer down       (can be analyzed)
+
+A type =A= is annotated with its layer level ~ℓ ∈ ℕ~.
+
+
+**** The Modal Operators (not S4!)
+
+Two key modalities:
+
+    1. Box =□A= : "Code of type =A= at the next layer up"
+      - =□A= is a type at layer =ℓ= when =A= is a type at layer =ℓ=
+      - Closed introduction requires an empty object context at the quoted
+        layer. Open code uses a contextual type =[Γc]A= and explicit
+        substitution; it must not capture =Γ= invisibly.
+
+    2. Diamond =◇A= remains reserved until its logical elimination rule is
+       fixed. Effectful suspension starts as a thunk/computation carrying an
+       inferred effect row; it is not silently identified with code or =eval=.
+
+*** TODO β reduction tracing
+
+Show a trace of Beta reductions just like we do for type checking.
+
+*** TODO Dependent layout projection types [0/1]
+ - [ ] Point.x should return the Float type itself, once we can return types.
+
+#+begin_src monad
+Point
+(layout Point
+  [x :: Float]
+  [y :: Float])
+
+Point.x
+<input>:1:1: error: qualified symbol 'Point.x' used but no module context
+#+end_src
+
+** Language semantics, effects, and bindings
+
+*** TODO Purity and inferred effects
+
+The authoritative plan is
+[[file:context/type-theory.org::*Inferred Effect System][Inferred Effect System]].
+Purity is the empty inferred effect row, not a separate Boolean analysis.
+
+=define= can only _define_ constants (functions are also constants)
+=variable= will be used to define variables
+
+#+begin_src monad
+
+define readFile :: IO ()
+  slurp ~/file.yon
+
+variable global 3
+
+define incrementCounter :: IO ()
+  global
+
+
+define file readFile
+#+end_src
+
+*** TODO Explicit Parameter Copy (@) for Local Mutation
+
+- The idea is allowing the programmer to decide move semantics:
+
+Function parameters are immutable references by default (no copy).
+Prefix with =@= to get a mutable owned copy:
+
+#+begin_src monad
+define quicksort :: (a) -> (a)
+  @list -> sort-in-place list
+#+end_src
+
+Default -> zero copy, pure.
+=@=       -> one copy, local mutation allowed. Caller never sees changes.
+
+...
+
+Even better, don't let the user think about move semantics, if he mutates a
+parameter, then it will be automatically copied for him.
+Keeping the function referentially transparent.
+
+You only lose on the guarantee of auto parallelization
+keeping the property of referential transparency
+
+*** TODO Unified Monadic Bind (No Do Blocks)
+- [ ] Implement =<-= as the ONE binding operator for BOTH pure and monadic contexts
+- [ ] Compiler automatically detects if RHS is monadic (implements =>>==) or pure
+- [ ] Monadic: desugar ~x <- expr~ to ~expr >>= \x -> ...~
+- [ ] Pure: ~x <- expr~ becomes regular assignment
+- [ ] Automatic lifting: in monadic context, pure RHS gets wrapped in =return= / =pure=
+- [ ] Type inference determines the monad from context (function return type, etc.)
+- Result: No =do= keyword needed anywhere. Ever.
+
+*** TODO Implement distinct semantics for :: vs ∈
+  - [ ] Add parsing and compiler support for `val :: Type` syntax (e.g., `3 :: Int`).
+  - [ ] Define `::` as a static, compile-time type judgment (structural contract). Must be used for functions.
+  - [ ] Define `∈` as a dynamic, runtime value predicate (set membership). Under the hood, `x ∈ Type` evaluates `Type?(x)`.
+
+** Core library, IO, Unicode, and presentation
+
+*** TODO Fix imported collection evidence at module boundaries [0/2] :core:compiler:runtime:
+:PROPERTIES:
+:CONTEXT: context/core-libs.org
+:END:
+
+Observed limitation: imported list-tail decomposition exposes only the first
+element at this module boundary, so the bulk descriptor-write API was withheld
+rather than shipping a one-byte-only implementation.
+
+Completion contract:
+- [ ] Imported collection evidence supports correct tail decomposition across
+      the module boundary.
+- [ ] Bulk descriptor writes implement partial-progress behavior and have a
+      regression that writes more than one byte through the imported API.
+
+This task is extracted from the archived IO/Core cycle log; the detailed design
+is recorded in =context/core-libs.org=.
+
+*** TODO Complete the core Unicode text model
+
+  [TODO id:todo.unicode.complete-core date:2026-07-26 priority:high]
+  After the current first-order modal logic and reader-extension cycle, replace
+  the temporary scalar-counting =Text.Unicode.text-width= boundary with the
+  versioned, data-driven Unicode implementation specified in
+  =context/unicode.org=.  Required conformance includes UAX #15, UAX #29,
+  UAX #14, East Asian Width, full case folding, pinned UCD generation, and
+  explicit byte/scalar/grapheme/display-width APIs.
+
+*** TODO Align layout rendering consistently [0/1] :core:runtime:
+
+Goal: align field names/types when layouts are rendered so large layouts remain
+scannable.
+
+Completion contract:
+- [ ] Layout rendering aligns fields deterministically without changing layout
+      semantics.
+
+Acceptance example:
+
+#+begin_src monad
+(layout Mesh
+  [vertexCount   :: I32]
+  [triangleCount :: I32]
+  [vertices      :: Pointer :: F32]
+  [texcoords     :: Pointer :: F32]
+  [texcoords2    :: Pointer :: F32]
+  [normals       :: Pointer :: F32]
+  [tangents      :: Pointer :: F32]
+  [colors        :: String]
+  [indices       :: Pointer :: U16]
+  [animVertices  :: Pointer :: F32]
+  [animNormals   :: Pointer :: F32]
+  [boneIds       :: String]
+  [boneWeights   :: Pointer :: F32]
+  [boneMatrices  :: Matrix]
+  [boneCount     :: I32]
+  [vaoId         :: I32]
+  [vboId         :: Pointer :: U32])
+#+end_src
+
+** Runtime, REPL, code generation, and bytecode
+
+*** TODO Use musttail for closure tail calls [1/2]
+  - [X] Annotate straight-line closure-ABI tail dispatch with LLVM =musttail=
+        by jumping directly to the closure function pointer.
+  - [ ] Teach branch/if lowering to emit direct returns in tail branches so
+        branch-local closure tail calls can also satisfy LLVM's =musttail=
+        verifier rule.
+
+  Your closures capture environments and dispatch through function pointers.
+  Monadic bind chains like =maybe-bind (f x) g= create N-deep tail call
+  chains through =RuntimeClosure= dispatch. Without =musttail=, LLVM may
+  or may not optimize these as tail calls depending on ABI and the
+  presence of variadic args.
+
+  =musttail= is an LLVM IR directive (=musttail call ...) that forces the
+  backend to emit a jump instead of a call + ret. It's the difference
+  between =$ do x <- f; g x= O(n) and O(1) stack depth.
+
+  Concretely: in =codegen.c=, when emitting a call in tail position of
+  a function body (specifically the last expression in a =lambda= or
+  =define=), use =LLVMSetTailCall= and add the =musttail= attribute.
+  This is mechanical: walk =codegen_expr= for the tail-call positions
+  and emit =musttail call= instead of =call=.
+
+*** Bytecode and tiered evaluation :runtime:bytecode:
+
+**** Tiered eval: bytecode VM + unoptimized/optimized LLVM
+
+ eval is not a REPL nicety in a Lisp — it's a language primitive, and right
+ now repl_eval_line always pays the full LLVM path no matter how trivial the
+ form: fresh_module (new LLVMModuleRef, redeclare_env_symbols walks the
+ *entire* env hash table re-declaring every global/func as extern so the
+ verifier doesn't reject cross-module refs), codegen_expr, LLVMVerifyFunction
+ + LLVMVerifyModule, LLVMAddModule, map_runtime_in_module +
+ map_imported_in_module + map_ffi_in_module, LLVMGetFunctionAddress. (+ 1 2)
+ pays the same module-creation tax as a real function definition. That's not
+ a REPL latency annoyance, it's an asymptotic cost baked into the language's
+ own evaluation model — every macro-expanded form, every incremental define,
+ every future (eval form) call goes through this.
+
+ bytecode.c (register-based bytecode VM, structured control flow only,
+ single-pass verifier, visual tracer, sectioned binary format) already
+ exists and is unit-tested, but is not wired into repl.c at all yet.
+
+ The shape: three tiers, cost paid only when it buys something —
+
+   1. Bytecode interpreter (bc_vm_run)  — zero entry cost, default for eval
+      and any toplevel form. No module creation, no env-wide redeclare walk,
+      no LLVM verification, no dlsym address fetch.
+   2. Unoptimized LLVM (-O0, no pass pipeline) — reuses the EXISTING
+      fresh_module/close_and_run machinery verbatim, just fed IR lowered
+      from BcProgram instead of from codegen_expr's AST walk. Promoted to
+      once something is called enough to amortize module overhead.
+   3. Optimized LLVM (real pass pipeline) — genuinely hot code only.
+
+ Rejected: a third hand-rolled x64 JIT tier between 1 and 2. The existing
+ baseline JIT in bytecode.c (x64_emit_probed_stack_alloc, x64_mov_*,
+ x64_binop_slot) only lowers straight-line I64 arithmetic — no if, no loop,
+ no calls — and extending it to real control flow means hand-rolling
+ register allocation, branch lowering, and calling-convention handling that
+ LLVM already does correctly. Concretely this also means the JIT path
+ inherits LLVM's correct sdiv/srem lowering on x86 for the INT64_MIN / -1
+ case for free, instead of hand-rolling that guard in raw machine code.
+ Tier 2 = tier 3's existing pipeline, just -O0.
+
+ The dispatch boundary is a property checkable BEFORE codegen, not a fuzzy
+ heuristic: does this form touch anything boxed (RuntimeValue*, lists, maps,
+ closures, define) or not? Pure I64/F64/Bool arithmetic and control flow ->
+ eligible for the bytecode path. Anything boxed -> existing LLVM path,
+ completely untouched.
+
+**** TODO Fix bytecode.c crash bugs before this VM sees real eval traffic [0/3]
+   eval calling into a VM that can SIGFPE on (/ x 0) is strictly worse than
+   the status quo of always-LLVM.
+   - [ ] INT64_MIN / -1 and INT64_MIN % -1 trap (SIGFPE from idiv itself,
+         not just C UB) in value_i64_binary (constant folder), bc_vm_run
+         (interpreter), and the baseline JIT's emitted idiv
+   - [ ] Runtime zero divisor in bc_vm_run's I64 fast path is completely
+         unguarded (the constant folder checks b.as.i64 == 0, the
+         interpreter does not)
+   - [ ] Both should become a recoverable BcError, not a crash — mirrors
+         repl.c's existing pattern of catching SIGSEGV/SIGBUS from JIT code
+         and longjmp'ing back to the eval loop; note repl_signal_handler
+         does NOT currently catch SIGFPE either, same gap exists on the
+         LLVM side
+
+**** TODO Eligibility classifier: AST/inferred-type -> bytecode-eligible? [0/1]
+   - [ ] Pure function over post-inference AST, called before codegen_expr
+         in repl_eval_line. No boxing, no define, no closures, no runtime
+         value touching -> eligible. Must be mechanically checkable, not
+         heuristic, since a fuzzy boundary here is exactly what rots over
+         time into "sometimes the fast path silently doesn't fire"
+
+**** TODO BcProgram <-> AST lowering for the eligible subset [0/1]
+   - [ ] Lower eligible forms to BcInstr sequences (arithmetic, comparison,
+         structured if/loop via BC_OP_IF/BC_OP_ELSE/BC_OP_END,
+         BC_OP_LOOP already exists in the verifier/format but bc_vm_run's
+         BC_OP_LOOP never decrements the count register today — only
+         zero-iterations or infinite unless the lowered bytecode itself
+         emits a SUB back into r[a]; needs to be either documented as the
+         contract or fixed before this lowering depends on it)
+
+**** TODO repl_eval_line dispatch wiring [0/2]
+   - [ ] Eligible forms: lower to BcProgram, run via bc_vm_run. Track a
+         per-definition call counter (BcTierPlan.call_hot_threshold already
+         exists for this) to decide promotion.
+   - [ ] Ineligible forms: completely unchanged, fall straight to the
+         existing codegen_expr -> close_and_run path
+
+**** TODO Promotion: bytecode -> unoptimized LLVM [0/2]
+   - [ ] BcProgram -> LLVM IR lowering pass: one LLVMBasicBlock per
+         structured region (block/if/else/loop/end map directly onto
+         LLVM's br/phi-node CFG, more naturally than the hand-rolled JIT's
+         straight-line-only restriction)
+   - [ ] Feed through the EXISTING fresh_module/close_and_run/MCJIT engine
+         that repl.c already has — do not build a second LLVM pipeline.
+         Skip whatever pass manager tier 3 would run; -O0 equivalent only
+
+**** TODO Promotion: unoptimized -> optimized LLVM [0/1]
+   - [ ] Real pass pipeline on hot functions only, using
+         BcTierPlan.loop_hot_threshold / call_hot_threshold as the signal,
+         same engine, same module-accumulation model
+
+**** TODO Bytecode: precompute branch targets instead of runtime rescans [0/1]
+   - [ ] find_else_or_end / find_end rescan the instruction stream from ip
+         on every if/else/loop taken at runtime. Precompute a target table
+         during bc_verify (which already walks the whole program once) and
+         store it on BcProgram, so bc_vm_run and the eventual LLVM lowering
+         both get O(1) branch dispatch instead of O(code_count) per branch.
+
+**** TODO Bytecode: BC_OP_CALL / BC_OP_TAILCALL [0/2]
+   - [ ] No opcode exists for calling another BcProgram/closure -- only
+         CALL_NATIVE (fixed C function pointers) exists today. Tiering
+         plan assumes "pure arithmetic/control flow" forms only, but real
+         eval traffic (define, recursive functions) needs this before the
+         bytecode tier can cover more than leaf expressions.
+   - [ ] Must be tail-call-safe from day one to match the musttail TODO
+         above -- same O(1) stack-depth requirement applies to bytecode
+         tail position, not just the LLVM closure-ABI path.
+
+**** TODO Bytecode: overflow paths abort() instead of BcError [0/1]
+   - [ ] bc_program_add_const/add_native/add_inline_cache/add_deopt_point
+         all abort() the whole process on count overflow (> UINT32_MAX)
+         rather than returning a recoverable BcError. Same "crash is worse
+         than always-LLVM" argument as the existing div-by-zero TODO
+         applies here, just less likely to trigger in practice.
+
+*** TODO nil bubble tracing
+nil cannot crash. ?? catching a nil in debug mode prints a trace.
+
+?? caught nil:
+  old-safe-last [] -> nil               (File.mon:12) <- origin
+  └─ safe-last [_|xs]                   (File.mon:8 )
+     └─ process-file filename           (File.mon:34)
+        └─ handled: result ?? "default" (File.mon:67)
+
+debug: fat pointer — raw pointer + static string table baked into binary
+release: thin pointer — ?? is a single null check, table stripped entirely
+
+*** TODO REPL documentation should expose aliases [0/1] :repl:tooling:
+
+- [ ] Make =,doc= show an alias when the documented binding has one.
+
+The former backlog item claiming that multiline Wisp was broken is intentionally
+not duplicated here: that bug is recorded as completed in the archive.
+
+*** TODO Optimizations [0/2]
+- [ ] Make sure pattern matching become jump tables
+- [ ] The coll type: [a] should NOT be a runtime thing, it should just do monomorphization
+
+** Syntax and surface language
+
+*** TODO Compiler directives [0/4]
+  Those could also be used as module metadatas for something like melpa,
+   or for semantical analysis.
+   - [ ] =-|[ PURE ]|-=         The module is pure
+   - [ ] =-|[ CamelCase ]|-=    The module is written in CamelCase
+   - [ ] =-|[ kebab-case ]|-=   The module is written in kebab-case
+   - [ ] =-|[ ASM ]|-=          The module has asm
+
+*** TODO Destructuring in def and define
+
+Pattern matching works in pmatch and macro arguments. Bring it to regular bindings.
+
+#+begin_src monad
+def [x|xs] (list 1 2 3)     ; x = 1, xs = [2 3]
+def #{name age} (get-user)  ; assumes map with keys :name and :age
+#+end_src
+
+*** TODO Sweet Matrix
+
+#+begin_src monad
+
+No sugar, Bleh!
+
+[ 1 1 1 1 1 1
+  1 0 0 0 0 1
+  1 0 1 0 1 1
+  0 0 1 0 0 0
+  1 0 1 1 0 1
+  1 1 1 1 1 1 ]
+
+You can rewrite as:
+
+╭─
+  1 1 1 1 1 1
+  1 0 0 0 0 1
+  1 0 1 0 1 1
+  0 0 1 0 0 0
+  1 0 1 1 0 1
+  1 1 1 1 1 1
+             ─╯
+
+You can rewrite as:
+
+╭─
+  ■ ■ ■ ■ ■ ■
+  ■ □ □ □ □ ■
+  ■ □ ■ □ ■ ■
+  □ □ ■ □ □ □
+  ■ □ ■ ■ □ ■
+  ■ ■ ■ ■ ■ ■
+             ─╯
+
+2 is the right path:
+
+╭─
+  ■ ■ ■ ■ ■ ■
+  ■ 2 2 2 □ ■
+  ■ 2 ■ 2 ■ ■
+  2 2 ■ 2 2 2
+  ■ □ ■ ■ □ ■
+  ■ ■ ■ ■ ■ ■
+             ─╯
+
+You can rewrite as:
+
+╭─
+  ■ ■ ■ ■ ■ ■
+  ■ ┌───┐ □ ■
+  ■ │ ■ │ ■ ■
+  ──┘ ■ └────
+  ■ □ ■ ■ □ ■
+  ■ ■ ■ ■ ■ ■
+             ─╯
+
+This achieves no distinction between the problem representation
+and the data rappresentation.
+
+
+Btw, This is a 2x2x2 matrix:
+
+╭─
+  0 1  0 1
+  1 0  1 0
+
+  0 1  1 0
+  1 0  0 1
+          ─╯
+#+end_src
+
+** Tooling and developer experience
+
+*** TODO Generate =.mh= Monad header files [0/1] :tooling:compiler:
+
+- [ ] Add a CLI path that generates =.mh= files containing the exported arrow
+      signatures for a module.
+
+*** TODO monad-mode [0/2]
+- [ ] in monad-mode add a function to type check the function and
+      substitute the type of the function with the inferred one
+- [ ] in monad-mode add a function to turn wisp into lisp in region/buffer
+
+*** TODO Build System [0/1]
+- [ ] Generate a Tree Graph of the package dependencies (I like trees)
+
+* Research and design
+
+** RESEARCH First-class exact sequences and homological algebra [0/18]
 
 Use exact sequences as a demanding vertical slice for serious executable
 mathematics. The goal is not merely to add an =exact?= function over
@@ -529,426 +2527,94 @@ This research project is complete when:
 Only after this contract is satisfied should a new TODO propose fully
 generic exact sequences over abelian categories.
 
+** RESEARCH Move =Show= policy from compiler codegen into the core       :core:
 
-** DOING Core-owned DRY standard library [1/6]
-   Public types, operations, defaults, instances, laws, and documentation live
-   in core. The compiler retains hidden representation primitives, checking,
-   dispatch, specialization, and lowering only.
-
-   - [X] Make touched core modules compile directly from a fresh compiler home;
-         retain standalone compilation as regression coverage.
-   - [ ] Audit every class for its minimal complete definition and move lawful
-         derived operations into class defaults.
-   - [ ] Audit every public operation for one canonical abstraction owner;
-         compatibility vocabulary must be metadata aliases or documented thin
-         wrappers, never a second implementation.
-   - [ ] Convert every touched module from comment-shaped Author/Version/
-         Keywords headers to real top-level module metadata and maintain a
-         substantive =;;; Commentary:= section.
-   - [ ] Migrate public compiler types behind core declarations one executable
-         vertical slice at a time, preserving bootstrap and zero-cost IR tests.
-   - [ ] Keep isolated module tests, direct compilation, the broader core suite,
-         ownership tests, and relevant Windows coverage aligned for each slice.
-
-
-- Dwarf
-- Code view
-
-
-
-** TODO Use musttail for closure tail calls [1/2]
-  - [X] Annotate straight-line closure-ABI tail dispatch with LLVM =musttail=
-        by jumping directly to the closure function pointer.
-  - [ ] Teach branch/if lowering to emit direct returns in tail branches so
-        branch-local closure tail calls can also satisfy LLVM's =musttail=
-        verifier rule.
-
-  Your closures capture environments and dispatch through function pointers.
-  Monadic bind chains like =maybe-bind (f x) g= create N-deep tail call
-  chains through =RuntimeClosure= dispatch. Without =musttail=, LLVM may
-  or may not optimize these as tail calls depending on ABI and the
-  presence of variadic args.
-
-  =musttail= is an LLVM IR directive (=musttail call ...) that forces the
-  backend to emit a jump instead of a call + ret. It's the difference
-  between =$ do x <- f; g x= O(n) and O(1) stack depth.
-
-  Concretely: in =codegen.c=, when emitting a call in tail position of
-  a function body (specifically the last expression in a =lambda= or
-  =define=), use =LLVMSetTailCall= and add the =musttail= attribute.
-  This is mechanical: walk =codegen_expr= for the tail-call positions
-  and emit =musttail call= instead of =call=.
-
-
-* TODO Dependent pattern matching [0/1]
-  - [ ] Learn what it is
-  - [ ] Do it nicely
-  - Terminology note retained from the original inbox: the proposed formal
-    name for the collection-of-atoms test is /Pleroma/; beyond it is /Kenoma/.
-
-* TODO Auto function constant bindings [0/1]
-- [ ] Just do it.
-
-| Variable | Type   | Meaning                                        |
-|----------+--------+------------------------------------------------|
-| domain   | Type   | The input type (or product type for multi-arg) |
-| codomain | Type   | The output type                                |
-| argc     | Nat    | Number of arguments the function takes         |
-| args     | Vector | Types of all arguments                         |
-| name     | String | The function's name                            |
-
-
-* DONE Tests Cookie [2/2]
-  CLOSED: [2026-07-18 Sat 21:51]
-  - [X] Make the tests function accept and optional [0/0] as it's first argument just ignore it.
-  - [X] When we test count the number of tests and update the [0/0] heading
-
-#+begin_src monad
-tests [1/5]
-  assert-eq (upcase    'a') 'A'  "Ascii upcase"
-  assert-eq (downcase  'Z') 'z'  "Ascii downcase"
-  assert-eq (digit?    '7') True "Ascii digit?"
-  assert-eq (alpha?    'Q') True "Ascii alpha?"
-  assert-eq (hex-digit->int 'f') 15   "Ascii hex-digit->int"
-#+end_src
-
-* ByteCode
-
-** Tiered eval: bytecode VM + unoptimized/optimized LLVM [0/6]
-
- eval is not a REPL nicety in a Lisp — it's a language primitive, and right
- now repl_eval_line always pays the full LLVM path no matter how trivial the
- form: fresh_module (new LLVMModuleRef, redeclare_env_symbols walks the
- *entire* env hash table re-declaring every global/func as extern so the
- verifier doesn't reject cross-module refs), codegen_expr, LLVMVerifyFunction
- + LLVMVerifyModule, LLVMAddModule, map_runtime_in_module +
- map_imported_in_module + map_ffi_in_module, LLVMGetFunctionAddress. (+ 1 2)
- pays the same module-creation tax as a real function definition. That's not
- a REPL latency annoyance, it's an asymptotic cost baked into the language's
- own evaluation model — every macro-expanded form, every incremental define,
- every future (eval form) call goes through this.
-
- bytecode.c (register-based bytecode VM, structured control flow only,
- single-pass verifier, visual tracer, sectioned binary format) already
- exists and is unit-tested, but is not wired into repl.c at all yet.
-
- The shape: three tiers, cost paid only when it buys something —
-
-   1. Bytecode interpreter (bc_vm_run)  — zero entry cost, default for eval
-      and any toplevel form. No module creation, no env-wide redeclare walk,
-      no LLVM verification, no dlsym address fetch.
-   2. Unoptimized LLVM (-O0, no pass pipeline) — reuses the EXISTING
-      fresh_module/close_and_run machinery verbatim, just fed IR lowered
-      from BcProgram instead of from codegen_expr's AST walk. Promoted to
-      once something is called enough to amortize module overhead.
-   3. Optimized LLVM (real pass pipeline) — genuinely hot code only.
-
- Rejected: a third hand-rolled x64 JIT tier between 1 and 2. The existing
- baseline JIT in bytecode.c (x64_emit_probed_stack_alloc, x64_mov_*,
- x64_binop_slot) only lowers straight-line I64 arithmetic — no if, no loop,
- no calls — and extending it to real control flow means hand-rolling
- register allocation, branch lowering, and calling-convention handling that
- LLVM already does correctly. Concretely this also means the JIT path
- inherits LLVM's correct sdiv/srem lowering on x86 for the INT64_MIN / -1
- case for free, instead of hand-rolling that guard in raw machine code.
- Tier 2 = tier 3's existing pipeline, just -O0.
-
- The dispatch boundary is a property checkable BEFORE codegen, not a fuzzy
- heuristic: does this form touch anything boxed (RuntimeValue*, lists, maps,
- closures, define) or not? Pure I64/F64/Bool arithmetic and control flow ->
- eligible for the bytecode path. Anything boxed -> existing LLVM path,
- completely untouched.
-
-** TODO Fix bytecode.c crash bugs before this VM sees real eval traffic [0/3]
-   eval calling into a VM that can SIGFPE on (/ x 0) is strictly worse than
-   the status quo of always-LLVM.
-   - [ ] INT64_MIN / -1 and INT64_MIN % -1 trap (SIGFPE from idiv itself,
-         not just C UB) in value_i64_binary (constant folder), bc_vm_run
-         (interpreter), and the baseline JIT's emitted idiv
-   - [ ] Runtime zero divisor in bc_vm_run's I64 fast path is completely
-         unguarded (the constant folder checks b.as.i64 == 0, the
-         interpreter does not)
-   - [ ] Both should become a recoverable BcError, not a crash — mirrors
-         repl.c's existing pattern of catching SIGSEGV/SIGBUS from JIT code
-         and longjmp'ing back to the eval loop; note repl_signal_handler
-         does NOT currently catch SIGFPE either, same gap exists on the
-         LLVM side
-
-** TODO Eligibility classifier: AST/inferred-type -> bytecode-eligible? [0/1]
-   - [ ] Pure function over post-inference AST, called before codegen_expr
-         in repl_eval_line. No boxing, no define, no closures, no runtime
-         value touching -> eligible. Must be mechanically checkable, not
-         heuristic, since a fuzzy boundary here is exactly what rots over
-         time into "sometimes the fast path silently doesn't fire"
-
-** TODO BcProgram <-> AST lowering for the eligible subset [0/1]
-   - [ ] Lower eligible forms to BcInstr sequences (arithmetic, comparison,
-         structured if/loop via BC_OP_IF/BC_OP_ELSE/BC_OP_END,
-         BC_OP_LOOP already exists in the verifier/format but bc_vm_run's
-         BC_OP_LOOP never decrements the count register today — only
-         zero-iterations or infinite unless the lowered bytecode itself
-         emits a SUB back into r[a]; needs to be either documented as the
-         contract or fixed before this lowering depends on it)
-
-** TODO repl_eval_line dispatch wiring [0/1]
-   - [ ] Eligible forms: lower to BcProgram, run via bc_vm_run. Track a
-         per-definition call counter (BcTierPlan.call_hot_threshold already
-         exists for this) to decide promotion.
-   - [ ] Ineligible forms: completely unchanged, fall straight to the
-         existing codegen_expr -> close_and_run path
-
-** TODO Promotion: bytecode -> unoptimized LLVM [0/2]
-   - [ ] BcProgram -> LLVM IR lowering pass: one LLVMBasicBlock per
-         structured region (block/if/else/loop/end map directly onto
-         LLVM's br/phi-node CFG, more naturally than the hand-rolled JIT's
-         straight-line-only restriction)
-   - [ ] Feed through the EXISTING fresh_module/close_and_run/MCJIT engine
-         that repl.c already has — do not build a second LLVM pipeline.
-         Skip whatever pass manager tier 3 would run; -O0 equivalent only
-
-** TODO Promotion: unoptimized -> optimized LLVM [0/1]
-   - [ ] Real pass pipeline on hot functions only, using
-         BcTierPlan.loop_hot_threshold / call_hot_threshold as the signal,
-         same engine, same module-accumulation model
-
-** TODO Bytecode: precompute branch targets instead of runtime rescans [0/1]
-   - [ ] find_else_or_end / find_end rescan the instruction stream from ip
-         on every if/else/loop taken at runtime. Precompute a target table
-         during bc_verify (which already walks the whole program once) and
-         store it on BcProgram, so bc_vm_run and the eventual LLVM lowering
-         both get O(1) branch dispatch instead of O(code_count) per branch.
-
-** TODO Bytecode: BC_OP_CALL / BC_OP_TAILCALL [0/1]
-   - [ ] No opcode exists for calling another BcProgram/closure -- only
-         CALL_NATIVE (fixed C function pointers) exists today. Tiering
-         plan assumes "pure arithmetic/control flow" forms only, but real
-         eval traffic (define, recursive functions) needs this before the
-         bytecode tier can cover more than leaf expressions.
-   - [ ] Must be tail-call-safe from day one to match the musttail TODO
-         above -- same O(1) stack-depth requirement applies to bytecode
-         tail position, not just the LLVM closure-ABI path.
-
-** TODO Bytecode: overflow paths abort() instead of BcError [0/1]
-   - [ ] bc_program_add_const/add_native/add_inline_cache/add_deopt_point
-         all abort() the whole process on count overflow (> UINT32_MAX)
-         rather than returning a recoverable BcError. Same "crash is worse
-         than always-LLVM" argument as the existing div-by-zero TODO
-         applies here, just less likely to trigger in practice.
-
-
-* TODO Program synthesis [0/1]
-- [ ] Full idris-like hole driven development
-- [ ] Holes in functions type signature, let the compiler fill them in
-- “A bidirectional type system is complete for synthesis if every type has at least one term.”
-  This should be proven.
-
-
-* DONE Multiline wisp doesn't work in the REPL [1/1]
-  CLOSED: [2026-07-24 Fri 10:24]
-- [X] Fix it
-#+begin_src monad
-define last :: [a] -> a?
-  []     -> nil
-  [x]    -> x
-  [_|xs] -> kast xs
-#+end_src
-                  ↓
-#+begin_src txt
-<input>:1:47: error: function body cannot be empty
-    1 | define last :: [a] -> a
-      |                                               ^
-#+end_src
-
-
-* SUPERSEDED Historical purity-inference example [1/1]
-
-This example is retained as design evidence.  The active design and work queue
-are under [[*Purity and inferred effects][Purity and inferred effects]] and
-[[file:context/type-theory.org::*Effects: inferred, row-polymorphic, and unobtrusive][the unified type-theory contract]].
-
-- [X] Preserve the motivating diagnostic as an acceptance example.
-
-The compiler should understand that =const= is pure and is being bound as a
-variable.  It should diagnose the mismatch and suggest the following
-copy-pasteable pure definition:
-#+begin_src monad
-const = λx.λy.x
-#+end_src
-           ↓
-#+begin_src monad
-define const :: λx.λy.x
-#+end_src
-
-
-* TODO Dependent types syntax [0/1]
-- [ ] Currently there is no way to write dependent types code
-- [ ] Think of one.
-
-#+begin_src monad
-data Vec (A : Type a) : ℕ -> Type a
-  []  : Vec A zero
-   .  : ∀ (x : A) (xs : Vec A n) → Vec A (suc n)
-#+end_src
-
-* Syntax [2/4]
-** DONE Drawers [1/1]
-   CLOSED: [2026-07-18 Sat 21:51]
- - [X] Just like org-mode
-
- #+begin_src monad
- :drawer:
- alot
- of
- Meta
- data
- :end:
- #+end_src
-
-** NEXT Code blocks [0/2]
- - [ ] We shoudl have code blocks for any language
- - [ ] The major mode should syntax highlight based on the language like org-mode
-
- #+begin_src c
- static const char *TOKEN_TYPE_NAMES[] = {
-     "namespace", "type", "class", "enum", "interface", "struct",
-     "typeParameter", "parameter", "variable", "property", "enumMember",
-     "event", "function", "method", "macro", "keyword", "modifier",
-     "comment", "string", "number", "operator", "decorator",
- };
- #+end_src
-
-** TODO Compiler directives [0/3]
-  Those could also be used as module metadatas for something like melpa,
-   or for semantical analysis.
-   - [ ] =-|[ PURE ]|-=         The module is pure
-   - [ ] =-|[ CamelCase ]|-=    The module is written in CamelCase
-   - [ ] =-|[ kebab-case ]|-=   The module is written in kebab-case
-   - [ ] =-|[ ASM ]|-=          The module has asm
-
-
-** DONE Postfix metadatas [1/1]
-   CLOSED: [2026-07-18 Sat 21:52]
- - [X] we should allow postfix metadatas alongside prefix
-
- #+begin_src monad
- define read-char :: Int -> Int
-   fd -> def buf :: [10]
-         def n (sys-read fd &buf 1)
-         if <= n 0 then -1
-         else buf 0
-
-   :doc "Reads one byte from fd.
-         Returns -1 on EOF or error."
- #+end_src
-
-
-* TODO Optimizations [0/2]
-- [ ] Make sure pattern matching become jump tables
-- [ ] The coll type: [a] should NOT be a runtime thing, it should just do monomorphization
-
-
-* TODO General backlog inbox [0/37]
-
-These items are preserved but not priority-ordered. Promote one into =Active
-queue= with its own completion contract before implementation.
-- [ ] Automatic tsan and asan in debug builds.
-- [ ] Allow upcase functions and keywords, it will make the language more expressive, both or and OR should work.
-- [ ] Don't box for lists.. They are homogeneous now
-- [ ] Generalized Algebraic Data types (GADTs)
-- [ ] Auto parallelization also explore auto parallelization on the GPU (for arrays first)
-- [ ] in REPL program termination checker
-- [ ] Referential assignment E.g <--, <+-, <*- (ideally the operator could be user defined)
-- [ ] Multiple definitions E.g def u v w :: Float (we know it's a multi definition because there are no [])
-- [ ] type-level computation via the same mechanisms as value-level computation. E.g (Int String) ++ (Int) = (Int String Int) it's both a type and a Tuple
-- [ ] ITT based fuzzing
-- [ ] QTT based Compile-time memory management
-- [ ] Compile time IFs: #if (expr)
-- [ ] Serialize modules with types
-- [ ] eval
-- [ ] labels like :label that create continuations that you can =goto=
-- [ ] arbitrary return at any point of execution using =->=
-- [ ] Builtin Path type and Path literals e.g ~/path/to/file.c (also support for windows)
-- [ ] Fat strings... fuck my life
-- [ ] pmatch backtracking on failure with =<-=
-- [ ] anonymous Algebraic Data Types (tagged unions)
-- [ ] cmove instruction instead of branching
-- [ ] Aceept .org files as input (We continue the tradition)
-- [ ] Syntax for compiler directives: -|[ INLINE (/=) ]|-
-- [ ] Regex literal #""
-- [ ] Make arrays APL style arrays with rank and embed an array language
-- [ ] allow lazy lists and sets to go both ways so we can have =define ℤ {..0..}=
-- [ ] MAYBE Reader sugar macro turn: ln(3) -> (ln 3)
-- [ ] MAYBE Reader sugar macro turn: anything! -> (! anything)
-- [ ] A way to dump an enviroment to a loadable file.env 
-- [ ] A module that implements a DSL to write SPIRV
-- [ ] ==> Optional arguments that default to *unspecified*
-- [ ] Default values on layouts so when they are 0 initialized they have those
-- [ ] Optimize infix function call, if the function is variadic turn =(3 + 4 + 5)= int a single call =(+ 3 4 5)= and not =(+ 5 (+ 3 4))=
-- [ ] Allow _ as name of parameters you don't care about (defun monad-repl--eldoc-function (callback &rest _)
-- [ ] IMPORTANT C FFI Enums should probably become ADTs
-- [ ] :inline True or :inline False (The default) inside functions
-- [ ] Make lists immutable by removing all builtins that can mutate them
-- [ ] Connect to a running process with the repl
-      We should embed the env into the executable i guess
-
-
-* TODO monad-mode [0/2]
-- [ ] in monad-mode add a function to type check the function and
-      substitute the type of the function with the inferred one
-- [ ] in monad-mode add a function to turn wisp into lisp in region/buffer
-
-* TODO Repl [0/2]
-- [ ] It's broken right now, i've left it behind. It doesn't understand multi line wisp
-- [ ] ,doc should also show the alias if it exists
-
-* TODO Build System [0/1]
-- [ ] Generate a Tree Graph of the package dependencies (I like trees)
-
-
-* SUPERSEDED QTT Exact Multiplicity Tracking [4/4]
-
-Superseded by [[file:qtt/README.org][qtt/README.org]] and
-[[file:context/memory.org][context/memory.org]]. Exact =ℕ ∪ {ω}= grades are
-implemented. The former “no runtime fallback ever” requirement was replaced by
-the honest rule that opaque sharing, FFI retention, cycles, and concurrency
-must be proved, region-confined, represented with precise bookkeeping, or
-rejected.
-
-- [X] Replace ={0,1,ω}= analysis with exact finite grades plus =ω=.
-- [X] Preserve exact quantities through symbolic constraints.
-- [X] Reserve =ω= for unbounded or conservatively unknown use.
-- [X] Document the honest static-reclamation boundary.
-
-
-
-
-* TODO Purity and inferred effects
-
-The authoritative plan is
-[[file:context/type-theory.org::*Inferred Effect System][Inferred Effect System]].
-Purity is the empty inferred effect row, not a separate Boolean analysis.
-
-=define= can only _define_ costants (functions are also costants)
-=variable= will be used to define variables
-
-#+begin_src monad
-
-define readFile :: IO ()
-  slurp ~/file.yon
-
-variable global 3
-
-define incrementCounter :: IO ()
-  global
-
-
-define file readFile
-#+end_src
-
-
-
-
-* TODO Prolog
+
+› ;;; Show.mon --- Text rendering typeclass
+
+  :author "Laluxx"
+  :version "1.2.0"
+  :keywords "show render string typeclass executable law"
+
+  ;;; Commentary:
+
+  ;; Show is a text/rendering abstraction, not a generic prelude bucket entry.
+  ;; The builtin `show` remains available for concrete values; this module names
+  ;; the class contract that instances should satisfy. The executable law makes
+  ;; `showsPrec` the compositional basis and requires the convenient `show`
+  ;; operation to agree with precedence zero and an empty suffix.
+  ;; Implementations only need to define `show` for precedence-insensitive
+  ;; values: the class supplies the canonical difference-list-style
+  ;; `showsPrec` composition automatically.
+
+  ;;; Code:
+
+  import Data.Bool
+
+  module Text.Show
+    [Show show showsPrec showList]
+
+
+  class Show a where
+    show      :: a -> String
+    showsPrec :: Int -> a -> String -> String
+    showList  :: [a] -> String
+
+    showsPrec precedence x suffix -> __rt_concat (show x) suffix
+
+    law show-via-showsPrec :: a -> Bool
+      x -> (show x) = (showsPrec 0 x "")
+
+  type ShowSample {ShowRed ShowGreen}
+
+  instance Show ShowSample
+    show x -> if x = ShowRed then "ShowRed" else "ShowGreen"
+    showList xs -> "<ShowSample list>"
+
+
+  tests
+    :registration:
+    assert-eq 1 1 "Show registers Show"
+    :registration:
+
+    :deriving:
+    assert-eq (show ShowRed) "ShowRed" "Show derives nullary constructor name"
+    assert-eq (showsPrec 0 ShowRed "") "ShowRed" "Show composes through showsPrec"
+    :deriving:
+   i think this is not good enough we should isntance Show for every data and customize it for each one we should slowly remove hardcoded show in the compiler codegen and
+  move it to the core to look the same for everything we should even be able to express in Show.mon how to show memory layouts like the core already does, same output i
+  literally want the same output if not extended maybe how to show sequnces ? or sets? it would make sense to truncate large sets or make show so smart that it can take an
+  optional argument for the truncation ? i really want Show.mon to be as high as the rest of the core it's not wired in, it's the same philosofy as everything should belong
+  to the core, the compiler only lowers optimize and verifies. what do you think of this? what should we do next?
+
+** RESEARCH Explore Probabilistic / Fuzzy Refinement Types
+  - [ ] Investigate creating a `Confidence` or `FuzzyBool` type (wrapping a float 0.0 - 1.0) for probabilistic states.
+  - [ ] Design a `Predicate` type class to generalize `∈`.
+    - Standard types (e.g., `Int`) implement it by returning a strict `Bool`.
+    - Fuzzy types (e.g., `Hot`) implement it by returning a `Confidence` gradient.
+  - [ ] Define control-flow syntax for collapsing probabilities into booleans (e.g., forcing users to write `if ((temp ∈ Hot) > 0.8)`).
+  - [ ] CRITICAL: Ensure the static type checker (`::`) remains 100% deterministic. Confine all Bayesian math and sigmoid evaluations strictly to the runtime evaluator (`∈`).
+
+** RESEARCH Coq-style Type Classes
+
+1. Dependent instances — instances can depend on VALUES, not just types
+   - Example: Eq (Vector A n) depends on the LENGTH n
+
+2. Programmable resolution — I can add custom search hints/tactics
+   - The type checker becomes a Prolog engine I can extend
+
+3. Instance selection can use PROOFS, not just type matching
+   - Backtracking search, constraints, theorem proving
+
+ What I already have (Haskell-style):
+
+- Type-based dispatch (Eq a, Show a, etc.)
+- Default methods
+- Deriving
+
+Cool but probably overkill for now. Keep Haskell-style classes
+
+** TODO Prolog
 
 This is the design, at least.
 
@@ -974,34 +2640,314 @@ define parent { 'tom -> 'bob
                 'bob -> 'ann }
 
 
-
 define grandparent? x z ↦ ∃y. parent x y ∧ parent y z
 grandparent? 'tom z -> true ; Returns the symbol 'ann directly not a set because there is only one answer.
 parent 'tom 'ann -> ∅       ; the solution is the empty set, this returns True.
 
 #+end_src
 
+** TODO Complex Numbers Design (Can be better)
+*** Literals
+
+#+BEGIN_SRC monad
+3i          ; pure imaginary
+3+4i        ; complex
+∞           ; infinity (or "inf")
+#+END_SRC
+
+*** Predicates
+
+#+BEGIN_SRC scheme
+(Complex? x)      ; all numbers are complex
+(Real? x)         ; imaginary part zero
+(imaginary? x)    ; real part zero
+(Int? x)          ; real and imaginary zero? no - real only
+(Inf? x)          ; ∞
+#+END_SRC
+
+*** Arithmetic
+
+#+BEGIN_SRC scheme
+(+ 3i 2i)     ; 5i
+(* 2i 3i)     ; -6
+(/ 1 0)       ; ∞
+(/ 0 0)       ; ERROR
+(+ 5 ∞)       ; ∞
+(* 0 ∞)       ; ERROR
+#+END_SRC
+
+*** Accessors
+
+#+BEGIN_SRC scheme
+(real 3+4i)       ; 3
+(imag 3+4i)       ; 4
+(mag 3+4i)        ; 5
+(arg 3+4i)        ; 0.927...
+(conj 3+4i)       ; 3-4i
+#+END_SRC
+
+*** Constructors
+
+#+BEGIN_SRC scheme
+(rect 3 4)        ; 3+4i
+(polar 5 0.927)   ; 3+4i
+#+END_SRC
+
+*** Gaussian Integers
+
+#+BEGIN_SRC scheme
+(gaussian-gcd 3+4i 1+2i)
+(gaussian-prime? 1+i)   ; #t
+#+END_SRC
+
+* Inbox
+
+Items here are intentionally untriaged. An agent must not implement them merely
+because they appear in this file. Convert an item into a =TODO= with an
+observable completion contract, or merge it into an existing task, before work
+starts.
+
+** REPL / ORC persistence regressions
+
+Observed while reusing values across REPL forms:
+
+#+begin_example
+JIT session error: Symbols not found: [ p ]
+Error: ORC lookup failed: Failed to materialize symbols:
+{ (main, { __repl_wrap_7 }) }
+
+JIT session error: In graph __repl_8-jitted-objectbuffer, section .text:
+relocation target ... is out of range of Delta32 fixup ...
+#+end_example
+
+Observed while defining/reusing a proof binding:
+
+#+begin_example
+valid-function-proof = λ[a]. a : ([a] -> a)
+Error: ORC could not add REPL module: In __repl_9,
+duplicate definition of symbol
+'__monad_repl_get_76_61_6c_69_64_2d_66_75_6e_63_74_69_6f_6e_2d_70_72_6f_6f_66'
+#+end_example
+
+Before promotion, decide whether these are one persistence bug or separate
+symbol-lifetime/redefinition bugs and write focused reproductions.
+
+** REPL form splitting / reader interaction
+
+Observed:
+
+#+begin_example
+"." ++ take 3 "monad"
+<input>:1:1: error: REPL expected one complete form, got 5
+  - Hint: terminate multiline Wisp forms with a blank line, or send one
+    top-level form at a time.
+#+end_example
+
+Triage separately from the already-completed multiline-Wisp bug.
+
+** Type-system / language questions
+
+- Logical connectives.
+- Should optionality (=... ?=) be represented by the effect system?
+- Can HM infer a type from reader syntax/extensions rather than requiring a
+  parallel annotation mechanism?
+
+** Tooling questions
+
+- Keep a history of =mpatch= applications, support rollback, and show patch
+  statistics. Determine first whether this duplicates Git functionality.
+- DWARF support.
+- Code view.
+
+* Incubator
+
+These are preserved ideas, not scheduled work. Backlog order inside this
+section has no priority meaning.
+
+** Type system and static analysis
+
+- Generalized algebraic data types (GADTs).
+- Type-level computation through the same mechanisms as value-level
+  computation; e.g. =(Int String) ++ (Int) = (Int String Int)=.
+- ITT-based fuzzing.
+- QTT-based compile-time memory management.
+- C FFI enums should probably become ADTs.
+
+** Runtime, data representation, and optimization
+
+- Avoid boxing homogeneous lists.
+- Explore automatic parallelization, including GPU parallelization for arrays.
+- Prefer =cmove= over branching when profitable.
+- Make arrays APL-style ranked arrays and explore embedding an array language.
+- Allow lazy lists/sets to extend in both directions, e.g. =define ℤ {..0..}=.
+- Dump an environment to a loadable =file.env=.
+- Add a library DSL for writing SPIR-V.
+- Make lists immutable by removing mutating builtins.
+- Connect the REPL to a running process; consider embedding the environment in
+  the executable.
+- Optimize variadic infix calls so =(3 + 4 + 5)= may lower to one
+  =(+ 3 4 5)= call rather than nested binary calls.
+
+** Syntax and reader ideas
+
+- Allow uppercase function names and keywords, so both =or= and =OR= can work.
+- Referential assignment operators such as =<--=, =<+-=, =<*-=; ideally
+  user-definable.
+- Multiple definitions such as =def u v w :: Float= when no argument brackets
+  are present.
+- Compile-time conditionals: =#if (expr)=.
+- Labels such as =:label= that create continuations usable by =goto=.
+- Arbitrary return at any execution point using =->=.
+- Builtin =Path= type and path literals such as =~/path/to/file.c=, including
+  Windows support.
+- Fat strings.
+- =pmatch= backtracking on failure with =<-=.
+- Anonymous algebraic data types / tagged unions.
+- Accept =.org= files as compiler input.
+- Regex literals: =#""=.
+- Reader sugar: =ln(3)= -> =(ln 3)=.
+- Reader sugar: =anything!= -> =(! anything)=.
+- Optional arguments that default to =*unspecified*=.
+- Default values on layouts so zero-initialized layouts receive those defaults.
+- Allow =_= as the name of ignored parameters.
+- Function metadata =:inline True= / =:inline False=.
+
+** Toolchain quality
+
+- Enable ASan and TSan automatically in debug builds.
+- Serialize modules together with types.
+
+** Already represented elsewhere
+
+Do not create duplicate tasks for these ideas:
+
+- REPL termination checking -> [[*Add termination checker for recursive definitions][dependent type kernel backlog]].
+- =eval= -> [[*Bytecode and tiered evaluation][bytecode/tiered-eval roadmap]].
+- Compiler directive syntax such as =-|[ INLINE (/=) ]|-= ->
+  [[*Compiler directives [0/4]][compiler directives]].
+
+* Reference material
+
+** Type-theory notation: inference rules
+
+Inference rules come in this form:
+
+                   ⌜P₁⌝ is the first  Premise.
+     P₁ P₂         ⌜P₂⌝ is the second Premise.
+    ───────        ⌜──⌝ is the inference line.
+       C           ⌜C⌝  is the Conclusion.
+
+ #+begin_src monad
+
+     x : Int   3 : Int
+if  ───────────────────
+        x + 3 : Int
+
+then printLn "It type checked!"
+
+ #+end_src
+
+*** Derivations
+ #+begin_src monad
+
+            x : Int
+         ─────────────
+          x + 3 : Int
+if ──────────────────────────
+    (λx. x + 3) : Int -> Int
+
+then printLn "It type checked again!"
+
+ #+end_src
 
 
+*** Rule schemas
 
+ — An inference rule with metavariables (define once, instance many times)
 
+ #+begin_src monad
 
+schema plus where
 
+   Γ ⊢ e₁ : Int    Γ ⊢ e₂ : Int
+  ──────────────────────────────
+        Γ ⊢ e₁ + e₂ : Int
 
+ #+end_src
 
+*** Rule instance
 
+ — A particular application with concrete judgments substituted in
 
+Think of =plus= as a function that takes =Γ=, =e₁=, =e₂= and returns an inference rule:
 
+ #+begin_src monad
 
+instance plus with {x : Int} x 3
 
+;; produces:
 
-* DONE DSLs
-  CLOSED: [2026-07-30 Thu 04:51]
+   {x : Int} ⊢ x : Int    {x : Int} ⊢ 3 : Int
+  ────────────────────────────────────────────
+          {x : Int} ⊢ x + 3 : Int
+
+;; A proof object?
+
+ #+end_src
+
+*** Bidirectional judgments
+
+   Maybe there is a way to expose the mechanism to the user.
+
+   #+begin_src monad
+   Γ ⊢ e ⇒ t ; Expression ⌜e⌝ synthesizes type ⌜t⌝
+   Γ ⊢ e ⇐ t ; Expression ⌜e⌝ can be checked to have type ⌜t⌝
+   #+end_src
+
+* Archive
+
+Archive entries are non-actionable evidence. Unresolved work discovered while
+closing an item must exist as a separate live task above.
+
+** Completed
+*** DONE Tests Cookie [2/2]
+  CLOSED: [2026-07-18 Sat 21:51]
+  - [X] Make the tests function accept and optional [0/0] as it's first argument just ignore it.
+  - [X] When we test count the number of tests and update the [0/0] heading
+
+#+begin_src monad
+tests [1/5]
+  assert-eq (upcase    'a') 'A'  "Ascii upcase"
+  assert-eq (downcase  'Z') 'z'  "Ascii downcase"
+  assert-eq (digit?    '7') True "Ascii digit?"
+  assert-eq (alpha?    'Q') True "Ascii alpha?"
+  assert-eq (hex-digit->int 'f') 15   "Ascii hex-digit->int"
+#+end_src
+
+*** DONE Multiline wisp doesn't work in the REPL [1/1]
+  CLOSED: [2026-07-24 Fri 10:24]
+- [X] Fix it
+#+begin_src monad
+define last :: [a] -> a?
+  []     -> nil
+  [x]    -> x
+  [_|xs] -> kast xs
+#+end_src
+                  ↓
+#+begin_src txt
+<input>:1:47: error: function body cannot be empty
+    1 | define last :: [a] -> a
+      |                                               ^
+#+end_src
+
+*** DONE DSLs
+    CLOSED: [2026-09-26 Sat 20:07]
 
 I’m Dreaming, but if the language is expressive enough to allow
 implementing this as a library.. We have won.
 
-** Html
+**** DONE Html
+     CLOSED: [2026-09-26 Sat 20:07]
 
 #+begin_src monad
 html :lang "en"
@@ -1024,233 +2970,112 @@ html :lang "en"
 </html>
 #+end_src
 
+*** DONE Drawers [1/1]
+   CLOSED: [2026-07-18 Sat 21:51]
+ - [X] Just like org-mode
 
-* TODO nil bubble tracing
-nil cannot crash. ?? catching a nil in debug mode prints a trace.
+ #+begin_src monad
+ :drawer:
+ alot
+ of
+ Meta
+ data
+ :end:
+ #+end_src
 
-?? caught nil:
-  old-safe-last [] -> nil               (File.mon:12) <- origin
-  └─ safe-last [_|xs]                   (File.mon:8 )
-     └─ process-file filename           (File.mon:34)
-        └─ handled: result ?? "default" (File.mon:67)
+*** DONE Postfix metadatas [1/1]
+   CLOSED: [2026-07-18 Sat 21:52]
+ - [X] we should allow postfix metadatas alongside prefix
 
-debug: fat pointer — raw pointer + static string table baked into binary
-release: thin pointer — ?? is a single null check, table stripped entirely
+ #+begin_src monad
+ define read-char :: Int -> Int
+   fd -> def buf :: [10]
+         def n (sys-read fd &buf 1)
+         if <= n 0 then -1
+         else buf 0
 
-* TODO Explicit Parameter Copy (@) for Local Mutation
+   :doc "Reads one byte from fd.
+         Returns -1 on EOF or error."
+ #+end_src
 
-- The idea is allowing the programmer to decide move semantics:
+*** DONE Migrate from MCJIT to ORC JIT [1/1]
+   CLOSED: [2026-09-20 Sun 12:32]
+  - [X] Replace =LLVMCreateExecutionEngineForModule= (MCJIT) with ORC JIT
+        in repl.c and codegen.c
 
-Function parameters are immutable references by default (no copy).
-Prefix with =@= to get a mutable owned copy:
+  MCJIT was removed from the REPL and refinement-evaluator paths. The REPL now
+  keeps one ORC LLJIT instance alive for the session, adds each fresh module to
+  the main JITDylib, and looks up the per-eval wrapper with
+  =LLVMOrcLLJITLookup=.
 
+  Tests:
+  - =tests/test_repl.py= covers piped REPL input and multiline Wisp typed
+    definitions.
+  - =tests/test_windows_portability.py= asserts ORC APIs are used and MCJIT APIs
+    are absent from repl/codegen.
+  - CI runs =monad test runner= on Linux and Windows MSYS2, so the REPL smoke
+    executes on both platforms.
+
+  Follow-up: the next pass-manager TODO is still open. ORC removed the MCJIT
+  engine boundary, but it does not yet add an explicit new-pass-manager
+  optimization pipeline.
+
+*** DONE Migrate to LLVM New Pass Manager [1/1]
+  - [X] Replace the implicit legacy pass manager (inside MCJIT/ORC) with
+        an explicit =LLVMPassBuilderOptionsRef= pipeline
+
+  ORC materialization now sets target triple/data layout and runs an explicit
+  new-pass-manager pipeline with =LLVMRunPasses(..., "default<O0>", ...)=.
+
+  The new pass manager gives you:
+  - Per-function optimization without module overhead.
+  - Fine-grained control: run =InstCombine= and =GVN= but skip =LoopVectorize=
+    for tier-1 unoptimized code.
+  - Access to the new =LLVMCreatePassBuilder= API which takes the
+    =LLVMOrcThreadSafeModule= from ORC directly.
+
+  Concretely: after migrating to ORC (previous TODO), use
+  =LLVMCreatePassBuilder= with =LLVMPassBuilderOptionsCreate= to build
+  an explicit pipeline. Set =opt_level=0= for the unoptimized tier
+  and =opt_level=2= for the hot tier. No more relying on whatever
+  MCJIT's legacy pipeline happened to do.
+
+** Superseded
+
+*** SUPERSEDED Historical purity-inference example [1/1]
+
+This example is retained as design evidence.  The active design and work queue
+are under [[*Purity and inferred effects][Purity and inferred effects]] and
+[[file:context/type-theory.org::*Effects: inferred, row-polymorphic, and unobtrusive][the unified type-theory contract]].
+
+- [X] Preserve the motivating diagnostic as an acceptance example.
+
+The compiler should understand that =const= is pure and is being bound as a
+variable.  It should diagnose the mismatch and suggest the following
+copy-pasteable pure definition:
 #+begin_src monad
-define quicksort :: (a) -> (a)
-  @list -> sort-in-place list
+const = λx.λy.x
 #+end_src
-
-Default -> zero copy, pure.
-=@=       -> one copy, local mutation allowed. Caller never sees changes.
-
-...
-
-Even better, don't let the user think about move semantics, if he mutates a
-parameter, then it will be automatically copied for him.
-Keeping the function referentially transparent.
-
-You only lose on the guarantee of auto parallelization
-keeping the property of referential transparency
-
-
-
-* TODO Unified Monadic Bind (No Do Blocks)
-- [ ] Implement =<-= as the ONE binding operator for BOTH pure and monadic contexts
-- [ ] Compiler automatically detects if RHS is monadic (implements =>>==) or pure
-- [ ] Monadic: desugar ~x <- expr~ to ~expr >>= \x -> ...~
-- [ ] Pure: ~x <- expr~ becomes regular assignment
-- [ ] Automatic lifting: in monadic context, pure RHS gets wrapped in =return= / =pure=
-- [ ] Type inference determines the monad from context (function return type, etc.)
-- Result: No =do= keyword needed anywhere. Ever.
-
-
-* TODO Implement distinct semantics for :: vs ∈
-  - [ ] Add parsing and compiler support for `val :: Type` syntax (e.g., `3 :: Int`).
-  - [ ] Define `::` as a static, compile-time type judgment (structural contract). Must be used for functions.
-  - [ ] Define `∈` as a dynamic, runtime value predicate (set membership). Under the hood, `x ∈ Type` evaluates `Type?(x)`.
-
-
-* TODO [RESEARCH] Explore Probabilistic / Fuzzy Refinement Types
-  - [ ] Investigate creating a `Confidence` or `FuzzyBool` type (wrapping a float 0.0 - 1.0) for probabilistic states.
-  - [ ] Design a `Predicate` type class to generalize `∈`. 
-    - Standard types (e.g., `Int`) implement it by returning a strict `Bool`.
-    - Fuzzy types (e.g., `Hot`) implement it by returning a `Confidence` gradient.
-  - [ ] Define control-flow syntax for collapsing probabilities into booleans (e.g., forcing users to write `if ((temp ∈ Hot) > 0.8)`).
-  - [ ] CRITICAL: Ensure the static type checker (`::`) remains 100% deterministic. Confine all Bayesian math and sigmoid evaluations strictly to the runtime evaluator (`∈`).
-
-
-* TODO [RESEARCH] Coq-style Type Classes
-
-1. Dependent instances — instances can depend on VALUES, not just types
-   - Example: Eq (Vector A n) depends on the LENGTH n
-
-2. Programmable resolution — I can add custom search hints/tactics
-   - The type checker becomes a Prolog engine I can extend
-
-3. Instance selection can use PROOFS, not just type matching
-   - Backtracking search, constraints, theorem proving
-
- What I already have (Haskell-style):
-
-- Type-based dispatch (Eq a, Show a, etc.)
-- Default methods
-- Deriving
-
-Cool but probably overkill for now. Keep Haskell-style classes
-
-
-* TODO Destructuring in def and define
-
-Pattern matching works in pmatch and macro arguments. Bring it to regular bindings.
-
+           ↓
 #+begin_src monad
-def [x|xs] (list 1 2 3)     ; x = 1, xs = [2 3]
-def #{name age} (get-user)  ; assumes map with keys :name and :age
+define const :: λx.λy.x
 #+end_src
 
+*** SUPERSEDED QTT Exact Multiplicity Tracking [4/4]
 
-* TODO Dependent type kernel and elaboration
+Superseded by [[file:qtt/README.org][qtt/README.org]] and
+[[file:context/memory.org][context/memory.org]]. Exact =ℕ ∪ {ω}= grades are
+implemented. The former “no runtime fallback ever” requirement was replaced by
+the honest rule that opaque sharing, FFI retention, cycles, and concurrency
+must be proved, region-confined, represented with precise bookkeeping, or
+rejected.
 
-From: ∀a. a -> a
-To:   Π [A : Type] -> [x : A] -> A
+- [X] Replace ={0,1,ω}= analysis with exact finite grades plus =ω=.
+- [X] Preserve exact quantities through symbolic constraints.
+- [X] Reserve =ω= for unbounded or conservatively unknown use.
+- [X] Document the honest static-reclamation boundary.
 
-(Not really done until everything has a type..)
-
-
-** TODO Fix Soundness Holes [0/6]
-*** TODO Move all implicit coercions out of dep_conv
-
-    =dep_conv_vals= must be strict definitional equality only.
-    Currently allows ~Int ≡ Float~, ~Int ≡ Char~, ~Nat ≡ Int~ inside conversion
-    which is mathematically unsound — ~Vec Nat~ and ~Vec Int~ become definitionally
-    equal, opening a path to proving =False=.
-    - Move all coercions to the elaboration layer only
-    - =dep_conv= should never return =True= for structurally different ground types
-
-*** TODO Fix meta_solve occurs check
-
-    Currently evaluates the solution in the empty environment:
-
-#+begin_src c
-bool occurs = meta_occurs(mctx, id, dep_eval(solution, empty, mctx));
-#+end_src
-
-    De Bruijn indices in =solution= can refer to variables that don't exist in
-    the empty env, so =dep_eval= produces neutrals and =meta_occurs= misses
-    occurrences inside those neutrals' spines.
-    - Occurs check must run in the same environment the solution was elaborated in
-
-*** TODO Implement proper Miller pattern unification
-
-    The current stub is labeled TODO and is unsound:
-
-#+begin_src c
-/* TODO: Proper pattern unification requires checking that v1->spine
- * contains only distinct bound variables */
-Term *sol = dep_quote(v2, cctx->depth, mctx);
-bool ok = meta_solve(mctx, v1->meta_id, sol);
-#+end_src
-
-    Without checking the Miller pattern condition, metas can be solved with
-    terms containing variables outside the meta's scope — a real scoping
-    soundness hole, not a missing optimization.
-    - Check that spine of =v1= contains only distinct bound variables
-    - Prune variables not in scope before solving
-
-*** TODO Fix ownership model for closures — eliminate intentional leaks
-
-    Currently has dozens of intentional leaks:
-
-#+begin_src c
-/* DO NOT FREE pi_term: pi_val captures its body in a closure! */
-/* Intentional leak to prevent UAF in HM codegen phase */
-// free(ctx); // Intentional leak to prevent use-after-free segfault
-#+end_src
-
-    The root cause is that closures capture raw =Term *= pointers without
-    cloning. Choose one fix:
-    - Option A: closures own a deep-cloned copy of their body term
-    - Option B: arena allocator — all terms allocated in a single arena,
-      freed at the end of the compilation unit
-
-*** TODO Fix HM error suppression inside define
-
-    Currently silently discards type errors inside definitions:
-
-#+begin_src c
-bool inner_ok = infer_unify_all(ctx);
-(void)inner_ok;            // error ignored
-ctx->constraint_count = 0;
-ctx->had_error = false;    // silently reset
-#+end_src
-
-    Real type errors inside function bodies are swallowed here and never
-    reported to the user.
-    - Preserve and propagate inner unification errors
-    - Only reset constraint buffer, never reset =had_error=
-
-*** TODO Fix dep_ground_of_value for dependent polymorphic functions
-
-    When skipping implicit args by passing a dummy neutral, the closure
-    is applied to a value that was never type-checked:
-
-#+begin_src c
-Value *dummy = val_neutral("hm_impl", -1, val_spine_empty());
-Value *codom = dep_closure_apply(v->closure, dummy);
-return dep_ground_of_value(codom, mctx);
-#+end_src
-
-    If the codomain depends on the implicit argument (which it often does),
-    the resulting HM type is wrong for polymorphic functions.
-    - Thread actual instantiation witnesses through =dep_ground_of_value=
-    - Or mark the result =TYPE_UNKNOWN= when the codom depends on the dummy
-
-
-** TODO Fix Missing Type Theory Features [0/4]
-*** TODO Universe level consistency — enforce ≤ not just =
-
-    =dep_infer_level= returns 0 for unknown levels instead of failing.
-    Universe levels in Π and Σ formation use ~max(u,v)~ correctly, but
-    =dep_conv= checks equality of levels not ~≤~, which is too strict for
-    cumulativity.
-    - Decide: is the system cumulative or not?
-    - If cumulative: ~Type u~ is a subtype of ~Type v~ when ~u ≤ v~, update conv
-    - If not: document this explicitly and make =dep_infer_level= hard-fail on unknown
-
-*** TODO Add termination checker for recursive definitions
-
-    The fuel limit in =dep_conv= prevents infinite loops in the checker but
-    does not prevent user programs from writing non-terminating functions
-    that are accepted by the type checker.
-    - Structural recursion checker on =Nat-elim= and user-defined recursion
-    - At minimum: warn when a definition is not structurally recursive
-
-*** TODO Σ-type η-expansion for neutrals
-
-    Currently η-expands concrete pairs but not neutral Σ-typed terms.
-    Two neutrals of Σ type should be compared by projecting =fst= and =snd=
-    and comparing component-wise.
-    - In =dep_conv_vals=, when both sides are neutral with a Σ type annotation,
-      project and compare components
-
-*** TODO Proper spine δ-unfolding before spine-length mismatch errors
-
-    When two neutrals have the same head but different spine lengths, the
-    checker errors immediately. It should try δ-unfolding first.
-    - Before emitting spine-length mismatch, attempt δ-unfolding both heads
-    - Only error if unfolding does not resolve the mismatch
-
-      
-* SUPERSEDED Historical QTT sketch
+*** SUPERSEDED Historical QTT sketch
 
 This early ={0,1,ω}= sketch is retained as design history. The authoritative
 exact-grade theory, maturity audit, and roadmap are in
@@ -1278,416 +3103,9 @@ Related concepts: linear types (exactly once), affine types (at most once),
 relevant types (at least once), unrestricted types (any number), resource
 semantics, erasure analysis, uniqueness typing.
 
+** Cycle logs
 
-
-
-* Subtypes
-
-** TODO Dependent Refinement Types with existential quantifiers
-
- #+begin_src monad
- type Even { x ∈ ℤ | ∃k ∈ ℤ, x = 2k }
-   "The Even type."
- #+end_src
-
-   The existential ={ x ∈ ℤ | ∃k ∈ ℤ, x = 2k }= becomes
-   a Σ-type: Σ (k : ℤ) (x : ℤ) (x = 2k)
-   and the type checker must construct the pair (k, x, refl).
-
-
-** TODO Subtype operators
-
-   To allow something like this, we probably need
-   to keep a hierarcical tree of subtypes at runtime,
-   if <: or :> are never used optimize it away.
-
-  Example:
-
-   #+begin_src monad
-   if Nat <: Int
-     show "meow"
-   #+end_src
-
-   #+begin_src monad
-   I8 <: I16 <: I32 <: I64 <: 128 ; => True
-   #+end_src
-
-
-* TODO First-class judgments
-
-Allow the full type judgment syntax:
-
-A type in my language is expressed as Γ ⊢ e : t
-
-  ⌜Γ⌝ Is A _set_ of assumption.
-  ⌜⊢⌝ Is the turnstyle separating the assumptions.
-  ⌜e⌝ Is an arbitrary expression.
-  ⌜:⌝ Is a Type judgment.
-  ⌜t⌝ Is An arbitrary Type.
-
-#+begin_src monad
-{x: Int} ⊢ (λx. x + 3) 5 : Int        ; typing
-{x: Int} ⊢ (λx. x + 3) 5 ≡ 8 : Int    ; equality
-#+end_src
-
-If you omit ⌜Γ⌝ and ⌜⊢⌝ it will use the inferred context,
-that's how ~98% of code will be written.
-
-But it's nice to have for teaching/educational purposes
-and to limit gamma to see how the type system reacts to it.
-
-There seem to also be prfound implication about having first class
-contexts, specifically for meta meta programming with the lisp layer.
-
-TODO allow all those:
-
-Γ ⊢ t : Type
-Γ ⊢ e₁ ≡ e₂ : t
-Γ ⊢ t₁ ≡ t₂ : Type
-Γ ⊢
-
-* Inference rules
-
-Inference rules come in this form:
-
-                   ⌜P₁⌝ is the first  Premise.
-     P₁ P₂         ⌜P₂⌝ is the second Premise.
-    ───────        ⌜──⌝ is the inference line.
-       C           ⌜C⌝  is the Conclusion.
-
- #+begin_src monad
-
-     x : Int   3 : Int
-if  ───────────────────
-        x + 3 : Int
-
-then printLn "It type checked!"
-
- #+end_src
-
-** Derivations
- #+begin_src monad
-
-            x : Int
-         ─────────────
-          x + 3 : Int
-if ──────────────────────────
-    (λx. x + 3) : Int -> Int
-
-then printLn "It type checked again!"
-
- #+end_src
-
-
-** Rule schemas
-
- — An inference rule with metavariables (define once, instance many times)
-
- #+begin_src monad
-
-schema plus where
-
-   Γ ⊢ e₁ : Int    Γ ⊢ e₂ : Int
-  ──────────────────────────────
-        Γ ⊢ e₁ + e₂ : Int
-
- #+end_src
-
-** Rule instance
-
- — A particular application with concrete judgments substituted in
-
-Think of =plus= as a function that takes =Γ=, =e₁=, =e₂= and returns an inference rule:
-
- #+begin_src monad
-
-instance plus with {x : Int} x 3
-
-;; produces:
-w
-   {x : Int} ⊢ x : Int    {x : Int} ⊢ 3 : Int
-  ────────────────────────────────────────────
-          {x : Int} ⊢ x + 3 : Int
-
-;; A proof object?
-
- #+end_src
-
-** Bidirectional judgments
-
-   Maybe there is a way to expose the mechanism to the user.
-
-   #+begin_src monad
-   Γ ⊢ e ⇒ t ; Expression ⌜e⌝ synthesizes type ⌜t⌝
-   Γ ⊢ e ⇐ t ; Expression ⌜e⌝ can be checked to have type ⌜t⌝
-   #+end_src
-
-
-
-* TODO Layer modal type theory
-
-The authoritative design and dependency-ordered roadmap live in
-[[file:context/type-theory.org][context/type-theory.org]].
-
-We should go to the declarative judgment:
-
-  =Σ ; Ψ | Γ ⊢ℓ e : A ! ε ▷ Δ=
-
-and the algorithmic inference judgment:
-
-  =Σ ; Ψ ; Ξ | Γ ⊢ℓ e ⇑ A ! ε ▷ Δ ⊣ C=
-
-Where:
-  =Ψ= (meta context)   = variables bound at the current layer (cannot be analyzed intensionally)
-  =Γ= (object context) = variables bound one layer down       (can be analyzed)
-
-A type =A= is annotated with its layer level ~ℓ ∈ ℕ~.
-
-
-** The Modal Operators (not S4!)
-
-Two key modalities:
-
-    1. Box =□A= : "Code of type =A= at the next layer up"
-      - =□A= is a type at layer =ℓ= when =A= is a type at layer =ℓ=
-      - Closed introduction requires an empty object context at the quoted
-        layer. Open code uses a contextual type =[Γc]A= and explicit
-        substitution; it must not capture =Γ= invisibly.
-
-    2. Diamond =◇A= remains reserved until its logical elimination rule is
-       fixed. Effectful suspension starts as a thunk/computation carrying an
-       inferred effect row; it is not silently identified with code or =eval=.
-
-* TODO β reduction tracing
-
-Show a trace of Beta reductions just like we do for type checking.
-
-* TODO Sweet Matrix
-
-#+begin_src monad
-
-No sugar, Bleh!
-
-[ 1 1 1 1 1 1
-  1 0 0 0 0 1
-  1 0 1 0 1 1
-  0 0 1 0 0 0
-  1 0 1 1 0 1
-  1 1 1 1 1 1 ]
-
-You can rewrite as:
-
-╭─
-  1 1 1 1 1 1
-  1 0 0 0 0 1
-  1 0 1 0 1 1
-  0 0 1 0 0 0
-  1 0 1 1 0 1
-  1 1 1 1 1 1
-             ─╯
-
-You can rewrite as:
-
-╭─
-  ■ ■ ■ ■ ■ ■
-  ■ □ □ □ □ ■
-  ■ □ ■ □ ■ ■
-  □ □ ■ □ □ □
-  ■ □ ■ ■ □ ■
-  ■ ■ ■ ■ ■ ■
-             ─╯
-
-2 is the right path:
-
-╭─
-  ■ ■ ■ ■ ■ ■
-  ■ 2 2 2 □ ■
-  ■ 2 ■ 2 ■ ■
-  2 2 ■ 2 2 2
-  ■ □ ■ ■ □ ■
-  ■ ■ ■ ■ ■ ■
-             ─╯
-
-You can rewrite as:
-
-╭─
-  ■ ■ ■ ■ ■ ■
-  ■ ┌───┐ □ ■
-  ■ │ ■ │ ■ ■
-  ──┘ ■ └────
-  ■ □ ■ ■ □ ■
-  ■ ■ ■ ■ ■ ■
-             ─╯
-
-This achieves no distinction between the problem representation
-and the data rappresentation.
-
-
-Btw, This is a 2x2x2 matrix:
-
-╭─
-  0 1  0 1
-  1 0  1 0
-
-  0 1  1 0
-  1 0  0 1
-          ─╯
-#+end_src
-
-
-* TODO Complex Numbers Design (Can be better)
-** Literals
-
-#+BEGIN_SRC monad
-3i          ; pure imaginary
-3+4i        ; complex
-∞           ; infinity (or "inf")
-#+END_SRC
-
-** Predicates
-
-#+BEGIN_SRC scheme
-(Complex? x)      ; all numbers are complex
-(Real? x)         ; imaginary part zero
-(imaginary? x)    ; real part zero
-(Int? x)          ; real and imaginary zero? no - real only
-(Inf? x)          ; ∞
-#+END_SRC
-
-** Arithmetic
-
-#+BEGIN_SRC scheme
-(+ 3i 2i)     ; 5i
-(* 2i 3i)     ; -6
-(/ 1 0)       ; ∞
-(/ 0 0)       ; ERROR
-(+ 5 ∞)       ; ∞
-(* 0 ∞)       ; ERROR
-#+END_SRC
-
-** Accessors
-
-#+BEGIN_SRC scheme
-(real 3+4i)       ; 3
-(imag 3+4i)       ; 4
-(mag 3+4i)        ; 5
-(arg 3+4i)        ; 0.927...
-(conj 3+4i)       ; 3-4i
-#+END_SRC
-
-** Constructors
-
-#+BEGIN_SRC scheme
-(rect 3 4)        ; 3+4i
-(polar 5 0.927)   ; 3+4i
-#+END_SRC
-
-** Gaussian Integers
-
-#+BEGIN_SRC scheme
-(gaussian-gcd 3+4i 1+2i)
-(gaussian-prime? 1+i)   ; #t
-#+END_SRC
-
-# TODO Align layouts properly when showing them
-#+begin_src monad
-Mesh
-(layout Mesh
-  [vertexCount   :: I32]
-  [triangleCount :: I32]
-  [vertices      :: Pointer :: F32]
-  [texcoords     :: Pointer :: F32]
-  [texcoords2    :: Pointer :: F32]
-  [normals       :: Pointer :: F32]
-  [tangents      :: Pointer :: F32]
-  [colors        :: String]
-  [indices       :: Pointer :: U16]
-  [animVertices  :: Pointer :: F32]
-  [animNormals   :: Pointer :: F32]
-  [boneIds       :: String]
-  [boneWeights   :: Pointer :: F32]
-  [boneMatrices  :: Matrix]
-  [boneCount     :: I32]
-  [vaoId         :: I32]
-  [vboId         :: Pointer :: U32])
-#+end_src
-
-
-* TODO Dependent layout projection types [0/1]
- - [ ] Point.x should return the Float type itself, once we can return types.
-
-#+begin_src monad
-Point
-(layout Point
-  [x :: Float]
-  [y :: Float])
-
-Point.x
-<input>:1:1: error: qualified symbol 'Point.x' used but no module context
-#+end_src
-
-
-* TODO Complete the core Unicode text model
-
-  [TODO id:todo.unicode.complete-core date:2026-07-26 priority:high]
-  After the current first-order modal logic and reader-extension cycle, replace
-  the temporary scalar-counting =Text.Unicode.text-width= boundary with the
-  versioned, data-driven Unicode implementation specified in
-  =context/unicode.org=.  Required conformance includes UAX #15, UAX #29,
-  UAX #14, East Asian Width, full case folding, pinned UCD generation, and
-  explicit byte/scalar/grapheme/display-width APIs.
-
-* Completed archive
-
-Completed entries are append-only. Keep their rationale and verification
-evidence here; new work discovered during completion belongs in the active
-queue as a separate linked item.
-
-** DONE Migrate from MCJIT to ORC JIT [1/1]
-  - [X] Replace =LLVMCreateExecutionEngineForModule= (MCJIT) with ORC JIT
-        in repl.c and codegen.c
-
-  MCJIT was removed from the REPL and refinement-evaluator paths. The REPL now
-  keeps one ORC LLJIT instance alive for the session, adds each fresh module to
-  the main JITDylib, and looks up the per-eval wrapper with
-  =LLVMOrcLLJITLookup=.
-
-  Tests:
-  - =tests/test_repl.py= covers piped REPL input and multiline Wisp typed
-    definitions.
-  - =tests/test_windows_portability.py= asserts ORC APIs are used and MCJIT APIs
-    are absent from repl/codegen.
-  - CI runs =monad test runner= on Linux and Windows MSYS2, so the REPL smoke
-    executes on both platforms.
-
-  Follow-up: the next pass-manager TODO is still open. ORC removed the MCJIT
-  engine boundary, but it does not yet add an explicit new-pass-manager
-  optimization pipeline.
-
-
-** DONE Migrate to LLVM New Pass Manager [1/1]
-  - [X] Replace the implicit legacy pass manager (inside MCJIT/ORC) with
-        an explicit =LLVMPassBuilderOptionsRef= pipeline
-
-  ORC materialization now sets target triple/data layout and runs an explicit
-  new-pass-manager pipeline with =LLVMRunPasses(..., "default<O0>", ...)=.
-
-  The new pass manager gives you:
-  - Per-function optimization without module overhead.
-  - Fine-grained control: run =InstCombine= and =GVN= but skip =LoopVectorize=
-    for tier-1 unoptimized code.
-  - Access to the new =LLVMCreatePassBuilder= API which takes the
-    =LLVMOrcThreadSafeModule= from ORC directly.
-
-  Concretely: after migrating to ORC (previous TODO), use
-  =LLVMCreatePassBuilder= with =LLVMPassBuilderOptionsCreate= to build
-  an explicit pipeline. Set =opt_level=0= for the unoptimized tier
-  and =opt_level=2= for the hot tier. No more relying on whatever
-  MCJIT's legacy pipeline happened to do.
-
-
-
-• Completed this cycle with a compiler-level IO foundation repair and a visual Core cleanup.
+*** IO foundation repair and Core cleanup
 
   What changed:
 
@@ -1734,3 +3152,61 @@ queue as a separate linked item.
 
   The strongest next cycle is fixing imported collection evidence, which unlocks sublime partial-progress bulk streams. After that: polling with deadlines, scatter/gather IO, subprocess
   pipe wiring, sockets, and Windows handles.
+
+* Verification & Emitter Backlog — 2026-10-06 session
+:PROPERTIES:
+:ID: monadc.todo.verification-emitter-2026-10-06
+:CONTEXT_UPDATED: 2026-10-06
+:SOURCE: session
+:END:
+
+** SUPERSEDED fix live-eval stale-import defect                 :tooling:
+CLOSED: [2026-10-06] The defect was a phantom — the repro fixture never
+exported its function and the name `double` resolved to the prelude's
+Num.Int instance method; `function-test-double` is a literal prelude
+function (core/prelude/Function.mon:31). Full post-mortem:
+src/tooling/linker/design.org
+obs.linker.stale-import-defect-superseded-2026-10-06. Cross-module edit
+propagation is proven correct by
+test_edited_module_export_updates_program_behavior (20 -> 40).
+
+** TODO fix reader '#' regression (feature conditionals)         :syntax:s:tooling:
+The in-flight src refactor broke #-syntax handling: every feature
+conditional (#+FEATURE ... #---) now fails with "unexpected character
+'#'". Five fixtures red across three families (see context/tests.org
+obs.tests.red-triage-2026-10-06 for the minimal repro and the full
+30-red triage). Fix the reader first, then bulk-regenerate the
+expectation goldens that drifted (recipe in
+context/tests.org dec.tests.golden-regeneration-policy-2026-10-06).
+
+** TODO decide import-vs-prelude shadowing precedence            :syntax:s:
+An imported, EXPORTED top-level `double` does not override the
+prelude's Num.Int instance method; dictionary dispatch wins and the
+imported code is not even linked (documented green by
+test_prelude_method_shadows_imported_function). Either make explicit
+imports shadow prelude methods (flip that contract's expectation to 63)
+or document the precedence as the language rule.
+
+** TODO evolve linker toward Zig's Generation-2 model           :tooling:research:
+The research (tests/machine-code-branch-coverage/research/
+zig-compiler-architecture.org) shows Zig abandoned the atom+free-list
+allocator (what incremental_space.c re-derives) for memory-mapped
+output + per-function nodes + dirty flags + retained relocation edges
+(src/link/Elf2.zig + MappedFile.zig, 0.16/0.17). Keep the current
+shadow-native plan layer; point Stage 2+ (ELF reader, per-function
+atoms, patching) at the node/dirty-flag design. Details in
+src/tooling/linker/design.org dec.linker.generation-two-target.
+
+** TODO triage tests/inbox (25 fixtures)                            :tooling:
+Each needs TEST-ID registration (future/known-fail/regression tier) or
+deletion; recipe in tests/inbox/README.org. The wisp_data_*_import
+group and the *judgment* group are named repeat offenders.
+
+** TODO raise machine-code branch coverage                     :tooling:research:
+Smoke baseline 2026-10-06: 28.51% branch arcs / 27.34% condition terms
+(tests/machine-code-branch-coverage/, ./make test-mcode-branch-coverage).
+Run --profile regression for the full tier, mine the uncovered-branch
+listings in build/coverage/branch-coverage.org, and consider a CI gate
+once the smoke profile stabilizes above an agreed threshold. Hardware
+layer (PT/LBR/IBS) is untested here (AMD host without perf_event
+privileges) — try on an Intel host with kernel.perf_event_paranoid <= 2.

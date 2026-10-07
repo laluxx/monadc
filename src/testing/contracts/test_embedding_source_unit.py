@@ -15,7 +15,7 @@ class SourceUnitTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"), str(FIXTURE / "host.c"),
+                 "-I", str(ROOT / "src/embed/include"), str(FIXTURE / "host.c"),
                  str(ROOT / "libmonad-compiler.a"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,

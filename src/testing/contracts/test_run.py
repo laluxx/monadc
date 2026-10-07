@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import shutil
@@ -6,8 +7,11 @@ import subprocess
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 from pathlib import Path
+
+from src.testing.monad_binary import find_test_asset
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -33,7 +37,59 @@ class TestRunnerFormattingTests(unittest.TestCase):
     def test_runner_accepts_an_explicit_glyph_policy(self):
         runner_mod = load_runner()
         self.assertEqual(runner_mod.parse_args(["--glyphs", "ascii"]).glyphs, "ascii")
+        self.assertEqual(runner_mod.parse_args(["--timestamps", "elapsed"]).timestamps, "elapsed")
         self.assertTrue(runner_mod.parse_args(["--profile"]).profile)
+
+    def test_shared_console_renders_wall_elapsed_and_disabled_timestamps(self):
+        from src.tooling.console import Console
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            Console(color=False, timestamp_mode="off").ok("green")
+        self.assertEqual(out.getvalue(), "✓ green\n")
+
+        out = io.StringIO()
+        with mock.patch("src.tooling.console.time.time_ns", return_value=1_600_000_000_123_000_000), \
+             redirect_stdout(out):
+            Console(color=False, timestamp_mode="wall").ok("green")
+        self.assertRegex(out.getvalue(), r"^\d{2}:\d{2}:\d{2}\.123  ✓ green\n$")
+
+        out = io.StringIO()
+        console = Console(color=False, timestamp_mode="elapsed", started_ns=1_000_000_000)
+        with mock.patch("src.tooling.console.time.perf_counter_ns", return_value=2_234_567_000), \
+             redirect_stdout(out):
+            console.ok("green")
+        self.assertEqual(out.getvalue(), "+00:01.235  ✓ green\n")
+
+    def test_shared_duration_format_keeps_useful_precision(self):
+        from src.tooling.console import format_duration_ns
+
+        self.assertEqual(format_duration_ns(999), "999ns")
+        self.assertEqual(format_duration_ns(999_500), "999.5µs")
+        self.assertEqual(format_duration_ns(593_060_000), "593.06ms")
+        self.assertEqual(format_duration_ns(1_200_000_000), "1.200s")
+        self.assertEqual(format_duration_ns(65_000_000_000), "1m05.0s")
+
+    def test_make_exposes_timestamp_policy(self):
+        off = subprocess.run(
+            [str(ROOT / "make"), "--no-color", "--timestamps", "off", "help"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        elapsed = subprocess.run(
+            [str(ROOT / "make"), "--no-color", "--timestamps", "elapsed", "help"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        invalid = subprocess.run(
+            [str(ROOT / "make"), "--no-color", "--timestamps", "bogus", "help"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertEqual(elapsed.returncode, 0, elapsed.stderr)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertTrue(off.stdout.startswith("◆ monad"))
+        self.assertRegex(elapsed.stdout, r"^\+00:00\.\d{3}  ◆ monad")
+        self.assertIn("--timestamps MODE", off.stdout)
+        self.assertIn("expected wall|elapsed|off", invalid.stderr)
 
     def test_runner_accepts_parallel_jobs_and_auto_resolves_a_safe_default(self):
         runner_mod = load_runner()
@@ -196,6 +252,90 @@ class TestRunnerFormattingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("BATCH OK", result.stdout)
         self.assertGreaterEqual(result.stdout.count("[batch-reuse]"), 1)
+
+    def test_batch_reuses_semantic_cache_core_metadata_between_jobs(self):
+        """A validated .mo must be deserialized once per persistent batch."""
+        binary = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))
+        if not binary.exists():
+            self.skipTest(f"compiler binary is unavailable: {binary}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            core = root / "core" / "prelude"
+            core.mkdir(parents=True)
+            (core / "Leaf.mon").write_text(
+                "module Leaf [answer]\n"
+                "define answer :: Int -> Int\n"
+                "  x -> x + 1\n",
+                encoding="utf-8",
+            )
+            first = root / "First.mon"
+            second = root / "Second.mon"
+            first.write_text(
+                "import Leaf\nmodule First []\nshow (answer 10)\n",
+                encoding="utf-8",
+            )
+            second.write_text(
+                "import Leaf\nmodule Second []\nshow (answer 20)\n",
+                encoding="utf-8",
+            )
+            first_out = root / "first"
+            second_out = root / "second"
+            env = {**os.environ, "HOME": str(root / "home"),
+                   "MONAD_CORE": str(root / "core"),
+                   "MONAD_CORE_CACHE": str(root / "core-cache"),
+                   "MONAD_SEMANTIC_CACHE_TRACE": "1",
+                   "MONAD_BATCH_TRACE_REUSE": "1"}
+            seed = subprocess.run(
+                [str(binary), str(first), "-q", "-o", str(root / "seed")],
+                cwd=ROOT, env=env, text=True, capture_output=True,
+                check=False,
+            )
+            self.assertEqual(seed.returncode, 0, seed.stderr)
+            self.assertTrue(
+                (root / "core-cache" / "prelude_Leaf.module.mo").is_file(),
+                seed.stdout + seed.stderr,
+            )
+            protocol = f"{first}\t{first_out}\n{second}\t{second_out}\n"
+            result = subprocess.run(
+                [str(binary), "batch", "-q"], cwd=ROOT, input=protocol,
+                env=env,
+                text=True, capture_output=True, check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("[semantic-cache] hit Leaf"), 1,
+                         result.stdout)
+        self.assertGreaterEqual(result.stdout.count("[batch-reuse] Leaf"), 1,
+                                result.stdout)
+
+    def test_batch_links_cached_core_dependencies_after_registry_reset(self):
+        """A retained Core module may reference a non-retained transitive object."""
+        binary = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))
+        fixture = find_test_asset("core_data_list_algorithms.mon")
+        if not binary.exists() or not fixture.exists():
+            self.skipTest("compiler or Core-heavy fixture is unavailable")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first_out = root / "first"
+            second_out = root / "second"
+            # Long but valid cache roots must not truncate the native link
+            # command when the Core-heavy fixture contributes many objects.
+            cache = root / ("core-cache-" + "x" * 100)
+            protocol = f"{fixture}\t{first_out}\n{fixture}\t{second_out}\n"
+            result = subprocess.run(
+                [str(binary), "batch", "-q"], cwd=ROOT, input=protocol,
+                env={**os.environ, "HOME": str(root / "home"),
+                     "MONAD_CORE": str(ROOT / "core"),
+                     "MONAD_CORE_CACHE": str(cache)},
+                text=True, capture_output=True, check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            f"BATCH OK {first_out}", f"BATCH OK {second_out}",
+        ])
 
     def test_batch_compiler_rejects_malformed_job_lines(self):
         binary = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))

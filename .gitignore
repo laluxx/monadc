@@ -1,5 +1,6 @@
 # Build products and generated compiler state
 /build/
+/.monad/
 /dist/
 /compile_commands.json
 *.o
@@ -10,12 +11,16 @@
 *.dll
 *.exe
 *.mqti
+*.msem
 *.ll
 *.bc
 *.gcda
 *.gcno
 *.profraw
 *.profdata
+*.mpatch
+*.mo
+*.mldstate
 
 # Python/editor caches
 __pycache__/

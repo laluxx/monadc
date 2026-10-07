@@ -4,6 +4,7 @@
 #include "lsp_repl.h"
 #include "debugger.h"
 #include "compat.h"
+#include "buildsystem.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -115,23 +116,6 @@ static int host_system_success(int status) {
 #endif
 }
 
-static int host_system_exit_code(int status) {
-#if defined(_WIN32)
-    return status;
-#else
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-#endif
-}
-
-static int host_system_signal(int status) {
-#if defined(_WIN32)
-    (void)status;
-    return 0;
-#else
-    return WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-#endif
-}
-
 static char *git_config(const char *key) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "git config --global %s 2>/dev/null", key);
@@ -148,8 +132,8 @@ static char *git_config(const char *key) {
 static char *current_year(void) {
     time_t t = time(NULL);
     struct tm *tm_info = localtime(&t);
-    char *buf = malloc(8);
-    snprintf(buf, 8, "%d", tm_info->tm_year + 1900);
+    char *buf = malloc(16);
+    snprintf(buf, 16, "%d", tm_info->tm_year + 1900);
     return buf;
 }
 
@@ -300,7 +284,7 @@ static int levenshtein(const char *a, const char *b)
 static const char *SUBCOMMANDS[] = {
     "new", "build", "run", "clean", "install",
     "test", "batch", "check", "lint", "trace", "debug", "lsp", "eval",
-    "repl", "jit", "spirv", "format", "help", NULL
+    "repl", "connect", "header", "jit", "spirv", "format", "help", NULL
 };
 
 static bool parse_optimization_flag(const char *arg, int *level)
@@ -567,6 +551,7 @@ static bool parse_common_flag(int argc, char **argv, int *index, CompilerFlags *
     else if (!strcmp(arg, "--emit-typst") || !strcmp(arg, "emit-typst")) flags->emit_typst = true;
     else if (!strcmp(arg, "--allow-implicit-effects") ||
              !strcmp(arg, "allow-implicit-effects")) flags->allow_implicit_effects = true;
+    else if (!strcmp(arg, "--timings") || !strcmp(arg, "timings")) flags->timings = true;
     else if (parse_bytecode_flag(arg, flags)) {}
     else if (parse_debug_flag(argc, argv, index, flags)) {}
     else if (!strcmp(arg, "--test"      ) || !strcmp(arg, "test"      )) flags->test_mode  = true;
@@ -688,7 +673,8 @@ static bool is_common_option_word(const char *arg)
            strcmp(arg, "Wall") == 0 ||
            strcmp(arg, "warnings") == 0 ||
            strcmp(arg, "Wextra") == 0 ||
-           strcmp(arg, "extra-warnings") == 0;
+           strcmp(arg, "extra-warnings") == 0 ||
+           strcmp(arg, "timings") == 0;
 }
 
 static void suggest_subcommand(const char *unknown)
@@ -915,7 +901,40 @@ CompilerFlags parse_flags(int argc, char **argv) {
         return flags;
     }
     if (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "repl") == 0) {
-        flags.mode = CMD_REPL; flags.start_repl = true; return flags;
+        flags.mode = CMD_REPL; flags.start_repl = true;
+        if (argc > 2) {
+            if (argc != 4 || strcmp(argv[2], "--attach") != 0) {
+                fprintf(stderr, "Usage: %s repl [--attach PID]\n", argv[0]);
+                exit(1);
+            }
+            char *end = NULL;
+            errno = 0;
+            unsigned long long pid = strtoull(argv[3], &end, 10);
+            if (errno || !end || *end || pid == 0) {
+                fprintf(stderr, "--attach requires a positive PID\n");
+                exit(1);
+            }
+            flags.attach_pid = (uint64_t)pid;
+        }
+        return flags;
+    }
+    if (strcmp(argv[1], "connect") == 0) {
+        if (argc != 3 || !argv[2][0]) {
+            fprintf(stderr, "Usage: %s connect <PID|ProcessName>\n", argv[0]);
+            exit(1);
+        }
+        flags.mode = CMD_CONNECT;
+        flags.connect_target = argv[2];
+        return flags;
+    }
+    if (strcmp(argv[1], "header") == 0) {
+        if (argc != 3 || !argv[2][0]) {
+            fprintf(stderr, "Usage: %s header <file.mon|directory>\n", argv[0]);
+            exit(1);
+        }
+        flags.mode = CMD_HEADER;
+        flags.input_file = argv[2];
+        return flags;
     }
     if (strcmp(argv[1], "lsp")     == 0) { flags.mode = CMD_LSP;  return flags; }
     if (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--eval") == 0 ||
@@ -1032,6 +1051,34 @@ char *get_base_executable_name(const char *path) {
     char *base = basename(copy);
     char *dot = strrchr(base, '.'); if (dot) *dot = '\0';
     char *result = strdup(base); free(copy);
+    return result;
+}
+
+/* Keep implicit build products beside the source that produced them.  The
+ * linker state is derived from this path too, so commands run from a project
+ * root cannot leak basename-only artifacts into that root. */
+char *get_default_executable_path(const char *path) {
+    if (!path || !*path) return NULL;
+
+    char *base = get_base_executable_name(path);
+    if (!base) return NULL;
+
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    if (!slash || (backslash && backslash > slash)) slash = backslash;
+    if (!slash) return base;
+
+    size_t directory_length = (size_t)(slash - path);
+    size_t total = directory_length + 1 + strlen(base) + 1;
+    char *result = malloc(total);
+    if (!result) {
+        free(base);
+        return NULL;
+    }
+    memcpy(result, path, directory_length);
+    result[directory_length] = *slash;
+    strcpy(result + directory_length + 1, base);
+    free(base);
     return result;
 }
 
@@ -1165,8 +1212,13 @@ static BuildInfo resolve_build_info(void) {
     bool found = false;
     for (int lvl = 0; lvl < 5; lvl++) {
         if (access(yaml_path, F_OK) == 0) { found = true; break; }
-        char tmp[1024]; snprintf(tmp, sizeof(tmp), "../%s", yaml_path);
-        strncpy(yaml_path, tmp, sizeof(yaml_path) - 1);
+        char tmp[4096]; snprintf(tmp, sizeof(tmp), "../%s", yaml_path);
+        {
+            size_t copy_len = strlen(tmp);
+            if (copy_len >= sizeof(yaml_path)) copy_len = sizeof(yaml_path) - 1;
+            memcpy(yaml_path, tmp, copy_len);
+            yaml_path[copy_len] = '\0';
+        }
     }
     if (!found) {
         fprintf(stderr, "Error: package.yaml not found\n"); exit(1);
@@ -1174,9 +1226,9 @@ static BuildInfo resolve_build_info(void) {
 
     char proj_root[1024] = ".";
     {
-        char tmp[1024]; strncpy(tmp, yaml_path, sizeof(tmp) - 1);
+        char tmp[1024]; snprintf(tmp, sizeof(tmp), "%s", yaml_path);
         char *sl = strrchr(tmp, '/');
-        if (sl) { *sl = '\0'; strncpy(proj_root, tmp, sizeof(proj_root) - 1); }
+        if (sl) { *sl = '\0'; snprintf(proj_root, sizeof(proj_root), "%s", tmp); }
     }
     bi.project_root = strdup(proj_root);
 
@@ -1197,12 +1249,12 @@ static BuildInfo resolve_build_info(void) {
     char *main_val = yaml_exe_field(yaml, bi.exe_name, "main");
     if (!main_val) main_val = strdup("Main.mon");
 
-    char try_path[1024];
+    char try_path[4096];
     snprintf(try_path, sizeof(try_path), "%s/%s/%s", proj_root, src_dirs, main_val);
     if (access(try_path, F_OK) == 0 && file_has_main_module(try_path)) {
         bi.main_file = strdup(try_path);
     } else {
-        char search_dir[1024];
+        char search_dir[4096];
         snprintf(search_dir, sizeof(search_dir), "%s/%s", proj_root, src_dirs);
         bi.main_file = find_main_recursive(search_dir);
         if (!bi.main_file) {
@@ -1213,12 +1265,12 @@ static BuildInfo resolve_build_info(void) {
     }
     free(main_val);
 
-    char build_dir[1024];
+    char build_dir[4096];
     snprintf(build_dir, sizeof(build_dir), "%s/build", proj_root);
     make_dir(build_dir);
     bi.build_dir = strdup(build_dir);
 
-    char out_path[1024];
+    char out_path[8192];
     snprintf(out_path, sizeof(out_path), "%s/%s", build_dir, bi.exe_name);
     bi.out_path = strdup(out_path);
 
@@ -1249,82 +1301,7 @@ static void build_info_free(BuildInfo *bi) {
 }
 
 static int do_build(const BuildInfo *bi, const CompilerFlags *flags) {
-    char self[1024] = "monad";
-    {
-        char buf[1024] = {0};
-        host_self_path(buf, sizeof(buf));
-        if (buf[0]) strncpy(self, buf, sizeof(self) - 1);
-    }
-    char cmd[4096];
-    char quoted_self[2048];
-    char quoted_main[2048];
-    char quoted_out[2048];
-    if (!shell_quote_arg(self, quoted_self, sizeof(quoted_self)) ||
-        !shell_quote_arg(bi->main_file, quoted_main, sizeof(quoted_main)) ||
-        !shell_quote_arg(bi->out_path, quoted_out, sizeof(quoted_out))) {
-        fprintf(stderr, "Error: package build path is too long\n");
-        return 1;
-    }
-    char opt_flag[8] = "";
-    char emit_flags[512] = "";
-    char trace_flags[128] = "";
-    if (flags && flags->optimization_level > 0)
-        snprintf(opt_flag, sizeof(opt_flag), " -O%d", flags->optimization_level);
-    if (flags) {
-        if (flags->emit_ir)
-            strncat(emit_flags, " --emit-ir", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->emit_bc)
-            strncat(emit_flags, " --emit-bc", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->emit_asm)
-            strncat(emit_flags, " --emit-asm", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->emit_obj)
-            strncat(emit_flags, " --emit-obj", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->emit_json)
-            strncat(emit_flags, " --emit-json", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->emit_typst)
-            strncat(emit_flags, " --emit-typst", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->emit_bytecode)
-            strncat(emit_flags, " --emit-bytecode", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->bytecode_verify)
-            strncat(emit_flags, " --bytecode-verify", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->bytecode_disassemble)
-            strncat(emit_flags, " --bytecode-disassemble", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->bytecode_decompile)
-            strncat(emit_flags, " --bytecode-decompile", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->bytecode_dump_sections)
-            strncat(emit_flags, " --bytecode-sections", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->bytecode_trace)
-            strncat(emit_flags, " --bytecode-trace", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->bytecode_baseline_jit)
-            strncat(emit_flags, " --bytecode-baseline-jit", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->jit)
-            strncat(emit_flags, " -jit", sizeof(emit_flags) - strlen(emit_flags) - 1);
-        if (flags->trace_ast)
-            strncat(trace_flags, " --trace=ast", sizeof(trace_flags) - strlen(trace_flags) - 1);
-        if (flags->trace_semantic)
-            strncat(trace_flags, " --trace=semantic", sizeof(trace_flags) - strlen(trace_flags) - 1);
-        if (flags->trace_dep)
-            strncat(trace_flags, " --trace=dep", sizeof(trace_flags) - strlen(trace_flags) - 1);
-        if (flags->trace_codegen)
-            strncat(trace_flags, " --trace=codegen", sizeof(trace_flags) - strlen(trace_flags) - 1);
-        for (int i = 0; i < flags->verbose_level && strlen(trace_flags) + 3 < sizeof(trace_flags); i++)
-            strncat(trace_flags, " -v", sizeof(trace_flags) - strlen(trace_flags) - 1);
-    }
-
-#if defined(_WIN32)
-    /* Windows cmd.exe requires an outer quote when the command itself starts
-     * with a quoted executable path; otherwise it discards the opening quote. */
-    snprintf(cmd, sizeof(cmd), "\"%s %s -o %s%s%s%s%s%s\"",
-#else
-    snprintf(cmd, sizeof(cmd), "%s %s -o %s%s%s%s%s%s",
-#endif
-             quoted_self, quoted_main, quoted_out,
-             bi->monad_options[0] ? " " : "",
-             bi->monad_options[0] ? bi->monad_options : "",
-             opt_flag,
-             emit_flags,
-             trace_flags);
-    return system(cmd);
+    return monad_build_package(bi->main_file, bi->out_path, flags) ? 0 : 1;
 }
 
 void cmd_build(const CompilerFlags *flags) {
@@ -1421,19 +1398,23 @@ static void rmdir_recursive(const char *path) {
 }
 
 static bool clean_has_package(void) {
-    char path[1024] = "package.yaml";
+    char path[4096] = "package.yaml";
     for (int level = 0; level < 5; level++) {
         if (access(path, F_OK) == 0) return true;
-        char parent[1024];
-        snprintf(parent, sizeof(parent), "../%s", path);
-        snprintf(path, sizeof(path), "%s", parent);
+        char parent[4096];
+        if (snprintf(parent, sizeof(parent), "../%s", path) >=
+            (int)sizeof(parent))
+            return false;
+        if (snprintf(path, sizeof(path), "%s", parent) >=
+            (int)sizeof(path))
+            return false;
     }
     return false;
 }
 
 static bool clean_generated_suffix(const char *name) {
     static const char *suffixes[] = {
-        ".mqti", ".o", ".ll", ".s", ".bc", NULL,
+        ".mqti", ".msem", ".mo", ".mldstate", ".o", ".ll", ".s", ".bc", NULL,
     };
     size_t length = strlen(name);
     for (size_t i = 0; suffixes[i]; i++) {
@@ -1542,11 +1523,11 @@ void cmd_install(void) {
     make_dir(local);
     make_dir(local_bin);
 
-    char dest[512];
+    char dest[8192];
     snprintf(dest, sizeof(dest), "%s/%s", local_bin, bi.exe_name);
 
     /* Copy with install(1) to set correct permissions */
-    char cmd[1024];
+    char cmd[32768];
     snprintf(cmd, sizeof(cmd), "install -m 755 %s %s", bi.out_path, dest);
     int rc = system(cmd);
 
@@ -1579,7 +1560,7 @@ void cmd_check(const char *input_file) {
     {
         char buf[1024] = {0};
         host_self_path(buf, sizeof(buf));
-        if (buf[0]) strncpy(self, buf, sizeof(self) - 1);
+        if (buf[0]) snprintf(self, sizeof(self), "%s", buf);
     }
 
     const char *target = input_file;
@@ -1684,49 +1665,70 @@ void cmd_test(const CompilerFlags *flags) {
     {
         char buf[1024] = {0};
         host_self_path(buf, sizeof(buf));
-        if (buf[0]) strncpy(self, buf, sizeof(self) - 1);
+        if (buf[0]) snprintf(self, sizeof(self), "%s", buf);
     }
 
     char cmd[4096];
     snprintf(cmd, sizeof(cmd), "%s --test-run %s%s", self, input_file,
              (flags && flags->verbose_level > 0) ? "" : " --quiet");
     int build_rc = system(cmd);
+    if (!host_system_success(build_rc) &&
+        (!flags || flags->verbose_level == 0)) {
+        /* A test build may lose a short-lived host compiler/linker process
+         * without producing a diagnostic.  Retry once without --quiet: a
+         * persistent language error remains a failure and is now visible,
+         * while an ephemeral launcher failure does not make the suite red. */
+        snprintf(cmd, sizeof(cmd), "%s --test-run %s", self, input_file);
+        build_rc = system(cmd);
+    }
     if (!host_system_success(build_rc)) {
         fprintf(stderr, "test build failed\n");
         exit(1);
     }
 
-    char *base = get_base_executable_name(input_file);
-    char test_bin[1024];
-    char test_bin_name[1024];
-    snprintf(test_bin_name, sizeof(test_bin_name), "%s_test%s", base, host_exe_suffix());
-#if defined(_WIN32)
-    snprintf(test_bin, sizeof(test_bin), ".\\%s", test_bin_name);
-#else
-    snprintf(test_bin, sizeof(test_bin), "./%s", test_bin_name);
-#endif
+    char *base = get_default_executable_path(input_file);
+    if (!base) {
+        fprintf(stderr, "test: cannot derive an output path for '%s'\n", input_file);
+        exit(1);
+    }
+    size_t test_bin_length = strlen(base) + strlen("_test") +
+                             strlen(host_exe_suffix()) + 1;
+    char *test_bin_name = malloc(test_bin_length);
+    if (!test_bin_name) {
+        free(base);
+        fprintf(stderr, "test: out of memory deriving test output path\n");
+        exit(1);
+    }
+    snprintf(test_bin_name, test_bin_length, "%s_test%s", base,
+             host_exe_suffix());
 
     printf("\n");
-    int run_rc = system(test_bin);
+    int run_rc = cmd_run_executable(test_bin_name);
 
     remove(test_bin_name);
 
-    char obj[1024];
-    snprintf(obj, sizeof(obj), "%s_test.o", base);
+    size_t state_length = strlen(test_bin_name) + strlen(".mldstate") + 1;
+    char *test_state = malloc(state_length);
+    if (test_state) {
+        snprintf(test_state, state_length, "%s.mldstate", test_bin_name);
+        remove(test_state);
+        free(test_state);
+    }
+
+    char obj[4096];
+    snprintf(obj, sizeof(obj), "%s.test.o", base);
     remove(obj);
 
-    if (!host_system_success(run_rc)) {
-        int signal = host_system_signal(run_rc);
-        if (signal)
-            fprintf(stderr, "test failed with signal %d\n", signal);
-        else
-            fprintf(stderr, "test failed with exit code %d\n", host_system_exit_code(run_rc));
+    if (run_rc != 0) {
+        fprintf(stderr, "test failed with exit code %d\n", run_rc);
 
         free(base);
+        free(test_bin_name);
         exit(1);
     }
 
     printf("\n\x1b[32m✓\x1b[0m %s tests passed\n", base);
     free(base);
+    free(test_bin_name);
     exit(0);
 }

@@ -21,10 +21,10 @@ class QttForeignLlvmTests(unittest.TestCase):
             executable = Path(directory) / "emit"
             command = (["cc", *llvm_cflags, "-std=c99", "-Wall", "-Wextra",
                         "-Werror", "-iquote", str(ROOT / "src"),
-                        str(FIXTURE / "host.c"), str(ROOT / "qtt/foreign_llvm.c"),
-                        str(ROOT / "qtt/foreign_lowering.c"),
-                        str(ROOT / "qtt/resource.c"), str(ROOT / "qtt/core.c"),
-                        str(ROOT / "qtt/place.c"), str(ROOT / "qtt/quantity.c"),
+                        str(FIXTURE / "host.c"), str(ROOT / "src/qtt/foreign_llvm.c"),
+                        str(ROOT / "src/qtt/foreign_lowering.c"),
+                        str(ROOT / "src/qtt/resource.c"), str(ROOT / "src/qtt/core.c"),
+                        str(ROOT / "src/qtt/place.c"), str(ROOT / "src/qtt/quantity.c"),
                         *llvm_libs, "-o", str(executable)])
             result = subprocess.run(command, cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)

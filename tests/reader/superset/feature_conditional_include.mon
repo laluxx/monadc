@@ -5,7 +5,6 @@
 :TEST-MENU superset
 :TEST-MENU-PATH reader/superset
 :TEST-CLI-TARGET reader superset
-:TEST-TIER regression
 :TEST-SUPERSET feature-conditional,include
 :TEST-STATUS passing-baseline-2026-06-15
 

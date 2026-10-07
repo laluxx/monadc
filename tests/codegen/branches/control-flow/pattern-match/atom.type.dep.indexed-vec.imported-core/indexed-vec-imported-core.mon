@@ -6,7 +6,7 @@
 :TEST-SUBSET indexed-gadts
 :TEST-QUALITY integration-regression
 :TEST-CONTEXT monadc.context.type-theory.indexed-gadt-refinement
-:TEST-PURPOSE Exporting an indexed ADT carries symbolic constructors, dependent methods, and typed field accessors across its module boundary.
+:TEST-PURPOSE Exporting an indexed ADT carries symbolic constructors, dependent methods, and functor/foldable dictionaries across its module boundary.
 :TEST-EXPECT compile
 :TEST-MENU branches/control-flow/pattern-match/atom.type.dep.indexed-vec.imported-core
 :TEST-MENU-PATH codegen/branches/control-flow/pattern-match/atom.type.dep.indexed-vec.imported-core
@@ -25,14 +25,19 @@ define imported-head :: Vec (S n) t -> t
 define imported-tail :: Vec (S n) t -> Vec n t
   [. _ xs] -> xs
 
+| Dot access on an indexed family routes to layout-field resolution, so the
+| total observers cross the boundary as ordinary dependent method calls.
 define imported-method-head :: Vec (S n) t -> t
-  value -> value.head
+  value -> head value
 
 define imported-method-tail :: Vec (S n) t -> Vec n t
-  value -> value.tail
+  value -> tail value
 
 define imported-method-map :: Vec n a -> (a -> b) -> Vec n b
-  values f -> Vec.map f values
+  values f -> Vec.vec-map f values
 
 define imported-functor-map :: Vec n a -> (a -> b) -> Vec n b
   values f -> map f values
+
+define imported-foldable-spine :: Vec n Int -> Int
+  values -> foldl (lambda (sum value) (sum + value)) 0 values

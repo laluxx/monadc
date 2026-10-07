@@ -1,0 +1,116 @@
+;;; Harmonograph.mon --- Four pendulums, one window, every knob live
+
+:author   "Claude"
+:version  0.0.1
+:keywords raylib live-connect harmonograph animation
+
+;;; Commentary:
+
+ A harmonograph draws with pendulums.  Two swing the pen along X, two along
+ Y, and friction slowly kills them, so the curve spirals inward and fades:
+
+                  ╭───╮
+              ╭──╯ ╭─╮ ╰──╮
+             ╭╯  ╭─╯ ╰─╮  ╰╮
+             │  ╭╯  ●  ╰╮  │
+             ╰╮  ╰─╮ ╭─╯  ╭╯
+              ╰──╮ ╰─╯ ╭──╯
+                  ╰───╯
+
+ This file has no UI code at all.  Every parameter below is a global, and a
+ running Monad program lets you write its globals from another terminal.
+ The REPL is the control panel:
+
+     $ monad Harmonograph.mon && ./Harmonograph
+
+     $ monad connect Harmonograph
+     live[..] λ freq-y1 <- 3.002        ;; detune: the figure slowly precesses
+     live[..] λ damping <- 0.0004       ;; long trails, almost no friction
+     live[..] λ drift   <- 0.0          ;; freeze the animation
+     live[..] λ points  <- 12000        ;; more ink
+     live[..] λ :resume
+
+ Whole-number frequency ratios give closed figures (2:3 is a lovely knot);
+ nudging one slightly off makes the pattern rotate in slow motion.
+
+;;; Code:
+
+import Data.Set
+include <raylib.h>
+include <math.h>
+
+;;; Knobs (all live-writable)
+
+define freq-x1  :: (Float 2.0)
+define freq-x2  :: (Float 3.0)
+define freq-y1  :: (Float 3.0)
+define freq-y2  :: (Float 2.0)
+define damping  :: (Float 0.0022)
+define drift    :: (Float 0.004)
+define points   :: (Int 6000)
+define step     :: (Float 0.012)
+define hue-base :: (Float 160.0)
+define hue-rate :: (Float 6.0)
+
+;;; State and layout
+
+define phase        :: (Float 0.0)
+define window-size  :: (Int 800)
+define center       :: (Float 400.0)
+define radius       :: (Float 340.0)
+
+define background :: (Color 12 13 18 255)
+define hud-color  :: (Color 150 160 178 255)
+
+;;; The physics
+
+;; One damped pendulum: a sine wave under an exponential envelope.
+define pendulum :: Float -> Float -> Float -> Float
+  freq offset t -> (sin (freq * t + offset)) * (exp (0.0 - damping * t))
+
+
+define x-at :: Float -> Float
+  t -> center + radius * ((pendulum freq-x1 phase t) + (pendulum freq-x2 0.0 t)) / 2.0
+
+
+define y-at :: Float -> Float
+  t -> center + radius * ((pendulum freq-y1 0.0 t) + (pendulum freq-y2 phase t)) / 2.0
+
+
+;;; Rendering
+
+;; Hue travels along the curve; alpha follows the pendulum's own decay,
+;; so the ink fades exactly as fast as the motion dies.
+define ink :: Float -> Color
+  t -> Fade (ColorFromHSV (hue-base + t * hue-rate) 0.55 1.0)
+            (exp (0.0 - damping * t))
+
+
+define trace :: Int -> Float -> Float -> Float -io-> ()
+  i _ _ _ | >= points -> ()
+  i t px py ->
+    def x (x-at t)
+    def y (y-at t)
+    DrawLineEx (Vector2 px py) (Vector2 x y) 1.5 (ink t)
+    trace (i + 1) (t + step) x y
+
+
+define draw-hud :: IO ()
+  DrawText ("x  " ++ (show freq-x1) ++ " : " ++ (show freq-x2)) 16 12 18 hud-color
+  DrawText ("y  " ++ (show freq-y1) ++ " : " ++ (show freq-y2)) 16 36 18 hud-color
+
+
+;;; Run
+
+InitWindow window-size window-size "Harmonograph / live"
+SetTargetFPS 60
+
+until (WindowShouldClose)
+  phase <- phase + drift
+  BeginDrawing
+    ClearBackground background
+    trace 0 0.0 (x-at 0.0) (y-at 0.0)
+    draw-hud
+  EndDrawing
+
+CloseWindow()

@@ -26,10 +26,17 @@ static void tc_codegen_error(CodegenContext *ctx, const char *fmt, ...) {
 
 TypeClassRegistry *tc_registry_create(void) {
     TypeClassRegistry *reg = calloc(1, sizeof(TypeClassRegistry));
+    if (!reg) return NULL;
     reg->class_cap    = 8;
     reg->instance_cap = 16;
     reg->classes   = malloc(sizeof(TCClass)    * reg->class_cap);
     reg->instances = malloc(sizeof(TCInstance) * reg->instance_cap);
+    if (!reg->classes || !reg->instances) {
+        free(reg->classes);
+        free(reg->instances);
+        free(reg);
+        return NULL;
+    }
     return reg;
 }
 
@@ -685,7 +692,21 @@ Type *tc_method_result_type(TypeClassRegistry *reg, const char *class_name,
         Type *result = signature;
         while (result && result->kind == TYPE_ARROW)
             result = result->arrow_ret;
-        Type *owned_result = result ? type_clone(result) : NULL;
+        Type *owned_result = NULL;
+        /* The instance signature parser deliberately keeps builtin type
+         * applications out of the nominal TYPE_APP path.  Preserve Coll's
+         * erased runtime representation here instead of letting the recovery
+         * path misclassify `Coll b` as an FFI layout. */
+        if (result && result->kind == TYPE_LAYOUT && result->layout_name &&
+            strncmp(result->layout_name, "Coll ", 5) == 0) {
+            owned_result = type_coll();
+            owned_result->element_type =
+                type_from_name(result->layout_name + 5);
+            if (!owned_result->element_type)
+                owned_result->element_type = type_unknown();
+        } else {
+            owned_result = result ? type_clone(result) : NULL;
+        }
         type_free(signature);
         return owned_result;
     }
@@ -712,7 +733,17 @@ Type *tc_instance_method_result_type(TypeClassRegistry *reg,
         Type *result = signature;
         while (result && result->kind == TYPE_ARROW)
             result = result->arrow_ret;
-        Type *owned_result = result ? type_clone(result) : NULL;
+        Type *owned_result = NULL;
+        if (result && result->kind == TYPE_LAYOUT && result->layout_name &&
+            strncmp(result->layout_name, "Coll ", 5) == 0) {
+            owned_result = type_coll();
+            owned_result->element_type =
+                type_from_name(result->layout_name + 5);
+            if (!owned_result->element_type)
+                owned_result->element_type = type_unknown();
+        } else {
+            owned_result = result ? type_clone(result) : NULL;
+        }
         type_free(signature);
         return owned_result;
     }
@@ -996,7 +1027,12 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
         }
         if (t_iter && t_iter->kind != TYPE_UNKNOWN) {
             free(typed_lam->lambda.return_type);
-            typed_lam->lambda.return_type = strdup(type_to_string(t_iter));
+            const char *return_name = type_to_string(t_iter);
+            typed_lam->lambda.return_type =
+                t_iter->kind == TYPE_LAYOUT && return_name &&
+                strncmp(return_name, "Coll ", 5) == 0
+                    ? strdup("Coll")
+                    : strdup(return_name);
         }
 
         if (method_sig) type_free(method_sig);
@@ -1129,6 +1165,7 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
 LLVMValueRef tc_get_method(TypeClassRegistry *reg, const char *class_name,
                             const char *type_name, const char *method_name,
                             CodegenContext *ctx) {
+    (void)ctx;
     TCInstance *inst = tc_find_instance(reg, class_name, type_name);
     if (!inst) return NULL;
 

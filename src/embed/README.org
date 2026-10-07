@@ -127,21 +127,36 @@ commented host program rather than pseudocode and is compiled and executed
 against a staged =make install= tree by =tests.test_embedding_how_to= and the
 authoritative =make test-embedding= gate.
 
-The source prefers the installed =<monad/compiler.h>= and falls back to the
+The source prefers the installed =<monad/monad.h>= and falls back to the
 checkout's public header directory when an editor opens it without compilation
-flags. A separate no-flags syntax test covers this LSP topology; =compiler.h=
+flags. A separate no-flags syntax test covers this LSP topology; =monad.h=
 includes its sibling =embed.h= relatively so both installed and source-tree
 layouts resolve without private include paths.
 
-The tutorial covers runtime/thread lifetime, native registration and live
-redefinition, direct typed calls, variables and immutable snapshots, nominal
-foreign objects, certified module exports, foreign-type import into compiler
-QTT state, structured source diagnostics, and immutable inferred-environment
-introspection. It also records the present product boundary: analyzed Monad
-source cannot yet be emitted through LLVM/ORC and committed into the live image.
-Consequently the subsystem is a usable runtime/compiler SDK foundation, but it
-is not yet the complete Guile-like live source embedding experience described
-by the end goal.
+The tutorial is the one-owner beginner host: it opens the facade, registers a
+typed =i64= function, resolves the same binding as a direct function pointer,
+calls it, and closes. The advanced coverage — runtime/thread lifetime, live
+redefinition, variables and immutable snapshots, nominal foreign objects,
+certified module exports, foreign-type import into compiler QTT state,
+structured source diagnostics, and immutable inferred-environment
+introspection — lives in the embedding contract suite
+(=src/testing/contracts/test_embedding_*.py=) rather than in the newcomer
+path. The current product boundary is narrower than the full language, but it
+does include executable live source: =monad_load_string= and =monad_load_file=
+run checked source through parsing, inference, QTT-authorized native emission,
+LLVM verification, isolated ORC materialization, and atomic generation
+publication. The currently certified export ABI is restricted to closed,
+monomorphic callable top-level functions with scalar C parameters/results;
+nullary scalar functions use the ordinary =void -> scalar= C signature.
+Published source results expose an immutable export-certificate view with the
+copied name, structural ABI, and QTT certificate fingerprint; its borrowed
+metadata lasts exactly as long as the source result. It deliberately omits a
+JIT function pointer, whose validity belongs to the runtime's image generation.
+Polymorphic definitions, non-scalar signatures, and definitions that are not
+callable functions fail closed. Analysis/preparation APIs such as
+=monad_prepare_string= intentionally stop before native publication. This is
+an executable but bounded subset, not yet the complete language and live
+editor integration described by the end goal.
 
 ** Cycle 1 — stable host lifecycle
 
@@ -163,8 +178,11 @@ and direct invocation of a compiled =Int -> Int= export.
 
 Progress: the provisional hash-only signature check was replaced by the
 collision-independent structural relation over =Σ₁=. The in-memory descriptor
-path now proves exact pointer identity, mismatch rejection, retained lifetime,
-and direct invocation. Compiler emission and real artifact loading remain.
+path proves exact pointer identity, mismatch rejection, retained lifetime,
+and direct invocation. The separate source-loading path now emits supported
+closed scalar functions through QTT, LLVM verification, and ORC and publishes
+their exact typed addresses atomically. Persisted, precompiled module artifacts
+with descriptor validation and dynamic artifact loading remain open.
 
 Exit gate: metadata-complete C tests cover success, missing export, signature
 mismatch, ABI mismatch, stale certificate, one-time initialization, busy
@@ -197,8 +215,11 @@ materialize this same registration as an absolute symbol in a runtime-specific
 =JITDylib=; it does not require a second registry or call mechanism.
 
 Remaining exit work: compiler-declared host imports, ORC/static relocation
-binding, QTT ownership/effect checks in both directions, callbacks, and an
-end-to-end real Monad module rather than the current compiler-body stand-in.
+binding, QTT ownership/effect checks in both directions, and callbacks. The
+end-to-end source-to-native path is now proved for closed scalar exports: a
+real Monad source string passes production QTT/codegen, is materialized in
+ORC, and is called through the published native address (Cycles 38, 39, and
+45). This does not yet prove source-level host imports or callback interop.
 
 ** Cycle 4 — live image and editor reflection
 
@@ -207,9 +228,11 @@ Status: active, 2026-08-14.
 The first slice introduces a stable live function cell. Redefinition requires
 the same structural ABI signature, atomically publishes the new address with
 release semantics, replaces its docstring, and advances a monotone generation.
-A retained import observes the new body through an acquire load without being
-resolved again. Frozen module exports remain available when redefinition is not
-needed and zero indirection is preferred.
+A retained import is /frozen/: =resolve= copies the address at its
+linearization point, so an existing import keeps calling the generation it
+resolved, and only a fresh =resolve= observes the new body. Frozen module
+exports remain available when redefinition is not needed and zero indirection
+is preferred.
 
 For a live binding =b=, state evolves as
 
@@ -218,12 +241,22 @@ bₙ = (name, σ, addressₙ, docₙ, generation=n)
 
 redefine(bₙ, σ, addressₙ₊₁, docₙ₊₁) = bₙ₊₁
 redefine(bₙ, τ, ...) is undefined when τ ≢ σ
+
+resolve(bₙ) ⇓ (import, addressₙ)      ; frozen at its linearization point
+follow(b)   ⇓ address_generation(b)   ; live cell, acquire load per call
 #+END_EXAMPLE
 
-Publication establishes a release/acquire happens-before edge. The irreducible
-live-call cost is one atomic address load followed by an ordinary indirect C
-call—the same mechanism required by a hand-written C hot-reload system. No
-boxing or embedding dispatcher is introduced.
+The two lookup disciplines are deliberately distinct. A frozen import pins
+one generation — the right contract for render code that must never observe
+a mid-frame body swap — while =follow= is the editor cell mechanism used by
+the dynamic value layer. The runtime regression
+(=tests.runtime_regression.c=) proves frozenness directly: after
+=redefine=, the retained import still calls the old implementation.
+
+Publication establishes a release/acquire happens-before edge. A frozen
+import's call cost is precisely one indirect C call; the live =follow= cell
+adds one atomic address load — the same mechanism required by a hand-written
+C hot-reload system. No boxing or embedding dispatcher is introduced.
 
 The editor-grade live image ultimately needs:
 
@@ -582,10 +615,12 @@ entrypoint. These choices follow LLVM's primary [[https://llvm.org/docs/ORCv2.ht
 [[https://llvm.org/doxygen/group__LLVMCExecutionEngineLLJIT.html][LLJIT C API ownership contract]]. ORC remains behind compiler implementation
 boundaries; none of its experimental C types enter Monad's installed stable ABI.
 
-This cycle deliberately does not claim surface-language completion. The
-compiler facade can import foreign types but cannot yet compile an in-memory
-Monad source unit. The host therefore constructs the already-certified QTT
-resource block at the current backend seam.
+This cycle deliberately does not claim surface-language completion. Its test
+constructs the already-certified QTT resource block at the backend seam to
+isolate foreign-object ownership and pointer identity. Separately, the source
+loader now compiles supported scalar Monad source through production QTT,
+LLVM, and ORC (Cycles 38, 39, and 45). Neither proof establishes
+compiler-declared source imports or aggregate foreign signatures.
 
 ** Cycle 15 — immutable in-memory source-unit boundary
 
@@ -1332,6 +1367,101 @@ The Cycle 37 staged installed-SDK atom prepares the same one-definition
 transaction from a mutable C string, a bounded view with trailing garbage, and
 a file path, then proves all three independently owned results.
 
+** Cycle 38 — closed surface, dispatch-safe hooks, and affinity discipline
+
+Status: complete, 2026-09-30.
+
+This cycle is a hardening pass over the whole subsystem: every deviation
+found between the documented invariants and the implementation was closed,
+and the closed surface is now enforced by a regression rather than by
+convention.
+
+*Closed dynamic ABI.* Both shared libraries now export exactly the functions
+declared by the installed headers (=embed.h=, =monad.h=, =compiler.h=,
+=qtt.h=) plus one sanctioned cross-library seam
+(=monad_surface_publish_native_exports=, provided by =libmonad-embed= and
+consumed by =libmonad-compiler=). The export judgment is
+
+#+BEGIN_EXAMPLE
+dynsym(lib) = { f | f declared MONAD_API in an installed header,
+                      f defined in lib } ∪ seam(lib)
+#+END_EXAMPLE
+
+Internal transaction machinery (=monad_compilation_unit_*=,
+=monad_frontend_*=, =monad_compiler_analyze_native_source=) is local to each
+=.=so and can evolve without breaking the installed ABI. The Cycle 19 atom
+now derives the expected export set from the headers themselves instead of
+trusting the =monad_*= prefix convention.
+
+*Thread-affinity judgment.* Sessions, frontend states, and compilation units
+are affine to their creating thread. Write the owner relation as
+
+#+BEGIN_EXAMPLE
+own(x) = t    at creation
+op(x)          defined only when own(x) = current(t)
+destroy(x) on t' ≢ own(x)   is an invariant failure, not a status
+#+END_EXAMPLE
+
+Operations with a status channel report =MONAD_ERROR_WRONG_THREAD=; destroy
+operations, which have no channel, fail closed (deterministic abort) because
+wrong-thread destruction would strand move-bound state in the owner's TLS.
+The rule is now uniform, enforced, and documented in =compiler.h= itself.
+
+*Dispatch-safe hooks.* Hook dispatch linearizes at entry. The dispatch reads
+the hook list once, retains that generation, and runs every procedure
+against it:
+
+#+BEGIN_EXAMPLE
+dispatch(hₙ, args) = run(genₙ(h))          genₙ(h) = value of h at entry
+set(h, Lₙ₊₁) during dispatch            publishes hₙ₊₁; genₙ stays intact
+#+END_EXAMPLE
+
+Because cons cells have no mutators, the pinned generation is immutable and
+the walk cannot observe deallocated structure; the replaced list affects
+only later dispatches. This discharges the "hooks whose replacement is safe
+during dispatch" requirement listed by Cycle 4. The
+=atom.embedding.38.dynamic-values.dispatch-safety= host proves the algebra:
+=log-b= still runs from the pinned generation after the installer hook
+fires, the generation advances exactly once, and the second dispatch runs
+only the replacement.
+
+*Well-founded structural equality.* The dynamic value graph is acyclic by
+construction — =cons= references only older values, so the generativity
+order bounds every path — and structural equality iterates the cdr chain
+while spending its depth budget on car nesting only. Equality over proper
+lists therefore terminates in bounded stack for every list length, which
+the same atom proves with two distinct 10,000-element lists.
+
+*Honest availability judgment.* Quantitative evidence is available iff the
+production solver succeeded /and/ the copied snapshot is complete:
+
+#+BEGIN_EXAMPLE
+available(δ) ⇔ solved(δ) ∧ copied_parameters(δ) ∧ copied_closures(δ)
+#+END_EXAMPLE
+
+A failed copy now leaves a definition staged-unavailable instead of
+reporting available evidence with missing data, matching the Cycle 16 rule
+that infrastructure failure uses the status channel and never masquerades
+as a judgment.
+
+*Contract repairs.* Foreign-object and binding metadata deallocation now
+funnels through one guard, so host deallocators are never invoked with NULL
+(documented in =embed.h=). Unknown foreign-ownership modes fail import
+closed instead of collapsing into =shared=. Environment creation
+distinguishes =MONAD_ERROR_OUT_OF_MEMORY= from structural =INTERNAL=
+failures. =compiler.h= states the precise environment contract: a non-NULL
+environment means parse and inference produced a complete judgment; a later
+phase may still reject the source, so hosts consult the diagnostic set, not
+environment presence, to decide acceptance. The layout query
+=monad_frontend_state_has_layout_field= consults every registered layout
+entry via a new reader registry walk instead of only the first entry's
+first field. The Cycle 4 import semantics were corrected to match the
+tested frozen-import behavior. The entry probe is published with
+release/acquire ordering. The executable tutorial =how_to/Embedding.c= is a
+50-line one-owner surface host, restored after being lost in the build
+migration, and =./make= regains the four =libmonad-*= library targets the
+embedding contract suite invokes.
+
 * What should be done next
 
 Build the first true =monad_load_string= vertical slice: a verified monomorphic
@@ -1564,3 +1694,446 @@ return either an owned LLVM module or structured diagnostics.  Then add a
 differential regression that compiles one source through batch object output
 and ORC, compares exported ABI signatures, and executes identical input
 vectors against both artifacts.
+
+* Cycle 44 — compiler-derived native ABI certificates
+
+Native publication no longer assumes that every generated definition is
+=Int -> Int=.  The native compiler derives a closed structural C ABI directly
+from each checked =TypeScheme=.  The current certified representation algebra
+covers signed and unsigned 8/16/32/64-bit integers plus =F32= and =F64=;
+polymorphism, unsupported scalar representations, pointers, and aggregates fail
+closed rather than being guessed.
+
+The certificate is checked twice.  First, the semantic type is flattened into
+the embedding ABI.  After production codegen, the emitted LLVM function is
+looked up and independently checked for exact parameter count, result and
+parameter bit widths, and the C calling convention.  Only then may ORCv2
+materialize an address.  This removes the old unsafe cast of arbitrary emitted
+definitions to =int64_t (*)(int64_t)=.
+
+* Cycle 45 — QTT-authorized heterogeneous publication
+
+Every native export now carries its own structural ABI signature and exact QTT
+resource-certificate fingerprint.  Publication accepts a heterogeneous batch;
+it does not receive one caller-invented signature for the whole image.
+Definitions lacking verified QTT resource evidence or a destructor plan never
+reach the live registry.
+
+Publication staging uses the runtime allocator and remains prepare/validate/
+commit: metadata allocations and conflict checks precede the single locked
+commit, and any rejected export leaves the preceding generation untouched.
+
+* Cycle 46 — exact frozen-import generations
+
+A frozen native import now stores the exact address captured at resolution in
+addition to retaining that address's image owner.  =monad_native_import_address=
+returns that frozen address rather than re-reading the mutable registration
+cell.  Therefore owner, address, and generation cannot diverge after reload.
+
+The sanitizer regression in =tests/runtime_regression.c= resolves an old
+function, redefines the live cell, and proves that the retained import still
+executes the old machine-code generation.
+
+* Cycle 47 — source-owned publication authority
+
+Generated registrations now remember their exact source-unit identity.  A
+source generation may replace only registrations previously published by that
+same source identity.  It cannot replace a host registration or another source
+unit's export merely because name and ABI happen to match.  Such attempts fail
+with =MONAD_ERROR_OWNERSHIP_VIOLATION= before commit.
+
+This makes live replacement authority explicit instead of deriving authority
+from global-name coincidence.
+
+* Cycle 48 — structured native-pipeline diagnostics
+
+Native-image construction reports its failing stage and definition instead of
+collapsing every rejection into a generic type mismatch.  Embedding diagnostics
+now distinguish ABI certification, QTT authorization, production codegen,
+LLVM verification, and ORC materialization (=MONAD-C0004= through
+=MONAD-C0008=).
+
+Production codegen is executed behind its existing =setjmp= recovery boundary,
+so a codegen failure is converted into an embedding diagnostic instead of
+terminating the host process.  LLVM verifier and ORC error text is preserved
+rather than discarded.
+
+* Cycle 49 — truthful quantitative-evidence availability
+
+Compilation units now record quantitative-evidence availability independently
+from the number of parameter quantities.  A successfully solved zero-parameter
+definition therefore remains valid quantitative evidence instead of being
+reported as unavailable merely because its parameter list is empty.
+
+* Cycle 50 — QTT-certified module lookup
+
+The advanced module API adds =monad_module_find_native_certified=.  Structural
+ABI equality still authorizes the machine call shape; exact QTT fingerprint
+equality additionally authorizes the resource/ownership evidence attached to
+the export.  A zero or mismatching certificate fails closed.  The existing
+structural-only lookup remains as the compatibility entry point.
+
+=tests/runtime_regression.c= covers both rejection of a stale certificate and
+successful lookup of the exact certificate.
+
+* Cycle 51 — symmetric exact-byte source loading
+
+The simple facade now exposes =monad_load_source=, =monad_load_string=, and
+=monad_load_file= as one native transaction over an exact byte view.  File
+preparation and file execution share one owned file reader, eliminating the
+previous duplicated I/O path and making preparation/execution input semantics
+match.
+
+* Cycle 52 — signature-parametric frozen handles and coherent reads
+
+The beginner facade is no longer stranded at =Int -> Int= after the compiler
+learned a wider scalar ABI.  =monad_find_native_handle= validates any supported
+structural signature once and returns a frozen direct native address;
+=monad_read_begin_signature= captures one coherent generation for a requested
+signature, and =monad_read_find_native= returns addresses from that immutable
+snapshot.  Calls through those addresses remain ordinary C calls with no
+embedding dispatch.
+
+The original =monad_find_i64_handle=, =monad_read_begin=, and typed lookup APIs
+are thin convenience specializations over the same machinery.  The sanitizer
+regression in =tests/surface_generic_regression.c= covers the generic handle,
+busy-close lifetime rule, coherent signature read, and direct call path.
+
+* Cycle 53 — validation and hardening pass
+
+The subsystem is verified against the current full compiler build rather than
+against a shadow emitter.  Both permanent standalone runtime regressions build
+with =-Wall -Wextra -Werror -fsanitize=address,undefined= and run clean.  The
+full compiler =./make debug= plan also builds after overlaying this subsystem.
+
+The older aggregate embedding test driver in the reference handoff still
+contains pre-migration path assumptions (root =embed/=, root =Makefile=, and
+root =qtt/=) and is therefore not used as evidence for this cycle; those path
+failures predate these subsystem changes.
+
+** What should be done next
+
+The next semantic boundary is whole-source generation reconciliation.  A reload
+should compute one atomic ={ add, replace, remove }= set for a source identity,
+retire removed cells, and reclaim them only after the last frozen import/read
+releases the old generation.  After that, move the production-unit assembly
+(init function, predeclaration, body emission, verification and ownership) into
+one first-class compiler object shared by batch output and embedding.  Add
+allocator-failure injection across the simple facade, multi-diagnostic native
+rejection, and a differential object-file-versus-ORC ABI/execution test before
+certifying pointer or aggregate ABIs.
+
+* Cycle 54 — editor object space and Lisp-2 host namespace
+
+The embedding runtime now has the missing cold-path value substrate required by
+an editor host that wants to remove an embedded Scheme VM without forcing
+boxed values into compiled Monad calls.  =monad_object_space_t= is an explicit,
+thread-affine capability layered beside the zero-wrapper native registry.  It
+provides immutable reference-counted values for nil/booleans, signed integers,
+floats, byte strings, interned symbols, cons cells, canonical borrowed host
+references, and native dynamic procedures.
+
+Common signed =i64= values use an immediate representation on 64-bit targets:
+the closed range =[-2^60, 2^60-1]= is encoded in the opaque value pointer and
+does not allocate or enter the object-space inventory. The full =i64= range is
+preserved; values outside that range use an owned heap value. Immediate values
+are immutable, canonical by integer value, and may cross object-space
+boundaries, while heap values retain their thread-affine ownership contract.
+Heap allocators must return storage aligned for =max_align_t=, as required by
+the allocator callback contract. The typed native ABI does not use either
+representation.
+
+The installed C header exposes inline immediate i64 construction and unboxing
+helpers for hosts that know they are handling a small integer. Checked
+=monad_value_make_i64= and =monad_value_as_i64= remain available for general
+inputs and report errors through the normal status interface. Dynamic binding
+cells store common i64 values directly in a scalar slot, and
+=monad_dynamic_binding_get_i64=/=set_i64= access that slot without allocating
+a value object. Generic dynamic get/set continue to support boxed values and
+switching between the scalar and boxed representations. A host may acquire
+=monad_dynamic_binding_borrow_i64= once to obtain an inline reference for a
+hot loop. Each read validates the captured generation; each write stores
+directly without changing the slot generation. Binding mutations such as
+redefinition or changing the cell's value representation invalidate the
+reference. Multiple references to the same unchanged scalar slot remain valid
+across scalar writes. Keep references on the object's owner thread and within
+its lifetime.
+Borrowed pair
+accessors let a retained cons be inspected without incrementing child
+references; =monad_value_pair_borrowed= returns both fields by value, while the
+pair-parts accessor writes them to output pointers.
+=monad_value_i64_pair_step_borrowed= further returns an i64 car and borrowed
+cdr in a single typed operation. It returns =cdr == NULL= when its input is not
+a cons with an i64 car; a proper list's final tail is the non-NULL canonical
+nil value. The typed path lets a host traverse scalar lists without boxing
+each head or composing separate pair inspection and integer-conversion calls.
+
+Cons storage is allocated from 128-slot slabs owned by the object space. A
+cons value record is 48 bytes, and its 16-byte-aligned car/cdr pair fits
+within one 64-byte cache line on the supported host layout. The slab keeps an
+8-byte side link per slot for allocation-free iterative destruction. Non-cons
+values keep their inventory links in an adjacent side node, so the common
+cons representation does not pay for generic object-space tracking. Conses
+instead use the slab's
+slot map for iterative destruction
+worklist links and object-space busy checks scan live slab slots. When the
+final live cons in one slab is released, the full slab is returned through the
+configured allocator; empty slabs are not retained as a cache. Thus a
+temporary list amortizes backing allocations without extending any value's
+lifetime. A 100,000-cell custom-allocator regression proves fewer than 1,000
+backing allocation attempts, balanced deallocation, retained-child behavior,
+and allocator re-entry. In the final checked Glemax report, list construction
+and release measured 4.7 us for Monad versus 6.4 us for Guile. Long traversal
+at 1,000,000 iterations measured 510.7 ns versus 561.8 ns. The separate typed
+dynamic C API list comparison measured 63.5 ns versus 75.1 ns for 32 cells.
+
+This is intentionally a second representation domain.  The native ABI remains
+closed and structural for compiled hot paths; heterogeneous values are used
+only where an Emacs-like editor genuinely needs runtime polymorphism.
+
+The object space also owns an editor-style Lisp-2 namespace.  A name may have
+an independent value cell and function cell, so command/function definitions
+do not collide with variables of the same name.  Function cells hold checked
+procedure values with explicit arity.  Calls return =monad_status_t= and never
+longjmp through host frames.  =monad_dynamic_call_named= and
+=monad_dynamic_run_hook= cover the two highest-frequency Glemax control-flow
+patterns directly: named command invocation and tolerant hook execution.
+
+Host references replace Guile foreign-object identity caches.  Interning the
+same =(nominal-type, pointer, generation)= tuple returns the same Monad value,
+which preserves =eq?=-style identity while allowing the editor to reject stale
+objects using its existing generation registry before dereferencing the C
+pointer.  No destructor is attached to these borrowed references; ownership
+remains with the editor.
+
+The object-space teardown rule is fail-closed: destruction returns
+=MONAD_ERROR_BUSY= while any externally retained value is still live.  Runtime
+destruction is likewise busy while an object space exists.  Intern tables,
+global cells, cons edges, and canonical host-reference caches are tracked as
+internal references, so the check distinguishes host leaks from runtime-owned
+roots.
+
+The simple =monad_t= facade now exposes borrowed runtime/thread handles for
+advanced hosts such as Glemax.  This lets an editor keep the convenient source
+loading API while using the full dynamic object-space API on the same runtime.
+The borrowed handles must not be detached or destroyed directly.
+
+=embed/tests/editor_dynamic_regression.c= exercises symbol interning, structural
+versus identity equality, canonical host references, independent value/function
+cells, protected procedure calls, rebinding generations, and busy teardown.
+It builds cleanly with =-Wall -Wextra -Werror= alongside the pre-existing
+runtime regression.
+
+** Glemax migration consequence
+
+The remaining Guile dependency is now separable into mechanical host migration
+rather than a missing runtime model.  The C-side =SCM= uses in Glemax fall into
+these replacement classes:
+
+- scalar/string/symbol conversion -> =monad_value_*= constructors/accessors;
+- pair/list/alist data -> immutable cons values and structural equality;
+- =scm_c_define=/lookup/variable-ref/set!= -> dynamic value cells;
+- =scm_c_define_gsubr= and =scm_call_*= -> dynamic function cells/procedures;
+- hook variables -> =monad_dynamic_run_hook=;
+- buffer/window/frame/marker wrappers -> canonical host references carrying the
+  editor's existing allocation generation;
+- Guile VM exceptions -> =monad_status_t= + =monad_error_t= protected returns.
+
+This cycle does not claim that =init.scm= has already been translated to Monad,
+or that every Guile call site in Glemax has already been edited.  It establishes
+the native embedding semantics those edits can target without recreating a
+Scheme compatibility VM inside Monad.
+
+** What should be done next
+
+Add first-class keyword/property-map values and an editor command descriptor
+(interactive specification plus documentation), then migrate one vertical
+Glemax slice end-to-end: global variables, hooks, and command registration.
+After that, move buffer/window/frame/marker wrappers to canonical host refs and
+translate the startup library from =init.scm= into Monad modules.  Differential
+Glemax tests should run the same command sequences before and after each slice
+so Guile can be deleted only after semantic parity is demonstrated.
+
+* Cycle 55 — indexed embedding boundary and executable module contract
+
+Status: complete, 2026-10-01.
+
+This cycle turns two performance/documentation assumptions into executable
+runtime invariants and gives the subsystem its own reproducible engineering
+gate.
+
+The editor object space no longer performs linear scans for interned symbols,
+canonical host references, or dynamic bindings.  Each immutable entry remains
+a stable allocation, while a power-of-two open-addressed index stores only
+entry pointers and grows before 75% occupancy.  Rehash therefore never moves a
+public =monad_value_t= or =monad_dynamic_binding_t= handle.  The lookup shape is
+expected O(1) instead of O(n), with name hashes cached in the stable entries.
+The linked lists remain only as ownership/teardown inventories.
+
+On the local regression container, the included 8,192-binding benchmark showed
+a median =monad_dynamic_find= time of roughly 17.4 microseconds for the incoming
+linear implementation and roughly 34.5 nanoseconds for the indexed version
+across repeated runs (about 500x on that workload).  This is evidence for the
+asymptotic change, not an ABI performance guarantee; =make bench= is provided so
+future changes can be measured on the target machine.
+
+The native module descriptor now enforces the contract already stated by the
+design: every export is named, has a valid structural ABI and implementation
+address, and the table is strictly sorted with no duplicates.  Validation
+happens at bind time.  Export resolution then uses binary search while still
+returning the exact compiler-emitted address; there is no wrapper, dispatcher,
+or boxed call path after lookup.
+
+Module initialization is now once-per-runtime for a certified
+=(module-name, artifact-fingerprint)= identity.  Concurrent binders coordinate
+through a condition variable, and the initializer itself is called outside the
+runtime registry lock so host/module code cannot deadlock merely by entering a
+separate embedding operation.  Recursive binding of the same module from its
+own initializer fails closed with =MONAD_ERROR_BUSY=.  Initialization state is
+runtime-owned and reclaimed during runtime destruction.
+
+The public C facade gains =monad_abi_signature_init= and
+=monad_module_descriptor_init= so hosts do not need to hand-populate ABI/version
+boilerplate.  The ELF export list is also brought back in sync with the public
+header by exporting the already-public =monad_value_host_ref_info= entry point.
+
+A subsystem =Makefile= now mirrors the discipline used by Glyph: strict C11
+builds, static runtime/surface archives, a complete standalone =make test= gate,
+ASan/UBSan via =make sanitize=, an explicit benchmark target, and an
+=integration-check= target for compiler-facing translation units when the full
+Monad source tree is available.  New regressions cover descriptor rejection,
+first/middle/last binary lookup, exact pointer identity, certificate mismatch,
+busy unload, sequential and concurrent one-time initialization, custom
+allocator balance, wrong-thread rejection, and multi-thousand-entry hash-index
+growth.
+
+** Embedding roadmap
+
+Cycles 56 and 57 completed the indexed runtime registry and atomic
+whole-source generation reconciliation. Cycle 58 is evaluating read-side
+contention; the shared-lock prototype has passed ownership and sanitizer
+checks, but needs clearer throughput evidence. Deterministic allocator-failure
+injection and a differential object-file-versus-ORC ABI suite remain
+correctness gates before expanding the closed native type algebra to pointers
+or aggregates.
+
+* Cycle 56 — indexed runtime registry and prepared publication
+
+Status: complete, 2026-10-01.
+
+Cycle 55 removed the editor-object-space linear lookup boundary.  This cycle
+applies the same performance discipline to the runtime namespace used by native
+imports, live publication, and scalar variables, while preserving every public
+handle and the existing zero-wrapper call contract.
+
+Native functions and =i64= variables now share one runtime-owned open-addressed
+name index.  The index is the authority for point lookup and cross-kind duplicate
+rejection; intrusive doubly linked lists remain only for complete inventory and
+snapshot walks.  Stable registration/variable allocations mean rehashing moves
+only compact index slots, never a public handle.
+
+Growth uses a prepare/revalidate/commit protocol.  Capacity is measured under
+the runtime mutex, replacement storage is allocated and zeroed after releasing
+the mutex, and commit revalidates the current population.  If another writer
+overtakes the prepared capacity, the operation drops the lock and retries.  No
+host allocator callback is therefore introduced into the runtime registry
+critical section.  A concurrent eight-writer regression forces repeated growth
+races and verifies the retry path.
+
+Deletion uses cluster repair rather than tombstones, so successful lookup still
+terminates at the first empty slot and long-lived editor sessions do not
+accumulate deleted-slot probe debt.  Native and variable lists are now doubly
+linked, making list removal O(1) once the indexed membership check succeeds.
+Runtime destruction also checks the index population as an internal consistency
+invariant and releases the retained table through the configured allocator.
+
+=monad_runtime_resolve_native= now hashes directly to the registration instead
+of scanning the native list.  Its retained-import object is allocated before the
+registry lock is acquired, removing the former allocate-after-unlock / relock /
+consumer-rollback failure path.  The lock now protects only indexed lookup,
+structural signature validation, reader retention, and capture of the exact
+published address.  Successful calls still return the compiler-emitted native
+pointer directly; there is no dispatch wrapper on the call path.
+
+Transactional native publication now uses indexed conflict checks.  Duplicate
+names inside one publication batch are detected by sorting one scratch name
+array, replacing the previous quadratic pairwise scan.  Transaction bookkeeping
+is packed into one scratch allocation, new index capacity is prepared outside
+the lock, and existing registrations retain identity across replacements.  Old
+owner references and docstrings are retired only after the atomic registry
+commit, preserving the old-reader lifetime rule.
+
+On the same local container and 8,192-symbol public-API benchmark used while
+implementing this cycle, the incoming Cycle-55 runtime measured roughly
+30.7 microseconds per =monad_runtime_register_native= and 13.6 microseconds per
+retained =monad_runtime_resolve_native= lookup.  The indexed implementation
+measured roughly 270 ns per registration, 81 ns per retained lookup, and 60 ns
+per unregister operation.  These figures are workload- and machine-specific;
+the important contract is the change from registry-size-dependent scans to
+expected O(1) point operations.  =make bench= now runs both the editor-object
+space benchmark and this runtime-registry benchmark.
+
+The standalone regression gate adds two focused suites and a first-class
+=make thread-sanitize= target in addition to ASan/UBSan.  The registry-index
+suite exercises 8,192 mixed function/variable bindings, cross-kind duplicate
+rejection, alternating deletion and reinsertion, retained native resolution,
+custom allocator balance, 257-symbol batch creation/replacement, registration
+identity preservation, owner grace-period destruction, duplicate-batch
+rejection, and failed-publication output hygiene.  The concurrency suite has
+eight attached threads publish 4,096 native names concurrently and validates
+the resulting namespace from a separate attachment.
+
+* Cycle 57 — atomic whole-source generation reconciliation
+
+Status: complete, 2026-10-04.
+
+Publication now treats one source identity as one complete export generation.
+It validates and stages all new exports before taking the writer locks, then
+adds/replaces present cells and removes absent cells at one commit point.
+Removed registrations leave the shared index immediately. Their records remain
+as private tombstones until the owning Monad wrapper closes, while each active
+import or read snapshot retains its own native image reference. This separates
+lookup visibility from code reclamation and preserves already returned
+function pointers. A valid empty native image removes the final export. Parse
+or publication failure leaves the previous generation intact.
+
+The SDK regression covers additions, replacements, removal, empty generations,
+parse rollback, old handles remaining callable, and exact image lifetime. The
+focused contract and full SDK gate (61 embedding contracts plus 3 QTT proofs)
+pass. The plain, ASan/UBSan, and TSan runtime suites also pass.
+
+* Cycle 58 — shared read-side registry
+
+Status: complete, 2026-10-04.
+
+Native point resolution now uses a dedicated POSIX reader-writer lock for the
+shared open-addressed index. Readers take only the read side, retain the
+registration and code owner, and capture the exact published address. Index
+growth, insertion, removal, source retirement, and live-cell owner/address
+replacement take the runtime mutex followed by the write side. Import consumer
+counts are atomic so the lookup fast path does not reacquire the runtime mutex
+when pinning or releasing a registration. The required lock order is therefore
+runtime mutex then writer lock; lookup holds only the reader side.
+
+The reproducible =make bench-registry-ab= target compares seven paired runs
+of 300,000 resolutions at 1, 2, 4, and 8 readers. The reader-writer lock
+medians are 40.4/167.7/138.0/97.6 ns per lookup; the mutex baseline measures
+50.4/184.2/229.4/249.6 ns. Latency falls 19.8% at one reader, then 9.0%,
+40.0%, and 60.9% at 2/4/8 readers. The benchmark times import allocation and
+release plus worker attachment and detachment; runtime setup is outside the
+timing window.
+
+The TSan regression races four resolving threads with 20,000 address
+replacements and 128 source removal/republish generations. Every successful
+reader calls the address captured by its import, and native-image destructor
+counts balance after all readers finish. Plain, ASan/UBSan, TSan, and SDK gates
+pass (61 contracts plus 3 QTT proofs). The design removes the runtime mutex
+from the native lookup path while retaining registration and image lifetime
+through explicit read-side pins.
+
+** What should be done next
+
+The next embedding correctness work is deterministic allocator-failure
+injection for every public prepare/commit edge and a differential
+object-file-versus-ORC ABI suite. Both should land before widening the closed
+native ABI type algebra to pointers or aggregates.

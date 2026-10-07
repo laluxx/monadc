@@ -715,10 +715,13 @@ const char *term_to_string(Term *t) {
         return buf;
     case TERM_APP: {
         int offset = snprintf(buf, 4096, "(%s", term_to_string(t->app_fn));
-        for (int i = 0; i < t->app_argc && offset < 4095; i++) {
-            offset += snprintf(buf + offset, 4096 - offset, " %s", term_to_string(t->app_args[i]));
+        if (offset < 0) { buf[0] = '\0'; return buf; }
+        for (int i = 0; i < t->app_argc && offset >= 0 && offset < 4095; i++) {
+            int added = snprintf(buf + offset, (size_t)(4096 - offset), " %s", term_to_string(t->app_args[i]));
+            if (added < 0) { buf[0] = '\0'; return buf; }
+            offset += added;
         }
-        if (offset < 4095) snprintf(buf + offset, 4096 - offset, ")");
+        if (offset >= 0 && offset < 4095) snprintf(buf + offset, (size_t)(4096 - offset), ")");
         return buf;
     }
     case TERM_PAIR:
@@ -1883,8 +1886,8 @@ static bool dep_conv_vals_internal(ConvCtx *cctx, Value *v1, Value *v2, Value *t
         // Embed vs ground — compare underlying types
         if (v1->kind == VAL_EMBED && v2->kind == VAL_EMBED) {
             if (embedded_adt_type_compatible(v1->embed_type, v2->embed_type)) return true;
-            int k1 = v1->embed_type ? v1->embed_type->kind : -1;
-            int k2 = v2->embed_type ? v2->embed_type->kind : -1;
+            int k1 = v1->embed_type ? (int)v1->embed_type->kind : -1;
+            int k2 = v2->embed_type ? (int)v2->embed_type->kind : -1;
             if ((k1 == TYPE_INT && k2 == TYPE_CHAR) || (k1 == TYPE_CHAR && k2 == TYPE_INT)) return true;
             if ((k1 == TYPE_INT_ARBITRARY && k2 == TYPE_CHAR) || (k1 == TYPE_CHAR && k2 == TYPE_INT_ARBITRARY)) return true;
             /* Allow implicit Int <-> Float coercion in dependent checker */
@@ -3911,6 +3914,23 @@ static char *dep_type_parse_source(const char *type_name) {
     while (*start == ' ' || *start == '\t' || *start == '\n')
         start++;
 
+    /* `IO T` is a surface alias for an effectful computation returning T.
+     * Dependent checking validates the value payload here; the ordinary type
+     * and effect passes retain the canonical arrow separately.  Strip only
+     * the nullary effect wrapper so the body is checked against T rather than
+     * against a phantom type constructor named IO. */
+    if (strncmp(start, "IO", 2) == 0 &&
+        (start[2] == ' ' || start[2] == '\t')) {
+        start += 2;
+        while (*start == ' ' || *start == '\t') start++;
+    } else if (start[0] == '-') {
+        const char *effect_end = strstr(start + 1, "->");
+        if (effect_end && effect_end > start + 1) {
+            start = effect_end + 2;
+            while (*start == ' ' || *start == '\t') start++;
+        }
+    }
+
     const char *end = start + strlen(start);
     while (end > start &&
            (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\n'))
@@ -4146,7 +4166,8 @@ static Term *dep_term_of_ast_internal(DepCtx *ctx, AST *ast) {
         }
         return term_fvar(ast->symbol);
     case AST_LIST:
-        if (ast->list.count == 0) return term_hole();
+        if (ast->list.count == 0)
+            return term_ann(term_hole(), term_embed(type_unit()));
         {
             AST *head = ast->list.items[0];
             // (Π [x : A] -> B)
@@ -4537,6 +4558,12 @@ Term *dep_term_of_type_ast(DepCtx *ctx, AST *ast) {
         }
 
     } else if (ast->type == AST_LIST) {
+        /* `()` is the Unit type in annotations.  The empty list-shaped AST
+         * must not fall through to the generic type-application path, where
+         * it becomes an unconstrained collection (`Coll :: f`). */
+        if (ast->list.count == 0) {
+            return term_embed(type_unit());
+        }
         if (ast->list.count == 2 &&
             ast->list.items[0]->type == AST_SYMBOL &&
             strcmp(ast->list.items[0]->symbol, "*") == 0) {
@@ -5012,7 +5039,8 @@ static bool dep_adt_pattern_matches(const DepAdtType *type, size_t ordinal,
 
 static bool dep_check_finite_coverage(DepCtx *ctx, AST *lambda) {
     AST *pm = lambda->lambda.pattern_match;
-    if (!pm || pm->type != AST_PMATCH) return true;
+    if (!pm || pm->type != AST_PMATCH || pm->pmatch.clause_count == 0)
+        return true;
 
     const FiniteTypeSetEntry **domains = calloc((size_t)lambda->lambda.param_count,
                                                 sizeof(*domains));
@@ -5030,6 +5058,8 @@ static bool dep_check_finite_coverage(DepCtx *ctx, AST *lambda) {
             if (application) *application = '\0';
         }
         domains[i] = lookup_name ? finite_type_set_lookup(lookup_name) : NULL;
+        if (finite_type_set_is_integer_family(domains[i]))
+            domains[i] = NULL;
         adt_domains[i] = domains[i] || !type_name
             ? NULL : dep_adt_type_lookup(ctx, lookup_name);
         free(expanded_type);

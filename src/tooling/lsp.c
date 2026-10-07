@@ -172,13 +172,6 @@ static void sb_init(StrBuf *b)
     b->cap = LSP_INITIAL_BUF;
 }
 
-static void sb_free(StrBuf *b)
-{
-    free(b->data);
-    b->data = NULL;
-    b->len = b->cap = 0;
-}
-
 static void sb_ensure(StrBuf *b, size_t extra)
 {
     if (b->len + extra + 1 > b->cap) {
@@ -191,14 +184,6 @@ static void sb_ensure(StrBuf *b, size_t extra)
 static void sb_append(StrBuf *b, const char *s)
 {
     size_t n = strlen(s);
-    sb_ensure(b, n);
-    memcpy(b->data + b->len, s, n);
-    b->len += n;
-    b->data[b->len] = '\0';
-}
-
-static void sb_appendn(StrBuf *b, const char *s, size_t n)
-{
     sb_ensure(b, n);
     memcpy(b->data + b->len, s, n);
     b->len += n;
@@ -313,38 +298,6 @@ static void sb_json_field_str(StrBuf *b, const char *key, const char *val,
     sb_appendf(b, "%s:%s", k, v);
     free(k); free(v);
 }
-
-static void sb_json_field_bool(StrBuf *b, const char *key, bool val,
-                                bool *first)
-{
-    if (!*first) sb_appendc(b, ',');
-    *first = false;
-    char *k = lsp_json_string(key);
-    sb_appendf(b, "%s:%s", k, val ? "true" : "false");
-    free(k);
-}
-
-static void sb_json_field_int(StrBuf *b, const char *key, int64_t val,
-                               bool *first)
-{
-    if (!*first) sb_appendc(b, ',');
-    *first = false;
-    char *k = lsp_json_string(key);
-    sb_appendf(b, "%s:%" PRId64, k, val);
-    free(k);
-}
-
-static void sb_json_field_raw(StrBuf *b, const char *key, const char *raw,
-                               bool *first)
-{
-    if (!raw) return;
-    if (!*first) sb_appendc(b, ',');
-    *first = false;
-    char *k = lsp_json_string(key);
-    sb_appendf(b, "%s:%s", k, raw);
-    free(k);
-}
-
 
 /// §4  UTF-8 / UTF-16 conversion
 
@@ -998,11 +951,6 @@ LspPosition lsp_document_position(const LspDocument *doc, uint32_t offset)
 static bool is_ident_char(char c)
 {
     return isalnum((unsigned char)c) || c == '_' || c == '\'';
-}
-
-static bool is_ident_start(char c)
-{
-    return isalpha((unsigned char)c) || c == '_';
 }
 
 LspRange lsp_document_word_range(const LspDocument *doc, LspPosition pos)
@@ -2065,26 +2013,6 @@ LspSemanticTokens *lsp_semantic_tokens_delta(LspDocument *doc,
     /* Otherwise, return the full token set. */
     return lsp_semantic_tokens(doc);
 }
-
-/* Helper used by the analysis layer to encode a token into the builder. */
-static void semantic_token_push(uint32_t **data, size_t *count, size_t *cap,
-                                 uint32_t prev_line, uint32_t prev_start,
-                                 LspToken tok)
-{
-    if (*count + 5 > *cap) {
-        *cap  = (*cap) ? (*cap) * 2 : 32;
-        *data = lsp_xrealloc(*data, *cap * sizeof(uint32_t));
-    }
-    (*data)[(*count)++] = tok.line  - prev_line;
-    (*data)[(*count)++] = (tok.line == prev_line)
-                         ? tok.start_char - prev_start
-                         : tok.start_char;
-    (*data)[(*count)++] = tok.length;
-    (*data)[(*count)++] = (uint32_t)tok.type;
-    (*data)[(*count)++] = tok.modifiers;
-}
-/* semantic_token_push will be wired to the analysis pass in analysis.c */
-
 
 /// §20  Inlay hints
 

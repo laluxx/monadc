@@ -40,6 +40,10 @@ import Graphics
    create-triangle-pipeline continue-triangle-vertex create-triangle-fragment
    continue-triangle-fragment fail-triangle-fragment build-ready-triangle-pipeline
    build-triangle-pipeline finish-triangle-pipeline
+   finish-vulkan-program-shaders finish-vulkan-program-frame-after-begin
+   init-window-if-free select-immediate-device-after-query
+   select-immediate-queue-after-query finish-init-immediate-images
+   poll-immediate-window-active? draw-immediate-triangle-ready
    graphics-window-state graphics-instance graphics-surface graphics-physical-device
    graphics-device graphics-queue graphics-swapchain graphics-render-pass
    graphics-command-pool graphics-image-available
@@ -198,15 +202,15 @@ define find-present-queue :: U32 -> U32 -> U32
 
 
 define queue-has-graphics? :: VkQueueFlags -> Bool
-  flags -> (= (flags % (U32 2)) VK_QUEUE_GRAPHICS_BIT)
+  flags -> ((flags & VK_QUEUE_GRAPHICS_BIT) != 0)
 
 
 define inspect-present-queue :: U32 -> U32 -> U32
   count index ->
     def supported (U32 0)
-    def surface-status (vkGetPhysicalDeviceSurfaceSupportKHR graphics-physical-device index graphics-surface &supported)
-    def properties (vulkan-queue-properties index)
-    if (surface-status = VK_SUCCESS) and (supported != (U32 0)) and (queue-has-graphics? properties.queueFlags) then index else find-present-queue count (index + (U32 1))
+    def surface-status (vkGetPhysicalDeviceSurfaceSupportKHR graphics-physical-device (Int index) graphics-surface &supported)
+    def properties (vulkan-queue-properties (Int index))
+    if (surface-status = VK_SUCCESS) and (supported != (U32 0)) and (queue-has-graphics? properties.queueFlags) then index else find-present-queue count (U32 ((Int index) + 1))
 
 
 ;;; Pipeline
@@ -218,9 +222,10 @@ define create-triangle-pipeline :: VkDevice -> VkRenderPass -> VkExtent2D -> Vul
 
 
 define continue-triangle-vertex :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanProgram -> VulkanShader -io-> I32
-  device render-pass extent program vertex-result ->
-    if shader-failed? vertex-result then shader-status-or (I32 -1) vertex-result
-      else create-triangle-fragment device render-pass extent program vertex-result
+  device render-pass extent program [VulkanShaderFailure status] ->
+    status
+  device render-pass extent program [VulkanShaderReady module] ->
+    create-triangle-fragment device render-pass extent program (VulkanShaderReady module)
 
 
 define create-triangle-fragment :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanProgram -> VulkanShader -io-> I32
@@ -230,9 +235,10 @@ define create-triangle-fragment :: VkDevice -> VkRenderPass -> VkExtent2D -> Vul
 
 
 define continue-triangle-fragment :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanShader -> VulkanShader -io-> I32
-  device render-pass extent vertex-result fragment-result ->
-    if shader-failed? fragment-result then fail-triangle-fragment device vertex-result fragment-result
-      else build-ready-triangle-pipeline device render-pass extent vertex-result fragment-result
+  device render-pass extent vertex-result [VulkanShaderFailure status] ->
+    fail-triangle-fragment device vertex-result (VulkanShaderFailure status)
+  device render-pass extent vertex-result [VulkanShaderReady module] ->
+    build-ready-triangle-pipeline device render-pass extent vertex-result (VulkanShaderReady module)
 
 
 define fail-triangle-fragment :: VkDevice -> VulkanShader -> VulkanShader -io-> I32
@@ -302,17 +308,33 @@ define run-vulkan-2d :: VulkanProgram -io-> Int
 define run-vulkan-program-shaders :: VulkanProgram -io-> Int
   program ->
     def loaded (load-shader program.vertex-code program.vertex-word-count program.fragment-code program.fragment-word-count)
-    if loaded != 0 then close-run-result loaded else run-vulkan-program-frame
+    finish-vulkan-program-shaders loaded
+
+
+define finish-vulkan-program-shaders :: Int -io-> Int
+  loaded | loaded != 0 -> close-run-result loaded
+  _ ->
+    def framed run-vulkan-program-frame
+    framed
 
 
 define run-vulkan-program-frame -> Int
   def begun begin-drawing
-  if begun != 0 then close-run-result begun else finish-vulkan-program-frame (draw-triangle)
+  finish-vulkan-program-frame-after-begin begun
+
+
+define finish-vulkan-program-frame-after-begin :: Int -io-> Int
+  begun | begun != 0 -> close-run-result begun
+  _ ->
+    def drawn draw-triangle
+    finish-vulkan-program-frame drawn
 
 
 define finish-vulkan-program-frame :: Int -io-> Int
   status | != 0 -> close-run-result status
-  _ -> close-run-result end-drawing
+  _ ->
+    def ended end-drawing
+    close-run-result ended
 
 
 define close-run-result :: Int -io-> Int
@@ -328,10 +350,14 @@ define init-window :: Int -> Int -> String -io-> Int
   width height _ | <= width 0 -> -1
   width height _ | <= height 0 -> -1
   width height title ->
-    if (graphics-window-state.handle != nil) or graphics-glfw-ready then -1
-      else
-        def initialized glfwInit
-        finish-init-window (start-init-window (Int initialized) width height title)
+    init-window-if-free width height title
+
+
+define init-window-if-free :: Int -> Int -> String -io-> Int
+  width height title | (graphics-window-state.handle != nil) or graphics-glfw-ready -> -1
+  width height title ->
+    def initialized glfwInit
+    finish-init-window (start-init-window (Int initialized) width height title)
 
 
 define start-init-window :: Int -> Int -> Int -> String -io-> Int
@@ -408,16 +434,14 @@ define select-immediate-device :: U32 -> U32 -io-> Int
     set! graphics-physical-device (vulkan-physical-devices index)
     def queue-count (U32 0)
     vkGetPhysicalDeviceQueueFamilyProperties graphics-physical-device &queue-count nil
-    if queue-count > (U32 32) then select-immediate-device count (index + (U32 1))
-      else select-immediate-queue count index queue-count
+    if queue-count > (U32 32) then select-immediate-device count (U32 ((Int index) + 1)) else select-immediate-queue count index queue-count
 
 
 define select-immediate-queue :: U32 -> U32 -> U32 -io-> Int
   device-count device-index queue-count ->
     vkGetPhysicalDeviceQueueFamilyProperties graphics-physical-device &queue-count &vulkan-queue-properties
     def queue-index (find-present-queue queue-count (U32 0))
-    if queue-index = (U32 4294967295) then select-immediate-device device-count (device-index + (U32 1))
-      else begin-selected-immediate-device queue-index
+    if queue-index = (U32 4294967295) then select-immediate-device device-count (U32 ((Int device-index) + 1)) else begin-selected-immediate-device queue-index
 
 
 define begin-selected-immediate-device :: U32 -io-> Int
@@ -520,8 +544,8 @@ define create-immediate-swapchain :: VkSurfaceCapabilitiesKHR -> U32 -> U32 -io-
 
 define prefer-immediate-surface-format :: VkSurfaceCapabilitiesKHR -> U32 -> U32 -io-> Int
   capabilities index count ->
-    def candidate (vulkan-surface-formats index)
-    if (candidate.format = VK_FORMAT_B8G8R8A8_SRGB) and (candidate.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) then select-immediate-surface-format capabilities candidate else create-immediate-swapchain capabilities (index + (U32 1)) count
+    def candidate (vulkan-surface-formats (Int index))
+    if (candidate.format = VK_FORMAT_B8G8R8A8_SRGB) and (candidate.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) then select-immediate-surface-format capabilities candidate else create-immediate-swapchain capabilities (U32 ((Int index) + 1)) count
 
 
 define select-immediate-surface-format :: VkSurfaceCapabilitiesKHR -> VkSurfaceFormatKHR -io-> Int
@@ -551,9 +575,13 @@ define immediate-swapchain-image-count :: VkSurfaceCapabilitiesKHR -> U32
 
 define init-immediate-images -> Int
   def query-status (vkGetSwapchainImagesKHR graphics-device graphics-swapchain &graphics-image-count nil)
-  if query-status != VK_SUCCESS then (Int query-status)
-    else if (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) then -1
-      else create-immediate-image-views
+  finish-init-immediate-images query-status
+
+
+define finish-init-immediate-images :: I32 -io-> Int
+  query-status | query-status != VK_SUCCESS -> (Int query-status)
+  _ | (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) -> -1
+  _ -> create-immediate-image-views
 
 
 define create-immediate-image-views -> Int
@@ -565,15 +593,15 @@ define create-immediate-image-view-at :: U32 -io-> Int
   index | index >= graphics-image-count -> init-immediate-render-pass
   index ->
     def range (VkImageSubresourceRange VK_IMAGE_ASPECT_COLOR_BIT 0 1 0 1)
-    def information (VkImageViewCreateInfo VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO nil 0 (vulkan-swap-images index) VK_IMAGE_VIEW_TYPE_2D graphics-surface-format.format (VkComponentMapping) range)
-    def status (vkCreateImageView graphics-device &information nil &(vulkan-swap-views index))
+    def information (VkImageViewCreateInfo VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO nil 0 (vulkan-swap-images (Int index)) VK_IMAGE_VIEW_TYPE_2D graphics-surface-format.format (VkComponentMapping) range)
+    def status (vkCreateImageView graphics-device &information nil &(vulkan-swap-views (Int index)))
     if status != VK_SUCCESS then (Int status) else finish-created-immediate-image-view index
 
 
 define finish-created-immediate-image-view :: U32 -io-> Int
   index ->
-    set! graphics-image-view-count (index + (U32 1))
-    create-immediate-image-view-at (index + (U32 1))
+    set! graphics-image-view-count (U32 ((Int index) + 1))
+    create-immediate-image-view-at (U32 ((Int index) + 1))
 
 
 define init-immediate-render-pass -> Int
@@ -597,16 +625,16 @@ define init-immediate-framebuffers -> Int
 define create-immediate-framebuffer-at :: U32 -io-> Int
   index | index >= graphics-image-count -> init-immediate-commands
   index ->
-    def view (vulkan-swap-views index)
+    def view (vulkan-swap-views (Int index))
     def information (VkFramebufferCreateInfo VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO nil 0 graphics-render-pass 1 &view graphics-extent.width graphics-extent.height 1)
-    def status (vkCreateFramebuffer graphics-device &information nil &(vulkan-framebuffers index))
+    def status (vkCreateFramebuffer graphics-device &information nil &(vulkan-framebuffers (Int index)))
     if status != VK_SUCCESS then (Int status) else finish-created-immediate-framebuffer index
 
 
 define finish-created-immediate-framebuffer :: U32 -io-> Int
   index ->
-    set! graphics-framebuffer-count (index + (U32 1))
-    create-immediate-framebuffer-at (index + (U32 1))
+    set! graphics-framebuffer-count (U32 ((Int index) + 1))
+    create-immediate-framebuffer-at (U32 ((Int index) + 1))
 
 
 define init-immediate-commands -> Int
@@ -641,14 +669,14 @@ define create-render-finished-at :: U32 -io-> Int
   index | index >= graphics-image-count -> create-immediate-fence
   index ->
     def information (VkSemaphoreCreateInfo VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO nil 0)
-    def status (vkCreateSemaphore graphics-device &information nil &(vulkan-render-finished index))
+    def status (vkCreateSemaphore graphics-device &information nil &(vulkan-render-finished (Int index)))
     if status != VK_SUCCESS then (Int status) else finish-created-render-finished index
 
 
 define finish-created-render-finished :: U32 -io-> Int
   index ->
-    set! graphics-render-finished-count (index + (U32 1))
-    create-render-finished-at (index + (U32 1))
+    set! graphics-render-finished-count (U32 ((Int index) + 1))
+    create-render-finished-at (U32 ((Int index) + 1))
 
 
 define create-immediate-fence -> Int
@@ -665,11 +693,12 @@ define finish-created-immediate-fence -> Int
 
 define load-shader :: *U32 -> Int -> *U32 -> Int -io-> Int
   :doc "Load one non-empty embedded SPIR-V vertex/fragment shader pair for the current render target."
-  _ vertex-count _ _ | <= vertex-count 0 -> -1
-  _ _ _ fragment-count | <= fragment-count 0 -> -1
+  vertex-code vertex-count fragment-code fragment-count | <= vertex-count 0 -> -1
+  vertex-code vertex-count fragment-code fragment-count | <= fragment-count 0 -> -1
+  vertex-code vertex-count fragment-code fragment-count | (not graphics-ready) or graphics-pipeline-ready -> -1
   vertex-code vertex-count fragment-code fragment-count ->
-    if (not graphics-ready) or graphics-pipeline-ready then -1
-      else finish-load-shader (build-immediate-triangle vertex-code vertex-count fragment-code fragment-count)
+    def built (build-immediate-triangle vertex-code vertex-count fragment-code fragment-count)
+    finish-load-shader built
 
 
 define finish-load-shader :: Int -io-> Int
@@ -691,10 +720,12 @@ define window-should-close? -> Bool
 
 
 define poll-immediate-window? -> Bool
-  if graphics-window-state.handle = nil then True
-    else
-      glfwWaitEventsTimeout 0.0
-      (!= (glfwWindowShouldClose graphics-window-state.handle) 0)
+  if graphics-window-state.handle = nil then True else poll-immediate-window-active?
+
+
+define poll-immediate-window-active? -> Bool
+  glfwWaitEventsTimeout 0.0
+  (!= (glfwWindowShouldClose graphics-window-state.handle) 0)
 
 
 define begin-drawing -> Int
@@ -717,7 +748,7 @@ define acquire-immediate-frame -> Int
 
 
 define record-immediate-frame -> Int
-  set! graphics-current-command (vulkan-command-buffers graphics-image-index)
+  set! graphics-current-command (vulkan-command-buffers (Int graphics-image-index))
   def reset-status (vkResetCommandBuffer graphics-current-command 0)
   if reset-status != VK_SUCCESS then (Int reset-status) else begin-immediate-command
 
@@ -730,7 +761,7 @@ define begin-immediate-command -> Int
 
 define begin-immediate-render-pass -> Int
   def area (VkRect2D (VkOffset2D 0 0) graphics-extent)
-  def pass-information (VkRenderPassBeginInfo VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO nil graphics-render-pass (vulkan-framebuffers graphics-image-index) area 1 &vulkan-clear-color)
+  def pass-information (VkRenderPassBeginInfo VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO nil graphics-render-pass (vulkan-framebuffers (Int graphics-image-index)) area 1 &vulkan-clear-color)
   vkCmdBeginRenderPass graphics-current-command &pass-information VK_SUBPASS_CONTENTS_INLINE
   0
 
@@ -741,11 +772,13 @@ define draw-triangle -> Int
 
 
 define draw-immediate-triangle -> Int
-  if not graphics-pipeline-ready then -1
-    else
-      vkCmdBindPipeline graphics-current-command VK_PIPELINE_BIND_POINT_GRAPHICS vulkan-pipeline
-      vkCmdDraw graphics-current-command 3 1 0 0
-      0
+  if not graphics-pipeline-ready then -1 else draw-immediate-triangle-ready
+
+
+define draw-immediate-triangle-ready -> Int
+  vkCmdBindPipeline graphics-current-command VK_PIPELINE_BIND_POINT_GRAPHICS vulkan-pipeline
+  vkCmdDraw graphics-current-command 3 1 0 0
+  0
 
 
 define end-drawing -> Int
@@ -766,14 +799,14 @@ define reset-immediate-submit-fence -> Int
 
 define submit-immediate-frame -> Int
   def wait-stage (U32 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-  def render-finished (vulkan-render-finished graphics-image-index)
+  def render-finished (vulkan-render-finished (Int graphics-image-index))
   def submit (VkSubmitInfo VK_STRUCTURE_TYPE_SUBMIT_INFO nil 1 &graphics-image-available &wait-stage 1 &graphics-current-command 1 &render-finished)
   def submit-status (vkQueueSubmit graphics-queue 1 &submit graphics-in-flight)
   if submit-status != VK_SUCCESS then (Int submit-status) else present-immediate-frame
 
 
 define present-immediate-frame -> Int
-  def render-finished (vulkan-render-finished graphics-image-index)
+  def render-finished (vulkan-render-finished (Int graphics-image-index))
   def present (VkPresentInfoKHR VK_STRUCTURE_TYPE_PRESENT_INFO_KHR nil 1 &render-finished 1 &graphics-swapchain &graphics-image-index nil)
   Int (vkQueuePresentKHR graphics-queue &present)
 
@@ -842,7 +875,7 @@ define destroy-render-finished-prefix :: U32 -io-> Int
   0 -> 0
   count ->
     def index (count - (U32 1))
-    vkDestroySemaphore graphics-device (vulkan-render-finished index) nil
+    vkDestroySemaphore graphics-device (vulkan-render-finished (Int index)) nil
     destroy-render-finished-prefix index
 
 
@@ -864,7 +897,7 @@ define destroy-framebuffer-prefix :: U32 -io-> Int
   0 -> 0
   count ->
     def index (count - (U32 1))
-    vkDestroyFramebuffer graphics-device (vulkan-framebuffers index) nil
+    vkDestroyFramebuffer graphics-device (vulkan-framebuffers (Int index)) nil
     destroy-framebuffer-prefix index
 
 
@@ -872,7 +905,7 @@ define destroy-image-view-prefix :: U32 -io-> Int
   0 -> 0
   count ->
     def index (count - (U32 1))
-    vkDestroyImageView graphics-device (vulkan-swap-views index) nil
+    vkDestroyImageView graphics-device (vulkan-swap-views (Int index)) nil
     destroy-image-view-prefix index
 
 

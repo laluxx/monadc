@@ -6,14 +6,14 @@ import shutil
 import subprocess
 
 
-from src.testing.monad_binary import resolve_monad_binary
+from src.testing.monad_binary import find_test_asset, resolve_monad_binary
 ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_initialized_foreign_layout_buffer_is_inline_and_indexable(tmp_path: Path) -> None:
     executable = tmp_path / "foreign-layout-buffer"
     source = tmp_path / "foreign-layout-buffer.mon"
-    shutil.copy(ROOT / "tests" / "wisp_foreign_layout_buffer.mon", source)
+    shutil.copy(find_test_asset("wisp_foreign_layout_buffer.mon"), source)
     environment = os.environ.copy()
     environment["HOME"] = str(tmp_path / "home")
     (tmp_path / "home").mkdir()

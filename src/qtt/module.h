@@ -60,6 +60,14 @@ QttModuleError qtt_module_declare(
 QttModuleError qtt_module_declare_external(
     QttModule *module, const char *name,
     const QttFunctionSignature *contract);
+/*
+ * Intern canonical contracts for the strict scalar primitives called inside
+ * a freshly declared body.  The core's borrowed source AST must still be
+ * alive; retained cores from earlier definition generations must not be
+ * re-walked because their borrowed global names may already be freed.
+ */
+void qtt_module_declare_scalar_primitive_contracts(
+    QttModule *module, const QttCoreNode *core);
 QttTransferFixedPoint qtt_module_solve_transfers(QttModule *module);
 QttEffectFixedPoint qtt_module_solve_effects(QttModule *module);
 QttModuleVerification qtt_module_verify(QttModule *module);

@@ -91,8 +91,8 @@ define sys-dup2 :: Int -> Int -foreign-> Int
         syscall ret
 
 
-;; On success, pack Linux's adjacent 32-bit descriptors into the returned Int.
-;; The -1 sentinel remains untouched if the kernel cannot create the pipe.
+| On success, pack Linux's adjacent 32-bit descriptors into the returned Int.
+| The -1 sentinel remains untouched if the kernel cannot create the pipe.
 define sys-pipe :: Int -foreign-> Int
   ignored ->
     asm mov -1   %rcx

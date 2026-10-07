@@ -14,7 +14,7 @@ class EmbeddingCodegenConvergenceTest(unittest.TestCase):
             executable = pathlib.Path(directory) / "host"
             subprocess.run(
                 [
-                    "cc", "-std=c99", "-I", str(ROOT / "embed/include"),
+                    "cc", "-std=c99", "-I", str(ROOT / "src/embed/include"),
                     str(FIXTURE / "host.c"), "-L", str(ROOT),
                     "-Wl,-rpath," + str(ROOT), "-lmonad-compiler", "-lmonad-embed",
                     "-o", str(executable),
@@ -23,9 +23,11 @@ class EmbeddingCodegenConvergenceTest(unittest.TestCase):
                 cwd=ROOT,
             )
             completed = subprocess.run(
-                [str(executable)], check=True, text=True, capture_output=True,
+                [str(executable)], text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 env={**os.environ, "LD_LIBRARY_PATH": str(ROOT)},
             )
+            self.assertEqual(completed.returncode, 0, completed.stdout)
             self.assertEqual(completed.stdout, (FIXTURE / "stdout").read_text())
 
 

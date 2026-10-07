@@ -1,0 +1,207 @@
+;;; FractalTree.mon --- one function, two calls, eleven deep: a tree that sways
+
+:author   "ZCode"
+:version  0.1.0
+:keywords raylib fractal tree recursion wind cherry-blossom
+
+;;; Commentary:
+
+ A binary tree drawn by recursion alone.  There is no tree data structure
+ anywhere in this file: `branch` is ONE function that draws one segment and
+ then calls itself twice, and the tree is what the call stack looks like
+ after eleven rounds of that.
+
+                      * . *       <- depth >= 9: a translucent bloom
+                       \|/
+                   *    |    *
+                    \   |   /
+                 \   \  |  /   /
+                  `   \ | /   '
+                       \|/
+                        |
+                        |                 <- depth 0: the trunk
+              __________+__________
+
+     branch x y angle len depth
+       draws (x, y) -> (x + len cos angle, y - len sin angle)
+       recurses left and right at angle +/- spread, len * 0.72
+
+ One definition, two calls, eleven deep: 1 + 2 + 4 + ... + 2048 = 4095
+ segments, every one of them the same three lines of code.  The colour
+ lerps from trunk brown to spring green and the width from 3.0 px to 0.5
+ as depth climbs; a branch of width w paints as w parallel one-pixel
+ DrawLine strokes (DrawLineEx would be the one-call way to do it, but its
+ Vector2-by-value FFI binding misbinds today -- see the note below).
+
+ WIND: the sway added to each branch's angle is
+
+     sin(wind + depth * 0.7 + x * 0.01)  *  0.06 * (11 - depth) / 11
+
+ Three terms doing three jobs.  `wind` is global time: the whole tree
+ breathes on one clock.  `depth * 0.7` de-synchronises the levels, so the
+ tree ripples instead of rocking rigidly.  `x * 0.01` lets position join
+ in, so the crown never repeats itself exactly.  The multiplier is largest
+ at the trunk -- whose angle every higher branch inherits -- and tapers to
+ zero at the tips, so a nudge at the roots sways the whole crown.
+
+ The wind itself is one Float global: it drifts forward on its own, and
+ while the left button is held it follows the mouse instead, so you can
+ lean the tree around and let go.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+include <raylib.h>
+include <math.h>
+
+;;; World
+
+define window-size :: Int 900
+define max-depth   :: Int 11
+define spread      :: (Float 0.42)
+define shrink      :: (Float 0.72)
+define trunk-len   :: (Float 160.0)
+define base-x      :: (Float 450.0)
+define base-y      :: (Float 880.0)
+define up          :: (Float 1.5708)
+
+;;; The one scalar of state in the whole program
+
+define wind :: (Float 0.0)
+
+define background :: (Color 14 14 20 255)
+define hud-color  :: (Color 150 160 178 255)
+
+;;; Bark: brown at the trunk, spring green at the tips
+
+define mix :: Int -> Int -> Int -> Int
+  from to depth -> from + (((to - from) * depth) / max-depth)
+
+define bark-of :: Int -> Color
+  depth -> (Color (mix 110 40 depth) (mix 70 255 depth) (mix 40 127 depth) 255)
+
+define width-of :: Int -> Float
+  depth -> 3.0 - ((Float depth) * (2.5 / 11.0))
+
+;;; Blossoms: small translucent circles, hue swung by the branch angle
+
+define leaf :: Float -> Float -> Float -> Int -io-> Int
+  _ _ _ depth | depth < 9 -> 0
+  lx ly ang _ ->
+    DrawCircle (Int lx) (Int ly) 4.5 (Fade (ColorFromHSV (330.0 + ((sin ang) * 25.0)) 0.45 1.0) 0.8)
+    0
+
+;;; Painting a segment
+;;;
+| FFI note: DrawLineEx takes a Vector2 struct BY VALUE and misbinds
+| against the current generated bindings -- probed against a window it
+| paints nothing (DrawCircleV misbinds too; DrawLine/DrawCircle are
+| fine).  So a branch of width w is painted as w parallel one-pixel
+| DrawLine strokes, one pixel apart.
+
+define stroke-width :: Int -> Int
+  w | < 1 -> 1
+  w -> w
+
+define stroke :: Int -> Int -> Int -> Int -> Int -> Color -io-> Int
+  k _ _ _ _ _ | k <= 0 -> 0
+  k x y nx ny tint ->
+    DrawLine x y nx ny tint
+    stroke (k - 1) (x + 1) y (nx + 1) ny tint
+
+;;; The tree
+;;
+| PITFALLS (this compiler, found by probe): (1) a user call whose argument
+| list spans MULTIPLE LINES mis-executes -- with multi-line arguments the
+| recursive calls below died at the trunk, and the same call on one line
+| works; keep recursive calls on a single line.  (2) `def` locals inside a
+| RECURSIVE -io-> function behave as static slots, not stack slots -- after
+| the first child call returns they hold its deepest frame's values, so
+| feeding the second child from them collapses the tree into one chain.
+| Hence the asymmetry below: the right child is fed from the frame's own
+| def locals (still valid before any recursion), while the left child is
+| re-derived inline from parameters, globals, and the FFI sin/cos alone.
+
+define branch :: Float -> Float -> Float -> Float -> Int -io-> Int
+  x y angle len depth | depth > max-depth -> 0
+  x y angle len depth ->
+    def ang (angle + ((sin (wind + ((Float depth) * 0.7) + (x * 0.01))) * 0.06 * ((Float (max-depth - depth)) / (Float max-depth))))
+    def nx (x + ((cos ang) * len))
+    def ny (y - ((sin ang) * len))
+    stroke (stroke-width (Int (width-of depth))) (Int x) (Int y) (Int nx) (Int ny) (bark-of depth)
+    leaf nx ny ang depth
+    branch nx ny (ang + spread) (len * shrink) (depth + 1)
+    branch (x + ((cos (angle + ((sin (wind + ((Float depth) * 0.7) + (x * 0.01))) * 0.06 * ((Float (max-depth - depth)) / (Float max-depth))))) * len)) (y - ((sin (angle + ((sin (wind + ((Float depth) * 0.7) + (x * 0.01))) * 0.06 * ((Float (max-depth - depth)) / (Float max-depth))))) * len)) ((angle + ((sin (wind + ((Float depth) * 0.7) + (x * 0.01))) * 0.06 * ((Float (max-depth - depth)) / (Float max-depth)))) - spread) (len * shrink) (depth + 1)
+    0
+
+;;; Wind input: follow the mouse while held, else drift on its own
+
+define read-wind :: IO ()
+  | IsMouseButtonDown MOUSE_BUTTON_LEFT -> wind <- ((Float (GetMouseX)) - base-x) / 3000.0
+  | otherwise -> wind <- wind + 0.03
+
+;;; HUD helpers (no `show`: strings are built with int->text only)
+
+define abs-i :: Int -> Int
+  n | < 0 -> 0 - n
+  n -> n
+
+define sign-of :: Int -> String
+  n | < 0 -> "-"
+  _ -> "+"
+
+define two-digit :: Int -> String
+  n | < 10 -> "0" ++ (int->text n)
+  n -> (int->text n)
+
+define wind-text :: Float -> String
+  w ->
+    def hundredths (Int (w * 100.0))
+    (sign-of hundredths) ++ (int->text (abs-i hundredths)) ++ "/100"
+
+define draw-hud :: IO ()
+  DrawText ("depth " ++ (int->text max-depth) ++ "   wind " ++ (wind-text wind)) 16 12 16 hud-color
+  DrawText "hold left mouse to steer the wind, else it drifts" 16 32 16 hud-color
+
+;;; Run
+
+InitWindow window-size window-size "MONAD // grove"
+SetTargetFPS 60
+
+until (WindowShouldClose)
+  read-wind
+  BeginDrawing
+    ClearBackground background
+    branch base-x base-y up trunk-len 0
+    draw-hud
+  EndDrawing
+
+CloseWindow()
+
+;;; Tests
+
+tests
+  :bark:
+  assert-eq (mix 110 40 0) 110 "bark lerp starts at trunk brown"
+  assert-eq (mix 110 40 11) 40 "bark lerp ends at tip green"
+  assert-eq (mix 70 255 11) 255 "green channel saturates at the tips"
+  assert-eq (mix 40 127 11) 127 "blue channel ends at spring green"
+  :bark:
+
+  :hud:
+  assert-eq (two-digit 7) "07" "hud fraction pads to two digits"
+  assert-eq (two-digit 42) "42" "hud fraction passes wide values through"
+  assert-eq (abs-i (0 - 9)) 9 "hud magnitude strips the sign"
+  assert-eq (sign-of (0 - 5)) "-" "hud sign reports negative wind"
+  assert-eq (sign-of 5) "+" "hud sign reports positive wind"
+  :hud:
+
+  :width:
+  assert-eq ((width-of 0) = 3.0) True "trunk is 3 px wide"
+  assert-eq ((width-of 11) < 1.0) True "twigs are thinner than 1 px"
+  assert-eq (stroke-width 0) 1 "strokes clamp at one pixel"
+  assert-eq (stroke-width 3) 3 "strokes pass real widths through"
+  :width:

@@ -15,6 +15,11 @@ static void load(monad_t *monad, const char *name, const char *source) {
     monad_error_t error = {0};
     monad_source_result_t *result = NULL;
     assert(monad_load_string(monad, name, source, &result, &error) == MONAD_OK);
+    if (!monad_source_result_is_valid(result))
+        for (size_t i = 0; i < monad_source_result_diagnostic_count(result); i++)
+            fprintf(stderr, "%s: %s\n",
+                    monad_source_result_diagnostic_code(result, i),
+                    monad_source_result_diagnostic_message(result, i));
     assert(monad_source_result_is_valid(result));
     assert(monad_source_result_is_published(result));
     monad_source_result_destroy(result);
@@ -33,7 +38,7 @@ int main(void) {
     monad_read_t *old = NULL, *current = NULL;
     monad_error_t error = {0};
     assert(monad_open(&monad, &error) == MONAD_OK);
-    load(monad, "memory://one.mon",
+    load(monad, "memory://generation.mon",
          "define left :: Int -> Int\n  value -> value + 1\n"
          "define right :: Int -> Int\n  value -> value + 10\n");
     assert(monad_read_begin(monad, &old, &error) == MONAD_OK);
@@ -41,7 +46,7 @@ int main(void) {
     monad_i64_function_t old_left = find(old, "left");
     monad_i64_function_t old_right = find(old, "right");
 
-    load(monad, "memory://two.mon",
+    load(monad, "memory://generation.mon",
          "define left :: Int -> Int\n  value -> value + 100\n"
          "define right :: Int -> Int\n  value -> value + 1000\n");
     assert(old_left(1) == 2 && old_right(1) == 11);

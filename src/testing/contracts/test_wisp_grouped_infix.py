@@ -93,6 +93,43 @@ define render :: String -> String
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('(append "(" (append value ")"))', result.stdout)
 
+    def test_postfix_increment_and_decrement_mutate_through_ord_methods(self):
+        source = """\
+module Main
+
+i = 4
+if True
+  i++
+if (i = 5) i++
+i--
+i--
+show i
+"""
+        traced = self.compile_source(source)
+        self.assertEqual(traced.returncode, 0, traced.stderr)
+        self.assertIn("(set! i (inc i))", traced.stdout)
+        self.assertIn("(set! i (dec i))", traced.stdout)
+
+        built, ran = self.compile_and_run_source(source)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertIsNotNone(ran)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.strip(), "4")
+
+    def test_double_ampersand_is_the_core_and_alias(self):
+        source = """\
+module Main
+
+value = True && True
+show value
+show (and True True)
+"""
+        built, ran = self.compile_and_run_source(source)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertIsNotNone(ran)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.strip().splitlines(), ["True", "True"])
+
     def test_indented_value_define_accepts_an_indexed_type_application(self):
         result = self.compile_source("""\
 import Data.Vec
@@ -173,6 +210,21 @@ instance Choose Int
 """)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("(class Choose a where", result.stdout)
+
+    def test_clause_body_expands_word_boolean_infix(self):
+        built, ran = self.compile_and_run_source("""\
+module Main
+define positive? :: Int -> Bool
+  value -> value > 0
+define outside? :: Bool -> Bool
+  True -> (positive? 0) or (positive? 1)
+  False -> False
+show (outside? True)
+""")
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertIsNotNone(ran)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.strip(), "True")
 
 
 if __name__ == "__main__":

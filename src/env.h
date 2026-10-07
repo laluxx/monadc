@@ -51,6 +51,7 @@ typedef struct EnvEntry {
     int param_count;
     int lifted_count;  // number of hidden captured params (lambda lifting)
     bool is_closure_abi;
+    void *closure_env; // host context passed to closure-ABI imports
     bool is_ffi;
     Type *return_type;
 
@@ -126,7 +127,7 @@ EnvEntry *env_lookup_adt_ctor(Env *table, const char *name);
 bool env_is_local(Env *table, const char *name);
 
 
-void env_init_infer(Env *root);
+bool env_init_infer(Env *root);
 struct InferEnv *env_get_infer(Env *env);
 bool env_check_judgment(Env *env, struct AST *ast,
                         char *error, size_t error_size);

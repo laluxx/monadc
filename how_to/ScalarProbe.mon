@@ -1,0 +1,2 @@
+define x :: (Int 24)
+show x

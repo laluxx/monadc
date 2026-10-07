@@ -167,6 +167,22 @@ logs or environments that require a plain-ASCII stream.
 that tree is a `.mon` fixture. Expectations live in fixture metadata rather than
 parallel `.stdout`, `.json`, or ad-hoc Python sidecars.
 
+### Layout and machine-code branch coverage
+
+`tests/README.org` is the canonical map of the authored-test taxonomy
+(`codegen/branches` atom dirs, `reader/*` corpora, per-family directories,
+tiers, and the `tests/inbox/` staging protocol for unregistered fixtures).
+
+Machine-code branch coverage of the compiler itself lives in
+`tests/machine-code-branch-coverage/` (gcov branch-arc + MC/DC-style
+condition coverage, an objdump conditional-branch census with redacted
+review snapshots, a generated-code census, and optional perf PT/LBR/IBS
+hardware tracing):
+
+```sh
+./make test-mcode-branch-coverage
+```
+
 The canonical language runner lives under `src/testing/runner.py`. The core
 module runner lives under `src/testing/core_runner.py`. Host-level contracts for
 embedding ABIs, portability, CMake, PTYs, packaging, and similar concerns live
@@ -303,41 +319,72 @@ Sanitizer workflows are first-class:
 ./make ubsan
 ```
 
-## Source Archives
+## LLM Handoff Archives
 
-The default archive is intentionally small and source-complete:
+`./make tar` is the canonical round-trip development handoff, not a release tarball:
 
 ```sh
 ./make tar
 ```
 
-It contains the material needed to build and verify the language:
+The default archive contains the complete authored working tree (tracked files plus
+unignored new files), including compiler/runtime sources, `core/`, tests, docs,
+examples, design/research context, tooling, hooks, CI configuration, and any new
+top-level source areas added later. It also bundles `build/vendor/`, the relocatable
+dependency/toolchain closure needed to compile the compiler from the archive. `.git`,
+caches, ordinary build products, and other generated state are excluded.
 
-- `src/`
-- `core/`
-- `.mon` tests
-- `how_to/` and `examples/`
-- `CMakeLists.txt` and `./make`
-- managed Git hooks and package metadata
+Every handoff carries two independent integrity layers:
 
-It does **not** copy `.git`, build products, caches, vendored toolchains,
-prebuilt binaries, screenshots, fonts, or research PDFs.
+- `HANDOFF_MANIFEST.json` records cryptographic base/current workspace snapshots and
+  the exact base→returned delta used for safe patching.
+- `SOURCE_MANIFEST.json` hashes the complete packaged archive, including the vendor
+  closure.
 
-Additional payloads are explicit:
+The generated handoff contains `.agents/skills/monad-handoff/SKILL.md`, the canonical
+reasoning-agent procedure. On intake the agent runs `./make doctor`, `./make all`, and
+`build/bin/monad eval '1 + 1'`; the bundled vendor toolchain activates automatically.
+
+Normal LLM returns are compact verified patches rather than replacement archives:
 
 ```sh
-./make tar --with-binaries
-./make tar --with-vendor
-./make tar --with-context
+./make patch-create
 ```
 
-`--with-context` adds the design/research payload (`context/`, `glyph/`, and
-`etc/`). `--with-vendor` adds the relocatable dependency/toolchain bundle.
-`--with-binaries` adds the portable runtime folder.
+If files from the original handoff were intentionally deleted, patch creation fails
+closed until that intent is explicit:
 
-Every archive contains `SOURCE_MANIFEST.json` and `AGENT_BUILD.md`, and packaging fails
-closed if the canonical source surface is incomplete or if `tests/` contains
-anything other than authored `.mon` files.
+```sh
+./make patch-create --allow-delete
+```
+
+Apply the returned patch to the checkout that created the original handoff with:
+
+```sh
+./make patch path/to/change.mpatch --dry-run
+./make patch path/to/change.mpatch
+```
+
+Patching is three-way and fail-closed. Only base→returned operations are applied. A
+touched local path must still match the exported base (or already match the returned
+version), unrelated local edits are preserved, patch payloads and the reconstructed
+post-image snapshot are hash-verified, and a conflict aborts before source mutation.
+Successful application writes a rollback backup under `build/patch-backups/` and a new
+handoff receipt under `build/handoff/`. Full returned handoff tars remain accepted as a
+legacy compatibility path.
+
+Optional archive modes are deliberately narrow:
+
+```sh
+./make tar --with-binaries   # also bundle the portable built compiler
+./make tar --thin            # omit build/vendor; not self-contained
+```
+
+`--with-vendor` and `--with-context` remain accepted as compatibility spellings;
+vendor and authored context are part of the default full handoff now. Before emitting a
+default full handoff, `./make tar` stages the exact package and proves `doctor`, a clean
+compiler build, and execution of the freshly built compiler. `--no-verify` exists only
+as a diagnostic escape hatch.
 
 ## Running Programs
 
@@ -407,5 +454,6 @@ Monad currently explores:
 - REPL/JIT workflows;
 - compiler-checked test blocks and first-class verification metadata.
 
-For the full design corpus, start at `context/info/index.org` in the repository
-or build an archive with `./make tar --with-context`.
+For the full design corpus, start at `context/info/index.org`; it is included in the default
+`./make tar` LLM handoff together with the rest of the authored workspace.
+

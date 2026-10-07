@@ -880,7 +880,8 @@ reconstruct both from the provider's verified =.mqti= artifact.
 ** Certified binary callable imports
 
 The compiler can now load the callable fragment of a module from
-=Module.module.o + Module.module.mqti= when =Module.mon= is unavailable. The
+=Module.module.mo= when =Module.mon= is unavailable.  The linkable container
+embeds its certified QTT interface as =.monad.mqti=. The
 interface must parse successfully, name the requested module, and carry the
 exact fingerprint of the object bytes. Only entries with complete portable
 ABI/ownership signatures become externals; their HM-v2 and callable-contract-v2

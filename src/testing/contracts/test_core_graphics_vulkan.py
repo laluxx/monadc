@@ -5,9 +5,9 @@ import os
 import subprocess
 
 
-from src.testing.monad_binary import resolve_monad_binary
+from src.testing.monad_binary import find_test_asset, resolve_monad_binary
 ROOT = Path(__file__).resolve().parents[3]
-FIXTURE = ROOT / "tests" / "core_graphics_vulkan.mon"
+FIXTURE = find_test_asset("core_graphics_vulkan.mon")
 
 
 def test_core_vulkan_module_imports_and_runs(tmp_path: Path) -> None:

@@ -1,0 +1,22 @@
+:TEST-ID tests.codegen.logical.short-circuit-effects
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY 04-operator-dispatch
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Logical guards evaluate operands once in order and skip later effects after the result is decided.
+:TEST-ATOM atom.codegen.logical.short-circuit-effects
+:TEST-QUALITY branch-regression
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 RmFsc2UKMgpUcnVlCjIK
+:TEST-MENU-PATH codegen/branches/operators/boolean-logic/atom.codegen.logical.short-circuit-effects
+:TEST-ATOM-LEAF atom.codegen.logical.short-circuit-effects
+(module Main)
+(define effects 0)
+(define (bump [value : Bool] -> Bool)
+  (set! effects (+ effects 1))
+  value)
+(show (and (bump True) (bump False) (bump True)))
+(show effects)
+(set! effects 0)
+(show (or (bump False) (bump True) (bump False)))
+(show effects)

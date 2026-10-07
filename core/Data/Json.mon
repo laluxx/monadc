@@ -3,12 +3,14 @@
 :author   Laluxx
 :version  0.4.0
 :keywords json rfc8259 parser serialization data interchange
-:reference-rfc8259 "https://www.rfc-editor.org/rfc/rfc8259.html"
-:reference-ijson "https://www.rfc-editor.org/rfc/rfc7493.html"
-:reference-jcs "https://www.rfc-editor.org/rfc/rfc8785.html"
-:reference-simdjson "https://arxiv.org/abs/1902.08318"
-:reference-utf8 "https://www.rfc-editor.org/rfc/rfc3629.html"
-:reference-unicode-well-formed "https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/"
+
+:reference-rfc8259             www.rfc-editor.org/rfc/rfc8259.html
+:reference-ijson               https://www.rfc-editor.org/rfc/rfc7493.html
+:reference-jcs                 https://www.rfc-editor.org/rfc/rfc8785.html
+:reference-simdjson            https://arxiv.org/abs/1902.08318
+:reference-utf8                https://www.rfc-editor.org/rfc/rfc3629.html
+:reference-unicode-well-formed https://www.unicode.org/versions/Unicode17.0.0/core-spec/chapter-3/
+
 :parser-architecture "Text.Parser consumption algebra with a future incremental continuation boundary"
 
 ;;; Commentary:
@@ -295,11 +297,11 @@ define decode-json-integer :: Int -> [Int] -> ParseResult -> ParseReply Json
 
 define json-decimal-lexeme? :: String -> Bool
   [] -> False
-  [character|rest]
-    | character = 0x2e -> True
-    | character = 0x65 -> True
-    | character = 0x45 -> True
-    | otherwise        -> json-decimal-lexeme? rest
+  [c|rest]
+    | c = 0x2e -> True
+    | c = 0x65 -> True
+    | c = 0x45 -> True
+    | otherwise -> json-decimal-lexeme? rest
 
 
 define decode-json-number-value :: Int -> [Int] -> String -> Int -> Bool -> ParseReply Json
@@ -336,9 +338,9 @@ define decode-json-string :: Int -> [Int] -> ParseReply Json
 define decode-json-string-loop :: String -> Int -> [Int] -> ParseReply Json
   text offset [] -> json-string-rejected 40 offset
   text offset [byte|rest]
-    | = byte 0x22 -> Parsed (JsonString text) (offset + 1) True
-    | byte < 0x20 -> json-string-rejected 41 offset
-    | = byte 0x5c -> decode-json-string-escape text (offset + 1) rest
+    | byte =  0x22 -> Parsed (JsonString text) (offset + 1) True
+    | byte <  0x20 -> json-string-rejected 41 offset
+    | byte =  0x5c -> decode-json-string-escape text (offset + 1) rest
     | byte <= 0x7f -> decode-json-string-loop (text ++ (char->text (chr byte))) (offset + 1) rest
     | (= (utf8-prefix-width (prepend byte rest)) 0) -> json-string-rejected 45 offset
     | otherwise ->

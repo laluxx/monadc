@@ -46,6 +46,11 @@ void reader_persistent_state_leave(ReaderPersistentState *state);
 void register_layout_fields(
     const char *name, struct ASTLayoutField *fields, int count);
 const char *layout_get_field_name(const char *layout_name, int index);
+/* True iff any registered layout entry named layout_name declares field_name.
+ * Unlike layout_get_field_name, this consults every entry with that name, so
+ * layouts registered through several calls query correctly. */
+bool layout_registry_has_field(
+    const char *layout_name, const char *field_name);
 
 extern MONAD_THREAD_LOCAL const char *current_filename;
 extern MONAD_THREAD_LOCAL const char *current_source;
@@ -393,6 +398,12 @@ typedef struct AST {
     char *syntax_context;
     char *syntax_original_symbol;
 
+    /* Compile-time marker used by Syntax transformers to distinguish an
+     * explicit call-site quote from the temporary quote wrapper used while
+     * substituting a Syntax parameter. */
+    bool syntax_argument_quote;
+    bool syntax_quoted;
+
 
     // HM type inference result — set by infer_zonk_ast, NULL before inference
     struct Type *inferred_type;
@@ -559,6 +570,7 @@ typedef struct {
     char  *data;
     size_t len;
     size_t cap;
+    bool failed;
 } SB;
 
 void sb_init(SB *b);
@@ -577,7 +589,7 @@ char *ast_to_json(AST *ast);
 #include <stdbool.h>
 extern MONAD_THREAD_LOCAL jmp_buf  g_reader_escape;
 extern MONAD_THREAD_LOCAL bool     g_reader_escape_set;
-extern MONAD_THREAD_LOCAL char     g_reader_error_msg[512];
+extern MONAD_THREAD_LOCAL char     g_reader_error_msg[4096];
 
 // Source map: set by the lexer when it sees a #line N COL directive
 // emitted by the wisp transformer. Shifts all subsequent line/column

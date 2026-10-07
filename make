@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 import hashlib
 import json
 import os
@@ -10,13 +12,17 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import stat
+import statistics
 import subprocess
 import sys
 import tarfile
 import tempfile
 import textwrap
+import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -38,6 +44,20 @@ LOADED_CONFIGS: list[Path] = []
 ### Console
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def timestamp_mode_from_env(raw: str | None = None) -> str:
+    explicit = raw is not None
+    value = (raw if explicit else os.environ.get("MONAD_TIMESTAMPS", "wall")).strip().lower()
+    if value in {"", "wall", "clock", "time", "on", "1", "true", "yes"}:
+        return "wall"
+    if value in {"elapsed", "relative", "rel"}:
+        return "elapsed"
+    if value in {"off", "none", "never", "0", "false", "no"}:
+        return "off"
+    if explicit:
+        raise ValueError(f"invalid timestamp mode: {raw}")
+    return "wall"
 
 
 @dataclass(frozen=True)
@@ -66,6 +86,8 @@ class Renderer:
     verbose: bool = False
     theme: Theme = field(default_factory=Theme)
     glyph_style: str = "unicode"
+    timestamp_mode: str = field(default_factory=lambda: timestamp_mode_from_env())
+    started_ns: int = field(default_factory=time.perf_counter_ns)
 
     def supports_glyph(self, glyph: str) -> bool:
         if self.glyph_style == "ascii":
@@ -99,7 +121,7 @@ class Renderer:
             width = shutil.get_terminal_size((96, 24)).columns
         except OSError:
             width = 96
-        return max(40, min(width, 112))
+        return max(40, min(width, 120))
 
     def rule(self, char: str | None = None, width: int | None = None) -> str:
         char = char or self.glyph("─", "-")
@@ -134,9 +156,38 @@ class Renderer:
     def tag(self, name: str, code: str | None = None) -> str:
         return self.paint(code or self.theme.brand, name.upper())
 
-    def emit_wrapped(self, prefix: str, message: str, *, stream=None, code: str | None = None) -> None:
+    def timestamp(self) -> str:
+        mode = timestamp_mode_from_env(self.timestamp_mode)
+        if mode == "off":
+            return ""
+        if mode == "elapsed":
+            elapsed = max(0, time.perf_counter_ns() - self.started_ns) / 1_000_000_000
+            if elapsed < 3600:
+                minutes = int(elapsed // 60)
+                return f"+{minutes:02d}:{elapsed - minutes * 60:06.3f}"
+            hours = int(elapsed // 3600)
+            minutes = int((elapsed % 3600) // 60)
+            return f"+{hours:02d}:{minutes:02d}:{elapsed % 60:06.3f}"
+        now_ns = time.time_ns()
+        seconds = now_ns // 1_000_000_000
+        millis = (now_ns // 1_000_000) % 1_000
+        return f"{time.strftime('%H:%M:%S', time.localtime(seconds))}.{millis:03d}"
+
+    def timestamp_prefix(self) -> str:
+        stamp = self.timestamp()
+        return f"{self.dim(stamp)}  " if stamp else ""
+
+    def timestamp_gutter(self) -> str:
+        stamp = self.timestamp()
+        return " " * (len(stamp) + 2) if stamp else ""
+
+    def emit_wrapped(
+        self, prefix: str, message: str, *, stream=None, code: str | None = None, timestamp: bool = True
+    ) -> None:
         stream = stream or sys.stdout
-        available = max(18, self.width() - self.visible_width(prefix))
+        gutter = self.timestamp_prefix() if timestamp else self.timestamp_gutter()
+        full_prefix = gutter + prefix
+        available = max(18, self.width() - self.visible_width(full_prefix))
         lines = textwrap.wrap(
             message,
             width=available,
@@ -144,10 +195,10 @@ class Renderer:
             break_on_hyphens=False,
             replace_whitespace=False,
         ) or [""]
-        continuation = " " * self.visible_width(prefix)
+        continuation = " " * self.visible_width(full_prefix)
         for index, line in enumerate(lines):
             rendered = self.paint(code, line) if code else line
-            print((prefix if index == 0 else continuation) + rendered, file=stream, flush=True)
+            print((full_prefix if index == 0 else continuation) + rendered, file=stream, flush=True)
 
     def log(self, name: str, msg: str, role: str = "brand") -> None:
         code = getattr(self.theme, role)
@@ -194,21 +245,22 @@ class Renderer:
         leader = f"{self.brand(self.mark('bullet'))} {self.brand(project)}"
         if title:
             leader += f"  {self.paint(self.theme.subtle, self.glyph('·', '/'))}  {self.accent(title)}"
-        print(leader)
+        print(self.timestamp_prefix() + leader)
+        gutter = self.timestamp_gutter()
         if subtitle:
             lines = textwrap.wrap(
                 subtitle,
-                width=max(24, width - 2),
+                width=max(24, width - len(gutter) - 2),
                 break_long_words=False,
                 break_on_hyphens=False,
             ) or [subtitle]
             for line in lines:
-                print(f"  {self.paint(self.theme.subtle, line)}")
-        print(self.paint(self.theme.rule, self.rule(width=width)), flush=True)
+                print(f"{gutter}  {self.paint(self.theme.subtle, line)}")
+        print(gutter + self.paint(self.theme.rule, self.rule(width=max(1, width - len(gutter)))), flush=True)
 
     def section(self, title: str) -> None:
         width = self.width()
-        prefix = f"{self.brand(self.mark('bullet'))} {self.brand(title)} "
+        prefix = f"{self.timestamp_prefix()}{self.brand(self.mark('bullet'))} {self.brand(title)} "
         remaining = max(3, width - self.visible_width(prefix))
         print(f"{prefix}{self.paint(self.theme.subtle, self.rule(width=remaining))}")
 
@@ -224,23 +276,19 @@ class Renderer:
         state_col = self.pad_right(state_s, 4)
         name_col = self.pad_right(self.dim(name), name_width)
         prefix = f"  {state_col} {name_col} "
-        available = max(16, self.width() - self.visible_width(prefix))
-        lines = textwrap.wrap(value, width=available, break_long_words=False, break_on_hyphens=False) or [""]
-        print(prefix + lines[0])
-        continuation = " " * self.visible_width(prefix)
-        for line in lines[1:]:
-            print(continuation + line)
+        self.emit_wrapped(prefix, value, timestamp=False)
 
     def kv_rows(self, rows: list[tuple[str, str]], *, indent: int = 2) -> None:
         if not rows:
             return
         width = max(self.visible_width(k) for k, _ in rows)
-        prefix = " " * indent
+        indent_text = " " * indent
         for key, value in rows:
-            print(
-                f"{prefix}{self.pad_right(self.strong(key), width)}  "
-                f"{self.dim(self.glyph('·', ':'))}  {value}"
+            row_prefix = (
+                f"{indent_text}{self.pad_right(self.strong(key), width)}  "
+                f"{self.dim(self.glyph('·', ':'))}  "
             )
+            self.emit_wrapped(row_prefix, value, timestamp=False)
 
     def option_rows(self, rows: list[tuple[str, str]], *, indent: int = 2) -> None:
         if not rows:
@@ -248,7 +296,7 @@ class Renderer:
         total_width = self.width()
         longest = max(self.visible_width(k) for k, _ in rows)
         key_width = min(longest, max(14, min(34, total_width // 2 - 3)))
-        prefix = " " * indent
+        prefix = self.timestamp_gutter() + " " * indent
         for key, description in rows:
             if self.visible_width(key) > key_width:
                 print(f"{prefix}{self.paint(self.theme.accent, key)}")
@@ -337,6 +385,14 @@ def parse_glyph_style(raw: str | None) -> str:
     raise CliError(f"invalid glyph style '{raw}' (expected unicode|ascii)")
 
 
+def parse_timestamp_mode(raw: str | None) -> str:
+    value = raw if raw is not None else os.environ.get("MONAD_TIMESTAMPS", "wall")
+    try:
+        return timestamp_mode_from_env(value)
+    except ValueError as exc:
+        raise CliError(f"invalid timestamp mode '{raw}' (expected wall|elapsed|off)") from exc
+
+
 def color_enabled(mode: str) -> bool:
     if "NO_COLOR" in os.environ or os.environ.get("CLICOLOR", "").strip() == "0":
         return False
@@ -370,8 +426,80 @@ def host_arch() -> str:
     return platform.machine() or "unknown"
 
 
+def executable_name(name: str) -> str:
+    """Return the host spelling for a project executable."""
+    return name + (".exe" if host_os() == "windows" else "")
+
+
+def shared_library_name(name: str) -> str:
+    """Return the build frontend's portable shared-library spelling.
+
+    The project intentionally uses ``.so`` on Unix-like hosts, including macOS,
+    to preserve the existing artifact contract.
+    """
+    return name + (".dll" if host_os() == "windows" else ".so")
+
+
+def utc_timestamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def native_library_names() -> tuple[str, ...]:
+    """Canonical library artifact inventory shared by build, clean, install, and uninstall."""
+    return (
+        "libmonad.a",
+        "libmonad-live.a",
+        "libmonad-embed.a",
+        shared_library_name("libmonad-embed"),
+        "libmonad-compiler.a",
+        shared_library_name("libmonad-compiler"),
+    )
+
+
 def which(name: str) -> str:
     return shutil.which(name) or ""
+
+
+def _prepend_env_path(name: str, value: Path) -> None:
+    text = str(value)
+    parts = [part for part in os.environ.get(name, "").split(os.pathsep) if part]
+    parts = [part for part in parts if part != text]
+    os.environ[name] = os.pathsep.join([text, *parts])
+
+
+def activate_handoff_vendor() -> bool:
+    """Activate the bundled toolchain only inside an unpacked LLM handoff.
+
+    Normal developer checkouts are deliberately unaffected even when build/vendor
+    exists.  HANDOFF_MANIFEST.json is the trust boundary that says this workspace
+    is expected to be self-contained.  MAKE_HANDOFF_VENDOR=0 is a diagnostic
+    escape hatch; explicit LLVM_CONFIG always wins.
+    """
+    marker = ROOT / "HANDOFF_MANIFEST.json"
+    vendor = VENDOR_DIR
+    if not marker.is_file() or not (vendor / "env.sh").is_file():
+        return False
+    if not env_flag("MAKE_HANDOFF_VENDOR", True):
+        return False
+    bin_dir = vendor / "bin"
+    shim_dir = vendor / "shim"
+    include_dir = vendor / "include"
+    lib_dir = vendor / "lib"
+    if shim_dir.is_dir():
+        _prepend_env_path("PATH", shim_dir)
+    if bin_dir.is_dir():
+        _prepend_env_path("PATH", bin_dir)
+    if include_dir.is_dir():
+        _prepend_env_path("CPATH", include_dir)
+    if lib_dir.is_dir():
+        _prepend_env_path("LIBRARY_PATH", lib_dir)
+    if vendor.is_dir():
+        _prepend_env_path("CMAKE_PREFIX_PATH", vendor)
+    cfg = bin_dir / "llvm-config"
+    if cfg.is_file() and os.access(cfg, os.X_OK):
+        os.environ.setdefault("LLVM_CONFIG", str(cfg))
+    os.environ["MAKE_ACTIVE_VENDOR_ROOT"] = str(vendor)
+    return True
 
 
 def run_capture(
@@ -402,12 +530,21 @@ def command_display(cmd: list[str] | str) -> str:
 
 
 def format_elapsed(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    if seconds < 0.001:
+        return f"{seconds * 1_000_000:.1f}µs"
     if seconds < 1:
-        return f"{int(seconds * 1000)}ms"
+        return f"{seconds * 1000:.2f}ms"
+    if seconds < 10:
+        return f"{seconds:.3f}s"
     if seconds < 60:
-        return f"{seconds:.1f}s"
-    minutes = int(seconds // 60)
-    return f"{minutes}m{seconds - minutes * 60:04.1f}s"
+        return f"{seconds:.2f}s"
+    if seconds < 3600:
+        minutes = int(seconds // 60)
+        return f"{minutes}m{seconds - minutes * 60:04.1f}s"
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    return f"{hours}h{minutes:02d}m{seconds % 60:04.1f}s"
 
 
 def run(
@@ -455,6 +592,7 @@ def run(
     assert proc.stdout is not None
     for line in proc.stdout:
         print(UI.color_build_line(line.rstrip("\n")), flush=True)
+    proc.stdout.close()
     rc = proc.wait()
     if rc != 0:
         raise subprocess.CalledProcessError(rc, cmd)
@@ -522,6 +660,20 @@ def env_list(name: str) -> list[str]:
     if not raw:
         return []
     return [p for p in re.split(r"[:;,]", raw) if p]
+
+
+def env_int(name: str, default: int, *, minimum: int | None = None) -> int:
+    """Read an integer environment setting with the same fail-soft policy as env_flag."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if minimum is not None and value < minimum:
+        return default
+    return value
 
 
 ### Project discovery
@@ -653,6 +805,7 @@ def discover_project() -> Project:
 
 PROJECT = discover_project()
 load_config(PROJECT.name)
+activate_handoff_vendor()
 PROJECT = discover_project()
 
 
@@ -670,15 +823,15 @@ class BuildConfig:
 
     mode: str = "debug"
 
-    @property
+    @cached_property
     def cc(self) -> str:
         return os.environ.get("CC", "cc")
 
-    @property
+    @cached_property
     def ar(self) -> str:
         return os.environ.get("AR", "ar")
 
-    @property
+    @cached_property
     def cppflags(self) -> list[str]:
         return shlex.split(os.environ.get("CPPFLAGS", "")) + [
             "-iquote", str(ROOT / "src"),
@@ -686,19 +839,29 @@ class BuildConfig:
             "-I", str(ROOT / "src" / "embed" / "include"),
         ]
 
-    @property
+    @cached_property
     def llvm_cflags(self) -> list[str]:
-        result = run_capture(["llvm-config", "--cflags"])
+        cfg = llvm_config_path()
+        if not cfg:
+            return []
+        result = run_capture([cfg, "--cflags"])
         return shlex.split(result.stdout.strip()) if result.returncode == 0 else []
 
-    @property
+    @cached_property
     def ffi_cflags(self) -> list[str]:
-        result = run_capture(["pkg-config", "--cflags", "libclang"])
-        if result.returncode == 0:
-            return shlex.split(result.stdout.strip())
-        return ["-I/usr/lib/llvm/include"]
+        tool = which("pkg-config") or which("pkgconf")
+        if tool:
+            result = run_capture([tool, "--cflags", "libclang"])
+            if result.returncode == 0:
+                return shlex.split(result.stdout.strip())
+        cfg = llvm_config_path()
+        if cfg:
+            includedir = run_capture([cfg, "--includedir"]).stdout.strip().splitlines()
+            if includedir:
+                return ["-I", includedir[0]]
+        return []
 
-    @property
+    @cached_property
     def common_cflags(self) -> list[str]:
         flags = ["-Wall", "-Wextra", "-std=c99", "-fPIC"]
         flags.extend(self.llvm_cflags)
@@ -718,11 +881,43 @@ class BuildConfig:
             raise CliError(f"unknown build mode '{self.mode}'")
         return flags
 
-    @property
+    @cached_property
+    def llvm_link_flags(self) -> list[str]:
+        cfg = llvm_config_path()
+        flags: list[str] = []
+        if cfg:
+            for argv in (
+                [cfg, "--ldflags"],
+                [cfg, "--libs", "core", "orcjit", "native", "passes"],
+                [cfg, "--system-libs"],
+            ):
+                result = run_capture(argv)
+                if result.returncode == 0:
+                    flags.extend(shlex.split(result.stdout.strip()))
+        active_vendor = os.environ.get("MAKE_ACTIVE_VENDOR_ROOT", "").strip()
+        if active_vendor and host_os() in {"linux", "macos"}:
+            vendor_lib = Path(active_vendor) / "lib"
+            if host_os() == "linux":
+                flags.extend(["-Wl,--disable-new-dtags", f"-Wl,-rpath,{vendor_lib}"])
+            else:
+                flags.append(f"-Wl,-rpath,{vendor_lib}")
+            if host_os() == "linux":
+                # The handoff may have been produced on a newer glibc host.
+                # Permit vendor DSOs to carry symbols unknown to the link host;
+                # the final executable is launched by the bundled loader/libc.
+                flags.extend([f"-Wl,-rpath-link,{vendor_lib}", "-Wl,--allow-shlib-undefined"])
+        return flags
+
+    @cached_property
     def link_flags(self) -> list[str]:
-        llvm = run_capture(["llvm-config", "--ldflags", "--libs", "core", "orcjit", "native", "passes"])
-        llvm_flags = shlex.split(llvm.stdout.strip()) if llvm.returncode == 0 else []
-        flags = ["-lm", "-lreadline", "-lpthread", "-lgmp", *llvm_flags, "-lclang"]
+        flags = ["-lm", "-lreadline", "-lpthread", "-lgmp", *self.llvm_link_flags, "-lclang"]
+        active_vendor = os.environ.get("MAKE_ACTIVE_VENDOR_ROOT", "").strip()
+        if active_vendor and host_os() == "linux":
+            loaders = sorted((Path(active_vendor) / "lib").glob("ld-linux*.so*"))
+            if not loaders:
+                loaders = sorted((Path(active_vendor) / "lib").glob("ld-musl*.so*"))
+            if loaders:
+                flags.append(f"-Wl,--dynamic-linker={loaders[0]}")
         flags.extend(shlex.split(os.environ.get("LDFLAGS", "")))
         if self.mode == "asan":
             flags.extend(["-fsanitize=address", "-fno-omit-frame-pointer"])
@@ -733,92 +928,747 @@ class BuildConfig:
 
 def _source_sets() -> dict[str, list[Path]]:
     src = ROOT / "src"
-    runtime = [src / name for name in ("arena.c", "runtime.c", "runtime_errors.c")]
+
+    # The runtime library is an exported ABI contract (inputs to libmonad.a,
+    # embedded libs, and the compiler library), so its membership is listed
+    # explicitly and deliberately instead of being discovered.
+    runtime = [src / name for name in ("arena.c", "runtime.c", "runtime_errors.c", "runtime_control.c")]
+    if host_os() != "windows":
+        runtime.append(src / "mimg" / "control.c")
+
+    # Everything the `monad` executable links directly.
     compiler = sorted(src.glob("*.c"))
     compiler = [path for path in compiler if path not in runtime]
+    compiler = [path for path in compiler if path.name != "live_main.c"]
     if host_os() == "windows":
         compiler = [path for path in compiler if path.name != "debugger.c"]
-    for directory in ("qtt", "concurrency", "effects", "tooling"):
+    for directory in ("qtt", "concurrency", "effects", "tooling", "emit"):
         compiler.extend(sorted((src / directory).glob("*.c")))
-    embed = [src / "embed" / name for name in ("embed.c", "monad.c")]
-    api_names = (
-        "embed/compiler.c", "embed/surface_compiler.c", "embed/surface_load.c",
-        "embed/compiler_native.c", "embed/frontend_transaction.c", "embed/native_compile.c",
-        "embed/infer_support.c", "infer.c", "features.c", "macro.c", "pmatch.c",
-        "reader.c", "reader_diagnostic.c", "reader_syntax.c", "types.c", "wisp.c",
-        "wisp_syntax_policy.c", "codegen.c", "env.c", "typeclass.c", "module.c",
-        "asm.c", "ffi.c", "effects/effect.c", "effects/constraints.c",
-        "qtt/foreign_type.c", "qtt/type_identity.c", "qtt/constraints.c",
-        "qtt/environment.c", "qtt/quantity.c", "qtt/bindings.c", "qtt/elaboration.c",
-        "qtt/pipeline.c", "qtt/anf.c", "qtt/core.c", "qtt/demand.c", "qtt/graded.c",
-        "qtt/signature.c", "qtt/call.c", "qtt/resource.c", "qtt/signature_env.c",
-        "qtt/backend.c", "qtt/compiler.c", "qtt/compiler_module.c", "qtt/core_effect.c",
-        "qtt/interface.c", "qtt/semantic_ir.c", "qtt/effect_runtime.c", "qtt/module.c",
-        "qtt/drop.c", "qtt/evidence.c", "qtt/closure_policy.c", "qtt/closure.c",
-        "qtt/core_usage.c", "qtt/semantic_anf.c",
-    )
-    api = [src / name for name in api_names]
+
+    embed = [
+        src / "embed" / name
+        for name in ("runtime.c", "foreign.c", "registry.c", "value.c",
+                     "object_space.c", "monad.c")
+    ]
+
+    # libmonad-compiler: the embeddable compiler library.  Membership is
+    # derived from the sources the executable links, by directory convention
+    # plus a small documented frontend-only exclusion set.  New core sources
+    # are picked up automatically instead of requiring a hand-maintained list:
+    #
+    #   - effects/ is entirely in the library (compiler subsystem).
+    #   - concurrency/ and tooling/ are executable-only subsystems: the
+    #     scheduler/effect runtime, and dev tooling (lint, format, LSP, REPL).
+    #   - The excluded qtt/ files are the evaluator/LLVM-lowering half that is
+    #     bound to the executable and not exported by the compile-only API.
+    #   - The excluded top-level files are the entry point, CLI/REPL, bytecode
+    #     VM backend, and format/documentation emitters.
+    #   - embed.c/monad.c belong to the separate libmonad-embed set.
+    api_frontend_only: dict[str, set[str]] = {
+        "*": {  # top-level src/*.c
+            "buildsystem.c", "bytecode.c", "cli.c", "completion.c", "config.c",
+            "debugger.c", "dep.c", "live_eval.c", "main.c", "module_export.c",
+            "optimizations.c", "spirv.c", "typst_emit.c",
+        },
+        "embed": {
+            "runtime.c", "foreign.c", "registry.c", "value.c",
+            "object_space.c", "monad.c",
+        },
+        "qtt": {
+            "coherence.c", "eval.c", "foreign_llvm.c", "foreign_lowering.c",
+            "kind.c", "place.c", "rir.c", "rules.c", "semantic_closure.c",
+            "usage.c",
+        },
+    }
+
+    def _in_api_library(path: Path) -> bool:
+        relative = path.relative_to(src)
+        if len(relative.parts) == 1:
+            directory, name = "*", path.name
+        else:
+            directory, name = relative.parts[0], path.name
+        if directory in {"concurrency", "tooling", "mimg"}:
+            return False
+        if directory not in api_frontend_only:
+            return True
+        return name not in api_frontend_only[directory]
+
+    api = sorted(path for path in compiler if _in_api_library(path))
+    # src/embed/*.c (except the embed pair) is part of the API library but not
+    # the executable link set, so append it explicitly.
+    for path in sorted((src / "embed").glob("*.c")):
+        if path.name in api_frontend_only["embed"]:
+            continue
+        if path not in api:
+            api.append(path)
     return {"runtime": runtime, "compiler": compiler, "embed": embed, "api": api}
 
 
-def _object_path(source: Path, kind: str) -> Path:
+@dataclass(frozen=True)
+class CompileUnit:
+    source: Path
+    kind: str
+    embed: bool = False
+
+
+@dataclass(frozen=True)
+class NativeAction:
+    """One cacheable archive/link action in the native build graph."""
+
+    label: str
+    output: Path
+    inputs: tuple[Path, ...]
+    command: tuple[str, ...]
+    archiver: bool = False
+
+
+@dataclass
+class FreshnessTelemetry:
+    """Direct cost and outcome accounting for incremental freshness checks."""
+
+    checks: int = 0
+    current: int = 0
+    dependencies: int = 0
+    command_seconds: float = 0.0
+    signature_seconds: float = 0.0
+    output_check_seconds: float = 0.0
+    receipt_seconds: float = 0.0
+    depfile_seconds: float = 0.0
+    dependency_stat_seconds: float = 0.0
+    misses: dict[str, int] = field(default_factory=dict)
+
+    def miss(self, reason: str) -> None:
+        self.misses[reason] = self.misses.get(reason, 0) + 1
+
+    @property
+    def measured_seconds(self) -> float:
+        return (
+            self.command_seconds + self.signature_seconds + self.output_check_seconds
+            + self.receipt_seconds + self.depfile_seconds + self.dependency_stat_seconds
+        )
+
+
+@dataclass(frozen=True)
+class CompileInterval:
+    source: str
+    started: float
+    ended: float
+    worker: str
+
+
+@dataclass(frozen=True)
+class ActionResourceRecord:
+    name: str
+    wall_seconds: float
+    user_seconds: float
+    system_seconds: float
+    minor_faults: int
+    major_faults: int
+    voluntary_context_switches: int
+    involuntary_context_switches: int
+    filesystem_inputs: int
+    filesystem_outputs: int
+
+
+@dataclass
+class BuildProfile:
+    """Low-overhead build telemetry used by ``./make benchmark``."""
+
+    mode: str
+    jobs: int
+    total_units: int = 0
+    compiled_units: int = 0
+    cache_hits: int = 0
+    # Sum of per-TU compile-action wall times (compiler invocation plus the
+    # atomic replace/signature bookkeeping performed by that worker).  This is
+    # deliberately not called CPU time: concurrent actions overlap in wall time
+    # and their elapsed durations are useful for effective-parallelism
+    # accounting, not processor-time accounting.
+    compiler_seconds: float = 0.0
+    compile_wall_seconds: float = 0.0
+    action_seconds: float = 0.0
+    engine_setup_seconds: float = 0.0
+    compile_planning_seconds: float = 0.0
+    action_planning_seconds: float = 0.0
+    actions_run: int = 0
+    actions_cached: int = 0
+    wall_seconds: float = 0.0
+    peak_rss_bytes: int = 0
+    peak_processes: int = 0
+    compile_records: list[tuple[str, float]] = field(default_factory=list)
+    compile_intervals: list[CompileInterval] = field(default_factory=list)
+    action_records: list[tuple[str, float]] = field(default_factory=list)
+    action_resources: list[ActionResourceRecord] = field(default_factory=list)
+    compile_freshness: FreshnessTelemetry = field(default_factory=FreshnessTelemetry)
+    action_freshness: FreshnessTelemetry = field(default_factory=FreshnessTelemetry)
+
+    @property
+    def hit_rate(self) -> float:
+        return (100.0 * self.cache_hits / self.total_units) if self.total_units else 100.0
+
+
+class _ProcessTreeSampler:
+    """Best-effort peak RSS sampler for the build process and its children.
+
+    The benchmark is primarily about build latency, so memory observation must
+    stay cheap enough not to become the benchmark.  Linux exposes exactly the
+    information we need through procfs; other hosts simply report memory as
+    unavailable rather than running heavyweight platform-specific tooling.
+    """
+
+    def __init__(self, root_pid: int | None = None, *, interval: float = 0.05) -> None:
+        self.root_pid = root_pid or os.getpid()
+        self.interval = interval
+        self.peak_rss_bytes = 0
+        self.peak_processes = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @staticmethod
+    def _linux_snapshot(root_pid: int) -> tuple[int, int]:
+        proc = Path("/proc")
+        if host_os() != "linux" or not proc.is_dir():
+            return 0, 0
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        parents: dict[int, int] = {}
+        resident: dict[int, int] = {}
+        try:
+            entries = list(proc.iterdir())
+        except OSError:
+            return 0, 0
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+                # comm may contain spaces; fields after the final ')' begin at
+                # process state (field 3), followed by PPID (field 4).
+                tail = raw[raw.rfind(")") + 2:].split()
+                parents[pid] = int(tail[1])
+                statm = (entry / "statm").read_text(encoding="ascii").split()
+                resident[pid] = int(statm[1]) * page_size
+            except (OSError, ValueError, IndexError):
+                continue
+
+        descendants = {root_pid}
+        changed = True
+        while changed:
+            changed = False
+            for pid, ppid in parents.items():
+                if pid not in descendants and ppid in descendants:
+                    descendants.add(pid)
+                    changed = True
+        rss = sum(resident.get(pid, 0) for pid in descendants)
+        return rss, len(descendants)
+
+    def _sample_once(self) -> None:
+        rss, processes = self._linux_snapshot(self.root_pid)
+        self.peak_rss_bytes = max(self.peak_rss_bytes, rss)
+        self.peak_processes = max(self.peak_processes, processes)
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._sample_once()
+
+    def __enter__(self) -> "_ProcessTreeSampler":
+        self._sample_once()
+        if host_os() == "linux" and Path("/proc").is_dir():
+            self._thread = threading.Thread(target=self._run, name="make-rss-sampler", daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=max(0.1, self.interval * 4))
+        self._sample_once()
+
+
+@dataclass(frozen=True)
+class ToolIdentity:
+    requested: str
+    resolved: str
+    size: int
+    mtime_ns: int
+    version: str
+
+    def serializable(self) -> dict[str, object]:
+        return {
+            "requested": self.requested,
+            "resolved": self.resolved,
+            "size": self.size,
+            "mtime_ns": self.mtime_ns,
+            "version": self.version,
+        }
+
+
+def _tool_identity(command: str) -> ToolIdentity:
+    resolved = which(command) or command
+    path = Path(resolved)
+    try:
+        st = path.stat()
+        size, mtime_ns = st.st_size, st.st_mtime_ns
+    except OSError:
+        size, mtime_ns = 0, 0
+    result = run_capture([command, "--version"])
+    version = ""
+    if result.returncode == 0:
+        version = (result.stdout or result.stderr).splitlines()[0] if (result.stdout or result.stderr) else ""
+    return ToolIdentity(command, str(path.resolve()) if path.exists() else resolved,
+                        size, mtime_ns, version)
+
+
+def _compiler_identity(config: BuildConfig) -> ToolIdentity:
+    cached = getattr(config, "_make_compiler_identity", None)
+    if cached is None:
+        cached = _tool_identity(config.cc)
+        object.__setattr__(config, "_make_compiler_identity", cached)
+    return cached
+
+
+def _archiver_identity(config: BuildConfig) -> ToolIdentity:
+    cached = getattr(config, "_make_archiver_identity", None)
+    if cached is None:
+        cached = _tool_identity(config.ar)
+        object.__setattr__(config, "_make_archiver_identity", cached)
+    return cached
+
+
+def _object_path(source: Path, kind: str, mode: str = "debug") -> Path:
+    """Return the object for one unique compilation configuration.
+
+    ``compiler`` and ``compiler-api`` intentionally share objects: their C
+    compilation flags are identical; only their consumers differ.  This avoids
+    recompiling the large API subset a second time on every cold build.
+    """
+    if kind in {"compiler-api", "api"}:
+        kind = "compiler"
     relative = source.relative_to(ROOT).with_suffix(".o")
-    return BUILD_ROOT / "obj" / kind / relative
+    return BUILD_ROOT / "obj" / mode / kind / relative
 
 
-def _header_dependencies() -> list[Path]:
-    return sorted(path for path in (ROOT / "src").rglob("*.h"))
+def _depfile_path(output: Path) -> Path:
+    return output.with_name(output.name + ".d")
 
 
-def _compile_command(source: Path, output: Path, config: BuildConfig, *, embed: bool = False) -> list[str]:
+def _signature_path(output: Path) -> Path:
+    return output.with_name(output.name + ".cmd.json")
+
+
+def _temporary_sibling(path: Path) -> Path:
+    """Return a collision-resistant temporary path beside ``path`` for atomic replacement."""
+    token = f"{os.getpid()}-{threading.get_ident():x}-{time.time_ns() & 0xffffffffffffffff:x}"
+    return path.with_name(f".{path.name}.tmp-{token}")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _temporary_sibling(path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _json_pretty(data: object) -> str:
+    return json.dumps(data, indent=2, sort_keys=True) + "\n"
+
+
+def _json_compact(data: object, *, ensure_ascii: bool = True) -> str:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=ensure_ascii)
+
+
+def _json_canonical_bytes(data: object, *, ensure_ascii: bool = True) -> bytes:
+    return _json_compact(data, ensure_ascii=ensure_ascii).encode("utf-8")
+
+
+def _read_json_object(path: Path, *, subject: str = "JSON metadata") -> dict[str, object]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CliError(f"could not read {subject}", details=(str(path), str(exc))) from exc
+    if not isinstance(data, dict):
+        raise CliError(f"{subject} must be a JSON object", details=(str(path),))
+    return data
+
+
+def _write_json(path: Path, data: object, *, compact: bool = False, atomic: bool = True) -> None:
+    text = (_json_compact(data) if compact else _json_pretty(data)) + ("\n" if compact else "")
+    if atomic:
+        _atomic_write_text(path, text)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _signature(payload: dict[str, object]) -> str:
+    return hashlib.sha256(_json_canonical_bytes(payload)).hexdigest()
+
+
+def _write_signature(path: Path, signature: str, command: list[str]) -> None:
+    _write_json(path, {"version": 1, "signature": signature, "command": command})
+
+
+def _signature_matches(path: Path, signature: str) -> bool:
+    try:
+        payload = _read_json_object(path, subject="build signature")
+    except CliError:
+        return False
+    return payload.get("version") == 1 and payload.get("signature") == signature
+
+
+def _read_depfile(path: Path) -> list[Path]:
+    """Read the first Make depfile rule emitted by ``-MMD -MP``."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return []
+    logical = text.replace("\\\n", " ")
+    first = logical.splitlines()[0] if logical.splitlines() else ""
+    separator = first.find(": ")
+    if separator < 0:
+        separator = first.find(":")
+    if separator < 0:
+        return []
+    raw = first[separator + 1:]
+    try:
+        tokens = shlex.split(raw, posix=True)
+    except ValueError:
+        tokens = raw.split()
+    deps: list[Path] = []
+    for token in tokens:
+        dep = Path(token)
+        if not dep.is_absolute():
+            dep = ROOT / dep
+        deps.append(dep)
+    return deps
+
+
+def _compile_command(
+    source: Path, output: Path, config: BuildConfig, *, embed: bool = False,
+    depfile: Path | None = None, dep_target: Path | None = None,
+) -> list[str]:
     flags = config.common_cflags.copy()
     if embed:
         flags.extend(["-fvisibility=hidden", "-DMONAD_EMBED_BUILD"])
     elif source.name == "ffi.c":
         flags.extend(config.ffi_cflags)
-    return [config.cc, *config.cppflags, *flags, "-c", str(source), "-o", str(output)]
+    depfile = depfile or _depfile_path(output)
+    dep_target = dep_target or output
+    return [
+        config.cc, *config.cppflags, *flags,
+        "-MMD", "-MP", "-MF", str(depfile), "-MQ", str(dep_target),
+        "-c", str(source), "-o", str(output),
+    ]
 
 
-def _compile_sources(
-    sources: list[Path], kind: str, config: BuildConfig, *, embed: bool = False,
-    jobs: int = 1, executor: ThreadPoolExecutor | None = None,
-) -> list[dict[str, object]]:
-    headers = _header_dependencies()
+def _compile_signature(command: list[str], config: BuildConfig) -> str:
+    return _signature({
+        "kind": "compile",
+        "tool": _compiler_identity(config).serializable(),
+        "argv": command,
+    })
+
+
+def _freshness_receipt_matches(output: Path, signature: str,
+                               telemetry: FreshnessTelemetry | None) -> bool:
+    """Check the two invariants shared by every incremental native action."""
+    if telemetry:
+        telemetry.checks += 1
+
+    started = time.perf_counter()
+    output_exists = output.exists()
+    if telemetry:
+        telemetry.output_check_seconds += time.perf_counter() - started
+    if not output_exists:
+        if telemetry:
+            telemetry.miss("missing output")
+        return False
+
+    started = time.perf_counter()
+    receipt_matches = _signature_matches(_signature_path(output), signature)
+    if telemetry:
+        telemetry.receipt_seconds += time.perf_counter() - started
+    if not receipt_matches:
+        if telemetry:
+            telemetry.miss("signature / receipt")
+        return False
+    return True
+
+
+def _inputs_are_current(output: Path, inputs: list[Path],
+                        telemetry: FreshnessTelemetry | None, *, miss_reason: str) -> bool:
+    """Return whether every input is present and no newer than ``output``."""
+    started = time.perf_counter()
+    current = True
+    try:
+        output_mtime = output.stat().st_mtime_ns
+        for path in inputs:
+            try:
+                if path.stat().st_mtime_ns > output_mtime:
+                    current = False
+                    break
+            except OSError:
+                current = False
+                break
+    except OSError:
+        current = False
+    if telemetry:
+        telemetry.dependencies += len(inputs)
+        telemetry.dependency_stat_seconds += time.perf_counter() - started
+        if current:
+            telemetry.current += 1
+        else:
+            telemetry.miss(miss_reason)
+    return current
+
+
+def _compile_is_current(source: Path, output: Path, depfile: Path,
+                        command_signature: str,
+                        telemetry: FreshnessTelemetry | None = None) -> bool:
+    if not _freshness_receipt_matches(output, command_signature, telemetry):
+        return False
+
+    started = time.perf_counter()
+    dependencies = _read_depfile(depfile)
+    if telemetry:
+        telemetry.depfile_seconds += time.perf_counter() - started
+    if not dependencies or source not in dependencies:
+        if telemetry:
+            telemetry.dependencies += len(dependencies)
+            telemetry.miss("depfile")
+        return False
+    return _inputs_are_current(output, dependencies, telemetry, miss_reason="dependency mtime")
+
+
+def _bounded_parallel_map(executor: ThreadPoolExecutor, function, items: list[object],
+                          *, jobs: int) -> None:
+    """Run a bounded queue so large source graphs do not grow scheduler memory.
+
+    At most ``jobs * MAKE_COMPILE_QUEUE_MULTIPLIER`` futures are resident.
+    Keeping a small amount of look-ahead preserves throughput while retaining a
+    predictable memory ceiling.
+    """
+    from concurrent.futures import FIRST_COMPLETED, wait
+
+    if not items:
+        return
+    multiplier = env_int("MAKE_COMPILE_QUEUE_MULTIPLIER", 2, minimum=1)
+    limit = max(1, jobs) * multiplier
+    iterator = iter(items)
+    active = set()
+    for _ in range(min(limit, len(items))):
+        active.add(executor.submit(function, next(iterator)))
+    while active:
+        done, active = wait(active, return_when=FIRST_COMPLETED)
+        for future in done:
+            future.result()
+            try:
+                active.add(executor.submit(function, next(iterator)))
+            except StopIteration:
+                pass
+
+
+def _compile_units(units: list[CompileUnit], config: BuildConfig, *, jobs: int,
+                   profile: BuildProfile | None = None) -> list[dict[str, object]]:
+    planning_started = time.perf_counter()
     entries: list[dict[str, object]] = []
-    pending: list[tuple[Path, list[str]]] = []
-    for source in sources:
-        output = _object_path(source, kind)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        command = _compile_command(source, output, config, embed=embed)
-        entries.append({"directory": str(ROOT), "file": str(source.resolve()), "arguments": command})
-        newest_dependency = max([source, *headers], key=lambda path: path.stat().st_mtime_ns)
-        if output.exists() and output.stat().st_mtime_ns >= newest_dependency.stat().st_mtime_ns:
+    pending: list[tuple[CompileUnit, Path, Path, list[str], str]] = []
+    seen_outputs: set[Path] = set()
+    for unit in units:
+        output = _object_path(unit.source, unit.kind, config.mode)
+        if output in seen_outputs:
             continue
-        pending.append((source, command))
+        seen_outputs.add(output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        depfile = _depfile_path(output)
+        command_started = time.perf_counter()
+        canonical = _compile_command(unit.source, output, config, embed=unit.embed)
+        if profile:
+            profile.compile_freshness.command_seconds += time.perf_counter() - command_started
+        signature_started = time.perf_counter()
+        command_signature = _compile_signature(canonical, config)
+        if profile:
+            profile.compile_freshness.signature_seconds += time.perf_counter() - signature_started
+        entries.append({"directory": str(ROOT), "file": str(unit.source.resolve()),
+                        "arguments": canonical})
+        if _compile_is_current(
+            unit.source, output, depfile, command_signature,
+            profile.compile_freshness if profile else None,
+        ):
+            if profile:
+                profile.cache_hits += 1
+            continue
+        pending.append((unit, output, depfile, canonical, command_signature))
 
-    def compile_one(item: tuple[Path, list[str]]) -> None:
-        _source, command = item
-        run(command, announce=False)
+    if profile:
+        profile.total_units += len(seen_outputs)
+        profile.compiled_units += len(pending)
+        profile.compile_planning_seconds += time.perf_counter() - planning_started
+
+    def compile_one(item: tuple[CompileUnit, Path, Path, list[str], str]) -> None:
+        unit, output, depfile, canonical, command_signature = item
+        token = f"{os.getpid()}-{abs(hash(str(output))) & 0xffffffff:x}"
+        tmp_output = output.with_name(f".{output.name}.tmp-{token}")
+        tmp_depfile = depfile.with_name(f".{depfile.name}.tmp-{token}")
+        actual = _compile_command(unit.source, tmp_output, config, embed=unit.embed,
+                                  depfile=tmp_depfile, dep_target=output)
+        started = time.perf_counter()
+        try:
+            run(actual, announce=False)
+            tmp_output.replace(output)
+            tmp_depfile.replace(depfile)
+            _write_signature(_signature_path(output), command_signature, canonical)
+        finally:
+            tmp_output.unlink(missing_ok=True)
+            tmp_depfile.unlink(missing_ok=True)
+        ended = time.perf_counter()
+        elapsed = ended - started
+        if profile:
+            source_name = rel(unit.source)
+            profile.compile_records.append((source_name, elapsed))
+            profile.compile_intervals.append(CompileInterval(
+                source_name, started, ended, threading.current_thread().name
+            ))
 
     if pending:
-        if executor is not None:
-            list(executor.map(compile_one, pending))
-        else:
-            with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-                list(pool.map(compile_one, pending))
+        started = time.perf_counter()
+        record_start = len(profile.compile_records) if profile else 0
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as executor:
+            _bounded_parallel_map(executor, compile_one, list(pending), jobs=max(1, jobs))
+        if profile:
+            profile.compile_wall_seconds += time.perf_counter() - started
+            profile.compiler_seconds += sum(
+                elapsed for _source, elapsed in profile.compile_records[record_start:]
+            )
     return entries
 
 
-def build_project(mode: str = "debug", *, jobs: int = 0) -> Path:
-    """Build all native outputs without delegating policy back to GNU Make."""
+def _action_signature(label: str, command: list[str], config: BuildConfig,
+                      *, archiver: bool = False) -> str:
+    identity = _archiver_identity(config) if archiver else _compiler_identity(config)
+    return _signature({"kind": label, "tool": identity.serializable(), "argv": command})
+
+
+def _action_is_current(output: Path, inputs: list[Path], signature: str,
+                       telemetry: FreshnessTelemetry | None = None) -> bool:
+    if not _freshness_receipt_matches(output, signature, telemetry):
+        return False
+    return _inputs_are_current(output, inputs, telemetry, miss_reason="input mtime")
+
+
+def _child_rusage_snapshot():
+    if host_os() == "windows":
+        return None
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_CHILDREN)
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def _record_action_resource(profile: BuildProfile | None, label: str, wall_seconds: float,
+                            before, after) -> None:
+    if profile is None or before is None or after is None:
+        return
+    profile.action_resources.append(ActionResourceRecord(
+        name=label,
+        wall_seconds=wall_seconds,
+        user_seconds=max(0.0, after.ru_utime - before.ru_utime),
+        system_seconds=max(0.0, after.ru_stime - before.ru_stime),
+        minor_faults=max(0, after.ru_minflt - before.ru_minflt),
+        major_faults=max(0, after.ru_majflt - before.ru_majflt),
+        voluntary_context_switches=max(0, after.ru_nvcsw - before.ru_nvcsw),
+        involuntary_context_switches=max(0, after.ru_nivcsw - before.ru_nivcsw),
+        filesystem_inputs=max(0, after.ru_inblock - before.ru_inblock),
+        filesystem_outputs=max(0, after.ru_oublock - before.ru_oublock),
+    ))
+
+
+def _record_completed_action(profile: BuildProfile | None, label: str, elapsed: float,
+                             before_usage, after_usage) -> None:
+    if profile:
+        profile.action_seconds += elapsed
+        profile.actions_run += 1
+        profile.action_records.append((label, elapsed))
+    _record_action_resource(profile, label, elapsed, before_usage, after_usage)
+
+
+def _action_command_for_output(action: NativeAction, output: Path) -> list[str]:
+    actual = list(action.command)
+    if action.archiver:
+        if len(actual) < 3:
+            raise CliError(f"internal archive action '{action.label}' has no output argument")
+        actual[2] = str(output)
+        return actual
+    try:
+        out_index = actual.index("-o") + 1
+    except ValueError as exc:
+        raise CliError(f"internal build action '{action.label}' has no -o output") from exc
+    if out_index >= len(actual):
+        raise CliError(f"internal build action '{action.label}' has an incomplete -o option")
+    actual[out_index] = str(output)
+    return actual
+
+
+def _execute_native_action(action: NativeAction, config: BuildConfig,
+                           profile: BuildProfile | None = None) -> None:
+    """Execute one archive/link action with shared receipt, cache, and atomicity policy."""
+    planning_started = time.perf_counter()
+    command = list(action.command)
+    signature_started = time.perf_counter()
+    signature = _action_signature(action.label, command, config, archiver=action.archiver)
+    if profile:
+        profile.action_freshness.signature_seconds += time.perf_counter() - signature_started
+    current = _action_is_current(
+        action.output, list(action.inputs), signature,
+        profile.action_freshness if profile else None,
+    )
+    if profile:
+        profile.action_planning_seconds += time.perf_counter() - planning_started
+    if current:
+        if profile:
+            profile.actions_cached += 1
+        return
+
+    tmp = _temporary_sibling(action.output)
+    actual = _action_command_for_output(action, tmp)
+    before_usage = _child_rusage_snapshot()
+    started = time.perf_counter()
+    try:
+        run(actual)
+        tmp.replace(action.output)
+        _write_signature(_signature_path(action.output), signature, command)
+    finally:
+        tmp.unlink(missing_ok=True)
+    elapsed = time.perf_counter() - started
+    _record_completed_action(profile, action.label, elapsed, before_usage, _child_rusage_snapshot())
+
+
+def build_project(mode: str = "debug", *, jobs: int = 0,
+                  profile: BuildProfile | None = None) -> Path:
+    """Build all native outputs with precise, low-memory incrementality."""
+    started = time.perf_counter()
+    setup_started = started
     config = BuildConfig(mode)
     sets = _source_sets()
     worker_count = jobs if jobs > 0 else resolve_jobs(0)[0]
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        runtime_objects = _compile_sources(sets["runtime"], "runtime", config, jobs=worker_count, executor=executor)
-        compiler_objects = _compile_sources(sets["compiler"], "compiler", config, jobs=worker_count, executor=executor)
-        embed_objects = _compile_sources(sets["embed"], "embed", config, embed=True, jobs=worker_count, executor=executor)
-        api_objects = _compile_sources(sets["api"], "compiler-api", config, jobs=worker_count, executor=executor)
+    if profile is not None:
+        profile.mode = mode
+        profile.jobs = worker_count
+        profile.engine_setup_seconds += time.perf_counter() - setup_started
+
+    # Compile each unique (source, flags) action exactly once.  The compiler
+    # executable and libmonad-compiler intentionally share their common object
+    # files rather than compiling the API subset twice.
+    native_sources = sorted(set([*sets["compiler"], *sets["api"]]))
+    units = [CompileUnit(source, "runtime") for source in sets["runtime"]]
+    units.extend(CompileUnit(source, "compiler") for source in native_sources)
+    units.append(CompileUnit(ROOT / "src" / "live_main.c", "live"))
+    units.extend(CompileUnit(source, "embed", True) for source in sets["embed"])
+    _compile_units(units, config, jobs=worker_count, profile=profile)
 
     lib_dir = BUILD_ROOT / "lib"
     bin_dir = BUILD_ROOT / "bin"
@@ -826,39 +1676,98 @@ def build_project(mode: str = "debug", *, jobs: int = 0) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     runtime_lib = lib_dir / "libmonad.a"
     embed_static = lib_dir / "libmonad-embed.a"
-    embed_shared = lib_dir / ("libmonad-embed.dll" if host_os() == "windows" else "libmonad-embed.so")
+    embed_shared = lib_dir / shared_library_name("libmonad-embed")
     compiler_static = lib_dir / "libmonad-compiler.a"
-    compiler_shared = lib_dir / ("libmonad-compiler.dll" if host_os() == "windows" else "libmonad-compiler.so")
-    target = bin_dir / ("monad.exe" if host_os() == "windows" else "monad")
+    compiler_shared = lib_dir / shared_library_name("libmonad-compiler")
+    live_static = lib_dir / "libmonad-live.a"
+    if host_os() == "windows":
+        target = bin_dir / ("monad.exe" if host_os() == "windows" else "monad")
+    else:
+        target = bin_dir / executable_name("monad")
 
-    def archive(output: Path, objects: list[Path]) -> None:
-        if output.exists() and output.stat().st_mtime_ns >= max(path.stat().st_mtime_ns for path in objects):
-            return
-        run([config.ar, "rcs", str(output), *(str(path) for path in objects)])
+    runtime_paths = [_object_path(source, "runtime", config.mode) for source in sets["runtime"]]
+    embed_paths = [_object_path(source, "embed", config.mode) for source in sets["embed"]]
+    compiler_paths = [_object_path(source, "compiler", config.mode) for source in sets["compiler"]]
+    live_main_path = _object_path(ROOT / "src" / "live_main.c", "live", config.mode)
+    api_paths = [_object_path(source, "compiler", config.mode) for source in sets["api"]]
+    # Target-side control owns a persistent REPL evaluator. The compiler SDK
+    # needs ordinary runtime primitives, not the executable's control server
+    # or its evaluator/tooling dependencies. Keep the full runtime archive for
+    # generated programs and the standalone compiler's live-control path.
+    api_runtime_paths = [
+        _object_path(source, "runtime", config.mode)
+        for source in sets["runtime"] if source.name != "runtime_control.c"
+    ]
 
-    runtime_paths = [_object_path(source, "runtime") for source in sets["runtime"]]
-    embed_paths = [_object_path(source, "embed") for source in sets["embed"]]
-    compiler_paths = [_object_path(source, "compiler") for source in sets["compiler"]]
-    api_paths = [_object_path(source, "compiler-api") for source in sets["api"]]
-    archive(runtime_lib, runtime_paths)
-    archive(embed_static, embed_paths)
-    if not embed_shared.exists() or embed_shared.stat().st_mtime_ns < max(path.stat().st_mtime_ns for path in embed_paths):
-        run([config.cc, "-shared", "-o", str(embed_shared), *(str(path) for path in embed_paths), "-lpthread"])
-    archive(compiler_static, [*api_paths, *runtime_paths])
-    if not compiler_shared.exists() or compiler_shared.stat().st_mtime_ns < max(path.stat().st_mtime_ns for path in [*api_paths, *runtime_paths, embed_shared]):
-        run([config.cc, "-shared", "-o", str(compiler_shared), *(str(path) for path in [*api_paths, *runtime_paths]),
-             f"-Wl,--version-script={ROOT / 'src' / 'embed' / 'compiler.exports'}",
-             f"-L{lib_dir}", "-lmonad-embed", "-lpthread", "-lgmp", "-lclang",
-             *shlex.split(run_capture(["llvm-config", "--ldflags", "--libs", "core", "orcjit", "native", "passes"]).stdout)])
-    if not target.exists() or target.stat().st_mtime_ns < max(path.stat().st_mtime_ns for path in [*compiler_paths, runtime_lib]):
-        link_flags = config.link_flags.copy()
-        link_prefix: list[str] = []
-        if host_os() != "windows":
-            link_prefix.append("-rdynamic")
-        run([config.cc, *config.cppflags, *config.common_cflags, *link_prefix, "-o", str(target),
-             *(str(path) for path in compiler_paths), str(runtime_lib), *link_flags])
+    actions = [
+        NativeAction(
+            "archive runtime", runtime_lib, tuple(runtime_paths),
+            tuple([config.ar, "rcs", str(runtime_lib), *(str(path) for path in runtime_paths)]),
+            archiver=True,
+        ),
+        NativeAction(
+            "archive embed", embed_static, tuple(embed_paths),
+            tuple([config.ar, "rcs", str(embed_static), *(str(path) for path in embed_paths)]),
+            archiver=True,
+        ),
+        NativeAction(
+            "link embed shared", embed_shared, tuple(embed_paths),
+            tuple([config.cc, "-shared", "-o", str(embed_shared),
+                   *(str(path) for path in embed_paths),
+                   f"-Wl,--version-script={ROOT / 'src' / 'embed' / 'embed.exports'}",
+                   "-lpthread"]),
+        ),
+        NativeAction(
+            "archive compiler", compiler_static, tuple([*api_paths, *api_runtime_paths]),
+            tuple([config.ar, "rcs", str(compiler_static),
+                   *(str(path) for path in [*api_paths, *api_runtime_paths])]),
+            archiver=True,
+        ),
+        NativeAction(
+            "archive live evaluator", live_static,
+            tuple([
+                *(path for path in compiler_paths
+                  if path != _object_path(ROOT / "src" / "main.c", "compiler", config.mode)),
+                live_main_path,
+            ]),
+            tuple([
+                config.ar, "rcs", str(live_static),
+                *(str(path) for path in compiler_paths
+                  if path != _object_path(ROOT / "src" / "main.c", "compiler", config.mode)),
+                str(live_main_path),
+            ]),
+            archiver=True,
+        ),
+        NativeAction(
+            "link compiler shared", compiler_shared,
+            tuple([*api_paths, *api_runtime_paths, embed_shared]),
+            tuple([
+                config.cc, "-shared", "-o", str(compiler_shared),
+                *(str(path) for path in [*api_paths, *api_runtime_paths]),
+                f"-Wl,--version-script={ROOT / 'src' / 'embed' / 'compiler.exports'}",
+                f"-L{lib_dir}", "-lmonad-embed", "-lpthread", "-lm", "-lgmp", "-lclang",
+                *config.llvm_link_flags,
+            ]),
+        ),
+    ]
+
+    link_flags = config.link_flags.copy()
+    link_prefix = [] if host_os() == "windows" else ["-rdynamic"]
+    actions.append(NativeAction(
+        "link compiler", target, tuple([*compiler_paths, runtime_lib]),
+        tuple([
+            config.cc, *config.cppflags, *config.common_cflags, *link_prefix,
+            "-o", str(target), *(str(path) for path in compiler_paths),
+            str(runtime_lib), *link_flags,
+        ]),
+    ))
+
+    for action in actions:
+        _execute_native_action(action, config, profile)
+
+    if profile:
+        profile.wall_seconds += time.perf_counter() - started
     return target
-
 
 def rel(path: Path) -> str:
     """Display a checkout-relative path without dereferencing symlinks."""
@@ -867,6 +1776,25 @@ def rel(path: Path) -> str:
         return str(absolute.relative_to(ROOT.absolute()))
     except Exception:
         return str(path)
+
+
+def find_test_source(name: str) -> Path | None:
+    """Locate `tests/<name>` wherever the suite tree currently keeps it.
+
+    The suite is grouped by area (``tests/core``, ``tests/codegen/...``,
+    ``tests/collections``, ...), so a flat ``tests/<name>.mon`` path goes stale
+    every time a test is regrouped. Resolve by basename and fail loudly only
+    when the file is genuinely gone, so benchmark and contract defaults follow
+    the tree instead of pinning one layout.
+    """
+    tests = ROOT / "tests"
+    exact = tests / name
+    if exact.is_file():
+        return exact
+    for candidate in sorted(tests.rglob(name)):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 ### File helpers
@@ -940,13 +1868,13 @@ def write_manifest(root: Path, extra: dict[str, object] | None = None, *, filena
     data: dict[str, object] = {
         "project": PROJECT.name,
         "target": PROJECT.target,
-        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "created_utc": utc_timestamp(),
         "host": {"os": host_os(), "arch": host_arch()},
         "files": files,
     }
     if extra:
         data.update(extra)
-    (root / filename).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_json(root / filename, data)
 
 
 def make_tar_gz(archive_base: Path, parent: Path, package_name: str) -> Path:
@@ -966,11 +1894,10 @@ def make_tar_gz(archive_base: Path, parent: Path, package_name: str) -> Path:
 
 
 def possible_binary_paths() -> list[Path]:
-    exe = ".exe" if host_os() == "windows" else ""
     out: list[Path] = []
     if PROJECT.target:
         for prefix in (ROOT, BUILD_ROOT, BUILD_ROOT / "release", BUILD_ROOT / "debug", ROOT / "bin", BUILD_ROOT / "bin"):
-            out.append(prefix / (PROJECT.target + exe))
+            out.append(prefix / executable_name(PROJECT.target))
         # Source packages may carry a verified portable launcher. Keep it last
         # so a freshly built project binary always wins.
         out.append(VENDOR_DIR / "run")
@@ -1265,16 +2192,24 @@ def dependency_closure_details(binary: Path, *, include_system: bool = True) -> 
         missing: list[str] = []
         if host_os() == "linux":
             deps, missing = ldd_dependency_info(cur)
+            missing_names = set(missing)
             resolved_names = {name for name, _ in deps}
             for needed in elf_needed_names(cur):
                 if needed in resolved_names:
+                    missing_names.discard(needed)
                     continue
                 resolved = resolve_soname(needed, search_dirs)
                 if resolved is not None:
                     deps.append((needed, resolved))
                     resolved_names.add(needed)
-                elif needed not in missing:
-                    missing.append(needed)
+                    # ldd may fail to resolve a DSO when inspecting it in
+                    # isolation even though the handoff's explicit vendor
+                    # search path resolves the same DT_NEEDED entry.  Do not
+                    # retain that stale ldd miss after successful resolution.
+                    missing_names.discard(needed)
+                else:
+                    missing_names.add(needed)
+            missing = sorted(missing_names)
         else:
             deps = [(p.name, p) for p in otool_paths(cur)]
 
@@ -1353,6 +2288,28 @@ def copy_runtime_flat(binary: Path, bin_dir: Path, lib_dir: Path, *, include_sys
     return binary_dst, copied
 
 
+
+def ensure_vendor_linker_aliases(lib_dir: Path) -> None:
+    """Create unversioned -lNAME aliases for bundled runtime libraries."""
+    for name in detected_link_libraries():
+        alias_candidates = [lib_dir / f"lib{name}.so", lib_dir / f"lib{name}.dylib"]
+        if any(path.exists() or path.is_symlink() for path in alias_candidates):
+            continue
+        matches = [
+            path for path in sorted(lib_dir.glob(f"lib{name}.so.*"))
+            if path.is_file() or path.is_symlink()
+        ]
+        if matches:
+            target = matches[0]
+            try:
+                target = target.resolve()
+            except OSError:
+                pass
+            relative_symlink(target, alias_candidates[0])
+            if UI.verbose:
+                UI.log("LINK", f"{alias_candidates[0].name} -> {target.name}", "accent_soft")
+
+
 def copy_binary_rootfs(binary: Path, rootfs: Path, *, include_system: bool = True) -> list[Path]:
     """Optional chroot view. Not used by the default lean vendor layout."""
     copied: list[Path] = []
@@ -1410,9 +2367,10 @@ def bundle_llvm(vendor_dir: Path) -> None:
     vendor_lib = vendor_dir / "lib"
     vendor_bin = vendor_dir / "bin"
 
-    # C API headers are the lean default. Shipping the full LLVM/Clang C++
-    # header trees costs tens of megabytes and remains explicitly opt-in.
-    header_sets = ["llvm-c", "clang-c"]
+    # The C API is not self-contained in modern LLVM: llvm-c headers include
+    # generated llvm/Config/*.h and *.def files.  Bundle that small generated
+    # configuration subtree unconditionally; the large C++ trees remain opt-in.
+    header_sets = ["llvm-c", "clang-c", "llvm/Config"]
     if env_flag("MAKE_VENDOR_LLVM_CPP_HEADERS", False):
         header_sets += ["llvm", "clang"]
     for sub in header_sets:
@@ -1478,6 +2436,16 @@ def bundle_llvm(vendor_dir: Path) -> None:
     escaped_ldflags = portable_ldflags.replace('"', '\"')
     escaped_libs = libs.replace('"', '\"')
     vendor_bin.mkdir(parents=True, exist_ok=True)
+    portable_runtime_flags = ""
+    if host_os() == "linux":
+        loaders = sorted(vendor_lib.glob("ld-linux*.so*")) or sorted(vendor_lib.glob("ld-musl*.so*"))
+        loader_flag = f' \"-Wl,--dynamic-linker=$here/lib/{loaders[0].name}\"' if loaders else ""
+        portable_runtime_flags = (
+            ' -Wl,--disable-new-dtags \"-Wl,-rpath,$here/lib\"'
+            ' \"-Wl,-rpath-link,$here/lib\" -Wl,--allow-shlib-undefined' + loader_flag
+        )
+    elif host_os() == "macos":
+        portable_runtime_flags = ' \"-Wl,-rpath,$here/lib\"'
     script = f'''#!/usr/bin/env sh
 ### Generated by ./make vendor
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/..
@@ -1485,8 +2453,8 @@ case "${{1:-}}" in
   --version) echo "{version}" ;;
   --includedir) echo "$here/include" ;;
   --libdir) echo "$here/lib" ;;
-  --cflags) echo "{escaped_cflags}" | sed "s|-I[^ ]*|-I$here/include|g" ;;
-  --ldflags) echo "-L$here/lib {escaped_ldflags}" ;;
+  --cflags) echo "{escaped_cflags}" | sed "s|-I[^ ]*|-I\\\"$here/include\\\"|g" ;;
+  --ldflags) echo "-L\"$here/lib\" {escaped_ldflags}{portable_runtime_flags}" ;;
   --libs) echo "{escaped_libs}" ;;
   --system-libs) echo "" ;;
   *) exit 1 ;;
@@ -1584,7 +2552,7 @@ def bundle_dependency_sources(vendor_dir: Path) -> dict[str, object]:
         "fetched_system_sources": fetched,
         "detected_dependencies": dependency_report(),
     }
-    (source_root / "DEPENDENCIES.json").write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_json(source_root / "DEPENDENCIES.json", info)
     if copied_dirs:
         UI.log("VENDOR", f"local dependency source trees: {', '.join(copied_dirs)}")
     if copied_archives:
@@ -1672,6 +2640,133 @@ def write_vendor_env(vendor_dir: Path, binary_name: str) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
     chmod_executable(path)
 
+
+
+def host_include_search_dirs() -> list[Path]:
+    out: list[Path] = []
+    for raw in os.environ.get("CPATH", "").split(os.pathsep):
+        if raw:
+            out.append(Path(raw))
+    cc = os.environ.get("CC") or which("cc") or which("clang") or which("gcc")
+    if cc:
+        try:
+            proc = subprocess.run(
+                [cc, "-E", "-x", "c", "-", "-v"], input="\n", text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10,
+            )
+            capture = False
+            for line in (proc.stderr or "").splitlines():
+                stripped = line.strip()
+                if stripped == "#include <...> search starts here:":
+                    capture = True
+                    continue
+                if capture and stripped == "End of search list.":
+                    break
+                if capture and stripped:
+                    stripped = stripped.replace(" (framework directory)", "")
+                    out.append(Path(stripped))
+        except Exception:
+            pass
+    for pkg in ("readline", "gmp"):
+        tool = which("pkg-config") or which("pkgconf")
+        if not tool:
+            break
+        res = run_capture([tool, "--cflags-only-I", pkg], timeout=5)
+        if res.returncode == 0:
+            for token in shlex.split(res.stdout):
+                if token.startswith("-I") and len(token) > 2:
+                    out.append(Path(token[2:]))
+    out.extend([Path("/usr/local/include"), Path("/usr/include"), Path("/opt/homebrew/include")])
+    final: list[Path] = []
+    seen: set[str] = set()
+    for path in out:
+        try:
+            key = str(path.resolve())
+        except Exception:
+            key = str(path)
+        if key in seen or not path.is_dir():
+            continue
+        seen.add(key)
+        final.append(path)
+    return final
+
+
+def find_host_header(relative: str) -> Path | None:
+    for root in host_include_search_dirs():
+        candidate = root / relative
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def bundle_native_build_headers(vendor_dir: Path) -> None:
+    """Bundle non-libc headers required to rebuild the compiler itself."""
+    include_root = vendor_dir / "include"
+    required = {
+        "gmp.h": "file",
+        "readline/readline.h": "directory",
+    }
+    missing: list[str] = []
+    for relative, kind in required.items():
+        source = find_host_header(relative)
+        if source is None:
+            missing.append(relative)
+            continue
+        if kind == "directory":
+            # Preserve the whole readline public header family because the main
+            # header includes sibling headers and repl.c uses history/keymaps.
+            copytree_replace(source.parent, include_root / source.parent.name)
+        else:
+            copy_file(source, include_root / relative)
+    if missing:
+        raise CliError("vendor: required compiler build headers were not found", details=tuple(missing))
+
+
+def vendor_header_closure_missing(vendor_dir: Path = VENDOR_DIR) -> list[str]:
+    include_root = vendor_dir / "include"
+    missing: set[str] = set()
+    for required in ("gmp.h", "readline/readline.h", "readline/history.h", "readline/keymaps.h"):
+        if not (include_root / required).is_file():
+            missing.add(required)
+    lib_root = vendor_dir / "lib"
+    for required in ("libgmp.so", "libreadline.so"):
+        if host_os() == "linux" and not (lib_root / required).exists():
+            missing.add(f"lib/{required}")
+    seeds = [include_root / "llvm-c", include_root / "clang-c"]
+    include_re = re.compile(r'^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]')
+    for seed in seeds:
+        if not seed.is_dir():
+            missing.add(str(seed.relative_to(vendor_dir)))
+            continue
+        for path in seed.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                match = include_re.match(line)
+                if not match:
+                    continue
+                target = match.group(1)
+                if not target.startswith(("llvm/", "clang/", "llvm-c/", "clang-c/")):
+                    continue
+                if not (include_root / target).is_file():
+                    missing.add(target)
+    return sorted(missing)
+
+
+def vendor_build_closure_ok(vendor_dir: Path = VENDOR_DIR) -> bool:
+    cfg = vendor_dir / "bin" / "llvm-config"
+    return (
+        (vendor_dir / "env.sh").is_file()
+        and cfg.is_file()
+        and os.access(cfg, os.X_OK)
+        and not vendor_header_closure_missing(vendor_dir)
+    )
+
+
 def run_vendor(args: list[str], ctx: AppContext) -> int:
     jobs = ctx.jobs
     if args:
@@ -1688,6 +2783,8 @@ def run_vendor(args: list[str], ctx: AppContext) -> int:
         binary, bin_dir, lib_dir, include_system=not env_flag("MAKE_VENDOR_NO_SYSTEM_LIBS", False)
     )
     bundle_llvm(vendor_dir)
+    bundle_native_build_headers(vendor_dir)
+    ensure_vendor_linker_aliases(lib_dir)
     source_info = bundle_dependency_sources(vendor_dir)
     write_vendor_env(vendor_dir, binary.name)
     rootfs_files: list[str] = []
@@ -1762,146 +2859,675 @@ def run_static(args: list[str], ctx: AppContext) -> int:
     die(f"unknown static command: {cmd}")
 
 
-### Tar
+### Tar / LLM handoff
 
-def tar_source_ignore(_dir: str, names: list[str]) -> set[str]:
-    ignored_names = {
-        ".git", ".hg", ".svn", ".cache", ".pytest_cache", "__pycache__",
-        "build", "dist", "tmp", "temp", "CMakeFiles", "CMakeCache.txt",
-        "compile_commands.json", ".monadc-test-artifacts", ".last-failures",
-        ".test-results.json", ".last-first-failure.org",
-    }
-    ignored_suffixes = (
-        ".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe", ".pyc", ".pyo",
-        ".gcda", ".gcno", ".profraw", ".profdata", ".mqti", ".ll", ".bc", ".tmp",
-    )
-    return {
-        name for name in names
-        if name in ignored_names or name.startswith(".#") or name.endswith("~") or name.endswith(ignored_suffixes)
-    }
+HANDOFF_SCHEMA = "monad.llm-handoff/v1"
+PATCH_SCHEMA = "monad.verified-patch/v1"
+PATCH_EXTENSION = ".mpatch"
+HANDOFF_FILENAME = "HANDOFF_MANIFEST.json"
+SOURCE_MANIFEST_FILENAME = "SOURCE_MANIFEST.json"
+AGENT_BUILD_FILENAME = "AGENT_BUILD.md"
+HANDOFF_RECEIPT_DIR = ROOT / ".monad" / "handoff"
+PATCH_BACKUP_DIR = BUILD_ROOT / "patch-backups"
 
-
-SOURCE_PACKAGE_REQUIRED = (
-    "CMakeLists.txt",
-    "make",
-    "src/main.c",
-    "src/runtime.c",
-    "src/tooling/lsp.c",
-    "src/tooling/repl.c",
-    "src/testing/runner.py",
-    "src/testing/core_runner.py",
-    "core",
-    "tests",
+# These names are generated by the build/handoff machinery and are never part of
+# the authored workspace snapshot.  Everything else that Git considers authored
+# (tracked or unignored) is included.  An unpacked handoff has no .git directory,
+# so the fallback scanner below applies the same generated-artifact policy.
+HANDOFF_GENERATED_ROOTS = {
+    ".git", ".hg", ".svn", ".cache", ".pytest_cache", "__pycache__",
+    "build", "dist", "tmp", "temp", "CMakeFiles", ".monadc-test-artifacts", ".monad",
+}
+HANDOFF_GENERATED_FILES = {
+    HANDOFF_FILENAME, SOURCE_MANIFEST_FILENAME, AGENT_BUILD_FILENAME,
+    "CMakeCache.txt", "compile_commands.json", ".last-failures",
+    ".test-results.json", ".last-first-failure.org",
+}
+HANDOFF_GENERATED_SUFFIXES = (
+    ".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe", ".pyc", ".pyo",
+    ".gcda", ".gcno", ".profraw", ".profdata", ".mqti", ".msem", ".ll", ".bc", ".tmp",
 )
 
-# These JSON files are checked-in reader/codegen goldens, not executable test
-# fixtures.  Generated .mqti interfaces are accepted by validation as well but
-# are filtered from the source archive by tar_source_ignore().
-SOURCE_TEST_JSON_GOLDENS = frozenset({
-    "tests/web_html_reader.json",
-    "tests/codegen/branches/wisp-codegen/where-guards/"
-    "atom.codegen.80.wisp.codegen.where.guarded.helper.param/"
-    "rt_wisp_where_guarded_helper_param.json",
-    "tests/codegen/errors/codegen/finite-type-set/"
-    "atom.type.dep.finite-type-set.non-member-literal/"
-    "finite-type-set-non-member-literal.json",
-})
+
+def _safe_relpath(raw: str) -> str:
+    text = raw.replace("\\", "/").strip("/")
+    if not text or text == ".":
+        raise CliError("handoff contains an empty path")
+    if raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", raw):
+        raise CliError("handoff contains an absolute path", details=(raw,))
+    parts = text.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise CliError("handoff contains an unsafe path", details=(raw,))
+    return "/".join(parts)
 
 
-def validate_source_package_surface(root: Path = ROOT) -> None:
-    missing = [item for item in SOURCE_PACKAGE_REQUIRED if not (root / item).exists()]
-    if missing:
-        raise CliError("source package surface is incomplete", details=("missing: " + ", ".join(missing),))
-    test_files = [path for path in (root / "tests").rglob("*") if path.is_file()]
-    non_monad = []
-    for path in test_files:
-        relative = path.relative_to(root).as_posix()
-        if path.suffix in {".mon", ".mqti"} or relative in SOURCE_TEST_JSON_GOLDENS:
+def _lexical_link_within_root(relative_path: str, target: str) -> bool:
+    """Return True when a relative symlink stays inside the handoff root."""
+    if not target or target.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", target):
+        return False
+    stack = relative_path.split("/")[:-1]
+    for part in target.replace("\\", "/").split("/"):
+        if part in ("", "."):
             continue
-        non_monad.append(rel(path))
-    if non_monad:
-        preview = ", ".join(non_monad[:8])
-        suffix = " ..." if len(non_monad) > 8 else ""
-        raise CliError("tests/ must contain authored .mon files only", details=(preview + suffix,))
+        if part == "..":
+            if not stack:
+                return False
+            stack.pop()
+        else:
+            stack.append(part)
+    return True
 
 
-def source_package_entry(path: Path, *, with_context: bool) -> bool:
-    """Whether a root entry belongs in the minimal complete source package."""
-    essential_dirs = {"src", "core", "tests", "how_to", "examples", ".githooks", ".github"}
-    if with_context:
-        # Context verification references the research/glyph assets, so this is
-        # one opt-in documentation payload rather than a subtly incomplete one.
-        essential_dirs.update({"context", "glyph", "etc"})
-    essential_files = {
-        "CMakeLists.txt", "make", "README.md", ".gitignore",
-        "LICENSE", "LICENSE.txt", "COPYING", "CHANGELOG.md",
+def _handoff_ignored(relative: str) -> bool:
+    relpath = _safe_relpath(relative)
+    parts = relpath.split("/")
+    name = parts[-1]
+    if any(part in HANDOFF_GENERATED_ROOTS or part.startswith(".monadc-test-bin-") for part in parts):
+        return True
+    if name in HANDOFF_GENERATED_FILES:
+        return True
+    if name.startswith(".#") or name.endswith("~") or name == ".DS_Store":
+        return True
+    if name.endswith(PATCH_EXTENSION):
+        return True
+    return name.endswith(HANDOFF_GENERATED_SUFFIXES)
+
+
+def _git_workspace_paths(root: Path) -> list[str] | None:
+    if not (root / ".git").exists() or not which("git"):
+        return None
+
+    # Tracked files are authoritative authored state and are never dropped merely
+    # because their path looks generated.  Untracked files are included only when
+    # Git says they are not ignored, then receive the small handoff-artifact filter.
+    tracked = run_capture(["git", "ls-files", "-z", "--cached"], cwd=root, timeout=30)
+    untracked = run_capture(
+        ["git", "ls-files", "-z", "--others", "--exclude-standard"],
+        cwd=root,
+        timeout=30,
+    )
+    if tracked.returncode != 0 or untracked.returncode != 0:
+        return None
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tracked.stdout.split("\0"):
+        if not raw:
+            continue
+        relpath = _safe_relpath(raw)
+        if relpath in seen:
+            continue
+        path = root / relpath
+        if path.is_file() or path.is_symlink():
+            seen.add(relpath)
+            out.append(relpath)
+    for raw in untracked.stdout.split("\0"):
+        if not raw:
+            continue
+        relpath = _safe_relpath(raw)
+        if relpath in seen or _handoff_ignored(relpath):
+            continue
+        path = root / relpath
+        if path.is_file() or path.is_symlink():
+            seen.add(relpath)
+            out.append(relpath)
+    return sorted(out)
+
+
+def _scanned_workspace_paths(root: Path) -> list[str]:
+    """Scan a handoff without descending into generated/build directories."""
+    out: list[str] = []
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        current_path = Path(current)
+
+        # os.walk lists directory symlinks in dirs.  Preserve safe authored
+        # symlinks as entries, but never recurse through them.  Prune generated
+        # directories before traversal so a previous build/dist handoff cannot
+        # recursively scan its own staged package or vendor closure.
+        kept_dirs: list[str] = []
+        for name in sorted(dirs):
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if _handoff_ignored(relative):
+                continue
+            if path.is_symlink():
+                out.append(relative)
+                continue
+            kept_dirs.append(name)
+        dirs[:] = kept_dirs
+
+        for name in sorted(files):
+            path = current_path / name
+            relative = path.relative_to(root).as_posix()
+            if _handoff_ignored(relative):
+                continue
+            if path.is_symlink() or path.is_file():
+                out.append(relative)
+    return sorted(out)
+
+
+def workspace_paths(root: Path = ROOT) -> list[str]:
+    """Return every authored workspace entry, including untracked/unignored work."""
+    git_paths = _git_workspace_paths(root)
+    return git_paths if git_paths is not None else _scanned_workspace_paths(root)
+
+
+def _snapshot_entry(root: Path, relative: str) -> dict[str, object]:
+    relative = _safe_relpath(relative)
+    path = root / relative
+    if path.is_symlink():
+        target = os.readlink(path)
+        if not _lexical_link_within_root(relative, target):
+            raise CliError(
+                "handoff cannot contain a symlink that escapes the workspace",
+                details=(f"{relative} -> {target}",),
+            )
+        return {"path": relative, "type": "symlink", "target": target}
+    if path.is_file():
+        st = path.stat()
+        return {
+            "path": relative,
+            "type": "file",
+            "size": st.st_size,
+            "sha256": file_sha256(path),
+            "executable": bool(st.st_mode & 0o111),
+        }
+    raise CliError("handoff workspace entry disappeared while snapshotting", details=(relative,))
+
+
+def workspace_snapshot(root: Path = ROOT, paths: list[str] | None = None) -> dict[str, object]:
+    entries = [_snapshot_entry(root, p) for p in (paths if paths is not None else workspace_paths(root))]
+    entries.sort(key=lambda item: str(item["path"]))
+    canonical = _json_canonical_bytes(
+        {"project": PROJECT.name, "files": entries}, ensure_ascii=False
+    )
+    return {
+        "snapshot_id": hashlib.sha256(canonical).hexdigest(),
+        "file_count": len(entries),
+        "files": entries,
     }
-    return path.name in essential_dirs or path.name in essential_files
 
 
-def copy_source_tree(package_dir: Path, *, with_context: bool) -> None:
-    """Copy the complete build/verification surface without repository baggage."""
-    for src in sorted(ROOT.iterdir(), key=lambda path: path.name):
-        if not source_package_entry(src, with_context=with_context):
-            continue
-        dst = package_dir / src.name
-        if src.is_dir():
-            copytree_replace(src, dst, ignore=tar_source_ignore)
+def _snapshot_file_map(snapshot: dict[str, object]) -> dict[str, dict[str, object]]:
+    raw_files = snapshot.get("files")
+    if not isinstance(raw_files, list):
+        raise CliError("handoff snapshot has no file list")
+    out: dict[str, dict[str, object]] = {}
+    for raw in raw_files:
+        if not isinstance(raw, dict) or "path" not in raw:
+            raise CliError("handoff snapshot contains an invalid file entry")
+        path = _safe_relpath(str(raw["path"]))
+        if path in out:
+            raise CliError("handoff snapshot contains a duplicate path", details=(path,))
+        entry = dict(raw)
+        entry["path"] = path
+        kind = entry.get("type")
+        if kind == "file":
+            if not isinstance(entry.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", str(entry["sha256"])):
+                raise CliError("handoff contains an invalid file hash", details=(path,))
+            entry["executable"] = bool(entry.get("executable", False))
+        elif kind == "symlink":
+            target = str(entry.get("target", ""))
+            if not _lexical_link_within_root(path, target):
+                raise CliError("handoff contains an unsafe symlink", details=(f"{path} -> {target}",))
+            entry["target"] = target
+        else:
+            raise CliError("handoff contains an unsupported entry type", details=(path, str(kind)))
+        out[path] = entry
+    expected_id = snapshot.get("snapshot_id")
+    canonical_entries = [out[path] for path in sorted(out)]
+    canonical = _json_canonical_bytes(
+        {"project": PROJECT.name, "files": canonical_entries}, ensure_ascii=False
+    )
+    actual_id = hashlib.sha256(canonical).hexdigest()
+    if expected_id != actual_id:
+        raise CliError(
+            "handoff snapshot id does not match its file manifest",
+            details=(f"expected {expected_id}", f"actual   {actual_id}"),
+        )
+    return out
+
+
+def _load_inherited_handoff(root: Path | None = None) -> dict[str, object] | None:
+    root = ROOT if root is None else root
+    path = root / HANDOFF_FILENAME
+    if not path.is_file():
+        return None
+    data = _read_json_object(path, subject="handoff metadata")
+    if data.get("schema") != HANDOFF_SCHEMA or data.get("project") != PROJECT.name:
+        raise CliError("this workspace carries incompatible handoff metadata", details=(str(path),))
+    base = data.get("base")
+    if not isinstance(base, dict):
+        raise CliError("handoff metadata has no valid base snapshot")
+    _snapshot_file_map(base)
+    return data
+
+
+def _copy_workspace(package_dir: Path, paths: list[str]) -> None:
+    for relative in paths:
+        src = ROOT / relative
+        dst = package_dir / relative
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            target = os.readlink(src)
+            if not _lexical_link_within_root(relative, target):
+                raise CliError("workspace symlink escapes the package", details=(f"{relative} -> {target}",))
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            dst.symlink_to(target)
         elif src.is_file():
-            copy_file(src, dst)
-    validate_source_package_surface(package_dir)
+            shutil.copy2(src, dst)
+        else:
+            raise CliError("workspace entry disappeared while packaging", details=(relative,))
 
 
-def write_agent_build(package_dir: Path, *, with_binaries: bool, with_vendor: bool, with_context: bool) -> None:
-    target = PROJECT.target or "target"
+def _handoff_delta(base: dict[str, object], current: dict[str, object]) -> dict[str, list[str]]:
+    base_map = _snapshot_file_map(base)
+    current_map = _snapshot_file_map(current)
+    added = sorted(set(current_map) - set(base_map))
+    deleted = sorted(set(base_map) - set(current_map))
+    modified = sorted(
+        path for path in set(base_map) & set(current_map)
+        if base_map[path] != current_map[path]
+    )
+    return {"added": added, "modified": modified, "deleted": deleted}
+
+
+def _write_handoff_receipt(snapshot: dict[str, object]) -> Path:
+    snapshot_id = str(snapshot.get("snapshot_id", ""))
+    if not re.fullmatch(r"[0-9a-f]{64}", snapshot_id):
+        raise CliError("cannot write handoff receipt for an invalid snapshot id")
+    HANDOFF_RECEIPT_DIR.mkdir(parents=True, exist_ok=True)
+    path = HANDOFF_RECEIPT_DIR / f"{snapshot_id}.json"
+    payload = {"schema": HANDOFF_SCHEMA, "project": PROJECT.name, "snapshot": snapshot}
+    text = _json_pretty(payload)
+    if path.exists() and path.read_text(encoding="utf-8", errors="replace") != text:
+        raise CliError("handoff receipt collision", details=(str(path),))
+    _atomic_write_text(path, text)
+    return path
+
+
+def _handoff_receipt_snapshot(path: Path, snapshot_id: str) -> dict[str, object] | None:
+    """Load one compatible receipt, returning only its authenticated snapshot."""
+    if not path.is_file():
+        return None
+    try:
+        receipt = _read_json_object(path, subject="handoff metadata")
+    except (CliError, OSError, json.JSONDecodeError):
+        return None
+    if receipt.get("schema") != HANDOFF_SCHEMA or receipt.get("project") != PROJECT.name:
+        return None
+    snapshot = receipt.get("snapshot")
+    if not isinstance(snapshot, dict) or snapshot.get("snapshot_id") != snapshot_id:
+        return None
+    try:
+        _snapshot_file_map(snapshot)
+    except CliError:
+        return None
+    return snapshot
+
+
+def _migrate_legacy_handoff_receipts() -> int:
+    """Copy valid pre-persistence receipts out of ``build/`` before cleanup."""
+    legacy_dir = BUILD_ROOT / "handoff"
+    if not legacy_dir.is_dir():
+        return 0
+    migrated = 0
+    for path in sorted(legacy_dir.glob("*.json")):
+        snapshot_id = path.stem
+        if not re.fullmatch(r"[0-9a-f]{64}", snapshot_id):
+            continue
+        snapshot = _handoff_receipt_snapshot(path, snapshot_id)
+        if snapshot is None:
+            continue
+        _write_handoff_receipt(snapshot)
+        migrated += 1
+    return migrated
+
+
+def _resolve_handoff_base(snapshot_id: str) -> tuple[dict[str, object] | None, str | None]:
+    """Recover a compact-patch base without depending on disposable build state.
+
+    Receipts are canonical under ``.monad/handoff`` so ``./make clean`` cannot
+    destroy patch-chain state.  Older ``build/handoff`` receipts remain readable
+    during migration.  If neither exists, an exact current workspace or generated
+    handoff manifest can re-authenticate the base from first principles.
+
+    The resolver is read-only: even ``--dry-run`` never mutates protocol state.
+    """
+    canonical = HANDOFF_RECEIPT_DIR / f"{snapshot_id}.json"
+    snapshot = _handoff_receipt_snapshot(canonical, snapshot_id)
+    if snapshot is not None:
+        return snapshot, "persistent receipt"
+
+    legacy = BUILD_ROOT / "handoff" / f"{snapshot_id}.json"
+    snapshot = _handoff_receipt_snapshot(legacy, snapshot_id)
+    if snapshot is not None:
+        return snapshot, "legacy build receipt"
+
+    manifest_path = ROOT / HANDOFF_FILENAME
+    if manifest_path.is_file():
+        try:
+            manifest = _read_json_object(manifest_path, subject="handoff metadata")
+        except (CliError, OSError, json.JSONDecodeError):
+            manifest = {}
+        for key in ("current", "base"):
+            candidate = manifest.get(key) if isinstance(manifest, dict) else None
+            if isinstance(candidate, dict) and candidate.get("snapshot_id") == snapshot_id:
+                try:
+                    _snapshot_file_map(candidate)
+                except CliError:
+                    continue
+                return candidate, f"{HANDOFF_FILENAME}:{key}"
+
+    # Last-resort recovery is deliberately strict: it succeeds only when the
+    # complete authored workspace itself is exactly the patch base.  Unrelated
+    # local edits therefore cannot be mistaken for authenticated base state.
+    try:
+        current = workspace_snapshot(ROOT)
+    except (CliError, OSError):
+        current = {}
+    if current.get("snapshot_id") == snapshot_id:
+        return current, "exact workspace snapshot"
+    return None, None
+
+
+def _advance_inherited_handoff_base(
+    inherited: dict[str, object],
+    current: dict[str, object],
+    *,
+    patch_path: Path,
+) -> None:
+    """Advance an agent workspace after emitting a verified patch.
+
+    ``HANDOFF_MANIFEST.json`` is generated protocol state, not authored source.
+    Keeping its base pinned to the original export makes every later agent patch
+    cumulative (A->C after already emitting A->B), which forces the agent to
+    manually reconstruct the receiver's state.  Once A->B has been emitted, the
+    agent workspace is already B, so B must become the next authenticated base.
+
+    The emitted patch is written before this function runs and therefore remains
+    anchored to the previous base.  Only subsequent ``patch-create`` invocations
+    observe the advanced base.
+    """
+    previous_base = inherited.get("base")
+    if not isinstance(previous_base, dict):
+        raise CliError("handoff metadata has no valid base snapshot")
+    _snapshot_file_map(current)
+
+    data = dict(inherited)
+    data.update({
+        "base": current,
+        "current": current,
+        "delta": {"added": [], "modified": [], "deleted": []},
+        "deletions_authorized": False,
+        "advanced_utc": utc_timestamp(),
+        "advanced_by_patch": patch_path.name,
+        "previous_base_snapshot_id": previous_base.get("snapshot_id"),
+    })
+    _write_json(ROOT / HANDOFF_FILENAME, data)
+
+    # Keep a matching local receipt as a convenience for chained patch tooling.
+    # The root manifest remains authoritative because build/ may be cleaned.
+    _write_handoff_receipt(current)
+
+
+def _write_handoff_manifest(
+    package_dir: Path,
+    *,
+    base: dict[str, object],
+    current: dict[str, object],
+    with_vendor: bool,
+    with_binaries: bool,
+    deletions_authorized: bool,
+) -> dict[str, object]:
+    delta = _handoff_delta(base, current)
+    data: dict[str, object] = {
+        "schema": HANDOFF_SCHEMA,
+        "project": PROJECT.name,
+        "created_utc": utc_timestamp(),
+        "base": base,
+        "current": current,
+        "delta": delta,
+        "deletions_authorized": bool(deletions_authorized and delta["deleted"]),
+        "package": {
+            "vendor_bundled": with_vendor,
+            "binaries_bundled": with_binaries,
+        },
+    }
+    _write_json(package_dir / HANDOFF_FILENAME, data)
+    return data
+
+
+def _verify_package_manifest(package_dir: Path) -> None:
+    manifest_path = package_dir / SOURCE_MANIFEST_FILENAME
+    data = _read_json_object(manifest_path, subject="handoff metadata")
+    expected = data.get("files")
+    if not isinstance(expected, list):
+        raise CliError("source package manifest has no file list")
+    actual: list[dict[str, object]] = []
+    for p in sorted(package_dir.rglob("*")):
+        if p.name == SOURCE_MANIFEST_FILENAME:
+            continue
+        if p.is_symlink():
+            actual.append({"path": str(p.relative_to(package_dir)), "symlink": os.readlink(p)})
+        elif p.is_file():
+            actual.append({"path": str(p.relative_to(package_dir)), "size": p.stat().st_size, "sha256": file_sha256(p)})
+    if actual != expected:
+        expected_map = {str(item.get("path")): item for item in expected if isinstance(item, dict)}
+        actual_map = {str(item.get("path")): item for item in actual}
+        missing = sorted(set(expected_map) - set(actual_map))
+        extra = sorted(set(actual_map) - set(expected_map))
+        changed = sorted(path for path in set(expected_map) & set(actual_map) if expected_map[path] != actual_map[path])
+        details: list[str] = []
+        if missing:
+            details.append("missing: " + ", ".join(missing[:8]))
+        if extra:
+            details.append("unexpected: " + ", ".join(extra[:8]))
+        if changed:
+            details.append("hash/size mismatch: " + ", ".join(changed[:8]))
+        raise CliError("returned tar failed package-integrity verification", details=tuple(details))
+
+
+def _verify_handoff_current(package_dir: Path, handoff: dict[str, object]) -> tuple[dict[str, object], dict[str, object]]:
+    if handoff.get("schema") != HANDOFF_SCHEMA or handoff.get("project") != PROJECT.name:
+        raise CliError("returned tar is not a compatible Monad LLM handoff")
+    base = handoff.get("base")
+    current = handoff.get("current")
+    if not isinstance(base, dict) or not isinstance(current, dict):
+        raise CliError("returned handoff is missing base/current snapshots")
+    _snapshot_file_map(base)
+    current_map = _snapshot_file_map(current)
+    actual_paths = workspace_paths(package_dir)
+    if set(actual_paths) != set(current_map):
+        missing = sorted(set(current_map) - set(actual_paths))
+        extra = sorted(set(actual_paths) - set(current_map))
+        details: list[str] = []
+        if missing:
+            details.append("manifest-only: " + ", ".join(missing[:8]))
+        if extra:
+            details.append("unmanifested: " + ", ".join(extra[:8]))
+        raise CliError("returned handoff workspace does not match its manifest", details=tuple(details))
+    for relative in actual_paths:
+        actual = _snapshot_entry(package_dir, relative)
+        if actual != current_map[relative]:
+            raise CliError("returned handoff file hash does not match its manifest", details=(relative,))
+    delta = _handoff_delta(base, current)
+    declared_delta = handoff.get("delta")
+    if declared_delta != delta:
+        raise CliError("returned handoff delta does not match base/current manifests")
+    if delta["deleted"] and not handoff.get("deletions_authorized", False):
+        raise CliError(
+            "returned handoff contains unauthorised deletions",
+            details=tuple(delta["deleted"][:12]),
+            hint="the LLM must explicitly create the returned archive with ./make tar --allow-delete",
+        )
+    return base, current
+
+
+def _safe_extract_handoff(archive: Path, destination: Path) -> Path:
+    try:
+        tf = tarfile.open(archive, "r:*")
+    except (OSError, tarfile.TarError) as exc:
+        raise CliError("could not open returned tar", details=(str(archive), str(exc))) from exc
+    with tf:
+        members = tf.getmembers()
+        if not members:
+            raise CliError("returned tar is empty")
+        for member in members:
+            name = member.name.replace("\\", "/")
+            if name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+                raise CliError("returned tar contains an absolute path", details=(member.name,))
+            parts = [part for part in name.split("/") if part not in ("", ".")]
+            if ".." in parts:
+                raise CliError("returned tar contains path traversal", details=(member.name,))
+            if member.isdev() or member.isfifo() or member.ischr() or member.isblk():
+                raise CliError("returned tar contains an unsupported special file", details=(member.name,))
+            if member.islnk():
+                raise CliError("returned tar contains a hard link", details=(member.name,))
+            if member.issym():
+                relname = "/".join(parts)
+                if not _lexical_link_within_root(relname, member.linkname):
+                    raise CliError("returned tar contains an escaping symlink", details=(f"{member.name} -> {member.linkname}",))
+        try:
+            tf.extractall(destination, filter="data")
+        except TypeError:
+            tf.extractall(destination)
+        except (OSError, tarfile.TarError) as exc:
+            raise CliError("could not safely extract returned tar", details=(str(exc),)) from exc
+    roots = [p for p in destination.iterdir() if p.is_dir()]
+    candidates = [p for p in roots if (p / HANDOFF_FILENAME).is_file()]
+    if len(candidates) != 1:
+        # Also accept archives rooted directly at destination.
+        if (destination / HANDOFF_FILENAME).is_file():
+            return destination
+        raise CliError("returned tar must contain exactly one handoff package root")
+    return candidates[0]
+
+
+def _local_snapshot_entry(relative: str) -> dict[str, object] | None:
+    path = ROOT / relative
+    if not (path.exists() or path.is_symlink()):
+        return None
+    if path.is_dir() and not path.is_symlink():
+        return {"path": relative, "type": "directory"}
+    return _snapshot_entry(ROOT, relative)
+
+
+def _ensure_local_parent_safe(relative: str) -> None:
+    target = ROOT / relative
+    probe = target.parent
+    while not probe.exists() and probe != ROOT:
+        probe = probe.parent
+    try:
+        resolved_root = ROOT.resolve()
+        resolved_parent = probe.resolve()
+        resolved_parent.relative_to(resolved_root)
+    except (OSError, ValueError) as exc:
+        raise CliError("patch destination escapes the checkout through a symlink", details=(relative,)) from exc
+
+
+def _copy_entry_between_roots(src_root: Path, dst_root: Path, relative: str) -> None:
+    src = src_root / relative
+    dst = dst_root / relative
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        if dst.is_dir() and not dst.is_symlink():
+            raise CliError("patch target is a directory", details=(relative,))
+        dst.unlink()
+    if src.is_symlink():
+        dst.symlink_to(os.readlink(src))
+    else:
+        # Copy to a sibling temporary and atomically replace the destination.
+        tmp = dst.with_name(dst.name + f".patch-{os.getpid()}.tmp")
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+
+
+def _backup_local_entry(backup_root: Path, relative: str) -> bool:
+    src = ROOT / relative
+    if not (src.exists() or src.is_symlink()):
+        return False
+    dst = backup_root / "files" / relative
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_symlink():
+        dst.symlink_to(os.readlink(src))
+    elif src.is_file():
+        shutil.copy2(src, dst)
+    else:
+        raise CliError("cannot patch over a directory", details=(relative,))
+    return True
+
+
+def _restore_backup_entry(backup_root: Path, relative: str, existed: bool) -> None:
+    dst = ROOT / relative
+    if dst.exists() or dst.is_symlink():
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    if existed:
+        _copy_entry_between_roots(backup_root / "files", ROOT, relative)
+
+
+def write_agent_build(package_dir: Path, *, with_binaries: bool, with_vendor: bool) -> None:
     included = [
-        "src/ — compiler, runtime, embedding, tooling, and host verification infrastructure",
-        "core/ — shipped Monad core library",
-        "tests/ — authored .mon verification corpus only",
-        "how_to/ and examples/ — executable language examples",
-        "CMakeLists.txt and ./make — canonical build frontends",
-        ".githooks/ and .github/ — clean-tree enforcement and CI verification contract",
-        "SOURCE_MANIFEST.json — package hashes and build metadata",
+        "the complete authored working tree (tracked plus unignored new files)",
+        "all compiler/runtime/core/tests/docs/context/examples/tooling/CI configuration present in the checkout",
+        ".agents/skills/monad-handoff/SKILL.md — canonical reasoning-agent round-trip procedure",
+        f"{HANDOFF_FILENAME} — cryptographic base/current snapshots for safe round-trip patching",
+        f"{SOURCE_MANIFEST_FILENAME} — whole-package hashes for archive integrity",
     ]
     if with_vendor:
-        included.append("build/vendor/ — optional relocatable dependency/toolchain bundle")
+        included.append("build/vendor/ — relocatable dependency/toolchain closure needed to compile the compiler")
     if with_binaries:
-        included.append("build/static/ — optional portable binary folder")
-    if with_context:
-        included.append("context/, glyph/, etc/ — optional design/research context payload")
-
+        included.append("build/static/ — portable compiler binary folder")
     lines = [
-        f"# Agent build notes for {PROJECT.name}",
+        f"# LLM handoff for {PROJECT.name}",
         "",
-        "This archive was produced by `./make tar` from the canonical source layout.",
+        "This is a round-trip development snapshot produced by `./make tar`, not a release source tarball.",
+        "",
+        "**Reasoning agents: read `.agents/skills/monad-handoff/SKILL.md` before making changes.**",
         "",
         "## Included",
         "",
         *(f"- {item}" for item in included),
         "",
-        "## Build and verify",
+        "## Mandatory intake",
         "",
         "```sh",
-    ]
-    if with_vendor:
-        lines.append(". build/vendor/env.sh")
-    lines.extend([
         "./make doctor",
         "./make all",
-        "./make test",
+        "build/bin/monad --help",
         "```",
         "",
-        "`./make all` refreshes `compile_commands.json` for clangd automatically.",
-        "Run `./make compdb` explicitly when you only want to refresh editor metadata.",
+        "The bundled vendor toolchain activates automatically in an unpacked handoff; manual `source build/vendor/env.sh` is not required.",
         "",
-        "## Clean-tree invariant",
+        "## Return a compact verified patch",
         "",
         "```sh",
-        "./make clean --check",
+        "./make patch-create",
         "```",
         "",
-        "Generated compiler/test/build state belongs under `build/` and is never source.",
-    ])
+        "After emitting a patch, `patch-create` advances this handoff's generated base to the emitted post-image, so the next patch automatically chains from the receiver's expected state. Do not manually edit handoff metadata to keep sequential patches in sync. Use `--keep-base` only when cumulative patches are intentional.",
+        "",
+        "If and only if base files were intentionally deleted:",
+        "",
+        "```sh",
+        "./make patch-create --allow-delete",
+        "```",
+        "",
+        "The receiving checkout previews and applies the result with:",
+        "",
+        "```sh",
+        "./make patch path/to/change.mpatch --dry-run",
+        "./make patch path/to/change.mpatch",
+        "```",
+        "",
+        "The compact patch is three-way and fail-closed: it is anchored to the export receipt, carries only base→current operations, verifies payload hashes and the reconstructed post-image snapshot, preserves unrelated local work, and backs up touched files before mutation.",
+    ]
     if with_vendor:
         lines.extend([
             "",
@@ -1909,13 +3535,6 @@ def write_agent_build(package_dir: Path, *, with_binaries: bool, with_vendor: bo
             "",
             "```sh",
             "build/vendor/run --help 2>/dev/null || build/vendor/run",
-            "```",
-            "",
-            "Optional chroot view:",
-            "",
-            "```sh",
-            "MAKE_VENDOR_ROOTFS=1 ./make vendor",
-            f"sudo chroot build/vendor/rootfs /bin/{target}",
             "```",
         ])
     if with_binaries:
@@ -1927,35 +3546,124 @@ def write_agent_build(package_dir: Path, *, with_binaries: bool, with_vendor: bo
             "build/static/run --help 2>/dev/null || build/static/run",
             "```",
         ])
-    (package_dir / "AGENT_BUILD.md").write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    (package_dir / AGENT_BUILD_FILENAME).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+
+
+def _clean_staged_build_outputs(package_dir: Path) -> None:
+    build = package_dir / "build"
+    if build.is_dir():
+        for child in list(build.iterdir()):
+            if child.name in {"vendor", "static"}:
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+    compdb = package_dir / "compile_commands.json"
+    if compdb.exists() or compdb.is_symlink():
+        compdb.unlink()
+
+
+def verify_staged_handoff_build(package_dir: Path, jobs: int) -> None:
+    """Build and execute the exact staged handoff before it is archived."""
+    make_tool = package_dir / "make"
+    if not make_tool.is_file():
+        raise CliError("tar: staged handoff is missing ./make")
+    env = os.environ.copy()
+    for name in ("LLVM_CONFIG", "MAKE_ACTIVE_VENDOR_ROOT", "CPATH", "LIBRARY_PATH"):
+        env.pop(name, None)
+    env["MAKE_HANDOFF_VENDOR"] = "1"
+    env["MAKE_COMPDB"] = "0"
+    commands = [
+        [str(make_tool), "doctor"],
+        [str(make_tool), "-j", str(max(1, jobs)), "all"],
+    ]
+    try:
+        for command in commands:
+            proc = subprocess.run(command, cwd=str(package_dir), env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+            if proc.returncode != 0:
+                if proc.stdout:
+                    sys.stderr.write(proc.stdout)
+                raise CliError("tar: staged handoff failed self-verification", details=(" ".join(command),))
+        binary = package_dir / "build" / "bin" / executable_name("monad")
+        proc = subprocess.run(
+            [str(binary), "eval", "1 + 1"], cwd=str(package_dir), env=env,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+        )
+        if proc.returncode != 0 or "2" not in proc.stdout.splitlines():
+            raise CliError(
+                "tar: staged handoff built a compiler that could not execute a Monad program",
+                details=(str(binary), (proc.stderr or proc.stdout).strip()[:400]),
+            )
+    finally:
+        _clean_staged_build_outputs(package_dir)
 
 
 def run_tar(args: list[str], ctx: AppContext) -> int:
     with_binaries = "--with-binaries" in args or env_flag("MAKE_TAR_WITH_BINARIES", False)
-    with_vendor = "--with-vendor" in args or env_flag("MAKE_TAR_WITH_VENDOR", False)
-    with_context = "--with-context" in args or env_flag("MAKE_TAR_WITH_CONTEXT", False)
-    known = {"--with-binaries", "--with-vendor", "--with-context"}
+    thin = "--thin" in args or env_flag("MAKE_TAR_THIN", False)
+    compat_with_vendor = "--with-vendor" in args
+    allow_delete = "--allow-delete" in args or env_flag("MAKE_TAR_ALLOW_DELETE", False)
+    verify_build = "--no-verify" not in args and env_flag("MAKE_TAR_VERIFY", True)
+    # --with-context remains accepted as a compatibility no-op: full handoffs now
+    # include every authored workspace file by definition.
+    known = {"--with-binaries", "--with-vendor", "--with-context", "--thin", "--allow-delete", "--no-verify"}
     unknown = [arg for arg in args if arg not in known]
     if unknown:
         die("tar: unknown option(s): " + " ".join(unknown))
+    if thin and compat_with_vendor:
+        die("tar: --thin and --with-vendor are mutually exclusive")
+    with_vendor = not thin
 
-    validate_source_package_surface()
     if missing_referenced_sources():
         report_source_integrity(fail=True)
+
+    inherited = _load_inherited_handoff()
+    paths = workspace_paths(ROOT)
+    if not paths:
+        die("tar: no authored workspace files were discovered")
+
+    # Build the portable dependency closure before staging source.  build/ is not
+    # part of the authored snapshot, so this cannot perturb base/current hashes.
+    if with_vendor and not vendor_build_closure_ok(VENDOR_DIR):
+        missing_headers = vendor_header_closure_missing(VENDOR_DIR)
+        if missing_headers:
+            UI.warn("existing vendor bundle has an incomplete LLVM C-header closure; rebuilding")
+            for header in missing_headers[:8]:
+                UI.error_detail(header)
+        UI.step("tar: building required vendor/toolchain bundle")
+        run_vendor([], ctx)
+        remaining = vendor_header_closure_missing(VENDOR_DIR)
+        if remaining:
+            raise CliError("tar: rebuilt vendor still has an incomplete header closure", details=tuple(remaining[:12]))
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
     package_name = f"{PROJECT.name}-static" if with_binaries else f"{PROJECT.name}-source"
     package_dir = DIST_DIR / package_name
     shutil.rmtree(package_dir, ignore_errors=True)
     package_dir.mkdir(parents=True, exist_ok=True)
-    UI.log("TAR", f"package {package_name}", "accent")
+    UI.log("TAR", f"LLM handoff {package_name}", "accent")
 
-    copy_source_tree(package_dir, with_context=with_context)
+    _copy_workspace(package_dir, paths)
+    current = workspace_snapshot(package_dir, paths)
+    if inherited is not None:
+        raw_base = inherited.get("base")
+        assert isinstance(raw_base, dict)
+        base = raw_base
+    else:
+        base = current
+    delta = _handoff_delta(base, current)
+    if delta["deleted"] and not allow_delete:
+        details = tuple(delta["deleted"][:12])
+        if len(delta["deleted"]) > 12:
+            details += (f"... and {len(delta['deleted']) - 12} more",)
+        raise CliError(
+            "tar: files from the handoff base are missing",
+            details=details,
+            hint="restore them, or rerun ./make tar --allow-delete only when every deletion is intentional",
+        )
 
     if with_vendor:
-        if not (VENDOR_DIR / "env.sh").exists():
-            UI.step("tar: building optional vendor bundle")
-            run_vendor([], ctx)
         UI.log("VENDOR", f"including {rel(VENDOR_DIR)}")
         copytree_replace(VENDOR_DIR, package_dir / "build" / "vendor")
     if with_binaries:
@@ -1963,24 +3671,545 @@ def run_tar(args: list[str], ctx: AppContext) -> int:
         run_static(["bin"], ctx)
         copytree_replace(STATIC_DIR, package_dir / "build" / "static")
 
-    write_agent_build(
+    _write_handoff_manifest(
         package_dir,
-        with_binaries=with_binaries,
+        base=base,
+        current=current,
         with_vendor=with_vendor,
-        with_context=with_context,
+        with_binaries=with_binaries,
+        deletions_authorized=allow_delete,
     )
+    write_agent_build(package_dir, with_binaries=with_binaries, with_vendor=with_vendor)
     write_manifest(package_dir, {
+        "handoff_schema": HANDOFF_SCHEMA,
+        "base_snapshot_id": base["snapshot_id"],
+        "current_snapshot_id": current["snapshot_id"],
         "with_binaries": with_binaries,
         "with_vendor": with_vendor,
-        "with_context": with_context,
         "dependency_report": dependency_report(),
-    }, filename="SOURCE_MANIFEST.json")
+    }, filename=SOURCE_MANIFEST_FILENAME)
+    _verify_package_manifest(package_dir)
+    if with_vendor and verify_build:
+        UI.step("tar: self-verifying staged handoff (doctor + build + execute)")
+        verify_staged_handoff_build(package_dir, ctx.jobs)
+        _verify_package_manifest(package_dir)
+        UI.ok("staged handoff is self-contained and executable")
+    receipt = _write_handoff_receipt(base)
     archive = make_tar_gz(package_dir, DIST_DIR, package_name)
     detail = format_bytes(archive.stat().st_size) if archive.exists() else "created"
-    UI.artifact("archive ready", rel(archive), detail)
-    if not with_vendor:
-        UI.hint("vendor toolchains are excluded by default; add --with-vendor only when portability requires them")
+    UI.artifact("handoff ready", rel(archive), detail)
+    UI.hint(f"base receipt: {rel(receipt)}")
+    UI.hint(f"base {str(base['snapshot_id'])[:12]}  ->  current {str(current['snapshot_id'])[:12]}")
+    if thin:
+        UI.warn("thin handoff requested: build/vendor is omitted, so the archive is not self-contained")
     return 0
+
+
+def _run_handoff_tar_patch(args: list[str], ctx: AppContext) -> int:
+    dry_run = "--dry-run" in args
+    no_receipt = "--no-receipt" in args
+    positional = [arg for arg in args if arg not in {"--dry-run", "--no-receipt"}]
+    unknown = [arg for arg in args if arg.startswith("-") and arg not in {"--dry-run", "--no-receipt"}]
+    if unknown:
+        die("patch: unknown option(s): " + " ".join(unknown))
+    if len(positional) != 1:
+        die("patch: expected exactly one returned handoff tar", hint="usage: ./make patch updated.tar.gz [--dry-run]")
+    archive = Path(positional[0]).expanduser()
+    if not archive.is_absolute():
+        archive = (Path.cwd() / archive).resolve()
+    if not archive.is_file():
+        die("patch: archive not found", details=(str(archive),))
+
+    with tempfile.TemporaryDirectory(prefix="monad-patch-") as td:
+        temp_root = Path(td)
+        package_dir = _safe_extract_handoff(archive, temp_root / "archive")
+        _verify_package_manifest(package_dir)
+        handoff = _read_json_object(package_dir / HANDOFF_FILENAME, subject="handoff metadata")
+        base, current = _verify_handoff_current(package_dir, handoff)
+        base_map = _snapshot_file_map(base)
+        current_map = _snapshot_file_map(current)
+        delta = _handoff_delta(base, current)
+
+        base_id = str(base["snapshot_id"])
+        receipt_path = HANDOFF_RECEIPT_DIR / f"{base_id}.json"
+        if receipt_path.is_file():
+            receipt = _read_json_object(receipt_path, subject="handoff receipt")
+            if receipt.get("schema") != HANDOFF_SCHEMA or receipt.get("project") != PROJECT.name or receipt.get("snapshot") != base:
+                die("patch: local handoff receipt does not match returned base", details=(rel(receipt_path),))
+        elif not no_receipt:
+            die(
+                "patch: local base receipt is missing",
+                details=(rel(receipt_path),),
+                hint="use the checkout that created the handoff, or pass --no-receipt to rely only on per-file three-way verification",
+            )
+
+        operations: list[tuple[str, str]] = []
+        conflicts: list[str] = []
+        already: list[str] = []
+
+        for relative in delta["modified"]:
+            local = _local_snapshot_entry(relative)
+            if local == current_map[relative]:
+                already.append(relative)
+            elif local == base_map[relative]:
+                operations.append(("modify", relative))
+            else:
+                conflicts.append(f"modify {relative}: local file no longer matches exported base")
+
+        for relative in delta["added"]:
+            local = _local_snapshot_entry(relative)
+            if local == current_map[relative]:
+                already.append(relative)
+            elif local is None:
+                operations.append(("add", relative))
+            else:
+                conflicts.append(f"add {relative}: path already exists locally")
+
+        for relative in delta["deleted"]:
+            local = _local_snapshot_entry(relative)
+            if local is None:
+                already.append(relative)
+            elif local == base_map[relative]:
+                operations.append(("delete", relative))
+            else:
+                conflicts.append(f"delete {relative}: local file no longer matches exported base")
+
+        if conflicts:
+            raise CliError(
+                "patch: local changes conflict with the returned handoff",
+                details=tuple(conflicts[:16]),
+                hint="no files were changed; reconcile the conflicting paths and retry",
+            )
+
+        UI.log("PATCH", f"verified base {base_id[:12]} -> {str(current['snapshot_id'])[:12]}", "accent")
+        UI.note(
+            f"plan: {len(delta['modified'])} modified, {len(delta['added'])} added, "
+            f"{len(delta['deleted'])} deleted; {len(already)} already applied"
+        )
+        for action, relative in operations:
+            UI.note(f"{action:6} {relative}")
+        if dry_run:
+            UI.ok("patch preflight passed; no files changed")
+            return 0
+        if not operations:
+            _write_handoff_receipt(current)
+            UI.ok("checkout already matches every change in the returned handoff")
+            return 0
+
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        backup_root = PATCH_BACKUP_DIR / f"{stamp}-{str(current['snapshot_id'])[:12]}"
+        suffix = 1
+        while backup_root.exists():
+            backup_root = PATCH_BACKUP_DIR / f"{stamp}-{str(current['snapshot_id'])[:12]}-{suffix}"
+            suffix += 1
+        backup_root.mkdir(parents=True, exist_ok=False)
+        before: dict[str, bool] = {}
+        for _action, relative in operations:
+            _ensure_local_parent_safe(relative)
+            before[relative] = _backup_local_entry(backup_root, relative)
+        _write_json(backup_root / "PATCH.json", {
+            "schema": HANDOFF_SCHEMA,
+            "archive": str(archive),
+            "base_snapshot_id": base_id,
+            "current_snapshot_id": current["snapshot_id"],
+            "operations": [{"action": action, "path": path} for action, path in operations],
+            "existed_before": before,
+        })
+
+        applied: list[str] = []
+        try:
+            for action, relative in operations:
+                if action == "delete":
+                    dst = ROOT / relative
+                    if dst.exists() or dst.is_symlink():
+                        dst.unlink()
+                else:
+                    _copy_entry_between_roots(package_dir, ROOT, relative)
+                applied.append(relative)
+
+            # Verify the exact post-image before declaring success.
+            for action, relative in operations:
+                local = _local_snapshot_entry(relative)
+                if action == "delete":
+                    if local is not None:
+                        raise CliError("patch post-verification failed", details=(relative,))
+                elif local != current_map[relative]:
+                    raise CliError("patch post-verification failed", details=(relative,))
+        except Exception:
+            for relative in reversed(applied):
+                try:
+                    _restore_backup_entry(backup_root, relative, before[relative])
+                except Exception as rollback_exc:
+                    UI.error(f"rollback failed for {relative}: {rollback_exc}")
+            raise
+
+        receipt = _write_handoff_receipt(current)
+        UI.ok(f"applied {len(operations)} verified change(s)")
+        UI.hint(f"backup: {rel(backup_root)}")
+        UI.hint(f"new receipt: {rel(receipt)}")
+        return 0
+
+
+
+
+def _snapshot_from_entry_map(entries: dict[str, dict[str, object]]) -> dict[str, object]:
+    ordered = [dict(entries[path]) for path in sorted(entries)]
+    canonical = _json_canonical_bytes(
+        {"project": PROJECT.name, "files": ordered}, ensure_ascii=False
+    )
+    return {
+        "snapshot_id": hashlib.sha256(canonical).hexdigest(),
+        "file_count": len(ordered),
+        "files": ordered,
+    }
+
+
+def _patch_payload(path: Path) -> dict[str, object]:
+    raw = path.read_bytes()
+    compressed = zlib.compress(raw, level=9)
+    return {
+        "encoding": "zlib+base64",
+        "size": len(raw),
+        "data": base64.b64encode(compressed).decode("ascii"),
+    }
+
+
+def _decode_patch_payload(payload: object, entry: dict[str, object]) -> bytes:
+    if not isinstance(payload, dict) or payload.get("encoding") != "zlib+base64":
+        raise CliError("verified patch contains an unsupported payload encoding", details=(str(entry.get("path", "?")),))
+    data = payload.get("data")
+    if not isinstance(data, str):
+        raise CliError("verified patch payload is missing data", details=(str(entry.get("path", "?")),))
+    try:
+        raw = zlib.decompress(base64.b64decode(data.encode("ascii"), validate=True))
+    except Exception as exc:
+        raise CliError("verified patch payload is corrupt", details=(str(entry.get("path", "?")), str(exc))) from exc
+    if len(raw) != int(payload.get("size", -1)) or len(raw) != int(entry.get("size", -2)):
+        raise CliError("verified patch payload size mismatch", details=(str(entry.get("path", "?")),))
+    if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
+        raise CliError("verified patch payload hash mismatch", details=(str(entry.get("path", "?")),))
+    return raw
+
+
+def _validated_patch_current_entry(raw: object, path: str) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise CliError("verified patch contains an invalid current entry", details=(path,))
+    entry = dict(raw)
+    entry["path"] = _safe_relpath(str(entry.get("path", path)))
+    if entry["path"] != path:
+        raise CliError("verified patch entry path mismatch", details=(path, str(entry["path"])))
+    kind = entry.get("type")
+    if kind == "file":
+        digest = str(entry.get("sha256", ""))
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise CliError("verified patch contains an invalid file hash", details=(path,))
+        if not isinstance(entry.get("size"), int) or int(entry["size"]) < 0:
+            raise CliError("verified patch contains an invalid file size", details=(path,))
+        entry["executable"] = bool(entry.get("executable", False))
+    elif kind == "symlink":
+        target = str(entry.get("target", ""))
+        if not _lexical_link_within_root(path, target):
+            raise CliError("verified patch contains an unsafe symlink", details=(f"{path} -> {target}",))
+        entry["target"] = target
+    else:
+        raise CliError("verified patch contains an unsupported entry type", details=(path, str(kind)))
+    return entry
+
+
+def _write_verified_patch_entry(dst: Path, entry: dict[str, object], payload: object) -> None:
+    if dst.exists() or dst.is_symlink():
+        if dst.is_dir() and not dst.is_symlink():
+            raise CliError("verified patch refuses to replace a directory", details=(str(dst),))
+        dst.unlink()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if entry["type"] == "symlink":
+        dst.symlink_to(str(entry["target"]))
+        return
+    raw = _decode_patch_payload(payload, entry)
+    dst.write_bytes(raw)
+    mode = dst.stat().st_mode
+    if entry.get("executable"):
+        dst.chmod(mode | 0o111)
+    else:
+        dst.chmod(mode & ~0o111)
+
+
+def _verify_current_workspace_build(ctx: AppContext) -> None:
+    """Prove an unpacked handoff can discover, compile, and execute Monad."""
+    if run_doctor([], ctx) != 0:
+        raise CliError("handoff verification failed: ./make doctor did not pass")
+    binary = build_project("debug", jobs=ctx.jobs)
+    smoke = subprocess.run(
+        [str(binary), "eval", "1 + 1"], cwd=str(ROOT), env=os.environ.copy(),
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
+    )
+    if smoke.returncode != 0 or "2" not in smoke.stdout.splitlines():
+        raise CliError(
+            "handoff verification failed: freshly built compiler could not execute a Monad program",
+            details=(str(binary), (smoke.stderr or smoke.stdout).strip()[:400]),
+        )
+
+
+def run_patch_create(args: list[str], ctx: AppContext) -> int:
+    """Create a compact, lossless, base-verified patch from an LLM handoff."""
+    allow_delete = "--allow-delete" in args
+    no_verify = "--no-verify" in args
+    keep_base = "--keep-base" in args
+    known = {"--allow-delete", "--no-verify", "--keep-base"}
+    positional = [arg for arg in args if not arg.startswith("-")]
+    unknown = [arg for arg in args if arg.startswith("-") and arg not in known]
+    if unknown:
+        die("patch-create: unknown option(s): " + " ".join(unknown))
+    if len(positional) > 1:
+        die("patch-create: expected at most one output path")
+    inherited = _load_inherited_handoff()
+    if inherited is None:
+        die("patch-create: this is not an unpacked LLM handoff", hint="start from an archive created by ./make tar")
+    raw_base = inherited.get("base")
+    assert isinstance(raw_base, dict)
+    base = raw_base
+    base_map = _snapshot_file_map(base)
+    current = workspace_snapshot(ROOT)
+    current_map = _snapshot_file_map(current)
+    delta = _handoff_delta(base, current)
+    if delta["deleted"] and not allow_delete:
+        raise CliError(
+            "patch-create: files from the handoff base are missing",
+            details=tuple(delta["deleted"][:12]),
+            hint="restore them, or rerun with --allow-delete only when every deletion is intentional",
+        )
+    if not no_verify:
+        _verify_current_workspace_build(ctx)
+
+    operations: list[dict[str, object]] = []
+    for action in ("modified", "added", "deleted"):
+        for relative in delta[action]:
+            if action == "modified":
+                op = {"action": "modify", "path": relative, "base": base_map[relative], "current": current_map[relative]}
+            elif action == "added":
+                op = {"action": "add", "path": relative, "base": None, "current": current_map[relative]}
+            else:
+                op = {"action": "delete", "path": relative, "base": base_map[relative], "current": None}
+            current_entry = op.get("current")
+            if isinstance(current_entry, dict) and current_entry.get("type") == "file":
+                op["payload"] = _patch_payload(ROOT / relative)
+            operations.append(op)
+
+    output = Path(positional[0]).expanduser() if positional else (
+        DIST_DIR / f"{PROJECT.name}-{str(base['snapshot_id'])[:12]}-{str(current['snapshot_id'])[:12]}{PATCH_EXTENSION}"
+    )
+    if not output.is_absolute():
+        output = (Path.cwd() / output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    patch = {
+        "schema": PATCH_SCHEMA,
+        "project": PROJECT.name,
+        "created_utc": utc_timestamp(),
+        "base_snapshot_id": base["snapshot_id"],
+        "current_snapshot_id": current["snapshot_id"],
+        "deletions_authorized": bool(allow_delete and delta["deleted"]),
+        "delta": delta,
+        "operations": operations,
+    }
+    _write_json(output, patch, compact=True)
+    if not keep_base:
+        _advance_inherited_handoff_base(inherited, current, patch_path=output)
+
+    UI.artifact("verified patch ready", rel(output), format_bytes(output.stat().st_size))
+    UI.hint(f"{len(delta['modified'])} modified · {len(delta['added'])} added · {len(delta['deleted'])} deleted")
+    if keep_base:
+        UI.hint(f"handoff base retained at {str(base['snapshot_id'])[:12]} · subsequent patches remain cumulative")
+    else:
+        UI.hint(f"handoff base advanced to {str(current['snapshot_id'])[:12]} · next patch will chain from this state")
+    return 0
+
+
+def _run_verified_patch(args: list[str], ctx: AppContext) -> int:
+    dry_run = "--dry-run" in args
+    no_receipt = "--no-receipt" in args
+    positional = [arg for arg in args if arg not in {"--dry-run", "--no-receipt"}]
+    if len(positional) != 1:
+        die("patch: expected exactly one verified patch")
+    patch_path = Path(positional[0]).expanduser()
+    if not patch_path.is_absolute():
+        patch_path = (Path.cwd() / patch_path).resolve()
+    patch = _read_json_object(patch_path, subject="patch metadata")
+    if patch.get("schema") != PATCH_SCHEMA or patch.get("project") != PROJECT.name:
+        die("patch: file is not a compatible verified Monad patch")
+    base_id = str(patch.get("base_snapshot_id", ""))
+    current_id = str(patch.get("current_snapshot_id", ""))
+    if not re.fullmatch(r"[0-9a-f]{64}", base_id) or not re.fullmatch(r"[0-9a-f]{64}", current_id):
+        die("patch: verified patch carries invalid snapshot ids")
+
+    base, receipt_source = _resolve_handoff_base(base_id)
+    if base is None:
+        persistent = HANDOFF_RECEIPT_DIR / f"{base_id}.json"
+        legacy = BUILD_ROOT / "handoff" / f"{base_id}.json"
+        if no_receipt:
+            die(
+                "patch: compact base could not be authenticated",
+                details=(rel(persistent), rel(legacy)),
+                hint="the persistent/legacy receipts are absent and the authored workspace is not exactly the patch base",
+            )
+        die(
+            "patch: local base state could not be authenticated",
+            details=(f"persistent: {rel(persistent)}", f"legacy: {rel(legacy)}"),
+            hint="receipts now persist outside build/; if this is the exact base checkout, remove generated/untracked artifacts and retry",
+        )
+    if receipt_source != "persistent receipt":
+        UI.hint(f"base recovered from {receipt_source}; next successful apply will persist the new state under {rel(HANDOFF_RECEIPT_DIR)}")
+    base_map = _snapshot_file_map(base)
+    expected_map = {path: dict(entry) for path, entry in base_map.items()}
+
+    raw_ops = patch.get("operations")
+    if not isinstance(raw_ops, list):
+        die("patch: verified patch has no operations")
+    normalized: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for raw in raw_ops:
+        if not isinstance(raw, dict):
+            die("patch: verified patch contains an invalid operation")
+        action = str(raw.get("action", ""))
+        path = _safe_relpath(str(raw.get("path", "")))
+        if path in seen:
+            die("patch: verified patch touches a path more than once", details=(path,))
+        seen.add(path)
+        base_entry = raw.get("base")
+        current_raw = raw.get("current")
+        if action == "add":
+            if path in base_map or base_entry is not None:
+                die("patch: invalid add operation", details=(path,))
+            current_entry = _validated_patch_current_entry(current_raw, path)
+            expected_map[path] = current_entry
+        elif action == "modify":
+            if path not in base_map or base_entry != base_map[path]:
+                die("patch: modify base entry does not match receipt", details=(path,))
+            current_entry = _validated_patch_current_entry(current_raw, path)
+            expected_map[path] = current_entry
+        elif action == "delete":
+            if not patch.get("deletions_authorized"):
+                die("patch: deletion operation lacks explicit authorization", details=(path,))
+            if path not in base_map or base_entry != base_map[path] or current_raw is not None:
+                die("patch: delete base entry does not match receipt", details=(path,))
+            current_entry = None
+            expected_map.pop(path)
+        else:
+            die("patch: verified patch contains an unknown operation", details=(action, path))
+        normalized.append({"action": action, "path": path, "base": base_entry, "current": current_entry, "payload": raw.get("payload")})
+
+    expected_snapshot = _snapshot_from_entry_map(expected_map)
+    if expected_snapshot["snapshot_id"] != current_id:
+        die("patch: operation set does not produce the declared current snapshot")
+
+    operations: list[dict[str, object]] = []
+    conflicts: list[str] = []
+    already: list[str] = []
+    for op in normalized:
+        action, path = str(op["action"]), str(op["path"])
+        local = _local_snapshot_entry(path)
+        current_entry = op["current"]
+        if action == "add":
+            if local == current_entry:
+                already.append(path)
+            elif local is None:
+                operations.append(op)
+            else:
+                conflicts.append(f"add {path}: path already exists locally")
+        elif action == "modify":
+            if local == current_entry:
+                already.append(path)
+            elif local == base_map[path]:
+                operations.append(op)
+            else:
+                conflicts.append(f"modify {path}: local file no longer matches exported base")
+        else:
+            if local is None:
+                already.append(path)
+            elif local == base_map[path]:
+                operations.append(op)
+            else:
+                conflicts.append(f"delete {path}: local file no longer matches exported base")
+    if conflicts:
+        raise CliError("patch: local changes conflict with the verified patch", details=tuple(conflicts[:16]), hint="no files were changed")
+
+    UI.log("PATCH", f"verified base {base_id[:12]} -> {current_id[:12]}", "accent")
+    for op in operations:
+        UI.note(f"{str(op['action']):6} {op['path']}")
+    if dry_run:
+        UI.ok("patch preflight passed; no files changed")
+        return 0
+    if not operations:
+        _write_handoff_receipt(expected_snapshot)
+        UI.ok("checkout already matches every change in the verified patch")
+        return 0
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    backup_root = PATCH_BACKUP_DIR / f"{stamp}-{current_id[:12]}"
+    suffix = 1
+    while backup_root.exists():
+        backup_root = PATCH_BACKUP_DIR / f"{stamp}-{current_id[:12]}-{suffix}"
+        suffix += 1
+    backup_root.mkdir(parents=True, exist_ok=False)
+    before: dict[str, bool] = {}
+    for op in operations:
+        path = str(op["path"])
+        _ensure_local_parent_safe(path)
+        before[path] = _backup_local_entry(backup_root, path)
+    _write_json(backup_root / "PATCH.json", {
+        "schema": PATCH_SCHEMA,
+        "patch": str(patch_path),
+        "base_snapshot_id": base_id,
+        "current_snapshot_id": current_id,
+        "operations": [{"action": op["action"], "path": op["path"]} for op in operations],
+        "existed_before": before,
+    })
+
+    applied: list[str] = []
+    try:
+        for op in operations:
+            action, path = str(op["action"]), str(op["path"])
+            dst = ROOT / path
+            if action == "delete":
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+            else:
+                assert isinstance(op["current"], dict)
+                _write_verified_patch_entry(dst, op["current"], op.get("payload"))
+            applied.append(path)
+        for op in operations:
+            path = str(op["path"])
+            if _local_snapshot_entry(path) != op["current"]:
+                raise CliError("patch post-verification failed", details=(path,))
+    except Exception:
+        for path in reversed(applied):
+            try:
+                _restore_backup_entry(backup_root, path, before[path])
+            except Exception as rollback_exc:
+                UI.error(f"rollback failed for {path}: {rollback_exc}")
+        raise
+    receipt = _write_handoff_receipt(expected_snapshot)
+    UI.ok(f"applied {len(operations)} verified change(s)")
+    UI.hint(f"backup: {rel(backup_root)}")
+    UI.hint(f"new receipt: {rel(receipt)}")
+    return 0
+
+
+def run_patch(args: list[str], ctx: AppContext) -> int:
+    positional = [arg for arg in args if arg not in {"--dry-run", "--no-receipt"} and not arg.startswith("-")]
+    if len(positional) == 1:
+        candidate = Path(positional[0]).expanduser()
+        if not candidate.is_absolute():
+            candidate = (Path.cwd() / candidate).resolve()
+        if candidate.is_file():
+            try:
+                head = candidate.read_bytes()[:256].lstrip()
+                if head.startswith(b"{"):
+                    data = _read_json_object(candidate, subject="patch candidate")
+                    if data.get("schema") == PATCH_SCHEMA:
+                        return _run_verified_patch(args, ctx)
+            except (CliError, UnicodeDecodeError):
+                pass
+    return _run_handoff_tar_patch(args, ctx)
 
 
 ### Developer workflow
@@ -2020,6 +4249,52 @@ def total_memory_bytes() -> int:
     return 0
 
 
+def available_memory_bytes() -> int:
+    """Best-effort memory currently available to new compiler workers."""
+    try:
+        if host_os() == "linux":
+            for line in Path("/proc/meminfo").read_text(
+                    encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+        if host_os() == "macos":
+            result = run_capture(["vm_stat"], timeout=3)
+            if result.returncode == 0:
+                page_match = re.search(r"page size of (\d+) bytes", result.stdout)
+                page_size = int(page_match.group(1)) if page_match else 4096
+                pages = 0
+                for key in ("Pages free", "Pages inactive", "Pages speculative"):
+                    match = re.search(rf"^{re.escape(key)}:\s+(\d+)\.",
+                                      result.stdout, re.MULTILINE)
+                    if match:
+                        pages += int(match.group(1))
+                if pages:
+                    return pages * page_size
+        if host_os() == "windows":
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullAvailPhys)
+    except Exception:
+        pass
+    return 0
+
+
 def format_bytes(value: int) -> str:
     if value <= 0:
         return "unknown"
@@ -2042,12 +4317,14 @@ def resolve_jobs(requested: int) -> tuple[int, str]:
     jobs = max(1, int(cpu * 0.75))
     if cpu >= 2:
         jobs = max(2, jobs)
-    memory = total_memory_bytes()
-    per_job_mb = int(os.environ.get("MAKE_JOB_MEMORY_MB", "1536") or "1536")
-    if memory > 0 and per_job_mb > 0:
-        memory_jobs = max(1, memory // (per_job_mb * 1024 * 1024))
+    total_memory = total_memory_bytes()
+    available_memory = available_memory_bytes() or total_memory
+    per_job_mb = env_int("MAKE_JOB_MEMORY_MB", 1536, minimum=1)
+    if available_memory > 0 and per_job_mb > 0:
+        memory_jobs = max(1, available_memory // (per_job_mb * 1024 * 1024))
         jobs = min(jobs, int(memory_jobs))
-    return max(1, jobs), f"auto from {cpu} CPUs/{format_bytes(memory)} RAM"
+    memory_label = format_bytes(available_memory)
+    return max(1, jobs), f"auto from {cpu} CPUs/{memory_label} available RAM"
 
 
 def env_words(name: str) -> list[str]:
@@ -2134,7 +4411,7 @@ def check_source_hygiene() -> int:
     """Fail on corrupt text inputs or unresolved merge-conflict markers."""
     bad: list[str] = []
     conflict = re.compile(r"^(?:<<<<<<< |>>>>>>> )")
-    max_bytes = int(os.environ.get("MAKE_HYGIENE_MAX_FILE_MB", "16") or "16") * 1024 * 1024
+    max_bytes = env_int("MAKE_HYGIENE_MAX_FILE_MB", 16, minimum=1) * 1024 * 1024
     files = source_hygiene_files()
     for p in files:
         try:
@@ -2167,12 +4444,14 @@ GENERATED_DIR_NAMES = frozenset({
     "__pycache__", ".pytest_cache", ".monadc-test-artifacts", "CMakeFiles",
 })
 GENERATED_SUFFIXES = frozenset({
-    ".mqti", ".ll", ".bc", ".o", ".obj", ".pyc", ".pyo",
+    ".mqti", ".msem", ".ll", ".bc", ".o", ".obj", ".pyc", ".pyo",
     ".gcda", ".gcno", ".profraw", ".profdata", ".tmp", ".witnesses",
 })
 GENERATED_EXACT_PATHS = frozenset({
     "MANIFEST.json",
     "compile_commands.json",
+    "libmonad-embed.a", "libmonad-embed.so", "libmonad-embed.dll",
+    "libmonad-compiler.a", "libmonad-compiler.so", "libmonad-compiler.dll",
     "CMakeCache.txt",
     "Show",
     "show-sample",
@@ -2215,6 +4494,19 @@ def generated_root_outputs() -> set[Path]:
 def generated_artifacts() -> list[Path]:
     """Return generated repository state covered by the canonical clean policy."""
     found: set[Path] = set(generated_root_outputs())
+    # ``./make test`` stages the compiler in a checkout-local temporary
+    # directory and exports that path to its child suites.  Some host
+    # contracts intentionally exercise ``./make clean``; that nested clean
+    # must not delete the compiler currently running the parent test suite.
+    active_stage: Path | None = None
+    active_binary = os.environ.get("MONAD_BINARY")
+    if active_binary:
+        candidate = Path(active_binary)
+        if not candidate.is_absolute():
+            candidate = ROOT / candidate
+        candidate = candidate.resolve(strict=False)
+        if candidate.parent.name.startswith(".monadc-test-bin-"):
+            active_stage = candidate.parent
     for relpath in GENERATED_TREE_PATHS | GENERATED_EXACT_PATHS:
         path = ROOT / relpath
         if path.exists() or path.is_symlink():
@@ -2233,6 +4525,8 @@ def generated_artifacts() -> list[Path]:
             rel = path.relative_to(ROOT).as_posix()
             if (rel in GENERATED_TREE_PATHS or name in GENERATED_DIR_NAMES or
                     name.startswith(".monadc-test-bin-")):
+                if active_stage is not None and path.resolve(strict=False) == active_stage:
+                    continue
                 found.add(path)
             else:
                 pruned.append(name)
@@ -2284,6 +4578,11 @@ def command_clean(args: list[str], _ctx: AppContext) -> int:
     unknown = [arg for arg in args if arg != "--check"]
     if unknown:
         die("clean: unknown option(s): " + " ".join(unknown))
+
+    if not check_only:
+        migrated = _migrate_legacy_handoff_receipts()
+        if migrated and UI.verbose:
+            UI.log("HANDOFF", f"preserved {migrated} legacy receipt(s) in {rel(HANDOFF_RECEIPT_DIR)}", "accent_soft")
 
     artifacts = generated_artifacts()
     if check_only:
@@ -2349,11 +4648,17 @@ def command_test(args: list[str], ctx: AppContext) -> int:
         if arg == "--glyphs" and index + 1 < len(args):
             UI.glyph_style = parse_glyph_style(args[index + 1])
             os.environ["MONAD_GLYPHS"] = UI.glyph_style
-            break
-        if arg.startswith("--glyphs="):
+        elif arg.startswith("--glyphs="):
             UI.glyph_style = parse_glyph_style(arg.split("=", 1)[1])
             os.environ["MONAD_GLYPHS"] = UI.glyph_style
-            break
+        elif arg == "--timestamps" and index + 1 < len(args):
+            UI.timestamp_mode = parse_timestamp_mode(args[index + 1])
+            UI.started_ns = time.perf_counter_ns()
+            os.environ["MONAD_TIMESTAMPS"] = UI.timestamp_mode
+        elif arg.startswith("--timestamps="):
+            UI.timestamp_mode = parse_timestamp_mode(arg.split("=", 1)[1])
+            UI.started_ns = time.perf_counter_ns()
+            os.environ["MONAD_TIMESTAMPS"] = UI.timestamp_mode
     forwarded = [arg for arg in args if arg not in {"--no-build", "--no-contracts"}]
     if "--jobs" not in forwarded and not any(arg.startswith("--jobs=") for arg in forwarded):
         # Build parallelism can legitimately be very high on a large host;
@@ -2371,7 +4676,10 @@ def command_test(args: list[str], ctx: AppContext) -> int:
             for arg in forwarded
         )
         if not no_build and not metadata_only:
+            UI.step("test phase 1/3 · build debug compiler")
             build_project("debug", jobs=jobs)
+        elif no_build and not metadata_only:
+            UI.hint("test phase 1/3 · build skipped (--no-build)")
         env = os.environ.copy()
         if metadata_only:
             proc = subprocess.run(
@@ -2383,6 +4691,7 @@ def command_test(args: list[str], ctx: AppContext) -> int:
         binary = find_binary(build_if_missing=not no_build, jobs=jobs)
         if not binary.is_file():
             die(f"test: compiler binary is missing after build: {binary}")
+        UI.step("test phase 2/3 · authored .mon verification")
 
         # Keep test subprocesses independent of a concurrent clean/rebuild of
         # build/.  The staged executable retains checkout-relative discovery
@@ -2401,12 +4710,18 @@ def command_test(args: list[str], ctx: AppContext) -> int:
             except OSError:
                 shutil.copytree(ROOT / "core", core_link)
             runtime = BUILD_ROOT / "lib" / "libmonad.a"
+            live_runtime = BUILD_ROOT / "lib" / "libmonad-live.a"
             staged_runtime = stage / "libmonad.a"
-            if runtime.is_file():
-                try:
-                    os.link(runtime, staged_runtime)
-                except OSError:
-                    shutil.copy2(runtime, staged_runtime)
+            staged_live_runtime = stage / "libmonad-live.a"
+            for source, destination in (
+                (runtime, staged_runtime),
+                (live_runtime, staged_live_runtime),
+            ):
+                if source.is_file():
+                    try:
+                        os.link(source, destination)
+                    except OSError:
+                        shutil.copy2(source, destination)
             env["MONAD_BINARY"] = str(staged_binary)
             env["MONAD_CORE"] = str(ROOT / "core")
             if staged_runtime.is_file():
@@ -2416,10 +4731,19 @@ def command_test(args: list[str], ctx: AppContext) -> int:
                 cwd=str(ROOT), env=env, check=False,
             )
 
-            contracts_code = run_contract_suite(env) if with_contracts else 0
+            if with_contracts:
+                UI.step("test phase 3/3 · host contracts")
+                contracts_code = run_contract_suite(env)
+            else:
+                contracts_code = 0
+                UI.hint("test phase 3/3 · host contracts skipped (--no-contracts)")
         code = proc.returncode or contracts_code
+        elapsed = format_elapsed(time.perf_counter() - started)
         if code == 0:
-            UI.ok(f"tests completed in {format_elapsed(time.perf_counter() - started)}")
+            UI.ok(f"test command green · authored fixtures + host contracts · {elapsed}" if with_contracts else
+                  f"test command green · authored fixtures · {elapsed}")
+        else:
+            UI.error(f"test command failed · exit {code} · {elapsed}")
         return code
 
     die("canonical src/testing runner is missing")
@@ -2441,18 +4765,117 @@ def run_python_module(module: str, args: list[str] | None = None, *, env: dict[s
     return proc.returncode
 
 
+def command_bench(args: list[str], ctx: AppContext) -> int:
+    """Run the reusable compiler benchmark frontend.
+
+    Building is deliberately owned here so benchmark.py stays independent of
+    Monad's native build system. The catalogue itself receives only the exact
+    compiler binary selected for this run. The explicit embedding family runs
+    validated dynamic boundaries and the resolved typed native-call path.
+    """
+    if args and args[0] == "embedding":
+        return run_python_module("src.embed.bench.compare.compare", args[1:])
+    no_build = "--no-build" in args
+    perf_build = "--perf-build" in args
+    forwarded = [arg for arg in args if arg not in {"--no-build", "--perf-build"}]
+    metadata_only = "--list" in forwarded
+    mode = "perf" if perf_build else "release"
+    if metadata_only:
+        binary = BUILD_ROOT / "bin" / executable_name("monad")
+    elif no_build:
+        binary = find_binary(build_if_missing=False, jobs=ctx.jobs)
+    else:
+        binary = build_project(mode, jobs=ctx.jobs)
+    if not metadata_only and not binary.is_file():
+        die("bench: compiler binary is missing", hint="run ./make release or omit --no-build")
+    env = {
+        "MONAD_BINARY": str(binary),
+        "MONAD_BENCH_BUILD_MODE": mode if not no_build else "existing",
+    }
+    return run_python_module("src.tooling.benchmarks", forwarded, env=env)
+
+
 def command_core_tests(args: list[str], ctx: AppContext) -> int:
     build_project("debug", jobs=ctx.jobs)
-    env = {"MONAD_BINARY": str(BUILD_ROOT / "bin" / ("monad.exe" if host_os() == "windows" else "monad"))}
+    env = {"MONAD_BINARY": str(BUILD_ROOT / "bin" / executable_name("monad"))}
     return run_python_module("src.testing.core_runner", args, env=env)
+
+
+# The embedding SDK libraries staged at the checkout root. The embedding
+# contract suite links hosts against these historical GNU-make target names.
+STAGED_LIBRARY_ARTIFACTS = (
+    "libmonad-embed.a",
+    "libmonad-embed.so",
+    "libmonad-compiler.a",
+    "libmonad-compiler.so",
+)
+
+
+def command_libraries(args: list[str], ctx: AppContext) -> int:
+    """Build the embedding SDK libraries and stage them at the checkout root."""
+    unknown = [arg for arg in args if arg not in STAGED_LIBRARY_ARTIFACTS]
+    if unknown:
+        die("libraries: unknown library target(s): " + ", ".join(unknown))
+    targets = list(args) or list(STAGED_LIBRARY_ARTIFACTS)
+    build_project("debug", jobs=ctx.jobs)
+    lib_dir = BUILD_ROOT / "lib"
+    staged = _stage_library_artifacts(lib_dir, targets)
+    UI.ok(f"staged embedding libraries: {', '.join(staged)}")
+    return 0
+
+
+def _stage_library_artifacts(lib_dir: Path, targets: list[str] | tuple[str, ...]) -> list[str]:
+    """Copy freshly built SDK archives/shared libraries to legacy test paths."""
+    staged = []
+    for name in targets:
+        artifact = lib_dir / name
+        if not artifact.is_file():
+            die(f"libraries: {name} was not produced by this build")
+        shutil.copy2(artifact, ROOT / name)
+        staged.append(name)
+    return staged
+
+
+def _library_command(*names: str):
+    def handler(args: list[str], ctx: AppContext) -> int:
+        return command_libraries([*names, *args], ctx)
+    return handler
 
 
 def command_embedding_tests(args: list[str], ctx: AppContext) -> int:
     if args:
         die("test-embedding: no arguments are supported")
     binary = build_project("debug", jobs=ctx.jobs)
+    _stage_library_artifacts(BUILD_ROOT / "lib", STAGED_LIBRARY_ARTIFACTS)
     env = {"MONAD_BINARY": str(binary)}
-    return run_python_module("unittest", ["discover", "-s", "src/testing/contracts", "-p", "test_embedding*.py"], env=env)
+    # The authoritative vertical gate covers the installed-SDK surface and
+    # the certified foreign-call proof layers in one pass.
+    for pattern in ("test_embedding*.py", "test_qtt_foreign*.py"):
+        status = run_python_module(
+            "unittest",
+            ["discover", "-s", "src/testing/contracts", "-p", pattern],
+            env=env)
+        if status:
+            return status
+    return 0
+
+
+def command_embedding_runtime_tests(args: list[str], ctx: AppContext) -> int:
+    """Fast LLVM-free embedding gate with the frontend's resolved job cap."""
+    targets = {"--sanitize": "sanitize", "--thread-sanitize": "thread-sanitize"}
+    if args and (len(args) != 1 or args[0] not in targets):
+        die("test-embed-runtime: use --sanitize or --thread-sanitize")
+    target = targets[args[0]] if args else "test"
+    make_args = ["make", "-C", str(ROOT / "src/embed"), f"-j{ctx.jobs}"]
+    status = subprocess.run([*make_args, target], cwd=ROOT,
+                            check=False).returncode
+    if status:
+        return status
+    # The extracted embedding subsystem's `test` target is C-only and
+    # hermetic. The canonical parent-tree command also retains the Python
+    # benchmark report contracts, which need src.tooling.benchmark.
+    return subprocess.run([*make_args, "test-compare"], cwd=ROOT,
+                          check=False).returncode
 
 
 def command_repl_tests(args: list[str], ctx: AppContext) -> int:
@@ -2527,6 +4950,29 @@ def command_verify_context_strict(args: list[str], _ctx: AppContext) -> int:
 def command_fuzzing(args: list[str], ctx: AppContext) -> int:
     binary = build_project("debug", jobs=ctx.jobs)
     return run_python_module("src.testing.contracts.fuzzing.fuzz_codegen", args, env={"MONAD_BINARY": str(binary)})
+
+
+def command_mcode_branch_coverage(args: list[str], ctx: AppContext) -> int:
+    """Machine-code branch coverage suite. It owns its own coverage build
+    (build-coverage/), so the debug build is not required here."""
+    del ctx  # the suite builds and selects binaries itself
+    script = ROOT / "tests" / "machine-code-branch-coverage" / "run.py"
+    command = [sys.executable, "-B", str(script), *(args or [])]
+    return subprocess.run(command, cwd=str(ROOT), check=False).returncode
+
+
+def command_fuzz_synthesis(args: list[str], ctx: AppContext) -> int:
+    binary = build_project("debug", jobs=ctx.jobs)
+    return run_python_module(
+        "src.testing.contracts.fuzzing.synth_fuzz",
+        args,
+        env={
+            "MONAD_BINARY": str(binary),
+            "MONAD_CLI_COLOR": "always" if UI.color else "never",
+            "MONAD_CLI_GLYPHS": UI.glyph_style,
+            "MONAD_CLI_WIDTH": str(UI.width()),
+        },
+    )
 
 
 def command_generate_asm(which: str) -> CommandFunc:
@@ -2739,6 +5185,799 @@ def command_run(args: list[str], ctx: AppContext) -> int:
     return subprocess.run([str(binary), *args], cwd=str(ROOT), env=os.environ.copy()).returncode
 
 
+### Repository stats
+
+@dataclass(frozen=True)
+class LanguageStyle:
+    name: str
+    color: str
+    icon: str
+    fallback: str
+
+
+@dataclass
+class LanguageAreaStat:
+    key: str
+    label: str
+    icon: str
+    fallback: str
+    files: int = 0
+    loc: int = 0
+    physical_lines: int = 0
+    bytes: int = 0
+
+
+@dataclass
+class LanguageStat:
+    style: LanguageStyle
+    files: int = 0
+    loc: int = 0
+    physical_lines: int = 0
+    bytes: int = 0
+    areas: dict[str, LanguageAreaStat] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class GitDeltaFile:
+    path: str
+    status: str
+    added: int | None
+    deleted: int | None
+    untracked: bool = False
+
+
+# Colors follow the current GitHub Linguist languages.yml palette exactly where
+# Linguist defines one. Monad is project-owned; Text is a neutral UI fallback.
+# Keep these literal hex values: stats emits them through 24-bit ANSI, never 8/16-color approximations.
+LANGUAGE_STYLES: dict[str, LanguageStyle] = {
+    "Monad": LanguageStyle("Monad", "#A855F7", "󰘧", "M"),
+    "C": LanguageStyle("C", "#555555", "", "C"),
+    "C++": LanguageStyle("C++", "#f34b7d", "", "C+"),
+    "Python": LanguageStyle("Python", "#3572A5", "", "Py"),
+    "Shell": LanguageStyle("Shell", "#89e051", "", "$"),
+    "CMake": LanguageStyle("CMake", "#DA3434", "", "CM"),
+    "Makefile": LanguageStyle("Makefile", "#427819", "", "Mk"),
+    "Markdown": LanguageStyle("Markdown", "#083fa1", "", "Md"),
+    "Org": LanguageStyle("Org", "#77aa99", "", "Org"),
+    "JSON": LanguageStyle("JSON", "#292929", "", "Js"),
+    "YAML": LanguageStyle("YAML", "#cb171e", "", "Y"),
+    "TOML": LanguageStyle("TOML", "#9c4221", "", "T"),
+    "XML": LanguageStyle("XML", "#0060ac", "󰗀", "X"),
+    "HTML": LanguageStyle("HTML", "#e34c26", "", "H"),
+    "CSS": LanguageStyle("CSS", "#663399", "", "C"),
+    "JavaScript": LanguageStyle("JavaScript", "#f1e05a", "", "JS"),
+    "TypeScript": LanguageStyle("TypeScript", "#3178c6", "", "TS"),
+    "Rust": LanguageStyle("Rust", "#dea584", "", "Rs"),
+    "Go": LanguageStyle("Go", "#00ADD8", "", "Go"),
+    "Java": LanguageStyle("Java", "#b07219", "", "J"),
+    "Kotlin": LanguageStyle("Kotlin", "#A97BFF", "", "Kt"),
+    "Swift": LanguageStyle("Swift", "#F05138", "", "Sw"),
+    "Lua": LanguageStyle("Lua", "#000080", "", "Lu"),
+    "Ruby": LanguageStyle("Ruby", "#701516", "", "Rb"),
+    "Perl": LanguageStyle("Perl", "#0298c3", "", "Pl"),
+    "Emacs Lisp": LanguageStyle("Emacs Lisp", "#c065db", "", "El"),
+    "Assembly": LanguageStyle("Assembly", "#6E4C13", "", "As"),
+    "SQL": LanguageStyle("SQL", "#e38c00", "", "DB"),
+    "Text": LanguageStyle("Text", "#8B949E", "󰈙", "Tx"),
+}
+
+LANGUAGE_SUFFIXES: dict[str, str] = {
+    ".mon": "Monad",
+    ".c": "C", ".h": "C",
+    ".cc": "C++", ".cpp": "C++", ".cxx": "C++", ".hpp": "C++", ".hh": "C++",
+    ".py": "Python", ".pyi": "Python",
+    ".sh": "Shell", ".bash": "Shell", ".zsh": "Shell", ".fish": "Shell",
+    ".cmake": "CMake",
+    ".md": "Markdown", ".markdown": "Markdown",
+    ".org": "Org",
+    ".json": "JSON",
+    ".yaml": "YAML", ".yml": "YAML",
+    ".toml": "TOML",
+    ".xml": "XML", ".xsl": "XML", ".svg": "XML",
+    ".html": "HTML", ".htm": "HTML",
+    ".css": "CSS",
+    ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript",
+    ".rs": "Rust", ".go": "Go", ".java": "Java", ".kt": "Kotlin", ".kts": "Kotlin",
+    ".swift": "Swift", ".lua": "Lua", ".rb": "Ruby", ".pl": "Perl", ".pm": "Perl",
+    ".el": "Emacs Lisp",
+    ".s": "Assembly", ".asm": "Assembly",
+    ".sql": "SQL",
+    ".txt": "Text", ".cfg": "Text", ".conf": "Text", ".ini": "Text",
+}
+
+
+def _hex_ansi(hex_color: str) -> str:
+    """Return an exact 24-bit SGR foreground code for one #RRGGBB color."""
+    if not isinstance(hex_color, str) or re.fullmatch(r"#[0-9A-Fa-f]{6}", hex_color) is None:
+        return UI.theme.accent
+    r = int(hex_color[1:3], 16)
+    g = int(hex_color[3:5], 16)
+    b = int(hex_color[5:7], 16)
+    return f"38;2;{r};{g};{b}"
+
+
+def _language_style(path: str, first_line: bytes = b"") -> LanguageStyle:
+    p = Path(path)
+    name = p.name
+    low_name = name.lower()
+    if name in {"CMakeLists.txt"}:
+        return LANGUAGE_STYLES["CMake"]
+    if name in {"Makefile", "makefile", "GNUmakefile"}:
+        return LANGUAGE_STYLES["Makefile"]
+    if name == "make":
+        return LANGUAGE_STYLES["Python"]
+    suffix = p.suffix.lower()
+    language = LANGUAGE_SUFFIXES.get(suffix)
+    if language:
+        return LANGUAGE_STYLES[language]
+    if low_name in {".gitignore", ".gitattributes", ".gitmodules", ".editorconfig"}:
+        return LANGUAGE_STYLES["Text"]
+    if first_line.startswith(b"#!"):
+        shebang = first_line.decode("utf-8", errors="ignore").lower()
+        if "python" in shebang:
+            return LANGUAGE_STYLES["Python"]
+        if any(shell in shebang for shell in ("/sh", "bash", "zsh", "fish")):
+            return LANGUAGE_STYLES["Shell"]
+        if "perl" in shebang:
+            return LANGUAGE_STYLES["Perl"]
+        if "ruby" in shebang:
+            return LANGUAGE_STYLES["Ruby"]
+    return LANGUAGE_STYLES["Text"]
+
+
+MONAD_AREA_STYLES: dict[str, tuple[str, str, str]] = {
+    "core": ("core/", "󰏗", "C"),
+    "tests": ("tests/", "", "T"),
+    "how_to": ("how_to/", "󰋖", "H"),
+    "context": ("context/", "󰉋", "X"),
+    "other": ("other", "󰉋", "O"),
+}
+MONAD_AREA_ORDER = {"core": 0, "tests": 1, "how_to": 2, "context": 3, "other": 4}
+
+
+def _monad_area(relative: str) -> tuple[str, str, str, str]:
+    top = relative.split("/", 1)[0]
+    key = top if top in MONAD_AREA_STYLES else "other"
+    label, icon, fallback = MONAD_AREA_STYLES[key]
+    return key, label, icon, fallback
+
+
+def _text_line_metrics(path: Path) -> tuple[int, int, int] | None:
+    """Return nonblank LOC, physical lines, and bytes, or None for binary data."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\0" in data[:65536]:
+        return None
+    lines = data.splitlines()
+    physical = len(lines)
+    loc = sum(1 for line in lines if line.strip())
+    return loc, physical, len(data)
+
+
+def _source_language_stats(root: Path = ROOT) -> tuple[list[LanguageStat], dict[str, int]]:
+    stats: dict[str, LanguageStat] = {}
+    binary_files = 0
+    symlinks = 0
+    total_authored = 0
+    for relative in workspace_paths(root):
+        path = root / relative
+        total_authored += 1
+        if path.is_symlink():
+            symlinks += 1
+            continue
+        if not path.is_file():
+            continue
+        metrics = _text_line_metrics(path)
+        if metrics is None:
+            binary_files += 1
+            continue
+        loc, physical, size = metrics
+        try:
+            with path.open("rb") as handle:
+                first_line = handle.readline(256)
+        except OSError:
+            first_line = b""
+        style = _language_style(relative, first_line)
+        row = stats.setdefault(style.name, LanguageStat(style))
+        row.files += 1
+        row.loc += loc
+        row.physical_lines += physical
+        row.bytes += size
+        if style.name == "Monad":
+            key, label, icon, fallback = _monad_area(relative)
+            area = row.areas.setdefault(key, LanguageAreaStat(key, label, icon, fallback))
+            area.files += 1
+            area.loc += loc
+            area.physical_lines += physical
+            area.bytes += size
+    rows = sorted(stats.values(), key=lambda row: (-row.loc, -row.files, row.style.name.lower()))
+    totals = {
+        "authored_entries": total_authored,
+        "text_files": sum(row.files for row in rows),
+        "binary_files": binary_files,
+        "symlinks": symlinks,
+        "loc": sum(row.loc for row in rows),
+        "physical_lines": sum(row.physical_lines for row in rows),
+        "bytes": sum(row.bytes for row in rows),
+    }
+    return rows, totals
+
+
+def _git(args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return run_capture(["git", *args], cwd=ROOT, timeout=timeout)
+
+
+def _git_value(args: list[str]) -> str:
+    proc = _git(args)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _git_ref_exists(ref: str) -> bool:
+    return bool(ref) and _git(["rev-parse", "--verify", "--quiet", ref]).returncode == 0
+
+
+def _git_branch() -> str:
+    branch = _git_value(["symbolic-ref", "--quiet", "--short", "HEAD"])
+    return branch or "(detached)"
+
+
+def _git_remote_name(branch: str) -> str:
+    if branch != "(detached)":
+        configured = _git_value(["config", "--get", f"branch.{branch}.remote"])
+        if configured and configured != ".":
+            return configured
+    remotes = [line.strip() for line in _git_value(["remote"]).splitlines() if line.strip()]
+    if "origin" in remotes:
+        return "origin"
+    return remotes[0] if remotes else ""
+
+
+def _git_upstream(branch: str, remote: str) -> str:
+    upstream = _git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
+    if upstream and upstream != "@{upstream}" and _git_ref_exists(upstream):
+        return upstream
+    if branch != "(detached)" and remote:
+        candidate = f"{remote}/{branch}"
+        if _git_ref_exists(candidate):
+            return candidate
+    if remote:
+        head = _git_value(["symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD"])
+        if head and _git_ref_exists(head):
+            return head
+    return ""
+
+
+def _safe_remote_url(remote: str) -> str:
+    if not remote:
+        return ""
+    raw = _git_value(["remote", "get-url", remote])
+    if not raw:
+        return ""
+    clean = raw.split("?", 1)[0].split("#", 1)[0]
+    clean = re.sub(r"^(https?://)[^/@]+@", r"\1", clean)
+    clean = re.sub(r"\.git$", "", clean)
+    if clean.startswith("git@") and ":" in clean:
+        host, path = clean[4:].split(":", 1)
+        return f"{host}/{path}"
+    clean = re.sub(r"^(?:https?|ssh)://(?:git@)?", "", clean)
+    return clean.rstrip("/")
+
+
+def _git_divergence(upstream: str) -> tuple[int, int]:
+    if not upstream:
+        return 0, 0
+    proc = _git(["rev-list", "--left-right", "--count", f"{upstream}...HEAD"])
+    if proc.returncode != 0:
+        return 0, 0
+    fields = proc.stdout.strip().split()
+    if len(fields) != 2:
+        return 0, 0
+    try:
+        behind, ahead = int(fields[0]), int(fields[1])
+    except ValueError:
+        return 0, 0
+    return ahead, behind
+
+
+def _git_worktree_counts() -> dict[str, int]:
+    proc = _git(["status", "--porcelain=v1", "--untracked-files=normal"])
+    counts = {"staged": 0, "unstaged": 0, "untracked": 0, "conflicts": 0}
+    if proc.returncode != 0:
+        return counts
+    conflict_codes = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+    for line in proc.stdout.splitlines():
+        if len(line) < 2:
+            continue
+        code = line[:2]
+        if code == "??":
+            counts["untracked"] += 1
+            continue
+        if code in conflict_codes:
+            counts["conflicts"] += 1
+        if code[0] != " ":
+            counts["staged"] += 1
+        if code[1] != " ":
+            counts["unstaged"] += 1
+    return counts
+
+
+def _git_local_commits(upstream: str) -> list[dict[str, str]]:
+    if not upstream:
+        return []
+    proc = _git(["log", "--format=%h%x09%s", "--no-decorate", f"{upstream}..HEAD"])
+    if proc.returncode != 0:
+        return []
+    rows: list[dict[str, str]] = []
+    for line in proc.stdout.splitlines():
+        sha, sep, subject = line.partition("\t")
+        if sep:
+            rows.append({"hash": sha, "subject": subject})
+    return rows
+
+
+def _git_name_status(upstream: str) -> dict[str, str]:
+    if not upstream:
+        return {}
+    proc = _git(["diff", "--name-status", "--no-renames", "-z", upstream, "--"])
+    if proc.returncode != 0:
+        return {}
+    parts = proc.stdout.split("\0")
+    result: dict[str, str] = {}
+    index = 0
+    while index + 1 < len(parts):
+        status = parts[index]
+        path = parts[index + 1]
+        index += 2
+        if status and path:
+            result[path] = status[0]
+    return result
+
+
+def _physical_line_count(path: Path) -> int | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if b"\0" in data[:65536]:
+        return None
+    return len(data.splitlines())
+
+
+def _git_delta_files(upstream: str) -> list[GitDeltaFile]:
+    if not upstream:
+        return []
+    status = _git_name_status(upstream)
+    proc = _git(["diff", "--numstat", "--no-renames", "-z", upstream, "--"])
+    rows: dict[str, GitDeltaFile] = {}
+    if proc.returncode == 0:
+        for record in proc.stdout.split("\0"):
+            if not record:
+                continue
+            fields = record.split("\t", 2)
+            if len(fields) != 3:
+                continue
+            added_raw, deleted_raw, path = fields
+            try:
+                added = int(added_raw)
+                deleted = int(deleted_raw)
+            except ValueError:
+                added = None
+                deleted = None
+            rows[path] = GitDeltaFile(path, status.get(path, "M"), added, deleted)
+
+    untracked = _git(["ls-files", "-z", "--others", "--exclude-standard"])
+    if untracked.returncode == 0:
+        for path in (item for item in untracked.stdout.split("\0") if item):
+            if _handoff_ignored(path):
+                continue
+            file_path = ROOT / path
+            if not file_path.is_file() or file_path.is_symlink():
+                continue
+            lines = _physical_line_count(file_path)
+            rows[path] = GitDeltaFile(path, "?", lines, 0 if lines is not None else None, untracked=True)
+    return [rows[path] for path in sorted(rows)]
+
+
+def _format_count(value: int) -> str:
+    return f"{value:,}"
+
+
+def _language_icon(style: LanguageStyle) -> str:
+    glyph = UI.glyph(style.icon, style.fallback)
+    return UI.paint(_hex_ansi(style.color), glyph)
+
+
+def _language_name(style: LanguageStyle) -> str:
+    return UI.paint(_hex_ansi(style.color), style.name)
+
+
+def _language_bar(style: LanguageStyle, share: float, width: int) -> str:
+    """Render an eighth-cell-precision truecolor share bar."""
+    if width <= 0:
+        return ""
+    units = 0 if share <= 0 else max(1, min(width * 8, int(round(width * share * 8))))
+    full, partial = divmod(units, 8)
+    fractions = ("", "▏", "▎", "▍", "▌", "▋", "▊", "▉")
+    if UI.glyph_style == "ascii":
+        used = min(width, full + (1 if partial else 0))
+        solid = UI.glyph("█", "#") * used
+        return UI.paint(_hex_ansi(style.color), solid) + UI.dim("." * (width - used))
+    solid = "█" * full + fractions[partial]
+    used = full + (1 if partial else 0)
+    empty = "░" * max(0, width - used)
+    return UI.paint(_hex_ansi(style.color), solid) + UI.dim(empty)
+
+
+def _language_swatch(style: LanguageStyle) -> str:
+    return UI.paint(_hex_ansi(style.color), UI.glyph("●", "*"))
+
+
+def _language_area_rows(row: LanguageStat) -> list[LanguageAreaStat]:
+    return sorted(
+        row.areas.values(),
+        key=lambda area: (MONAD_AREA_ORDER.get(area.key, 99), -area.loc, area.label),
+    )
+
+
+def _render_language_tree(row: LanguageStat, *, language_width: int, file_width: int, loc_width: int, size_width: int) -> None:
+    areas = _language_area_rows(row)
+    if not areas:
+        return
+    total = max(1, row.loc)
+    tree_color = _hex_ansi(row.style.color)
+    for index, area in enumerate(areas):
+        last = index == len(areas) - 1
+        branch = UI.glyph("└─", "`-") if last else UI.glyph("├─", "|-")
+        icon = UI.paint(tree_color, UI.glyph(area.icon, area.fallback))
+        label = UI.paint(tree_color, area.label)
+        share = area.loc / total
+        tree_name = f"{UI.dim(branch)} {icon} {label}"
+        # Child percentages are deliberately relative to the parent language, not the whole project.
+        print(
+            f"     {UI.pad_right(tree_name, language_width + 10)}  "
+            f"{_format_count(area.files).rjust(file_width)}  {_format_count(area.loc).rjust(loc_width)}  "
+            f"{share * 100:5.1f}%  {format_bytes(area.bytes).rjust(size_width)}  "
+            f"{UI.dim('of Monad')}"
+        )
+
+
+def _language_spectrum(rows: list[LanguageStat], total_loc: int, width: int) -> str:
+    """Render a rounded, full-width 24-bit composition strip.
+
+    Nerd Font's Powerline half-circle glyphs form real semicircular end caps;
+    every interior cell is painted with the exact language RGB value.
+    """
+    if not rows or total_loc <= 0 or width <= 0:
+        return ""
+    if width < 3:
+        return UI.paint(_hex_ansi(rows[0].style.color), UI.glyph("█", "#") * width)
+
+    inner_width = width - 2
+    chunks: list[str] = [UI.paint(_hex_ansi(rows[0].style.color), UI.glyph("", "["))]
+    consumed = 0
+    cumulative = 0
+    for index, row in enumerate(rows):
+        cumulative += row.loc
+        end = inner_width if index == len(rows) - 1 else int(round(inner_width * cumulative / total_loc))
+        cells = max(0, end - consumed)
+        if cells:
+            chunks.append(UI.paint(_hex_ansi(row.style.color), UI.glyph("█", "#") * cells))
+        consumed = end
+    if consumed < inner_width:
+        chunks.append(UI.dim(UI.glyph("░", ".") * (inner_width - consumed)))
+    chunks.append(UI.paint(_hex_ansi(rows[-1].style.color), UI.glyph("", "]")))
+    return "".join(chunks)
+
+
+def _delta_status_icon(status: str) -> str:
+    if status == "A" or status == "?":
+        return UI.paint(UI.theme.success, UI.glyph("", "+"))
+    if status == "D":
+        return UI.paint(UI.theme.error, UI.glyph("", "-"))
+    return UI.paint(UI.theme.warning, UI.glyph("", "~"))
+
+
+def _render_git_delta(rows: list[GitDeltaFile]) -> None:
+    if not rows:
+        UI.ok("local tree matches the selected remote baseline")
+        return
+    add_total = sum(row.added or 0 for row in rows)
+    del_total = sum(row.deleted or 0 for row in rows)
+    binary = sum(1 for row in rows if row.added is None or row.deleted is None)
+    new_count = sum(1 for row in rows if row.status in {"A", "?"})
+    deleted_count = sum(1 for row in rows if row.status == "D")
+    changed_count = len(rows) - new_count - deleted_count
+    net = add_total - del_total
+
+    classes = [
+        f"{UI.paint(UI.theme.success, str(new_count))} new",
+        f"{UI.paint(UI.theme.warning, str(changed_count))} changed",
+        f"{UI.paint(UI.theme.error, str(deleted_count))} deleted",
+    ]
+    if binary:
+        classes.append(f"{binary} binary")
+    print(f"  {UI.strong(_format_count(len(rows)) + ' files')}  {UI.dim('·')}  " + f"  {UI.dim('·')}  ".join(classes))
+    net_code = UI.theme.success if net >= 0 else UI.theme.error
+    print(
+        f"  {UI.paint(UI.theme.success, '+' + _format_count(add_total))} additions  {UI.dim('·')}  "
+        f"{UI.paint(UI.theme.error, '-' + _format_count(del_total))} deletions  {UI.dim('·')}  "
+        f"net {UI.paint(net_code, ('+' if net >= 0 else '') + _format_count(net))}"
+    )
+    print("")
+
+    add_width = max([2, *(len(_format_count(row.added)) for row in rows if row.added is not None)])
+    del_width = max([2, *(len(_format_count(row.deleted)) for row in rows if row.deleted is not None)])
+    for row in rows:
+        style = _language_style(row.path)
+        icon = _language_icon(style)
+        if row.added is None or row.deleted is None:
+            counts = UI.dim("binary".rjust(add_width + del_width + 4))
+        else:
+            plus = UI.paint(UI.theme.success, ("+" + _format_count(row.added)).rjust(add_width + 1))
+            minus = UI.paint(UI.theme.error, ("-" + _format_count(row.deleted)).rjust(del_width + 1))
+            counts = f"{plus} {minus}"
+        prefix = f"  {_delta_status_icon(row.status)} {counts}  {icon} "
+        UI.emit_wrapped(prefix, UI.paint(_hex_ansi(style.color), row.path))
+
+
+def _render_language_stats(rows: list[LanguageStat], totals: dict[str, int]) -> None:
+    if not rows:
+        UI.note("no authored text files found")
+        return
+    total_loc = max(1, totals["loc"])
+    language_width = max(8, max(UI.visible_width(row.style.name) for row in rows))
+    file_width = max(5, max(len(_format_count(row.files)) for row in rows))
+    loc_width = max(7, max(len(_format_count(row.loc)) for row in rows))
+    size_width = max(7, max(len(format_bytes(row.bytes)) for row in rows))
+    fixed = 2 + 2 + language_width + 2 + 8 + 2 + file_width + 2 + loc_width + 8 + size_width + 4
+    bar_width = max(6, min(18, UI.width() - fixed))
+
+    summary = (
+        f"{UI.strong(_format_count(totals['loc']))} LOC  {UI.dim('·')}  "
+        f"{UI.strong(_format_count(totals['text_files']))} text files  {UI.dim('·')}  "
+        f"{UI.strong(str(len(rows)))} languages  {UI.dim('·')}  "
+        f"{UI.strong(format_bytes(totals['bytes']))} source"
+    )
+    print(f"  {summary}")
+    spectrum_width = max(16, UI.width() - 4)
+    print(f"  {_language_spectrum(rows, total_loc, spectrum_width)}")
+    palette_note = (
+        f"{UI.glyph('󰏘', '*')} palette  GitHub Linguist exact hex {UI.dim('·')} "
+        f"24-bit RGB {UI.dim('·')} Monad project color"
+    )
+    print(f"  {UI.dim(palette_note)}")
+    print("")
+
+    header = (
+        f"  {'':2} {UI.pad_right(UI.dim('language'), language_width)}  "
+        f"{UI.dim('color'):8}  {UI.dim('files').rjust(file_width)}  {UI.dim('LOC').rjust(loc_width)}  "
+        f"{UI.dim('share').rjust(6)}  {UI.dim('size').rjust(size_width)}  {UI.dim('mix')}"
+    )
+    print(header)
+    for row in rows:
+        share = row.loc / total_loc
+        icon = UI.pad_right(_language_icon(row.style), 2)
+        name = UI.pad_right(_language_name(row.style), language_width)
+        color = f"{_language_swatch(row.style)} {UI.paint(_hex_ansi(row.style.color), row.style.color)}"
+        print(
+            f"  {icon} {name}  {UI.pad_right(color, 8)}  {_format_count(row.files).rjust(file_width)}  "
+            f"{_format_count(row.loc).rjust(loc_width)}  {share * 100:5.1f}%  "
+            f"{format_bytes(row.bytes).rjust(size_width)}  {_language_bar(row.style, share, bar_width)}"
+        )
+        if row.style.name == "Monad":
+            _render_language_tree(
+                row,
+                language_width=language_width,
+                file_width=file_width,
+                loc_width=loc_width,
+                size_width=size_width,
+            )
+    print("")
+    UI.kv_rows([
+        ("authored entries", _format_count(totals["authored_entries"])),
+        ("physical lines", _format_count(totals["physical_lines"])),
+        ("blank lines", _format_count(max(0, totals["physical_lines"] - totals["loc"]))),
+        ("average", f"{totals['loc'] / max(1, totals['text_files']):.1f} LOC / text file"),
+        ("non-text", f"{_format_count(totals['binary_files'])} binary · {_format_count(totals['symlinks'])} symlinks"),
+    ])
+
+
+def _stats_payload(*, fetch: bool) -> dict[str, object]:
+    language_rows, source_totals = _source_language_stats(ROOT)
+    source_payload = {
+        "languages": [
+            {
+                "language": row.style.name,
+                "color": row.style.color,
+                "color_source": "project" if row.style.name == "Monad" else ("fallback" if row.style.name == "Text" else "github-linguist"),
+                "files": row.files,
+                "loc": row.loc,
+                "physical_lines": row.physical_lines,
+                "bytes": row.bytes,
+                "areas": [
+                    {
+                        "key": area.key,
+                        "label": area.label,
+                        "files": area.files,
+                        "loc": area.loc,
+                        "physical_lines": area.physical_lines,
+                        "bytes": area.bytes,
+                        "share_of_language": area.loc / max(1, row.loc),
+                    }
+                    for area in _language_area_rows(row)
+                ],
+            }
+            for row in language_rows
+        ],
+        "totals": source_totals,
+    }
+
+    repository: dict[str, object] = {"available": False}
+    if not (ROOT / ".git").exists() or not which("git"):
+        return {"repository": repository, "source": source_payload}
+
+    branch = _git_branch()
+    remote = _git_remote_name(branch)
+    fetch_error = ""
+    fetched = False
+    if fetch and remote:
+        proc = _git(["fetch", "--quiet", remote], timeout=60)
+        if proc.returncode == 0:
+            fetched = True
+        else:
+            fetch_error = (proc.stderr or proc.stdout).strip() or f"git fetch {remote} failed"
+
+    upstream = _git_upstream(branch, remote)
+    ahead, behind = _git_divergence(upstream)
+    worktree = _git_worktree_counts()
+    delta = _git_delta_files(upstream)
+    commits = _git_local_commits(upstream)
+    repository = {
+        "available": True,
+        "branch": branch,
+        "head": _git_value(["rev-parse", "--short=12", "HEAD"]),
+        "remote": remote,
+        "remote_url": _safe_remote_url(remote),
+        "github": "github.com/" in _safe_remote_url(remote).lower(),
+        "upstream": upstream,
+        "fetched": fetched,
+        "fetch_error": fetch_error,
+        "ahead": ahead,
+        "behind": behind,
+        "worktree": worktree,
+        "commits": commits,
+        "delta": [
+            {
+                "path": row.path,
+                "status": row.status,
+                "added": row.added,
+                "deleted": row.deleted,
+                "untracked": row.untracked,
+            }
+            for row in delta
+        ],
+        "added_lines": sum(row.added or 0 for row in delta),
+        "deleted_lines": sum(row.deleted or 0 for row in delta),
+    }
+    return {"repository": repository, "source": source_payload}
+
+
+def command_stats(args: list[str], _ctx: AppContext) -> int:
+    allowed = {"--fetch", "--json"}
+    unknown = [arg for arg in args if arg not in allowed]
+    if unknown:
+        die("stats: unknown option(s): " + ", ".join(unknown), hint="run ./make help stats")
+    fetch = "--fetch" in args
+    as_json = "--json" in args
+    payload = _stats_payload(fetch=fetch)
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+
+    repository = payload["repository"]
+    assert isinstance(repository, dict)
+    delta_label = "GitHub" if repository.get("github") else "repository"
+    UI.header("stats", f"local {delta_label} delta · authored source composition")
+    UI.section(f"{UI.glyph('', 'git')} Repository")
+    if not repository.get("available"):
+        UI.row("git", UI.dim(UI.glyph("·", "-")), "not available in this workspace")
+        UI.hint("source composition is still complete; Git delta appears in a normal checkout with .git metadata")
+    else:
+        upstream = str(repository.get("upstream") or "")
+        remote_url = str(repository.get("remote_url") or "")
+        fetched = bool(repository.get("fetched"))
+        fetch_error = str(repository.get("fetch_error") or "")
+        baseline_suffix = "refreshed" if fetched else "cached tracking ref"
+        UI.row("branch", UI.paint(UI.theme.accent_soft, UI.glyph("", ">")), str(repository.get("branch") or "-"))
+        UI.row("head", UI.paint(UI.theme.accent_soft, UI.glyph("", "@")), str(repository.get("head") or "-"))
+        UI.row("baseline", UI.paint(UI.theme.accent_soft, UI.glyph("󰘬", "=")), f"{upstream or 'not configured'}" + (f" · {baseline_suffix}" if upstream else ""))
+        UI.row("remote", UI.paint(UI.theme.accent_soft, UI.glyph("", "R")), remote_url or str(repository.get("remote") or "-") )
+        ahead = int(repository.get("ahead") or 0)
+        behind = int(repository.get("behind") or 0)
+        arrows = f"{UI.paint(UI.theme.success, UI.glyph('↑', '^') + ' ' + str(ahead))} ahead  {UI.dim('·')}  {UI.paint(UI.theme.warning, UI.glyph('↓', 'v') + ' ' + str(behind))} behind"
+        UI.row("divergence", None, arrows)
+        wt = repository.get("worktree") or {}
+        if isinstance(wt, dict):
+            status_text = (
+                f"{wt.get('staged', 0)} staged  {UI.dim('·')}  {wt.get('unstaged', 0)} unstaged  "
+                f"{UI.dim('·')}  {wt.get('untracked', 0)} untracked"
+            )
+            if wt.get("conflicts", 0):
+                status_text += f"  {UI.dim('·')}  {UI.paint(UI.theme.error, str(wt['conflicts']) + ' conflicts')}"
+            UI.row("worktree", None, status_text)
+        if fetch_error:
+            UI.warn("GitHub refresh failed; reporting the cached tracking ref")
+            UI.error_detail(fetch_error)
+        elif not fetch:
+            UI.hint("comparison uses the local tracking ref; run ./make stats --fetch to refresh it from the remote")
+
+        commits = repository.get("commits") or []
+        if commits:
+            print("")
+            UI.section(f"{UI.glyph('', '@')} Local commits ({len(commits)})")
+            for item in commits:
+                if not isinstance(item, dict):
+                    continue
+                marker = UI.paint(UI.theme.accent, UI.glyph("", "@"))
+                sha = UI.paint(UI.theme.accent_soft, str(item.get("hash") or ""))
+                UI.emit_wrapped(f"  {marker} {sha}  ", str(item.get("subject") or ""))
+
+        print("")
+        delta_target = "GitHub" if repository.get("github") else "remote"
+        UI.section(f"{UI.glyph('󰜘', 'Δ')} Local delta vs {delta_target}")
+        if upstream:
+            delta_rows = [
+                GitDeltaFile(
+                    str(item["path"]), str(item["status"]), item.get("added"), item.get("deleted"), bool(item.get("untracked"))
+                )
+                for item in repository.get("delta", [])
+                if isinstance(item, dict) and "path" in item and "status" in item
+            ]
+            _render_git_delta(delta_rows)
+        else:
+            UI.warn("no upstream tracking branch is available; remote delta cannot be computed")
+            UI.hint("set one with: git push -u <remote> <branch>")
+
+    source = payload["source"]
+    assert isinstance(source, dict)
+    print("")
+    UI.section(f"{UI.glyph('󰘦', '#')} Source composition")
+    language_rows: list[LanguageStat] = []
+    for item in source.get("languages", []):
+        if not isinstance(item, dict):
+            continue
+        style = LANGUAGE_STYLES.get(str(item.get("language")), LANGUAGE_STYLES["Text"])
+        row = LanguageStat(
+            style=style,
+            files=int(item.get("files") or 0),
+            loc=int(item.get("loc") or 0),
+            physical_lines=int(item.get("physical_lines") or 0),
+            bytes=int(item.get("bytes") or 0),
+        )
+        for area_item in item.get("areas", []):
+            if not isinstance(area_item, dict):
+                continue
+            key = str(area_item.get("key") or "other")
+            label, area_icon, fallback = MONAD_AREA_STYLES.get(key, MONAD_AREA_STYLES["other"])
+            row.areas[key] = LanguageAreaStat(
+                key=key,
+                label=str(area_item.get("label") or label),
+                icon=area_icon,
+                fallback=fallback,
+                files=int(area_item.get("files") or 0),
+                loc=int(area_item.get("loc") or 0),
+                physical_lines=int(area_item.get("physical_lines") or 0),
+                bytes=int(area_item.get("bytes") or 0),
+            )
+        language_rows.append(row)
+    totals = source.get("totals") if isinstance(source.get("totals"), dict) else {}
+    _render_language_stats(language_rows, {k: int(v) for k, v in totals.items()})
+    return 0
+
+
 ### Doctor and env
 
 def run_doctor(_args: list[str], ctx: AppContext) -> int:
@@ -2758,7 +5997,12 @@ def run_doctor(_args: list[str], ctx: AppContext) -> int:
     UI.section("Host")
     UI.row("os", None, host_os())
     UI.row("arch", None, host_arch())
-    UI.row("memory", None, format_bytes(total_memory_bytes()))
+    total_memory = total_memory_bytes()
+    available_memory = available_memory_bytes()
+    memory_text = format_bytes(total_memory)
+    if available_memory:
+        memory_text += f" total · {format_bytes(available_memory)} available"
+    UI.row("memory", None, memory_text)
     UI.row("jobs", None, f"{jobs} ({jobs_source})")
     print("")
     UI.section("Required tools")
@@ -2869,6 +6113,7 @@ GLOBAL_OPTIONS: tuple[tuple[str, str], ...] = (
     ("--color MODE", "Color policy: always (default), auto, or never."),
     ("--no-color", "Disable ANSI color while preserving the same textual hierarchy."),
     ("--glyphs MODE", "UI glyph policy: unicode (default, including redirected output) or ascii."),
+    ("--timestamps MODE", "Event timestamps: wall (default), elapsed, or off."),
     ("-h, --help", "Show top-level help, or focused help when used with a command."),
 )
 
@@ -2879,10 +6124,12 @@ ENVIRONMENT_HELP: tuple[tuple[str, str], ...] = (
     ("MAKE_JOB_MEMORY_MB=1536", "Estimated memory budget per automatic build job."),
     ("MONAD_LINKER=lld|bfd", "Select or override the native fixture linker; default auto-detects lld."),
     ("MONAD_GLYPHS=unicode|ascii", "Select rich Unicode (default) or ASCII-only UI glyphs."),
+    ("MONAD_TIMESTAMPS=wall|elapsed|off", "Select wall-clock event stamps, relative elapsed stamps, or no stamps."),
     ("MAKE_ASCII=1", "Compatibility alias for MONAD_GLYPHS=ascii."),
     ("MAKE_CHECK_TARGETS=a,b", "Ordered ./make commands used by the composed quality gate."),
     ("MAKE_HYGIENE_EXTENSIONS=c,h,...", "Override text-source extensions scanned by source hygiene."),
     ("MAKE_COMPDB=0", "Disable automatic compilation-database refresh after successful builds."),
+    ("MAKE_COMPILE_QUEUE_MULTIPLIER=2", "Bound queued native compile actions to this multiple of active jobs."),
     ("MAKE_VENDOR_SOURCE_DIRS=a:b", "Local dependency source trees to preserve in a vendor bundle."),
     ("MAKE_VENDOR_SOURCE_ARCHIVES=a:b", "Dependency source archives to preserve in a vendor bundle."),
     ("MAKE_VENDOR_FETCH_SOURCES=1", "Attempt apt-get source for detected system dependencies."),
@@ -2923,15 +6170,26 @@ def _join_shell_continuations(text: str) -> list[str]:
 
 
 def _native_compdb_from_make() -> list[dict[str, object]]:
-    """Generate a compilation database from the canonical Python build plan."""
-    config = BuildConfig("debug")
+    """Generate a compdb, preferring commands from the last real debug build."""
     sets = _source_sets()
     candidates: dict[str, tuple[int, dict[str, object]]] = {}
+    config: BuildConfig | None = None
     for kind, rank, embed in (("runtime", 1, False), ("compiler", 0, False),
                               ("embed", 2, True), ("api", 3, False)):
         for source in sets[kind]:
-            output = _object_path(source, kind)
-            command = _compile_command(source, output, config, embed=embed)
+            output = _object_path(source, kind, "debug")
+            command: list[str] | None = None
+            try:
+                payload = _read_json_object(_signature_path(output), subject="build signature")
+                stored = payload.get("command")
+                if payload.get("version") == 1 and isinstance(stored, list) and all(isinstance(x, str) for x in stored):
+                    command = list(stored)
+            except CliError:
+                pass
+            if command is None:
+                if config is None:
+                    config = BuildConfig("debug")
+                command = _compile_command(source, output, config, embed=embed)
             entry = {"directory": str(ROOT), "file": str(source.resolve()), "arguments": command}
             current = candidates.get(entry["file"])
             if current is None or rank < current[0]:
@@ -2940,6 +6198,18 @@ def _native_compdb_from_make() -> list[dict[str, object]]:
 
 
 def _publish_compdb(path: Path) -> None:
+    if COMPDB_LINK.is_symlink():
+        try:
+            if COMPDB_LINK.resolve() == path.resolve():
+                return
+        except OSError:
+            pass
+    elif COMPDB_LINK.exists():
+        try:
+            if COMPDB_LINK.read_bytes() == path.read_bytes():
+                return
+        except OSError:
+            pass
     if COMPDB_LINK.exists() or COMPDB_LINK.is_symlink():
         COMPDB_LINK.unlink()
     try:
@@ -2954,7 +6224,13 @@ def generate_compdb(ctx: AppContext, *, quiet: bool = False) -> int:
     if not entries:
         raise CliError("no compiler invocations were found for compile_commands.json")
     source = "Python build plan"
-    COMPDB_PATH.write_text(json.dumps(entries, indent=2) + "\n", encoding="utf-8")
+    rendered = json.dumps(entries, indent=2) + "\n"
+    try:
+        unchanged = COMPDB_PATH.read_text(encoding="utf-8") == rendered
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        _atomic_write_text(COMPDB_PATH, rendered)
     _publish_compdb(COMPDB_PATH)
     if not quiet:
         UI.ok(f"compilation database ready · {len(entries)} translation units · {source}")
@@ -2979,6 +6255,3641 @@ def refresh_compdb(ctx: AppContext) -> None:
         UI.warn(f"could not refresh compile_commands.json: {exc}")
 
 
+def _native_build_output_paths(mode: str) -> list[Path]:
+    """Generated native outputs safe to remove without touching vendor closure."""
+    artifacts = [BUILD_ROOT / "lib" / name for name in native_library_names()]
+    artifacts.append(BUILD_ROOT / "bin" / executable_name("monad"))
+    receipts = [path.with_name(path.name + ".cmd.json") for path in artifacts]
+    return [BUILD_ROOT / "obj" / mode, *artifacts, *receipts]
+
+
+def _remove_native_build_outputs(mode: str) -> None:
+    for path in _native_build_output_paths(mode):
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+
+
+def _read_first_line(path: Path) -> str | None:
+    try:
+        value = path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+    except OSError:
+        return None
+    return value[0].strip() if value else None
+
+
+def _benchmark_provenance(mode: str, jobs: int, workload: Path) -> dict[str, object]:
+    """Capture enough environment identity to make benchmark JSON comparable."""
+    config = BuildConfig(mode)
+    compiler = _compiler_identity(config)
+    archiver = _archiver_identity(config)
+    cpu_model = platform.processor().strip()
+    if host_os() == "linux":
+        try:
+            for raw in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+                if raw.lower().startswith("model name") and ":" in raw:
+                    cpu_model = raw.split(":", 1)[1].strip()
+                    break
+        except OSError:
+            pass
+    mem_total_bytes: int | None = None
+    if host_os() == "linux":
+        try:
+            for raw in Path("/proc/meminfo").read_text(errors="replace").splitlines():
+                if raw.startswith("MemTotal:"):
+                    mem_total_bytes = int(raw.split()[1]) * 1024
+                    break
+        except (OSError, ValueError, IndexError):
+            pass
+    governor = _read_first_line(Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"))
+    perf_paranoid = _read_first_line(Path("/proc/sys/kernel/perf_event_paranoid"))
+    thp = _read_first_line(Path("/sys/kernel/mm/transparent_hugepage/enabled"))
+    git_commit = None
+    git_dirty = None
+    git = which("git")
+    if git and (ROOT / ".git").exists():
+        commit = run_capture([git, "-C", str(ROOT), "rev-parse", "HEAD"], timeout=5)
+        if commit.returncode == 0:
+            git_commit = commit.stdout.strip() or None
+        status = run_capture([git, "-C", str(ROOT), "status", "--porcelain"], timeout=5)
+        if status.returncode == 0:
+            git_dirty = bool(status.stdout.strip())
+    binary = BUILD_ROOT / "bin" / executable_name("monad")
+    try:
+        binary_sha256 = file_sha256(binary) if binary.is_file() else None
+    except OSError:
+        binary_sha256 = None
+    try:
+        workload_sha256 = file_sha256(workload) if workload.is_file() else None
+    except OSError:
+        workload_sha256 = None
+    try:
+        load = list(os.getloadavg())
+    except (AttributeError, OSError):
+        load = []
+    # Provenance is descriptive metadata.  Never let an optional identity detail
+    # invalidate measurements that have already completed successfully.
+    try:
+        cppflags = config.cppflags
+    except Exception:
+        cppflags = []
+    try:
+        cflags = config.common_cflags
+    except Exception:
+        cflags = []
+    try:
+        link_flags = config.link_flags
+    except Exception:
+        link_flags = []
+    return {
+        "host": {
+            "os": host_os(),
+            "arch": host_arch(),
+            "kernel": platform.release(),
+            "cpu_model": cpu_model or "unknown",
+            "logical_cpus": os.cpu_count(),
+            "memory_bytes": mem_total_bytes,
+            "load_average": load,
+            "cpu_governor": governor,
+            "perf_event_paranoid": perf_paranoid,
+            "transparent_hugepage": thp,
+        },
+        "toolchain": {
+            "compiler": compiler.serializable(),
+            "archiver": archiver.serializable(),
+            "python": platform.python_version(),
+            "mode": mode,
+            "jobs": jobs,
+            "cppflags": cppflags,
+            "cflags": cflags,
+            "link_flags": link_flags,
+        },
+        "source": {
+            "git_commit": git_commit,
+            "git_dirty": git_dirty,
+            "compiler_binary_sha256": binary_sha256,
+            "workload": rel(workload),
+            "workload_sha256": workload_sha256,
+        },
+    }
+
+
+def _print_benchmark_context(provenance: dict[str, object]) -> None:
+    host = provenance.get("host", {})
+    toolchain = provenance.get("toolchain", {})
+    source = provenance.get("source", {})
+    compiler = toolchain.get("compiler", {}) if isinstance(toolchain, dict) else {}
+    cpu_model = str(host.get("cpu_model", "unknown")) if isinstance(host, dict) else "unknown"
+    compiler_version = str(compiler.get("version", "unknown")) if isinstance(compiler, dict) else "unknown"
+    git_commit = source.get("git_commit") if isinstance(source, dict) else None
+    git_dirty = source.get("git_dirty") if isinstance(source, dict) else None
+    commit_text = str(git_commit)[:12] if git_commit else "no git identity"
+    if git_dirty:
+        commit_text += " · dirty"
+    governor = host.get("cpu_governor") if isinstance(host, dict) else None
+    load = host.get("load_average") if isinstance(host, dict) else None
+    load_text = "/".join(f"{float(value):.2f}" for value in load[:3]) if isinstance(load, list) and load else "n/a"
+    UI.section("Measurement context")
+    _benchmark_cards([
+        ("host", _short_profile_name(cpu_model, 30), f"{host.get('os', 'unknown')} {host.get('kernel', '')} · {host.get('arch', '')}" if isinstance(host, dict) else "unknown"),
+        ("toolchain", _short_profile_name(compiler_version, 30), f"{toolchain.get('mode', 'unknown')} · {toolchain.get('jobs', '?')} jobs" if isinstance(toolchain, dict) else "unknown"),
+        ("source", commit_text, f"load {load_text} · governor {governor or 'unknown'}"),
+    ])
+    perf_paranoid = host.get("perf_event_paranoid") if isinstance(host, dict) else None
+    if perf_paranoid is not None:
+        UI.hint(f"perf_event_paranoid {perf_paranoid} · benchmark JSON records full host/toolchain/source provenance")
+    _benchmark_subhead("Evidence model")
+    _benchmark_table(
+        ["class", "meaning", "policy"],
+        [
+            ["headline", "repeated pristine latency", "median + dispersion; no profiler attached"],
+            ["direct", "instrumented scopes / resource counters", "reported as measured; never renamed as CPU unless it is CPU"],
+            ["isolated", "strace / perf / gprofng / --timings", "independent logical-cold probes; cross-tool times are never summed"],
+            ["residual", "wall minus directly timed scopes", "visible as unattributed; never assigned to a subsystem by subtraction alone"],
+            ["static", "disassembly / alignment observations", "hypothesis generator only; requires a dynamic A/B confirmation"],
+        ],
+        aligns=["left", "left", "left"],
+    )
+
+
+def _freshness_payload(telemetry: FreshnessTelemetry) -> dict[str, object]:
+    return {
+        "checks": telemetry.checks,
+        "current": telemetry.current,
+        "dependencies": telemetry.dependencies,
+        "command_seconds": telemetry.command_seconds,
+        "signature_seconds": telemetry.signature_seconds,
+        "output_check_seconds": telemetry.output_check_seconds,
+        "receipt_seconds": telemetry.receipt_seconds,
+        "depfile_seconds": telemetry.depfile_seconds,
+        "dependency_stat_seconds": telemetry.dependency_stat_seconds,
+        "measured_seconds": telemetry.measured_seconds,
+        "misses": dict(sorted(telemetry.misses.items())),
+    }
+
+
+def _profile_payload(name: str, profile: BuildProfile) -> dict[str, object]:
+    slowest = sorted(profile.compile_records, key=lambda item: item[1], reverse=True)[:12]
+    return {
+        "name": name,
+        "mode": profile.mode,
+        "jobs": profile.jobs,
+        "wall_seconds": profile.wall_seconds,
+        "compile_wall_seconds": profile.compile_wall_seconds,
+        "aggregate_compile_wall_seconds": profile.compiler_seconds,
+        "action_seconds": profile.action_seconds,
+        "engine_setup_seconds": profile.engine_setup_seconds,
+        "compile_planning_seconds": profile.compile_planning_seconds,
+        "action_planning_seconds": profile.action_planning_seconds,
+        "translation_units": profile.total_units,
+        "compiled_units": profile.compiled_units,
+        "cache_hits": profile.cache_hits,
+        "cache_hit_percent": profile.hit_rate,
+        "actions_run": profile.actions_run,
+        "actions_cached": profile.actions_cached,
+        "peak_rss_bytes": profile.peak_rss_bytes,
+        "peak_processes": profile.peak_processes,
+        "slowest_compiles": [
+            {"source": source, "seconds": seconds} for source, seconds in slowest
+        ],
+        "actions": [
+            {"name": action, "seconds": seconds}
+            for action, seconds in profile.action_records
+        ],
+        "action_resources": [
+            {
+                "name": row.name,
+                "wall_seconds": row.wall_seconds,
+                "user_seconds": row.user_seconds,
+                "system_seconds": row.system_seconds,
+                "minor_faults": row.minor_faults,
+                "major_faults": row.major_faults,
+                "voluntary_context_switches": row.voluntary_context_switches,
+                "involuntary_context_switches": row.involuntary_context_switches,
+                "filesystem_inputs": row.filesystem_inputs,
+                "filesystem_outputs": row.filesystem_outputs,
+            }
+            for row in profile.action_resources
+        ],
+        "compile_freshness": _freshness_payload(profile.compile_freshness),
+        "action_freshness": _freshness_payload(profile.action_freshness),
+        "compile_intervals": [
+            {
+                "source": row.source,
+                "started": row.started,
+                "ended": row.ended,
+                "worker": row.worker,
+            }
+            for row in profile.compile_intervals
+        ],
+    }
+
+
+
+
+_TIMING_RECORD_RE = re.compile(r"^\[timing\]\t([^\t]+)\t([^\t]+)\t([0-9]+)$")
+_GPROFNG_FUNCTION_RE = re.compile(
+    r"^\s*([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s{2,}(.+?)\s*$"
+)
+_GPROFNG_TREE_RE = re.compile(r"^\s*([0-9.]+)\s+([0-9.]+)\s(.*\+-.+?)\s*$")
+
+
+@dataclass(frozen=True)
+class CompilerTimingRecord:
+    module: str
+    phase: str
+    elapsed_ns: int
+
+
+@dataclass(frozen=True)
+class HotFunction:
+    name: str
+    exclusive_seconds: float
+    exclusive_percent: float
+    inclusive_seconds: float
+    inclusive_percent: float
+
+
+@dataclass
+class HotTreeNode:
+    name: str
+    seconds: float
+    percent: float
+    children: list["HotTreeNode"] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ProcessResourceProfile:
+    backend: str
+    wall_seconds: float
+    user_seconds: float
+    system_seconds: float
+    max_rss_bytes: int
+    major_faults: int
+    minor_faults: int
+    involuntary_context_switches: int
+    voluntary_context_switches: int
+    filesystem_inputs: int
+    filesystem_outputs: int
+
+
+@dataclass(frozen=True)
+class SyscallRecord:
+    name: str
+    seconds: float
+    percent: float
+    calls: int
+    errors: int
+    microseconds_per_call: int
+
+
+@dataclass
+class SyscallProfile:
+    backend: str
+    records: list[SyscallRecord] = field(default_factory=list)
+    total_seconds: float = 0.0
+    total_calls: int = 0
+    total_errors: int = 0
+    note: str | None = None
+
+
+@dataclass
+class PerfGroupProfile:
+    name: str
+    events: list[str] = field(default_factory=list)
+    counters: dict[str, float] = field(default_factory=dict)
+    running_percent: dict[str, float] = field(default_factory=dict)
+    event_runtime: dict[str, float] = field(default_factory=dict)
+    wall_seconds: float = 0.0
+    note: str | None = None
+
+
+@dataclass
+class PerfCounterProfile:
+    backend: str
+    counters: dict[str, float] = field(default_factory=dict)
+    running_percent: dict[str, float] = field(default_factory=dict)
+    event_runtime: dict[str, float] = field(default_factory=dict)
+    groups: list[PerfGroupProfile] = field(default_factory=list)
+    note: str | None = None
+
+
+@dataclass(frozen=True)
+class FunctionAlignment:
+    name: str
+    address: int
+    alignment: int
+
+
+@dataclass
+class StaticCodeProfile:
+    integer_divide_sites: int = 0
+    hot_function_alignments: list[FunctionAlignment] = field(default_factory=list)
+    note: str | None = None
+
+
+@dataclass
+class CompilerRuntimeProfile:
+    workload: Path
+    wall_seconds: float
+    wall_samples: list[float] = field(default_factory=list)
+    wall_warmups: int = 0
+    timings: list[CompilerTimingRecord] = field(default_factory=list)
+    timing_collection_seconds: float = 0.0
+    resource_usage: ProcessResourceProfile | None = None
+    resource_note: str | None = None
+    syscalls: SyscallProfile | None = None
+    perf_counters: PerfCounterProfile | None = None
+    static_code: StaticCodeProfile | None = None
+    profiler_backend: str | None = None
+    profiler_note: str | None = None
+    profiler_collection_seconds: float = 0.0
+    sampled_cpu_seconds: float = 0.0
+    profiler_interval_us: float | None = None
+    profiler_follows_descendants: bool | None = None
+    profiler_sample_count: int = 0
+    profiler_symbolized_samples: int = 0
+    profiler_frequency_hz: float | None = None
+    profiler_event: str | None = None
+    hot_functions: list[HotFunction] = field(default_factory=list)
+    call_tree: HotTreeNode | None = None
+
+
+PROFILE_TREE_MAX_NODES = 18
+PROFILE_TREE_MAX_DEPTH = 6
+PROFILE_TREE_MIN_PERCENT = 1.0
+PROFILE_TREE_MIN_TIME_SECONDS = 0.0005
+PROFILE_TREE_ALIGN_MAX_DISTANCE = 10
+PROFILE_TREE_MIN_COLUMN_GAP = 2
+PROFILE_TREE_TIME_WIDTH = 7
+PROFILE_TREE_PERCENT_WIDTH = 6
+PROFILE_TREE_COMPACT_MIN_WIDTH = 64
+
+
+@dataclass(frozen=True)
+class HotTreeRenderRow:
+    prefix: str
+    connector: str
+    label: str
+    seconds: float
+    percent: float
+
+
+@dataclass(frozen=True)
+class SampleStats:
+    samples: tuple[float, ...]
+    minimum: float
+    median: float
+    p95: float
+    maximum: float
+    mean: float
+    mad: float
+    cv_percent: float
+
+
+def _sample_quantile(values: list[float], quantile: float) -> float:
+    ordered = sorted(values)
+    if not ordered:
+        return 0.0
+    if len(ordered) == 1:
+        return ordered[0]
+    position = (len(ordered) - 1) * min(1.0, max(0.0, quantile))
+    lower = int(position)
+    upper = min(len(ordered) - 1, lower + 1)
+    fraction = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
+def _sample_stats(values: list[float]) -> SampleStats:
+    if not values:
+        raise ValueError("sample statistics require at least one value")
+    median = statistics.median(values)
+    deviations = [abs(value - median) for value in values]
+    mean = statistics.fmean(values)
+    cv = (100.0 * statistics.pstdev(values) / mean) if len(values) > 1 and mean > 0 else 0.0
+    return SampleStats(
+        samples=tuple(values),
+        minimum=min(values),
+        median=median,
+        p95=_sample_quantile(values, 0.95),
+        maximum=max(values),
+        mean=mean,
+        mad=statistics.median(deviations),
+        cv_percent=cv,
+    )
+
+
+def _format_profile_duration(seconds: float) -> str:
+    if seconds < 0.000001:
+        return f"{seconds * 1_000_000_000:.0f}ns"
+    if seconds < 0.001:
+        return f"{seconds * 1_000_000:.1f}us"
+    if seconds < 0.1:
+        return f"{seconds * 1_000:.1f}ms"
+    if seconds < 1.0:
+        return f"{seconds * 1_000:.0f}ms"
+    return f"{seconds:.2f}s"
+
+
+def _parse_compiler_timings(output: str) -> list[CompilerTimingRecord]:
+    records: list[CompilerTimingRecord] = []
+    for raw in output.splitlines():
+        match = _TIMING_RECORD_RE.match(raw.strip())
+        if not match:
+            continue
+        module, phase, elapsed = match.groups()
+        records.append(CompilerTimingRecord(module, phase, int(elapsed)))
+    return records
+
+
+def _parse_gprofng_functions(output: str) -> tuple[float, list[HotFunction]]:
+    total = 0.0
+    functions: list[HotFunction] = []
+    for raw in output.splitlines():
+        match = _GPROFNG_FUNCTION_RE.match(raw)
+        if not match:
+            continue
+        exclusive_s, exclusive_pct, inclusive_s, inclusive_pct, name = match.groups()
+        try:
+            row = HotFunction(
+                name=name.strip(),
+                exclusive_seconds=float(exclusive_s.rstrip('.')) if exclusive_s != '0.' else 0.0,
+                exclusive_percent=float(exclusive_pct),
+                inclusive_seconds=float(inclusive_s.rstrip('.')) if inclusive_s != '0.' else 0.0,
+                inclusive_percent=float(inclusive_pct),
+            )
+        except ValueError:
+            continue
+        if row.name == "<Total>":
+            total = row.exclusive_seconds
+            continue
+        if row.name.startswith("<static>@"):
+            continue
+        functions.append(row)
+    return total, functions
+
+
+def _parse_gprofng_header(output: str) -> tuple[float | None, bool | None]:
+    """Extract the actual clock interval and descendant policy from gprofng."""
+    interval_us: float | None = None
+    follows_descendants: bool | None = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        match = re.search(r"Clock-profiling, interval\s*=\s*([0-9.]+)\s*(microsecs|usecs|us|msecs|ms)", line, re.I)
+        if match:
+            value = float(match.group(1))
+            unit = match.group(2).lower()
+            interval_us = value * 1000.0 if unit in {"msecs", "ms"} else value
+        if line.lower().startswith("follow descendant processes from:"):
+            policy = line.split(":", 1)[1].strip().lower()
+            follows_descendants = policy not in {"", "off", "none"}
+    return interval_us, follows_descendants
+
+
+def _parse_gprofng_calltree(output: str) -> HotTreeNode | None:
+    roots: list[HotTreeNode] = []
+    stack: list[tuple[int, HotTreeNode]] = []
+    for raw in output.splitlines():
+        match = _GPROFNG_TREE_RE.match(raw)
+        if not match:
+            continue
+        seconds_raw, percent_raw, tree_text = match.groups()
+        marker = tree_text.find("+-")
+        if marker < 0:
+            continue
+        try:
+            seconds = float(seconds_raw.rstrip('.')) if seconds_raw != '0.' else 0.0
+            percent = float(percent_raw)
+        except ValueError:
+            continue
+        name = tree_text[marker + 2:].strip()
+        indent = marker
+        node = HotTreeNode(name, seconds, percent)
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        if stack:
+            stack[-1][1].children.append(node)
+        else:
+            roots.append(node)
+        stack.append((indent, node))
+
+    if not roots:
+        return None
+
+    def walk(node: HotTreeNode):
+        yield node
+        for child in node.children:
+            yield from walk(child)
+
+    candidates = [node for root in roots for node in walk(root) if node.name == "compile"]
+    if candidates:
+        return max(candidates, key=lambda node: (node.seconds, node.percent))
+    return max(roots, key=lambda node: (node.seconds, node.percent))
+
+
+
+def _parse_gnu_time_report(output: str) -> ProcessResourceProfile | None:
+    """Parse the stable marker emitted by GNU time for one compiler run."""
+    for raw in output.splitlines():
+        if not raw.startswith("MONAD_TIME|"):
+            continue
+        fields = raw.strip().split("|")
+        if len(fields) != 12:
+            continue
+        try:
+            return ProcessResourceProfile(
+                backend="GNU time",
+                wall_seconds=float(fields[1]),
+                user_seconds=float(fields[2]),
+                system_seconds=float(fields[3]),
+                max_rss_bytes=int(float(fields[5])) * 1024,
+                major_faults=int(float(fields[6])),
+                minor_faults=int(float(fields[7])),
+                involuntary_context_switches=int(float(fields[8])),
+                voluntary_context_switches=int(float(fields[9])),
+                filesystem_inputs=int(float(fields[10])),
+                filesystem_outputs=int(float(fields[11])),
+            )
+        except ValueError:
+            return None
+    return None
+
+
+def _collect_posix_resource_profile(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float = 120.0,
+) -> tuple[subprocess.CompletedProcess[str], ProcessResourceProfile | None]:
+    """Run one probe with dependency-free POSIX child resource accounting.
+
+    ``getrusage(RUSAGE_CHILDREN)`` gives CPU/fault/context-switch/block
+    counters without wrapping the benchmark in another executable.  Counts are
+    differenced because the make process has already spawned children; peak RSS
+    is sampled from the live compiler process tree because Linux ``ru_maxrss``
+    for children is not a simultaneous process-tree peak.
+    """
+    if os.name != "posix":
+        return subprocess.CompletedProcess(command, 127, "", "POSIX resource accounting unavailable"), None
+    try:
+        import resource
+    except ImportError:
+        return subprocess.CompletedProcess(command, 127, "", "Python resource module unavailable"), None
+
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    started = time.perf_counter()
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as exc:
+        return subprocess.CompletedProcess(command, 127, "", str(exc)), None
+    try:
+        with _ProcessTreeSampler(proc.pid, interval=0.02) as sampler:
+            stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        stderr = (stderr or "") + f"\nresource probe timed out after {timeout:g}s"
+    wall = time.perf_counter() - started
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    completed = subprocess.CompletedProcess(command, proc.returncode, stdout or "", stderr or "")
+    if proc.returncode != 0:
+        return completed, None
+
+    def delta(name: str) -> int:
+        return max(0, int(getattr(after, name, 0) - getattr(before, name, 0)))
+
+    profile = ProcessResourceProfile(
+        backend="POSIX getrusage",
+        wall_seconds=wall,
+        user_seconds=max(0.0, after.ru_utime - before.ru_utime),
+        system_seconds=max(0.0, after.ru_stime - before.ru_stime),
+        max_rss_bytes=sampler.peak_rss_bytes,
+        major_faults=delta("ru_majflt"),
+        minor_faults=delta("ru_minflt"),
+        involuntary_context_switches=delta("ru_nivcsw"),
+        voluntary_context_switches=delta("ru_nvcsw"),
+        filesystem_inputs=delta("ru_inblock"),
+        filesystem_outputs=delta("ru_oublock"),
+    )
+    return completed, profile
+
+
+def _parse_strace_summary(output: str) -> SyscallProfile:
+    """Parse ``strace -c`` without depending on column widths."""
+    profile = SyscallProfile(backend="strace -f -c")
+    row_re = re.compile(
+        r"^\s*([0-9.]+)\s+([0-9.]+)\s+([0-9]+)\s+([0-9]+)(?:\s+([0-9]+))?\s+([^\s]+)\s*$"
+    )
+    for raw in output.splitlines():
+        match = row_re.match(raw)
+        if not match:
+            continue
+        percent_raw, seconds_raw, usec_raw, calls_raw, errors_raw, name = match.groups()
+        try:
+            percent = float(percent_raw)
+            seconds = float(seconds_raw)
+            calls = int(calls_raw)
+            errors = int(errors_raw or 0)
+            usec = int(usec_raw)
+        except ValueError:
+            continue
+        if name == "total":
+            profile.total_seconds = seconds
+            profile.total_calls = calls
+            profile.total_errors = errors
+            continue
+        profile.records.append(SyscallRecord(name, seconds, percent, calls, errors, usec))
+    if profile.total_calls == 0 and profile.records:
+        profile.total_calls = sum(row.calls for row in profile.records)
+        profile.total_errors = sum(row.errors for row in profile.records)
+        profile.total_seconds = sum(row.seconds for row in profile.records)
+    return profile
+
+
+def _normalize_perf_event(name: str) -> str:
+    name = name.strip()
+    name = re.sub(r":(?:u|k|h|G|H|p|P)+$", "", name)
+    return name.replace("-", "_")
+
+
+def _parse_perf_stat(output: str) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
+    """Parse ``perf stat -x ';'`` counters plus multiplexing metadata.
+
+    perf's CSV format places event runtime and percentage-running after the
+    event name.  The counter value may already be scaled when multiplexed, so
+    retaining ``pcnt-running`` is essential: a plausible-looking number is not
+    automatically a high-quality measurement.
+    """
+    counters: dict[str, float] = {}
+    running_percent: dict[str, float] = {}
+    event_runtime: dict[str, float] = {}
+    for raw in output.splitlines():
+        if not raw or raw.lstrip().startswith("#"):
+            continue
+        fields = [field.strip() for field in raw.split(";")]
+        if len(fields) < 3:
+            continue
+        value_raw, _unit, event_raw = fields[:3]
+        if not event_raw or value_raw.startswith("<"):
+            continue
+        try:
+            value = float(value_raw.replace(",", ""))
+        except ValueError:
+            continue
+        event = _normalize_perf_event(event_raw)
+        counters[event] = value
+        if len(fields) >= 4 and fields[3] and not fields[3].startswith("<"):
+            try:
+                event_runtime[event] = float(fields[3].replace(",", ""))
+            except ValueError:
+                pass
+        if len(fields) >= 5 and fields[4] and not fields[4].startswith("<"):
+            try:
+                running_percent[event] = float(fields[4].rstrip("%").replace(",", ""))
+            except ValueError:
+                pass
+    return counters, running_percent, event_runtime
+
+
+_PERF_REPORT_TOTAL_RE = re.compile(r"^#\s*Samples:\s*([0-9.,]+[KMG]?)\s+of event", re.I)
+
+
+def _parse_compact_count(text: str) -> int:
+    raw = text.strip().replace(",", "")
+    scale = 1
+    if raw and raw[-1].upper() in {"K", "M", "G"}:
+        suffix = raw[-1].upper()
+        raw = raw[:-1]
+        scale = {"K": 1_000, "M": 1_000_000, "G": 1_000_000_000}[suffix]
+    try:
+        return int(round(float(raw) * scale))
+    except ValueError:
+        return 0
+
+
+def _parse_perf_report_functions(output: str, frequency_hz: float) -> tuple[int, int, list[HotFunction]]:
+    """Parse a separator-delimited ``perf report`` function histogram.
+
+    The report is requested with exactly ``overhead,sample,symbol`` so parsing
+    does not depend on terminal column widths or DSO names.  ``seconds`` below
+    are sample-equivalent CPU time (samples / requested Hz), not wall time.
+    """
+    header_samples = 0
+    row_samples = 0
+    functions: list[HotFunction] = []
+    symbolized = 0
+    for raw in output.splitlines():
+        line = raw.strip()
+        match = _PERF_REPORT_TOTAL_RE.match(line)
+        if match:
+            header_samples = max(header_samples, _parse_compact_count(match.group(1)))
+            continue
+        if not line or line.startswith("#") or ";" not in line:
+            continue
+        fields = [field.strip() for field in line.split(";", 2)]
+        if len(fields) != 3:
+            continue
+        overhead_raw, samples_raw, symbol = fields
+        try:
+            overhead = float(overhead_raw.rstrip("%"))
+            samples = int(samples_raw.replace(",", ""))
+        except ValueError:
+            continue
+        if samples <= 0 or not symbol:
+            continue
+        row_samples += samples
+        unresolved = symbol in {"[unknown]", "unknown", "[.] [unknown]"} or "unknown" in symbol.lower()
+        if unresolved:
+            continue
+        symbolized += samples
+        clean_symbol = re.sub(r"^\[[^]]+\]\s*", "", symbol).strip()
+        seconds = samples / max(1.0, frequency_hz)
+        functions.append(HotFunction(clean_symbol or symbol, seconds, overhead, seconds, overhead))
+    total_samples = row_samples or header_samples
+    if total_samples <= 0:
+        total_samples = sum(max(0, int(round(row.exclusive_seconds * frequency_hz))) for row in functions)
+    return total_samples, symbolized, sorted(functions, key=lambda row: (-row.exclusive_percent, row.name))
+
+
+def _perf_event_groups(perf: str) -> list[tuple[str, list[str]]]:
+    """Plan small same-purpose perf probes to avoid time-multiplexed ratios.
+
+    Every ratio-producing numerator/denominator pair lives in the same probe.
+    Optional CPU-specific events are discovered from ``perf list`` instead of
+    assuming an Intel PMU on every Linux host.
+    """
+    listing = run_capture([perf, "list", "--no-desc"], timeout=15)
+    if listing.returncode != 0:
+        listing = run_capture([perf, "list"], timeout=15)
+    available = listing.stdout.lower() if listing.returncode == 0 else ""
+
+    def supported(name: str) -> bool:
+        base = name.split(":", 1)[0].lower()
+        return not available or base in available
+
+    groups: list[tuple[str, list[str]]] = [
+        ("retirement", ["cycles:u", "instructions:u"]),
+        ("branches", [
+            "cycles:u", "branches:u", "branch-misses:u",
+            *[event for event in ("stalled-cycles-frontend:u", "stalled-cycles-backend:u") if supported(event)],
+        ]),
+        ("generic cache", [event for event in ("cache-references:u", "cache-misses:u") if supported(event)]),
+        ("L1 data", [event for event in ("L1-dcache-loads:u", "L1-dcache-load-misses:u") if supported(event)]),
+        ("dTLB", [event for event in ("dTLB-loads:u", "dTLB-load-misses:u") if supported(event)]),
+        ("LLC", [event for event in ("LLC-loads:u", "LLC-load-misses:u") if supported(event)]),
+        ("software", [
+            "page-faults", "minor-faults", "major-faults",
+            "context-switches", "cpu-migrations",
+        ]),
+    ]
+
+    cpuinfo = ""
+    try:
+        cpuinfo = Path("/proc/cpuinfo").read_text(errors="ignore")
+    except OSError:
+        pass
+    if "GenuineIntel" in cpuinfo:
+        intel_l2 = [event for event in (
+            "l2_rqsts.all_demand_data_rd:u", "l2_rqsts.demand_data_rd_miss:u",
+        ) if supported(event)]
+        if intel_l2:
+            groups.insert(-1, ("L2 demand", intel_l2))
+
+    # Do not launch empty optional probes.  Keeping each group intentionally
+    # small makes ``pcnt-running`` itself a quality check rather than a warning
+    # we expect to trigger on every run.
+    return [(name, events) for name, events in groups if events]
+
+
+def _tool_failure_note(prefix: str, stderr: str) -> str:
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    detail = lines[-1] if lines else "tool returned no diagnostic"
+    return f"{prefix}: {_short_profile_name(detail, 88)}"
+
+
+def _collect_static_code_profile(binary: Path, hot_functions: list[HotFunction]) -> StaticCodeProfile:
+    profile = StaticCodeProfile()
+    objdump = which("objdump")
+    if objdump:
+        disassembly = run_capture([objdump, "-d", "--no-show-raw-insn", str(binary)], timeout=30)
+        if disassembly.returncode == 0:
+            instruction_re = re.compile(r"^\s*[0-9a-fA-F]+:\s+([A-Za-z][A-Za-z0-9.]*)")
+            divide_re = re.compile(r"^(?:idiv|div)(?:b|w|l|q)?$")
+            for raw in disassembly.stdout.splitlines():
+                match = instruction_re.match(raw)
+                if match and divide_re.match(match.group(1)):
+                    profile.integer_divide_sites += 1
+        else:
+            profile.note = "objdump static instruction scan failed"
+    else:
+        profile.note = "objdump unavailable; static integer-division scan skipped"
+
+    nm = which("nm")
+    if not nm or not hot_functions:
+        if not nm:
+            profile.note = (profile.note + "; " if profile.note else "") + "nm unavailable; hot-symbol alignment skipped"
+        return profile
+    symbols = run_capture([nm, "-n", "--defined-only", str(binary)], timeout=20)
+    if symbols.returncode != 0:
+        profile.note = (profile.note + "; " if profile.note else "") + "nm symbol alignment scan failed"
+        return profile
+    addresses: dict[str, int] = {}
+    for raw in symbols.stdout.splitlines():
+        match = re.match(r"^([0-9A-Fa-f]+)\s+[A-Za-z]\s+(\S+)$", raw.strip())
+        if not match:
+            continue
+        addresses.setdefault(match.group(2), int(match.group(1), 16))
+    for row in sorted(hot_functions, key=lambda item: (-item.exclusive_seconds, -item.inclusive_seconds)):
+        address = addresses.get(row.name)
+        if address is None:
+            continue
+        alignment = 1
+        for candidate in (64, 32, 16, 8, 4, 2):
+            if address % candidate == 0:
+                alignment = candidate
+                break
+        profile.hot_function_alignments.append(FunctionAlignment(row.name, address, alignment))
+        if len(profile.hot_function_alignments) >= 8:
+            break
+    return profile
+
+
+def _counter(profile: CompilerRuntimeProfile, name: str) -> float | None:
+    if not profile.perf_counters:
+        return None
+    return profile.perf_counters.counters.get(name.replace("-", "_"))
+
+
+def _perf_pair_values(profile: CompilerRuntimeProfile, numerator: str, denominator: str) -> tuple[float | None, float | None, float | None]:
+    """Return a numerator/denominator collected in the same perf probe when possible."""
+    if not profile.perf_counters:
+        return None, None, None
+    num_name = numerator.replace("-", "_")
+    den_name = denominator.replace("-", "_")
+    for group in profile.perf_counters.groups:
+        if num_name in group.counters and den_name in group.counters:
+            running = [
+                group.running_percent[name]
+                for name in (num_name, den_name) if name in group.running_percent
+            ]
+            return group.counters[num_name], group.counters[den_name], min(running) if running else None
+    return _counter(profile, numerator), _counter(profile, denominator), None
+
+
+def _counter_ratio(profile: CompilerRuntimeProfile, numerator: str, denominator: str) -> float | None:
+    num, den, _running = _perf_pair_values(profile, numerator, denominator)
+    if num is None or den is None or den <= 0:
+        return None
+    return 100.0 * num / den
+
+
+def _counter_running_percent(profile: CompilerRuntimeProfile, name: str) -> float | None:
+    if not profile.perf_counters:
+        return None
+    return profile.perf_counters.running_percent.get(name.replace("-", "_"))
+
+
+def _ratio_running_percent(profile: CompilerRuntimeProfile, numerator: str, denominator: str) -> float | None:
+    _num, _den, grouped_running = _perf_pair_values(profile, numerator, denominator)
+    if grouped_running is not None:
+        return grouped_running
+    values = [
+        value for value in (
+            _counter_running_percent(profile, numerator),
+            _counter_running_percent(profile, denominator),
+        )
+        if value is not None
+    ]
+    return min(values) if values else None
+
+
+def _sampling_attribution(profile: CompilerRuntimeProfile) -> tuple[float | None, str]:
+    """Return a profiler-specific coverage/consistency guardrail.
+
+    ``perf record`` can measure symbolization directly from its sample census;
+    gprofng exposes attributed Total CPU instead, which is cross-checked against
+    a separate resource run.  The two percentages have different semantics and
+    are therefore never combined.
+    """
+    if profile.profiler_backend and profile.profiler_backend.startswith("perf record"):
+        if profile.profiler_sample_count <= 0:
+            return None, "unknown"
+        percent = 100.0 * profile.profiler_symbolized_samples / profile.profiler_sample_count
+        if percent >= 95.0:
+            return percent, "high"
+        if percent >= 80.0:
+            return percent, "medium"
+        return percent, "low"
+
+    resources = profile.resource_usage
+    if not resources or profile.sampled_cpu_seconds <= 0.0:
+        return None, "unknown"
+    active_cpu = resources.user_seconds + resources.system_seconds
+    if active_cpu <= 0.0:
+        return None, "unknown"
+    percent = 100.0 * profile.sampled_cpu_seconds / active_cpu
+    if 70.0 <= percent <= 140.0:
+        return percent, "high"
+    if 30.0 <= percent <= 200.0:
+        return percent, "medium"
+    return percent, "low"
+
+
+def _format_counter(value: float) -> str:
+    if value >= 1_000_000_000:
+        return f"{value / 1_000_000_000:.2f}G"
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.2f}M"
+    if value >= 1_000:
+        return f"{value / 1_000:.1f}K"
+    return f"{value:.0f}"
+
+
+def _cpu_split_bar(resources: ProcessResourceProfile, *, width: int = 28) -> str:
+    wall = max(resources.wall_seconds, 1e-12)
+    user = min(1.0, resources.user_seconds / wall)
+    system = min(max(0.0, 1.0 - user), resources.system_seconds / wall)
+    wait = max(0.0, 1.0 - user - system)
+    segments = [
+        (user, UI.theme.accent, "█"),
+        (system, UI.theme.warning, "▓"),
+        (wait, UI.theme.muted, "░"),
+    ]
+
+    raw = [width * share for share, _color, _char in segments]
+    counts = [int(value) for value in raw]
+    remainder = width - sum(counts)
+    order = sorted(range(len(raw)), key=lambda index: raw[index] - counts[index], reverse=True)
+    for index in order[:remainder]:
+        counts[index] += 1
+
+    # A non-zero segment should not disappear merely because the bar is short.
+    # Borrow one cell from the largest visible segment when rounding erased it.
+    for index, (share, _color, _char) in enumerate(segments):
+        if share <= 0.0 or counts[index] > 0:
+            continue
+        donor = max(range(len(counts)), key=lambda candidate: counts[candidate])
+        if counts[donor] > 1:
+            counts[donor] -= 1
+            counts[index] = 1
+
+    rendered: list[str] = []
+    for count, (_share, color, char) in zip(counts, segments):
+        if count:
+            rendered.append(UI.paint(color, UI.glyph(char, "#" if char in {"█", "▓"} else ".") * count))
+    return "".join(rendered)
+
+
+def _benchmark_cards(cards: list[tuple[str, str, str]], *, columns: int = 3) -> None:
+    """Render compact benchmark headline cards with a table fallback.
+
+    Cards are reserved for the handful of values a developer should notice
+    before reading a decomposition table.  On narrow terminals the same data
+    falls back to a normal benchmark table rather than wrapping inside boxes.
+    """
+    if not cards:
+        return
+    columns = max(1, min(columns, len(cards)))
+    available = max(36, UI.width() - 4)
+    gap = 2
+    card_width = (available - gap * (columns - 1)) // columns
+    if card_width < 22:
+        _benchmark_table(
+            ["metric", "value", "context"],
+            [[title, value, detail] for title, value, detail in cards],
+            aligns=["left", "right", "left"],
+        )
+        return
+
+    inner = card_width - 2
+    horizontal = UI.glyph("─", "-")
+    corners = (
+        UI.glyph("╭", "+"), UI.glyph("╮", "+"),
+        UI.glyph("╰", "+"), UI.glyph("╯", "+"),
+        UI.glyph("│", "|"),
+    )
+    tl, tr, bl, br, vertical = corners
+
+    def fit(value: str) -> str:
+        plain = UI.strip_ansi(value)
+        if len(plain) > inner - 2:
+            plain = _short_profile_name(plain, inner - 2)
+        return plain
+
+    def line(value: str, *, role: str) -> str:
+        value = fit(value)
+        rendered = (
+            UI.strong(value) if role == "title"
+            else UI.accent(value) if role == "value"
+            else UI.dim(value)
+        )
+        return vertical + " " + UI.pad_right(rendered, inner - 2) + " " + vertical
+
+    for offset in range(0, len(cards), columns):
+        batch = cards[offset:offset + columns]
+        if len(batch) < columns:
+            # Keep a partial final row visually balanced instead of stretching it.
+            row_columns = len(batch)
+            row_width = (available - gap * (row_columns - 1)) // row_columns
+            if row_width != card_width:
+                card_width = row_width
+                inner = card_width - 2
+        top = tl + horizontal * inner + tr
+        bottom = bl + horizontal * inner + br
+        print("  " + (" " * gap).join(UI.dim(top) for _ in batch))
+        print("  " + (" " * gap).join(line(title, role="title") for title, _value, _detail in batch))
+        print("  " + (" " * gap).join(line(value, role="value") for _title, value, _detail in batch))
+        print("  " + (" " * gap).join(line(detail, role="detail") for _title, _value, detail in batch))
+        print("  " + (" " * gap).join(UI.dim(bottom) for _ in batch))
+
+
+def _benchmark_subhead(title: str, detail: str | None = None) -> None:
+    """Small local heading used inside a benchmark section.
+
+    Full ``UI.section`` rules carry the main hierarchy; these labels let one
+    feature expose its canonical sub-views without turning the report into a
+    wall of separators.
+    """
+    line = f"  {UI.strong(title)}"
+    if detail:
+        line += f"  {UI.dim(UI.glyph('·', ':'))}  {UI.dim(detail)}"
+    print(line)
+
+
+def _availability_mark(available: bool) -> str:
+    if available:
+        return UI.paint(UI.theme.success, UI.mark("ok"))
+    return UI.paint(UI.theme.subtle, UI.glyph("○", "-"))
+
+
+def _pressure_bar(percent: float | None, *, width: int = 14) -> str:
+    if percent is None:
+        return UI.dim(UI.glyph("·", ".") * width)
+    return _heat_bar(max(0.0, min(100.0, percent)), width=width)
+
+
+def _duration_bar(seconds: float, maximum: float, *, width: int = 18) -> str:
+    share = (100.0 * seconds / maximum) if maximum > 0.0 else 0.0
+    return _pressure_bar(share, width=width)
+
+
+def _missing_counter() -> str:
+    return UI.dim("not counted")
+
+
+def _allocation_helper_kind(name: str) -> str:
+    lower = name.lower()
+    if lower.startswith(("malloc", "calloc", "realloc")):
+        return "allocate"
+    if lower in {"free", "malloc_trim"} or lower.startswith("free"):
+        return "release"
+    if lower in {"madvise", "mmap", "munmap", "mremap", "brk"}:
+        return "virtual memory"
+    return "allocator / VM"
+
+
+def _profile_subsystem(name: str) -> str:
+    lower = name.lower()
+    if name.startswith("qtt_") or "/qtt/" in lower:
+        return "QTT"
+    if name.startswith(("infer_", "env_hm_", "scheme_", "subst_", "unify_")):
+        return "inference"
+    if name.startswith(("codegen_", "llvm_")) or name.startswith("LLVM") or "llvm::" in name:
+        return "codegen"
+    if name.startswith(("wisp_", "reader_", "parse_", "ast_")):
+        return "frontend"
+    if name.startswith(("compile", "module_", "registry_")):
+        return "driver"
+    if name.startswith("lld::") or name.startswith("lld_"):
+        return "linker"
+    if (name.startswith(("malloc", "calloc", "realloc")) or
+            name in {"free", "malloc_trim", "madvise", "readlink", "memcpy", "memmove", "memset"}):
+        return "libc"
+    return "compiler"
+
+
+def _short_profile_name(name: str, width: int) -> str:
+    if len(name) <= width:
+        return name
+    ellipsis = UI.glyph("…", "...")
+    keep = max(1, width - len(ellipsis))
+    return name[:keep] + ellipsis
+
+
+def _benchmark_table(headers: list[str], rows: list[list[str]], *, aligns: list[str] | None = None) -> None:
+    if not rows:
+        return
+    aligns = aligns or ["left"] * len(headers)
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], UI.visible_width(cell))
+    available = max(56, UI.width() - 4)
+    total = sum(widths) + 2 * (len(widths) - 1)
+    if total > available and widths:
+        overflow = total - available
+        widths[0] = max(20, widths[0] - overflow)
+
+    def cell(value: str, width: int, align: str) -> str:
+        if UI.visible_width(value) > width:
+            plain = UI.strip_ansi(value)
+            value = _short_profile_name(plain, width)
+        padding = max(0, width - UI.visible_width(value))
+        return (" " * padding + value) if align == "right" else (value + " " * padding)
+
+    header = "  " + "  ".join(UI.strong(cell(value, widths[i], "left")) for i, value in enumerate(headers))
+    print(header)
+    print("  " + UI.dim(UI.rule(width=min(available, sum(widths) + 2 * (len(widths) - 1)))))
+    for row in rows:
+        print("  " + "  ".join(cell(value, widths[i], aligns[i]) for i, value in enumerate(row)))
+
+
+def _heat_bar(percent_of_hottest: float, *, width: int = 8) -> str:
+    filled_char = UI.glyph("█", "#")
+    empty_char = UI.glyph("░", ".")
+    filled = max(1 if percent_of_hottest > 0 else 0, min(width, int(round(width * percent_of_hottest / 100.0))))
+    return UI.paint(UI.theme.accent, filled_char * filled) + UI.dim(empty_char * (width - filled))
+
+
+def _compiler_profile_payload(profile: CompilerRuntimeProfile) -> dict[str, object]:
+    resources = profile.resource_usage
+    syscalls = profile.syscalls
+    perf = profile.perf_counters
+    static_code = profile.static_code
+    return {
+        "workload": rel(profile.workload),
+        "wall_seconds": profile.wall_seconds,
+        "wall_samples": list(profile.wall_samples),
+        "wall_warmups": profile.wall_warmups,
+        "timing_collection_seconds": profile.timing_collection_seconds,
+        "resource_usage": None if resources is None else {
+            "backend": resources.backend,
+            "wall_seconds": resources.wall_seconds,
+            "user_seconds": resources.user_seconds,
+            "system_seconds": resources.system_seconds,
+            "max_rss_bytes": resources.max_rss_bytes,
+            "major_faults": resources.major_faults,
+            "minor_faults": resources.minor_faults,
+            "involuntary_context_switches": resources.involuntary_context_switches,
+            "voluntary_context_switches": resources.voluntary_context_switches,
+            "filesystem_inputs": resources.filesystem_inputs,
+            "filesystem_outputs": resources.filesystem_outputs,
+        },
+        "resource_note": profile.resource_note,
+        "syscalls": None if syscalls is None else {
+            "backend": syscalls.backend,
+            "total_seconds": syscalls.total_seconds,
+            "total_calls": syscalls.total_calls,
+            "total_errors": syscalls.total_errors,
+            "note": syscalls.note,
+            "records": [
+                {
+                    "name": row.name,
+                    "seconds": row.seconds,
+                    "percent": row.percent,
+                    "calls": row.calls,
+                    "errors": row.errors,
+                    "microseconds_per_call": row.microseconds_per_call,
+                }
+                for row in syscalls.records[:64]
+            ],
+        },
+        "perf_counters": None if perf is None else {
+            "backend": perf.backend,
+            "note": perf.note,
+            "counters": dict(sorted(perf.counters.items())),
+            "running_percent": dict(sorted(perf.running_percent.items())),
+            "event_runtime": dict(sorted(perf.event_runtime.items())),
+            "groups": [
+                {
+                    "name": group.name,
+                    "events": list(group.events),
+                    "wall_seconds": group.wall_seconds,
+                    "counters": dict(sorted(group.counters.items())),
+                    "running_percent": dict(sorted(group.running_percent.items())),
+                    "event_runtime": dict(sorted(group.event_runtime.items())),
+                    "note": group.note,
+                }
+                for group in perf.groups
+            ],
+        },
+        "static_code": None if static_code is None else {
+            "integer_divide_sites": static_code.integer_divide_sites,
+            "note": static_code.note,
+            "hot_function_alignments": [
+                {"name": row.name, "address": row.address, "alignment": row.alignment}
+                for row in static_code.hot_function_alignments
+            ],
+        },
+        "profiler_backend": profile.profiler_backend,
+        "profiler_note": profile.profiler_note,
+        "profiler_collection_seconds": profile.profiler_collection_seconds,
+        "sampled_cpu_seconds": profile.sampled_cpu_seconds,
+        "profiler_interval_us": profile.profiler_interval_us,
+        "profiler_follows_descendants": profile.profiler_follows_descendants,
+        "profiler_sample_count": profile.profiler_sample_count,
+        "profiler_symbolized_samples": profile.profiler_symbolized_samples,
+        "profiler_frequency_hz": profile.profiler_frequency_hz,
+        "profiler_event": profile.profiler_event,
+        "timings": [
+            {"module": row.module, "phase": row.phase, "elapsed_ns": row.elapsed_ns}
+            for row in profile.timings
+        ],
+        "hot_functions": [
+            {
+                "name": row.name,
+                "exclusive_seconds": row.exclusive_seconds,
+                "exclusive_percent": row.exclusive_percent,
+                "inclusive_seconds": row.inclusive_seconds,
+                "inclusive_percent": row.inclusive_percent,
+            }
+            for row in profile.hot_functions[:32]
+        ],
+    }
+
+
+def _run_compiler_runtime_profile(
+    workload: Path,
+    *,
+    mode: str = "debug",
+    collect_functions: bool,
+    collect_system: bool,
+    repeat: int = 5,
+    warmup: int = 1,
+) -> CompilerRuntimeProfile:
+    binary = BUILD_ROOT / "bin" / executable_name("monad")
+    if not binary.is_file():
+        raise CliError("benchmark: compiler binary is missing after native build")
+    workload = workload.resolve()
+    if not workload.is_file():
+        raise CliError(f"benchmark: compiler workload does not exist: {workload}")
+
+    with tempfile.TemporaryDirectory(prefix="monad-compiler-profile-") as scratch_text:
+        # Runtime probes must live outside the checkout.  Keeping benchmark HOME,
+        # cache, outputs, and prior samples under build/ perturbs the tree being
+        # measured and can accidentally make later samples observe earlier probe
+        # state.  The OS temporary directory gives every profiling pass a neutral
+        # scratch root, matching normal standalone compiler invocation semantics.
+        scratch = Path(scratch_text)
+
+        def fresh_environment(name: str) -> tuple[dict[str, str], Path]:
+            state = scratch / name
+            home = state / "home"
+            cache = state / "core-cache"
+            home.mkdir(parents=True)
+            cache.mkdir(parents=True)
+            env = os.environ.copy()
+            env.update({
+                "HOME": str(home),
+                "MONAD_CORE": str(ROOT / "core"),
+                "MONAD_CORE_CACHE": str(cache),
+                "LC_ALL": "C",
+            })
+            return env, state
+
+        def compiler_command(state: Path, *, timings: bool = False) -> list[str]:
+            output = state / executable_name("probe")
+            # Benchmark the ordinary repository invocation form when possible.
+            # An in-tree workload is passed checkout-relative (as developers run
+            # it); external workloads remain absolute through rel().
+            workload_arg = rel(workload)
+            cmd = [str(binary), workload_arg, "-q", "-o", str(output)]
+            if timings:
+                cmd.append("--timings")
+            return cmd
+
+        def run_probe(name: str, *, timings: bool = False) -> tuple[subprocess.CompletedProcess[str], float, Path, dict[str, str]]:
+            env, state = fresh_environment(name)
+            cmd = compiler_command(state, timings=timings)
+            started = time.perf_counter()
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(ROOT),
+                    env=env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+                proc = subprocess.CompletedProcess(cmd, 124, exc.stdout or "", stderr or "benchmark probe timed out")
+            except OSError as exc:
+                proc = subprocess.CompletedProcess(cmd, 127, "", str(exc))
+            return proc, time.perf_counter() - started, state, env
+
+        def preserve_failed_probe(
+            phase: str,
+            proc: subprocess.CompletedProcess[str],
+            elapsed: float,
+            state: Path,
+            env: dict[str, str],
+        ) -> Path:
+            """Move one failed probe out of ephemeral scratch and write a reproducer receipt."""
+            failures = BUILD_ROOT / "benchmark-failures"
+            failures.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+            safe_phase = re.sub(r"[^A-Za-z0-9_.-]+", "-", phase).strip("-") or "probe"
+            destination = failures / f"compiler-{safe_phase}-{stamp}-{os.getpid()}"
+            suffix = 1
+            while destination.exists():
+                destination = failures / f"compiler-{safe_phase}-{stamp}-{os.getpid()}-{suffix}"
+                suffix += 1
+
+            original_state = state
+            try:
+                shutil.move(str(state), str(destination))
+            except OSError:
+                # If moving the state fails, keep the original path in the receipt
+                # rather than hiding the primary compiler failure behind cleanup.
+                destination = original_state
+
+            rc = int(proc.returncode)
+            signal_name = None
+            if rc < 0:
+                try:
+                    signal_name = signal.Signals(-rc).name
+                except (ValueError, AttributeError):
+                    signal_name = f"signal {-rc}"
+            receipt = {
+                "phase": phase,
+                "returncode": rc,
+                "termination": signal_name or f"exit {rc}",
+                "elapsed_seconds": elapsed,
+                "command": list(proc.args) if isinstance(proc.args, (list, tuple)) else str(proc.args),
+                "cwd": str(ROOT),
+                "state": str(destination),
+                "environment": {
+                    key: env.get(key, "")
+                    for key in ("HOME", "MONAD_CORE", "MONAD_CORE_CACHE", "LC_ALL")
+                },
+                "stdout": proc.stdout or "",
+                "stderr": proc.stderr or "",
+            }
+            try:
+                _write_json(destination / "failure.json", receipt)
+            except OSError:
+                pass
+            return destination
+
+        def failed_probe_error(
+            label: str,
+            proc: subprocess.CompletedProcess[str],
+            elapsed: float,
+            state: Path,
+            env: dict[str, str],
+        ) -> CliError:
+            preserved = preserve_failed_probe(label, proc, elapsed, state, env)
+            rc = int(proc.returncode)
+            if rc < 0:
+                try:
+                    termination = f"{signal.Signals(-rc).name} (signal {-rc})"
+                except (ValueError, AttributeError):
+                    termination = f"signal {-rc}"
+            else:
+                termination = f"exit {rc}"
+            diagnostic = (proc.stderr or proc.stdout or "").strip()
+            detail = f" · {diagnostic}" if diagnostic else ""
+            return CliError(
+                f"benchmark: compiler {label} failed: {termination}{detail}; "
+                f"reproducer preserved at {rel(preserved)}"
+            )
+
+        # Headline latency is a distribution of pristine direct runs.  Every
+        # run gets fresh Monad state/cache; warmups are discarded and serve only
+        # to stabilize host effects such as page cache, loader state, and CPU
+        # frequency.  No diagnostic collector is present on these runs.
+        repeat = max(1, repeat)
+        warmup = max(0, warmup)
+        for index in range(warmup):
+            warm_proc, warm_wall, warm_state, warm_env = run_probe(f"wall-warmup-{index}")
+            if warm_proc.returncode != 0:
+                raise failed_probe_error(
+                    f"warmup {index + 1}/{warmup}", warm_proc, warm_wall, warm_state, warm_env
+                )
+            # Successful headline probes are disposable.  Remove them immediately
+            # so sample N+1 cannot observe sample N's HOME/cache/output state.
+            shutil.rmtree(warm_state, ignore_errors=True)
+
+        wall_samples: list[float] = []
+        for index in range(repeat):
+            wall_proc, wall, wall_state, wall_env = run_probe(f"wall-{index}")
+            if wall_proc.returncode != 0:
+                raise failed_probe_error(
+                    f"pristine sample {index + 1}/{repeat}",
+                    wall_proc, wall, wall_state, wall_env,
+                )
+            wall_samples.append(wall)
+            shutil.rmtree(wall_state, ignore_errors=True)
+        wall_stats = _sample_stats(wall_samples)
+        profile = CompilerRuntimeProfile(
+            workload=workload,
+            wall_seconds=wall_stats.median,
+            wall_samples=wall_samples,
+            wall_warmups=warmup,
+        )
+
+        # Structured phase timings are collected in their own identical cold
+        # environment so timer overhead is measurable rather than folded into wall.
+        timing_proc, timing_wall, timing_state, _timing_env = run_probe("timings", timings=True)
+        if timing_proc.returncode == 0:
+            profile.timings = _parse_compiler_timings(timing_proc.stdout)
+            profile.timing_collection_seconds = timing_wall
+        else:
+            profile.profiler_note = "structured --timings probe failed; pristine wall latency remains valid"
+        shutil.rmtree(timing_state, ignore_errors=True)
+
+        if collect_system and host_os() == "linux":
+            # Canonical resource accounting uses getrusage for CPU/fault/switch
+            # counters plus a live /proc process-tree RSS sampler.  GNU time's
+            # %M is the maximum RSS of a process, not a simultaneous process-tree
+            # peak, so it is only a fallback here rather than the preferred path.
+            resource_env, resource_state = fresh_environment("resource")
+            resource_cmd = compiler_command(resource_state)
+            resource_proc, resource_profile = _collect_posix_resource_profile(
+                resource_cmd, cwd=ROOT, env=resource_env, timeout=120
+            )
+            if resource_profile is not None:
+                profile.resource_usage = resource_profile
+            else:
+                profile.resource_note = _tool_failure_note("POSIX resource probe failed", resource_proc.stderr)
+                time_tool = which("time")
+                if time_tool:
+                    version = run_capture([time_tool, "--version"], timeout=5)
+                    if "gnu time" in (version.stdout + version.stderr).lower():
+                        fallback_env, fallback_state = fresh_environment("resource-gnu-time")
+                        fallback_cmd = compiler_command(fallback_state)
+                        report = fallback_state / "time.txt"
+                        fmt = "MONAD_TIME|%e|%U|%S|%P|%M|%F|%R|%c|%w|%I|%O"
+                        try:
+                            proc = subprocess.run(
+                                [time_tool, "-f", fmt, "-o", str(report), *fallback_cmd],
+                                cwd=str(ROOT), env=fallback_env, text=True,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                            )
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            proc = subprocess.CompletedProcess(fallback_cmd, 127, "", str(exc))
+                        if proc.returncode == 0 and report.is_file():
+                            profile.resource_usage = _parse_gnu_time_report(report.read_text(errors="replace"))
+                            if profile.resource_usage is not None:
+                                profile.resource_note += "; using GNU time fallback (RSS is per-process maximum)"
+
+            strace = which("strace")
+            if strace:
+                strace_env, strace_state = fresh_environment("strace")
+                report = strace_state / "strace.txt"
+                trace_cmd = compiler_command(strace_state)
+                try:
+                    proc = subprocess.run(
+                        [strace, "-qq", "-f", "-c", "-S", "time", "-o", str(report), *trace_cmd],
+                        cwd=str(ROOT), env=strace_env, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    proc = subprocess.CompletedProcess(trace_cmd, 127, "", str(exc))
+                syscall_profile = _parse_strace_summary(report.read_text(errors="replace")) if report.is_file() else SyscallProfile("strace -f -c")
+                if proc.returncode != 0:
+                    syscall_profile.note = _tool_failure_note("strace probe failed", proc.stderr)
+                elif not syscall_profile.records:
+                    syscall_profile.note = "strace completed but returned no syscall rows"
+                profile.syscalls = syscall_profile
+            else:
+                profile.syscalls = SyscallProfile("strace -f -c", note="unavailable; strace was not found")
+
+            perf = which("perf")
+            if perf:
+                perf_profile = PerfCounterProfile("perf stat · isolated event groups")
+                for group_index, (group_name, events) in enumerate(_perf_event_groups(perf), 1):
+                    perf_env, perf_state = fresh_environment(f"perf-{group_index}")
+                    report = perf_state / "perf.txt"
+                    perf_cmd = compiler_command(perf_state)
+                    command = [
+                        perf, "stat", "--no-big-num", "-x", ";", "-o", str(report),
+                        "-e", ",".join(events), "--", *perf_cmd,
+                    ]
+                    started = time.perf_counter()
+                    try:
+                        proc = subprocess.run(
+                            command, cwd=str(ROOT), env=perf_env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        proc = subprocess.CompletedProcess(command, 127, "", str(exc))
+                    elapsed = time.perf_counter() - started
+                    report_text = report.read_text(errors="replace") if report.is_file() else ""
+                    counters, running_percent, event_runtime = _parse_perf_stat(report_text)
+                    group = PerfGroupProfile(
+                        name=group_name,
+                        events=list(events),
+                        counters=counters,
+                        running_percent=running_percent,
+                        event_runtime=event_runtime,
+                        wall_seconds=elapsed,
+                    )
+                    if proc.returncode != 0:
+                        group.note = _tool_failure_note(f"{group_name} perf probe failed", proc.stderr or report_text)
+                    elif not counters:
+                        group.note = f"{group_name} probe completed but no requested counters were available"
+                    perf_profile.groups.append(group)
+                    for event, value in counters.items():
+                        # Each semantic metric has one canonical group.  cycles
+                        # appears in more than one probe; keep the retirement
+                        # copy because IPC is defined from that same run.
+                        if event not in perf_profile.counters or group_name == "retirement":
+                            perf_profile.counters[event] = value
+                            if event in running_percent:
+                                perf_profile.running_percent[event] = running_percent[event]
+                            if event in event_runtime:
+                                perf_profile.event_runtime[event] = event_runtime[event]
+                    shutil.rmtree(perf_state, ignore_errors=True)
+                successful_groups = [group for group in perf_profile.groups if group.counters]
+                if not successful_groups:
+                    perf_profile.note = "all perf stat event groups were unavailable"
+                else:
+                    low_quality = [
+                        (group.name, min(group.running_percent.values()))
+                        for group in successful_groups if group.running_percent
+                        and min(group.running_percent.values()) < 90.0
+                    ]
+                    if low_quality:
+                        perf_profile.note = "some isolated PMU groups still multiplexed: " + ", ".join(
+                            f"{name} {running:.0f}%" for name, running in low_quality
+                        )
+                profile.perf_counters = perf_profile
+            else:
+                profile.perf_counters = PerfCounterProfile("perf stat", note="unavailable; perf was not found")
+        elif collect_system:
+            profile.resource_note = "kernel/syscall/PMU diagnostics are currently implemented for Linux hosts"
+
+        if collect_functions:
+            perf_tool = which("perf") if host_os() == "linux" else None
+            perf_success = False
+            if perf_tool:
+                sample_env, sample_state = fresh_environment("perf-record")
+                sample_cmd = compiler_command(sample_state)
+                data_file = sample_state / "perf.data"
+                frequency_hz = 999.0
+                record_cmd = [
+                    perf_tool, "record", "-q", "-F", str(int(frequency_hz)),
+                    "-e", "cpu-clock:u", "-o", str(data_file),
+                ]
+                # Frame-pointer call chains are only requested for the dedicated
+                # perf build, whose C flags guarantee -fno-omit-frame-pointer.
+                # Other modes still get robust leaf/self symbol sampling.
+                if mode == "perf":
+                    record_cmd.extend(["-g", "--call-graph", "fp"])
+                record_cmd.extend(["--", *sample_cmd])
+                started = time.perf_counter()
+                try:
+                    proc = subprocess.run(
+                        record_cmd, cwd=str(ROOT), env=sample_env, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    proc = subprocess.CompletedProcess(record_cmd, 127, "", str(exc))
+                profile.profiler_collection_seconds = time.perf_counter() - started
+                if proc.returncode == 0 and data_file.is_file() and data_file.stat().st_size > 0:
+                    report_cmd = [
+                        perf_tool, "report", "--stdio", "--no-children",
+                        "--sort", "symbol",
+                        "--fields", "overhead,sample,symbol",
+                        "--field-separator", ";",
+                        "--percent-limit", "0",
+                        "--header",
+                        "-i", str(data_file),
+                    ]
+                    report = run_capture(report_cmd, timeout=60)
+                    if report.returncode == 0:
+                        total_samples, symbolized_samples, hot = _parse_perf_report_functions(
+                            report.stdout, frequency_hz
+                        )
+                        if hot and total_samples > 0:
+                            profile.profiler_backend = "perf record cpu-clock"
+                            profile.profiler_frequency_hz = frequency_hz
+                            profile.profiler_event = "cpu-clock:u"
+                            profile.profiler_sample_count = total_samples
+                            profile.profiler_symbolized_samples = symbolized_samples
+                            profile.hot_functions = hot
+                            profile.sampled_cpu_seconds = total_samples / frequency_hz
+                            perf_success = True
+                        else:
+                            profile.profiler_note = "perf record completed but perf report returned no symbolized histogram"
+                    else:
+                        profile.profiler_note = _tool_failure_note("perf report failed", report.stderr or report.stdout)
+                else:
+                    profile.profiler_note = _tool_failure_note("perf record failed", proc.stderr)
+                shutil.rmtree(sample_state, ignore_errors=True)
+
+            # gprofng remains a fallback on Linux.  It is intentionally not
+            # merged with perf percentages because the collectors have different
+            # sampling/attribution models.
+            if not perf_success:
+                profiler = which("gprofng") if host_os() == "linux" else None
+                if not profiler:
+                    profile.profiler_note = profile.profiler_note or "function sampling unavailable; perf record/gprofng were not found"
+                else:
+                    profiler_env, profiler_state = fresh_environment("functions")
+                    profile_cmd = compiler_command(profiler_state)
+                    experiment = scratch / "compiler.er"
+                    command = [
+                        profiler, "collect", "app",
+                        "-p", "hi",
+                        "-F", "on",
+                        "-a", "usedldobjects",
+                        "-O", str(experiment),
+                        *profile_cmd,
+                    ]
+                    started = time.perf_counter()
+                    try:
+                        proc = subprocess.run(
+                            command,
+                            cwd=str(ROOT),
+                            env=profiler_env,
+                            text=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            timeout=120,
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        proc = subprocess.CompletedProcess(command, 127, "", str(exc))
+                    profile.profiler_collection_seconds = time.perf_counter() - started
+                    if proc.returncode != 0 or not experiment.is_dir():
+                        profile.profiler_note = profile.profiler_note or "gprofng collection failed; structured compiler timings remain valid"
+                    else:
+                        profile.profiler_backend = "gprofng clock sampling"
+                        header_report = run_capture(
+                            [profiler, "display", "text", "-header", str(experiment)],
+                            timeout=30,
+                        )
+                        function_report = run_capture(
+                            [
+                                profiler, "display", "text",
+                                "-metrics", "e.%totalcpu:i.%totalcpu:name",
+                                "-limit", "80", "-functions", str(experiment),
+                            ],
+                            timeout=45,
+                        )
+                        tree_report = run_capture(
+                            [profiler, "display", "text", "-limit", "180", "-calltree", str(experiment)],
+                            timeout=45,
+                        )
+                        if header_report.returncode == 0:
+                            profile.profiler_interval_us, profile.profiler_follows_descendants = _parse_gprofng_header(header_report.stdout)
+                        if function_report.returncode == 0:
+                            profile.sampled_cpu_seconds, profile.hot_functions = _parse_gprofng_functions(function_report.stdout)
+                        if tree_report.returncode == 0:
+                            profile.call_tree = _parse_gprofng_calltree(tree_report.stdout)
+                        if not profile.hot_functions:
+                            profile.profiler_note = "gprofng returned no symbolized function samples"
+        else:
+            profile.profiler_note = profile.profiler_note or "function sampling disabled"
+
+        if collect_system:
+            profile.static_code = _collect_static_code_profile(binary, profile.hot_functions)
+        return profile
+
+
+def _target_phase_rows(profile: CompilerRuntimeProfile) -> list[tuple[str, float]]:
+    target = profile.workload.resolve()
+    order: list[str] = []
+    totals: dict[str, int] = {}
+    for row in profile.timings:
+        try:
+            module = (ROOT / row.module).resolve() if not Path(row.module).is_absolute() else Path(row.module).resolve()
+        except OSError:
+            continue
+        if module != target:
+            continue
+        if row.phase not in totals:
+            order.append(row.phase)
+            totals[row.phase] = 0
+        totals[row.phase] += row.elapsed_ns
+    return [(phase, totals[phase] / 1_000_000_000.0) for phase in order]
+
+
+def _bounded_alignment_targets(ends: list[int], *, max_distance: int) -> list[int]:
+    """Return local alignment columns without creating conspicuous whitespace.
+
+    Consecutive rows share an alignment target only while the complete range of
+    their label-end columns remains within ``max_distance``.  A long label
+    therefore starts a new local group instead of dragging nearby short labels
+    across the terminal.
+    """
+    if not ends:
+        return []
+
+    targets: list[int] = []
+    group_start = 0
+    group_min = ends[0]
+    group_max = ends[0]
+
+    for index in range(1, len(ends)):
+        end = ends[index]
+        candidate_min = min(group_min, end)
+        candidate_max = max(group_max, end)
+        if candidate_max - candidate_min > max_distance:
+            target = group_max
+            targets.extend([target] * (index - group_start))
+            group_start = index
+            group_min = end
+            group_max = end
+            continue
+        group_min = candidate_min
+        group_max = candidate_max
+
+    targets.extend([group_max] * (len(ends) - group_start))
+    return targets
+
+
+def _print_hot_tree(
+    root: HotTreeNode,
+    *,
+    limit: int = PROFILE_TREE_MAX_NODES,
+    max_depth: int = PROFILE_TREE_MAX_DEPTH,
+) -> None:
+    branch = UI.glyph("├─", "|-")
+    last_branch = UI.glyph("└─", "`-")
+    pipe = UI.glyph("│ ", "| ")
+    space = "  "
+    repeat = UI.glyph("×", "x")
+    rows: list[HotTreeRenderRow] = []
+    capped = False
+    depth_pruned = False
+
+    def significant(node: HotTreeNode) -> bool:
+        if node.name.startswith("<static>@"):
+            return False
+        if node.percent >= PROFILE_TREE_MIN_PERCENT or node.seconds >= PROFILE_TREE_MIN_TIME_SECONDS:
+            return True
+        return any(significant(child) for child in node.children)
+
+    def useful(children: list[HotTreeNode]) -> list[HotTreeNode]:
+        visible = [child for child in children if significant(child)]
+        return sorted(visible, key=lambda child: (-child.seconds, -child.percent, child.name))
+
+    def collapse(node: HotTreeNode) -> tuple[str, HotTreeNode]:
+        count = 1
+        current = node
+        while True:
+            children = useful(current.children)
+            if len(children) != 1 or children[0].name != node.name:
+                break
+            current = children[0]
+            count += 1
+        label = node.name if count == 1 else f"{node.name} {repeat}{count}"
+        return label, current
+
+    def collect(
+        node: HotTreeNode,
+        prefix: str,
+        *,
+        is_last: bool,
+        depth: int,
+        root_node: bool = False,
+    ) -> None:
+        nonlocal capped, depth_pruned
+        if len(rows) >= limit:
+            capped = True
+            return
+
+        label, tail = collapse(node)
+        connector = "" if root_node else (last_branch if is_last else branch) + " "
+        rows.append(HotTreeRenderRow(prefix, connector, label, node.seconds, node.percent))
+
+        children = useful(tail.children)
+        if not children:
+            return
+        if depth >= max_depth:
+            depth_pruned = True
+            return
+
+        for index, child in enumerate(children):
+            if len(rows) >= limit:
+                capped = True
+                break
+            collect(
+                child,
+                prefix + ("" if root_node else (space if is_last else pipe)),
+                is_last=index == len(children) - 1,
+                depth=depth + 1,
+            )
+
+    collect(root, "", is_last=True, depth=0, root_node=True)
+    if not rows:
+        return
+
+    durations = [_format_profile_duration(row.seconds) for row in rows]
+    shares = [f"{row.percent:.1f}%" for row in rows]
+    time_width = max(PROFILE_TREE_TIME_WIDTH, *(len(value) for value in durations))
+    percent_width = max(PROFILE_TREE_PERCENT_WIDTH, *(len(value) for value in shares))
+    metrics_width = time_width + 2 + percent_width
+    terminal_width = UI.width()
+    compact = terminal_width < PROFILE_TREE_COMPACT_MIN_WIDTH
+
+    if compact:
+        for row, duration, share in zip(rows, durations, shares):
+            structural_width = UI.visible_width(row.prefix + row.connector)
+            label_limit = max(10, terminal_width - 2 - structural_width)
+            name = _short_profile_name(row.label, label_limit)
+            print(f"  {row.prefix}{row.connector}{UI.strong(name)}")
+            metric_prefix = row.prefix + ("  " if row.connector else "")
+            metric = (
+                f"{duration:>{time_width}}  "
+                f"{share:>{percent_width}}"
+            )
+            print(f"  {metric_prefix}{UI.dim(metric[:time_width])}  {UI.accent(metric[-percent_width:])}")
+    else:
+        label_budget = max(20, terminal_width - 2 - PROFILE_TREE_MIN_COLUMN_GAP - metrics_width)
+        rendered_labels: list[tuple[HotTreeRenderRow, str, int]] = []
+        for row in rows:
+            structural_width = UI.visible_width(row.prefix + row.connector)
+            name_limit = max(10, label_budget - structural_width)
+            name = _short_profile_name(row.label, name_limit)
+            end = structural_width + UI.visible_width(name)
+            rendered_labels.append((row, name, end))
+
+        targets = _bounded_alignment_targets(
+            [end for _row, _name, end in rendered_labels],
+            max_distance=PROFILE_TREE_ALIGN_MAX_DISTANCE,
+        )
+
+        for (row, name, end), target, duration, share in zip(rendered_labels, targets, durations, shares):
+            gap = PROFILE_TREE_MIN_COLUMN_GAP + max(0, target - end)
+            metrics = (
+                f"{duration:>{time_width}}  "
+                f"{share:>{percent_width}}"
+            )
+            print(
+                f"  {row.prefix}{row.connector}{UI.strong(name)}"
+                f"{' ' * gap}{UI.dim(metrics[:time_width])}  {UI.accent(metrics[-percent_width:])}"
+            )
+
+    hints = [
+        "inclusive sampled CPU",
+        (
+            f"branches below {PROFILE_TREE_MIN_PERCENT:.1f}% and "
+            f"{PROFILE_TREE_MIN_TIME_SECONDS * 1_000:.1f}ms hidden unless they lead to hotter work"
+        ),
+    ]
+    if capped:
+        hints.append(f"tree capped at {limit} nodes")
+    if depth_pruned:
+        hints.append(f"depth capped at {max_depth}")
+    UI.hint(" · ".join(hints))
+
+
+@dataclass(frozen=True)
+class CompilerProfileView:
+    """Derived, immutable presentation state shared by compiler-profile sections.
+
+    Keeping the measurement derivations in one place prevents individual report
+    sections from quietly inventing different denominators or evidence views.
+    """
+
+    profile: CompilerRuntimeProfile
+    phases: tuple[tuple[str, float], ...]
+    target_span: float
+    wall: float
+    wall_stats: SampleStats
+    attribution_percent: float | None
+    attribution_quality: str
+    phase_wall: float
+    residual: float
+    positive_functions: tuple[HotFunction, ...]
+    allocator: tuple[HotFunction, ...]
+    bandwidth: tuple[HotFunction, ...]
+    syscalls: SyscallProfile | None
+    syscall_by_name: dict[str, SyscallRecord]
+    perf: PerfCounterProfile | None
+    static_code: StaticCodeProfile | None
+    resources: ProcessResourceProfile | None
+
+    @classmethod
+    def from_profile(cls, profile: CompilerRuntimeProfile) -> "CompilerProfileView":
+        phases = tuple(_target_phase_rows(profile))
+        wall = profile.wall_seconds
+        wall_stats = _sample_stats(profile.wall_samples or [wall])
+        attribution_percent, attribution_quality = _sampling_attribution(profile)
+        phase_wall = profile.timing_collection_seconds or wall
+        positive_functions = tuple(
+            row for row in profile.hot_functions if row.exclusive_seconds > 0.0
+        )
+        allocator = tuple(
+            row for row in positive_functions
+            if row.name.lower().startswith(("malloc", "calloc", "realloc", "free"))
+            or row.name.lower() in {"madvise", "mmap", "munmap", "mremap", "brk", "malloc_trim"}
+        )
+        bandwidth = tuple(
+            row for row in positive_functions
+            if any(token in row.name.lower() for token in ("memcpy", "memmove", "memset"))
+        )
+        syscalls = profile.syscalls
+        return cls(
+            profile=profile,
+            phases=phases,
+            target_span=sum(seconds for _phase, seconds in phases),
+            wall=wall,
+            wall_stats=wall_stats,
+            attribution_percent=attribution_percent,
+            attribution_quality=attribution_quality,
+            phase_wall=phase_wall,
+            residual=max(0.0, phase_wall - sum(seconds for _phase, seconds in phases)),
+            positive_functions=positive_functions,
+            allocator=allocator,
+            bandwidth=bandwidth,
+            syscalls=syscalls,
+            syscall_by_name={row.name: row for row in syscalls.records} if syscalls else {},
+            perf=profile.perf_counters,
+            static_code=profile.static_code,
+            resources=profile.resource_usage,
+        )
+
+    @staticmethod
+    def ratio(part: float, whole: float) -> float:
+        return (100.0 * part / whole) if whole > 0.0 else 0.0
+
+    def pmu_run_text(self, *names: str) -> str:
+        values = [
+            value for value in (_counter_running_percent(self.profile, name) for name in names)
+            if value is not None
+        ]
+        return f"{min(values):.1f}%" if values else "n/a"
+
+
+def _print_compiler_profile_workload(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    wall_stats = view.wall_stats
+
+    UI.section("Compiler workload")
+    _benchmark_cards([
+        ("headline wall", _format_profile_duration(wall_stats.median), f"median · {len(wall_stats.samples)} pristine runs"),
+        ("dispersion", _format_profile_duration(wall_stats.mad), f"MAD · p95 {_format_profile_duration(wall_stats.p95)} · CV {wall_stats.cv_percent:.1f}%"),
+        ("run state", "logical cold", "fresh HOME + core cache · host page cache uncontrolled"),
+    ])
+    UI.hint(
+        f"workload · {rel(profile.workload)} · {profile.wall_warmups} warmup run(s) discarded · "
+        "diagnostics execute out-of-band and never alter headline samples"
+    )
+    if len(wall_stats.samples) >= 3 and wall_stats.cv_percent > 5.0:
+        UI.row(
+            "stability", UI.paint(UI.theme.warning, UI.mark("warn")),
+            f"pristine CV {wall_stats.cv_percent:.1f}% · small compiler deltas are below the current noise floor until more samples or a quieter host confirm them",
+        )
+
+def _print_compiler_profile_coverage(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    attribution_percent = view.attribution_percent
+    attribution_quality = view.attribution_quality
+    perf = view.perf
+    phases = view.phases
+    positive_functions = view.positive_functions
+    resources = view.resources
+    static_code = view.static_code
+    syscalls = view.syscalls
+    wall_stats = view.wall_stats
+
+    UI.section("Diagnostic coverage")
+    coverage_rows: list[list[str]] = []
+
+    def coverage(feature: str, available: bool, backend: str, result: str) -> None:
+        coverage_rows.append([_availability_mark(available), feature, backend, result])
+
+    coverage(
+        "wall latency", True, "direct",
+        f"median {_format_profile_duration(wall_stats.median)} · n={len(wall_stats.samples)} · MAD {_format_profile_duration(wall_stats.mad)}",
+    )
+    coverage(
+        "phase timing", bool(profile.timing_collection_seconds and phases), "--timings",
+        f"{len(phases)} phase spans" if phases else "no phase spans collected",
+    )
+    resources = profile.resource_usage
+    coverage(
+        "CPU / kernel", resources is not None,
+        resources.backend if resources else "resource collector",
+        (
+            f"faults + switches + RSS" if resources
+            else (profile.resource_note or "disabled by --no-system")
+        ),
+    )
+    coverage(
+        "system calls", bool(syscalls and syscalls.records),
+        syscalls.backend if syscalls else "strace -f -c",
+        (
+            f"{syscalls.total_calls:,} calls across {len(syscalls.records)} syscall kinds"
+            if syscalls and syscalls.records else (syscalls.note if syscalls and syscalls.note else "disabled by --no-system")
+        ),
+    )
+    pmu_detail = perf.note if perf and perf.note else "disabled by --no-system"
+    if perf and perf.counters:
+        running_values = list(perf.running_percent.values())
+        running_note = f" · min PMU running {min(running_values):.1f}%" if running_values else ""
+        group_note = f" · {len([group for group in perf.groups if group.counters])} isolated groups" if perf.groups else ""
+        pmu_detail = f"{len(perf.counters)} counters counted{group_note}{running_note}"
+    coverage(
+        "PMU counters", bool(perf and perf.counters), perf.backend if perf else "perf stat",
+        pmu_detail,
+    )
+    sampling_detail = profile.profiler_note or "disabled by --no-functions"
+    if positive_functions:
+        if profile.profiler_backend and profile.profiler_backend.startswith("perf record"):
+            quality_text = (
+                f" · {attribution_percent:.1f}% symbolized · {attribution_quality} confidence"
+                if attribution_percent is not None else " · symbolization confidence unknown"
+            )
+            sampling_detail = (
+                f"{profile.profiler_sample_count:,} samples · {len(positive_functions)} symbols{quality_text}"
+            )
+        else:
+            quality_text = (
+                f" · attribution {attribution_percent:.1f}% vs resource CPU · {attribution_quality} confidence"
+                if attribution_percent is not None else " · attribution confidence unknown"
+            )
+            sampling_detail = (
+                f"{len(positive_functions)} positive symbols · {_format_profile_duration(profile.sampled_cpu_seconds)} attributed CPU"
+                f"{quality_text}"
+            )
+    coverage(
+        "function samples", bool(positive_functions), profile.profiler_backend or "perf/gprofng",
+        sampling_detail,
+    )
+    static_available = bool(
+        static_code and (
+            static_code.integer_divide_sites
+            or static_code.hot_function_alignments
+            or not static_code.note
+        )
+    )
+    static_result = "disabled by --no-system"
+    if static_code:
+        static_result = (
+            f"{static_code.integer_divide_sites} div/idiv sites · "
+            f"{len(static_code.hot_function_alignments)} hot symbol alignments"
+        )
+        if static_code.note:
+            static_result += " · partial"
+    coverage("static code", static_available, "objdump + nm", static_result)
+    _benchmark_table(["", "feature", "collector", "result"], coverage_rows,
+                     aligns=["left", "left", "left", "left"])
+    UI.hint("○ means not collected on this host/run; unavailable diagnostics stay visible instead of silently disappearing")
+
+def _print_compiler_profile_timing_integrity(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    wall = view.wall
+    wall_stats = view.wall_stats
+    ratio = view.ratio
+
+    UI.section("Timing integrity")
+    timing_runs: list[tuple[str, float, str]] = [
+        ("pristine median", wall, f"headline latency · n={len(wall_stats.samples)}")
+    ]
+    if profile.timing_collection_seconds > 0:
+        timing_runs.append(("--timings", profile.timing_collection_seconds, "compiler phase spans"))
+    if profile.profiler_collection_seconds > 0:
+        timing_runs.append((profile.profiler_backend or "sampler", profile.profiler_collection_seconds, "CPU sample collection"))
+    scale = max((seconds for _name, seconds, _role in timing_runs), default=wall)
+    timing_rows: list[list[str]] = []
+    for name, seconds, role in timing_runs:
+        timing_rows.append([
+            name,
+            _format_profile_duration(seconds),
+            f"{ratio(seconds, wall):.1f}%" if wall else "n/a",
+            _duration_bar(seconds, scale),
+            role,
+        ])
+    _benchmark_table(["run", "wall", "vs pristine", "relative", "purpose"], timing_rows,
+                     aligns=["left", "right", "right", "left", "left"])
+    if profile.timing_collection_seconds > 0:
+        delta = profile.timing_collection_seconds - wall
+        UI.hint(
+            f"--timings delta {ratio(delta, wall):+.1f}% ({_format_profile_duration(abs(delta))}); "
+            "a negative delta is run-to-run variation, not a compiler speedup"
+        )
+    UI.hint(
+        f"pristine range {_format_profile_duration(wall_stats.minimum)}–{_format_profile_duration(wall_stats.maximum)} · "
+        f"p95 {_format_profile_duration(wall_stats.p95)} · CV {wall_stats.cv_percent:.1f}%"
+    )
+    UI.hint("all diagnostic runs use independent logical-cold state; no measured diagnostic overhead is subtracted from pristine latency")
+    UI.hint("phase spans remain monotonic wall-clock measurements; off-CPU time is never redistributed by multiplying function/phase times by user÷wall")
+
+def _print_compiler_profile_cpu_kernel_offcpu(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    resources = view.resources
+    ratio = view.ratio
+
+    UI.section("CPU · kernel · off-CPU")
+    if resources:
+        active = resources.user_seconds + resources.system_seconds
+        cpu_util = ratio(active, resources.wall_seconds)
+        kernel_share = ratio(resources.system_seconds, active)
+        single_threaded = active <= resources.wall_seconds * 1.05
+        slack = max(0.0, resources.wall_seconds - active) if single_threaded else 0.0
+        user_share = ratio(resources.user_seconds, resources.wall_seconds)
+        system_share = ratio(resources.system_seconds, resources.wall_seconds)
+        slack_share = ratio(slack, resources.wall_seconds) if single_threaded else 0.0
+
+        _benchmark_cards([
+            ("user CPU", _format_profile_duration(resources.user_seconds), f"{user_share:.1f}% of resource wall"),
+            ("kernel CPU", _format_profile_duration(resources.system_seconds), f"{system_share:.1f}% · {kernel_share:.1f}% active"),
+            ("off-CPU / slack", _format_profile_duration(slack) if single_threaded else "parallel", f"{slack_share:.1f}% of wall" if single_threaded else "wall subtraction not valid"),
+        ])
+
+        split_width = max(24, min(64, UI.width() - 8))
+        print(f"  {_cpu_split_bar(resources, width=split_width)}")
+        print(
+            f"  {UI.accent(UI.glyph('█', '#'))} user  "
+            f"{UI.paint(UI.theme.warning, UI.glyph('▓', '#'))} kernel  "
+            f"{UI.dim(UI.glyph('░', '.'))} off-CPU"
+            f"  {UI.dim('· proportional to resource-run wall')}"
+        )
+
+        total_switches = resources.voluntary_context_switches + resources.involuntary_context_switches
+        total_blocks = resources.filesystem_inputs + resources.filesystem_outputs
+        rss_text = format_bytes(resources.max_rss_bytes) if resources.max_rss_bytes > 0 else _missing_counter()
+        rss_label = "peak process-tree RSS" if resources.backend == "POSIX getrusage" else "max process RSS"
+        pressure_rows = [
+            ["CPU utilization", f"{cpu_util:.1f}%", "aggregate CPU / wall"],
+            ["page faults", f"{resources.minor_faults + resources.major_faults:,}", f"{resources.minor_faults:,} minor · {resources.major_faults:,} major"],
+            ["context switches", f"{total_switches:,}", f"{resources.voluntary_context_switches:,} voluntary · {resources.involuntary_context_switches:,} involuntary"],
+            ["filesystem blocks", f"{total_blocks:,}", f"{resources.filesystem_inputs:,} input · {resources.filesystem_outputs:,} output"],
+            [rss_label, rss_text, "live process-tree sample" if resources.backend == "POSIX getrusage" else "collector-reported process maximum"],
+        ]
+        _benchmark_subhead("Resource pressure", resources.backend)
+        _benchmark_table(["signal", "value", "breakdown"], pressure_rows,
+                         aligns=["left", "right", "left"])
+        if profile.resource_note:
+            UI.hint(profile.resource_note)
+        if single_threaded:
+            UI.hint("off-CPU = wall - user - sys for an effectively single-threaded run; it includes blocking, sleep, and scheduler preemption and is not automatically I/O wait")
+        else:
+            UI.hint("aggregate CPU indicates parallel execution; wall - user - sys is not meaningful as off-CPU time")
+    else:
+        _benchmark_cards([
+            ("user CPU", "not collected", "resource accounting unavailable"),
+            ("kernel CPU", "not collected", "resource accounting unavailable"),
+            ("off-CPU / slack", "not collected", "requires CPU accounting"),
+        ])
+        UI.row("collector", _availability_mark(False), profile.resource_note or "resource accounting disabled")
+        UI.hint("canonical view: CPU split cards · proportional wall bar · faults · context switches · filesystem blocks · peak RSS")
+
+def _print_compiler_profile_system_calls(view: "CompilerProfileView") -> None:
+    resources = view.resources
+    syscalls = view.syscalls
+    ratio = view.ratio
+
+    UI.section("System calls")
+    if syscalls and syscalls.records:
+        syscall_rows: list[list[str]] = []
+        for row in sorted(syscalls.records, key=lambda item: (-item.seconds, -item.calls, item.name))[:12]:
+            syscall_rows.append([
+                row.name,
+                f"{row.calls:,}",
+                f"{row.errors:,}" if row.errors else "-",
+                _format_profile_duration(row.seconds),
+                f"{row.percent:5.1f}%",
+                f"{row.microseconds_per_call:,}us",
+                _pressure_bar(row.percent, width=10),
+            ])
+        _benchmark_table(
+            ["syscall", "calls", "errors", "kernel", "share", "per call", "pressure"], syscall_rows,
+            aligns=["left", "right", "right", "right", "right", "right", "left"],
+        )
+        rate = syscalls.total_calls / resources.wall_seconds if resources and resources.wall_seconds > 0 else 0.0
+        rate_text = f" · {rate:,.0f} calls/s of resource-run wall" if rate else ""
+        kernel_crosscheck = ""
+        if resources and resources.system_seconds > 0.0:
+            kernel_crosscheck = (
+                f" · {ratio(syscalls.total_seconds, resources.system_seconds):.1f}% of independent resource-run kernel CPU"
+            )
+        UI.hint(
+            f"{syscalls.total_calls:,} total calls · {syscalls.total_errors:,} errors · "
+            f"{_format_profile_duration(syscalls.total_seconds)} traced system CPU{rate_text}{kernel_crosscheck}"
+        )
+        UI.hint("strace -c reports system CPU spent in syscalls on a separate probe; its time must not be added to function-profile CPU, and syscall errors may be expected probes")
+        watched = [row for row in syscalls.records if row.name in {"madvise", "readlink"} and row.calls]
+        if watched:
+            UI.hint("watched: " + " · ".join(f"{row.name} {row.calls:,} calls" for row in watched))
+        if syscalls.note:
+            UI.note(syscalls.note)
+    else:
+        detail = syscalls.note if syscalls and syscalls.note else "disabled by --no-system"
+        UI.row("collector", _availability_mark(False), detail)
+        UI.hint("canonical view: call count · errors · traced kernel time · share · per-call cost · pressure")
+
+def _print_compiler_profile_hardware_counters(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    perf = view.perf
+    phase_wall = view.phase_wall
+    phases = view.phases
+    residual = view.residual
+    target_span = view.target_span
+    ratio = view.ratio
+    pmu_run_text = view.pmu_run_text
+
+    UI.section("Hardware counters")
+    if perf and perf.counters:
+        cycles = _counter(profile, "cycles")
+        instructions = _counter(profile, "instructions")
+        ipc = (instructions / cycles) if instructions is not None and cycles and cycles > 0 else None
+        _benchmark_subhead("Retirement", "user-mode PMU counters")
+        retirement_rows = [
+            ["cycles", _format_counter(cycles) if cycles is not None else _missing_counter(), pmu_run_text("cycles"), "core cycles in user mode"],
+            ["instructions", _format_counter(instructions) if instructions is not None else _missing_counter(), pmu_run_text("instructions"), "retired instructions in user mode"],
+            ["IPC", f"{ipc:.2f}" if ipc is not None else _missing_counter(), pmu_run_text("cycles", "instructions"), "instructions / cycle; workload + microarchitecture dependent"],
+        ]
+        _benchmark_table(["metric", "value", "PMU run", "meaning"], retirement_rows,
+                         aligns=["left", "right", "right", "left"])
+
+        _benchmark_subhead("Branch + pipeline pressure")
+        pressure_rows: list[list[str]] = []
+        for label, numerator, denominator, evidence in (
+            ("branch misses", "branch_misses", "branches", "mispredicted / retired branches"),
+            ("frontend stalls", "stalled_cycles_frontend", "cycles", "frontend stalled cycles / cycles"),
+            ("backend stalls", "stalled_cycles_backend", "cycles", "backend stalled cycles / cycles"),
+        ):
+            value = _counter_ratio(profile, numerator, denominator)
+            pressure_rows.append([
+                label,
+                f"{value:.2f}%" if value is not None else _missing_counter(),
+                pmu_run_text(numerator, denominator),
+                _pressure_bar(value),
+                evidence,
+            ])
+        _benchmark_table(["signal", "rate", "PMU run", "pressure", "evidence"], pressure_rows,
+                         aligns=["left", "right", "right", "left", "left"])
+
+        _benchmark_subhead("Memory hierarchy", "missing levels are shown explicitly")
+        hierarchy_rows: list[list[str]] = []
+        hierarchy_specs = (
+            ("generic cache", "cache_references", "cache_misses"),
+            ("L1D loads", "L1_dcache_loads", "L1_dcache_load_misses"),
+            ("L2 demand", "l2_rqsts.all_demand_data_rd", "l2_rqsts.demand_data_rd_miss"),
+            ("LLC loads", "LLC_loads", "LLC_load_misses"),
+            ("dTLB loads", "dTLB_loads", "dTLB_load_misses"),
+        )
+        for label, denominator, numerator in hierarchy_specs:
+            accesses = _counter(profile, denominator)
+            misses = _counter(profile, numerator)
+            miss_rate = _counter_ratio(profile, numerator, denominator)
+            hierarchy_rows.append([
+                label,
+                _format_counter(accesses) if accesses is not None else _missing_counter(),
+                _format_counter(misses) if misses is not None else _missing_counter(),
+                f"{miss_rate:.2f}%" if miss_rate is not None else _missing_counter(),
+                pmu_run_text(numerator, denominator),
+                _pressure_bar(miss_rate),
+            ])
+        _benchmark_table(["level", "accesses", "misses", "miss rate", "PMU run", "pressure"], hierarchy_rows,
+                         aligns=["left", "right", "right", "right", "right", "left"])
+
+        _benchmark_subhead("Runtime events", "perf software counters")
+        runtime_rows: list[list[str]] = []
+        for label, counter_name in (
+            ("page faults", "page_faults"),
+            ("minor faults", "minor_faults"),
+            ("major faults", "major_faults"),
+            ("context switches", "context_switches"),
+            ("CPU migrations", "cpu_migrations"),
+        ):
+            value = _counter(profile, counter_name)
+            runtime_rows.append([
+                label,
+                _format_counter(value) if value is not None else _missing_counter(),
+                pmu_run_text(counter_name),
+            ])
+        _benchmark_table(["event", "count", "PMU run"], runtime_rows, aligns=["left", "right", "right"])
+        if perf.groups:
+            _benchmark_subhead("PMU measurement quality", "separate logical-cold event groups")
+            quality_rows: list[list[str]] = []
+            for group in perf.groups:
+                running = min(group.running_percent.values()) if group.running_percent else None
+                quality_rows.append([
+                    group.name,
+                    str(len(group.counters)),
+                    f"{running:.1f}%" if running is not None else "n/a",
+                    format_elapsed(group.wall_seconds) if group.wall_seconds else "-",
+                    group.note or ("clean" if group.counters else "unavailable"),
+                ])
+            _benchmark_table(["group", "events", "min run", "probe wall", "status"], quality_rows,
+                             aligns=["left", "right", "right", "right", "left"])
+        if perf.note:
+            UI.note(perf.note)
+        running_values = list(perf.running_percent.values())
+        if running_values:
+            low_running = [value for value in running_values if value < 90.0]
+            if low_running:
+                UI.hint(
+                    f"PMU quality warning · minimum running {min(running_values):.1f}% even after event splitting · "
+                    "ratios using those counters remain approximate"
+                )
+            else:
+                UI.hint(f"PMU running quality · minimum {min(running_values):.1f}% across canonical counters · ratios are not time-multiplexed materially")
+        UI.hint("each PMU group is a separate logical-cold compiler run; numerator/denominator pairs are collected together and never mixed across runs")
+        UI.hint("hardware counters use :u and therefore exclude kernel execution; software counters are collected in their own probe")
+        UI.hint("THP, MADV_WILLNEED, mlock, or explicit prefetch are experiments only after fault + TLB/cache evidence points at paging/locality pressure")
+    else:
+        detail = perf.note if perf and perf.note else "disabled by --no-system"
+        UI.row("collector", _availability_mark(False), detail)
+        UI.hint("canonical view: retirement + IPC · branch/pipeline stalls · L1/L2/LLC/dTLB hierarchy · faults + switches")
+
+    if phases:
+        UI.section("Compiler pipeline")
+        pipeline_rows: list[list[str]] = []
+        phase_rows = list(phases)
+        if residual > max(0.001, phase_wall * 0.005):
+            phase_rows.append(("other / uninstrumented", residual))
+        for phase, seconds in sorted(phase_rows, key=lambda item: item[1], reverse=True):
+            share = ratio(seconds, phase_wall)
+            pipeline_rows.append([
+                phase,
+                _format_profile_duration(seconds),
+                f"{share:5.1f}%",
+                _pressure_bar(share, width=14),
+            ])
+        _benchmark_table(["phase", "timed run", "share", "wall pressure"], pipeline_rows,
+                         aligns=["left", "right", "right", "left"])
+        coverage_percent = min(100.0, ratio(target_span, phase_wall))
+        UI.hint(
+            f"top-level phase coverage {coverage_percent:.1f}% of the separate --timings run; dependency work nested under imports remains inclusive"
+        )
+    else:
+        UI.section("Compiler pipeline")
+        UI.row("phase timing", _availability_mark(False), profile.profiler_note or "no --timings phase spans collected")
+
+def _print_compiler_profile_hot_functions(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    positive_functions = view.positive_functions
+
+    UI.section("Hot functions")
+    if positive_functions:
+        hottest = max(row.exclusive_percent for row in positive_functions) or 1.0
+        perf_sampling = bool(profile.profiler_backend and profile.profiler_backend.startswith("perf record"))
+        function_rows: list[list[str]] = []
+        for row in sorted(positive_functions, key=lambda item: (-item.exclusive_percent, -item.exclusive_seconds))[:12]:
+            if perf_sampling:
+                function_rows.append([
+                    row.name,
+                    _profile_subsystem(row.name),
+                    _format_profile_duration(row.exclusive_seconds),
+                    f"{row.exclusive_percent:5.1f}%",
+                    _heat_bar(100.0 * row.exclusive_percent / hottest, width=10),
+                ])
+            else:
+                function_rows.append([
+                    row.name,
+                    _profile_subsystem(row.name),
+                    _format_profile_duration(row.exclusive_seconds),
+                    _format_profile_duration(row.inclusive_seconds),
+                    f"{row.exclusive_percent:5.1f}%",
+                    _heat_bar(100.0 * row.exclusive_percent / hottest, width=10),
+                ])
+        if perf_sampling:
+            _benchmark_table(
+                ["function", "area", "sample equiv", "% samples", "heat"], function_rows,
+                aligns=["left", "left", "right", "right", "left"],
+            )
+        else:
+            _benchmark_table(
+                ["function", "area", "self", "inclusive", "% profile", "heat"], function_rows,
+                aligns=["left", "left", "right", "right", "right", "left"],
+            )
+        if profile.profiler_backend and profile.profiler_backend.startswith("perf record"):
+            sampler_meta = [
+                f"{profile.profiler_sample_count:,} cpu-clock samples",
+                f"requested {profile.profiler_frequency_hz:.0f} Hz" if profile.profiler_frequency_hz else "frequency unknown",
+                "self overhead from leaf samples",
+                "displayed time is sample-equivalent, not measured wall",
+            ]
+        else:
+            sampler_meta = [
+                f"attributed Total CPU {_format_profile_duration(profile.sampled_cpu_seconds)}",
+                "exclusive=self",
+                "inclusive=function + descendants",
+            ]
+            if profile.profiler_interval_us is not None:
+                sampler_meta.append(f"clock interval {profile.profiler_interval_us:.0f}us")
+            if profile.profiler_follows_descendants is not None:
+                sampler_meta.append("descendants on" if profile.profiler_follows_descendants else "descendants off")
+        UI.hint(" · ".join(sampler_meta))
+    else:
+        UI.row("sampler", _availability_mark(False), profile.profiler_note or "no positive function samples")
+
+def _print_compiler_profile_sampling_integrity(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    attribution_percent = view.attribution_percent
+    attribution_quality = view.attribution_quality
+    positive_functions = view.positive_functions
+    resources = view.resources
+
+    UI.section("Sampling integrity")
+    if positive_functions and attribution_percent is not None:
+        quality_mark = (
+            UI.paint(UI.theme.success, UI.mark("ok"))
+            if attribution_quality == "high"
+            else UI.paint(UI.theme.warning, UI.mark("warn"))
+        )
+        if profile.profiler_backend and profile.profiler_backend.startswith("perf record"):
+            unresolved = max(0, profile.profiler_sample_count - profile.profiler_symbolized_samples)
+            _benchmark_cards([
+                ("captured samples", f"{profile.profiler_sample_count:,}", profile.profiler_event or "cpu-clock"),
+                ("symbolized", f"{profile.profiler_symbolized_samples:,}", f"{attribution_percent:.1f}% of samples"),
+                ("unresolved", f"{unresolved:,}", f"{attribution_quality} profile confidence"),
+            ])
+            UI.row(
+                "coverage", quality_mark,
+                "perf self-overhead is trusted from the sample census; unresolved symbols lower confidence without pretending sample count equals CPU time",
+            )
+        elif resources:
+            active_cpu = resources.user_seconds + resources.system_seconds
+            _benchmark_cards([
+                ("profile CPU", _format_profile_duration(profile.sampled_cpu_seconds), "gprofng Total CPU attribution"),
+                ("resource CPU", _format_profile_duration(active_cpu), "independent user + kernel probe"),
+                ("attribution ratio", f"{attribution_percent:.1f}%", f"{attribution_quality} cross-run confidence"),
+            ])
+            UI.row(
+                "consistency", quality_mark,
+                "gprofng function-level conclusions are cross-checked against independent aggregate CPU; separate-run variation makes this a guardrail, not an identity",
+            )
+        else:
+            UI.row("cross-check", _availability_mark(False), "gprofng samples exist, but independent resource CPU is unavailable")
+        if attribution_quality == "low":
+            UI.hint("low sampling confidence · hot-function percentages remain descriptive, but optimization leads derived from them are suppressed")
+    elif positive_functions:
+        UI.row("cross-check", _availability_mark(False), "function samples exist, but their quality metric is unavailable")
+    else:
+        UI.row("cross-check", _availability_mark(False), "requires function sampling")
+
+def _print_compiler_profile_hot_call_tree(view: "CompilerProfileView") -> None:
+    profile = view.profile
+
+    UI.section("Hot call tree")
+    if profile.call_tree:
+        _print_hot_tree(profile.call_tree)
+    else:
+        UI.row("call tree", _availability_mark(False), profile.profiler_note or "no sampled call tree")
+
+def _print_compiler_profile_allocation_vm(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    allocator = view.allocator
+    attribution_quality = view.attribution_quality
+    positive_functions = view.positive_functions
+    resources = view.resources
+    syscall_by_name = view.syscall_by_name
+    syscalls = view.syscalls
+
+    UI.section("Allocation · VM pressure")
+    if allocator:
+        allocator_share = sum(row.exclusive_percent for row in allocator)
+        allocator_rows: list[list[str]] = []
+        hottest_allocator = max(row.exclusive_percent for row in allocator) or 1.0
+        perf_sampling = bool(profile.profiler_backend and profile.profiler_backend.startswith("perf record"))
+        for row in sorted(allocator, key=lambda item: (-item.exclusive_percent, item.name)):
+            if perf_sampling:
+                allocator_rows.append([
+                    row.name,
+                    _allocation_helper_kind(row.name),
+                    _format_profile_duration(row.exclusive_seconds),
+                    f"{row.exclusive_percent:5.1f}%",
+                    _heat_bar(100.0 * row.exclusive_percent / hottest_allocator, width=10),
+                ])
+            else:
+                allocator_rows.append([
+                    row.name,
+                    _allocation_helper_kind(row.name),
+                    _format_profile_duration(row.exclusive_seconds),
+                    _format_profile_duration(row.inclusive_seconds),
+                    f"{row.exclusive_percent:5.1f}%",
+                    _heat_bar(100.0 * row.exclusive_percent / hottest_allocator, width=10),
+                ])
+        if perf_sampling:
+            _benchmark_table(["helper", "kind", "sample equiv", "% samples", "heat"], allocator_rows,
+                             aligns=["left", "left", "right", "right", "left"])
+        else:
+            _benchmark_table(["helper", "kind", "self", "inclusive", "% profile", "heat"], allocator_rows,
+                             aligns=["left", "left", "right", "right", "right", "left"])
+        evidence_label = "sample share" if perf_sampling else "aggregate exclusive profile share"
+        evidence: list[str] = [f"{allocator_share:.1f}% {evidence_label}"]
+        if resources:
+            evidence.append(f"{resources.minor_faults:,} minor / {resources.major_faults:,} major faults")
+        elif _counter(profile, "page_faults") is not None:
+            evidence.append(f"{_format_counter(_counter(profile, 'page_faults') or 0)} perf page faults")
+        if "madvise" in syscall_by_name:
+            evidence.append(f"madvise {syscall_by_name['madvise'].calls:,} syscalls")
+        UI.hint(" · ".join(evidence))
+        allocator_names = {row.name.lower() for row in allocator}
+        if "free" in allocator_names and "madvise" in allocator_names:
+            if perf_sampling:
+                UI.hint("allocator causality · free may lead to madvise; leaf-sample shares identify where samples landed and must not be added to syscall timing")
+            else:
+                UI.hint("allocator causality · free may lead to madvise; self/exclusive columns are the additive view, while inclusive ancestry overlaps by design")
+        UI.hint("function sampling and strace syscall timing come from separate diagnostic runs and overlapping causal paths; never add their percentages/times together")
+        if attribution_quality == "low":
+            UI.hint("allocator percentages are low-confidence because the function sampler did not meet its coverage/symbolization guardrail")
+        if not syscalls or not syscalls.records:
+            UI.hint("allocator/VM sampling is visible, but syscall frequency is unconfirmed until strace data is available")
+    elif positive_functions:
+        UI.row("sample", _availability_mark(True), "no allocator/free/VM helper appears in retained positive function samples")
+        UI.hint("absence from this sample is not proof of zero allocator cost")
+    else:
+        UI.row("sample", _availability_mark(False), "requires function sampling")
+
+def _print_compiler_profile_bulk_memory(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    bandwidth = view.bandwidth
+    positive_functions = view.positive_functions
+
+    UI.section("Bulk memory movement")
+    if bandwidth:
+        bandwidth_share = sum(row.exclusive_percent for row in bandwidth)
+        perf_sampling = bool(profile.profiler_backend and profile.profiler_backend.startswith("perf record"))
+        if perf_sampling:
+            bandwidth_rows = [
+                [row.name, _format_profile_duration(row.exclusive_seconds), f"{row.exclusive_percent:.1f}%", _pressure_bar(row.exclusive_percent, width=12)]
+                for row in sorted(bandwidth, key=lambda item: (-item.exclusive_percent, item.name))
+            ]
+            _benchmark_table(["primitive", "sample equiv", "% samples", "pressure"], bandwidth_rows,
+                             aligns=["left", "right", "right", "left"])
+        else:
+            bandwidth_rows = [
+                [row.name, _format_profile_duration(row.exclusive_seconds), _format_profile_duration(row.inclusive_seconds), f"{row.exclusive_percent:.1f}%", _pressure_bar(row.exclusive_percent, width=12)]
+                for row in sorted(bandwidth, key=lambda item: (-item.exclusive_seconds, item.name))
+            ]
+            _benchmark_table(["primitive", "self", "inclusive", "% profile", "pressure"], bandwidth_rows,
+                             aligns=["left", "right", "right", "right", "left"])
+        UI.hint(f"{bandwidth_share:.1f}% aggregate exclusive profile share in memcpy/memmove/memset-family symbols")
+    elif positive_functions:
+        UI.row("sample", _availability_mark(True), "no memcpy/memmove/memset-family symbol appears in retained positive samples")
+        UI.hint("current sample does not implicate bulk-memory bandwidth; copied byte volume is not measured here")
+    else:
+        UI.row("sample", _availability_mark(False), "requires function sampling")
+
+def _print_compiler_profile_integer_division(view: "CompilerProfileView") -> None:
+    static_code = view.static_code
+
+    UI.section("Integer division")
+    if static_code:
+        UI.kv_rows([
+            ("static div/idiv sites", f"{static_code.integer_divide_sites} x86 instructions in the compiler binary"),
+            ("execution count", _missing_counter()),
+            ("interpretation", "presence only · static count does not establish runtime cost"),
+            ("next proof", "perf record/annotate or disassembly of a sampled hot path"),
+        ])
+    else:
+        UI.row("instruction scan", _availability_mark(False), "requires objdump static-code diagnostics")
+
+def _print_compiler_profile_hot_alignment(view: "CompilerProfileView") -> None:
+    static_code = view.static_code
+
+    UI.section("Hot function alignment")
+    if static_code and static_code.hot_function_alignments:
+        alignment_rows: list[list[str]] = []
+        aligned_32 = 0
+        aligned_64 = 0
+        for row in static_code.hot_function_alignments:
+            mod32 = row.address % 32
+            mod64 = row.address % 64
+            aligned_32 += int(mod32 == 0)
+            aligned_64 += int(mod64 == 0)
+            alignment_rows.append([
+                row.name,
+                f"0x{row.address:x}",
+                "aligned" if mod32 == 0 else f"+{mod32} B",
+                "aligned" if mod64 == 0 else f"+{mod64} B",
+                f"{row.alignment} B",
+            ])
+        _benchmark_table(["hot symbol", "entry", "mod 32", "mod 64", "natural"], alignment_rows,
+                         aligns=["left", "right", "right", "right", "right"])
+        total = len(static_code.hot_function_alignments)
+        UI.hint(
+            f"{aligned_32}/{total} sampled hot entries start on 32-byte boundaries · {aligned_64}/{total} on 64-byte boundaries"
+        )
+        UI.hint("mod +0 means aligned; use -falign-functions=32/64 only as an A/B experiment, not as a conclusion from addresses alone")
+    elif static_code:
+        UI.row("symbol scan", _availability_mark(False), "no sampled hot symbol addresses were resolved")
+    else:
+        UI.row("symbol scan", _availability_mark(False), "requires nm + function sampling")
+    if static_code and static_code.note:
+        UI.note(static_code.note)
+
+def _print_compiler_profile_optimization_leads(view: "CompilerProfileView") -> None:
+    profile = view.profile
+    allocator = view.allocator
+    attribution_quality = view.attribution_quality
+    bandwidth = view.bandwidth
+    perf = view.perf
+    phase_wall = view.phase_wall
+    phases = view.phases
+    static_code = view.static_code
+    syscalls = view.syscalls
+    wall = view.wall
+    ratio = view.ratio
+
+    UI.section("Optimization leads")
+    hottest_phase = max(phases, key=lambda item: item[1], default=("-", 0.0))
+    if hottest_phase[1] > 0:
+        phase_share = ratio(hottest_phase[1], phase_wall)
+        UI.row(
+            "pipeline", UI.paint(UI.theme.warning if phase_share >= 30.0 else UI.theme.info, UI.mark("warn" if phase_share >= 30.0 else "note")),
+            f"{hottest_phase[0]} · {_format_profile_duration(hottest_phase[1])} · {phase_share:.1f}% of timed run",
+        )
+
+    locality_evidence: list[str] = []
+    for label, numerator, denominator in (
+        ("L1D", "L1_dcache_load_misses", "L1_dcache_loads"),
+        ("L2", "l2_rqsts.demand_data_rd_miss", "l2_rqsts.all_demand_data_rd"),
+        ("LLC", "LLC_load_misses", "LLC_loads"),
+        ("dTLB", "dTLB_load_misses", "dTLB_loads"),
+    ):
+        value = _counter_ratio(profile, numerator, denominator)
+        if value is not None:
+            run_quality = _ratio_running_percent(profile, numerator, denominator)
+            suffix = f" @ {run_quality:.0f}% PMU" if run_quality is not None else ""
+            locality_evidence.append(f"{label} {value:.2f}%{suffix}")
+    if locality_evidence:
+        UI.row(
+            "locality", UI.paint(UI.theme.info, UI.mark("note")),
+            " · ".join(locality_evidence) + " · miss ratios from different hierarchy levels are shown side-by-side, not ranked as interchangeable costs",
+        )
+
+    branch_rate = _counter_ratio(profile, "branch_misses", "branches")
+    if branch_rate is not None:
+        UI.row(
+            "branches", UI.paint(UI.theme.info, UI.mark("note")),
+            f"{branch_rate:.2f}% misses · correlate with frontend stalls and a same-host baseline before changing control flow",
+        )
+
+    cycles = _counter(profile, "cycles")
+    instructions = _counter(profile, "instructions")
+    if cycles is not None and instructions is not None and cycles > 0:
+        ipc = instructions / cycles
+        UI.row(
+            "retirement", UI.paint(UI.theme.info, UI.mark("note")),
+            f"IPC {ipc:.2f} · there is no universal bad IPC threshold; interpret against this microarchitecture, workload, stalls, misses, and a same-host baseline",
+        )
+
+    if perf and perf.running_percent:
+        min_running = min(perf.running_percent.values())
+        if min_running < 90.0:
+            UI.row(
+                "PMU quality", UI.paint(UI.theme.warning, UI.mark("warn")),
+                f"minimum counter running {min_running:.1f}% even in isolated groups · treat affected ratios as approximate",
+            )
+        else:
+            UI.row(
+                "PMU quality", UI.paint(UI.theme.success, UI.mark("ok")),
+                f"isolated event groups keep canonical counters at ≥{min_running:.1f}% running",
+            )
+
+    if allocator and attribution_quality != "low":
+        allocator_share = sum(row.exclusive_percent for row in allocator)
+        vm_syscall_names = {"madvise", "mmap", "munmap", "mremap", "brk"}
+        vm_calls = sum(
+            row.calls for row in (syscalls.records if syscalls else [])
+            if row.name in vm_syscall_names
+        )
+        verification = (
+            f"{vm_calls:,} VM syscalls observed"
+            if vm_calls else ("strace saw no VM syscalls" if syscalls and syscalls.records else "syscall frequency unconfirmed")
+        )
+        UI.row(
+            "allocation / VM", UI.paint(UI.theme.warning if allocator_share >= 10.0 else UI.theme.info, UI.mark("warn" if allocator_share >= 10.0 else "note")),
+            f"{allocator_share:.1f}% exclusive profile share · {verification} · inspect lifetime/layout before allocator replacement",
+        )
+
+    elif allocator and attribution_quality == "low":
+        UI.row(
+            "allocation / VM", UI.paint(UI.theme.warning, UI.mark("warn")),
+            "function-derived lead suppressed because sampling attribution is low; use resource + strace evidence first",
+        )
+
+    if bandwidth and attribution_quality != "low":
+        bandwidth_share = sum(row.exclusive_percent for row in bandwidth)
+        UI.row("memory movement", UI.paint(UI.theme.info, UI.mark("note")), f"{bandwidth_share:.1f}% exclusive profile share · measure bytes moved before compute micro-optimization")
+
+    if static_code and static_code.hot_function_alignments and attribution_quality != "low":
+        unaligned_32 = sum(row.address % 32 != 0 for row in static_code.hot_function_alignments)
+        if unaligned_32:
+            UI.row(
+                "entry alignment", UI.paint(UI.theme.info, UI.mark("note")),
+                f"{unaligned_32}/{len(static_code.hot_function_alignments)} sampled hot entries are off a 32-byte boundary · suitable for an A/B build experiment",
+            )
+
+    elif static_code and static_code.hot_function_alignments and attribution_quality == "low":
+        UI.row(
+            "entry alignment", UI.paint(UI.theme.warning, UI.mark("warn")),
+            "A/B lead suppressed because the hot-symbol set comes from a low-attribution sample",
+        )
+
+    if static_code and static_code.integer_divide_sites:
+        UI.row(
+            "integer divide", UI.paint(UI.theme.info, UI.mark("note")),
+            f"{static_code.integer_divide_sites} static div/idiv sites · dynamic hotness still unproven",
+        )
+
+    if profile.timing_collection_seconds > 0:
+        delta = profile.timing_collection_seconds - wall
+        UI.row(
+            "measurement", UI.paint(UI.theme.success, UI.mark("ok")),
+            f"diagnostics isolated from headline latency · --timings run {ratio(delta, wall):+.1f}% vs pristine is retained as noise/overhead evidence, never corrected away",
+        )
+    UI.hint("leads are evidence-backed experiments, not automatic optimization prescriptions")
+
+def _print_compiler_runtime_profile(profile: CompilerRuntimeProfile) -> None:
+    view = CompilerProfileView.from_profile(profile)
+    _print_compiler_profile_workload(view)
+    _print_compiler_profile_coverage(view)
+    _print_compiler_profile_timing_integrity(view)
+    _print_compiler_profile_cpu_kernel_offcpu(view)
+    _print_compiler_profile_system_calls(view)
+    _print_compiler_profile_hardware_counters(view)
+    _print_compiler_profile_hot_functions(view)
+    _print_compiler_profile_sampling_integrity(view)
+    _print_compiler_profile_hot_call_tree(view)
+    _print_compiler_profile_allocation_vm(view)
+    _print_compiler_profile_bulk_memory(view)
+    _print_compiler_profile_integer_division(view)
+    _print_compiler_profile_hot_alignment(view)
+    _print_compiler_profile_optimization_leads(view)
+
+def _print_compile_scheduler(profile: BuildProfile) -> None:
+    intervals = profile.compile_intervals
+    if not intervals or profile.compile_wall_seconds <= 0.0:
+        return
+    UI.section("Compile scheduler")
+    start = min(row.started for row in intervals)
+    end = max(row.ended for row in intervals)
+    span = max(1e-9, end - start)
+    workers = sorted({row.worker for row in intervals})
+    width = max(24, min(64, UI.width() - 22))
+    rows: list[list[str]] = []
+    for index, worker in enumerate(workers, 1):
+        line = []
+        for column in range(width):
+            a = start + span * column / width
+            b = start + span * (column + 1) / width
+            active = any(row.worker == worker and row.started < b and row.ended > a for row in intervals)
+            line.append(UI.glyph("█", "#") if active else UI.glyph("·", "."))
+        rows.append([f"W{index}", "".join(line)])
+    _benchmark_table(["worker", f"compile activity · {format_elapsed(span)}"], rows, aligns=["right", "left"])
+    ideal = profile.compiler_seconds / max(1, profile.jobs)
+    efficiency = 100.0 * ideal / profile.compile_wall_seconds if profile.compile_wall_seconds else 0.0
+    tail = max(0.0, profile.compile_wall_seconds - ideal)
+    UI.hint(
+        f"aggregate work {format_elapsed(profile.compiler_seconds)} · idealized {profile.jobs}-worker floor {format_elapsed(ideal)} · "
+        f"actual {format_elapsed(profile.compile_wall_seconds)} · schedule efficiency {efficiency:.1f}% · tail/imbalance {format_elapsed(tail)}"
+    )
+
+
+def _freshness_rows(telemetry: FreshnessTelemetry, total: float, *, compile_side: bool) -> list[list[str]]:
+    rows = [
+        ["command construction", format_elapsed(telemetry.command_seconds), f"{100.0 * telemetry.command_seconds / total:.1f}%" if total else "0.0%"],
+        ["signature hashing", format_elapsed(telemetry.signature_seconds), f"{100.0 * telemetry.signature_seconds / total:.1f}%" if total else "0.0%"],
+        ["output existence", format_elapsed(telemetry.output_check_seconds), f"{100.0 * telemetry.output_check_seconds / total:.1f}%" if total else "0.0%"],
+        ["receipt read + compare", format_elapsed(telemetry.receipt_seconds), f"{100.0 * telemetry.receipt_seconds / total:.1f}%" if total else "0.0%"],
+    ]
+    if compile_side:
+        rows.append(["depfile parse", format_elapsed(telemetry.depfile_seconds), f"{100.0 * telemetry.depfile_seconds / total:.1f}%" if total else "0.0%"])
+    rows.append(["dependency stat", format_elapsed(telemetry.dependency_stat_seconds), f"{100.0 * telemetry.dependency_stat_seconds / total:.1f}%" if total else "0.0%"])
+    measured = telemetry.measured_seconds
+    rows.append(["other loop / Python", format_elapsed(max(0.0, total - measured)), f"{100.0 * max(0.0, total - measured) / total:.1f}%" if total else "0.0%"])
+    return rows
+
+
+def _print_action_resource_detail(profile: BuildProfile, label: str) -> None:
+    matches = [row for row in profile.action_resources if row.name == label]
+    if not matches:
+        return
+    row = max(matches, key=lambda item: item.wall_seconds)
+    active = row.user_seconds + row.system_seconds
+    off_cpu = max(0.0, row.wall_seconds - active)
+    UI.section("Downstream action anatomy")
+    _benchmark_cards([
+        (label, format_elapsed(row.wall_seconds), "direct child-process accounting"),
+        ("user / kernel", f"{format_elapsed(row.user_seconds)} / {format_elapsed(row.system_seconds)}", f"{100.0 * active / row.wall_seconds:.1f}% active" if row.wall_seconds else "n/a"),
+        ("off-CPU", format_elapsed(off_cpu), "wall - child user - child sys"),
+    ])
+    _benchmark_table(
+        ["signal", "value"],
+        [
+            ["minor / major faults", f"{row.minor_faults:,} / {row.major_faults:,}"],
+            ["voluntary / involuntary switches", f"{row.voluntary_context_switches:,} / {row.involuntary_context_switches:,}"],
+            ["filesystem blocks in / out", f"{row.filesystem_inputs:,} / {row.filesystem_outputs:,}"],
+        ],
+        aligns=["left", "right"],
+    )
+    UI.hint("action resource deltas use RUSAGE_CHILDREN while downstream actions are serialized; they are not inferred from parent wall time")
+
+
+def _print_native_benchmark(profiles: list[tuple[str, BuildProfile]], *, mode: str,
+                            incremental_source: Path,
+                            samples: dict[str, list[float]] | None = None,
+                            incremental_matrix: list[tuple[str, Path, BuildProfile, list[float]]] | None = None,
+                            incremental_calibration: dict[str, float] | None = None) -> None:
+    def ratio(part: float, whole: float) -> float:
+        return (100.0 * part / whole) if whole > 0.0 else 0.0
+
+    def speedup(reference: float, measured: float) -> str:
+        times = UI.glyph("×", "x")
+        return f"{reference / measured:.1f}{times}" if measured > 0.0 else "n/a"
+
+    def rss_value(profile: BuildProfile) -> str:
+        return format_bytes(profile.peak_rss_bytes) if profile.peak_rss_bytes > 0 else "n/a"
+
+    by_name = {name: profile for name, profile in profiles}
+    samples = samples or {}
+    incremental_matrix = incremental_matrix or []
+    incremental_calibration = incremental_calibration or {}
+
+    def stats_for(name: str, profile: BuildProfile) -> SampleStats:
+        return _sample_stats(samples.get(name) or [profile.wall_seconds])
+
+    cold = by_name.get("cold")
+    noop = by_name.get("no-op")
+    incremental = by_name.get("one-TU")
+
+    sets = _source_sets()
+    old_compile_actions = sum(len(sets[name]) for name in ("runtime", "compiler", "embed", "api"))
+    unique_compile_actions = len(set([*sets["compiler"], *sets["api"]])) + len(sets["runtime"]) + len(sets["embed"])
+    avoided = old_compile_actions - unique_compile_actions
+    dedupe_percent = ratio(avoided, old_compile_actions)
+    multiplier = env_int("MAKE_COMPILE_QUEUE_MULTIPLIER", 2, minimum=1)
+    jobs = profiles[0][1].jobs if profiles else 1
+    downstream_actions = 0
+    if cold:
+        downstream_actions = cold.actions_run + cold.actions_cached
+    elif noop:
+        downstream_actions = noop.actions_run + noop.actions_cached
+
+    memory_budget_mb = env_int("MAKE_JOB_MEMORY_MB", 1536, minimum=1)
+
+    UI.section("Build graph")
+    _benchmark_cards([
+        ("compile graph", f"{unique_compile_actions} unique TUs", f"{old_compile_actions} logical consumers"),
+        ("deduplication", f"{dedupe_percent:.1f}% smaller", f"{avoided} actions removed"),
+        ("scheduler", f"{jobs} jobs", f"{jobs * multiplier} queued · {multiplier}x look-ahead"),
+    ])
+    _benchmark_table(
+        ["setting", "value", "role"],
+        [
+            ["mode", mode, "native build profile"],
+            ["downstream", f"{downstream_actions} actions", "archive + link graph"],
+            ["memory guard", f"{format_bytes(memory_budget_mb * 1024 * 1024)}/job", "auto-parallelism budget"],
+            [
+                "incremental probes",
+                f"{len(incremental_matrix) or 1} calibrated TU" + ("s" if len(incremental_matrix) != 1 else ""),
+                f"light / median / heavy from cold compile cost · headline {rel(incremental_source)}",
+            ],
+        ],
+        aligns=["left", "left", "left"],
+    )
+
+    if cold and noop and incremental:
+        noop_graph_reused = noop.cache_hits + noop.actions_cached
+        noop_graph_total = noop.total_units + noop.actions_run + noop.actions_cached
+        inc_graph_reused = incremental.cache_hits + incremental.actions_cached
+        inc_graph_total = incremental.total_units + incremental.actions_run + incremental.actions_cached
+
+        cold_stats = stats_for("cold", cold)
+        noop_stats = stats_for("no-op", noop)
+        incremental_stats = stats_for("one-TU", incremental)
+
+        UI.section("Latency")
+        _benchmark_cards([
+            ("cold build", format_elapsed(cold_stats.median), f"median · {len(cold_stats.samples)} runs · {rss_value(cold)} RSS"),
+            ("warm no-op", format_elapsed(noop_stats.median), f"median · {speedup(cold_stats.median, noop_stats.median)} · {noop_graph_reused}/{noop_graph_total} reused"),
+            (f"edit {UI.glyph('→', '->')} binary", format_elapsed(incremental_stats.median), f"median · {speedup(cold_stats.median, incremental_stats.median)} · {inc_graph_reused}/{inc_graph_total} reused"),
+        ])
+        distribution_rows: list[list[str]] = []
+        for label, stats in (
+            ("cold", cold_stats),
+            ("no-op", noop_stats),
+            ("one-TU edit", incremental_stats),
+        ):
+            distribution_rows.append([
+                label,
+                str(len(stats.samples)),
+                format_elapsed(stats.minimum),
+                format_elapsed(stats.median),
+                format_elapsed(stats.p95),
+                format_elapsed(stats.maximum),
+                format_elapsed(stats.mad),
+                f"{stats.cv_percent:.1f}%",
+            ])
+        _benchmark_table(
+            ["scenario", "n", "best", "median", "p95", "worst", "MAD", "CV"],
+            distribution_rows,
+            aligns=["left", "right", "right", "right", "right", "right", "right", "right"],
+        )
+        UI.hint("headline native latencies are medians; MAD is median absolute deviation and CV exposes run-to-run dispersion")
+        noisy_native = [
+            (label, stats.cv_percent)
+            for label, stats in (("cold", cold_stats), ("no-op", noop_stats), ("one-TU edit", incremental_stats))
+            if len(stats.samples) >= 3 and stats.cv_percent > 5.0
+        ]
+        if noisy_native:
+            UI.row(
+                "stability", UI.paint(UI.theme.warning, UI.mark("warn")),
+                " · ".join(f"{label} CV {cv:.1f}%" for label, cv in noisy_native)
+                + " · host noise is large enough that small deltas need more samples or a quieter run",
+            )
+        _benchmark_table(
+            ["scenario", "graph reuse", "peak RSS", "processes"],
+            [
+                ["cold", "fresh graph", rss_value(cold), str(cold.peak_processes or "-")],
+                ["no-op", f"{noop_graph_reused}/{noop_graph_total}", rss_value(noop), str(noop.peak_processes or "-")],
+                ["one-TU edit", f"{inc_graph_reused}/{inc_graph_total}", rss_value(incremental), str(incremental.peak_processes or "-")],
+            ],
+            aligns=["left", "right", "right", "right"],
+        )
+
+        effective_workers = (
+            cold.compiler_seconds / cold.compile_wall_seconds
+            if cold.compile_wall_seconds > 0.0 else 0.0
+        )
+        occupancy = ratio(effective_workers, jobs)
+        throughput = (
+            cold.compiled_units / cold.compile_wall_seconds
+            if cold.compile_wall_seconds > 0.0 else 0.0
+        )
+        cold_engine_checks = cold.engine_setup_seconds + cold.compile_planning_seconds + cold.action_planning_seconds
+        cold_unattributed = max(
+            0.0,
+            cold.wall_seconds - cold.compile_wall_seconds - cold.action_seconds - cold_engine_checks,
+        )
+
+        UI.section("Cold build")
+        _benchmark_cards([
+            ("aggregate compile", format_elapsed(cold.compiler_seconds), "summed per-TU compile-action wall"),
+            ("parallelism", f"{effective_workers:.2f}/{jobs} workers", f"{occupancy:.1f}% effective occupancy"),
+            ("peak RSS", rss_value(cold), f"{cold.peak_processes or 0} simultaneous process-tree peak"),
+        ])
+        cold_rows = [
+            ["compile phase", format_elapsed(cold.compile_wall_seconds), f"{ratio(cold.compile_wall_seconds, cold.wall_seconds):.1f}%", f"{throughput:.1f} TU/s", _pressure_bar(ratio(cold.compile_wall_seconds, cold.wall_seconds), width=16)],
+            ["archive + link", format_elapsed(cold.action_seconds), f"{ratio(cold.action_seconds, cold.wall_seconds):.1f}%", f"{cold.actions_run} actions", _pressure_bar(ratio(cold.action_seconds, cold.wall_seconds), width=16)],
+            ["engine checks", format_elapsed(cold_engine_checks), f"{ratio(cold_engine_checks, cold.wall_seconds):.1f}%", "discovery + signatures + freshness", _pressure_bar(ratio(cold_engine_checks, cold.wall_seconds), width=16)],
+            ["unattributed", format_elapsed(cold_unattributed), f"{ratio(cold_unattributed, cold.wall_seconds):.1f}%", "residual engine / filesystem", _pressure_bar(ratio(cold_unattributed, cold.wall_seconds), width=16)],
+        ]
+        _benchmark_table(["stage", "wall", "share", "throughput / work", "pressure"], cold_rows,
+                         aligns=["left", "right", "right", "left", "left"])
+        UI.hint("aggregate compile is the sum of per-TU compile-action elapsed times; it is not CPU time and may exceed build wall under parallelism")
+        _print_compile_scheduler(cold)
+
+        noop_engine_checks = noop.engine_setup_seconds + noop.compile_planning_seconds + noop.action_planning_seconds
+        noop_unattributed = max(0.0, noop.wall_seconds - noop_engine_checks)
+        UI.section("No-op engine floor")
+        no_op_rows = [
+            ["setup / discovery", format_elapsed(noop.engine_setup_seconds), f"{ratio(noop.engine_setup_seconds, noop.wall_seconds):.1f}%"],
+            ["TU freshness", format_elapsed(noop.compile_planning_seconds), f"{ratio(noop.compile_planning_seconds, noop.wall_seconds):.1f}%"],
+            ["downstream freshness", format_elapsed(noop.action_planning_seconds), f"{ratio(noop.action_planning_seconds, noop.wall_seconds):.1f}%"],
+            ["unattributed", format_elapsed(noop_unattributed), f"{ratio(noop_unattributed, noop.wall_seconds):.1f}%"],
+        ]
+        _benchmark_table(["engine work", "wall", "no-op share"], no_op_rows,
+                         aligns=["left", "right", "right"])
+        UI.hint("no-op engine timings are direct instrumentation; unattributed is a residual, not a named subsystem")
+        _benchmark_subhead("TU freshness anatomy", f"{noop.compile_freshness.checks} checks · {noop.compile_freshness.dependencies:,} dependency entries")
+        _benchmark_table(
+            ["operation", "wall", "TU-freshness share"],
+            _freshness_rows(noop.compile_freshness, noop.compile_planning_seconds, compile_side=True),
+            aligns=["left", "right", "right"],
+        )
+        if noop.compile_freshness.misses:
+            UI.hint("unexpected no-op misses · " + " · ".join(f"{name} {count}" for name, count in sorted(noop.compile_freshness.misses.items())))
+        _benchmark_subhead("Downstream freshness anatomy", f"{noop.action_freshness.checks} checks · {noop.action_freshness.dependencies:,} input entries")
+        _benchmark_table(
+            ["operation", "wall", "downstream share"],
+            _freshness_rows(noop.action_freshness, noop.action_planning_seconds, compile_side=False),
+            aligns=["left", "right", "right"],
+        )
+
+        inc_compile = incremental.compile_wall_seconds
+        inc_actions = incremental.action_seconds
+        inc_engine_checks = (
+            incremental.engine_setup_seconds
+            + incremental.compile_planning_seconds
+            + incremental.action_planning_seconds
+        )
+        inc_unattributed = max(0.0, incremental.wall_seconds - inc_compile - inc_actions - inc_engine_checks)
+        largest_action = max(incremental.action_records, key=lambda item: item[1], default=("none", 0.0))
+        invalidation = ratio(incremental.compiled_units, incremental.total_units)
+        graph_reuse = ratio(inc_graph_reused, inc_graph_total)
+
+        if incremental_matrix:
+            UI.section("Incremental calibration")
+            matrix_rows: list[list[str]] = []
+            for probe_label, probe_source, probe_profile, probe_samples in incremental_matrix:
+                probe_stats = _sample_stats(probe_samples)
+                matrix_rows.append([
+                    probe_label,
+                    rel(probe_source),
+                    format_elapsed(incremental_calibration.get(rel(probe_source), 0.0)),
+                    format_elapsed(probe_profile.compile_wall_seconds),
+                    format_elapsed(probe_profile.action_seconds),
+                    format_elapsed(probe_stats.median),
+                    format_elapsed(probe_stats.mad),
+                ])
+            _benchmark_table(
+                ["probe", "translation unit", "cold TU median", "recompile", "downstream", "edit median", "MAD"],
+                matrix_rows,
+                aligns=["left", "left", "right", "right", "right", "right", "right"],
+            )
+            UI.hint("incremental probes are calibrated from measured cold compile cost, not source-file size; the median-TU probe drives the headline edit latency")
+
+        UI.section("Incremental path")
+        _benchmark_cards([
+            ("TU scope", f"{incremental.compiled_units}/{incremental.total_units} rebuilt", f"{invalidation:.1f}% invalidated"),
+            ("graph reuse", f"{graph_reuse:.1f}% retained", f"{inc_graph_reused}/{inc_graph_total} actions"),
+            ("no-op floor", format_elapsed(noop_stats.median), f"median · {noop_graph_reused}/{noop_graph_total} actions reused"),
+        ])
+        incremental_rows = [
+            ["recompile", format_elapsed(inc_compile), f"{ratio(inc_compile, incremental.wall_seconds):.1f}%", _pressure_bar(ratio(inc_compile, incremental.wall_seconds), width=16)],
+            ["downstream actions", format_elapsed(inc_actions), f"{ratio(inc_actions, incremental.wall_seconds):.1f}%", _pressure_bar(ratio(inc_actions, incremental.wall_seconds), width=16)],
+            ["engine checks", format_elapsed(inc_engine_checks), f"{ratio(inc_engine_checks, incremental.wall_seconds):.1f}%", _pressure_bar(ratio(inc_engine_checks, incremental.wall_seconds), width=16)],
+            ["unattributed", format_elapsed(inc_unattributed), f"{ratio(inc_unattributed, incremental.wall_seconds):.1f}%", _pressure_bar(ratio(inc_unattributed, incremental.wall_seconds), width=16)],
+        ]
+        _benchmark_table(["stage", "wall", "edit share", "pressure"], incremental_rows,
+                         aligns=["left", "right", "right", "left"])
+        UI.hint(
+            f"largest downstream action · {largest_action[0]} {format_elapsed(largest_action[1])} · "
+            f"edit path peak RSS {rss_value(incremental)} · {incremental.peak_processes or 0} process-tree peak"
+        )
+        if largest_action[0] != "none":
+            _print_action_resource_detail(incremental, largest_action[0])
+
+        if cold.compile_records:
+            UI.section("Native compile hotspots")
+            hottest_compile = max((seconds for _source, seconds in cold.compile_records), default=0.0)
+            hotspot_rows = []
+            for source, seconds in sorted(cold.compile_records, key=lambda item: item[1], reverse=True)[:6]:
+                share = ratio(seconds, cold.compiler_seconds)
+                relative = ratio(seconds, hottest_compile)
+                hotspot_rows.append([
+                    source,
+                    format_elapsed(seconds),
+                    f"{share:.1f}%",
+                    _pressure_bar(relative, width=14),
+                ])
+            _benchmark_table(["translation unit", "compile", "aggregate share", "relative"], hotspot_rows,
+                             aligns=["left", "right", "right", "left"])
+
+        UI.section("Observed limits")
+        if largest_action[1] > inc_compile:
+            UI.row(
+                "edit latency", UI.paint(UI.theme.warning, UI.mark("warn")),
+                f"{largest_action[0]} dominates · {format_elapsed(largest_action[1])} of "
+                f"{format_elapsed(incremental.wall_seconds)} ({ratio(largest_action[1], incremental.wall_seconds):.1f}%)",
+            )
+        else:
+            UI.row(
+                "edit latency", UI.paint(UI.theme.success, UI.mark("ok")),
+                f"recompile dominates · {format_elapsed(inc_compile)}",
+            )
+        if cold.compile_records:
+            critical_source, critical_seconds = max(cold.compile_records, key=lambda item: item[1])
+            UI.row(
+                "cold tail", UI.paint(UI.theme.accent, UI.mark("note")),
+                f"{critical_source} · {format_elapsed(critical_seconds)} · "
+                f"{ratio(critical_seconds, cold.compile_wall_seconds):.1f}% of compile-phase wall",
+            )
+        UI.row(
+            "cache", UI.paint(UI.theme.success, UI.mark("ok")),
+            f"no-op reuses {noop_graph_reused}/{noop_graph_total} graph actions",
+        )
+        UI.row(
+            "scope", UI.paint(UI.theme.success, UI.mark("ok")),
+            f"median-TU probe invalidates {incremental.compiled_units}/{incremental.total_units} translation units",
+        )
+
+        UI.hint(
+            f"native build path · median cold {format_elapsed(cold_stats.median)} · "
+            f"no-op {format_elapsed(noop_stats.median)} · "
+            f"edit{UI.glyph('→', '->')}binary {format_elapsed(incremental_stats.median)}"
+        )
+        return
+
+    # Defensive fallback for callers that provide only a subset of scenarios.
+    UI.section("Latency")
+    _benchmark_table(
+        ["scenario", "wall", "rebuilt", "TU cache"],
+        [
+            [name, format_elapsed(profile.wall_seconds), f"{profile.compiled_units}/{profile.total_units}", f"{profile.hit_rate:.1f}%"]
+            for name, profile in profiles
+        ],
+        aligns=["left", "right", "right", "right"],
+    )
+
+
+def _baseline_sample_median(report: dict[str, object], key: str) -> tuple[float | None, SampleStats | None]:
+    native = report.get("native_samples")
+    if not isinstance(native, dict):
+        return None, None
+    values = native.get(key)
+    if not isinstance(values, list):
+        return None, None
+    samples = [float(value) for value in values if isinstance(value, (int, float))]
+    if not samples:
+        return None, None
+    stats = _sample_stats(samples)
+    return stats.median, stats
+
+
+def _baseline_compiler_stats(report: dict[str, object]) -> tuple[float | None, SampleStats | None]:
+    compiler = report.get("compiler")
+    if not isinstance(compiler, dict):
+        return None, None
+    values = compiler.get("wall_samples")
+    if isinstance(values, list):
+        samples = [float(value) for value in values if isinstance(value, (int, float))]
+        if samples:
+            stats = _sample_stats(samples)
+            return stats.median, stats
+    wall = compiler.get("wall_seconds")
+    if isinstance(wall, (int, float)):
+        return float(wall), _sample_stats([float(wall)])
+    return None, None
+
+
+def _baseline_action_seconds(report: dict[str, object], profile_name: str, action_name: str) -> float | None:
+    profiles = report.get("profiles")
+    if not isinstance(profiles, list):
+        return None
+    for profile in profiles:
+        if not isinstance(profile, dict) or profile.get("name") != profile_name:
+            continue
+        actions = profile.get("actions")
+        if not isinstance(actions, list):
+            return None
+        for action in actions:
+            if isinstance(action, dict) and action.get("name") == action_name and isinstance(action.get("seconds"), (int, float)):
+                return float(action["seconds"])
+    return None
+
+
+def _baseline_phase_seconds(report: dict[str, object]) -> dict[str, float]:
+    compiler = report.get("compiler")
+    if not isinstance(compiler, dict):
+        return {}
+    source = report.get("provenance")
+    workload = None
+    if isinstance(source, dict):
+        source_block = source.get("source")
+        if isinstance(source_block, dict):
+            workload = source_block.get("workload")
+    if workload is None:
+        workload = compiler.get("workload")
+    timings = compiler.get("timings")
+    totals: dict[str, float] = {}
+    if not isinstance(timings, list):
+        return totals
+    for row in timings:
+        if not isinstance(row, dict):
+            continue
+        module = row.get("module")
+        phase = row.get("phase")
+        elapsed = row.get("elapsed_ns")
+        if not isinstance(phase, str) or not isinstance(elapsed, (int, float)):
+            continue
+        if isinstance(workload, str) and isinstance(module, str):
+            try:
+                if Path(module).name != Path(workload).name and module != workload:
+                    continue
+            except Exception:
+                pass
+        totals[phase] = totals.get(phase, 0.0) + float(elapsed) / 1_000_000_000.0
+    return totals
+
+
+def _print_benchmark_comparison(
+    baseline_path: Path, baseline: dict[str, object], *,
+    cold_stats: SampleStats, noop_stats: SampleStats, edit_stats: SampleStats,
+    compiler_profile: CompilerRuntimeProfile, incremental: BuildProfile,
+) -> None:
+    UI.section("Baseline comparison")
+    rows: list[list[str]] = []
+
+    def add_metric(label: str, baseline_value: float | None, current_value: float,
+                   baseline_stats: SampleStats | None = None, current_stats: SampleStats | None = None) -> None:
+        if baseline_value is None or baseline_value <= 0.0:
+            return
+        delta = current_value - baseline_value
+        percent = 100.0 * delta / baseline_value
+        noise_floor = 0.0
+        if baseline_stats is not None and current_stats is not None:
+            base_noise = 100.0 * baseline_stats.mad / baseline_value if baseline_value else 0.0
+            cur_noise = 100.0 * current_stats.mad / current_value if current_value else 0.0
+            noise_floor = max(2.0, 2.0 * max(base_noise, cur_noise))
+        signal = "outside noise guard" if noise_floor and abs(percent) > noise_floor else ("within noise guard" if noise_floor else "descriptive only")
+        rows.append([
+            label, _format_profile_duration(baseline_value), _format_profile_duration(current_value),
+            f"{percent:+.1f}%", _format_profile_duration(abs(delta)),
+            f"{signal}" + (f" · ±{noise_floor:.1f}%" if noise_floor else ""),
+        ])
+
+    base_cold, base_cold_stats = _baseline_sample_median(baseline, "cold")
+    base_noop, base_noop_stats = _baseline_sample_median(baseline, "no-op")
+    base_edit, base_edit_stats = _baseline_sample_median(baseline, "one-TU")
+    base_compiler, base_compiler_stats = _baseline_compiler_stats(baseline)
+    current_compiler_stats = _sample_stats(compiler_profile.wall_samples or [compiler_profile.wall_seconds])
+    add_metric("native cold", base_cold, cold_stats.median, base_cold_stats, cold_stats)
+    add_metric("native no-op", base_noop, noop_stats.median, base_noop_stats, noop_stats)
+    add_metric("median-TU edit", base_edit, edit_stats.median, base_edit_stats, edit_stats)
+    add_metric("compiler wall", base_compiler, current_compiler_stats.median, base_compiler_stats, current_compiler_stats)
+
+    current_link = max((seconds for name, seconds in incremental.action_records if name == "link compiler"), default=0.0)
+    base_link = _baseline_action_seconds(baseline, "one-TU", "link compiler")
+    if current_link > 0.0:
+        add_metric("link compiler", base_link, current_link)
+
+    current_phases = dict(_target_phase_rows(compiler_profile))
+    baseline_phases = _baseline_phase_seconds(baseline)
+    for phase, seconds in sorted(current_phases.items(), key=lambda item: item[1], reverse=True)[:4]:
+        add_metric(f"phase · {phase}", baseline_phases.get(phase), seconds)
+
+    if rows:
+        _benchmark_table(["metric", "baseline", "current", "delta", "absolute", "interpretation"], rows,
+                         aligns=["left", "right", "right", "right", "right", "left"])
+        UI.hint("noise guard uses twice the larger median-absolute-deviation percentage, with a 2% minimum; it is a practical repeatability guard, not a statistical significance test")
+        UI.hint(f"baseline · {rel(baseline_path) if baseline_path.is_relative_to(ROOT) else baseline_path}")
+    else:
+        UI.row("baseline", _availability_mark(False), "no comparable metrics were found in the supplied benchmark JSON")
+
+
+def command_benchmark(args: list[str], ctx: AppContext) -> int:
+    """Dispatch the two distinct compiler-performance benchmark families.
+
+    ``benchmark compiler`` profiles MonadC's native C build.  ``benchmark
+    language`` measures the Monad compiler compiling Monad programs.  Keep
+    the no-target form native for compatibility with existing automation;
+    ``--all`` is intentionally an option of the umbrella command and runs
+    both families with their own defaults.
+    """
+    if args and args[0] in {"all", "--all"}:
+        target, forwarded = args[0], args[1:]
+    elif args and not args[0].startswith("-"):
+        target, forwarded = args[0], args[1:]
+    else:
+        target, forwarded = "compiler", args
+    if target == "compiler" and "--all" in forwarded:
+        target = "all"
+        forwarded = [arg for arg in forwarded if arg != "--all"]
+
+    if target in {"all", "--all"}:
+        if target == "all":
+            forwarded = args[1:]
+        if forwarded:
+            die("benchmark --all does not accept family-specific options; "
+                "run benchmark compiler or benchmark language separately")
+        native_status = command_benchmark_compiler([], ctx)
+        if native_status != 0:
+            return native_status
+        return command_bench([], ctx)
+
+    if target == "language":
+        return command_bench(forwarded, ctx)
+    if target == "compiler":
+        return command_benchmark_compiler(forwarded, ctx)
+    die(f"benchmark: unknown family '{target}'",
+        hint="choose 'compiler', 'language', or '--all'")
+
+
+@dataclass(frozen=True)
+class CompilerBenchmarkOptions:
+    mode: str
+    json_path: Path | None
+    compare_path: Path | None
+    workload: Path
+    collect_functions: bool
+    collect_system: bool
+    repeat: int
+    warmup: int
+    native_repeat: int
+
+
+def _parse_benchmark_count(value: str, option: str, *, allow_zero: bool = False) -> int:
+    try:
+        count = int(value)
+    except ValueError:
+        count = -1
+    minimum = 0 if allow_zero else 1
+    if count < minimum:
+        qualifier = "non-negative" if allow_zero else "positive"
+        die(f"benchmark: {option} requires a {qualifier} integer")
+    return count
+
+
+def _default_benchmark_workload() -> Path:
+    """Default compiler-profiling workload: the Core Data.List probe.
+
+    Resolved through the suite tree so regrouping tests cannot silently break
+    the default (see find_test_source).
+    """
+    found = find_test_source("core_data_list_algorithms.mon")
+    if found is None:
+        die("benchmark: default workload core_data_list_algorithms.mon is missing from tests/")
+    return found
+
+
+def _parse_benchmark_compiler_options(args: list[str]) -> CompilerBenchmarkOptions:
+    mode = "debug"
+    json_path: Path | None = None
+    compare_path: Path | None = None
+    workload = _default_benchmark_workload()
+    collect_functions = True
+    collect_system = True
+    repeat = 5
+    warmup = 1
+    native_repeat = 3
+
+    value_options = {
+        "--mode": "debug, release, or perf",
+        "--workload": "a .mon source path",
+        "--repeat": "a positive integer",
+        "--warmup": "a non-negative integer",
+        "--native-repeat": "a positive integer",
+        "--json": "a path",
+        "--compare": "a benchmark JSON path",
+    }
+    boolean_options = {
+        "--no-functions": ("functions", False),
+        "--functions": ("functions", True),
+        "--no-system": ("system", False),
+        "--system": ("system", True),
+    }
+
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in boolean_options:
+            target, value = boolean_options[arg]
+            if target == "functions":
+                collect_functions = value
+            else:
+                collect_system = value
+            index += 1
+            continue
+
+        name, separator, inline_value = arg.partition("=")
+        if name not in value_options:
+            die(f"benchmark: unknown option '{arg}'")
+        if separator:
+            value = inline_value
+            index += 1
+        else:
+            if index + 1 >= len(args):
+                die(f"benchmark: {name} requires {value_options[name]}")
+            value = args[index + 1]
+            index += 2
+
+        if name == "--mode":
+            mode = value
+        elif name == "--workload":
+            workload = Path(value).expanduser()
+        elif name == "--repeat":
+            repeat = _parse_benchmark_count(value, name)
+        elif name == "--warmup":
+            warmup = _parse_benchmark_count(value, name, allow_zero=True)
+        elif name == "--native-repeat":
+            native_repeat = _parse_benchmark_count(value, name)
+        elif name == "--json":
+            json_path = Path(value).expanduser()
+        elif name == "--compare":
+            compare_path = Path(value).expanduser()
+
+    if mode not in {"debug", "release", "perf"}:
+        die(f"benchmark: unsupported mode '{mode}'")
+    workload = workload if workload.is_absolute() else ROOT / workload
+    if not workload.is_file():
+        die(f"benchmark: workload does not exist: {rel(workload)}")
+    return CompilerBenchmarkOptions(
+        mode=mode,
+        json_path=json_path,
+        compare_path=compare_path,
+        workload=workload,
+        collect_functions=collect_functions,
+        collect_system=collect_system,
+        repeat=repeat,
+        warmup=warmup,
+        native_repeat=native_repeat,
+    )
+
+
+def _profile_native_build(mode: str, jobs: int) -> BuildProfile:
+    profile = BuildProfile(mode, jobs)
+    with _ProcessTreeSampler() as memory:
+        build_project(mode, jobs=jobs, profile=profile)
+    profile.peak_rss_bytes = memory.peak_rss_bytes
+    profile.peak_processes = memory.peak_processes
+    return profile
+
+
+def _profile_native_runs(mode: str, jobs: int, count: int,
+                         *, before_each: Callable[[], None] | None = None) -> list[BuildProfile]:
+    runs: list[BuildProfile] = []
+    for _index in range(count):
+        if before_each is not None:
+            before_each()
+        runs.append(_profile_native_build(mode, jobs))
+    return runs
+
+
+def _representative_build_profile(runs: list[BuildProfile]) -> BuildProfile:
+    stats = _sample_stats([run.wall_seconds for run in runs])
+    return min(runs, key=lambda run: abs(run.wall_seconds - stats.median))
+
+
+def _rank_incremental_candidates(cold_runs: list[BuildProfile],
+                                 candidates: list[Path]) -> list[tuple[Path, float]]:
+    compile_samples: dict[str, list[float]] = {}
+    for profile in cold_runs:
+        for source, seconds in profile.compile_records:
+            compile_samples.setdefault(source, []).append(seconds)
+
+    ranked = [
+        (path, _sample_stats(compile_samples[rel(path)]).median)
+        for path in candidates
+        if compile_samples.get(rel(path))
+    ]
+    if not ranked:
+        ranked = [(path, float(path.stat().st_size)) for path in candidates]
+    ranked.sort(key=lambda item: (item[1], rel(item[0])))
+    return ranked
+
+
+def _calibrated_incremental_probes(ranked: list[tuple[Path, float]]) -> list[tuple[str, Path]]:
+    candidates = (
+        ("light", ranked[0][0]),
+        ("median", ranked[len(ranked) // 2][0]),
+        ("heavy", ranked[-1][0]),
+    )
+    probes: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    for label, path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        probes.append((label, path))
+    return probes
+
+
+def _invalidate_compile_output(source: Path, mode: str) -> None:
+    output = _object_path(source, "compiler", mode)
+    output.unlink(missing_ok=True)
+    _depfile_path(output).unlink(missing_ok=True)
+    _signature_path(output).unlink(missing_ok=True)
+
+
+def _profile_incremental_probes(probes: list[tuple[str, Path]], *, mode: str,
+                                jobs: int, repeat: int) -> list[tuple[str, Path, BuildProfile, list[float]]]:
+    matrix: list[tuple[str, Path, BuildProfile, list[float]]] = []
+    for label, source in probes:
+        UI.step(f"profiling {label} one-TU edit · {rel(source)} · {repeat} samples")
+        runs = _profile_native_runs(
+            mode, jobs, repeat,
+            before_each=lambda source=source: _invalidate_compile_output(source, mode),
+        )
+        samples = [run.wall_seconds for run in runs]
+        matrix.append((label, source, _representative_build_profile(runs), samples))
+    return matrix
+
+
+def _compiler_benchmark_report(
+    *, options: CompilerBenchmarkOptions, provenance: dict[str, object],
+    profiles: list[tuple[str, BuildProfile]], native_samples: dict[str, list[float]],
+    incremental_matrix: list[tuple[str, Path, BuildProfile, list[float]]],
+    incremental_calibration: dict[str, float], compiler_profile: CompilerRuntimeProfile,
+    jobs: int,
+) -> dict[str, object]:
+    return {
+        "version": 5,
+        "created_utc": utc_timestamp(),
+        "host": provenance["host"],
+        "provenance": provenance,
+        "mode": options.mode,
+        "engine": {
+            "jobs": profiles[0][1].jobs if profiles else jobs,
+            "queue_multiplier": env_int("MAKE_COMPILE_QUEUE_MULTIPLIER", 2, minimum=1),
+            "job_memory_mb": env_int("MAKE_JOB_MEMORY_MB", 1536, minimum=1),
+        },
+        "profiles": [_profile_payload(name, profile) for name, profile in profiles],
+        "native_samples": native_samples,
+        "incremental_matrix": [
+            {
+                "class": label,
+                "source": rel(source),
+                "cold_compile_median_seconds": incremental_calibration.get(rel(source)),
+                "samples": values,
+                "profile": _profile_payload(f"edit-{label}", profile),
+            }
+            for label, source, profile, values in incremental_matrix
+        ],
+        "compiler": _compiler_profile_payload(compiler_profile),
+    }
+
+
+def command_benchmark_compiler(args: list[str], ctx: AppContext) -> int:
+    """Profile the native build engine and the freshly built Monad compiler."""
+    options = _parse_benchmark_compiler_options(args)
+    sets = _source_sets()
+    incremental_candidates = [p for p in sets["compiler"] if p.name != "main.c"] or sets["compiler"]
+
+    UI.step(f"profiling cold native build · {options.native_repeat} samples")
+    cold_runs = _profile_native_runs(
+        options.mode, ctx.jobs, options.native_repeat,
+        before_each=lambda: _remove_native_build_outputs(options.mode),
+    )
+    cold = _representative_build_profile(cold_runs)
+
+    ranked_incremental = _rank_incremental_candidates(cold_runs, incremental_candidates)
+    incremental_calibration = {rel(path): seconds for path, seconds in ranked_incremental}
+    probes = _calibrated_incremental_probes(ranked_incremental)
+
+    UI.step(f"profiling warm no-op reuse · {options.native_repeat} samples")
+    noop_runs = _profile_native_runs(options.mode, ctx.jobs, options.native_repeat)
+    noop = _representative_build_profile(noop_runs)
+
+    incremental_matrix = _profile_incremental_probes(
+        probes, mode=options.mode, jobs=ctx.jobs, repeat=options.native_repeat
+    )
+    median_probe = next(
+        (item for item in incremental_matrix if item[0] == "median"),
+        incremental_matrix[len(incremental_matrix) // 2],
+    )
+    _median_label, incremental_source, incremental, incremental_sample_values = median_probe
+
+    profiles = [("cold", cold), ("no-op", noop), ("one-TU", incremental)]
+    native_samples = {
+        "cold": [run.wall_seconds for run in cold_runs],
+        "no-op": [run.wall_seconds for run in noop_runs],
+        "one-TU": incremental_sample_values,
+    }
+
+    UI.step(
+        f"profiling compiler workload · {rel(options.workload)} · "
+        f"{options.repeat} pristine samples"
+    )
+    compiler_profile = _run_compiler_runtime_profile(
+        options.workload,
+        mode=options.mode,
+        collect_functions=options.collect_functions,
+        collect_system=options.collect_system,
+        repeat=options.repeat,
+        warmup=options.warmup,
+    )
+
+    provenance = _benchmark_provenance(options.mode, cold.jobs, options.workload)
+    _print_benchmark_context(provenance)
+    _print_native_benchmark(
+        profiles,
+        mode=options.mode,
+        incremental_source=incremental_source,
+        samples=native_samples,
+        incremental_matrix=incremental_matrix,
+        incremental_calibration=incremental_calibration,
+    )
+    _print_compiler_runtime_profile(compiler_profile)
+
+    cold_stats = _sample_stats(native_samples["cold"])
+    noop_stats = _sample_stats(native_samples["no-op"])
+    edit_stats = _sample_stats(native_samples["one-TU"])
+    if options.compare_path:
+        compare_path = options.compare_path if options.compare_path.is_absolute() else ROOT / options.compare_path
+        baseline = _read_json_object(compare_path, subject="benchmark comparison baseline")
+        _print_benchmark_comparison(
+            compare_path, baseline,
+            cold_stats=cold_stats, noop_stats=noop_stats, edit_stats=edit_stats,
+            compiler_profile=compiler_profile, incremental=incremental,
+        )
+
+    if options.json_path:
+        report = _compiler_benchmark_report(
+            options=options,
+            provenance=provenance,
+            profiles=profiles,
+            native_samples=native_samples,
+            incremental_matrix=incremental_matrix,
+            incremental_calibration=incremental_calibration,
+            compiler_profile=compiler_profile,
+            jobs=ctx.jobs,
+        )
+        json_path = options.json_path if options.json_path.is_absolute() else ROOT / options.json_path
+        _write_json(json_path, report)
+        UI.hint(f"machine profile exported · {rel(json_path)}")
+
+    UI.ok(
+        f"performance profile · median native cold {format_elapsed(cold_stats.median)} · "
+        f"no-op {format_elapsed(noop_stats.median)} · "
+        f"median-TU edit{UI.glyph('→', '->')}binary {format_elapsed(edit_stats.median)} · "
+        f"compiler {_format_profile_duration(compiler_profile.wall_seconds)}"
+    )
+    return 0
 def command_all(args: list[str], ctx: AppContext) -> int:
     started = time.perf_counter()
     if args:
@@ -3050,6 +9961,21 @@ def install_needs_elevation(paths: InstallPaths) -> bool:
                    (paths.bindir, paths.libdir, paths.incdir, paths.core_dir))
 
 
+def atomic_install_file(source: Path, destination: Path) -> None:
+    """Publish one installed file without truncating a running executable."""
+    temporary = destination.with_name(
+        f".{destination.name}.install-{os.getpid()}-{threading.get_ident()}.tmp"
+    )
+    try:
+        if temporary.exists() or temporary.is_symlink():
+            temporary.unlink()
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        if temporary.exists() or temporary.is_symlink():
+            temporary.unlink()
+
+
 def sudo_install_command(sudo: str = "sudo", paths: InstallPaths | None = None) -> list[str]:
     """Build the internal, non-recursing privileged installer invocation."""
     command = [sudo, sys.executable, "-B", str(ROOT / "make"), "install", "--_privileged"]
@@ -3068,13 +9994,9 @@ def sudo_install_command(sudo: str = "sudo", paths: InstallPaths | None = None) 
 def _install_artifacts(target: Path, paths: InstallPaths, started: float) -> int:
     for directory in (paths.bindir, paths.libdir, paths.incdir):
         directory.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target, paths.bindir / target.name)
+    atomic_install_file(target, paths.bindir / target.name)
     chmod_executable(paths.bindir / target.name)
-    libraries = [
-        "libmonad.a", "libmonad-embed.a", "libmonad-embed.so",
-        "libmonad-compiler.a", "libmonad-compiler.so",
-    ]
-    for name in libraries:
+    for name in native_library_names():
         source = BUILD_ROOT / "lib" / name
         if source.exists():
             shutil.copy2(source, paths.libdir / name)
@@ -3099,7 +10021,32 @@ def _install_artifacts(target: Path, paths: InstallPaths, started: float) -> int
     return 0
 
 
+INSTALL_VARIABLES = ("PREFIX", "BINDIR", "LIBDIR", "INCDIR", "COREDIR")
+
+
+def _apply_install_variables(args: list[str], command: str) -> list[str]:
+    """Accept the historical GNU-make KEY=VALUE override spelling.
+
+    The embedding contract suites invoke ``make install PREFIX=...``; the
+    canonical spelling remains ``PREFIX=... ./make install``.
+    """
+    rest: list[str] = []
+    for arg in args:
+        if arg.startswith("--_"):
+            rest.append(arg)
+            continue
+        if "=" in arg:
+            key, value = arg.split("=", 1)
+            if key not in INSTALL_VARIABLES:
+                die(f"{command}: unknown install variable {key!r}")
+            os.environ[key] = value
+            continue
+        rest.append(arg)
+    return rest
+
+
 def command_install(args: list[str], ctx: AppContext) -> int:
+    args = _apply_install_variables(args, "install")
     privileged = bool(args and args[0] == "--_privileged")
     local = args == ["local"]
     if privileged:
@@ -3129,20 +10076,21 @@ def command_install(args: list[str], ctx: AppContext) -> int:
         UI.step("install: requesting administrator access through sudo")
         result = subprocess.run(sudo_install_command(sudo, paths), cwd=ROOT, env=os.environ.copy(), check=False)
         if result.returncode:
-            UI.fail(f"sudo install exited with status {result.returncode}")
+            UI.error(f"sudo install exited with status {result.returncode}")
         return result.returncode
     return _install_artifacts(target, paths, started)
 
 
 def command_uninstall(args: list[str], _ctx: AppContext) -> int:
+    args = _apply_install_variables(args, "uninstall")
     local = args == ["local"]
     if args and not local:
         die("uninstall: use './make uninstall local' for the checkout-local tree, or environment variables PREFIX, BINDIR, LIBDIR, INCDIR, and COREDIR")
     paths = install_paths("local" if local else "system")
-    for path in [paths.bindir / "monad", *[paths.libdir / name for name in (
-        "libmonad.a", "libmonad-embed.a", "libmonad-embed.so",
-        "libmonad-compiler.a", "libmonad-compiler.so",
-    )]]:
+    for path in [
+        paths.bindir / executable_name("monad"),
+        *(paths.libdir / name for name in native_library_names()),
+    ]:
         path.unlink(missing_ok=True)
     for directory in (paths.incdir, paths.core_dir):
         if directory.exists():
@@ -3205,6 +10153,55 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Build an optimized profiling binary and libraries.", command_build_mode("perf"),
     ),
     CommandSpec(
+        "benchmark", "Build", "./make [--jobs N] benchmark [compiler|language|--all] [options]",
+        "Profile native compiler builds, Monad language compilation, or both.",
+        command_benchmark,
+        (
+            ("compiler", "Profile the MonadC native C/compiler project build (default)."),
+            ("language", "Benchmark Monad source compilation through the compiler frontend."),
+            ("--all", "Run both compiler and language benchmark families."),
+            ("--mode debug|release|perf", "Build mode to profile; default: debug."),
+            ("--workload FILE", "Monad source used for compiler phase/function profiling."),
+            ("--repeat N", "Pristine compiler latency samples; default: 5, headline is the median."),
+            ("--warmup N", "Discarded logical-cold compiler warmups; default: 1."),
+            ("--native-repeat N", "Samples for cold/no-op/calibrated incremental native paths; default: 3."),
+            ("--no-functions", "Skip perf-record/gprofng function sampling; pristine wall and system diagnostics remain."),
+            ("--no-system", "Skip resource accounting, strace, perf-stat PMU probes, disassembly, and symbol-alignment diagnostics."),
+            ("--json PATH", "Optional machine-readable export for tooling/CI; never required for the CLI report."),
+            ("--compare PATH", "Compare medians and major phases/actions with a prior benchmark JSON using a MAD-based noise guard."),
+            ("--matrix", "Run LLVM, LLVM -O2, bytecode, direct-x86, and REPL rows in parallel."),
+            ("--matrix-source PATH", "Use a specific source workload for the backend matrix."),
+            ("--matrix-expected TEXT", "Expected stdout for the matrix workload; default: Core Data.List probe."),
+            ("--matrix-repeat N", "Measured iterations per backend matrix row; default: 3."),
+            ("--matrix-warmup N", "Discarded warmup iterations per backend matrix row; default: 1."),
+            ("--matrix-workers N", "Bound the number of parallel backend processes."),
+            ("--matrix-json PATH", "Write the backend matrix and correctness gates as JSON."),
+            ("-j, --jobs N", "Override CPU/RAM-aware parallelism."),
+        ),
+    ),
+    CommandSpec(
+        "bench", "Quality", "./make bench [filters] [options] | ./make bench embedding [cases] [options]",
+        "Run Monad language benchmarks or validated runtime-only embedding comparisons.", command_bench,
+        (
+            ("filter ...", "Select benchmarks by path/tag, for example: compiler cold or workload reader."),
+            ("embedding [CASES]", "Compare Monad, Guile, and Emacs dynamic C boundaries plus the resolved typed native-call path; native-call uses a registered host C function, not a JIT-compiled Monad export."),
+            ("embedding --iterations N --repeat N --warmup N", "Control embedding samples; the comparison checks checksums and writes its provenance JSON report."),
+            ("--list", "List registered benchmarks without executing them."),
+            ("--all", "Run the full benchmark catalogue instead of the default compiler trio."),
+            ("--name REGEX", "Select benchmark names by regular expression; repeatable."),
+            ("--repeat N", "Measured iterations per benchmark (default: 5)."),
+            ("--warmup N", "Discarded warmup iterations per benchmark (default: 1)."),
+            ("--phases", "Collect structured compiler phase timings."),
+            ("--json PATH", "Write the complete machine-readable benchmark report."),
+            ("--save NAME|PATH", "Save the current report as a named or explicit baseline."),
+            ("--compare NAME|PATH", "Compare benchmark medians against a baseline."),
+            ("--fail-over PERCENT", "Fail when a compared median regresses by more than PERCENT."),
+            ("--perf-build", "Benchmark the -O2/-g/-fno-omit-frame-pointer profiling build."),
+            ("--no-build", "Use an existing compiler binary instead of building release first."),
+        ),
+        present=False,
+    ),
+    CommandSpec(
         "compdb", "Build", "./make compdb",
         "Generate compile_commands.json for clangd from the canonical Python build plan.",
         command_compdb, no_args=True,
@@ -3238,6 +10235,31 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec(
+        "libs", "Build", "./make libs",
+        "Build the embedding SDK libraries and stage them at the checkout root.",
+        command_libraries,
+    ),
+    CommandSpec(
+        "libmonad-embed.a", "Build", "./make libmonad-embed.a",
+        "Compatibility library target for the embedding contract suite.",
+        _library_command("libmonad-embed.a"),
+    ),
+    CommandSpec(
+        "libmonad-embed.so", "Build", "./make libmonad-embed.so",
+        "Compatibility library target for the embedding contract suite.",
+        _library_command("libmonad-embed.so"),
+    ),
+    CommandSpec(
+        "libmonad-compiler.a", "Build", "./make libmonad-compiler.a",
+        "Compatibility library target for the embedding contract suite.",
+        _library_command("libmonad-compiler.a"),
+    ),
+    CommandSpec(
+        "libmonad-compiler.so", "Build", "./make libmonad-compiler.so",
+        "Compatibility library target for the embedding contract suite.",
+        _library_command("libmonad-compiler.so"),
+    ),
+    CommandSpec(
         "check", "Quality", "./make check [--quick|--no-build|--no-tests]",
         "Run the fail-closed project quality gate.", command_check,
         (
@@ -3265,6 +10287,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("--validate-context-links", "Validate TEST-CONTEXT references and exit."),
             ("--no-build", "Use an existing compiler instead of building first."),
             ("--jobs N", "Run independent fixtures concurrently with N workers."),
+            ("--timestamps MODE", "Use wall-clock, elapsed, or disabled event timestamps."),
             ("--no-contracts", "Skip host-level Python contract checks after the authored fixtures."),
             ("--profile", "Record compiler and fixture subprocess timings."),
             ("--profile-output PATH", "Write the opt-in timing report to PATH."),
@@ -3282,6 +10305,13 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "test-embedding", "Quality", "./make test-embedding",
         "Run the explicit native embedding contract suite.", command_embedding_tests,
+    ),
+    CommandSpec(
+        "test-embed-runtime", "Quality", "./make test-embed-runtime [--sanitize|--thread-sanitize]",
+        "Run the standalone embedding runtime and surface regressions without LLVM.",
+        command_embedding_runtime_tests,
+        (("--sanitize", "Run with AddressSanitizer and UndefinedBehaviorSanitizer."),
+         ("--thread-sanitize", "Run the registry concurrency regressions with ThreadSanitizer.")),
     ),
     CommandSpec(
         "repl", "Quality", "./make repl",
@@ -3336,12 +10366,51 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Alias for deterministic code-generation fuzz contracts.", command_fuzzing,
     ),
     CommandSpec(
+        "fuzz-synthesis", "Quality", "./make fuzz-synthesis [options]",
+        "Synthesize well-typed programs and verify ITT, dependent, QTT, and runtime invariants.",
+        command_fuzz_synthesis,
+        options=(
+            ("--seed N", "Set the deterministic campaign seed (default: 1)."),
+            ("--cases N", "Synthesize N programs (default: 24)."),
+            ("--depth N", "Set synthesis depth/fuel (default: 4)."),
+            ("--profiles LIST", "Comma-separated judgment, conversion, refinement, qtt profiles."),
+            ("--source MODE", "Show generated source for all, failures, or none (default: all)."),
+            ("--no-source", "Alias for --source none."),
+            ("--keep", "Persist passing reproducers as well as failures."),
+            ("--fail-fast", "Stop after the first failing generated program."),
+            ("--no-shrink", "Disable type-preserving failure shrinking."),
+            ("--max-shrink-steps N", "Bound type-preserving shrink attempts (default: 8)."),
+        ),
+    ),
+    CommandSpec(
         "generate-asm-tests", "Quality", "./make generate-asm-tests",
         "Generate the inline-assembly regression fixtures.", command_generate_asm("generate-asm-tests"),
     ),
     CommandSpec(
         "generate-asm-tests-extra", "Quality", "./make generate-asm-tests-extra",
         "Generate the extended inline-assembly regression fixtures.", command_generate_asm("generate-asm-tests-extra"),
+    ),
+    CommandSpec(
+        "test-mcode-branch-coverage", "Quality", "./make test-mcode-branch-coverage [options]",
+        "Run the machine-code branch coverage suite: gcov branch-arc/condition coverage of the compiler, disassembly census with redacted snapshots, generated-code census, optional hardware traces.",
+        command_mcode_branch_coverage,
+        options=(
+            ("--profile NAME", "Corpus profile: smoke (default), regression, or all."),
+            ("--layers LIST", "Comma-separated layers: instrument, disasm, generated, hw (default: instrument,disasm,generated)."),
+            ("--min-branch-coverage P", "Fail when overall branch-arc coverage is below P percent."),
+            ("--update-snapshot", "Refresh the redacted machine-code branch-census snapshot."),
+            ("--check-snapshot", "Fail when the branch-census snapshot drifted."),
+            ("--skip-build", "Reuse build-coverage/monad without reconfiguring."),
+            ("--strict-corpus", "Fail the suite when the corpus run itself has failing tests."),
+        ),
+    ),
+    CommandSpec(
+        "mcode-branch-coverage", "Quality", "./make mcode-branch-coverage [options]",
+        "Alias for the machine-code branch coverage suite.", command_mcode_branch_coverage,
+    ),
+    CommandSpec(
+        "branch-coverage", "Quality", "./make branch-coverage [options]",
+        "Alias for the machine-code branch coverage suite.", command_mcode_branch_coverage,
     ),
     CommandSpec(
         "asan", "Quality", "./make asan [--build-only]",
@@ -3385,7 +10454,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         (
             ("build/vendor/bin", "Bundled binary plus tool wrappers."),
             ("build/vendor/lib", "Deduplicated runtime and toolchain libraries."),
-            ("build/vendor/include", "C API headers; large C++ headers remain opt-in."),
+            ("build/vendor/include", "C API headers plus generated llvm/Config closure; large C++ headers remain opt-in."),
             ("build/vendor/src", "Dependency source metadata and optional source payloads."),
             ("MAKE_VENDOR_ROOTFS=1", "Additionally create the optional chroot-compatible filesystem view."),
             ("MAKE_VENDOR_NO_SYSTEM_LIBS=1", "Create a thinner same-system bundle without libc/libm-style system libraries."),
@@ -3408,15 +10477,45 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Alias for ./make static bin.", command_bin_static,
     ),
     CommandSpec(
-        "tar", "Portable", "./make tar [--with-binaries] [--with-vendor] [--with-context]",
-        "Create the minimal complete source package, with heavy portable assets opt-in.", run_tar,
+        "tar", "Portable", "./make tar [--with-binaries] [--thin] [--allow-delete]",
+        "Create a complete buildable LLM handoff with cryptographic round-trip metadata.", run_tar,
         (
-            ("--with-binaries", "Include build/static in the package and use the -static package name."),
-            ("--with-vendor", "Include the self-contained vendor/toolchain bundle."),
-            ("--with-context", "Include context/, glyph/, and etc/ design/research material."),
+            ("--with-binaries", "Also include build/static and use the -static package name."),
+            ("--thin", "Omit build/vendor; the resulting archive is not self-contained."),
+            ("--allow-delete", "Explicitly attest deletions relative to the handoff base."),
+            ("--no-verify", "Diagnostic escape hatch: skip staged doctor/build/execute verification."),
+            ("--with-vendor", "Compatibility spelling; vendor is now included by default."),
+            ("--with-context", "Compatibility no-op; all authored context is now included."),
             ("MAKE_TAR_WITH_BINARIES=1", "Environment equivalent of --with-binaries."),
-            ("MAKE_TAR_WITH_VENDOR=1", "Environment equivalent of --with-vendor."),
+            ("MAKE_TAR_THIN=1", "Environment equivalent of --thin."),
         ),
+    ),
+    CommandSpec(
+        "patch-create", "Portable", "./make patch-create [output.mpatch] [--allow-delete] [--no-verify] [--keep-base]",
+        "Create a compact verified patch from an unpacked LLM handoff.", run_patch_create,
+        (
+            ("--allow-delete", "Explicitly attest deletions relative to the exported base."),
+            ("--no-verify", "Diagnostic escape hatch: skip doctor/build/compiler execution before emitting."),
+            ("--keep-base", "Do not advance the agent handoff base after emitting; subsequent patches remain cumulative."),
+        ),
+    ),
+    CommandSpec(
+        "patch", "Portable", "./make patch <returned.mpatch|returned.tar.gz> [--dry-run] [--no-receipt]",
+        "Apply a compact verified patch (or legacy returned handoff tar) with three-way hashes and rollback.", run_patch,
+        (
+            ("--dry-run", "Verify archive, base receipt, conflicts, and patch plan without changing files."),
+            ("--no-receipt", "Allow patching without the local export receipt; per-file base hashes still gate every touched path."),
+        ),
+    ),
+    CommandSpec(
+        "stats", "Inspect", "./make stats [--fetch] [--json]",
+        "Show local changes versus the GitHub tracking branch and full-project language LOC.",
+        command_stats,
+        (
+            ("--fetch", "Refresh the configured remote before comparing; falls back to the cached tracking ref on failure."),
+            ("--json", "Emit the complete repository delta and source-language statistics as stable JSON."),
+        ),
+        present=False,
     ),
     CommandSpec(
         "doctor", "Inspect", "./make doctor",
@@ -3528,6 +10627,7 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
     parser.add_argument("--color", nargs="?", const="always", default=None)
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument("--glyphs", default=None)
+    parser.add_argument("--timestamps", default=None)
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("-j", "--jobs", type=int, default=0)
     global_args: list[str] = []
@@ -3557,6 +10657,12 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
             global_args.extend([arg, argv[i + 1]])
             i += 2
             continue
+        if arg == "--timestamps":
+            if i + 1 >= len(argv):
+                raise CliError("--timestamps requires wall, elapsed, or off")
+            global_args.extend([arg, argv[i + 1]])
+            i += 2
+            continue
         if arg in ("-j", "--jobs"):
             if i + 1 >= len(argv):
                 raise CliError(f"{arg} requires a positive integer")
@@ -3579,6 +10685,10 @@ def parse(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
             i += 1
             continue
         if arg.startswith("--glyphs="):
+            global_args.append(arg)
+            i += 1
+            continue
+        if arg.startswith("--timestamps="):
             global_args.append(arg)
             i += 1
             continue
@@ -3628,10 +10738,19 @@ def _main(argv: list[str]) -> int:
     ns, rest = parse(argv)
     mode = "never" if ns.no_color else parse_color_mode(ns.color)
     UI.color = color_enabled(mode)
+    if not UI.color:
+        os.environ["NO_COLOR"] = "1"
+        os.environ["CLICOLOR"] = "0"
     glyph_style = parse_glyph_style(ns.glyphs)
+    timestamp_mode = parse_timestamp_mode(ns.timestamps)
+    if ns.timestamps is None and (ns.help or ns.version or not rest or (rest and rest[0] == "help")):
+        timestamp_mode = "off"
     UI.verbose = bool(ns.verbose)
     UI.glyph_style = glyph_style
+    UI.timestamp_mode = timestamp_mode
+    UI.started_ns = time.perf_counter_ns()
     os.environ["MONAD_GLYPHS"] = glyph_style
+    os.environ["MONAD_TIMESTAMPS"] = timestamp_mode
 
     if ns.version:
         print(f"{PROJECT.name} build frontend")
@@ -3672,6 +10791,12 @@ def main(argv: list[str] | None = None) -> int:
         rc = int(exc.returncode or 1)
         UI.error(f"command failed with exit status {rc}")
         return rc
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
+        return 0
     except KeyboardInterrupt:
         print(file=sys.stderr)
         UI.warn("interrupted")

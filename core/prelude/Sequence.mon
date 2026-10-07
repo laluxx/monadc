@@ -346,13 +346,11 @@ method concat :: Semigroup (c a) => c a -> c a -> c a
   xs ys -> append xs ys
 
 
-method head :: [a] -> a
-  :alias hd
+method head hd :: [a] -> a
   xs -> nth xs 0
 
 
-method tail :: [a] -> [a]
-  :alias tl
+method tail tl :: [a] -> [a]
   xs -> drop 1 xs
 
 
@@ -360,8 +358,7 @@ method count :: [a] -> Int
   xs -> __rt_count xs
 
 
-method empty? :: [a] -> Bool
-  :alias is-empty?
+method empty? is-empty? :: [a] -> Bool
   xs -> null? xs
 
 

@@ -11,7 +11,7 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/frontend-sta
 
 class FrontendRegistryStateTests(unittest.TestCase):
     def test_persistent_registries_follow_state(self):
-        subprocess.run(["make", "libmonad-compiler.a"], cwd=ROOT, check=True,
+        subprocess.run(["./make", "libmonad-compiler.a"], cwd=ROOT, check=True,
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with tempfile.TemporaryDirectory(prefix="monadc-registry-state-") as directory:
             executable = Path(directory) / "host"

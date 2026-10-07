@@ -14,6 +14,11 @@
 
 typedef struct QttCompilerDefinition {
     const AST *source;
+    /* Owned copy of the source position captured at registration.  The
+     * borrowed AST may be freed while the registry entry lives on (embedded
+     * reload), so identity comparisons must never dereference it. */
+    int source_line;
+    int source_column;
     char *name;
     char *provider_module;
     char *provider_name;
@@ -225,6 +230,8 @@ static bool replace_import_with_local(
     QttCoreNode *old_core = definition->core;
     entry->module = rebuilt;
     definition->source = lambda;
+    definition->source_line = lambda->line;
+    definition->source_column = lambda->column;
     definition->core = replacement;
     definition->external_contract = NULL;
     free(definition->provider_module);
@@ -239,6 +246,12 @@ static bool replace_import_with_local(
     definition->hm_scheme = NULL;
     qtt_module_free(old_module);
     qtt_core_free(old_core);
+    /* The replacement was lowered from a live AST; intern the primitive
+     * contracts its body needs into the rebuilt environment.  Retained
+     * earlier-generation cores were already walked when first registered
+     * and must not be re-walked: their borrowed ASTs may be freed. */
+    qtt_module_declare_scalar_primitive_contracts(
+        rebuilt, replacement);
     return true;
 }
 
@@ -252,10 +265,10 @@ bool qtt_compiler_register_definition(
     for (QttCompilerDefinition *definition = entry->definitions;
          definition; definition = definition->next) {
         if (strcmp(definition->name, name) != 0) continue;
-        if (definition->source == lambda ||
-            (definition->source &&
-             definition->source->line == lambda->line &&
-             definition->source->column == lambda->column))
+        if (definition->source == lambda)
+            return true;
+        if (definition->source_line == lambda->line &&
+            definition->source_column == lambda->column)
             return true;
         if (!definition->source && !definition->provider_module) {
             QttCoreError core_error = QTT_CORE_OK;
@@ -269,18 +282,31 @@ bool qtt_compiler_register_definition(
                 return false;
             }
             definition->source = lambda;
+            definition->source_line = lambda->line;
+            definition->source_column = lambda->column;
             definition->core = core;
+            qtt_module_declare_scalar_primitive_contracts(
+                entry->module, core);
             return true;
         }
         if (definition->provider_module)
             return replace_import_with_local(entry, definition, lambda);
+        if (definition->source) {
+            /* A same-name local definition at a new source position is a
+             * deliberate redefinition, not contradictory authority: embedded
+             * reload re-parses at a possibly different position while the
+             * previous parse's AST is already freed.  Replace the callable
+             * authority transactionally so verification and codegen observe
+             * one coherent generation, matching the runtime cell semantics. */
+            return replace_import_with_local(entry, definition, lambda);
+        }
         if (qtt_compiler_trace_detailed())
             fprintf(stderr,
                 "[qtt] duplicate local definition authority for '%s' in '%s' "
                 "at %d:%d versus %d:%d\n",
                 name, identity,
-                definition->source ? definition->source->line : -1,
-                definition->source ? definition->source->column : -1,
+                definition->source_line,
+                definition->source_column,
                 lambda->line, lambda->column);
         entry->valid = false;
         return false;
@@ -310,8 +336,12 @@ bool qtt_compiler_register_definition(
         return false;
     }
     definition->source = lambda;
+    definition->source_line = lambda->line;
+    definition->source_column = lambda->column;
     definition->next = entry->definitions;
     entry->definitions = definition;
+    qtt_module_declare_scalar_primitive_contracts(
+        entry->module, definition->core);
     if (qtt_compiler_trace_detailed())
         fprintf(stderr, "[qtt] registered metadata-only HM scheme %s in %s\n",
                 name, identity);

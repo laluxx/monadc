@@ -1,6 +1,9 @@
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -12,6 +15,44 @@ def load_core_runner():
 
 
 class CoreRunnerDiscoveryTests(unittest.TestCase):
+    def test_result_rows_are_numbered_aligned_and_precisely_timed(self):
+        runner_mod = load_core_runner()
+        result = runner_mod.ModuleResult(
+            path=ROOT / "core" / "Data" / "Bool.mon",
+            passed=True,
+            elapsed_ns=593_060_000,
+            output="",
+            assertions=25,
+        )
+        out = io.StringIO()
+        with mock.patch.object(runner_mod.UI, "color", False), \
+             mock.patch.object(runner_mod.UI, "timestamp_mode", "off"), \
+             redirect_stdout(out):
+            runner_mod.print_result(result, 1, 60, len("core/Data/Bool.mon"))
+        rendered = out.getvalue()
+        self.assertIn("✓ 01/60", rendered)
+        self.assertIn("593.06ms", rendered)
+        self.assertIn("25 assertions", rendered)
+
+    def test_core_run_keeps_link_state_out_of_checkout_root(self):
+        runner_mod = load_core_runner()
+        if not runner_mod.MONAD.is_file():
+            self.skipTest("compiler binary is unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            core = work / "core"
+            core.mkdir()
+            module = core / "Probe.mon"
+            module.write_text(
+                "module Probe []\ntests\n  assert-eq 1 1 \"probe\"\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(runner_mod, "ROOT", work), \
+                 mock.patch.object(runner_mod, "CORE_ROOT", core):
+                result = runner_mod.run_module(module)
+            self.assertTrue(result.passed, result.output)
+            self.assertFalse((work / "Probe_test.mldstate").exists())
+
     def test_cleanup_preserves_every_preexisting_artifact_candidate(self):
         runner_mod = load_core_runner()
         with tempfile.TemporaryDirectory() as td:

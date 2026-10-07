@@ -13,6 +13,10 @@
 
  Primitive and user-defined instances therefore describe only their actual
  order, while all higher ordering algorithms share one implementation.
+ The =inc= and =dec= methods describe an instance's neighboring step.  The
+ postfix statement forms =value++= and =value--= mutate through those methods,
+ so ordered domains may choose wrapping, saturation, or another lawful local
+ stepping policy instead of inheriting compiler-owned integer arithmetic.
  Executable coherence laws pin the observable relationship between compare
  and the two primitive ascending relations.
 
@@ -26,10 +30,11 @@
 
 import Data.Bool
 import Data.Eq
+import Data.Enum
 
 module Data.Ord
   [Ordering LT EQ GT
-   Ord lt? lte? gt? gte?
+   Ord lt? lte? gt? gte? inc dec
    compare min max clamp between?
    strict-between? outside? min3 max3 median3
    less? less-or-equal? greater? greater-or-equal?
@@ -39,9 +44,43 @@ module Data.Ord
 type Ordering {LT EQ GT}
 
 
+| Ordering is a small total order in its own right. Eq states structural
+| identity, Bounded pins the extrema, and Enum steps between them; succ and
+| pred error at the bounds because Ordering has no overflow algebra to
+| inherit and a wrapped order would stop being an order.
+instance Eq Ordering
+  (eq? x y) => (= x y)
+
+
+instance Bounded Ordering
+  minBound -> LT
+  maxBound -> GT
+
+
+instance Enum Ordering
+  toEnum 0 -> LT
+  toEnum 1 -> EQ
+  toEnum 2 -> GT
+  toEnum _ -> error "Data.Ord.toEnum: Int is outside the Ordering range"
+
+  fromEnum LT -> 0
+  fromEnum EQ -> 1
+  fromEnum GT -> 2
+
+  succ LT -> EQ
+  succ EQ -> GT
+  succ GT -> error "Data.Ord.succ: Ordering has no successor past GT"
+
+  pred GT -> EQ
+  pred EQ -> LT
+  pred LT -> error "Data.Ord.pred: Ordering has no predecessor below LT"
+
+
 class Eq a => Ord a where
   lt?       :: a -> a -> Bool
   lte?      :: a -> a -> Bool
+  inc       :: a -> a
+  dec       :: a -> a
   gt?       :: a -> a -> Bool
   gte?      :: a -> a -> Bool
   compare   :: a -> a -> Ordering
@@ -53,41 +92,33 @@ class Eq a => Ord a where
   strict-between? :: a -> a -> a -> Bool
   outside?        :: a -> a -> a -> Bool
 
-  gt? x y ->
-    lt? y x
+  gt?  x y -> lt?  y x
+  gte? x y -> lte? y x
 
-  gte? x y ->
-    lte? y x
 
-  compare x y ->
-    if lt? x y
-      LT
-    else
-      if gt? x y then GT else EQ
+  compare x y | lt? x y -> LT
+              | gt? x y -> GT
+              _         -> EQ
 
-  min x y ->
-    (if (lte? x y) x y)
 
-  max x y ->
-    (if (gte? x y) x y)
+  min x y | lte? x y -> x
+          _          -> y
 
-  comparing f x y ->
-    (compare (f x) (f y))
+  max x y | gte? x y -> x
+          _          -> y
 
-  clamp lo hi x ->
-    if lt? x lo
-      lo
-    else
-      if gt? x hi then hi else x
 
-  between? lo hi x ->
-    (and (gte? x lo) (lte? x hi))
+  comparing f x y -> (compare (f x) (f y))
 
-  strict-between? lo hi x ->
-    (and (gt? x lo) (lt? x hi))
 
-  outside? lo hi x ->
-    (or (lt? x lo) (gt? x hi))
+  clamp lo hi x | lt? x lo  -> lo
+                | gt? x hi  -> hi
+                _           -> x
+
+
+  between?        lo hi x -> (gte? x lo) and (lte? x hi)
+  strict-between? lo hi x -> (gt? x lo)  and (lt? x hi)
+  outside?        lo hi x -> (lt? x lo)  or  (gt? x hi)
 
   law order-reflexive :: a -> Bool
     x -> lte? x x
@@ -128,12 +159,13 @@ class Eq a => Ord a where
         (implies? (gte? x y) (and? (gte? (max x y) x) (gte? x (max x y))))
         (implies? (not? (gte? x y)) (and? (gte? (max x y) y) (gte? y (max x y))))
 
-  ;; minimal complete definition: lt? and lte?
-  ;; Eq coherence is part of Ord itself, not an optional convention.
+  | minimal complete definition: lt? and lte?
+  | Eq coherence is part of Ord itself, not an optional convention.
 
 
 method bool-rank :: Bool -> Int
-  x -> if x then 1 else 0
+  True  -> 1
+  False -> 0
 
 
 method char-rank :: Char -> Int
@@ -143,16 +175,24 @@ method char-rank :: Char -> Int
 instance Ord Int
   (lt?  x y) => (<  x y)
   (lte? x y) => (<= x y)
+  (inc x) => x + 1
+  (dec x) => x - 1
 
 
 instance Ord Bool
   (lt? x y)       => (<  (bool-rank x) (bool-rank y))
   (lte? x y)      => (<= (bool-rank x) (bool-rank y))
+  (inc True)  => True
+  (inc False) => True
+  (dec True)  => False
+  (dec False) => False
 
 
 instance Ord Char
   (lt? x y)       => (<  (char-rank x) (char-rank y))
   (lte? x y)      => (<= (char-rank x) (char-rank y))
+  (inc x) => Char ((Int x) + 1)
+  (dec x) => Char ((Int x) - 1)
 
 
 define float-nan-for-order? :: Float -> Bool
@@ -160,26 +200,28 @@ define float-nan-for-order? :: Float -> Bool
 
 
 instance Ord Float
-  lt? x y -> (< x y)
+  lt?  x y -> (< x y)
   lte? x y -> (<= x y)
+  inc  x   -> x + 1.0
+  dec  x   -> x - 1.0
 
 
 method negate-for-comparing :: Int -> Int
   x -> 0 - x
 
 
+╭─ Return the smallest of three integers.
 method min3 :: Int -> Int -> Int -> Int
-  :doc "Return the smallest of three integers."
   x y z -> (min (min x y) z)
 
 
+╭─ Return the largest of three integers.
 method max3 :: Int -> Int -> Int -> Int
-  :doc "Return the largest of three integers."
   x y z -> (max (max x y) z)
 
 
+╭─ Return the middle value of three integers.
 method median3 :: Int -> Int -> Int -> Int
-  :doc "Return the middle value of three integers."
   x y z -> (- (- (+ (+ x y) z) (min3 x y z)) (max3 x y z))
 
 
@@ -199,8 +241,8 @@ method greater-or-equal? :: Int -> Int -> Bool
   x y -> (>= x y)
 
 
+╭─ Compare in descending order.
 method compareDown :: Int -> Int -> Ordering
-  :doc "Compare in descending order."
   x y -> (compare y x)
 
 
@@ -255,6 +297,8 @@ tests
   assert-eq (lte? 2 2) True  "Ord Int lte?"
   assert-eq (gt? 2 1)  True  "Ord Int gt?"
   assert-eq (gte? 2 2) True  "Ord Int gte?"
+  assert-eq (inc 4) 5 "Ord Int inc"
+  assert-eq (dec 4) 3 "Ord Int dec"
   :int-instance:
 
   :bool-instance:
@@ -281,3 +325,18 @@ tests
   :comparing:
   assert-eq (show (comparing negate-for-comparing 1 2)) "GT" "Ord comparing projected"
   :comparing:
+
+  :ordering:
+  assert-eq (fromEnum LT) 0 "Ordering fromEnum LT"
+  assert-eq (fromEnum EQ) 1 "Ordering fromEnum EQ"
+  assert-eq (fromEnum GT) 2 "Ordering fromEnum GT"
+  assert-eq (toEnum 2) GT "Ordering toEnum GT"
+  assert-eq (succ LT) EQ "Ordering succ interior"
+  assert-eq (pred GT) EQ "Ordering pred interior"
+  assert-eq (show (enumFromTo LT GT)) "(LT EQ GT)" "Ordering enumFromTo spans the order"
+  assert-eq (eq? LT LT) True "Ordering eq? is reflexive"
+  assert-eq (eq? LT EQ) False "Ordering eq? distinguishes constructors"
+  assert-eq (not-eq? LT EQ) True "Ordering not-eq? is the complement"
+  assert-eq (minBound :: Ordering) LT "Ordering minBound is LT"
+  assert-eq (maxBound :: Ordering) GT "Ordering maxBound is GT"
+  :ordering:

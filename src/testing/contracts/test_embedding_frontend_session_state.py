@@ -11,7 +11,7 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/frontend-sta
 
 class FrontendSessionStateTests(unittest.TestCase):
     def test_alternating_states_keep_distinct_arity_environments(self):
-        subprocess.run(["make", "libmonad-compiler.a"], cwd=ROOT, check=True,
+        subprocess.run(["./make", "libmonad-compiler.a"], cwd=ROOT, check=True,
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with tempfile.TemporaryDirectory(prefix="monadc-frontend-state-") as directory:
             executable = Path(directory) / "host"

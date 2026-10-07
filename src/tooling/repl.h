@@ -2,12 +2,16 @@
 #define REPL_H
 
 #include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
 #include <llvm-c/LLJIT.h>
 #include <llvm-c/Orc.h>
 #include "codegen.h"
 #include "env.h"
 #include "module.h"
 #include "infer.h"
+
+typedef struct RuntimeValue RuntimeValue;
 
 typedef struct {
     LLVMOrcLLJITRef        jit;         // persistent ORC LLJIT across expressions
@@ -17,12 +21,56 @@ typedef struct {
     unsigned int           expr_count;
     InferEnv              *infer_env;   // persistent HM type environment
     TypesPersistentState  *types_state; // aliases/refinements/finite types across inputs
+    void                  *reload_forms;
+    size_t                 reload_form_count;
+    char                  *reload_source_path;
+    bool                   suppress_result_output;
+    /* Keep asynchronous backend failures at the embedding boundary instead
+     * of letting LLVM's default ORC reporter print implementation details. */
+    char                   backend_error[4096];
+    bool                   backend_error_pending;
+    char                   last_diagnostic[4096];
+    bool                   batch_active;
+    bool                   batch_failed;
 } REPLContext;
 
 void  repl_init(REPLContext *ctx);
 void  repl_dispose(REPLContext *ctx);
 bool  repl_eval_line(REPLContext *ctx, const char *line);
+/* Evaluate one complete source unit while preserving its module/file identity
+ * in parser, inference, JIT, and runtime diagnostics. */
+bool  repl_eval_source(REPLContext *ctx, const char *source,
+                       const char *source_name);
+/* Compile a sequence of complete REPL forms into one live-image module and
+ * commit it atomically.  Forms are still parsed/evaluated one at a time so
+ * syntax transformers and Wisp arities become visible to the next form, but
+ * LLVM/ORC verification and materialization happen once at commit. */
+bool  repl_eval_batch_begin(REPLContext *ctx);
+bool  repl_eval_batch_end(REPLContext *ctx, bool commit);
+const char *repl_last_diagnostic(const REPLContext *ctx);
+bool  repl_binding_runtime_value(REPLContext *ctx, const char *name,
+                                 RuntimeValue **value);
+bool  repl_binding_runtime_scalar(REPLContext *ctx, const char *name,
+                                  const void **address, size_t *size,
+                                  int *kind);
+/* Replace the storage owned by a live top-level value cell.  On success the
+ * RuntimeValue becomes owned by the persistent REPL image; callers must not
+ * free it.  This is intentionally separate from evaluating a `set!' form so
+ * embedding hosts can update one image without introducing a second binding. */
+bool  repl_binding_runtime_set(REPLContext *ctx, const char *name,
+                                RuntimeValue *value);
+bool  repl_publish_external_global(REPLContext *ctx, const char *name,
+                                   const char *symbol, const char *type_name,
+                                   void *address);
+bool  repl_publish_external_function(REPLContext *ctx, const char *name,
+                                     const char *symbol, const char *scheme,
+                                     void *address, bool closure_abi);
+bool  repl_publish_external_function_with_context(
+    REPLContext *ctx, const char *name, const char *symbol,
+    const char *scheme, void *address, void *closure_env, bool closure_abi);
 void  repl_run(void);
+int   repl_attach(uint64_t pid);
+int   repl_connect(const char *target);
 
 char **repl_completion(const char *text, int start, int end);
 char  *repl_completion_generator(const char *text, int state);

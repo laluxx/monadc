@@ -70,20 +70,27 @@ set(MONADC_RUNTIME_SOURCES
   "${MONADC_SOURCE_DIR}/arena.c"
   "${MONADC_SOURCE_DIR}/runtime.c"
   "${MONADC_SOURCE_DIR}/runtime_errors.c"
+  "${MONADC_SOURCE_DIR}/runtime_control.c"
 )
+if(NOT WIN32)
+  list(APPEND MONADC_RUNTIME_SOURCES "${MONADC_SOURCE_DIR}/mimg/control.c")
+endif()
 file(GLOB MONADC_ROOT_SOURCES CONFIGURE_DEPENDS "${MONADC_SOURCE_DIR}/*.c")
 file(GLOB MONADC_QTT_SOURCES CONFIGURE_DEPENDS src/qtt/*.c)
 file(GLOB MONADC_CONCURRENCY_SOURCES CONFIGURE_DEPENDS src/concurrency/*.c)
 file(GLOB MONADC_EFFECT_SOURCES CONFIGURE_DEPENDS src/effects/*.c)
 file(GLOB MONADC_TOOLING_SOURCES CONFIGURE_DEPENDS src/tooling/*.c)
+file(GLOB MONADC_EMIT_SOURCES CONFIGURE_DEPENDS src/emit/*.c)
 set(MONADC_COMPILER_SOURCES
   ${MONADC_ROOT_SOURCES}
   ${MONADC_QTT_SOURCES}
   ${MONADC_CONCURRENCY_SOURCES}
   ${MONADC_EFFECT_SOURCES}
   ${MONADC_TOOLING_SOURCES}
+  ${MONADC_EMIT_SOURCES}
 )
 list(REMOVE_ITEM MONADC_COMPILER_SOURCES ${MONADC_RUNTIME_SOURCES})
+list(REMOVE_ITEM MONADC_COMPILER_SOURCES "${MONADC_SOURCE_DIR}/live_main.c")
 if(WIN32)
   list(REMOVE_ITEM MONADC_COMPILER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/debugger.c" src/debugger.c)
 endif()
@@ -91,7 +98,23 @@ endif()
 add_library(monad_runtime STATIC ${MONADC_RUNTIME_SOURCES})
 set_target_properties(monad_runtime PROPERTIES OUTPUT_NAME monad POSITION_INDEPENDENT_CODE ON)
 target_compile_options(monad_runtime PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} ${LLVM_DEFINITIONS_LIST})
+# Emitted Monad programs link these archives with an external driver that
+# knows nothing about GCOV; keep them gcov-clean so an instrumented compiler
+# build can still link targets. No effect on uninstrumented builds.
+target_compile_options(monad_runtime PRIVATE -fprofile-exclude-files=.*)
 target_include_directories(monad_runtime PRIVATE ${MONADC_INCLUDE_DIRS})
+
+# Target-side persistent evaluator.  It reuses the compiler/REPL object graph
+# but substitutes a renamed CLI translation unit so generated programs keep
+# ownership of their ordinary `main` symbol.
+set(MONADC_LIVE_SOURCES ${MONADC_COMPILER_SOURCES})
+list(REMOVE_ITEM MONADC_LIVE_SOURCES "${MONADC_SOURCE_DIR}/main.c")
+list(APPEND MONADC_LIVE_SOURCES "${MONADC_SOURCE_DIR}/live_main.c")
+add_library(monad_live STATIC ${MONADC_LIVE_SOURCES})
+set_target_properties(monad_live PROPERTIES OUTPUT_NAME monad-live POSITION_INDEPENDENT_CODE ON)
+target_compile_options(monad_live PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} ${LLVM_DEFINITIONS_LIST})
+target_compile_options(monad_live PRIVATE -fprofile-exclude-files=.*)
+target_include_directories(monad_live PRIVATE ${MONADC_INCLUDE_DIRS})
 
 add_executable(monad ${MONADC_COMPILER_SOURCES})
 target_compile_options(monad PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} ${LLVM_DEFINITIONS_LIST})
@@ -114,15 +137,15 @@ target_link_libraries(monad PRIVATE
 
 # Small public embedding surface. The full compiler embedding libraries remain
 # owned by the Makefile, which is the canonical release build.
-add_library(monad_embed_static STATIC src/embed/embed.c src/embed/monad.c)
+add_library(monad_embed_static STATIC src/embed/runtime.c src/embed/foreign.c src/embed/registry.c src/embed/value.c src/embed/object_space.c src/embed/monad.c)
 set_target_properties(monad_embed_static PROPERTIES OUTPUT_NAME monad-embed POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(monad_embed_static PRIVATE MONAD_EMBED_BUILD)
+target_compile_definitions(monad_embed_static PRIVATE MONAD_EMBED_BUILD _POSIX_C_SOURCE=200809L)
 target_compile_options(monad_embed_static PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} -fvisibility=hidden)
 target_include_directories(monad_embed_static PRIVATE ${MONADC_INCLUDE_DIRS})
 
-add_library(monad_embed_shared SHARED src/embed/embed.c src/embed/monad.c)
+add_library(monad_embed_shared SHARED src/embed/runtime.c src/embed/foreign.c src/embed/registry.c src/embed/value.c src/embed/object_space.c src/embed/monad.c)
 set_target_properties(monad_embed_shared PROPERTIES OUTPUT_NAME monad-embed POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(monad_embed_shared PRIVATE MONAD_EMBED_BUILD)
+target_compile_definitions(monad_embed_shared PRIVATE MONAD_EMBED_BUILD _POSIX_C_SOURCE=200809L)
 target_compile_options(monad_embed_shared PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} -fvisibility=hidden)
 target_include_directories(monad_embed_shared PRIVATE ${MONADC_INCLUDE_DIRS})
 target_link_libraries(monad_embed_shared PRIVATE Threads::Threads)

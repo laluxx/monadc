@@ -6,6 +6,13 @@ layout Matrix3x3
   [m21 :: Float] [m22 :: Float] [m23 :: Float]
   [m31 :: Float] [m32 :: Float] [m33 :: Float]
 
+layout Vec2 [x :: Float] [y :: Float]
+
+layout Vec2
+  x :: Float
+  y :: Float
+
+
 ;; Layouts can have methods
 
 layout Vec3

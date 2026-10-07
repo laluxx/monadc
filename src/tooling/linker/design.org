@@ -1,0 +1,538 @@
+#+TITLE: Monad Linker — Incremental Native Link Architecture
+#+STARTUP: overview
+
+* Status
+
+This directory is the native linker subsystem for Monad.
+
+The first implementation stage is intentionally *shadow-native*: Monad owns and
+persists the incremental atom/file-space plan for every real native link, while
+the host Clang/LLD path remains the correctness oracle that writes the executable.
+Persistent linker state is committed only after that oracle link succeeds.
+
+This is not a wrapper around =ld=.  It is the substrate for replacing the final
+link subprocess with a compiler-integrated linker specialized for Monad.
+
+* Design goal
+
+The target is a linker designed around the compiler's incremental unit of change,
+not around repeatedly reconstructing a complete executable from scratch.
+
+A one-function edit should asymptotically approach:
+
+#+begin_example
+changed compiler atom
+  -> retain address/file allocation when capacity permits
+  -> rewrite changed bytes
+  -> patch only affected relocation edges
+  -> commit dirty metadata/pages
+#+end_example
+
+rather than:
+
+#+begin_example
+read every object
+  -> rebuild global symbol state
+  -> lay out the whole image
+  -> relocate everything
+  -> rewrite the executable
+#+end_example
+
+The long-term performance objective is that ordinary edit -> executable latency is
+dominated by code generation for the changed Monad definitions, not linker startup
+or whole-image work.
+
+* Why the linker lives under tooling
+
+=src/tooling/linker/= is compiler tooling infrastructure.  It is not part of the
+Monad runtime ABI and must not leak into =libmonad_runtime=.  The executable
+compiler owns it directly and, while the system linker remains the oracle, the
+embeddable compiler library intentionally does not.
+
+The implementation remains physically in this directory.  Tiny translation-unit
+bridges under =src/tooling/= include the implementation units so both canonical
+build frontends discover the linker through their existing tooling-source glob.
+This deliberately avoids a linker-specific source list in =./make= or CMake and
+keeps build orchestration independent from linker internals.
+
+* Research lineage: ideas taken from Zig, not source code
+
+The architecture deliberately adopts the strongest incremental-linking ideas from
+Zig's self-hosted linker work, re-derived in C for Monad.
+
+Primary references used for this design:
+
+- Zig 0.11 ELF linker source:
+  https://github.com/ziglang/zig/blob/0.11.0/src/link/Elf.zig
+- Zig 0.11 ELF Atom model:
+  https://github.com/ziglang/zig/blob/0.11.0/src/link/Elf/Atom.zig
+- Zig incremental compilation tracker / Elf2 transition:
+  https://github.com/ziglang/zig/issues/21165
+- Current Zig linker source tree, including =Elf2.zig=:
+  https://github.com/ziglang/zig/tree/master/src/link
+
+The useful invariants in the historical Zig ELF allocator are especially relevant:
+
+1. atom capacity is the distance to the next atom, rather than a separately
+   allocated object whose address is routinely invalidated;
+2. ideal capacity reserves growth headroom using =size + size / 3=;
+3. only atoms with meaningful surplus capacity need to appear in a heuristic
+   free list;
+4. a small minimum atom size (64 bytes in the referenced implementation) avoids
+   retaining useless tiny holes;
+5. allocation into an existing gap occurs from the *high end* of that gap, so the
+   predecessor keeps its ideal growth capacity;
+6. an atom moves only when alignment/capacity makes retention impossible;
+7. file-offset placement and virtual-address concerns should remain separable.
+
+Monad copies these *ideas and invariants*, not Zig implementation text or data
+structures.  The contracts in this directory are the authoritative Monad form.
+
+* Core vocabulary
+
+** Atom
+
+An atom is the smallest stable linker allocation identity.
+
+The first patch uses one coarse atom per native object/archive input because that
+lets the real compiler exercise allocation/persistence immediately.  The ELF
+parser will later split those inputs into section/function/data atoms without
+changing the allocator contract.
+
+An atom has:
+
+#+begin_src c
+MldAtomId id;
+char     *identity;
+uint64_t  fingerprint;
+uint64_t  file_offset;
+uint64_t  size;
+uint64_t  alignment;
+#+end_src
+
+It deliberately does *not* store capacity.
+
+** Capacity
+
+For atom =i=:
+
+#+begin_example
+capacity(i) = next(i).file_offset - i.file_offset
+#+end_example
+
+For the last atom, the link state's =extent= is a sentinel next offset:
+
+#+begin_example
+capacity(last) = extent - last.file_offset
+#+end_example
+
+This is a key invariant.  Deleting an atom automatically enlarges the predecessor's
+capacity.  No separate hole ownership structure has to be persisted.
+
+** Ideal capacity
+
+#+begin_example
+ideal(size) = size + floor(size / 3)
+#+end_example
+
+The factor is intentionally explicit and contract-tested.  It can become a tuned
+policy later, but changing it is a state-format/performance decision, not a hidden
+allocator tweak.
+
+** Free list
+
+The free list is a reconstructible acceleration structure, never source of truth.
+An atom is eligible when:
+
+#+begin_example
+capacity(atom) > ideal(atom.size)
+and
+capacity(atom) - ideal(atom.size) >= ideal(64)
+#+end_example
+
+Because it is heuristic and reconstructible, losing it cannot corrupt the link
+state.  The current v1 implementation rebuilds it cheaply from the ordered atom
+array.  A later implementation may update it incrementally.
+
+* Allocation algorithm
+
+** New atom
+
+For each free-list owner, let:
+
+#+begin_example
+owner_ideal_end = owner.offset + ideal(owner.size)
+gap_end         = next(owner).offset
+needed          = ideal(new.size)
+#+end_example
+
+The candidate is selected from the high end:
+
+#+begin_example
+candidate = align_down(gap_end - needed, new.alignment)
+#+end_example
+
+The candidate is accepted only when:
+
+#+begin_example
+candidate >= owner_ideal_end
+#+end_example
+
+This is not a cosmetic choice.  Low-end placement would immediately consume the
+predecessor's growth headroom and increase future atom movement.  High-end
+placement preserves that headroom.
+
+If no reusable gap fits, append at aligned =extent= and advance extent by the new
+atom's ideal capacity.
+
+** Existing atom
+
+An existing atom retains its offset when both are true:
+
+#+begin_example
+offset satisfies new alignment
+new size <= current capacity
+#+end_example
+
+The last atom may extend the sentinel extent in place; no following atom forces it
+to move.
+
+Only when retention is impossible is the atom removed from the ordered layout and
+reallocated.  Its stable identity survives the move.
+
+* Persistent state
+
+Each linked output gets a sibling state file:
+
+#+begin_example
+program
+program.mldstate
+#+end_example
+
+The initial binary state contains:
+
+- magic + state format version;
+- generation number;
+- file-space extent;
+- ordered atom records;
+- exact identity strings;
+- content fingerprints;
+- a checksum over the serialized payload.
+
+The free list is not persisted because it is derivable.
+
+State is a *cache*, not correctness authority.  A corrupt, truncated, or unsupported
+state is rejected and rebuilt from the current linker inputs.  It must never make a
+correct program fail to compile.
+
+The format is little-endian and explicitly versioned so future migrations are
+intentional.
+
+* Transaction model
+
+The compiler currently performs:
+
+#+begin_example
+prepare Monad plan
+  -> run existing Clang/LLD oracle
+     -> success: atomically commit .mldstate
+     -> failure: discard in-memory plan
+#+end_example
+
+=prepare= performs no persistent mutation.
+
+=commit= writes a temporary state file, flushes it, and atomically renames it over
+the old state.
+
+This ordering is mandatory.  A failed oracle link must never advance the link
+state generation or leave a state describing an executable that does not exist.
+
+When Monad becomes the executable writer, the same transaction boundary expands to
+cover executable dirty-range writes plus state commit/journaling.
+
+* Determinism
+
+The current input plan canonicalizes identities and sorts them lexicographically
+before first placement.  File-system enumeration order therefore cannot perturb a
+clean layout.
+
+A clean link from identical inputs must produce identical atom order/layout/state.
+Incremental history may intentionally preserve existing addresses and therefore
+produce a less compact debug/incremental layout than a fresh release link.
+
+* Memory discipline
+
+The linker is intended to remain small enough to stay resident beside the compiler.
+
+Rules:
+
+- flat arrays over per-node heap objects in hot graphs;
+- interned/indexed identities as the implementation matures;
+- no malloc per relocation in the final design;
+- mmap input/output files once direct ELF linking begins;
+- reconstructible acceleration structures are not serialized;
+- bounded scratch arenas for parse/relocation passes;
+- persistent state stores only information needed across compilations.
+
+The first patch uses small dynamic arrays for clarity while fixing the semantic
+contracts.  The data model is deliberately compatible with later arena/SoA storage.
+
+* Current compiler integration
+
+Every native executable link prepares a Monad plan from:
+
+- every exact object path already selected by the compiler;
+- cached Core objects included in that object set;
+- =libmonad_runtime.a=.
+
+The plan is therefore exercised by production compiler behavior immediately.
+
+LLVM/system dynamic libraries and arbitrary FFI DSOs are not yet atoms.  They stay
+on the oracle link command until ELF dynamic-link metadata is implemented.
+
+Use:
+
+#+begin_src sh
+MONAD_LINK_TRACE=1 build/bin/monad program.mon -o program
+#+end_src
+
+A successful first link reports allocation, and a second identical link should
+report every input retained with zero changed/moved/allocated atoms.
+
+* Contracts
+
+The linker is contracts-first.  A feature is not considered implemented merely
+because an executable happens to run.
+
+** Allocator contracts
+
+- ideal capacity is exactly =size + size/3= with overflow safety;
+- capacity is defined by the next atom / extent sentinel;
+- small growth retains file offset;
+- alignment-compatible growth within capacity retains file offset;
+- capacity overflow moves the atom but preserves stable identity;
+- deleting an atom makes its space reusable;
+- new atoms are placed at the high end of a fitting gap;
+- gap reuse preserves the predecessor's ideal capacity;
+- alignment is honored for every placement;
+- free-list reconstruction is deterministic;
+- atom ranges never overlap;
+- the state extent always covers the final atom.
+
+** Persistence contracts
+
+- save/load round trips exactly;
+- checksum detects byte corruption;
+- truncation is rejected;
+- unknown versions are rejected;
+- free list reconstructs after load;
+- atomic commit never exposes a partially serialized state.
+
+** Compiler integration contracts
+
+- first real compile creates generation 1 state only after link success;
+- second identical compile retains every input;
+- a failed oracle link does not create/advance state;
+- corrupt state is treated as disposable cache and recovered;
+- linker instrumentation cannot change program semantics.
+
+** Future ELF contracts
+
+Every ELF feature will be differential against LLD while the native implementation
+matures:
+
+#+begin_example
+same Monad inputs
+  -> LLD oracle executable
+  -> Monad linker executable
+  -> compare exit status/stdout/stderr/observable behavior
+#+end_example
+
+Each relocation kind additionally gets pure ABI-equation tests and fuzzed bounds
+checks.
+
+* Roadmap
+
+** Stage 1 — this patch
+
+- stable atom/file-space allocator;
+- Zig-style ideal capacity and high-end gap reuse;
+- versioned persistent state;
+- transactional prepare/commit;
+- real compiler shadow integration;
+- allocator/persistence/integration contracts;
+- Org design specification.
+
+** Stage 2 — ELF64 x86-64 object reader + relocation census
+
+Before implementing a broad linker, build Monad's entire contract corpus and record
+exactly which ELF sections, symbol bindings, COMDAT/group features and relocation
+kinds LLVM actually emits for Monad.
+
+Only that observed surface becomes the first supported native link surface.
+Unknown features fall back to the oracle linker.
+
+** Stage 3 — symbols, archive lazy extraction, relocation graph
+
+- exact symbol resolution;
+- archive index lookup and lazy member extraction;
+- incoming + outgoing relocation indexes;
+- incremental relocation of changed neighborhoods only.
+
+** Stage 4 — executable ELF writer
+
+- ELF/program headers;
+- text/rodata/data/bss allocation domains;
+- non-PIE x86-64 executable output first;
+- libc/libm/GMP dynamic metadata;
+- LLD differential oracle remains available.
+
+** Stage 5 — direct compiler memory path
+
+Replace compiler object-file round trips with:
+
+#+begin_example
+LLVMTargetMachineEmitToMemoryBuffer
+  -> Monad ELF/object decoder
+  -> native linker graph
+  -> mapped executable output
+#+end_example
+
+No shell, no temporary generated object for the changed unit, no final linker
+process startup.
+
+** Stage 6 — persistent watch/batch linker
+
+Keep parsed objects, symbol graph, relocation graph, allocator and mapped output
+alive across compilation transactions.
+
+The desired steady-state operation for an unchanged address is:
+
+#+begin_example
+rewrite changed atom bytes
+  -> relocation graph says no address-dependent sites changed
+  -> commit dirty pages/state
+#+end_example
+
+* Non-goals for the first native linker
+
+Do not recreate GNU ld compatibility by accident.
+
+Initial native scope is intentionally narrow:
+
+- ELF64;
+- little endian;
+- x86-64 Linux;
+- Monad/LLVM-produced objects;
+- non-PIE executable;
+- Monad runtime + observed system dependencies.
+
+Mach-O, PE/COFF, arbitrary linker scripts, every ELF relocation, every TLS model,
+LTO plugin compatibility, and general-purpose =ld= command-line emulation are not
+v1 goals.
+
+Unsupported inputs should produce a structured reason and use the established LLD
+fallback until their support is justified by a Monad workload/contract.
+
+* Performance telemetry
+
+The native linker will feed =./make benchmark= rather than invent a separate
+profiling UI.
+
+The metrics that matter are structural as well as temporal:
+
+#+begin_example
+link wall
+atoms total / retained / changed / moved / allocated
+relocations total / reevaluated / patched
+bytes rewritten / executable bytes untouched
+state load / parse / resolve / layout / relocate / commit
+peak RSS
+#+end_example
+
+A fast link obtained by invalidating correctness or moving every atom is not a win.
+The benchmark must expose retained-address ratio and dirty-byte amplification beside
+latency.
+
+* Governing principle
+
+Incrementality is not a cache layered on top of a batch linker.
+
+The persistent graph and stable allocation model *are the linker*.  A full clean
+link is one way to initialize that state; subsequent links should update the
+minimum affected neighborhood.
+
+* 2026-10-06 — State-of-the-art contracts and Stage-2 census groundwork
+
+[OBS id:obs.linker.sota-contracts-2026-10-06 src:src/testing/contracts/test_linker_state_of_the_art.py conf:high]
+  New contract layer (registered in the runner suite alongside
+  test_linker_incremental.py): randomized allocator operation storms
+  validated after every step; single-byte state corruption fuzz proving
+  fail-closed loading across the whole file; checksum-consistent version
+  rejection; content-addressed fingerprint semantics (mtime churn is not
+  a change); reuse-shortcut byte preservation; plan-stat invariants.
+
+[OBS id:obs.linker.elf-census-2026-10-06 src:src/tooling/linker/elf_census.{c,h} conf:high]
+  Stage 2 groundwork landed: a bounds-checked ELF64-LE header census
+  (sections, symbols, relocations, exec+alloc bytes) that reads no
+  section payloads. Wired into both build frontends through the
+  src/tooling/linker_elf_census.c bridge. Differentially tested against
+  binutils readelf on a real compiler-emitted image.
+
+[OBS id:obs.linker.fnv-basis-deviation-2026-10-06 src:link_state.c conf:medium]
+  fnv1a64() uses basis constant 1469598103934665603 — one digit short of
+  the standard FNV-1a 64-bit offset basis (14695981039346656037).
+  Internally consistent (format is versioned), but not interoperable
+  with standard FNV-1a implementations.
+
+[BUG id:bug.live-eval-stale-import-2026-10-06 src:main.c,src/live_eval.c conf:high]
+  DISCOVERED by the new contracts (clean-room reproducible): after
+  editing an imported module and recompiling, the oracle re-runs and the
+  imported module's own <Module>.module.mo contains the NEW machine
+  code, yet the final executable still executes the OLD imported code in
+  debug (-O0) builds. The stale copy runs under function-test-*
+  symbols that call __monad_live_checkpoint — a live-evaluator snapshot
+  shadows the freshly linked symbols. The linker is not at fault; the
+  defect is in how the live-eval snapshot is captured into the importing
+  module's object. Pinned red by
+  test_edited_imported_module_changes_program_behavior
+  (unittest.expectedFailure); remove the marker only when the snapshot
+  pipeline picks up recompiled imports.
+
+* 2026-10-06 — Generation-2 strategic note (from the Zig architecture research)
+
+[DEC id:dec.linker.generation-two-target-2026-10-06 date:2026-10-06 by:codex src:tests/machine-code-branch-coverage/research/zig-compiler-architecture.org conf:high]
+  The invariants this file re-derives (capacity = distance to next atom,
+  ideal capacity = size + size/3, high-end gap placement, minimum-atom
+  floor) are verifiably Zig's Generation-1 incremental linker
+  (src/link/Elf/Atom.zig). However, Zig 0.16/0.17 shipped a Generation-2
+  design (src/link/Elf2.zig + src/link/MappedFile.zig): memory-mapped
+  output, a node per function with exponential growth slack, dirty flags
+  on move/resize, retained relocation edges re-applied on idle, O(1)
+  flush — 66% faster on a one-line edit, and the legacy ELF linker is on
+  a deletion roadmap. Consequence for this project: keep the current
+  allocator as the shadow-native plan layer (it is a fine oracle-free
+  bookkeeping stage and its contracts are green), but Stage 2+ should
+  target the node/dirty-flag design rather than further polish on the
+  free-list allocator.
+
+[OBS id:obs.linker.stale-import-defect-superseded-2026-10-06 date:2026-10-06 by:codex src:src/testing/contracts/test_linker_state_of_the_art.py conf:high]
+  SUPERSEDES bug.live-eval-stale-import-2026-10-06. The defect was a
+  phantom, and the investigation record is kept as a lesson. Root cause
+  of the observation: (1) the repro fixture's Helper module carried no
+  export list, so nothing it defined was actually imported; (2) the name
+  `double` resolved to the prelude's Num.Int instance method
+  (__impl_Num_Int_double -> __impl_Num_Int_add), so the program printed
+  42 regardless of Helper's body; (3) `function-test-double` — the
+  symbol that suggested a live-eval snapshot — is literally a prelude
+  function in core/prelude/Function.mon:31, not test machinery; the
+  __monad_live_checkpoint call in every -O0 function is the ordinary
+  cooperative safe point (live_debug). Cross-module edit propagation is
+  CORRECT: with an explicit export list ([triple]), editing the module
+  updates the rebuilt program's behavior (contract
+  test_edited_module_export_updates_program_behavior: 20 -> 40). Two
+  durable outputs remain: the cross-module edit regression, and the
+  documented precedence surprise
+  (test_prelude_method_shadows_imported_function): an imported, exported
+  `double` does not override the prelude's Num.Int method — an owner
+  decision on import-vs-prelude precedence is recorded in TODO.org.

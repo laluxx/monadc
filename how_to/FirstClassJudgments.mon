@@ -2,6 +2,9 @@ module Main
 
 ; Types are values.  This finite type is the set {1, ..., 23}.
 type small = {1..23}
+
+type small :: Nat => {1..23}
+
 show small
 
 ; Lambda binders may carry explicit types.
@@ -9,7 +12,7 @@ integer-identity = λvalue : Int. value
 show (integer-identity 23)
 
 ; Ordinary definitions bind values.
-identity = λ[value]. value
+seq-id = λ[a]. a
 ascii-identity = \value. value
 
 ; Typed definitions remain declarations followed by checked values.

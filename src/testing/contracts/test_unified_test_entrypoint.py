@@ -53,7 +53,7 @@ class UnifiedTestEntrypointTests(unittest.TestCase):
         make_driver = read("make")
         self.assertIn('"-m", "src.testing.runner"', make_driver)
         self.assertIn('"-m", "src.testing.suites", "runner"', make_driver)
-        self.assertIn("src/testing/runner.py", make_driver)
+        self.assertIn('runner = ROOT / "src" / "testing" / "runner.py"', make_driver)
         self.assertIn('"--no-contracts" not in args', make_driver)
         self.assertIn('parser.add_argument("--glyphs", default=None)', make_driver)
         self.assertIn('("--profile", "Record compiler and fixture subprocess timings.")', make_driver)
@@ -77,9 +77,9 @@ class UnifiedTestEntrypointTests(unittest.TestCase):
     def test_tests_tree_is_authored_monad_only(self):
         files = [p for p in (ROOT / "tests").rglob("*") if p.is_file()]
         self.assertTrue(files)
-        # ``.mqti`` is the runner's generated metadata cache and ``.json``
-        # files are checked-in AST goldens; neither is a second executable test
-        # language.  They may coexist with the authored ``.mon`` fixtures.
+        # ``.mo``/``.mqti`` are compiler-generated module/interface artifacts
+        # and ``.json`` files are checked-in AST goldens; none is a second
+        # executable test language. They may coexist with authored ``.mon`` fixtures.
         json_goldens = {
             ROOT / "tests" / "web_html_reader.json",
             ROOT / "tests" / "codegen" / "branches" / "wisp-codegen"
@@ -90,7 +90,7 @@ class UnifiedTestEntrypointTests(unittest.TestCase):
             / "finite-type-set-non-member-literal.json",
         }
         non_monad = [p.relative_to(ROOT) for p in files
-                     if p.suffix not in {".mon", ".mqti"} and p not in json_goldens]
+                     if p.suffix not in {".mon", ".mo", ".mqti"} and p not in json_goldens]
         self.assertEqual(non_monad, [])
 
     def test_readme_advertises_public_test_front_doors_not_python_scripts(self):

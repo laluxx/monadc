@@ -13,11 +13,24 @@
 extern volatile int rt_interrupted;
 extern Arena g_eval_arena;
 
+/* Cooperative process attachment lifecycle used by compiler safe points. */
+int  __monad_live_start(void);
+void __monad_live_checkpoint(void);
+void __monad_live_stop(void);
+void __monad_live_register_source(const char *source_path);
+void __monad_live_register_include(const char *header, int system_include);
+void __monad_live_register_global(const char *name, const char *symbol,
+                                  const char *type, void *address);
+void __monad_live_register_function(const char *name, const char *symbol,
+                                    const char *scheme, void *address,
+                                    int closure_abi);
+
 
 /// Value Types
 
 typedef enum {
     RT_INT,
+    RT_BOOL,
     RT_FLOAT,
     RT_CHAR,
     RT_STRING,
@@ -65,6 +78,7 @@ typedef struct {
     int    env_size;  // number of captured variables
     int    arity;     // number of declared (non-captured) parameters
     char  *name;      // optional debug name, NULL if anonymous
+    void  *opaque_env; // host-owned context for imported closure-ABI calls
 } RuntimeClosure;
 
 typedef struct RuntimeValue {
@@ -102,7 +116,14 @@ typedef struct RuntimeValue {
 
 RuntimeValue *rt_value_closure(void *fn_ptr, void **env, int env_size, int arity);
 RuntimeValue *rt_value_closure_named(void *fn_ptr, void **env, int env_size, int arity, const char *name);
+RuntimeValue *rt_value_closure_with_context(void *fn_ptr, void *context, int arity);
+RuntimeValue *rt_value_closure_with_context_named(void *fn_ptr, void *context,
+                                                   int arity, const char *name);
 RuntimeValue *rt_closure_calln(RuntimeValue *closure, int n, RuntimeValue **args);
+/* The closure currently being invoked on this thread.  Hosts using the
+ * closure ABI can use this to recover stable call identity when the ABI's
+ * environment slot is intentionally null for imported functions. */
+RuntimeValue *rt_current_call_closure(void);
 void          rt_closure_destroy_unique(RuntimeValue *closure,
                                         uint64_t moved_fields);
 void         *rt_closure_get_env(RuntimeValue *closure);
@@ -199,6 +220,10 @@ RuntimeList  *rt_list_lazy_cons(RuntimeThunk *head_thunk, RuntimeThunk *tail_thu
 RuntimeList  *rt_list_cons(RuntimeValue *head_val, RuntimeList *tail_list);
 RuntimeValue *rt_list_car(RuntimeList *list);
 RuntimeList  *rt_list_cdr(RuntimeList *list);
+/* Exact pair-tail access preserves improper tails; sequence algorithms should
+ * continue to use rt_list_cdr, which intentionally truncates non-list tails. */
+RuntimeValue *rt_list_cdr_value(RuntimeList *list);
+RuntimeValue *rt_value_cons(RuntimeValue *head, RuntimeValue *tail);
 RuntimeValue *rt_list_nth(RuntimeList *list, int64_t index);
 int64_t       rt_list_length(RuntimeList *list);
 
@@ -223,8 +248,6 @@ RuntimeList  *rt_list_zipwith(RuntimeList *a, RuntimeList *b, void *env, RT_Bina
 
 
 /// Set
-
-static uint64_t rt_hash_value(RuntimeValue *v);
 
 RuntimeSet   *rt_set_new(void);
 RuntimeSet   *rt_set_of(RuntimeValue **vals, size_t n);
@@ -280,6 +303,7 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b);
 //  Long-lived (heap):  string, symbol, keyword, ratio, array, set
 
 RuntimeValue *rt_value_int(int64_t val);
+RuntimeValue *rt_value_bool(int val);
 RuntimeValue *rt_value_float(double val);
 RuntimeValue *rt_value_char(char val);
 RuntimeValue *rt_value_string(const char *val);
@@ -295,6 +319,10 @@ RuntimeValue *rt_value_set(RuntimeSet *s);
 RuntimeValue *rt_value_map(RuntimeMap *m);
 RuntimeValue *rt_value_opaque(void *p);
 RuntimeValue *rt_value_proof(const char *conclusion);
+/* Copy a value out of the transient evaluation arena for storage in a live
+ * top-level cell.  The embedding layer uses this at the setq boundary so a
+ * later arena reset cannot invalidate persistent Lisp state. */
+RuntimeValue *rt_value_persist(RuntimeValue *value);
 void *rt_unbox_opaque(RuntimeValue *v);
 
 
@@ -308,6 +336,11 @@ RuntimeList *rt_unbox_list(RuntimeValue *v);
 RuntimeSet  *rt_unbox_set(RuntimeValue *v);
 RuntimeMap  *rt_unbox_map(RuntimeValue *v);
 int          rt_value_is_nil(RuntimeValue *v);
+/* Scheme nil? treats the empty list as nil as well as the explicit nil box.
+ * The helper accepts both erased RuntimeValue* boxes and native RuntimeList*
+ * values used by typed sequence functions. */
+int          rt_value_is_nil_or_empty_list(RuntimeValue *v);
+int          rt_value_truthy(RuntimeValue *v);
 
 
 /// Array
@@ -376,6 +409,7 @@ char         *rt_string_take(const char *s, int64_t n);
 char         *rt_string_drop(const char *s, int64_t n);
 int64_t       rt_string_byte(const char *s, int64_t index);
 char         *rt_char_string(int64_t codepoint);
+char         *rt_int_to_string(int64_t value);
 char         *rt_string_concat(const char *a, const char *b);
 RuntimeList  *rt_string_to_list(const char *s);
 void         *rt_arr_concat(void *d1, int64_t l1, void *d2, int64_t l2, int64_t elem_size);
@@ -412,6 +446,8 @@ LLVMValueRef get___monad_runtime_error(CodegenContext *ctx);
 LLVMValueRef get_rt_value_closure(CodegenContext *ctx);
 LLVMValueRef get_rt_value_string_take(CodegenContext *ctx);
 LLVMValueRef get_rt_value_closure_named(CodegenContext *ctx);
+LLVMValueRef get_rt_value_closure_with_context(CodegenContext *ctx);
+LLVMValueRef get_rt_value_closure_with_context_named(CodegenContext *ctx);
 LLVMValueRef get_rt_closure_calln(CodegenContext *ctx);
 LLVMValueRef get_rt_closure_get_fn_ptr(CodegenContext *ctx);
 
@@ -432,6 +468,7 @@ LLVMValueRef get_rt_list_is_empty(CodegenContext *ctx);
 LLVMValueRef get_rt_is_pair(CodegenContext *ctx);
 LLVMValueRef get_rt_list_car(CodegenContext *ctx);
 LLVMValueRef get_rt_list_cdr(CodegenContext *ctx);
+LLVMValueRef get_rt_list_cdr_value(CodegenContext *ctx);
 LLVMValueRef get_rt_list_nth(CodegenContext *ctx);
 LLVMValueRef get_rt_list_length(CodegenContext *ctx);
 LLVMValueRef get_rt_list_append(CodegenContext *ctx);
@@ -504,11 +541,14 @@ LLVMValueRef get_rt_unbox_string(CodegenContext *ctx);
 LLVMValueRef get_rt_unbox_list(CodegenContext *ctx);
 LLVMValueRef get_rt_unbox_opaque(CodegenContext *ctx);
 LLVMValueRef get_rt_value_is_nil(CodegenContext *ctx);
+LLVMValueRef get_rt_value_is_nil_or_empty_list(CodegenContext *ctx);
+LLVMValueRef get_rt_value_truthy(CodegenContext *ctx);
 LLVMValueRef get_rt_print_value_newline(CodegenContext *ctx);
 
 //// Value Construction
 
 LLVMValueRef get_rt_value_int(CodegenContext *ctx);
+LLVMValueRef get_rt_value_bool(CodegenContext *ctx);
 LLVMValueRef get_rt_value_float(CodegenContext *ctx);
 LLVMValueRef get_rt_value_char(CodegenContext *ctx);
 LLVMValueRef get_rt_value_string(CodegenContext *ctx);
@@ -551,6 +591,7 @@ LLVMValueRef get_rt_string_take(CodegenContext *ctx);
 LLVMValueRef get_rt_string_drop(CodegenContext *ctx);
 LLVMValueRef get_rt_string_byte(CodegenContext *ctx);
 LLVMValueRef get_rt_char_string(CodegenContext *ctx);
+LLVMValueRef get_rt_int_to_string(CodegenContext *ctx);
 LLVMValueRef get_rt_string_concat(CodegenContext *ctx);
 LLVMValueRef get_rt_arr_concat(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_wrap(CodegenContext *ctx);

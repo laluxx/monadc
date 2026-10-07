@@ -27,6 +27,8 @@ class CleanCommandTests(unittest.TestCase):
             generated = [
                 "Chip8", "Chip8.mqti", "Display.module.mqti",
                 "Display.module.o", "Chip8.o", "Chip8.ll", "Chip8.s",
+                "Chip8.mo", "Display.module.mo", "Chip8.mldstate",
+                "Display.module.msem",
             ]
             for name in generated:
                 path = work / name

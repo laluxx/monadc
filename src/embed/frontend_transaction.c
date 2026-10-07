@@ -7,8 +7,11 @@
 #include "../effects/effect.h"
 #include "../qtt/pipeline.h"
 #include "../qtt/bindings.h"
+#include "../qtt/compiler.h"
+#include "../qtt/signature.h"
 
 #include <setjmp.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,10 +21,24 @@
  * https://www.lua.org/manual/5.4/manual.html#4.4
  */
 
+/* The entry probe is a test-orchestration hook, published with release and
+ * read with acquire so a probe installed before concurrent parses begins is
+ * observed consistently. The context is stored before the probe pointer;
+ * installed cells are never freed, so a stale pairing remains valid memory. */
 static MonadFrontendEntryProbe frontend_entry_probe;
 static void *frontend_entry_probe_context;
 static const char *frontend_definition_name(const AST *ast);
 static const AST *frontend_definition_lambda(const AST *ast);
+
+static void frontend_oom_diagnostic(MonadFrontendResult *result) {
+    if (!result) return;
+    result->has_diagnostic = true;
+    result->diagnostic.line = 1;
+    result->diagnostic.column = 1;
+    result->diagnostic.end_column = 1;
+    snprintf(result->diagnostic.message, sizeof(result->diagnostic.message),
+             "out of memory during type inference");
+}
 
 static uint64_t frontend_module_id(const char *identity) {
     uint64_t hash = UINT64_C(14695981039346656037);
@@ -70,6 +87,10 @@ static uint64_t frontend_resource_evidence_fingerprint(
 }
 
 struct MonadFrontendState {
+    /* The thread that created the state. Sessions are thread-affine, so the
+     * creator owns every binding cycle; destroying on any other thread would
+     * strand move-bound graphs in the creating thread's TLS. */
+    pthread_t owner;
     WispPersistentState *wisp;
     ReaderPersistentState *reader;
     TypesPersistentState *types;
@@ -98,12 +119,18 @@ struct MonadCompilationUnit {
      */
     InferCtx **infer_contexts;
     size_t infer_context_count;
+    bool *quantitative_usage_available;
     QttQuantity **parameter_usages;
     size_t *parameter_usage_counts;
     QttQuantity **closure_usages;
     size_t *closure_usage_counts;
     MonadQttResourceSummary *resource_summaries;
     char *filename;
+    char **i64_imports;
+    size_t i64_import_count;
+    size_t i64_import_capacity;
+    monad_native_address_t *i64_import_addresses;
+    monad_native_import_t **i64_import_lifetimes;
     bool parsed;
     bool inferred;
     bool inference_committed;
@@ -135,6 +162,7 @@ static void frontend_state_leave(MonadFrontendState *state) {
 MonadFrontendState *monad_frontend_state_create(void) {
     MonadFrontendState *state = calloc(1, sizeof(*state));
     if (!state) return NULL;
+    state->owner = pthread_self();
     state->wisp = wisp_persistent_state_create();
     state->reader = reader_persistent_state_create();
     state->types = types_persistent_state_create();
@@ -150,8 +178,22 @@ MonadFrontendState *monad_frontend_state_create(void) {
     return state;
 }
 
+/* A state whose substates were move-bound on another thread cannot be
+ * released from here: every *_persistent_state_leave would silently no-op
+ * and strand the bound graphs in the owner's TLS. That is an invariant
+ * failure of the host, reported the same way as the transaction layer's
+ * other ownership invariants. */
+static void frontend_state_check_affinity(const MonadFrontendState *state) {
+    if (state && !pthread_equal(state->owner, pthread_self())) {
+        fputs("monad: frontend state destroyed from a foreign thread\n",
+              stderr);
+        abort();
+    }
+}
+
 void monad_frontend_state_destroy(MonadFrontendState *state) {
     if (!state) return;
+    frontend_state_check_affinity(state);
     wisp_persistent_state_destroy(state->wisp);
     reader_persistent_state_destroy(state->reader);
     types_persistent_state_destroy(state->types);
@@ -170,7 +212,7 @@ bool monad_frontend_state_register_arity(
 
 bool monad_frontend_state_register_nominal(
     MonadFrontendState *state, const char *name) {
-    if (!frontend_state_enter(state)) return false;
+    if (!name || !name[0] || !frontend_state_enter(state)) return false;
     bool result = type_nominal_register(name);
     frontend_state_leave(state);
     return result;
@@ -178,7 +220,7 @@ bool monad_frontend_state_register_nominal(
 
 bool monad_frontend_state_has_nominal(
     MonadFrontendState *state, const char *name) {
-    if (!frontend_state_enter(state)) return false;
+    if (!name || !name[0] || !frontend_state_enter(state)) return false;
     bool result = type_nominal_is_registered(name);
     frontend_state_leave(state);
     return result;
@@ -247,16 +289,17 @@ bool monad_frontend_state_register_layout(
 
 bool monad_frontend_state_has_layout_field(
     MonadFrontendState *state, const char *layout, const char *field) {
-    if (!field || !frontend_state_enter(state)) return false;
-    const char *stored = layout_get_field_name(layout, 0);
-    bool result = stored && strcmp(stored, field) == 0;
+    if (!layout || !layout[0] || !field || !field[0] ||
+        !frontend_state_enter(state))
+        return false;
+    bool result = layout_registry_has_field(layout, field);
     frontend_state_leave(state);
     return result;
 }
 
 bool monad_frontend_state_add_feature(
     MonadFrontendState *state, const char *feature) {
-    if (!frontend_state_enter(state)) return false;
+    if (!feature || !feature[0] || !frontend_state_enter(state)) return false;
     bool result = feature_register(feature);
     frontend_state_leave(state);
     return result;
@@ -264,7 +307,7 @@ bool monad_frontend_state_add_feature(
 
 bool monad_frontend_state_has_feature(
     MonadFrontendState *state, const char *feature) {
-    if (!frontend_state_enter(state)) return false;
+    if (!feature || !feature[0] || !frontend_state_enter(state)) return false;
     bool result = has_feature(feature) != 0;
     frontend_state_leave(state);
     return result;
@@ -283,8 +326,8 @@ WispInputStatus monad_frontend_classify_input(
 
 void monad_frontend_set_entry_probe(
     MonadFrontendEntryProbe probe, void *context) {
-    frontend_entry_probe = probe;
     frontend_entry_probe_context = context;
+    __atomic_store_n(&frontend_entry_probe, probe, __ATOMIC_RELEASE);
 }
 
 static void frontend_capture(
@@ -302,8 +345,10 @@ static bool frontend_parse_bound(
     const char *source, const char *filename, MonadFrontendResult *result) {
     if (!result) return false;
     memset(result, 0, sizeof(*result));
-    if (frontend_entry_probe)
-        frontend_entry_probe(frontend_entry_probe_context);
+    MonadFrontendEntryProbe probe =
+        __atomic_load_n(&frontend_entry_probe, __ATOMIC_ACQUIRE);
+    if (probe)
+        probe(frontend_entry_probe_context);
 
     ReaderDiagnosticContext diagnostic;
     ReaderDiagnosticCleanup ast_cleanup;
@@ -314,10 +359,28 @@ static bool frontend_parse_bound(
             &diagnostic, &ast_cleanup, reader_ast_ledger_abort, &ledger)) {
         reader_ast_ledger_commit(&ledger);
         reader_diagnostic_context_pop(&diagnostic);
+        result->has_diagnostic = true;
+        result->diagnostic.line = 1;
+        result->diagnostic.column = 1;
+        result->diagnostic.end_column = 1;
+        snprintf(result->diagnostic.message,
+                 sizeof(result->diagnostic.message),
+                 "out of memory while preparing parser cleanup");
         return false;
     }
 
-    if (setjmp(diagnostic.escape) != 0) return false;
+    if (setjmp(diagnostic.escape) != 0) {
+        if (!result->has_diagnostic) {
+            result->has_diagnostic = true;
+            result->diagnostic.line = 1;
+            result->diagnostic.column = 1;
+            result->diagnostic.end_column = 1;
+            snprintf(result->diagnostic.message,
+                     sizeof(result->diagnostic.message),
+                     "out of memory while parsing source");
+        }
+        return false;
+    }
     reader_diagnostic_context_arm(&diagnostic);
     result->ast = wisp_parse_all(source ? source : "", filename);
     if (!reader_diagnostic_cleanup_cancel(&diagnostic, &ast_cleanup)) abort();
@@ -327,7 +390,9 @@ static bool frontend_parse_bound(
 }
 
 MonadCompilationUnit *monad_compilation_unit_begin(MonadFrontendState *state) {
-    if (!state || !frontend_state_enter(state)) return NULL;
+    if (!state) return NULL;
+    frontend_state_check_affinity(state);
+    if (!frontend_state_enter(state)) return NULL;
     MonadCompilationUnit *unit = calloc(1, sizeof(*unit));
     if (!unit) {
         frontend_state_leave(state);
@@ -357,6 +422,13 @@ bool monad_compilation_unit_parse(
     unit->filename = malloc(filename_size);
     if (!unit->filename) {
         memset(result, 0, sizeof(*result));
+        result->has_diagnostic = true;
+        result->diagnostic.line = 1;
+        result->diagnostic.column = 1;
+        result->diagnostic.end_column = 1;
+        snprintf(result->diagnostic.message,
+                 sizeof(result->diagnostic.message),
+                 "out of memory while recording source name");
         return false;
     }
     memcpy(unit->filename, unit_filename, filename_size);
@@ -366,6 +438,75 @@ bool monad_compilation_unit_parse(
         memset(&result->ast, 0, sizeof(result->ast));
     }
     return accepted;
+}
+
+bool monad_compilation_unit_add_i64_import(
+    MonadCompilationUnit *unit, const char *name,
+    monad_native_address_t address, monad_native_import_t *lifetime) {
+    if (!unit || !unit->parsed || unit->inferred || !name || !name[0])
+        return false;
+    if (!address || !lifetime) return false;
+    for (size_t i = 0; i < unit->i64_import_count; i++)
+        if (strcmp(unit->i64_imports[i], name) == 0) return true;
+    if (unit->i64_import_count == unit->i64_import_capacity) {
+        size_t capacity = unit->i64_import_capacity
+            ? unit->i64_import_capacity * 2 : 8;
+        char **grown = realloc(unit->i64_imports,
+                               capacity * sizeof(*grown));
+        if (!grown) return false;
+        unit->i64_imports = grown;
+        monad_native_address_t *addresses = realloc(
+            unit->i64_import_addresses, capacity * sizeof(*addresses));
+        if (!addresses) return false;
+        unit->i64_import_addresses = addresses;
+        monad_native_import_t **lifetimes = realloc(
+            unit->i64_import_lifetimes, capacity * sizeof(*lifetimes));
+        if (!lifetimes) return false;
+        unit->i64_import_lifetimes = lifetimes;
+        unit->i64_import_capacity = capacity;
+    }
+    size_t size = strlen(name) + 1;
+    char *copy = malloc(size);
+    if (!copy) return false;
+    memcpy(copy, name, size);
+    unit->i64_imports[unit->i64_import_count] = copy;
+    unit->i64_import_addresses[unit->i64_import_count] = address;
+    unit->i64_import_lifetimes[unit->i64_import_count] = lifetime;
+    unit->i64_import_count++;
+    return true;
+}
+
+bool monad_compilation_unit_declares_name(
+    const MonadCompilationUnit *unit, const char *name) {
+    if (!unit || !name) return false;
+    for (size_t i = 0; i < unit->ast.count; i++) {
+        const char *defined = frontend_definition_name(unit->ast.exprs[i]);
+        if (defined && strcmp(defined, name) == 0) return true;
+    }
+    return false;
+}
+
+size_t monad_compilation_unit_i64_import_count(
+    const MonadCompilationUnit *unit) {
+    return unit ? unit->i64_import_count : 0;
+}
+
+bool monad_compilation_unit_i64_import_at(
+    const MonadCompilationUnit *unit, size_t index, const char **name,
+    monad_native_address_t *address, monad_native_import_t **lifetime) {
+    if (!unit || index >= unit->i64_import_count) return false;
+    if (name) *name = unit->i64_imports[index];
+    if (address) *address = unit->i64_import_addresses[index];
+    if (lifetime) *lifetime = unit->i64_import_lifetimes[index];
+    return true;
+}
+
+monad_native_import_t *monad_compilation_unit_take_i64_import(
+    MonadCompilationUnit *unit, size_t index) {
+    if (!unit || index >= unit->i64_import_count) return NULL;
+    monad_native_import_t *lifetime = unit->i64_import_lifetimes[index];
+    unit->i64_import_lifetimes[index] = NULL;
+    return lifetime;
 }
 
 size_t monad_compilation_unit_ast_count(const MonadCompilationUnit *unit) {
@@ -384,6 +525,10 @@ bool monad_compilation_unit_infer(
     QttBindingSummary bindings = qtt_bindings_resolve_many(
         unit->ast.exprs, unit->ast.count);
     if (bindings.error != QTT_BINDINGS_OK) {
+        if (bindings.error == QTT_BINDINGS_OUT_OF_MEMORY) {
+            frontend_oom_diagnostic(result);
+            return false;
+        }
         result->has_diagnostic = true;
         result->diagnostic.line = 1;
         result->diagnostic.column = 1;
@@ -396,6 +541,8 @@ bool monad_compilation_unit_infer(
     }
     unit->infer_contexts = calloc(
         unit->ast.count + 1, sizeof(*unit->infer_contexts));
+    unit->quantitative_usage_available = calloc(
+        unit->ast.count, sizeof(*unit->quantitative_usage_available));
     unit->parameter_usages = calloc(
         unit->ast.count, sizeof(*unit->parameter_usages));
     unit->parameter_usage_counts = calloc(
@@ -406,10 +553,13 @@ bool monad_compilation_unit_infer(
         unit->ast.count, sizeof(*unit->closure_usage_counts));
     unit->resource_summaries = calloc(
         unit->ast.count, sizeof(*unit->resource_summaries));
-    if (!unit->infer_contexts || !unit->parameter_usages ||
-        !unit->parameter_usage_counts || !unit->closure_usages ||
-        !unit->closure_usage_counts || !unit->resource_summaries)
+    if (!unit->infer_contexts || !unit->quantitative_usage_available ||
+        !unit->parameter_usages || !unit->parameter_usage_counts ||
+        !unit->closure_usages ||
+        !unit->closure_usage_counts || !unit->resource_summaries) {
+        frontend_oom_diagnostic(result);
         return false;
+    }
     ReaderDiagnosticContext diagnostic;
     reader_diagnostic_context_push(&diagnostic, frontend_capture, result);
     if (setjmp(diagnostic.escape) != 0) return false;
@@ -418,15 +568,72 @@ bool monad_compilation_unit_infer(
         unit->infer_base_env, NULL, unit->filename);
     if (!bootstrap) {
         if (!reader_diagnostic_context_pop(&diagnostic)) abort();
+        frontend_oom_diagnostic(result);
         return false;
     }
     unit->infer_contexts[unit->infer_context_count++] = bootstrap;
     infer_register_builtins(bootstrap);
+    for (size_t i = 0; i < unit->i64_import_count; i++) {
+        const char *name = unit->i64_imports[i];
+        Type *argument = type_int();
+        Type *result_type = type_int();
+        Type *function_type = argument && result_type
+            ? type_arrow(argument, result_type) : NULL;
+        TypeScheme *scheme = function_type ? scheme_mono(function_type) : NULL;
+        if (!scheme || infer_env_lookup(bootstrap, name)) {
+            result->has_diagnostic = true;
+            result->diagnostic.line = 1;
+            result->diagnostic.column = 1;
+            result->diagnostic.end_column = 1;
+            snprintf(result->diagnostic.message,
+                     sizeof(result->diagnostic.message),
+                     "cannot import registered scalar function '%s'", name);
+            if (!reader_diagnostic_context_pop(&diagnostic)) abort();
+            return false;
+        }
+        infer_env_insert(unit->infer_base_env, name, scheme);
+        QttParameterContract parameter = {
+            .quantity = {.is_omega = true},
+            .observed = {.is_omega = true},
+            .mode = QTT_OWNERSHIP_SHARED,
+            .type = type_int(),
+            .representation = QTT_REP_IMMEDIATE,
+        };
+        QttFunctionSignature contract = {
+            .parameters = &parameter,
+            .parameter_count = 1,
+            .result_type = type_int(),
+            .result = {
+                .mode = QTT_RESULT_IMMEDIATE,
+                .origin = QTT_RESULT_ORIGIN_IMMEDIATE,
+                .type = type_int(),
+                .representation = QTT_REP_IMMEDIATE,
+            },
+            /* A C callback may perform effects. No pure-effect claim is
+             * inferred from its immediate scalar representation. */
+            .effects_complete = false,
+        };
+        if (!parameter.type || !contract.result.type ||
+            !qtt_compiler_register_contract(
+                unit->filename, name, "runtime", name, &contract)) {
+            result->has_diagnostic = true;
+            result->diagnostic.line = 1;
+            result->diagnostic.column = 1;
+            result->diagnostic.end_column = 1;
+            snprintf(result->diagnostic.message,
+                     sizeof(result->diagnostic.message),
+                     "cannot establish QTT contract for registered scalar function '%s'",
+                     name);
+            if (!reader_diagnostic_context_pop(&diagnostic)) abort();
+            return false;
+        }
+    }
     for (size_t i = 0; i < unit->ast.count; i++) {
         InferCtx *context = infer_ctx_create(
             unit->infer_env, NULL, unit->filename);
         if (!context) {
             if (!reader_diagnostic_context_pop(&diagnostic)) abort();
+            frontend_oom_diagnostic(result);
             return false;
         }
         unit->infer_contexts[unit->infer_context_count++] = context;
@@ -448,11 +655,30 @@ bool monad_compilation_unit_infer(
         const AST *lambda = frontend_definition_lambda(unit->ast.exprs[i]);
         TypeScheme *scheme = definition_name
             ? infer_env_lookup(context, definition_name) : NULL;
+        /* Establish this definition's canonical callable contract in the
+         * compiler's module registry before any body verification, mirroring
+         * the production pipeline's Σ-before-checking order.  Registration is
+         * idempotent by AST identity, so later codegen re-registration is a
+         * no-op. */
+        if (definition_name && lambda)
+            (void)qtt_compiler_register_definition(
+                unit->filename, definition_name, lambda);
         if (scheme && lambda) {
             QttSourceGradeResult grades = qtt_source_grade_scheme(
                 lambda, context, frontend_module_id(unit->filename));
+            if (grades.status == QTT_SOURCE_GRADES_OUT_OF_MEMORY) {
+                qtt_source_grade_result_free(&grades);
+                if (!reader_diagnostic_context_pop(&diagnostic)) abort();
+                frontend_oom_diagnostic(result);
+                return false;
+            }
             if (grades.status == QTT_SOURCE_GRADES_OK) {
                 scheme_set_grade_scheme(scheme, grades.scheme);
+                /* The availability judgment covers the copied snapshot, not
+                 * merely the solver run: a failed copy leaves the definition
+                 * staged-unavailable instead of reporting available evidence
+                 * with missing data. */
+                bool usage_ready = true;
                 if (grades.count) {
                     unit->parameter_usages[i] = malloc(
                         grades.count * sizeof(*grades.solved));
@@ -460,6 +686,8 @@ bool monad_compilation_unit_infer(
                         memcpy(unit->parameter_usages[i], grades.solved,
                                grades.count * sizeof(*grades.solved));
                         unit->parameter_usage_counts[i] = grades.count;
+                    } else {
+                        usage_ready = false;
                     }
                 }
                 if (grades.closure_count) {
@@ -470,8 +698,11 @@ bool monad_compilation_unit_infer(
                                grades.closure_count *
                                    sizeof(*grades.closure_solved));
                         unit->closure_usage_counts[i] = grades.closure_count;
+                    } else {
+                        usage_ready = false;
                     }
                 }
+                unit->quantitative_usage_available[i] = usage_ready;
             }
             qtt_source_grade_result_free(&grades);
             bool complete = false;
@@ -481,8 +712,22 @@ bool monad_compilation_unit_infer(
                 scheme_set_effect_scheme(scheme, effects, complete);
                 qtt_effect_scheme_free(effects);
             }
-            QttShadowEvidence resource = qtt_shadow_collect_lambda(
-                lambda, frontend_module_id(unit->filename));
+            /* Verification resolves calls through the same module signature
+             * environment that definition inference populated, so bodies
+             * calling sibling definitions or strict scalar primitives carry
+             * the same callable authority the production pipeline checks. */
+            QttShadowEvidence resource = qtt_shadow_collect_lambda_in_env(
+                lambda, qtt_compiler_module_id(unit->filename),
+                qtt_compiler_signatures(unit->filename));
+            if (resource.summary.out_of_memory ||
+                resource.summary.core_error == QTT_CORE_OUT_OF_MEMORY ||
+                resource.summary.core_validation ==
+                    QTT_CORE_VALIDATION_OUT_OF_MEMORY) {
+                qtt_shadow_evidence_free(&resource);
+                if (!reader_diagnostic_context_pop(&diagnostic)) abort();
+                frontend_oom_diagnostic(result);
+                return false;
+            }
             if (resource.summary.status == QTT_SHADOW_VERIFIED) {
                 unit->resource_summaries[i] = (MonadQttResourceSummary){
                     .verified = true,
@@ -523,8 +768,10 @@ static const char *frontend_definition_name(const AST *ast) {
         strcmp(ast->list.items[0]->symbol, "define") != 0)
         return NULL;
     const AST *binding = ast->list.items[1];
+    if (!binding) return NULL;
     if (binding->type == AST_SYMBOL) return binding->symbol;
     if (binding->type == AST_LIST && binding->list.count &&
+        binding->list.items[0] &&
         binding->list.items[0]->type == AST_SYMBOL)
         return binding->list.items[0]->symbol;
     return NULL;
@@ -590,8 +837,10 @@ bool monad_compilation_unit_definition_at(
 
 bool monad_compilation_unit_definition_quantities(
     const MonadCompilationUnit *unit, size_t index,
+    bool *available,
     const QttQuantity **parameters, size_t *parameter_count,
     const QttQuantity **closures, size_t *closure_count) {
+    if (available) *available = false;
     if (parameters) *parameters = NULL;
     if (parameter_count) *parameter_count = 0;
     if (closures) *closures = NULL;
@@ -600,6 +849,8 @@ bool monad_compilation_unit_definition_quantities(
     for (size_t i = 0; i < unit->ast.count; i++) {
         if (!frontend_definition_name(unit->ast.exprs[i])) continue;
         if (index) { index--; continue; }
+        if (available)
+            *available = unit->quantitative_usage_available[i];
         if (parameters) *parameters = unit->parameter_usages[i];
         if (parameter_count)
             *parameter_count = unit->parameter_usage_counts[i];
@@ -626,10 +877,12 @@ bool monad_compilation_unit_definition_resource(
 
 void monad_compilation_unit_destroy(MonadCompilationUnit *unit) {
     if (!unit) return;
+    frontend_state_check_affinity(unit->state);
     for (size_t i = 0; i < unit->ast.count; i++) {
         free(unit->parameter_usages ? unit->parameter_usages[i] : NULL);
         free(unit->closure_usages ? unit->closure_usages[i] : NULL);
     }
+    free(unit->quantitative_usage_available);
     free(unit->parameter_usages);
     free(unit->parameter_usage_counts);
     free(unit->closure_usages);
@@ -643,6 +896,11 @@ void monad_compilation_unit_destroy(MonadCompilationUnit *unit) {
     infer_env_free_owned_schemes(unit->infer_env);
     infer_env_free_owned_schemes(unit->infer_base_env);
     free(unit->filename);
+    for (size_t i = 0; i < unit->i64_import_count; i++)
+        free(unit->i64_imports[i]);
+    free(unit->i64_imports);
+    free(unit->i64_import_addresses);
+    free(unit->i64_import_lifetimes);
     frontend_state_leave(unit->state);
     free(unit);
 }

@@ -9,6 +9,11 @@ extern "C" {
 
 #define MONAD_COMPILER_ABI_VERSION UINT32_C(1)
 
+/* A compiler session is thread-affine: the thread that creates it owns every
+ * operation on it, including destruction, and foreign threads observe
+ * MONAD_ERROR_WRONG_THREAD on entry points with a status channel. The
+ * count/at accessors return 0/NULL off the owning thread, which is
+ * indistinguishable from an empty view; read them on the session thread. */
 typedef struct monad_compiler_session monad_compiler_session_t;
 typedef struct monad_compiler_source monad_compiler_source_t;
 typedef struct monad_compiler_diagnostic_set monad_compiler_diagnostic_set_t;
@@ -122,16 +127,23 @@ MONAD_API uint64_t monad_compiler_source_version(
 /* A successful check may contain error diagnostics. API misuse and inability
  * to construct an immutable result are reported by the returned status.
  * MONAD-C0001 denotes invalid UTF-8 input; MONAD-C0002 denotes parser
- * rejection; MONAD-C0003 denotes type-inference rejection. Diagnostic
- * strings are owned by the returned set. */
+ * rejection; MONAD-C0003 denotes type-inference rejection. Native analysis
+ * additionally uses MONAD-C0004 for unsupported native ABI, MONAD-C0005 for
+ * missing QTT publication authority, MONAD-C0006 for production codegen
+ * rejection, MONAD-C0007 for LLVM verification, and MONAD-C0008 for ORC
+ * materialization. Diagnostic strings are owned by the returned set. */
 MONAD_API monad_status_t monad_compiler_check_source(
     monad_compiler_session_t *session,
     const monad_compiler_source_t *source,
     monad_compiler_diagnostic_set_t **diagnostics,
     monad_error_t *error);
-/* Performs parsing and HM inference as one transaction. Environment is
- * non-NULL only when diagnostics contains no errors. Both results are owned,
- * immutable, and independent of source and session lifetime. */
+/* Performs parsing and HM inference as one transaction. The environment is
+ * non-NULL exactly when parsing and inference produced a complete semantic
+ * judgment; a later phase (native emission) may still reject the source, so
+ * a nonempty diagnostic set can accompany a non-NULL environment. Hosts
+ * consult the diagnostic set, never environment presence, to decide whether
+ * the source was accepted. Both results are owned, immutable, and
+ * independent of source and session lifetime. */
 MONAD_API monad_status_t monad_compiler_analyze_source(
     monad_compiler_session_t *session,
     const monad_compiler_source_t *source,
@@ -167,6 +179,8 @@ monad_compiler_environment_matching_at(
     const monad_compiler_definition_filter_t *filter, size_t index);
 MONAD_API monad_status_t monad_compiler_session_create(
     monad_compiler_session_t **session, monad_error_t *error);
+/* Must be called on the session's owning thread. Destroying from a foreign
+ * thread is an invariant failure of the host, not a recoverable status. */
 MONAD_API void monad_compiler_session_destroy(
     monad_compiler_session_t *session);
 

@@ -108,11 +108,17 @@ Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t,
             t->map_value_type
                 ? infer_freshen_annotation_vars(ctx, t->map_value_type, from, to, count)
                 : NULL);
-    case TYPE_ARROW:
-        return type_arrow(infer_freshen_annotation_vars(ctx, t->arrow_param,
-                                                        from, to, count),
-                          infer_freshen_annotation_vars(ctx, t->arrow_ret,
-                                                        from, to, count));
+    case TYPE_ARROW: {
+        Type *arrow = type_arrow(
+            infer_freshen_annotation_vars(ctx, t->arrow_param,
+                                          from, to, count),
+            infer_freshen_annotation_vars(ctx, t->arrow_ret,
+                                          from, to, count));
+        arrow->arrow_is_nullary = t->arrow_is_nullary;
+        arrow->arrow_effect_name = t->arrow_effect_name
+            ? strdup(t->arrow_effect_name) : NULL;
+        return arrow;
+    }
     case TYPE_APP:
         return type_app(t->app_constructor,
                         t->app_arg
@@ -169,7 +175,12 @@ static size_t infer_env_hash(const char *name) {
 
 InferEnv *infer_env_create(void) {
     InferEnv *e  = calloc(1, sizeof(InferEnv));
-    e->buckets   = calloc(INFER_ENV_BUCKETS, sizeof(InferEnvEntry *));
+    if (!e) return NULL;
+    e->buckets = calloc(INFER_ENV_BUCKETS, sizeof(InferEnvEntry *));
+    if (!e->buckets) {
+        free(e);
+        return NULL;
+    }
     e->size      = INFER_ENV_BUCKETS;
     e->parent    = NULL;
     return e;
@@ -177,6 +188,7 @@ InferEnv *infer_env_create(void) {
 
 InferEnv *infer_env_create_child(InferEnv *parent) {
     InferEnv *e = infer_env_create();
+    if (!e) return NULL;
     e->parent   = parent;
     return e;
 }
@@ -239,7 +251,14 @@ void infer_env_insert(InferEnv *env, const char *name, TypeScheme *scheme) {
     }
     /* Not found — prepend new entry */
     InferEnvEntry *e = calloc(1, sizeof(InferEnvEntry));
-    e->name          = strdup(name);
+    if (!e) {
+        READER_ERROR(1, 1, "out of memory while extending inference environment");
+    }
+    e->name = strdup(name);
+    if (!e->name) {
+        free(e);
+        READER_ERROR(1, 1, "out of memory while extending inference environment");
+    }
     e->scheme        = scheme;
     e->next          = env->buckets[idx];
     env->buckets[idx] = e;
@@ -270,9 +289,16 @@ TypeScheme *infer_env_lookup(InferCtx *ctx, const char *name) {
 
 Substitution *subst_create(void) {
     Substitution *s = calloc(1, sizeof(Substitution));
+    if (!s) return NULL;
     s->capacity     = INFER_MAX_VARS;
     s->union_find   = malloc(sizeof(int)   * INFER_MAX_VARS);
     s->bound        = calloc(INFER_MAX_VARS, sizeof(Type *));
+    if (!s->union_find || !s->bound) {
+        free(s->union_find);
+        free(s->bound);
+        free(s);
+        return NULL;
+    }
     s->next_id      = 0;
     for (int i = 0; i < INFER_MAX_VARS; i++)
         s->union_find[i] = i;          /* each var is its own root         */
@@ -364,6 +390,8 @@ static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
         if (t->list_count == 0) return t;
         bool changed = false;
         Type **new_types = malloc(t->list_count * sizeof(Type*));
+        if (!new_types)
+            READER_ERROR(1, 1, "out of memory while applying type substitution");
         for (int i = 0; i < t->list_count; i++) {
             new_types[i] = subst_apply_depth(s, t->list_types[i], depth + 1);
             if (new_types[i] != t->list_types[i]) changed = true;
@@ -413,6 +441,7 @@ static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
         Type *r = subst_apply_depth(s, t->arrow_ret,   depth + 1);
         if (p == t->arrow_param && r == t->arrow_ret) return t;
         Type *arrow = type_arrow(p, r);
+        arrow->arrow_is_nullary = t->arrow_is_nullary;
         arrow->arrow_effect_complete = t->arrow_effect_complete;
         arrow->arrow_effect_name = t->arrow_effect_name
             ? strdup(t->arrow_effect_name) : NULL;
@@ -606,7 +635,24 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line, 
 
     if (!a || !b) return true;  /* NULL ~ anything: allow for now */
 
-    if (a->kind == TYPE_UNKNOWN || b->kind == TYPE_UNKNOWN) return true;
+    /* Unknown is the boxed runtime-polymorphic type, not merely an absent
+     * constraint.  When it flows through a fresh local (for example a let
+     * alias of an editor value cell), retain that dynamic representation.
+     * Otherwise a later truthiness use can bind the alias to Bool and make a
+     * numeric use of the same boxed value spuriously fail Bool ~ Int. */
+    if (a->kind == TYPE_UNKNOWN || b->kind == TYPE_UNKNOWN) {
+        Type *variable = a->kind == TYPE_VAR ? a
+                       : b->kind == TYPE_VAR ? b : NULL;
+        if (variable) {
+            int root = subst_find(s, variable->var_id);
+            /* Constraint collection is deliberately order-independent.  A
+             * Bool truthiness constraint may have been solved before the
+             * dynamic-flow constraint, so Unknown must widen an existing
+             * binding as well as an unbound variable. */
+            s->bound[root] = type_unknown();
+        }
+        return true;
+    }
 
     /* Both free variables — merge their roots */
     if (a->kind == TYPE_VAR && b->kind == TYPE_VAR) {
@@ -702,7 +748,31 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line, 
         return !b->element_type || !a->app_arg ||
             infer_unify_one(ctx, b->element_type, a->app_arg, line, col);
     }
-
+    /* A polymorphic Set annotation is represented as TYPE_APP(Set, a)
+     * until the nominal constructor is elaborated, while collection
+     * primitives infer their receiver as Coll a.  They are the same erased
+     * runtime family for membership and iteration; relate their element
+     * parameters before the general kind-mismatch diagnostic. */
+    if (a->kind == TYPE_COLL && b->kind == TYPE_APP &&
+        b->app_constructor && strcmp(b->app_constructor, "Set") == 0) {
+        return !a->element_type || !b->app_arg ||
+            infer_unify_one(ctx, a->element_type, b->app_arg, line, col);
+    }
+    if (b->kind == TYPE_COLL && a->kind == TYPE_APP &&
+        a->app_constructor && strcmp(a->app_constructor, "Set") == 0) {
+        return !b->element_type || !a->app_arg ||
+            infer_unify_one(ctx, b->element_type, a->app_arg, line, col);
+    }
+    if (a->kind == TYPE_COLL && b->kind == TYPE_LAYOUT &&
+        b->layout_name &&
+        (strcmp(b->layout_name, "Set") == 0 ||
+         strncmp(b->layout_name, "Set ", 4) == 0))
+        return true;
+    if (b->kind == TYPE_COLL && a->kind == TYPE_LAYOUT &&
+        a->layout_name &&
+        (strcmp(a->layout_name, "Set") == 0 ||
+         strncmp(a->layout_name, "Set ", 4) == 0))
+        return true;
     // Both ground — must match structurally
     if (a->kind != b->kind) {
         /* A literal's ground representation may be checked against a finite
@@ -1097,8 +1167,11 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line, 
                                      b->arr_element_type, line, col);
 
     case TYPE_ARROW:
-        return infer_unify_one(ctx, a->arrow_param, b->arrow_param, line, col)
-            && infer_unify_one(ctx, a->arrow_ret,   b->arrow_ret,   line, col);
+        if (a->arrow_is_nullary != b->arrow_is_nullary)
+            return false;
+        return (a->arrow_is_nullary ||
+                infer_unify_one(ctx, a->arrow_param, b->arrow_param, line, col))
+            && infer_unify_one(ctx, a->arrow_ret, b->arrow_ret, line, col);
 
     default:
         return true;  /* ground types with matching kinds are equal */
@@ -1231,7 +1304,13 @@ TypeScheme *infer_generalise_excluding(
 
     /* Quantify vars that are free in t but not free in the environment */
     TypeScheme *sc       = calloc(1, sizeof(TypeScheme));
+    if (!sc)
+        READER_ERROR(1, 1, "out of memory while generalising inferred type");
     sc->quantified       = malloc(sizeof(int) * type_free_count);
+    if (type_free_count && !sc->quantified) {
+        free(sc);
+        READER_ERROR(1, 1, "out of memory while generalising inferred type");
+    }
     sc->quantified_count = 0;
     sc->type             = t;
 
@@ -1263,6 +1342,7 @@ static Type *infer_substitute_vars(Type *t, int *from, Type **to, int count) {
         Type *arrow = type_arrow(
             infer_substitute_vars(t->arrow_param, from, to, count),
             infer_substitute_vars(t->arrow_ret, from, to, count));
+        arrow->arrow_is_nullary = t->arrow_is_nullary;
         arrow->arrow_effect_complete = t->arrow_effect_complete;
         arrow->arrow_effect_name = t->arrow_effect_name
             ? strdup(t->arrow_effect_name) : NULL;
@@ -2033,6 +2113,8 @@ Type *infer_instantiate_with_subst(InferCtx *ctx, TypeScheme *scheme,
 
 TypeScheme *scheme_mono(Type *t) {
     TypeScheme *sc       = calloc(1, sizeof(TypeScheme));
+    if (!sc)
+        READER_ERROR(1, 1, "out of memory while creating type scheme");
     sc->quantified       = NULL;
     sc->quantified_count = 0;
     sc->type             = t;
@@ -2541,8 +2623,9 @@ bool scheme_set_arrow_effect_schemes(
 void infer_callable_contract_free(InferCallableContract *contract) {
     if (!contract) return;
     qtt_effect_scheme_free(contract->effect_scheme);
-    for (size_t i = 0; i < contract->arrow_effect_count; i++)
-        qtt_effect_scheme_free(contract->arrow_effect_schemes[i]);
+    if (contract->arrow_effect_schemes)
+        for (size_t i = 0; i < contract->arrow_effect_count; i++)
+            qtt_effect_scheme_free(contract->arrow_effect_schemes[i]);
     free(contract->arrow_effect_schemes);
     free(contract->arrow_effects_complete);
     for (size_t i = 0; i < contract->effect_trait_predicate_count; i++)
@@ -3849,6 +3932,8 @@ void infer_zonk_ast(InferCtx *ctx, AST *ast) {
         break;
     case AST_LAMBDA: {
         InferEnv *child = infer_env_create_child(ctx->env);
+        if (!child)
+            READER_ERROR(1, 1, "out of memory while creating zonk inference scope");
         InferEnv *saved = ctx->env;
         ctx->env = child;
         for (int i = 0; i < ast->lambda.param_count; i++) {
@@ -4222,10 +4307,17 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
     case AST_LAMBDA: {
         InferEnv *child = infer_env_create_child(ctx->env);
+        if (!child)
+            READER_ERROR(1, 1, "out of memory while creating lambda inference scope");
         InferEnv *saved = ctx->env;
         ctx->env        = child;
 
         Type **param_types = malloc(sizeof(Type *) * (ast->lambda.param_count + 1));
+        if (!param_types) {
+            ctx->env = saved;
+            infer_env_free(child);
+            READER_ERROR(1, 1, "out of memory while inferring lambda parameters");
+        }
         int ann_from[64];
         Type *ann_to[64];
         int ann_count = 0;
@@ -4486,6 +4578,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
             /* Use a child scope for the pre-bind so the transient
              * scheme_mono never escapes into the persistent outer env. */
             InferEnv *def_child = infer_env_create_child(ctx->env);
+            if (!def_child)
+                READER_ERROR(1, 1, "out of memory while creating definition inference scope");
             InferEnv *saved_env = ctx->env;
             ctx->env = def_child;
 
@@ -4539,6 +4633,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         /* ---- lambda (desugared inline) ------------------------------- */
         if (head->type == AST_SYMBOL && (strcmp(head->symbol, "lambda") == 0 || strcmp(head->symbol, "λ") == 0) && ast->list.count >= 3) {
             InferEnv *child = infer_env_create_child(ctx->env);
+            if (!child)
+                READER_ERROR(1, 1, "out of memory while creating inline lambda inference scope");
             InferEnv *saved = ctx->env;
             ctx->env        = child;
 
@@ -4679,9 +4775,16 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                     ast->list.items[2]->type == AST_SYMBOL &&
                     strcmp(ast->list.items[2]->symbol, "<:") == 0;
                 Type *cond_t = infix_subtype_cond ? type_bool() : infer_expr(ctx, ast->list.items[1]);
-                infer_constrain(ctx, cond_t, type_bool(),
-                                ast->list.items[1]->line,
-                                ast->list.items[1]->column);
+                /* Unannotated live/Lisp values use Scheme truthiness.  Keep
+                 * concrete Monad conditions checked as Bool, but do not pin
+                 * a fresh value variable (often an alias of a boxed editor
+                 * cell) to Bool before another branch use gives it a value
+                 * type. */
+                if (cond_t && cond_t->kind != TYPE_UNKNOWN &&
+                    cond_t->kind != TYPE_VAR)
+                    infer_constrain(ctx, cond_t, type_bool(),
+                                    ast->list.items[1]->line,
+                                    ast->list.items[1]->column);
                 size_t then_idx = infix_subtype_cond ? 4 : 2;
                 size_t else_idx = infix_subtype_cond ? 5 : 3;
                 Type *then_t = ast->list.count > then_idx
@@ -4690,9 +4793,24 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                 if (ast->list.count > else_idx) {
                     Type *else_t = infer_expr(ctx, ast->list.items[else_idx]);
 
+                    /* An unannotated Scheme value may legitimately flow
+                     * through only one branch of an if (for example False
+                     * or an editor face).  Do not let the known branch erase
+                     * that unresolved value and falsely report Bool/Int as
+                     * the function's complete result.  Concrete branches
+                     * still unify normally and remain monomorphic. */
+                    bool dynamic_branch =
+                        !then_t || !else_t ||
+                        then_t->kind == TYPE_UNKNOWN ||
+                        else_t->kind == TYPE_UNKNOWN ||
+                        then_t->kind == TYPE_VAR ||
+                        else_t->kind == TYPE_VAR;
+
                     /* Smart Optional Promotion for Branches */
-                    bool then_opt = infer_optional_like(ctx, then_t);
-                    bool else_opt = infer_optional_like(ctx, else_t);
+                    bool then_opt = !dynamic_branch &&
+                        infer_optional_like(ctx, then_t);
+                    bool else_opt = !dynamic_branch &&
+                        infer_optional_like(ctx, else_t);
 
                     if (then_opt && !else_opt) {
                         else_t = type_optional(else_t);
@@ -4700,11 +4818,14 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                         then_t = type_optional(then_t);
                     }
 
-                    infer_constrain(ctx, then_t, else_t,
-                                    ast->list.items[3]->line,
-                                    ast->list.items[3]->column);
+                    if (!dynamic_branch)
+                        infer_constrain(ctx, then_t, else_t,
+                                        ast->list.items[3]->line,
+                                        ast->list.items[3]->column);
+                    result = dynamic_branch ? type_unknown() : then_t;
+                } else {
+                    result = then_t;
                 }
-                result = then_t;
             } else {
                 result = infer_fresh(ctx);
             }
@@ -5007,10 +5128,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
              strcmp(head->symbol, "or")  == 0) &&
             ast->list.count >= 2) {
             for (size_t i = 1; i < ast->list.count; i++) {
-                Type *at = infer_expr(ctx, ast->list.items[i]);
-                infer_constrain(ctx, at, type_bool(),
-                                ast->list.items[i]->line,
-                                ast->list.items[i]->column);
+                /* Lisp logical forms use truthiness, not a Bool-only
+                 * contract.  Codegen converts each operand through
+                 * codegen_truthy_value, so an integer match index, string,
+                 * or other RuntimeValue is a valid operand here. */
+                (void)infer_expr(ctx, ast->list.items[i]);
             }
             result = type_bool();
             break;
@@ -5341,6 +5463,17 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                 }
             }
         }
+        if (!fn_t && head->type == AST_SYMBOL) {
+            /* A dependent pre-pass may conservatively annotate an unresolved
+             * call head as `Coll :: f`.  For ordinary named calls HM already
+             * has the authoritative local scheme (including recursive
+             * definitions), so instantiate that scheme directly instead of
+             * round-tripping through the contaminated AST symbol. */
+            TypeScheme *head_sc = infer_env_lookup(ctx, head->symbol);
+            if (head_sc)
+                fn_t = infer_normalize_annotation_type(
+                    infer_instantiate(ctx, head_sc));
+        }
         if (!fn_t)
             fn_t = infer_normalize_annotation_type(infer_expr(ctx, head));
         Type *ret_t = infer_fresh(ctx);
@@ -5454,6 +5587,12 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
         /* Extra safety: reject universe-level leakage and symbol-scope mismatches. */
         bool dep_hint_trustworthy = is_ground;
+        /* The runtime/unit spelling `()` is an empty list AST.  The
+         * dependent fallback historically classified that shape as an
+         * unconstrained collection; HM has the authoritative Unit result. */
+        if (dep_hint_trustworthy && ast->type == AST_LIST &&
+            ast->list.count == 0 && k == TYPE_COLL)
+            dep_hint_trustworthy = false;
         if (is_ground && ast->type == AST_SYMBOL) {
             TypeScheme *sc = infer_env_lookup(ctx, ast->symbol);
             if (!sc) {
@@ -5473,6 +5612,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
             ast->list.count >= 2 &&
             ast->list.items[0] &&
             ast->list.items[0]->type == AST_SYMBOL) {
+            /* Calls are elaborated by HM.  `Coll :: f` from dependent
+             * elaboration is the fallback for an unresolved application,
+             * never a useful result type for a call expression. */
+            if (k == TYPE_COLL)
+                dep_hint_trustworthy = false;
             if (infer_runtime_collection_helper(ast->list.items[0]->symbol)) {
                 dep_hint_trustworthy = false;
             }
@@ -5481,6 +5625,17 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                 dep_hint_trustworthy = false;
             } else {
                 Type *head_t = subst_apply(ctx->subst, head_sc->type);
+                /* A dependent application whose callee is still being
+                 * inferred can be conservatively represented as `Coll :: f`.
+                 * Once HM has a local callable binding (notably a recursive
+                 * `Int -> IO ()` definition), that placeholder is not value
+                 * evidence and must not become the call result. */
+                if (k == TYPE_COLL && result &&
+                    (result->kind == TYPE_VAR ||
+                     (head_t && (head_t->kind == TYPE_ARROW ||
+                                 head_t->kind == TYPE_FN)))) {
+                    dep_hint_trustworthy = false;
+                }
                 if (head_t && (head_t->kind == TYPE_COLL ||
                                head_t->kind == TYPE_ARROW ||
                                head_t->kind == TYPE_FN ||
@@ -5702,6 +5857,14 @@ void infer_register_builtins(InferCtx *ctx) {
     infer_env_insert(ctx->env, "and", logic_sc);
     infer_env_insert(ctx->env, "or",  logic_sc);
 
+    /* Scheme truthiness: `not` accepts any value and returns Bool.  Keeping
+     * its argument polymorphic prevents uses such as (not old-face) from
+     * forcing an otherwise dynamic editor value to Bool. */
+    Type *not_a = infer_fresh(ctx);
+    TypeScheme *not_sc = infer_generalise(ctx,
+        type_arrow(not_a, type_bool()), ctx->env);
+    infer_env_insert(ctx->env, "not", not_sc);
+
     /* Map builtins */
     Type *mk = infer_fresh(ctx);
     Type *mv = infer_fresh(ctx);
@@ -5877,6 +6040,8 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
         break;
     case AST_LAMBDA: {
         InferEnv *child = infer_env_create_child(ctx->env);
+        if (!child)
+            READER_ERROR(1, 1, "out of memory while creating validation inference scope");
         InferEnv *saved = ctx->env;
         ctx->env = child;
         for (int i = 0; i < ast->lambda.param_count; i++) {
@@ -6161,10 +6326,12 @@ static Type *infer_fused_fragment(
                 judgment, ast->list.items[1], &condition_effect);
             Type *then_type = infer_fused_fragment(
                 judgment, ast->list.items[2], &then_effect);
-            infer_constrain(
-                ctx, condition, type_bool(),
-                ast->list.items[1]->line,
-                ast->list.items[1]->column);
+            if (condition && condition->kind != TYPE_UNKNOWN &&
+                condition->kind != TYPE_VAR)
+                infer_constrain(
+                    ctx, condition, type_bool(),
+                    ast->list.items[1]->line,
+                    ast->list.items[1]->column);
             summary = infer_source_effect_join(
                 judgment, summary, condition_effect);
             summary = infer_source_effect_join(
@@ -6172,20 +6339,31 @@ static Type *infer_fused_fragment(
             if (ast->list.count == 4) {
                 Type *else_type = infer_fused_fragment(
                     judgment, ast->list.items[3], &else_effect);
-                bool then_optional = infer_optional_like(ctx, then_type);
-                bool else_optional = infer_optional_like(ctx, else_type);
+                bool dynamic_branch =
+                    !then_type || !else_type ||
+                    then_type->kind == TYPE_UNKNOWN ||
+                    else_type->kind == TYPE_UNKNOWN ||
+                    then_type->kind == TYPE_VAR ||
+                    else_type->kind == TYPE_VAR;
+                bool then_optional = !dynamic_branch &&
+                    infer_optional_like(ctx, then_type);
+                bool else_optional = !dynamic_branch &&
+                    infer_optional_like(ctx, else_type);
                 if (then_optional && !else_optional)
                     else_type = type_optional(else_type);
                 else if (else_optional && !then_optional)
                     then_type = type_optional(then_type);
-                infer_constrain(
-                    ctx, then_type, else_type,
-                    ast->list.items[3]->line,
-                    ast->list.items[3]->column);
+                if (!dynamic_branch)
+                    infer_constrain(
+                        ctx, then_type, else_type,
+                        ast->list.items[3]->line,
+                        ast->list.items[3]->column);
                 summary = infer_source_effect_join(
                     judgment, summary, else_effect);
+                type = dynamic_branch ? type_unknown() : then_type;
+            } else {
+                type = then_type;
             }
-            type = then_type;
             break;
         }
         TypeScheme *callee = infer_env_lookup(ctx, head->symbol);

@@ -89,6 +89,10 @@ typedef struct Type {
     // TYPE_ARROW  (param -> ret)
     struct Type *arrow_param;
     struct Type *arrow_ret;
+    /* A leading effect arrow such as `-io-> T` has no ordinary value
+     * parameter.  Keep that distinction explicit instead of encoding a
+     * fake unknown parameter in the semantic type. */
+    bool arrow_is_nullary;
     /* Canonical portable latent-effect contract for this arrow stage.
      * Solver-owned rows stay in inference arenas; types and interfaces own
      * this arena-independent encoding. NULL denotes legacy/absent evidence,
@@ -136,6 +140,12 @@ typedef struct Type {
     // TYPE_INT_ARBITRARY
     int  numeric_width;   // bit-width: 1–64 or 128
     bool numeric_signed;  // true = I (signed), false = U (unsigned)
+    enum {
+        INTEGER_OVERFLOW_TRAP = 0,
+        INTEGER_OVERFLOW_WRAP,
+        INTEGER_OVERFLOW_SATURATE,
+        INTEGER_OVERFLOW_CHECKED
+    } integer_overflow;
 
     // TYPE_APP — type constructor application: M a
     char        *app_constructor;  // e.g. "Maybe"
@@ -201,6 +211,7 @@ bool finite_type_set_register(const char *name, const char **members,
 bool finite_type_set_register_ast(const char *name, struct AST **members,
                                   size_t member_count);
 const FiniteTypeSetEntry *finite_type_set_lookup(const char *name);
+bool finite_type_set_is_integer_family(const FiniteTypeSetEntry *entry);
 const FiniteTypeSetEntry *finite_type_set_lookup_member(const char *member,
                                                          size_t *ordinal);
 size_t finite_type_set_member_type_count(const char *member);
@@ -283,7 +294,7 @@ Type *type_parse_fn_arrow(const char *fn_type_name);
 Type       *type_clone(Type *t);
 void        type_free(Type *t);
 const char *type_to_string(Type *t);
-bool        types_equal(Type *a, Type *b);  // structural equality
+bool        types_equal(const Type *a, const Type *b);  // structural equality
 bool        type_is_subtype(Type *sub, Type *sup);
 bool        type_name_is_subtype(const char *sub_name, const char *sup_name);
 
@@ -305,6 +316,8 @@ int  refinement_check_literal(const char *type_name, double val,
                                const char **out_pred_src);
 void  refinement_free_all(void);
 void  type_alias_register(const char *alias_name, const char *target_name);
+bool  integer_policy_name_parse(const char *name, char *base_name,
+                                size_t base_name_size, int *overflow_policy);
 void  type_alias_free_all(void);
 /* Register a source-owned algebraic type name before function signatures are
  * elaborated. The runtime layout is supplied later by code generation. */

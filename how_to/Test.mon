@@ -1,3 +1,14 @@
-map (+ 3) [1 2 3]
- 
-show "." ++ take 3 "monad"
+xs = map (+ 3) [1 2 3] ; <- This is supposed to be an array
+
+last :: [a]    -> a?
+        []     -> nil
+        [x]    -> x
+        [_|xs] -> last xs
+
+for 10 show (last "ciao") ++ "llare"
+
+;; show last xs
+thing = False
+
+if (!thing) show "ciao"
+

@@ -843,6 +843,7 @@ void typst_emit_data_rules(AST *data, SB *out, const TypstEmitOpts *opts) {
 //
 static void emit_raw_type_string(const char *raw, SB *out,
                                  const TypstEmitOpts *opts) {
+    (void)opts;
     if (!raw) { EMIT(out, "?"); return; }
     char buf[512];
     strncpy(buf, raw, sizeof(buf) - 1);

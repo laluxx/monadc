@@ -1,0 +1,17 @@
+:TEST-ID tests.codegen.rt-lambda-literal
+:TEST-TIER regression
+:TEST-QUALITY branch-regression
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.reader.lambda-string-body
+:TEST-PURPOSE A lone lambda string is its result, while a leading string before a body remains documentation.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 Zm9vZApmb29kCg==
+:TEST-MENU branches/collections/strings/atom.codegen.40.collections.strings.rt.lambda.literal
+:TEST-MENU-PATH codegen/branches/collections/strings/atom.codegen.40.collections.strings.rt.lambda.literal
+:TEST-CLI-TARGET codegen branches collections strings
+
+(module Main)
+(define literal (lambda () "food"))
+(define documented (lambda () "doc" (++ "fo" "od")))
+(show (literal))
+(show (documented))

@@ -1,0 +1,65 @@
+#+title: slop
+
+Sixteen original programs plus two classics, all self-contained, all
+compiling against the current compiler.  Each file carries its own
+commentary and (where the subject is pure) its own tests.  Read
+=NOTES.org= first -- it is the field map of which corners of the current
+compiler bite and which idioms are proven.
+
+* Terminal eye-candy (truecolor, no libc)
+
+| file           | what you see                           | what it shows off                                                   |
+|----------------+----------------------------------------+---------------------------------------------------------------------|
+| =Mandelbrot.mon= | a breathing zoom into Seahorse Valley  | escape-time kernels, cosine palettes, the canonical frame engine    |
+| =Julia.mon=      | Julia sets as the seed walks a circle  | same kernel, new fixed point: c is now the animation                |
+| =Plasma.mon=     | four sines through a vaporwave palette | stateless fields: the picture is a pure function of (x, y, t)       |
+| =Fire.mon=       | the classic demoscene fire             | hash noise instead of diffusion, smoothed flicker octaves           |
+| =Matrix.mon=     | digital rain                           | pure per-column physics, glyph tables by pattern match              |
+| =Fern.mon=       | a Barnsley fern from the chaos game    | affine IFS maps, an iterated-LCG dice roller, cursor-addressed dots |
+| =SortViz.mon=    | bubble sort as a wall chart            | sorting as a fold over frames, cursor-addressed bars                |
+| =Life.mon=       | Conway with a Gosper gun               | the universe is one list threaded through the loop                  |
+| =Langton.mon=    | the ant and its emergent highway       | a two-rule machine, 11k steps of pure recursion per second          |
+
+* Interactive
+
+| file      | what you do                | what it shows off                                                             |
+|-----------+----------------------------+-------------------------------------------------------------------------------|
+| =Snake.mon= | steer with wasd, q resigns | termios raw mode, non-blocking =sys-read=, the body is the loop's one parameter |
+
+* Windows (raylib FFI)
+
+| file            | what you see                      | what it shows off                                  |
+|-----------------+-----------------------------------+----------------------------------------------------|
+| =Starfield.mon=   | warp-speed stars, mouse-reactive  | 220 stateless stars: deterministic hash orbits     |
+| =FractalTree.mon= | a swaying cherry-blossom tree     | recursion as structure, wind as one global         |
+| =Lorenz.mon=      | the butterfly attractor, orbiting | Euler integration + a hand-rolled 3D→2D projection |
+
+* Language showpieces
+
+| file                         | what it does                                  | what it shows off                           |
+|------------------------------+-----------------------------------------------+---------------------------------------------|
+| =Brainfuck.mon=                | runs real Brainfuck programs ("Hello World!") | a whole interpreter as one pure fold        |
+| =Primes.mon=                   | the infinite sieve + a skyline of prime gaps  | =Lazy= streams, =delay=/=force=, infinite data  |
+| =Sierpinski.mon=               | one fractal, two algorithms                   | string recursion vs Pascal mod 2            |
+| =Alchemy.mon=                  | chemical equations in reader syntax           | reader macros and compile-time transformers |
+| =Derivative.mon=               | regex with AND and NOT                        | Brzozowski derivatives, DSL notation        |
+| =Boids.mon= / =Harmonograph.mon= | flocking / pendulum art                       | live-tunable globals via =monad connect=      |
+
+* Run them
+
+#+begin_src sh
+./make all                # build the compiler
+./make install local      # optional: install under ./local without sudo
+monad how_to/slop/Mandelbrot.mon && ./Mandelbrot
+#+end_src
+
+Terminal demos assume an 80x24-or-bigger truecolor terminal.  Window demos
+want a display.  =Snake.mon= wants a real TTY (it takes the terminal raw
+and restores it on exit).  If links fail with =undefined symbol:
+rt_value_*= after a compiler rebuild, clear the module cache:
+=rm -rf ~/.cache/monad=.
+
+=NOTES.org= documents every compiler quirk these demos work around; several
+tricks (inline-asm =nanosleep=, list-as-world state, iterated-LCG
+randomness, pure string builders + one builtin write) are reusable patterns
+rather than one-offs.

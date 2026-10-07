@@ -135,17 +135,17 @@ define buffer-byte :: SocketBuffer -> Int -> U8
 
 
 define buffer-bytes-from :: SocketBuffer -> Int -> Int -> [Byte]
-  _ index count | (>= index count) -> []
-  buffer index count ->
-    prepend (Byte (buffer-byte buffer index)) (buffer-bytes-from buffer (index + 1) count)
+  _ index byte-count | (>= index byte-count) -> []
+  buffer index byte-count ->
+    prepend (Byte (buffer-byte buffer index)) (buffer-bytes-from buffer (index + 1) byte-count)
 
 
 define buffer-bytes :: SocketBuffer -> Int -> [Byte]
   :doc "Copy the first COUNT received octets from BUFFER into an immutable byte sequence."
-  _ count | (<= count 0) -> []
-  buffer count | (> count buffer.capacity) ->
+  _ byte-count | (<= byte-count 0) -> []
+  buffer byte-count | (> byte-count buffer.capacity) ->
     error "Network.Socket.buffer-bytes: count exceeds buffer capacity"
-  buffer count -> buffer-bytes-from buffer 0 count
+  buffer byte-count -> buffer-bytes-from buffer 0 byte-count
 
 
 define listener-failure :: Int -> Int -io-> SocketResult
@@ -262,10 +262,10 @@ define send-all-from :: Socket -> SocketBuffer -> Int -> Int -io-> Int
 
 define send-buffer :: Socket -> SocketBuffer -> Int -io-> Int
   :doc "Send COUNT bytes from BUFFER, retrying partial writes."
-  _ _ count | (< count 0) -> -22
+  _ _ byte-count | (< byte-count 0) -> -22
   _ _ 0 -> 0
-  _ buffer count | (> count buffer.capacity) -> -22
-  client buffer count -> send-all-from client buffer 0 count
+  _ buffer byte-count | (> byte-count buffer.capacity) -> -22
+  client buffer byte-count -> send-all-from client buffer 0 byte-count
 
 
 define send-all-text-result :: Socket -> String -> Int -> Int -> Int -io-> Int

@@ -889,7 +889,7 @@ char *module_name_to_path(const char *module_name)
         rel[i] = (module_name[i] == '.') ? '/' : module_name[i];
     rel[len] = '\0';
 
-    char candidate[1024];
+    char candidate[4096];
 
     /* 1. Local: ./ModuleName.mon */
     snprintf(candidate, sizeof(candidate), "%s.mon", rel);
@@ -900,6 +900,29 @@ char *module_name_to_path(const char *module_name)
     if (access(candidate, F_OK) == 0) return mod_xstrdup(candidate);
 
     /* 2. $MONAD_CORE (development without installing) */
+    /* Additional source roots are useful for standalone clients and the
+       verification runner (for example, tests/fixtures).  Keep this opt-in
+       so normal compiler resolution remains checkout/install-local. */
+    const char *module_path = getenv("MONAD_MODULE_PATH");
+    if (module_path && *module_path) {
+        char *paths = mod_xstrdup(module_path);
+        for (char *root = paths; root && *root;) {
+            char *next = strchr(root, ':');
+            if (next) *next++ = '\0';
+            if (*root) {
+                snprintf(candidate, sizeof(candidate), "%s/%s.mon", root, rel);
+                if (access(candidate, F_OK) == 0) { free(paths); return mod_xstrdup(candidate); }
+                snprintf(candidate, sizeof(candidate), "%s/%s.monad", root, rel);
+                if (access(candidate, F_OK) == 0) { free(paths); return mod_xstrdup(candidate); }
+                char *found = find_mon_recursive(root, module_name);
+                if (found) { free(paths); return found; }
+            }
+            root = next;
+        }
+        free(paths);
+    }
+
+    /* 2b. $MONAD_CORE (development without installing) */
     const char *env_core = getenv("MONAD_CORE");
     if (env_core) {
         snprintf(candidate, sizeof(candidate), "%s/%s.mon", env_core, rel);

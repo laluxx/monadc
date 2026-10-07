@@ -471,9 +471,9 @@ define parser-between :: (Int -> Int -> [Int] -> ParseReply o) -> (Int -> Int ->
 
 
 define parser-propagate-consumption :: Bool -> ParseReply a -> ParseReply a
-  prefix [Parsed value offset consumed] | prefix -> Parsed value offset True
-  prefix [Rejected failure consumed]    | prefix -> Rejected failure True
-  prefix reply                                   -> reply
+  consumed-prefix [Parsed value offset consumed] | consumed-prefix -> Parsed value offset True
+  consumed-prefix [Rejected failure consumed]    | consumed-prefix -> Rejected failure True
+  consumed-prefix reply                                            -> reply
 
 
 define parser-lexeme :: (Int -> Int -> [Int] -> ParseReply a) -> Int -> Int -> [Int] -> ParseReply a

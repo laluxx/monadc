@@ -1,0 +1,306 @@
+;;; Alchemy.mon --- Chemical equations as source code, balanced by the compiler's guest
+
+:author   "Claude"
+:version  0.1.0
+:keywords reader-syntax macros dsl chemistry balancing search
+
+;;; Commentary:
+
+ Chemists already have a notation.  Nobody writes
+
+     (yields (together hydrogen oxygen) water)
+
+ on a whiteboard.  They write
+
+     H₂ ⊕ O₂ ⇒ H₂O
+
+ and someone at the back of the room says "that's not balanced".  This
+ module makes that sentence legal Monad, and then answers the person at the
+ back of the room:
+
+     H₂ ⊕ O₂ ⇒ H₂O              balances to   2 H₂ + O₂ → 2 H₂O
+     Fe ⊕ O₂ ⇒ Fe₂O₃            balances to   4 Fe + 3 O₂ → 2 Fe₂O₃
+     combustion C₃H₈            balances to   C₃H₈ + 5 O₂ → 3 CO₂ + 4 H₂O
+
+ Two things are doing the work, and the compiler knows nothing about either
+ chemistry or arithmetic:
+
+   1. `reader-syntax Chem` gives the Chem type its own infix notation.  The
+      notation is selected because the definition says `:: Chem`, and it
+      lowers to ordinary constructors.
+
+   2. `combustion_` is a compile-time transformer.  `combustion X` is not a
+      function call: it is rewritten, before type checking, into the full
+      equation  X ⊕ O₂ ⇒ CO₂ ⊕ H₂O.  The user writes one word; the program
+      sees a whole reaction.
+
+ The balancer itself is deliberately naive: try every coefficient vector
+ whose largest entry is 1, then 2, then 3 ..., and keep the first that
+ conserves every element.  Smallest largest-coefficient means the answer is
+ already in lowest terms.  A serious solver would take the nullspace of the
+ element matrix; this one fits on a page and is easy to trust.
+
+;;; Code:
+
+reader-syntax Chem
+  _⇒_          yields       1 right
+  _⊕_          together    2 left
+  combustion_  burn-in-air
+
+module Main
+
+
+;;; The object language
+
+data Term
+  = Term Symbol Int                  ;; an element and how many atoms
+
+
+data Chem
+  = Molecule String [Term]           ;; a printable name and its atoms
+  | Scaled   Int Chem                ;; a coefficient (canonical form only)
+  | Together Chem Chem
+  | Yields   Chem Chem
+
+
+define yields :: Chem -> Chem -> Chem
+  left right -> Yields left right
+
+
+define together :: Chem -> Chem -> Chem
+  left right -> Together left right
+
+
+;; A transformer.  It receives its argument as an unevaluated syntax tree and
+;; builds the canonical call  (yields (together X O₂) (together CO₂ H₂O)).
+define burn-in-air :: Syntax -> Syntax
+  fuel ->
+    (syntax-list (syntax-symbol "yields")
+      (syntax-list (syntax-symbol "together") fuel (syntax-symbol "O₂"))
+      (syntax-list (syntax-symbol "together")
+        (syntax-symbol "CO₂")
+        (syntax-symbol "H₂O")))
+
+
+;;; The periodic table, such as it is
+
+define elements :: [Symbol]
+  list 'H 'C 'O 'N 'Fe 'Al
+
+
+define H₂       :: Chem (Molecule "H₂"       (list (Term 'H 2)))
+define O₂       :: Chem (Molecule "O₂"       (list (Term 'O 2)))
+define N₂       :: Chem (Molecule "N₂"       (list (Term 'N 2)))
+define H₂O      :: Chem (Molecule "H₂O"      (list (Term 'H 2) (Term 'O 1)))
+define CO₂      :: Chem (Molecule "CO₂"      (list (Term 'C 1) (Term 'O 2)))
+define NH₃      :: Chem (Molecule "NH₃"      (list (Term 'N 1) (Term 'H 3)))
+define CH₄      :: Chem (Molecule "CH₄"      (list (Term 'C 1) (Term 'H 4)))
+define C₃H₈     :: Chem (Molecule "C₃H₈"     (list (Term 'C 3) (Term 'H 8)))
+define C₆H₁₂O₆  :: Chem (Molecule "C₆H₁₂O₆"  (list (Term 'C 6) (Term 'H 12) (Term 'O 6)))
+define Fe       :: Chem (Molecule "Fe"       (list (Term 'Fe 1)))
+define Fe₂O₃    :: Chem (Molecule "Fe₂O₃"    (list (Term 'Fe 2) (Term 'O 3)))
+define Al       :: Chem (Molecule "Al"       (list (Term 'Al 1)))
+define Al₂O₃    :: Chem (Molecule "Al₂O₃"    (list (Term 'Al 2) (Term 'O 3)))
+
+
+;;; Small list tools
+
+define join :: [a] -> [a] -> [a]
+  []     ys -> ys
+  [x|xs] ys -> prepend x (join xs ys)
+
+
+define counting :: Int -> Int -> [Int]
+  from to | from > to -> []
+  from to             -> prepend from (counting (from + 1) to)
+
+
+define first-n :: Int -> [Int] -> [Int]
+  0 _        -> []
+  n [x|rest] -> prepend x (first-n (n - 1) rest)
+
+
+define after-n :: Int -> [Int] -> [Int]
+  0 xs       -> xs
+  n [_|rest] -> after-n (n - 1) rest
+
+
+;;; Counting atoms
+
+define term-count :: Symbol -> Term -> Int
+  el [Term e n] | el = e -> n
+  _  _                   -> 0
+
+
+define formula-count :: Symbol -> [Term] -> Int
+  _  []       -> 0
+  el [t|rest] -> (term-count el t) + (formula-count el rest)
+
+
+;; How many atoms of EL sit in this expression?  Coefficients multiply.
+define count-in :: Symbol -> Chem -> Int
+  el [Molecule _ terms] -> formula-count el terms
+  el [Scaled k inner]   -> k * (count-in el inner)
+  el [Together a b]     -> (count-in el a) + (count-in el b)
+  _  _                  -> 0
+
+
+;;; Is a hand-written equation balanced?
+
+define sides-equal? :: [Symbol] -> Chem -> Chem -> Bool
+  [] _ _ -> True
+  [el|rest] l r | (count-in el l) = (count-in el r) -> sides-equal? rest l r
+  _ _ _ -> False
+
+
+define balanced? :: Chem -> Bool
+  [Yields left right] -> sides-equal? elements left right
+  _                   -> False
+
+
+;;; Balancing: search for coefficients
+
+;; The species of one side, left to right, with any coefficients dropped.
+define species-of :: Chem -> [Chem]
+  [Together a b]   -> join (species-of a) (species-of b)
+  [Scaled _ inner] -> species-of inner
+  s                -> list s
+
+
+;; Every vector of length N whose entries are drawn from 1..BOUND.
+define vectors :: Int -> Int -> [[Int]]
+  0 _     -> list []
+  n bound -> extend (counting 1 bound) (vectors (n - 1) bound)
+
+
+define extend :: [Int] -> [[Int]] -> [[Int]]
+  []      _     -> []
+  [c|cs]  tails -> join (prefix-all c tails) (extend cs tails)
+
+
+define prefix-all :: Int -> [[Int]] -> [[Int]]
+  _ []       -> []
+  c [t|rest] -> prepend (prepend c t) (prefix-all c rest)
+
+
+;; Sum over species of coefficient * (atoms of EL in that species).
+define weighted :: Symbol -> [Chem] -> [Int] -> Int
+  el [s|ss] [c|cs] -> (c * (count-in el s)) + (weighted el ss cs)
+  _  _      _      -> 0
+
+
+define conserves? :: [Symbol] -> [Chem] -> [Chem] -> [Int] -> Bool
+  [] _ _ _ -> True
+  [el|rest] lhs rhs v
+    | (weighted el lhs (first-n (count lhs) v)) = (weighted el rhs (after-n (count lhs) v))
+      -> conserves? rest lhs rhs v
+  _ _ _ _ -> False
+
+
+;; Returns either an empty list or a one-element list holding the winner.
+define first-balanced :: [Symbol] -> [Chem] -> [Chem] -> [[Int]] -> [[Int]]
+  _   _   _   []       -> []
+  els lhs rhs [v|rest] | conserves? els lhs rhs v -> list v
+  els lhs rhs [_|rest] -> first-balanced els lhs rhs rest
+
+
+;; Widen the coefficient bound one step at a time.  The first bound that has
+;; any solution yields the one with the smallest largest coefficient, which is
+;; the equation in lowest terms.
+define solve :: [Symbol] -> [Chem] -> [Chem] -> Int -> Int -> [Int]
+  els lhs rhs bound limit | bound > limit -> []
+  els lhs rhs bound limit ->
+    keep-or-widen
+      (first-balanced els lhs rhs (vectors ((count lhs) + (count rhs)) bound))
+      els lhs rhs bound limit
+
+
+define keep-or-widen :: [[Int]] -> [Symbol] -> [Chem] -> [Chem] -> Int -> Int -> [Int]
+  [v] _ _ _ _ _                -> v
+  _ els lhs rhs bound limit    -> solve els lhs rhs (bound + 1) limit
+
+
+;;; Printing
+
+define render-species :: Int -> Chem -> String
+  1 [Molecule name _] -> name
+  k [Molecule name _] -> (show k) ++ " " ++ name
+  _ _                 -> "?"
+
+
+define render-side :: [Chem] -> [Int] -> String
+  [s] [c]         -> render-species c s
+  [s|ss] [c|cs]   -> (render-species c s) ++ " + " ++ (render-side ss cs)
+  _ _             -> ""
+
+
+define render-solution :: [Chem] -> [Chem] -> [Int] -> String
+  _ _ [] -> "cannot be balanced with small coefficients"
+  lhs rhs v ->
+    (render-side lhs (first-n (count lhs) v))
+      ++ " → " ++ (render-side rhs (after-n (count lhs) v))
+
+
+define balance :: Chem -> String
+  [Yields left right] ->
+    def lhs (species-of left)
+    def rhs (species-of right)
+    render-solution lhs rhs (solve elements lhs rhs 1 12)
+  _ -> "not a reaction"
+
+
+;;; Equations, in the notation chemists actually use
+;;; (each one is selected by its explicit `:: Chem`)
+
+define water :: Chem
+  H₂ ⊕ O₂ ⇒ H₂O
+
+define rust :: Chem
+  Fe ⊕ O₂ ⇒ Fe₂O₃
+
+define haber :: Chem
+  N₂ ⊕ H₂ ⇒ NH₃
+
+define thermite :: Chem
+  Al ⊕ Fe₂O₃ ⇒ Al₂O₃ ⊕ Fe
+
+define photosynthesis :: Chem
+  CO₂ ⊕ H₂O ⇒ C₆H₁₂O₆ ⊕ O₂
+
+define methane :: Chem
+  combustion CH₄
+
+define propane :: Chem
+  combustion C₃H₈
+
+define glucose :: Chem
+  combustion C₆H₁₂O₆
+
+;; Canonical Monad still works, and is the only way to write coefficients:
+define water-by-hand :: Chem
+  (yields (together (Scaled 2 H₂) O₂) (Scaled 2 H₂O))
+
+
+show balance water
+show balance rust
+show balance haber
+show balance thermite
+show balance photosynthesis
+show balance methane
+show balance propane
+show balance glucose
+
+show balanced? water
+show balanced? water-by-hand
+
+
+tests
+  assert-eq (balance water)          "2 H₂ + O₂ → 2 H₂O"                          "hydrogen burns"
+  assert-eq (balance rust)           "4 Fe + 3 O₂ → 2 Fe₂O₃"                       "iron rusts"
+  assert-eq (balance haber)          "N₂ + 3 H₂ → 2 NH₃"                           "ammonia"
+  assert-eq (balance thermite)       "2 Al + Fe₂O₃ → Al₂O₃ + 2 Fe"                 "thermite"
+  assert-eq (balance photosynthesis) "6 CO₂ + 6 H₂O → C₆H₁₂O₆ + 6 O₂"             "the reverse of glucose burning"
+  assert-eq (balance methane)        "CH₄ + 2 O₂ → CO₂ + 2 H₂O"                    "combustion is a transformer, not a function"
+  assert-eq (balance propane)        "C₃H₈ + 5 O₂ → 3 CO₂ + 4 H₂O"                 "coefficients up to 5"
+  assert-eq (balanced? water)        False                                         "as written, water is unbalanced"
+  assert-eq (balanced? water-by-hand) True                                         "with coefficients, it is"

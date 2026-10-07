@@ -71,25 +71,38 @@ define error-log :: String -> Log
 
 ;;; Accumulation and observation
 
-define append-log :: Log -> Log -> Log
+| Instance clauses reach constructor-patterned kernels through one
+| pattern-free wrapper; direct first-position patterns inside instance
+| clauses break the cross-module instance ABI.
+define append-log-kernel :: Log -> Log -> Log
   [EmptyLog] right -> right
   left [EmptyLog]  -> left
   left right       -> AppendedLog left right
 
 
+define append-log :: Log -> Log -> Log
+  left right -> append-log-kernel left right
+
+
+define concat-logs-kernel :: [Log] -> Log
+  [] -> EmptyLog
+  [value|values] -> append-log value (concat-logs values)
+
+
+define concat-logs :: [Log] -> Log
+  values -> concat-logs-kernel values
+
+
 instance Semigroup Log
   append left right -> append-log left right
+  sconcat1 head tail -> concat-logs (prepend head tail)
+  sconcat values -> concat-logs values
 
 
 instance Monoid Log
   mempty -> EmptyLog
   mappend left right -> append-log left right
   mconcat values -> concat-logs values
-
-
-define concat-logs :: [Log] -> Log
-  [] -> EmptyLog
-  [value|values] -> append-log value (concat-logs values)
 
 
 define log-entries :: Log -> [LogEntry]

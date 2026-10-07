@@ -377,6 +377,7 @@ typedef struct {
 static char *slice_dup(const char *start, const char *end) {
     size_t n = (size_t)(end - start);
     char *s = malloc(n + 1);
+    if (!s) return NULL;
     memcpy(s, start, n);
     s[n] = '\0';
     return s;
@@ -826,6 +827,7 @@ static char *scan_declarations(const char *source, const char *filename) {
         char type_target[128];
         char type_extra[2];
         char *type_declaration = slice_dup(line, end);
+        if (!type_declaration) { free(out); return NULL; }
         int type_fields = sscanf(type_declaration,
                                  "type-syntax %127s %127s %1s",
                                  type_pattern, type_target, type_extra);
@@ -842,6 +844,7 @@ static char *scan_declarations(const char *source, const char *filename) {
         char term_pattern[128], term_empty[128], term_elements[128];
         char term_filter[128], term_extra[2];
         char *term_declaration = slice_dup(line, end);
+        if (!term_declaration) { free(out); return NULL; }
         int term_fields = sscanf(term_declaration,
             "term-syntax %127s %127s %127s %127s %1s",
             term_pattern, term_empty, term_elements, term_filter, term_extra);
@@ -860,6 +863,7 @@ static char *scan_declarations(const char *source, const char *filename) {
         char block_target[128];
         char block_extra[2];
         char *block_declaration = slice_dup(line, end);
+        if (!block_declaration) { free(out); return NULL; }
         int block_fields = sscanf(block_declaration, "reader-block %127s %127s %1s",
                                   block_pattern, block_target, block_extra);
         free(block_declaration);
@@ -1125,6 +1129,7 @@ char *reader_syntax_expand(const char *source, const char *filename) {
         if (!end) end = line + strlen(line);
         char name[128], type[64], extra[2];
         char *header = slice_dup(line, end);
+        if (!header) { free(out); return NULL; }
         int fields = sscanf(header, " define %127s :: %63s %1s", name, type, extra);
         free(header);
         RSReader *reader = fields == 2 ? find_reader(type) : NULL;

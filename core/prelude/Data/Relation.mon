@@ -35,6 +35,7 @@ import Data.Set
 
 module Data.Relation
   [Relation relation-edge relation-from-list relates? relation-size
+   relation-lefts-for relation-rights-for
    converse relation-domain relation-range compose-relation functional?]
 
 
@@ -83,6 +84,40 @@ define relation-right-member? :: (Eq a, Eq b) => a -> b -> RelationEdge a b -> [
 
 define relates? :: (Eq a, Eq b) => Relation a b -> a -> b -> Bool
   [RelationValue edges] left right -> relation-list-member? left right edges
+
+
+define relation-value-member? :: Eq a => a -> [a] -> Bool
+  _ [] -> False
+  value [candidate|_] | = value candidate -> True
+  value [_|values] -> relation-value-member? value values
+
+
+define relation-lefts-list-for :: (Eq a, Eq b) => b -> [RelationEdge a b] -> [a] -> [a]
+  _ [] _ -> []
+  right [edge|edges] seen
+    | relation-edge-right-equals? right edge ->
+        if relation-value-member? (relation-edge-left edge) seen
+          then relation-lefts-list-for right edges seen
+          else prepend (relation-edge-left edge) (relation-lefts-list-for right edges (prepend (relation-edge-left edge) seen))
+  right [_|edges] seen -> relation-lefts-list-for right edges seen
+
+
+define relation-lefts-for :: (Eq a, Eq b) => Relation a b -> b -> [a]
+  [RelationValue edges] right -> relation-lefts-list-for right edges []
+
+
+define relation-rights-list-for :: (Eq a, Eq b) => a -> [RelationEdge a b] -> [b] -> [b]
+  _ [] _ -> []
+  left [edge|edges] seen
+    | relation-edge-left-equals? left edge ->
+        if relation-value-member? (relation-edge-right edge) seen
+          then relation-rights-list-for left edges seen
+          else prepend (relation-edge-right edge) (relation-rights-list-for left edges (prepend (relation-edge-right edge) seen))
+  left [_|edges] seen -> relation-rights-list-for left edges seen
+
+
+define relation-rights-for :: (Eq a, Eq b) => Relation a b -> a -> [b]
+  [RelationValue edges] left -> relation-rights-list-for left edges []
 
 
 define relation-pair-seen? :: (Eq a, Eq b) => RelationEdge a b -> [RelationEdge a b] -> Bool

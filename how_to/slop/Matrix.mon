@@ -1,0 +1,265 @@
+;;; Matrix.mon --- Digital rain, each column a closed pure function of time
+
+:author   "Claude"
+:version  0.1.0
+:keywords terminal matrix digital-rain truecolor animation katakana
+
+;;; Commentary:
+
+ 80 columns of rain fall down a 24-row truecolor terminal:
+
+   |  #        =   $        There is no spoon -- and no mutable state
+ %  *  &      .   |    ?   either.  A classical rain engine keeps a
+ =  $   "  ?  /   +        per-column head and a decay buffer and mutates
+    "     %        #       both every frame.  Here every column is instead
+ =      &     !        |   a closed formula: the head position is a pure
+   /   %      =   &        function of (column, frame), wrapped into
+        !  #      =  /     [rows + trail) so it falls forever, and a cell
+ =   #       %        ?    (col, row) merely asks: how far behind the head
+    ?    =   #        *    am I?  Distance zero is the bright white-green
+  &       "  /     =       head; distance d fades linearly to black at the
+ =    #        %      "    end of that column's trail; anything further is
+    "      #         /     empty.  The rain never ages because it never
+ %      =   #        |     needs to -- time is an argument, not a state.
+
+ Each column's speed (1..5 rows per 8 frames), starting phase and trail
+ length (8..20) are drawn from a hashed, squared and re-folded integer of
+ the column index, so the columns desynchronize the way the film's rain
+ does: same law, different constants.
+
+ The glyphs are pattern-matched literals -- the current compiler silently
+ drops writes that index into strings, so the bar, bang, at, hash, dollar,
+ percent, ampersand, star, plus, equals, angle brackets, question mark,
+ slash and backslash live as fifteen match arms over
+ (col + row + frame) % 15 and shimmer as they fall.  Pacing issues
+ nanosleep(2) through inline assembly; no libc required.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Matrix
+  [hash3 mix rain-glyph
+   col-speed col-phase trail-len head-pos trail-brightness
+   screen-width screen-height cell-count glyph-count
+   wait-ms do-nanosleep
+   cell-text render loop]
+
+
+;;; Geometry
+
+define screen-width   :: Int 80
+define screen-height  :: Int 24
+define cell-count     :: Int (screen-width * screen-height)
+
+define glyph-count    :: Int 15
+
+define matrix-frames  :: Int 400
+
+
+;;; Pacing: nanosleep(2) through inline assembly, no libc required.
+
+layout WaitSpec
+  sec  :: Int
+  nsec :: Int
+
+
+define do-nanosleep :: *a -io-> Int
+  request ->
+    asm mov 35 %rax
+        mov request %rdi
+        mov 0 %rsi
+        syscall ret
+
+
+define wait-ms :: Int -io-> Int
+  ms ->
+    def spec (WaitSpec 0 (ms * 1000000))
+    do-nanosleep (&spec)
+
+
+;;; The same hashed-squared-refolded noise spine Fire.mon uses: an affine
+| integer hash, squared into a prime field so that reading parameters off
+| neighbouring columns never betrays an arithmetic march.
+
+define hash3 :: Int -> Int -> Int -> Int
+  a b c -> ((a * 73856093) + (b * 19349663) + (c * 83492791)) % 1000003
+
+
+define mix :: Int -> Int
+  h -> (h * h) % 7919
+
+
+;;; Per-column laws.  Every column agrees to fall at some speed between 1
+| and 5 head-rows per 8 frames, starting somewhere in the screen, dragging
+| a trail between 8 and 20 cells; which speed, where, how long -- all read
+| off the column index alone.
+
+define col-speed :: Int -> Int
+  c -> 1 + ((mix (hash3 c 5 7)) % 5)
+
+
+define col-phase :: Int -> Int
+  c -> (mix (hash3 c 11 13)) % screen-height
+
+
+define trail-len :: Int -> Int
+  c -> 8 + ((mix (hash3 c 17 19)) % 13)
+
+
+;;; The head falls forever: the fraction (frame * speed) / 8 advances down
+| the screen, the phase staggers the columns, and the sum wraps in
+| rows + trail so a head that leaves the bottom is reborn at the top with
+| an empty sky behind it.
+
+define head-pos :: Int -> Int -> Int
+  c f -> (((f * (col-speed c)) / 8) + (col-phase c)) % (screen-height + (trail-len c))
+
+
+;;; Brightness of a cell d steps behind a head with trail length t: 255 at
+| the head distance, black exactly at the trail's end, a straight line
+| between.  The head itself is painted separately, in white-green.
+
+define trail-brightness :: Int -> Int -> Int
+  d t
+    | (>= d t) -> 0
+    | otherwise -> 255 - ((d * 255) / t)
+
+
+;;; Katakana-ish glyphs as pattern-matched literals.  No string indexing:
+| the match arms ARE the character set.
+
+define rain-glyph :: Int -> String
+  0  -> "|"
+  1  -> "!"
+  2  -> "@"
+  3  -> "#"
+  4  -> "$"
+  5  -> "%"
+  6  -> "&"
+  7  -> "*"
+  8  -> "+"
+  9  -> "="
+  10 -> "<"
+  11 -> ">"
+  12 -> "?"
+  13 -> "/"
+  14 -> (char->text '\x5c')
+  _  -> ":"
+
+
+;;; One cell = one truecolor escape + one glyph, joined and written in a
+| single write.  d is the cell's distance behind the head: negative or
+| past the trail is an empty reset cell, zero is the white-green head,
+| otherwise the fading green of the trail.
+
+define join-color :: Int -> Int -> Int -> String
+  r g b ->
+    "\x1b[38;2;" ++ (int->text r) ++ ";" ++ (int->text g) ++ ";" ++ (int->text b) ++ "m"
+
+
+define cell-draw :: Int -> Int -> Int -> Int -> Int -> String
+  d t c r f
+    | (< d 0)   -> "\x1b[0m "
+    | (> d t)   -> "\x1b[0m "
+    | (= d 0)   -> (join-color 170 255 200) ++ (rain-glyph ((c + r + f) % glyph-count))
+    | otherwise -> (join-color 0 (trail-brightness d t) 0) ++ (rain-glyph ((c + r + f) % glyph-count))
+
+
+define cell-text :: Int -> Int -> String
+  i f ->
+    def row (i / screen-width)
+    def col (i % screen-width)
+    def t (trail-len col)
+    def hp (head-pos col f)
+    cell-draw (hp - row) t col row f
+
+
+define row-break :: Int -io-> Int
+  i | (= (% (+ i 1) screen-width) 0) -> write-text stdout "\n"
+  _ -> 0
+
+
+;;; Animation state: one scalar clock, the only mutable thing in sight.
+
+define frame-counter :: Int 0
+
+
+define advance-frame :: Int -io-> Int
+  _ ->
+    set! frame-counter (frame-counter + 1)
+    frame-counter
+
+
+;;; The scan
+
+define render :: Int -io-> Int
+  i | (>= i cell-count) -> 0
+  i ->
+    def _ (write-text stdout (cell-text i frame-counter))
+    def _ (row-break i)
+    render (i + 1)
+
+
+;;; The loop
+
+define loop :: Int -io-> Int
+  0 -> 0
+  n ->
+    def _ (advance-frame 0)
+    def _ (write-text stdout "\x1b[H")
+    def _ (render 0)
+    def _ (wait-ms 16)
+    loop (n - 1)
+
+
+define main :: Int -io-> Int
+  _ ->
+    write-text stdout "\x1b[2J\x1b[?25l"
+    def _ (loop matrix-frames)
+    write-text stdout "\x1b[0m\x1b[?25h\n"
+    0
+
+
+main 0
+
+
+;;; Tests
+;;
+;; Assertions are deliberately bare: the :name: marker lines other demos
+;; wrap them in silently disable the whole tests block in the current
+;; compiler, and these really run under `monad test Matrix.mon`.
+
+tests
+  assert-eq (hash3 1 2 3) 32703 "hash3 matches the independent reference value"
+  assert-eq (mix 100) 2081 "mix squares into the 7919 field"
+  assert-eq (mix 0) 0 "mix keeps zero at zero"
+
+  assert-eq (col-speed 3) 5 "column 3 falls at the reference speed"
+  assert-eq (col-phase 3) 4 "column 3 starts at the reference phase"
+  assert-eq (trail-len 3) 13 "column 3 drags the reference trail"
+  assert-eq (col-speed 40) 4 "column 40 falls at its reference speed"
+  assert-eq (trail-len 40) 11 "column 40 drags its reference trail"
+  assert-eq (>= (col-speed 79) 1) True "no column ever stalls"
+  assert-eq (<= (col-speed 79) 5) True "no column outruns the reference range"
+  assert-eq (>= (trail-len 79) 8) True "no trail is shorter than 8"
+  assert-eq (<= (trail-len 79) 20) True "no trail is longer than 20"
+
+  assert-eq (head-pos 3 97) 27 "head position matches the reference model"
+  assert-eq (head-pos 3 1000) 0 "a fallen head is reborn at the top"
+  assert-eq (>= (head-pos 40 331) 0) True "head positions never go negative"
+  assert-eq (< (head-pos 40 331) (+ screen-height (trail-len 40))) True "heads wrap inside rows + trail"
+  assert-eq (head-pos 40 332) 32 "the head advances down its column"
+
+  assert-eq (trail-brightness 0 12) 255 "the head distance is full brightness"
+  assert-eq (trail-brightness 12 12) 0 "the trail ends dark"
+  assert-eq (trail-brightness 2 8) 192 "the fade is the reference straight line"
+  assert-eq (>= (trail-brightness 5 9) 0) True "trail brightness never goes negative"
+  assert-eq (<= (trail-brightness 5 9) 255) True "trail brightness never overflows"
+
+  assert-eq (rain-glyph 0) "|" "glyph zero is the bar"
+  assert-eq (rain-glyph 3) "#" "glyph three is the hash"
+  assert-eq (rain-glyph 14) (char->text '\x5c') "glyph fourteen is the backslash"
+  assert-eq (rain-glyph 15) ":" "glyphs wrap onto the fallback colon"

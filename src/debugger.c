@@ -753,23 +753,6 @@ static bool dbg_engine_stopped_operation_allowed(DbgEngine *e,
                                             error_out, operation);
 }
 
-static bool dbg_engine_thread_query_allowed(DbgEngine *e, uint64_t thread_id,
-                                            char **error_out,
-                                            const char *operation)
-{
-    if (!dbg_engine_snapshot_query_allowed(e, error_out, operation))
-        return false;
-    if (e->process_state != DBG_PROCESS_PARTIALLY_STOPPED) return true;
-    DbgTrackedThread *tracked = dbg_engine_tracked_thread(e, thread_id, false);
-    if (tracked && tracked->state == DBG_THREAD_RUNNING) {
-        dbg_error_out_setf(error_out,
-            "%s requires a stopped thread; thread %llu is running",
-            operation, (unsigned long long)thread_id);
-        return false;
-    }
-    return true;
-}
-
 static void dbg_engine_touch(DbgEngine *e, bool invalidate_snapshot)
 {
     if (!e) return;

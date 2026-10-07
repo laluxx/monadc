@@ -20,6 +20,7 @@
 ;;; Code:
 
 import Data.Bool
+import Data.Eq
 import Data.Functor
 import Control.Applicative
 
@@ -101,7 +102,37 @@ method mapBoth :: Either e a -> (e -> f) -> (a -> b) -> Either f b
   value f g -> bimap f g value
 
 
+| Structural equality: two Eithers are equal when both occupy the same
+| side and their payloads are equal. The instance reaches the patterned
+| kernel through one pattern-free wrapper, the same hop Data.Set uses;
+| direct first-position patterns inside instance clauses break the
+| cross-module instance ABI.
+define eq-either-kernel? :: Either e a -> Either e a -> Bool
+  [Left x] [Left y]     -> eq? x y
+  [Right x] [Right y]   -> eq? x y
+  _ _                   -> False
+
+
+define eq-either? :: Either e a -> Either e a -> Bool
+  left right -> eq-either-kernel? left right
+
+
+instance (Eq e, Eq a) => Eq (Either e a)
+  eq? left right -> eq-either? left right
+  not-eq? left right -> not? (eq? left right)
+
+
 tests
+  :equality:
+  assert-eq (eq? (Left 1 :: Either Int Int) (Left 1 :: Either Int Int)) True "Either eq? agrees on equal Lefts"
+  assert-eq (eq? (Left 1 :: Either Int Int) (Left 2 :: Either Int Int)) False "Either eq? distinguishes Left payloads"
+  assert-eq (eq? (Right 1 :: Either Int Int) (Right 1 :: Either Int Int)) True "Either eq? agrees on equal Rights"
+  assert-eq (eq? (Left 1 :: Either Int Int) (Left 2 :: Either Int Int)) False "Either eq? distinguishes Left payloads"
+  assert-eq (eq? (Right 1 :: Either Int Int) (Right 2 :: Either Int Int)) False "Either eq? distinguishes Right payloads"
+  assert-eq (eq? (Left 1 :: Either Int Int) (Right 1 :: Either Int Int)) False "Either eq? never equates opposite sides"
+  assert-eq (not-eq? (Left 1 :: Either Int Int) (Right 1 :: Either Int Int)) True "Either not-eq? is the complement"
+  :equality:
+
   :eliminate:
   assert-eq ((Left 5).fromLeft 0)   5 "Either fromLeft Left"
   assert-eq ((Right 9).fromLeft 0)  0 "Either fromLeft Right"

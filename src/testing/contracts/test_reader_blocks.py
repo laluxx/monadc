@@ -123,7 +123,7 @@ class ReaderBlockTests(unittest.TestCase):
     def test_configuration_error_points_to_the_literal_entry(self):
         with tempfile.TemporaryDirectory(prefix="monadc-reader-block-error-") as td:
             root = Path(td)
-            source = ROOT / "tests/configuration_literal_invalid_entry.mon"
+            source = ROOT / "tests/configuration/configuration_literal_invalid_entry.mon"
             result = subprocess.run(
                 [str(MONAD), "test", str(source)], cwd=ROOT,
                 env=self.environment(root), text=True, encoding="utf-8",

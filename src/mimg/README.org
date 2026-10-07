@@ -1,0 +1,277 @@
+#+TITLE: Monad Live Image (=.mimg=)
+#+AUTHOR: Laluxx + Codex
+#+DATE: 2026-09-26
+#+LAST_MODIFIED: 2026-09-26
+#+FILETAGS: :runtime:image:repl:debugger:
+
+* Scope
+
+This directory owns the portable live-image format.  It does not own native
+module objects (=.mo=), incremental linker state (=.mldstate=), operating-system
+debugger attachment, or raw process dumps.
+
+The public boundary is [[file:mimg.h][=mimg.h=]].  Callers submit typed byte
+sections; the container kernel validates framing and integrity without knowing
+the in-memory layout of the future heap, binding, continuation, or resource
+objects.  That separation allows the schemas to advance independently while
+the fail-closed envelope remains stable.
+
+* Format version 1.0
+
+All scalar fields are fixed-width little-endian values written explicitly.
+Neither C structures nor padding are persisted.  The 128-byte header contains:
+
+- magic =MONADIMG= and major/minor version;
+- canonical endian marker, feature bits, image epoch, and UUID lineage;
+- section count/table geometry and exact declared file size;
+- SHA-256 of the complete file with the root field zeroed.
+
+Each canonical, kind-sorted 80-byte section entry contains its kind, schema,
+required flag, alignment, compression identifier, bounds, uncompressed size,
+and SHA-256 payload digest.  Version 1 accepts only uncompressed sections and
+at most one section of each kind.  Unknown required kinds reject the image;
+unknown optional kinds remain forward-compatible.
+
+The reader rejects integer overflow, oversized inputs, duplicate/noncanonical
+kinds, overlap, invalid alignment, unsupported compression, truncation,
+trailing bytes, unknown required sections, section corruption, and envelope
+corruption before returning any payload.
+
+* Cycle log
+
+** Cycle 1 — container kernel (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-1-container-kernel-2026-09-26 date:2026-09-26 by:human+llm src:src/mimg/mimg.c,src/mimg/mimg.h,src/testing/contracts/test_mimg.py conf:high]
+  Implemented a pointer-free 1.0 envelope, canonical section table, SHA-256
+  root and per-section integrity, configurable defensive limits, verified
+  section extraction, and same-directory atomic publication.  Publication uses
+  an exclusive mode-0600 temporary file, flushes its contents, verifies the
+  completed temporary image through the ordinary reader, renames it, and
+  flushes the parent directory.  The contract compiles against the public C
+  API, round-trips identity/binding sections, and rejects truncation, trailing
+  bytes, header mutation, and payload mutation.
+
+*** Remaining hardening before Cycle 2
+
+- Windows atomic replacement and directory durability implementation.
+- Fault-injection coverage at write, fsync, verification, rename, and directory
+  flush boundaries, proving preservation of a prior valid image.
+- Streaming verification for images larger than the bounded in-memory reader.
+- Optional compression registry; version 1 continues to reject it until the
+  decompressor can enforce exact output bounds.
+
+** Cycle 2 — cooperative PID attachment (in progress)
+
+[FIX id:fix.mimg.cycle-2-control-kernel-2026-09-26 date:2026-09-26 by:human+llm src:src/mimg/control.c,src/mimg/control.h,src/testing/contracts/test_mimg_control.py conf:high]
+  Added the first control-plane slice: a private Unix-domain endpoint and
+  mode-0600 discovery record, cryptographically random per-process capability,
+  Linux peer-UID verification, PID plus =/proc= start-time identity, bounded
+  versioned little-endian frames, request IDs, resume-on-disconnect leases,
+  and cooperative checkpoint pause/resume.  Server shutdown wakes a paused
+  runtime and an attached client, then removes both discovery artifacts.  The
+  contract exercises discovery, authentication, pause, resume, detach, and
+  cleanup across a real subprocess, and rejects corrupted tokens and stale
+  start identities.
+
+At this stage Cycle 2 was not yet complete; runtime integration and the public
+attach command followed in Cycle 2.2.  The transport is Linux/POSIX and admits
+one active attach lease at a time; platform backends will share this protocol
+but provide their own process identity and peer-credential primitives.
+
+*** Cycle 2.2 — live REPL integration (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-live-repl-2026-09-26 date:2026-09-26 by:human+llm src:src/tooling/repl.c,src/cli.c,src/cli.h,src/testing/contracts/test_mimg_cli.py conf:high]
+  A normal Linux/POSIX =monad repl= now publishes the authenticated control
+  endpoint and reaches cooperative checkpoints while its non-readline input
+  loop is idle.  =monad repl --attach PID= opens a distinct control session,
+  pauses at that safe point, reports process identity/epoch/state, and accepts
+  =:status=, =:pause=, =:resume=, and =:detach=.  EOF also detaches safely and
+  the lease resumes the target.  =MONAD_RUNTIME_DIR= selects an explicit
+  private endpoint directory; otherwise =$XDG_RUNTIME_DIR/monad= or the
+  mode-0700 =/tmp/monad-UID= fallback is used.  The public contract launches
+  two real compiler binaries and verifies the complete lifecycle and cleanup.
+
+*** Cycle 2.3 — typed live inspection (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-live-inspection-2026-09-26 date:2026-09-26 by:human+llm src:src/mimg/control.c,src/mimg/control.h,src/tooling/repl.c,src/testing/contracts/test_mimg_cli.py conf:high]
+  Added provider-owned, fixed-limit thread and binding snapshots.  Inspection
+  is rejected unless the managed thread is paused at a cooperative safe point;
+  providers run while that thread is quiescent.  The transport serializes
+  canonical field lengths and scalar widths into the existing 4096-byte frame,
+  validates every returned boundary, and reports truncation rather than
+  silently overrunning a response.  The REPL exports only source-backed names,
+  binding kinds, and type strings—never =EnvEntry= addresses, LLVM handles, or
+  native values.  =:threads= and =:bindings= expose these records.  Readline's
+  event hook now reaches the same checkpoint while a terminal REPL is idle,
+  with a real PTY contract covering attachment at the prompt.
+
+Cycle 2 now has a useful read-only implementation across piped, Emacs-style,
+and readline terminal sessions.  Remote evaluation remains disabled until it
+has a separate mutating capability, typed value codec, and transactional
+execution boundary.
+
+*** Cycle 2.4 — compiled-program runtime (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-compiled-runtime-2026-09-26 date:2026-09-26 by:human+llm src:src/runtime_control.c,src/runtime.h,src/codegen.c,src/main.c,src/testing/contracts/test_mimg_cli.py conf:high]
+  Moved the control transport into =libmonad= and added an idempotent runtime
+  lifecycle.  Every generated main program publishes its process endpoint,
+  removes it during normal exit, and may opt out with =MONAD_LIVE_DISABLE=1=.
+  The compiler emits cooperative checkpoints at =while= and =for= condition
+  boundaries, where loop state is materialized and no runtime container is
+  mid-mutation.  Compiled programs expose their managed main thread through
+  the same typed inspection protocol used by the REPL.  The public regression
+  compiles an ordinary Monad program, runs its 200-million-iteration loop as a
+  separate process, discovers it by PID, pauses it at a generated safe point,
+  inspects the managed thread, resumes it, waits for normal completion, and
+  verifies endpoint cleanup.
+
+  The steady-state checkpoint is an acquire-load fast path and takes no mutex
+  when attachment has not requested a pause.  Server shutdown actively wakes
+  the listener instead of waiting for its polling interval, so enabling live
+  control does not add a fixed delay to ordinary program exit.
+
+This makes PID attachment a runtime property rather than a REPL-only feature.
+Additional compiler passes can extend safe-point coverage to recursive calls,
+blocking foreign boundaries, and scheduler yields without changing the wire
+protocol.
+
+*** Cycle 2.5 — automatic connect command (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-connect-command-2026-09-26 date:2026-09-26 by:human+llm src:src/cli.c,src/cli.h,src/main.c,src/completion.c,src/tooling/repl.c,src/tooling/repl.h,src/testing/contracts/test_mimg_cli.py conf:high]
+  Added =monad connect PID= and =monad connect ProcessName= as the canonical
+  entry point.  Numeric targets attach directly.  Exact-name lookup considers
+  only published records in the caller's private Monad runtime directory,
+  resolves the current Linux executable name (with =comm= as a fallback), and
+  then delegates to the ordinary owner/mode, process-start, peer-UID, and token
+  validation.  Zero matches fail clearly; multiple matches list their PIDs and
+  require explicit selection.  The resulting session is the same REPL control
+  client with =:status=, =:threads=, =:bindings=, =:pause=, =:resume=, and
+  =:detach=.  Public contracts cover a live REPL by PID and a compiled program
+  by executable name.
+
+*** Cycle 2.6 — interruptible blocking boundaries (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-blocking-boundaries-2026-09-26 date:2026-09-26 by:human+llm src:src/mimg/control.c,src/mimg/control.h,src/runtime_control.c,src/codegen.c,src/testing/contracts/test_mimg_cli.py conf:high]
+  A pause request now invokes a runtime-owned wake provider after publishing
+  the cooperative pause flag.  The compiled runtime installs a process-local
+  =SIGUSR2= no-op handler without =SA_RESTART=, records the managed main
+  thread, and directs the signal to that thread.  A blocking Linux syscall
+  therefore returns =EINTR= and reaches a compiler-generated checkpoint at
+  the entry of its ordinary Monad retry function before it can block again.
+
+  Function-entry checkpoints deliberately exclude every =AST_ASM= body.
+  Monad foreign syscall wrappers may contain an explicit machine-level =ret=
+  even when their source arrow is =-foreign->= rather than explicitly naked;
+  inserting an ordinary call there would create a stack frame that the asm
+  return bypasses.  The runtime restores the previous signal disposition on
+  shutdown.  A public regression compiles the real =how_to/TcpServer.mon= on
+  an ephemeral port, waits until it is blocked in =accept4=, connects by exact
+  process name, pauses and inspects its managed thread, resumes, and detaches.
+
+*** Cycle 2.7 — target-side live REPL evaluation (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-live-evaluation-2026-09-26 date:2026-09-26 by:human+llm src:src/mimg/control.c,src/mimg/control.h,src/tooling/repl.c,src/testing/contracts/test_mimg_cli.py conf:high]
+  The authenticated control protocol now has a bounded evaluation request and
+  a provider-owned target-side execution boundary.  A connected live Monad
+  REPL executes source in its paused persistent =REPLContext=, captures the
+  resulting output into the response, and retains new definitions and effects
+  in that same process.  The client treats non-control input as Monad source.
+  On a terminal it uses readline, presents a =live[PID] λ= prompt, and completes
+  control commands plus the target's current source-backed bindings; successful
+  definitions refresh completion immediately.  The regression defines a value
+  through =monad connect=, evaluates it to =42=, and then observes the new name
+  through target-side binding inspection.
+
+  Process-name discovery also compares a normalized lowercase alphanumeric
+  form, so terminal-friendly spellings such as =CHIP-8= resolve =Chip8= while
+  the existing ambiguity check remains authoritative.  Empty prompt input is
+  a no-op.  If an older target closes the connection on the new evaluation
+  opcode, the client explains that a rebuild is required, reconnects and
+  re-pauses automatically, and keeps control commands available.
+
+  Interactive leases no longer inherit the pause-transition timeout as a
+  socket receive timeout: user think-time at =live[PID] λ= is unbounded, while
+  server shutdown still interrupts the blocking read with =shutdown(2)=.  The
+  live prompt uses readline-aware ANSI markers, with =live[PID]= and =λ=
+  colored consistently without corrupting cursor-width calculations.
+
+*** Cycle 2.8 — compiled-program live evaluator (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-compiled-evaluator-2026-09-26 date:2026-09-26 by:human+llm src:src/live_eval.c,src/live_eval.h,src/live_main.c,src/runtime_control.c,src/main.c,make,CMakeLists.txt,src/testing/contracts/test_mimg_cli.py,how_to/LiveConnect/README.org conf:high]
+  Compiled executables now link =libmonad-live.a=, a target-side persistent
+  compiler and LLVM ORC environment.  The runtime constructs it lazily on the
+  first evaluation request while the managed program thread is quiescent.
+  Source executes inside the target process; output returns in the bounded
+  control response; definitions populate target-owned bindings and survive
+  detach plus reconnect for the lifetime of that process.  The archive reuses
+  the production REPL/compiler graph with a renamed CLI entry translation unit,
+  allowing the generated executable to retain its own =main= symbol.
+
+  The public regression compiles a real blocking TCP program, connects using a
+  normalized process name, evaluates =+ 3 3= to =6=, defines =x = 3=, evaluates
+  =+ x 4= to =7=, observes =x :: Int= through =:bindings=, detaches, reconnects,
+  and proves persistence by evaluating =+ x 5= to =8=.  The standalone guide
+  in =how_to/LiveConnect/README.org= documents setup, lifecycle, environment,
+  security, persistence boundaries, commands, and troubleshooting.
+
+*** Cycle 2.9 — compiled module context and release stripping (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-module-context-2026-09-26 date:2026-09-26 by:human+llm src:src/main.c,src/codegen.c,src/runtime_control.c,src/live_eval.c,src/tooling/repl.c,src/testing/contracts/test_live_raylib_context.py,how_to/LiveConnect/README.org conf:high]
+  Debug executables publish a compact manifest before opening their endpoint:
+  source-defined globals carry their actual native address, symbol, and Monad
+  type, while C include directives reconstruct the target's FFI declarations
+  and Wisp arities inside the lazy evaluator.  The ORC environment binds each
+  published global directly to executable storage, so =set!= changes the value
+  observed by the resumed program rather than a REPL-local copy.  Program names
+  are prioritized in bounded binding inspection when a large FFI inventory is
+  truncated.
+
+  The real =how_to/RaylibSpeedrun.mon= regression connects to a running window,
+  observes =color :: Color= and Raylib declarations, changes the executable's
+  color global to red, reads the changed layout, resumes, and detaches.  A
+  second regression compiles with =-O= and proves the resulting executable runs
+  while exporting no =__monad_live_*= symbols.  Optimized code omits manifests,
+  endpoint lifecycle calls, cooperative checkpoints, the evaluator archive,
+  readline/Clang frontend dependencies, and dynamic symbol export.
+
+*** Cycle 2.10 — context parity and target-exit observation (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-context-exit-2026-09-26 date:2026-09-26 by:human+llm src:src/wisp_syntax_policy.c,src/wisp.c,src/codegen.c,src/mimg/control.c,src/mimg/control.h,src/tooling/repl.c,src/testing/contracts/test_live_raylib_context.py,src/testing/contracts/test_mimg_cli.py,how_to/LiveConnect/README.org conf:high]
+  The shared Wisp operator policy now lowers infix =<-= to =set!= before the
+  canonical reader, making =color <- (Color ...)= identical in compiled files,
+  the local REPL, and target-side evaluation.  No attach-specific parser or
+  mutation rewrite exists.  Reflective =*context*= includes globals published
+  by the connected executable, so =color : Color= appears alongside lexical
+  declarations while retaining its target-native storage identity.
+
+  The control client also exposes a non-consuming peer-closure probe.  Both
+  pipe-driven attach and the Readline event loop monitor it while otherwise
+  idle; normal target shutdown ends the live prompt immediately with a clean
+  warning and successful detach status.  Contracts exercise the exact Raylib
+  mutation spelling and an interactive PTY whose target exits without any
+  subsequent keyboard input.
+
+*** Cycle 2.11 — transparent live transactions and type queries (implemented 2026-09-26)
+
+[FIX id:fix.mimg.cycle-2-live-transactions-2026-09-26 date:2026-09-26 by:human+llm src:src/tooling/repl.c,src/tooling/repl.h,src/mimg/control.c,src/testing/contracts/test_live_raylib_context.py,src/testing/contracts/test_repl.py,how_to/LiveConnect/README.org conf:high]
+  Attached evaluation no longer exposes the cooperative pause requirement as a
+  manual editing ritual.  When the target is running, expression evaluation,
+  type queries, context reflection, thread inspection, and binding inspection
+  pause transactionally and restore the prior running state.  Explicit
+  =:pause=/=:stop= and =:resume= still change persistent control state.
+
+  =:t expression= and =:type expression= use the same Wisp parser and HM
+  inference environment as compilation and evaluation.  Published executable
+  globals are installed in both the code-generation and inference environments,
+  so a connected =:t color= reports =Color= rather than a fresh type variable.
+
+*** Cycle 2.12 — complete connected-environment completion (implemented 2026-09-27)
+
+[FIX id:fix.mimg.cycle-2-connected-completion-2026-09-27 date:2026-09-27 by:human+llm src:src/live_eval.c,src/tooling/repl.c,src/mimg/control.c,src/mimg/control.h,src/testing/contracts/test_live_raylib_context.py,how_to/LiveConnect/README.org conf:high]
+  Connected Readline completion mirrors the local REPL's visible namespace:
+  program definitions, imports, builtins, constructors, layouts, and FFI
+  declarations are published, while compiler-private =__*= entries remain
+  hidden.  The binding frame now carries a full large-header environment rather
+  than silently stopping at 128 names, and snapshots are sorted for stable
+  inspection and completion.  The Raylib contract drives a real PTY and proves
+  partial FFI and program-global names complete without a truncated snapshot.

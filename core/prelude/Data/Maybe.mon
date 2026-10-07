@@ -17,6 +17,7 @@
 ;;; Code:
 
 import Data.Bool
+import Data.Eq
 import Data.Functor
 import Control.Monad
 
@@ -168,6 +169,25 @@ method maybe-test-add3 :: Int -> Int -> Int -> Int
   x y z -> (+ (+ x y) z)
 
 
+| Structural equality: two Maybes are equal when both are Nothing or both
+| wrap equal values. The instance reaches the patterned kernel through one
+| pattern-free wrapper, the same hop Data.Set uses; direct first-position
+| patterns inside instance clauses break the cross-module instance ABI.
+define eq-maybe-kernel? :: Maybe a -> Maybe a -> Bool
+  Nothing Nothing     -> True
+  [Just x] [Just y]   -> eq? x y
+  _ _                 -> False
+
+
+define eq-maybe? :: Maybe a -> Maybe a -> Bool
+  left right -> eq-maybe-kernel? left right
+
+
+instance Eq a => Eq (Maybe a)
+  eq? left right -> eq-maybe? left right
+  not-eq? left right -> not? (eq? left right)
+
+
 tests
   :eliminate:
   assert-eq (fromMaybe Nothing 7)      7 "Maybe fromMaybe Nothing"
@@ -200,6 +220,14 @@ tests
   assert-eq (show (then (Just 1) (Just 9))) "(Just 9)" "Maybe inherits Monad then"
   assert-eq (show (then Nothing (Just 9))) "Nothing" "Maybe Monad then preserves absence"
   :inherited-effects:
+
+  :equality:
+  assert-eq (eq? (Just 1 :: Maybe Int) (Just 1 :: Maybe Int)) True "Maybe eq? agrees on equal values"
+  assert-eq (eq? (Just 1 :: Maybe Int) (Just 2 :: Maybe Int)) False "Maybe eq? distinguishes values"
+  assert-eq (eq? (Nothing :: Maybe Int) (Nothing :: Maybe Int)) True "Maybe eq? identifies two absences"
+  assert-eq (eq? (Just 1 :: Maybe Int) (Nothing :: Maybe Int)) False "Maybe eq? separates presence from absence"
+  assert-eq (not-eq? (Just 1 :: Maybe Int) (Just 2 :: Maybe Int)) True "Maybe not-eq? is the complement"
+  :equality:
 
   :list:
   assert-eq (show ((Just 5).toList))          "(5)"        "Maybe to list Just"

@@ -1,0 +1,646 @@
+{
+  "schema_version": 1,
+  "passed": true,
+  "correctness_passed": true,
+  "rows": [
+    {
+      "case": "integer-roundtrip",
+      "iterations": 1000000,
+      "expected_checksum": 511370976,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            1259333,
+            1217724,
+            1509166,
+            1233545,
+            1266507,
+            1235608,
+            1679819
+          ],
+          "error": null,
+          "median_ns_per_op": 1.259333,
+          "min_ns_per_op": 1.217724,
+          "max_ns_per_op": 1.679819,
+          "p95_ns_per_op": 1.628623,
+          "stdev_ns_per_op": 0.166097
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            3679202,
+            3706233,
+            3765665,
+            3688249,
+            3760205,
+            3673130,
+            3744796
+          ],
+          "error": null,
+          "median_ns_per_op": 3.706233,
+          "min_ns_per_op": 3.67313,
+          "max_ns_per_op": 3.765665,
+          "p95_ns_per_op": 3.764027,
+          "stdev_ns_per_op": 0.036456
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            25181410,
+            24685051,
+            24734354,
+            25065110,
+            24352652,
+            24786753,
+            24959791
+          ],
+          "error": null,
+          "median_ns_per_op": 24.786753,
+          "min_ns_per_op": 24.352652,
+          "max_ns_per_op": 25.18141,
+          "p95_ns_per_op": 25.14652,
+          "stdev_ns_per_op": 0.255011
+        }
+      }
+    },
+    {
+      "case": "symbol-intern",
+      "iterations": 1000000,
+      "expected_checksum": 1000000,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            48887319,
+            50649714,
+            51222828,
+            50528575,
+            51243257,
+            50214030,
+            52524813
+          ],
+          "error": null,
+          "median_ns_per_op": 50.649714,
+          "min_ns_per_op": 48.887319,
+          "max_ns_per_op": 52.524813,
+          "p95_ns_per_op": 52.140346,
+          "stdev_ns_per_op": 1.030444
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            128984777,
+            129779360,
+            137137594,
+            132043083,
+            139837553,
+            141110622,
+            133948859
+          ],
+          "error": null,
+          "median_ns_per_op": 133.948859,
+          "min_ns_per_op": 128.984777,
+          "max_ns_per_op": 141.110622,
+          "p95_ns_per_op": 140.728701,
+          "stdev_ns_per_op": 4.43898
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            51633846,
+            52040476,
+            51870413,
+            52009847,
+            58821217,
+            51528627,
+            51020085
+          ],
+          "error": null,
+          "median_ns_per_op": 51.870413,
+          "min_ns_per_op": 51.020085,
+          "max_ns_per_op": 58.821217,
+          "p95_ns_per_op": 56.786995,
+          "stdev_ns_per_op": 2.518492
+        }
+      }
+    },
+    {
+      "case": "binding-read",
+      "iterations": 1000000,
+      "expected_checksum": 4095511200,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            57959426,
+            59704699,
+            59548573,
+            60742623,
+            58834532,
+            61435804,
+            59241022
+          ],
+          "error": null,
+          "median_ns_per_op": 59.548573,
+          "min_ns_per_op": 57.959426,
+          "max_ns_per_op": 61.435804,
+          "p95_ns_per_op": 61.22785,
+          "stdev_ns_per_op": 1.074743
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            185269503,
+            177903635,
+            177837489,
+            181394500,
+            177058315,
+            175330265,
+            193321290
+          ],
+          "error": null,
+          "median_ns_per_op": 177.903635,
+          "min_ns_per_op": 175.330265,
+          "max_ns_per_op": 193.32129,
+          "p95_ns_per_op": 190.905754,
+          "stdev_ns_per_op": 5.82228
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            98113589,
+            102978184,
+            97323364,
+            99469695,
+            96800444,
+            95453045,
+            97862774
+          ],
+          "error": null,
+          "median_ns_per_op": 97.862774,
+          "min_ns_per_op": 95.453045,
+          "max_ns_per_op": 102.978184,
+          "p95_ns_per_op": 101.925637,
+          "stdev_ns_per_op": 2.229213
+        }
+      }
+    },
+    {
+      "case": "protected-call",
+      "iterations": 1000000,
+      "expected_checksum": 41000000,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            10993262,
+            11591224,
+            11160309,
+            10999063,
+            11156863,
+            11809216,
+            11209551
+          ],
+          "error": null,
+          "median_ns_per_op": 11.160309,
+          "min_ns_per_op": 10.993262,
+          "max_ns_per_op": 11.809216,
+          "p95_ns_per_op": 11.743818,
+          "stdev_ns_per_op": 0.28593
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            160968007,
+            163044036,
+            167323093,
+            163636506,
+            163701590,
+            164711742,
+            163409918
+          ],
+          "error": null,
+          "median_ns_per_op": 163.636506,
+          "min_ns_per_op": 160.968007,
+          "max_ns_per_op": 167.323093,
+          "p95_ns_per_op": 166.539688,
+          "stdev_ns_per_op": 1.773547
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            77361831,
+            76247382,
+            83752854,
+            79512119,
+            81031475,
+            77437925,
+            76213508
+          ],
+          "error": null,
+          "median_ns_per_op": 77.437925,
+          "min_ns_per_op": 76.213508,
+          "max_ns_per_op": 83.752854,
+          "p95_ns_per_op": 82.93644,
+          "stdev_ns_per_op": 2.595228
+        }
+      }
+    },
+    {
+      "case": "native-call",
+      "iterations": 1000000,
+      "expected_checksum": 512370976,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            1457949,
+            2304501,
+            1787692,
+            1467317,
+            2987934,
+            1563919,
+            1513735
+          ],
+          "error": null,
+          "median_ns_per_op": 1.563919,
+          "min_ns_per_op": 1.457949,
+          "max_ns_per_op": 2.987934,
+          "p95_ns_per_op": 2.782904,
+          "stdev_ns_per_op": 0.53424
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            62436778,
+            61444610,
+            62506660,
+            58913832,
+            61949055,
+            61326868,
+            56250632
+          ],
+          "error": null,
+          "median_ns_per_op": 61.44461,
+          "min_ns_per_op": 56.250632,
+          "max_ns_per_op": 62.50666,
+          "p95_ns_per_op": 62.485695,
+          "stdev_ns_per_op": 2.130543
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            148632555,
+            151375515,
+            152368855,
+            146688887,
+            148764285,
+            145795857,
+            149240736
+          ],
+          "error": null,
+          "median_ns_per_op": 148.764285,
+          "min_ns_per_op": 145.795857,
+          "max_ns_per_op": 152.368855,
+          "p95_ns_per_op": 152.070853,
+          "stdev_ns_per_op": 2.166169
+        }
+      }
+    },
+    {
+      "case": "pair-read",
+      "iterations": 1000000,
+      "expected_checksum": 41000000,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            2488519,
+            2000816,
+            1990116,
+            1996267,
+            2019521,
+            2090456,
+            2039229
+          ],
+          "error": null,
+          "median_ns_per_op": 2.019521,
+          "min_ns_per_op": 1.990116,
+          "max_ns_per_op": 2.488519,
+          "p95_ns_per_op": 2.3691,
+          "stdev_ns_per_op": 0.166079
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            2275275,
+            2248726,
+            2230932,
+            2279744,
+            2270196,
+            2223357,
+            2279964
+          ],
+          "error": null,
+          "median_ns_per_op": 2.270196,
+          "min_ns_per_op": 2.223357,
+          "max_ns_per_op": 2.279964,
+          "p95_ns_per_op": 2.279898,
+          "stdev_ns_per_op": 0.022105
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            81014452,
+            80452449,
+            80952675,
+            81871614,
+            86089977,
+            80143894,
+            82352113
+          ],
+          "error": null,
+          "median_ns_per_op": 81.014452,
+          "min_ns_per_op": 80.143894,
+          "max_ns_per_op": 86.089977,
+          "p95_ns_per_op": 84.968618,
+          "stdev_ns_per_op": 1.87451
+        }
+      }
+    },
+    {
+      "case": "list-walk",
+      "iterations": 1000000,
+      "expected_checksum": 496000000,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            64054930,
+            65270540,
+            65503721,
+            65851479,
+            66013557,
+            66943205,
+            64430851
+          ],
+          "error": null,
+          "median_ns_per_op": 65.503721,
+          "min_ns_per_op": 64.05493,
+          "max_ns_per_op": 66.943205,
+          "p95_ns_per_op": 66.664311,
+          "stdev_ns_per_op": 0.904549
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            85173853,
+            88102204,
+            87121579,
+            87023061,
+            86791143,
+            87775746,
+            84880908
+          ],
+          "error": null,
+          "median_ns_per_op": 87.023061,
+          "min_ns_per_op": 84.880908,
+          "max_ns_per_op": 88.102204,
+          "p95_ns_per_op": 88.004267,
+          "stdev_ns_per_op": 1.137157
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            2399985096,
+            2393723375,
+            2511217655,
+            2550334093,
+            2519218922,
+            2431523977,
+            2525255762
+          ],
+          "error": null,
+          "median_ns_per_op": 2511.217655,
+          "min_ns_per_op": 2393.723375,
+          "max_ns_per_op": 2550.334093,
+          "p95_ns_per_op": 2542.810594,
+          "stdev_ns_per_op": 60.457296
+        }
+      }
+    },
+    {
+      "case": "list-walk-256",
+      "iterations": 1000000,
+      "expected_checksum": 32640000000,
+      "runtimes": {
+        "Monad": {
+          "ok": true,
+          "samples_ns": [
+            465572276,
+            457540891,
+            464263510,
+            455066091,
+            472905535,
+            462290600,
+            463289615
+          ],
+          "error": null,
+          "median_ns_per_op": 463.289615,
+          "min_ns_per_op": 455.066091,
+          "max_ns_per_op": 472.905535,
+          "p95_ns_per_op": 470.705557,
+          "stdev_ns_per_op": 5.340785
+        },
+        "Guile": {
+          "ok": true,
+          "samples_ns": [
+            663311871,
+            655309614,
+            641698448,
+            645456151,
+            645983267,
+            643040413,
+            650708433
+          ],
+          "error": null,
+          "median_ns_per_op": 645.983267,
+          "min_ns_per_op": 641.698448,
+          "max_ns_per_op": 663.311871,
+          "p95_ns_per_op": 660.911194,
+          "stdev_ns_per_op": 7.142926
+        },
+        "Emacs Lisp": {
+          "ok": true,
+          "samples_ns": [
+            21734555631,
+            20249758200,
+            20212728709,
+            20064702873,
+            20695342825,
+            20251815363,
+            19559196246
+          ],
+          "error": null,
+          "median_ns_per_op": 20249.7582,
+          "min_ns_per_op": 19559.196246,
+          "max_ns_per_op": 21734.555631,
+          "p95_ns_per_op": 21422.791789,
+          "stdev_ns_per_op": 628.728613
+        }
+      }
+    }
+  ],
+  "speed_gate": {
+    "baseline": "Guile",
+    "passed": true,
+    "additional_baseline": null,
+    "additional_passed": true
+  },
+  "provenance": {
+    "utc": "2026-10-04T10:21:48.572675+00:00",
+    "platform": "Linux-7.1.11-arch1-1-x86_64-with-glibc2.44",
+    "machine": "x86_64",
+    "cpu_identity": "AMD Ryzen 7 3800X 8-Core Processor",
+    "cpu_identity_source": "/proc/cpuinfo:model name",
+    "cpu_count": 16,
+    "load_average": [
+      1.701171875,
+      1.65087890625,
+      1.57421875
+    ],
+    "versions": {
+      "cc": "cc (GCC) 16.2.1 20260810",
+      "guile": "guile (GNU Guile) 3.0.11",
+      "emacs": "GNU Emacs 32.0.50",
+      "revision": "29d267bdfc365ae2924a7f89cc800867486f14a7"
+    },
+    "build_commands": [
+      [
+        "make",
+        "-C",
+        "/home/l/xos/projects/c/monadc/src/embed",
+        "build/libmonad-surface.a"
+      ],
+      [
+        "cc",
+        "-std=c11",
+        "-O3",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pthread",
+        "-I/home/l/xos/projects/c/monadc/src/embed/include",
+        "/home/l/xos/projects/c/monadc/src/embed/bench/compare/monad.c",
+        "/home/l/xos/projects/c/monadc/src/embed/build/libmonad-surface.a",
+        "-o",
+        "/tmp/monad-embedding-native-call-20261004/monad"
+      ],
+      [
+        "cc",
+        "-std=c11",
+        "-O3",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pthread",
+        "/home/l/xos/projects/c/monadc/src/embed/bench/compare/guile.c",
+        "-I/usr/include/guile/3.0",
+        "-I/usr",
+        "-lguile-3.0",
+        "-lgc",
+        "-lpthread",
+        "-ldl",
+        "-o",
+        "/tmp/monad-embedding-native-call-20261004/guile"
+      ],
+      [
+        "cc",
+        "-std=c11",
+        "-O3",
+        "-g",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pthread",
+        "-fPIC",
+        "-shared",
+        "-I/usr/include",
+        "/home/l/xos/projects/c/monadc/src/embed/bench/compare/emacs.c",
+        "-o",
+        "/tmp/monad-embedding-native-call-20261004/emacs.so"
+      ]
+    ],
+    "sha256": {
+      "/home/l/xos/projects/c/monadc/CMakeLists.txt": "b4c557f92d8be8fa2bab22a861d6c136bbf2e45264a0885612de990b6f737e4f",
+      "/home/l/xos/projects/c/monadc/make": "dc92adf12bcf77c06c35dc595f05998fa964dfe8a4fafdf10cda9bfbf0390710",
+      "/home/l/xos/projects/c/monadc/src/embed/Makefile": "70226a0df0e9d5353cd5812ca3daf8176c25b363b11b41180c27a0206958a550",
+      "/home/l/xos/projects/c/monadc/src/embed/bench/compare/common.h": "0feb1abb4d80b57ff4e68f1d8f8be56d5a1a0c230c171856ad42330150e7cad7",
+      "/home/l/xos/projects/c/monadc/src/embed/bench/compare/compare.py": "f41f16ea5a71d19e28040cd66f7c36e41eab11b2e7f577643ed6c442510401f7",
+      "/home/l/xos/projects/c/monadc/src/embed/bench/compare/emacs.c": "c5e41121f07a11f66d1cbf1657660923e94fba63fba502bbde6a437cf36ccacf",
+      "/home/l/xos/projects/c/monadc/src/embed/bench/compare/guile.c": "c138ae10d8966cffd64832e009fe227186495258fbab230e2ebfe858a8c333ac",
+      "/home/l/xos/projects/c/monadc/src/embed/bench/compare/monad.c": "e4943af8cb53abd6dec2ef8359d5c0a89fb841a27284f8db60751a8388c4cde6",
+      "/home/l/xos/projects/c/monadc/src/embed/embed.exports": "12581ef6577565fd2aa526ddfd6ba103f42b29648141579db81989b65f0305f8",
+      "/home/l/xos/projects/c/monadc/src/embed/foreign.c": "617577391a7289931c77f3084d6551b39d6d0864c7652407a81609811f483c99",
+      "/home/l/xos/projects/c/monadc/src/embed/include/monad/embed.h": "17e972b6999278e3ca2cf420656abf592d763b1353e677b223691a9d66f01034",
+      "/home/l/xos/projects/c/monadc/src/embed/include/monad/monad.h": "6c64f3bb58e0906f20a43bf74f679a768fb5027d57b4133e12b53672042cd906",
+      "/home/l/xos/projects/c/monadc/src/embed/object_space.c": "e5ef493ab7915e5fae8add0636a239efd159444085f6891d39890784b24c4b34",
+      "/home/l/xos/projects/c/monadc/src/embed/object_space_internal.h": "f97df7e08df7f1336787c218121ebe4b372a62859ea1127b7acecf496c4c22fa",
+      "/home/l/xos/projects/c/monadc/src/embed/registry.c": "4fa5602b19d5c0555a0d46daa6410ff827a67062b53540d5f0380cc4da62e0f1",
+      "/home/l/xos/projects/c/monadc/src/embed/registry_internal.h": "9493743c59736120044a989a8c9c885b4d785e25e5703d8db0096d9271a457f0",
+      "/home/l/xos/projects/c/monadc/src/embed/runtime.c": "590d030d29b1848ed5e7357f6f79204c803803f171b4fda3a7a8e2b692b4f2bf",
+      "/home/l/xos/projects/c/monadc/src/embed/runtime_internal.h": "72882361e80c465b3e49b5b6394c7c39ebfdadcdf0ad056e36e9400d8084daa9",
+      "/home/l/xos/projects/c/monadc/src/embed/surface_internal.h": "35e807a2444c5f33556b6efee5a4a24621cb9b1b5d854e6863349cabf75ae25d",
+      "/home/l/xos/projects/c/monadc/src/embed/value.c": "271f1e9ec0e7ebdaa076c2384fe662e8c4a5f72bf6ffaa99d8f0f9c3a1fc60c8",
+      "/home/l/xos/projects/c/monadc/src/embed/value_internal.h": "2698df6a8128dcbafc60dfbb7fb60bc4bc511dc582b8b364f9a6fadda0ce8f7d",
+      "/home/l/xos/projects/c/monadc/src/tooling/benchmark.py": "231190d0374f5c2aad84dd037d4eed862bfdaa78ba5a301f624e62bf7557bd52",
+      "/tmp/monad-embedding-native-call-20261004/monad": "e22281b914cb0a1c1d45e50c180e5c7179e334a8f56e76659ada0a1230993843",
+      "/tmp/monad-embedding-native-call-20261004/guile": "5676ce9e47e41a768b86b805b4fc2f2953360db0ecc6a38ff46b913845808a9c",
+      "/tmp/monad-embedding-native-call-20261004/emacs.so": "eb6a3d6d019e98f2b0f68e309606c1d50ce3542d6d8da2a3f3096a92e7d755c2"
+    },
+    "build_environment": {
+      "CC": null,
+      "CFLAGS": null,
+      "CPPFLAGS": null,
+      "LDFLAGS": null,
+      "LDLIBS": null,
+      "BUILD_DIR": null
+    },
+    "warmup": 2,
+    "repeat": 7,
+    "sequential": true,
+    "scope": "runtime-only public C boundaries; setup excluded; native-call resolves monad_find_i64_function before timing then calls a registered typed host C function pointer (not a JIT-compiled Monad export), while Guile scm_call_1 and Emacs module funcall include dynamic value conversion; protected-call is a host callback identity; list-walk is 32 cells/op and list-walk-256 is 256 cells/op",
+    "api_paths": {
+      "integer-roundtrip": "Monad inline tagged i64 constructor/unbox; Guile scm_from_int64/scm_to_int64; Emacs module integer conversion",
+      "symbol-intern": "monad_value_intern_symbol; scm_from_utf8_symbol; Emacs intern",
+      "binding-read": "monad_dynamic_find + monad_dynamic_binding_get + i64 unbox; scm_c_lookup + scm_variable_ref; Emacs symbol-value",
+      "protected-call": "monad_value_call native callback; scm_c_catch + scm_call_1; Emacs funcall",
+      "native-call": "monad_find_i64_function resolved before timing, then typed C function pointer; Guile scm_call_1 with SCM conversion; Emacs module env->funcall with integer conversion",
+      "pair-read": "monad_value_i64_pair_step_borrowed (typed borrowed car+tail, unboxed i64); scm_car + scm_cdr + scm_to_int64; Emacs car + cdr + nil check + integer extraction",
+      "list-walk": "monad_value_pair_borrowed by-value view + inline immediate/checked fallback unbox (32 cells); Guile car/cdr + scm_to_int64 (32 cells); Emacs list traversal",
+      "list-walk-256": "monad_value_pair_borrowed by-value view + inline immediate/checked fallback unbox (256 cells); Guile car/cdr + scm_to_int64 (256 cells); Emacs list traversal"
+    },
+    "drivers": {
+      "Monad": [
+        "/tmp/monad-embedding-native-call-20261004/monad",
+        "pair-read",
+        "1000000"
+      ],
+      "Guile": [
+        "/tmp/monad-embedding-native-call-20261004/guile",
+        "pair-read",
+        "1000000"
+      ],
+      "Emacs Lisp": [
+        "emacs",
+        "--batch",
+        "-Q",
+        "--eval",
+        "(progn (module-load \"/tmp/monad-embedding-native-call-20261004/emacs.so\") (princ (monad-compare-run \"pair-read\" 1000000)))"
+      ]
+    }
+  }
+}

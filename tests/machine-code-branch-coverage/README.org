@@ -1,0 +1,130 @@
+#+TITLE: Machine-Code Branch Coverage Suite
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+OPTIONS: toc:2 num:t
+#+FILETAGS: :monadc:tests:coverage:machine-code:branch:
+#+PROPERTY: CONTEXT_ID_PREFIX monadc.tests.mcbc
+
+This suite measures and audits *branch coverage of real machine code* —
+of the compiler itself, and of the executables the compiler emits. It is
+modeled on the strongest ideas in Zig's shipped coverage architecture
+and on Zig 0.17's objdump-snapshot testing discipline; the full research
+survey with sources lives in [[file:research/zig-coverage.org][research/zig-coverage.org]] and
+[[file:research/state-of-the-art.org][research/state-of-the-art.org]].
+
+* Why four layers
+
+No single mechanism sees all branches:
+
+- Instrumented counters (gcov arcs) describe the CFG the instrumenting
+  compiler built — the ground truth for *which branch arcs executed*,
+  but they miss optimizer-created/elided branches and they perturb the
+  very instruction selection a compiler under test performs.
+- Hardware traces (Intel PT / LBR / AMD IBS) record *every taken
+  conditional branch of the unmodified release binary* — the gold
+  standard for zero-source-change coverage.
+- A disassembly census enumerates *every conditional-branch site in the
+  linked binary*, answering "how many real jcc sites exist per function"
+  independent of any instrumentation model.
+- A generated-code census proves the compiler's *product* contains real
+  machine branches where the source demanded them.
+
+* Layers
+
+** Layer A — instrument (gcov branch arcs + MC/DC-style conditions)
+
+1. Configures an out-of-tree CMake build at =build-coverage/= with
+   GCC =--coverage -fcondition-coverage= (arc counters + condition
+   recording; GCC 14+).
+2. Runs a corpus through the standard test runner with =MONAD_BINARY=
+   pointed at the instrumented compiler; every spawned compiler process
+   leaves =.gcda= counters behind. The =monad_runtime= / =monad_live=
+   archives are deliberately excluded from instrumentation
+   (=-fprofile-exclude-files=.*=, see CMakeLists.txt) because emitted
+   programs link them with an external driver that knows nothing about
+   libgcov.
+3. Aggregates =gcov -t -b -g --json-format= output into:
+   - *branch-arc coverage*: arcs taken / arcs total,
+   - *condition-term coverage* (masking MC/DC style): independent
+     outcome terms exercised / total,
+   - per-subsystem rollups (core, linker, glyph, qtt, tooling, emit, …).
+
+Outputs: =build/coverage/branch-coverage.org= and =.json=.
+
+Gotcha encoded from experience: GCC 16's =gcov --json-format= emits
+*neither branches nor conditions* unless =-b= and =-g= are passed. The
+v2 JSON schema stores =covered= as an integer with
+=not_covered_true/false= term lists.
+
+** Layer B — hw (zero-instrumentation hardware traces)
+
+Detection matrix, most precise first: Intel PT (=perf record -e
+intel_pt//u=, exhaustive TNT branch packets) → LBR branch-stack
+(=perf record -b=) → AMD IBS op sampling (=ibs_op//=, statistical).
+Output is a content-addressed =seen-branches-<key>.json= in the spirit
+of Zig's =SeenPcsHeader=: an FNV-1a hash of the sorted site list keys
+the file so runs from different builds never cross-merge, with per-site
+hit counts resolved to =file:line= via perf's DWARF srcline.
+
+Requires =perf_event_paranoid <= 2= or CAP_PERFMON plus CPU support.
+On a machine with none of the three, the layer reports =unavailable=
+and does not fail the suite.
+
+** Layer C — disasm (census + redacted snapshots)
+
+=objdump -d -C= the linked compiler binary, count every conditional
+branch site (=jcc=, =loop*=, =jecxz=…) per function, and:
+
+- render =build/coverage/branch-census.{org,json}=,
+- optionally write a *redacted snapshot*
+  (=snapshots/<binary>-branch-census.txt=, addresses stripped, count<TAB>function
+  lines) — =--check-snapshot= turns any machine-code branch-structure
+  drift into a reviewable diff, exactly Zig 0.17's linker-snapshot
+  discipline,
+- audit-join with layer A: census-heavy functions absent from the gcov
+  function database are listed for review.
+
+** Layer C2 — generated (census of emitted programs)
+
+Compiles a no-control-flow baseline and a branchy fixture with the
+selected compiler, disassembles both executables, and asserts the
+branchy program contains strictly more conditional-branch sites.
+Output: =build/coverage/generated-branch-census.org=.
+
+* Running
+
+#+BEGIN_EXAMPLE
+./make test-mcode-branch-coverage                       # smoke profile, layers instrument+disasm+generated
+./make branch-coverage --profile regression             # full regression tier corpus
+./make branch-coverage --layers instrument,hw           # coverage + hardware traces
+./make branch-coverage --min-branch-coverage 30         # CI gate
+./make branch-coverage --update-snapshot                # refresh census snapshot after a deliberate change
+./make branch-coverage --check-snapshot                 # fail on machine-code branch drift
+#+END_EXAMPLE
+
+Exit codes: 0 ok · 1 layer error · 2 snapshot drift · 3 coverage gate.
+Corpus pass/fail is reported but does not gate coverage collection
+(coverage measurement and correctness measurement are separate
+concerns) unless =--strict-corpus=.
+
+* Profiles
+
+| Profile     | Corpus                                              | Typical wall |
+|-------------+-----------------------------------------------------+--------------|
+| =smoke=     | ~38 curated fixtures spanning every subsystem       | seconds      |
+| =regression=| full default tier (~1,430 fixtures)                 | ~20–40 min   |
+| =all=       | every tier incl. known-fail and future              | longer       |
+
+* Files
+
+| Path                        | Role                                            |
+|-----------------------------+-------------------------------------------------|
+| =run.py=                    | orchestrator (CLI above)                        |
+| =mcbc/coverage_build.py=    | CMake --coverage build, archive exclusion       |
+| =mcbc/corpus.py=            | profiles + runner invocation                    |
+| =mcbc/gcov_report.py=       | gcov JSON v2 aggregation + .org report          |
+| =mcbc/disasm_census.py=     | objdump census, snapshots, audit join           |
+| =mcbc/generated_census.py=  | emitted-program branch census                   |
+| =mcbc/hwtrace.py=           | perf PT/LBR/IBS detection + seen-branch files   |
+| =research/*.org=            | the state-of-the-art survey (Zig et al.)        |
+| =DECISIONS.org=             | layer decisions and their rationale             |

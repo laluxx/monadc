@@ -1,0 +1,181 @@
+;;; Starfield.mon --- 220 stars, zero mutable state: the field is a pure function of time
+
+:author   "ZCode"
+:version  0.1.0
+:keywords raylib starfield warp stateless hash-orbits pure
+
+;;; Commentary:
+
+ Warp speed without a single stored star.  Every star owns three numbers
+ pulled out of a pure integer hash of its index, and its whole life is
+ recomputed from the frame tick, every frame, from a closed form:
+
+      z(i, t)  =  ((base(i) + t * s(i)) mod 1000 + 1) / 1000     in (0, 1]
+
+              \          .        |        .          /
+           .    \                 |                 /    .
+                 \                |                /
+                   \              |              /
+             -------  -------  ---- ● ----  -------  -------      ● = centre glow
+                   /              |              \
+                 /                |                \
+           .    /                 |                 \    .
+              /          .        |        .          \
+
+ Star i owns exactly four constants, all derived from hash(i):
+
+      a(i)   base angle   (hash i)          mod 6283, in thousandths of a rad
+      s(i)   speed 0.5..4 5 + (hash ...) mod 36, in tenths
+      b(i)   phase base   (hash ...) mod 1000
+      h(i)   hue offset   180 + (hash ...) mod 120, a blue-to-violet band
+
+ Depth z drives everything: the radius from the centre (z * 900 px), the
+ size (0.5 + 2.5 z px), the brightness (0.2 + 0.8 z).  Each frame the phase
+ advances by s(i), so stars stream outward forever and are reborn at the
+ centre: nearer stars are bigger, brighter, and leave streaks.
+
+ THE TRICK: because position is a closed form in t (deterministic hash
+ orbits), there is no per-star state to allocate, mutate, or corrupt.  The
+ whole 220-star field is one pure function star(i, t) -- the animation
+ cannot blow up, drift, or leak, any frame is reproducible from its tick
+ alone, and the only mutable thing in the program is one Int.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+include <raylib.h>
+include <math.h>
+
+;;; World
+
+define window-width  :: Int 1280
+define window-height :: Int 800
+define centre-x      :: (Float 640.0)
+define centre-y      :: (Float 400.0)
+define field-radius  :: (Float 900.0)
+
+define star-count :: Int 220
+define tick       :: Int 0
+
+define background :: (Color 4 4 8 255)
+define glow       :: (Color 70 90 170 55)
+define hud-color  :: (Color 130 140 160 255)
+
+define streak-cut :: (Float 0.865)
+
+;;; Deterministic hash: two integer rounds; Int arithmetic wraps, which is
+| fine -- wraparound is as deterministic as everything else here.
+define star-hash :: Int -> Int
+  n ->
+    def h1 (((n + 13) * 374761393) % 2147483647)
+    def h2 ((((h1 * 48271) + 11) % 2147483647))
+    h2
+
+;;; The four per-star constants (pure functions of the index)
+
+define angle-of :: Int -> Float
+  i -> (Float ((star-hash i) % 6283)) / 1000.0
+
+| Speed in tenths: 5..40 means s(i) = 0.5 .. 4.0 depth-units per frame.
+define speed-int-of :: Int -> Int
+  i -> 5 + ((star-hash ((i * 7) + 1)) % 36)
+
+define hue-of :: Int -> Float
+  i -> 180.0 + (Float ((star-hash ((i * 13) + 2)) % 120))
+
+define base-of :: Int -> Int
+  i -> (star-hash ((i * 3) + 5)) % 1000
+
+;;; The orbit: depth in (0, 1] as a function of index and tick only.
+
+define phase-of :: Int -> Int -> Int
+  i t -> ((((base-of i) + (t * (speed-int-of i))) % 1000) + 1)
+
+define z-of :: Int -> Int -> Float
+  i t -> (Float (phase-of i t)) / 1000.0
+
+;;; Screen position at angle a and depth z (far = close to the centre).
+
+define star-x :: Float -> Float -> Float
+  a z -> centre-x + (((cos a) * z) * field-radius)
+
+define star-y :: Float -> Float -> Float
+  a z -> centre-y + (((sin a) * z) * field-radius)
+
+define star-color :: Int -> Float -> Color
+  i z -> (ColorFromHSV (hue-of i) 0.3 (0.2 + (z * 0.8)))
+
+;;; Drawing
+| FFI note: raylib calls that pass a Vector2 struct BY VALUE (DrawLineEx,
+| DrawCircleV) misbind against the current generated bindings -- probed
+| against a window, DrawLineEx paints nothing and DrawCircleV paints
+| garbage.  The int-based primitives (DrawLine, DrawCircle, DrawText) bind
+| correctly, so the field is painted with those.
+
+define draw-stars :: Int -> Int -io-> Int
+  i _ | >= i star-count -> 0
+  i t ->
+    def z (z-of i t)
+    def a (angle-of i)
+    DrawCircle (Int (star-x a z)) (Int (star-y a z)) (0.5 + (z * 2.5)) (star-color i z)
+    draw-stars (i + 1) t
+
+| The nearest stars (z above the cut, about thirty of them) smear into
+| streaks: a bright stroke from the previous tick's depth to the current
+| one, flanked by two dim strokes one pixel out, so the streak reads a
+| little thicker than a hairline.
+define draw-streaks :: Int -> Int -io-> Int
+  i _ | >= i star-count -> 0
+  i t | (z-of i t) > streak-cut ->
+    def z (z-of i t)
+    def zp (z - ((Float (speed-int-of i)) / 1000.0))
+    def a (angle-of i)
+    def hue (hue-of i)
+    DrawLine (Int (star-x a zp)) (Int (star-y a zp)) (Int (star-x a z)) (Int (star-y a z)) (ColorFromHSV hue 0.2 1.0)
+    DrawLine (Int (star-x a zp)) ((Int (star-y a zp)) + 1) (Int (star-x a z)) ((Int (star-y a z)) + 1) (ColorFromHSV hue 0.4 0.7)
+    DrawLine (Int (star-x a zp)) ((Int (star-y a zp)) - 1) (Int (star-x a z)) ((Int (star-y a z)) - 1) (ColorFromHSV hue 0.4 0.7)
+    draw-streaks (i + 1) t
+  i t ->
+    draw-streaks (i + 1) t
+
+define draw-hud :: IO ()
+  DrawText ("fps " ++ (int->text (GetFPS)) ++ "   stars " ++ (int->text star-count) ++ "   stateless: field = f(i, t)") 16 12 16 hud-color
+  DrawText ("tick " ++ (int->text tick)) 16 32 16 hud-color
+
+;;; Run
+
+InitWindow window-width window-height "MONAD // warp"
+SetTargetFPS 60
+
+until (WindowShouldClose)
+  tick <- tick + 1
+  BeginDrawing
+    ClearBackground background
+    DrawCircle (Int centre-x) (Int centre-y) 150.0 glow
+    draw-stars 0 tick
+    draw-streaks 0 tick
+    draw-hud
+  EndDrawing
+
+CloseWindow()
+
+;;; Tests
+
+tests
+  :orbits:
+  assert-eq (phase-of 42 0) ((base-of 42) + 1) "t=0 phase is the hashed base, unwrapped"
+  assert-eq (phase-of 7 123) (phase-of 7 (123 + (1000 * (speed-int-of 7)))) "phase repeats after 1000 speed-units of ticks"
+  assert-eq ((z-of 3 999999) > 0.0) True "depth stays above zero"
+  assert-eq ((z-of 3 999999) <= 1.0) True "depth never passes the rim"
+  :orbits:
+
+  :hash:
+  assert-eq ((star-hash 0) = (star-hash 1)) False "hash separates neighbouring indices"
+  assert-eq ((speed-int-of 9) >= 5) True "speed lower bound (0.5 in tenths)"
+  assert-eq ((speed-int-of 9) <= 40) True "speed upper bound (4.0 in tenths)"
+  assert-eq ((angle-of 2) >= 0.0) True "angle lower bound"
+  assert-eq ((angle-of 2) < 6.283) True "angle upper bound"
+  :hash:

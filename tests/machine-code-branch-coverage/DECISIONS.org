@@ -1,0 +1,85 @@
+#+TITLE: Machine-Code Branch Coverage — Layer Decisions
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+FILETAGS: :monadc:tests:coverage:decisions:
+#+PROPERTY: CONTEXT_ID_PREFIX monadc.tests.mcbc.decisions
+#+PROPERTY: CONTEXT_MUTATION_POLICY append-or-supersede
+
+[DEC id:dec.tests.mcbc.four-layers date:2026-10-06 by:codex src:tests/machine-code-branch-coverage/README.org conf:high]
+  The suite is layered (instrument / hw / disasm / generated) because no
+  single mechanism sees all machine branches: gcov arcs describe the
+  instrumenting compiler's CFG, hardware traces see the unmodified
+  binary's every taken branch, the disassembly census enumerates real
+  jcc sites, and the generated census covers the compiler's product.
+  Modeled on Zig: per-branch-arm coverage points and inline 8-bit
+  counters + PC tables (Zig 0.14 fuzzer coverage), content-hashed
+  seen-bitmaps (SeenPcsHeader), DWARF-based address resolution, and
+  redacted objdump snapshots (Zig 0.17 linker testing).
+
+[DEC id:dec.tests.mcbc.gcov-v2-flags date:2026-10-06 by:codex conf:high]
+  GCC 16's =gcov --json-format= silently omits branches and conditions
+  unless =-b= (branch probabilities) and =-g= (masking MC/DC conditions)
+  are passed. The v2 JSON schema also differs from v1: functions are
+  nested per file, and =conditions[].covered= is an integer with
+  =not_covered_true/not_covered_false= position lists. Verified
+  empirically with a minimal program; do not "simplify" the flags away.
+
+[DEC id:dec.tests.mcbc.archives-excluded date:2026-10-06 by:codex src:CMakeLists.txt conf:high]
+  =monad_runtime= and =monad_live= are compiled with
+  =-fprofile-exclude-files=.*= so they stay gcov-clean: emitted Monad
+  programs link these archives through an external driver invocation
+  that does not link libgcov, and instrumented archives would break every
+  emitted-program link with undefined =__gcov_*= symbols.
+  =-fno-profile-arcs/-fno-test-coverage= were verified to NOT cancel
+  =--coverage= (GCC still instruments); the exclude-file filter is the
+  only reliable mechanism. Consequence: target-side runtime code is not
+  part of compiler coverage — acceptable, it is the product, not the
+  compiler.
+
+[DEC id:dec.tests.mcbc.corpus-not-gate date:2026-10-06 by:codex conf:high]
+  A failing corpus test still contributes its coverage; the suite reports
+  the runner's verdict separately and only =--strict-corpus= makes it a
+  gate. Coverage measurement and correctness measurement answer different
+  questions; coupling them makes coverage runs hostage to unrelated reds.
+  The reverse direction is a real gate: =--min-branch-coverage= fails the
+  suite when branch-arc coverage drops below the threshold.
+
+[DEC id:dec.tests.mcbc.snapshot-review date:2026-10-06 by:codex conf:medium]
+  The disassembly census snapshot (count<TAB>function, addresses redacted)
+  is a reviewable machine-code change contract, not a golden to preserve
+  blindly: any =--check-snapshot= drift should correspond to a deliberate
+  codegen change and be refreshed with =--update-snapshot= in the same
+  commit. This mirrors Zig 0.17's linker snapshot workflow
+  (verifyObjdump/-Dlink-snapshot-update/--redact).
+
+[OBS id:obs.tests.mcbc.smoke-baseline-2026-10-06 date:2026-10-06 src:build/coverage/branch-coverage.json conf:high]
+  First verified run (smoke profile, 38 fixtures, instrumented GCC 16
+  build): branch arcs 24,094/84,522 = 28.51%, condition terms 27.34%,
+  disassembly census 53,030 conditional-branch sites across 4,723
+  functions, generated-code census PASS (branchy 49,706 > baseline
+  49,703 sites). Hardware layer reported unavailable on the development
+  host: AMD CPU (no Intel PT, no LBR) and IBS requires perf_event
+  privileges — the detection matrix degrades gracefully by design.
+
+[OBS id:obs.tests.mcbc.baseline-after-emit-2026-10-06 date:2026-10-06 src:build/coverage/branch-coverage.json conf:high]
+  SUPERSEDES the smoke-baseline numbers after the complete emitter
+  landed in the binary: disassembly census 73,858 conditional-branch
+  sites across 5,947 functions (+20,828 sites from src/emit), smoke
+  branch-arc coverage 20.37% (the denominator grew faster than the
+  corpus exercises the new code — the emit layer is linked but has no
+  compiler-pipeline callers yet). The regression-tier run is the
+  meaningful number for subsystem owners.
+
+[OBS id:obs.tests.mcbc.regression-baseline-2026-10-06 date:2026-10-06 src:build/coverage/branch-coverage.org conf:high]
+  First full regression-tier run (1,425 fixtures through the instrumented
+  compiler, 145 s): branch arcs 30,247/118,295 = 25.57%, condition terms
+  24.64%. Per-subsystem: core 46.1% arcs / 59.3% lines, linker 31.4%,
+  effects 36.0%, qtt 26.1%, emit 0.0% (linked but has no compiler-pipeline
+  callers yet), concurrency/tooling 0.0% (not exercised by language
+  corpus). The census covers 73,858 conditional-branch sites across
+  5,947 functions. Two stale embedded AST goldens were regenerated from
+  current compiler output (type-system.nominal-shadows-builtin-constructor,
+  codegen.type.dep.indexed-vec.syntax) — the return_type spelling drifted
+  from {a} to Set a. 30 fixtures are red at the current working state;
+  see the triage record in context/tests.org — they are owned by the
+  in-flight src refactor and were deliberately NOT tier-flipped.

@@ -37,7 +37,7 @@ struct monad_compiler_source {
 struct monad_compiler_diagnostic_set {
     size_t count;
     monad_compiler_diagnostic_t item;
-    char message[512];
+    char message[2048];
     char source_name[];
 };
 
@@ -83,6 +83,17 @@ static void compiler_clear_error(monad_error_t *error) {
         error->status = MONAD_OK;
         error->message = NULL;
     }
+}
+
+static _Thread_local char compiler_reader_oom_message[2048];
+
+static void compiler_reader_oom_sink(
+    void *context, const ReaderDiagnostic *diagnostic) {
+    (void)context;
+    snprintf(compiler_reader_oom_message,
+             sizeof(compiler_reader_oom_message), "%s",
+             diagnostic && diagnostic->message
+                 ? diagnostic->message : "out of memory during environment snapshot");
 }
 
 uint32_t monad_compiler_abi_version(void) {
@@ -291,12 +302,17 @@ static bool compiler_environment_build_indexes(
     return true;
 }
 
-static monad_compiler_environment_t *compiler_environment_create(
+/* MONAD_ERROR_OUT_OF_MEMORY reports allocation failure; MONAD_ERROR_INTERNAL
+ * reports a structural mismatch between the committed AST and the inferred
+ * environment (never a source-language rejection). */
+static monad_status_t compiler_environment_create(
     const MonadCompilationUnit *unit,
-    const monad_compiler_source_t *source) {
+    const monad_compiler_source_t *source,
+    monad_compiler_environment_t **output) {
+    *output = NULL;
     size_t count = monad_compilation_unit_definition_count(unit);
     monad_compiler_environment_t *environment = calloc(1, sizeof(*environment));
-    if (!environment) return NULL;
+    if (!environment) return MONAD_ERROR_OUT_OF_MEMORY;
     environment->source_name = malloc(strlen(source->name) + 1);
     environment->definitions = count
         ? calloc(count, sizeof(*environment->definitions)) : NULL;
@@ -309,7 +325,7 @@ static monad_compiler_environment_t *compiler_environment_create(
         (count && (!environment->definitions ||
                    !environment->qtt_report->definitions))) {
         monad_compiler_environment_destroy(environment);
-        return NULL;
+        return MONAD_ERROR_OUT_OF_MEMORY;
     }
     strcpy(environment->source_name, source->name);
     environment->count = count;
@@ -321,17 +337,23 @@ static monad_compiler_environment_t *compiler_environment_create(
         if (!monad_compilation_unit_definition_at(
                 unit, i, &name, &scheme, &ast, &docstring)) {
             monad_compiler_environment_destroy(environment);
-            return NULL;
+            return MONAD_ERROR_INTERNAL;
         }
         char *owned_name = malloc(strlen(name) + 1);
         char *owned_scheme = infer_type_scheme_serialize(scheme);
         char *owned_docstring = docstring ? malloc(strlen(docstring) + 1) : NULL;
+        if (scheme && !owned_scheme) {
+            free(owned_name);
+            free(owned_docstring);
+            monad_compiler_environment_destroy(environment);
+            return MONAD_ERROR_OUT_OF_MEMORY;
+        }
         if (!owned_name || !owned_scheme || (docstring && !owned_docstring)) {
             free(owned_name);
             free(owned_scheme);
             free(owned_docstring);
             monad_compiler_environment_destroy(environment);
-            return NULL;
+            return MONAD_ERROR_OUT_OF_MEMORY;
         }
         strcpy(owned_name, name);
         if (owned_docstring) strcpy(owned_docstring, docstring);
@@ -359,12 +381,14 @@ static monad_compiler_environment_t *compiler_environment_create(
             portable_contract = infer_callable_contract_serialize(&contract);
             infer_callable_contract_free(&contract);
         }
+        bool quantitative_usage_available = false;
         const QttQuantity *parameter_quantities = NULL;
         const QttQuantity *closure_quantities = NULL;
         size_t parameter_quantity_count = 0;
         size_t closure_quantity_count = 0;
         monad_compilation_unit_definition_quantities(
-            unit, i, &parameter_quantities, &parameter_quantity_count,
+            unit, i, &quantitative_usage_available,
+            &parameter_quantities, &parameter_quantity_count,
             &closure_quantities, &closure_quantity_count);
         monad_qtt_quantity_t *owned_parameters = parameter_quantity_count
             ? calloc(parameter_quantity_count, sizeof(*owned_parameters))
@@ -378,7 +402,7 @@ static monad_compiler_environment_t *compiler_environment_create(
             free(owned_parameters);
             free(owned_closures);
             monad_compiler_environment_destroy(environment);
-            return NULL;
+            return MONAD_ERROR_OUT_OF_MEMORY;
         }
         for (size_t q = 0; q < parameter_quantity_count; q++)
             owned_parameters[q] = (monad_qtt_quantity_t){
@@ -407,7 +431,7 @@ static monad_compiler_environment_t *compiler_environment_create(
                     ? MONAD_QTT_EVIDENCE_RESOURCE_VERIFIED
                     : MONAD_QTT_EVIDENCE_INFERRED,
                 .quantitative_usage_available =
-                    parameter_quantity_count != 0,
+                    quantitative_usage_available,
                 .parameter_usage_count = parameter_quantity_count,
                 .closure_usage_count = closure_quantity_count,
                 .effects_complete = scheme ? scheme->effects_complete : 0,
@@ -431,9 +455,10 @@ static monad_compiler_environment_t *compiler_environment_create(
             environment->definitions[i + 1].byte_start;
     if (!compiler_environment_build_indexes(environment)) {
         monad_compiler_environment_destroy(environment);
-        return NULL;
+        return MONAD_ERROR_OUT_OF_MEMORY;
     }
-    return environment;
+    *output = environment;
+    return MONAD_OK;
 }
 
 static monad_status_t compiler_analyze_source_impl(
@@ -441,6 +466,8 @@ static monad_status_t compiler_analyze_source_impl(
     monad_compiler_diagnostic_set_t **diagnostics,
     monad_compiler_environment_t **environment,
     monad_compiler_unit_hook_t hook, void **product,
+    const monad_compiler_native_import_t *imports, size_t import_count,
+    bool *imported,
     monad_error_t *error) {
     compiler_clear_error(error);
     if (!diagnostics || !environment)
@@ -449,6 +476,8 @@ static monad_status_t compiler_analyze_source_impl(
     *diagnostics = NULL;
     *environment = NULL;
     if (product) *product = NULL;
+    if (imported)
+        for (size_t i = 0; i < import_count; i++) imported[i] = false;
     if (!session || !source)
         return compiler_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
                              "compiler session and source are required");
@@ -500,6 +529,30 @@ static monad_status_t compiler_analyze_source_impl(
         MonadFrontendResult parsed;
         bool accepted = monad_compilation_unit_parse(
             unit, source->bytes, source->name, &parsed);
+        size_t imports_added = 0;
+        while (accepted && imports_added < import_count) {
+            if (monad_compilation_unit_declares_name(
+                    unit, imports[imports_added].name)) {
+                imports_added++;
+                continue;
+            }
+            if (!monad_compilation_unit_add_i64_import(
+                    unit, imports[imports_added].name,
+                    imports[imports_added].address,
+                    imports[imports_added].lifetime)) {
+                parsed.has_diagnostic = true;
+                parsed.diagnostic.line = 1;
+                parsed.diagnostic.column = 1;
+                parsed.diagnostic.end_column = 1;
+                snprintf(parsed.diagnostic.message,
+                         sizeof(parsed.diagnostic.message),
+                         "out of memory while recording native source import");
+                accepted = false;
+                break;
+            }
+            if (imported) imported[imports_added] = true;
+            imports_added++;
+        }
         monad_compiler_phase_t phase = MONAD_COMPILER_PHASE_PARSE;
         const char *code = "MONAD-C0002";
         if (accepted) {
@@ -508,6 +561,13 @@ static monad_status_t compiler_analyze_source_impl(
             code = "MONAD-C0003";
         }
         if (!accepted) {
+            if (parsed.has_diagnostic &&
+                strncmp(parsed.diagnostic.message, "out of memory", 13) == 0) {
+                monad_compilation_unit_destroy(unit);
+                free(created);
+                return compiler_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
+                                     parsed.diagnostic.message);
+            }
             if (!parsed.has_diagnostic) {
                 monad_compilation_unit_destroy(unit);
                 free(created);
@@ -539,25 +599,80 @@ static monad_status_t compiler_analyze_source_impl(
                 .message = created->message,
             };
         } else {
-            *environment = compiler_environment_create(unit, source);
-            if (!*environment) {
+            ReaderDiagnosticContext environment_diagnostic;
+            reader_diagnostic_context_push(
+                &environment_diagnostic, compiler_reader_oom_sink, NULL);
+            if (setjmp(environment_diagnostic.escape) != 0) {
+                monad_compiler_environment_destroy(*environment);
+                *environment = NULL;
                 monad_compilation_unit_destroy(unit);
                 free(created);
                 return compiler_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
-                                     "could not create environment snapshot");
+                                     compiler_reader_oom_message);
+            }
+            reader_diagnostic_context_arm(&environment_diagnostic);
+            monad_status_t built =
+                compiler_environment_create(unit, source, environment);
+            if (!reader_diagnostic_context_pop(&environment_diagnostic)) {
+                monad_compiler_environment_destroy(*environment);
+                *environment = NULL;
+                monad_compilation_unit_destroy(unit);
+                free(created);
+                return compiler_fail(error, MONAD_ERROR_INTERNAL,
+                                     "could not restore diagnostic context after environment snapshot");
+            }
+            if (built != MONAD_OK) {
+                monad_compilation_unit_destroy(unit);
+                free(created);
+                return compiler_fail(error, built,
+                    built == MONAD_ERROR_OUT_OF_MEMORY
+                        ? "could not create environment snapshot"
+                        : "could not serialize the inferred environment");
             }
             if (hook) {
-                const char *failed_definition = NULL;
-                if (!product || !hook(unit, product, &failed_definition)) {
-                    monad_compiler_environment_destroy(*environment);
-                    *environment = NULL;
-                    monad_compilation_unit_destroy(unit);
-                    free(created);
-                    return compiler_fail(
-                        error, MONAD_ERROR_TYPE_MISMATCH,
-                        failed_definition
-                            ? "definition is not yet in the native embedding ABI subset"
-                            : "could not build native source image");
+                monad_compiler_hook_failure_t failure = {
+                    .status = MONAD_ERROR_INTERNAL,
+                    .phase = MONAD_COMPILER_PHASE_CODEGEN,
+                    .code = "MONAD-C0004",
+                };
+                if (!product || !hook(unit, product, &failure)) {
+                    if (failure.status == MONAD_ERROR_OUT_OF_MEMORY) {
+                        monad_compiler_environment_destroy(*environment);
+                        *environment = NULL;
+                        monad_compilation_unit_destroy(unit);
+                        monad_compiler_diagnostic_set_destroy(created);
+                        return compiler_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
+                                             failure.message[0]
+                                                 ? failure.message
+                                                 : "out of memory during native compilation");
+                    }
+                    const monad_compiler_definition_t *definition =
+                        failure.definition
+                            ? monad_compiler_environment_find_name(
+                                  *environment, failure.definition)
+                            : NULL;
+                    size_t start = definition ? definition->byte_start : 0;
+                    size_t end = definition ? definition->byte_end : start;
+                    uint32_t line = definition ? definition->line : 1;
+                    uint32_t column = definition ? definition->column : 1;
+                    snprintf(created->message, sizeof(created->message), "%s",
+                             failure.message[0]
+                                 ? failure.message
+                                 : "native compilation failed");
+                    created->count = 1;
+                    created->item = (monad_compiler_diagnostic_t){
+                        .struct_size = sizeof(monad_compiler_diagnostic_t),
+                        .severity = MONAD_COMPILER_DIAGNOSTIC_ERROR,
+                        .phase = failure.phase,
+                        .code = failure.code ? failure.code : "MONAD-C0004",
+                        .source_name = created->source_name,
+                        .source_version = source->version,
+                        .byte_start = start,
+                        .byte_end = end,
+                        .line = line,
+                        .column = column,
+                        .message = created->message,
+                    };
                 }
             }
         }
@@ -572,7 +687,8 @@ monad_status_t monad_compiler_analyze_source(
     monad_compiler_diagnostic_set_t **diagnostics,
     monad_compiler_environment_t **environment, monad_error_t *error) {
     return compiler_analyze_source_impl(
-        session, source, diagnostics, environment, NULL, NULL, error);
+        session, source, diagnostics, environment, NULL, NULL, NULL, 0,
+        NULL, error);
 }
 
 monad_status_t monad_compiler_analyze_source_hook(
@@ -585,8 +701,25 @@ monad_status_t monad_compiler_analyze_source_hook(
         return compiler_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
                              "compiler hook and product output are required");
     return compiler_analyze_source_impl(
-        session, source, diagnostics, environment, hook, product, error);
+        session, source, diagnostics, environment, hook, product, NULL, 0,
+        NULL, error);
 }
+
+monad_status_t monad_compiler_analyze_source_hook_imports(
+    monad_compiler_session_t *session, const monad_compiler_source_t *source,
+    monad_compiler_diagnostic_set_t **diagnostics,
+    monad_compiler_environment_t **environment,
+    monad_compiler_unit_hook_t hook,
+    const monad_compiler_native_import_t *imports, size_t import_count,
+    bool *imported, void **product, monad_error_t *error) {
+    if (!hook || !product || (import_count && !imports))
+        return compiler_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                             "compiler hook, imports, and product output are required");
+    return compiler_analyze_source_impl(
+        session, source, diagnostics, environment, hook, product,
+        imports, import_count, imported, error);
+}
+
 
 monad_status_t monad_compiler_check_source(
     monad_compiler_session_t *session, const monad_compiler_source_t *source,
@@ -797,6 +930,11 @@ monad_status_t monad_compiler_session_create(
 
 void monad_compiler_session_destroy(monad_compiler_session_t *session) {
     if (!session) return;
+    if (!pthread_equal(session->owner, pthread_self())) {
+        fputs("monad: compiler session destroyed from a foreign thread\n",
+              stderr);
+        abort();
+    }
     monad_frontend_state_destroy(session->frontend);
     qtt_foreign_type_env_free(session->foreign_types);
     qtt_type_arena_free(session->types);
@@ -833,11 +971,18 @@ monad_status_t monad_compiler_import_foreign_types(
         const monad_binding_info_t *binding =
             monad_binding_snapshot_at(snapshot, i);
         if (!binding || binding->kind != MONAD_BINDING_FOREIGN_TYPE) continue;
+        if (binding->foreign_ownership != MONAD_FOREIGN_UNIQUE &&
+            binding->foreign_ownership != MONAD_FOREIGN_SHARED) {
+            qtt_foreign_type_env_free(next_foreign);
+            qtt_type_arena_free(next_types);
+            free(next_infos);
+            return compiler_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                                 "foreign type snapshot carries an unknown "
+                                 "ownership mode");
+        }
         QttOwnershipMode ownership =
             binding->foreign_ownership == MONAD_FOREIGN_UNIQUE
-                ? QTT_OWNERSHIP_CONSUMED
-                : binding->foreign_ownership == MONAD_FOREIGN_SHARED
-                    ? QTT_OWNERSHIP_SHARED : QTT_OWNERSHIP_ERASED;
+                ? QTT_OWNERSHIP_CONSUMED : QTT_OWNERSHIP_SHARED;
         QttNominalAuthority authority = {
             binding->foreign_type_identity.runtime,
             binding->foreign_type_identity.local};

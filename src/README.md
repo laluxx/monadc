@@ -14,7 +14,8 @@ The repository is moving toward this shape:
 than host implementation code. `tests/` is intentionally different as well: it
 is the authored Monad verification surface and contains only `.mon` files.
 
-The current source package predates the native-source move and may still have
-native files outside `src/`. `./make doctor` reports build-referenced files that
-are missing from a package, and `./make tar` now fails closed instead of silently
-creating an incomplete source archive.
+The LLM handoff deliberately does not assume that implementation files live only
+under `src/`. `./make tar` snapshots the complete authored working tree and bundles
+the build dependency closure by default. Reasoning agents return compact verified
+`.mpatch` deltas with `./make patch-create`; `./make patch` applies only the verified
+base→returned delta to the checkout that created the handoff.

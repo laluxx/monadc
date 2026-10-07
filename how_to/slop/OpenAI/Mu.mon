@@ -1,0 +1,676 @@
+;;; Mu.mon --- Finite modal mu-calculus model checking
+
+:author   OpenAI
+:version  0.1.0
+:keywords logic modal temporal mu-calculus fixed-point kripke model-checking ctl witness
+:reference-kozen "Dexter Kozen, Results on the Propositional mu-Calculus, TCS 1983"
+:reference-tarski "Alfred Tarski, A Lattice-Theoretical Fixpoint Theorem, 1955"
+
+;;; Commentary:
+
+ This module is a finite-state modal mu-calculus model checker written entirely
+ in Monad.  It deliberately leans on Core's mathematical Set abstraction rather
+ than introducing a private bitset, graph runtime, or compiler primitive.
+
+ For a finite Kripke model with state space S, every formula denotes an element
+ of the finite powerset lattice P(S).  Conjunction is meet, disjunction is join,
+ Diamond is existential predecessor, Box is universal predecessor, and the two
+ recursive binders are the Knaster-Tarski fixed points
+
+        mu F = least fixed point of F
+        nu F = greatest fixed point of F.
+
+ Because Formula has no unrestricted negation constructor, bound variables can
+ occur only positively.  Atomic negation is represented separately as NotAtom.
+ Thus every binder body denotes a monotone map P(S) -> P(S) by construction;
+ positivity is syntax, not a convention hidden in documentation.
+
+ Bound variables use de Bruijn indices.  Bound 0 denotes the nearest enclosing
+ fixed point, Bound 1 the next outer binder, and so on.  This makes capture
+ impossible.  Derived operators that introduce a binder use shift-free before
+ embedding their arguments, so free references keep pointing at the same outer
+ binders.
+
+ On a finite universe with n states, a strictly ascending or descending chain
+ in P(S) changes at most n times.  least-fixed-point-on and
+ greatest-fixed-point-on check that every observed approximant stays inside the
+ supplied universe and moves in the required direction; more than n strict
+ changes is therefore treated as a violated invariant rather than silently
+ looping forever.  For an arbitrary higher-order STEP, these checks audit only
+ the Kleene chain actually visited; deciding global monotonicity of an opaque
+ function is not attempted.  Formula needs no such dynamic assumption because
+ its positive grammar supplies monotonicity compositionally.
+
+ CTL is not a second evaluator.  EX, AX, EF, AF, EG, AG, EU, and AU are ordinary
+ Formula constructors expressed through the mu-calculus equations:
+
+        EF p       = mu X. p or Diamond X
+        AF p       = mu X. p or Box X
+        EG p       = nu X. p and Diamond X
+        AG p       = nu X. p and Box X
+        E[p U q]   = mu X. q or (p and Diamond X)
+        A[p U q]   = mu X. q or (p and Box X)
+
+ Standard CTL path semantics assumes a serial transition relation.  The modal
+ mu-calculus itself is meaningful on deadlocks, so Kripke permits them and
+ kripke-serial? reports whether the stronger CTL assumption holds.
+
+ dual computes semantic negation while preserving positive normal form.  It
+ swaps atoms with negated atoms, meet with join, Diamond with Box, and mu with
+ nu.  For closed formulas:
+
+        [[dual p]] = S \\ [[p]].
+
+ The witness layer is intentionally separate from denotational model checking.
+ shortest-path-to-set performs deterministic breadth-first search using Ord
+ only to choose a canonical successor enumeration.  Reachability paths are
+ NonEmpty because a successful witness always contains at least its start
+ state.  witness-eventually gives a concrete path witnessing EF p;
+ counterexample-always gives a concrete reachable violation witnessing failure
+ of AG p.
+
+ There is no compiler-owned temporal-logic feature here.  The interesting part
+ is precisely that Core's existing Set, Eq, Ord, NonEmpty, and ordinary higher
+ order functions are enough to state and execute the theory directly.
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Data.Ord
+import Data.Set
+import Data.NonEmpty
+import Data.Semigroup
+import Data.Tuple
+import Sequence
+
+module Logic.Temporal.Mu
+  [Formula Truth Falsehood Atom NotAtom Conjunction Disjunction Diamond Box Bound Least Greatest
+   truth falsehood atom not-atom conjunction disjunction diamond box bound least greatest
+   dual shift-free well-scoped?
+   Kripke finite-kripke kripke-states successors holds? kripke-closed? kripke-serial?
+   FixedPointResult FixedPoint EscapedUniverse BrokeAscendingChain BrokeDescendingChain IterationLimit
+   fixed-point? fixed-point-value-or fixed-point-iterations-or
+   least-fixed-point-on greatest-fixed-point-on
+   model-check satisfies?
+   ex ax ef af eg ag eu au
+   Reachability Unreachable Reached reachability-found? reachability-path-or
+   shortest-path-to-set witness-eventually counterexample-always]
+
+
+;;; Positive modal mu-calculus
+
+data Formula p
+  = Truth
+  | Falsehood
+  | Atom p
+  | NotAtom p
+  | Conjunction (Formula p) (Formula p)
+  | Disjunction (Formula p) (Formula p)
+  | Diamond (Formula p)
+  | Box (Formula p)
+  | Bound Int
+  | Least (Formula p)
+  | Greatest (Formula p)
+
+
+define [truth :: Formula p] Truth
+
+
+define [falsehood :: Formula p] Falsehood
+
+
+define atom :: p -> Formula p
+  proposition -> Atom proposition
+
+
+define not-atom :: p -> Formula p
+  proposition -> NotAtom proposition
+
+
+define conjunction :: Formula p -> Formula p -> Formula p
+  left right -> Conjunction left right
+
+
+define disjunction :: Formula p -> Formula p -> Formula p
+  left right -> Disjunction left right
+
+
+define diamond :: Formula p -> Formula p
+  formula -> Diamond formula
+
+
+define box :: Formula p -> Formula p
+  formula -> Box formula
+
+
+define bound :: Int -> Formula p
+  index -> Bound index
+
+
+define least :: Formula p -> Formula p
+  body -> Least body
+
+
+define greatest :: Formula p -> Formula p
+  body -> Greatest body
+
+
+;;; Capture-free structural operations
+
+| dual is Boolean/modal duality, not an unrestricted negative Formula node.
+| Bound remains Bound because Least/Greatest are dualized with its binder.
+define dual :: Formula p -> Formula p
+  Truth                    -> Falsehood
+  Falsehood                -> Truth
+  [Atom proposition]       -> NotAtom proposition
+  [NotAtom proposition]    -> Atom proposition
+  [Conjunction left right] -> Disjunction (dual left) (dual right)
+  [Disjunction left right] -> Conjunction (dual left) (dual right)
+  [Diamond formula]        -> Box (dual formula)
+  [Box formula]            -> Diamond (dual formula)
+  [Bound index]            -> Bound index
+  [Least body]             -> Greatest (dual body)
+  [Greatest body]          -> Least (dual body)
+
+
+| Standard de Bruijn shift. Indices below CUTOFF are bound by binders already
+| crossed during recursion; only references free with respect to that point move.
+define shift-from :: Int -> Int -> Formula p -> Formula p
+  _ _ Truth -> Truth
+  _ _ Falsehood -> Falsehood
+  _ _ [Atom proposition] -> Atom proposition
+  _ _ [NotAtom proposition] -> NotAtom proposition
+  amount cutoff [Conjunction left right] ->
+    Conjunction (shift-from amount cutoff left) (shift-from amount cutoff right)
+  amount cutoff [Disjunction left right] ->
+    Disjunction (shift-from amount cutoff left) (shift-from amount cutoff right)
+  amount cutoff [Diamond formula] -> Diamond (shift-from amount cutoff formula)
+  amount cutoff [Box formula] -> Box (shift-from amount cutoff formula)
+  amount cutoff [Bound index]
+    | index < cutoff -> Bound index
+    | otherwise      -> Bound (index + amount)
+  amount cutoff [Least body] -> Least (shift-from amount (cutoff + 1) body)
+  amount cutoff [Greatest body] -> Greatest (shift-from amount (cutoff + 1) body)
+
+
+define shift-free :: Int -> Formula p -> Formula p
+  amount formula -> shift-from amount 0 formula
+
+
+define well-scoped-at? :: Int -> Formula p -> Bool
+  _ Truth -> True
+  _ Falsehood -> True
+  _ [Atom _] -> True
+  _ [NotAtom _] -> True
+  depth [Conjunction left right] ->
+    and? (well-scoped-at? depth left) (well-scoped-at? depth right)
+  depth [Disjunction left right] ->
+    and? (well-scoped-at? depth left) (well-scoped-at? depth right)
+  depth [Diamond formula] -> well-scoped-at? depth formula
+  depth [Box formula] -> well-scoped-at? depth formula
+  depth [Bound index] -> and? (>= index 0) (< index depth)
+  depth [Least body] -> well-scoped-at? (depth + 1) body
+  depth [Greatest body] -> well-scoped-at? (depth + 1) body
+
+
+define well-scoped? :: Formula p -> Bool
+  formula -> well-scoped-at? 0 formula
+
+
+;;; Finite Kripke structures
+
+| The transition and valuation functions are ordinary pure Monad values.
+| STATES is the semantic universe against which formulas are interpreted.
+data Kripke s p
+  = FiniteKripke {s} (s -> {s}) (s -> p -> Bool)
+
+
+define finite-kripke :: {s} -> (s -> {s}) -> (s -> p -> Bool) -> Kripke s p
+  states transition valuation -> FiniteKripke states transition valuation
+
+
+define kripke-states :: Kripke s p -> {s}
+  [FiniteKripke states _ _] -> states
+
+
+define successors :: Kripke s p -> s -> {s}
+  [FiniteKripke _ transition _] state -> transition state
+
+
+define holds? :: Kripke s p -> s -> p -> Bool
+  [FiniteKripke _ _ valuation] state proposition -> valuation state proposition
+
+
+define state-successors-closed? :: Eq s => Kripke s p -> {s} -> s -> Bool
+  model universe state -> subset? (successors model state) universe
+
+
+define kripke-closed? :: Eq s => Kripke s p -> Bool
+  model ->
+    def universe (kripke-states model)
+    forall? universe (lambda (state) (state-successors-closed? model universe state))
+
+
+define kripke-serial? :: Kripke s p -> Bool
+  model ->
+    forall? (kripke-states model)
+      (lambda (state) (non-empty? (successors model state)))
+
+
+;;; Checked finite-lattice fixed points
+
+data FixedPointResult a
+  = FixedPoint {a} Int
+  | EscapedUniverse {a}
+  | BrokeAscendingChain {a} {a}
+  | BrokeDescendingChain {a} {a}
+  | IterationLimit {a} Int
+
+
+define fixed-point? :: FixedPointResult a -> Bool
+  [FixedPoint _ _] -> True
+  _ -> False
+
+
+define fixed-point-value-or :: {a} -> FixedPointResult a -> {a}
+  _ [FixedPoint value _] -> value
+  fallback _ -> fallback
+
+
+define fixed-point-iterations-or :: Int -> FixedPointResult a -> Int
+  _ [FixedPoint _ iterations] -> iterations
+  fallback _ -> fallback
+
+
+define least-fixed-point-loop :: Eq a => {a} -> ({a} -> {a}) -> {a} -> Int -> Int -> FixedPointResult a
+  universe step current iteration remaining
+    | remaining < 0 -> IterationLimit current iteration
+    | otherwise ->
+        def next (step current)
+        if not? (subset? next universe)
+          then EscapedUniverse next
+          else if not? (subset? current next)
+            then BrokeAscendingChain current next
+            else if eq? current next
+              then FixedPoint current iteration
+              else least-fixed-point-loop universe step next (iteration + 1) (remaining - 1)
+
+
+define least-fixed-point-on :: Eq a => {a} -> ({a} -> {a}) -> FixedPointResult a
+  universe step ->
+    least-fixed-point-loop universe step empty-set 0 (cardinality universe)
+
+
+define greatest-fixed-point-loop :: Eq a => {a} -> ({a} -> {a}) -> {a} -> Int -> Int -> FixedPointResult a
+  universe step current iteration remaining
+    | remaining < 0 -> IterationLimit current iteration
+    | otherwise ->
+        def next (step current)
+        if not? (subset? next universe)
+          then EscapedUniverse next
+          else if not? (subset? next current)
+            then BrokeDescendingChain current next
+            else if eq? current next
+              then FixedPoint current iteration
+              else greatest-fixed-point-loop universe step next (iteration + 1) (remaining - 1)
+
+
+define greatest-fixed-point-on :: Eq a => {a} -> ({a} -> {a}) -> FixedPointResult a
+  universe step ->
+    greatest-fixed-point-loop universe step universe 0 (cardinality universe)
+
+
+define require-fixed-point :: FixedPointResult a -> {a}
+  [FixedPoint value _] -> value
+  [EscapedUniverse _] -> error "Logic.Temporal.Mu: fixed-point functional escaped the model universe"
+  [BrokeAscendingChain _ _] -> error "Logic.Temporal.Mu: least fixed-point chain was not ascending"
+  [BrokeDescendingChain _ _] -> error "Logic.Temporal.Mu: greatest fixed-point chain was not descending"
+  [IterationLimit _ _] -> error "Logic.Temporal.Mu: finite fixed-point convergence bound was exceeded"
+
+
+;;; Denotational semantics
+
+| Environments are stacks of denotations. Bound 0 is the head.
+define environment-at :: Int -> [{s}] -> {s}
+  _ [] -> empty-set
+  0 [value|_] -> value
+  index [_|rest] -> environment-at (index - 1) rest
+
+
+define modal-diamond :: Eq s => Kripke s p -> {s} -> {s}
+  model target ->
+    filter-set
+      (lambda (state)
+        (exists? (successors model state)
+          (lambda (next) (member? next target))))
+      (kripke-states model)
+
+
+define modal-box :: Eq s => Kripke s p -> {s} -> {s}
+  model target ->
+    filter-set
+      (lambda (state)
+        (forall? (successors model state)
+          (lambda (next) (member? next target))))
+      (kripke-states model)
+
+
+define atom-states :: Kripke s p -> p -> {s}
+  model proposition ->
+    filter-set
+      (lambda (state) (holds? model state proposition))
+      (kripke-states model)
+
+
+define not-atom-states :: Kripke s p -> p -> {s}
+  model proposition ->
+    filter-set
+      (lambda (state) (not? (holds? model state proposition)))
+      (kripke-states model)
+
+
+define evaluate :: Eq s => Kripke s p -> Formula p -> [{s}] -> {s}
+  model Truth _ -> kripke-states model
+  _ Falsehood _ -> empty-set
+  model [Atom proposition] _ -> atom-states model proposition
+  model [NotAtom proposition] _ -> not-atom-states model proposition
+  model [Conjunction left right] environment ->
+    intersection (evaluate model left environment) (evaluate model right environment)
+  model [Disjunction left right] environment ->
+    union (evaluate model left environment) (evaluate model right environment)
+  model [Diamond formula] environment ->
+    modal-diamond model (evaluate model formula environment)
+  model [Box formula] environment ->
+    modal-box model (evaluate model formula environment)
+  _ [Bound index] environment -> environment-at index environment
+  model [Least body] environment ->
+    def universe (kripke-states model)
+    require-fixed-point
+      (least-fixed-point-on universe
+        (lambda (approximation)
+          (evaluate model body (prepend approximation environment))))
+  model [Greatest body] environment ->
+    def universe (kripke-states model)
+    require-fixed-point
+      (greatest-fixed-point-on universe
+        (lambda (approximation)
+          (evaluate model body (prepend approximation environment))))
+
+
+define model-check :: Eq s => Kripke s p -> Formula p -> {s}
+  model formula ->
+    if not? (kripke-closed? model)
+      then error "Logic.Temporal.Mu.model-check: transition relation escapes the finite state universe"
+      else if well-scoped? formula
+        then evaluate model formula []
+        else error "Logic.Temporal.Mu.model-check: formula contains an unbound fixed-point variable"
+
+
+define satisfies? :: Eq s => Kripke s p -> s -> Formula p -> Bool
+  model state formula -> member? state (model-check model formula)
+
+
+;;; CTL as a derived language
+
+| When a fresh binder is introduced, shift-free preserves references to any
+| enclosing binder in the supplied subformula.
+define under-binder :: Formula p -> Formula p
+  formula -> shift-free 1 formula
+
+
+define ex :: Formula p -> Formula p
+  formula -> Diamond formula
+
+
+define ax :: Formula p -> Formula p
+  formula -> Box formula
+
+
+define ef :: Formula p -> Formula p
+  formula ->
+    Least
+      (Disjunction
+        (under-binder formula)
+        (Diamond (Bound 0)))
+
+
+define af :: Formula p -> Formula p
+  formula ->
+    Least
+      (Disjunction
+        (under-binder formula)
+        (Box (Bound 0)))
+
+
+define eg :: Formula p -> Formula p
+  formula ->
+    Greatest
+      (Conjunction
+        (under-binder formula)
+        (Diamond (Bound 0)))
+
+
+define ag :: Formula p -> Formula p
+  formula ->
+    Greatest
+      (Conjunction
+        (under-binder formula)
+        (Box (Bound 0)))
+
+
+define eu :: Formula p -> Formula p -> Formula p
+  left right ->
+    Least
+      (Disjunction
+        (under-binder right)
+        (Conjunction
+          (under-binder left)
+          (Diamond (Bound 0))))
+
+
+define au :: Formula p -> Formula p -> Formula p
+  left right ->
+    Least
+      (Disjunction
+        (under-binder right)
+        (Conjunction
+          (under-binder left)
+          (Box (Bound 0))))
+
+
+;;; Deterministic reachability witnesses
+
+data Reachability s
+  = Unreachable
+  | Reached (NonEmpty s)
+
+
+define reachability-found? :: Reachability s -> Bool
+  [Reached _] -> True
+  Unreachable -> False
+
+
+define reachability-path-or :: [s] -> Reachability s -> [s]
+  _ [Reached path] -> to-list path
+  fallback Unreachable -> fallback
+
+
+define list-last-after :: s -> [s] -> s
+  current [] -> current
+  _ [value|rest] -> list-last-after value rest
+
+
+define path-last :: NonEmpty s -> s
+  [NonEmptyValue head tail] -> list-last-after head tail
+
+
+define extend-unseen :: Eq s => NonEmpty s -> [s] -> {s} -> ([NonEmpty s], {s})
+  _ [] visited -> ([], visited)
+  path [state|rest] visited
+    | member? state visited -> extend-unseen path rest visited
+    | otherwise ->
+        def next-path (append-list-non-empty path (list state))
+        def continued (extend-unseen path rest (insert state visited))
+        (prepend next-path (fst continued), snd continued)
+
+
+define shortest-path-loop :: (Eq s, Ord s) => Kripke s p -> {s} -> [NonEmpty s] -> {s} -> Reachability s
+  _ _ [] _ -> Unreachable
+  model target [path|frontier] visited ->
+    def state (path-last path)
+    if member? state target
+      then Reached path
+      else
+        def inside (intersection (successors model state) (kripke-states model))
+        def expanded (extend-unseen path (to-ascending-list inside) visited)
+        shortest-path-loop model target (append frontier (fst expanded)) (snd expanded)
+
+
+define shortest-path-to-set :: (Eq s, Ord s) => Kripke s p -> s -> {s} -> Reachability s
+  model start target ->
+    if member? start (kripke-states model)
+      then shortest-path-loop model target (list (singleton-non-empty start)) (singleton start)
+      else Unreachable
+
+
+define witness-eventually :: (Eq s, Ord s) => Kripke s p -> s -> Formula p -> Reachability s
+  model start formula ->
+    shortest-path-to-set model start (model-check model formula)
+
+
+define counterexample-always :: (Eq s, Ord s) => Kripke s p -> s -> Formula p -> Reachability s
+  model start formula ->
+    shortest-path-to-set
+      model
+      start
+      (difference (kripke-states model) (model-check model formula))
+
+
+;;; Executable specification
+
+| Proposition 0 is GOAL. Proposition 1 is SAFE.
+|
+|          +----+
+|          v    |
+|   0 ---> 1 ---+---> 3* ---+
+|    \\     ^          unsafe |
+|     \\    |                 |
+|      +--> 2 ----+----------+
+|           ^     |          |
+|           +-----+          |
+|                         goal|
+|                            +-
+|
+| 1 and 2 each admit an infinite SAFE loop, but also a transition to GOAL.
+| Consequently EF GOAL holds everywhere while AF GOAL holds only at 3.
+
+define mu-test-successors :: Int -> {Int}
+  0 -> {1 2}
+  1 -> {1 3}
+  2 -> {2 3}
+  3 -> {3}
+  _ -> empty-set
+
+
+define mu-test-valuation :: Int -> Int -> Bool
+  state proposition
+    | = proposition 0 -> = state 3
+    | = proposition 1 -> and? (>= state 0) (< state 3)
+    | otherwise       -> False
+
+
+define mu-test-model :: Kripke Int Int
+  finite-kripke {0 1 2 3} mu-test-successors mu-test-valuation
+
+
+define mu-test-goal :: Formula Int
+  atom 0
+
+
+define mu-test-safe :: Formula Int
+  atom 1
+
+
+define mu-test-raw-ef :: Formula Int
+  least (disjunction (under-binder mu-test-goal) (diamond (bound 0)))
+
+
+define mu-test-deadlock-successors :: Int -> {Int}
+  _ -> empty-set
+
+
+define mu-test-deadlock-model :: Kripke Int Int
+  finite-kripke {0} mu-test-deadlock-successors mu-test-valuation
+
+
+define mu-test-grow :: {Int} -> {Int}
+  values
+    | member? 2 values -> values
+    | member? 1 values -> insert 2 values
+    | member? 0 values -> insert 1 values
+    | otherwise        -> insert 0 values
+
+
+define mu-test-shrink :: {Int} -> {Int}
+  values
+    | member? 0 values -> singleton 0
+    | otherwise        -> empty-set
+
+
+tests
+  :binding:
+  assert-eq (well-scoped? (least (bound 0))) True "mu binds Bound 0"
+  assert-eq (well-scoped? (bound 0)) False "free Bound 0 is rejected"
+  assert-eq (well-scoped? (least (greatest (bound 1)))) True "nested binders preserve outer de Bruijn references"
+  assert-eq (well-scoped? (least (greatest (bound 2)))) False "de Bruijn indices cannot jump beyond the binder stack"
+  :binding:
+
+  :frame:
+  assert-eq (kripke-closed? mu-test-model) True "test transitions stay inside the finite state universe"
+  assert-eq (kripke-serial? mu-test-model) True "test model satisfies CTL seriality"
+  assert-eq (kripke-serial? mu-test-deadlock-model) False "mu-calculus permits deadlocks even though CTL path semantics normally totalizes them"
+  :frame:
+
+  :fixed-points:
+  def least-result (least-fixed-point-on {0 1 2} mu-test-grow)
+  assert-eq (fixed-point? least-result) True "least fixed-point iteration converges on a finite ascending chain"
+  assert-eq (fixed-point-value-or empty-set least-result) {0 1 2} "least fixed point reaches the closure of its seed"
+  assert-eq (fixed-point-iterations-or -1 least-result) 3 "least fixed point records strict approximation steps"
+
+  def greatest-result (greatest-fixed-point-on {0 1 2} mu-test-shrink)
+  assert-eq (fixed-point? greatest-result) True "greatest fixed-point iteration converges on a finite descending chain"
+  assert-eq (fixed-point-value-or empty-set greatest-result) {0} "greatest fixed point retains its invariant kernel"
+  :fixed-points:
+
+  :mu-calculus:
+  assert-eq (model-check mu-test-model (ef mu-test-goal)) {0 1 2 3} "EF is least reachability closure"
+  assert-eq (model-check mu-test-model mu-test-raw-ef) {0 1 2 3} "raw mu formula agrees with derived EF"
+  assert-eq (model-check mu-test-model (af mu-test-goal)) {3} "AF rejects states with an infinite goal-avoiding branch"
+  assert-eq (model-check mu-test-model (eg mu-test-safe)) {0 1 2} "EG keeps states with some infinite safe path"
+  assert-eq (model-check mu-test-model (ag mu-test-safe)) empty-set "AG removes every state from which an unsafe state is reachable"
+  assert-eq (model-check mu-test-model (eu mu-test-safe mu-test-goal)) {0 1 2 3} "existential until is a least fixed point"
+  assert-eq (model-check mu-test-model (au mu-test-safe mu-test-goal)) {3} "universal until sees the safe self-loops that can postpone goal forever"
+  :mu-calculus:
+
+  :duality:
+  assert-eq (model-check mu-test-model (dual mu-test-goal)) {0 1 2} "dual atom denotes its state-space complement"
+  assert-eq
+    (model-check mu-test-model (dual (ef mu-test-goal)))
+    (difference (kripke-states mu-test-model) (model-check mu-test-model (ef mu-test-goal)))
+    "closed-formula duality agrees with set complement"
+  assert-eq
+    (model-check mu-test-model (dual (eg mu-test-safe)))
+    (difference (kripke-states mu-test-model) (model-check mu-test-model (eg mu-test-safe)))
+    "duality swaps greatest/least fixed points as well as modalities"
+  :duality:
+
+  :witnesses:
+  def eventual-witness (witness-eventually mu-test-model 0 mu-test-goal)
+  assert-eq (reachability-found? eventual-witness) True "EF has a concrete reachability witness"
+  assert-eq (show (reachability-path-or [] eventual-witness)) "(0 1 3)" "witness search is breadth-first and canonically ordered"
+
+  def always-counterexample (counterexample-always mu-test-model 0 mu-test-safe)
+  assert-eq (reachability-found? always-counterexample) True "failure of AG has a concrete reachable counterexample"
+  assert-eq (show (reachability-path-or [] always-counterexample)) "(0 1 3)" "AG counterexample reaches the first canonical unsafe state"
+  :witnesses:

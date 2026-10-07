@@ -36,6 +36,175 @@ class HowToExampleTests(unittest.TestCase):
         "how_to/Strictness.mon",
     )
 
+    def test_ordering_enum_instance_uses_constructor_patterns(self):
+        """Ordering's Enum instance should be expressed as pattern clauses."""
+        source = (ROOT / "core/prelude/Data/Ord.mon").read_text(encoding="utf-8")
+        instance = source.split("instance Enum Ordering", 1)[1].split(
+            "\n\nclass Ord", 1
+        )[0]
+        for clause in (
+            "toEnum 0 -> LT",
+            "toEnum 1 -> EQ",
+            "toEnum 2 -> GT",
+            "fromEnum LT -> 0",
+            "fromEnum EQ -> 1",
+            "fromEnum GT -> 2",
+            "succ LT -> EQ",
+            "succ EQ -> GT",
+            "pred GT -> EQ",
+            "pred EQ -> LT",
+        ):
+            self.assertIn(clause, instance)
+
+    def test_pattern_enum_instance_executes(self):
+        """Repeated instance equations dispatch on literal and ADT patterns."""
+        with tempfile.TemporaryDirectory(prefix="monadc-pattern-enum-") as td:
+            temp = Path(td)
+            source = temp / "PatternEnum.mon"
+            output = temp / "PatternEnum"
+            source.write_text(
+                "type Ordering {LT EQ GT}\n\n"
+                "class PatternEnum a where\n"
+                "  toTag :: Int -> a\n"
+                "  fromTag :: a -> Int\n"
+                "  nextTag :: a -> a\n"
+                "  previousTag :: a -> a\n\n"
+                "instance PatternEnum Ordering\n"
+                "  toTag 0 -> LT\n"
+                "  toTag 1 -> EQ\n"
+                "  toTag 2 -> GT\n"
+                "  fromTag LT -> 0\n"
+                "  fromTag EQ -> 1\n"
+                "  fromTag GT -> 2\n"
+                "  nextTag LT -> EQ\n"
+                "  nextTag EQ -> GT\n"
+                "  previousTag GT -> EQ\n"
+                "  previousTag EQ -> LT\n\n"
+                "show (fromTag (toTag 1))\n"
+                "show (fromTag (nextTag LT))\n"
+                "show (fromTag (previousTag GT))\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            isolated_core = temp / "core"
+            isolated_core.mkdir()
+            env["MONAD_CORE"] = str(isolated_core)
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            ran = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stdout[-5000:])
+            self.assertEqual(ran.stdout, "1\n1\n1\n")
+
+    def test_arrow_header_can_introduce_a_guard_table(self):
+        """An arrow body may consist of aligned guarded result clauses."""
+        with tempfile.TemporaryDirectory(prefix="monadc-arrow-guard-table-") as td:
+            temp = Path(td)
+            source = temp / "ArrowGuardTable.mon"
+            output = temp / "ArrowGuardTable"
+            source.write_text(
+                "define classify :: Int -> Int\n"
+                "  value ->\n"
+                "    | value < 0 -> -1\n"
+                "    | value > 0 -> 1\n"
+                "    _            -> 0\n\n"
+                "show (classify -4)\n"
+                "show (classify 0)\n"
+                "show (classify 4)\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            isolated_core = temp / "core"
+            isolated_core.mkdir()
+            env["MONAD_CORE"] = str(isolated_core)
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            ran = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stdout[-5000:])
+            self.assertEqual(ran.stdout, "-1\n0\n1\n")
+
+    def test_class_default_arrow_header_can_introduce_a_guard_table(self):
+        """Class defaults accept the same arrow-header guard layout."""
+        with tempfile.TemporaryDirectory(prefix="monadc-class-arrow-guard-") as td:
+            temp = Path(td)
+            source = temp / "ClassArrowGuard.mon"
+            output = temp / "ClassArrowGuard"
+            source.write_text(
+                "class Guarded where\n"
+                "  classify :: Int -> Int\n"
+                "  classify value ->\n"
+                "    | value < 0 -> -1\n"
+                "    | value > 0 -> 1\n"
+                "    _            -> 0\n\n"
+                "instance Guarded Int\n"
+                "\n"
+                "show (classify -4)\n"
+                "show (classify 0)\n"
+                "show (classify 4)\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            isolated_core = temp / "core"
+            isolated_core.mkdir()
+            env["MONAD_CORE"] = str(isolated_core)
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            ran = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(ran.returncode, 0, ran.stdout[-5000:])
+            self.assertEqual(ran.stdout, "-1\n0\n1\n")
+
+    def test_vulkan_triangle_compiles_from_its_documented_directory(self):
+        """The public Vulkan triangle command must compile with Core's U32 indices."""
+        with tempfile.TemporaryDirectory(prefix="monadc-vulkan-triangle-") as td:
+            temp = Path(td)
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), "Triangle.mon", "-o", str(temp / "Triangle")],
+                cwd=ROOT / "how_to/triangle", env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=60,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-8000:])
+
     def test_chip8_example_compiles(self):
         """The complete multi-module CHIP-8 chapter must remain buildable."""
         with tempfile.TemporaryDirectory(prefix="monadc-chip8-") as td:
@@ -244,6 +413,279 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout[-5000:])
             self.assertEqual(run.stdout, "0\n0\n")
 
+    def test_type_annotation_can_contain_a_compile_time_value(self):
+        """A typed define may use a value-bearing type constructor expression."""
+        with tempfile.TemporaryDirectory(prefix="monadc-dependent-value-") as td:
+            temp = Path(td)
+            source = temp / "DependentColor.mon"
+            output = temp / "DependentColor"
+            source.write_text(
+                "include <raylib.h>\n\n"
+                "define color :: (Color 0 0 0 0)\n\n"
+                "show (ColorToInt color)\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            run = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-5000:])
+            self.assertEqual(run.stdout, "0\n")
+
+    def test_io_type_is_sugar_for_effect_arrow(self):
+        """IO T must elaborate exactly like the canonical -io-> T spelling."""
+        with tempfile.TemporaryDirectory(prefix="monadc-io-sugar-") as td:
+            temp = Path(td)
+            source = temp / "IOSugar.mon"
+            output = temp / "IOSugar"
+            source.write_text(
+                "define io-value :: IO Int\n"
+                "  41\n\n"
+                "define io-successor :: Int -> IO Int\n"
+                "  value -> value + 1\n\n"
+                "show io-value\n"
+                "show (io-successor 41)\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            run = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-5000:])
+            self.assertEqual(run.stdout, "41\n42\n")
+
+    def test_nullary_io_guards_accept_set_literals(self):
+        """Nullary guards keep set calls in the expression/guard path."""
+        with tempfile.TemporaryDirectory(prefix="monadc-set-guard-") as td:
+            temp = Path(td)
+            source = temp / "SetGuard.mon"
+            output = temp / "SetGuard"
+            source.write_text(
+                "import Data.Set\n\n"
+                "define pressed :: Set -> Bool\n"
+                "  keys -> (contains? keys 2)\n\n"
+                "define route :: IO Int\n"
+                "  | pressed {1, 2} -> 7\n"
+                "  | otherwise -> 9\n\n"
+                "show route\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            run = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-5000:])
+            self.assertEqual(run.stdout, "7\n")
+
+    def test_set_membership_codegen_keeps_the_set_representation(self):
+        """A Set membership call must not dispatch through Data.Map."""
+        with tempfile.TemporaryDirectory(prefix="monadc-set-membership-ir-") as td:
+            temp = Path(td)
+            source = temp / "SetMembershipIR.mon"
+            output = temp / "SetMembershipIR"
+            source.write_text(
+                "import Data.Set\n"
+                "include <raylib.h>\n\n"
+                "define pressed :: {a} -> Bool\n"
+                "  keys -> contains? keys (GetKeyPressed)\n\n"
+                "pressed {KEY_UP}\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "--emit-ir", "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            ir = output.with_name(output.name + ".ll").read_text(encoding="utf-8")
+            pressed_ir = ir.split("define i1 @SetMembershipIR__pressed", 1)[1]
+            pressed_ir = pressed_ir.split("\ndeclare ", 1)[0]
+            self.assertIn("Data_Set__", pressed_ir)
+            self.assertNotIn("Data_Map__contains?", pressed_ir)
+
+    def test_aligned_spaced_postfix_increment_is_mutation(self):
+        """An aligned `name ++` line is the same postfix mutation as `name++`."""
+        with tempfile.TemporaryDirectory(prefix="monadc-spaced-postfix-") as td:
+            temp = Path(td)
+            source = temp / "SpacedPostfix.mon"
+            output = temp / "SpacedPostfix"
+            source.write_text(
+                "define counter :: (Int 0)\n"
+                "\n"
+                "define bump :: IO ()\n"
+                "  | True ->\n"
+                "    counter            ++\n"
+                "  _ -> ()\n"
+                "\n"
+                "bump\n"
+                "show counter\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            run = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-5000:])
+            self.assertEqual(run.stdout, "1\n")
+
+    def test_raylib_snake_shift_does_not_mutate_length(self):
+        """Snake movement passes the last body index, not a mutating `--`."""
+        source = (ROOT / "how_to" / "RaylibSnake.mon").read_text(encoding="utf-8")
+        self.assertIn("shift-body (snake-length - 1)", source)
+        self.assertNotIn("shift-body snake-length--", source)
+
+    def test_raylib_input_checks_set_members_without_consuming_key_events(self):
+        """Set-based input uses IsKeyPressed rather than consuming GetKeyPressed."""
+        source = (ROOT / "how_to" / "RaylibSnake.mon").read_text(encoding="utf-8")
+        self.assertIn(
+            "exists? keys (lambda (key) (IsKeyPressed key))",
+            source,
+        )
+        self.assertIn("define read-input :: IO ()", source)
+        self.assertNotIn("define read-input :: {Key}", source)
+        self.assertNotIn("GetKeyPressed", source)
+
+    def test_buffer_shift_index_assignment_uses_the_previous_element(self):
+        """`buffer <- [i--]` copies the prior element without changing i."""
+        with tempfile.TemporaryDirectory(prefix="monadc-buffer-shift-") as td:
+            temp = Path(td)
+            source = temp / "BufferShift.mon"
+            output = temp / "BufferShift"
+            source.write_text(
+                "define cells :: [4 Int]\n"
+                "cells[0] <- 11\n"
+                "cells[1] <- 22\n"
+                "cells[2] <- 33\n\n"
+                "define shift :: Int -> IO ()\n"
+                "  i | <= 0 -> ()\n"
+                "  i ->\n"
+                "    cells <- [i--]\n"
+                "    shift (i - 1)\n\n"
+                "shift 2\n"
+                "show cells[2]\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            run = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-5000:])
+            self.assertEqual(run.stdout, "22\n")
+
+    def test_indented_arguments_and_guard_bodies_are_one_expression(self):
+        """IO clauses accept aligned multiline calls without extra wrappers."""
+        with tempfile.TemporaryDirectory(prefix="monadc-indented-io-") as td:
+            temp = Path(td)
+            source = temp / "IndentedIO.mon"
+            output = temp / "IndentedIO"
+            source.write_text(
+                "define add :: Int -> Int -> Int\n"
+                "  left right -> left + right\n\n"
+                "define answer :: IO Int\n"
+                "  add\n"
+                "    20\n"
+                "    22\n\n"
+                "define guarded-answer :: IO Int\n"
+                "  | True ->\n"
+                "    add\n"
+                "      40\n"
+                "      2\n"
+                "  _ -> 0\n\n"
+                "show answer\n"
+                "show guarded-answer\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)],
+                cwd=ROOT, env=env, text=True, encoding="utf-8",
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
+            run = subprocess.run(
+                [str(output)], cwd=ROOT, env=env, text=True,
+                encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False, timeout=10,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-5000:])
+            self.assertEqual(run.stdout, "42\n42\n")
+
     def test_donut_executable_renders_terminal_cells(self):
         source_text = (ROOT / "how_to/Donut.mon").read_text()
         self.assertNotIn("donut-preview", source_text)
@@ -344,7 +786,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             compiled = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/unicode_public_api.mon"),
+                [str(MONAD), str(ROOT / "tests/core/unicode_public_api.mon"),
                  "-o", str(output)],
                 cwd=ROOT, env=env, text=True, encoding="utf-8",
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
@@ -475,6 +917,27 @@ class HowToExampleTests(unittest.TestCase):
             )
             self._compile_and_expect_output(source, temp, "True\n")
 
+    def test_collection_clause_head_keeps_element_type(self):
+        """An equation-style cons pattern binds its head as the element type."""
+        with tempfile.TemporaryDirectory(prefix="monadc-coll-clause-head-") as td:
+            temp = Path(td)
+            source = temp / "CollectionClauseHead.mon"
+            source.write_text(
+                "module Main\n\n"
+                "data Formula\n"
+                "  = Atom String\n\n"
+                "define consume :: Formula -> [Formula] -> Int -> [Formula] -> Int\n"
+                "  [Atom _] _ fuel _ -> fuel\n\n"
+                "define guarded-consume :: Formula -> [Formula] -> Int -> [Formula] -> [Formula] -> Int\n"
+                "  _ _ _ _ branch | False -> 0\n"
+                "  formula rest fuel settled _ -> consume formula rest fuel settled\n\n"
+                "define consume-first :: [Formula] -> Int -> [Formula] -> Int\n"
+                "  [] _ _ -> 0\n"
+                "  [formula|rest] fuel settled -> guarded-consume formula rest fuel settled []\n\n"
+                "show (consume-first [(Atom \"P\")] 42 [])\n"
+            )
+            self._compile_and_expect_output(source, temp, "42\n")
+
     def test_exported_function_may_pattern_match_private_result_adt(self):
         """An exported API body must retain constructor metadata when imported."""
         with tempfile.TemporaryDirectory(prefix="monadc-exported-result-adt-") as td:
@@ -511,7 +974,7 @@ class HowToExampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-public-modal-search-") as td:
             temp = Path(td)
             source = temp / "PublicModalSearch.mon"
-            shutil.copy2(ROOT / "tests/public_modal_search.mon", source)
+            shutil.copy2(ROOT / "tests/logic/public_modal_search.mon", source)
             self._compile_and_expect_output(source, temp, "True\nTrue\nTrue\n")
 
     def _compile_and_expect_output(self, source, temp, expected):
@@ -938,7 +1401,7 @@ class HowToExampleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-imported-type-abi-") as td:
             temp = Path(td)
             source = temp / "imported_type_abi.mon"
-            shutil.copy2(ROOT / "tests/imported_type_abi.mon", source)
+            shutil.copy2(ROOT / "tests/modules/imported_type_abi.mon", source)
             fixture_dir = temp / "Test"
             fixture_dir.mkdir()
             shutil.copy2(
@@ -993,7 +1456,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/reader_syntax_scope.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/reader_syntax_scope.mon"),
                  "-o", str(output)],
                 cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
@@ -1022,7 +1485,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             compile_result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/syntax_reader_values.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/syntax_reader_values.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )
@@ -1047,7 +1510,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             env["MONAD_READER_DEBUG"] = "1"
             compile_result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/reader_syntax_precedence.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/reader_syntax_precedence.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )
@@ -1075,7 +1538,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/reader_syntax_conflict.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/reader_syntax_conflict.mon"),
                  "-o", str(temp / "conflict")], cwd=ROOT, env=env,
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 check=False,
@@ -1094,7 +1557,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/reader_syntax_invalid_rule.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/reader_syntax_invalid_rule.mon"),
                  "-o", str(temp / "invalid")], cwd=ROOT, env=env,
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 check=False,
@@ -1113,7 +1576,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/reader_syntax_circumfix.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/reader_syntax_circumfix.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )
@@ -1136,7 +1599,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
                 [str(MONAD),
-                 str(ROOT / "tests/reader_syntax_underscore_not_circumfix.mon"),
+                 str(ROOT / "tests/reader/syntax/reader_syntax_underscore_not_circumfix.mon"),
                  "-o", str(temp / "invalid-circumfix")],
                 cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False,
@@ -1155,7 +1618,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
                 [str(MONAD),
-                 str(ROOT / "tests/typeclass_nullary_result_specialization.mon"),
+                 str(ROOT / "tests/typeclass/typeclass_nullary_result_specialization.mon"),
                  "-o", str(output)],
                 cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False,
@@ -1180,7 +1643,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
                 [str(MONAD),
-                 str(ROOT / "tests/nominal_shadows_builtin_type_constructor.mon"),
+                 str(ROOT / "tests/type-system/nominal_shadows_builtin_type_constructor.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )
@@ -1204,7 +1667,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
                 [str(MONAD),
-                 str(ROOT / "tests/polymorphic_recursive_filter.mon"),
+                 str(ROOT / "tests/type-system/polymorphic_recursive_filter.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )
@@ -1220,7 +1683,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/set_core_integration.mon"),
+                [str(MONAD), str(ROOT / "tests/collections/set_core_integration.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )
@@ -1238,7 +1701,7 @@ class HowToExampleTests(unittest.TestCase):
             temp = Path(td)
             source = temp / "ReaderCRLF.mon"
             output = temp / "reader-crlf"
-            fixture = (ROOT / "tests/reader_syntax_precedence.mon").read_bytes()
+            fixture = (ROOT / "tests/reader/syntax/reader_syntax_precedence.mon").read_bytes()
             source.write_bytes(fixture.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
             env = os.environ.copy()
             env["HOME"] = str(temp / "home")
@@ -1264,7 +1727,7 @@ class HowToExampleTests(unittest.TestCase):
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             compile_result = subprocess.run(
-                [str(MONAD), str(ROOT / "tests/reader_syntax_dynamic_capacity.mon"),
+                [str(MONAD), str(ROOT / "tests/reader/syntax/reader_syntax_dynamic_capacity.mon"),
                  "-o", str(output)], cwd=ROOT, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
             )

@@ -1739,7 +1739,7 @@ QttAnfEvaluation qtt_anf_evaluate(const QttAnfProgram *program) {
             break;
         }
         if (term->kind == QTT_ANF_BRANCH) {
-            QttAnfRuntimeValue condition;
+            QttAnfRuntimeValue condition = {0};
             runtime_lookup(bindings, binding_count, term->value, &condition);
             if (condition.kind != QTT_ANF_VALUE_BOOL) {
                 out.error = QTT_ANF_EVAL_NON_BOOLEAN_CONDITION;
@@ -1810,6 +1810,10 @@ typedef struct {
     AnfLowerLoan *loans;
     const QttDemandCertificate *demand;
     const QttSignatureEnv *signatures;
+    /* The verified function's own contract when lowering one function body;
+       the authority of last resort for join types the legacy fused judgment
+       left unannotated. */
+    const QttFunctionSignature *function_signature;
     uint64_t module_id;
     uint64_t next_synthetic_binder;
     QttAnfLoanId next_loan_id;
@@ -1821,6 +1825,20 @@ typedef struct {
     size_t control_path_count;
     size_t control_path_capacity;
 } AnfLowering;
+
+static size_t lower_occurrences(AnfLowering *lowering,
+                                const QttDemandCertificate *demand,
+                                const QttCoreNode *subtree,
+                                QttCoreVar var) {
+    size_t occurrences = 0;
+    QttDemandError error = QTT_DEMAND_OK;
+    if (!qtt_demand_occurrences_checked(
+            demand, subtree, var, &occurrences, &error))
+        lowering->error = error == QTT_DEMAND_OUT_OF_MEMORY
+            ? QTT_ANF_LOWER_OUT_OF_MEMORY
+            : QTT_ANF_LOWER_INVALID_DEMAND;
+    return occurrences;
+}
 
 static AnfLowerLoan *lower_find_loan(
     AnfLowering *lowering, QttCoreVar binding) {
@@ -1854,7 +1872,7 @@ static bool lower_declare_mutable_place(
         lowering->program->mutable_places,
         count * sizeof(*grown));
     if (!grown) {
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return false;
     }
     lowering->program->mutable_places = grown;
@@ -1950,7 +1968,7 @@ static size_t lower_add_block(AnfLowering *lowering) {
     QttAnfBlock *blocks = realloc(
         lowering->program->blocks, (index + 1) * sizeof(*blocks));
     if (!blocks) {
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return 0;
     }
     lowering->program->blocks = blocks;
@@ -1987,7 +2005,7 @@ static bool lower_emit(AnfLowering *lowering, QttAnfInstruction instruction) {
                 lowering->control_path_count *
                 sizeof(*instruction.control_path));
             if (!instruction.control_path) {
-                lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+                do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
                 return false;
             }
             memcpy(
@@ -2004,7 +2022,7 @@ static bool lower_emit(AnfLowering *lowering, QttAnfInstruction instruction) {
         (block->instruction_count + 1) * sizeof(*instructions));
     if (!instructions) {
         free(instruction.control_path);
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return false;
     }
     block->instructions = instructions;
@@ -2022,7 +2040,7 @@ static bool lower_control_push(
             lowering->control_path,
             next * sizeof(*grown));
         if (!grown) {
-            lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+            do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
             return false;
         }
         lowering->control_path = grown;
@@ -2054,6 +2072,7 @@ static QttAnfValue lower_direct_call(AnfLowering *lowering,
     QttFunctionSignature *signature =
         qtt_signature_derive(callee, &signature_error);
     if (!signature) {
+        if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] oom map at anf.c:2058\n");
         lowering->error = signature_error == QTT_SIGNATURE_OUT_OF_MEMORY
             ? QTT_ANF_LOWER_OUT_OF_MEMORY
             : QTT_ANF_LOWER_UNSUPPORTED_CORE;
@@ -2085,7 +2104,7 @@ static QttAnfValue lower_direct_call(AnfLowering *lowering,
     if (!arguments || !values || !bindings) {
         free(arguments); free(values); free(bindings);
         qtt_signature_free(signature);
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return 0;
     }
 
@@ -2121,8 +2140,9 @@ static QttAnfValue lower_direct_call(AnfLowering *lowering,
             .var = parameter->var,
             .value = values[i],
             .type = lower_core_type(core->apply.arguments[i]),
-            .remaining = qtt_demand_occurrences(
-                signature->demand, callee->lambda.body, parameter->var),
+            .remaining = lower_occurrences(
+                lowering, signature->demand, callee->lambda.body,
+                parameter->var),
             .representation = parameter->representation,
             .owns_resource = consumed &&
                 parameter->representation == QTT_REP_OWNED_HEAP,
@@ -2142,6 +2162,7 @@ static QttAnfValue lower_direct_call(AnfLowering *lowering,
         result = lower_node(lowering, callee->lambda.body, result_escapes);
         lowering->bindings = outer;
     } else if (lowering->error == QTT_ANF_LOWER_OK) {
+        if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] oom map at anf.c:2146\n");
         lowering->error = validation == QTT_CALL_OUT_OF_MEMORY
             ? QTT_ANF_LOWER_OUT_OF_MEMORY
             : QTT_ANF_LOWER_UNSUPPORTED_CORE;
@@ -2159,6 +2180,16 @@ static QttCoreVar lower_fresh_resource(AnfLowering *lowering) {
         .module_id = lowering->module_id,
         .binder_id = lowering->next_synthetic_binder++,
     };
+}
+
+static const QttAnfInstruction *block_value_producer(
+    const QttAnfProgram *program, size_t block_index, QttAnfValue value) {
+    if (!program || block_index >= program->block_count) return NULL;
+    const QttAnfBlock *block = &program->blocks[block_index];
+    for (size_t i = 0; i < block->instruction_count; i++)
+        if (block->instructions[i].result == value)
+            return &block->instructions[i];
+    return NULL;
 }
 
 static const QttAnfInstruction *lower_value_producer(
@@ -2183,9 +2214,29 @@ static QttAnfValue lower_named_call(AnfLowering *lowering,
         !qtt_signature_env_resolve(
             lowering->signatures, lowering->module_id,
             core->apply.callee->global.name, &callable, &signature)) {
-        lowering->error = QTT_ANF_LOWER_UNSUPPORTED_CORE;
-        return 0;
+        /* Source and verified-import contracts resolve by name.  A strict
+         * scalar primitive instead resolves by name plus the checked
+         * argument shapes, against the canonical contracts interned when the
+         * containing module declared its definitions.  Numeric literals
+         * follow their concrete sibling type.  Unknown names and non-scalar
+         * shapes stay unsupported here. */
+        if (!lowering->signatures ||
+            !core->apply.callee->global.name ||
+            !core->apply.argument_count ||
+            core->apply.argument_count > 64 ||
+            !qtt_signature_env_resolve_scalar_primitive(
+                lowering->signatures, lowering->module_id,
+                core->apply.callee->global.name,
+                (const QttCoreNode *const *)core->apply.arguments,
+                core->apply.argument_count,
+                &callable, &signature))
+            goto unsupported;
     }
+    goto resolved;
+unsupported:
+    lowering->error = QTT_ANF_LOWER_UNSUPPORTED_CORE;
+    return 0;
+resolved:;
     size_t count = core->apply.argument_count;
     if (count != signature->parameter_count) {
         lowering->error = QTT_ANF_LOWER_UNSUPPORTED_CORE;
@@ -2206,7 +2257,7 @@ static QttAnfValue lower_named_call(AnfLowering *lowering,
         free(arguments);
         free(drop_after_call);
         free(end_after_call);
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return 0;
     }
     for (size_t i = 0; i < count; i++) {
@@ -2322,11 +2373,13 @@ static QttAnfValue lower_named_call(AnfLowering *lowering,
         free(operands);
         free(drop_after_call);
         free(end_after_call);
-        if (lowering->error == QTT_ANF_LOWER_OK)
-            lowering->error =
+        if (lowering->error == QTT_ANF_LOWER_OK) {
+            if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] oom map at anf.c:2328\n");
+        lowering->error =
                 validation == QTT_CALL_OUT_OF_MEMORY
                     ? QTT_ANF_LOWER_OUT_OF_MEMORY
                     : QTT_ANF_LOWER_UNSUPPORTED_CORE;
+        }
         return 0;
     }
     free(arguments);
@@ -2679,8 +2732,8 @@ static QttAnfValue lower_node(AnfLowering *lowering,
         if (known_callable) {
             AnfLowerBinding binding = {
                 .var = core->let.binding,
-                .remaining = qtt_demand_occurrences(
-                    lowering->demand, core->let.body,
+                .remaining = lower_occurrences(
+                    lowering, lowering->demand, core->let.body,
                     core->let.binding),
                 .representation = QTT_REP_INLINE,
                 .callable = known_callable,
@@ -2722,7 +2775,8 @@ static QttAnfValue lower_node(AnfLowering *lowering,
             QttFunctionSignature *result_signature =
                 qtt_signature_derive(result_callable, &result_error);
             if (!result_signature) {
-                lowering->error = result_error == QTT_SIGNATURE_OUT_OF_MEMORY
+                if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] oom map at anf.c:2726\n");
+        lowering->error = result_error == QTT_SIGNATURE_OUT_OF_MEMORY
                     ? QTT_ANF_LOWER_OUT_OF_MEMORY
                     : QTT_ANF_LOWER_UNSUPPORTED_CORE;
                 return 0;
@@ -2758,8 +2812,9 @@ static QttAnfValue lower_node(AnfLowering *lowering,
             .type = produced_type != QTT_ANF_TYPE_UNKNOWN
                 ? produced_type
                 : lower_core_type(core->let.value),
-            .remaining = qtt_demand_occurrences(
-                lowering->demand, core->let.body, core->let.binding),
+            .remaining = lower_occurrences(
+                lowering, lowering->demand, core->let.body,
+                core->let.binding),
             .representation = representation,
             .owns_resource = representation == QTT_REP_OWNED_HEAP,
             .parent = lowering->bindings,
@@ -2771,9 +2826,10 @@ static QttAnfValue lower_node(AnfLowering *lowering,
         if (!result) return 0;
         if (representation == QTT_REP_OWNED_HEAP &&
             binding.remaining == 0 &&
-            qtt_demand_occurrences(
-                lowering->demand, core->let.body,
+            lower_occurrences(
+                lowering, lowering->demand, core->let.body,
                 core->let.binding) == 0 &&
+            lowering->error == QTT_ANF_LOWER_OK &&
             !lower_emit(lowering, qtt_anf_drop(core->let.binding)))
             return 0;
         return result;
@@ -2812,16 +2868,22 @@ static QttAnfValue lower_node(AnfLowering *lowering,
         !state.entry_values || !state.then_values ||
         !state.else_values) {
         lower_branch_state_free(&state);
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return 0;
     }
     size_t binding_index = 0;
     for (AnfLowerBinding *binding = lowering->bindings;
          binding; binding = binding->parent, binding_index++) {
-        size_t then_uses = qtt_demand_occurrences(
-            lowering->demand, core->conditional.then_branch, binding->var);
-        size_t else_uses = qtt_demand_occurrences(
-            lowering->demand, core->conditional.else_branch, binding->var);
+        size_t then_uses = lower_occurrences(
+            lowering, lowering->demand,
+            core->conditional.then_branch, binding->var);
+        size_t else_uses = lower_occurrences(
+            lowering, lowering->demand,
+            core->conditional.else_branch, binding->var);
+        if (lowering->error != QTT_ANF_LOWER_OK) {
+            lower_branch_state_free(&state);
+            return 0;
+        }
         if (then_uses + else_uses > binding->remaining) {
             lowering->error = QTT_ANF_LOWER_UNSUPPORTED_CORE;
             lower_branch_state_free(&state);
@@ -2868,7 +2930,7 @@ static QttAnfValue lower_node(AnfLowering *lowering,
         free(then_entry_arguments);
         free(else_entry_arguments);
         lower_branch_state_free(&state);
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return 0;
     }
     for (size_t i = 0; i < binding_count; i++) {
@@ -2970,13 +3032,43 @@ static QttAnfValue lower_node(AnfLowering *lowering,
         free(then_arguments);
         free(else_arguments);
         lower_branch_state_free(&state);
-        lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY;
+        do { lowering->error = QTT_ANF_LOWER_OUT_OF_MEMORY; if (getenv("MONAD_QTT_DEBUG")) fprintf(stderr, "[qtt-debug] anf oom site %s:%d\n", __func__, __LINE__); } while (0);
         return 0;
     }
     parameters[0] = result;
     parameter_types[0] = lower_core_type(core);
     then_arguments[0] = then_value;
     else_arguments[0] = else_value;
+    if (parameter_types[0] == QTT_ANF_TYPE_UNKNOWN) {
+        /* The legacy fused judgment can leave a conditional node without a
+         * checked annotation, so the join type falls back to what the
+         * lowering itself proved: agreeing checked node types first, then
+         * the producing instructions of the two branch values.  The join
+         * parameter must accept exactly the values that flow into it. */
+        QttAnfType then_type =
+            lower_core_type(core->conditional.then_branch);
+        QttAnfType else_type =
+            lower_core_type(core->conditional.else_branch);
+        if (then_type == QTT_ANF_TYPE_UNKNOWN ||
+            else_type == QTT_ANF_TYPE_UNKNOWN) {
+            const QttAnfInstruction *then_producer = block_value_producer(
+                lowering->program, then_exit_block, then_value);
+            const QttAnfInstruction *else_producer = block_value_producer(
+                lowering->program, else_exit_block, else_value);
+            QttAnfType then_value_type =
+                then_producer ? then_producer->result_type
+                              : QTT_ANF_TYPE_UNKNOWN;
+            QttAnfType else_value_type =
+                else_producer ? else_producer->result_type
+                              : QTT_ANF_TYPE_UNKNOWN;
+            if (then_value_type != QTT_ANF_TYPE_UNKNOWN &&
+                then_value_type == else_value_type)
+                parameter_types[0] = then_value_type;
+        }
+        if (parameter_types[0] == QTT_ANF_TYPE_UNKNOWN &&
+            then_type != QTT_ANF_TYPE_UNKNOWN && then_type == else_type)
+            parameter_types[0] = then_type;
+    }
     if (parameter_types[0] == QTT_ANF_TYPE_UNKNOWN) {
         free(parameters);
         free(parameter_types);
@@ -3097,15 +3189,22 @@ QttAnfProgram *qtt_anf_lower_function_in_env(
     const QttSignatureEnv *signatures,
     uint64_t module_id,
     QttAnfLowerError *error) {
-    if (!lambda || lambda->kind != QTT_CORE_LAMBDA ||
-        (signatures && signature &&
-             signature->effects_environment_solved
+    if (!lambda || lambda->kind != QTT_CORE_LAMBDA) {
+        if (error) *error = QTT_ANF_LOWER_INVALID_DEMAND;
+        return NULL;
+    }
+    QttSignatureValidation signature_validation =
+        signatures && signature && signature->effects_environment_solved
             ? qtt_signature_validate_in_effect_env(
                   signature, lambda, module_id,
                   anf_effect_lookup, (void *)signatures)
-            : qtt_signature_validate(signature, lambda)) !=
-                QTT_SIGNATURE_VALID) {
-        if (error) *error = QTT_ANF_LOWER_INVALID_DEMAND;
+            : qtt_signature_validate(signature, lambda);
+    if (signature_validation != QTT_SIGNATURE_VALID) {
+        if (error)
+            *error = signature_validation ==
+                    QTT_SIGNATURE_VALIDATION_OUT_OF_MEMORY
+                ? QTT_ANF_LOWER_OUT_OF_MEMORY
+                : QTT_ANF_LOWER_INVALID_DEMAND;
         return NULL;
     }
     QttAnfProgram *program = calloc(1, sizeof(*program));
@@ -3119,12 +3218,18 @@ QttAnfProgram *qtt_anf_lower_function_in_env(
         .error = QTT_ANF_LOWER_OK,
         .demand = signature->demand,
         .signatures = signatures,
+        .function_signature = signature,
         .module_id = module_id,
         .next_synthetic_binder = UINT64_C(0x8000000000000000),
         .next_loan_id = 1,
     };
     program->signatures = signatures;
     lower_add_block(&lowering);
+    if (lowering.error != QTT_ANF_LOWER_OK) {
+        qtt_anf_program_free(program);
+        if (error) *error = lowering.error;
+        return NULL;
+    }
     size_t active_count = 0;
     for (size_t i = 0; i < signature->parameter_count; i++)
         if (signature->parameters[i].mode != QTT_OWNERSHIP_ERASED)
@@ -3188,8 +3293,9 @@ QttAnfProgram *qtt_anf_lower_function_in_env(
              * structural lowering visits and emits both branch bodies.
              * Its cursor therefore tracks checked syntactic occurrences.
              */
-            .remaining = qtt_demand_occurrences(
-                signature->demand, lambda->lambda.body, parameter->var),
+            .remaining = lower_occurrences(
+                &lowering, signature->demand,
+                lambda->lambda.body, parameter->var),
             .representation = parameter->representation,
             .owns_resource =
                 parameter->representation == QTT_REP_OWNED_HEAP &&
@@ -3209,6 +3315,9 @@ QttAnfProgram *qtt_anf_lower_function_in_env(
     free(lowering.control_path);
     free(bindings);
     if (lowering.error != QTT_ANF_LOWER_OK) {
+        if (getenv("MONAD_QTT_DEBUG"))
+            fprintf(stderr, "[qtt-debug] fn lower error=%d (via %s:%d)\n",
+                    (int)lowering.error, __func__, __LINE__);
         qtt_anf_program_free(program);
         program = NULL;
     }

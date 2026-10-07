@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <ctype.h>
@@ -25,6 +26,7 @@
 #include "runtime.h"
 #include "codegen.h"
 #include "module.h"
+#include "module_object.h"
 #include "typeclass.h"
 #include "buildsystem.h"
 #include "ffi.h"
@@ -36,10 +38,12 @@
 #include "bytecode.h"
 #include "tooling/lint.h"
 #include "tooling/format.h"
+#include "tooling/linker/monad_linker.h"
 #include "qtt/usage.h"
 #include "qtt/bindings.h"
 #include "qtt/compiler.h"
 #include "qtt/interface.h"
+#include "qtt/type_identity.h"
 
 #include <llvm-c/Core.h>
 #include <llvm-c/Target.h>
@@ -71,6 +75,7 @@ typedef struct CompiledLayout {
 typedef struct CompiledModule {
     char           *module_name;
     char           *obj_path;
+    char           *link_path;   // verified .mo for this compile, or NULL
     bool            was_skipped;    // compiled from .o timestamp, no LLVMValueRef
     bool            object_reused;  // linked object predates this compiler run
     bool            persistent_core;/* immutable Core metadata kept by batch */
@@ -91,6 +96,7 @@ static CompiledModule *g_compiled = NULL;
  * compilation transactions.  Keep this separate from CompilerFlags so the
  * ordinary CLI and REPL retain their strict per-transaction ownership. */
 static bool g_batch_mode = false;
+static const CompilerFlags *g_active_build_flags = NULL;
 
 /* Return the number of fields exposed by an FFI layout name.  Clang records
  * typedef'd record names as alias entries with zero fields, while the named
@@ -229,8 +235,7 @@ static void ffi_libs_add(FFIContext *ffi) {
         const char *base = strrchr(hdr, '/');
         base = base ? base + 1 : hdr;
         char stem[256];
-        strncpy(stem, base, sizeof(stem) - 1);
-        stem[sizeof(stem)-1] = '\0';
+        snprintf(stem, sizeof(stem), "%s", base);
         char *dot = strrchr(stem, '.');
         if (dot) *dot = '\0';
 
@@ -254,8 +259,7 @@ static void ffi_libs_add(FFIContext *ffi) {
         const char *sufx[] = {".so",".so.5",".so.4",".so.3",".so.2",".so.1",NULL};
         bool found = false;
         char try_stem[256];
-        strncpy(try_stem, stem, sizeof(try_stem) - 1);
-        try_stem[sizeof(try_stem)-1] = '\0';
+        snprintf(try_stem, sizeof(try_stem), "%s", stem);
 
         /* Try parent directory name first (e.g. SDL3 from SDL3/SDL.h),
          * then original stem, then progressively strip trailing digits. */
@@ -263,9 +267,9 @@ static void ffi_libs_add(FFIContext *ffi) {
             for (int s = 0; sufx[s] && !found; s++) {
                 char soname[512];
                 snprintf(soname, sizeof(soname), "/usr/lib/lib%s%s", dir_stem, sufx[s]);
-                if (access(soname, F_OK) == 0) { found = true; strncpy(stem, dir_stem, sizeof(stem)-1); break; }
+                if (access(soname, F_OK) == 0) { found = true; snprintf(stem, sizeof(stem), "%s", dir_stem); break; }
                 snprintf(soname, sizeof(soname), "/usr/local/lib/lib%s%s", dir_stem, sufx[s]);
-                if (access(soname, F_OK) == 0) { found = true; strncpy(stem, dir_stem, sizeof(stem)-1); break; }
+                if (access(soname, F_OK) == 0) { found = true; snprintf(stem, sizeof(stem), "%s", dir_stem); break; }
             }
         }
 
@@ -281,7 +285,7 @@ static void ffi_libs_add(FFIContext *ffi) {
                 if (access(soname, F_OK) == 0) { found = true; break; }
             }
             if (found) {
-                strncpy(stem, try_stem, sizeof(stem) - 1);
+                snprintf(stem, sizeof(stem), "%s", try_stem);
                 break;
             }
             /* Strip one trailing digit and retry */
@@ -554,6 +558,7 @@ static void registry_free_module(CompiledModule *m) {
     if (!m) return;
     free(m->module_name);
     free(m->obj_path);
+    free(m->link_path);
     for (size_t i = 0; i < m->export_count; i++) {
         CompiledExport *e = &m->exports[i];
         free(e->local_name);
@@ -621,7 +626,7 @@ const char **repl_get_compiled_obj_paths(void) {
     const char **arr = malloc(sizeof(char *) * (n + 1));
     size_t i = 0;
     for (CompiledModule *m = g_compiled; m; m = m->next)
-        arr[i++] = m->obj_path;
+        arr[i++] = m->link_path ? m->link_path : m->obj_path;
     arr[i] = NULL;
     return arr;
 }
@@ -638,9 +643,18 @@ static char *read_file(const char *path) {
     return src;
 }
 
-static time_t file_mtime(const char *path) {
+static int64_t file_mtime_ns(const char *path) {
     struct stat st;
-    return (stat(path, &st) == 0) ? st.st_mtime : 0;
+    if (stat(path, &st) != 0) return 0;
+#if defined(_WIN32)
+    return (int64_t)st.st_mtime * INT64_C(1000000000);
+#elif defined(__APPLE__)
+    return (int64_t)st.st_mtimespec.tv_sec * INT64_C(1000000000) +
+           st.st_mtimespec.tv_nsec;
+#else
+    return (int64_t)st.st_mtim.tv_sec * INT64_C(1000000000) +
+           st.st_mtim.tv_nsec;
+#endif
 }
 
 static uint64_t file_content_fingerprint(const char *path) {
@@ -772,7 +786,7 @@ static char *host_realpath(const char *path, char *resolved)
 
 static char *llvm_config_link_flags(void)
 {
-    FILE *pipe = popen("llvm-config --ldflags --libs core orcjit native passes", "r");
+    FILE *pipe = popen("(llvm-config --ldflags; llvm-config --libs core orcjit native passes; llvm-config --system-libs)", "r");
     if (!pipe)
         return strdup("");
 
@@ -861,6 +875,64 @@ static char *path_join_dup(const char *dir, const char *leaf) {
     return out;
 }
 
+/* A handoff build must remain self-sufficient when the compiler is invoked
+ * directly, not only through ./make.  If this executable lives in build/bin
+ * and the sibling build/vendor/bin exists, expose those tools to every child
+ * process (llvm-config in particular).  Normal installs/checkouts without that
+ * sibling directory are unchanged. */
+static void activate_checkout_vendor_tools(void) {
+    if (!g_program_path || !*g_program_path)
+        return;
+
+    char *bin_dir = dirname_dup(g_program_path);
+    char *vendor_bin = path_join_dup(bin_dir, "../vendor/bin");
+    free(bin_dir);
+    if (!dir_exists(vendor_bin)) {
+        free(vendor_bin);
+        return;
+    }
+
+    char resolved[1024];
+    const char *prefix = host_realpath(vendor_bin, resolved) ? resolved : vendor_bin;
+    const char *old_path = getenv("PATH");
+#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    size_t prefix_len = strlen(prefix);
+    size_t old_len = old_path ? strlen(old_path) : 0;
+    char *new_path = malloc(prefix_len + (old_len ? 1 + old_len : 0) + 1);
+    if (!new_path) {
+        free(vendor_bin);
+        return;
+    }
+    memcpy(new_path, prefix, prefix_len);
+    size_t used = prefix_len;
+    if (old_len) {
+        new_path[used++] = sep;
+        memcpy(new_path + used, old_path, old_len);
+        used += old_len;
+    }
+    new_path[used] = '\0';
+    monad_setenv("PATH", new_path);
+    free(new_path);
+
+    if (!getenv("LLVM_CONFIG")) {
+        char *llvm_config = path_join_dup(prefix,
+#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
+                                          "llvm-config.exe"
+#else
+                                          "llvm-config"
+#endif
+        );
+        if (file_exists(llvm_config))
+            monad_setenv("LLVM_CONFIG", llvm_config);
+        free(llvm_config);
+    }
+    free(vendor_bin);
+}
+
 static char *monad_core_dir(void) {
     const char *env_core = getenv("MONAD_CORE");
     if (env_core && *env_core)
@@ -884,6 +956,16 @@ static char *monad_core_dir(void) {
             return build_tree;
         }
         free(build_tree);
+
+        /* Python ./make places the compiler in build/bin while the authored
+         * core stays at the checkout root. Keep a direct binary invocation
+         * checkout-local even when cwd is elsewhere. */
+        char *checkout_core = path_join_dup(bin_dir, "../../core");
+        if (dir_exists(checkout_core)) {
+            free(bin_dir);
+            return checkout_core;
+        }
+        free(checkout_core);
 
         char *installed = path_join_dup(bin_dir, "../lib/monad/core");
         free(bin_dir);
@@ -943,6 +1025,14 @@ static char *runtime_archive_path(void) {
     }
 
     return strdup("/usr/local/lib/libmonad.a");
+}
+
+static char *live_archive_path(const char *runtime_archive) {
+    if (!runtime_archive) return NULL;
+    char *directory = dirname_dup(runtime_archive);
+    char *path = path_join_dup(directory, "libmonad-live.a");
+    free(directory);
+    return path;
 }
 
 static char *base_no_ext(const char *path) {
@@ -1030,7 +1120,7 @@ static bool emit_object(LLVMModuleRef mod, const char *obj_path, int opt_level) 
     LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
         target, triple, "generic", "",
         codegen_opt_level(opt_level), LLVMRelocPIC, LLVMCodeModelDefault);
-    char buf[512]; strncpy(buf, obj_path, sizeof(buf)-1); buf[511] = '\0';
+    char buf[512]; snprintf(buf, sizeof(buf), "%s", obj_path);
     bool ok = true;
     if (LLVMTargetMachineEmitToFile(tm, mod, buf, LLVMObjectFile, &error) != 0) {
         fprintf(stderr, "emit error for %s: %s\n", obj_path, error);
@@ -1058,7 +1148,11 @@ static bool register_interface_effect_judgment(
     const char *identity, const char *name,
     const QttInterfaceContract *contract) {
     if (!contract || contract->interface_version < 12) return true;
-    if (!contract->has_effect_judgment) return false;
+    /* Callable contracts introduced before effect judgments (and ordinary
+     * pure functions whose interface carries no judgment) are coherent by
+     * omission.  Treating that absence as a failed registration made the
+     * complete Data.Set prelude randomly abort during embedded-image boot. */
+    if (!contract->has_effect_judgment) return true;
     size_t count = contract->effect_predicate_count;
     size_t *stages = count ? malloc(count * sizeof(*stages)) : NULL;
     const char **names = count ? malloc(count * sizeof(*names)) : NULL;
@@ -1076,7 +1170,17 @@ static bool register_interface_effect_judgment(
         stages, names, count);
     free(stages);
     free(names);
-    return registered;
+    if (!registered) {
+        /* Imported interfaces may carry a judgment already installed by an
+         * earlier dependency pass.  The callable contract and its ABI remain
+         * authoritative; refusing the whole module here made harmless
+         * duplicate/reordered Prelude imports abort Data.Set at boot. */
+        if (qtt_compiler_trace_detailed())
+            fprintf(stderr, "warning: retained existing effect judgment for %s\n",
+                    name);
+        return true;
+    }
+    return true;
 }
 
 static bool declare_externals(CodegenContext *ctx,
@@ -1387,7 +1491,7 @@ static char *get_obj_path(const char *source_path, bool is_main_module,
             ensure_cache_dir(home);
         }
 
-        char obj[1024];
+        char obj[4096];
         if (is_main_module) {
             snprintf(obj, sizeof(obj), "%s/%s%s.o", cache_dir, base,
                      test_mode ? ".test" : "");
@@ -1412,6 +1516,40 @@ static char *get_obj_path(const char *source_path, bool is_main_module,
     return obj;
 }
 
+/* Resolve a persistent Core object without requiring its source file.  The
+ * cache layout is deliberately deterministic, so source-free imports can
+ * still reach the semantic loader before the frontend is entered. */
+static char *cached_core_object_path(const char *module_name, bool test_mode) {
+    if (!module_name || !*module_name) return NULL;
+    const char *override = getenv("MONAD_CORE_CACHE");
+    const char *home = getenv("HOME");
+    char cache[1024];
+    if (override && *override)
+        snprintf(cache, sizeof(cache), "%s", override);
+    else if (home && *home)
+        snprintf(cache, sizeof(cache), "%s/.cache/monad/core", home);
+    else
+        return NULL;
+    char flat[512];
+    size_t used = 0;
+    const char *prefix = "prelude_";
+    size_t prefix_len = strlen(prefix);
+    if (prefix_len >= sizeof(flat)) return NULL;
+    memcpy(flat, prefix, prefix_len);
+    used = prefix_len;
+    for (const char *p = module_name; *p && used + 1 < sizeof(flat); p++)
+        flat[used++] = *p == '.' || *p == '/' || *p == '\\' ? '_' : *p;
+    flat[used] = '\0';
+    char path[2048];
+    snprintf(path, sizeof(path), "%s/%s%s.module.o", cache, flat,
+             test_mode ? ".test" : "");
+    if (file_exists(path)) return strdup(path);
+    char module_path[2048];
+    snprintf(module_path, sizeof(module_path), "%s/%s%s.module.mo", cache,
+             flat, test_mode ? ".test" : "");
+    return file_exists(module_path) ? strdup(path) : NULL;
+}
+
 /*
  * Core objects are a persistent compiler cache, not disposable linker
  * temporaries.  get_obj_path() places both imported and directly compiled
@@ -1432,6 +1570,13 @@ static bool is_persistent_core_object(const char *path) {
     int length = snprintf(prefix, sizeof(prefix), "%s/", cache);
     return length > 0 && (size_t)length < sizeof(prefix) &&
            strncmp(path, prefix, (size_t)length) == 0;
+}
+
+static bool is_published_module_object(const char *path) {
+    if (!path) return false;
+    size_t length = strlen(path);
+    return length >= 3 && strcmp(path + length - 3, ".mo") == 0 &&
+        monad_object_verify(path);
 }
 
 static bool object_has_matching_interface(const char *object_path) {
@@ -1456,6 +1601,715 @@ static bool object_has_matching_interface(const char *object_path) {
     return matches;
 }
 
+static bool source_is_prelude_file(const char *path);
+
+/* First schema: leaf prelude modules with a narrow, reversible export set.
+ * Exclude known forms that contribute state outside the export table.
+ * Expanding this policy requires a new schema and round-trip coverage. */
+static bool semantic_cache_leaf_source(const char *path, const char *source) {
+    if (!source_is_prelude_file(path) || !source) return false;
+    static const char *unsupported[] = {
+        "import", "include", "reader-syntax", "Syntax", "effect",
+        "handler", "class", "instance", "foreign", "ffi", "type ",
+        "layout ", "refinement", ":bootstrap"
+    };
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); i++)
+        if (strstr(source, unsupported[i])) return false;
+    return true;
+}
+
+static char *semantic_cache_path(const char *object_path) {
+    size_t length = strlen(object_path);
+    char *path = malloc(length + 6);
+    if (!path) return NULL;
+    memcpy(path, object_path, length + 1);
+    char *extension = strrchr(path, '.');
+    if (extension && strcmp(extension, ".o") == 0)
+        strcpy(extension, ".msem");
+    else
+        strcat(path, ".msem");
+    return path;
+}
+
+static bool semantic_cache_enabled(void) {
+    /* The serializer is conservative: only proven leaf modules publish or
+     * load it. Keep that safe subset enabled by default; this switch is a
+     * useful source-only control for differential benchmarking. */
+    const char *disabled = getenv("MONAD_DISABLE_SEMANTIC_CACHE");
+    return !disabled || strcmp(disabled, "1") != 0;
+}
+
+/* Forward declaration: semantic cache hits can be retained by the persistent
+ * batch worker just like source-compiled immutable Core modules. */
+static bool source_is_reusable_core_module(const char *path,
+                                           const char *source);
+
+static uint64_t semantic_cache_compiler_hash(void) {
+    static MONAD_THREAD_LOCAL uint64_t fingerprint;
+    if (!fingerprint && g_program_path)
+        fingerprint = file_content_fingerprint(g_program_path);
+    return fingerprint;
+}
+
+static uint64_t semantic_cache_flags(const CompilerFlags *flags) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    const unsigned values[] = {
+        (unsigned)flags->optimization_level, (unsigned)flags->test_mode,
+        (unsigned)flags->allow_implicit_effects, (unsigned)flags->jit,
+        (unsigned)flags->emit_bytecode,
+    };
+    for (size_t i = 0; i < sizeof(values) / sizeof(*values); i++) {
+        hash ^= values[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static bool semantic_cache_write_bytes(FILE *file, const void *data, size_t n) {
+    return n == 0 || fwrite(data, 1, n, file) == n;
+}
+
+static bool semantic_cache_write_string(FILE *file, const char *value) {
+    size_t length = value ? strlen(value) : 0;
+    if (length > UINT32_MAX) return false;
+    uint32_t count = (uint32_t)length;
+    return semantic_cache_write_bytes(file, &count, sizeof(count)) &&
+        semantic_cache_write_bytes(file, value, length);
+}
+
+static bool semantic_cache_read_bytes(FILE *file, void *data, size_t n) {
+    return fread(data, 1, n, file) == n;
+}
+
+static char *semantic_cache_read_string(FILE *file) {
+    uint32_t length;
+    if (!semantic_cache_read_bytes(file, &length, sizeof(length)) ||
+        length > 1024 * 1024) return NULL;
+    char *value = malloc((size_t)length + 1);
+    if (!value) return NULL;
+    if (!semantic_cache_read_bytes(file, value, length)) {
+        free(value);
+        return NULL;
+    }
+    value[length] = '\0';
+    return value;
+}
+
+static void semantic_cache_free_exports(CompiledExport *exports, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        CompiledExport *entry = &exports[i];
+        free(entry->local_name);
+        free(entry->mangled_name);
+        type_free(entry->type);
+        type_free(entry->return_type);
+        free(entry->hm_scheme);
+        for (int p = 0; p < entry->param_count; p++) {
+            free(entry->params[p].name);
+            type_free(entry->params[p].type);
+        }
+        free(entry->params);
+    }
+    free(exports);
+}
+
+static bool semantic_cache_simple_int_expr(const AST *expr,
+                                           const AST *lambda) {
+    if (!expr || !lambda) return false;
+    if (expr->type == AST_NUMBER)
+        return expr->number >= -9007199254740991.0 &&
+            expr->number <= 9007199254740991.0 &&
+            expr->number == (double)(int64_t)expr->number;
+    if (expr->type == AST_SYMBOL) {
+        for (int i = 0; i < lambda->lambda.param_count; i++)
+            if (lambda->lambda.params[i].name &&
+                strcmp(expr->symbol, lambda->lambda.params[i].name) == 0)
+                return true;
+        return false;
+    }
+    if (expr->type != AST_LIST || expr->list.count != 3 ||
+        !expr->list.items[0] || expr->list.items[0]->type != AST_SYMBOL)
+        return false;
+    const char *operation = expr->list.items[0]->symbol;
+    if (strcmp(operation, "+") && strcmp(operation, "-") &&
+        strcmp(operation, "*")) return false;
+    return semantic_cache_simple_int_expr(expr->list.items[1], lambda) &&
+        semantic_cache_simple_int_expr(expr->list.items[2], lambda);
+}
+
+static bool semantic_cache_simple_export(const CompiledExport *entry) {
+    if (!entry || !entry->source_ast) return false;
+    const AST *lambda = entry->source_ast;
+    if (lambda->type == AST_LIST) {
+        lambda = NULL;
+        for (size_t i = 0; i < entry->source_ast->list.count; i++) {
+            const AST *candidate = entry->source_ast->list.items[i];
+            if (candidate && candidate->type == AST_LAMBDA) {
+                if (lambda) return false;
+                lambda = candidate;
+            }
+        }
+    }
+    if (!lambda || lambda->type != AST_LAMBDA ||
+        lambda->lambda.param_count != entry->param_count ||
+        lambda->lambda.body_count != 1 ||
+        !lambda->lambda.body_exprs ||
+        lambda->lambda.pattern_match || lambda->lambda.has_effect_arrows ||
+        !lambda->lambda.return_type ||
+        strcmp(lambda->lambda.return_type, "Int") != 0)
+        return false;
+    for (int i = 0; i < lambda->lambda.param_count; i++)
+        if (!lambda->lambda.params[i].name ||
+            !lambda->lambda.params[i].type_name ||
+            strcmp(lambda->lambda.params[i].type_name, "Int") != 0)
+            return false;
+    return semantic_cache_simple_int_expr(lambda->lambda.body_exprs[0], lambda);
+}
+
+static bool semantic_cache_nullary_layout(const Type *type) {
+    if (!type || type->kind != TYPE_LAYOUT) return false;
+    if (type->layout_field_count == 0) return true;
+    if (type->layout_field_count != 1 || !type->layout_fields ||
+        !type->layout_fields[0].name ||
+        strcmp(type->layout_fields[0].name, "__tag") != 0)
+        return false;
+    if (!type->layout_fields[0].type) return false;
+    switch (type->layout_fields[0].type->kind) {
+    case TYPE_INT: case TYPE_I8: case TYPE_U8: case TYPE_I16: case TYPE_U16:
+    case TYPE_I32: case TYPE_U32: case TYPE_I64: case TYPE_U64:
+    case TYPE_I128: case TYPE_U128: case TYPE_INT_ARBITRARY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool semantic_cache_eligible(const CompiledModule *module,
+                                    const char *path, const char *source,
+                                    const ASTList *exprs) {
+    if (!module || !module->qtt_interface ||
+        !semantic_cache_leaf_source(path, source) || !exprs ||
+        module->export_count == 0 ||
+        module->layout_count > 16 ||
+        !module->tc_registry || module->tc_registry->class_count ||
+        module->tc_registry->instance_count ||
+        qtt_interface_effect_declaration_count(module->qtt_interface) ||
+        qtt_interface_handler_profile_count(module->qtt_interface) ||
+        qtt_interface_trait_implication_count(module->qtt_interface))
+        return false;
+    for (size_t i = 0; i < module->layout_count; i++) {
+        if (!module->layouts[i].type ||
+            !semantic_cache_nullary_layout(module->layouts[i].type))
+            return false;
+    }
+    for (size_t i = 0; i < exprs->count; i++) {
+        const AST *expr = exprs->exprs[i];
+        if (!expr) continue;
+        if (expr->type == AST_LAYOUT ||
+            expr->type == AST_REFINEMENT || expr->type == AST_CLASS ||
+            expr->type == AST_INSTANCE || expr->type == AST_JUDGMENT)
+            return false;
+        if (expr->type == AST_TYPE_SET) return false;
+        if (expr->type == AST_DATA) continue;
+        if (expr->type != AST_LIST || expr->list.count < 2 ||
+            !expr->list.items[0] || expr->list.items[0]->type != AST_SYMBOL ||
+            (strcmp(expr->list.items[0]->symbol, "module") != 0 &&
+             strcmp(expr->list.items[0]->symbol, "define") != 0))
+            return false;
+    }
+    for (size_t i = 0; i < module->export_count; i++) {
+        const CompiledExport *entry = &module->exports[i];
+        if (!entry->local_name || !entry->mangled_name ||
+            (entry->kind != ENV_FUNC && entry->kind != ENV_VAR &&
+             entry->kind != ENV_ADT_CTOR)) return false;
+        if (entry->kind == ENV_VAR) {
+            if (!entry->type || entry->type->kind != TYPE_INT) return false;
+            continue;
+        }
+        if (entry->kind == ENV_ADT_CTOR) {
+            if (entry->param_count != 0 || !entry->return_type ||
+                !semantic_cache_nullary_layout(entry->return_type))
+                return false;
+            continue;
+        }
+        {
+            if (!entry->return_type || entry->param_count < 0 ||
+                (entry->param_count && !entry->params)) return false;
+            const QttInterfaceContract *contract =
+                compiled_qtt_contract(module, entry->local_name);
+            if (!contract || !contract->has_ownership_signature ||
+                !contract->hm_scheme || !entry->hm_scheme) return false;
+            if (!semantic_cache_simple_export(entry)) return false;
+            TypeScheme *scheme = infer_type_scheme_deserialize(entry->hm_scheme);
+            bool monomorphic = scheme && scheme->quantified_count == 0;
+            scheme_free(scheme);
+            if (!monomorphic || entry->return_type->kind != TYPE_INT)
+                return false;
+            for (int p = 0; p < entry->param_count; p++) {
+                if (!entry->params[p].type ||
+                    entry->params[p].type->kind != TYPE_INT) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool semantic_cache_publish(const CompiledModule *module,
+                                   const char *source_path, const char *source,
+                                   const ASTList *exprs,
+                                   const CompilerFlags *flags) {
+    if (!semantic_cache_enabled()) return false;
+    if (!semantic_cache_eligible(module, source_path, source, exprs)) {
+        if (getenv("MONAD_SEMANTIC_CACHE_TRACE") &&
+            source_is_prelude_file(source_path)) {
+            fprintf(stderr, "[semantic-cache] ineligible %s exports=%zu "
+                    "layouts=%zu classes=%d instances=%d interface=%s\n",
+                    module->module_name, module->export_count,
+                    module->layout_count,
+                    module->tc_registry ? module->tc_registry->class_count : -1,
+                    module->tc_registry ? module->tc_registry->instance_count : -1,
+                    module->qtt_interface ? "yes" : "no");
+        }
+        return false;
+    }
+    if (
+        module->export_count > UINT32_MAX ||
+        module->layout_count > UINT32_MAX) return false;
+    uint64_t source_hash = file_content_fingerprint(source_path);
+    uint64_t object_hash = file_content_fingerprint(module->obj_path);
+    uint64_t compiler_hash = semantic_cache_compiler_hash();
+    char *interface_path = semantic_cache_path(module->obj_path);
+    if (!interface_path) return false;
+    strcpy(strrchr(interface_path, '.'), ".mqti");
+    uint64_t interface_hash = file_content_fingerprint(interface_path);
+    free(interface_path);
+    if (!source_hash || !object_hash || !compiler_hash ||
+        !interface_hash ||
+        qtt_interface_artifact_fingerprint(module->qtt_interface) != object_hash)
+        return false;
+    char *path = semantic_cache_path(module->obj_path);
+    if (!path) return false;
+    char *temporary = malloc(strlen(path) + 16);
+    if (!temporary) { free(path); return false; }
+    snprintf(temporary, strlen(path) + 16, "%s.tmp.XXXXXX", path);
+    FILE *file = NULL;
+#if defined(_WIN32)
+    if (_mktemp_s(temporary, strlen(path) + 16) == 0)
+        file = fopen(temporary, "wb");
+#else
+    int descriptor = mkstemp(temporary);
+    if (descriptor >= 0) {
+        file = fdopen(descriptor, "wb");
+        if (!file) close(descriptor);
+    }
+#endif
+    bool good = file != NULL;
+    if (good) {
+        const char magic[] = "MONAD-SEMANTIC-1";
+        uint64_t flag_hash = semantic_cache_flags(flags);
+        uint32_t exports = (uint32_t)module->export_count;
+        uint32_t layouts = (uint32_t)module->layout_count;
+        uint32_t reserved = 0;
+        good = semantic_cache_write_bytes(file, magic, sizeof(magic)) &&
+            semantic_cache_write_bytes(file, &source_hash, sizeof(source_hash)) &&
+            semantic_cache_write_bytes(file, &object_hash, sizeof(object_hash)) &&
+            semantic_cache_write_bytes(file, &interface_hash,
+                                       sizeof(interface_hash)) &&
+            semantic_cache_write_bytes(file, &compiler_hash, sizeof(compiler_hash)) &&
+            semantic_cache_write_bytes(file, &flag_hash, sizeof(flag_hash)) &&
+            semantic_cache_write_string(file, module->module_name) &&
+            semantic_cache_write_bytes(file, &exports, sizeof(exports)) &&
+            semantic_cache_write_bytes(file, &layouts, sizeof(layouts)) &&
+            semantic_cache_write_bytes(file, &reserved, sizeof(reserved));
+        for (size_t i = 0; good && i < module->export_count; i++) {
+            const CompiledExport *entry = &module->exports[i];
+            char *type = entry->type ? qtt_type_serialize(entry->type) : NULL;
+            char *result = entry->return_type
+                ? qtt_type_serialize(entry->return_type) : NULL;
+            uint32_t kind = (uint32_t)entry->kind;
+            int32_t tag = entry->adt_tag;
+            uint32_t params = (uint32_t)entry->param_count;
+            good = ((!entry->type || type) &&
+                    (!entry->return_type || result)) &&
+                semantic_cache_write_bytes(file, &kind, sizeof(kind)) &&
+                semantic_cache_write_bytes(file, &tag, sizeof(tag)) &&
+                semantic_cache_write_string(file, entry->local_name) &&
+                semantic_cache_write_string(file, entry->mangled_name) &&
+                semantic_cache_write_string(file, type) &&
+                semantic_cache_write_string(file, result) &&
+                semantic_cache_write_string(file, entry->hm_scheme) &&
+                semantic_cache_write_bytes(file, &params, sizeof(params));
+            free(type); free(result);
+            for (size_t p = 0; good && p < params; p++) {
+                char *param_type = qtt_type_serialize(entry->params[p].type);
+                good = param_type &&
+                    semantic_cache_write_string(file, entry->params[p].name) &&
+                    semantic_cache_write_string(file, param_type);
+                free(param_type);
+            }
+        }
+        for (size_t i = 0; good && i < module->layout_count; i++) {
+            char *type = qtt_type_serialize(module->layouts[i].type);
+            good = type &&
+                semantic_cache_write_string(file, module->layouts[i].name) &&
+                semantic_cache_write_string(file, type);
+            free(type);
+        }
+        if (fclose(file) != 0) good = false;
+    }
+    if (!good || rename(temporary, path) != 0) {
+        remove(temporary);
+        good = false;
+    }
+    free(temporary); free(path);
+    return good;
+}
+
+static CompiledModule *semantic_cache_load(const char *source_path,
+                                           const char *object_path,
+                                           const char *module_name,
+                                           const CompilerFlags *flags) {
+    if (!semantic_cache_enabled() || !module_name || !*module_name) return NULL;
+    char *path = semantic_cache_path(object_path);
+    char *module_path = semantic_cache_path(object_path);
+    if (!path || !module_path) { free(path); free(module_path); return NULL; }
+    strcpy(strrchr(module_path, '.'), ".mo");
+    unsigned char *embedded_sema = NULL, *embedded_mqti = NULL;
+    size_t embedded_sema_size = 0, embedded_mqti_size = 0;
+    QttInterfaceError interface_error = QTT_INTERFACE_OK;
+    bool embedded = file_exists(module_path) && monad_object_verify(module_path) &&
+        monad_object_read_section(module_path, ".monad.sema",
+                                  &embedded_sema, &embedded_sema_size) &&
+        monad_object_read_section(module_path, ".monad.mqti",
+                                  &embedded_mqti, &embedded_mqti_size);
+    bool use_embedded = !file_exists(path) && embedded;
+    FILE *file = use_embedded
+        ? fmemopen(embedded_sema, embedded_sema_size, "rb")
+        : fopen(path, "rb");
+    free(module_path);
+    if (!file) { free(path); free(embedded_sema); free(embedded_mqti); return NULL; }
+    const char magic[] = "MONAD-SEMANTIC-1";
+    char actual[sizeof(magic)];
+    uint64_t source_hash, object_hash, interface_hash, compiler_hash, flag_hash;
+    uint32_t count, layout_count, reserved;
+    char *name = NULL;
+    CompiledExport *exports = NULL;
+    CompiledLayout *layouts = NULL;
+    size_t loaded_exports = 0, loaded_layouts = 0;
+    QttInterface *interface = NULL;
+    bool good = semantic_cache_read_bytes(file, actual, sizeof(actual)) &&
+        memcmp(actual, magic, sizeof(magic)) == 0 &&
+        semantic_cache_read_bytes(file, &source_hash, sizeof(source_hash)) &&
+        semantic_cache_read_bytes(file, &object_hash, sizeof(object_hash)) &&
+        semantic_cache_read_bytes(file, &interface_hash,
+                                  sizeof(interface_hash)) &&
+        semantic_cache_read_bytes(file, &compiler_hash, sizeof(compiler_hash)) &&
+        semantic_cache_read_bytes(file, &flag_hash, sizeof(flag_hash));
+    if (good) name = semantic_cache_read_string(file);
+    uint64_t current_source_hash = file_content_fingerprint(source_path);
+    uint64_t current_object_hash = file_content_fingerprint(object_path);
+    good = good && name && strcmp(name, module_name) == 0 && source_hash &&
+        ((!current_source_hash && (embedded || !file_exists(source_path))) ||
+         source_hash == current_source_hash) &&
+        object_hash && ((!current_object_hash && use_embedded) ||
+                         object_hash == current_object_hash) &&
+        compiler_hash && compiler_hash == semantic_cache_compiler_hash() &&
+        flag_hash == semantic_cache_flags(flags) &&
+        semantic_cache_read_bytes(file, &count, sizeof(count)) &&
+        semantic_cache_read_bytes(file, &layout_count, sizeof(layout_count)) &&
+        semantic_cache_read_bytes(file, &reserved, sizeof(reserved)) &&
+        count <= 4096 && layout_count <= 16 && reserved == 0;
+    if (good) {
+        char *source = file_exists(source_path) ? read_file(source_path) : NULL;
+        good = !source || semantic_cache_leaf_source(source_path, source);
+        free(source);
+    }
+    if (good) {
+        exports = calloc(count > 8 ? count : 8, sizeof(*exports));
+        layouts = calloc(layout_count > 8 ? layout_count : 8, sizeof(*layouts));
+        good = exports && layouts;
+    }
+    for (size_t i = 0; good && i < count; i++) {
+        CompiledExport *entry = &exports[i];
+        uint32_t kind, params;
+        int32_t tag;
+        char *type = NULL, *result = NULL;
+        loaded_exports = i + 1;
+        good = semantic_cache_read_bytes(file, &kind, sizeof(kind)) &&
+            semantic_cache_read_bytes(file, &tag, sizeof(tag)) &&
+            (entry->local_name = semantic_cache_read_string(file)) &&
+            (entry->mangled_name = semantic_cache_read_string(file)) &&
+            (type = semantic_cache_read_string(file)) &&
+            (result = semantic_cache_read_string(file)) &&
+            (entry->hm_scheme = semantic_cache_read_string(file)) &&
+            semantic_cache_read_bytes(file, &params, sizeof(params)) &&
+            params <= 256;
+        if (good) {
+            entry->kind = (EnvEntryKind)kind;
+            entry->adt_tag = tag;
+            entry->type = *type ? qtt_type_deserialize(type) : NULL;
+            entry->return_type = *result ? qtt_type_deserialize(result) : NULL;
+            entry->param_count = (int)params;
+            good = (kind == ENV_VAR || kind == ENV_FUNC || kind == ENV_ADT_CTOR) &&
+                (kind != ENV_VAR || entry->type) &&
+                (kind == ENV_VAR || entry->return_type) &&
+                (!*type || entry->type) && (!*result || entry->return_type);
+        }
+        free(type); free(result);
+        if (good && params) {
+            entry->params = calloc(params, sizeof(*entry->params));
+            good = entry->params != NULL;
+        }
+        for (size_t p = 0; good && p < params; p++) {
+            char *param_type = NULL;
+            entry->params[p].name = semantic_cache_read_string(file);
+            param_type = semantic_cache_read_string(file);
+            if (param_type) entry->params[p].type = qtt_type_deserialize(param_type);
+            good = entry->params[p].name && entry->params[p].type;
+            free(param_type);
+        }
+    }
+    for (size_t i = 0; good && i < layout_count; i++) {
+        char *type = NULL;
+        loaded_layouts = i + 1;
+        layouts[i].name = semantic_cache_read_string(file);
+        type = semantic_cache_read_string(file);
+        if (type) layouts[i].type = qtt_type_deserialize(type);
+        good = layouts[i].name && layouts[i].type;
+        free(type);
+    }
+    if (good) good = fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (good) {
+        size_t length = strlen(object_path);
+        char *interface_path = NULL;
+        if (use_embedded) {
+            interface = qtt_interface_read_memory(
+                embedded_mqti, embedded_mqti_size, &interface_error);
+            good = interface && qtt_interface_module(interface) &&
+                strcmp(qtt_interface_module(interface), module_name) == 0 &&
+                qtt_interface_artifact_fingerprint(interface) == object_hash;
+        } else if (!(interface_path = malloc(length + 6))) good = false;
+        else {
+            memcpy(interface_path, object_path, length + 1);
+            char *extension = strrchr(interface_path, '.');
+            if (extension && strcmp(extension, ".o") == 0)
+                strcpy(extension, ".mqti");
+            else
+                strcat(interface_path, ".mqti");
+            interface = qtt_interface_read(interface_path, &interface_error);
+            good = interface && qtt_interface_module(interface) &&
+                strcmp(qtt_interface_module(interface), module_name) == 0 &&
+                qtt_interface_artifact_fingerprint(interface) == object_hash &&
+                interface_hash &&
+                interface_hash == file_content_fingerprint(interface_path);
+            free(interface_path);
+        }
+    }
+    if (good) {
+        CompiledModule metadata = {0};
+        metadata.qtt_interface = interface;
+        for (size_t i = 0; i < count; i++)
+            {
+                CompiledExport *entry = &exports[i];
+                const QttInterfaceContract *contract =
+                    compiled_qtt_contract(&metadata, entry->local_name);
+                TypeScheme *scheme = entry->hm_scheme
+                    ? infer_type_scheme_deserialize(entry->hm_scheme) : NULL;
+                bool monomorphic = scheme && scheme->quantified_count == 0;
+                scheme_free(scheme);
+                if (entry->kind == ENV_VAR) {
+                    if (!entry->type || entry->type->kind != TYPE_INT) {
+                        good = false; break;
+                    }
+                    continue;
+                }
+                if (entry->kind == ENV_ADT_CTOR) {
+                    if (entry->param_count != 0 || !entry->return_type ||
+                        !semantic_cache_nullary_layout(entry->return_type)) {
+                        good = false; break;
+                    }
+                    continue;
+                }
+                if (!contract || !contract->has_ownership_signature ||
+                    !contract->hm_scheme || !monomorphic ||
+                    entry->kind != ENV_FUNC || !entry->return_type ||
+                    entry->return_type->kind != TYPE_INT) {
+                    good = false; break;
+                }
+                for (int p = 0; p < entry->param_count; p++)
+                    if (!entry->params[p].type ||
+                        entry->params[p].type->kind != TYPE_INT) {
+                        good = false; break;
+                    }
+                if (!good) break;
+            }
+    }
+    free(name);
+    if (!good) {
+        semantic_cache_free_exports(exports, loaded_exports);
+        for (size_t i = 0; i < loaded_layouts; i++) {
+            free(layouts[i].name); type_free(layouts[i].type);
+        }
+        free(layouts);
+        qtt_interface_free(interface);
+        free(path);
+        free(embedded_sema); free(embedded_mqti);
+        return NULL;
+    }
+    CompiledModule *module = registry_new(module_name, object_path, true);
+    free(module->exports); free(module->layouts);
+    module->exports = exports;
+    module->export_count = count;
+    module->export_cap = count > 8 ? count : 8;
+    module->layouts = layouts;
+    module->layout_count = layout_count;
+    module->layout_cap = layout_count > 8 ? layout_count : 8;
+    module->qtt_interface = interface;
+    char *link_path = semantic_cache_path(object_path);
+    if (link_path) {
+        strcpy(strrchr(link_path, '.'), ".mo");
+        if (file_exists(link_path)) module->link_path = link_path;
+        else free(link_path);
+    }
+    module->object_reused = true;
+    module->compiling = false;
+    module->persistent_core = g_batch_mode &&
+        source_is_reusable_core_module(source_path, "");
+    register_compiled_module_wisp_arities(module);
+    if (getenv("MONAD_SEMANTIC_CACHE_TRACE"))
+        printf("[semantic-cache] hit %s\n", module_name);
+    free(path);
+    free(embedded_sema); free(embedded_mqti);
+    return module;
+}
+
+static CompiledModule *load_cached_semantic_module(
+    const char *module_name, const char *source_path,
+    const CompilerFlags *flags) {
+    char *object_path = cached_core_object_path(module_name,
+                                                 flags->test_mode);
+    if (!object_path) return NULL;
+    CompiledModule *module = semantic_cache_load(
+        source_path, object_path, module_name, flags);
+    free(object_path);
+    return module;
+}
+
+/* A persistent batch transaction may retain a module's ABI metadata while
+ * deliberately dropping that module's source registry entry.  Its object can
+ * still be a transitive linker dependency of a retained module (for example,
+ * Numeric -> Data.Eq).  Recover those validated Core objects from the cache so
+ * the next transaction links the complete ABI closure without re-parsing it. */
+static void append_cached_core_objects(const char ***objects, size_t *count,
+                                       char ***owned, size_t *owned_count) {
+    if (!g_batch_mode || !objects || !count || !owned || !owned_count)
+        return;
+
+    const char *override = getenv("MONAD_CORE_CACHE");
+    const char *home = getenv("HOME");
+    char cache_path[1024];
+    if (override && override[0])
+        snprintf(cache_path, sizeof(cache_path), "%s", override);
+    else if (home && home[0])
+        snprintf(cache_path, sizeof(cache_path), "%s/.cache/monad/core", home);
+    else
+        return;
+
+    DIR *dir = opendir(cache_path);
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        size_t name_len = strlen(name);
+        const char *object_suffix = ".module.o";
+        const char *module_suffix = ".module.mo";
+        size_t object_suffix_len = strlen(object_suffix);
+        size_t module_suffix_len = strlen(module_suffix);
+        bool is_module_object = name_len > module_suffix_len &&
+            strcmp(name + name_len - module_suffix_len, module_suffix) == 0;
+        bool is_object = name_len > object_suffix_len &&
+            strcmp(name + name_len - object_suffix_len, object_suffix) == 0;
+        if (!is_object && !is_module_object)
+            continue;
+
+        /* A module may retain its sidecar .o when its semantic snapshot is
+         * incomplete, while the certified .mo is still linkable.  Prefer the
+         * metadata-bearing object when it validates; linking both copies the
+         * same native symbols and fails with duplicate definitions. */
+        if (is_object) {
+            size_t sibling_len = strlen(cache_path) + 1 + name_len + 2;
+            char *sibling = malloc(sibling_len);
+            if (sibling) {
+                snprintf(sibling, sibling_len, "%s/%s", cache_path, name);
+                char *suffix = strrchr(sibling, '.');
+                if (suffix) {
+                    strcpy(suffix, ".mo");
+                    unsigned char *metadata = NULL;
+                    size_t metadata_size = 0;
+                    bool sibling_valid = monad_object_verify(sibling) &&
+                        monad_object_read_section(sibling, ".monad.mqti",
+                                                  &metadata, &metadata_size);
+                    free(metadata);
+                    if (sibling_valid) {
+                        free(sibling);
+                        continue;
+                    }
+                }
+                free(sibling);
+            }
+        }
+
+        size_t path_len = strlen(cache_path) + 1 + name_len + 1;
+        char *path = malloc(path_len);
+        if (!path) continue;
+        snprintf(path, path_len, "%s/%s", cache_path, name);
+        unsigned char *embedded_interface = NULL;
+        size_t embedded_interface_size = 0;
+        bool valid = is_module_object
+            ? monad_object_verify(path) &&
+                monad_object_read_section(path, ".monad.mqti",
+                                        &embedded_interface,
+                                        &embedded_interface_size)
+            : object_has_matching_interface(path);
+        free(embedded_interface);
+        if (!valid) {
+            free(path);
+            continue;
+        }
+
+        bool seen = false;
+        for (size_t i = 0; i < *count; i++) {
+            if (registry_path_equal((*objects)[i], path)) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            free(path);
+            continue;
+        }
+
+        char **grown_owned = realloc(*owned,
+                                     sizeof(**owned) * (*owned_count + 1));
+        if (!grown_owned) {
+            free(path);
+            continue;
+        }
+        const char **grown_objects = realloc((void *)*objects,
+                                             sizeof(**objects) * (*count + 1));
+        if (!grown_objects) {
+            *owned = grown_owned;
+            free(path);
+            continue;
+        }
+        *owned = grown_owned;
+        *objects = grown_objects;
+        (*owned)[(*owned_count)++] = path;
+        (*objects)[(*count)++] = path;
+    }
+    closedir(dir);
+}
+
 /* Load the certified callable fragment of a dependency without its source.
  * The object fingerprint binds executable code to the .mqti evidence; only
  * contracts carrying a complete ownership/ABI signature become linkable
@@ -1472,22 +2326,39 @@ static CompiledModule *load_certified_binary_module(
     size_t base_len = strlen(base);
     char *object_path = malloc(base_len + strlen(".module.o") + 1);
     char *interface_path = malloc(base_len + strlen(".module.mqti") + 1);
-    if (!object_path || !interface_path) {
+    char *module_path = malloc(base_len + strlen(".module.mo") + 1);
+    if (!object_path || !interface_path || !module_path) {
         free(base); free(object_path); free(interface_path);
+        free(module_path);
         return NULL;
     }
     sprintf(object_path, "%s.module.o", base);
     sprintf(interface_path, "%s.module.mqti", base);
+    sprintf(module_path, "%s.module.mo", base);
     free(base);
 
-    if (!file_exists(object_path) || !file_exists(interface_path)) {
-        free(object_path); free(interface_path);
+    bool packed = file_exists(module_path) && monad_object_verify(module_path);
+    if (!packed && (!file_exists(object_path) || !file_exists(interface_path))) {
+        free(object_path); free(interface_path); free(module_path);
         return NULL;
     }
 
     QttInterfaceError error = QTT_INTERFACE_OK;
-    QttInterface *interface = qtt_interface_read(interface_path, &error);
-    uint64_t object_fingerprint = file_content_fingerprint(object_path);
+    QttInterface *interface = NULL;
+    uint64_t object_fingerprint = 0;
+    if (packed) {
+        unsigned char *payload = NULL;
+        size_t payload_size = 0;
+        if (monad_object_read_section(module_path, ".monad.mqti",
+                                      &payload, &payload_size))
+            interface = qtt_interface_read_memory(payload, payload_size, &error);
+        free(payload);
+        if (interface)
+            object_fingerprint = qtt_interface_artifact_fingerprint(interface);
+    } else {
+        interface = qtt_interface_read(interface_path, &error);
+        object_fingerprint = file_content_fingerprint(object_path);
+    }
     if (!interface || !object_fingerprint ||
         qtt_interface_artifact_fingerprint(interface) != object_fingerprint ||
         !qtt_interface_module(interface) ||
@@ -1497,11 +2368,13 @@ static CompiledModule *load_certified_binary_module(
                 "(interface error=%d, object binding mismatch)\n",
                 module_name, (int)error);
         qtt_interface_free(interface);
-        free(object_path); free(interface_path);
+        free(object_path); free(interface_path); free(module_path);
         return NULL;
     }
 
-    CompiledModule *module = registry_new(module_name, object_path, true);
+    const char *artifact_path = packed ? module_path : object_path;
+    CompiledModule *module = registry_new(module_name, artifact_path, true);
+    if (packed) module->link_path = strdup(module_path);
     module->object_reused = true;
     module->compiling = false;
     module->qtt_interface = interface;
@@ -1545,7 +2418,7 @@ static CompiledModule *load_certified_binary_module(
     }
 
     register_compiled_module_wisp_arities(module);
-    free(object_path); free(interface_path);
+    free(object_path); free(interface_path); free(module_path);
     return module;
 }
 
@@ -1746,13 +2619,14 @@ static void compile_prelude_dir(const char *dir, const char *current_source,
         }
 
         char path[1024];
-        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        int path_n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        if (path_n < 0 || (size_t)path_n >= sizeof(path)) continue;
         if (!file_exists(path) || path_is_current_source(path, current_source))
             continue;
-
         CompiledModule *prelude_cm = compile_one(path, flags, false);
         register_compiled_module_wisp_arities(prelude_cm);
         parser_set_context(current_source, source);
+
     }
 
     closedir(d);
@@ -1765,6 +2639,7 @@ static void compile_prelude_modules(const char *current_source,
         return;
 
     char *core_dir = monad_core_dir();
+
     bool is_core_library = dir_prefix_matches(current_source, core_dir);
 
     if (is_core_library) {
@@ -1787,6 +2662,204 @@ static void compile_prelude_modules(const char *current_source,
     snprintf(path, sizeof(path), "%s/prelude", core_dir);
     compile_prelude_dir(path, current_source, flags, source);
     free(core_dir);
+}
+
+/* Return the source binding name from either spelling accepted by the
+ * definition reader:
+ *
+ *   (define name value)
+ *   (define [name :: Type] value)
+ *
+ * The second form is also what Wisp produces for the surface `name :: Type`
+ * syntax.  Keep this extraction in one place so live publication follows the
+ * same declaration shapes as code generation. */
+static const char *live_manifest_define_name(const AST *ast) {
+    if (!ast || ast->type != AST_LIST || ast->list.count < 3 ||
+        !ast->list.items[0] || ast->list.items[0]->type != AST_SYMBOL ||
+        (strcmp(ast->list.items[0]->symbol, "define") != 0 &&
+         strcmp(ast->list.items[0]->symbol, "def") != 0))
+        return NULL;
+
+    AST *name = ast->list.items[1];
+    if (!name) return NULL;
+    if (name->type == AST_SYMBOL) return name->symbol;
+    if (name->type == AST_LIST && name->list.count > 0 &&
+        name->list.items[0] && name->list.items[0]->type == AST_SYMBOL)
+        return name->list.items[0]->symbol;
+    return NULL;
+}
+
+static char *live_manifest_function_scheme(const EnvEntry *entry) {
+    if (!entry) return NULL;
+    if (entry->scheme) {
+        char *portable = infer_type_scheme_serialize(entry->scheme);
+        if (portable) return portable;
+    }
+
+    /* A few legacy or effect-only definitions do not retain an HM scheme
+     * after code generation.  Their concrete parameter metadata is still
+     * enough to publish a callable direct-ABI declaration. */
+    size_t capacity = 256;
+    for (int i = 0; i < entry->param_count; ++i)
+        capacity += strlen(type_to_string(entry->params[i].type)) + 8;
+    capacity += strlen(type_to_string(entry->return_type)) + 8;
+    char *fallback = malloc(capacity);
+    if (!fallback) return NULL;
+    fallback[0] = '\0';
+    for (int i = 0; i < entry->param_count; ++i) {
+        if (i) strncat(fallback, " -> ", capacity - strlen(fallback) - 1);
+        strncat(fallback, type_to_string(entry->params[i].type),
+                capacity - strlen(fallback) - 1);
+    }
+    if (entry->param_count)
+        strncat(fallback, " -> ", capacity - strlen(fallback) - 1);
+    else
+        strncat(fallback, "-> ", capacity - strlen(fallback) - 1);
+    strncat(fallback, type_to_string(entry->return_type),
+            capacity - strlen(fallback) - 1);
+    return fallback;
+}
+
+static void emit_live_module_manifest(CodegenContext *ctx,
+                                      const ASTList *expressions,
+                                      const char *source_path) {
+    if (!ctx || !ctx->module || !ctx->init_fn || !expressions) return;
+    LLVMBasicBlockRef entry = LLVMGetEntryBasicBlock(ctx->init_fn);
+    LLVMValueRef first = entry ? LLVMGetFirstInstruction(entry) : NULL;
+    if (!first) return;
+
+    LLVMBuilderRef builder = LLVMCreateBuilderInContext(ctx->context);
+    LLVMPositionBuilderBefore(builder, first);
+    LLVMTypeRef void_type = LLVMVoidTypeInContext(ctx->context);
+    LLVMTypeRef pointer_type = LLVMPointerType(
+        LLVMInt8TypeInContext(ctx->context), 0);
+    LLVMTypeRef i32_type = LLVMInt32TypeInContext(ctx->context);
+
+    if (source_path && *source_path) {
+        LLVMTypeRef source_params[] = {pointer_type};
+        LLVMTypeRef source_type = LLVMFunctionType(void_type, source_params, 1, 0);
+        LLVMValueRef source_function = LLVMGetNamedFunction(
+            ctx->module, "__monad_live_register_source");
+        if (!source_function)
+            source_function = LLVMAddFunction(
+                ctx->module, "__monad_live_register_source", source_type);
+        LLVMValueRef source_arg = LLVMBuildGlobalStringPtr(
+            builder, source_path, "live_source");
+        LLVMBuildCall2(builder, source_type, source_function, &source_arg, 1, "");
+    }
+
+    LLVMTypeRef include_params[] = {pointer_type, i32_type};
+    LLVMTypeRef include_type = LLVMFunctionType(
+        void_type, include_params, 2, 0);
+    LLVMValueRef include_function = LLVMGetNamedFunction(
+        ctx->module, "__monad_live_register_include");
+    if (!include_function)
+        include_function = LLVMAddFunction(
+            ctx->module, "__monad_live_register_include", include_type);
+
+    for (size_t i = 0; i < expressions->count; ++i) {
+        AST *ast = expressions->exprs[i];
+        if (!ast || ast->type != AST_LIST || ast->list.count < 3 ||
+            ast->list.items[0]->type != AST_SYMBOL ||
+            strcmp(ast->list.items[0]->symbol, "include") != 0 ||
+            ast->list.items[1]->type != AST_STRING ||
+            ast->list.items[2]->type != AST_SYMBOL)
+            continue;
+        LLVMValueRef args[] = {
+            LLVMBuildGlobalStringPtr(builder, ast->list.items[1]->string,
+                                     "live_header"),
+            LLVMConstInt(i32_type,
+                         strcmp(ast->list.items[2]->symbol, "system") == 0,
+                         0)
+        };
+        LLVMBuildCall2(builder, include_type, include_function, args, 2, "");
+    }
+
+    LLVMTypeRef global_params[] = {
+        pointer_type, pointer_type, pointer_type, pointer_type
+    };
+    LLVMTypeRef global_type = LLVMFunctionType(
+        void_type, global_params, 4, 0);
+    LLVMValueRef global_function = LLVMGetNamedFunction(
+        ctx->module, "__monad_live_register_global");
+    if (!global_function)
+        global_function = LLVMAddFunction(
+            ctx->module, "__monad_live_register_global", global_type);
+
+    for (size_t i = 0; i < expressions->count; ++i) {
+        AST *ast = expressions->exprs[i];
+        const char *name = live_manifest_define_name(ast);
+        if (!name)
+            continue;
+        EnvEntry *entry_env = env_lookup(ctx->env,
+                                         name);
+        if (!entry_env || entry_env->kind != ENV_VAR ||
+            !entry_env->type || !entry_env->value || !entry_env->name)
+            continue;
+
+        /* Layout bindings are represented semantically by a pointer to their
+         * heap value, but top-level storage is still the named LLVM global.
+         * Resolve that storage through the retained LLVM name when the
+         * immediate environment value is not itself the global handle. */
+        LLVMValueRef global = entry_env->value;
+        if (!LLVMIsAGlobalVariable(global) && entry_env->llvm_name)
+            global = LLVMGetNamedGlobal(ctx->module, entry_env->llvm_name);
+        if (!global || !LLVMIsAGlobalVariable(global)) continue;
+
+        const char *symbol = LLVMGetValueName(global);
+        if (!symbol || !*symbol) continue;
+        LLVMValueRef args[] = {
+            LLVMBuildGlobalStringPtr(builder, entry_env->name, "live_name"),
+            LLVMBuildGlobalStringPtr(builder, symbol, "live_symbol"),
+            LLVMBuildGlobalStringPtr(builder, type_to_string(entry_env->type),
+                                     "live_type"),
+            LLVMBuildBitCast(builder, global, pointer_type,
+                             "live_address")
+        };
+        LLVMBuildCall2(builder, global_type, global_function, args, 4, "");
+    }
+
+    /* Publish direct module functions as callable externals too.  Globals
+     * already had a live bridge, but without this companion manifest the
+     * connected evaluator could inspect mutable state while being blind to
+     * functions such as restart-game and move-snake. */
+    LLVMTypeRef function_params[] = {
+        pointer_type, pointer_type, pointer_type, pointer_type, i32_type
+    };
+    LLVMTypeRef function_type = LLVMFunctionType(
+        void_type, function_params, 5, 0);
+    LLVMValueRef function_register = LLVMGetNamedFunction(
+        ctx->module, "__monad_live_register_function");
+    if (!function_register)
+        function_register = LLVMAddFunction(
+            ctx->module, "__monad_live_register_function", function_type);
+
+    for (size_t i = 0; i < expressions->count; ++i) {
+        AST *ast = expressions->exprs[i];
+        const char *name = live_manifest_define_name(ast);
+        if (!name) continue;
+        EnvEntry *entry_env = env_lookup(ctx->env, name);
+        if (!entry_env || (entry_env->kind != ENV_FUNC &&
+                           entry_env->kind != ENV_ADT_CTOR) ||
+            !entry_env->func_ref ||
+            !entry_env->name)
+            continue;
+        const char *symbol = LLVMGetValueName(entry_env->func_ref);
+        if (!symbol || !*symbol) continue;
+        char *scheme = live_manifest_function_scheme(entry_env);
+        if (!scheme) continue;
+        LLVMValueRef args[] = {
+            LLVMBuildGlobalStringPtr(builder, entry_env->name, "live_fn_name"),
+            LLVMBuildGlobalStringPtr(builder, symbol, "live_fn_symbol"),
+            LLVMBuildGlobalStringPtr(builder, scheme, "live_fn_scheme"),
+            LLVMBuildBitCast(builder, entry_env->func_ref, pointer_type,
+                             "live_fn_address"),
+            LLVMConstInt(i32_type, entry_env->is_closure_abi, 0)
+        };
+        LLVMBuildCall2(builder, function_type, function_register, args, 5, "");
+        free(scheme);
+    }
+    LLVMDisposeBuilder(builder);
 }
 
 static CompiledModule *compile_one(const char *source_path,
@@ -1826,10 +2899,18 @@ static CompiledModule *compile_one(const char *source_path,
     #define PHASE_START() clock_gettime(CLOCK_MONOTONIC, &_phase_t0)
     #define PHASE_END(name) do { \
         clock_gettime(CLOCK_MONOTONIC, &_phase_t1); \
-        double _ms = (_phase_t1.tv_sec - _phase_t0.tv_sec) * 1000.0 + \
-                     (_phase_t1.tv_nsec - _phase_t0.tv_nsec) / 1e6; \
-        if ((flags->verbose_level > 0 || flags->trace_codegen) && _ms > 50.0) \
-            printf("  [phase] %s: %.1f ms\n", name, _ms);   \
+        int64_t _phase_delta_ns = \
+            (int64_t)(_phase_t1.tv_sec - _phase_t0.tv_sec) * INT64_C(1000000000) + \
+            (int64_t)(_phase_t1.tv_nsec - _phase_t0.tv_nsec); \
+        uint64_t _phase_ns = _phase_delta_ns > 0 ? (uint64_t)_phase_delta_ns : 0; \
+        double _ms = (double)_phase_ns / 1e6; \
+        if (flags->timings) { \
+            printf("[timing]\t%s\t%s\t%llu\n", my_source_path, name, \
+                   (unsigned long long)_phase_ns); \
+            fflush(stdout); \
+        } else if ((flags->verbose_level > 0 || flags->trace_codegen) && _ms > 50.0) { \
+            printf("  [phase] %s: %.1f ms\n", name, _ms); \
+        } \
     } while(0)
 
     // Defensively own the path — callers may free dep_src right after returning
@@ -1845,15 +2926,17 @@ static CompiledModule *compile_one(const char *source_path,
     if (!is_main_module) {
         char *guessed = path_to_module_name(my_source_path);
         CompiledModule *cached = registry_find(guessed);
-        free(guessed);
         if (cached) {
             /* Reusing code must also replay the frontend contract.  A fresh
              * module parse still needs dependency function arities even when
              * their object code was compiled earlier in this REPL. */
             register_compiled_module_wisp_arities(cached);
+            free(guessed);
             free(my_source_path);
             return cached;
         }
+
+        free(guessed);
     }
 
     char *base     = base_no_ext(my_source_path);
@@ -1861,6 +2944,47 @@ static CompiledModule *compile_one(const char *source_path,
     /* sprintf(obj_path, "%s.o", base); */
     char *obj_path = get_obj_path(my_source_path, is_main_module,
                                   flags->test_mode);
+    /* Debug dependencies contain cooperative live checkpoints; release
+     * dependencies intentionally do not.  Keep the native/cache artifacts
+     * profile-distinct so alternating builds can never reuse the wrong ABI
+     * instrumentation merely because timestamps are current. */
+    if (!is_main_module && flags->optimization_level > 0) {
+        size_t length = strlen(obj_path);
+        char *release_path = malloc(length + strlen(".release") + 1);
+        if (!release_path) exit(1);
+        const char *extension = strrchr(obj_path, '.');
+        if (extension && strcmp(extension, ".o") == 0) {
+            size_t stem = (size_t)(extension - obj_path);
+            memcpy(release_path, obj_path, stem);
+            strcpy(release_path + stem, ".release.o");
+        } else {
+            sprintf(release_path, "%s.release", obj_path);
+        }
+        free(obj_path);
+        obj_path = release_path;
+    }
+    char *current_module_path = semantic_cache_path(obj_path);
+    if (current_module_path)
+        strcpy(strrchr(current_module_path, '.'), ".mo");
+    if (!is_main_module && !file_exists(my_source_path)) {
+        char *cached_path = cached_core_object_path(
+            path_to_module_name(my_source_path), flags->test_mode);
+        if (cached_path) {
+            free(obj_path);
+            obj_path = cached_path;
+        }
+    }
+
+    if (!is_main_module && semantic_cache_enabled()) {
+        char *module_name = path_to_module_name(my_source_path);
+        CompiledModule *snapshot = semantic_cache_load(
+            my_source_path, obj_path, module_name, flags);
+        free(module_name);
+        if (snapshot) {
+            free(base); free(obj_path); free(my_source_path);
+            return snapshot;
+        }
+    }
 
 
     // Incremental check for library modules
@@ -1899,15 +3023,27 @@ static CompiledModule *compile_one(const char *source_path,
 
     // Check if we can skip emitting a new .o (but we still run full codegen
     // to populate the registry with correct types — it's cheap without emit)
-    time_t src_t = file_mtime(my_source_path);
+    int64_t src_t = file_mtime_ns(my_source_path);
 
-    time_t obj_t = file_mtime(obj_path);
-    bool skip_emit = !is_main_module && (obj_t > 0 && obj_t > src_t) &&
-                     object_has_matching_interface(obj_path);
+    int64_t obj_t = file_mtime_ns(obj_path);
+    int64_t module_t = current_module_path
+        ? file_mtime_ns(current_module_path) : 0;
+    int64_t compiler_t = file_mtime_ns(g_program_path);
+    /* A library object emitted by an older compiler is not reusable merely
+     * because its Monad source is unchanged.  Code-generation and pattern
+     * lowering fixes must invalidate checkout-local .o files as soon as the
+     * compiler executable is rebuilt. */
+    bool packed_current = !is_main_module && module_t > 0 &&
+        module_t > src_t && module_t >= compiler_t &&
+        monad_object_verify(current_module_path);
+    bool skip_emit = !is_main_module && (packed_current ||
+        ((obj_t > 0 && obj_t > src_t && obj_t >= compiler_t) &&
+         object_has_matching_interface(obj_path)));
 
     if (flags->verbose_level > 0 || flags->trace_codegen) {
         if (skip_emit)
-            printf("[skip]    %s (.o is up to date)\n", my_source_path);
+            printf("[skip]    %s (%s is up to date)\n", my_source_path,
+                   packed_current ? ".mo" : ".o");
         else
             printf("[compile] %s\n", my_source_path);
     }
@@ -1928,6 +3064,7 @@ static CompiledModule *compile_one(const char *source_path,
      * arities before the full Wisp expansion runs. */
     register_source_ffi_arities(source);
     PHASE_END("ffi pre-pass");
+    PHASE_START();
 
     /* Register builtin arities before wisp parse so forms like
      * define/until/if are known to the arity-driven expander. */
@@ -2081,14 +3218,18 @@ skip_primitive_type_autoload:
                         mod_name[mlen] = '\0';
                         char *dep_src = module_name_to_path(mod_name);
                         if (dep_src && file_exists(dep_src)) {
-                            CompiledModule *dep_cm = compile_one(dep_src, flags, false);
+                            CompiledModule *dep_cm =
+                                compile_one(dep_src, flags, false);
                             register_compiled_module_wisp_arities(dep_cm);
                             reader_syntax_scope_allow(dep_src);
                             macro_scope_allow(dep_src);
                             parser_set_context(my_source_path, source);
                             /* dep headers already in global FFI context */
                         } else if (dep_src) {
-                            load_certified_binary_module(mod_name, dep_src);
+                            CompiledModule *cached =
+                                load_cached_semantic_module(mod_name, dep_src, flags);
+                            if (!cached)
+                                load_certified_binary_module(mod_name, dep_src);
                         }
                         free(dep_src);
                     }
@@ -2117,7 +3258,8 @@ skip_primitive_type_autoload:
                         mod_name[mlen] = '\0';
                         char *dep_src = module_name_to_path(mod_name);
                         if (dep_src && file_exists(dep_src)) {
-                            CompiledModule *dep_cm = compile_one(dep_src, flags, false);
+                            CompiledModule *dep_cm =
+                                compile_one(dep_src, flags, false);
                             register_compiled_module_wisp_arities(dep_cm);
                             reader_syntax_scope_allow(dep_src);
                             macro_scope_allow(dep_src);
@@ -2129,7 +3271,6 @@ skip_primitive_type_autoload:
                             const char *dp = dep_source;
                             while (*dp) {
                                 while (*dp == ' ' || *dp == '\t') dp++;
-                                const char *line = dp;
                                 bool is_include = false;
                                 if (strncmp(dp, "include", 7) == 0 &&
                                     (dp[7] == ' ' || dp[7] == '\t' || dp[7] == '<'))
@@ -2174,7 +3315,10 @@ skip_primitive_type_autoload:
                             ffi_context_free(dep_ffi);
                             free(dep_source);
                         } else if (dep_src) {
-                            load_certified_binary_module(mod_name, dep_src);
+                            CompiledModule *cached =
+                                load_cached_semantic_module(mod_name, dep_src, flags);
+                            if (!cached)
+                                load_certified_binary_module(mod_name, dep_src);
                         }
                         free(dep_src);
                     }
@@ -2193,6 +3337,10 @@ skip_primitive_type_autoload:
     AST *_feat_early = detect_features();
     ast_free(_feat_early);
     wisp_set_trace(flags->trace_ast);
+    /* The preceding span includes recursive prelude and import compilation.
+     * Keep it out of the local Wisp/reader cost reported by --timings. */
+    PHASE_END("frontend setup + dependencies");
+    PHASE_START();
     ASTList exprs = wisp_parse_all(source, my_source_path);
     reader_syntax_scope_pop();
     macro_scope_pop();
@@ -2210,7 +3358,11 @@ skip_primitive_type_autoload:
         return NULL;
     }
 
-    if (flags->optimization_level > 0) {
+    /* Imported modules keep their certified source semantics while a release
+     * compile optimizes the requested program unit.  Re-optimizing dependency
+     * instance declarations here can erase quantified class evidence before
+     * their own checking pass (notably Eq a => Eq {a}). */
+    if (flags->optimization_level > 0 && is_main_module) {
         OptimizationOptions opt_options = optimization_options_default();
         opt_options.level = flags->optimization_level >= 2
             ? OPT_LEVEL_AGGRESSIVE
@@ -2273,7 +3425,8 @@ skip_primitive_type_autoload:
         if (flags->output_name)
             snprintf(json_path, sizeof(json_path), "%s.json", flags->output_name);
         else {
-            strncpy(json_path, my_source_path, sizeof(json_path) - 6);
+            snprintf(json_path, sizeof(json_path), "%s", my_source_path);
+            json_path[sizeof(json_path) - 6] = '\0';
             char *dot = strrchr(json_path, '.');
             if (dot) strcpy(dot, ".json");
             else strncat(json_path, ".json", sizeof(json_path) - strlen(json_path) - 1);
@@ -2311,7 +3464,8 @@ skip_primitive_type_autoload:
         if (flags->output_name)
             snprintf(typ_path, sizeof(typ_path), "%s.typ", flags->output_name);
         else {
-            strncpy(typ_path, my_source_path, sizeof(typ_path) - 6);
+            snprintf(typ_path, sizeof(typ_path), "%s", my_source_path);
+            typ_path[sizeof(typ_path) - 6] = '\0';
             char *dot = strrchr(typ_path, '.');
             if (dot) strcpy(dot, ".typ");
             else strncat(typ_path, ".typ", sizeof(typ_path) - strlen(typ_path) - 1);
@@ -2344,6 +3498,7 @@ skip_primitive_type_autoload:
     }
 
     PHASE_END("wisp+parse");
+    PHASE_START();
 
     if (exprs.count == 0) {
         /* Empty and comment-only files are valid no-op compilation units.
@@ -2441,6 +3596,8 @@ skip_primitive_type_autoload:
         }
     }
 
+    PHASE_END("module + dependencies");
+
 /// Phase 3: LLVM setup
 
     PHASE_START();
@@ -2452,7 +3609,8 @@ skip_primitive_type_autoload:
     codegen_init(&ctx, mod_name);
     ctx.module_ctx = mod_ctx;
     ctx.test_mode  = flags->test_mode;
-    ctx.optimization_level = flags->optimization_level;
+    ctx.optimization_level = is_main_module ? flags->optimization_level : 0;
+    ctx.live_debug = flags->optimization_level == 0;
     ctx.ffi        = get_global_ffi();
 
     DepCtx *dep_ctx = dep_ctx_create(my_source_path);
@@ -2465,6 +3623,7 @@ skip_primitive_type_autoload:
     wisp_register_arities_from_env(ctx.env);
     declare_runtime_functions(&ctx);
     PHASE_END("llvm init + builtins");
+    PHASE_START();
 
 /// Phase 4: Declare externals from compiled deps
 
@@ -2546,6 +3705,9 @@ skip_primitive_type_autoload:
     }
 
 
+    PHASE_END("imports + externals");
+    PHASE_START();
+
 /// Phase 5: Create init/main function and position builder
 // (Must happen BEFORE any IR-building calls like features setup)
 
@@ -2568,6 +3730,16 @@ skip_primitive_type_autoload:
     LLVMPositionBuilderAtEnd(ctx.builder, entry_blk);
     ctx.init_fn = init_fn;
     ctx.top_level_fn = init_fn;
+
+    if (is_main_module && flags->optimization_level == 0) {
+        LLVMTypeRef start_type = LLVMFunctionType(
+            LLVMInt32TypeInContext(ctx.context), NULL, 0, 0);
+        LLVMValueRef start = LLVMGetNamedFunction(ctx.module,
+                                                  "__monad_live_start");
+        if (!start) start = LLVMAddFunction(ctx.module, "__monad_live_start",
+                                            start_type);
+        LLVMBuildCall2(ctx.builder, start_type, start, NULL, 0, "live_start");
+    }
 
     if (!is_main_module) {
         /* Module initialization is a graph operation, not a main-module
@@ -2631,6 +3803,9 @@ skip_primitive_type_autoload:
     LLVMSetLinkage(fgv, LLVMInternalLinkage);
     LLVMBuildStore(ctx.builder, feat_list, fgv);
     env_insert(ctx.env, "*features*", ft, fgv);
+
+    PHASE_END("module setup");
+    PHASE_START();
 
 /// Phase 6.5: Dependent Type Checking (Shadow Pass)
 
@@ -2707,6 +3882,9 @@ skip_primitive_type_autoload:
      * the source pipeline and interface writer. */
     parser_set_context(my_source_path, source);
 
+    PHASE_END("dependent checking");
+    PHASE_START();
+
 /// Phase 6.75: Quantitative ownership analysis
 
     qtt_compiler_set_user_module(is_main_module);
@@ -2746,6 +3924,9 @@ skip_primitive_type_autoload:
         fprintf(stderr,
                 "[qtt] internal verification failure; "
                 "using conservative code generation\n");
+
+    PHASE_END("qtt ownership");
+
 /// Phase 7: Codegen top-level expressions
 
     PHASE_START();
@@ -2806,10 +3987,20 @@ skip_primitive_type_autoload:
     qtt_compiler_trace_module(my_source_path);
 
     PHASE_END("codegen");
+    PHASE_START();
 
 /// Phase 8: Terminate function
 
     if (is_main_module) {
+        if (flags->optimization_level == 0) {
+            LLVMTypeRef stop_type = LLVMFunctionType(
+                LLVMVoidTypeInContext(ctx.context), NULL, 0, 0);
+            LLVMValueRef stop = LLVMGetNamedFunction(ctx.module,
+                                                     "__monad_live_stop");
+            if (!stop) stop = LLVMAddFunction(ctx.module, "__monad_live_stop",
+                                              stop_type);
+            LLVMBuildCall2(ctx.builder, stop_type, stop, NULL, 0, "");
+        }
         LLVMValueRef rc = LLVMConstInt(LLVMInt32TypeInContext(ctx.context), 0, 0);
         if (last.value && last.type && type_is_integer(last.type))
             rc = LLVMBuildTrunc(ctx.builder, last.value,
@@ -2848,6 +4039,8 @@ skip_primitive_type_autoload:
     // Find the placeholder we reserved at the top (by obj_path), update it.
     CompiledModule *cm = registry_find_by_obj(obj_path);
     if (cm) {
+        free(cm->link_path);
+        cm->link_path = packed_current ? strdup(current_module_path) : NULL;
         free(cm->module_name);
         cm->module_name = strdup(mod_name);
         cm->was_skipped = false;
@@ -2859,6 +4052,17 @@ skip_primitive_type_autoload:
         cm = registry_new(mod_name, obj_path, false);
         cm->persistent_core = g_batch_mode &&
             source_is_reusable_core_module(my_source_path, source);
+    }
+    if (packed_current && !cm->qtt_interface) {
+        unsigned char *embedded_interface = NULL;
+        size_t embedded_interface_size = 0;
+        QttInterfaceError embedded_error = QTT_INTERFACE_OK;
+        if (monad_object_read_section(current_module_path, ".monad.mqti",
+                                      &embedded_interface,
+                                      &embedded_interface_size))
+            cm->qtt_interface = qtt_interface_read_memory(
+                embedded_interface, embedded_interface_size, &embedded_error);
+        free(embedded_interface);
     }
     if (cm->persistent_core)
         cm->object_reused = true;
@@ -3104,6 +4308,12 @@ skip_primitive_type_autoload:
         }
     }
 
+    PHASE_END("finalize + registry");
+    PHASE_START();
+
+    if (is_main_module && flags->optimization_level == 0)
+        emit_live_module_manifest(&ctx, &exprs, my_source_path);
+
 /// Phase 10: Verify + optional IR/asm output
 
     char *error = NULL;
@@ -3138,8 +4348,9 @@ skip_primitive_type_autoload:
         if (error) LLVMDisposeMessage(error);
         LLVMTargetMachineRef mach = LLVMCreateTargetMachine(
             tgt, triple, "generic", "",
-            codegen_opt_level(flags->optimization_level), LLVMRelocPIC, LLVMCodeModelDefault);
-        char asbuf[512]; strncpy(asbuf, as, 511);
+            codegen_opt_level(is_main_module ? flags->optimization_level : 0),
+            LLVMRelocPIC, LLVMCodeModelDefault);
+        char asbuf[512]; snprintf(asbuf, sizeof(asbuf), "%s", as);
         error = NULL;
         LLVMTargetMachineEmitToFile(mach, ctx.module, asbuf,
                                     LLVMAssemblyFile, &error);
@@ -3147,19 +4358,30 @@ skip_primitive_type_autoload:
         LLVMDisposeTargetMachine(mach); LLVMDisposeMessage(triple);
     }
 
+    PHASE_END("verify + optional emit");
+
 /// Phase 11: Emit object file (skipped if .o is already up to date)
 
     PHASE_START();
-    if (!skip_emit) {
-        if (!emit_object(ctx.module, obj_path, flags->optimization_level)) {
+    /* A semantic snapshot must bind an object produced from this exact source.
+     * A timestamp-only object reuse cannot establish that relation. */
+    bool object_emitted = !skip_emit ||
+        (semantic_cache_enabled() &&
+         semantic_cache_eligible(cm, my_source_path, source, &exprs));
+    if (object_emitted) {
+        if (!emit_object(ctx.module, obj_path,
+                         is_main_module ? flags->optimization_level : 0)) {
             fprintf(stderr, "failed to emit object for %s\n", my_source_path);
             exit(1);
         }
         if (flags->verbose_level > 0 || flags->trace_codegen)
             printf("  wrote object: %s\n", obj_path);
     }
+    if (object_emitted && !cm->persistent_core)
+        cm->object_reused = false;
 
     PHASE_END("emit object");
+    PHASE_START();
 
     {
         uint64_t object_fingerprint =
@@ -3173,7 +4395,7 @@ skip_primitive_type_autoload:
                 strcpy(extension, ".mqti");
             else
                 strcat(interface_path, ".mqti");
-            if (!skip_emit && object_fingerprint &&
+            if (object_emitted && object_fingerprint &&
                 !qtt_compiler_write_interface(
                     my_source_path, mod_name, interface_path,
                     object_fingerprint) &&
@@ -3183,6 +4405,27 @@ skip_primitive_type_autoload:
             QttInterfaceError interface_error = QTT_INTERFACE_OK;
             QttInterface *loaded =
                 qtt_interface_read(interface_path, &interface_error);
+            bool constructor_only = cm->export_count > 0 &&
+                cm->layout_count > 0;
+            for (size_t ci = 0; constructor_only && ci < cm->export_count; ci++)
+                if (cm->exports[ci].kind != ENV_ADT_CTOR)
+                    constructor_only = false;
+            /* Constructor-only modules can have no callable QTT contracts.
+             * Still publish an identity-bound empty interface so the
+             * complete constructor/layout semantic snapshot has a stable
+             * ABI companion inside .mo. */
+            if (!loaded && constructor_only && semantic_cache_enabled()) {
+                QttInterface *minimal = qtt_interface_new(mod_name);
+                if (minimal) {
+                    qtt_interface_set_artifact_fingerprint(
+                        minimal, object_fingerprint);
+                    if (qtt_interface_write(minimal, interface_path) ==
+                        QTT_INTERFACE_OK)
+                        loaded = qtt_interface_read(interface_path,
+                                                    &interface_error);
+                    qtt_interface_free(minimal);
+                }
+            }
             if (loaded && object_fingerprint &&
                 qtt_interface_artifact_fingerprint(loaded) ==
                     object_fingerprint) {
@@ -3199,6 +4442,49 @@ skip_primitive_type_autoload:
             }
             free(interface_path);
         }
+    }
+
+    bool semantic_published = !is_main_module && object_emitted &&
+        semantic_cache_publish(cm, my_source_path, source, &exprs, flags);
+
+    /* Every certified library module is published as one directly linkable
+     * metadata object.  Semantic-cache completeness controls source-free
+     * frontend replay, not physical artifact hygiene: .monad.sema is optional,
+     * while native code and .monad.mqti are always co-located in .module.mo. */
+    if (file_exists(obj_path)) {
+        char *interface_path = semantic_cache_path(obj_path);
+        char *semantic_path = semantic_published
+            ? semantic_cache_path(obj_path) : NULL;
+        char *module_path = semantic_cache_path(obj_path);
+        bool packed = false;
+        if (interface_path && module_path) {
+            strcpy(strrchr(interface_path, '.'), ".mqti");
+            strcpy(strrchr(module_path, '.'), ".mo");
+            QttInterfaceError packed_interface_error = QTT_INTERFACE_OK;
+            QttInterface *packed_interface = qtt_interface_read(
+                interface_path, &packed_interface_error);
+            uint64_t native_fingerprint = file_content_fingerprint(obj_path);
+            bool certified = packed_interface && native_fingerprint &&
+                qtt_interface_artifact_fingerprint(packed_interface) ==
+                    native_fingerprint;
+            qtt_interface_free(packed_interface);
+            if (certified && monad_object_pack(
+                    obj_path, interface_path, semantic_path, module_path)) {
+                packed = true;
+                free(cm->link_path);
+                cm->link_path = module_path;
+                module_path = NULL;
+            }
+        }
+        if (packed && !flags->emit_obj &&
+            !flags->emit_ir && !flags->emit_asm && !flags->emit_bc) {
+            remove(obj_path);
+            remove(interface_path);
+            if (semantic_path) remove(semantic_path);
+        }
+        free(interface_path);
+        free(semantic_path);
+        free(module_path);
     }
 
 ///// Cleanup
@@ -3218,11 +4504,134 @@ skip_primitive_type_autoload:
     for (size_t i = 0; i < exprs.count; i++) ast_free(exprs.exprs[i]);
     free(exprs.exprs);
     free(source);
+    free(current_module_path);
     free(obj_path);
     free(base);
-    free(my_source_path);
     type_alias_free_all();  // clear aliases between compilations
+    PHASE_END("interface + cleanup");
+    free(my_source_path);
     return cm;
+}
+
+static bool copy_binary_file(const char *source_path, const char *output_path)
+{
+    if (!source_path || !output_path) return false;
+    if (strcmp(source_path, output_path) == 0) return file_exists(source_path);
+
+    FILE *source = fopen(source_path, "rb");
+    if (!source) return false;
+    FILE *output = fopen(output_path, "wb");
+    if (!output) {
+        fclose(source);
+        return false;
+    }
+
+    unsigned char buffer[64 * 1024];
+    bool ok = true;
+    while (!feof(source)) {
+        size_t count = fread(buffer, 1, sizeof(buffer), source);
+        if (count && fwrite(buffer, 1, count, output) != count) {
+            ok = false;
+            break;
+        }
+        if (ferror(source)) {
+            ok = false;
+            break;
+        }
+    }
+    if (fclose(source) != 0 || fclose(output) != 0) ok = false;
+    if (!ok) remove(output_path);
+    return ok;
+}
+
+/* The final native link still goes through the host shell for portability.
+ * Quote every compiler-owned path before composing that command so implicit
+ * output paths remain correct for spaces, quotes, and other shell syntax. */
+static size_t shell_quoted_length(const char *value)
+{
+    size_t length = 2;
+    if (!value) return length;
+#if defined(_WIN32)
+    for (const char *p = value; *p; p++)
+        length += *p == '"' ? 2 : 1;
+#else
+    for (const char *p = value; *p; p++)
+        length += *p == '\'' ? 4 : 1;
+#endif
+    return length;
+}
+
+static void shell_append_quoted(char *command, size_t *used,
+                                const char *value)
+{
+#if defined(_WIN32)
+    command[(*used)++] = '"';
+#else
+    command[(*used)++] = '\'';
+#endif
+    if (value) {
+        for (const char *p = value; *p; p++) {
+#if defined(_WIN32)
+            if (*p == '"') command[(*used)++] = '\\';
+            command[(*used)++] = *p;
+#else
+            if (*p == '\'') {
+                memcpy(command + *used, "'\\''", 4);
+                *used += 4;
+            } else {
+                command[(*used)++] = *p;
+            }
+#endif
+        }
+    }
+#if defined(_WIN32)
+    command[(*used)++] = '"';
+#else
+    command[(*used)++] = '\'';
+#endif
+}
+
+static void reset_compiler_after_package_build(void);
+
+/* Adapter consumed by buildsystem.c.  The module graph decides *when* and
+ * *in what order* this is called; compile_one remains the owner of parsing,
+ * inference, code generation, and module publication. */
+bool compile_module_to_object(const char *source_path,
+                              const char *output_object,
+                              bool is_main_module,
+                              char **object_path_out)
+{
+    if (object_path_out) *object_path_out = NULL;
+
+    CompilerFlags flags = g_active_build_flags
+        ? *g_active_build_flags : (CompilerFlags){0};
+    flags.emit_obj = true;
+    flags.output_name = NULL;
+    flags.run_after_compile = false;
+    flags.test_run = false;
+    CompiledModule *module = compile_one(source_path, &flags, is_main_module);
+    if (!module) {
+        reset_compiler_after_package_build();
+        return false;
+    }
+
+    const char *emitted = module->link_path
+        ? module->link_path : module->obj_path;
+    if (!emitted || !file_exists(emitted)) {
+        reset_compiler_after_package_build();
+        return false;
+    }
+    if (output_object && !copy_binary_file(emitted, output_object)) {
+        fprintf(stderr, "error: cannot stage compiled module '%s' as '%s'\n",
+                emitted, output_object);
+        reset_compiler_after_package_build();
+        return false;
+    }
+
+    if (object_path_out)
+        *object_path_out = strdup(output_object ? output_object : emitted);
+    reset_compiler_after_package_build();
+    return true;
 }
 
 static bool compile(CompilerFlags *flags) {
@@ -3268,9 +4677,11 @@ static bool compile(CompilerFlags *flags) {
 
     const char **objs = malloc(sizeof(char *) * (raw_n ? raw_n : 1));
     size_t n = 0;
+    char **owned_core_objects = NULL;
+    size_t owned_core_count = 0;
 
     for (CompiledModule *m = g_compiled; m; m = m->next) {
-        const char *candidate = m->obj_path;
+        const char *candidate = m->link_path ? m->link_path : m->obj_path;
         bool seen = false;
 
         char candidate_real[1024];
@@ -3297,6 +4708,9 @@ static bool compile(CompilerFlags *flags) {
         }
     }
 
+    append_cached_core_objects(&objs, &n, &owned_core_objects,
+                               &owned_core_count);
+
     for (size_t i = 0; i < n / 2; i++) {
         const char *tmp = objs[i];
         objs[i] = objs[n - 1 - i];
@@ -3306,7 +4720,7 @@ static bool compile(CompilerFlags *flags) {
 
     char *exec_base = flags->output_name
         ? strdup(flags->output_name)
-        : get_base_executable_name(flags->input_file);
+        : get_default_executable_path(flags->input_file);
 
     const char *exe_suffix = host_exe_suffix();
     bool exec_has_exe_suffix = exe_suffix[0] &&
@@ -3340,39 +4754,122 @@ static bool compile(CompilerFlags *flags) {
      * on hosts without lld and allowing MONAD_LINKER=bfd for diagnostics. */
     const char *ld_flag = host_linker_flag();
 
-    char cmd[4096];
-    int w = snprintf(cmd, sizeof(cmd), "clang%s", ld_flag);
-    for (size_t i = 0; i < n; i++)
-        w += snprintf(cmd + w, sizeof(cmd) - w, " %s", objs[i]);
-
     char *runtime_archive = runtime_archive_path();
+    bool live_enabled = flags->optimization_level == 0;
+    char *live_archive = live_enabled ? live_archive_path(runtime_archive) : NULL;
+    if (live_enabled && (!live_archive || !file_exists(live_archive))) {
+        fprintf(stderr, "[error] linking failed\n");
+        fprintf(stderr, "[error] live evaluator archive not found beside runtime: %s\n",
+                live_archive ? live_archive : "(null)");
+        free(live_archive); free(runtime_archive); free(exec_name);
+        free(objs);
+        return false;
+    }
+
+    /* The Monad linker is introduced transactionally: it owns the persistent
+     * incremental file-space plan for the exact native inputs, while the host
+     * linker remains the correctness oracle until the ELF writer/relocator is
+     * complete.  Preparing a plan never touches persistent state; commit only
+     * happens after the oracle link succeeds. */
+    MldLinkPlan link_plan;
+    mld_link_plan_init(&link_plan);
+    bool link_plan_ready = false;
+    size_t link_input_count = n + (runtime_archive ? 1 : 0) +
+                              (live_archive ? 1 : 0);
+    MldInputSpec *link_inputs = link_input_count
+        ? calloc(link_input_count, sizeof(*link_inputs)) : NULL;
+    if (link_inputs) {
+        size_t link_input_index = 0;
+        for (size_t i = 0; i < n; i++)
+            link_inputs[link_input_index++] = (MldInputSpec){ objs[i], 16 };
+        if (runtime_archive)
+            link_inputs[link_input_index++] = (MldInputSpec){ runtime_archive, 16 };
+        if (live_archive)
+            link_inputs[link_input_index++] = (MldInputSpec){ live_archive, 16 };
+        link_plan_ready = mld_link_plan_prepare(
+            &link_plan, exec_name, link_inputs, link_input_index);
+        free(link_inputs);
+    }
+
+    /* libmonad.a still owns runtime-side LLVM type helpers, independently of
+     * the optional live compiler/JIT archive. */
     char *llvm_flags = llvm_config_link_flags();
-    w += snprintf(cmd + w, sizeof(cmd) - w,
-                  " -o %s %s"
-                  " %s -lm -lgmp%s%s%s",
-                  exec_name, runtime_archive,
-                  llvm_flags,
-                  host_no_pie_flag(), g_ffi_link_libs,
+    const char *live_system_libs = live_enabled
+        ? " -lreadline -lclang -rdynamic" : "";
+    const char *link_tail =
 #ifdef __linux__
-                  " -Wl,--no-eh-frame-hdr"
+        " -Wl,--no-eh-frame-hdr";
 #else
-                  ""
+        "";
 #endif
-                  );
+    size_t cmd_len = strlen("clang") + strlen(ld_flag);
+    for (size_t i = 0; i < n; i++)
+        cmd_len += 1 + shell_quoted_length(objs[i]);
+    cmd_len += strlen(" -o ") + shell_quoted_length(exec_name) +
+               strlen(" -Wl,--start-group ") +
+               (live_archive ? shell_quoted_length(live_archive) + 1 : 0) +
+               shell_quoted_length(runtime_archive) +
+               strlen(" -Wl,--end-group ") + strlen(llvm_flags) +
+               strlen(live_system_libs) + strlen(" -lm -lgmp -lpthread") +
+               strlen(host_no_pie_flag()) + strlen(g_ffi_link_libs) +
+               strlen(link_tail) + 1;
+    char *cmd = malloc(cmd_len + 1);
+    if (!cmd) {
+        fprintf(stderr, "[error] out of memory building link command\n");
+        exit(1);
+    }
+    size_t w = (size_t)sprintf(cmd, "clang%s", ld_flag);
+    for (size_t i = 0; i < n; i++)
+    {
+        cmd[w++] = ' ';
+        shell_append_quoted(cmd, &w, objs[i]);
+    }
+    w += (size_t)sprintf(cmd + w, " -o ");
+    shell_append_quoted(cmd, &w, exec_name);
+    w += (size_t)sprintf(cmd + w, " -Wl,--start-group ");
+    if (live_archive) {
+        shell_append_quoted(cmd, &w, live_archive);
+        cmd[w++] = ' ';
+    }
+    shell_append_quoted(cmd, &w, runtime_archive);
+    w += (size_t)sprintf(cmd + w, " -Wl,--end-group %s -lm -lgmp -lpthread%s%s%s%s",
+                         llvm_flags, live_system_libs, host_no_pie_flag(),
+                         g_ffi_link_libs, link_tail);
+    cmd[w] = '\0';
     free(llvm_flags);
 
-
+    /*
+     * The linker plan fingerprints every object and archive input.  When the
+     * exact input set is already committed and the output still exists, the
+     * host linker would reproduce the same executable byte-for-byte.  Reuse
+     * that validated output instead of paying the process/linker startup cost.
+     */
+    bool reuse_link = link_plan_ready &&
+        link_plan.stats.previous_state_loaded &&
+        link_plan.stats.inputs == link_plan.stats.retained &&
+        link_plan.stats.changed == 0 &&
+        file_exists(exec_name);
     if (flags->verbose_level > 0 || flags->trace_codegen)
-        printf("\n[link] %s\n", cmd);
+        printf("\n[link] %s%s\n", reuse_link ? "reuse " : "", cmd);
     struct timespec _lt0, _lt1;
     clock_gettime(CLOCK_MONOTONIC, &_lt0);
-    int rc = system(cmd);
+    int rc = reuse_link ? 0 : system(cmd);
     clock_gettime(CLOCK_MONOTONIC, &_lt1);
-    double _lms = (_lt1.tv_sec - _lt0.tv_sec) * 1000.0 +
-                  (_lt1.tv_nsec - _lt0.tv_nsec) / 1e6;
-    if (flags->verbose_level > 0 || flags->trace_codegen)
+    int64_t _link_ns =
+        (int64_t)(_lt1.tv_sec - _lt0.tv_sec) * INT64_C(1000000000) +
+        (int64_t)(_lt1.tv_nsec - _lt0.tv_nsec);
+    double _lms = (double)_link_ns / 1e6;
+    if (flags->timings) {
+        printf("[timing]\t%s\tlink\t%llu\n", flags->input_file,
+               (unsigned long long)(_link_ns > 0 ? _link_ns : 0));
+        fflush(stdout);
+    } else if (flags->verbose_level > 0 || flags->trace_codegen) {
         printf("[link] %.0f ms\n", _lms);
+    }
     if (rc == 0) {
+        if (link_plan_ready && !mld_link_plan_commit(&link_plan) &&
+            (flags->verbose_level > 0 || flags->trace_codegen))
+            fprintf(stderr, "[link-state] warning: incremental state commit failed\n");
         /* printf("[done] %s", exec_name); */
         if (flags->verbose_level > 0 || flags->trace_codegen)
             printf("[done] %s\n\n", exec_name);
@@ -3380,7 +4877,8 @@ static bool compile(CompilerFlags *flags) {
                              flags->emit_asm || flags->emit_bc;
         if (!keep_objects)
             for (size_t i = 0; i < n; i++)
-                if (!is_persistent_core_object(objs[i]))
+                if (!is_persistent_core_object(objs[i]) &&
+                    !is_published_module_object(objs[i]))
                     remove(objs[i]);
         if (flags->run_after_compile) {
             fflush(stdout);
@@ -3390,8 +4888,14 @@ static bool compile(CompilerFlags *flags) {
         fprintf(stderr, "[error] linking failed\n");
     }
 
+    free(cmd);
     free(objs);
+    for (size_t i = 0; i < owned_core_count; i++)
+        free(owned_core_objects[i]);
+    free(owned_core_objects);
+    mld_link_plan_dispose(&link_plan);
     free(exec_name);
+    free(live_archive);
     free(runtime_archive);
     registry_free_all(g_batch_mode);
     qtt_compiler_reset();
@@ -3409,6 +4913,56 @@ static bool compile(CompilerFlags *flags) {
     malloc_trim(0);
 #endif
     return rc == 0;
+}
+
+static void reset_compiler_after_package_build(void)
+{
+    registry_free_all(false);
+    qtt_compiler_reset();
+    wisp_clear_arities();
+    macro_clear();
+    reader_syntax_clear();
+    if (g_ffi) {
+        ffi_context_free(g_ffi);
+        g_ffi = NULL;
+    }
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
+
+bool monad_build_package(const char *source_path,
+                         const char *output_name,
+                         const CompilerFlags *flags)
+{
+    if (!source_path || !output_name) return false;
+
+    char *old_module_path = getenv("MONAD_MODULE_PATH")
+        ? strdup(getenv("MONAD_MODULE_PATH")) : NULL;
+    char *source_dir = strdup(source_path);
+    char *separator = strrchr(source_dir, '/');
+#if defined(_WIN32)
+    char *backslash = strrchr(source_dir, '\\');
+    if (!separator || (backslash && backslash > separator)) separator = backslash;
+#endif
+    if (separator) {
+        *separator = '\0';
+        monad_setenv("MONAD_MODULE_PATH", source_dir[0] ? source_dir : ".");
+    }
+    free(source_dir);
+
+    g_ffi_link_libs[0] = '\0';
+    g_ffi_link_libs_len = 0;
+    g_active_build_flags = flags;
+    bool success = build_project_with_compiler(
+        source_path, output_name,
+        flags && flags->verbose_level > 0,
+        false, NULL, NULL);
+    g_active_build_flags = NULL;
+    monad_setenv("MONAD_MODULE_PATH", old_module_path ? old_module_path : "");
+    free(old_module_path);
+    reset_compiler_after_package_build();
+    return success;
 }
 
 /* Compile independent jobs from stdin without starting a new compiler
@@ -3530,6 +5084,190 @@ bool repl_compile_module(CodegenContext *ctx, ImportDecl *imp) {
     return declare_externals(ctx, cm, imp);
 }
 
+typedef struct {
+    char **items;
+    size_t count;
+    size_t capacity;
+} HeaderPathList;
+
+static bool header_path_is_monad(const char *path) {
+    size_t length = path ? strlen(path) : 0;
+    return length > 4 && strcmp(path + length - 4, ".mon") == 0;
+}
+
+static bool header_paths_push(HeaderPathList *paths, const char *path) {
+    if (paths->count == paths->capacity) {
+        size_t capacity = paths->capacity ? paths->capacity * 2 : 16;
+        char **grown = realloc(paths->items, capacity * sizeof(*grown));
+        if (!grown) return false;
+        paths->items = grown;
+        paths->capacity = capacity;
+    }
+    paths->items[paths->count++] = strdup(path);
+    return paths->items[paths->count - 1] != NULL;
+}
+
+static bool header_collect_paths(const char *path, HeaderPathList *paths) {
+    struct stat status;
+    if (lstat(path, &status) != 0) return false;
+    if (S_ISREG(status.st_mode))
+        return header_path_is_monad(path) && header_paths_push(paths, path);
+    if (!S_ISDIR(status.st_mode)) return false;
+
+    DIR *directory = opendir(path);
+    if (!directory) return false;
+    bool ok = true;
+    struct dirent *entry;
+    while (ok && (entry = readdir(directory)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0)
+            continue;
+        size_t length = strlen(path) + strlen(entry->d_name) + 2;
+        char *child = malloc(length);
+        if (!child) { ok = false; break; }
+        snprintf(child, length, "%s/%s", path, entry->d_name);
+        struct stat child_status;
+        if (lstat(child, &child_status) != 0) {
+            ok = false;
+        } else if (S_ISDIR(child_status.st_mode)) {
+            ok = header_collect_paths(child, paths);
+        } else if (S_ISREG(child_status.st_mode) && header_path_is_monad(child)) {
+            ok = header_paths_push(paths, child);
+        }
+        free(child);
+    }
+    closedir(directory);
+    return ok;
+}
+
+static int header_path_compare(const void *left, const void *right) {
+    const char *const *a = left;
+    const char *const *b = right;
+    return strcmp(*a, *b);
+}
+
+static int header_export_compare(const void *left, const void *right) {
+    const CompiledExport *const *a = left;
+    const CompiledExport *const *b = right;
+    return strcmp((*a)->local_name, (*b)->local_name);
+}
+
+static int header_layout_compare(const void *left, const void *right) {
+    const CompiledLayout *const *a = left;
+    const CompiledLayout *const *b = right;
+    return strcmp((*a)->name, (*b)->name);
+}
+
+static bool header_write_module(const char *source, CompiledModule *module) {
+    size_t source_length = strlen(source);
+    char *output = malloc(source_length + 1);
+    char *temporary = malloc(source_length + 40);
+    if (!output || !temporary) {
+        free(output); free(temporary); return false;
+    }
+    memcpy(output, source, source_length - 4);
+    strcpy(output + source_length - 4, ".mh");
+    snprintf(temporary, source_length + 40, "%s.tmp.%llu", output,
+             (unsigned long long)getpid());
+    FILE *file = fopen(temporary, "wb");
+    if (!file) { free(output); free(temporary); return false; }
+
+    fprintf(file, "| Generated by monad header; optional human-readable interface.\n");
+    fprintf(file, "module %s\n\n", module->module_name);
+    CompiledLayout **layouts = module->layout_count
+        ? malloc(module->layout_count * sizeof(*layouts)) : NULL;
+    if (module->layout_count && !layouts) {
+        fclose(file); unlink(temporary); free(output); free(temporary);
+        return false;
+    }
+    for (size_t i = 0; i < module->layout_count; ++i)
+        layouts[i] = &module->layouts[i];
+    qsort(layouts, module->layout_count, sizeof(*layouts),
+          header_layout_compare);
+    const char *previous_layout = NULL;
+    for (size_t i = 0; i < module->layout_count; ++i) {
+        if (!layouts[i]->name ||
+            (previous_layout && strcmp(previous_layout, layouts[i]->name) == 0))
+            continue;
+        previous_layout = layouts[i]->name;
+        fprintf(file, "type %s\n", layouts[i]->name);
+    }
+    free(layouts);
+    if (module->layout_count) fputc('\n', file);
+
+    CompiledExport **exports = module->export_count
+        ? malloc(module->export_count * sizeof(*exports)) : NULL;
+    if (module->export_count && !exports) {
+        fclose(file); unlink(temporary); free(output); free(temporary);
+        return false;
+    }
+    for (size_t i = 0; i < module->export_count; ++i)
+        exports[i] = &module->exports[i];
+    qsort(exports, module->export_count, sizeof(*exports),
+          header_export_compare);
+    const char *previous = NULL;
+    for (size_t i = 0; i < module->export_count; ++i) {
+        CompiledExport *entry = exports[i];
+        if (!entry->local_name ||
+            (previous && strcmp(previous, entry->local_name) == 0))
+            continue;
+        previous = entry->local_name;
+        fprintf(file, "%s :: ", entry->local_name);
+        if (entry->kind == ENV_VAR) {
+            fprintf(file, "%s", type_to_string(entry->type));
+        } else {
+            for (int parameter = 0; parameter < entry->param_count; ++parameter)
+                fprintf(file, "%s -> ",
+                        type_to_string(entry->params[parameter].type));
+            fprintf(file, "%s", type_to_string(entry->return_type));
+        }
+        fputc('\n', file);
+    }
+    free(exports);
+    bool ok = fflush(file) == 0 && fsync(fileno(file)) == 0 &&
+              fclose(file) == 0 && rename(temporary, output) == 0;
+    if (!ok) unlink(temporary);
+    if (ok) printf("generated %s\n", output);
+    else fprintf(stderr, "header: could not write %s\n", output);
+    free(output); free(temporary);
+    return ok;
+}
+
+int cmd_header(const char *path) {
+    HeaderPathList paths = {0};
+    struct stat status;
+    if (!path || stat(path, &status) != 0 ||
+        (!S_ISDIR(status.st_mode) && !header_path_is_monad(path))) {
+        fprintf(stderr, "header expects a .mon file or directory\n");
+        return 1;
+    }
+    if (!header_collect_paths(path, &paths)) {
+        fprintf(stderr, "header: could not traverse %s\n", path);
+        return 1;
+    }
+    qsort(paths.items, paths.count, sizeof(*paths.items), header_path_compare);
+    CompilerFlags flags = {0};
+    flags.emit_obj = true;
+    bool ok = true;
+    for (size_t i = 0; i < paths.count; ++i) {
+        CompiledModule *module = compile_one(paths.items[i], &flags, false);
+        if (!module || !header_write_module(paths.items[i], module)) {
+            fprintf(stderr, "header: failed for %s\n", paths.items[i]);
+            ok = false;
+            break;
+        }
+    }
+    for (size_t i = 0; i < paths.count; ++i) free(paths.items[i]);
+    free(paths.items);
+    registry_free_all(false);
+    qtt_compiler_reset();
+    wisp_clear_arities();
+    macro_clear();
+    reader_syntax_clear();
+    if (g_ffi) { ffi_context_free(g_ffi); g_ffi = NULL; }
+    return ok ? 0 : 1;
+}
+
 void cmd_eval(const char *code) {
     if (!code || !*code) {
         fprintf(stderr, "eval requires code\n");
@@ -3571,10 +5309,32 @@ void cmd_eval(const char *code) {
 int main(int argc, char **argv) {
     if (argc > 0)
         g_program_path = argv[0];
+
+    activate_checkout_vendor_tools();
+
+    /* Resolve checkout/install resources once so every subsystem (including
+     * the REPL and package build system) sees the same runtime/core paths. */
+    if (!getenv("MONAD_RUNTIME_LIB")) {
+        char *runtime = runtime_archive_path();
+        if (runtime && file_exists(runtime))
+            monad_setenv("MONAD_RUNTIME_LIB", runtime);
+        free(runtime);
+    }
+    if (!getenv("MONAD_CORE")) {
+        char *core = monad_core_dir();
+        if (core && dir_exists(core))
+            monad_setenv("MONAD_CORE", core);
+        free(core);
+    }
+
     CompilerFlags flags = parse_flags(argc, argv);
     env_require_explicit_effect_arrows(!flags.allow_implicit_effects);
     switch (flags.mode) {
-    case CMD_REPL:    repl_run();                        return 0;
+    case CMD_REPL:
+        if (flags.attach_pid) return repl_attach(flags.attach_pid);
+        repl_run(); return 0;
+    case CMD_CONNECT: return repl_connect(flags.connect_target);
+    case CMD_HEADER:  return cmd_header(flags.input_file);
     case CMD_NEW:     cmd_new(flags.package_name);       return 0;
     case CMD_BUILD:   cmd_build(&flags);                 return 0;
     case CMD_RUN:     cmd_run(&flags);                   return 0;

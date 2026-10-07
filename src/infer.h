@@ -223,7 +223,7 @@ typedef struct InferCtx {
     struct DepCtx   *dctx;           // TT Master Global Scope
     const char      *filename;       // for error messages
     bool             had_error;
-    char             error_msg[512];
+    char             error_msg[2048];
     /* Hole tracking — explicit ? in expressions */
     bool             has_holes;
     int              hole_count;

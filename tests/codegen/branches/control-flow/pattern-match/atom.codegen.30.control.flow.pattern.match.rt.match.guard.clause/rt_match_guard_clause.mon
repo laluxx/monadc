@@ -1,5 +1,4 @@
 :TEST-ID tests.codegen.rt-match-guard-clause
-:TEST-TIER regression
 :TEST-STATUS passing-baseline-2026-06-15
 :TEST-CODEGEN-ATOM atom.codegen.30.control.flow.pattern.match.rt.match.guard.clause
 :TEST-QUALITY branch-regression

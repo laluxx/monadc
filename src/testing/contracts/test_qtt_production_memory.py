@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class QttProductionMemoryTests(unittest.TestCase):
     def test_polymorphic_export_round_trips_at_two_imported_types(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module PolyProvider [identity])
 (define identity (lambda (x) x))
@@ -63,7 +63,7 @@ class QttProductionMemoryTests(unittest.TestCase):
                              ["42", "hello"])
 
     def test_projected_result_contract_is_reclaimed_by_caller(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttProjectedCall)
 (layout Owner [name :: String] [spare :: String])
@@ -129,7 +129,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "23")
 
     def test_imported_projected_result_contract_reclaims_in_consumer(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         provider = """
 (module ProjectedOwner [take-name])
 (layout Owner [name :: String] [spare :: String])
@@ -209,7 +209,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "31")
 
     def test_projected_layout_move_uses_masked_structural_cleanup(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (module QttProjectedCleanup)
 (layout Owner [name :: String] [spare :: String])
@@ -266,7 +266,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "Ada")
 
     def test_verified_owned_string_replacement_frees_displaced_value(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-owned
   (lambda ([_ : Int] -> String)
@@ -322,7 +322,7 @@ class QttProductionMemoryTests(unittest.TestCase):
                 executed.stdout.strip(), "replacement allocation")
 
     def test_repeated_replacement_consumes_each_certificate_once(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-twice
   (lambda ([_ : Int] -> String)
@@ -368,7 +368,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "generation two")
 
     def test_replaced_value_is_reclaimed_at_scope_exit_when_dead(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-then-drop
   (lambda ()
@@ -413,7 +413,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "19")
 
     def test_branch_replacement_emits_path_local_destruction(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-branch
   (lambda ([choose : Bool] -> String)
@@ -484,7 +484,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             )
 
     def test_asymmetric_branch_preserves_or_replaces_one_owner(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-asymmetric
   (lambda ([choose : Bool] -> String)
@@ -545,7 +545,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             )
 
     def test_nested_branch_replacements_consume_path_exact_certificates(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-nested
   (lambda ([outer : Bool] [inner : Bool] -> String)
@@ -611,7 +611,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             )
 
     def test_memory_opt_out_does_not_emit_replacement_free(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-static
   (lambda ([_ : Int] -> String)
@@ -652,7 +652,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "static new")
 
     def test_uncertified_alias_replacement_falls_back_without_free(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define replace-with-alias
   (lambda ([borrowed : String] -> String)
@@ -693,7 +693,7 @@ class QttProductionMemoryTests(unittest.TestCase):
                 executed.stdout.strip(), "not freshly allocated")
 
     def test_fresh_call_replacement_transfers_and_reclaims_old_owner(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define fresh-prefix
   (lambda ([text : String] -> String)
@@ -750,7 +750,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "97")
 
     def test_verified_owned_string_binding_emits_and_executes_free(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define reclaim
   (lambda ()
@@ -792,7 +792,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "7")
 
     def test_multiple_dead_owned_bindings_are_reclaimed(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define reclaim-many
   (lambda ()
@@ -832,7 +832,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "11")
 
     def test_owned_and_borrowed_alias_bindings_reclaim_one_capability(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define reclaimAlias
   (lambda ()
@@ -876,7 +876,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "41")
 
     def test_nested_owned_scopes_reclaim_inner_and_outer_values(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define reclaim-nested
   (lambda ()
@@ -916,7 +916,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "13")
 
     def test_dead_fresh_string_call_result_transfers_into_cleanup(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define fresh-prefix
   (lambda ([text : String] -> String)
@@ -964,7 +964,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "17")
 
     def test_fresh_call_result_moved_out_is_not_reclaimed_in_callee(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """
 (define fresh-prefix
   (lambda ([text : String] -> String)
@@ -1010,7 +1010,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "97", ir)
 
     def test_imported_fresh_result_uses_provider_ownership_contract(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         provider = """
 (module Fresh [fresh-prefix])
 (define fresh-prefix
@@ -1169,7 +1169,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(fallback_run.stdout.strip(), "23")
 
     def test_qualified_import_carries_provider_ownership_contract(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         provider = """
 (module Fresh [fresh-prefix])
 (define fresh-prefix
@@ -1223,7 +1223,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "29")
 
     def test_imported_static_result_is_not_reclaimed(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         provider = """
 (module Stable [stable-text])
 (define stable-text
@@ -1272,7 +1272,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "31")
 
     def test_local_definition_shadows_imported_ownership_contract(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         provider = """
 (module Stable [make-text])
 (define make-text
@@ -1324,7 +1324,7 @@ class QttProductionMemoryTests(unittest.TestCase):
             self.assertEqual(executed.stdout.strip(), "37")
 
     def test_disabled_or_moved_binding_does_not_emit_drop(self):
-        subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+        subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         cases = {
             "disabled": (
                 {"MONAD_QTT_MEMORY": "0"},

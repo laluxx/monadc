@@ -771,8 +771,12 @@ static AST *syntax_eval_impl(AST *node) {
     if (helper)
         return syntax_eval_transformer_call(helper, node);
 
-    if (name && strcmp(name, "quote") == 0 && node->list.count == 2)
-        return ast_clone(node->list.items[1]);
+    if (name && strcmp(name, "quote") == 0 && node->list.count == 2) {
+        AST *result = ast_clone(node->list.items[1]);
+        if (result && !node->syntax_argument_quote)
+            result->syntax_quoted = true;
+        return result;
+    }
 
     if (name && strcmp(name, "quasiquote") == 0 && node->list.count == 2)
         return syntax_quasiquote(node->list.items[1], 1);
@@ -1051,6 +1055,14 @@ static AST *syntax_eval_impl(AST *node) {
             result = syntax_number((double)argument->end_column, argument);
         ast_free(argument);
         return result;
+    }
+
+    if (name && strcmp(name, "syntax-quoted?") == 0 &&
+        node->list.count == 2) {
+        AST *argument = syntax_eval(node->list.items[1]);
+        bool quoted = argument && argument->syntax_quoted;
+        ast_free(argument);
+        return syntax_bool(quoted, node);
     }
 
     if (name && strcmp(name, "syntax-error") == 0 && node->list.count == 3) {
@@ -1350,7 +1362,31 @@ static AST *subst(AST *node, BindTable *bt, RenameTable *rt,
                 begin->column = node->column;
                 return begin;
             }
-            return ast_clone(b->value);
+            /* Macro parameters are syntax values, not expressions to run
+             * while evaluating the transformer.  Keep the call-site tree
+             * behind an explicit quote so predicates such as
+             * `syntax-symbol?` can inspect an arbitrary form (including an
+             * `(if ...)` RHS) without the Syntax evaluator mistaking it for
+             * its own compile-time conditional.  Constructors like
+             * `syntax-list` evaluate the quote and receive the original
+             * Syntax node, preserving the normal transformer API. */
+            /* A preceding transformer may already have protected this
+             * syntax value.  Do not add a second quote: helper calls should
+             * see the same one-level value that their caller produced. */
+            if (b->value && b->value->type == AST_LIST &&
+                b->value->list.count == 2 &&
+                b->value->list.items[0]->type == AST_SYMBOL &&
+                strcmp(b->value->list.items[0]->symbol, "quote") == 0)
+                return ast_clone(b->value);
+
+            AST *quoted = ast_new_list();
+            ast_list_append(quoted, ast_new_symbol("quote"));
+            ast_list_append(quoted, ast_clone(b->value));
+            quoted->syntax_argument_quote = true;
+            quoted->line = b->value ? b->value->line : node->line;
+            quoted->column = b->value ? b->value->column : node->column;
+            quoted->end_column = b->value ? b->value->end_column : node->end_column;
+            return quoted;
         }
         /* 2. Introduced name → hygienic rename */
         const char *fresh = rt_lookup(rt, node->symbol);
@@ -1753,6 +1789,10 @@ ASTList macro_expand_all(AST **exprs, size_t count) {
     /* ---- Phase 1: register macros, remove their defines from output ---- */
     AST  **kept       = malloc(sizeof(AST*) * (count ? count : 1));
     size_t kept_count = 0;
+    if (!kept) {
+        free(exprs);
+        READER_ERROR(1, 1, "out of memory while preparing macro expansion");
+    }
 
     for (size_t i = 0; i < count; i++) {
         const char *mac_name = NULL;

@@ -1,0 +1,1242 @@
+#+TITLE: Monad Embedding Work Queue
+#+AUTHOR: human+Codex
+#+DATE: 2026-10-04
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:nil
+#+TODO: DOING(g) NEXT(n) TODO(t) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
+#+TAGS: embed(e) compiler(c) semantics(s) scheme(q) elisp(l) runtime(r) qtt(k) api(a) memory(m) perf(p) tests(t) glemax(g) research(x) docs(u) abi(b) concurrency(n) syntax(y)
+
+- End state: Glemax has no editor-owned Lisp evaluator/runtime.  C exposes host
+  capabilities and native resources; Monad owns language semantics, compilation,
+  dynamic language values, binding policy, control semantics, metadata, and
+  hosted Scheme/Emacs-Lisp personalities.
+- Do not achieve that end state by moving the current C Lisp compatibility layer
+  wholesale into =src/embed=.  The compiler must own the semantics; the runtime
+  should remain a small implementation of generic capabilities and lifetimes.
+- Preserve the existing zero-wrapper native contract.  A hosted dynamic language
+  must not force =monad_value_t= boxing onto statically inferred closed calls.
+
+* Operating contract
+
+This file is the canonical *execution index* for the Monad embedding subsystem.
+It answers one question quickly: /what work may start next, and what proves that
+it moved the subsystem toward compiler-owned language embedding?/
+
+Durable semantics, formal proofs, architecture, and completed cycle narratives
+belong in =README.org= and the compiler's canonical =context/= documents.  This
+queue may state the law a task must establish, but it must not become a second
+incompatible specification.
+
+The architectural objective is stronger than Guile replacement.  Glemax is the
+current forcing function, but the result must be a general language-hosting
+substrate: Scheme, Emacs Lisp, editor DSLs, theme languages, shader languages,
+and future personalities must be expressible without adding one C mini-runtime
+per language.
+
+** Agent selection algorithm
+
+When a prompt does not name a specific task or subsystem:
+
+1. Read only [[*Execution queue][Execution queue]] first.
+2. Continue the first =DOING= task from top to bottom.
+3. If no =DOING= task exists, start the first =NEXT= task from top to bottom.
+4. Skip =BLOCKED= tasks.
+5. Never select =TODO=, =RESEARCH=, Inbox, Incubator, Reference, or Archive work
+   unless the user explicitly asks for that area or promotes it.
+6. A prompt naming a task overrides queue selection but does not silently change
+   lifecycle state.
+7. If implementation would require inventing a language semantic, stop and
+   improve its formal contract or mark the task =BLOCKED=.
+8. When a task touches a language-specific behavior, first ask whether it can be
+   expressed as a generic compiler/runtime mechanism plus a language module.  A
+   hard-coded Scheme/Elisp branch in the base runtime requires explicit written
+   justification.
+
+Multiple =DOING= entries are allowed for parallel human work.  For an unscoped
+autonomous agent, top-to-bottom order is the tie-breaker.
+
+** Lifecycle keywords
+
+- =DOING= — implementation is currently in progress.
+- =NEXT= — implementation-ready and explicitly ordered next.
+- =TODO= — accepted backlog; not scheduled.
+- =BLOCKED= — accepted work with a named missing dependency or semantic fact.
+- =RESEARCH= — investigate/design only; the heading does not authorize a
+  production implementation.
+- =DONE= — the stated completion contract has passed.
+- =SUPERSEDED= — retained historical evidence with a named replacement.
+
+Only actionable headings carry lifecycle keywords.  Roadmap/container headings
+must not carry a lifecycle keyword when their children are the actual tasks.
+
+** Task contract
+
+Every =DOING= and =NEXT= heading must contain:
+
+- a one-paragraph *Goal*;
+- a canonical =:CONTEXT:= property or explicit source locations;
+- an observable *Completion contract* expressed as checkboxes;
+- enough acceptance evidence to distinguish semantic completion from API
+  plumbing;
+- explicit dependencies and guardrails where violating them could change the
+  language, ABI, ownership, or concurrency model;
+- a performance statement when the task can affect typed native calls or a hot
+  editor path.
+
+A =TODO= should be promoted to =NEXT= only after a fresh agent can implement it
+without reconstructing intent from chat history.
+
+Checkboxes are evidence inside a task, not independent queue entries.
+
+** Definition of done
+
+Unless a task explicitly narrows this contract, =DONE= means:
+
+- the public C boundary remains versioned, opaque, C11/C++ compatible, and has
+  explicit ownership for every returned/borrowed/transferred object;
+- language failures return through structured status/diagnostic channels and do
+  not unwind, =longjmp=, abort, or exit through host C frames;
+- inferred closed native calls remain exact compiler-emitted calls with no
+  universal dynamic value, boxing, allocation, reflection, or per-call signature
+  dispatcher on the hot path;
+- new language semantics have executable law/regression tests, not just examples;
+- the standalone runtime regressions, compiler-tree embedding suite, ASan/UBSan,
+  and TSan gates pass for the affected paths;
+- changes to code generation or native publication have a checked ABI/IR proof
+  and, where relevant, a matched benchmark;
+- Glemax differential/integration tests pass for any behavior claimed as an
+  editor/Elisp compatibility migration;
+- documentation describes the semantics that actually ship and records any
+  remaining approximation explicitly;
+- no failure is hidden by resetting/suppressing an error or by silently
+  materializing a dynamic wrapper on a path documented as native;
+- commit/push/CI are complete when the task is being closed in the canonical
+  repository.
+
+** Editing rules
+
+- New raw ideas go to [[*Inbox][Inbox]] or [[*Incubator][Incubator]].
+- Do not duplicate tasks merely because Glemax, the compiler, and =src/embed=
+  each expose the same semantic gap.  Pick one canonical owner and link it.
+- Preserve cycle history and proof evidence; move completed work to
+  [[*Archive][Archive]] rather than deleting the rationale.
+- Keep [[*Execution queue][Execution queue]] short enough to scan without
+  unfolding the backlog.
+- Keep progress cookies truthful.
+- Prefer one semantic change per task.  Split representation, API, and language
+  policy if they can be validated independently.
+- Do not widen the native ABI algebra merely to make a dynamic-language feature
+  easy.  Dynamic reification and native representation are separate domains.
+- Do not add a policy helper such as a hook runner, command dispatcher, truth
+  predicate, or equality mode to the base runtime until its semantics are either
+  demonstrably language-independent or parameterized by a compiler-owned
+  language contract.
+
+* Architectural objective
+
+The desired final architecture is:
+
+#+begin_example
+                     hosted source languages
+          Scheme / Elisp / editor DSL / theme / shader / ...
+                              |
+                              v
+                    syntax + macro expansion
+                              |
+                              v
+                  compiler-owned semantics
+          types / effects / namespaces / control / metadata
+                              |
+              +---------------+---------------+
+              |                               |
+              v                               v
+      statically known values          reified dynamic values
+        native representations          only where required
+              |                               |
+              +---------------+---------------+
+                              |
+                         Monad runtime
+              code generations / lifetimes / capabilities
+                              |
+                              v
+                          C host APIs
+                              |
+                              v
+                            Glemax
+#+end_example
+
+The anti-target is:
+
+#+begin_example
+Glemax -> C Lisp runtime -> Monad runtime -> compiler
+#+end_example
+
+or the cosmetically different:
+
+#+begin_example
+Glemax -> "generic" C runtime containing hard-coded Lisp semantics -> compiler
+#+end_example
+
+The compiler owns *meaning*.  The runtime owns *representation, lifetime,
+publication, synchronization, and host capability enforcement*.  A language
+personality should be principally a compiled Monad module plus declarative
+semantic descriptors, not a growing switch statement in =object_space.c=.
+
+** Two representations, one language
+
+The existing split between the native ABI and the object space is valuable and
+must remain explicit.
+
+For a source type =tau=, let =N[tau]= denote its certified native
+representation.  Let =D[L]= denote the reified dynamic value domain of hosted
+language =L=.  Reification and checked reflection form a partial isomorphism on
+representable values:
+
+#+begin_example
+reify_L,tau   : N[tau] -> D[L]
+reflect_L,tau : D[L]    -> Option N[tau]
+
+reflect_L,tau (reify_L,tau x) = Some x
+#+end_example
+
+Reification is a semantic boundary, not the default calling convention.
+
+The optimization law is:
+
+#+begin_example
+closed(e) and inferred(e : tau) and not reflective(e)
+----------------------------------------------------
+compile(e) uses N[tau] and contains no D[L] bridge
+#+end_example
+
+A task that causes every value to enter =D[L]= in order to support Scheme or
+Elisp has failed the architecture even if compatibility tests pass.
+
+** Language personality model
+
+The compiler should converge on a small, explicit semantic dictionary rather
+than embedding one Lisp in C.  The exact representation is intentionally not
+fixed by this queue, but any design must be able to express at least:
+
+#+begin_example
+L = <K, Truth, Equality, Apply, Scope, Control, Metadata, Reader>
+#+end_example
+
+where:
+
+- =K= is the finite or extensible set of binding spaces/namespaces;
+- =Truth= defines the language's false/true observation at dynamic boundaries;
+- =Equality= names identity and structural equality relations;
+- =Apply= defines callable values and arity/application failure;
+- =Scope= defines lexical, dynamic, module, and host-visible binding behavior;
+- =Control= defines non-local exits, unwind guarantees, and condition handling;
+- =Metadata= defines language-visible properties without making editor commands
+  a primitive concept of the runtime;
+- =Reader= connects the language's surface syntax to Monad syntax objects.
+
+Most entries should lower to ordinary Monad definitions.  Only mechanisms that
+cannot be expressed without circularity belong in the trusted embedding kernel.
+
+** Namespace law
+
+The current object space physically bakes in one value cell and one function
+cell.  The general target is a language-indexed binding relation:
+
+#+begin_example
+Gamma_L : K_L x SymbolId -> Cell
+#+end_example
+
+with lookup, mutation, shadowing, and generation defined independently of the
+number or names of binding spaces.  Elisp can instantiate =K_L={value,function}=
+without making Lisp-2 a universal Monad runtime rule.  A Scheme-like personality
+can instantiate one ordinary binding space.  Future DSLs may define other
+spaces without changing the C object layout.
+
+** Reload coherence law
+
+A live language image is versioned.  For source identity =s= and generation =g=,
+publication is an atomic transition:
+
+#+begin_example
+Gamma_g --publish(s, Delta={add,replace,remove})--> Gamma_(g+1)
+#+end_example
+
+Readers pinned to =g= observe a coherent old world until release; new readers
+observe =g+1=.  Native code ownership, dynamic cells, symbol/metadata views, and
+reflection indexes must agree on that generation or explicitly declare a
+cross-generation capability.
+
+* Execution queue
+
+** DOING Close the existing correctness gates before semantic expansion [2/7] :embed:tests:abi:memory:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-correctness-gates
+:CONTEXT: README.org :: Makefile :: tests/README.org :: bench/compare
+:END:
+
+Goal: finish the correctness work already named by Cycle 58 before widening the
+ABI or performing invasive object-space generalization.  The embedding layer
+must have deterministic failure proofs and backend-equivalence evidence so later
+semantic work can distinguish a language-design regression from an allocation or
+code-generation failure.
+
+Completion contract:
+- [ ] Add deterministic allocator-failure injection across every public
+      prepare/stage/commit path, including object-space/value construction,
+      registry growth, immutable snapshots, source analysis, native image
+      creation, and publication rollback.
+- [ ] Prove each injected failure leaves no partially visible binding, source
+      generation, symbol entry, host-ref entry, native registration, retained
+      owner, or leaked diagnostic/result object.
+- [ ] Add a differential object-file-versus-ORC suite that compares certified
+      signatures, emitted calling convention, observable results, and ownership
+      behavior for every currently supported scalar ABI shape and target.
+- [ ] Add a differential object-file-versus-ORC suite that compares certified
+      signatures, emitted calling convention, observable results, and ownership
+      behavior for every currently supported scalar ABI shape.
+- [X] Make the standalone =src/embed= test gate hermetic or explicitly split the
+      parent-tree benchmark-report dependency: an extracted subsystem must not
+      fail =make test= merely because =bench/compare/test_compare.py= cannot
+      import =src.tooling.benchmark=.
+- [X] Run strict, ASan/UBSan, and TSan gates with the new failure paths and record
+      exact commands/results in =README.org=.
+- [ ] Keep pointer/aggregate ABI expansion blocked until these gates are green.
+
+Baseline from this review (2026-10-04): all twelve compiled standalone C
+regression binaries pass when run directly.  The extracted archive's aggregate
+=make test= stops before executing them because =test-compare= imports the parent
+module =src.tooling.benchmark=, which is absent from the isolated archive.  Treat
+that as a gate-composition/packaging issue, not evidence that the runtime tests
+failed.
+
+Hermetic-gate proof (2026-10-06): copied =src/embed= into an isolated temporary
+directory and ran =env -u PYTHONPATH make -C /tmp/tmp.KPkoN5Welu/embed test=.
+All 13 C runtime regressions passed without access to the parent Python package.
+The =test= target is C-only; parent-tree report contracts remain an explicit
+=test-compare= target and are run by =./make test-embed-runtime= in the full
+checkout. This closes the archive gate-composition contract without claiming
+the compiler/SDK integration gate is green.
+
+Failure-path refresh (2026-10-06): extended
+=tests/allocation_failure_regression.c= with deterministic fail-on-N checks for
+object-space creation, all heap-backed value kinds, dynamic value/procedure
+definitions, and runtime index growth. The first run exposed a real rollback double
+free: value payload pointers were not zero-initialized when their allocation
+failed. Zero-initializing the complete sized value node fixed teardown. The
+the sweeps exposed stale output handles on OOM in dynamic definition paths;
+they now clear the output before attempting publication. The
+regressions also require failed definitions to remain invisible and the same
+object space to recover successfully afterward.
+
+Proof (2026-10-06): =./make test-embed-runtime=,
+=./make test-embed-runtime --sanitize=, and
+=./make test-embed-runtime --thread-sanitize= all pass the expanded standalone
+runtime regressions and 11 comparator contracts. The integrated SDK gate was
+subsequently restored: current emitter sources compile, and
+=./make test-embedding= stages libraries from its own build before running
+fixtures. Its refreshed pass is recorded below and in =context/embedding.org=.
+
+Index-growth refresh (2026-10-06): added a fail-on-N dynamic-binding rehash
+sweep at the 16-slot index's 75% occupancy threshold. Each failed growth keeps
+the new binding invisible, preserves all existing entries, clears the output
+handle, balances temporary allocations, and permits successful insertion in
+the same object space. The focused, ASan/UBSan, and TSan commands above were
+rerun after adding this case and all passed.
+
+Native registry growth refresh (2026-10-06): the same fail-on-N discipline now
+covers insertion 13 into a populated 16-slot native registry. Every allocation
+failure during preparation/rehash leaves the new registration absent, keeps an
+older registered function callable, returns allocations to the populated
+baseline, and permits insertion in the same runtime. All three standalone
+gates were rerun and pass.
+
+Identity-index growth refresh (2026-10-06): added separate symbol and
+host-reference interning sweeps across their 16-slot rehash thresholds. Each
+injected OOM clears the result, preserves old canonical entries with
+allocation-free lookups, and permits a successful intern retry in the same
+space. The plain, ASan/UBSan, and TSan standalone gates pass the complete suite
+and 11 comparator contracts after these additions.
+
+Value-kind refresh (2026-10-06): extended failure sweeps to heap-backed i64,
+f64, cons, and procedure constructors plus dynamic procedure publication. This
+found =monad_dynamic_define_procedure= did not clear its output binding on OOM;
+it now clears the output before constructing the callable or allocating the
+binding. The plain, ASan/UBSan, and TSan gates all pass after this fix.
+
+Backend differential baseline (2026-10-06): added
+=test_embedding_native_backend_differential.py= and the scalar fixture
+=atom.embedding.48.backend-differential.scalar=. It compiles one source through
+the batch object emitter and through the embedding SDK's QTT-certified ORC
+publisher, compares the exact certificate for every current scalar ABI atom
+(I8/U8/I16/U16/I32/U32/I64/U64/F32/F64), and compares calls at boundary and
+representative values. The focused regression passes on the current x86-64 Linux
+target. Other target configurations, multi-parameter/nullary ABI shapes, and
+explicit cross-backend owner-lifetime comparison remain unproven, so the
+differential completion checkbox and pointer/aggregate ABI block stay open.
+
+Integrated gate refresh (2026-10-06): =./make test-embedding= passes all 64
+embedding SDK contracts and all 3 QTT foreign-call proof tests. The command now
+stages the exact libraries produced by its own build before invoking fixtures;
+this avoids dependence on stale or absent checkout-root compatibility archives.
+The focused contract verifies this build-stage-run ordering. Pointer/aggregate
+expansion remains blocked because object-file-versus-ORC differential coverage
+and the full allocation-boundary audit are still open.
+
+Guardrails: no semantic redesign in this task.  Failure injection must exercise
+production allocation/publication paths rather than a parallel mock runtime.
+
+** NEXT Specify the compiler-owned embedded-language kernel [0/8] :compiler:semantics:scheme:elisp:qtt:docs:research:
+:PROPERTIES:
+:CUSTOM_ID: work-language-personality-kernel
+:CONTEXT: README.org :: include/monad/compiler.h :: include/monad/embed.h :: frontend_transaction.c :: compiler.c
+:END:
+
+Goal: define the minimal semantic kernel required for Monad to host serious
+languages without implementing each language in C.  Scheme and Elisp are the
+first adversarial personalities, but every mechanism must be justified as a
+general language-construction primitive.  The deliverable is both a formal
+contract and a compiler-facing API/IR design that can be implemented
+incrementally.
+
+Completion contract:
+- [ ] Write a canonical =context/embedding-language-kernel.org= (or equivalent)
+      defining syntax ownership, binding spaces, dynamic reification, truth,
+      equality, application, dynamic scope, control effects, metadata, and host
+      capabilities, with explicit trusted-kernel versus library-defined parts.
+- [ ] Define the representation/reification laws =N[tau] <-> D[L]=, including
+      which direction may fail, which operations allocate, and when QTT
+      ownership evidence is required.
+- [ ] State and test the zero-dynamic-bridge theorem for closed inferred calls:
+      adding a hosted Scheme/Elisp personality must not insert =monad_value_t=
+      into a monomorphic native call graph that does not reflect.
+- [ ] Define =Gamma_L : K_L x SymbolId -> Cell= and the lookup/mutation laws for
+      lexical, global, dynamically rebound, and host-imported bindings.
+- [ ] Define a control/effect contract in which language-level non-local exits
+      and cleanup are compiler/runtime effects but no language unwind crosses a
+      host C frame.
+- [ ] Define generation coherence between compiler environment snapshots,
+      dynamic cells, metadata, and native publications after live reload.
+- [ ] Prototype at least two genuinely different personalities over the same
+      kernel (a one-namespace Scheme-like profile and a Lisp-2 Elisp-like
+      profile) without conditional branches on their names in the base runtime.
+- [ ] Add executable law tests for the semantic dictionary before promoting the
+      next namespace/object-space migration task to implementation.
+
+Guardrails: do not design a callback-vtable interpreter in C.  The semantic
+profile should be compile-time/declarative where possible and implemented by
+compiled Monad code where semantics are ordinary functions/macros/effects.
+
+** NEXT Generalize the hard-coded Lisp-2 object-space namespace [0/7] :embed:compiler:semantics:api:perf:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-language-defined-binding-spaces
+:CONTEXT: object_space_internal.h :: object_space.c :: value.c :: include/monad/embed.h :: tests/editor_dynamic_regression.c
+:END:
+
+Goal: replace the physical =value/function= dual-cell policy in
+=monad_dynamic_binding= with a generic, compiler-described binding-space model.
+Elisp must still obtain independent value and function cells, but Lisp-2 must
+stop being a structural invariant of the embedding runtime.
+
+Completion contract:
+- [ ] Introduce stable namespace/binding-space identities and a binding key that
+      can represent an arbitrary =K_L x SymbolId= without allocating on hot
+      point lookup.
+- [ ] Preserve O(1)-expected indexed lookup, stable public handles across index
+      growth, generation checks, and thread-affinity/ownership guarantees.
+- [ ] Express the existing Lisp-2 behavior as one language profile and a
+      one-namespace Scheme profile as another; both pass the same generic
+      namespace law suite.
+- [ ] Move =monad_dynamic_call_named= onto the generic binding-space/application
+      mechanism or make it a compatibility wrapper whose implementation contains
+      no Lisp-specific policy.
+- [ ] Remove hook execution policy from the primitive namespace layer.
+      =monad_dynamic_run_hook= may remain temporarily as a compatibility wrapper,
+      but hook failure/continuation semantics must live in a language/editor
+      module rather than be universal runtime behavior.
+- [ ] Provide a migration path for existing =monad_dynamic_binding_*= callers and
+      document which API is compatibility-only versus architectural.
+- [ ] Benchmark current Glemax-style value/function lookup before and after;
+      regression is accepted only with measured justification and no change to
+      the zero-wrapper native call path.
+
+Guardrails: do not replace two hard-coded cells with a fixed larger enum of
+=VALUE/FUNCTION/PROPERTY/MACRO/COMMAND=.  The point is language-defined binding
+spaces, not a more elaborate Lisp struct.
+
+** NEXT Make metadata, properties, keywords, and commands compiler-owned [0/7] :compiler:semantics:elisp:glemax:api:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-language-metadata-command-contract
+:CONTEXT: README.org Cycle 54 next steps :: value_internal.h :: include/monad/embed.h :: compiler.c
+:END:
+
+Goal: remove the need for Glemax to maintain a C property registry and separate
+command-definition index.  Procedure and symbol metadata should be first-class,
+versioned language data owned by the compiler/runtime image.  “Interactive
+command” is an editor-language interpretation of metadata, not a primitive
+kind baked into the universal object model.
+
+Completion contract:
+- [ ] Define first-class immutable/persistent property-map values (and keyword
+      representation if a distinct keyword atom is semantically justified), with
+      structural/identity laws and explicit ownership.
+- [ ] Extend callable metadata beyond name/min/max arity to a versioned descriptor
+      capable of carrying documentation, source identity/range, language-defined
+      attributes, and a typed/validated interactive specification.
+- [ ] Make metadata survive source publication/redefinition coherently and remain
+      queryable through immutable snapshots without reconstructing it from source
+      text.
+- [ ] Express Glemax command registration and =interactive= as compiled Monad
+      semantics over generic procedure metadata; C should only expose host
+      invocation/input capabilities.
+- [ ] Express symbol/property operations through the language profile or generic
+      metadata API, then remove the editor-owned property table for one migrated
+      vertical slice.
+- [ ] Add differential tests showing command discovery, docstrings, properties,
+      redefinition, and interactive metadata agree before/after migration.
+- [ ] Measure command/completion metadata lookup and ensure snapshots/caches do
+      not turn every frame or M-x query into compiler reflection.
+
+Guardrails: property maps must not become an untyped side channel that bypasses
+compiler ownership/effect rules for resources.  Metadata may describe a foreign
+object; it must not silently own one without QTT/host capability evidence.
+
+* Backlog
+
+Backlog order is organizational, not priority.  An unscoped agent must not start
+from here merely because a task appears first.
+
+** Compiler-owned language semantics
+
+*** TODO Compile hosted Scheme/Elisp forms through syntax objects into ordinary Monad Core [0/6] :compiler:scheme:elisp:syntax:
+:PROPERTIES:
+:CUSTOM_ID: work-hosted-lisp-lowering
+:CONTEXT: compiler frontend :: macro/reader infrastructure :: frontend_transaction.c
+:END:
+
+Goal: make Lisp-looking hosted code a compiler input personality, not a request
+to an auxiliary evaluator.  The AST may remain Lisp-shaped; language constructs
+must expand/lower into the same typed core and code generator as ordinary Monad.
+
+Completion contract:
+- [ ] Define a language selection/import mechanism that installs reader and macro
+      semantics without process-global mutable compiler state.
+- [ ] Preserve syntax identity/source locations through reader transformations
+      and macro expansion so diagnostics point to hosted source.
+- [ ] Lower core Scheme-like forms (=define=, lambda, let, conditionals,
+      quotation, mutation where supported) to the normal typed core rather than
+      a dynamic evaluator opcode.
+- [ ] Implement representative Elisp surface forms as macros/language definitions
+      over the same substrate, including at least =defun=/=setq=/=progn=-class
+      behavior without compiler special cases named after Emacs.
+- [ ] Prove macros can emit top-level definitions, metadata, and host-capability
+      calls while retaining normal type/effect/QTT analysis.
+- [ ] Add a negative gate that fails if hosted-language compilation introduces a
+      second parser/evaluator/codegen pipeline for forms already representable by
+      the canonical compiler.
+
+*** TODO Define dynamic truth and equality as language semantics, not object-space accidents [0/5] :semantics:scheme:elisp:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-language-truth-equality
+:CONTEXT: value.c :: include/monad/embed.h :: language personality contract
+:END:
+
+Goal: distinguish runtime object identity from the language predicates built on
+it.  =monad_value_eq= may expose a stable identity primitive, but Scheme/Elisp
+truthiness, numeric equality, symbol identity, string equality, and recursive
+=eql/equal=-style relations must be language-level semantics.
+
+Completion contract:
+- [ ] Specify primitive object identity independently of language predicates.
+- [ ] Specify symbol identity relative to an intern authority/obarray rather than
+      assuming every equal-name symbol in every image is globally identical.
+- [ ] Implement Scheme-like and Elisp-like equality families as compiled library
+      semantics over generic primitives.
+- [ ] Make structural equality total for the supported dynamic graph model; if
+      cycles become legal, replace the current acyclic/depth-budget assumption
+      with a cycle-safe relation.
+- [ ] Property/law tests cover reflexivity/symmetry/transitivity where promised,
+      numeric corner cases, NaNs where relevant, interned/uninterned symbols,
+      host refs, and reloaded procedures.
+
+*** TODO Move dynamic extent and non-local control into the compiler effect model [0/7] :compiler:semantics:qtt:scheme:elisp:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-control-effects
+:CONTEXT: effects/ :: QTT :: public no-longjmp invariant :: hosted language kernel
+:END:
+
+Goal: support Scheme/Elisp-class dynamic binding, catch/throw, cleanup, and
+condition handling without an editor-owned protected-frame stack and without
+allowing language control transfer through arbitrary C frames.
+
+Completion contract:
+- [ ] Specify dynamic binding as an explicit scoped effect/environment overlay,
+      including unwind restoration and nested/reentrant calls.
+- [ ] Specify non-local exit and cleanup laws sufficient to express
+      =catch/throw=, =unwind-protect=, and Scheme-style =dynamic-wind= behavior
+      where the hosted profile requires it.
+- [ ] Lower those constructs through the compiler's effect/control machinery;
+      C embedding entry points observe only normal return/status boundaries.
+- [ ] Define how callbacks from C re-enter a dynamic extent and which extents are
+      intentionally not captured.
+- [ ] Integrate ownership/finalization with abnormal exit so QTT obligations are
+      discharged exactly once.
+- [ ] Test nested host->Monad->host->Monad control, cleanup ordering, failure
+      replacement, and reload during inactive extents.
+- [ ] Benchmark ordinary calls to prove unused control capability does not add a
+      universal dynamic frame to native code.
+
+*** RESEARCH Managed dynamic graph semantics: mutation, cycles, and collection :memory:scheme:elisp:research:qtt:
+:PROPERTIES:
+:CUSTOM_ID: research-dynamic-graph-memory
+:CONTEXT: value.c :: value_internal.h :: dynamic_value_release_regression.c
+:END:
+
+Goal: decide how far the dynamic object domain must go beyond today's immutable,
+reference-counted, acyclic values to host serious Scheme/Elisp semantics without
+forcing a tracing collector into all Monad values.
+
+Questions to answer before implementation:
+- Are mutable cons cells required for the compatibility target, or can hosted
+  libraries preserve semantics through a different representation?
+- Which vectors, strings, hash tables, records, closures, weak references, and
+  cyclic structures are required by the editor language?
+- Can dynamic graph regions use a collector while native/QTT-owned data remains
+  deterministic, or can ownership/uniqueness eliminate most cycles?
+- What is the identity law for mutated objects across reload and snapshots?
+- How will structural equality terminate on cyclic graphs?
+- What barriers are required if dynamic objects become concurrent?
+- Can a region/arena or trial-deletion collector satisfy editor workloads better
+  than a global tracing heap?
+
+Research exit: publish a representation/lifetime decision with a prototype and
+measured editor-shaped workload.  Do not bolt a conservative/global GC onto the
+runtime without this decision.
+
+*** TODO Unify compiled and reified symbol identity [0/5] :compiler:semantics:runtime:
+:PROPERTIES:
+:CUSTOM_ID: work-symbol-authority-unification
+:CONTEXT: value.c symbol interning :: compiler symbol tables :: live image reflection
+:END:
+
+Goal: remove identity mismatches between symbols created by compiled Monad code,
+syntax/macro machinery, and the host object space.  A language personality must
+have an explicit intern authority rather than accidental pointer provenance.
+
+Completion contract:
+- [ ] Introduce stable symbol identities that survive ordinary reflection and
+      image wrappers without relying on equal-name fallback comparisons.
+- [ ] Support language-defined intern tables/obarrays where identity domains are
+      intentionally distinct.
+- [ ] Define reification of compile-time/static symbols into dynamic symbols and
+      prove repeated reification preserves the personality's identity law.
+- [ ] Preserve source/module provenance separately from symbol identity.
+- [ ] Add reload, cross-module, uninterned-symbol, and host-created symbol tests.
+
+*** TODO Make dynamic application a compiler-owned callable protocol [0/6] :compiler:semantics:api:perf:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-callable-protocol
+:CONTEXT: monad_value_call :: dynamic procedure descriptor :: native registry
+:END:
+
+Goal: replace “a dynamic procedure is a C callback stored in a value” as the
+complete callable model.  Reified compiled closures, native host callbacks, and
+language-defined callable objects should share one application contract while
+closed typed calls remain raw native calls.
+
+Completion contract:
+- [ ] Reified compiled closures carry/pin their exact code generation and
+      environment lifetime.
+- [ ] Dynamic application can invoke compiled Monad closures without routing
+      through a text evaluator or rebuilding an AST.
+- [ ] Native host callbacks remain explicit capability imports with checked
+      argument/result ownership.
+- [ ] Arity/signature diagnostics carry structured expected/actual information,
+      source identity, and callable metadata.
+- [ ] Specialization removes the dynamic call protocol when the callable and
+      argument types are statically known.
+- [ ] Tests cover closure capture, recursion, redefinition, old-generation
+      callable retention, and host callback re-entry.
+
+*** TODO Make reader/macro state session-owned and language-composable [0/5] :compiler:syntax:concurrency:
+:PROPERTIES:
+:CUSTOM_ID: work-language-reader-macro-composition
+:CONTEXT: frontend_transaction.c :: existing reader/macro frontend state
+:END:
+
+Goal: let a compiler session host several language personalities without hidden
+process-global reader or macro registries and without cross-language leakage.
+
+Completion contract:
+- [ ] Reader extensions and macro environments are immutable/session-owned or
+      transactional generation-owned state.
+- [ ] Two compiler sessions can load different language profiles concurrently
+      under TSan without shared semantic mutation.
+- [ ] A source/module declares which reader/macro profile it uses and imports
+      composition explicitly.
+- [ ] Macro expansion records origin stacks suitable for editor diagnostics and
+      source navigation.
+- [ ] Profile unload/reload cannot invalidate syntax objects retained by an old
+      immutable diagnostic/environment snapshot.
+
+** Runtime representation and ownership
+
+*** TODO Generalize the reified dynamic value algebra without contaminating the native ABI [0/6] :runtime:compiler:qtt:api:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-value-algebra
+:CONTEXT: include/monad/embed.h :: value.c :: qtt.h
+:END:
+
+Goal: evolve =monad_value_t= from the current editor-enabling set into a principled
+reification algebra whose constructors are justified by hosted-language needs
+and whose ownership is understood by QTT.
+
+Completion contract:
+- [ ] Publish a closed/current algebra and an extension rule for new dynamic
+      kinds; adding a kind requires identity, equality, ownership, serialization
+      (if any), and reflection semantics.
+- [ ] Keep immediate/scalar representations implementation details behind stable
+      semantic constructors, except documented opt-in fast paths.
+- [ ] Define borrow/retain/transfer judgments for every composite edge and host
+      reference.
+- [ ] Add representation witnesses so the compiler knows when a dynamic value
+      can be projected to an unboxed native value without generic dispatch.
+- [ ] Ensure runtime-only deployment still has no LLVM dependency.
+- [ ] Add size/layout/allocation benchmarks for editor-shaped values and reject
+      growth that has no measured or semantic justification.
+
+*** TODO QTT-certify reification, host capabilities, and dynamic ownership [0/6] :qtt:compiler:runtime:
+:PROPERTIES:
+:CUSTOM_ID: work-qtt-dynamic-boundary
+:CONTEXT: include/monad/qtt.h :: foreign.c :: compiler QTT reports
+:END:
+
+Goal: make transitions between native typed values, dynamic values, and foreign
+host capabilities visible in the same quantitative ownership theory used by
+compiled code.
+
+Completion contract:
+- [ ] Define QTT judgments for reify, reflect, retain/borrow, host-ref access, and
+      callback capture.
+- [ ] Distinguish language-level duplication from runtime reference-count bumps;
+      a shared value may be duplicable while a unique host capability is not.
+- [ ] Make compiler certificates fail closed when a dynamic/foreign transition
+      lacks ownership evidence.
+- [ ] Verify abnormal control and reload retire each owned resource exactly once.
+- [ ] Export portable evidence sufficient for host/tooling inspection without
+      exposing compiler arenas or internal QTT objects.
+- [ ] Add proof regressions alongside C lifetime tests.
+
+*** RESEARCH Concurrency model for dynamic language spaces :runtime:concurrency:research:
+:PROPERTIES:
+:CUSTOM_ID: research-dynamic-space-concurrency
+:CONTEXT: object-space thread affinity :: runtime shared registry :: TSan gates
+:END:
+
+Goal: decide whether language/object spaces remain deliberately thread-affine,
+become shareable, or gain immutable/read-concurrent snapshots.  Do not silently
+turn every dynamic value reference count atomic just because Glemax eventually
+uses background threads.
+
+Research exit: specify ownership transfer, read concurrency, callback affinity,
+metadata snapshot behavior, and benchmarked synchronization costs.  The native
+registry's read-side design is not automatically the correct design for mutable
+dynamic language state.
+
+** Public API architecture
+
+*** TODO Design the next embedding API around capabilities, spaces, and snapshots [0/7] :api:compiler:runtime:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-api-vnext
+:CONTEXT: include/monad/embed.h :: include/monad/compiler.h :: include/monad/monad.h
+:END:
+
+Goal: shrink and clarify the installed API after the semantic kernel exists.
+The public surface should expose a small orthogonal set of runtime, compiler,
+language-space, value, binding/snapshot, host-capability, and native-handle
+operations.  Compatibility helpers may remain, but the architectural API must
+not read like an Emacs Lisp implementation manual.
+
+Completion contract:
+- [ ] Inventory every exported symbol by primitive, convenience, compatibility,
+      or accidental-specialization status.
+- [ ] Remove duplicate ways to perform the same lifecycle/lookup/publication
+      operation or define one canonical primitive beneath them.
+- [ ] Replace hard-coded value/function-cell APIs with generic binding-space
+      operations after the namespace task lands.
+- [ ] Keep convenience facades thin and prove they do not introduce hidden
+      dispatch or alternate ownership rules.
+- [ ] Define ABI-version migration/deprecation rules and compile/link tests for
+      supported previous headers.
+- [ ] Produce one small tutorial for a typed native host and one for a dynamic
+      language host; both must use the same underlying runtime.
+- [ ] Freeze a vNext surface only after Glemax can use it without private compiler
+      structures or C-side Lisp policy.
+
+*** TODO Replace policy-specific runtime helpers with compiled library semantics [0/5] :api:semantics:scheme:elisp:
+:PROPERTIES:
+:CUSTOM_ID: work-remove-policy-helpers
+:CONTEXT: monad_dynamic_run_hook :: monad_dynamic_call_named :: future command helpers
+:END:
+
+Goal: keep the base runtime mechanism-oriented.  Hooks, command lists, truth
+rules, property-list conventions, advice, autoload, and similar facilities
+should be ordinary hosted-language/editor libraries unless a primitive is
+required for safety or asymptotic performance.
+
+Completion contract:
+- [ ] Classify each dynamic helper as mechanism or policy.
+- [ ] Reimplement at least hook dispatch in compiled Monad over generic binding
+      and callable operations, including the editor's chosen failure policy.
+- [ ] If an optimized primitive remains, prove observational equivalence to the
+      language definition and keep the language implementation authoritative.
+- [ ] Remove language-name checks and Elisp/Scheme-specific branches from base
+      runtime translation units.
+- [ ] Add a source-level regression that changes a policy in a language module
+      without rebuilding =libmonad-embed=.
+
+*** TODO Structured diagnostics for all dynamic-language boundary failures [0/5] :api:compiler:docs:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-structured-diagnostics
+:CONTEXT: monad_error_t :: compiler diagnostics :: dynamic call/type failures
+:END:
+
+Goal: stop collapsing dynamic-language failures into generic strings where the
+compiler/runtime knows structured facts.  Hosts should be able to render Emacs-
+style or editor-specific diagnostics without parsing messages.
+
+Completion contract:
+- [ ] Define stable diagnostic codes/data for wrong type, unbound namespace
+      cell, wrong arity, stale host ref, capability violation, condition/nonlocal
+      exit at host boundary, and generation mismatch.
+- [ ] Preserve source/callable/binding identity where available.
+- [ ] Keep human strings as renderings of structured data, not the only contract.
+- [ ] Make diagnostics owned/immutable across the call boundary.
+- [ ] Differential Glemax tests render the same relevant error facts before and
+      after the C Lisp error protocol is removed.
+
+** Compiler/native convergence
+
+*** TODO Selective dynamic materialization and devirtualization [0/7] :compiler:perf:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-selective-dynamic-materialization
+:CONTEXT: native_compile.c :: live evaluator binding paths :: dynamic value layer
+:END:
+
+Goal: make a hosted dynamic language pay dynamic representation cost only at
+actual reflection/polymorphism boundaries.  The compiler should specialize
+through Lisp-looking source whenever inference proves concrete representations.
+
+Completion contract:
+- [ ] Mark reification/reflection points explicitly in typed Core/IR rather than
+      inferring them from C API calls late in codegen.
+- [ ] Propagate known dynamic tags/shapes through branches and calls so redundant
+      box/unbox pairs disappear.
+- [ ] Devirtualize known callable values into direct native calls with retained
+      generation ownership.
+- [ ] Keep genuinely runtime-polymorphic globals/cells dynamically representable
+      without poisoning unrelated local computations.
+- [ ] Emit diagnostics/optimization remarks capable of explaining why a dynamic
+      bridge remained.
+- [ ] Add IR/machine-code tests proving representative Scheme/Elisp-looking
+      numeric/string/editor helpers lower to the same native operations as
+      equivalent canonical Monad.
+- [ ] Benchmark against Guile/Emacs only on semantically matched workloads and
+      retain raw samples/checksums.
+
+*** TODO Unify compiler environment snapshots with live language reflection [0/6] :compiler:runtime:glemax:
+:PROPERTIES:
+:CUSTOM_ID: work-live-reflection-unification
+:CONTEXT: compiler environments :: runtime binding snapshots :: live source publication
+:END:
+
+Goal: give editor tooling one coherent reflection model.  Definitions, types,
+effects, QTT evidence, docs, source ranges, dynamic cells, callable metadata,
+and native generation should be queryable without Glemax merging several
+independent registries by name.
+
+Completion contract:
+- [ ] Define a stable definition/binding identity shared across compiler and live
+      runtime snapshots.
+- [ ] Query by identity/name/prefix/kind/namespace without full-image scans.
+- [ ] A snapshot states its generation and retains everything required to inspect
+      it safely after reload.
+- [ ] Dynamic-only host bindings and compiled definitions coexist without fake
+      compiler source locations.
+- [ ] Glemax M-x/C-h/completion can consume the unified index with no C-side
+      definition mirror.
+- [ ] Benchmark cold and repeated editor queries and preserve lazy/cached
+      behavior where it materially improves interaction latency.
+
+*** TODO Differential object-file/ORC gate before pointer and aggregate ABI widening [0/5] :compiler:abi:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-native-abi-widening-gate
+:CONTEXT: native_compile.c :: module descriptors :: current scalar ABI algebra
+:END:
+
+Goal: after the current differential gate exists, widen native interop only from
+proof-backed compiler representations.  Pointer/aggregate convenience must not
+precede ownership/layout theory.
+
+Completion contract:
+- [ ] Define canonical ABI representation/layout descriptors for each proposed
+      pointer/aggregate form.
+- [ ] Attach ownership/lifetime/QTT evidence to managed pointer-like exports.
+- [ ] Verify LLVM-emitted function types structurally against descriptors.
+- [ ] Compare object-file and ORC execution/layout for the same generated source
+      on every supported target configuration.
+- [ ] Add no new ABI atom until all previous atoms and failure paths remain green.
+
+** Glemax elimination path
+
+*** TODO Migrate one vertical editor slice with no C-side Lisp semantic mirror [0/7] :glemax:elisp:compiler:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-glemax-zero-mirror-slice
+:CONTEXT: Glemax global variables/hooks/commands :: language metadata and namespace tasks
+:END:
+
+Goal: prove the architecture with one complete editor slice: source definition,
+macro expansion, compiler typing/effects, live publication, command metadata,
+dynamic state, C host capability calls, reflection, and reload must all work
+without a parallel C property/definition/evaluation model.
+
+Completion contract:
+- [ ] Choose a small but real Glemax feature family containing a variable, hook,
+      interactive command, host object reference, and reloadable definition.
+- [ ] Implement its language semantics in Monad modules/macros.
+- [ ] C exposes only necessary editor capabilities; it does not duplicate the
+      feature's binding, property, hook, or command semantics.
+- [ ] Differential tests cover user-visible behavior, error behavior, metadata,
+      and reload.
+- [ ] Native/typed inner calls remain unboxed where inference allows.
+- [ ] Remove the corresponding C compatibility state rather than leaving a
+      dormant mirror.
+- [ ] Record exact API/semantic gaps discovered and feed only generalized ones
+      back into this queue.
+
+*** TODO Move reader, printer, properties, and condition protocol out of Glemax C [0/7] :glemax:scheme:elisp:semantics:
+:PROPERTIES:
+:CUSTOM_ID: work-glemax-lispcore-drain
+:CONTEXT: Glemax lispcore.c :: Monad language personality kernel
+:END:
+
+Goal: progressively turn Glemax's current Lisp core into a host adapter until no
+language semantics remain there.  The target is not line-count reduction by
+moving functions; each removed behavior must become compiler/runtime language
+semantics or an ordinary Monad library.
+
+Completion contract:
+- [ ] Reader/eval entry points dispatch through compiler-owned syntax/language
+      profiles; no independent C Lisp reader/evaluator remains.
+- [ ] Printing/display semantics live in the language library with C only
+      providing output/file/terminal capabilities.
+- [ ] Symbol properties/procedure metadata come from the compiler-owned metadata
+      model; the C property registry disappears.
+- [ ] Command/definition discovery consumes unified reflection snapshots; the C
+      definition index disappears.
+- [ ] Catch/throw/error protection uses compiler/runtime control semantics and
+      structured host returns; the C Lisp protected-frame protocol disappears.
+- [ ] Ports become host capabilities plus language-level port abstractions rather
+      than a second C language runtime object hierarchy.
+- [ ] Every removal is accompanied by differential Glemax behavior tests and
+      sanitizer coverage.
+
+*** TODO Delete the editor-owned Lisp runtime boundary [0/8] :glemax:elisp:compiler:api:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-delete-editor-lisp-runtime
+:CONTEXT: Glemax lispcore/lisp bridge :: Monad compiler embedding API
+:END:
+
+Goal: reach the architectural exit condition: Glemax does not implement Lisp.
+It embeds Monad, registers editor capabilities, loads the language/editor modules,
+and invokes compiler/runtime APIs.  Scheme/Elisp behavior is owned by Monad.
+
+Completion contract:
+- [ ] No C translation unit in Glemax defines a general Lisp value system,
+      symbol table, binding cells, evaluator, reader, property registry,
+      language-level error stack, or procedure object model.
+- [ ] The editor may retain thin typed adapters for host capabilities (buffers,
+      windows, frames, markers, processes, renderer objects), each represented by
+      Monad foreign/host capabilities with generation validation.
+- [ ] Startup, batch evaluation, REPL, module loading, M-x, hooks, themes, and
+      interactive commands all use the same compiler-owned language image.
+- [ ] Hosted Elisp/Scheme forms are macro/compiler inputs, not interpreted by a
+      compatibility VM.
+- [ ] A full differential suite covers the compatibility surface Glemax claims;
+      known non-compatibilities are explicit and not silently approximated.
+- [ ] No hot compiled editor path crosses a universal dynamic wrapper merely
+      because the surrounding source uses Lisp syntax.
+- [ ] Runtime/compiler sanitizer, ownership, reload-generation, and concurrency
+      gates are green with the editor integration.
+- [ ] Documentation can accurately say: “Glemax embeds Monad; Monad hosts the
+      Lisp personality.”
+
+** Testing and proof infrastructure
+
+*** TODO Property-based semantic law suite for hosted languages [0/6] :tests:semantics:scheme:elisp:
+:PROPERTIES:
+:CUSTOM_ID: work-language-law-tests
+:CONTEXT: tests/ :: future language kernel context
+:END:
+
+Goal: test language semantics as laws rather than accumulating only example
+regressions.
+
+Completion contract:
+- [ ] Generated symbol/namespace programs test lookup, shadowing, rebinding, and
+      generation coherence.
+- [ ] Generated value graphs test identity/equality laws for every supported kind.
+- [ ] Generated dynamic extents test restoration under normal return, failure,
+      nested callbacks, and non-local exit.
+- [ ] Reload generators compare old pinned snapshots with new live state.
+- [ ] Ownership generators exercise retain/borrow/transfer under injected failure.
+- [ ] Seeds and minimized counterexamples are stable/reproducible in CI.
+
+*** TODO Whole-boundary fuzzing for source, values, metadata, and host refs [0/5] :tests:memory:api:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-boundary-fuzz
+:CONTEXT: public headers :: compiler source API :: dynamic value API
+:END:
+
+Goal: fuzz the installed boundary rather than private structs: malformed UTF-8,
+invalid descriptors, extreme arities/counts, deep/dotted/cyclic-if-supported
+data, stale generations, repeated reload, and allocation failure must fail
+closed.
+
+Completion contract:
+- [ ] Fuzzer uses only public API for the contract under test.
+- [ ] Corpus includes every historical embedding regression.
+- [ ] ASan/UBSan fuzz runs show no leak/UAF/OOB/UB on accepted or rejected input.
+- [ ] Failures preserve previous published generations and do not poison later
+      valid operations in the same process.
+- [ ] Reproducer promotion policy turns real findings into deterministic tests.
+
+*** TODO Performance budgets for dynamic and reflective editor paths [0/5] :perf:glemax:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-performance-budgets
+:CONTEXT: bench/ :: Glemax benchmark matrix
+:END:
+
+Goal: retain the current discipline that typed native calls are C-like while
+also making dynamic language/editor paths measurable.  Optimize abstractions,
+not anecdotes.
+
+Completion contract:
+- [ ] Track symbol intern/find, namespace lookup/set, dynamic application,
+      metadata lookup, property lookup, list traversal, reflection snapshot, and
+      reload publication separately.
+- [ ] Report allocation counts and bytes as well as time for value-heavy paths.
+- [ ] Keep typed native call rows separate so dynamic improvements cannot hide a
+      regression in the zero-wrapper contract.
+- [ ] Matched Monad/Guile/Emacs comparisons are used only when semantics and
+      calling conventions are genuinely comparable.
+- [ ] CI gates report integrity/crashes; machine-dependent absolute performance
+      remains a recorded benchmark unless a stable relative invariant is proven.
+
+** Documentation and architecture
+
+*** TODO Split historical cycle ledger from normative embedding specification [0/4] :docs:architecture:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-doc-structure
+:CONTEXT: README.org
+:END:
+
+Goal: keep =README.org= useful as the subsystem grows.  The current long cycle
+ledger is valuable history, but normative architecture, API tutorial, theory,
+and active roadmap should be easy to locate without reading all prior cycles.
+
+Completion contract:
+- [ ] Preserve every completed cycle record verbatim or in an archive document.
+- [ ] Create a concise normative architecture section linking language semantics,
+      native ABI, runtime ownership, compiler service, and reload model.
+- [ ] Document which APIs are primitive, convenience, compatibility, or planned
+      for deprecation.
+- [ ] Link this =TODO.org= as the execution index and keep “what next” statements
+      in historical cycles from competing with the live queue.
+
+* Research agenda
+
+These questions are important, but they do not authorize implementation until a
+concrete task is promoted.
+
+** RESEARCH Semantic dictionaries versus elaborator plugins :research:compiler:semantics:
+
+Compare three implementation styles for language personalities:
+
+1. pure compiled Monad modules/macros over a tiny fixed kernel;
+2. declarative semantic dictionaries consumed by the elaborator;
+3. typed elaborator/plugin objects with compiler-checked capabilities.
+
+Evaluate expressiveness, phase separation, bootstrapping, hygiene, optimization,
+diagnostics, incremental compilation, and whether an extension can preserve the
+zero-wrapper theorem.  Prefer the least powerful trusted mechanism that can host
+both Scheme-like and Elisp-like semantics cleanly.
+
+** RESEARCH Scope/binding theory for lexical + dynamic + namespace-rich languages :research:semantics:compiler:
+
+Develop the formal model for lexical scopes, language-defined namespaces,
+dynamic rebinding, module imports, macro phases, and host-injected bindings.
+Avoid conflating textual names, interned symbols, definition identities, and
+runtime cells.  The result should make accidental capture and cross-generation
+lookup observable in the theory before an API is frozen.
+
+** RESEARCH Effect-handler formulation of editor/Lisp control :research:semantics:qtt:
+
+Study whether dynamic binding, conditions, non-local exits, cleanup, interactive
+abort, and editor command boundaries can share one algebraic-effect/control
+model while retaining efficient native lowering.  The implementation must not
+require a handler frame on code that provably does not use those effects.
+
+** RESEARCH Persistent metadata structures for live editor reflection :research:compiler:perf:
+
+Compare persistent HAMT/tree structures, generation-owned immutable arrays with
+indexes, and copy-on-write hash tables for symbol/procedure metadata.  Requirements
+include cheap snapshots, fast name/prefix lookup, coherent reload, old-generation
+retention, and low M-x/C-h latency.
+
+** RESEARCH Language-image serialization and restart semantics :research:runtime:compiler:
+
+Determine which parts of a live language image are serializable: source identity,
+compiled code cache, dynamic globals, interned symbols, metadata, editor
+preferences, and host references.  Host refs with process-local pointers must
+never be serialized as valid capabilities.  Any future image format needs a
+versioned semantic/ABI/QTT identity, not merely bytes dumped from the object
+space.
+
+* Reference: current subsystem baseline (2026-10-04)
+
+This section is descriptive evidence for queue maintainers.  It is not a second
+specification.
+
+** Existing strengths to preserve
+
+- =libmonad-embed= and =libmonad-compiler= are separate; runtime-only embedding
+  does not require LLVM.
+- Closed native scalar calls resolve once to exact compiler-emitted addresses;
+  the documented contract forbids universal =RuntimeValue= on the hot path.
+- Native registrations/publications have generation ownership, retained handles,
+  atomic whole-source reconciliation, and read-side lifetime pins.
+- Compiler embedding provides immutable sources, diagnostics, environments,
+  inferred schemes, QTT evidence, and native export certificates.
+- The editor object space already provides nil/booleans, i64/f64, byte strings,
+  interned symbols, conses, host refs, procedures, indexed bindings, and busy
+  teardown checks.
+- Common i64 values and scalar dynamic cells already have allocation-free paths.
+- Host refs are canonical by nominal type/pointer/generation and therefore fit
+  the editor's stale-object generation model.
+- The standalone strict C regression binaries in the supplied tree compile and
+  pass individually in this review.
+
+** Architectural debt visible in the current tree
+
+- =monad_dynamic_binding= physically contains a value cell and function cell;
+  Lisp-2 is therefore still a runtime data-structure policy.
+- Dynamic procedures are currently native C callbacks plus name/doc/arity/context;
+  reified compiled closures need a first-class generation-pinned path.
+- Dynamic values are immutable/reference-counted and structural equality assumes
+  an acyclic graph with a finite recursion budget.  This is intentionally small,
+  but insufficient to claim arbitrary Lisp/Scheme object semantics.
+- Keyword/property-map/command descriptors named as the next Cycle 54 work are
+  not present in the public dynamic value algebra.
+- =monad_dynamic_run_hook= embeds one concrete hook list/error policy in the
+  runtime.  Hook semantics belong at the hosted-language/editor layer unless an
+  optimized primitive is proven equivalent.
+- Compiler environment snapshots and dynamic runtime bindings are still separate
+  reflection domains that a host may have to reconcile.
+- Symbol interning is object-space-local; compiled/image symbols and host-created
+  symbols need one explicit identity/reification story.
+- The public API has grown organically across native, dynamic, foreign, compiler,
+  and convenience surfaces.  A vNext cleanup should follow, not precede, the
+  semantic generalization.
+- The current extracted subsystem =make test= has a non-hermetic report-test
+  import on parent =src.tooling.benchmark=.
+
+** Target ownership split
+
+When this roadmap is complete, the intended ownership boundary is:
+
+#+begin_example
+C / Glemax owns
+  OS/window/input integration
+  buffers/windows/frames/processes as host capabilities
+  Vulkan/native resources
+  scheduling primitives and unavoidable platform handles
+
+Monad runtime owns
+  code generations and safe reclamation
+  generic dynamic value storage where reification is required
+  intern authorities / language spaces as generic mechanisms
+  host capability handles and ownership enforcement
+  native registry, snapshots, concurrency and ABI validation
+
+Monad compiler owns
+  parsing/reader composition
+  macros and syntax objects
+  type/effect/QTT semantics
+  binding-space semantics
+  dynamic scope/control lowering
+  language personality elaboration
+  reification/specialization decisions
+  metadata and reflection schemas
+  diagnostics and source provenance
+
+Monad libraries/language personalities own
+  Scheme/Elisp surface semantics
+  truth/equality families built from primitive identity/numeric operations
+  hooks, commands, advice/autoload conventions
+  property conventions
+  ports and printing policy
+  editor DSLs, themes, and later shader-language surfaces
+#+end_example
+
+The success criterion is not that C disappears.  The success criterion is that
+*C stops defining the programming language*.
+
+* Inbox
+
+- Explore whether language personalities should be ordinary modules with a
+  distinguished =Language= value or a compiler-recognized declaration whose
+  contents are otherwise normal typed Monad.
+- Consider a typed =Syntax L= parameter so syntax objects carry the originating
+  language/profile at the type level without making macro APIs impossible to
+  compose.
+- Investigate whether editor host refs should use the existing generative foreign
+  type authority instead of string =type_name= in the long-term public API.
+- Investigate a generic lazy snapshot iterator for completion/reflection so large
+  namespaces do not require eager host arrays.
+- Consider source-level derivation of C host-binding descriptors from Monad types,
+  including arity, ownership, effects, docs, and argument conversion.
+- Explore compiler-generated theme/shader DSLs only after the language-personality
+  kernel can demonstrate that such DSLs do not require privileged runtime cases.
+
+* Incubator
+
+These are deliberately not scheduled.
+
+- First-class continuations for a hosted Scheme personality.  Decide only after
+  the control/effect research establishes interaction with native C frames,
+  resource ownership, and code-generation lifetimes.
+- Weak maps/ephemerons for editor metadata caches if the chosen dynamic graph
+  memory model requires them.
+- Multi-runtime cross-language value transfer.  Current object-space affinity is
+  a useful safety boundary; serialization/copying may be preferable to shared
+  identity.
+- Tiered/JIT specialization of reflective dynamic call sites based on stable
+  shapes/generations.  First make static specialization and deoptimization
+  boundaries explicit in IR.
+
+* Archive
+
+Completed embedding cycles remain documented in =README.org=.  Do not duplicate
+their full narratives here.  In particular, preserve as established baseline:
+
+- Cycles 1--53: lifecycle, native ABI/certification, compiler transactions,
+  diagnostics, frontend ownership, QTT evidence, live native generations, and
+  production codegen convergence.
+- Cycle 54: editor object space and Lisp-2 host namespace.
+- Cycle 55: indexed object-space boundary and executable module contract.
+- Cycle 56: indexed runtime registry and prepared publication.
+- Cycle 57: atomic whole-source generation reconciliation.
+- Cycle 58: shared read-side registry.
+
+When a task above completes, move its proof summary here or into the next
+canonical cycle record and leave only the live successor work in the queue.

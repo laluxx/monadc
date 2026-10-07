@@ -25,7 +25,9 @@ class CMakeBuildTests(unittest.TestCase):
         self.assertIn("src/qtt/*.c", cmake)
         self.assertIn("src/concurrency/*.c", cmake)
         self.assertIn("src/effects/*.c", cmake)
-        self.assertIn("src/embed/embed.c", cmake)
+        for unit in ("runtime", "foreign", "registry", "value", "object_space"):
+            self.assertIn(f"src/embed/{unit}.c", cmake)
+        self.assertNotIn("src/embed/embed.c", cmake)
         self.assertNotIn("file(GLOB MONADC_ROOT_SOURCES CONFIGURE_DEPENDS *.c)", cmake)
 
     def test_cmake_exports_compilation_database_for_clangd(self):

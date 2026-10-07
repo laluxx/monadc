@@ -1,0 +1,285 @@
+#+title: Live Programs — Connecting a REPL to a Running Monad Process
+#+subtitle: A practical guide to inspection, evaluation, and safe process control
+#+author: Monad
+#+date: 2026-09-26
+#+options: toc:2 num:t
+
+* Introduction
+
+A compiled Monad program is not a sealed black box.  Unless live control is
+explicitly disabled, it publishes a private local endpoint through which the
+owner can pause the managed thread at a safe point, inspect it, and evaluate
+Monad expressions inside the process.  The canonical command is:
+
+#+begin_src sh
+monad connect <PID|ProcessName>
+#+end_src
+
+The resulting =live[PID] λ= prompt is a persistent REPL owned by the target
+process.  It is not a second client-side interpreter: evaluation and newly
+defined live bindings reside in the connected program.
+
+* 1. Build and install
+
+From the MonadC checkout:
+
+#+begin_src sh
+./make clean
+PREFIX="$HOME/.local" ./make install
+#+end_src
+
+Ensure =$HOME/.local/bin= precedes older Monad installations:
+
+#+begin_src sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v monad
+#+end_src
+
+Recompile the program after upgrading Monad.  Installing a compiler cannot
+replace runtime code already loaded in an existing process.
+
+#+begin_src sh
+cd ~/xos/projects/c/monadc/how_to/Chip8
+monad Chip8.mon
+./Chip8
+#+end_src
+
+* 2. Connect
+
+In another terminal, connect by exact PID or by process name:
+
+#+begin_src sh
+monad connect Chip8
+monad connect 12345
+#+end_src
+
+Name matching ignores case and punctuation, so =CHIP-8= can resolve =Chip8=.
+If normalization matches multiple processes, Monad refuses ambiguity and asks
+for a PID.
+
+A successful session begins paused:
+
+#+begin_example
+attached pid=12345
+pid=12345 start=7306263 epoch=1 state=paused requested=yes
+live[12345] λ
+#+end_example
+
+The colored prompt remains connected for unlimited user think-time.  An empty
+line simply displays another prompt.
+
+* 3. Evaluate inside the program
+
+Ordinary input is compiled by the target-owned persistent JIT:
+
+#+begin_example
+live[12345] λ + 3 3
+6
+live[12345] λ x = 3
+live[12345] λ + x 4
+7
+#+end_example
+
+Definitions persist across later expressions in the same running process:
+
+#+begin_example
+live[12345] λ square n = n * n
+live[12345] λ square 9
+81
+#+end_example
+
+Evaluation is initialized lazily.  A program that is never attached does not
+pay the cost of constructing the LLVM ORC environment.
+
+** The compiled module context is live
+
+The target publishes its source-defined globals and C includes to the attached
+environment.  A global name denotes the executable's actual storage, not a
+copy in a second interpreter.  For =how_to/RaylibSpeedrun.mon= this means both
+=color= and the declarations from =raylib.h= are available:
+
+#+begin_src sh
+cd ~/xos/projects/c/monadc/how_to
+monad RaylibSpeedrun.mon
+./RaylibSpeedrun
+#+end_src
+
+Then, from another terminal:
+
+#+begin_example
+$ monad connect RaylibSpeedrun
+live[12345] λ :bindings
+binding color var Color
+...
+live[12345] λ color <- (Color 230 41 55 255)
+(Color [r 230] [g 41] [b 55] [a 255])
+live[12345] λ :resume
+#+end_example
+
+The render loop reads the same =color= global on its next frame, so the window
+changes immediately after resume.  Mutating render state and resuming the main
+thread is preferable to issuing drawing calls from the control thread because
+graphics APIs commonly require their owning thread.  Large C APIs can exceed
+the bounded =:bindings= display frame; truncation affects inspection output,
+not name lookup or evaluation.
+
+=*context*= includes published program globals as ordinary judgments, so this
+same session contains =color : Color=.  Mutation syntax goes through the same
+central Wisp/reader pipeline used for files; the explicit equivalent remains
+=(set! color (Color 230 41 55 255))=.
+
+Type queries use the familiar GHCi spellings and do not evaluate the queried
+expression:
+
+#+begin_example
+live[12345] λ :t color
+color :: Color
+live[12345] λ :type color
+color :: Color
+#+end_example
+
+After =:resume=, ordinary expressions, =:t=/=:type=, =*context*=, =:bindings=,
+and =:threads= automatically pause at a safe point and restore the previous
+running state.  A mutation therefore takes effect on the next frame without a
+manual pause/resume pair.  Explicit =:pause= (or =:stop=) keeps the program
+paused; explicit =:resume= keeps it running.
+
+Tab completion in a connected REPL is populated from the target's complete
+visible environment, using the same namespace rule as the ordinary REPL.  It
+therefore includes program globals and functions, imported Prelude names,
+constructors and types, and declarations introduced by C headers.  For the
+Raylib example both =colo<Tab>= and =ClearBack<Tab>= complete to =color= and
+=ClearBackground= respectively.  Only compiler-private names beginning with
+=__= are omitted.
+
+** Saved-source reload
+
+While a connection is open, the client watches the source file published by
+the target.  The first attach establishes a quiet baseline; after a save, only
+changed top-level declarations are evaluated in the target's persistent REPL.
+Executable top-level forms are not replayed, so reconnecting or saving a file
+cannot open a second window or rerun its main loop.  A successful reload is
+reported in the prompt stream:
+
+#+begin_example
+[live reload] /path/to/RaylibSpeedrun.mon: 1 changed, 18 unchanged
+#+end_example
+
+The check is lazy: an interactive client performs it while Readline is idle,
+and a noninteractive client checks between input reads.  A source file with no
+changes produces no message.
+
+* 4. Control and inspection commands
+
+Commands begin with a colon and are handled by the control client:
+
+| Command   | Meaning                                           |
+|-----------+---------------------------------------------------|
+| =:status=   | Show process identity, epoch, and pause state.    |
+| =:threads=  | List managed threads and their quiescent state.   |
+| =:bindings= | List live REPL definitions and their Monad types. |
+| =:pause=    | Request a cooperative pause at a safe point.      |
+| =:resume=   | Resume execution without ending the attach lease. |
+| =:detach=   | End the lease; the target is resumed safely.      |
+
+Readline completion includes these commands and refreshes the complete target
+environment after successful definitions.
+
+* 5. Process lifetime and persistence
+
+** Process lifetime
+
+Live definitions belong to the target process.  They survive detach and a
+later reconnect while that process remains alive.  They do not yet survive a
+process exit: durable =.mimg= save/resume is a separate image-lifecycle layer.
+
+The process instance is identified by both PID and operating-system start
+identity.  A recycled PID cannot inherit an old discovery record or attach
+capability.
+
+** What pause means
+
+Pause is cooperative.  Compiler-inserted safe points occur at managed loop and
+function boundaries.  A runtime wake signal interrupts supported blocking
+syscalls, allowing their ordinary retry path to reach a safe point.  Native
+assembly bodies are not instrumented in the middle of their ABI sequence.
+
+* 6. Environment and deployment
+
+| Variable             | Purpose                                          |
+|----------------------+--------------------------------------------------|
+| =MONAD_RUNTIME_DIR=    | Override the private endpoint directory.         |
+| =XDG_RUNTIME_DIR=      | Supplies the default =$XDG_RUNTIME_DIR/monad=.     |
+| =MONAD_LIVE_DISABLE=1= | Disable endpoint publication for a deployment.   |
+| =MONAD_CORE=           | Override the Core source/library location.       |
+| =MONAD_RUNTIME_LIB=    | Override the runtime archive used while linking. |
+
+Without =XDG_RUNTIME_DIR=, Monad uses a mode-0700 =/tmp/monad-UID= directory.
+Discovery records and sockets are removed on normal shutdown.
+
+* 7. Security model
+
+The endpoint is local and private, not a TCP debugger port.  Discovery uses a
+mode-0600 record containing a random per-process capability.  Attachment also
+checks peer UID, PID, and process start identity.  Frames are versioned and
+bounded; evaluation input and output cannot exceed the control-frame limit.
+Only one active attach lease controls a process at a time.
+
+Live evaluation is intentionally powerful: it can perform effects in the
+target.  Disable it with =MONAD_LIVE_DISABLE=1= for programs whose deployment
+policy must not expose owner-authorized runtime mutation.
+
+Optimized release compilation strips the facility rather than merely hiding
+the endpoint:
+
+#+begin_src sh
+monad -O Program.mon
+#+end_src
+
+Such an executable contains no live manifest, control safe points, evaluator
+archive, or =__monad_live_*= symbols.  Use an unoptimized build while debugging.
+
+* 8. Troubleshooting
+
+** “No live Monad processes named …”
+
+Confirm that the program is running, was compiled with the current runtime,
+and has not set =MONAD_LIVE_DISABLE=1=.  Try =pgrep -a Chip8= and connect by
+PID if several instances exist.
+
+** “Target uses an older control protocol”
+
+Stop, recompile, and restart the target.  Running executables keep their old
+mapped code even after =monad= and the runtime libraries are reinstalled.
+
+** The prompt connects but an expression is unavailable
+
+Verify the target itself was rebuilt, not only the compiler.  Check
+=/proc/PID/exe=: a path ending in =(deleted)= identifies an older running
+inode.  Restart it from the newly compiled executable.
+
+** A process remains paused after a broken terminal
+
+The default lease resumes on disconnect.  If the client is still alive, use
+=:resume= or =:detach=.  Otherwise reconnect by PID and inspect =:status=.
+
+** The target window or process closes
+
+The attached client monitors the authenticated control connection even while
+Readline is waiting for input.  Target shutdown immediately ends the prompt
+with =warning: target process exited; detached=; pressing Enter is unnecessary.
+
+* 9. Architecture at a glance
+
+An unoptimized compiled executable links the small runtime plus
+=libmonad-live.a=.  The compiler also emits a compact live manifest containing
+the module's source globals, their native symbols and types, and its C include
+directives.  The
+runtime publishes the authenticated control endpoint immediately, but creates
+the persistent compiler/ORC context only on first evaluation.  The control
+thread may evaluate only while the managed thread is paused.  Output is
+captured in the target and returned through the bounded response frame; live
+definitions remain in that target-owned REPL environment until process exit.
+
+This separation keeps ordinary execution cheap while providing a genuine live
+language environment when requested.

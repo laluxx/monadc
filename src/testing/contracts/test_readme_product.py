@@ -19,7 +19,7 @@ class ReadmeProductTests(unittest.TestCase):
             "## Tests",
             "## Clean-Tree Policy",
             "## Quality Gate",
-            "## Source Archives",
+            "## LLM Handoff Archives",
             "## Windows / MSYS2",
         ]
         for section in required_sections:
@@ -35,7 +35,10 @@ class ReadmeProductTests(unittest.TestCase):
         self.assertIn("./make test", readme)
         self.assertIn("./make compdb", readme)
         self.assertIn("./make clean --check", readme)
-        self.assertIn("./make tar --with-context", readme)
+        self.assertIn("./make patch-create", readme)
+        self.assertIn("./make patch path/to/change.mpatch", readme)
+        self.assertIn("./make patch-create --allow-delete", readme)
+        self.assertIn("./make tar --thin", readme)
         self.assertIn("monad test list", readme)
         self.assertNotIn("tests/main.py", readme)
         self.assertNotIn("tests/run.py", readme)

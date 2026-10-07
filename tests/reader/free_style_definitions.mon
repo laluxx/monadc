@@ -1,0 +1,29 @@
+:TEST-ID tests.reader.free-style-definitions
+:TEST-CONTEXT monadc.context.wisp.architecture
+:TEST-PURPOSE Define-clause syntax accepts canonical, column-aligned, and define-free indented forms.
+:TEST-EXPECT parse-json
+:TEST-TIER regression
+:TEST-MENU-PATH reader/layout
+
+import Data.Maybe
+module Reader.FreeStyleDefinitions []
+
+define maximum-canonical :: [a] -> Maybe a
+  []       -> Nothing
+  [x]      -> Just x
+  [x|xs]   -> maximum-canonical xs
+
+define maximum-aligned :: [a]      -> Maybe a
+                     []       -> Nothing
+                     [x]      -> Just x
+                     [x|xs]   -> maximum-aligned xs
+
+maximum-free :: [a] -> Maybe a
+  []       -> Nothing
+  [x]      -> Just x
+  [x|xs]   -> maximum-free xs
+
+tests
+  assert-eq (show (maximum-canonical (list 7))) "Just 7" "canonical define clauses compile"
+  assert-eq (show (maximum-aligned (list 8))) "Just 8" "aligned define clauses compile"
+  assert-eq (show (maximum-free (list 9))) "Just 9" "define-free clauses compile"

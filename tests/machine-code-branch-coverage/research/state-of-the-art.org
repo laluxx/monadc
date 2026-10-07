@@ -1,0 +1,79 @@
+#+TITLE: Research — Machine-Code Branch Coverage, State of the Art (2025–2026)
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+FILETAGS: :monadc:research:coverage:hardware:binary:
+
+The wider landscape our layers draw from, with the strongest approach
+per scenario.
+
+* Compiler-mediated branch coverage (recompilation allowed)
+
+- *GCC/gcov*: =--coverage= (= -fprofile-arcs -ftest-coverage) records
+  CFG arcs; =gcov -b= reports per-arc branch data. [[https://gcc.gnu.org/pipermail/gcc-patches/2023-December/639459.html][GCC 14 added MC/DC]]
+  via =-fcondition-coverage= (per-condition independent-effect data;
+  gcov =--conditions= / JSON =conditions=). This is layer A's engine.
+  *GCC 16 caveat we hit:* =gcov --json-format= needs =-b -g= or the JSON
+  silently contains neither branches nor conditions.
+- *LLVM source-based*: =-fprofile-instr-generate -fcoverage-matching= →
+  =llvm-cov show --show-branches=count=; MC/DC via =-fcoverage-mcdc=
+  (Clang 18.1+) and =--show-mcdc=. Most precise per-condition semantics
+  when clang is the compiler. ([[https://clang.llvm.org/docs/SourceBasedCodeCoverage.html][Clang docs]])
+- *SanitizerCoverage* is the substrate everyone builds on:
+  =trace-pc-guard=, =inline-8bit-counters=, =pc-table=, =trace-cmp=
+  ([[https://clang.llvm.org/docs/SanitizerCoverage.html][docs]]). Zig's own counters mirror this ABI.
+
+* Feedback encodings (fuzzing)
+
+- AFL classic edge map: =shared_mem[cur ^ prev]++= with 8 hitcount
+  buckets (1, 2, 3, 4-7, 8-15, 16-31, 32-127, 128+); bucket *transitions*
+  are the signal. AFL++ adds NeverZero counters, collision-free LTO
+  edges (LLVM =SplitEdge()=), context-sensitive and N-gram modes.
+- libFuzzer: inline-8bit-counters + PC-table + value profile.
+
+* Zero-source-change branch coverage (the gold standard)
+
+- *Intel PT* via =perf record -e intel_pt//u=: TNT packets enumerate
+  *every* conditional branch taken/not-taken; decode with
+  =perf script --itrace=ib= ("a branch sample is synthesized for every
+  single branch", [[https://man7.org/linux/man-pages/man1/perf-intel-pt.1.html][perf-intel-pt(1)]]). Exhaustive; heavy decode cost.
+- *LBR* branch stacks: =perf record -b= — taken-branch chains per
+  sample; lighter than PT, Intel-only.
+- *AMD IBS* op sampling (=ibs_op//=): precise-instruction sampling —
+  *statistical* branch coverage on AMD hosts (our layer B's fallback;
+  requires perf_event privileges).
+- *DynamoRIO drcov*: binary rewriting produces the de-facto coverage
+  interchange format (module table + basic-block table); consumers:
+  WinAFL, Lighthouse. Portable, no kernel requirements. ([[https://github.com/DynamoRIO/dynamorio][DynamoRIO]], [[https://www.ayrx.me/drcov-file-format][format]])
+- *QEMU TCG plugins* (≥ 7.2): per-TB/insn callbacks + inline scoreboards
+  — the only truly ISA-portable zero-rebuild approach, and how Zig's CI
+  runs foreign-target tests. ([[https://www.qemu.org/docs/master/devel/tcg-plugins.html][docs]])
+- *Frida Stalker*: in-process per-block events, convertible to drcov.
+- *Valgrind/Callgrind* (+grindcov): line-only, 25–50× slowdown.
+- *kcov*: ptrace-based line coverage of any DWARF-carrying binary.
+
+* Machine-code *structure* verification
+
+Zig 0.17's linker testing (objdump snapshots with redaction,
+=--redact=, snapshot-update mode) and our census snapshots both answer:
+did the machine code's branch structure change? A census is the only
+layer that can ask "which functions have the most jcc sites" without
+running anything.
+
+* Recommended architecture (what this suite implements)
+
+1. Instrumented arcs + conditions as cheap always-on ground truth
+   (layer A).
+2. Hardware traces where the platform allows, decoded to content-hashed
+   seen-branch files (layer B) — extend beyond Zig's current practice.
+3. Disassembly census with redacted review snapshots + audit join
+   against the coverage database (layer C) — borrowed from Zig 0.17.
+4. Generated-code census so the compiler's product is also covered
+   (layer C2).
+
+* Sources
+
+[[https://gcc.gnu.org/onlinedocs/gcc/Invoking-Gcov.html][GCC Invoking Gcov]] · [[https://clang.llvm.org/docs/SourceBasedCodeCoverage.html][Clang SourceBasedCodeCoverage]] ·
+[[https://clang.llvm.org/docs/SanitizerCoverage.html][SanitizerCoverage]] · [[https://man7.org/linux/man-pages/man1/perf-intel-pt.1.html][perf-intel-pt(1)]] ·
+[[https://raw.githubusercontent.com/google/AFL/master/docs/technical_details.txt][AFL technical details]] ·
+[[https://github.com/AFLplusplus/AFLplusplus/blob/master/instrumentation/README.lto.md][AFL++ LTO mode]] · [[https://github.com/DynamoRIO/dynamorio][DynamoRIO]] · [[https://www.qemu.org/docs/master/devel/tcg-plugins.html][QEMU TCG plugins]] ·
+[[https://github.com/SimonKagstrom/kcov][kcov]] · [[https://www.ryanliptak.com/blog/code-coverage-zig-callgrind/][grindcov for Zig]]

@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.tooling.console import Console, color_enabled
+from src.tooling.console import Console, color_enabled, format_duration_ns
 
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = sys.executable or "python3"
@@ -49,10 +49,17 @@ SUITES: dict[str, Suite] = {
             py("src.testing.contracts.test_readme_product"),
             py("src.testing.contracts.test_install"),
             py("src.testing.contracts.test_unified_test_entrypoint"),
+            py("src.testing.contracts.test_make_stats"),
             py("src.testing.contracts.test_repl"),
             py("src.testing.contracts.test_tail_calls"),
+            py("src.testing.contracts.test_compiler_phase_accounting"),
+            py("src.testing.contracts.test_semantic_module_cache"),
+            py("src.testing.contracts.test_module_object"),
             py("src.testing.contracts.test_how_to_examples"),
             py("src.testing.contracts.test_bytecode"),
+            py("src.testing.contracts.test_linker_incremental"),
+            py("src.testing.contracts.test_linker_state_of_the_art"),
+            py("src.testing.contracts.test_emit_extraction"),
         ),
     ),
     "core": Suite(
@@ -119,29 +126,43 @@ def list_suites() -> int:
     return 0
 
 
-def run_command(command: tuple[str, ...]) -> int:
+def run_command(command: tuple[str, ...], index: int, total: int) -> int:
     env = os.environ.copy()
     # Monad source and diagnostics are UTF-8 on every supported host.  Python
     # otherwise inherits a legacy Windows code page in some CI shells.
     env["PYTHONUTF8"] = "1"
     module = command[command.index("-m") + 1] if "-m" in command else Path(command[0]).name
-    UI.emit(f"{UI.paint(UI.theme.warning, UI.mark('contract'))} ", module)
+    digits = max(2, len(str(total)))
+    counter = UI.dim(f"{index:0{digits}d}/{total:0{digits}d}")
+    UI.emit(f"{UI.paint(UI.theme.warning, UI.mark('contract'))} {counter}  ", module)
+    started = time.perf_counter_ns()
     result = subprocess.run(command, cwd=ROOT, env=env, check=False)
+    elapsed_ns = time.perf_counter_ns() - started
     if result.returncode:
-        UI.fail(f"{module} exited with status {result.returncode}")
+        UI.fail(f"{module} failed · exit {result.returncode} · {format_duration_ns(elapsed_ns)}")
+    else:
+        UI.ok(f"{module} · {format_duration_ns(elapsed_ns)}")
     return result.returncode
 
 
 def run_suite(suite: Suite) -> int:
     UI.header("test", suite.description)
-    UI.section(suite.name)
+    UI.section("Selection")
+    UI.row("suite", suite.name)
     UI.row("contracts", str(len(suite.commands)))
-    started = time.perf_counter()
-    for command in suite.commands:
-        code = run_command(command)
+    started = time.perf_counter_ns()
+    UI.section("Contracts")
+    for index, command in enumerate(suite.commands, start=1):
+        code = run_command(command, index, len(suite.commands))
         if code:
             return code
-    UI.ok(f"{suite.name} passed in {time.perf_counter() - started:.2f}s")
+    elapsed_ns = time.perf_counter_ns() - started
+    UI.section("Summary")
+    UI.row("contracts", str(len(suite.commands)))
+    UI.row("passed", str(len(suite.commands)), UI.paint(UI.theme.success, UI.mark("ok")))
+    UI.row("failed", "0", UI.dim(UI.glyph("·", "-")))
+    UI.row("wall", format_duration_ns(elapsed_ns))
+    UI.ok(f"{suite.name} green · {len(suite.commands)} contracts · {format_duration_ns(elapsed_ns)}")
     return 0
 
 

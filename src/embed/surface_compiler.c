@@ -2,6 +2,7 @@
 #include "include/monad/compiler.h"
 #include "include/monad/qtt.h"
 #include "surface_result_internal.h"
+#include "surface_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +68,72 @@ monad_status_t monad_prepare_source(
     return MONAD_OK;
 }
 
+monad_status_t surface_read_file_owned(
+    const char *path, char **output, size_t *byte_count, monad_error_t *error) {
+    if (!output || !byte_count)
+        return source_surface_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                                   "file buffer outputs are required");
+    *output = NULL;
+    *byte_count = 0;
+    if (!path || !path[0])
+        return source_surface_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                                   "source path is required");
+
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return source_surface_fail(error, MONAD_ERROR_IO,
+                                   "could not open Monad source file");
+
+    size_t count = 0;
+    size_t capacity = 4096;
+    char *bytes = malloc(capacity);
+    if (!bytes) {
+        fclose(file);
+        return source_surface_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
+                                   "could not allocate source file buffer");
+    }
+
+    for (;;) {
+        if (count == capacity) {
+            if (capacity > SIZE_MAX / 2) {
+                free(bytes);
+                fclose(file);
+                return source_surface_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
+                                           "source file is too large");
+            }
+            size_t next_capacity = capacity * 2;
+            char *grown = realloc(bytes, next_capacity);
+            if (!grown) {
+                free(bytes);
+                fclose(file);
+                return source_surface_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
+                                           "could not grow source file buffer");
+            }
+            bytes = grown;
+            capacity = next_capacity;
+        }
+        size_t n = fread(bytes + count, 1, capacity - count, file);
+        count += n;
+        if (n != 0) continue;
+        if (ferror(file)) {
+            free(bytes);
+            fclose(file);
+            return source_surface_fail(error, MONAD_ERROR_IO,
+                                       "could not read Monad source file");
+        }
+        break;
+    }
+
+    if (fclose(file) != 0) {
+        free(bytes);
+        return source_surface_fail(error, MONAD_ERROR_IO,
+                                   "could not close Monad source file");
+    }
+    *output = bytes;
+    *byte_count = count;
+    return MONAD_OK;
+}
+
 monad_status_t monad_prepare_file(
     monad_t *monad, const char *path,
     monad_source_result_t **output, monad_error_t *error) {
@@ -77,58 +144,24 @@ monad_status_t monad_prepare_file(
     if (!monad || !path || !path[0])
         return source_surface_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
                                    "Monad host and source path are required");
-    FILE *file = fopen(path, "rb");
-    if (!file)
-        return source_surface_fail(error, MONAD_ERROR_IO,
-                                   "could not open Monad source file");
-    size_t count = 0;
-    size_t capacity = 4096;
-    char *bytes = malloc(capacity);
-    if (!bytes) {
-        fclose(file);
-        return source_surface_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
-                                   "could not allocate source file buffer");
-    }
-    while (!feof(file)) {
-        if (count == capacity) {
-            if (capacity > SIZE_MAX / 2) {
-                free(bytes);
-                fclose(file);
-                return source_surface_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
-                                           "source file is too large");
-            }
-            capacity *= 2;
-            char *grown = realloc(bytes, capacity);
-            if (!grown) {
-                free(bytes);
-                fclose(file);
-                return source_surface_fail(error, MONAD_ERROR_OUT_OF_MEMORY,
-                                           "could not grow source file buffer");
-            }
-            bytes = grown;
-        }
-        size_t read_count = fread(bytes + count, 1, capacity - count, file);
-        count += read_count;
-        if (ferror(file)) {
-            free(bytes);
-            fclose(file);
-            return source_surface_fail(error, MONAD_ERROR_IO,
-                                       "could not read Monad source file");
-        }
-    }
-    if (fclose(file) != 0) {
-        free(bytes);
-        return source_surface_fail(error, MONAD_ERROR_IO,
-                                   "could not close Monad source file");
-    }
-    monad_status_t status = monad_prepare_source(
-        monad, path, bytes, count, output, error);
+    char *bytes = NULL;
+    size_t byte_count = 0;
+    monad_status_t status =
+        surface_read_file_owned(path, &bytes, &byte_count, error);
+    if (status == MONAD_OK)
+        status = monad_prepare_source(
+            monad, path, bytes, byte_count, output, error);
     free(bytes);
     return status;
 }
 
 void monad_source_result_destroy(monad_source_result_t *result) {
     if (!result) return;
+    for (size_t i = 0; i < result->native_export_count; i++) {
+        free(result->native_exports[i].name);
+        free(result->native_exports[i].parameters);
+    }
+    free(result->native_exports);
     monad_compiler_environment_destroy(result->environment);
     monad_compiler_diagnostic_set_destroy(result->diagnostics);
     free(result);
@@ -167,6 +200,19 @@ size_t monad_source_result_definition_count(
     const monad_source_result_t *result) {
     return result
         ? monad_compiler_environment_count(result->environment) : 0;
+}
+
+size_t monad_source_result_native_export_count(
+    const monad_source_result_t *result) {
+    return result && result->published ? result->native_export_count : 0;
+}
+
+const monad_source_native_export_t *
+monad_source_result_native_export_at(
+    const monad_source_result_t *result, size_t index) {
+    if (!result || !result->published || index >= result->native_export_count)
+        return NULL;
+    return &result->native_exports[index].view;
 }
 
 const monad_qtt_report_t *monad_source_result_qtt_report(

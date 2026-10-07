@@ -1,0 +1,209 @@
+;;; Julia.mon --- One set, every seed: c walks a circle, z takes the picture
+
+:author   "Claude"
+:version  0.1.0
+:keywords terminal julia fractal truecolor animation complex-dynamics
+
+;;; Commentary:
+
+ The Mandelbrot set is a map of Julia sets.  Fix a seed c, iterate z <- z^2 + c
+ from every point on the plane, and colour survivors: that is a Julia set.
+ The Mandelbrot set is the catalogue of every c with a connected Julia set.
+
+ This animation keeps the iteration and lets the catalogue walk: c rides a
+ circle of radius 0.7885 around the origin, so the Julia set melts through
+ dendrites, rabbits, and spiral galaxies, one frame at a time:
+
+        z <- z^2 + c(t)        c(t) = 0.7885 e^{i t}
+
+ Same pixel = same escape count as the Mandelbrot module, different fixed
+ point.  That is the whole joke: nothing else changes.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Julia
+  [escape-count max-iterations
+   screen-width screen-height
+   clamp-byte wave
+   wait-ms do-nanosleep
+   seed-at cell-text render loop]
+
+include <math.h>
+
+
+;;; Geometry
+
+define screen-width   :: Int 80
+define screen-height  :: Int 24
+define cell-count     :: Int (screen-width * screen-height)
+
+define max-iterations :: Int 72
+
+define seed-radius :: Float 0.7885
+
+
+;;; Pacing: nanosleep(2) through inline assembly, no libc required.
+
+layout WaitSpec
+  sec  :: Int
+  nsec :: Int
+
+
+define do-nanosleep :: *a -io-> Int
+  request ->
+    asm mov 35 %rax
+        mov request %rdi
+        mov 0 %rsi
+        syscall ret
+
+
+define wait-ms :: Int -io-> Int
+  ms ->
+    def spec (WaitSpec 0 (ms * 1000000))
+    do-nanosleep (&spec)
+
+
+;;; The escape-time kernel with a live seed
+
+define escape-budget :: Float -> Float -> Float -> Float -> Int -> Int
+  zr _   _  _  0 -> max-iterations
+  zr zi cr ci budget ->
+    def zr2 (zr * zr)
+    def zi2 (zi * zi)
+    if (> (zr2 + zi2) 4.0) then (max-iterations - budget) else (escape-budget (zr2 - zi2 + cr) (2.0 * zr * zi + ci) cr ci (budget - 1))
+
+
+define escape-count :: Float -> Float -> Float -> Float -> Int
+  cr ci zr0 zi0 -> (escape-budget zr0 zi0 cr ci max-iterations)
+
+
+;;; Palette
+
+define clamp-byte :: Int -> Int
+  value | < 0       -> 0
+        | > 255     -> 255
+        | otherwise -> value
+
+
+define wave :: Float -> Int
+  t -> (clamp-byte (Int (200.0 * (0.5 + 0.5 * (cos t)))))
+
+
+define join-color :: Int -> Int -> Int -> String
+  r g b ->
+    "\x1b[38;2;" ++ (int->text r) ++ ";" ++ (int->text g) ++ ";" ++ (int->text b) ++ "m"
+
+
+define paint-for :: Int -> Float -> String
+  hits phase | (= hits max-iterations) -> "\x1b[38;2;10;6;16m"
+             | otherwise -> (join-color (wave (phase + (Float hits) / (Float max-iterations) * 12.566))
+                                        (wave (phase + (Float hits) / (Float max-iterations) * 12.566 + 2.09439))
+                                        (wave (phase + (Float hits) / (Float max-iterations) * 12.566 + 4.18879)))
+
+
+define glyph-of :: Int -> String
+  hits | (= hits max-iterations) -> " "
+       | < 6  -> "."
+       | < 12 -> ":"
+       | < 20 -> ";"
+       | < 30 -> "="
+       | < 44 -> "*"
+       | < 58 -> "#"
+       | otherwise -> "%%"
+
+
+;;; Viewport and the walking seed
+
+define frame-counter :: Int 0
+
+
+define phase-of :: Int -> Float
+  frame -> Float frame * 0.035
+
+
+define seed-cr :: Int -> Float
+  frame -> seed-radius * (cos (phase-of frame))
+
+
+define seed-ci :: Int -> Float
+  frame -> seed-radius * (sin (phase-of frame))
+
+
+define x-at :: Int -> Float
+  col -> (Float col) / (Float screen-width) * 2.8 - 1.4
+
+
+define y-at :: Int -> Float
+  row -> ((Float row) / (Float screen-height) * 2.2 - 1.1)
+
+
+;;; One cell, one write
+
+define cell-text :: Int -> Float -> String
+  i phase ->
+    def row (i / screen-width)
+    def col (i % screen-width)
+    def hits (escape-count (seed-cr frame-counter) (seed-ci frame-counter) (x-at col) (y-at row))
+    (paint-for hits phase) ++ (glyph-of hits)
+
+
+define row-break :: Int -io-> Int
+  i | (= ((i + 1) % screen-width) 0) -> (write-text stdout "\n")
+  _ -> 0
+
+
+define render :: Int -io-> Int
+  i | (>= i cell-count) -> 0
+  i ->
+    def _ (write-text stdout (cell-text i (phase-of frame-counter)))
+    def _ (row-break i)
+    render (i + 1)
+
+
+define advance-frame :: Int -io-> Int
+  _ ->
+    set! frame-counter (frame-counter + 1)
+    frame-counter
+
+
+define frame-count :: Int 360
+
+
+define loop :: Int -io-> Int
+  0 -> 0
+  n ->
+   (advance-frame 0)
+   (write-text stdout "\x1b[H")
+   (render 0)
+   (wait-ms 33)
+   (n - 1)
+
+
+define main :: Int -io-> Int
+  _ ->
+    write-text stdout "\x1b[2J\x1b[?25l"
+    def status (loop frame-count)
+    write-text stdout "\x1b[0m\x1b[?25h\n"
+    0
+
+
+main 0
+
+
+;;; Tests
+
+tests
+  :kernel:
+  assert-eq (escape-count 0.0 0.0 0.0 0.0) max-iterations "z=0 never escapes for c=0"
+  assert-eq (escape-count 0.3 0.5 0.0 0.0) max-iterations "a small seed keeps the origin home"
+  assert-eq (escape-count 2.0 0.0 0.0 0.0) 1 "z escapes instantly for c=2"
+  :kernel:
+
+  :palette:
+  assert-eq (clamp-byte 300) 255 "clamps above"
+  assert-eq (clamp-byte -3) 0 "clamps below"
+  :palette:

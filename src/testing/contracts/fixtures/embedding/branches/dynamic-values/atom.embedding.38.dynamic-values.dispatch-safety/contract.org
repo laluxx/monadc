@@ -1,0 +1,20 @@
+#+TITLE: Cycle 38 dispatch-safe hooks and dynamic-value invariants contract
+
+:TEST-ID: tests.embedding.dynamic-values.dispatch-safety
+:TEST-SCOPE: embedding
+:TEST-KIND: runtime contract
+:TEST-EMBEDDING-ATOM: atom.embedding.38.dynamic-values.dispatch-safety
+:TEST-MENU: branches/dynamic-values/atom.embedding.38.dynamic-values.dispatch-safety
+:TEST-MENU-PATH: embedding/branches/dynamic-values/atom.embedding.38.dynamic-values.dispatch-safety
+:TEST-ATOM-LEAF: atom.embedding.38.dynamic-values.dispatch-safety
+
+Hook dispatch linearizes at entry: a hook that replaces the hook binding
+mid-dispatch publishes a new generation while the running dispatch completes
+against the pinned list. The first dispatch must therefore still execute
+=log-b= after =install-new-list= replaced the value, the binding generation
+must advance exactly once, and the second dispatch must execute only the
+replacement =log-c=. Structural equality must also succeed on two distinct
+10,000-element proper lists: the cdr chain is iterated, so the depth budget
+covers only car nesting.
+
+Runner: =python3 -m unittest tests.test_embedding_dynamic_dispatch=

@@ -7,15 +7,15 @@ import tempfile
 import unittest
 
 
-from src.testing.monad_binary import resolve_monad_binary
+from src.testing.monad_binary import find_test_asset, resolve_monad_binary
 ROOT = Path(__file__).resolve().parents[3]
 MONAD = resolve_monad_binary()
-FIXTURE = ROOT / "tests" / "qtt_usage_report.mon"
+FIXTURE = find_test_asset("qtt_usage_report.mon")
 
 
 class QttReportTests(unittest.TestCase):
     def test_projected_mutation_reports_compiler_generated_loan(self):
-        fixture = ROOT / "tests" / "qtt_projected_mutation.mon"
+        fixture = find_test_asset("qtt_projected_mutation.mon")
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             output = directory / "projected-mutation"
@@ -60,12 +60,13 @@ class QttReportTests(unittest.TestCase):
                 stderr=subprocess.STDOUT,
             )
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("[qtt] PARTIAL  qtt_usage_report.mon", result.stdout)
+        # The user module's arithmetic definitions now carry verified strict
+        # scalar primitive contracts, so the concise report reads VERIFIED.
+        self.assertIn("[qtt] VERIFIED  qtt_usage_report.mon", result.stdout)
         self.assertIn(
-            "coverage 0/2 verified · 2 conservative · 0 errors",
+            "coverage 2/2 verified · 0 conservative · 0 errors",
             result.stdout,
         )
-        self.assertIn("inspect  --trace=qtt-proof", result.stdout)
         self.assertNotIn("running quantitative ownership", result.stdout)
         self.assertNotIn("module summary:", result.stdout)
         self.assertNotIn("├─ definition", result.stdout)

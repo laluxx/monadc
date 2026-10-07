@@ -25,7 +25,7 @@
  stream fusion and is precisely what lets arbitrarily many transforms remain one
  producer value while their internal state changes freely.
 
- ;;; Extensional Sequence versus Intensional Machine
+;;; Extensional Sequence versus Intensional Machine
 
  Sequence owns the visible coalgebra
 
@@ -46,7 +46,7 @@
  This gives the optimizer freedom to normalize pipelines without turning private
  fusion state into a language-level observational commitment.
 
- ;;; Demand Discipline
+;;; Demand Discipline
 
  Every combinator below advances at most one raw input transition for each raw
  transition it constructs, except weak observation itself, which may remove a
@@ -61,7 +61,7 @@
  pipeline may demand less than the reference producer but never demand a
  continuation or retained callback earlier without a separate strictness proof.
 
- ;;; Fusion as Normalization
+;;; Fusion as Normalization
 
  Classical stream fusion relies on an existential state machine plus local
  Stop/Skip/Yield transformations. More recent complete-fusion work strengthens
@@ -90,7 +90,7 @@
  lower-level control flow, while the equations being normalized remain ordinary
  Core semantics.
 
- ;;; Expressiveness versus Complete Fusion
+;;; Expressiveness versus Complete Fusion
 
  The Step machine is extensionally universal for the regular one-output-at-a-time
  sequence interface. Zero-rate behavior is Skip; one-rate behavior is Yield; and
@@ -125,7 +125,7 @@
  black-box inliner. Core supplies the reference calculus and equations; the
  compiler owns normalization to representation-free machine code.
 
- ;;; Research Basis
+;;; Research Basis
 
  Duncan Coutts, Roman Leshchinskiy, and Don Stewart, "Stream Fusion: From Lists
  to Streams to Nothing at All", ICFP 2007.
@@ -225,9 +225,9 @@ instance Functor e => Functor (Producer e)
 ;;; Weak Observation
 
 
-;; Perform one transition while immediately repackaging the private state. The
-;; existential S never escapes this eliminator: subsequent code works with the
-;; uniform state type Producer e a.
+| Perform one transition while immediately repackaging the private state. The
+| existential S never escapes this eliminator: subsequent code works with the
+| uniform state type Producer e a.
 define advance-producer :: Functor e =>
   Producer e a -> Step e (Producer e a) a
   [ProducerState transition state] ->
@@ -283,7 +283,7 @@ define filter-producer :: (a -> Bool) -> Producer e a -> Producer e a
     ProducerState (filter-transition predicate transition) state
 
 
-;; Take counts Yield transitions. Skip never consumes the visible budget.
+| Take counts Yield transitions. Skip never consumes the visible budget.
 data TakeState e s a
   = TakeState Int (s -> Step e s a) s
 
@@ -315,7 +315,7 @@ define take-producer :: Functor e =>
     ProducerState take-transition (TakeState amount transition state)
 
 
-;; Drop turns the first N Yield transitions into silent progress.
+| Drop turns the first N Yield transitions into silent progress.
 data DropState e s a
   = DropState Int (s -> Step e s a) s
 
@@ -352,7 +352,7 @@ define drop-producer :: Functor e =>
     ProducerState drop-transition (DropState amount transition state)
 
 
-;; TakeWhile terminates on the first rejected Yield without demanding its tail.
+| TakeWhile terminates on the first rejected Yield without demanding its tail.
 data TakeWhileState e s a
   = TakeWhileState (a -> Bool) (s -> Step e s a) s
 
@@ -386,7 +386,7 @@ define take-while-producer :: Functor e =>
       (TakeWhileState predicate transition state)
 
 
-;; DropWhile has a dropping phase and a transition-transparent passing phase.
+| DropWhile has a dropping phase and a transition-transparent passing phase.
 data DropWhileState e s a
   = Dropping (a -> Bool) (s -> Step e s a) s
   | Passing (s -> Step e s a) s
@@ -432,7 +432,7 @@ define drop-while-producer :: Functor e =>
 ;;; Ordered Composition
 
 
-;; Append never observes RIGHT before LEFT terminates.
+| Append never observes RIGHT before LEFT terminates.
 data AppendState e l r a
   = AppendLeft (l -> Step e l a) l (r -> Step e r a) r
   | AppendRight (r -> Step e r a) r
@@ -483,8 +483,8 @@ define append-producer :: Evaluation e =>
       (AppendLeft left-transition left-state right-transition right-state)
 
 
-;; Zip is left-to-right within each output pair. RIGHT is untouched until LEFT
-;; has yielded the value for that pair.
+| Zip is left-to-right within each output pair. RIGHT is untouched until LEFT
+| has yielded the value for that pair.
 data ZipState e l r a b
   = NeedLeft (l -> Step e l a) l (r -> Step e r b) r
   | NeedRight a (e l) (l -> Step e l a) (r -> Step e r b) r
@@ -557,9 +557,9 @@ define zip-with-producer :: Evaluation e =>
 ;;; Nested and Stateful Composition
 
 
-;; FlatMap changes production rate: one outer element may produce zero, one, or
-;; arbitrarily many inner elements. OUTER-REST stays suspended while INNER is
-;; live, so an infinite inner producer never demands an unreachable outer tail.
+| FlatMap changes production rate: one outer element may produce zero, one, or
+| arbitrarily many inner elements. OUTER-REST stays suspended while INNER is
+| live, so an infinite inner producer never demands an unreachable outer tail.
 data FlatMapState e a b
   = NeedOuter (a -> Producer e b) (Producer e a)
   | NeedInner (a -> Producer e b) (e (Producer e a)) (Producer e b)
@@ -614,8 +614,8 @@ define flat-map-producer :: Evaluation e =>
     ProducerState flat-map-transition (NeedOuter expand outer)
 
 
-;; map-accumulate is the general one-output-per-Yield stateful map. Source Skip
-;; transitions never update the accumulator.
+| map-accumulate is the general one-output-per-Yield stateful map. Source Skip
+| transitions never update the accumulator.
 data MapAccumulateState e state a b
   = MapAccumulateState (state -> a -> (state, b)) state (Producer e a)
 
@@ -656,8 +656,8 @@ define map-accumulate-producer :: Functor e =>
     ProducerState map-accumulate-transition (MapAccumulateState combine initial source)
 
 
-;; map-filter-accumulate is the general stateful zero-or-one-rate transform.
-;; Returning nil advances state without producing a visible element.
+| map-filter-accumulate is the general stateful zero-or-one-rate transform.
+| Returning nil advances state without producing a visible element.
 data MapFilterResult state b
   = Filtered state
   | Emitted state b
@@ -714,7 +714,7 @@ define map-filter-accumulate-producer :: Functor e =>
     ProducerState map-filter-accumulate-transition (MapFilterAccumulateState combine initial source)
 
 
-;; Scan emits the seed once, then every successive accumulator.
+| Scan emits the seed once, then every successive accumulator.
 data ScanState e state a
   = ScanSeed (state -> a -> state) state (Producer e a)
   | ScanMore (state -> a -> state) state (Producer e a)
@@ -786,9 +786,9 @@ define enumerate-producer :: Functor e =>
   source -> ProducerState enumerate-transition (EnumerateState 0 source)
 
 
-;; Intersperse has a buffered phase because a separator is emitted only after a
-;; following source value is known to exist. No source continuation is demanded
-;; merely to emit the buffered value.
+| Intersperse has a buffered phase because a separator is emitted only after a
+| following source value is known to exist. No source continuation is demanded
+| merely to emit the buffered value.
 data IntersperseState e a
   = FirstValue a (Producer e a)
   | NeedValue a (Producer e a)

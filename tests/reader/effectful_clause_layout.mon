@@ -1,0 +1,21 @@
+:TEST-ID tests.reader.effectful-clause-layout
+:TEST-CONTEXT monadc.context.wisp.architecture
+:TEST-PURPOSE Effectful typed definitions preserve nested layout if/else bodies and local defs.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU-PATH reader/layout
+
+module Reader.EffectfulClauseLayout []
+
+define init-test :: Int -> Int -> String -io-> Int
+  width height _ | <= width 0 -> -1
+  width height _ | <= height 0 -> -1
+  width height title ->
+    if (width != 0) then -1
+      else
+        def initialized 1
+        initialized
+
+tests
+  assert-eq (init-test 0 20 "ok") -1 "effectful guarded clause compiles"
+  assert-eq (init-test 20 0 "ok") -1 "effectful nested layout compiles"

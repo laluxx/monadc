@@ -18,6 +18,11 @@ static void load(monad_t *monad, const char *name, int addend) {
     monad_error_t error = {0};
     monad_source_result_t *result = NULL;
     assert(monad_load_string(monad, name, source, &result, &error) == MONAD_OK);
+    if (!monad_source_result_is_valid(result))
+        for (size_t i = 0; i < monad_source_result_diagnostic_count(result); i++)
+            fprintf(stderr, "%s: %s\n",
+                    monad_source_result_diagnostic_code(result, i),
+                    monad_source_result_diagnostic_message(result, i));
     assert(monad_source_result_is_valid(result));
     assert(monad_source_result_is_published(result));
     monad_source_result_destroy(result);
@@ -30,27 +35,27 @@ int main(void) {
     monad_error_t error = {0};
     assert(monad_open(&monad, &error) == MONAD_OK);
 
-    load(monad, "memory://one.mon", 1);
+    load(monad, "memory://generation.mon", 1);
     assert(monad_live_native_image_count(monad) == 1);
     assert(monad_read_begin(monad, &old, &error) == MONAD_OK);
     assert(monad_read_find_i64_function(
         old, "step", &old_step, &error) == MONAD_OK);
 
-    load(monad, "memory://two.mon", 2);
+    load(monad, "memory://generation.mon", 2);
     assert(monad_live_native_image_count(monad) == 2);
     assert(old_step(10) == 11);
     monad_read_end(old);
     assert(monad_live_native_image_count(monad) == 1);
 
-    load(monad, "memory://three.mon", 3);
+    load(monad, "memory://generation.mon", 3);
     assert(monad_live_native_image_count(monad) == 1);
-    load(monad, "memory://four.mon", 4);
+    load(monad, "memory://generation.mon", 4);
     assert(monad_live_native_image_count(monad) == 1);
 
     monad_i64_function_t frozen = NULL;
     assert(monad_find_i64_function(
         monad, "step", &frozen, &error) == MONAD_OK);
-    load(monad, "memory://five.mon", 5);
+    load(monad, "memory://generation.mon", 5);
     assert(monad_live_native_image_count(monad) == 2);
     assert(frozen(10) == 14);
 

@@ -1,0 +1,18 @@
+:TEST-ID tests.codegen.grouped-multiline-literal
+:TEST-TIER regression
+:TEST-CONTEXT monadc.context.wisp.grouped-multiline-literal
+:TEST-PURPOSE Preserve exact multiline literal bytes through grouped Wisp lowering.
+:TEST-ATOM Source markers stay outside literal data; blank lines, indentation, semicolons and brackets inside the literal survive.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 YmVmb3JlCiAgOyBsaXRlcmFsIFsoKV0gI2xpbmUKCiBhZnRlcgo=
+:TEST-MENU branches/collections/strings/atom.codegen.collections.strings.grouped.multiline.literal
+:TEST-MENU-PATH codegen/branches/collections/strings/atom.codegen.collections.strings.grouped.multiline.literal
+:TEST-CLI-TARGET codegen branches collections strings atom.codegen.collections.strings.grouped.multiline.literal
+
+module Main
+(define query
+  "before
+  ; literal [()] #line
+
+ after")
+show query

@@ -139,7 +139,6 @@ define shift-right :: Int -e-> Int where e has state.write
     write-register x (value / 2)
     write-register 0xf least-significant-bit
 
-
 define shift-left :: Int -e-> Int where e has state.write
   x ->
     def value (register x)
@@ -256,7 +255,7 @@ define execute-opcode :: Int -e-> Int where e has state.write
          | otherwise -> execute-family (opcode-family opcode) opcode
 
 
-define execute-family :: Int -> Int -state.write-> Int
+define execute-family :: Int -> Int -e-> Int where e has state.write
   0x0 opcode -> halt-machine opcode
   0x1 opcode -> jump (opcode-address opcode)
   0x2 opcode -> call (opcode-address opcode)
@@ -307,7 +306,7 @@ define cpu-cycle :: Int -io-> Int
 
 define run-cycles :: Int -io-> Int
   count | <= 0            -> 0
-  count | not cpu.running -> 0
+  count | cpu-running? = False -> 0
   count ->
     cpu-cycle 0
     run-cycles (count - 1)

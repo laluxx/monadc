@@ -1,7 +1,7 @@
 ;;; Relations.mon --- Finite facts and simple relational queries
 
 :author "Laluxx"
-:version "1.0.0"
+:version  "1.0.0"
 :keywords "how-to relation predicate query symbol map converse"
 
 ;;; Commentary:

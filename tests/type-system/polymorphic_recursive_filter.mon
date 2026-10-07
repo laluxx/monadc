@@ -1,0 +1,16 @@
+:TEST-ID tests.type-system.polymorphic-recursive-filter
+:TEST-CONTEXT fix.core-libs.maybe-either-active-polymorphic-tests-2026-06-27
+:TEST-PURPOSE Local polymorphic recursive filter regression over list patterns.
+:TEST-ATOM A locally defined polymorphic filter recurses over cons/list patterns and terminates.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+module Main
+
+define local-filter :: (a -> Bool) -> [a] -> [a]
+  _ [] -> []
+  predicate [value|rest] ->
+    if predicate value
+      then prepend value (local-filter predicate rest)
+      else local-filter predicate rest
+
+show (local-filter (lambda (x) x > 1) (list 1 2 3))

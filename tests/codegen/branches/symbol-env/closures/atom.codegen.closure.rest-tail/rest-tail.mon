@@ -1,0 +1,30 @@
+:TEST-ID tests.codegen.closure.rest-tail
+:TEST-TIER regression
+:TEST-SUBSET closures
+:TEST-SECTION codegen
+:TEST-CATEGORY 05-symbol-env
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus, dec.embedding.live-image
+:TEST-PURPOSE Source closure rest binders collect zero, singleton, and multiple argv values without flattening list-valued arguments.
+:TEST-ATOM atom.codegen.closure.rest-tail
+:TEST-QUALITY branch-regression
+:TEST-EXPECT compile, run
+:TEST-CODEGEN-PATH codegen.lambda.closure
+:TEST-CODEGEN-PATH codegen.call.closure-abi
+:TEST-COVERAGE codegen.c closure source rest-parameter binding
+:TEST-USES-ATOM atom.codegen.category.05.symbol.env
+:TEST-MENU branches/symbol-env/closures/atom.codegen.closure.rest-tail
+:TEST-MENU-PATH codegen/branches/symbol-env/closures/atom.codegen.closure.rest-tail
+:TEST-ATOM-LEAF atom.codegen.closure.rest-tail
+:TEST-CLI-TARGET codegen branches symbol-env closures
+(module Main)
+(define make-rest
+  (lambda ([prefix : Int] -> Fn)
+    (lambda (. args) (list prefix args))))
+(define collect (make-rest 9))
+
+(tests
+  (assert-eq (collect 1) '(9 (1)) "singleton rest arguments")
+  (assert-eq (collect) '(9 ()) "zero rest arguments")
+  (assert-eq (collect 1 2 3) '(9 (1 2 3)) "ordered rest arguments")
+  (assert-eq (collect '(1 2)) '(9 ((1 2))) "list-valued argument stays nested")
+)

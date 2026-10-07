@@ -84,7 +84,7 @@ class WindowsPortabilityTests(unittest.TestCase):
         self.assertIn("host_no_pie_flag", buildsystem_c)
         self.assertIn("host_exe_suffix", cli_c)
         self.assertIn("test_bin_name", cli_c)
-        self.assertIn('snprintf(test_bin, sizeof(test_bin), ".\\\\%s", test_bin_name);', cli_c)
+        self.assertIn("cmd_run_executable(test_bin_name)", cli_c)
 
     def test_bulk_file_readers_are_binary_and_use_actual_read_size(self):
         main_c = read("src/main.c")
@@ -271,9 +271,13 @@ class WindowsPortabilityTests(unittest.TestCase):
         main_c = read("src/main.c")
         buildsystem_c = read("src/buildsystem.c")
 
-        self.assertIn('"llvm-config", "--ldflags", "--libs", "core", "orcjit", "native", "passes"', make_driver)
-        self.assertIn("llvm-config --ldflags --libs core orcjit native passes", main_c)
-        self.assertIn("llvm-config --ldflags --libs core orcjit native passes", buildsystem_c)
+        self.assertIn('[cfg, "--ldflags"]', make_driver)
+        self.assertIn('[cfg, "--libs", "core", "orcjit", "native", "passes"]', make_driver)
+        self.assertIn('[cfg, "--system-libs"]', make_driver)
+        for source in (main_c, buildsystem_c):
+            self.assertIn("llvm-config --ldflags", source)
+            self.assertIn("llvm-config --libs core orcjit native passes", source)
+            self.assertIn("llvm-config --system-libs", source)
 
     def test_debugger_header_and_cmake_are_windows_safe(self):
         debugger_h = read("src/debugger.h")

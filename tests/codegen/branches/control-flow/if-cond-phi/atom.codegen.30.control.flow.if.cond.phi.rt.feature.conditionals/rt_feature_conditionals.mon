@@ -1,5 +1,4 @@
 :TEST-ID tests.codegen.rt-feature-conditionals
-:TEST-TIER regression
 :TEST-STATUS passing-baseline-2026-06-15
 :TEST-CODEGEN-ATOM atom.codegen.30.control.flow.if.cond.phi.rt.feature.conditionals
 :TEST-QUALITY branch-regression

@@ -39,6 +39,9 @@ void    wisp_register_arities_from_env(Env *env);
 void    wisp_clear_arities(void);
 void    wisp_set_trace(bool enabled);
 int     wisp_get_arity(const char *name);
+/* Embedded live evaluators keep Syntax transformers in the persistent image
+ * so a macro definition loaded in one form is available to later forms. */
+void    wisp_set_preserve_macros(bool enabled);
 
 typedef struct WispPersistentState WispPersistentState;
 WispPersistentState *wisp_persistent_state_create(void);

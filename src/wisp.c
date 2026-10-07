@@ -8,6 +8,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static bool wisp_macros_preserved;
+
+void wisp_set_preserve_macros(bool enabled) {
+    wisp_macros_preserved = enabled;
+}
 #include <stdbool.h>
 
 /// Arity table
@@ -15,6 +21,7 @@
 typedef struct ArityEntry {
     char      *name;
     int        arity;
+    bool       nullary_function;
     ParamKind  param_kinds[WISP_MAX_PARAMS];
     int        param_fn_arities[WISP_MAX_PARAMS]; // arity of fn params, -1 if unknown
     struct ArityEntry *next;
@@ -24,6 +31,7 @@ typedef struct ArityEntry {
 
 typedef struct {
     ArityEntry *buckets[ARITY_BUCKETS];
+    bool failed;
 } ArityTable;
 
 static MONAD_THREAD_LOCAL ArityTable *g_active_wisp_arities = NULL;
@@ -63,12 +71,33 @@ static void arity_set(ArityTable *t, const char *name, int arity) {
     for (ArityEntry *e = t->buckets[h]; e; e = e->next)
         if (strcmp(e->name, name) == 0) { e->arity = arity; return; }
     ArityEntry *e = malloc(sizeof(ArityEntry));
+    if (!e) {
+        t->failed = true;
+        return;
+    }
     e->name  = strdup(name);
+    if (!e->name) {
+        free(e);
+        t->failed = true;
+        return;
+    }
     e->arity = arity;
+    e->nullary_function = false;
     memset(e->param_kinds, PARAM_VALUE, sizeof(e->param_kinds));
     memset(e->param_fn_arities, -1, sizeof(e->param_fn_arities));
     e->next  = t->buckets[h];
     t->buckets[h] = e;
+}
+
+static void arity_mark_nullary_function(ArityTable *t, const char *name) {
+    if (!t || !arity_name_valid(name)) return;
+    unsigned int h = arity_hash(name);
+    for (ArityEntry *e = t->buckets[h]; e; e = e->next) {
+        if (strcmp(e->name, name) == 0) {
+            e->nullary_function = true;
+            return;
+        }
+    }
 }
 
 static void arity_set_with_kinds(ArityTable *t, const char *name, int arity,
@@ -105,11 +134,13 @@ static ArityEntry *arity_get_entry(ArityTable *t, const char *name) {
 }
 
 static void arity_free(ArityTable *t) {
+    if (!t) return;
     for (int i = 0; i < ARITY_BUCKETS; i++) {
         ArityEntry *e = t->buckets[i];
         while (e) { ArityEntry *n = e->next; free(e->name); free(e); e = n; }
         t->buckets[i] = NULL;
     }
+    t->failed = false;
 }
 
 /// Global FFI arity registry
@@ -228,6 +259,59 @@ static int wisp_count_line_operands(const char *p) {
     return operands;
 }
 
+/* Return true when a one-line `define name :: Type` has no inline value.
+ * This mirrors the typed-value split used by the canonical lowering pass,
+ * but only answers the REPL completeness question. */
+static bool wisp_typed_value_awaits_body(const char *source) {
+    const char *line_end = strchr(source, '\n');
+    if (line_end) return false;
+    const char *colons = strstr(source, "::");
+    if (!colons || strstr(colons + 2, "->")) return false;
+    const char *p = colons + 2;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == ';') return true;
+
+    if (*p == '(' || *p == '[' || *p == '{') {
+        char stack[256];
+        int depth = 0;
+        do {
+            if (*p == '(' || *p == '[' || *p == '{') {
+                if (depth >= (int)(sizeof(stack) / sizeof(stack[0])))
+                    return false;
+                stack[depth++] = *p;
+            } else if (*p == ')' || *p == ']' || *p == '}') {
+                if (depth == 0) return false;
+                depth--;
+            }
+            p++;
+        } while (*p && depth > 0);
+    } else {
+        while (*p && *p != ' ' && *p != '\t' && *p != ';') p++;
+    }
+
+    /* Dependent annotations may chain dimensions with `::`. */
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (p[0] != ':' || p[1] != ':') break;
+        p += 2;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '(' || *p == '[' || *p == '{') {
+            char open = *p;
+            char close = open == '(' ? ')' : open == '[' ? ']' : '}';
+            int depth = 0;
+            do {
+                if (*p == open) depth++;
+                else if (*p == close) depth--;
+                p++;
+            } while (*p && depth > 0);
+        } else {
+            while (*p && *p != ' ' && *p != '\t' && *p != ';') p++;
+        }
+    }
+    while (*p == ' ' || *p == '\t') p++;
+    return *p == '\0' || *p == ';';
+}
+
 WispInputStatus wisp_classify_input(const char *source,
                                     bool terminated_by_blank_line) {
     if (!source) return WISP_INPUT_COMPLETE;
@@ -290,6 +374,9 @@ WispInputStatus wisp_classify_input(const char *source,
     bool typed_define =
         head_len == 6 && strncmp(head, "define", 6) == 0 &&
         strstr(source, "::") && strstr(source, "->");
+    bool typed_value_header =
+        head_len == 6 && strncmp(head, "define", 6) == 0 &&
+        wisp_typed_value_awaits_body(source);
 
     /* Unlike an open indentation block, a canonical glyph tree visibly
      * closes itself with its final catch-all arrow.  This matters for pasted
@@ -321,7 +408,8 @@ WispInputStatus wisp_classify_input(const char *source,
             incomplete_call = wisp_count_line_operands(p) < arity;
     }
 
-    if ((typed_define || incomplete_call) && !terminated_by_blank_line &&
+    if ((typed_define || typed_value_header || incomplete_call) &&
+        !terminated_by_blank_line &&
         !closed_glyph_tree)
         return WISP_INPUT_INCOMPLETE;
     return WISP_INPUT_COMPLETE;
@@ -350,6 +438,15 @@ void wisp_clear_arities(void) {
 
 /// Pre-scan user-defined arities
 
+static Token arity_prescan_next_token(ArityTable *table, Lexer *lexer) {
+    Token token = lexer_next_token(lexer);
+    if (token.type == TOK_SYMBOL && !token.value) {
+        table->failed = true;
+        token.type = TOK_EOF;
+    }
+    return token;
+}
+
 static bool wisp_layout_lbracket_is_field(Lexer *lex) {
     if (!lex) return false;
 
@@ -368,11 +465,17 @@ static bool wisp_layout_lbracket_is_field(Lexer *lex) {
     return is_field;
 }
 
+#define lexer_next_token(lexer) arity_prescan_next_token(t, (lexer))
+
 static void arity_prescan(ArityTable *t, const char *source) {
     Lexer lex;
     lexer_init(&lex, source);
     while (true) {
         Token tok = lexer_next_token(&lex);
+        if (tok.type == TOK_SYMBOL && !tok.value) {
+            t->failed = true;
+            break;
+        }
         if (tok.type == TOK_EOF) { free(tok.value); break; }
         /* Bare 'layout' symbol (wisp style): layout Name [f :: T] ... */
         if (tok.type == TOK_SYMBOL && strcmp(tok.value, "layout") == 0) {
@@ -708,6 +811,12 @@ static void arity_prescan(ArityTable *t, const char *source) {
                 if (tok.type == TOK_SYMBOL && strcmp(tok.value, "::") == 0) {
                     free(tok.value);
                     int arity = 0;
+                    Lexer io_peek = lex;
+                    Token io_token = lexer_next_token(&io_peek);
+                    bool nullary_io_signature =
+                        io_token.type == TOK_SYMBOL && io_token.value &&
+                        strcmp(io_token.value, "IO") == 0;
+                    free(io_token.value);
                     int fn_arities[WISP_MAX_PARAMS];
                     memset(fn_arities, -1, sizeof(fn_arities));
                     ParamKind kinds[WISP_MAX_PARAMS];
@@ -825,6 +934,9 @@ static void arity_prescan(ArityTable *t, const char *source) {
                             tok = lexer_next_token(&lex);
                             free(tok.value);
                             arity_set(t, fname, -1);
+                        } else if (nullary_io_signature) {
+                            arity_set(t, fname, 0);
+                            arity_mark_nullary_function(t, fname);
                         }
                     }
                     /* no arrow, no hole = variable definition, not a function, skip */
@@ -1146,6 +1258,8 @@ static void arity_prescan(ArityTable *t, const char *source) {
     }
 }
 
+#undef lexer_next_token
+
 /// Token stream
 //
 // We flatten the entire source into a stream of string tokens,
@@ -1164,6 +1278,7 @@ typedef struct {
     int     count;
     int     cap;
     int     pos;   // current read position
+    bool    failed;
 } WTokenStream;
 
 static bool wisp_index_ident_start_char(char c) {
@@ -1179,6 +1294,73 @@ static bool wisp_index_ident_char(char c) {
            (u >= 'a' && u <= 'z') ||
            (u >= '0' && u <= '9') ||
            u == '_' || u == '-' || u == '?' || u == '!' || u == '.';
+}
+
+/* C-style pre-increment/decrement is an expression, including when it is
+ * used as a dynamic postfix index (`buffer[--i]`).  Keep the mutation in the
+ * same assignable-expression form as the existing postfix spelling. */
+static char *wisp_rewrite_prefix_mutation(const char *text) {
+    if (!text || strlen(text) <= 2 ||
+        !((text[0] == '+' && text[1] == '+') ||
+          (text[0] == '-' && text[1] == '-')) ||
+        !wisp_index_ident_start_char(text[2]))
+        return NULL;
+
+    const char *target = text + 2;
+    for (const char *p = target; *p; p++) {
+        if (!wisp_index_ident_char(*p))
+            return NULL;
+    }
+
+    SB out;
+    sb_init(&out);
+    sb_puts(&out, "(set! ");
+    sb_puts(&out, target);
+    sb_puts(&out, (text[0] == '+') ? " (inc " : " (dec ");
+    sb_puts(&out, target);
+    sb_puts(&out, "))");
+    if (out.failed) {
+        sb_free(&out);
+        return NULL;
+    }
+    return sb_take(&out);
+}
+
+static const char *wisp_postfix_index_close(const char *open) {
+    if (!open || *open != '[')
+        return NULL;
+
+    int depth = 1;
+    bool in_string = false;
+    bool in_char = false;
+    bool escape = false;
+
+    for (const char *p = open + 1; *p; p++) {
+        if (in_string) {
+            if (escape) escape = false;
+            else if (*p == '\\') escape = true;
+            else if (*p == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            if (escape) escape = false;
+            else if (*p == '\\') escape = true;
+            else if (*p == '\'') in_char = false;
+            continue;
+        }
+        if (*p == '"') {
+            in_string = true;
+            continue;
+        }
+        if (*p == '\'') {
+            in_char = true;
+            continue;
+        }
+        if (*p == '[') depth++;
+        else if (*p == ']' && --depth == 0) return p;
+    }
+
+    return NULL;
 }
 
 static char *wisp_rewrite_postfix_index_token(const char *text) {
@@ -1208,6 +1390,10 @@ static char *wisp_rewrite_postfix_index_token(const char *text) {
                         sb_puts(&dot, fname);
                         free(fname);
                         sb_putc(&dot, ')');
+                        if (dot.failed) {
+                            sb_free(&dot);
+                            return NULL;
+                        }
                         return sb_take(&dot);
                     }
                 }
@@ -1270,12 +1456,9 @@ static char *wisp_rewrite_postfix_index_token(const char *text) {
 
             if (*p == '[') {
                 const char *idx_start = p + 1;
-                const char *idx = idx_start;
+                const char *idx = wisp_postfix_index_close(p);
 
-                while (*idx >= '0' && *idx <= '9')
-                    idx++;
-
-                if (idx > idx_start && *idx == ']') {
+                if (idx && idx > idx_start) {
                     char *name = strndup(name_start,
                                          (size_t)(p - name_start));
                     char *index = strndup(idx_start,
@@ -1305,24 +1488,29 @@ static char *wisp_rewrite_postfix_index_token(const char *text) {
         p++;
     }
 
+    if (out.failed) {
+        sb_free(&out);
+        return NULL;
+    }
     return sb_take(&out);
 }
 
 static void wts_push(WTokenStream *s, const char *text, int indent, int lineno) {
-    if (!s) return;
+    if (!s || s->failed) return;
 
     if (!text) {
-        if (wisp_debug_enabled())
-            fprintf(stderr, "[wisp] null token at line %d indent %d\n", lineno, indent);
-        text = "";
+        (void)lineno;
+        (void)indent;
+        s->failed = true;
+        return;
     }
 
     if (s->count >= s->cap) {
         int new_cap = s->cap ? s->cap * 2 : 64;
         WToken *new_tokens = realloc(s->tokens, sizeof(WToken) * new_cap);
         if (!new_tokens) {
-            fprintf(stderr, "[wisp] out of memory growing token stream at line %d\n", lineno);
-            abort();
+            s->failed = true;
+            return;
         }
         s->tokens = new_tokens;
         s->cap = new_cap;
@@ -1330,8 +1518,8 @@ static void wts_push(WTokenStream *s, const char *text, int indent, int lineno) 
 
     s->tokens[s->count].text = wisp_rewrite_postfix_index_token(text);
     if (!s->tokens[s->count].text) {
-        fprintf(stderr, "[wisp] out of memory copying token at line %d\n", lineno);
-        abort();
+        s->failed = true;
+        return;
     }
 
     s->tokens[s->count].indent = indent;
@@ -1392,7 +1580,8 @@ static void wisp_recovery_scope_release(void *opaque) {
     original_source = scope->saved_original_source;
     if (scope->protected_scope) {
         reader_syntax_clear();
-        macro_clear();
+        if (!wisp_macros_preserved)
+            macro_clear();
     }
 }
 
@@ -1572,6 +1761,21 @@ static const char *wisp_find_top_level_arrow(const char *s) {
     return NULL;
 }
 
+/* The Wisp define-header pass needs to recognise the type-level IO sugar as
+ * a function signature before the reader sees it.  `type_from_name` performs
+ * the semantic desugaring; this predicate only prevents the earlier typed
+ * constant path from consuming the following clause body. */
+static bool wisp_is_io_sugar_signature(const char *s) {
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t') s++;
+    if (strncmp(s, "IO", 2) != 0 ||
+        (s[2] != ' ' && s[2] != '\t'))
+        return false;
+    s += 2;
+    while (*s == ' ' || *s == '\t') s++;
+    return *s != '\0' && *s != ';' && !wisp_find_top_level_arrow(s);
+}
+
 static bool wisp_has_top_level_dotdot(const char *s) {
     int depth = 0;
     bool in_str = false;
@@ -1727,6 +1931,40 @@ static bool wisp_parse_simple_param_names(const char *left, int expected,
     return true;
 }
 
+/* Clause headers may use `_` for an ignored argument.  It still occupies a
+ * typed parameter slot, but it must not become the generated lambda's formal
+ * name: repeated `_` formals alias one another and can make a later fallback
+ * clause read every argument through the final `_` binding. */
+static int wisp_parse_clause_header_names(const char *left,
+                                          char **names, int max_names) {
+    Lexer lex;
+    lexer_init(&lex, left);
+    int count = 0;
+    while (true) {
+        Token tok = lexer_next_token(&lex);
+        if (tok.type == TOK_EOF) {
+            free(tok.value);
+            return count;
+        }
+        bool lower_name = tok.value &&
+            ((tok.value[0] >= 'a' && tok.value[0] <= 'z') ||
+             tok.value[0] == '_');
+        bool valid = tok.type == TOK_SYMBOL &&
+            ((wisp_is_simple_identifier_text(tok.value) && lower_name) ||
+             (tok.value && strcmp(tok.value, "_") == 0));
+        if (!valid || count >= max_names) {
+            free(tok.value);
+            for (int i = 0; i < count; i++) {
+                free(names[i]);
+                names[i] = NULL;
+            }
+            return -1;
+        }
+        names[count++] = strdup(tok.value);
+        free(tok.value);
+    }
+}
+
 static int wisp_parse_simple_names_any(const char *left, char **names, int max_names) {
     Lexer lex;
     lexer_init(&lex, left);
@@ -1763,6 +2001,8 @@ typedef struct WispPendingType {
     int indent;
     struct WispPendingType *next;
 } WispPendingType;
+
+static int measure_indent(const char *s);
 
 static MONAD_THREAD_LOCAL WispPendingType *g_wisp_pending_types = NULL;
 
@@ -1901,10 +2141,128 @@ static bool wisp_try_store_standalone_type_decl(ArityTable *t, const char *line,
     return true;
 }
 
+/* A standalone signature normally describes a value whose body is supplied
+ * by the ordinary layout reader.  When its next indented line is an arrow
+ * clause, however, it is the define-free spelling of a pattern function:
+ *
+ *   maximum :: [a] -> Maybe a
+ *     [] -> Nothing
+ *
+ * Promote only that unambiguous shape to the existing typed-define lowering.
+ * Keeping this recognition at the source-line boundary means all three
+ * spellings (explicit `define`, aligned clauses, and define-free clauses)
+ * share one implementation and one set of type/arity checks. */
+static bool wisp_is_standalone_type_decl(const char *line) {
+    const char *start = line;
+    while (*start == ' ' || *start == '\t') start++;
+    if (!*start || *start == ';') return false;
+    /* `method` has its own declaration/elaboration path.  It deliberately
+     * uses an indented arrow body too, so treating it as a plain define would
+     * lose method metadata and can turn a Boolean result into a predicate
+     * diagnostic. */
+    if ((strncmp(start, "define", 6) == 0 &&
+         (start[6] == ' ' || start[6] == '\t')) ||
+        (strncmp(start, "def", 3) == 0 &&
+         (start[3] == ' ' || start[3] == '\t')) ||
+        (strncmp(start, "method", 6) == 0 &&
+         (start[6] == ' ' || start[6] == '\t')) ||
+        (strncmp(start, "data", 4) == 0 &&
+         (start[4] == ' ' || start[4] == '\t')) ||
+        (strncmp(start, "layout", 6) == 0 &&
+         (start[6] == ' ' || start[6] == '\t')) ||
+        (strncmp(start, "class", 5) == 0 &&
+         (start[5] == ' ' || start[5] == '\t')) ||
+        (strncmp(start, "instance", 8) == 0 &&
+         (start[8] == ' ' || start[8] == '\t')) ||
+        (strncmp(start, "law", 3) == 0 &&
+         (start[3] == ' ' || start[3] == '\t')) ||
+        (strncmp(start, "decree", 6) == 0 &&
+         (start[6] == ' ' || start[6] == '\t'))) {
+        return false;
+    }
+    if (wisp_find_top_level_assignment(start)) return false;
+
+    const char *end = get_logical_line_end(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (end <= start) return false;
+
+    const char *body_start = start;
+    const char *body_end = end;
+    if (*body_start == '[') {
+        if (body_end <= body_start || body_end[-1] != ']') return false;
+        body_start++;
+        body_end--;
+        while (body_start < body_end &&
+               (*body_start == ' ' || *body_start == '\t')) body_start++;
+        while (body_end > body_start &&
+               (body_end[-1] == ' ' || body_end[-1] == '\t')) body_end--;
+    }
+
+    const char *type_mark =
+        wisp_find_top_level_double_colon_before(body_start, body_end);
+    if (!type_mark || type_mark + 2 >= body_end) return false;
+
+    char *names_src = wisp_trim_range_dup(body_start, type_mark);
+    char *type_src = wisp_trim_range_dup(type_mark + 2, body_end);
+    char *names[WISP_MAX_PARAMS];
+    memset(names, 0, sizeof(names));
+    int name_count = wisp_parse_simple_names_any(names_src, names,
+                                                 WISP_MAX_PARAMS);
+    free(names_src);
+    free(type_src);
+    for (int i = 0; i < name_count; i++) free(names[i]);
+    return name_count > 0;
+}
+
+static bool wisp_next_line_is_arrow_clause(const char *source, int base_indent) {
+    const char *scan = source;
+    while (*scan) {
+        const char *line_start = scan;
+        while (*scan && *scan != '\n') scan++;
+        const char *line_end = scan;
+        if (*scan == '\n') scan++;
+
+        const char *text = line_start;
+        while (text < line_end && (*text == ' ' || *text == '\t')) text++;
+        if (text >= line_end || *text == ';') continue;
+
+        if (measure_indent(line_start) <= base_indent) return false;
+        char *line = strndup(text, (size_t)(line_end - text));
+        bool is_clause = wisp_find_top_level_arrow(line) != NULL;
+        free(line);
+        return is_clause;
+    }
+    return false;
+}
+
+static bool wisp_promote_define_free_signature(char **raw_io,
+                                                const char *next_source,
+                                                int indent) {
+    char *raw = *raw_io;
+    if (!wisp_is_standalone_type_decl(raw) ||
+        !wisp_next_line_is_arrow_clause(next_source, indent)) {
+        return false;
+    }
+
+    size_t raw_len = strlen(raw);
+    size_t prefix_len = 0;
+    while (raw[prefix_len] == ' ' || raw[prefix_len] == '\t') prefix_len++;
+    char *promoted = malloc(raw_len + 8);
+    if (!promoted) abort();
+    memcpy(promoted, raw, prefix_len);
+    memcpy(promoted + prefix_len, "define ", 7);
+    memcpy(promoted + prefix_len + 7, raw + prefix_len,
+           raw_len - prefix_len + 1);
+    free(raw);
+    *raw_io = promoted;
+    return true;
+}
+
 static bool wisp_split_arrow_signature(const char *sig, int expected_params,
                                        char **param_types, char **effect_names,
                                        char **ret_type) {
     const char *line_end = get_logical_line_end(sig);
+
     const char *seg_start = sig;
     /* A class context qualifies the complete function type; it is not part
      * of the first parameter type.  The reader-level typed header currently
@@ -1975,6 +2333,21 @@ static bool wisp_split_arrow_signature(const char *sig, int expected_params,
         }
         free(*ret_type); *ret_type = NULL;
         return false;
+    }
+
+    /* In a conventional chain, `Int -> IO Int` has the same meaning as
+     * `Int -io-> Int`.  Canonicalize the final result segment here so the
+     * generated reader header carries the effect arrow instead of leaving
+     * `IO` as a partially consumed type token. */
+    if (expected_params > 0 && wisp_is_io_sugar_signature(*ret_type)) {
+        const char *payload = *ret_type + 2;
+        while (*payload == ' ' || *payload == '\t') payload++;
+        char *canonical_ret = wisp_trim_range_dup(payload,
+                                                  payload + strlen(payload));
+        free(*ret_type);
+        *ret_type = canonical_ret;
+        if (!effect_names[expected_params - 1])
+            effect_names[expected_params - 1] = strdup("io");
     }
     return true;
 }
@@ -2280,9 +2653,8 @@ static char *wisp_rewrite_postfix_indices(const char *src) {
             const char *open = p;
             if (*open == '[') {
                 const char *index = open + 1;
-                const char *end = index;
-                while (*end >= '0' && *end <= '9') end++;
-                if (end > index && *end == ']') {
+                const char *end = wisp_postfix_index_close(open);
+                if (end && end > index) {
                     sb_puts(&out, "(nth ");
                     for (const char *q = name; q < open; q++) sb_putc(&out, *q);
                     sb_putc(&out, ' ');
@@ -2300,6 +2672,10 @@ static char *wisp_rewrite_postfix_indices(const char *src) {
         sb_putc(&out, *p++);
     }
 
+    if (out.failed) {
+        sb_free(&out);
+        return NULL;
+    }
     return sb_take(&out);
 }
 
@@ -2368,8 +2744,13 @@ static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
         return strdup(quote);
 
     char *indexed_src = wisp_rewrite_postfix_indices(src);
+    if (!indexed_src) return NULL;
     WTokenStream ts = build_token_stream(indexed_src, at);
     free(indexed_src);
+    if (ts.failed) {
+        wts_free(&ts);
+        return NULL;
+    }
     SB sb;
     sb_init(&sb);
     bool first = true;
@@ -2379,6 +2760,10 @@ static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
         wisp_parse_expr(at, &ts, &sb, -1, 1, 0);
     }
     wts_free(&ts);
+    if (sb.failed) {
+        sb_free(&sb);
+        return NULL;
+    }
     return sb_take(&sb);
 }
 
@@ -2499,8 +2884,9 @@ static bool wisp_line_is_otherwise(const char *start, const char *end) {
     while (start < end && (*start == ' ' || *start == '\t')) start++;
     while (end > start && (*(end - 1) == ' ' || *(end - 1) == '\t')) end--;
 
-    return (size_t)(end - start) == strlen("otherwise") &&
-           strncmp(start, "otherwise", strlen("otherwise")) == 0;
+    return ((size_t)(end - start) == strlen("otherwise") &&
+            strncmp(start, "otherwise", strlen("otherwise")) == 0) ||
+           ((size_t)(end - start) == 1 && *start == '_');
 }
 
 static const char *wisp_find_top_level_condition_equal(const char *start,
@@ -2632,6 +3018,63 @@ static void wisp_append_expanded_statement(ArityTable *at, SB *out,
 static char *wisp_expand_statement_range(ArityTable *at,
                                          const char *start,
                                          const char *end);
+
+/* A deeper physical line normally belongs to the expression head above it:
+ *
+ *   draw-at
+ *     x
+ *     y
+ *
+ * Once a fixed-arity call already has all of its arguments on its first
+ * physical line, however, deeper lines are the next statements.  Keeping
+ * them attached makes a later `<-` look like it assigns to the whole call,
+ * producing `(set! draw-at x ...)`. */
+static bool wisp_line_has_complete_fixed_call(ArityTable *at,
+                                              const char *line) {
+    if (!at || !line) return false;
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '(' || *p == '[' || *p == '{') return false;
+
+    const char *head_start = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    char head[256];
+    size_t head_len = (size_t)(p - head_start);
+    if (head_len == 0 || head_len >= sizeof(head)) return false;
+    memcpy(head, head_start, head_len);
+    head[head_len] = '\0';
+
+    /* Constructor/value forms such as `Yield value` may deliberately place
+     * constructor arguments on deeper lines even when the current arity table
+     * has only a partial constructor entry.  This statement-boundary rule is
+     * for ordinary lower-case function calls (the source form that exposed
+     * `shift-body snake-length--`). */
+    if (!((head[0] >= 'a' && head[0] <= 'z') || head[0] == '_')) return false;
+
+    int arity = wisp_lookup_arity(at, head);
+    if (arity <= 0) return false;
+
+    int arguments = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+        if (!*p) break;
+        arguments++;
+        if (*p == '(' || *p == '[' || *p == '{') {
+            char open = *p;
+            char close = open == '(' ? ')' : open == '[' ? ']' : '}';
+            int depth = 0;
+            do {
+                if (*p == open) depth++;
+                else if (*p == close) depth--;
+                p++;
+            } while (*p && depth > 0);
+        } else {
+            while (*p && *p != ' ' && *p != '\t' &&
+                   *p != '\n' && *p != '\r') p++;
+        }
+    }
+    return arguments >= arity;
+}
 
 static const char *wisp_find_top_level_pipe_range(const char *start,
                                                   const char *end) {
@@ -2791,6 +3234,104 @@ static char *wisp_expand_simple_guard_condition(ArityTable *at,
     return sb_take(&out);
 }
 
+/* Normalize the visual form
+ *
+ *   value ->
+ *     | predicate -> result
+ *     _           -> fallback
+ *
+ * to the subject-only guarded form already consumed by the clause builder.
+ * Keeping this as a source normalization means both forms share exactly the
+ * same guard lowering, including point-free predicates and constructor
+ * patterns. */
+static char *wisp_normalize_arrow_guard_header(const char *src) {
+    const char *first_start = src;
+    while (*first_start == ' ' || *first_start == '\t' || *first_start == '\n')
+        first_start++;
+
+    const char *first_end = first_start;
+    while (*first_end && *first_end != '\n') first_end++;
+    if (first_end == first_start)
+        return NULL;
+
+    char *first_line = strndup(first_start,
+                               (size_t)(first_end - first_start));
+    const char *arrow = wisp_find_top_level_arrow(first_line);
+    if (!arrow) {
+        free(first_line);
+        return NULL;
+    }
+
+    const char *body = arrow + 2;
+    while (*body == ' ' || *body == '\t') body++;
+    if (*body != '\0') {
+        free(first_line);
+        return NULL;
+    }
+
+    const char *next = *first_end == '\n' ? first_end + 1 : first_end;
+    const char *guard = next;
+    while (*guard) {
+        const char *end = guard;
+        while (*end && *end != '\n') end++;
+        const char *text = guard;
+        while (text < end && (*text == ' ' || *text == '\t')) text++;
+        if (text < end && *text != ';') {
+            guard = text;
+            break;
+        }
+        guard = *end == '\n' ? end + 1 : end;
+    }
+
+    if (!*guard || (*guard != '|' && *guard != '_')) {
+        free(first_line);
+        return NULL;
+    }
+    if (*guard == '|' && guard[1] != '\0' && guard[1] != ' ' &&
+        guard[1] != '\t') {
+        free(first_line);
+        return NULL;
+    }
+
+    const char *lhs_end = arrow;
+    while (lhs_end > first_line &&
+           (lhs_end[-1] == ' ' || lhs_end[-1] == '\t')) {
+        lhs_end--;
+    }
+
+    SB normalized;
+    sb_init(&normalized);
+    for (const char *p = first_line; p < lhs_end; p++)
+        sb_putc(&normalized, *p);
+    sb_putc(&normalized, '\n');
+
+    const char *p = next;
+    while (*p) {
+        const char *line_start = p;
+        while (*p && *p != '\n') p++;
+        const char *line_end = p;
+        const char *text = line_start;
+        while (text < line_end && (*text == ' ' || *text == '\t')) text++;
+
+        if (*text == '_' &&
+            (text + 1 == line_end || text[1] == ' ' || text[1] == '\t')) {
+            sb_puts(&normalized, "| otherwise");
+            for (const char *q = text + 1; q < line_end; q++)
+                sb_putc(&normalized, *q);
+        } else {
+            for (const char *q = text; q < line_end; q++)
+                sb_putc(&normalized, *q);
+        }
+        if (*p == '\n') {
+            sb_putc(&normalized, '\n');
+            p++;
+        }
+    }
+
+    free(first_line);
+    return sb_take(&normalized);
+}
+
 static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
                                                  const char *src) {
     const char *first_start = src;
@@ -2877,6 +3418,15 @@ static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
         return sb_take(&out);
     }
 
+    char *normalized_guard_header =
+        wisp_normalize_arrow_guard_header(src);
+    if (normalized_guard_header) {
+        char *expanded = wisp_try_expand_simple_where_lambda(
+            at, normalized_guard_header);
+        free(normalized_guard_header);
+        return expanded;
+    }
+
     char **params = NULL;
     int param_count = -1;
     WispGuardClause *clauses = NULL;
@@ -2944,7 +3494,12 @@ static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
             params_end--;
         }
 
-        if (params_end == lhs_start && pipe && param_count >= 0) {
+        bool inherited_otherwise =
+            !pipe && param_count >= 0 &&
+            wisp_line_is_otherwise(lhs_start, lhs_end);
+
+        if ((params_end == lhs_start && pipe && param_count >= 0) ||
+            inherited_otherwise) {
             /* Continuation guard: "| otherwise -> ..." inherits the
              * parameter list from the previous local clause. */
         } else {
@@ -3200,7 +3755,8 @@ static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
                     p = (*ele == '\n') ? ele + 1 : ele;
                 }
             }
-            if (!has_inline_expression && !joined_asm && !joined_if) {
+            if (!has_inline_expression && !joined_asm && !joined_if &&
+                !wisp_line_has_complete_fixed_call(at, cont_line)) {
                 SB statement;
                 sb_init(&statement);
                 sb_puts(&statement, cont_line);
@@ -4341,11 +4897,9 @@ static char *wisp_guard_apply_expr(ArityTable *at,
         if (arg_count == 0 && subject_count > 0) {
             wisp_guard_append_implicit_subjects(at, &out, head,
                                                 subjects, subject_count);
-        } else if (subject_count == 1 &&
-                   arity > 0 &&
-                   arg_count == arity - 1) {
-            sb_putc(&out, ' ');
-            sb_puts(&out, subjects[0]);
+        } else if (arity > 0 && subject_count > 0 &&
+                   arg_count + subject_count == arity) {
+            wisp_guard_append_subjects(&out, subjects, subject_count);
         }
     }
 
@@ -4378,6 +4932,34 @@ static bool wisp_guard_starts_binary_op(const char *source) {
     bool result = wisp_guard_is_binary_op(head);
     free(head);
     return result;
+}
+
+/* A binary guard may be written either point-free (`| <= 0`) or with its
+ * operands (`| <= width 0`).  When a clause subject is explicitly present,
+ * do not prepend the other subjects a second time. */
+static bool wisp_guard_mentions_subject(const char *source,
+                                        char **subjects, int subject_count) {
+    if (!source || !subjects || subject_count <= 0) return false;
+    Lexer lex;
+    lexer_init(&lex, source);
+    Token tok = lexer_next_token(&lex); /* operator */
+    free(tok.value);
+    while (true) {
+        tok = lexer_next_token(&lex);
+        if (tok.type == TOK_EOF) {
+            free(tok.value);
+            return false;
+        }
+        if (tok.type == TOK_SYMBOL && tok.value) {
+            for (int i = 0; i < subject_count; i++) {
+                if (subjects[i] && strcmp(tok.value, subjects[i]) == 0) {
+                    free(tok.value);
+                    return true;
+                }
+            }
+        }
+        free(tok.value);
+    }
 }
 
 static char *wisp_guard_apply_implicit_subjects(ArityTable *at,
@@ -4434,6 +5016,14 @@ static const char *wisp_guard_find_top_level_logic(const char *start,
         }
     }
     return NULL;
+}
+
+static bool wisp_guard_has_top_level_logic(const char *source) {
+    if (!source) return false;
+    size_t logic_len = 0;
+    return wisp_guard_find_top_level_logic(source,
+                                           source + strlen(source),
+                                           &logic_len) != NULL;
 }
 
 /* Expand receiver-relative field references in unary guards:
@@ -4560,6 +5150,32 @@ static char *wisp_expand_pointfree_guard(ArityTable *at,
                (lhs_end[-1] == ' ' || lhs_end[-1] == '\t'))
             lhs_end--;
         if (lhs_end > guard_src) {
+            char *lhs_token = wisp_trim_range_dup(guard_src, lhs_end);
+            if (wisp_guard_is_binary_op(lhs_token) && subject_count > 0) {
+                char *rhs_src = wisp_trim_range_dup(comparison + comparison_len,
+                                                     guard_end);
+                char *rhs = wisp_expand_expr_snippet(at, rhs_src);
+                SB result;
+                sb_init(&result);
+                sb_putc(&result, '(');
+                for (size_t i = 0; i < comparison_len; i++)
+                    sb_putc(&result, comparison[i]);
+                sb_puts(&result, " (");
+                sb_puts(&result, lhs_token);
+                for (int i = 0; i < subject_count; i++) {
+                    sb_putc(&result, ' ');
+                    sb_puts(&result, subjects[i]);
+                }
+                sb_puts(&result, ") ");
+                sb_puts(&result, rhs);
+                sb_putc(&result, ')');
+                free(lhs_token);
+                free(rhs_src);
+                free(rhs);
+                free(relative_guard);
+                return sb_take(&result);
+            }
+            free(lhs_token);
             char *result = wisp_expand_simple_guard_condition(
                 at, guard_src, guard_end);
             free(relative_guard);
@@ -4955,6 +5571,63 @@ static const char *wisp_find_top_level_left_arrow_before(const char *start,
     return NULL;
 }
 
+/* Buffer-update sugar:
+
+     buffer <- [i--]
+
+ * means “write buffer[i] with the value from buffer[i - 1]”.  The `--` in
+ * this bracket form is deliberately not a mutation of i; it names the
+ * immediately preceding element.  Keeping this distinction here prevents
+ * the ordinary postfix mutation parser from turning the index into a state
+ * update. */
+static char *wisp_try_expand_buffer_shift_assignment(const char *lhs,
+                                                     const char *rhs) {
+    if (!lhs || !rhs || !wisp_is_simple_identifier_text(lhs))
+        return NULL;
+
+    const char *start = rhs;
+    while (*start == ' ' || *start == '\t') start++;
+    const char *end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+
+    if (end - start < 4 || start[0] != '[' || end[-1] != ']')
+        return NULL;
+
+    const char *inner_start = start + 1;
+    const char *inner_end = end - 1;
+    while (inner_start < inner_end &&
+           (*inner_start == ' ' || *inner_start == '\t')) inner_start++;
+    while (inner_end > inner_start &&
+           (inner_end[-1] == ' ' || inner_end[-1] == '\t')) inner_end--;
+
+    if (inner_end - inner_start < 3 ||
+        inner_end[-1] != '-' || inner_end[-2] != '-')
+        return NULL;
+
+    const char *index_end = inner_end - 2;
+    while (index_end > inner_start &&
+           (index_end[-1] == ' ' || index_end[-1] == '\t')) index_end--;
+    char *index = wisp_trim_range_dup(inner_start, index_end);
+    if (!wisp_is_simple_identifier_text(index)) {
+        free(index);
+        return NULL;
+    }
+
+    SB out;
+    sb_init(&out);
+    sb_puts(&out, "(set! (");
+    sb_puts(&out, lhs);
+    sb_putc(&out, ' ');
+    sb_puts(&out, index);
+    sb_puts(&out, ") (");
+    sb_puts(&out, lhs);
+    sb_puts(&out, " (- ");
+    sb_puts(&out, index);
+    sb_puts(&out, " 1)))");
+    free(index);
+    return sb_take(&out);
+}
+
 static char *wisp_expand_statement_range(ArityTable *at,
                                          const char *start,
                                          const char *end) {
@@ -4973,6 +5646,13 @@ static char *wisp_expand_statement_range(ArityTable *at,
             rhs_start++;
 
         char *rhs_src = strndup(rhs_start, (size_t)(end - rhs_start));
+        char *buffer_shift = wisp_try_expand_buffer_shift_assignment(lhs,
+                                                                       rhs_src);
+        if (buffer_shift) {
+            free(lhs);
+            free(rhs_src);
+            return buffer_shift;
+        }
         /* A layout pipeline is one RHS even though each pipe starts on a
          * deeper line. Join only pipe-continuation newlines so unrelated
          * nested layout retains its normal statement boundaries. */
@@ -5122,6 +5802,67 @@ static char *wisp_try_build_inferred_define_form(ArityTable *at,
         }
 
         char *left = wisp_trim_range_dup(line, arrow);
+        const char *left_end = left + strlen(left);
+        const char *pipe = wisp_find_top_level_pipe_range(left, left_end);
+        if (pipe) {
+            size_t pattern_len = (size_t)(pipe - left);
+            while (pattern_len > 0 &&
+                   (left[pattern_len - 1] == ' ' ||
+                    left[pattern_len - 1] == '\t'))
+                pattern_len--;
+
+            char **subjects = NULL;
+            int subject_count = wisp_extract_guard_subjects(
+                left, left + pattern_len, &subjects);
+            const char *guard_start = pipe + 1;
+            while (*guard_start == ' ' || *guard_start == '\t') guard_start++;
+
+            char *guard_expanded = NULL;
+            if (wisp_line_is_otherwise(guard_start,
+                                       left + strlen(left))) {
+                guard_expanded = strdup("True");
+            } else if (subject_count == 1 ||
+                       (subject_count > 1 &&
+                        (wisp_guard_starts_binary_op(guard_start) ||
+                         wisp_guard_has_top_level_logic(guard_start)) &&
+                        !wisp_guard_mentions_subject(guard_start,
+                                                     subjects,
+                                                     subject_count))) {
+                guard_expanded = wisp_expand_pointfree_guard(at, guard_start,
+                                                              subjects,
+                                                              subject_count);
+            } else {
+                guard_expanded = wisp_expand_guard_without_subjects(at,
+                                                                     guard_start);
+            }
+
+            bool guard_grouped = guard_expanded[0] == '(' ||
+                                 guard_expanded[0] == '[' ||
+                                 guard_expanded[0] == '{';
+            bool guard_single = strchr(guard_expanded, ' ') == NULL;
+            char *guard_emit = guard_expanded;
+            if (!guard_grouped && !guard_single) {
+                size_t guard_len = strlen(guard_expanded);
+                guard_emit = malloc(guard_len + 3);
+                guard_emit[0] = '(';
+                memcpy(guard_emit + 1, guard_expanded, guard_len);
+                guard_emit[guard_len + 1] = ')';
+                guard_emit[guard_len + 2] = '\0';
+                free(guard_expanded);
+            }
+
+            SB normalized;
+            sb_init(&normalized);
+            for (size_t i = 0; i < pattern_len; i++)
+                sb_putc(&normalized, left[i]);
+            sb_puts(&normalized, " | ");
+            sb_puts(&normalized, guard_emit);
+            char *normalized_left = sb_take(&normalized);
+            free(left);
+            left = normalized_left;
+            free(guard_emit);
+            wisp_free_guard_subjects(subjects, subject_count);
+        }
         const char *rhs_start = arrow + 2;
         while (*rhs_start == ' ' || *rhs_start == '\t') rhs_start++;
         const char *rhs_end = get_logical_line_end(rhs_start);
@@ -5244,7 +5985,8 @@ static char *wisp_try_build_inferred_define_form(ArityTable *at,
             /* With an empty inline RHS, the first continuation line is the
              * expression head.  Any lines nested beneath that head are its
              * arguments, not additional expressions in the clause body. */
-            if (!has_inline_expression && strncmp(cont_line, "asm ", 4) != 0) {
+            if (!has_inline_expression && strncmp(cont_line, "asm ", 4) != 0 &&
+                !wisp_line_has_complete_fixed_call(at, cont_line)) {
                 SB statement;
                 sb_init(&statement);
                 sb_puts(&statement, cont_line);
@@ -5476,6 +6218,109 @@ static char *desugar_size_array(const char *tok) {
     return strdup(buf);
 }
 
+/* A value-bearing type annotation is the compact dependent-value spelling:
+ *
+ *   define background :: (Color 18 20 26 255)
+ *
+ * The constructor names the runtime type while its arguments are the value
+ * that inhabits it.  Wisp lowers this to the ordinary typed-definition form
+ * with the expression repeated as the initializer.  Only applications with
+ * an unmistakable term argument are selected here; ordinary signatures such
+ * as `IO ()` and `Map k v` must remain open for their indented bodies. */
+static char *wisp_value_type_constructor(const char *expr) {
+    if (!expr) return NULL;
+    while (*expr == ' ' || *expr == '\t') expr++;
+    size_t len = strlen(expr);
+    while (len > 0 && (expr[len - 1] == ' ' || expr[len - 1] == '\t')) len--;
+    if (len < 4 || expr[0] != '(' || expr[len - 1] != ')') return NULL;
+
+    const char *p = expr + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *head = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != ')') p++;
+    if (p == head || !(*head >= 'A' && *head <= 'Z')) return NULL;
+
+    const char *arg = p;
+    while (*arg == ' ' || *arg == '\t') arg++;
+    if (!*arg || (arg[0] == '(' && arg[1] == ')' &&
+                  (arg[2] == ')' || arg[2] == '\0')))
+        return NULL;
+
+    bool has_term = false;
+    bool in_string = false;
+    bool in_char = false;
+    int depth = 0;
+    for (const char *q = arg; q < expr + len - 1; q++) {
+        if (in_string) {
+            has_term = true;
+            if (*q == '\\' && q + 1 < expr + len - 1) q++;
+            else if (*q == '"') in_string = false;
+            continue;
+        }
+        if (in_char) {
+            has_term = true;
+            if (*q == '\\' && q + 1 < expr + len - 1) q++;
+            else if (*q == '\'') in_char = false;
+            continue;
+        }
+        if (*q == '"') { in_string = true; has_term = true; continue; }
+        if (*q == '\'') { in_char = true; has_term = true; continue; }
+        if (*q == '(' || *q == '[' || *q == '{') { depth++; continue; }
+        if (*q == ')' || *q == ']' || *q == '}') {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if ((*q >= '0' && *q <= '9') || *q == '+' || *q == '*' ||
+            *q == '/' || *q == '%' ||
+            (*q == '-' && q + 1 < expr + len - 1 && q[1] != '>'))
+            has_term = true;
+        if (depth == 0 && strncmp(q, "True", 4) == 0)
+            has_term = true;
+        if (depth == 0 && strncmp(q, "False", 5) == 0)
+            has_term = true;
+    }
+    if (!has_term) return NULL;
+    return strndup(head, (size_t)(p - head));
+}
+
+/* Scalar type constructors are witnesses, not runtime constructors.  The
+ * value-bearing spelling `(Int 24)` therefore initializes the Int with `24`,
+ * while layout constructors such as `(Color 18 20 26 255)` must remain intact
+ * so the FFI receives the aggregate by value. */
+static char *wisp_value_type_initializer(ArityTable *at, const char *expr,
+                                         const char *constructor) {
+    if (!expr || !constructor) return NULL;
+    bool scalar = strcmp(constructor, "Int") == 0 ||
+                  strcmp(constructor, "I8") == 0 ||
+                  strcmp(constructor, "I16") == 0 ||
+                  strcmp(constructor, "I32") == 0 ||
+                  strcmp(constructor, "I64") == 0 ||
+                  strcmp(constructor, "U8") == 0 ||
+                  strcmp(constructor, "U16") == 0 ||
+                  strcmp(constructor, "U32") == 0 ||
+                  strcmp(constructor, "U64") == 0 ||
+                  strcmp(constructor, "Float") == 0 ||
+                  strcmp(constructor, "F32") == 0 ||
+                  strcmp(constructor, "F64") == 0 ||
+                  strcmp(constructor, "Bool") == 0 ||
+                  strcmp(constructor, "Char") == 0 ||
+                  strcmp(constructor, "String") == 0;
+    if (!scalar) return wisp_expand_expr_snippet(at, expr);
+
+    const char *p = expr + 1;
+    while (*p == ' ' || *p == '\t') p++;
+    while (*p && *p != ' ' && *p != '\t' && *p != ')') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *end = expr + strlen(expr);
+    if (end > expr && end[-1] == ')') end--;
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    if (end <= p) return NULL;
+    char *payload = strndup(p, (size_t)(end - p));
+    char *expanded = wisp_expand_expr_snippet(at, payload);
+    free(payload);
+    return expanded;
+}
+
 static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr, const char *tok, int indent, int lineno) {
     const char *peek = *p_ptr;
     while (*peek == ' ' || *peek == '\t') peek++;
@@ -5510,10 +6355,38 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr, con
         char *seg = strndup(seg_start, seg_end - seg_start);
         sb_puts(&ann, " : ");
         sb_puts(&ann, seg);
+        bool seg_is_io = strcmp(seg, "IO") == 0;
         free(seg);
         q = seg_end;
 
         while (*q == ' ' || *q == '\t') q++;
+
+        /* IO T is a type-level alias for -io-> T.  Keep its payload in the
+         * same annotation token so type_from_name can perform that canonical
+         * desugaring after Wisp has grouped the declaration. */
+        if (seg_is_io && *q && *q != ';' && *q != '\n' &&
+            !(q[0] == '-' && q[1] == '>')) {
+            const char *payload_start = q;
+            const char *payload_end;
+            if (*q == '[' || *q == '(' || *q == '{') {
+                payload_end = skip_balanced_chars(q);
+            } else {
+                payload_end = q;
+                while (*payload_end && *payload_end != ' ' &&
+                       *payload_end != '\t' && *payload_end != ';' &&
+                       *payload_end != '\n')
+                    payload_end++;
+            }
+            if (payload_end > payload_start) {
+                char *payload = strndup(payload_start,
+                                        (size_t)(payload_end - payload_start));
+                sb_putc(&ann, ' ');
+                sb_puts(&ann, payload);
+                free(payload);
+                q = payload_end;
+                while (*q == ' ' || *q == '\t') q++;
+            }
+        }
 
         /* consume -> chains */
         while (*q == '-' && *(q+1) == '>' && (q[2] == ' ' || q[2] == '\t' || q[2] == '\0')) {
@@ -5533,9 +6406,34 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr, con
             char *seg2 = strndup(seg_start, seg_end - seg_start);
             sb_puts(&ann, " :: ");
             sb_puts(&ann, seg2);
+            bool seg2_is_io = strcmp(seg2, "IO") == 0;
             free(seg2);
             q = seg_end;
             while (*q == ' ' || *q == '\t') q++;
+
+            if (seg2_is_io && *q && *q != ';' && *q != '\n' &&
+                !(q[0] == '-' && q[1] == '>')) {
+                const char *payload_start = q;
+                const char *payload_end;
+                if (*q == '[' || *q == '(' || *q == '{') {
+                    payload_end = skip_balanced_chars(q);
+                } else {
+                    payload_end = q;
+                    while (*payload_end && *payload_end != ' ' &&
+                           *payload_end != '\t' && *payload_end != ';' &&
+                           *payload_end != '\n')
+                        payload_end++;
+                }
+                if (payload_end > payload_start) {
+                    char *payload = strndup(payload_start,
+                                            (size_t)(payload_end - payload_start));
+                    sb_putc(&ann, ' ');
+                    sb_puts(&ann, payload);
+                    free(payload);
+                    q = payload_end;
+                    while (*q == ' ' || *q == '\t') q++;
+                }
+            }
         }
     }
     sb_putc(&ann, ']');
@@ -5594,9 +6492,21 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
             if (item_start) {
                 if (count >= cap) {
                     cap = cap ? cap * 2 : 8;
-                    items = realloc(items, sizeof(char *) * cap);
+                    char **grown = realloc(items, sizeof(char *) * (size_t)cap);
+                    if (!grown) {
+                        for (int i = 0; i < count; i++) free(items[i]);
+                        free(items);
+                        return NULL;
+                    }
+                    items = grown;
                 }
-                items[count++] = strndup(item_start, (size_t)(p - item_start));
+                items[count] = strndup(item_start, (size_t)(p - item_start));
+                if (!items[count]) {
+                    for (int i = 0; i < count; i++) free(items[i]);
+                    free(items);
+                    return NULL;
+                }
+                count++;
                 item_start = NULL;
             }
             continue;
@@ -5611,23 +6521,213 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
     }
 
     char **rewritten = calloc((size_t)count, sizeof(char *));
+    if (!rewritten) {
+        for (int i = 0; i < count; i++) free(items[i]);
+        free(items);
+        return NULL;
+    }
     for (int i = 0; i < count; i++) {
-        rewritten[i] = (items[i][0] == '(')
-                           ? wisp_rewrite_grouped_infix(t, items[i])
-                           : strdup(items[i]);
+        if (items[i][0] == '(') {
+            rewritten[i] = wisp_rewrite_grouped_infix(t, items[i]);
+        } else {
+            rewritten[i] = wisp_rewrite_prefix_mutation(items[i]);
+            if (!rewritten[i])
+                rewritten[i] = strdup(items[i]);
+        }
+        if (!rewritten[i]) {
+            for (int j = 0; j < count; j++) {
+                free(items[j]);
+                free(rewritten[j]);
+            }
+            free(items);
+            free(rewritten);
+            return NULL;
+        }
+    }
+
+    /* A comparison against a closed interval may be written compactly as
+     * `value > low..high` or `value < low..high`.  In a guard this is a
+     * chained comparison: the same relation must hold across both links.
+     * Keep the range punctuation out of the ordinary range-value parser;
+     * here it is the visual bridge between the two comparison links. */
+    if (count == 3 && wisp_syntax_is_infix_operator(items[1]) &&
+        (strcmp(items[1], "=") == 0 || strcmp(items[1], "!=") == 0 ||
+         strcmp(items[1], "<") == 0 || strcmp(items[1], ">") == 0 ||
+         strcmp(items[1], "<=") == 0 || strcmp(items[1], ">=") == 0)) {
+        const char *dots = strstr(items[2], "..");
+        if (dots && dots != items[2] && dots[2] != '\0') {
+            char *low = strndup(items[2], (size_t)(dots - items[2]));
+            char *high = strdup(dots + 2);
+            if (!low || !high) {
+                free(low);
+                free(high);
+                for (int i = 0; i < count; i++) {
+                    free(items[i]);
+                    free(rewritten[i]);
+                }
+                free(items);
+                free(rewritten);
+                return NULL;
+            }
+            SB relation;
+            sb_init(&relation);
+            const char *op = wisp_syntax_canonical_operator(items[1]);
+            sb_puts(&relation, "(and (");
+            sb_puts(&relation, op);
+            sb_putc(&relation, ' ');
+            sb_puts(&relation, rewritten[0]);
+            sb_putc(&relation, ' ');
+            sb_puts(&relation, low);
+            sb_puts(&relation, ") (");
+            sb_puts(&relation, op);
+            sb_putc(&relation, ' ');
+            sb_puts(&relation, low);
+            sb_putc(&relation, ' ');
+            sb_puts(&relation, high);
+            sb_puts(&relation, "))");
+
+            if (relation.failed) {
+                sb_free(&relation);
+                free(low);
+                free(high);
+                for (int i = 0; i < count; i++) {
+                    free(items[i]);
+                    free(rewritten[i]);
+                }
+                free(items);
+                free(rewritten);
+                return NULL;
+            }
+            char *result = sb_take(&relation);
+            free(low);
+            free(high);
+            if (!result) {
+                for (int i = 0; i < count; i++) {
+                    free(items[i]);
+                    free(rewritten[i]);
+                }
+                free(items);
+                free(rewritten);
+                return NULL;
+            }
+            for (int i = 0; i < count; i++) {
+                free(items[i]);
+                free(rewritten[i]);
+            }
+            free(items);
+            free(rewritten);
+            return result;
+        }
     }
 
     int op_arity = count == 3 ? wisp_lookup_arity(t, items[1]) : -2;
     bool can_rewrite =
         count == 3 &&
         wisp_syntax_is_infix_operator(items[1]) &&
-        (op_arity >= 2 || op_arity == -1 || strcmp(items[1], "&") == 0);
+        (op_arity >= 2 || op_arity == -1 ||
+         strcmp(items[1], "&") == 0 || strcmp(items[1], "$") == 0);
+
+    /* Reader infix promotion deliberately avoids a known callable as the
+     * leftmost item.  Wisp must still lower a grouped chain in that case:
+     * `(f $ x + 1)` and `(f $ g $ x)` are ordinary Haskell-style infix
+     * expressions, not prefix applications whose operator-looking tokens
+     * happen to be arguments. */
+    bool can_rewrite_chain = count >= 3 && (count % 2) == 1;
+    bool chain_has_dollar = false;
+    if (can_rewrite_chain) {
+        for (int i = 1; i < count; i += 2) {
+            int chain_arity = wisp_lookup_arity(t, items[i]);
+            if (strcmp(items[i], "$") == 0)
+                chain_has_dollar = true;
+            bool accepted = wisp_syntax_is_infix_operator(items[i]) &&
+                (chain_arity >= 2 || chain_arity == -1 ||
+                 strcmp(items[i], "&") == 0 ||
+                 strcmp(items[i], "$") == 0);
+            if (!accepted) {
+                can_rewrite_chain = false;
+                break;
+            }
+        }
+        if (!chain_has_dollar)
+            can_rewrite_chain = false;
+    }
 
     SB out;
     sb_init(&out);
     sb_putc(&out, '(');
-    if (can_rewrite) {
-        sb_puts(&out, items[1]);
+    char **operands = NULL;
+    char **operators = NULL;
+    int operand_count = 0;
+    int operator_count = 0;
+    if (can_rewrite_chain) {
+        operand_count = (count + 1) / 2;
+        operator_count = (count - 1) / 2;
+        operands = calloc((size_t)operand_count, sizeof(char *));
+        operators = calloc((size_t)operator_count, sizeof(char *));
+        if (!operands || !operators)
+            goto grouped_infix_oom;
+        for (int i = 0; i < operand_count; i++) {
+            operands[i] = strdup(rewritten[i * 2]);
+            if (!operands[i])
+                goto grouped_infix_oom;
+        }
+        for (int i = 0; i < operator_count; i++) {
+            operators[i] = strdup(items[i * 2 + 1]);
+            if (!operators[i])
+                goto grouped_infix_oom;
+        }
+
+        while (operator_count > 0) {
+            int best = 0;
+            int best_prec = wisp_syntax_operator_precedence(operators[0]);
+            for (int i = 1; i < operator_count; i++) {
+                int prec = wisp_syntax_operator_precedence(operators[i]);
+                if (prec > best_prec ||
+                    (prec == best_prec &&
+                     strcmp(operators[i], "$") == 0)) {
+                    best = i;
+                    best_prec = prec;
+                }
+            }
+
+            SB reduced;
+            sb_init(&reduced);
+            sb_putc(&reduced, '(');
+            sb_puts(&reduced,
+                    wisp_syntax_canonical_operator(operators[best]));
+            sb_putc(&reduced, ' ');
+            sb_puts(&reduced, operands[best]);
+            sb_putc(&reduced, ' ');
+            sb_puts(&reduced, operands[best + 1]);
+            sb_putc(&reduced, ')');
+
+            if (reduced.failed) {
+                sb_free(&reduced);
+                goto grouped_infix_oom;
+            }
+            char *reduced_text = sb_take(&reduced);
+            if (!reduced_text) {
+                sb_free(&reduced);
+                goto grouped_infix_oom;
+            }
+
+            free(operands[best]);
+            free(operands[best + 1]);
+            free(operators[best]);
+            operands[best] = reduced_text;
+            for (int i = best + 1; i < operand_count - 1; i++)
+                operands[i] = operands[i + 1];
+            operand_count--;
+            operands[operand_count] = NULL;
+            for (int i = best; i < operator_count - 1; i++)
+                operators[i] = operators[i + 1];
+            operator_count--;
+            operators[operator_count] = NULL;
+        }
+
+        sb_puts(&out, operands[0]);
+    } else if (can_rewrite) {
+        sb_puts(&out, wisp_syntax_canonical_operator(items[1]));
         sb_putc(&out, ' ');
         sb_puts(&out, rewritten[0]);
         sb_putc(&out, ' ');
@@ -5640,13 +6740,38 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
     }
     sb_putc(&out, ')');
 
+    if (out.failed)
+        goto grouped_infix_oom;
+    char *result = sb_take(&out);
+    if (!result)
+        goto grouped_infix_oom;
+
+    for (int i = 0; i < operand_count; i++) free(operands[i]);
+    for (int i = 0; i < operator_count; i++) free(operators[i]);
+    free(operands);
+    free(operators);
+
     for (int i = 0; i < count; i++) {
         free(items[i]);
         free(rewritten[i]);
     }
     free(items);
     free(rewritten);
-    return sb_take(&out);
+    return result;
+
+grouped_infix_oom:
+    sb_free(&out);
+    for (int i = 0; i < operand_count; i++) free(operands[i]);
+    for (int i = 0; i < operator_count; i++) free(operators[i]);
+    free(operands);
+    free(operators);
+    for (int i = 0; i < count; i++) {
+        free(items[i]);
+        free(rewritten[i]);
+    }
+    free(items);
+    free(rewritten);
+    return NULL;
 }
 
 static MONAD_THREAD_LOCAL int g_infix_fence = -1; /* stream pos: infix promotion stops before this */
@@ -6346,8 +7471,15 @@ static void tokenise_into(ArityTable *t, WTokenStream *s, const char *line,
             }
         }
 
+        /* A type declaration owns its `::` punctuation.  Do not reinterpret
+         * `type T :: {...}` as the value annotation `[T : {...}]`. */
+        bool type_declaration_name = s->count > 0 &&
+            s->tokens[s->count - 1].lineno == lineno &&
+            strcmp(s->tokens[s->count - 1].text, "type") == 0;
+
         /* Peek ahead: if next non-space token is '::', group entire chain */
-        if (try_consume_type_annotation(s, &p, tok, indent, lineno)) {
+        if (!type_declaration_name &&
+            try_consume_type_annotation(s, &p, tok, indent, lineno)) {
             free(tok);
             continue;
         }
@@ -6416,7 +7548,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         if (*p == '\n') p++;
 
         char *raw = strndup(line_start, len);
-
         /* Sentence forms keep their complete predicate application together
          * before quote-aware tokenization. Besides making unary assertion
          * pleasant, this admits the relational reading `show who likes x`,
@@ -6554,6 +7685,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 raw = normalized;
             }
         }
+
+        /* A type signature followed by indented arrow clauses is a complete
+         * define-free function declaration.  Feed it through the mature
+         * typed-define path by inserting the optional surface keyword here;
+         * ordinary standalone value signatures remain unchanged. */
+        wisp_promote_define_free_signature(&raw, p, measure_indent(raw));
 
         const char *t = raw;
         while (*t == ' ' || *t == '\t') t++;
@@ -6735,7 +7872,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     if (*q == '"') { _ps = true; continue; }
                     if (*q == '(' || *q == '[' || *q == '{') _pd++;
                     if (*q == ')' || *q == ']' || *q == '}') { if (_pd > 0) _pd--; }
-                    if (_pd == 0 && *q == ' ' && *(q+1) == '|') {
+                    if (_pd == 0 && *q == ' ' && *(q+1) == '|' &&
+                        *(q+2) != '>') {
                         char *wipe = q;
                         while (*wipe) *wipe++ = ' ';
                         break;
@@ -6743,7 +7881,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 }
             }
         }
-
         /* Check for pmatch clause: "pattern -> body" or "| guard -> body".
          * We split the line at top-level '->'. */
         /* for c -> iterable body... or for c <- iterable body...
@@ -7598,7 +8735,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                     if (oa == -2) break;
                                     if (oa < 2 && oa != -1) break;
 
-                                    char *op_name = strdup(op_tok2->text);
+                                    char *op_name = strdup(
+                                        wisp_syntax_canonical_operator(op_tok2->text));
                                     int op_prec =
                                         wisp_syntax_operator_precedence(op_name);
                                     body_ts.pos++;
@@ -7700,7 +8838,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
                             if (guard_subject_count == 1 ||
                                 (guard_subject_count > 1 &&
-                                 wisp_guard_starts_binary_op(gstart))) {
+                                 (wisp_guard_starts_binary_op(gstart) ||
+                                  wisp_guard_has_top_level_logic(gstart)))) {
                                 guard_expanded = wisp_expand_pointfree_guard(at, gstart,
                                                                              guard_subjects,
                                                                              guard_subject_count);
@@ -7761,9 +8900,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             while (*wlt == ' ' || *wlt == '\t') wlt++;
                             if (!*wlt || *wlt == ';') { lineno++; continue; }
                             int wl_indent = measure_indent(wls);
-                            /* where must be indented deeper than the define head
-                             * but at least as deep as the clause */
-                            if (wl_indent <= indent) break;
+                            /* A where marker may align with the clause head
+                             * (the conventional Wisp layout) or be nested
+                             * beneath it.  Only a less-indented marker ends
+                             * the definition. */
+                            if (wl_indent < indent) break;
                             if (strncmp(wlt, "where", 5) == 0 &&
                                 (wlt[5] == ' ' || wlt[5] == '\t' || wlt[5] == '\n' || wlt[5] == '\0')) {
                                 where_indent = wl_indent;
@@ -8091,15 +9232,25 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
                 char *lraw = strndup(ls, ll);
                 const char *lt = lraw;
-                while (*lt == ' ' || *lt == '\t') lt++;
+                bool literal_continuation = in_str;
+                if (!literal_continuation)
+                    while (*lt == ' ' || *lt == '\t') lt++;
 
                 /* skip blank/comment lines inside grouped expr */
-                if (!*lt || *lt == ';') { free(lraw); lineno++; continue; }
+                if (!literal_continuation && (!*lt || *lt == ';')) {
+                    free(lraw); lineno++; continue;
+                }
 
-                const char *lt_end = get_logical_line_end(lt);
+                const char *lt_end = literal_continuation
+                    ? lt + strlen(lt) : get_logical_line_end(lt);
                 char *line_expanded = strndup(lt, lt_end - lt);
 
-                if (!multiline_lambda) {
+                if (literal_continuation) {
+                    /* Preserve literal bytes, including indentation, blank
+                     * lines and semicolons. Source directives are syntax,
+                     * never part of the string being accumulated. */
+                    sb_putc(&acc, '\n');
+                } else if (!multiline_lambda) {
                     char _ld[48];
                     snprintf(_ld, sizeof(_ld), " (#line %d 1) ", lineno);
                     sb_puts(&acc, _ld);
@@ -8114,7 +9265,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                  * instead of being left as raw tokens for the reader.          */
                 const char *le_scan = line_expanded;
                 while (*le_scan == ' ' || *le_scan == '\t') le_scan++;
-                if (*le_scan == '|' &&
+                if (!literal_continuation && *le_scan == '|' &&
                     (le_scan[1] == ' ' || le_scan[1] == '\t' || le_scan[1] == '\0')) {
                     sb_puts(&acc, "| ");
                     const char *pred_start = le_scan + 1;
@@ -8208,7 +9359,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 free(line_expanded);
 
                 /* update depth */
-                in_str = false;
                 for (const char *q = lt; *q; q++) {
                     if (in_str) {
                         if (*q == '\\') q++;
@@ -8216,6 +9366,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         continue;
                     }
                     if (*q == '"') { in_str = true; continue; }
+                    if (*q == ';') break;
                     if (*q=='('||*q=='['||*q=='{') depth++;
                     if (*q==')'||*q==']'||*q=='}') depth--;
                 }
@@ -8296,18 +9447,91 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             char *method_meta = malloc(method_meta_cap);
             method_meta[0] = '\0';
 
+            /* Normalize compact method aliases through the same metadata path
+             * used by typed definitions.  For example,
+             * `method head hd :: [a] -> a` becomes a canonical `head` method
+             * plus `:alias hd`. */
+            char *normalized_method_header = NULL;
+            const char *header_source = t;
+            if (is_method_block) {
+                const char *signature = strstr(t, "::");
+                if (signature) {
+                    const char *name_start = t + 6;
+                    while (*name_start == ' ' || *name_start == '\t') name_start++;
+
+                    const char *name_end = name_start;
+                    while (name_end < signature &&
+                           *name_end != ' ' && *name_end != '\t')
+                        name_end++;
+
+                    if (name_end > name_start) {
+                        const char *alias = name_end;
+                        while (alias < signature &&
+                               (*alias == ' ' || *alias == '\t'))
+                            alias++;
+
+                        while (alias < signature) {
+                            const char *alias_end = alias;
+                            while (alias_end < signature &&
+                                   *alias_end != ' ' && *alias_end != '\t')
+                                alias_end++;
+
+                            if (alias_end > alias) {
+                                size_t alias_len = (size_t)(alias_end - alias);
+                                size_t needed = method_meta_len + 8 + alias_len + 1;
+                                while (needed >= method_meta_cap) {
+                                    method_meta_cap *= 2;
+                                    method_meta = realloc(method_meta, method_meta_cap);
+                                }
+                                if (method_meta_len > 0)
+                                    method_meta[method_meta_len++] = ' ';
+                                memcpy(method_meta + method_meta_len, ":alias ", 7);
+                                method_meta_len += 7;
+                                memcpy(method_meta + method_meta_len, alias, alias_len);
+                                method_meta_len += alias_len;
+                                method_meta[method_meta_len] = '\0';
+                            }
+
+                            alias = alias_end;
+                            while (alias < signature &&
+                                   (*alias == ' ' || *alias == '\t'))
+                                alias++;
+                        }
+
+                        const char *signature_start = signature + 2;
+                        while (*signature_start == ' ' || *signature_start == '\t')
+                            signature_start++;
+                        const char *signature_end = get_logical_line_end(signature_start);
+                        while (signature_end > signature_start &&
+                               (signature_end[-1] == ' ' || signature_end[-1] == '\t'))
+                            signature_end--;
+
+                        size_t canonical_len = (size_t)(name_end - name_start);
+                        size_t signature_len = (size_t)(signature_end - signature_start);
+                        size_t header_len = 7 + canonical_len + 4 + signature_len + 1;
+                        normalized_method_header = malloc(header_len);
+                        snprintf(normalized_method_header, header_len,
+                                 "method %.*s :: %.*s",
+                                 (int)canonical_len, name_start,
+                                 (int)signature_len, signature_start);
+                        header_source = normalized_method_header;
+                    }
+                }
+            }
+
             size_t acc_cap = 256;
             char *acc = malloc(acc_cap);
             size_t acc_len = 0;
             acc[0] = '\0';
 
             acc[acc_len++] = '(';
-            const char *t_end = get_logical_line_end(t);
-            size_t tlen = t_end - t;
+            const char *t_end = get_logical_line_end(header_source);
+            size_t tlen = t_end - header_source;
             while (acc_len + tlen + 4 >= acc_cap) { acc_cap *= 2; acc = realloc(acc, acc_cap); }
-            memcpy(acc + acc_len, t, tlen);
+            memcpy(acc + acc_len, header_source, tlen);
             acc_len += tlen;
             acc[acc_len] = '\0';
+            free(normalized_method_header);
             free(raw);
             lineno++;
 
@@ -8771,7 +9995,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             guard_expanded = strdup("True");
                         } else if (block_guard_subject_count == 1 ||
                                    (block_guard_subject_count > 1 &&
-                                    wisp_guard_starts_binary_op(gstart))) {
+                                    (wisp_guard_starts_binary_op(gstart) ||
+                                     wisp_guard_has_top_level_logic(gstart)))) {
                             guard_expanded =
                                 wisp_expand_pointfree_guard(at, gstart,
                                                             block_guard_subjects,
@@ -9091,7 +10316,49 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     ? NULL
                     : wisp_find_top_level_fat_arrow_range(lt, lt_end);
 
-                if (fat_arrow || pending_pattern) {
+                /* An empty method arrow may introduce a visual guard table:
+                 *
+                 *   clamp lo hi x ->
+                 *     | lt? x lo -> lo
+                 *     _           -> x
+                 *
+                 * Let the class-default path below consume this exactly like
+                 * its subject-only spelling. */
+                bool arrow_guard_header = false;
+                bool inline_guard_table = false;
+                const char *inline_guard_pipe = NULL;
+                if (fat_arrow) {
+                    inline_guard_pipe = wisp_find_top_level_pipe_range(lt, fat_arrow);
+                    inline_guard_table = inline_guard_pipe != NULL;
+                    const char *arrow_body = fat_arrow + 2;
+                    while (arrow_body < lt_end &&
+                           (*arrow_body == ' ' || *arrow_body == '\t'))
+                        arrow_body++;
+                    const char *next = p;
+                    while (*next) {
+                        const char *next_end = next;
+                        while (*next_end && *next_end != '\n') next_end++;
+                        const char *next_text = next;
+                        while (next_text < next_end &&
+                               (*next_text == ' ' || *next_text == '\t'))
+                            next_text++;
+                        if (next_text < next_end && *next_text != ';') {
+                            arrow_guard_header =
+                                !inline_guard_table && arrow_body == lt_end &&
+                                measure_indent(next) > l_indent &&
+                                (*next_text == '|' || *next_text == '_') &&
+                                (*next_text != '|' ||
+                                 next_text[1] == '\0' ||
+                                 next_text[1] == ' ' ||
+                                 next_text[1] == '\t');
+                            break;
+                        }
+                        next = *next_end == '\n' ? next_end + 1 : next_end;
+                    }
+                }
+
+                if ((fat_arrow && !arrow_guard_header && !inline_guard_table) ||
+                    pending_pattern) {
                     char *pattern = NULL;
                     int pattern_line = lineno;
                     bool is_law_clause = pending_law_header != NULL;
@@ -9282,7 +10549,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                  * Fold that visual group into one ordinary class default
                  * instead of appending the subject and guard lines as raw
                  * class tokens. */
-                if (!fat_arrow && !strstr(lt, "::") && *lt != '|' &&
+                if ((!fat_arrow || arrow_guard_header || inline_guard_table) &&
+                    !strstr(lt, "::") &&
+                    *lt != '|' &&
                     strncmp(lt, "law", 3) != 0) {
                     const char *next = p;
                     const char *next_end = next;
@@ -9293,25 +10562,43 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         next_text++;
                     bool followed_by_guard =
                         next_text < next_end &&
-                        measure_indent(next) > l_indent &&
-                        *next_text == '|' &&
-                        (next_text + 1 == next_end || next_text[1] == ' ' ||
-                         next_text[1] == '\t');
+                        (inline_guard_table
+                            ? measure_indent(next) >= l_indent
+                            : measure_indent(next) > l_indent) &&
+                        (*next_text == '|' || *next_text == '_') &&
+                         (*next_text != '|' || next_text + 1 == next_end ||
+                          next_text[1] == ' ' || next_text[1] == '\t');
 
                     if (followed_by_guard) {
+                        const char *guard_header_end = inline_guard_table
+                            ? inline_guard_pipe
+                            : (arrow_guard_header ? fat_arrow : lt_end);
+                        while (guard_header_end > lt &&
+                               (guard_header_end[-1] == ' ' ||
+                                guard_header_end[-1] == '\t'))
+                            guard_header_end--;
                         const char *method_end = lt;
-                        while (method_end < lt_end && *method_end != ' ' &&
+                        while (method_end < guard_header_end &&
+                               *method_end != ' ' &&
                                *method_end != '\t')
                             method_end++;
                         const char *args_start = method_end;
-                        while (args_start < lt_end &&
+                        while (args_start < guard_header_end &&
                                (*args_start == ' ' || *args_start == '\t'))
                             args_start++;
 
                         SB guarded_src;
                         sb_init(&guarded_src);
-                        for (const char *c = args_start; c < lt_end; c++)
-                            sb_putc(&guarded_src, *c);
+                        if (inline_guard_table) {
+                            for (const char *c = args_start; c < guard_header_end; c++)
+                                sb_putc(&guarded_src, *c);
+                            sb_putc(&guarded_src, '\n');
+                            for (const char *c = inline_guard_pipe; c < lt_end; c++)
+                                sb_putc(&guarded_src, *c);
+                        } else {
+                            for (const char *c = args_start; c < guard_header_end; c++)
+                                sb_putc(&guarded_src, *c);
+                        }
 
                         const char *consume_end = p;
                         while (*consume_end) {
@@ -9326,7 +10613,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                 if (*consume_end == '\n') consume_end++;
                                 continue;
                             }
-                            if (measure_indent(gls) <= l_indent || *glt != '|') {
+                            if ((inline_guard_table
+                                    ? measure_indent(gls) < l_indent
+                                    : measure_indent(gls) <= l_indent) ||
+                                (*glt != '|' && *glt != '_')) {
                                 consume_end = gls;
                                 break;
                             }
@@ -9339,11 +10629,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         char *guarded_text = sb_take(&guarded_src);
                         char *lambda = wisp_try_expand_simple_where_lambda(
                             at, guarded_text);
+                        if (getenv("MONAD_DEBUG_WISP")) fprintf(stderr, "WDBG guarded src=[%s] lambda=%s\n", guarded_text, lambda?lambda:"NULL");
                         free(guarded_text);
                         if (lambda) {
                             char **subjects = NULL;
                             int subject_count = wisp_extract_guard_subjects(
-                                args_start, lt_end, &subjects);
+                                args_start, guard_header_end, &subjects);
                             /* The class method pattern already binds these
                              * subjects.  Keep only the generated lambda body;
                              * emitting an immediately-applied closure here
@@ -9362,7 +10653,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                      lambda_body_len);
 
                             size_t need = acc_len + (size_t)line_tag_len +
-                                          (size_t)(lt_end - lt) +
+                                          (size_t)(guard_header_end - lt) +
                                           strlen(body_text) + 10;
                             while (need >= acc_cap) {
                                 acc_cap *= 2;
@@ -9373,8 +10664,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             acc_len += (size_t)line_tag_len;
                             acc[acc_len++] = '(';
                             memcpy(acc + acc_len, lt,
-                                   (size_t)(lt_end - lt));
-                            acc_len += (size_t)(lt_end - lt);
+                                   (size_t)(guard_header_end - lt));
+                            acc_len += (size_t)(guard_header_end - lt);
                             memcpy(acc + acc_len, ") => ", 5);
                             acc_len += 5;
                             memcpy(acc + acc_len, body_text,
@@ -9489,7 +10780,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         after_name = signature_sep;
                     }
                 }
-
                 /* Case -1: define (name [p : T] ... -> R)
                  * Bare Wisp accepts the same parenthesized function header that
                  * the reader accepts inside (define ...). Keep the header as one
@@ -9977,7 +11267,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                  * The old inline-value heuristic stopped after `Vec` and
                  * misparsed `3 Int` as extra define operands. */
                 if (after_name[0] == ':' && after_name[1] == ':' &&
-                    !wisp_find_top_level_arrow(after_name + 2) && *p) {
+                    !wisp_find_top_level_arrow(after_name + 2) &&
+                    !wisp_is_io_sugar_signature(after_name + 2) && *p) {
                     const char *next_start = p;
                     const char *next_end = next_start;
                     while (*next_end && *next_end != '\n') next_end++;
@@ -10033,7 +11324,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 }
 
                 if (after_name[0] == ':' && after_name[1] == ':' &&
-                    !wisp_find_top_level_arrow(after_name + 2)) {
+                    !wisp_find_top_level_arrow(after_name + 2) &&
+                    !wisp_is_io_sugar_signature(after_name + 2)) {
                     size_t name_len = name_end - after_define;
                     const char *type_start = after_name + 2;
                     while (*type_start == ' ' || *type_start == '\t') type_start++;
@@ -10044,6 +11336,26 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     } else {
                         while (*type_end && *type_end != ' ' && *type_end != '\t' && *type_end != ';')
                             type_end++;
+                    }
+                    /* Keep the payload of the IO type sugar attached to the
+                     * annotation.  Without this, `IO Int` is mistaken for a
+                     * typed value whose type is only `IO`; type_from_name
+                     * never gets the complete alias expression. */
+                    if ((size_t)(type_end - type_start) == 2 &&
+                        strncmp(type_start, "IO", 2) == 0) {
+                        const char *io_arg = type_end;
+                        while (*io_arg == ' ' || *io_arg == '\t') io_arg++;
+                        if (*io_arg && *io_arg != ';') {
+                            type_end = (*io_arg == '(' || *io_arg == '[' ||
+                                        *io_arg == '{')
+                                ? skip_balanced_chars(io_arg)
+                                : io_arg;
+                            if (type_end == io_arg) {
+                                while (*type_end && *type_end != ' ' &&
+                                       *type_end != '\t' && *type_end != ';')
+                                    type_end++;
+                            }
+                        }
                     }
                     while (true) {
                         const char *q = type_end;
@@ -10058,6 +11370,47 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
                     const char *value_start = type_end;
                     while (*value_start == ' ' || *value_start == '\t') value_start++;
+
+                    /* A parenthesized constructor application may be both
+                     * the singleton-style type witness and the initializer:
+                     *
+                     *   define background :: (Color 18 20 26 255)
+                     *
+                     * Lower it to the established typed-definition form so
+                     * the type checker sees Color and codegen sees the exact
+                     * aggregate value.  Ordinary signatures such as IO ()
+                     * do not satisfy wisp_value_type_constructor and still
+                     * continue into their indented function body. */
+                    if (!*value_start) {
+                        char *type_expr = strndup(type_start,
+                                                  (size_t)(type_end - type_start));
+                        char *value_constructor =
+                            wisp_value_type_constructor(type_expr);
+                        if (value_constructor) {
+                            char *value_tok =
+                                wisp_value_type_initializer(at, type_expr,
+                                                            value_constructor);
+                            size_t name_len = name_end - after_define;
+                            size_t blen = name_len + strlen(value_constructor) + 8;
+                            char *bracket = malloc(blen);
+                            snprintf(bracket, blen, "[%.*s :: %s]",
+                                     (int)name_len, after_define,
+                                     value_constructor);
+                            wts_push(&s, "define", indent, lineno);
+                            wts_push(&s, bracket, indent, lineno);
+                            wts_push(&s, value_tok, indent, lineno);
+                            free(bracket);
+                            free(value_tok);
+                            free(value_constructor);
+                            free(type_expr);
+                            free(raw);
+                            lineno++;
+                            continue;
+                        }
+                        free(value_constructor);
+                        free(type_expr);
+                    }
+
                     if (*value_start && *value_start != ';') {
                         const char *value_end = get_logical_line_end(value_start);
                         char *value_src = strndup(value_start, (size_t)(value_end - value_start));
@@ -10136,7 +11489,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     if (next_text < next_end &&
                         measure_indent(next_start) > indent &&
                         *next_text != ';' && *next_text != ':' &&
-                        !wisp_find_top_level_arrow(next_text)) {
+                        !wisp_find_top_level_arrow(next_text) &&
+                        !wisp_is_io_sugar_signature(after_name + 2)) {
                         const char *next_value_end =
                             get_logical_line_end(next_text);
                         char *value_src = strndup(
@@ -10184,6 +11538,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 }
                 if (after_name[0] == ':' && after_name[1] == ':' &&
                     (wisp_find_top_level_arrow(after_name + 2) ||
+                     wisp_is_io_sugar_signature(after_name + 2) ||
                      sig_is_hole || _sig_is_array_decl)) {
                     size_t name_len = name_end - after_define;
                     char *fname = strndup(after_define, name_len);
@@ -10191,8 +11546,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     while (*sig_rest == ' ' || *sig_rest == '\t') sig_rest++;
 
                     int arr_count = 0;
-                    int bdepth = 0;
-                    bool in_str = false;
                     ParamKind sig_kinds[WISP_MAX_PARAMS];
                     memset(sig_kinds, PARAM_VALUE, sizeof(sig_kinds));
                     int sig_param = 0;
@@ -10200,7 +11553,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                      * A param whose type contains '->' (inside parens/brackets)
                      * or is literally (a -> b) is a function param. */
                     const char *sp = sig_rest;
-                    while (*sp && *sp != ';') {
+                    bool nullary_io_signature =
+                        wisp_is_io_sugar_signature(sig_rest);
+                    while (*sp && *sp != ';' &&
+                           !nullary_io_signature) {
                         /* skip spaces */
                         while (*sp == ' ' || *sp == '\t') sp++;
                         if (!*sp || *sp == ';') break;
@@ -10334,6 +11690,25 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             const char *bt = body_raw;
                             while (*bt == ' ' || *bt == '\t') bt++;
                             const char *body_arrow = wisp_find_top_level_arrow(bt);
+                            const char *first_clause = next_line;
+                            const char *first_clause_end = first_clause;
+                            while (*first_clause_end && *first_clause_end != '\n')
+                                first_clause_end++;
+                            const char *first_clause_text = first_clause;
+                            while (first_clause_text < first_clause_end &&
+                                   (*first_clause_text == ' ' ||
+                                    *first_clause_text == '\t'))
+                                first_clause_text++;
+                            const char *arrow_body = body_arrow
+                                ? body_arrow + 2 : NULL;
+                            while (arrow_body &&
+                                   (*arrow_body == ' ' || *arrow_body == '\t'))
+                                arrow_body++;
+                            bool arrow_guard_header =
+                                body_arrow && arrow_body && *arrow_body == '\0' &&
+                                body_indent > indent &&
+                                (*first_clause_text == '|' ||
+                                 *first_clause_text == '_');
                             bool subject_only = body_arrow == NULL && *bt != '\0' &&
                                                 *bt != '|' && *bt != ';';
                             if (body_indent > indent &&
@@ -10348,7 +11723,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                     body_arrow
                                         ? wisp_find_top_level_pipe_range(bt, body_arrow)
                                         : NULL;
-                                if ((guard_pipe || subject_only) &&
+                                if ((guard_pipe || subject_only ||
+                                     arrow_guard_header) &&
                                     arr_count < WISP_MAX_PARAMS) {
                                     char *guard_params =
                                         wisp_trim_range_dup(bt,
@@ -10431,7 +11807,14 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                         sb_puts(&hdr, "->");
                                                     }
                                                 }
-                                                sb_puts(&hdr, " -> ");
+                                                /* An effect-qualified signature uses its
+                                                 * labeled arrow as the parameter/result
+                                                 * separator (`String -io-> Int`).  Do not
+                                                 * append a second ordinary arrow. */
+                                                if (effect_names[arr_count - 1])
+                                                    sb_putc(&hdr, ' ');
+                                                else
+                                                    sb_puts(&hdr, " -> ");
                                                 const char *rtype = ret_type;
                                                 while (*rtype == ' ' || *rtype == '\t')
                                                     rtype++;
@@ -10613,6 +11996,18 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                         size_t rhs_acc_len = (size_t)(rhs_end - rhs_start);
                                         size_t rhs_acc_cap = rhs_acc_len + 256;
                                         char *rhs_acc = malloc(rhs_acc_cap);
+                                        if (!rhs_acc) {
+                                            s.failed = true;
+                                            rhs_acc = malloc(1);
+                                            if (!rhs_acc) {
+                                                free(raw);
+                                                wts_free(&s);
+                                                return (WTokenStream){
+                                                    .failed = true};
+                                            }
+                                            rhs_acc_cap = 1;
+                                            rhs_acc_len = 0;
+                                        }
                                         memcpy(rhs_acc, rhs_start, rhs_acc_len);
                                         rhs_acc[rhs_acc_len] = '\0';
 
@@ -10982,6 +12377,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                             (size_t)(block_end - bindings_start));
                                                 rhs_tok = wisp_try_expand_simple_where_letrec(
                                                     at, bindings, rhs_src);
+                                                if (getenv("MONAD_DEBUG_WISP"))
+                                                    fprintf(stderr, "WDBG bindings=[%s] rhs=[%s] result=%s\n", bindings, rhs_src, rhs_tok ? rhs_tok : "NULL");
                                                 free(bindings);
                                                 if (rhs_tok)
                                                     consume_end = block_end;
@@ -10990,6 +12387,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
                                         if (!rhs_tok)
                                             rhs_tok = wisp_expand_expr_snippet(at, rhs_src);
+                                        if (!rhs_tok) s.failed = true;
                                         free(rhs_src);
 
                                         SB metadata;
@@ -11060,22 +12458,36 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                 sb_puts(&hdr, "->");
                                             }
                                         }
-                                        sb_puts(&hdr, " -> ");
+                                        if (effect_names[arr_count - 1])
+                                            sb_putc(&hdr, ' ');
+                                        else
+                                            sb_puts(&hdr, " -> ");
                                         const char *rtype = ret_type;
                                         while (*rtype == ' ' || *rtype == '\t') rtype++;
                                         sb_puts(&hdr, rtype);
                                         sb_putc(&hdr, ')');
-                                        char *header = sb_take(&hdr);
+                                        bool form_failed = hdr.failed || metadata.failed;
+                                        char *header = NULL;
+                                        char *metadata_str = NULL;
+                                        char *form_str = NULL;
+                                        if (!form_failed) {
+                                            header = sb_take(&hdr);
+                                            metadata_str = sb_take(&metadata);
+                                            form_failed = !header || !metadata_str;
+                                        } else {
+                                            sb_free(&hdr);
+                                            sb_free(&metadata);
+                                        }
 
-                                        SB form;
-                                        sb_init(&form);
-                                        sb_puts(&form, "(define ");
-                                        sb_puts(&form, header);
-                                        sb_putc(&form, ' ');
-                                        sb_puts(&form, rhs_tok);
-                                        char *metadata_str = sb_take(&metadata);
-                                        sb_puts(&form, metadata_str);
-                                        if (alias_start) {
+                                        if (!form_failed) {
+                                            SB form;
+                                            sb_init(&form);
+                                            sb_puts(&form, "(define ");
+                                            sb_puts(&form, header);
+                                            sb_putc(&form, ' ');
+                                            sb_puts(&form, rhs_tok);
+                                            sb_puts(&form, metadata_str);
+                                            if (alias_start) {
                                             const char *a = alias_start;
                                             while (a < alias_end) {
                                                 while (a < alias_end && (*a == ' ' || *a == '\t')) a++;
@@ -11087,10 +12499,20 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                 }
                                                 a = ae;
                                             }
+                                            }
+                                            sb_putc(&form, ')');
+                                            if (form.failed) {
+                                                form_failed = true;
+                                                sb_free(&form);
+                                            } else {
+                                                form_str = sb_take(&form);
+                                                form_failed = form_str == NULL;
+                                            }
                                         }
-                                        sb_putc(&form, ')');
-                                        char *form_str = sb_take(&form);
-                                        wts_push(&s, form_str, indent, lineno);
+                                        if (form_failed)
+                                            s.failed = true;
+                                        else
+                                            wts_push(&s, form_str, indent, lineno);
                                         free(form_str);
                                         free(metadata_str);
 
@@ -11275,11 +12697,89 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                 char *body_line = strndup(bt, (size_t)(ble - bt));
                                 const char *body_arrow = wisp_find_top_level_arrow(body_line);
                                 if (body_arrow) {
-                                    char *left = wisp_trim_range_dup(body_line, body_arrow);
+                                    /* Guarded clauses keep the parameter
+                                     * patterns before the top-level `|`.
+                                     * Parse that subject portion for the
+                                     * typed header so clause names remain
+                                     * bound in guards and bodies. */
+                                    const char *left_end =
+                                        wisp_find_top_level_pipe_range(body_line,
+                                                                        body_arrow);
+                                    if (!left_end) left_end = body_arrow;
+                                    char *left = wisp_trim_range_dup(body_line,
+                                                                      left_end);
+                                    int body_name_count =
+                                        wisp_parse_clause_header_names(left,
+                                                                        body_param_names,
+                                                                        WISP_MAX_PARAMS);
                                     have_body_param_names =
-                                        wisp_parse_simple_param_names(left, arr_count,
-                                                                      body_param_names);
+                                        body_name_count == arr_count;
+                                    if (!have_body_param_names) {
+                                        for (int i = 0; i < WISP_MAX_PARAMS; i++) {
+                                            free(body_param_names[i]);
+                                            body_param_names[i] = NULL;
+                                        }
+                                    }
                                     free(left);
+                                } else if (strncmp(t, "define", 6) == 0 &&
+                                           (t[6] == ' ' || t[6] == '\t')) {
+                                    /* A top-level typed definition may put
+                                     * its subject names on a line before
+                                     * indented guards, with a fallback
+                                     * clause at that subject indentation. */
+                                    const char *continuation = ble;
+                                    if (*continuation == '\n') continuation++;
+                                    while (*continuation) {
+                                        const char *cls = continuation;
+                                        const char *cle = continuation;
+                                        while (*cle && *cle != '\n') cle++;
+                                        const char *ct = cls;
+                                        while (ct < cle &&
+                                               (*ct == ' ' || *ct == '\t')) ct++;
+                                        if (ct < cle && *ct != ';') {
+                                            bool guard_continuation =
+                                                measure_indent(cls) > measure_indent(bls) &&
+                                                (*ct == '|' || *ct == '_');
+                                            bool has_subject_sibling = false;
+                                            const char *sibling_scan = continuation;
+                                            int subject_indent = measure_indent(bls);
+                                            while (*sibling_scan) {
+                                                const char *sls = sibling_scan;
+                                                const char *sle = sibling_scan;
+                                                while (*sle && *sle != '\n') sle++;
+                                                const char *slt = sls;
+                                                while (slt < sle &&
+                                                       (*slt == ' ' || *slt == '\t')) slt++;
+                                                if (slt < sle && *slt != ';') {
+                                                    int sibling_indent = measure_indent(sls);
+                                                    if (sibling_indent <= subject_indent) {
+                                                        has_subject_sibling =
+                                                            sibling_indent == subject_indent &&
+                                                            wisp_find_top_level_arrow(slt) != NULL;
+                                                        break;
+                                                    }
+                                                }
+                                                sibling_scan = *sle == '\n' ? sle + 1 : sle;
+                                            }
+                                            if (guard_continuation && has_subject_sibling) {
+                                                int body_name_count =
+                                                    wisp_parse_clause_header_names(
+                                                        body_line,
+                                                        body_param_names,
+                                                        WISP_MAX_PARAMS);
+                                                have_body_param_names =
+                                                    body_name_count == arr_count;
+                                                if (!have_body_param_names) {
+                                                    for (int i = 0; i < WISP_MAX_PARAMS; i++) {
+                                                        free(body_param_names[i]);
+                                                        body_param_names[i] = NULL;
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                        continuation = *cle == '\n' ? cle + 1 : cle;
+                                    }
                                 }
                                 free(body_line);
                                 break;
@@ -11295,6 +12795,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                                       arr_count,
                                                                       lineno);
                             }
+                            bool final_effect = arr_count > 0 &&
+                                effect_names[arr_count - 1] != NULL;
                             for (int i = 0; i < arr_count; i++) {
                                 char pname[32];
                                 snprintf(pname, sizeof(pname), "__p_%d", i);
@@ -11318,9 +12820,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                         ptype = signature_param_type;
                                     }
                                 }
+                                const char *body_param_name =
+                                    have_body_param_names ? body_param_names[i] : NULL;
                                 const char *param_name = signature_param_name
                                     ? signature_param_name
-                                    : (have_body_param_names ? body_param_names[i] : pname);
+                                    : (body_param_name && strcmp(body_param_name, "_") != 0
+                                        ? body_param_name : pname);
                                 if (ptype[0] == '.') {
                                     const char *rest_type = ptype + 1;
                                     while (*rest_type == ' ' || *rest_type == '\t') rest_type++;
@@ -11351,7 +12856,13 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                 for (int i = 0; i < arr_count; i++)
                                     free(body_param_names[i]);
                             }
-                            sb_puts(&hdr, " -> ");
+                            /* `effect_names` entries were released while the
+                             * parameter list was emitted, so retain the final
+                             * qualifier decision before that loop in callers. */
+                            if (final_effect)
+                                sb_putc(&hdr, ' ');
+                            else
+                                sb_puts(&hdr, " -> ");
                             const char *rtype = ret_type;
                             while (*rtype == ' ' || *rtype == '\t') rtype++;
                             sb_puts(&hdr, rtype);
@@ -11359,6 +12870,20 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             free(ret_type);
                             header = sb_take(&hdr);
                         }
+                    }
+                    if (!header && nullary_io_signature) {
+                        const char *payload = sig_rest + 2;
+                        while (*payload == ' ' || *payload == '\t') payload++;
+                        size_t payload_len = strlen(payload);
+                        size_t hlen = name_len + payload_len + 20;
+                        header = malloc(hlen);
+                        /* Keep the surface alias in the reader header.  The
+                         * type parser then performs the canonical
+                         * `IO T` -> `-io-> T` elaboration, while the plain
+                         * arrow gives the reader an unambiguous zero-arg
+                         * function shape. */
+                        snprintf(header, hlen, "(%s -> IO %s)",
+                                 fname, payload);
                     }
                     if (!header) {
                         size_t siglen = strlen(sig_rest);
@@ -11381,9 +12906,21 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             lt++;
                         if (lt < le && *lt != ';') {
                             int clause_indent = measure_indent(ls);
-                            if (clause_indent <= indent || *lt == ':')
+                            bool is_define_metadata =
+                                (strncmp(lt, ":doc", 4) == 0 &&
+                                 (lt + 4 == le || lt[4] == ' ' || lt[4] == '\t')) ||
+                                (strncmp(lt, ":alias", 6) == 0 &&
+                                 (lt + 6 == le || lt[6] == ' ' || lt[6] == '\t'));
+                            if (clause_indent <= indent)
                                 break;
-                            if (wisp_find_top_level_arrow(lt))
+                            if (is_define_metadata) {
+                                block_end = (*scan_clause == '\n')
+                                    ? scan_clause + 1 : scan_clause;
+                                if (*scan_clause == '\n') scan_clause++;
+                                continue;
+                            }
+                            if (wisp_find_top_level_arrow(lt) ||
+                                nullary_io_signature)
                                 has_clause_body = true;
                         }
                         block_end = (*scan_clause == '\n') ? scan_clause + 1 : scan_clause;
@@ -11395,6 +12932,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         sb_init(&form);
                         sb_puts(&form, "(define ");
                         sb_puts(&form, header);
+                        SB metadata;
+                        sb_init(&metadata);
                         if (alias_start) {
                             const char *a = alias_start;
                             while (a < alias_end) {
@@ -11419,9 +12958,161 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             while (lt < le && (*lt == ' ' || *lt == '\t'))
                                 lt++;
                             if (lt < le && *lt != ';') {
+                                bool is_define_metadata =
+                                    (strncmp(lt, ":doc", 4) == 0 &&
+                                     (lt + 4 == le || lt[4] == ' ' || lt[4] == '\t')) ||
+                                    (strncmp(lt, ":alias", 6) == 0 &&
+                                     (lt + 6 == le || lt[6] == ' ' || lt[6] == '\t'));
+                                if (is_define_metadata) {
+                                    sb_putc(&metadata, ' ');
+                                    wisp_append_metadata_range(&metadata, lt, le);
+                                    if (q < block_end && *q == '\n') q++;
+                                    continue;
+                                }
                                 sb_putc(&form, ' ');
                                 char *clause_line = strndup(lt, (size_t)(le - lt));
                                 const char *arrow = wisp_find_top_level_arrow(clause_line);
+                                /*
+                                 * A nullary guard may keep a long condition
+                                 * aligned across source lines:
+                                 *
+                                 *   | first-part
+                                 *   and second-part ->
+                                 *     body
+                                 *
+                                 * Join the guard header before deciding
+                                 * whether this is a body statement.  The
+                                 * arrow line is still handed to the normal
+                                 * guarded-clause path, so its indented body
+                                 * retains the usual sequencing rules.
+                                 */
+                                if (!arrow &&
+                                    wisp_find_top_level_pipe_range(
+                                        clause_line,
+                                        clause_line + strlen(clause_line)) != NULL) {
+                                    const char *guard_scan =
+                                        (q < block_end && *q == '\n') ? q + 1 : q;
+                                    SB guard_source;
+                                    sb_init(&guard_source);
+                                    sb_puts(&guard_source, clause_line);
+                                    while (guard_scan < block_end) {
+                                        const char *guard_start = guard_scan;
+                                        while (guard_scan < block_end &&
+                                               *guard_scan != '\n')
+                                            guard_scan++;
+                                        const char *guard_end = guard_scan;
+                                        const char *guard_text = guard_start;
+                                        while (guard_text < guard_end &&
+                                               (*guard_text == ' ' ||
+                                                *guard_text == '\t'))
+                                            guard_text++;
+                                        if (guard_text >= guard_end ||
+                                            *guard_text == ';') {
+                                            guard_scan =
+                                                (guard_scan < block_end &&
+                                                 *guard_scan == '\n')
+                                                    ? guard_scan + 1
+                                                    : guard_scan;
+                                            continue;
+                                        }
+                                        if (measure_indent(guard_start) <
+                                            measure_indent(ls))
+                                            break;
+                                        sb_putc(&guard_source, ' ');
+                                        for (const char *c = guard_text;
+                                             c < guard_end; c++)
+                                            sb_putc(&guard_source, *c);
+                                        guard_scan =
+                                            (guard_scan < block_end &&
+                                             *guard_scan == '\n')
+                                                ? guard_scan + 1
+                                                : guard_scan;
+                                        char *joined_guard = sb_take(&guard_source);
+                                        arrow = wisp_find_top_level_arrow(
+                                            joined_guard);
+                                        if (arrow) {
+                                            free(clause_line);
+                                            clause_line = joined_guard;
+                                            q = guard_scan;
+                                            break;
+                                        }
+                                        sb_init(&guard_source);
+                                        sb_puts(&guard_source, joined_guard);
+                                        free(joined_guard);
+                                    }
+                                    if (!arrow)
+                                        sb_free(&guard_source);
+                                }
+                                if (!arrow && nullary_io_signature) {
+                                    /*
+                                     * A nullary effect body is a sequence, but
+                                     * an expression in that sequence may own
+                                     * deeper-indented continuation lines:
+                                     *
+                                     *   move-snake-at
+                                     *     next-x
+                                     *     next-y
+                                     *
+                                     * Keep that complete expression together
+                                     * before expanding it.  Otherwise the
+                                     * continuation arguments become sibling
+                                     * effects and the call is emitted with
+                                     * zero arguments.
+                                     */
+                                    int statement_indent = measure_indent(ls);
+                                    const char *statement_scan =
+                                        (q < block_end && *q == '\n') ? q + 1 : q;
+                                    SB statement_source;
+                                    sb_init(&statement_source);
+                                    for (const char *c = lt; c < le; c++)
+                                        sb_putc(&statement_source, *c);
+                                    while (statement_scan < block_end) {
+                                        const char *nested_start = statement_scan;
+                                        while (statement_scan < block_end &&
+                                               *statement_scan != '\n')
+                                            statement_scan++;
+                                        const char *nested_end = statement_scan;
+                                        const char *nested_text = nested_start;
+                                        while (nested_text < nested_end &&
+                                               (*nested_text == ' ' ||
+                                                *nested_text == '\t'))
+                                            nested_text++;
+                                        if (nested_text >= nested_end ||
+                                            *nested_text == ';') {
+                                            statement_scan =
+                                                (statement_scan < block_end &&
+                                                 *statement_scan == '\n')
+                                                    ? statement_scan + 1
+                                                    : statement_scan;
+                                            continue;
+                                        }
+                                        if (measure_indent(nested_start) <=
+                                            statement_indent)
+                                        {
+                                            statement_scan = nested_start;
+                                            break;
+                                        }
+                                        sb_putc(&statement_source, '\n');
+                                        for (const char *c = nested_start;
+                                             c < nested_end; c++)
+                                            sb_putc(&statement_source, *c);
+                                        statement_scan =
+                                            (statement_scan < block_end &&
+                                             *statement_scan == '\n')
+                                                ? statement_scan + 1
+                                                : statement_scan;
+                                    }
+                                    char *statement_source_text =
+                                        sb_take(&statement_source);
+                                    char *statement = wisp_expand_expr_snippet(
+                                        at, statement_source_text);
+                                    free(statement_source_text);
+                                    sb_puts(&form, statement);
+                                    free(statement);
+                                    free(clause_line);
+                                    q = statement_scan;
+                                    continue;
+                                }
                                 if (arrow) {
                                     const char *lhs_start = clause_line;
                                     const char *lhs_end = arrow;
@@ -11463,8 +13154,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                             }
                                             if (body_text < body_line_end &&
                                                 *body_text != ';') {
-                                                sb_putc(&joined_body, ' ');
-                                                for (const char *c = body_text;
+                                                sb_putc(&joined_body, '\n');
+                                                for (const char *c = body_line_start;
                                                      c < body_line_end; c++)
                                                     sb_putc(&joined_body, *c);
                                             }
@@ -11546,7 +13237,130 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                     strncmp(then_text, "then ", 5) == 0 &&
                                                     else_end - else_text >= 5 &&
                                                     strncmp(else_text, "else ", 5) == 0;
-                                                if (layout_if) {
+                                                /* Mixed layout form used by the
+                                                 * Vulkan module:
+                                                 *
+                                                 *   if condition then value
+                                                 *     else
+                                                 *       expression
+                                                 *
+                                                 * The ordinary expression expander
+                                                 * sees `else` as a sibling unless
+                                                 * this whole branch is assembled
+                                                 * before tokenisation. */
+                                                const char *then_kw = NULL;
+                                                for (const char *c = body_text;
+                                                     c + 6 <= body_line_end; c++) {
+                                                    if (c[0] == ' ' &&
+                                                        strncmp(c + 1, "then ", 5) == 0) {
+                                                        then_kw = c + 1;
+                                                        break;
+                                                    }
+                                                }
+                                                bool next_is_else =
+                                                    then_end - then_text >= 4 &&
+                                                    strncmp(then_text, "else", 4) == 0 &&
+                                                    (then_text + 4 == then_end ||
+                                                     then_text[4] == ' ' ||
+                                                     then_text[4] == '\t');
+                                                bool inline_then_else =
+                                                    body_line_end - body_text > 3 &&
+                                                    strncmp(body_text, "if ", 3) == 0 &&
+                                                    then_kw && next_is_else;
+                                                if (inline_then_else) {
+                                                    const char *cond_start = body_text + 3;
+                                                    while (*cond_start == ' ' || *cond_start == '\t')
+                                                        cond_start++;
+                                                    char *cond_raw = wisp_trim_range_dup(
+                                                        cond_start, then_kw - 1);
+                                                    char *cond_expanded =
+                                                        wisp_expand_expr_snippet(at, cond_raw);
+                                                    free(cond_raw);
+
+                                                    const char *then_start = then_kw + 5;
+                                                    while (*then_start == ' ' || *then_start == '\t')
+                                                        then_start++;
+                                                    char *then_raw = wisp_trim_range_dup(
+                                                        then_start, body_line_end);
+                                                    char *then_expanded =
+                                                        wisp_expand_expr_snippet(at, then_raw);
+                                                    free(then_raw);
+
+                                                    SB else_seq;
+                                                    sb_init(&else_seq);
+                                                    int else_count = 0;
+                                                    const char *else_scan = else_line;
+                                                    const char *else_tail = then_text + 4;
+                                                    while (else_tail < then_end &&
+                                                           (*else_tail == ' ' || *else_tail == '\t'))
+                                                        else_tail++;
+                                                    if (else_tail < then_end) {
+                                                        wisp_append_expanded_statement(
+                                                            at, &else_seq, else_tail,
+                                                            then_end, &else_count);
+                                                    }
+                                                    while (else_tail == then_end &&
+                                                           else_scan < block_end) {
+                                                        const char *els = else_scan;
+                                                        while (else_scan < block_end &&
+                                                               *else_scan != '\n')
+                                                            else_scan++;
+                                                        const char *ele = else_scan;
+                                                        const char *elt = els;
+                                                        while (elt < ele &&
+                                                               (*elt == ' ' || *elt == '\t'))
+                                                            elt++;
+                                                        if (elt < ele && *elt != ';' &&
+                                                            measure_indent(els) <=
+                                                                measure_indent(body_line_start)) {
+                                                            else_scan = els;
+                                                            break;
+                                                        }
+                                                        if (elt < ele && *elt != ';')
+                                                            wisp_append_expanded_statement(
+                                                                at, &else_seq, elt, ele,
+                                                                &else_count);
+                                                        if (else_scan < block_end &&
+                                                            *else_scan == '\n')
+                                                            else_scan++;
+                                                    }
+
+                                                    char *else_expanded = NULL;
+                                                    if (else_count == 0) {
+                                                        else_expanded = strdup("(undefined)");
+                                                    } else if (else_count == 1) {
+                                                        else_expanded = sb_take(&else_seq);
+                                                    } else {
+                                                        SB wrapped;
+                                                        sb_init(&wrapped);
+                                                        sb_puts(&wrapped, "(begin ");
+                                                        char *else_items = sb_take(&else_seq);
+                                                        sb_puts(&wrapped, else_items);
+                                                        free(else_items);
+                                                        sb_putc(&wrapped, ')');
+                                                        else_expanded = sb_take(&wrapped);
+                                                    }
+
+                                                    SB conditional;
+                                                    sb_init(&conditional);
+                                                    sb_puts(&conditional, "(if ");
+                                                    sb_puts(&conditional, cond_expanded);
+                                                    sb_putc(&conditional, ' ');
+                                                    sb_puts(&conditional, then_expanded);
+                                                    sb_putc(&conditional, ' ');
+                                                    sb_puts(&conditional, else_expanded);
+                                                    sb_putc(&conditional, ')');
+                                                    char *conditional_text = sb_take(&conditional);
+                                                    wisp_append_expanded_statement(
+                                                        at, &body, conditional_text,
+                                                        conditional_text + strlen(conditional_text),
+                                                        &body_count);
+                                                    free(conditional_text);
+                                                    free(cond_expanded);
+                                                    free(then_expanded);
+                                                    free(else_expanded);
+                                                    body_scan = else_scan;
+                                                } else if (layout_if) {
                                                     SB joined;
                                                     sb_init(&joined);
                                                     for (const char *c = body_text;
@@ -11579,7 +13393,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                     for (const char *c = body_text;
                                                          c < body_line_end; c++)
                                                         sb_putc(&statement, *c);
-                                                    bool has_nested = false;
+                                                    if (!wisp_line_has_complete_fixed_call(
+                                                            at, body_text))
                                                     while (nested_scan < block_end) {
                                                         const char *nls = nested_scan;
                                                         while (nested_scan < block_end &&
@@ -11600,7 +13415,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                             for (const char *c = nls;
                                                                  c < nle; c++)
                                                                 sb_putc(&statement, *c);
-                                                            has_nested = true;
                                                         }
                                                         if (nested_scan < block_end &&
                                                             *nested_scan == '\n')
@@ -11613,8 +13427,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                                         statement_text + strlen(statement_text),
                                                         &body_count);
                                                     free(statement_text);
-                                                    if (has_nested)
-                                                        body_scan = nested_scan;
+                                                    /* Whether the first line
+                                                     * owns deeper arguments or
+                                                     * is already a complete
+                                                     * call, advance past that
+                                                     * physical line. */
+                                                    body_scan = nested_scan;
                                                 }
                                             }
 
@@ -11636,6 +13454,39 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                             q = body_scan;
                                         } else {
                                             free(sb_take(&body));
+                                            /* In a zero-argument effect
+                                             * definition, an empty guarded
+                                             * clause is deliberately Unit:
+                                             *
+                                             *   | condition ->
+                                             *   _ ->
+                                             *     update-state
+                                             *
+                                             * The next same-indentation arrow
+                                             * is the next clause, not the
+                                             * body of this one. */
+                                            const char *next_clause = body_scan;
+                                            while (next_clause < block_end &&
+                                                   (*next_clause == ' ' ||
+                                                    *next_clause == '\t' ||
+                                                    *next_clause == '\n'))
+                                                next_clause++;
+                                            const char *next_end = next_clause;
+                                            while (next_end < block_end &&
+                                                   *next_end != '\n')
+                                                next_end++;
+                                            const char *next_arrow =
+                                                wisp_find_top_level_arrow(next_clause);
+                                            bool empty_guard_clause =
+                                                next_clause < next_end &&
+                                                next_arrow &&
+                                                measure_indent(next_clause) <=
+                                                    clause_indent;
+                                            if (empty_guard_clause) {
+                                                free(body_src);
+                                                body_src = strdup("()");
+                                                q = body_scan;
+                                            }
                                         }
                                     }
                                     bool body_needs_expand = false;
@@ -11665,6 +13516,13 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                         }
                                         if (body_depth == 0 &&
                                             ((c[0] == '+' && c[1] == '+') ||
+                                             (c[0] == 'a' && c[1] == 'n' &&
+                                              c[2] == 'd' &&
+                                              (c == bt || c[-1] == ' ' || c[-1] == '\t') &&
+                                              (c[3] == ' ' || c[3] == '\t' || c[3] == '\0')) ||
+                                             (c[0] == 'o' && c[1] == 'r' &&
+                                              (c == bt || c[-1] == ' ' || c[-1] == '\t') &&
+                                              (c[2] == ' ' || c[2] == '\t' || c[2] == '\0')) ||
                                              (c[0] == '<' && c[1] == '=') ||
                                              (c[0] == '>' && c[1] == '=') ||
                                              (c[0] == '!' && c[1] == '=') ||
@@ -11676,8 +13534,17 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                         }
                                     }
                                     char *body_expanded = NULL;
-                                    if (body_needs_expand) {
+                                    bool multiline_body = strchr(bt, '\n') != NULL;
+                                    if (body_needs_expand || multiline_body) {
                                         body_expanded = wisp_expand_expr_snippet(at, body_src);
+                                        if (multiline_body) {
+                                            size_t expanded_len = strlen(body_expanded);
+                                            char *sequenced = malloc(expanded_len + 9);
+                                            snprintf(sequenced, expanded_len + 9,
+                                                     "(begin %s)", body_expanded);
+                                            free(body_expanded);
+                                            body_expanded = sequenced;
+                                        }
                                     } else if (body_src[0] != '(' &&
                                                body_src[0] != '[' &&
                                                body_src[0] != '{' &&
@@ -11721,7 +13588,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                             guard_expanded = strdup("True");
                                         } else if (block_guard_subject_count == 1 ||
                                                    (block_guard_subject_count > 1 &&
-                                                    wisp_guard_starts_binary_op(guard_start))) {
+                                                    (wisp_guard_starts_binary_op(guard_start) ||
+                                                     wisp_guard_has_top_level_logic(guard_start)) &&
+                                                    !wisp_guard_mentions_subject(
+                                                        guard_start,
+                                                        block_guard_subjects,
+                                                        block_guard_subject_count))) {
                                             char *guard_src = wisp_trim_range_dup(guard_start, lhs_end);
                                             guard_expanded =
                                                 wisp_expand_pointfree_guard(at, guard_src,
@@ -11758,6 +13630,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                             sb_puts(&form, " -> ");
                                             sb_puts(&form, body_expanded);
                                         } else {
+                                            /* A nullary guarded definition has
+                                             * no subject before the surface
+                                             * guard pipe.  The pmatch reader
+                                             * recognizes this leading pipe as
+                                             * the guard marker itself. */
                                             sb_puts(&form, "| ");
                                             sb_puts(&form, guard_emit);
                                             sb_puts(&form, " -> ");
@@ -11778,9 +13655,26 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                             wisp_free_guard_subjects(new_subjects,
                                                                      new_subject_count);
                                         }
-                                        for (const char *c = lhs_start; c < lhs_end; c++)
-                                            sb_putc(&form, *c);
-                                        sb_puts(&form, " -> ");
+                                        const char *plain_lhs = lhs_start;
+                                        while (plain_lhs < lhs_end &&
+                                               (*plain_lhs == ' ' ||
+                                                *plain_lhs == '\t'))
+                                            plain_lhs++;
+                                        const char *plain_end = lhs_end;
+                                        while (plain_end > plain_lhs &&
+                                               (plain_end[-1] == ' ' ||
+                                                plain_end[-1] == '\t'))
+                                            plain_end--;
+                                        if (nullary_io_signature &&
+                                            plain_end - plain_lhs == 1 &&
+                                            plain_lhs[0] == '_') {
+                                            sb_puts(&form, "| True -> ");
+                                        } else {
+                                            for (const char *c = lhs_start;
+                                                 c < lhs_end; c++)
+                                                sb_putc(&form, *c);
+                                            sb_puts(&form, " -> ");
+                                        }
                                         sb_puts(&form, body_expanded);
                                     }
                                     free(body_expanded);
@@ -11826,6 +13720,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         }
                         wisp_free_guard_subjects(block_guard_subjects,
                                                  block_guard_subject_count);
+                        char *metadata_text = sb_take(&metadata);
+                        sb_puts(&form, metadata_text);
+                        free(metadata_text);
                         sb_putc(&form, ')');
                         char *complete_define = sb_take(&form);
                         wts_push(&s, complete_define, indent, lineno);
@@ -12083,6 +13980,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     size_t name_len = name_end - after_define;
                     char *fname = strndup(after_define, name_len);
                     arity_set(at, fname, 0);
+                    arity_mark_nullary_function(at, fname);
                     const char *ret_start = after_name + 2;
                     while (*ret_start == ' ' || *ret_start == '\t') ret_start++;
                     const char *ret_end = ret_start;
@@ -12379,6 +14277,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                      * keep this as a true nullary function and consume its
                      * indented expression body. */
                     arity_set(at, fname, 0);
+                    arity_mark_nullary_function(at, fname);
 
                     scan_pos = clause_start_pos;
                     scan_lineno = lineno + 1;
@@ -12634,7 +14533,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
              * Single line: wrap if needed. Multiple: (begin line1 line2 ...) */
             #define BUILD_BODY(lines, count, out) do { \
                 if ((count) == 0) { \
-                    (out) = strdup("(undefined)"); \
+                    (out) = strdup("()"); \
                 } else if ((count) == 1) { \
                     char *_expanded = wisp_expand_expr_snippet(at, (lines)[0]); \
                     WRAP(_expanded, (out)); \
@@ -12655,6 +14554,113 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     (out) = sb_take(&_bsb); \
                 } \
             } while(0)
+
+            /* C-style conditional action:
+             *   if !ready action
+             *   if (!ready) action
+             * This is statement sugar for `when`; unlike expression `if`, it
+             * intentionally has no value-producing false branch. */
+            const char *c_cond_start = after_if;
+            const char *c_cond_end = c_cond_start;
+            if (c_cond_start < if_line_end && *c_cond_start == '(') {
+                int depth = 0;
+                bool in_string = false;
+                for (const char *q = c_cond_start; q < if_line_end; q++) {
+                    if (in_string) {
+                        if (*q == '\\' && q + 1 < if_line_end) q++;
+                        else if (*q == '"') in_string = false;
+                        continue;
+                    }
+                    if (*q == '"') in_string = true;
+                    else if (*q == '(') depth++;
+                    else if (*q == ')' && --depth == 0) {
+                        c_cond_end = q + 1;
+                        break;
+                    }
+                }
+            } else {
+                while (c_cond_end < if_line_end &&
+                       *c_cond_end != ' ' && *c_cond_end != '\t')
+                    c_cond_end++;
+            }
+            const char *c_action = c_cond_end;
+            while (c_action < if_line_end &&
+                   (*c_action == ' ' || *c_action == '\t'))
+                c_action++;
+            bool c_compact_bang = c_cond_start[0] == '!' &&
+                                  c_cond_start[1] != '=';
+            bool c_grouped_bang = c_cond_start[0] == '(' &&
+                                  c_cond_start + 1 < c_cond_end &&
+                                  c_cond_start[1] == '!';
+            bool c_explicit_then =
+                (size_t)(if_line_end - c_action) >= 4 &&
+                strncmp(c_action, "then", 4) == 0 &&
+                (c_action + 4 == if_line_end ||
+                 c_action[4] == ' ' || c_action[4] == '\t');
+            if (c_action < if_line_end && !c_explicit_then &&
+                (c_compact_bang || c_grouped_bang)) {
+                const char *bang_start = c_grouped_bang
+                    ? c_cond_start + 1 : c_cond_start;
+                const char *bang_end = c_grouped_bang
+                    ? c_cond_end - 1 : c_cond_end;
+                char *condition_source = strndup(
+                    bang_start, (size_t)(bang_end - bang_start));
+                char *action_source = strndup(
+                    c_action, (size_t)(if_line_end - c_action));
+                char *condition = wisp_expand_expr_snippet(
+                    at, condition_source);
+                char *action = wisp_expand_expr_snippet(at, action_source);
+                char *wrapped_action = NULL;
+                WRAP(action, wrapped_action);
+                size_t c_total = strlen(condition) +
+                                 strlen(wrapped_action) + 9;
+                char *c_result = malloc(c_total);
+                snprintf(c_result, c_total, "(when %s %s)",
+                         condition, wrapped_action);
+                wts_push(&s, c_result, indent, lineno);
+                free(c_result);
+                free(wrapped_action);
+                free(action);
+                free(condition);
+                free(action_source);
+                free(condition_source);
+                free(raw);
+                lineno++;
+                continue;
+            }
+
+            if (c_action < if_line_end && !c_explicit_then &&
+                c_cond_start[0] == '(' && c_cond_end > c_cond_start) {
+                /* C-style single-line action with an ordinary grouped
+                 * condition: `if (ready?) action`.  Feed the action back
+                 * through the canonical expression expander so postfix
+                 * mutation and every other surface form behave exactly as
+                 * they do in an indented body. */
+                char *condition_source = strndup(
+                    c_cond_start, (size_t)(c_cond_end - c_cond_start));
+                char *action_source = strndup(
+                    c_action, (size_t)(if_line_end - c_action));
+                char *condition = wisp_expand_expr_snippet(
+                    at, condition_source);
+                char *action = wisp_expand_expr_snippet(at, action_source);
+                char *wrapped_action = NULL;
+                WRAP(action, wrapped_action);
+                size_t c_total = strlen(condition) +
+                                 strlen(wrapped_action) + 12;
+                char *c_result = malloc(c_total);
+                snprintf(c_result, c_total, "(if %s %s ())",
+                         condition, wrapped_action);
+                wts_push(&s, c_result, indent, lineno);
+                free(c_result);
+                free(wrapped_action);
+                free(action);
+                free(condition);
+                free(action_source);
+                free(condition_source);
+                free(raw);
+                lineno++;
+                continue;
+            }
 
             /* Check for Form 3: inline 'then' on same line */
             const char *inline_then = NULL;
@@ -12857,7 +14863,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         free(lraw2);
                         break;
                     }
-                    if (!else_body) else_body = strdup("(undefined)");
+                    if (!else_body) else_body = strdup("()");
                 }
             } else {
                 /* Form 1 or Form 2: condition is rest of if line */
@@ -13005,7 +15011,15 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
             /* Wrap condition */
             char *wrap_cond = NULL;
-            WRAP(cond_str, wrap_cond);
+            const char *condition = cond_str;
+            while (*condition == ' ' || *condition == '\t') condition++;
+            if (condition[0] == '!' && condition[1] != '=') {
+                char *expanded_cond = wisp_expand_expr_snippet(at, cond_str);
+                WRAP(expanded_cond, wrap_cond);
+                free(expanded_cond);
+            } else {
+                WRAP(cond_str, wrap_cond);
+            }
 
             size_t total = strlen(wrap_cond) + strlen(then_body) +
                            strlen(else_body) + 16;
@@ -13149,6 +15163,10 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
     int my_lineno = tok->lineno;
 
     SB prefix_sb; sb_init(&prefix_sb);
+    if (prefix_sb.failed) {
+        out->failed = true;
+        return;
+    }
 
     if (parent_remaining == 0) {
         char linedir[64];
@@ -13174,6 +15192,8 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
     int arity = is_grouped ? 0 : wisp_lookup_arity(t, text);
     if (!is_grouped && strcmp(text, "show") == 0)
         arity = 1;
+    if (!is_grouped && strcmp(text, "type") == 0)
+        arity = -1;
 
     if (!is_grouped) {
     }
@@ -13188,8 +15208,66 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
         }
     }
 
-    if (!is_grouped && strcmp(text, "error") == 0) {
+    size_t postfix_len = !is_grouped ? strlen(text) : 0;
+    bool is_postfix_inc = postfix_len > 2 &&
+        text[postfix_len - 2] == '+' && text[postfix_len - 1] == '+';
+    bool is_postfix_dec = postfix_len > 2 &&
+        text[postfix_len - 2] == '-' && text[postfix_len - 1] == '-';
+
+    /* An aligned standalone `name ++`/`name --` line is the readable form of
+     * the compact postfix mutation `name++`/`name--`.  It is only promoted
+     * when the operator is the final token on its physical line; `left ++
+     * right` remains the ordinary infix concatenation operation.  Consume
+     * the operator here so the Pratt loop cannot reinterpret it as infix. */
+    bool spaced_postfix = !is_grouped &&
+        s->pos < s->count &&
+        s->tokens[s->pos].lineno == my_lineno &&
+        (strcmp(s->tokens[s->pos].text, "++") == 0 ||
+         strcmp(s->tokens[s->pos].text, "--") == 0) &&
+        (s->pos + 1 >= s->count ||
+         s->tokens[s->pos + 1].lineno != my_lineno);
+    if (spaced_postfix) {
+        if (strcmp(s->tokens[s->pos].text, "++") == 0)
+            is_postfix_inc = true;
+        else
+            is_postfix_dec = true;
+        s->pos++;
+    }
+
+    char *prefix_mutation = !is_grouped
+        ? wisp_rewrite_prefix_mutation(text) : NULL;
+    if (prefix_mutation) {
+        sb_puts(&prefix_sb, prefix_mutation);
+        free(prefix_mutation);
+    }
+    else if (is_postfix_inc || is_postfix_dec) {
+        /* C-familiar postfix mutation is surface syntax over Ord.  The
+         * instance owns the step semantics; syntax owns only reading and
+         * writing the assignable name exactly once. */
+        char *target = spaced_postfix
+            ? strdup(text)
+            : strndup(text, postfix_len - 2);
+        sb_puts(&prefix_sb, "(set! ");
+        sb_puts(&prefix_sb, target);
+        sb_puts(&prefix_sb, is_postfix_inc ? " (inc " : " (dec ");
+        sb_puts(&prefix_sb, target);
+        sb_puts(&prefix_sb, "))");
+        free(target);
+    }
+    else if (!is_grouped && strcmp(text, "error") == 0) {
         wisp_emit_error_from_stream(s, &prefix_sb, my_indent, my_lineno);
+    }
+    else if (!is_grouped && text[0] == '!' && text[1] != '=') {
+        /* C-style boolean negation is surface sugar only.  Accept both the
+         * compact `!condition` spelling and the spaced `! condition` form,
+         * while leaving the existing `!=` infix operator untouched. */
+        sb_puts(&prefix_sb, "(not ");
+        if (text[1] != '\0') {
+            sb_puts(&prefix_sb, text + 1);
+        } else {
+            wisp_parse_expr(t, s, &prefix_sb, parent_indent, 1, 0);
+        }
+        sb_putc(&prefix_sb, ')');
     }
     else if (!is_grouped && strcmp(text, "if") == 0) {
         sb_putc(&prefix_sb, '(');
@@ -13199,9 +15277,17 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
         if (s->pos < s->count && strcmp(s->tokens[s->pos].text, "then") == 0) s->pos++;
         sb_putc(&prefix_sb, ' ');
         wisp_parse_expr(t, s, &prefix_sb, parent_indent, 1, 0);
-        if (s->pos < s->count && strcmp(s->tokens[s->pos].text, "else") == 0) s->pos++;
-        sb_putc(&prefix_sb, ' ');
-        wisp_parse_expr(t, s, &prefix_sb, parent_indent, 1, 0);
+        if (s->pos < s->count && strcmp(s->tokens[s->pos].text, "else") == 0) {
+            s->pos++;
+            sb_putc(&prefix_sb, ' ');
+            wisp_parse_expr(t, s, &prefix_sb, parent_indent, 1, 0);
+        } else {
+            /* A statement-style one-arm if has a total Unit-valued false
+             * branch.  Leaving the branch absent made the reader synthesize
+             * `undefined`, which is invalid at top level and broke ordinary
+             * event-loop mutations such as `if key i++`. */
+            sb_puts(&prefix_sb, " ()");
+        }
         sb_putc(&prefix_sb, ')');
     }
     else if (!is_grouped && strcmp(text, "until") == 0 && until_has_block) {
@@ -13216,6 +15302,16 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
             sb_putc(&prefix_sb, '\n');
             wisp_parse_expr(t, s, &prefix_sb, my_indent, 0, 0);
         }
+        sb_putc(&prefix_sb, ')');
+    }
+    else if (!is_grouped && arity == 0 &&
+             arity_get_entry(t, text) &&
+             arity_get_entry(t, text)->nullary_function) {
+        /* A bare nullary declaration in Wisp is an action/value expression,
+         * not a first-class closure.  Expand it to an explicit call here;
+         * local binders are deliberately not marked as nullary functions. */
+        sb_putc(&prefix_sb, '(');
+        sb_puts(&prefix_sb, text);
         sb_putc(&prefix_sb, ')');
     }
     else if (is_grouped || arity == 0 || arity == -2) {
@@ -13269,7 +15365,10 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
             if (is_grouped && text[0] == '(' &&
                 !wisp_syntax_group_contains_quote(text)) {
                 char *rewritten = wisp_rewrite_grouped_infix(t, text);
-                sb_puts(&prefix_sb, rewritten);
+                if (!rewritten)
+                    prefix_sb.failed = true;
+                else
+                    sb_puts(&prefix_sb, rewritten);
                 free(rewritten);
             } else {
                 sb_puts(&prefix_sb, text);
@@ -13297,6 +15396,21 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
                 strcmp(s->tokens[s->pos].text, "for-syntax") == 0)
                 surface_arity++;
             for (int i = 0; i < surface_arity && s->pos < s->count; i++) {
+                /*
+                 * A fixed-arity call may continue on indented lines:
+                 *
+                 *   draw-at
+                 *     x
+                 *     y
+                 *
+                 * The indentation belongs to the call, not to separate
+                 * top-level expressions.  Stop at an outdented line so a
+                 * following statement remains in the enclosing body.
+                 */
+                if (s->tokens[s->pos].lineno != my_lineno &&
+                    s->tokens[s->pos].indent <= my_indent)
+                    break;
+
                 /* Skip any #line directive tokens transparently —
                  * they are location markers, not real arguments,
                  * and must not consume an arity slot.             */
@@ -13310,6 +15424,14 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
                     s->pos++;
                 }
                 if (s->pos >= s->count) break;
+                /* `$` is an infix application operator, not an operand of
+                 * the fixed-arity call to its left.  Stop argument
+                 * collection here so the Pratt loop can apply Haskell's
+                 * low-precedence, right-associative rule.  Parenthesized
+                 * `($)` remains an ordinary first-class function value. */
+                if (!args_are_bare &&
+                    strcmp(s->tokens[s->pos].text, "$") == 0)
+                    break;
                 sb_putc(&prefix_sb, ' ');
                 ParamKind kind = (entry && i < WISP_MAX_PARAMS)
                                ? entry->param_kinds[i] : PARAM_VALUE;
@@ -13351,6 +15473,7 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
             /* Variadic (-1) */
             bool is_for_or_while = (strcmp(text, "for")   == 0 ||
                                     strcmp(text, "while")  == 0);
+            bool declaration_args_are_bare = strcmp(text, "type") == 0;
             bool first_arg_done = false;
             while (s->pos < s->count) {
                 WToken *next = &s->tokens[s->pos];
@@ -13368,7 +15491,12 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
                  * as a raw token with no Pratt infix promotion.             */
                 int prec = (is_for_or_while && !first_arg_done) ? 999 : 0;
                 first_arg_done = true;
-                wisp_parse_expr(t, s, &prefix_sb, my_indent, 1, prec);
+                if (declaration_args_are_bare) {
+                    sb_puts(&prefix_sb, next->text);
+                    s->pos++;
+                } else {
+                    wisp_parse_expr(t, s, &prefix_sb, my_indent, 1, prec);
+                }
             }
         }
         if (strcmp(text, "assert") == 0)
@@ -13377,6 +15505,11 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
     }
 
     /* Pratt Infix Loop */
+    if (prefix_sb.failed) {
+        sb_free(&prefix_sb);
+        out->failed = true;
+        return;
+    }
     char *accum = sb_take(&prefix_sb);
     while (s->pos < s->count && (g_infix_fence == -1 || s->pos < g_infix_fence)) {
         WToken *op_tok = &s->tokens[s->pos];
@@ -13396,11 +15529,16 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
         if (!is_pipe && op_ar < 2 && op_ar != -1) break;
 
         int op_prec = wisp_syntax_operator_precedence(op_tok->text);
-        if (op_prec <= caller_prec) break;
+        bool dollar_at_top_level = strcmp(op_tok->text, "$") == 0 &&
+                                   op_prec == 0 && caller_prec == 0;
+        if (op_prec <= caller_prec && !dollar_at_top_level) break;
 
-        char *op_name = strdup(op_tok->text);
+        char *op_name = strdup(
+            wisp_syntax_canonical_operator(op_tok->text));
+        bool is_assignment = strcmp(op_name, "<-") == 0;
         bool op_is_right_associative =
-            strcmp(op_name, "++") == 0 || strcmp(op_name, ".") == 0;
+            is_assignment || strcmp(op_name, "++") == 0 ||
+            strcmp(op_name, ".") == 0 || strcmp(op_name, "$") == 0;
         s->pos++;
 
         if (is_pipe) {
@@ -13448,7 +15586,7 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out, int parent_
 
         SB next_acc; sb_init(&next_acc);
         sb_putc(&next_acc, '(');
-        sb_puts(&next_acc, op_name);
+        sb_puts(&next_acc, is_assignment ? "set!" : op_name);
         sb_putc(&next_acc, ' ');
         sb_puts(&next_acc, accum);
         free(op_name); free(accum);
@@ -13521,6 +15659,7 @@ static char *strip_comments(const char *source) {
     comment_map_build(source);
     int len = (int)strlen(source);
     char *out = malloc(len + 1);
+    if (!out) return NULL;
     memcpy(out, source, len + 1);
 
     for (int i = 0; i < g_comment_count; i++) {
@@ -13654,7 +15793,8 @@ static void strip_define_pipe_comments_in_place(char *source) {
                         depth--;
                     continue;
                 }
-                if (depth == 0 && *q == ' ' && q + 1 < line_end && q[1] == '|') {
+                if (depth == 0 && *q == ' ' && q + 2 < line_end &&
+                    q[1] == '|' && q[2] != '>') {
                     for (char *wipe = q; wipe < line_end; wipe++)
                         *wipe = ' ';
                     break;
@@ -13879,57 +16019,6 @@ static void strip_commentary_sections_in_place(char *source) {
     }
 }
 
-/* Join only the structural newlines of the canonical conditional layout:
- *
- *   if predicate
- *      then consequent
- *       else alternative
- *
- * Keeping this normalization ahead of every definition-lowering path gives
- * inline and multiline conditionals one parser and one AST. Bytes are replaced
- * in place, so all later source offsets remain stable. */
-static void join_multiline_conditionals_in_place(char *source) {
-    for (char *line = source; line && *line;) {
-        char *line_end = strchr(line, '\n');
-        if (!line_end) break;
-        char *text = line;
-        while (text < line_end && (*text == ' ' || *text == '\t')) text++;
-        bool conditional =
-            (strncmp(text, "if ", 3) == 0 || strstr(text, "-> if ") != NULL) &&
-            strstr(text, " then ") == NULL;
-        if (!conditional) {
-            line = line_end + 1;
-            continue;
-        }
-
-        char *then_line = line_end + 1;
-        char *then_end = strchr(then_line, '\n');
-        if (!then_end) break;
-        char *then_text = then_line;
-        while (then_text < then_end &&
-               (*then_text == ' ' || *then_text == '\t')) then_text++;
-
-        char *else_line = then_end + 1;
-        char *else_end = strchr(else_line, '\n');
-        if (!else_end) else_end = else_line + strlen(else_line);
-        char *else_text = else_line;
-        while (else_text < else_end &&
-               (*else_text == ' ' || *else_text == '\t')) else_text++;
-
-        bool then_branch = then_end - then_text >= 5 &&
-            strncmp(then_text, "then ", 5) == 0;
-        bool else_branch = else_end - else_text >= 5 &&
-            strncmp(else_text, "else ", 5) == 0;
-        if (then_branch && else_branch) {
-            *line_end = ' ';
-            *then_end = ' ';
-            line = else_end;
-        } else {
-            line = line_end + 1;
-        }
-    }
-}
-
 typedef struct {
     char *bytes;
     int   is_blank;
@@ -14092,12 +16181,32 @@ static char *desugar_fractions(char *source) {
     int line_count = 0;
     int cap = 16;
     char **lines = malloc(sizeof(char*) * cap);
+    if (!lines)
+        READER_ERROR(1, 1, "out of memory preparing fraction desugaring");
     const char *p = source;
     while (*p) {
         const char *s = p;
         while (*p && *p != '\n') p++;
-        if (line_count >= cap) { cap *= 2; lines = realloc(lines, sizeof(char*) * cap); }
-        lines[line_count++] = strndup(s, p - s);
+        if (line_count >= cap) {
+            int next_cap = cap * 2;
+            char **grown = realloc(lines, sizeof(char*) * (size_t)next_cap);
+            if (!grown) {
+                for (int i = 0; i < line_count; i++) free(lines[i]);
+                free(lines);
+                READER_ERROR(1, 1,
+                             "out of memory growing fraction desugaring lines");
+            }
+            lines = grown;
+            cap = next_cap;
+        }
+        lines[line_count] = strndup(s, (size_t)(p - s));
+        if (!lines[line_count]) {
+            for (int i = 0; i < line_count; i++) free(lines[i]);
+            free(lines);
+            READER_ERROR(1, 1,
+                         "out of memory copying fraction desugaring line");
+        }
+        line_count++;
         if (*p == '\n') p++;
     }
 
@@ -14170,12 +16279,24 @@ static char *desugar_fractions(char *source) {
     }
 
     SB final_sb; sb_init(&final_sb);
+    if (final_sb.failed) {
+        for (int i = 0; i < line_count; i++) free(lines[i]);
+        free(lines);
+        READER_ERROR(1, 1,
+                     "out of memory assembling fraction desugaring");
+    }
     for (int i = 0; i < line_count; i++) {
         sb_puts(&final_sb, lines[i]);
         if (i < line_count - 1) sb_putc(&final_sb, '\n');
-        free(lines[i]);
     }
+    for (int i = 0; i < line_count; i++) free(lines[i]);
     free(lines);
+
+    if (final_sb.failed) {
+        sb_free(&final_sb);
+        READER_ERROR(1, 1,
+                     "out of memory assembling fraction desugaring");
+    }
 
     char *ret = sb_take(&final_sb);
     free(source);
@@ -14260,9 +16381,324 @@ static void wisp_normalize_type_definition_equals(char *source) {
     }
 }
 
+typedef struct {
+    char *label;
+    char **values;
+    size_t value_count;
+} WispWhereRow;
+
+typedef struct {
+    char *source;
+    char *target;
+} WispWhereAlias;
+
+static char *wisp_where_trim_dup(const char *start, const char *end) {
+    while (start < end && (*start == ' ' || *start == '\t')) start++;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+    return strndup(start, (size_t)(end - start));
+}
+
+static void wisp_where_free_rows(WispWhereRow *rows, size_t row_count) {
+    for (size_t i = 0; i < row_count; i++) {
+        free(rows[i].label);
+        for (size_t j = 0; j < rows[i].value_count; j++)
+            free(rows[i].values[j]);
+        free(rows[i].values);
+    }
+    free(rows);
+}
+
+static bool wisp_where_contains(char **values, size_t count, const char *value) {
+    for (size_t i = 0; i < count; i++)
+        if (strcmp(values[i], value) == 0) return true;
+    return false;
+}
+
+static void wisp_where_add_value(char ***values, size_t *count, const char *value) {
+    if (!value || !*value || wisp_where_contains(*values, *count, value)) return;
+    *values = realloc(*values, sizeof(char *) * (*count + 1));
+    (*values)[*count] = strdup(value);
+    (*count)++;
+}
+
+static const char *wisp_where_relation(const char *line, const char **op_end) {
+    const char *ops[] = {"<:", ":>", ":<", ">:", ":"};
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        const char *at = strstr(line, ops[i]);
+        if (at) {
+            *op_end = at + strlen(ops[i]);
+            return at;
+        }
+    }
+    return NULL;
+}
+
+static bool wisp_where_identifier_boundary(char c) {
+    return c == '\0' ||
+           !(isalnum((unsigned char)c) || c == '_' || c == '.');
+}
+
+static char *wisp_where_replace_aliases(const char *source,
+                                        WispWhereAlias *aliases,
+                                        size_t alias_count) {
+    SB out;
+    sb_init(&out);
+    const char *p = source ? source : "";
+    while (*p) {
+        size_t selected = alias_count;
+        size_t selected_len = 0;
+        for (size_t i = 0; i < alias_count; i++) {
+            size_t len = strlen(aliases[i].source);
+            if (len < selected_len || strncmp(p, aliases[i].source, len) != 0)
+                continue;
+            char before = p == source ? '\0' : p[-1];
+            char after = p[len];
+            if (!wisp_where_identifier_boundary(before) ||
+                !wisp_where_identifier_boundary(after))
+                continue;
+            selected = i;
+            selected_len = len;
+        }
+        if (selected != alias_count) {
+            sb_puts(&out, aliases[selected].target);
+            p += selected_len;
+        } else {
+            sb_putc(&out, *p++);
+        }
+    }
+    return sb_take(&out);
+}
+
+/* Lower the compact matrix form used for finite subsets:
+
+     type Key
+       where :arrows :wasd :vim
+       up    : KEY_UP, KEY_W, KEY_K
+
+   into ordinary core declarations.  A row and a column are runtime sets,
+   while the named type stays an alias of the representation type used by its
+   members (Int for FFI constants).  Plain ':' is deliberately normalized to
+   the subset relation; '<:', ':<', ':>', and '>:' are accepted spellings so
+   older authored forms retain their relation intent while sharing one
+   lowering.
+*/
+static char *wisp_desugar_type_where(char *source) {
+    if (!source || !strstr(source, "type")) return source;
+
+    char **lines = NULL;
+    size_t line_count = 0;
+    const char *cursor = source;
+    while (*cursor) {
+        const char *end = strchr(cursor, '\n');
+        if (!end) end = cursor + strlen(cursor);
+        lines = realloc(lines, sizeof(char *) * (line_count + 1));
+        lines[line_count++] = strndup(cursor, (size_t)(end - cursor));
+        cursor = *end ? end + 1 : end;
+    }
+
+    SB normalized;
+    sb_init(&normalized);
+    WispWhereAlias *aliases = NULL;
+    size_t alias_count = 0;
+    char **seen_types = NULL;
+    size_t seen_type_count = 0;
+
+    for (size_t i = 0; i < line_count;) {
+        const char *line = lines[i];
+        const char *content = line;
+        while (*content == ' ' || *content == '\t') content++;
+        int type_indent = measure_indent(line);
+        bool candidate = strncmp(content, "type ", 5) == 0;
+        char *type_name = NULL;
+        if (candidate) {
+            const char *name_start = content + 5;
+            const char *name_end = name_start;
+            while (*name_end && *name_end != ' ' && *name_end != '\t') name_end++;
+            type_name = strndup(name_start, (size_t)(name_end - name_start));
+            candidate = *type_name != '\0';
+        }
+
+        size_t where_line = i + 1;
+        while (candidate && where_line < line_count &&
+               lines[where_line][0] != '\0') {
+            const char *blank = lines[where_line];
+            while (*blank == ' ' || *blank == '\t') blank++;
+            if (*blank != '\0') break;
+            where_line++;
+        }
+        int where_indent = where_line < line_count
+            ? measure_indent(lines[where_line]) : -1;
+        const char *where_content = where_line < line_count ? lines[where_line] : "";
+        while (*where_content == ' ' || *where_content == '\t') where_content++;
+        candidate = candidate && where_indent > type_indent &&
+            strncmp(where_content, "where", 5) == 0 &&
+            (where_content[5] == '\0' || where_content[5] == ' ' ||
+             where_content[5] == '\t');
+
+        char **columns = NULL;
+        size_t column_count = 0;
+        size_t header_line = where_line;
+        const char *header = header_line < line_count ? lines[header_line] : "";
+        while (*header == ' ' || *header == '\t') header++;
+        if (candidate) {
+            const char *h = header + 0;
+            while (strncmp(h, "where", 5) != 0 ||
+                   (h[5] != ' ' && h[5] != '\t' && h[5] != '\0')) h++;
+            h += 5;
+            while (*h) {
+                while (*h == ' ' || *h == '\t') h++;
+                if (!*h) break;
+                const char *e = h;
+                while (*e && *e != ' ' && *e != '\t') e++;
+                if (*h != ':') { candidate = false; break; }
+                columns = realloc(columns, sizeof(char *) * (column_count + 1));
+                columns[column_count++] = strndup(h + 1, (size_t)(e - h - 1));
+                h = e;
+            }
+        }
+        WispWhereRow *rows = NULL;
+        size_t row_count = 0;
+        size_t block_end = header_line + 1;
+        while (candidate && block_end < line_count) {
+            const char *row_line = lines[block_end];
+            const char *row = row_line;
+            while (*row == ' ' || *row == '\t') row++;
+            if (!*row) { block_end++; continue; }
+            if (measure_indent(row_line) <= type_indent) break;
+
+            const char *op_end = NULL;
+            const char *op = wisp_where_relation(row, &op_end);
+            if (!op) { candidate = false; break; }
+            char *label = wisp_where_trim_dup(row, op);
+            if (!*label) { free(label); candidate = false; break; }
+
+            WispWhereRow parsed = {0};
+            parsed.label = label;
+            const char *value = op_end;
+            while (*value) {
+                const char *comma = strchr(value, ',');
+                const char *end = comma ? comma : value + strlen(value);
+                char *member = wisp_where_trim_dup(value, end);
+                wisp_where_add_value(&parsed.values, &parsed.value_count, member);
+                free(member);
+                if (!comma) break;
+                value = comma + 1;
+            }
+            if (parsed.value_count == 0) {
+                free(parsed.label);
+                free(parsed.values);
+                candidate = false;
+                break;
+            }
+            rows = realloc(rows, sizeof(WispWhereRow) * (row_count + 1));
+            rows[row_count++] = parsed;
+            block_end++;
+        }
+        candidate = candidate && row_count > 0 && column_count > 0;
+
+        if (!candidate) {
+            free(type_name);
+            for (size_t j = 0; j < column_count; j++) free(columns[j]);
+            free(columns);
+            wisp_where_free_rows(rows, row_count);
+            sb_puts(&normalized, line);
+            if (i + 1 < line_count) sb_putc(&normalized, '\n');
+            i++;
+            continue;
+        }
+
+        bool duplicate_type = wisp_where_contains(seen_types, seen_type_count, type_name);
+        if (!duplicate_type) {
+            seen_types = realloc(seen_types, sizeof(char *) * (seen_type_count + 1));
+            seen_types[seen_type_count++] = strdup(type_name);
+            sb_puts(&normalized, "(type ");
+            sb_puts(&normalized, type_name);
+            sb_puts(&normalized, " Int)\n");
+
+            char **universe = NULL;
+            size_t universe_count = 0;
+            for (size_t r = 0; r < row_count; r++)
+                for (size_t v = 0; v < rows[r].value_count; v++)
+                    wisp_where_add_value(&universe, &universe_count,
+                                         rows[r].values[v]);
+
+            for (size_t r = 0; r < row_count; r++) {
+                char target[512];
+                snprintf(target, sizeof(target), "__type_where_%s_%s",
+                         type_name, rows[r].label);
+                sb_puts(&normalized, "(define ");
+                sb_puts(&normalized, target);
+                sb_puts(&normalized, " {");
+                for (size_t v = 0; v < rows[r].value_count; v++) {
+                    sb_putc(&normalized, ' ');
+                    sb_puts(&normalized, rows[r].values[v]);
+                }
+                sb_puts(&normalized, " })\n");
+
+                char source_name[512];
+                snprintf(source_name, sizeof(source_name), "%s.%s",
+                         type_name, rows[r].label);
+                aliases = realloc(aliases, sizeof(WispWhereAlias) * (alias_count + 1));
+                aliases[alias_count].source = strdup(source_name);
+                aliases[alias_count].target = strdup(target);
+                alias_count++;
+            }
+
+            for (size_t c = 0; c < column_count; c++) {
+                char target[512];
+                snprintf(target, sizeof(target), "__type_where_%s_%s",
+                         type_name, columns[c]);
+                sb_puts(&normalized, "(define ");
+                sb_puts(&normalized, target);
+                sb_puts(&normalized, " {");
+                for (size_t r = 0; r < row_count; r++) {
+                    if (c >= rows[r].value_count) continue;
+                    sb_putc(&normalized, ' ');
+                    sb_puts(&normalized, rows[r].values[c]);
+                }
+                sb_puts(&normalized, " })\n");
+
+                char source_name[512];
+                snprintf(source_name, sizeof(source_name), "%s:%s",
+                         type_name, columns[c]);
+                aliases = realloc(aliases, sizeof(WispWhereAlias) * (alias_count + 1));
+                aliases[alias_count].source = strdup(source_name);
+                aliases[alias_count].target = strdup(target);
+                alias_count++;
+            }
+            for (size_t v = 0; v < universe_count; v++) free(universe[v]);
+            free(universe);
+        }
+
+        free(type_name);
+        for (size_t j = 0; j < column_count; j++) free(columns[j]);
+        free(columns);
+        wisp_where_free_rows(rows, row_count);
+        i = block_end;
+    }
+
+    for (size_t i = 0; i < line_count; i++) free(lines[i]);
+    free(lines);
+    char *intermediate = sb_take(&normalized);
+    char *result = wisp_where_replace_aliases(intermediate, aliases, alias_count);
+    free(intermediate);
+    for (size_t i = 0; i < alias_count; i++) {
+        free(aliases[i].source);
+        free(aliases[i].target);
+    }
+    free(aliases);
+    for (size_t i = 0; i < seen_type_count; i++) free(seen_types[i]);
+    free(seen_types);
+    free(source);
+    return result;
+}
+
 static char *wisp_desugar_colon_definitions(const char *source) {
     SB out;
     sb_init(&out);
+    if (out.failed)
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring typed definitions");
     const char *line = source;
     while (*line) {
         const char *end = strchr(line, '\n');
@@ -14307,12 +16743,20 @@ static char *wisp_desugar_colon_definitions(const char *source) {
         if (*end == '\n') sb_putc(&out, '\n');
         line = *end ? end + 1 : end;
     }
+    if (out.failed) {
+        sb_free(&out);
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring typed definitions");
+    }
     return sb_take(&out);
 }
 
 static char *wisp_desugar_typed_lambda_literals(const char *source) {
     SB out;
     sb_init(&out);
+    if (out.failed)
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring typed lambda literals");
     const char *p = source;
     while (*p) {
         const char *lambda = strstr(p, "λ");
@@ -14368,6 +16812,11 @@ static char *wisp_desugar_typed_lambda_literals(const char *source) {
         for (const char *q = body; q < body_end; q++) sb_putc(&out, *q);
         sb_putc(&out, ')');
         p = body_end;
+    }
+    if (out.failed) {
+        sb_free(&out);
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring typed lambda literals");
     }
     return sb_take(&out);
 }
@@ -14428,6 +16877,8 @@ static char *desugar_glyph_control_flow(char *source) {
     static const char *leaf   = "▶";
     SB out;
     sb_init(&out);
+    if (out.failed)
+        READER_ERROR(1, 1, "out of memory while desugaring glyph control flow");
     const char *cursor = source;
     int lineno = 1;
 
@@ -14497,6 +16948,11 @@ static char *desugar_glyph_control_flow(char *source) {
         }
         lineno++;
     }
+    if (out.failed) {
+        sb_free(&out);
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring glyph control flow");
+    }
     char *result = sb_take(&out);
     free(source);
     return result;
@@ -14517,6 +16973,9 @@ static char *desugar_glyph_control_flow(char *source) {
 static char *desugar_scrutinee_clauses(char *source) {
     SB out;
     sb_init(&out);
+    if (out.failed)
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring scrutinee clauses");
     const char *cursor = source;
 
     while (*cursor) {
@@ -14567,7 +17026,15 @@ static char *desugar_scrutinee_clauses(char *source) {
         bool tuple_pattern_clause = top_level_parens > 1;
         bool explicit_match =
             content < line_end && strncmp(content, "(match ", 7) == 0;
+        /* A guarded `define` is handled by the Wisp definition pass below.
+         * Treating its header as a scrutinee here produces the malformed
+         * `(match define ... with ...)`, which is especially visible for
+         * zero-argument effect functions such as `define f :: IO ()`. */
+        bool is_define_header = content < line_end &&
+            strncmp(content, "define", 6) == 0 &&
+            (content + 6 == line_end || content[6] == ' ' || content[6] == '\t');
         bool candidate = content < line_end && *content != '|' &&
+                         !is_define_header &&
                          !existing_clause &&
                          !pattern_brackets &&
                          !tuple_pattern_clause &&
@@ -14628,6 +17095,11 @@ static char *desugar_scrutinee_clauses(char *source) {
         cursor = scan;
     }
 
+    if (out.failed) {
+        sb_free(&out);
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring scrutinee clauses");
+    }
     free(source);
     return sb_take(&out);
 }
@@ -14648,6 +17120,9 @@ static char *desugar_scrutinee_clauses(char *source) {
 static char *desugar_contextual_law_checks(char *source) {
     SB out;
     sb_init(&out);
+    if (out.failed)
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring contextual law checks");
     const char *cursor = source;
     int laws_indent = -1;
 
@@ -14707,9 +17182,104 @@ static char *desugar_contextual_law_checks(char *source) {
         }
     }
 
+    if (out.failed) {
+        sb_free(&out);
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring contextual law checks");
+    }
     char *result = sb_take(&out);
     free(source);
     return result;
+}
+
+/* Haskell's ($) is the right-associative application operator.  Monad already
+ * owns the opposite-direction pipe spelling, so accept the readable alias
+ * declaration
+ *
+ *   ($) = (|>)
+ *
+ * and materialize the inverse application function.  This is deliberately a
+ * source declaration, rather than a lexer replacement: ($) remains a real
+ * first-class function and therefore works in both infix and parenthesized
+ * forms. */
+static char *desugar_haskell_operator_aliases(char *source) {
+    SB out;
+    sb_init(&out);
+    if (out.failed)
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring operator aliases");
+
+    const char *cursor = source;
+    while (*cursor) {
+        const char *line_start = cursor;
+        while (*cursor && *cursor != '\n') cursor++;
+        const char *line_end = cursor;
+        bool had_newline = *cursor == '\n';
+
+        const char *text = line_start;
+        while (text < line_end && (*text == ' ' || *text == '\t')) text++;
+        bool is_alias = text < line_end && *text == '(';
+        const char *p = is_alias ? text + 1 : text;
+        const char *lhs_start = p;
+        while (is_alias && p < line_end && *p != ')' &&
+               *p != ' ' && *p != '\t') p++;
+        const char *lhs_end = p;
+        if (!is_alias || p >= line_end || *p != ')')
+            is_alias = false;
+        if (is_alias) {
+            p++;
+            while (p < line_end && (*p == ' ' || *p == '\t')) p++;
+            if (p >= line_end || *p != '=') {
+                is_alias = false;
+            } else {
+                p++;
+                while (p < line_end && (*p == ' ' || *p == '\t')) p++;
+                if (p >= line_end || *p != '(') {
+                    is_alias = false;
+                } else {
+                    p++;
+                    const char *rhs_start = p;
+                    while (p < line_end && *p != ')' &&
+                           *p != ' ' && *p != '\t') p++;
+                    const char *rhs_end = p;
+                    if (p >= line_end || *p != ')') {
+                        is_alias = false;
+                    } else {
+                        p++;
+                        while (p < line_end &&
+                               (*p == ' ' || *p == '\t')) p++;
+                        is_alias = p == line_end &&
+                                   (size_t)(lhs_end - lhs_start) == 1 &&
+                                   *lhs_start == '$' &&
+                                   (size_t)(rhs_end - rhs_start) == 2 &&
+                                   strncmp(rhs_start, "|>", 2) == 0;
+                    }
+                }
+            }
+        }
+
+        if (is_alias) {
+            sb_puts(&out,
+                    "define ($ [function : (a -> b)] [value : a] -> b)\n"
+                    "  function value -> function value");
+        } else {
+            for (const char *q = line_start; q < line_end; q++)
+                sb_putc(&out, *q);
+        }
+
+        if (had_newline) {
+            sb_putc(&out, '\n');
+            cursor++;
+        }
+    }
+
+    if (out.failed) {
+        sb_free(&out);
+        READER_ERROR(1, 1,
+                     "out of memory while desugaring operator aliases");
+    }
+    free(source);
+    return sb_take(&out);
 }
 
 ASTList wisp_parse_all(const char *source, const char *filename) {
@@ -14744,7 +17314,8 @@ ASTList wisp_parse_all(const char *source, const char *filename) {
     free(reader_input);
     scope.owned[0] = reader_expanded;
     if (!reader_expanded) {
-        READER_ERROR(1, 1, "reader syntax declaration failed");
+        READER_ERROR(1, 1,
+                     "out of memory during reader syntax declaration expansion");
     }
 
     /* Commentary sections are documentation, not code. Strip them before
@@ -14758,6 +17329,8 @@ ASTList wisp_parse_all(const char *source, const char *filename) {
 
     /* Strip comments first, preserving line structure */
     char *stripped = strip_comments(section_stripped);
+    if (!stripped)
+        READER_ERROR(1, 1, "out of memory while stripping source comments");
     free(section_stripped);
     scope.owned[0] = NULL;
     scope.owned[1] = stripped;
@@ -14769,17 +17342,24 @@ ASTList wisp_parse_all(const char *source, const char *filename) {
     scope.owned[1] = stripped;
     stripped = desugar_contextual_law_checks(stripped);
     scope.owned[1] = stripped;
+    stripped = desugar_haskell_operator_aliases(stripped);
+    scope.owned[1] = stripped;
 
     /* Top-level :Keyword lines are module metadata, not executable code.
      * Blank them before Wisp detection, arity prescan, and token lowering so
      * arbitrary payloads like 0.0.1, names, tags, URLs, or prose never reach
      * the reader as expressions. Newlines are preserved for diagnostics. */
     strip_toplevel_module_metadata_in_place(stripped);
+    stripped = wisp_desugar_type_where(stripped);
     wisp_normalize_type_definition_equals(stripped);
     {
         char *typed_definitions = wisp_desugar_colon_definitions(stripped);
+        if (!typed_definitions)
+            READER_ERROR(1, 1,
+                         "out of memory while desugaring typed definitions");
         free(stripped);
         stripped = typed_definitions;
+        scope.owned[1] = stripped;
         char *typed_lambdas = wisp_desugar_typed_lambda_literals(stripped);
         free(stripped);
         stripped = typed_lambdas;
@@ -14831,6 +17411,7 @@ ASTList wisp_parse_all(const char *source, const char *filename) {
     arity_set(t, "check-laws", 2);
     arity_set(t, "check-laws-seeded", 4);
     arity_set(t, "method", -1);
+    arity_set(t, "type", -1);
     /* def inside a function body must NOT be given arity 2 by wisp —
      * reader.c handles def specially. Setting arity -2 (unknown) makes
      * wisp_parse_expr emit it as a passthrough atom so the reader sees
@@ -14854,25 +17435,42 @@ ASTList wisp_parse_all(const char *source, const char *filename) {
     arity_set(t, ">", 2);
     arity_set(t, "<=", 2);
     arity_set(t, ">=", 2);
+    arity_set(t, "&&", 2);
+    arity_set(t, "$", 2);
     arity_set(t, "and", 2);
     arity_set(t, "or", 2);
 
+    if (t->failed)
+        READER_ERROR(1, 1,
+                     "out of memory while building Wisp arity table");
+
     arity_prescan(t, stripped);
+    if (t->failed)
+        READER_ERROR(1, 1,
+                     "out of memory while prescanning Wisp arities");
 
     /* Build flat token stream */
     scope.stream = build_token_stream(stripped, t);
+    if (scope.stream.failed)
+        READER_ERROR(1, 1,
+                     "out of memory while building Wisp token stream");
     WTokenStream *s = &scope.stream;
 
     /* Parse all top-level expressions */
     SB *out = &scope.builder;
     sb_init(out);
     scope.builder_active = true;
+    if (out->failed)
+        READER_ERROR(1, 1, "out of memory initializing Wisp output builder");
     bool first = true;
     while (s->pos < s->count) {
         if (!first) sb_putc(out, '\n');
         first = false;
         wisp_parse_expr(t, s, out, -1, 0, 0);
     }
+
+    if (out->failed)
+        READER_ERROR(1, 1, "out of memory expanding Wisp syntax");
 
     char *transformed = sb_take(out);
     scope.builder_active = false;

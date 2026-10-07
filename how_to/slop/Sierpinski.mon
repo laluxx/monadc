@@ -1,0 +1,172 @@
+;;; Sierpinski.mon --- One fractal, two roads: string recursion and Pascal mod 2
+
+:author   "Claude"
+:version  0.1.0
+:keywords sierpinski fractal recursion pascal modulo two-approaches
+
+;;; Commentary:
+
+ The Sierpinski triangle is the "hello, world" of self-similarity.  What
+ makes it fun here is that two completely different algorithms land on the
+ same shape, and in this language each one is a few lines of pattern
+ matching:
+
+   Road 1 -- string recursion.  A triangle of depth n is three triangles of
+   depth n-1: two on the base line, one floating on top.  Build the small
+   one, glue, recurse.
+
+   Road 2 -- Pascal's triangle mod 2.  Write Pascal's triangle and shade the
+   odd binomial coefficients.  A coefficient is odd exactly when the row and
+   column's binary digits never both carry a 1, which is why the carries
+   that fill Pascal's interior are exactly the holes in the fractal.
+
+        *
+       * *
+      *   *          road 1 glues copies:      T(n) =   T(n-1)
+     * * * *                                      T(n-1) T(n-1)
+    *       *
+   * *     * *      road 2 shades:  row n = k -> C(n,k) mod 2
+
+ The two outputs are rendered one after the other; the tests pin each road
+ to its own arithmetic.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Sierpinski
+  [triangle-by-recursion triangle-by-pascal pascal-row
+   binomial odd-coefficient? depth]
+
+
+;;; Shared helpers
+
+define spaces :: Int -> String
+  n | (<= n 0) -> ""
+    | otherwise -> " " ++ (spaces (n - 1))
+
+
+define count-of-rows :: [String] -> Int
+  [] -> 0
+  [_|rest] -> 1 + (count-of-rows rest)
+
+
+;;; Road 1: three copies, glued
+
+define row-pairs :: [String] -> [String]
+  [] -> []
+  [row|rest] -> (prepend (row ++ " " ++ row) (row-pairs rest))
+
+
+define pad-top :: [String] -> Int -> [String]
+  [] _ -> []
+  [row|rest] width ->
+    def left ((width - (length row)) / 2)
+    (prepend ((spaces left) ++ row) (pad-top rest width))
+
+
+define glue :: [String] -> [String] -> [String]
+  [] bottom -> bottom
+  top bottom -> (append (pad-top top (width-of bottom)) bottom)
+
+
+define width-of :: [String] -> Int
+  [] -> 0
+  [row|_] -> (length row)
+
+
+define triangle-by-recursion :: Int -> [String]
+  0 -> (list "*")
+  depth ->
+    def small (triangle-by-recursion (depth - 1))
+    (glue small (row-pairs small))
+
+
+;;; Road 2: Pascal mod 2
+
+| The multiplicative recurrence builds C(n,k) from C(n,k-1) in k ascending
+| steps; every intermediate value is an honest binomial coefficient, so
+| Int arithmetic never leaves the true value.
+define choose-up :: Int -> Int -> Int -> Int -> Int
+  n limit k acc | (> k limit) -> acc
+                | otherwise -> (choose-up n limit (k + 1) (acc * (n - k + 1) / k))
+
+
+define binomial :: Int -> Int -> Int
+  n k | (< k 0) -> 0
+      | (> k n) -> 0
+      | otherwise -> (choose-up n k 1 1)
+
+
+define odd-coefficient? :: Int -> Int -> Bool
+  n k -> (= ((binomial n k) % 2) 1)
+
+
+define cell-glyph :: Bool -> String
+  True -> "*"
+  False -> " "
+
+
+define pascal-row :: Int -> Int -> String
+  n k | (> k n) -> ""
+      | otherwise -> (cell-glyph (odd-coefficient? n k)) ++ (pascal-row n (k + 1))
+
+
+| Depth d produces 2^d rows, row n shaded from its own binomials.
+define rows-of-pascal :: Int -> Int -> [String]
+  rows depth | (>= rows (pow2 depth)) -> []
+             | otherwise -> (prepend (pascal-row rows 0) (rows-of-pascal (rows + 1) depth))
+
+
+define pow2 :: Int -> Int
+  0 -> 1
+  n -> 2 * (pow2 (n - 1))
+
+
+define triangle-by-pascal :: Int -> [String]
+  depth -> (rows-of-pascal 0 depth)
+
+
+;;; Demo
+
+define depth :: Int 5
+
+
+define show-rows :: [String] -> String
+  [] -> ""
+  [row|rest] -> row ++ "\n" ++ (show-rows rest)
+
+
+define main :: IO Int
+  write-text stdout "\x1b[38;2;140;220;150m road 1: string recursion\n\x1b[0m"
+  write-text stdout (show-rows (triangle-by-recursion depth))
+  write-text stdout "\x1b[38;2;140;190;240m road 2: pascal mod 2\n\x1b[0m"
+  write-text stdout (show-rows (triangle-by-pascal depth))
+  write-text stdout "\x1b[0m"
+  0
+
+
+;;; Tests
+
+tests
+  :recursion:
+  assert-eq (triangle-by-recursion 0) (list "*") "depth zero is a single star"
+  assert-eq (count-of-rows (triangle-by-recursion 3)) 8 "depth three is eight rows"
+  assert-eq (count-of-rows (triangle-by-recursion 5)) 32 "depth five is thirty-two rows"
+  :recursion:
+
+  :binomials:
+  assert-eq (binomial 5 2) 10 "C(5,2) is ten"
+  assert-eq (binomial 0 0) 1 "C(0,0) is one"
+  assert-eq (binomial 4 2) 6 "C(4,2) is six"
+  assert-eq (binomial 6 9) 0 "out of range is zero"
+  :binomials:
+
+  :pascal:
+  assert-eq (odd-coefficient? 4 2) False "C(4,2)=6 is even"
+  assert-eq (odd-coefficient? 4 0) True "C(4,0)=1 is odd"
+  assert-eq (pascal-row 2 0) "* *" "row two shades its odd coefficients"
+  assert-eq (pascal-row 3 0) "****" "row three is all odd"
+  :pascal:

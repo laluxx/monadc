@@ -1,0 +1,300 @@
+;;; Derivative.mon --- Regular expressions with AND and NOT, by taking derivatives
+
+:author   "Claude"
+:version  0.1.0
+:keywords reader-syntax macros regex brzozowski derivatives dsl
+
+;;; Commentary:
+
+ Regular expressions are a language, so let them be one.  This module gives
+ the Pattern type its own notation, and then matches strings with the
+ smallest algorithm I know that is still surprising:
+
+     (a ∣ b)⋆ ⋅ c            zero or more a-or-b, then c
+     even-as ∧ ~has-bb       an even number of a's AND NOT containing "bb"
+
+ That second line is the point.  Ordinary regex engines compile to
+ automata, where intersection and complement are painful (that is why
+ password rules end up as a pile of lookaheads).  Brzozowski's derivatives
+ make them trivial.
+
+ The derivative of a pattern P by a character c is "whatever is left to
+ match after c has been consumed":
+
+     derive 'a' ((a ∣ b)⋆ ⋅ c)   =   ((a ∣ b)⋆ ⋅ c)        (still waiting)
+     derive 'c' ((a ∣ b)⋆ ⋅ c)   =   ε                     (done, matched)
+
+ To match a string, take the derivative once per character, then ask
+ whether what remains accepts the empty string.  The whole matcher is
+ three lines (`nullable?`, `derive`, `matches?`); ∧ and ~ each cost one
+ more clause apiece, in each of the two functions.  No state machine is
+ ever built.  Yet the *sequence of derivatives* is the state machine, and
+ `trace-steps` lets you watch it.
+
+ The notation comes from the compiler knowing nothing about regexes:
+
+     reader-syntax Pattern        infix ∣ ∧ ⋅, postfix ⋆, prefix ~
+     oneormore_  optional_        compile-time transformers, like `twice_`
+
+ `oneormore X` is rewritten to `X ⋅ X⋆` before type checking; the user never
+ writes the duplication.
+
+;;; Code:
+
+reader-syntax Pattern
+  _∣_         alt     1 left
+  _∧_         meet    2 left
+  _⋅_         seq     3 left
+  ~_          comp
+  _⋆          star
+  oneormore_  at-least-once
+  optional_   maybe-once
+
+module Main
+
+
+;;; The object language
+
+data Pattern
+  = Void                       ;; matches nothing at all
+  | Blank                      ;; matches only the empty string
+  | AnyChar                    ;; matches any one character
+  | Lit   Char
+  | Alt   Pattern Pattern      ;; either
+  | Seq   Pattern Pattern      ;; one, then the other
+  | Star  Pattern              ;; zero or more
+  | Meet  Pattern Pattern      ;; both, at once
+  | Comp  Pattern              ;; anything except
+
+
+define nothing       :: Pattern Void
+define blank-pattern :: Pattern Blank
+define any-char      :: Pattern AnyChar
+
+
+;;; Smart constructors: the reader lowers to these, so the trivial
+;;; simplifications happen as patterns are built, and derivatives stay small.
+
+define alt :: Pattern -> Pattern -> Pattern
+  [Void] q -> q
+  p [Void] -> p
+  p q      -> Alt p q
+
+
+define seq :: Pattern -> Pattern -> Pattern
+  [Void] _  -> Void
+  _ [Void]  -> Void
+  [Blank] q -> q
+  p [Blank] -> p
+  p q       -> Seq p q
+
+
+define star :: Pattern -> Pattern
+  [Void]     -> Blank
+  [Blank]    -> Blank
+  [Star p]   -> Star p
+  p          -> Star p
+
+
+define meet :: Pattern -> Pattern -> Pattern
+  [Void] _ -> Void
+  _ [Void] -> Void
+  p q      -> Meet p q
+
+
+define comp :: Pattern -> Pattern
+  [Comp p] -> p
+  p        -> Comp p
+
+
+;; Transformers.  They receive syntax trees and build canonical calls.
+define at-least-once :: Syntax -> Syntax
+  p -> (syntax-list (syntax-symbol "seq") p
+         (syntax-list (syntax-symbol "star") p))
+
+
+define maybe-once :: Syntax -> Syntax
+  p -> (syntax-list (syntax-symbol "alt") p (syntax-symbol "blank-pattern"))
+
+
+;;; The whole matcher
+
+;; Does this pattern accept the empty string?
+define nullable? :: Pattern -> Bool
+  [Void]     -> False
+  [Blank]    -> True
+  [AnyChar]  -> False
+  [Lit _]    -> False
+  [Alt p q]  -> (nullable? p) or (nullable? q)
+  [Seq p q]  -> (nullable? p) and (nullable? q)
+  [Star _]   -> True
+  [Meet p q] -> (nullable? p) and (nullable? q)
+  [Comp p]   -> !(nullable? p)
+
+
+;; What is left to match after consuming CH?
+define derive :: Char -> Pattern -> Pattern
+  _  [Void]                    -> Void
+  _  [Blank]                   -> Void
+  _  [AnyChar]                 -> Blank
+  ch [Lit x] | ch = x          -> Blank
+  _  [Lit _]                   -> Void
+  ch [Alt p q]                 -> alt (derive ch p) (derive ch q)
+  ch [Seq p q] | nullable? p   -> alt (seq (derive ch p) q) (derive ch q)
+  ch [Seq p q]                 -> seq (derive ch p) q
+  ch [Star p]                  -> seq (derive ch p) (Star p)
+  ch [Meet p q]                -> meet (derive ch p) (derive ch q)
+  ch [Comp p]                  -> comp (derive ch p)
+
+
+define matches? :: Pattern -> [Char] -> Bool
+  p []       -> nullable? p
+  p [c|rest] -> matches? (derive c p) rest
+
+
+;;; Building blocks
+
+define word :: [Char] -> Pattern
+  []       -> blank-pattern
+  [c|rest] -> seq (Lit c) (word rest)
+
+
+define one-of :: [Char] -> Pattern
+  []       -> nothing
+  [c|rest] -> alt (Lit c) (one-of rest)
+
+
+define times :: Int -> Pattern -> Pattern
+  0 _ -> blank-pattern
+  n p -> seq p (times (n - 1) p)
+
+
+define anything :: Pattern
+  star any-char
+
+
+define contains :: Pattern -> Pattern
+  p -> seq anything (seq p anything)
+
+
+;;; 1. The classic, and a look inside the machine
+
+define a :: Pattern (Lit 'a')
+define b :: Pattern (Lit 'b')
+define c :: Pattern (Lit 'c')
+
+define loop-then-c :: Pattern
+  (a ∣ b)⋆ ⋅ c
+
+
+;;; 2. Even number of a's, AND no "bb"  (an intersection with a complement)
+
+define either-letter :: Pattern
+  a ∣ b
+
+define even-as :: Pattern
+  (b ⋆ ⋅ a ⋅ b ⋆ ⋅ a)⋆ ⋅ b ⋆
+
+define has-bb :: Pattern
+  either-letter ⋆ ⋅ b ⋅ b ⋅ either-letter ⋆
+
+define puzzle :: Pattern
+  even-as ∧ ~has-bb
+
+
+;;; 3. The transformers
+
+define minus :: Pattern (Lit '-')
+
+define digit :: Pattern
+  one-of "0123456789"
+
+define digits :: Pattern
+  oneormore digit
+
+define sign :: Pattern
+  optional minus
+
+define integer :: Pattern
+  sign ⋅ digits
+
+
+;;; 4. A password policy that would be a lookahead swamp elsewhere
+
+define lower-case :: Pattern
+  one-of "abcdefghijklmnopqrstuvwxyz"
+
+define upper-case :: Pattern
+  one-of "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+define at-least-8 :: Pattern
+  seq (times 8 any-char) anything
+
+define has-digit :: Pattern
+  contains digit
+
+define has-upper :: Pattern
+  contains upper-case
+
+define mentions-password :: Pattern
+  contains (word "password")
+
+define strong :: Pattern
+  at-least-8 ∧ has-digit ∧ has-upper ∧ ~mentions-password
+
+
+;;; Watching the derivatives
+
+define render :: Pattern -> String
+  [Void]     -> "∅"
+  [Blank]    -> "ε"
+  [AnyChar]  -> "."
+  [Lit ch]   -> (String ch)
+  [Alt p q]  -> "(" ++ (render p) ++ " ∣ " ++ (render q) ++ ")"
+  [Seq p q]  -> "(" ++ (render p) ++ " ⋅ " ++ (render q) ++ ")"
+  [Star p]   -> (render p) ++ "⋆"
+  [Meet p q] -> "(" ++ (render p) ++ " ∧ " ++ (render q) ++ ")"
+  [Comp p]   -> "~" ++ (render p)
+
+
+;; The pattern before each character, and finally what is left.
+define trace-steps :: Pattern -> [Char] -> [String]
+  p []       -> list (render p)
+  p [ch|rest] -> prepend (render p) (trace-steps (derive ch p) rest)
+
+
+show trace-steps loop-then-c "abc"
+show trace-steps puzzle "aba"
+show matches? strong "Correct-Horse-9"
+show matches? strong "xpasswordX1"
+
+
+tests
+  assert-eq (matches? loop-then-c "abababc")   True   "a's and b's, then c"
+  assert-eq (matches? loop-then-c "abab")      False  "no c"
+  assert-eq (matches? loop-then-c "c")         True   "zero repeats is fine"
+
+  assert-eq (trace-steps loop-then-c "abc")
+            (list "((a ∣ b)⋆ ⋅ c)" "((a ∣ b)⋆ ⋅ c)" "((a ∣ b)⋆ ⋅ c)" "ε")
+            "two distinct states: looping, then done"
+
+  assert-eq (matches? puzzle "")        True   "zero a's is even"
+  assert-eq (matches? puzzle "abab")    True   "two a's, no bb"
+  assert-eq (matches? puzzle "aab")     True   "two a's, no bb"
+  assert-eq (matches? puzzle "babab")   True   "two a's, no bb"
+  assert-eq (matches? puzzle "abba")    False  "even, but contains bb"
+  assert-eq (matches? puzzle "bab")     False  "one a: odd"
+  assert-eq (matches? puzzle "abc")     False  "c is not in the alphabet"
+
+  assert-eq (matches? digits "2024")    True   "oneormore digit"
+  assert-eq (matches? digits "")        False  "at least once"
+  assert-eq (matches? integer "-42")    True   "optional sign"
+  assert-eq (matches? integer "42")     True   "sign may be absent"
+  assert-eq (matches? integer "-")      False  "a sign alone is not an integer"
+  assert-eq (matches? integer "4-2")    False  "the sign only goes in front"
+
+  assert-eq (matches? strong "Correct-Horse-9")  True   "long, digit, capital, honest"
+  assert-eq (matches? strong "ABCDEFGH1")        True   "minimal but valid"
+  assert-eq (matches? strong "hunter2")          False  "too short, no capital"
+  assert-eq (matches? strong "abcdefgh1")        False  "no capital"
+  assert-eq (matches? strong "xpasswordX1")      False  "mentions the forbidden word"

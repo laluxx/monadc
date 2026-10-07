@@ -1,0 +1,234 @@
+;;; RaylibSnake.mon --- a small, self-contained Snake game
+
+import Data.Set
+include <raylib.h>
+
+;;; Board
+
+define cell-size     :: (Int 24)
+define board-width   :: (Int 32)
+define board-height  :: (Int 22)
+define window-width  :: (Int (cell-size * board-width))
+define window-height :: (Int (cell-size * board-height))
+define capacity      :: (Int 704)
+
+define background  :: (Color 18 20 26 255)
+define grid-line   :: (Color 30 34 43 255)
+define snake-color :: (Color 122 211 163 255)
+define head-color  :: (Color 224 245 188 255)
+define food-color  :: (Color 239 112 104 255)
+define text-color  :: (Color 184 193 207 255)
+
+;;; Mutable game state
+
+define snake-x :: [704 Int]
+define snake-y :: [704 Int]
+define snake-length :: (Int 4)
+define direction-x  :: (Int 1)
+define direction-y  :: (Int 0)
+define food-x :: (Int 20)
+define food-y :: (Int 11)
+define score  :: (Int 0)
+define alive  :: (Bool True)
+define tick   :: (Int 0)
+
+;;; Rules
+
+define snake-occupies? :: Int -> Int -> Int -> Bool
+  i _ _ | >= snake-length -> False
+  i x y | (snake-x[i] = x) and (snake-y[i] = y) -> True
+  i x y -> snake-occupies? (i + 1) x y
+
+
+define outside? :: Int -> Int -> Bool
+  x y | x < 0             -> True
+  x y | x >= board-width  -> True
+  x y | y < 0             -> True
+  x y | y >= board-height -> True
+  _ _                     -> False
+
+
+define shift-body :: Int -io-> ()
+  i | <= 0 -> ()
+  i ->
+    snake-x <- [i--]
+    snake-y <- [i--]
+    shift-body (i - 1)
+
+
+define place-food-at :: Int -> Int -> Int -io-> ()
+  x y attempts | attempts >= 128 ->
+  x y attempts | (snake-occupies? 0 x y) ->
+    place-food-at (GetRandomValue 1 (board-width - 2))
+      (GetRandomValue 1 (board-height - 2)) (attempts + 1)
+  x y _ ->
+    food-x <- x
+    food-y <- y
+
+
+define place-food :: Int -io-> ()
+  attempts | >= 128 ->
+  attempts          ->
+    place-food-at (GetRandomValue 1 (board-width - 2))
+      (GetRandomValue 1 (board-height - 2)) attempts
+
+
+define reset-game :: IO ()
+  snake-length <- 4
+  direction-x  <- 1
+  direction-y  <- 0
+  snake-x[0]   <- 15
+  snake-x[1]   <- 14
+  snake-x[2]   <- 13
+  snake-x[3]   <- 12
+  snake-y[0]   <- 11
+  snake-y[1]   <- 11
+  snake-y[2]   <- 11
+  snake-y[3]   <- 11
+  food-x       <- 22
+  food-y       <- 11
+  score        <- 0
+  alive        <- True
+  tick         <- 0
+
+
+;;; Input
+
+define pressed :: {a} -> Bool
+  keys -> exists? keys (lambda (key) (IsKeyPressed key))
+
+
+define turn-up :: IO ()
+  | direction-y = 1 ->
+  _ ->
+    direction-x     <-  0
+    direction-y     <- -1
+
+
+define turn-down :: IO ()
+  | direction-y = -1 ->
+  _ ->
+    direction-x      <- 0
+    direction-y      <- 1
+
+
+define turn-left :: IO ()
+  | direction-x = 1 ->
+  _ ->
+    direction-x     <- -1
+    direction-y     <-  0
+
+
+define turn-right :: IO ()
+  | direction-x = -1 ->
+  _ ->
+    direction-x <- 1
+    direction-y <- 0
+
+type Key
+  where   :arrows   :wasd  :vim
+  up    <: KEY_UP,   KEY_W, KEY_K
+  down  <: KEY_DOWN, KEY_S, KEY_J
+  left  <: KEY_LEFT, KEY_A, KEY_H
+  right <: KEY_RIGHT,KEY_D, KEY_L
+
+| p = Key.up <: Key = True : True
+
+define read-input :: IO ()
+  | pressed Key.up    -> turn-up
+  | pressed Key.down  -> turn-down
+  | pressed Key.left  -> turn-left
+  | pressed Key.right -> turn-right
+  _                   -> ()
+
+
+;;; Simulation
+
+define eat-food :: IO ()
+  |   (snake-x[0] = food-x)
+  and (snake-y[0] = food-y) ->
+    snake-length            ++
+    score                   ++
+    place-food 0
+  _                         -> ()
+
+
+define move-snake-at :: Int -> Int -io-> ()
+  x y |  outside?
+      or snake-occupies? 0 ->
+                     alive <- False
+  x y ->
+    shift-body (snake-length - 1)
+                snake-x[0] <- x
+                snake-y[0] <- y
+    eat-food
+
+
+define move-snake :: IO ()
+  move-snake-at
+    (snake-x[0] + direction-x)
+    (snake-y[0] + direction-y)
+
+
+define restart-game :: IO ()
+  | pressed {KEY_R, KEY_SPACE} -> reset-game
+  _                            -> ()
+
+
+define advance-game :: IO ()
+  | tick >= 5 -> tick <- 0
+      move-snake
+  _ -> tick++
+
+
+define update-game :: IO ()
+  | !alive -> restart-game
+  _        -> advance-game
+
+
+;;; Rendering
+
+define draw-status :: IO ()
+  | !alive -> DrawText "GAME OVER  ·  R / SPACE TO RESTART"
+                220 250 24 head-color
+  _ -> ()
+
+
+define draw-grid :: Int -io-> ()
+  i | >= board-width ->
+  i -> DrawLine (i * cell-size) 0 (i * cell-size) window-height grid-line
+       draw-grid (i + 1)
+
+
+define draw-segments :: Int -io-> ()
+  i | >= snake-length ->
+  i ->
+       def color (if (= i 0) head-color snake-color)
+       DrawRectangle (snake-x[i] * cell-size + 1)
+         (snake-y[i] * cell-size + 1) (cell-size - 2) (cell-size - 2) color
+       draw-segments (i + 1)
+
+
+define draw-game :: IO ()
+  draw-grid 0
+  (DrawRectangle (food-x * cell-size + 4) (food-y * cell-size + 4) (cell-size - 8) (cell-size - 8) food-color)
+  draw-segments 0
+  DrawText ("SCORE  " ++ (show score)) 16 12 20 text-color
+  draw-status
+
+
+;;; Run
+
+reset-game
+InitWindow window-width window-height "Snake / Monad"
+SetTargetFPS 60
+
+until (WindowShouldClose)
+  read-input
+  update-game
+  BeginDrawing
+    ClearBackground background
+    draw-game
+  EndDrawing
+
+CloseWindow()

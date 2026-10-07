@@ -73,3 +73,40 @@ expect: False
 description: Strict less-than of an Int expression against itself must be false.
 law: (fuzz-lt? {a} {a})
 ```
+
+## Type-directed synthesis fuzzing
+
+`./make fuzz-synthesis` complements the property corpus with generated programs
+that are well typed by construction.  It rotates through four deterministic
+profiles:
+
+- `judgment`: synthesizes explicit `Γ ⊢ e : A` proofs from a typed expression grammar;
+- `conversion`: synthesizes beta-equivalent terms and asks the ITT/NbE checker for `Γ ⊢ l ≡ r : A`;
+- `refinement`: generates inhabited refinement types and exercises the dependent-to-HM bridge through code generation;
+- `qtt`: generates only the independently checked QTT common fragment (`with`, `begin`, variables, literals, and direct integer lambdas), requires `verdict: VERIFIED`, then executes the program and compares stdout with the construction-time value oracle.
+
+The synthesis runner is also a first-class terminal interface.  By default every
+case prints its profile and deterministic seed, then a bordered `generated.mon`
+block containing the exact generated Monad source in bright white, followed by
+compact `check`, `compile`, `run`, oracle, and QTT-verification timings.  The
+final results panel aggregates pass rates by semantic profile and campaign
+throughput.  It inherits `./make` color, width, and Unicode/ASCII policy, so
+`./make --no-color` and `./make --glyphs ascii` remain clean for logs and CI.
+
+Examples:
+
+```sh
+./make fuzz-synthesis
+./make fuzz-synthesis --seed 41 --cases 100 --depth 6
+./make fuzz-synthesis --profiles qtt,conversion --fail-fast -v
+./make fuzz-synthesis --source failures   # full source only for counterexamples
+./make fuzz-synthesis --no-source         # compact campaign view
+```
+
+Failures are deterministic and are written under
+`build/test/synthesis-fuzz/last/` with source, expected output, metadata, and
+phase logs.  `--depth` is a synthesis-fuel bound: branching constructors split
+remaining fuel, so generated tree size grows linearly rather than exponentially.
+Shrinking regenerates smaller candidates through the same typed constructor and
+keeps only reductions that fail in the same compiler phase, so a reduced
+reproducer never becomes invalid syntax merely to get smaller.

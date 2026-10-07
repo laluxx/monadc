@@ -8,6 +8,7 @@
  * they do not inspect arities, mutate token streams, or perform expansion.
  */
 int  wisp_syntax_operator_precedence(const char *name);
+const char *wisp_syntax_canonical_operator(const char *name);
 bool wisp_syntax_token_can_call_group(const char *text);
 bool wisp_syntax_group_contains_quote(const char *text);
 bool wisp_syntax_is_infix_operator(const char *text);

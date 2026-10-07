@@ -35,6 +35,8 @@ class BytecodeModuleTests(unittest.TestCase):
                     "-Wextra",
                     "-iquote",
                     str(ROOT),
+                    "-iquote",
+                    str(ROOT / "src"),
                     str(ROOT / "src" / "bytecode.c"),
                     str(harness),
                     "-o",

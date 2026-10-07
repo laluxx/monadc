@@ -6,6 +6,7 @@
 :TEST-MENU-PATH embedding/branches/surface/atom.embedding.32.surface.one-owner-host
 
 #+begin_src c
+/*
 Embedding Monad: the smallest complete host
 ============================================
 

@@ -17,7 +17,7 @@
  evaluates the body and memoizes the result; later forces observe the shared
  result rather than re-running the body.
 
-;;; Call-by-Need Semantics
+;;; =Call-by-Need Semantics=
 
  Lazy differs from call-by-name precisely by sharing. Operationally, a thunk
  has states analogous to
@@ -39,7 +39,7 @@
  but this equation must not be used to justify transformations that duplicate
  E, evaluate E earlier than demanded, or destroy sharing.
 
-;;; Relation to Guarded Recursion
+;;; =Relation to Guarded Recursion=
 
  Lazy is operational suspension. It is intentionally *not* identified with
  Nakano's proof-theoretic later modality ▷ because ordinary =force= eliminates
@@ -52,7 +52,7 @@
  same type former unless the language also controls elimination by clocks or an
  equivalent discipline.
 
-;;; Effects and Quantitative Ownership
+;;; =Effects and Quantitative Ownership=
 
  The body of delay may be total or may carry only pure divergence. It may not
  perform externally observable effects such as IO, mutation, exceptions, or
@@ -66,7 +66,7 @@
  compiler may memoize unrestricted thunks, but it may not turn memoization into
  implicit duplication of linear resources.
 
-;;; Compiler Contract
+;;; =Compiler Contract=
 
  The compiler provides exactly:
 
@@ -87,7 +87,7 @@
 
  Everything else below is ordinary Core semantics.
 
-;;; Research Basis
+;;; =Research Basis=
 
  John Launchbury, "A Natural Semantics for Lazy Evaluation", POPL 1993.
    https://doi.org/10.1145/158511.158618

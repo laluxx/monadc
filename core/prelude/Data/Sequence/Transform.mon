@@ -209,9 +209,9 @@ instance FiniteSequence s =>
   FiniteSequence (View StarvingTransform s (Strategy s) b)
 
 
-;; Multi-source profiles state only propositions justified by all sources they
-;; may need to observe. These instances are intentionally conservative: absence
-;; of a certificate is preferable to a certificate with an insufficient premise.
+| Multi-source profiles state only propositions justified by all sources they
+| may need to observe. These instances are intentionally conservative: absence
+| of a certificate is preferable to a certificate with an insufficient premise.
 
 instance (ProductiveSequence l, ProductiveSequence r) =>
   ProductiveSequence (View AppendTransform (l, r) (Strategy l) b)
@@ -230,10 +230,10 @@ instance (ProductiveSequence l, ProductiveSequence r) =>
   ProductiveSequence (View ZipTransform (l, r) (Strategy l) c)
 
 
-;; Zip is left-to-right. A finite left source bounds the number of right
-;; observations, while productivity of the right source makes those demands
-;; terminate. The symmetric theorem can be added once overlapping evidence
-;; resolution has an explicit coherence rule.
+| Zip is left-to-right. A finite left source bounds the number of right
+| observations, while productivity of the right source makes those demands
+| terminate. The symmetric theorem can be added once overlapping evidence
+| resolution has an explicit coherence rule.
 instance (FiniteSequence l, ProductiveSequence r) =>
   FiniteSequence (View ZipTransform (l, r) (Strategy l) c)
 
@@ -242,10 +242,10 @@ instance (InfiniteSequence l, InfiniteSequence r) =>
   InfiniteSequence (View ZipTransform (l, r) (Strategy l) c)
 
 
-;; Flat-map may starve on infinitely many empty inner sequences. A finite outer
-;; source plus productive inners is enough for productivity; finiteness needs
-;; both levels finite. Infinitude is certified only by the strong case where an
-;; infinite outer yields an infinite inner type at its first visible element.
+| Flat-map may starve on infinitely many empty inner sequences. A finite outer
+| source plus productive inners is enough for productivity; finiteness needs
+| both levels finite. Infinitude is certified only by the strong case where an
+| infinite outer yields an infinite inner type at its first visible element.
 instance (FiniteSequence outer, ProductiveSequence inner) =>
   ProductiveSequence (View FlatMapTransform (outer, inner) (Strategy outer) b)
 
@@ -261,7 +261,7 @@ instance (InfiniteSequence outer, InfiniteSequence inner) =>
 ;;; Transformations
 
 
-;; One-to-one and finite-rate preserving transforms share one evidence profile.
+| One-to-one and finite-rate preserving transforms share one evidence profile.
 define sequence-map :: Sequence s =>
   (Element s -> b) -> s -> View PreservingTransform s (Strategy s) b
   f values -> ViewValue (map f (lower values))
@@ -304,7 +304,7 @@ define sequence-intersperse :: Sequence s =>
     ViewValue (intersperse-producer separator (lower values))
 
 
-;; Bounded and potentially starving transforms have distinct proof profiles.
+| Bounded and potentially starving transforms have distinct proof profiles.
 define sequence-take :: Sequence s =>
   Int -> s -> View BoundedTransform s (Strategy s) (Element s)
   amount values -> ViewValue (take-producer amount (lower values))
@@ -331,9 +331,9 @@ define sequence-drop-while :: Sequence s =>
     ViewValue (drop-while-producer predicate (lower values))
 
 
-;; Strategy-locked lowered composition. These signatures state the common
-;; Evaluation parameter directly even before the language has a type-equality
-;; constraint syntax for associated Strategy families.
+| Strategy-locked lowered composition. These signatures state the common
+| Evaluation parameter directly even before the language has a type-equality
+| constraint syntax for associated Strategy families.
 define sequence-append-lowered :: Sequence l =>
   l -> Producer (Strategy l) (Element l) -> Producer (Strategy l) (Element l)
   left right -> append-producer (lower left) right
@@ -356,7 +356,7 @@ define sequence-flat-map-lowered :: Sequence outer =>
   expand values -> flat-map-producer expand (lower values)
 
 
-;; Binary and nested convenience transforms use the same strategy-locked path.
+| Binary and nested convenience transforms use the same strategy-locked path.
 define sequence-append ::
   (Sequence l, Sequence r) =>
   l -> r -> View AppendTransform (l, r) (Strategy l) (Element l)

@@ -23,6 +23,11 @@ int main(void) {
         "define classify :: Int -> Int\n"
         "  value -> if value > 0 then value * 2 else 0\n",
         &result, &error) == MONAD_OK);
+    if (!monad_source_result_is_valid(result))
+        for (size_t i = 0; i < monad_source_result_diagnostic_count(result); i++)
+            fprintf(stderr, "%s: %s\n",
+                    monad_source_result_diagnostic_code(result, i),
+                    monad_source_result_diagnostic_message(result, i));
     assert(monad_source_result_is_valid(result));
     assert(monad_source_result_is_published(result));
     assert(monad_find_i64_function(monad, "classify", &classify, &error) == MONAD_OK);

@@ -18,11 +18,11 @@ class QttForeignCallTests(unittest.TestCase):
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
                  "-iquote", str(ROOT / "src"), str(FIXTURE / "host.c"),
-                 str(ROOT / "qtt/type_identity.c"),
-                 str(ROOT / "qtt/foreign_type.c"),
-                 str(ROOT / "qtt/core.c"), str(ROOT / "qtt/quantity.c"),
-                 str(ROOT / "qtt/resource.c"), str(ROOT / "qtt/place.c"),
-                 str(ROOT / "qtt/call.c"), "-o", str(executable)],
+                 str(ROOT / "src/qtt/type_identity.c"),
+                 str(ROOT / "src/qtt/foreign_type.c"),
+                 str(ROOT / "src/qtt/core.c"), str(ROOT / "src/qtt/quantity.c"),
+                 str(ROOT / "src/qtt/resource.c"), str(ROOT / "src/qtt/place.c"),
+                 str(ROOT / "src/qtt/call.c"), "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False)
             self.assertEqual(result.returncode, 0, result.stdout)

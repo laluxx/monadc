@@ -1,5 +1,4 @@
 :TEST-ID tests.codegen.rt-hm-polymorphic-const
-:TEST-TIER regression
 :TEST-STATUS passing-baseline-2026-06-15
 :TEST-CODEGEN-ATOM atom.codegen.40.collections.lists.rt.hm.polymorphic.const
 :TEST-QUALITY branch-regression

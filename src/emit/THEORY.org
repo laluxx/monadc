@@ -1,0 +1,176 @@
+#+TITLE: The Emit Layer — Theoretical Model
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+OPTIONS: toc:2 num:t
+#+FILETAGS: :monadc:emit:theory:ir:ssa:regalloc:encoding:
+#+PROPERTY: CONTEXT_ID_PREFIX monadc.emit.theory
+
+This document states the theory behind =src/emit=: what the pipeline is,
+which invariants each stage must preserve, and where the ideas come
+from. The layer is ported from the Nytrix backend (MIT) and generalized;
+the point of this document is that the code is not a bag of tricks — it
+is a chain of structure-preserving translations, each with a checker.
+
+* The pipeline as a chain of translations
+
+#+BEGIN_EXAMPLE
+  IR (semantic values, effect-annotated)
+    |  mach_lower_nir          (machine.c)          lower + ABI selection
+    v
+  MIR (machine form: vregs, frame slots, physical regs)
+    |  mach_regalloc_build     (regalloc.c)         split linear scan
+    |  isle_apply_mach         (isle.c)             selection folds
+    v
+  MIR (colored: every vreg has a home: preg or stack slot)
+    |  x64_mach_build_bundle   (x64_encode.c)       encoding + fixups
+    v
+  Bytes + Relocations + Symbol defs
+    |  native_emit_elf64_*     (object_format.c)    container synthesis
+    v
+  ELF64 relocatable object --(system linker)--> executable
+#+END_EXAMPLE
+
+Every arrow is a *total function with a checker*: the IR verifier
+(=verify.c=) rejects malformed IR before lowering; =mach_verify=
+rejects malformed machine form; the ELF output is differentially
+audited against binutils (=readelf=) in the contracts. The end-to-end
+contract compiles =CONST 40; CONST 2; ADD; RET= from IR to a linked,
+executed binary printing 42.
+
+* The IR value model: SSA-ish with an effect system
+
+- Each instruction defines at most one value (=dst=); the verifier
+  enforces single definition ("destination value is already defined").
+  Uses read fixed positional operands (=a..f=, plus =extra_args= for
+  variadic calls; =ir_call_args= is the shared decoding boundary so no
+  backend can mis-read operand positions).
+- Unlike pure SSA there are no phi *instructions*: control flow is
+  expressed with labels/branches over a linear instruction sequence, and
+  block structure is recovered by =ir_cfg_build= (ssa.c). This is the
+  "sea of values with basic blocks" model (Cliff Click's sea-of-nodes
+  simplified to a linear form): cheap to emit, cheap to lower.
+- Every opcode carries a static *effect mask* (read/write local, call,
+  control, read/write memory, may-trap). This is a type-and-effect
+  discipline in the sense of Gifford & Lucassen: passes may only reorder
+  instructions whose effects commute, and the verifier rejects programs
+  whose declared effects disagree with the opcode (the first thing the
+  end-to-end fixture had to get right). Optimizations use the mask to
+  justify motion (=opt_licm=, =opt_dse=, =opt_redundant_load_elim=).
+
+* CFG theory
+
+- =ssa.c= builds the dominator tree (reverse postorder, Lengauer-Tarjan
+  style idoms), dominance frontiers, natural loops, and =ir_mem2reg=
+  performs SSA *promotion*: allocas become values, joins receive phi
+  nodes (Cytron et al. 1991), and =ir_prune_phis= trims dead ones.
+- Phi elimination (=opt_phi_elim.c=) lowers phis to *parallel copies on
+  CFG edges*. Parallel-copy semantics (simultaneous moves, no
+  cross-clobbering) is preserved by the edge-copy sequence, and the
+  register allocator's loop-edge coalescing ("carried" segments) can
+  remove the copies entirely — the encoder then skips the redundant
+  home store / edge copy / header reload triple.
+- Translation validation (=tv.c=) checks that a pass preserved
+  semantics by differential interpretation of before/after functions on
+  straight-line fragments, with an optional S3/Z3 bit-vector backend for
+  full equivalence. This is the Pnueli–Necula–Proust translation
+  validation discipline, applied per-pass instead of trusting each pass
+  to be correct.
+
+* Register allocation theory
+
+- =regalloc.c= implements *split linear scan* (Poletto & Sarkar 1999,
+  extended in the Traub/Holloway/Smith lineage): live intervals per
+  vreg, split boundaries at joins, eviction with second chances, and
+  *loop-edge coalescing* (a value live across a backedge keeps its
+  color — the "carried" segment).
+- Homes are *canonical at joins*: a value whose lifetime crosses a join
+  gets a stack home; single-predecessor forward edges may keep a
+  register. This trades a little code size for deterministic,
+  allocation-order-independent correctness at merge points.
+- The layer also retains graph-coloring machinery (Chaitin 1982
+  lineage) for the non-linear-scan path; =mach_regalloc_summarize=
+  reports the longest colored segment per vreg, which is what the
+  encoder's rematerialization maps consume.
+- Spill model: vregs whose color is spilled get frame slots
+  (=frame_slots=); the encoder folds loads into operands where the
+  x86-64 memory grammar allows (ModRM disp32), else emits explicit
+  reloads. Rematerialization of constants beats spilling them.
+
+* Instruction selection and rewriting
+
+- =isle.c= is a declarative *selection rule table* (the ISLE idea from
+  Cranelift, clean-room): rules map IR op patterns to machine op +
+  immediates with a cost, applied by one shared engine both before
+  lowering (IR peephole) and after (machine folds). Strength identities
+  (x*2 = x<<1, x/2^k = magic-shift, etc.) are stated as equations, not
+  scattered ifs — QBE/Cranelift-style.
+- =opt_egraph.c= carries the e-graph idea (Tate et al., "egg"): equality
+  saturation over IR patterns for the rewrite-heavy passes, with the
+  same identities the ISLE table uses.
+- Magic-number signed division (=x64_ir_emit_sdiv_magic= /
+  =mach_sdiv_magic=) implements the Granlund–Montgomery/LaTour–Waldron
+  algorithm: division by a constant becomes a multiply-high + shift
+  sequence, with the magic computed at compile time.
+
+* Encoding algebra (x86-64 as a term language)
+
+- The encoder (x64_encode.c) treats the ISA as constructors:
+  =mach_rex(w,r,x,b)= builds the REX prefix; ModRM/SIB resolution
+  (=mach_mem_modrm=) turns {base, index, scale, disp} into the canonical
+  byte triple; opcode tables select 0x81/0x83 immediate forms,
+  0x03/0x2b direction forms, 0x69/0x0f-0xaf multiply forms.
+- *Fixups as deferred equations*: every label reference records a patch
+  site (offset, kind); after layout, the patcher solves
+  =target - (site + insn_len)= for PC-relative or =target= for absolute.
+  Relocations the system linker must finish (PLT32 for cross-object
+  calls, PC32, ABS64) are emitted into the object with addends —
+  relocation algebra, where the addend composes with the section offset.
+- The "no target-specific fold merely because the values fit" rule in
+  x86_64.c is a semantic-preservation theorem stated operationally:
+  width, ABI location, clobbers, and fault behavior must survive any
+  fold.
+
+* The object model
+
+- ELF64/COFF/Mach-O writers (object_format.c) are total functions from
+  (bytes, symbol defs, relocations) to a valid container. Section
+  layout, symbol table, and relocation entries are synthesized; the
+  string table comes from =strtab.c= (open-addressing interning —
+  identity by content).
+- Differential testing is part of the theory: the contract compares the
+  emitted object's section count against binutils =readelf= and executes
+  linked output. Trust, but cross-examine against an oracle.
+
+* The JIT path and the W^X security property
+
+- =jit_wx.c= allocates RW memory, promotes to RX only after emission
+  (=native_jit_seal=, with cache maintenance on ARM), and keeps literal
+  pools in a separate RW mapping. This preserves W^X (writeable-xor-
+  executable) so a code-injection write cannot both target and execute
+  the image (van der Veen et al. survey the threat; W^X is the standard
+  mitigation).
+
+* Literature map
+
+| Component                  | Idea source                                             |
+|----------------------------+---------------------------------------------------------|
+| SSA construction (mem2reg) | Cytron et al., "Efficiently computing SSA", TOPLAS 1991 |
+| Linear scan + splitting    | Poletto & Sarkar 1999; Traub, Holloway & Smith 1998     |
+| Graph coloring             | Chaitin 1982                                            |
+| Selection DSL              | Cranelift ISLE; QBE strength identities                 |
+| E-graphs                   | Tate, Stepp, Tate & Lerner (egg)                        |
+| Magic division             | Granlund & Montgomery 1994; LaTour & Waldron            |
+| Translation validation     | Pnueli et al. 1998; Necula 2000; Proust et al. (LLVM)   |
+| Effect masks               | Gifford & Lucassen type-and-effect systems              |
+| W^X                         | van der Veen et al. memory-corruption survey            |
+| Sea-of-nodes (linear form) | Click 1995, simplified                                  |
+
+* Honesty section
+
+- The verifier catches structural violations (single definition, effect
+  agreement, dominance of uses, phi edges), not full semantic
+  equivalence; translation validation covers straight-line fragments
+  only, and Z3 support is optional. The end-to-end run + differential
+  ELF audit are the behavioral backstop.
+- The linear-scan allocator is correctness-first, not allocation-quality
+  optimal; homes-at-joins is the trade that makes it predictable.

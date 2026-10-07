@@ -4,6 +4,11 @@ import unittest
 from pathlib import Path
 import re
 import os
+import importlib.machinery
+import importlib.util
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -19,56 +24,109 @@ COMPILER_IMPORT_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branc
 INSTALLED_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/installed-sdk/atom.embedding.13.installed-sdk.c-cpp-static-shared"
 SOURCE_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/source-unit/atom.embedding.15.source-unit.owned-versioned-buffer"
 DIAGNOSTIC_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/diagnostics/atom.embedding.16.diagnostics.immutable-input-check"
+HOST_IMPORT_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/compiler-import/atom.embedding.46.compiler-import.runtime-scalar"
+ALLOC_FAILURE_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/allocation-failure/atom.embedding.47.allocation-failure.native-reload"
 
 
 class EmbeddingApiTests(unittest.TestCase):
+    def test_source_reload_rolls_back_each_wrapped_allocation_failure(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-source-allocation-failure-") as directory:
+            directory = Path(directory)
+            prefix = directory / "sdk"
+            installed = subprocess.run(
+                ["./make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(installed.returncode, 0, installed.stdout)
+            executable = directory / "host"
+            llvm_flags = subprocess.check_output(
+                ["llvm-config", "--ldflags", "--libs", "core", "orcjit",
+                 "native", "passes", "--system-libs"], text=True).split()
+            built = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(prefix / "include"), str(ALLOC_FAILURE_FIXTURE / "host.c"),
+                 str(prefix / "lib/libmonad-compiler.a"),
+                 str(prefix / "lib/libmonad-embed.a"), "-pthread", "-lm", "-lgmp",
+                 "-lclang", *llvm_flags, "-Wl,--wrap=malloc", "-Wl,--wrap=calloc",
+                 "-Wl,--wrap=realloc", "-Wl,--wrap=free", "-o", str(executable)],
+                cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(built.returncode, 0, built.stdout)
+            ran = subprocess.run([str(executable)], cwd=ROOT, text=True,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=180)
+            self.assertEqual(ran.returncode, 0, ran.stdout)
+            self.assertRegex(
+                ran.stdout,
+                r"source analysis allocation failures checked: 1829 of 1829",
+            )
+
+    def test_source_calls_registered_scalar_host_function(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-source-host-import-") as directory:
+            directory = Path(directory)
+            prefix = directory / "sdk"
+            installed = subprocess.run(
+                ["./make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(installed.returncode, 0, installed.stdout)
+            executable = directory / "host"
+            llvm_flags = subprocess.check_output(
+                ["llvm-config", "--ldflags", "--libs", "core", "orcjit",
+                 "native", "passes", "--system-libs"], text=True).split()
+            built = subprocess.run(
+                ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(prefix / "include"), str(HOST_IMPORT_FIXTURE / "host.c"),
+                 str(prefix / "lib/libmonad-compiler.a"),
+                 str(prefix / "lib/libmonad-embed.a"), "-pthread", "-lm", "-lgmp", "-lclang",
+                 *llvm_flags, "-o", str(executable)], cwd=ROOT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(built.returncode, 0, built.stdout)
+            ran = subprocess.run([str(executable)], cwd=ROOT, text=True,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT)
+            self.assertEqual(ran.returncode, 0, ran.stdout)
+            self.assertEqual(ran.stdout,
+                             (HOST_IMPORT_FIXTURE / "stdout").read_text())
+
     def test_embedding_inference_shim_covers_dependent_family_query(self):
         """The embedding compiler must not inherit unresolved CLI checker calls."""
-        support = (ROOT / "embed/infer_support.c").read_text()
+        support = (ROOT / "src/embed/infer_support.c").read_text()
         self.assertIn("dep_is_indexed_family", support)
 
     def test_embedding_gate_covers_every_embedding_proof_layer(self):
-        makefile = (ROOT / "Makefile").read_text()
-        match = re.search(r"^test-embedding:.*?(?=^\S|\Z)", makefile,
-                          re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(match, makefile)
-        recipe = match.group(0)
-        for module in (
-            "tests.test_embedding",
-            "tests.test_qtt_foreign_call",
-            "tests.test_qtt_foreign_lowering",
-            "tests.test_qtt_foreign_llvm",
-            "tests.test_embedding_foreign_execution",
-            "tests.test_embedding_source_unit",
-            "tests.test_embedding_diagnostics",
-            "tests.test_embedding_parser_context",
-            "tests.test_embedding_parser_unwind",
-            "tests.test_embedding_frontend_capsule",
-            "tests.test_embedding_ast_transaction",
-            "tests.test_embedding_frontend_transaction",
-            "tests.test_embedding_public_parse_diagnostics",
-            "tests.test_embedding_frontend_parallel",
-            "tests.test_embedding_frontend_session_state",
-            "tests.test_embedding_frontend_registry_state",
-            "tests.test_embedding_frontend_type_state",
-            "tests.test_embedding_compilation_unit",
-            "tests.test_embedding_type_diagnostics",
-            "tests.test_embedding_inference_transaction",
-            "tests.test_embedding_environment_snapshot",
-            "tests.test_embedding_environment_queries",
-            "tests.test_embedding_surface_source",
-            "tests.test_embedding_source_hooks",
-            "tests.test_embedding_native_string",
-            "tests.test_embedding_atomic_redefinition",
-            "tests.test_embedding_read_generation",
-            "tests.test_embedding_orc_reclamation",
-            "tests.test_embedding_releasable_function",
-            "tests.test_embedding_qtt_report",
-            "tests.test_embedding_qtt_quantities",
-            "tests.test_embedding_resource_certificate",
-            "tests.test_embedding_how_to",
-        ):
-            self.assertIn(module, recipe)
+        loader = importlib.machinery.SourceFileLoader(
+            "monadc_make_embedding_contract", str(ROOT / "make"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        frontend = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = frontend
+        loader.exec_module(frontend)
+        binary = ROOT / "monadc"
+        with patch.object(frontend, "build_project", return_value=binary), \
+             patch.object(frontend, "_stage_library_artifacts", create=True,
+                          return_value=[]) as stage, \
+             patch.object(frontend, "run_python_module", return_value=0) as run:
+            self.assertEqual(frontend.command_embedding_tests(
+                [], SimpleNamespace(jobs=1)), 0)
+            stage.assert_called_once_with(
+                frontend.BUILD_ROOT / "lib",
+                frontend.STAGED_LIBRARY_ARTIFACTS)
+
+        covered = set()
+        for invocation in run.call_args_list:
+            module, arguments = invocation.args
+            self.assertEqual(module, "unittest")
+            self.assertEqual(invocation.kwargs["env"]["MONAD_BINARY"], str(binary))
+            if arguments[0] == "discover":
+                directory = ROOT / arguments[arguments.index("-s") + 1]
+                pattern = arguments[arguments.index("-p") + 1]
+                covered.update(path.stem for path in directory.glob(pattern))
+            else:
+                covered.update(argument.rsplit(".", 1)[-1]
+                               for argument in arguments if not argument.startswith("-"))
+        expected = {path.stem for path in
+                    (ROOT / "src/testing/contracts").glob("test_embedding*.py")}
+        expected.update({"test_qtt_foreign_call", "test_qtt_foreign_lowering",
+                         "test_qtt_foreign_llvm"})
+        self.assertTrue(expected <= covered,
+                        f"embedding gate omitted proof layers: {sorted(expected - covered)}")
 
     def test_embedding_c_fixtures_have_living_metadata(self):
         fixtures = list((ROOT / "src/testing/contracts/fixtures/embedding").rglob("host.c"))
@@ -91,14 +149,17 @@ class EmbeddingApiTests(unittest.TestCase):
             ids.add(test_id)
 
     def test_embedding_is_a_self_documenting_subsystem(self):
-        self.assertTrue((ROOT / "embed/README.org").is_file())
-        self.assertTrue((ROOT / "embed/embed.c").is_file())
-        self.assertTrue((ROOT / "embed/include/monad/embed.h").is_file())
+        self.assertTrue((ROOT / "src/embed/README.org").is_file())
+        # The runtime is decomposed into five subsystem translation units.
+        for name in ("runtime.c", "foreign.c", "registry.c", "value.c",
+                     "object_space.c"):
+            self.assertTrue((ROOT / "src/embed" / name).is_file())
+        self.assertTrue((ROOT / "src/embed/include/monad/embed.h").is_file())
 
     def test_make_install_includes_embedding_sdk(self):
         with tempfile.TemporaryDirectory(prefix="monadc-embed-install-") as directory:
             result = subprocess.run(
-                ["make", "install", f"PREFIX={directory}"], cwd=ROOT,
+                ["./make", "install", f"PREFIX={directory}"], cwd=ROOT,
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 check=False)
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -192,7 +253,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             compile_result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"), str(FIXTURE / "host.c"),
+                 "-I", str(ROOT / "src/embed/include"), str(FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False)
@@ -212,8 +273,11 @@ class EmbeddingApiTests(unittest.TestCase):
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror", "-g",
                  "-fno-omit-frame-pointer", "-fsanitize=address,undefined",
-                 "-I", str(ROOT / "embed/include"), str(FIXTURE / "host.c"),
-                 str(ROOT / "embed/embed.c"), "-pthread", "-o", str(executable)],
+                 "-I", str(ROOT / "src/embed/include"), str(FIXTURE / "host.c"),
+                 *[str(ROOT / "src/embed" / name) for name in
+                   ("runtime.c", "foreign.c", "registry.c", "value.c",
+                    "object_space.c")],
+                 "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False)
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -230,7 +294,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"), str(NATIVE_FIXTURE / "host.c"),
+                 "-I", str(ROOT / "src/embed/include"), str(NATIVE_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False)
@@ -241,7 +305,7 @@ class EmbeddingApiTests(unittest.TestCase):
             self.assertEqual(result.stdout, (NATIVE_FIXTURE / "stdout").read_text())
 
     def test_native_abi_uses_structural_signatures(self):
-        header = (ROOT / "embed/include/monad/embed.h").read_text()
+        header = (ROOT / "src/embed/include/monad/embed.h").read_text()
         self.assertIn("monad_abi_signature_equal", header)
         self.assertNotIn("expected_signature_fingerprint", header)
 
@@ -250,7 +314,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"),
+                 "-I", str(ROOT / "src/embed/include"),
                  str(BIDIRECTIONAL_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
@@ -267,7 +331,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"), str(LIVE_FIXTURE / "host.c"),
+                 "-I", str(ROOT / "src/embed/include"), str(LIVE_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, check=False)
@@ -282,7 +346,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"),
+                 "-I", str(ROOT / "src/embed/include"),
                  str(SNAPSHOT_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
@@ -298,7 +362,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"),
+                 "-I", str(ROOT / "src/embed/include"),
                  str(FOREIGN_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
@@ -314,7 +378,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"),
+                 "-I", str(ROOT / "src/embed/include"),
                  str(EXECUTOR_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
@@ -330,7 +394,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"),
+                 "-I", str(ROOT / "src/embed/include"),
                  str(TYPE_REFLECTION_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],
                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
@@ -347,7 +411,7 @@ class EmbeddingApiTests(unittest.TestCase):
             executable = Path(directory) / "host"
             result = subprocess.run(
                 ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
-                 "-I", str(ROOT / "embed/include"),
+                 "-I", str(ROOT / "src/embed/include"),
                  str(COMPILER_IMPORT_FIXTURE / "host.c"),
                  str(ROOT / "libmonad-compiler.a"),
                  str(ROOT / "libmonad-embed.a"), "-pthread", "-o", str(executable)],

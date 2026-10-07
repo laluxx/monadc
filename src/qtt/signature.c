@@ -331,6 +331,18 @@ QttFunctionSignature *qtt_signature_derive(
         signature->effect_solver, signature->latent_effects);
     signature->parameter_count = lambda->lambda.param_count;
     signature->result_type = lambda->lambda.body->type;
+    if (!signature->result_type && lambda->type) {
+        /* A body the legacy inference left unannotated (a bare literal, for
+         * example) still has the function's own checked HM arrow as
+         * authority for its result.  Fill the body's Core type from that
+         * annotation so downstream judgments check against real data. */
+        const Type *walk = lambda->type;
+        while (walk && walk->kind == TYPE_ARROW)
+            walk = walk->arrow_ret;
+        signature->result_type = walk;
+        if (signature->result_type)
+            lambda->lambda.body->type = signature->result_type;
+    }
     signature->result.type = signature->result_type;
     signature->result.representation =
         qtt_resource_classify_type(signature->result_type);
@@ -365,8 +377,19 @@ QttFunctionSignature *qtt_signature_derive(
     }
     for (size_t i = 0; i < signature->parameter_count; i++) {
         QttCoreVar var = lambda->lambda.params[i];
-        QttQuantity runtime = qtt_demand_runtime(
-            signature->demand, lambda->lambda.body, var);
+        QttDemandError runtime_error = QTT_DEMAND_OK;
+        QttDemandDerivation *runtime_proof = qtt_demand_prove(
+            signature->demand, lambda->lambda.body, var, &runtime_error);
+        if (!runtime_proof) {
+            qtt_signature_free(signature);
+            if (error)
+                *error = runtime_error == QTT_DEMAND_OUT_OF_MEMORY
+                    ? QTT_SIGNATURE_OUT_OF_MEMORY
+                    : QTT_SIGNATURE_NOT_A_FUNCTION;
+            return NULL;
+        }
+        QttQuantity runtime = runtime_proof->runtime;
+        qtt_demand_derivation_free(runtime_proof);
         size_t count = runtime.is_omega
             ? SIZE_MAX : (size_t)runtime.finite;
         QttParameterContract *parameter = &signature->parameters[i];
@@ -404,6 +427,11 @@ QttSignatureValidation qtt_signature_validate_in_effect_env(
         QttEffectArena *arena = qtt_effect_arena_new();
         QttEffectSolver *solver = arena
             ? qtt_effect_solver_new(arena) : NULL;
+        if (!arena || !solver) {
+            qtt_effect_solver_free(solver);
+            qtt_effect_arena_free(arena);
+            return QTT_SIGNATURE_VALIDATION_OUT_OF_MEMORY;
+        }
         bool complete = true;
         QttEffectRow *derived = solver
             ? derive_latent_effects(
@@ -426,11 +454,15 @@ QttSignatureValidation qtt_signature_validate_in_effect_env(
             qtt_effect_row_fingerprint(
                 signature->effect_solver, signature->latent_effects) ==
                 signature->effect_fingerprint;
+        bool out_of_memory = !derived || !expected_text || !actual_text;
         free(expected_text);
         free(actual_text);
         qtt_effect_solver_free(solver);
         qtt_effect_arena_free(arena);
-        if (!valid) return QTT_SIGNATURE_EFFECT_MISMATCH;
+        if (!valid)
+            return out_of_memory
+                ? QTT_SIGNATURE_VALIDATION_OUT_OF_MEMORY
+                : QTT_SIGNATURE_EFFECT_MISMATCH;
     }
     return QTT_SIGNATURE_VALID;
 }
@@ -458,6 +490,11 @@ QttSignatureCanonicalization qtt_signature_canonicalize(
         return error == QTT_TYPE_IDENTITY_OUT_OF_MEMORY
             ? QTT_SIGNATURE_CANONICAL_OUT_OF_MEMORY
             : QTT_SIGNATURE_MISSING_TYPE;
+    signature->result.type = qtt_type_lookup(
+        arena, signature->result.type_id);
+    signature->result_type = signature->result.type;
+    if (!signature->result.type)
+        return QTT_SIGNATURE_MISSING_TYPE;
     for (size_t i = 0; i < signature->parameter_count; i++) {
         if (!signature->parameters[i].type)
             return QTT_SIGNATURE_MISSING_TYPE;
@@ -467,6 +504,10 @@ QttSignatureCanonicalization qtt_signature_canonicalize(
             return error == QTT_TYPE_IDENTITY_OUT_OF_MEMORY
                 ? QTT_SIGNATURE_CANONICAL_OUT_OF_MEMORY
                 : QTT_SIGNATURE_MISSING_TYPE;
+        signature->parameters[i].type = qtt_type_lookup(
+            arena, signature->parameters[i].type_id);
+        if (!signature->parameters[i].type)
+            return QTT_SIGNATURE_MISSING_TYPE;
     }
     signature->contract_fingerprint =
         qtt_signature_contract_fingerprint(signature);
@@ -515,7 +556,7 @@ QttGradedProofValidation qtt_signature_validate_grades(
     QttGradedBinder *binders = signature->parameter_count
         ? calloc(signature->parameter_count, sizeof(*binders)) : NULL;
     if (signature->parameter_count && !binders)
-        return QTT_GRADED_PROOF_CONTEXT_MISMATCH;
+        return QTT_GRADED_PROOF_OUT_OF_MEMORY;
     for (size_t i = 0; i < signature->parameter_count; i++)
         binders[i] = (QttGradedBinder){
             .var = signature->parameters[i].var,

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .monad_binary import resolve_monad_binary
-from src.tooling.console import Console, color_enabled
+from src.tooling.console import Console, color_enabled, format_duration_ns
 
 ROOT = Path(__file__).resolve().parents[2]
 CORE_ROOT = ROOT / os.environ.get("MONAD_CORE_ROOT", "core")
@@ -81,7 +81,10 @@ def run_module(path: Path) -> ModuleResult:
         env["HOME"] = home
         result = subprocess.run(
             [str(MONAD), "test", str(test_file)],
-            cwd=ROOT,
+            # The compiler names its default test executable relative to cwd;
+            # its incremental linker writes <executable>.mldstate beside it.
+            # Keep both in the per-module home instead of the checkout root.
+            cwd=home_path,
             env=env,
             text=True,
             stdout=subprocess.PIPE,
@@ -344,21 +347,23 @@ def tracked_files() -> set[Path]:
 
 
 def format_duration(elapsed_ns: int) -> str:
-    if elapsed_ns < 1_000_000:
-        return f"{elapsed_ns / 1_000:7.2f} us"
-    if elapsed_ns < 1_000_000_000:
-        return f"{elapsed_ns / 1_000_000:7.2f} ms"
-    return f"{elapsed_ns / 1_000_000_000:7.2f} s"
+    return format_duration_ns(elapsed_ns)
 
 
-def print_result(result: ModuleResult) -> None:
+def print_result(result: ModuleResult, index: int, total: int, name_width: int) -> None:
     name = str(result.path.relative_to(ROOT))
-    duration = format_duration(result.elapsed_ns).strip()
+    duration = format_duration(result.elapsed_ns)
     checks = f"{result.assertions} assertion{'s' if result.assertions != 1 else ''}"
     marker_kind = "ok" if result.passed else "fail"
     marker_color = UI.theme.success if result.passed else UI.theme.error
-    prefix = f"{UI.paint(marker_color, UI.mark(marker_kind))} "
-    UI.emit(prefix, f"{name}  {UI.dim(duration)}  {UI.dim(checks)}")
+    marker = UI.paint(marker_color, UI.mark(marker_kind))
+    counter_width = max(2, len(str(total)))
+    counter = UI.dim(f"{index:0{counter_width}d}/{total:0{counter_width}d}")
+    available_name = max(24, UI.width() - 48)
+    column_width = min(name_width, available_name)
+    display_name = name if len(name) >= column_width else name.ljust(column_width)
+    timing = UI.dim(duration.rjust(9))
+    print(f"{UI.timestamp_prefix()}{marker} {counter}  {display_name}  {timing}  {UI.dim(checks)}", flush=True)
     if not result.passed:
         print_failure(result.output)
 
@@ -457,35 +462,60 @@ def strip_ansi(value: str) -> str:
 
 def main() -> int:
     modules = discover_modules()
+    assertion_target = sum(count_assertions(module) for module in modules)
+    name_width = max((len(str(module.relative_to(ROOT))) for module in modules), default=0)
+
     UI.header("core-test", "core + prelude module verification")
     UI.section("Selection")
     UI.row("modules", str(len(modules)))
+    UI.row("assertions", str(assertion_target))
+    selected = os.environ.get("MONAD_CORE_TEST_FILTER")
+    if selected:
+        UI.row("filter", selected)
 
     results: list[ModuleResult] = []
     started = time.perf_counter_ns()
     UI.section("Modules")
-    for module in modules:
+    for index, module in enumerate(modules, start=1):
         result = run_module(module)
         results.append(result)
-        print_result(result)
+        print_result(result, index, len(modules), name_width)
     elapsed_ns = time.perf_counter_ns() - started
 
     failures = [result for result in results if not result.passed]
     passed = len(results) - len(failures)
     assertion_total = sum(result.assertions for result in results)
+    durations = sorted(result.elapsed_ns for result in results)
+    mean_ns = sum(durations) // len(durations) if durations else 0
+    p95_index = min(len(durations) - 1, max(0, (95 * len(durations) + 99) // 100 - 1)) if durations else 0
+    p95_ns = durations[p95_index] if durations else 0
+    slowest = max(results, key=lambda result: result.elapsed_ns, default=None)
 
     UI.section("Summary")
     UI.row("modules", str(len(results)))
     UI.row("assertions", str(assertion_total))
-    UI.row("passed", str(passed), UI.paint(UI.theme.success, UI.mark("ok")))
-    failed_mark = UI.paint(UI.theme.error, UI.mark("fail")) if failures else UI.dim("-")
+    passed_mark = UI.paint(UI.theme.success, UI.mark("ok")) if passed else UI.dim(UI.glyph("·", "-"))
+    UI.row("passed", str(passed), passed_mark)
+    failed_mark = UI.paint(UI.theme.error, UI.mark("fail")) if failures else UI.dim(UI.glyph("·", "-"))
     UI.row("failed", str(len(failures)), failed_mark)
-    UI.row("time", format_duration(elapsed_ns).strip())
+    UI.row("wall", format_duration(elapsed_ns))
+    UI.row("mean/module", format_duration(mean_ns))
+    UI.row("p95/module", format_duration(p95_ns))
+    if slowest is not None:
+        UI.row("slowest", f"{slowest.path.relative_to(ROOT)} · {format_duration(slowest.elapsed_ns)}")
 
     if failures:
-        UI.fail(f"{len(failures)} core/prelude module{'s' if len(failures) != 1 else ''} failed")
+        UI.fail(
+            f"{len(failures)} core/prelude module{'s' if len(failures) != 1 else ''} failed "
+            f"· {passed}/{len(results)} passed · {format_duration(elapsed_ns)}"
+        )
         return 1
-    UI.ok("all core/prelude modules passed")
+    module_word = "module" if len(results) == 1 else "modules"
+    assertion_word = "assertion" if assertion_total == 1 else "assertions"
+    UI.ok(
+        f"core/prelude green · {len(results)} {module_word} · {assertion_total} {assertion_word} "
+        f"· {format_duration(elapsed_ns)}"
+    )
     return 0
 
 

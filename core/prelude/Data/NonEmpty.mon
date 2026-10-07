@@ -84,11 +84,47 @@ instance Functor NonEmpty
 instance Foldable NonEmpty
   foldl f acc [NonEmptyValue head tail] -> foldl f (f acc head) tail
   foldr f acc [NonEmptyValue head tail] -> f head (foldr f acc tail)
+  foldMap transform values ->
+    foldr (lambda (value accumulated) (append (transform value) accumulated)) mempty values
+  sumWith identity add values ->
+    foldl add identity values
+  productWith identity mul values ->
+    foldl mul identity values
+
+
+| sconcat consumes the structural head directly, so concatenation never
+| enters the partial class default; [NonEmpty a] has no identity to fall
+| back on, so the empty case stays an error by the same contract. Instance
+| clauses reach constructor-patterned kernels through one pattern-free
+| wrapper, the same hop Data.Set uses; direct first-position patterns
+| inside instance clauses break the cross-module instance ABI.
+define append-non-empty-kernel :: NonEmpty a -> NonEmpty a -> NonEmpty a
+  [NonEmptyValue head tail] right ->
+    NonEmptyValue head (append tail (to-list right))
+
+
+define append-non-empty :: NonEmpty a -> NonEmpty a -> NonEmpty a
+  left right -> append-non-empty-kernel left right
+
+
+define sconcat-non-empty-tail :: NonEmpty a -> [NonEmpty a] -> NonEmpty a
+  acc []           -> acc
+  acc [value|rest] -> sconcat-non-empty-tail (append acc value) rest
+
+
+define sconcat-non-empty-kernel :: [NonEmpty a] -> NonEmpty a
+  [] -> error "Data.NonEmpty.sconcat: empty sequence; use sconcat1 when non-emptiness is structural"
+  [head|tail] -> sconcat-non-empty-tail head tail
+
+
+define sconcat-non-empty-list :: [NonEmpty a] -> NonEmpty a
+  values -> sconcat-non-empty-kernel values
 
 
 instance Semigroup (NonEmpty a)
-  append [NonEmptyValue head tail] right ->
-    NonEmptyValue head (append tail (to-list right))
+  append left right -> append-non-empty left right
+  sconcat1 head tail -> sconcat-non-empty-tail head tail
+  sconcat values -> sconcat-non-empty-list values
 
 
 tests

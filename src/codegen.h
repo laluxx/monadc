@@ -65,8 +65,10 @@ typedef struct CodegenContext {
     bool current_closure_abi;
     int current_closure_param_count;
     bool repl_host_globals;
+    bool live_debug;
     int optimization_level;
     int core_inline_depth;
+    int string_value_depth;
     struct QttCodegenReplacementScope *qtt_replacement_scope;
     struct QttCodegenLifetimeScope *qtt_lifetime_scope;
     struct QttBackendCleanup *qtt_materializing_closure;
@@ -88,6 +90,7 @@ typedef struct {
 } CodegenResult;
 
 void codegen_init(CodegenContext *ctx, const char *module_name);
+bool codegen_init_checked(CodegenContext *ctx, const char *module_name);
 void codegen_dispose(CodegenContext *ctx);
 /* Transfer the verified module/context to an in-process consumer (for example
  * ORCv2) while releasing all transient production-codegen state.  This is the
@@ -122,6 +125,9 @@ bool type_is_float(Type *t);
 void codegen_print_ast(CodegenContext *ctx, AST *ast);
 EnvParam *clone_params(EnvParam *src, int count);
 CodegenResult codegen_expr(CodegenContext *ctx, AST *ast);
+/* Materialize a first-class adapter using the function's actual native ABI.
+ * Used at cold live-image reflection boundaries, never native fast calls. */
+LLVMValueRef codegen_function_value(CodegenContext *ctx, EnvEntry *entry);
 void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
                                            size_t count, size_t first_code);
 void register_builtins(CodegenContext *ctx);

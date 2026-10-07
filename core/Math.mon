@@ -35,10 +35,18 @@ define factorial :: Int -> Int
     | otherwise -> n * factorial (n - 1)
 
 
+| Fibonacci is linear rather than the naive exponential recurrence: the
+| accumulator pair carries (F i, F (i+1)) so each index costs one step.
+| Internal helper; FIB guarantees a non-negative entry index.
+define fib-into :: Int -> Int -> Int -> Int
+  0 a _    -> a
+  n a b | > 0 -> fib-into (n - 1) b (a + b)
+
+
 define fib :: Int -> Int
-  n | <= 0      -> 0
-    | <= 1      -> 1
-    | otherwise -> fib (n - 1) + fib (n - 2)
+  n | <= 0 -> 0
+    | <= 1 -> 1
+    | otherwise -> fib-into n 0 1
 
 
 define prime-check? :: Int -> Int -> Bool
@@ -87,7 +95,7 @@ define pow :: Int -> Int -> Int
   base exp -> pow-positive base exp 1
 
 
-tests [/]
+tests [21/21]
   :factorial:
   assert-eq (factorial 0) 1 "Math factorial zero"
   assert-eq (factorial 1) 1 "Math factorial one"
@@ -99,6 +107,7 @@ tests [/]
   assert-eq (fib 1) 1 "Math fib one"
   assert-eq (fib 10) 55 "Math fib"
   assert-eq (fib 30) 832040 "Math fib linear recurrence"
+  assert-eq (fib 90) 2880067194370816120 "Math fib stays linear at large indices"
   :fibonacci:
 
   :prime:

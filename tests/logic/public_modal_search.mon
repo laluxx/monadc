@@ -1,0 +1,17 @@
+:TEST-ID tests.logic.public-modal-search
+:TEST-CONTEXT dec.logic.total-search-outcomes
+:TEST-PURPOSE Modal logic public API regression: first-order modal formulas compose and search terminates with total outcomes.
+:TEST-ATOM Logic.FirstOrder.Modal formula constructors are usable from an ordinary imported module.
+:TEST-EXPECT compile
+:TEST-TIER known-fail
+import Logic.FirstOrder.Modal
+
+module Main
+
+define P :: Formula (Predicate "P" (list (Constant "a")))
+
+define Q :: Formula (Predicate "Q" (list (Constant "a")))
+
+show (proof-valid? (prove ConstantDomains 128 (implies P P)))
+show (proof-countermodel? (prove ConstantDomains 128 (implies P Q)))
+show (proof-inconclusive? (prove ConstantDomains 0 P))

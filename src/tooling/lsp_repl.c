@@ -96,20 +96,6 @@ static void queue_push(MsgQueue *q, char *msg)
     pthread_mutex_unlock(&q->mu);
 }
 
-/* Returns NULL immediately if empty (non-blocking). */
-static char *queue_pop_nowait(MsgQueue *q)
-{
-    pthread_mutex_lock(&q->mu);
-    char *msg = NULL;
-    if (q->count > 0) {
-        msg = q->msgs[q->head];
-        q->head = (q->head + 1) % QUEUE_CAP;
-        q->count--;
-    }
-    pthread_mutex_unlock(&q->mu);
-    return msg;
-}
-
 /* Blocks until a message arrives or timeout_ms elapses. */
 static char *queue_pop_timeout(MsgQueue *q, int timeout_ms)
 {
@@ -185,7 +171,6 @@ static char *rpc_recv_raw(int fd)
 {
     size_t content_length = 0;
     char   hbuf[8];
-    int    hpos = 0;
     char   line[512];
     int    lpos = 0;
 
@@ -690,7 +675,7 @@ static void cmd_hover(const char *path, int line, int col)
         snprintf(uri, sizeof(uri), "file://%s/%s", pwd ? pwd : "", path);
     }
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
         "{\"jsonrpc\":\"2.0\",\"id\":%d,"
         "\"method\":\"textDocument/hover\","
@@ -711,7 +696,7 @@ static void cmd_complete(const char *path, int line, int col)
         snprintf(uri, sizeof(uri), "file://%s/%s", pwd ? pwd : "", path);
     }
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
         "{\"jsonrpc\":\"2.0\",\"id\":%d,"
         "\"method\":\"textDocument/completion\","
@@ -732,7 +717,7 @@ static void cmd_definition(const char *path, int line, int col)
         snprintf(uri, sizeof(uri), "file://%s/%s", pwd ? pwd : "", path);
     }
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
         "{\"jsonrpc\":\"2.0\",\"id\":%d,"
         "\"method\":\"textDocument/definition\","
@@ -753,7 +738,7 @@ static void cmd_references(const char *path, int line, int col)
         snprintf(uri, sizeof(uri), "file://%s/%s", pwd ? pwd : "", path);
     }
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
         "{\"jsonrpc\":\"2.0\",\"id\":%d,"
         "\"method\":\"textDocument/references\","
@@ -775,7 +760,7 @@ static void cmd_symbols(const char *path)
         snprintf(uri, sizeof(uri), "file://%s/%s", pwd ? pwd : "", path);
     }
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
         "{\"jsonrpc\":\"2.0\",\"id\":%d,"
         "\"method\":\"textDocument/documentSymbol\","
@@ -795,7 +780,7 @@ static void cmd_tokens(const char *path)
         snprintf(uri, sizeof(uri), "file://%s/%s", pwd ? pwd : "", path);
     }
 
-    char buf[1024];
+    char buf[4096];
     snprintf(buf, sizeof(buf),
         "{\"jsonrpc\":\"2.0\",\"id\":%d,"
         "\"method\":\"textDocument/semanticTokens/full\","

@@ -1,10 +1,13 @@
 #ifndef CLI_H
 #define CLI_H
 #include <stdbool.h>
+#include <stdint.h>
 
 typedef enum {
     CMD_COMPILE,
     CMD_REPL,
+    CMD_CONNECT,
+    CMD_HEADER,
     CMD_NEW,
     CMD_BUILD,
     CMD_RUN,
@@ -44,6 +47,7 @@ typedef struct {
     bool trace_dep;
     int trace_qtt;       /* 0=off, 1=summary, 2=proof, 3=all modules */
     bool trace_codegen;
+    bool timings;       /* emit machine-readable compiler phase timings */
     bool lint_json;
     bool lint_fix;
     bool format_write;
@@ -65,13 +69,19 @@ typedef struct {
     char *eval_code;
     char *package_name;
     char *spirv_name;
+    uint64_t attach_pid;
+    char *connect_target;
 } CompilerFlags;
 
 /* print_usage is now defined in completion.c */
 CompilerFlags parse_flags(int argc, char **argv);
 char *get_base_executable_name(const char *path);
+char *get_default_executable_path(const char *path);
 
 void cmd_new(const char *package_name);
+bool monad_build_package(const char *source_path,
+                         const char *output_name,
+                         const CompilerFlags *flags);
 void cmd_build(const CompilerFlags *flags);
 void cmd_run(const CompilerFlags *flags);
 int cmd_run_executable(const char *path);
@@ -82,5 +92,6 @@ void cmd_batch(const CompilerFlags *flags);
 void cmd_check(const char *input_file);
 void cmd_lsp(void);
 void cmd_eval(const char *code);
+int  cmd_header(const char *path);
 void cmd_debug(const CompilerFlags *flags);
 #endif

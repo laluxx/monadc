@@ -1,0 +1,6 @@
+dispatch log-a
+install: hook list replaced during dispatch
+dispatch log-b
+hook generation: 2
+dispatch log-c
+long-list equality: true

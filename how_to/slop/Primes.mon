@@ -1,0 +1,193 @@
+;;; Primes.mon --- The infinite sieve, plus a skyline of prime gaps
+
+:author   "Claude"
+:version  0.1.0
+:keywords lazy primes sieve eratosthenes streams visualization
+
+;;; Commentary:
+
+ Primes by trial division, told as recursion rather than as a loop: the
+ list of primes already found IS the division table for every candidate
+ after it.  Each new prime is certified against its own ancestors:
+
+     is-prime? n (p : rest) = p*p > n   OR   n mod p /= 0  and  recurse
+
+ The skyline needs the first eighty primes; the module also keeps one
+ genuinely =Lazy= value -- the millionth prime -- which costs nothing
+ unless some future caller forces it.
+
+     primes ─── 2 ─── 3 ─── 5 ─── 7 ─── 11 ───
+                │
+                └─ filter (mod k 2 ≠ 0)
+                     └─ filter (mod k 3 ≠ 0)
+                          └─ filter (mod k 5 ≠ 0) ...
+
+ The demo renders the first eighty primes as a skyline: each column is one
+ prime, its height is the gap to the next prime, and the colour is the gap's
+ size.  Gaps come in bands -- every third gap of 6 after the early chaos --
+ which is the pattern the city makes visible.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Primes
+  [is-prime? primes-up-to-count primes nth-of-list take-of count-of
+   prime-skyline max-gap millionth-prime]
+
+
+;;; Counting primes: trial division, the honest way
+
+| The skyline needs the first eighty primes.  Rather than lean on the
+| runtime's lazy thunks for a bounded computation, the demo counts primes
+| by trial division -- candidate k is prime when no smaller prime up to
+| sqrt k divides it, and the list of found primes IS the division table.
+
+define is-prime? :: Int -> [Int] -> Bool
+  _ [] -> True
+  n [p|rest] -> if (> (p * p) n) then True else (divisor-check n p rest)
+
+
+define divisor-check :: Int -> Int -> [Int] -> Bool
+  n p rest | (= (% n p) 0) -> False
+           | otherwise -> (is-prime? n rest)
+
+
+define primes-up-to-count :: Int -> [Int] -> [Int]
+  remaining acc | (<= remaining 0) -> (reverse-primes acc)
+  remaining [] -> (primes-up-to-count (remaining - 1) (list 2))
+  remaining acc -> (primes-up-to-count (remaining - 1) (prepend (next-candidate (+ 1 (head-prime acc)) acc) acc))
+
+
+define next-candidate :: Int -> [Int] -> Int
+  n acc | (is-prime? n acc) -> n
+  n acc -> (next-candidate (n + 1) acc)
+
+
+define head-prime :: [Int] -> Int
+  [p|_] -> p
+  [] -> 1
+
+
+define reverse-primes :: [Int] -> [Int]
+  [] -> []
+  [p|rest] -> (append (reverse-primes rest) (list p))
+
+
+define count-of :: [Int] -> Int
+  [] -> 0
+  [_|rest] -> 1 + (count-of rest)
+
+
+| And a genuine lazy value, because some answers are better postponed:
+| the millionth prime will be computed only if somebody forces it.
+define millionth-prime :: Lazy Int
+  delay (nth-of-list (primes-up-to-count 1000000 []) 999999)
+
+
+define nth-of-list :: [Int] -> Int -> Int
+  [] _ -> 0
+  [v|rest] 0 -> v
+  [_|rest] n -> (nth-of-list rest (n - 1))
+
+
+define first-count :: Int 80
+define sky-rows :: Int 20
+
+
+define primes :: [Int]
+  (primes-up-to-count first-count [])
+
+
+;;; The skyline
+
+| Column n is the n-th prime; its height is the gap to prime n+1.  Terminal
+| cells are two text rows tall, so the bar for gap g is 2g rows.
+define first-count :: Int 80
+define sky-rows :: Int 20
+
+
+define gap-of :: Int -> Int
+  n -> (nth-of-list primes (n + 1)) - (nth-of-list primes n)
+
+
+define max-gap :: Int -> Int
+  n | (>= n first-count) -> 0
+    | otherwise -> (bigger (gap-of n) (max-gap (n + 1)))
+
+
+define bigger :: Int -> Int -> Int
+  a b | (> a b) -> a
+      | otherwise -> b
+
+
+define bar-color :: Int -> String
+  gap | (>= gap 8) -> "\x1b[38;2;255;110;90m"
+      | (>= gap 6) -> "\x1b[38;2;250;190;80m"
+      | (>= gap 4) -> "\x1b[38;2;140;220;120m"
+      | otherwise -> "\x1b[38;2;110;170;240m"
+
+
+| A cell of the skyline: blank unless a bar reaches this row.
+define sky-cell :: Int -> Int -> String
+  n row ->
+    def gap (gap-of n)
+    def bar-top (sky-rows - (gap * 2))
+    sky-pixel (>= row bar-top) gap
+
+
+define sky-pixel :: Bool -> Int -> String
+  True gap -> (bar-color gap) ++ "#"
+  False _ -> " "
+
+
+define sky-row :: Int -io-> Int
+  row | (>= row sky-rows) -> 0
+      | otherwise ->
+          def _ (write-text stdout (sky-cols row 0))
+          def _ (write-text stdout "\n")
+          sky-row (row + 1)
+
+
+define sky-cols :: Int -> Int -> String
+  row n | (>= n first-count) -> ""
+        | otherwise -> (sky-cell n row) ++ (sky-cols row (n + 1))
+
+
+define prime-skyline :: Int -io-> Int
+  _ ->
+    def header (write-text stdout "\x1b[38;2;150;160;178m")
+    def _ (write-text stdout ("prime gaps, first " ++ (int->text first-count) ++ " primes -- height is the gap to the next prime\n"))
+    def _ (write-text stdout ("the largest gap in range is " ++ (int->text (max-gap 0)) ++ "\n"))
+    def _ (sky-row 0)
+    write-text stdout "\x1b[0m"
+
+
+define main :: Int -io-> Int
+  _ -> prime-skyline 0
+
+
+main 0
+
+
+;;; Tests
+| NOTE: bare assertions only -- :name: markers inside a tests block silently
+| disable the whole block in the current compiler.
+
+tests
+  assert-eq (nth-of-list primes 0) 2 "the first prime is 2"
+  assert-eq (nth-of-list primes 1) 3 "the second prime is 3"
+  assert-eq (nth-of-list primes 24) 97 "the 25th prime is 97"
+  assert-eq (count-of primes) 80 "the table holds eighty primes"
+  assert-eq (count-of (take-of primes 10)) 10 "take yields the requested count"
+  assert-eq (is-prime? 97 (take-of primes 24)) True "97 survives its own trial"
+  assert-eq (is-prime? 91 (take-of primes 24)) False "91 = 7 x 13 is rejected"
+  assert-eq (gap-of 0) 1 "2 to 3 is a unit gap"
+  assert-eq (bigger 4 6) 6 "bigger picks the larger"
+
+
+define take-of :: [Int] -> Int -> [Int]
+  primes 0 -> []
+  primes n -> (prepend (nth-of-list primes 0) (take-of (drop 1 primes) (n - 1)))

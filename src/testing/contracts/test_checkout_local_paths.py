@@ -103,15 +103,12 @@ class CheckoutLocalPathTests(unittest.TestCase):
         self.assertIn("void __monad_runtime_error(", runtime_errors_c)
         self.assertIn("void __monad_assert_fail(", runtime_errors_c)
 
-    def test_package_build_shell_quotes_compiler_and_project_paths(self):
+    def test_package_build_routes_paths_without_shell_reconstruction(self):
         cli_c = read("src/cli.c")
 
-        self.assertIn("shell_quote_arg(self", cli_c)
-        self.assertIn("shell_quote_arg(bi->main_file", cli_c)
-        self.assertIn("shell_quote_arg(bi->out_path", cli_c)
-        self.assertIn("quoted_self, quoted_main, quoted_out", cli_c)
-        self.assertIn("Windows cmd.exe requires an outer quote", cli_c)
-        self.assertIn('"\\\"%s %s -o %s%s%s%s%s%s\\\""', cli_c)
+        self.assertIn('#include "buildsystem.h"', cli_c)
+        self.assertIn("monad_build_package(bi->main_file, bi->out_path, flags)", cli_c)
+        self.assertNotIn("quoted_self, quoted_main, quoted_out", cli_c)
 
     def test_repl_module_import_link_uses_runtime_archive_resolver(self):
         repl_c = read("src/tooling/repl.c")
@@ -256,10 +253,9 @@ class CheckoutLocalPathTests(unittest.TestCase):
             cold = compile_bool()
             self.assertEqual(cold.returncode, 0, cold.stdout)
             cache = home / ".cache" / "monad" / "core"
-            # Directly compiling a core source is the main module of that
-            # invocation, so its persistent cache artifact uses `.o`; imported
-            # core modules use `.module.o`.
-            objects = list(cache.glob("*.o"))
+            # Every compilation unit is now a self-contained Monad object;
+            # directly compiled and imported Core units share that invariant.
+            objects = list(cache.glob("*.mo"))
             self.assertTrue(
                 objects,
                 "successful linking deleted the persistent core object cache",
@@ -296,7 +292,7 @@ class CheckoutLocalPathTests(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertTrue(list(cache.glob("*.module.o")), result.stdout)
+            self.assertTrue(list(cache.glob("*.module.mo")), result.stdout)
             self.assertFalse((home / ".cache" / "monad" / "core").exists())
 
     def test_package_build_finds_checkout_core_from_project_directory(self):

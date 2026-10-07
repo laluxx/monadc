@@ -1,0 +1,21 @@
+:TEST-ID tests.typeclass.nullary-result-specialization
+:TEST-CONTEXT dec.typeclass.category-contract-owner
+:TEST-PURPOSE Nullary class methods are selected from the explicitly constrained result type.
+:TEST-ATOM generic-top :: Top a => Unit -> a resolves top from the result constraint.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+;;; A nullary class method is selected from the explicitly constrained result.
+
+module Main
+
+class Top a where
+  top :: a
+
+define generic-top :: Top a => Unit -> a
+  _ -> (top)
+
+instance Top Bool
+  top -> True
+
+define [answer :: Bool] generic-top ()
+show answer

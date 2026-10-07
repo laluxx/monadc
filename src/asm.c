@@ -27,6 +27,7 @@ void reg_alloc_init(RegisterAllocator *ra) {
 }
 
 const char *reg_alloc_get(RegisterAllocator *ra, int param_index, Type *param_type) {
+    (void)param_index;
     if (!param_type) return NULL;
 
     if (param_type->kind == TYPE_FLOAT) {
@@ -55,6 +56,7 @@ static int find_param_index(const char *name, EnvParam *params, int param_count)
 
 // Convert AST symbol to LLVM placeholder or keep as-is
 static char *process_operand(AST *operand, AsmContext *ctx, int *placeholder_num) {
+    (void)placeholder_num;
     if (operand->type == AST_SYMBOL) {
         int param_idx = find_param_index(operand->symbol, ctx->params, ctx->param_count);
         if (param_idx >= 0) {
@@ -398,6 +400,7 @@ static bool needs_size_suffix(const char *mn) {
 static char *build_asm_string(AsmInstruction *instructions, int count,
                                Type *return_type, LLVMValueRef *params,
                                int param_count, bool naked) {
+    (void)return_type;
     // Estimate buffer size
     size_t bufsize = 4096;
     char *asm_str = malloc(bufsize);

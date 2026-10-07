@@ -1,0 +1,25 @@
+:TEST-ID tests.codegen.collections.improper-cdr
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY 40-collections
+:TEST-SUBSET lists
+:TEST-QUALITY branch-regression
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus, monadc.context.embedding
+:TEST-PURPOSE cdr preserves a dotted scalar tail while proper list cdr remains a list.
+:TEST-EXPECT compile, run
+:TEST-CODEGEN-PATH codegen.cdr.generic-tail
+:TEST-COVERAGE runtime.c:rt_list_cdr_value generic RuntimeValue tail
+:TEST-USES-ATOM atom.codegen.category.40.collections
+:TEST-MENU branches/collections/lists/atom.codegen.collections.lists.improper-cdr
+:TEST-MENU-PATH codegen/branches/collections/lists/atom.codegen.collections.lists.improper-cdr
+:TEST-ATOM-LEAF atom.codegen.collections.lists.improper-cdr
+:TEST-CLI-TARGET codegen branches collections lists
+
+(module Main)
+
+(tests
+  (assert-eq (cdr (cons 1 42)) 42 "dotted cdr keeps scalar tail")
+  (assert-eq (cdr (car (list (cons 1 42)))) 42
+             "list append preserves an improper pair element")
+  (assert-eq (cdr (cons 1 (list 42))) '(42) "proper cdr stays a proper list")
+)

@@ -12,7 +12,7 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/parser-trans
 
 class AstTransactionTests(unittest.TestCase):
     def test_partial_graph_unwinds_and_success_transfers(self):
-        subprocess.run(["make", "libmonad-compiler.a"], cwd=ROOT, check=True,
+        subprocess.run(["./make", "libmonad-compiler.a"], cwd=ROOT, check=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         with tempfile.TemporaryDirectory(prefix="monadc-ast-transaction-") as directory:
             executable = Path(directory) / "host"
@@ -36,7 +36,7 @@ class AstTransactionTests(unittest.TestCase):
             built = subprocess.run(
                 ["cc", "-g", "-fsanitize=address", "-fno-omit-frame-pointer",
                  "-std=c99", "-D_GNU_SOURCE", "-iquote", str(ROOT / "src"),
-                 str(FIXTURE / "host.c"), *[str(ROOT / name) for name in sources],
+                 str(FIXTURE / "host.c"), *[str(ROOT / "src" / name) for name in sources],
                  "-lpthread", "-lm", "-o", str(executable)], cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(built.returncode, 0, built.stdout)

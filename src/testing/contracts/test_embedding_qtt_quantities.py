@@ -14,7 +14,7 @@ class QttQuantityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-qtt-quantity-") as directory:
             prefix = Path(directory) / "sdk"
             installed = subprocess.run(
-                ["make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
+                ["./make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(installed.returncode, 0, installed.stdout)
             executable = Path(directory) / "host"

@@ -30,23 +30,35 @@ class MakeTestRoutingTests(unittest.TestCase):
     def test_native_compile_plan_honors_parallel_jobs(self):
         frontend = (ROOT / "make").read_text(encoding="utf-8")
         self.assertIn("ThreadPoolExecutor", frontend)
-        self.assertIn("max_workers=worker_count", frontend)
+        self.assertIn("max_workers=max(1, jobs)", frontend)
+        self.assertIn("_bounded_parallel_map", frontend)
+        self.assertIn("MAKE_COMPILE_QUEUE_MULTIPLIER", frontend)
 
     def test_compact_short_jobs_option_is_supported(self):
         frontend = (ROOT / "make").read_text(encoding="utf-8")
         self.assertIn('arg.startswith("-j")', frontend)
 
-    def test_source_archive_does_not_require_makefile(self):
+    def test_llm_handoff_discovers_the_working_tree_instead_of_an_allowlist(self):
         frontend = (ROOT / "make").read_text(encoding="utf-8")
-        self.assertNotIn('    "Makefile",\n    "CMakeLists.txt",', frontend)
-        self.assertIn('    "CMakeLists.txt",\n    "make",', frontend)
+        self.assertNotIn("SOURCE_PACKAGE_REQUIRED", frontend)
+        self.assertIn('"ls-files", "-z", "--cached"', frontend)
+        self.assertIn('"ls-files", "-z", "--others", "--exclude-standard"', frontend)
+        self.assertIn("def workspace_paths", frontend)
+        self.assertIn("def run_patch", frontend)
 
-    def test_source_archive_accepts_generated_metadata_and_ast_goldens(self):
+    def test_llm_handoff_accepts_ast_goldens_and_excludes_generated_interfaces(self):
         make_tool = load_make_tool()
+        paths = set(make_tool.workspace_paths(ROOT))
 
-        # .mqti files are generated beside fixtures and checked-in .json files
-        # are AST goldens; neither should make ./make tar reject the source tree.
-        make_tool.validate_source_package_surface(ROOT)
+        # Generated .mqti interfaces are excluded, while every checked-in JSON
+        # golden that is actually present in tests/ remains authored handoff data.
+        self.assertFalse(any(path.endswith(".mqti") for path in paths))
+        json_goldens = [path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("*.json")]
+        self.assertTrue(json_goldens)
+        for relative in json_goldens:
+            self.assertIn(relative, paths)
+        self.assertIn("make", paths)
+        self.assertIn("CMakeLists.txt", paths)
 
     def test_core_does_not_run_embedding_suite(self):
         frontend = (ROOT / "make").read_text(encoding="utf-8")
@@ -57,6 +69,12 @@ class MakeTestRoutingTests(unittest.TestCase):
         frontend = (ROOT / "make").read_text(encoding="utf-8")
         self.assertIn('"src.testing.runner"', frontend)
         self.assertIn('"test"', frontend)
+
+    def test_general_test_stages_native_link_archives_together(self):
+        frontend = (ROOT / "make").read_text(encoding="utf-8")
+        self.assertIn('live_runtime = BUILD_ROOT / "lib" / "libmonad-live.a"', frontend)
+        self.assertIn('staged_live_runtime = stage / "libmonad-live.a"', frontend)
+        self.assertIn('(live_runtime, staged_live_runtime)', frontend)
 
     def test_embedding_suite_remains_explicit(self):
         frontend = (ROOT / "make").read_text(encoding="utf-8")

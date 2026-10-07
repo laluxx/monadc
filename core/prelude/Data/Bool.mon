@@ -16,6 +16,9 @@
  compiler builtins. Code should therefore use these methods through the core
  abstraction; optimized lowering must remain observationally equivalent.
 
+ The short-circuit Core operator is named =and=. Wisp's =&&= spelling is a
+ surface alias for that same primitive; it is not a second Boolean operation.
+
 ;;; Code:
 
 module Data.Bool

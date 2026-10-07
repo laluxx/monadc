@@ -147,7 +147,10 @@ class TcpServerExampleTests(unittest.TestCase):
 
                 fdinfo = Path(f"/proc/{server.pid}/fdinfo")
                 descriptors = [path for path in fdinfo.iterdir() if int(path.name) > 2]
-                self.assertLessEqual(len(descriptors), 1, "accepted sockets leaked")
+                # One descriptor is the application listener and one is the
+                # authenticated live-control listener. Accepted client sockets
+                # must still be closed after every exchange.
+                self.assertLessEqual(len(descriptors), 2, "accepted sockets leaked")
                 for descriptor in descriptors:
                     flags_line = next(
                         line for line in descriptor.read_text().splitlines()

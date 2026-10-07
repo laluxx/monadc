@@ -68,11 +68,67 @@ static Type *type_parse_arrow_chain(const char *name) {
 
     Type *param = type_from_name(left);
     free(left);
+    bool nullary = !param;
     if (!param) param = type_unknown();
 
     Type *result = type_arrow(param, ret);
+    result->arrow_is_nullary = nullary;
     result->arrow_effect_name = effect_name;
     return result;
+}
+
+static Type *type_parse_braced_relation(const char *name) {
+    if (!name) return NULL;
+    char *trimmed = type_trim_copy(name);
+    size_t len = strlen(trimmed);
+    if (len < 5 || trimmed[0] != '{' || trimmed[len - 1] != '}') {
+        free(trimmed);
+        return NULL;
+    }
+
+    const char *body = trimmed + 1;
+    const char *end = trimmed + len - 1;
+    const char *arrow = NULL;
+    int depth = 0;
+    for (const char *p = body; p + 1 < end; p++) {
+        if (*p == '(' || *p == '[' || *p == '{') depth++;
+        else if (*p == ')' || *p == ']' || *p == '}') {
+            if (depth > 0) depth--;
+        } else if (depth == 0 && p[0] == '-' && p[1] == '>') {
+            if (arrow) {
+                free(trimmed);
+                return NULL;
+            }
+            arrow = p;
+            p++;
+        }
+    }
+    if (!arrow) {
+        free(trimmed);
+        return NULL;
+    }
+
+    char *left_raw = strndup(body, (size_t)(arrow - body));
+    char *right_raw = strndup(arrow + 2, (size_t)(end - arrow - 2));
+    char *left_name = type_trim_copy(left_raw);
+    char *right_name = type_trim_copy(right_raw);
+    free(left_raw);
+    free(right_raw);
+    Type *left = type_from_name(left_name);
+    Type *right = type_from_name(right_name);
+    free(left_name);
+    free(right_name);
+    free(trimmed);
+    if (!left || !right) {
+        type_free(left);
+        type_free(right);
+        return NULL;
+    }
+    Type *endpoints[] = {left, right};
+    Type *relation = type_app("Relation", type_list(endpoints, 2));
+    type_free(left);
+    type_free(right);
+    return relation;
 }
 
 static bool type_has_top_level_comma(const char *name) {
@@ -194,10 +250,22 @@ static char **type_split_top_level_space(const char *name, int *out_count) {
         }
 
         char *raw = strndup(start, (size_t)(p - start));
+        if (!raw)
+            READER_ERROR(1, 1, "out of memory while splitting type application");
         char *part = type_trim_copy(raw);
         free(raw);
+        if (!part)
+            READER_ERROR(1, 1, "out of memory while splitting type application");
         if (part[0]) {
-            parts = realloc(parts, sizeof(char *) * ((size_t)*out_count + 1));
+            char **grown = realloc(
+                parts, sizeof(char *) * ((size_t)*out_count + 1));
+            if (!grown) {
+                free(part);
+                for (int i = 0; i < *out_count; i++) free(parts[i]);
+                free(parts);
+                READER_ERROR(1, 1, "out of memory while splitting type application");
+            }
+            parts = grown;
             parts[*out_count] = part;
             (*out_count)++;
         } else {
@@ -425,6 +493,30 @@ void type_alias_free_all(void) {
     }
 }
 
+bool integer_policy_name_parse(const char *name, char *base_name,
+                               size_t base_name_size, int *overflow_policy) {
+    static const char *bases[] = {
+        "U8", "I8", "U16", "I16", "U32", "I32",
+        "U64", "I64", "U128", "I128", NULL
+    };
+    if (!name || !base_name || base_name_size == 0) return false;
+    for (size_t i = 0; bases[i]; i++) {
+        size_t n = strlen(bases[i]);
+        if (strncmp(name, bases[i], n) != 0) continue;
+        const char *suffix = name + n;
+        int policy;
+        if (*suffix == '\0') policy = INTEGER_OVERFLOW_TRAP;
+        else if (strcmp(suffix, "Wrap") == 0) policy = INTEGER_OVERFLOW_WRAP;
+        else if (strcmp(suffix, "Sat") == 0) policy = INTEGER_OVERFLOW_SATURATE;
+        else if (strcmp(suffix, "Check") == 0) policy = INTEGER_OVERFLOW_CHECKED;
+        else continue;
+        snprintf(base_name, base_name_size, "%s", bases[i]);
+        if (overflow_policy) *overflow_policy = policy;
+        return true;
+    }
+    return false;
+}
+
 /// Refinement type
 
 static bool finite_member_from_ast(const AST *ast, FiniteTypeMember *out) {
@@ -532,6 +624,19 @@ const FiniteTypeSetEntry *finite_type_set_lookup(const char *name) {
     return NULL;
 }
 
+bool finite_type_set_is_integer_family(const FiniteTypeSetEntry *entry) {
+    if (!entry || entry->member_count == 0) return false;
+    for (size_t i = 0; i < entry->member_count; i++) {
+        const char *member = entry->members[i].spelling;
+        int width = 0;
+        bool is_signed = false;
+        if (!member || (strcmp(member, "Int") != 0 &&
+                        !parse_int_type(member, 0, 0, &width, &is_signed)))
+            return false;
+    }
+    return true;
+}
+
 const FiniteTypeSetEntry *finite_type_set_lookup_member(const char *member,
                                                         size_t *ordinal) {
     if (!member) return NULL;
@@ -560,6 +665,11 @@ size_t finite_type_set_member_type_count(const char *member) {
 
 bool finite_type_set_contains_symbol(const char *name, const char *member,
                                      size_t *ordinal) {
+    /* Canonical spelling of the primitive integer representation union.
+     * Resolve it even while reading an imported interface, where the source
+     * declaration itself is not replayed into the finite-set registry. */
+    if (strcmp(name, "◯") == 0) return type_int();
+
     const FiniteTypeSetEntry *finite = finite_type_set_lookup(name);
     if (!finite || !member) return false;
     for (size_t i = 0; i < finite->member_count; i++) {
@@ -867,8 +977,10 @@ static int static_eval_pred(AST *pred, const char *var, double val) {
         size_t flen = strlen(fname);
         if (flen > 1 && fname[flen - 1] == '?') {
             char rname[256];
-            strncpy(rname, fname, flen - 1);
-            rname[flen - 1] = '\0';
+            size_t copy_len = flen - 1;
+            if (copy_len >= sizeof(rname)) copy_len = sizeof(rname) - 1;
+            memcpy(rname, fname, copy_len);
+            rname[copy_len] = '\0';
             /* Look up in refinement registry */
             int r = refinement_check_literal(rname, arg_val, NULL);
             if (r != -1) return r;
@@ -914,6 +1026,48 @@ int refinement_check_literal(const char *type_name, double val,
 // Always returns a fresh allocation (or NULL if unknown).
 Type *type_from_name(const char *name) {
     if (!name) return NULL;
+
+    /* `IO T` is surface syntax for the latent IO arrow `-io-> T`.
+     * Keep this as a type-level desugaring, before ordinary type application
+     * parsing, so inference, effect validation, and code generation all see
+     * the canonical arrow representation.  In particular, `IO ()` means the
+     * same thing as `-io-> ()`, not an application of a type constructor named
+     * IO. */
+    const char *io_payload = name;
+    while (*io_payload == ' ' || *io_payload == '\t') io_payload++;
+    if (strncmp(io_payload, "IO", 2) == 0 &&
+        (io_payload[2] == ' ' || io_payload[2] == '\t')) {
+        io_payload += 2;
+        while (*io_payload == ' ' || *io_payload == '\t') io_payload++;
+        if (*io_payload) {
+            size_t payload_len = strlen(io_payload);
+            char *canonical = malloc(payload_len + 8);
+            if (!canonical) return NULL;
+            snprintf(canonical, payload_len + 8, "-io-> %s", io_payload);
+            Type *io_type = type_from_name(canonical);
+            free(canonical);
+            return io_type;
+        }
+    }
+
+    /* Braced relation notation is structural language syntax.  Recognize it
+     * before user-extensible type-syntax expansion, whose brace handlers are
+     * intended for finite/range notations and must not capture `a -> b`. */
+    Type *relation_type = type_parse_braced_relation(name);
+    if (relation_type) return relation_type;
+
+    char integer_base[16];
+    int integer_policy = INTEGER_OVERFLOW_TRAP;
+    if (integer_policy_name_parse(name, integer_base, sizeof(integer_base),
+                                  &integer_policy) &&
+        strcmp(name, integer_base) != 0) {
+        Type *base = type_from_name(integer_base);
+        if (!base) return NULL;
+        base->integer_overflow = integer_policy;
+        if (integer_policy == INTEGER_OVERFLOW_CHECKED)
+            return type_optional(base);
+        return base;
+    }
 
     char *notation_expansion = reader_type_syntax_expand(name);
     if (notation_expansion) {
@@ -961,6 +1115,9 @@ Type *type_from_name(const char *name) {
         if (inner) return type_optional(inner);
     }
 
+    /* Relation braces contain an arrow, but it is an endpoint separator,
+     * not a callable arrow.  This must precede ordinary arrow parsing so
+     * every annotation path agrees with the reader's {a -> b} syntax. */
     Type *arrow_type = type_parse_arrow_chain(name);
     if (arrow_type) return arrow_type;
 
@@ -1127,6 +1284,16 @@ Type *type_from_name(const char *name) {
         return t;
     }
 
+    /* Reader brace sugar elaborates `{a}`/`{Key}` to `Set a`/`Set Key`.
+     * Keep that canonical spelling as a first-class type application instead
+     * of letting effectful HM signatures fall back to an unknown parameter. */
+    if (strncmp(name, "Set ", 4) == 0) {
+        const char *inner_name = name + 4;
+        Type *inner_type = type_from_name(inner_name);
+        Type *t = type_set_of(inner_type ? inner_type : type_unknown());
+        return t;
+    }
+
     if (strncmp(name, "Arr :: ", 7) == 0) {
         char buf[256];
         strncpy(buf, name + 7, sizeof(buf) - 1);
@@ -1145,7 +1312,13 @@ Type *type_from_name(const char *name) {
     }
 
     const FiniteTypeSetEntry *finite = finite_type_set_lookup(name);
-    if (finite) return type_finite_set(finite->name, finite->member_count);
+    if (finite) {
+        /* A set whose inhabitants are integer representation types is a
+         * compile-time union constraint.  It shares Int's calling convention;
+         * concrete widths are retained at construction and coerced at calls. */
+        if (finite_type_set_is_integer_family(finite)) return type_int();
+        return type_finite_set(finite->name, finite->member_count);
+    }
 
     /*
      * Refinement annotations use their representation type during HM
@@ -1176,7 +1349,13 @@ Type *type_from_name(const char *name) {
      * core module to replace a legacy builtin with an ordinary algebraic type
      * while code that has not imported/declared that nominal keeps the legacy
      * spelling during migration. */
-    if (type_nominal_is_registered(name)) return type_layout_ref(name);
+    /* Core may register primitive module names as nominals while loading the
+     * standard library.  Those registrations must not turn the language's
+     * representation types into FFI layouts: `Int` remains Int even after a
+     * header or a module named Int has been loaded. */
+    if (type_nominal_is_registered(name) &&
+        !type_name_is_builtin_constructor(name))
+        return type_layout_ref(name);
 
     // Built-in types first
     if (strcmp(name, "Int")     == 0) return type_int();
@@ -1235,6 +1414,8 @@ Type *type_from_name(const char *name) {
 
 static Type *make_type(TypeKind kind) {
     Type *t = calloc(1, sizeof(Type));
+    if (!t)
+        READER_ERROR(1, 1, "out of memory while allocating type");
     t->kind = kind;
     t->arr_size = -1; // default for non-array types
     return t;
@@ -1338,6 +1519,8 @@ Type *type_list(Type **types, int count) {
     t->list_types = NULL;
     if (count > 0 && types) {
         t->list_types = malloc(count * sizeof(Type*));
+        if (!t->list_types)
+            READER_ERROR(1, 1, "out of memory while allocating list type");
         for (int i = 0; i < count; i++) {
             t->list_types[i] = types[i] ? type_clone(types[i]) : type_unknown();
         }
@@ -1417,7 +1600,7 @@ Type *type_arrow(Type *param, Type *ret) {
     return t;
 }
 
-bool types_equal(Type *a, Type *b) {
+bool types_equal(const Type *a, const Type *b) {
     if (!a && !b) return true;
     if (!a || !b) return false;
 
@@ -1438,7 +1621,8 @@ bool types_equal(Type *a, Type *b) {
     case TYPE_VAR:
         return a->var_id == b->var_id;
     case TYPE_ARROW:
-        return a->arrow_effect_complete == b->arrow_effect_complete
+        return a->arrow_is_nullary == b->arrow_is_nullary
+            && a->arrow_effect_complete == b->arrow_effect_complete
             && ((!a->arrow_effect_name && !b->arrow_effect_name) ||
                 (a->arrow_effect_name && b->arrow_effect_name &&
                  strcmp(a->arrow_effect_name,
@@ -1575,16 +1759,20 @@ Type *type_clone(Type *t) {
         case TYPE_MAP:
             return type_map_of(t->map_key_type, t->map_value_type);
         case TYPE_F32:     return type_f32();
-        case TYPE_I8:      return type_i8();
-        case TYPE_U8:      return type_u8();
-        case TYPE_I16:     return type_i16();
-        case TYPE_U16:     return type_u16();
-        case TYPE_I32:     return type_i32();
-        case TYPE_U32:     return type_u32();
-        case TYPE_I64:     return type_i64();
-        case TYPE_U64:     return type_u64();
-        case TYPE_I128:    return type_i128();
-        case TYPE_U128:    return type_u128();
+        case TYPE_I8: { Type *c = type_i8(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_U8: {
+            Type *c = type_u8();
+            c->integer_overflow = t->integer_overflow;
+            return c;
+        }
+        case TYPE_I16: { Type *c = type_i16(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_U16: { Type *c = type_u16(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_I32: { Type *c = type_i32(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_U32: { Type *c = type_u32(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_I64: { Type *c = type_i64(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_U64: { Type *c = type_u64(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_I128: { Type *c = type_i128(); c->integer_overflow = t->integer_overflow; return c; }
+        case TYPE_U128: { Type *c = type_u128(); c->integer_overflow = t->integer_overflow; return c; }
         case TYPE_ARR: {
             Type *c = type_arr(type_clone(t->arr_element_type), t->arr_size);
             c->arr_is_fat  = t->arr_is_fat;
@@ -1601,9 +1789,25 @@ Type *type_clone(Type *t) {
         case TYPE_F80:          return type_f80();
         case TYPE_INT_ARBITRARY: return type_int_arbitrary(t->numeric_width, t->numeric_signed);
         case TYPE_VAR:     return type_var(t->var_id);
+        case TYPE_FN: {
+            FnParam *params = t->param_count > 0
+                ? calloc((size_t)t->param_count, sizeof(*params)) : NULL;
+            if (t->param_count > 0 && !params) return NULL;
+            for (int i = 0; i < t->param_count; ++i) {
+                params[i].name = t->params[i].name
+                    ? strdup(t->params[i].name) : NULL;
+                params[i].optional = t->params[i].optional;
+                params[i].rest = t->params[i].rest;
+                params[i].type = type_clone(t->params[i].type);
+            }
+            Type *c = type_fn(params, t->param_count,
+                              type_clone(t->return_type));
+            return c;
+        }
         case TYPE_ARROW: {
             Type *c = type_arrow(
                 type_clone(t->arrow_param), type_clone(t->arrow_ret));
+            c->arrow_is_nullary = t->arrow_is_nullary;
             c->arrow_effect_complete = t->arrow_effect_complete;
             if (t->arrow_effect_scheme) {
                 c->arrow_effect_scheme = strdup(t->arrow_effect_scheme);
@@ -1761,7 +1965,12 @@ const char *type_to_string(Type *t) {
         snprintf(buf, 512, "%c", 'a' + (t->var_id % 26));
         return buf;
     case TYPE_ARROW:
-        if (t->arrow_effect_name)
+        if (t->arrow_is_nullary && t->arrow_effect_name)
+            snprintf(buf, 512, "-%s-> %s", t->arrow_effect_name,
+                     type_to_string(t->arrow_ret));
+        else if (t->arrow_is_nullary)
+            snprintf(buf, 512, "-> %s", type_to_string(t->arrow_ret));
+        else if (t->arrow_effect_name)
             snprintf(buf, 512, "%s -%s-> %s",
                      type_to_string(t->arrow_param), t->arrow_effect_name,
                      type_to_string(t->arrow_ret));
@@ -1793,6 +2002,12 @@ const char *type_to_string(Type *t) {
                 snprintf(buf, 512, "Coll :: %s", type_to_string(t->element_type));
             else
                 snprintf(buf, 512, "Coll");
+            return buf;
+        case TYPE_VARIADIC:
+            if (t->element_type)
+                snprintf(buf, 512, "Variadic :: %s", type_to_string(t->element_type));
+            else
+                snprintf(buf, 512, "Variadic");
             return buf;
         case TYPE_PATH: return "Path";
         case TYPE_ESCAPE: return "Escape";

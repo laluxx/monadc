@@ -4,6 +4,7 @@
 #include "infer.h"
 #include "dep.h"
 #include "effects/effect.h"
+#include "reader.h"
 
 static bool require_explicit_effect_arrows = true;
 
@@ -65,9 +66,14 @@ static bool text_path_byte_pointer_compatible(Type *a, Type *b) {
 
 Env *env_create(void) {
     Env *t     = malloc(sizeof(Env));
+    if (!t) return NULL;
     t->size    = INITIAL_SIZE;
     t->count   = 0;
     t->buckets = calloc(t->size, sizeof(EnvEntry *));
+    if (!t->buckets) {
+        free(t);
+        return NULL;
+    }
     t->parent  = NULL;
     t->infer_env = NULL;
     return t;
@@ -75,6 +81,7 @@ Env *env_create(void) {
 
 Env *env_create_child(Env *parent) {
     Env *t    = env_create();
+    if (!t) return NULL;
     t->parent = parent;
     return t;
 }
@@ -167,7 +174,12 @@ bool env_is_local(Env *table, const char *name) {
 
 static EnvEntry *new_entry(const char *name) {
     EnvEntry *e  = calloc(1, sizeof(EnvEntry));
+    if (!e) READER_ERROR(1, 1, "out of memory while allocating environment entry");
     e->name      = strdup(name);
+    if (!e->name) {
+        free(e);
+        READER_ERROR(1, 1, "out of memory while copying environment name");
+    }
     e->arity_min = -1;
     e->arity_max = -1;
     e->adt_tag   = -1;
@@ -335,12 +347,19 @@ void env_insert_builtin(Env *table, const char *name,
         e->arity_max = arity_max;
         free(e->docstring);
         e->docstring = docstring ? strdup(docstring) : NULL;
+        if (docstring && !e->docstring)
+            READER_ERROR(1, 1, "out of memory while copying builtin documentation");
     } else {
         e = new_entry(name);
         e->kind      = ENV_BUILTIN;
         e->arity_min = arity_min;
         e->arity_max = arity_max;
         e->docstring = docstring ? strdup(docstring) : NULL;
+        if (docstring && !e->docstring) {
+            free_entry_fields(e);
+            free(e);
+            READER_ERROR(1, 1, "out of memory while copying builtin documentation");
+        }
         chain(table, e);
     }
     memset(e->param_kinds, PARAM_VALUE, sizeof(e->param_kinds));
@@ -386,6 +405,7 @@ void env_insert_func(Env *table, const char *name,
     e->param_count = param_count;
     e->return_type = return_type;
     e->func_ref    = func_ref;
+    e->closure_env = NULL;
     e->arity_min   = param_count;
     e->arity_max   = param_count;
     e->docstring   = docstring ? strdup(docstring) : NULL;
@@ -494,6 +514,9 @@ static void build_bracket(EnvEntry *e, char *buf, size_t sz) {
             snprintf(buf, sz, "[%s :: Fn -> %s]", name_buf, ret);
         return;
     }
+
+    default:
+        break;
     }
 }
 
@@ -617,13 +640,21 @@ static struct DepCtx *env_get_dep(Env *env) {
     return NULL;
 }
 
-void env_init_infer(Env *root) {
-    if (root->infer_env) return;   /* idempotent */
+bool env_init_infer(Env *root) {
+    if (!root) return false;
+    if (root->infer_env) return true;   /* idempotent */
     root->infer_env = infer_env_create();
+    if (!root->infer_env) return false;
     /* Bootstrap built-in type schemes into the infer env */
     InferCtx *bctx = infer_ctx_create(root->infer_env, env_get_dep(root), "<builtins>");
+    if (!bctx) {
+        infer_env_free(root->infer_env);
+        root->infer_env = NULL;
+        return false;
+    }
     infer_register_builtins(bctx);
     infer_ctx_free(bctx);
+    return true;
 }
 
 struct InferEnv *env_get_infer(Env *env) {
@@ -764,6 +795,14 @@ static Type *hm_signature_from_lambda(InferCtx *ctx, AST *lambda_ast) {
     Type *sig = type_from_name(lambda_ast->lambda.return_type);
     if (!sig) sig = type_unknown();
 
+    /* A zero-parameter effectful lambda carries its effect in the annotated
+     * return spelling (`-io-> T`) rather than on a parameter row.  Keep that
+     * nullary arrow intact so callers can evaluate the definition with no
+     * synthetic argument. */
+    if (lambda_ast->lambda.param_count == 0 &&
+        sig->kind == TYPE_ARROW && sig->arrow_is_nullary)
+        return sig;
+
     int ann_from[64];
     Type *ann_to[64];
     int ann_count = 0;
@@ -787,6 +826,18 @@ static Type *hm_signature_from_lambda(InferCtx *ctx, AST *lambda_ast) {
     }
 
     return sig;
+}
+
+/* Effect labels describe evaluation, not the value-level shape of a
+ * signature.  During recursive inference a dependent placeholder can leave
+ * a stale constraint behind even though the inferred value type agrees with
+ * an explicitly effectful annotation. */
+static bool hm_value_shapes_equal(const Type *a, const Type *b) {
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->kind == TYPE_ARROW)
+        return hm_value_shapes_equal(a->arrow_param, b->arrow_param) &&
+               hm_value_shapes_equal(a->arrow_ret, b->arrow_ret);
+    return types_equal(a, b);
 }
 
 static bool compact_effect_label_is_trait(const char *label) {
@@ -884,7 +935,13 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     if (!ienv) return NULL;
 
     InferEnv *child = infer_env_create_child(ienv);
+    if (!child)
+        READER_ERROR(1, 1, "out of memory while creating definition inference environment");
     InferCtx *ctx   = infer_ctx_create(child, env_get_dep(env), filename ? filename : "<unknown>");
+    if (!ctx) {
+        infer_env_free(child);
+        READER_ERROR(1, 1, "out of memory while creating definition inference context");
+    }
     /* Pre-bind recursive self references.
      * If the function has an explicit signature, recursive calls must use
      * that signature while inferring the body. Otherwise a recursive call can
@@ -927,6 +984,19 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
             type_free(inferred_alpha);
             type_free(sig_alpha);
             if (alpha_equal) {
+                scheme = infer_generalise(ctx, sig, ienv);
+                infer_env_insert(ienv, name, scheme);
+                env_set_scheme(env, name, scheme_clone(scheme));
+                infer_expression_judgment_free(&inferred_judgment);
+                infer_ctx_free(ctx);
+                infer_env_free(child);
+                return scheme;
+            }
+
+            /* A declared effect arrow and the value-level HM arrow have the
+             * same runtime shape.  Preserve the declaration when inference
+             * differs only in the per-arrow effect metadata. */
+            if (hm_value_shapes_equal(inferred, sig)) {
                 scheme = infer_generalise(ctx, sig, ienv);
                 infer_env_insert(ienv, name, scheme);
                 env_set_scheme(env, name, scheme_clone(scheme));
@@ -1015,9 +1085,18 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
             if (!is_instance_method) {
                 /* Build expected signature from registered param types */
                 bool has_concrete_params = true;
-                for (int i = 0; i < ee->param_count; i++) {
-                    if (!ee->params[i].type) { has_concrete_params = false; break; }
-                    if (ee->params[i].type->kind == TYPE_UNKNOWN) { has_concrete_params = false; break; }
+                /* Live-image bindings may carry only a parameter count while
+                 * their erased parameter vector is not materialized.  Such a
+                 * binding must not make the compiler dereference a null
+                 * vector while checking a later definition with the same
+                 * name; treat it exactly like an unconstrained signature. */
+                if (ee->param_count > 0 && !ee->params) {
+                    has_concrete_params = false;
+                } else {
+                    for (int i = 0; i < ee->param_count; i++) {
+                        if (!ee->params[i].type) { has_concrete_params = false; break; }
+                        if (ee->params[i].type->kind == TYPE_UNKNOWN) { has_concrete_params = false; break; }
+                    }
                 }
 
                 if (has_concrete_params || ee->return_type) {
@@ -1270,6 +1349,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
                 qtt_source_grade_scheme(
                     lambda_ast, ctx,
                     qtt_compiler_module_id(filename));
+            if (source_grades.status == QTT_SOURCE_GRADES_OUT_OF_MEMORY)
+                READER_ERROR(lambda_ast->line, lambda_ast->column,
+                    "out of memory while deriving quantitative scheme for '%s'",
+                    name);
             if (source_grades.status == QTT_SOURCE_GRADES_OK) {
                 scheme_set_grade_scheme(scheme, source_grades.scheme);
             }

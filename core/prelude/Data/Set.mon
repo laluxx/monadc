@@ -446,7 +446,7 @@ define non-empty? :: {a} -> Bool
 
 | Cardinality is the number of equivalence classes represented by the private
 | presentation, hence Eq is genuinely required by this reference model.
-define cardinality :: Eq a => {a} -> Int
+define cardinality size :: Eq a => {a} -> Int
   values -> set-list-length (set-list-unique (set-presentation values))
 
 
@@ -457,8 +457,7 @@ define singleton? :: Eq a => {a} -> Bool
 | This is deliberately the ONLY generic escape from Set to an ordered
 | sequence.  Unlike a presentation-revealing to-list, it is a genuine function
 | of the extensional set whenever Eq and Ord are coherent.
-define to-ascending-list :: (Eq a, Ord a) => {a} -> [a]
-  :alias elements
+define to-ascending-list elements :: (Eq a, Ord a) => {a} -> [a]
   values -> set-list-canonical (set-presentation values)
 
 
@@ -484,7 +483,7 @@ define remove :: Eq a => a -> {a} -> {a}
 
 | Union is literally concatenation at the presentation level.  Associativity,
 | commutativity, idempotence, and the empty identity arise extensionally.
-define union ∪ :: {a} -> {a} -> {a}
+define union U ∪ :: {a} -> {a} -> {a}
   left right ->
     from-list (set-list-append
       (set-presentation left)
@@ -1109,6 +1108,8 @@ tests
   :construction:
   assert-eq (cardinality empty-set)                       0    "Data.Set empty cardinality"
   assert-eq (cardinality (from-list (list 1 2 2 3 1)))   3    "Data.Set cardinality counts extensional members"
+  assert-eq (size (from-list (list 1 2 2 3 1)))          3    "Data.Set size alias"
+  assert-eq (show (elements (from-list (list 3 1 2 1 3)))) "(1 2 3)" "Data.Set elements alias"
   assert-eq (singleton? (singleton 42))                   True "Data.Set singleton"
   :construction:
 
@@ -1121,6 +1122,7 @@ tests
 
   :algebra:
   assert-eq ({1 2}   ∪ {2 3})   {1 2 3} "Data.Set union notation"
+  assert-eq (U {1 2} {2 3})     {1 2 3} "Data.Set union alias"
   assert-eq ({1 2 3} ∩ {2 3 4}) {2 3}   "Data.Set intersection notation"
   assert-eq ({1 2 3} ∖ {2 3})   {1}     "Data.Set difference notation"
   assert-eq ({1 2}   △ {2 3})   {1 3}   "Data.Set symmetric difference notation"

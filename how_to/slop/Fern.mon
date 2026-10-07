@@ -1,0 +1,178 @@
+;;; Fern.mon --- A Barnsley fern drawn by the chaos game
+
+:author   "Claude"
+:version  0.1.0
+:keywords terminal barnsley fern chaos-game ifs affine fractal
+
+;;; Commentary:
+
+ The fern is an iterated function system wearing a costume of randomness.
+ Four affine maps -- each a squeeze, a turn, and a shift -- are chosen by
+ dice every step, and the orbit of the point lands on one leaflet of a
+ fractal fern:
+
+     f1 (stem)        p = 1%     x' = 0        y' = 0.16 y
+     f2 (successively smaller leaflets)   p = 85%
+     f3 (left leaflet)  p = 7%
+     f4 (right leaflet) p = 7%
+
+        %%%%%
+      %%%%%%%%       14,000 dice rolls later, the fern draws itself.
+       %%%%%%
+        %%%%
+      %%%%%%%%
+    %%%%%%%%%%%%
+
+ The chaos game needs no canvas: the point itself is two scalar globals
+ advanced by =set!=, and every landing is painted immediately with
+ cursor-addressing.  Nothing is stored; the fern IS the sequence of visits.
+ The dice are a pure hash of the step index, so the same fern grows on
+ every run.
+
+;;; Code:
+
+import IO
+import Data.Bool
+import Text.Format
+
+module Fern
+  [choose-branch apply-branch plot fern-cols fern-rows
+   wait-ms do-nanosleep main]
+
+include <math.h>
+
+
+;;; Pacing: nanosleep(2) through inline assembly (used between growth
+| batches so the fern appears to sprout rather than flash).
+
+layout WaitSpec
+  sec  :: Int
+  nsec :: Int
+
+
+define do-nanosleep :: *a -io-> Int
+  request ->
+    asm mov 35 %rax
+        mov request %rdi
+        mov 0 %rsi
+        syscall ret
+
+
+define wait-ms :: Int -io-> Int
+  ms ->
+    def spec (WaitSpec 0 (ms * 1000000))
+    do-nanosleep (&spec)
+
+
+;;; The four affine maps of Barnsley's fern
+
+| The branch is chosen by an iterated LCG whose middle bits feed the dice --
+| a linear function of the step index alone correlates with the orbit and
+| scatters the fern into dust (learned the hard way; the seed must ITERATE).
+define lcg-seed :: Int 12345
+
+define choose-branch :: Int -io-> Int
+  _ ->
+    set! lcg-seed ((lcg-seed * 1103515245 + 12345) % 2147483648)
+    branch-pick (% (lcg-seed / 65536) 100)
+
+
+define branch-pick :: Int -> Int
+  h | (< h 1) -> 1
+    | (< h 86) -> 2
+    | (< h 93) -> 3
+    | otherwise -> 4
+
+
+;;; The point lives in two scalar globals advanced per step.
+
+define px :: (Float 0.0)
+define py :: (Float 0.0)
+
+
+define next-x :: Int -> Float -> Float -> Float
+  branch x y | (= branch 1) -> 0.0
+             | (= branch 2) -> 0.85 * x + 0.04 * y
+             | (= branch 3) -> 0.2 * x - 0.26 * y
+             | otherwise -> -0.15 * x + 0.28 * y
+
+
+define next-y :: Int -> Float -> Float -> Float
+  branch x y | (= branch 1) -> 0.16 * y
+             | (= branch 2) -> -0.04 * x + 0.85 * y + 1.6
+             | (= branch 3) -> 0.23 * x + 0.22 * y + 1.6
+             | otherwise -> 0.26 * x + 0.24 * y + 0.44
+
+
+;;; Mapping the point onto terminal cells
+
+define fern-cols :: Int 100
+define fern-rows :: Int 48
+
+
+define col-of :: Float -> Int
+  x -> (Int (((x + 2.2) / 4.9) * (Float fern-cols))) + 1
+
+
+define row-of :: Float -> Int
+  y | (> y 9.99) -> 1
+    | (< y 0.0) -> 1
+    | otherwise -> (Int ((9.99 - y) / 9.99 * (Float fern-rows))) / 2 + 1
+
+
+| Green gets darker toward the top: young leaflets are pale.
+define shade-of :: Int -> String
+  i | (> (% i 5) 2) -> "\x1b[38;2;60;180;80m▓"
+    | otherwise -> "\x1b[38;2;30;130;60m▒"
+
+
+;;; The growth loop: one recursive scan, one write per point.
+
+define total-points :: Int 14000
+define plot-cursor :: Int 0
+
+
+define plot :: Int -io-> Int
+  i | (>= i total-points) -> 0
+    | otherwise ->
+        def branch (choose-branch i)
+        def nx (next-x branch px py)
+        def ny (next-y branch px py)
+        set! px nx
+        set! py ny
+        def painted (write-text stdout ("\x1b[" ++ (int->text (row-of ny)) ++ ";" ++ (int->text (col-of nx)) ++ "H" ++ (shade-of i)))
+        def _ (sprawl i)
+        plot (i + 1)
+
+
+| Every 700 points the demo pauses a beat, so the fern visibly sprouts.
+define sprawl :: Int -io-> Int
+  i | (= (% i 700) 0) -> wait-ms 60
+  _ -> 0
+
+
+define main :: Int -io-> Int
+  _ ->
+    write-text stdout "\x1b[2J\x1b[?25l"
+    def status (plot 0)
+    def _ (write-text stdout "\x1b[24;1H\x1b[38;2;150;160;178m")
+    write-text stdout "\x1b[0m\x1b[?25h\n barnsley fern -- 14000 visits of the chaos game\n"
+    0
+
+
+main 0
+
+
+;;; Tests
+| NOTE: bare assertions only -- :name: markers inside a tests block silently
+| disable the whole block in the current compiler.
+
+tests
+  assert-eq (choose-branch 0) 2 "hash of zero lands on the stem... twice removed"
+  assert-eq (choose-branch 0) (choose-branch 0) "the dice are deterministic"
+  assert-eq (branch-pick 0) 1 "hash 0 picks the stem"
+  assert-eq (branch-pick 50) 2 "hash 50 picks the big leaflet"
+  assert-eq (branch-pick 92) 3 "hash 92 picks the left leaflet"
+  assert-eq (branch-pick 99) 4 "hash 99 picks the right leaflet"
+  assert-eq (row-of 10.0) 1 "the sky above the fern clips to the top"
+  assert-eq (col-of (- 2.2)) 1 "the left edge maps to column one"

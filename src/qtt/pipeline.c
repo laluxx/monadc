@@ -1571,8 +1571,9 @@ QttGradeScheme *qtt_shadow_grade_scheme(
 
 static void shadow_demand_free(QttShadowDemandEvidence *demand) {
     if (!demand) return;
-    for (size_t i = 0; i < demand->premise_count; i++)
-        shadow_demand_free(demand->premises[i]);
+    if (demand->premises)
+        for (size_t i = 0; i < demand->premise_count; i++)
+            shadow_demand_free(demand->premises[i]);
     free(demand->premises);
     free(demand);
 }
@@ -1600,11 +1601,14 @@ static bool shadow_subject_is_parameter(
 
 static QttShadowDemandEvidence *shadow_demand_snapshot_at(
     const QttDemandDerivation *derivation,
-    uint64_t parent_id, size_t child_index, bool root) {
+    uint64_t parent_id, size_t child_index, bool root, bool *out_of_memory) {
     if (!derivation) return NULL;
     QttShadowDemandEvidence *snapshot =
         calloc(1, sizeof(*snapshot));
-    if (!snapshot) return NULL;
+    if (!snapshot) {
+        if (out_of_memory) *out_of_memory = true;
+        return NULL;
+    }
     uint64_t structural =
         qtt_demand_derivation_node_fingerprint(derivation);
     snapshot->node_id = root
@@ -1654,12 +1658,14 @@ static QttShadowDemandEvidence *shadow_demand_snapshot_at(
         : NULL;
     if (derivation->premise_count && !snapshot->premises) {
         shadow_demand_free(snapshot);
+        if (out_of_memory) *out_of_memory = true;
         return NULL;
     }
     for (size_t i = 0; i < derivation->premise_count; i++) {
         snapshot->premises[i] =
             shadow_demand_snapshot_at(
-                derivation->premises[i], snapshot->node_id, i, false);
+                derivation->premises[i], snapshot->node_id, i, false,
+                out_of_memory);
         if (!snapshot->premises[i]) {
             shadow_demand_free(snapshot);
             return NULL;
@@ -1669,8 +1675,9 @@ static QttShadowDemandEvidence *shadow_demand_snapshot_at(
 }
 
 static QttShadowDemandEvidence *shadow_demand_snapshot(
-    const QttDemandDerivation *derivation) {
-    return shadow_demand_snapshot_at(derivation, 0, 0, true);
+    const QttDemandDerivation *derivation, bool *out_of_memory) {
+    return shadow_demand_snapshot_at(
+        derivation, 0, 0, true, out_of_memory);
 }
 
 static QttShadowResult shadow_verify_lambda(
@@ -1696,6 +1703,11 @@ static QttShadowResult shadow_verify_lambda(
         closed_body ? lambda->lambda.body_exprs[0] : lambda,
         module_id, &result.core_error);
     if (!core) {
+        result.out_of_memory =
+            result.core_error == QTT_CORE_OUT_OF_MEMORY;
+        if (getenv("MONAD_QTT_DEBUG"))
+            fprintf(stderr, "[qtt-debug] core lower error=%d\n",
+                    (int)result.core_error);
         result.status =
             result.core_error == QTT_CORE_UNSUPPORTED_AST
                 ? QTT_SHADOW_UNSUPPORTED : QTT_SHADOW_INTERNAL_ERROR;
@@ -1704,6 +1716,8 @@ static QttShadowResult shadow_verify_lambda(
     result.core_lowered = true;
     result.core_validation = qtt_core_validate(core, module_id);
     if (result.core_validation != QTT_CORE_VALID) {
+        result.out_of_memory =
+            result.core_validation == QTT_CORE_VALIDATION_OUT_OF_MEMORY;
         result.status = QTT_SHADOW_INTERNAL_ERROR;
         qtt_core_free(core);
         return result;
@@ -1711,6 +1725,7 @@ static QttShadowResult shadow_verify_lambda(
     result.core_validated = true;
     QttTypeArena *type_arena = qtt_type_arena_new();
     if (!type_arena) {
+        result.out_of_memory = true;
         result.status = QTT_SHADOW_INTERNAL_ERROR;
         qtt_core_free(core);
         return result;
@@ -1721,6 +1736,8 @@ static QttShadowResult shadow_verify_lambda(
     if (closed_body) {
         QttTypeIdentityError identity_error = QTT_TYPE_IDENTITY_OK;
         if (!qtt_type_intern(type_arena, core->type, &identity_error).value) {
+            result.out_of_memory =
+                identity_error == QTT_TYPE_IDENTITY_OUT_OF_MEMORY;
             result.status = QTT_SHADOW_INTERNAL_ERROR;
             qtt_type_arena_free(type_arena);
             qtt_core_free(core);
@@ -1732,6 +1749,8 @@ static QttShadowResult shadow_verify_lambda(
         QttSignatureError signature_error = QTT_SIGNATURE_OK;
         signature = qtt_signature_derive(core, &signature_error);
         if (!signature) {
+            result.out_of_memory =
+                signature_error == QTT_SIGNATURE_OUT_OF_MEMORY;
             result.status = signature_error == QTT_SIGNATURE_OUT_OF_MEMORY
                 ? QTT_SHADOW_INTERNAL_ERROR : QTT_SHADOW_UNSUPPORTED;
             qtt_type_arena_free(type_arena);
@@ -1741,6 +1760,8 @@ static QttShadowResult shadow_verify_lambda(
         QttSignatureCanonicalization canonical =
             qtt_signature_canonicalize(signature, type_arena);
         if (canonical != QTT_SIGNATURE_CANONICAL) {
+            result.out_of_memory =
+                canonical == QTT_SIGNATURE_CANONICAL_OUT_OF_MEMORY;
             if (getenv("MONAD_QTT_DEBUG"))
                 fprintf(stderr, "[qtt-debug] signature canonical=%d\n",
                         canonical);
@@ -1752,10 +1773,13 @@ static QttShadowResult shadow_verify_lambda(
             qtt_core_free(core);
             return result;
         }
-        if (qtt_signature_validate_grades(signature, type_arena) !=
-            QTT_GRADED_PROOF_VALID) {
+        QttGradedProofValidation grade_validation =
+            qtt_signature_validate_grades(signature, type_arena);
+        if (grade_validation != QTT_GRADED_PROOF_VALID) {
             if (getenv("MONAD_QTT_DEBUG"))
                 fprintf(stderr, "[qtt-debug] graded proof invalid\n");
+            result.out_of_memory =
+                grade_validation == QTT_GRADED_PROOF_OUT_OF_MEMORY;
             result.status = QTT_SHADOW_INTERNAL_ERROR;
             qtt_signature_free(signature);
             qtt_type_arena_free(type_arena);
@@ -1782,6 +1806,7 @@ static QttShadowResult shadow_verify_lambda(
                          sizeof(*evidence->parameters))
                 : NULL;
             if (signature->parameter_count && !evidence->parameters) {
+                result.out_of_memory = true;
                 evidence->details_complete = false;
                 evidence->parameter_count = 0;
             } else {
@@ -1803,10 +1828,16 @@ static QttShadowResult shadow_verify_lambda(
                             core->lambda.body,
                             source->var,
                             &demand_error);
+                    bool snapshot_oom = false;
                     if (derivation)
                         target->demand =
-                            shadow_demand_snapshot(derivation);
+                            shadow_demand_snapshot(derivation,
+                                                  &snapshot_oom);
                     qtt_demand_derivation_free(derivation);
+                    if (demand_error == QTT_DEMAND_OUT_OF_MEMORY)
+                        result.out_of_memory = true;
+                    result.out_of_memory =
+                        result.out_of_memory || snapshot_oom;
                     if (!target->demand)
                         evidence->details_complete = false;
                 }
@@ -1818,10 +1849,15 @@ static QttShadowResult shadow_verify_lambda(
     }
     result.canonical_type_count = qtt_type_arena_count(type_arena);
     if (!anf) {
+        if (getenv("MONAD_QTT_DEBUG"))
+            fprintf(stderr, "[qtt-debug] anf lower error=%d\n",
+                    (int)result.lower_error);
         result.status =
             result.lower_error == QTT_ANF_LOWER_UNSUPPORTED_CORE ||
             result.lower_error == QTT_ANF_LOWER_MALFORMED_LITERAL
                 ? QTT_SHADOW_UNSUPPORTED : QTT_SHADOW_INTERNAL_ERROR;
+        result.out_of_memory =
+            result.lower_error == QTT_ANF_LOWER_OUT_OF_MEMORY;
         qtt_signature_free(signature);
         qtt_type_arena_free(type_arena);
         qtt_core_free(core);
@@ -1829,6 +1865,9 @@ static QttShadowResult shadow_verify_lambda(
     }
     result.anf_lowered = true;
     QttAnfVerification verification = qtt_anf_infer_loan_regions(anf);
+    if (getenv("MONAD_QTT_DEBUG") && verification.error != QTT_ANF_VALID)
+        fprintf(stderr, "[qtt-debug] loan regions error=%d\n",
+                (int)verification.error);
     result.verification_ran = true;
     result.verification_error = verification.error;
     result.block_count = anf->block_count;
@@ -1840,6 +1879,7 @@ static QttShadowResult shadow_verify_lambda(
             ? calloc(anf->block_count, sizeof(*evidence->blocks))
             : NULL;
         if (anf->block_count && !evidence->blocks) {
+            result.out_of_memory = true;
             evidence->details_complete = false;
             evidence->block_count = 0;
         } else {
@@ -1883,6 +1923,7 @@ static QttShadowResult shadow_verify_lambda(
                      !target->arguments) ||
                     (source->terminator.else_argument_count &&
                      !target->else_arguments)) {
+                    result.out_of_memory = true;
                     evidence->details_complete = false;
                     target->instruction_count = 0;
                     target->parameter_count = 0;
@@ -1931,6 +1972,8 @@ static QttShadowResult shadow_verify_lambda(
     }
     result.status = verification.error == QTT_ANF_VALID
         ? QTT_SHADOW_VERIFIED : QTT_SHADOW_INTERNAL_ERROR;
+    result.out_of_memory = result.out_of_memory ||
+        verification.error == QTT_ANF_OUT_OF_MEMORY;
     qtt_anf_program_free(anf);
     qtt_signature_free(signature);
     qtt_type_arena_free(type_arena);

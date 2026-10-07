@@ -6,4 +6,4 @@
 :TEST-EXPECT one owner performs open, typed bind, direct call, and close
 :TEST-MENU-PATH embedding/branches/surface/atom.embedding.32.surface.one-owner-host
 */
-#include "../../../../../how_to/Embedding.c"
+#include "../../../../../../../../how_to/Embedding.c"

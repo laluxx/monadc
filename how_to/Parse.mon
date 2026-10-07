@@ -54,12 +54,12 @@ module HowTo.Parse
 ;;; Recognizing one token
 
 define letter-a? :: Char -> Bool
-  character | = 0x61    -> True
-            | otherwise -> False
+  c | = 0x61    -> True
+    | otherwise -> False
 
 
 define decimal-digit? :: Char -> Bool
-  character -> digit? character
+  c -> digit? c
 
 
 define letter-parser :: Int -> Int -> [Int] -> ParseReply Int
@@ -93,8 +93,8 @@ define parse-digits :: [Int] -> ParseReply [Int]
 
 ;;; Inspecting replies
 
-define valid-input   :: [Int] ⌜0x61 0x37⌝
-define invalid-input :: [Int] ⌜0x61 0x78⌝
+define valid-input   ⌜0x61 0x37⌝
+define invalid-input ⌜0x61 0x78⌝
 
 
 tests

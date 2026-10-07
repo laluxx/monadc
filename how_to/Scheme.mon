@@ -1,7 +1,7 @@
 ;;; Scheme.mon --- A tiny Scheme, parsed and evaluated in Monad
 
-:author Laluxx
-:version 0.1.0
+:author   Laluxx
+:version  0.1.0
 :keywords how-to scheme interpreter parser combinators recursion
 
 ;;; Commentary:
@@ -9,7 +9,7 @@
  A language can be small without being a toy-shaped pile of special cases.
  This example follows the whole path from source text to a useful result:
 
-   source  =->=  Text.Parser  =->=  ScmValue  =->=  evaluate  =->=  render
+   source  =->=  Text.Parser  =->=  Scm  =->=  evaluate  =->=  render
 
  The reader recognizes integers, booleans, symbols, lists, and quote sugar.
  The evaluator adds lexical names, quotation, conditionals, and
@@ -35,43 +35,43 @@ module Main where
 
 ;;; Scheme values
 
-data ScmValue
+data Scm
   = ScmNumber  Int
   | ScmBoolean Bool
   | ScmSymbol  String
-  | ScmList    [ScmValue]
+  | ScmList    [Scm]
   | ScmError   String
 
 
 layout ScmBinding
   name  :: String
-  value :: ScmValue
+  value :: Scm
 
 
-define scm-true :: ScmValue
+define scm-true :: Scm
   ScmBoolean True
 
 
-define scm-false :: ScmValue
+define scm-false :: Scm
   ScmBoolean False
 
 
 ;;; Reading Scheme
 
 define scm-symbol-character? :: Char -> Bool
-  character | blank?      -> False
-            | linebreak?  -> False
-            | = '('       -> False
-            | = ')'       -> False
-            | = Char 0x27 -> False
-            | otherwise    -> True
+  c | blank?      -> False
+    | linebreak?  -> False
+    | = '('       -> False
+    | = ')'       -> False
+    | = Char 0x27 -> False
+    | otherwise  -> True
 
 
-define scm-symbol-value :: [Int] -> ScmValue
+define scm-symbol-value :: [Int] -> Scm
   scalars -> ScmSymbol (scalars->text scalars)
 
 
-define scm-number-value :: String -> ScmValue
+define scm-number-value :: String -> Scm
   text -> ScmNumber (parse-value 0 (signed-int 0 (decode-utf8 text)))
 
 
@@ -80,113 +80,113 @@ define scm-symbol-scalars-parser :: Int -> Int -> [Int] -> ParseReply [Int]
     parser-lexeme (parser-some-up-to 64 905 (parser-satisfy scm-symbol-character?)) code offset input
 
 
-define scm-symbol-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-symbol-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset input ->
     parser-map scm-symbol-value scm-symbol-scalars-parser code offset input
 
 
-define scm-number-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-number-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     parser-map scm-number-value (parser-lexeme (parser-decimal-lexeme-up-to 32 4)) code offset bytes
 
 
-define scm-boolean-reply :: ScmValue -> ParseReply Int -> ParseReply ScmValue
+define scm-boolean-reply :: Scm -> ParseReply Int -> ParseReply Scm
   value [Parsed _ offset consumed]  -> Parsed value offset consumed
   _ [Rejected failure consumed]     -> Rejected failure consumed
 
 
-define scm-true-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-true-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     scm-boolean-reply scm-true (parser-symbol ⌜0x23 0x74⌝ code offset bytes)
 
 
-define scm-false-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-false-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     scm-boolean-reply scm-false (parser-symbol ⌜0x23 0x66⌝ code offset bytes)
 
 
-define scm-quote-value :: ScmValue -> ScmValue
+define scm-quote-value :: Scm -> Scm
   value -> ScmList (list (ScmSymbol "quote") value)
 
 
-define scm-after-quote :: Int -> Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-after-quote :: Int -> Int -> Int -> [Int] -> ParseReply Scm
   _ code offset bytes ->
     parser-map scm-quote-value scm-expression code offset bytes
 
 
-define scm-quote-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-quote-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset input ->
     parser-bind (parser-symbol ⌜0x27⌝) scm-after-quote code offset input
 
 
-define scm-reverse :: [ScmValue] -> [ScmValue] -> [ScmValue]
+define scm-reverse :: [Scm] -> [Scm] -> [Scm]
   result []           -> result
   result [value|rest] -> scm-reverse (prepend value result) rest
 
 
-define scm-list-finished :: [ScmValue] -> Int -> [Int] -> ParseReply ScmValue
+define scm-list-finished :: [Scm] -> Int -> [Int] -> ParseReply Scm
   values offset bytes ->
     def final-offset (skip-space-offset offset bytes)
     Parsed (ScmList (scm-reverse [] values)) final-offset True
 
 
-define scm-list-next :: [ScmValue] -> ScmValue -> Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-list-next :: [Scm] -> Scm -> Int -> Int -> [Int] -> ParseReply Scm
   values value code offset bytes ->
     scm-list-items (prepend value values) code offset bytes
 
 
-define scm-list-item-or-close :: [ScmValue] -> Int -> Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-list-item-or-close :: [Scm] -> Int -> Int -> Int -> [Int] -> ParseReply Scm
   values code offset byte rest
     | byte = 0x29 -> scm-list-finished values (offset + 1) rest
     | otherwise   -> parser-bind scm-expression (scm-list-next values) code offset (prepend byte rest)
 
 
-define scm-list-items :: [ScmValue] -> Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-list-items :: [Scm] -> Int -> Int -> [Int] -> ParseReply Scm
   values code offset [] -> Rejected (ParserFailure offset code (expectation-named code "closing parenthesis")) True
   values code offset [byte|rest] -> scm-list-item-or-close values code offset byte rest
 
 
-define scm-list-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-list-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     parser-bind (parser-symbol ⌜0x28⌝) scm-after-opening code offset bytes
 
 
-define scm-after-opening :: Int -> Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-after-opening :: Int -> Int -> Int -> [Int] -> ParseReply Scm
   _ code offset bytes -> scm-list-items [] code offset bytes
 
 
-define scm-boolean-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-boolean-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     parser-or scm-true-parser scm-false-parser code offset bytes
 
 
-define scm-atom-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-atom-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset [] -> scm-number-or-symbol-parser code offset []
   code offset bytes -> scm-atom-start code offset bytes bytes[0]
 
 
-define scm-atom-start :: Int -> Int -> [Int] -> Int -> ParseReply ScmValue
+define scm-atom-start :: Int -> Int -> [Int] -> Int -> ParseReply Scm
   code offset bytes byte
     | byte = 0x23 -> scm-boolean-parser code offset bytes
     | otherwise   -> scm-number-or-symbol-parser code offset bytes
 
 
-define scm-number-or-symbol-parser :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-number-or-symbol-parser :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     parser-or (parser-attempt scm-number-parser) scm-symbol-parser code offset bytes
 
 
-define scm-expression :: Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-expression :: Int -> Int -> [Int] -> ParseReply Scm
   code offset bytes ->
     parser-or scm-quote-parser (parser-or scm-list-parser scm-atom-parser) code offset bytes
 
 
-define scm-read :: [Int] -> ParseReply ScmValue
+define scm-read :: [Int] -> ParseReply Scm
   bytes ->
     parser-complete (parser-bind (parser-lexeme-value 0) scm-after-leading-space) 909 900 0 bytes
 
 
-define scm-after-leading-space :: Int -> Int -> Int -> [Int] -> ParseReply ScmValue
+define scm-after-leading-space :: Int -> Int -> Int -> [Int] -> ParseReply Scm
   _ code offset bytes -> scm-expression code offset bytes
 
 
@@ -194,57 +194,57 @@ define scm-after-leading-space :: Int -> Int -> Int -> [Int] -> ParseReply ScmVa
 
 ;; Names
 
-define environment-find :: String -> [ScmBinding] -> ScmValue
+define environment-find :: String -> [ScmBinding] -> Scm
   name [] -> ScmError ("unbound symbol: " ++ name)
   name [entry|rest]
     | name = entry.name -> entry.value
     | otherwise         -> environment-find name rest
 
 
-define truthy? :: ScmValue -> Bool
+define truthy? :: Scm -> Bool
   [ScmBoolean value] -> value
   _                  -> True
 
 
 ;;;; Primitive procedures
 
-define evaluate-values :: [ScmValue] -> [ScmBinding] -> [ScmValue]
+define evaluate-values :: [Scm] -> [ScmBinding] -> [Scm]
   [] _ -> []
   [value|rest] environment ->
     prepend (evaluate value environment) (evaluate-values rest environment)
 
 
-define sum-values :: Int -> [ScmValue] -> ScmValue
+define sum-values :: Int -> [Scm] -> Scm
   total [] -> ScmNumber total
   total [value|rest] -> sum-value total value rest
 
 
-define sum-value :: Int -> ScmValue -> [ScmValue] -> ScmValue
+define sum-value :: Int -> Scm -> [Scm] -> Scm
   total [ScmNumber value] rest -> sum-values (total + value) rest
   _ _ _ -> ScmError "+ expects numbers"
 
 
-define multiply-values :: Int -> [ScmValue] -> ScmValue
+define multiply-values :: Int -> [Scm] -> Scm
   total [] -> ScmNumber total
   total [value|rest] -> multiply-value total value rest
 
 
-define multiply-value :: Int -> ScmValue -> [ScmValue] -> ScmValue
+define multiply-value :: Int -> Scm -> [Scm] -> Scm
   total [ScmNumber value] rest -> multiply-values (total * value) rest
   _ _ _ -> ScmError "* expects numbers"
 
 
-define greater-values :: [ScmValue] -> ScmValue
+define greater-values :: [Scm] -> Scm
   [left, right] -> greater-pair left right
   _ -> ScmError "> expects two numbers"
 
 
-define greater-pair :: ScmValue -> ScmValue -> ScmValue
+define greater-pair :: Scm -> Scm -> Scm
   [ScmNumber left] [ScmNumber right] -> ScmBoolean (left > right)
   _ _ -> ScmError "> expects two numbers"
 
 
-define apply-scm :: String -> [ScmValue] -> ScmValue
+define apply-scm :: String -> [Scm] -> Scm
   name values
     | name = "+" -> sum-values 0 values
     | name = "*" -> multiply-values 1 values
@@ -254,31 +254,31 @@ define apply-scm :: String -> [ScmValue] -> ScmValue
 
 ;;;; Special forms and evaluation
 
-define evaluate-if :: [ScmValue] -> [ScmBinding] -> ScmValue
+define evaluate-if :: [Scm] -> [ScmBinding] -> Scm
   [condition, consequent, alternative] environment
     | truthy? (evaluate condition environment) -> evaluate consequent environment
     | otherwise                                -> evaluate alternative environment
   _ _ -> ScmError "if expects three expressions"
 
 
-define evaluate-form :: String -> [ScmValue] -> [ScmBinding] -> ScmValue
+define evaluate-form :: String -> [Scm] -> [ScmBinding] -> Scm
   name [value] _ | name = "quote" -> value
   name values environment | name = "if" -> evaluate-if values environment
   name values environment ->
     apply-scm name (evaluate-values values environment)
 
 
-define evaluate-list :: [ScmValue] -> [ScmBinding] -> ScmValue
+define evaluate-list :: [Scm] -> [ScmBinding] -> Scm
   [] _ -> ScmList []
   [head|values] environment -> evaluate-call head values environment
 
 
-define evaluate-call :: ScmValue -> [ScmValue] -> [ScmBinding] -> ScmValue
+define evaluate-call :: Scm -> [Scm] -> [ScmBinding] -> Scm
   [ScmSymbol name] values environment -> evaluate-form name values environment
   _ _ _ -> ScmError "procedure position must be a symbol"
 
 
-define evaluate :: ScmValue -> [ScmBinding] -> ScmValue
+define evaluate :: Scm -> [ScmBinding] -> Scm
   [ScmNumber value] _  -> ScmNumber value
   [ScmBoolean value] _ -> ScmBoolean value
   [ScmSymbol name] environment -> environment-find name environment
@@ -288,7 +288,7 @@ define evaluate :: ScmValue -> [ScmBinding] -> ScmValue
 
 ;;;; Printing
 
-define render-scm-tail :: [ScmValue] -> String
+define render-scm-tail :: [Scm] -> String
   [] -> ""
   [value] -> render-scm value
   [value|rest] -> (render-scm value) ++ " " ++ (render-scm-tail rest)
@@ -299,7 +299,7 @@ define render-scm-boolean :: Bool -> String
         | otherwise -> "#f"
 
 
-define render-scm :: ScmValue -> String
+define render-scm :: Scm -> String
   [ScmNumber value]  -> (int->text value)
   [ScmBoolean value] -> render-scm-boolean value
   [ScmSymbol name]   -> name
@@ -340,7 +340,7 @@ tests
   assert-eq
     (reply-ok? (scm-read (decode-utf8 "(+ 1 2")))
     False
-                                                                "a missing parenthesis is a structured parser failure"
+                                                               "a missing parenthesis is a structured parser failure"
 
 
 scheme-repl 0

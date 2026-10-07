@@ -2,8 +2,15 @@
 
 #include <string.h>
 
+const char *wisp_syntax_canonical_operator(const char *name) {
+    return name && strcmp(name, "&&") == 0 ? "and" : name;
+}
+
 int wisp_syntax_operator_precedence(const char *name) {
     if (!name) return -1;
+    name = wisp_syntax_canonical_operator(name);
+    if (strcmp(name, "$")   == 0) return 0;
+    if (strcmp(name, "<-")  == 0) return 1;
     if (strcmp(name, "|>")  == 0) return 1;
     if (strcmp(name, "or")  == 0) return 1;
     if (strcmp(name, "and") == 0) return 2;
@@ -75,8 +82,11 @@ bool wisp_syntax_is_infix_operator(const char *text) {
             strcmp(text, ">")   == 0 ||
             strcmp(text, "<=")  == 0 ||
             strcmp(text, ">=")  == 0 ||
+            strcmp(text, "<-")  == 0 ||
             strcmp(text, "++")  == 0 ||
             strcmp(text, "∪")   == 0 ||
+            strcmp(text, "&&")  == 0 ||
+            strcmp(text, "$")   == 0 ||
             strcmp(text, "and") == 0 ||
             strcmp(text, "or")  == 0 ||
             strcmp(text, "mod") == 0);

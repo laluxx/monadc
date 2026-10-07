@@ -529,20 +529,36 @@ QttDemandValidation qtt_demand_validate(
 size_t qtt_demand_occurrences(const QttDemandCertificate *certificate,
                               const QttCoreNode *subtree,
                               QttCoreVar var) {
-    QttDemandError error = QTT_DEMAND_OK;
+    size_t result = 0;
+    (void)qtt_demand_occurrences_checked(
+        certificate, subtree, var, &result, NULL);
+    return result;
+}
+
+bool qtt_demand_occurrences_checked(
+    const QttDemandCertificate *certificate, const QttCoreNode *subtree,
+    QttCoreVar var, size_t *occurrences, QttDemandError *error) {
+    if (error) *error = QTT_DEMAND_OK;
+    if (occurrences) *occurrences = 0;
+    if (!occurrences) {
+        if (error) *error = QTT_DEMAND_UNSUPPORTED_CORE;
+        return false;
+    }
+    QttDemandError demand_error = QTT_DEMAND_OK;
     QttDemandDerivation *proof =
-        qtt_demand_prove(certificate, subtree, var, &error);
+        qtt_demand_prove(certificate, subtree, var, &demand_error);
     if (!proof ||
         qtt_demand_check(proof, subtree, var) !=
             QTT_DEMAND_PROOF_VALID) {
         qtt_demand_derivation_free(proof);
-        return 0;
+        if (error) *error = demand_error;
+        return false;
     }
-    size_t result = proof->syntactic.is_omega ||
-                    proof->syntactic.finite > SIZE_MAX
+    *occurrences = proof->syntactic.is_omega ||
+                   proof->syntactic.finite > SIZE_MAX
         ? SIZE_MAX : (size_t)proof->syntactic.finite;
     qtt_demand_derivation_free(proof);
-    return result;
+    return true;
 }
 
 QttQuantity qtt_demand_runtime(

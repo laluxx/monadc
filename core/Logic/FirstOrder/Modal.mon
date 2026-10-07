@@ -216,12 +216,12 @@ define natural-text-positive :: Int -> String
 
 define render-term-list :: [Term] -> String
   [] -> ""
-  [term|rest] -> concat (render-term term) (render-term-tail rest)
+  [term|rest] -> (render-term term) ++ (render-term-tail rest)
 
 
 define render-term-tail :: [Term] -> String
   [] -> ""
-  [term|rest] -> concat ", " (concat (render-term term) (render-term-tail rest))
+  [term|rest] -> ", " ++ (render-term term) ++ (render-term-tail rest)
 
 
 define render-term :: Term -> String
@@ -232,8 +232,8 @@ define render-term :: Term -> String
 
 define render-predicate :: String -> [Term] -> String
   name []            -> name
-  name [argument] -> concat name (render-term argument)
-  name arguments     -> concat name (concat "(" (concat (render-term-list arguments) ")"))
+  name [argument] -> name ++ (render-term argument)
+  name arguments     -> name ++ "(" ++ (render-term-list arguments) ++ ")"
 
 
 define render-negation :: Formula -> String

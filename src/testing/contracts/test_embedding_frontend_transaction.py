@@ -11,7 +11,7 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/frontend-tra
 
 class FrontendTransactionTests(unittest.TestCase):
     def test_wisp_failure_recovers_then_valid_source_commits(self):
-        subprocess.run(["make", "libmonad-compiler.a"], cwd=ROOT, check=True,
+        subprocess.run(["./make", "libmonad-compiler.a"], cwd=ROOT, check=True,
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with tempfile.TemporaryDirectory(prefix="monadc-frontend-transaction-") as directory:
             executable = Path(directory) / "host"

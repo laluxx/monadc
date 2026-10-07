@@ -26,6 +26,23 @@ def load_make_tool():
 
 
 class InstallContractTests(unittest.TestCase):
+    def test_atomic_install_can_replace_a_running_executable(self):
+        make_tool = load_make_tool()
+        with tempfile.TemporaryDirectory(prefix="monadc-install-running-") as td:
+            root = Path(td)
+            source = root / "source"
+            destination = root / "monad"
+            source.write_bytes(Path("/bin/sleep").read_bytes())
+            destination.write_bytes(Path("/bin/sleep").read_bytes())
+            source.chmod(0o755); destination.chmod(0o755)
+            old_inode = destination.stat().st_ino
+            running = subprocess.Popen([str(destination), "10"])
+            try:
+                make_tool.atomic_install_file(source, destination)
+                self.assertNotEqual(destination.stat().st_ino, old_inode)
+            finally:
+                running.terminate(); running.wait(timeout=3)
+
     def test_local_install_layout_is_checkout_relative(self):
         make_tool = load_make_tool()
 

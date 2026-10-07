@@ -890,7 +890,7 @@ bool ffi_parse_header(FFIContext *ctx, const char *header_path,
 
     /* clang args — enable macros, system includes */
     /* Find clang resource dir for builtins like stddef.h */
-    static char resource_arg[256] = {0};
+    static char resource_arg[1024] = {0};
     static bool resource_found = false;
     if (!resource_found) {
         const char *candidates[] = {
@@ -943,6 +943,12 @@ bool ffi_parse_header(FFIContext *ctx, const char *header_path,
     clang_args[n_args++] = "-D_GNU_SOURCE";
     clang_args[n_args++] = "-D__STDC_CONSTANT_MACROS";
     clang_args[n_args++] = "-D__STDC_LIMIT_MACROS";
+    /* GLFW defaults to including the platform OpenGL headers.  Monad clients
+     * include the graphics API they actually use separately; importing every
+     * GL extension here creates thousands of irrelevant declarations and can
+     * exhaust libclang's traversal on a cold FFI cache. */
+    if (strstr(header_path, "GLFW/glfw3.h"))
+        clang_args[n_args++] = "-DGLFW_INCLUDE_NONE";
     for (int pi = 0; pi < n_prior; pi++) {
         clang_args[n_args++] = "-include";
         clang_args[n_args++] = ctx->included[pi];
@@ -1855,8 +1861,8 @@ static char *ffi_cache_path(const char *header_path) {
         p++;
     }
     escaped[ei] = '\0';
-    char *result = malloc(512);
-    snprintf(result, 512, "%s/.cache/monad/%s.ffic", home, escaped);
+    char *result = malloc(4096);
+    snprintf(result, 4096, "%s/.cache/monad/%s.ffic", home, escaped);
     return result;
 }
 

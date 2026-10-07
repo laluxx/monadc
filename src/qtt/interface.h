@@ -103,5 +103,7 @@ QttInterfaceError qtt_interface_write(
     const QttInterface *interface, const char *path);
 QttInterface *qtt_interface_read(
     const char *path, QttInterfaceError *error);
+QttInterface *qtt_interface_read_memory(
+    const unsigned char *data, size_t size, QttInterfaceError *error);
 
 #endif

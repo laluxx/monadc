@@ -1,0 +1,25 @@
+:TEST-ID tests.core.unicode-public-api
+:TEST-CONTEXT dec.text-unicode-octet-boundary-2026-08-11
+:TEST-PURPOSE Imported Text.Unicode public API regression: byte counting and UTF-8 validity over multibyte strings.
+:TEST-ATOM Text.Unicode byte-count and valid-utf8? are callable through a plain import without shadowing core Text.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+;;; unicode_public_api.mon --- Imported Text.Unicode ABI regression
+
+import Text.Unicode
+
+module Main
+
+show byte-count "Aλ🙂"
+show valid-utf8? "Aλ🙂"
+show decode-utf8 "Aλ🙂"
+show scalar-count "Aλ🙂"
+show grapheme-count "é"
+show display-width "∀x. □Fx"
+show grapheme-count "\r\n"
+show grapheme-count "🇺🇸"
+show grapheme-count "🇺🇸🇮"
+show grapheme-count "가"
+show grapheme-count "각"
+show display-width "🇺🇸"
+show display-width "각"

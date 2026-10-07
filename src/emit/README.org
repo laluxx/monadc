@@ -1,0 +1,98 @@
+#+TITLE: src/emit — Native x86-64 Emitter Layer
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+FILETAGS: :monadc:emit:x86-64:native:porting:
+
+This directory is MonadC's general native-emitter layer: target-agnostic
+IR and machine-form infrastructure plus the x86-64 emitter. It is ported
+from the Nytrix compiler's backend (MIT, Copyright (c) 2026 x3ric — see
+[[file:LICENSE]]) by the same method as the original =x86_64.c=
+extraction: mechanical prefix removal (=nyir_→ir_=, =ny_mach_→mach_=,
+=ny_native_→native_=, =ny_x64_→x64_=), dependency reduction to
+self-contained support headers, and upstream-faithful structure kept so
+future upstream improvements can be diffed in.
+
+* Layout
+
+** Support layer (frontend-free infrastructure)
+| File                       | Origin (Nytrix)          | Role                                                     |
+|----------------------------+--------------------------+----------------------------------------------------------|
+| =emit_internal.h=          | =native/internal.h=      | Writer/error/alloc/hash support (frontend-free)          |
+| =emit_io.c=                | (reduced) =native.c=     | Writer, bounded errors, trace hook                       |
+| =emit_stats.c=             | =object/format.c=        | Encode-outcome telemetry counters                        |
+| =objbuf.h/.c=              | =native/object.c=        | Byte buffer, LE writers/patches, symbol helpers, debug lines |
+| =strtab.c=                 | =native/strtab.c=        | Interning pools: strings, consts, globals, literal arrays |
+| =emit_backend.h=           | =native/interface.h=     | Per-target emitter vtable                                |
+| =jit_wx.h/.c=              | =native/jit.c=           | W^X executable images (dlsym resolution deviation)       |
+| =emit_parallel.c= / =emit_compat.c= | (local)         | Thread-pool shims and port compatibility glue            |
+
+** IR layer (target-agnostic)
+| =ir.h= / =ir_internal.h=   | =ir/ir.h=, =ir/internal.h= | ~70 scalar/SIMD ops, effects, CFG view, type maps     |
+| =ir_core.c=                | =ir/init.c= (+ =opt/util= hoists) | op names, use-def, clones, dumps, growth       |
+| =machine.h/.c=             | =ir/machine.h/.c=        | Machine form: regs, operands, relocs; NYIR->MIR lowering; post-RA scheduler |
+| =ssa.c=                    | =ir/ssa.c=               | CFG, dominators, mem2reg, phi pruning                    |
+| =verify.c=                 | =ir/verify.c=            | Full structural verifier (verify-after-every-pass)       |
+| =regalloc.c=               | =ir/regalloc.c=          | Split linear scan + coalescing/eviction                  |
+| =isle.c=                   | =ir/isle.c=              | Declarative selection-rule table                         |
+| =profile.c=                | =ir/profile.c=           | PGO block/edge heat files                                |
+| =phi_elim.c→=opt_phi_elim.c= | =ir/opt/phi_elim.c=    | Phi -> parallel copies                                   |
+| =eval.c=                   | =ir/eval.c=              | Debug interpreter VM (the differential oracle)           |
+| =binary.c=                 | =ir/binary.c=            | Versioned IR serialization                               |
+| =tv.c=                     | =ir/tv.c=                | Translation validation (differential + optional Z3)      |
+| =advanced.c=               | =ir/advanced.c=          | BCE, unrolling, strength reduction, inlining, layout     |
+| =opt_*.c= (44 files)       | =ir/opt/*=               | The optimizer suite: const-fold, sccp, cse, gvn, licm, dse, sroa, vectorizers, egraph, scev, pipeline, ... |
+
+** Object layer
+| =native.h= / =target.c=    | =native/native.h/.c=, =target.c= | Target model + SysV/Win64 ABI tables           |
+| =x64_encode.c=             | =native/object/x64.c=    | Machine-form byte encoder (REX/ModRM/SIB, SSE, magic div) |
+| =x64_obj_legacy.c=         | =native/object.c=        | NYIR-path x86-64 byte encoder (fallback)                 |
+| =i386_obj_legacy.c=        | =native/object.c=        | NYIR-path i386 encoder (ELF32 path)                      |
+| =object_format.c=          | =native/object/format.c= | ELF64/ELF32/COFF/Mach-O containers + debug lines         |
+| =x86_64.c=                 | =native/machine/x86_64.c=| Text emitter: IR isel + machine-form scalar paths        |
+| =emit_ast_path.disabled.inc= | (same)                 | The frontend-AST path, disabled (see below)              |
+
+The theoretical model of the whole chain: [[file:THEORY.org]].
+
+* Conventions (match the existing extraction)
+
+- Functions return =bool= and report through =native_set_err(char*, size_t, ...)=.
+- Plain =malloc= family with overflow-checked growth helpers
+  (=native_malloc_array= etc. in =emit_internal.h=); no arena.
+- Output through =native_writer_t= (=native_put=/=native_printf=).
+- Trace: =trace_enabled("...")=, enabled with =TRACE_EMIT=1=.
+- Dump colors: =MONAD_EMIT_COLOR=1= (dumps are plain by default).
+
+* The disabled AST path
+
+Nytrix's =x86_64.c= contains a third lowering path: a small AST/debug
+emitter walking Nytrix's frontend types (=program_t/stmt_t/expr_t=).
+Those types are frontend property and are deliberately not part of this
+general layer, so that path is preserved verbatim in
+=emit_ast_path.disabled.inc= behind =#if 0= (17 of the file's ~90
+top-level blocks stayed live; the disabled region keeps its internal
+structure for diffing). Revive it only with a real AST contract.
+
+* Status of the port (2026-10-06)
+
+The x86-64-relevant surface is COMPLETE and proven end-to-end: the
+contract suite builds a hand-written IR function (CONST 40, CONST 2,
+ADD, RET), verifies it, lowers it to machine form, register-allocates,
+encodes bytes, writes an ELF64 object, links it with a C harness, and
+executes it (prints 42). Structural output is differentially audited
+against binutils readelf. See THEORY.org for the model and
+test_emit_extraction.py for the executable proof.
+
+Not ported, deliberately:
+- =native/aarch64.c= (190 KB) — ISA work, not general infrastructure;
+  revisit when an ARM target is wanted.
+- =native/lower.c= + =lower/*.h= — the Nytrix frontend lowering; only
+  the SysV/AAPCS aggregate classifiers are worth mining later.
+- =native/llvm/= — monadc already has its own LLVM pipeline.
+- =emit.c= / =native.c= orchestration — frontend-coupled; the general
+  entries (=native_emit_elf64_object_from_nirs=, =x64_mach_build_bundle=,
+  =emit_backend_emitter_t=) replace them.
+
+* Attribution
+
+Ported from Nytrix (MIT). Every ported file carries a header comment
+naming its upstream origin; the license text is in [[file:LICENSE]].

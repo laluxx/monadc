@@ -1,0 +1,219 @@
+#+TITLE: Research — Zig Compiler Architecture 0.14 → 0.17
+#+DATE: 2026-10-06
+#+LANGUAGE: en
+#+OPTIONS: toc:2 num:t
+#+FILETAGS: :monadc:research:zig:architecture:incremental:linker:
+#+PROPERTY: CONTEXT_ID_PREFIX monadc.research.zig-architecture
+
+How Zig's compiler is actually built (2025–2026), verified against the
+0.14.0/0.15.1/0.16.0/0.17.0 release notes, the Codeberg tree
+(=0.18.0-dev= master), and core-team prose (mlugg's internals post, the
+Zig devlog). Companion to [[file:zig-coverage.org]] (the coverage story).
+Release dates: 0.14.0 = 2025-03-05, 0.15.1 = 2025-08-19,
+0.16.0 = 2026-04-13, 0.17.0 = 2026-10-01.
+
+* Source-layout drift to know first
+
+During the 0.16 cycle: =src/arch/<arch>/= became =src/codegen/<arch>/=;
+=AstGen.zig=, =Zir.zig=, =Zoir.zig= moved into =lib/std/zig/= (the
+front end is tool-reusable); the old =Decl= bookkeeping became
+=InternPool.Nav= ("Named Addressed Value") +=InternPool.AnalUnit=.
+
+* Pipeline: Ast → ZIR → Sema/AIR → codegen → link
+
+- *Ast*: token-based self-hosted parser (=lib/std/zig/Ast.zig=);
+  0.17 added a formally specified and fuzzed grammar.
+- *AstGen → ZIR*: =lib/std/zig/AstGen.zig= is the lowering pass,
+  =lib/std/zig/Zir.zig= the data structure. Load-bearing property,
+  quoted from the header: "The minimum amount of information needed to
+  represent a list of ZIR instructions. Once this structure is
+  completed, it can be used to generate AIR, followed by machine code,
+  *without any memory access into the AST*." ZIR is per-file, untyped,
+  SSA-form, data-oriented (=MultiArrayList= + =string_bytes= +
+  =extra[]u32=), with structured (inline) control flow, and an on-disk
+  =Header= (lengths + stat fields) written with one =writev= — per-file
+  ZIR caching has been default for years.
+- *Sema → AIR*: =src/Sema.zig= (~35.6k lines) interprets ZIR, interns
+  types/values into the InternPool, emits *per-function* AIR
+  (=src/Air.zig=: "each function gets its own Air instance"). Shared
+  machinery: =Air/Liveness.zig=, =Air/Legalize.zig= (0.17: shared
+  legalization so unfinished backends reach the finish line faster),
+  =Air/Verify.zig=.
+- *Units of analysis*: =AnalUnit = packed struct(u64) { kind, id }=
+  with kinds comptime / nav_val / nav_ty / type_layout /
+  struct_defaults / func / memoized_state. A declaration is an
+  =InternPool.Nav=. Laziness is explicit: a Nav's type can be resolved
+  while its value is not (0.16 "Reworked Type Resolution", lazy field
+  analysis, PR #31403).
+- *Codegen*: x86_64 is a four-file pipeline — =CodeGen.zig= (AIR→MIR,
+  generic =register_manager.zig=), =Mir.zig= (pseudos),
+  =Lower.zig= (bounded pseudo expansion: one pseudo → ≤
+  =max_result_insts= concrete instructions), =Emit.zig= (encode via
+  =Encoding.zig= + the *data-driven* =encodings.zon= ISA table, apply
+  relocations). The aarch64 backend (rewritten 2025-07) instead makes
+  *MIR be the encoded instruction* (no Emit stage; encoding spreads
+  across the N codegen threads) and generates MIR in reverse during the
+  second liveness pass, eliminating the x86_64 backend's complex
+  deferred-value tracking.
+
+* Incremental compilation
+
+- *InternPool as universal store*: "All interned objects have both a
+  value and a type" — sharded, =tid= bits inside indexes.
+- *The dependency graph lives inside the pool* (0.16):
+  =src_hash_deps= (per-declaration body hashes on =TrackedInst=),
+  =nav_val_deps=, =nav_ty_deps=, =func_ies_deps=, =type_layout_deps=,
+  =source_file_deps=, … feeding =dep_entries= with doubly-linked
+  per-dependee lists for cheap removal. =TrackedInst= survives edits
+  via ZIR instruction remapping (=Zcu.updateZirRefs=) with an explicit
+  "lost" state.
+- *Re-analysis queues*: =analysis_in_progress=,
+  =potentially_outdated= (PO-dependency counting),
+  =outdated_ready={funcs,other}= (functions prioritized so codegen
+  starts earlier), =retryable_failures=.
+- *Traced one-line edit* (mlugg, 37 ms total): re-hash all files →
+  regenerate changed ZIR → =updateZirRefs= (~1 ms) → source-hash diff
+  invalidates exactly the touched deps → re-analyze → AIR → codegen
+  (~240 µs) → link (~170 µs). Dominant cost: reachability
+  (=resolveReferences=, ~30 ms).
+- *No AIR/MIR caching*: both are per-function and thrown away after
+  use; incrementality is per-Nav/AnalUnit.
+- *Status by release*: 0.14 opt-in ("not ready to be enabled by
+  default"; 63 ms reanalysis showcase with =-fno-emit-bin=); 0.15
+  "known bugs and can lead to miscompilations", reliable only with
+  =-fno-emit-bin=; 0.16 disabled by default but over-analysis
+  eliminated (acyclic dependency graph) and the *new ELF linker
+  default under =-fincremental=*; 0.17 "possible for most projects
+  targeting x86_64-linux", still watch-driven, still no state
+  serialization to disk.
+
+* The self-hosted incremental linker — TWO generations
+
+*Generation 1 (atoms + free list; =src/link/Elf/Atom.zig=):* one atom
+per function/decl; capacity = distance to next atom; =padToIdeal(size)
+= size + size/3= (=ideal_factor = 3=); free-list eligibility requires
+surplus ≥ minimum capacity; *high-end placement* in gaps
+(=alignBackward(capacity_end - ideal)=); DWARF tombstones (0/1) for
+dead atoms in debug sections. *These are exactly the invariants
+MonadC's linker re-derived* (see =src/tooling/linker/design.org=) —
+they are real, but note the next paragraph.
+
+*Generation 2 ("New ELF Linker"; =src/link/Elf2.zig=,
+=src/link/MappedFile.zig=, =src/link/Queue.zig=):* the output file is
+memory-mapped and organized as a tree of *nodes*; a node per function;
+resize/move sets *dirty flags*; retained relocation edges are
+re-applied when the linker thread is idle; =flush= is ~O(1); exponential
+node growth amortizes moves. Perf data (PR #25299): one-line edit →
+old linker 191 ms, new linker 64 ms (66% faster), skip-linking 62 ms.
+0.17 added full x86_64, GOT, copy relocations, symbol versioning, DWARF
+debug info, "mostly-reproducible binaries"; roadmap: delete the legacy
+ELF linker and LLD.
+
+**Strategic implication for MonadC:** the atom+free-list allocator in
+=src/tooling/linker/incremental_space.c= implements Generation-1 Zig.
+Zig itself has moved to the memory-mapped-node + dirty-flag model. The
+current shadow-native plan layer remains a fine oracle-free bookkeeping
+stage, but the Stage-2+ evolution should target the node/dirty-flag
+design, not more polish on the free-list allocator.
+
+* Machine code without LLVM (0.17 state)
+
+- x86_64: default backend for Debug on Linux/macOS since 2025-06;
+  ~5× faster than LLVM in 0.15.1; inferior machine-code quality
+  (tracked issue #24144); Windows support still on the roadmap.
+- aarch64: "progress blocked on linker enhancements" (0.17);
+  roadmap: default for debug mode.
+- Other backends: wasm at 100% behavior-test parity with LLVM in 0.17
+  (not default for debug — no debug info yet); SPIR-V multithreaded,
+  its linker rewritten with incremental support; C backend quiet but
+  carrying new-tier ports; translate-c moved off libclang onto arocc
+  (0.16) and out-of-tree (0.17).
+
+* Comptime: Sema IS the interpreter
+
+"comptime interpreter" as a separate subsystem is a phantom in this
+window: Sema interprets ZIR; comptime bodies are ordinary analysis
+units; comptime memory goes through the InternPool
+(=Sema/comptime_ptr_access.zig=). What did land: ZOIR (0.14, the ZON
+IR) and memoized-state analysis units.
+
+* Errors as data
+
+=lib/std/zig/ErrorBundle.zig=: flat =string_bytes= + =extra[]u32=,
+message records with note chains, zero-alloc "no errors" encoding —
+designed "to support incremental compilation" so errors can be created
+and destroyed per analysis unit (Zcu fields =failed_analysis=,
+=failed_codegen=, =failed_types=, …). 0.16 added =--error-style= and
+=--multiline-errors= presentation flags. The dependency-loop diagnostic
+shows the model end-to-end: error + per-edge notes + a synthesized hint.
+
+* Threading shape
+
+0.15 "Threaded Codegen": one Sema thread → arbitrarily many codegen
+threads → one linker thread (build of Zig itself: 13.8 s → 10.0 s,
+27%). Per-thread index spaces (tid bits inside pool indexes);
+=Zcu/PerThread.zig= is the per-thread facade; work flows through
+capped =std.Io.Queue=s (=link/Queue.zig=). LLVM backend still
+single-threaded through 0.16.
+
+* Build system
+
+0.17: =zig build= runs the user's =build.zig= in a separate "maker"
+executable from the package manager/build-graph executor; serialized
+configuration consumable by third-party tools (Build Server Protocol);
+cache rework (directory entries in manifests, "metadata mode", binary
+manifests ~25% smaller, miss explanations, =zig cache-cat=); =--watch=
+(50 ms debounce) since 0.14.
+
+* Synthesis — what MonadC should borrow, ranked
+
+**Tier 1 (low effort, immediate):**
+1. *Error bundles as data* — flat string/extra encoding, note chains,
+   errors keyed by unit. Decouples diagnostics from single-pass
+   emission order.
+2. *Snapshot-based machine-code tests with redaction* — already
+   implemented in the branch-coverage census; extend to the emitted
+   codegen path when =src/emit= gains callers.
+3. *Per-file content-addressed front-end cache* — preprocessor-output
+   hash → cached token/parse stage, one =writev= on-disk format.
+
+**Tier 2 (moderate effort, the core ideas):**
+4. *Per-decl source hashing + a structured pre-semantic IR that never
+   re-reads the AST* (ZIR's load-bearing property).
+5. *Data-driven instruction encodings* (the =encodings.zon= pattern) —
+   relevant to =src/emit/x64_encode.c='s opcode tables.
+6. *Bounded pseudo-expansion two-stage lowering* (MIR→Lower→Emit).
+7. *Intern-pool singletons for types* — pointer-equality structural
+   identity for =types.c=, stable cache keys.
+8. *Coverage points as branch flags in IR* — matches the mcbc suite's
+   instrument layer.
+
+**Tier 3 (big, deliberate):**
+9. *Function-granular emit-into-mapped-output with dirty flags* — the
+   Generation-2 linker model; the target for =src/tooling/linker=
+   Stage 2+ (see strategic implication above).
+10. *Dependency-graph incremental analysis* — much simpler for a
+    C-like language (functions have no incoming edges), and only worth
+    it if monad controls the whole language surface — which it does.
+11. *The 1→N→1 threading shape* (Sema → codegen → link) with
+    per-thread index spaces.
+
+**Explicitly not worth borrowing:** the old x86_64 deferred-value
+state machine (the aarch64 rewrite exists because it didn't scale);
+the reverted byval lowering experiment; full intern-pool-embedded
+dependency tracking.
+
+* Sources
+
+- Release notes: [[https://ziglang.org/download/0.14.0/release-notes.html][0.14.0]] · [[https://ziglang.org/download/0.15.1/release-notes.html][0.15.1]] · [[https://ziglang.org/download/0.16.0/release-notes.html][0.16.0]] · [[https://ziglang.org/download/0.17.0/release-notes.html][0.17.0]]
+- mlugg, "Inside Zig's Incremental Compilation" (2026-07-28):
+  [[https://mlugg.co.uk/posts/incremental-compilation-internals/]]
+- Zig devlog 2025 (2025-06-08 x86_64 default; 2025-06-14 threaded
+  codegen; 2025-07-23 aarch64 design):
+  [[https://ziglang.org/devlog/2025/]]
+- Codeberg tree (0.18.0-dev):
+  [[https://codeberg.org/ziglang/zig]][[https://codeberg.org/ziglang/zig/src/branch/master/src/InternPool.zig][InternPool]] · [[https://codeberg.org/ziglang/zig/src/branch/master/lib/std/zig/Zir.zig][Zir]] · [[https://codeberg.org/ziglang/zig/src/branch/master/src/link/Elf2.zig][Elf2]] · [[https://codeberg.org/ziglang/zig/src/branch/master/src/codegen/x86_64/encodings.zon][encodings.zon]]
+- Tracking: incremental [[https://github.com/ziglang/zig/issues/21165][#21165]] · original [[https://github.com/ziglang/zig/issues/1535][#1535]] · type resolution
+  [[https://codeberg.org/ziglang/zig/pulls/31403][PR #31403]] · new linker [[https://github.com/ziglang/zig/pull/25299][PR #25299]]
+- Context: [[https://kristoff.it/blog/zig-new-relationship-llvm/][LLVM-optional rationale]] ·
+  [[https://davidlattimore.github.io/posts/2024/11/19/designing-wilds-incremental-linking.html][Wild's incremental linking design]]

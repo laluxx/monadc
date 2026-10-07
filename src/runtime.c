@@ -15,6 +15,8 @@
 #include "arena.h"
 #include "runtime.h"
 
+static uint64_t rt_hash_value(RuntimeValue *v);
+
 typedef struct RuntimeProof {
     uint64_t seal;
     char *conclusion;
@@ -212,6 +214,7 @@ RuntimeValue *rt_value_closure(void *fn_ptr, void **env, int env_size, int arity
     c->env_size = env_size;
     c->arity    = arity;
     c->name     = NULL;
+    c->opaque_env = NULL;
     if (env_size > 0 && env) {
         c->env = malloc(sizeof(void*) * env_size);
         memcpy(c->env, env, sizeof(void*) * env_size);
@@ -230,11 +233,36 @@ RuntimeValue *rt_value_closure_named(void *fn_ptr, void **env, int env_size, int
     return v;
 }
 
+RuntimeValue *rt_value_closure_with_context(void *fn_ptr, void *context,
+                                             int arity) {
+    RuntimeValue *v = rt_value_closure(fn_ptr, NULL, 0, arity);
+    if (v) v->data.closure_val->opaque_env = context;
+    return v;
+}
+
+RuntimeValue *rt_value_closure_with_context_named(void *fn_ptr, void *context,
+                                                   int arity, const char *name) {
+    RuntimeValue *v = rt_value_closure_with_context(fn_ptr, context, arity);
+    if (v && name) v->data.closure_val->name = strdup(name);
+    return v;
+}
+
+static _Thread_local RuntimeValue *g_current_call_closure;
+
+RuntimeValue *rt_current_call_closure(void) {
+    return g_current_call_closure;
+}
+
 RuntimeValue *rt_closure_calln(RuntimeValue *closure, int n, RuntimeValue **args) {
     if (!closure || closure->type != RT_CLOSURE) return rt_value_nil();
     RuntimeClosure *c = closure->data.closure_val;
     typedef RuntimeValue *(*Fn)(void *, int, RuntimeValue **);
-    return ((Fn)c->fn_ptr)(c->env, n, args);
+    RuntimeValue *previous = g_current_call_closure;
+    g_current_call_closure = closure;
+    void *environment = c->opaque_env ? c->opaque_env : (void *)c->env;
+    RuntimeValue *result = ((Fn)c->fn_ptr)(environment, n, args);
+    g_current_call_closure = previous;
+    return result;
 }
 
 void *rt_closure_get_env(RuntimeValue *closure) {
@@ -367,26 +395,6 @@ int rt_is_pair(RuntimeValue *v) {
     return !rt_list_is_empty_list(l);
 }
 
-// Low-level lazy cons: caller supplies already-constructed thunk function +
-// env for both head and tail.  Used by the range generators below.
-// Returns a RuntimeList* pointing at a freshly arena-allocated ConsCell.
-static RuntimeList *lazy_cons_fns(ThunkFn hfn, void *henv,
-                                  ThunkFn tfn, void *tenv) {
-    ConsCell *c   = alloc_cons_cell();
-    c->head_fn     = hfn;
-    c->head_env    = henv;
-    c->head_val    = NULL;
-    c->head_forced = 0;
-    c->tail_fn     = tfn;
-    c->tail_env    = tenv;
-    c->tail_val    = NULL;
-    c->tail_forced = 0;
-
-    RuntimeList *lst = alloc_list_wrapper();
-    lst->cell = c;
-    return lst;
-}
-
 // Public: takes pre-built legacy RuntimeThunk* for compatibility with codegen
 // that still calls rt_list_lazy_cons directly.
 RuntimeList *rt_list_lazy_cons(RuntimeThunk *head_thunk, RuntimeThunk *tail_thunk) {
@@ -464,6 +472,27 @@ RuntimeList *rt_list_cdr(RuntimeList *list) {
     return rt_list_empty();
 }
 
+RuntimeValue *rt_list_cdr_value(RuntimeList *list) {
+    if (rt_list_is_empty_list(list)) return rt_value_nil();
+    RuntimeValue *tail = _force_tail(list->cell);
+    return tail ? tail : rt_value_nil();
+}
+
+RuntimeValue *rt_value_cons(RuntimeValue *head, RuntimeValue *tail) {
+    ConsCell *cell = alloc_cons_cell();
+    cell->head_fn = NULL;
+    cell->head_env = NULL;
+    cell->head_val = head ? head : rt_value_nil();
+    cell->head_forced = 1;
+    cell->tail_fn = NULL;
+    cell->tail_env = NULL;
+    cell->tail_val = tail ? tail : rt_value_nil();
+    cell->tail_forced = 1;
+    RuntimeList *list = alloc_list_wrapper();
+    list->cell = cell;
+    return rt_value_list(list);
+}
+
 RuntimeValue *rt_list_nth(RuntimeList *list, int64_t index) {
     if (!list) return rt_value_nil();
     if (index < 0) return rt_value_nil();
@@ -506,8 +535,60 @@ int64_t rt_list_length(RuntimeList *list) {
 // Destructive append of an already-evaluated value.
 // Walks the spine and attaches a new strict cons cell at the end.
 // Used by printing helpers and rt_list_take.
+static RuntimeValue *rt_list_owned_copy_depth(RuntimeValue *value, unsigned depth);
+
+static RuntimeValue *rt_list_owned_copy(RuntimeValue *value) {
+    return rt_list_owned_copy_depth(value, 0);
+}
+
+static RuntimeValue *rt_list_owned_copy_depth(RuntimeValue *value, unsigned depth) {
+    if (!value) return rt_value_nil();
+    switch (value->type) {
+    case RT_STRING:  return rt_value_string(value->data.string_val);
+    case RT_SYMBOL:  return rt_value_symbol(value->data.symbol_val);
+    case RT_KEYWORD: return rt_value_keyword(value->data.keyword_val);
+    case RT_INT:     return rt_value_int(value->data.int_val);
+    case RT_BOOL:    return rt_value_bool(value->data.int_val != 0);
+    case RT_FLOAT:   return rt_value_float(value->data.float_val);
+    case RT_CHAR:    return rt_value_char(value->data.char_val);
+    case RT_NIL:     return rt_value_nil();
+    case RT_LIST: {
+        if (depth >= 256) return rt_value_nil();
+        RuntimeValue **heads = NULL;
+        size_t count = 0, capacity = 0;
+        RuntimeValue *cursor = value;
+        while (cursor && cursor->type == RT_LIST &&
+               !rt_list_is_empty_list(cursor->data.list_val)) {
+            if (count == capacity) {
+                size_t next_capacity = capacity ? capacity * 2 : 16;
+                RuntimeValue **next = realloc(heads,
+                                               next_capacity * sizeof(*heads));
+                if (!next) { free(heads); return rt_value_nil(); }
+                heads = next;
+                capacity = next_capacity;
+            }
+            RuntimeList *list = cursor->data.list_val;
+            heads[count++] = rt_list_owned_copy_depth(rt_list_car(list),
+                                                       depth + 1);
+            cursor = rt_list_cdr_value(list);
+        }
+        RuntimeValue *copy = rt_list_owned_copy_depth(cursor, depth + 1);
+        while (count) copy = rt_value_cons(heads[--count], copy);
+        free(heads);
+        return copy;
+    }
+    default:         return value;
+    }
+}
+
 void rt_list_append(RuntimeList *list, RuntimeValue *value) {
     if (!list) return;
+
+    /* List construction takes ownership of its element.  Generated code may
+     * release the temporary box immediately after append, so copy the scalar
+     * payloads here instead of retaining a pointer whose string buffer is
+     * about to be reclaimed. */
+    value = rt_list_owned_copy(value);
 
     ConsCell *new_c    = heap_cons_cell();
     new_c->head_fn     = NULL;
@@ -651,12 +732,6 @@ static RuntimeValue *_rt_range_tail_fn(void *e) {
     return rv;
 }
 
-// Head thunk function: env is a pointer to int64_t (the value itself)
-static RuntimeValue *_rt_int_head_fn(void *e) {
-    int64_t *p = (int64_t *)e;
-    return rt_value_int(*p);
-}
-
 RuntimeList *rt_list_range(int64_t lo, int64_t hi) {
     if (lo > hi) return rt_list_empty();
     RuntimeValue *head_val = rt_value_int(lo);
@@ -794,6 +869,15 @@ char *rt_char_string(int64_t codepoint) {
     return result;
 }
 
+char *rt_int_to_string(int64_t value) {
+    int needed = snprintf(NULL, 0, "%lld", (long long)value);
+    if (needed < 0) return strdup("");
+    char *result = malloc((size_t)needed + 1);
+    if (!result) return NULL;
+    snprintf(result, (size_t)needed + 1, "%lld", (long long)value);
+    return result;
+}
+
 char *rt_string_concat(const char *a, const char *b) {
     if (!a) a = "";
     if (!b) b = "";
@@ -858,13 +942,6 @@ int rt_coll_is_empty(RuntimeValue *coll) {
     if (coll->type == RT_ARRAY)  return coll->data.array_val.length == 0;
     if (coll->type == RT_LIST)   return rt_list_is_empty_list(coll->data.list_val);
     return 1;
-}
-
-typedef struct { RuntimeThunk *t; } LazyConcatEnv;
-
-static RuntimeValue *_lazy_concat_tail_fn(void *e) {
-    LazyConcatEnv *env = (LazyConcatEnv *)e;
-    return rt_force(env->t);
 }
 
 RuntimeValue *rt_coll_lazy_cons(RuntimeValue *head, RuntimeThunk *tail_thunk) {
@@ -1448,6 +1525,7 @@ static uint64_t rt_hash_value(RuntimeValue *v) {
     switch (v->type) {
 
     case RT_INT:
+    case RT_BOOL:
         return (uint64_t)v->data.int_val * 2654435761ULL;
 
     case RT_FLOAT: {
@@ -1903,6 +1981,7 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
     if (a->type != b->type) return 0;
     switch (a->type) {
         case RT_INT:     return a->data.int_val   == b->data.int_val;
+        case RT_BOOL:    return a->data.int_val   == b->data.int_val;
         case RT_FLOAT:   return a->data.float_val == b->data.float_val;
         case RT_CHAR:    return a->data.char_val  == b->data.char_val;
         case RT_STRING:  return strcmp(a->data.string_val,  b->data.string_val)  == 0;
@@ -1950,7 +2029,7 @@ int64_t rt_unbox_int(RuntimeValue *v) {
     if ((uintptr_t)v < 0x10000) return (int64_t)(uintptr_t)v;
     if (!v || v->type == RT_NIL) return 0;
     if (v->type == RT_THUNK) v = rt_force(v->data.thunk_val);
-    if (v->type == RT_INT)   return v->data.int_val;
+    if (v->type == RT_INT || v->type == RT_BOOL) return v->data.int_val;
     if (v->type == RT_FLOAT) return (int64_t)v->data.float_val;
     if (v->type == RT_CHAR)  return (int64_t)v->data.char_val;
     return 0;
@@ -1960,7 +2039,7 @@ double rt_unbox_float(RuntimeValue *v) {
     if (!v || v->type == RT_NIL) return 0.0;
     if (v->type == RT_THUNK) v = rt_force(v->data.thunk_val);
     if (v->type == RT_FLOAT) return v->data.float_val;
-    if (v->type == RT_INT)   return (double)v->data.int_val;
+    if (v->type == RT_INT || v->type == RT_BOOL) return (double)v->data.int_val;
     if (v->type == RT_CHAR)  return (double)v->data.char_val;
     return 0.0;
 }
@@ -1969,7 +2048,7 @@ char rt_unbox_char(RuntimeValue *v) {
     if (!v || v->type == RT_NIL) return 0;
     if (v->type == RT_THUNK) v = rt_force(v->data.thunk_val);
     if (v->type == RT_CHAR) return v->data.char_val;
-    if (v->type == RT_INT)  return (char)v->data.int_val;
+    if (v->type == RT_INT || v->type == RT_BOOL) return (char)v->data.int_val;
     return 0;
 }
 
@@ -1977,6 +2056,31 @@ char *rt_unbox_string(RuntimeValue *v) {
     if (!v || (uintptr_t)v < 0x10000) return "";
     if (v->type == RT_THUNK) v = rt_force(v->data.thunk_val);
     if (v->type == RT_STRING) return v->data.string_val;
+    /* Dynamic Lisp casts may carry a scalar through the RuntimeValue lane.
+     * Return a thread-local rendering for those values rather than treating
+     * the value object's address as a C string.  Native String values still
+     * take the zero-copy branch above. */
+    static _Thread_local char scalar_text[128];
+    switch (v->type) {
+    case RT_CHAR:
+        scalar_text[0] = v->data.char_val;
+        scalar_text[1] = '\0';
+        return scalar_text;
+    case RT_INT:
+        snprintf(scalar_text, sizeof(scalar_text), "%lld",
+                 (long long)v->data.int_val);
+        return scalar_text;
+    case RT_BOOL:
+        return v->data.int_val ? "true" : "false";
+    case RT_FLOAT:
+        snprintf(scalar_text, sizeof(scalar_text), "%g", v->data.float_val);
+        return scalar_text;
+    case RT_NIL:
+        scalar_text[0] = '\0';
+        return scalar_text;
+    default:
+        break;
+    }
     /* Concrete String functions use a native byte pointer, while erased
      * generic paths use RT_STRING.  At a declared String boundary accept the
      * already-native representation instead of silently replacing it with
@@ -2010,6 +2114,45 @@ int rt_value_is_nil(RuntimeValue *v) {
     return (!v || v->type == RT_NIL) ? 1 : 0;
 }
 
+int rt_value_is_nil_or_empty_list(RuntimeValue *v) {
+    if (!v) return 1;
+    if ((uintptr_t)v < 0x10000) return 0;
+
+    int tag = (int)v->type;
+    if (tag == RT_NIL) return 1;
+    if (tag == RT_LIST)
+        return rt_list_is_empty_list(v->data.list_val);
+
+    /* Typed sequence functions pass the native RuntimeList* directly.  A
+     * non-empty list starts with a ConsCell pointer, which is not a valid
+     * RuntimeValue tag.  The empty singleton starts with NULL; recognize it
+     * here so generic nil? remains Scheme-compatible after an ABI crossing. */
+    if (tag < 0 || tag > RT_CLOSURE ||
+        (tag == RT_INT && ((RuntimeList *)v)->cell == NULL))
+        return rt_list_is_empty_list((RuntimeList *)v);
+    return 0;
+}
+
+int rt_value_truthy(RuntimeValue *v) {
+    /* Monad's boxed values cross the live embedding boundary as pointers, but
+     * Scheme truth is about the value, not the address.  In particular, a
+     * non-empty list/symbol/string is true even though rt_unbox_int would
+     * return zero for it. */
+    if ((uintptr_t)v < 0x10000)
+        return (uintptr_t)v != 0;
+    if (!v || v->type == RT_NIL)
+        return 0;
+    if (v->type == RT_THUNK)
+        v = rt_force(v->data.thunk_val);
+    switch (v->type) {
+    case RT_INT:   return v->data.int_val != 0;
+    case RT_BOOL:  return v->data.int_val != 0;
+    case RT_FLOAT: return v->data.float_val != 0.0;
+    case RT_CHAR:  return v->data.char_val != 0;
+    default:       return 1;
+    }
+}
+
 void rt_print_value_newline(RuntimeValue *v) {
     rt_print_value(v);
     printf("\n");
@@ -2029,6 +2172,13 @@ RuntimeValue *rt_value_int(int64_t val) {
     v->type = RT_INT; v->data.int_val = val; return v;
 }
 
+RuntimeValue *rt_value_bool(int val) {
+    RuntimeValue *v = alloc_value();
+    v->type = RT_BOOL;
+    v->data.int_val = val ? 1 : 0;
+    return v;
+}
+
 RuntimeValue *rt_value_float(double val) {
     RuntimeValue *v = alloc_value();
     v->type = RT_FLOAT; v->data.float_val = val; return v;
@@ -2040,7 +2190,12 @@ RuntimeValue *rt_value_char(char val) {
 }
 
 RuntimeValue *rt_value_opaque(void *p) {
-    RuntimeValue *v = alloc_value();
+    /* Opaque host handles are persisted in REPL globals and may outlive the
+     * arena generation that produced the call result.  Keep the wrapper on
+     * the heap instead of the transient value arena; the host owns the handle
+     * payload and the wrapper is intentionally retained for the image life. */
+    RuntimeValue *v = calloc(1, sizeof(*v));
+    if (!v) return NULL;
     v->type = RT_OPAQUE;
     v->data.opaque_val = p;
     return v;
@@ -2054,6 +2209,88 @@ RuntimeValue *rt_value_proof(const char *conclusion) {
     value->type = RT_PROOF;
     value->data.proof_val = proof;
     return value;
+}
+
+/* Values produced by a JIT form normally live in g_eval_arena, which is
+ * reset after each REPL submission.  Live-image globals need an explicit heap
+ * snapshot instead.  This deliberately copies the data-bearing Lisp kinds
+ * used by the editor (scalars, strings, symbols, and lists); closures and
+ * opaque host handles already have process lifetime and can be shared. */
+static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth);
+
+static RuntimeList *persist_list_depth(RuntimeList *source, unsigned depth) {
+    RuntimeList *copy = calloc(1, sizeof(*copy));
+    if (!copy || !source || depth > 128) return copy;
+    /* The empty-list singleton is represented by a wrapper whose cell is
+     * NULL.  It is a valid list value and is the tail of every proper list;
+     * there is no cons payload to copy in that case.  The old code
+     * dereferenced `cell` unconditionally, so persisting a live-image list
+     * such as a timer record walked into NULL and left the published value
+     * malformed. */
+    if (!source->cell) return copy;
+    ConsCell *cell = source->cell;
+    ConsCell *next = calloc(1, sizeof(*next));
+    if (!next) return copy;
+    next->head_fn = cell->head_fn;
+    next->head_env = cell->head_env;
+    next->head_forced = cell->head_forced;
+    next->head_val = cell->head_forced
+            ? persist_value_depth(cell->head_val, depth + 1) : NULL;
+    next->tail_fn = cell->tail_fn;
+    next->tail_env = cell->tail_env;
+    next->tail_forced = cell->tail_forced;
+    next->tail_val = cell->tail_forced
+            ? persist_value_depth(cell->tail_val, depth + 1) : NULL;
+    copy->cell = next;
+    return copy;
+}
+
+static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth) {
+    if (!value || depth > 128) return NULL;
+    RuntimeValue *copy = calloc(1, sizeof(*copy));
+    if (!copy) return NULL;
+    copy->type = value->type;
+    switch (value->type) {
+    case RT_STRING:
+        copy->data.string_val = strdup(value->data.string_val ?
+                                        value->data.string_val : "");
+        break;
+    case RT_SYMBOL:
+        copy->data.symbol_val = strdup(value->data.symbol_val ?
+                                       value->data.symbol_val : "");
+        break;
+    case RT_KEYWORD:
+        copy->data.keyword_val = strdup(value->data.keyword_val ?
+                                        value->data.keyword_val : "");
+        break;
+    case RT_LIST:
+        copy->data.list_val = persist_list_depth(value->data.list_val, depth + 1);
+        break;
+    case RT_ARRAY:
+        copy->data.array_val.length = value->data.array_val.length;
+        if (copy->data.array_val.length) {
+            copy->data.array_val.elements = calloc(
+                copy->data.array_val.length, sizeof(*copy->data.array_val.elements));
+            if (!copy->data.array_val.elements) { free(copy); return NULL; }
+            for (size_t i = 0; i < copy->data.array_val.length; ++i)
+                copy->data.array_val.elements[i] = persist_value_depth(
+                    value->data.array_val.elements[i], depth + 1);
+        }
+        break;
+    case RT_BIGNUM:
+        mpz_init_set(copy->data.bignum_val, value->data.bignum_val);
+        break;
+    default:
+        /* Integers, floats, chars, nil, opaque handles, and compiled
+         * closures contain no arena-owned payload at this boundary. */
+        copy->data = value->data;
+        break;
+    }
+    return copy;
+}
+
+RuntimeValue *rt_value_persist(RuntimeValue *value) {
+    return persist_value_depth(value, 0);
 }
 
 void *rt_unbox_opaque(RuntimeValue *v) {
@@ -2141,41 +2378,7 @@ void rt_print_uint_grouped(uint64_t value, int newline) {
     if (newline) putchar('\n');
 }
 
-// Estimate if a value prints short enough to stay inline
-static bool rt_value_is_short(RuntimeValue *val, int budget) {
-    if (!val || budget <= 0) return false;
-    switch (val->type) {
-        case RT_INT:    return true;
-        case RT_FLOAT:  return true;
-        case RT_SYMBOL: return (int)strlen(val->data.symbol_val) < budget;
-        case RT_STRING: return (int)strlen(val->data.string_val) + 2 < budget;
-        case RT_NIL:    return true;
-        case RT_LIST: {
-            // Short if all elements are atoms and total is under budget
-            RuntimeList *cur = val->data.list_val;
-            int total = 2; // parens
-            while (!rt_list_is_empty_list(cur)) {
-                RuntimeValue *h = rt_list_car(cur);
-                if (!h) return false;
-                if (h->type == RT_LIST) {
-                    // Allow one level of nesting if it's short
-                    if (!rt_value_is_short(h, budget / 2)) return false;
-                    total += budget / 2;
-                } else if (h->type == RT_SYMBOL) {
-                    total += strlen(h->data.symbol_val) + 1;
-                } else if (h->type == RT_INT || h->type == RT_FLOAT) {
-                    total += 8;
-                } else {
-                    return false;
-                }
-                if (total >= budget) return false;
-                cur = rt_list_cdr(cur);
-            }
-            return total < budget;
-        }
-        default: return false;
-    }
-}
+
 
 static void rt_print_list_indent(RuntimeList *list, int indent) {
     if (rt_list_is_empty_list(list)) {
@@ -2234,6 +2437,7 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
     }
     switch (val->type) {
         case RT_INT:     rt_print_i64_grouped(val->data.int_val); break;
+        case RT_BOOL:    printf(val->data.int_val ? "true" : "false"); break;
         case RT_FLOAT:   printf("%g",   val->data.float_val); break;
         case RT_CHAR:    printf("'%c'", val->data.char_val);  break;
         case RT_STRING:  printf("\"%s\"", val->data.string_val); break;
@@ -2342,7 +2546,8 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
                 case RT_STRING:  w = snprintf(buf, sizeof(buf), "\"%s\"", k->data.string_val);  break;
                 case RT_KEYWORD: w = snprintf(buf, sizeof(buf), "%s",     k->data.keyword_val); break;
                 case RT_SYMBOL:  w = snprintf(buf, sizeof(buf), "%s",     k->data.symbol_val);  break;
-                case RT_INT:     w = snprintf(buf, sizeof(buf), "%ld",    k->data.int_val);     break;
+        case RT_INT:     w = snprintf(buf, sizeof(buf), "%ld",    k->data.int_val);     break;
+        case RT_BOOL:    w = snprintf(buf, sizeof(buf), "%s", k->data.int_val ? "true" : "false"); break;
                 case RT_FLOAT:   w = snprintf(buf, sizeof(buf), "%g",     k->data.float_val);   break;
                 default:         w = 4; break;
                 }
@@ -2362,6 +2567,7 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
                 case RT_KEYWORD: w = printf("%s",     k->data.keyword_val); break;
                 case RT_SYMBOL:  w = printf("%s",     k->data.symbol_val);  break;
                 case RT_INT:     w = printf("%ld",    k->data.int_val);     break;
+                case RT_BOOL:    w = printf("%s", k->data.int_val ? "true" : "false"); break;
                 case RT_FLOAT:   w = printf("%g",     k->data.float_val);   break;
                 default:
                     rt_print_value_indent(k, indent);
@@ -3016,6 +3222,8 @@ void declare_runtime_functions(CodegenContext *ctx) {
     // --- Closure ---
     DECL("rt_value_closure", ptr, ptr, ptr, i32, i32);  // fn_ptr, env, env_size, arity
     DECL("rt_value_closure_named", ptr, ptr, ptr, i32, i32, ptr);  // fn_ptr, env, env_size, arity, name
+    DECL("rt_value_closure_with_context", ptr, ptr, ptr, i32); // fn_ptr, host context, arity
+    DECL("rt_value_closure_with_context_named", ptr, ptr, ptr, i32, ptr);
     DECL("rt_closure_calln", ptr, ptr, i32, ptr);       // closure, n, args_array
     DECL("rt_closure_destroy_unique", void_t, ptr, i64);
     DECL("rt_closure_get_env", ptr, ptr);               // closure -> env ptr
@@ -3037,6 +3245,8 @@ void declare_runtime_functions(CodegenContext *ctx) {
     // --- List accessors ---
     DECL("rt_list_car",    ptr, ptr);
     DECL("rt_list_cdr",    ptr, ptr);
+    DECL("rt_list_cdr_value", ptr, ptr);
+    DECL("rt_value_cons", ptr, ptr, ptr);
     DECL("rt_list_nth",    ptr, ptr, i64);
     DECL("rt_list_length", i64, ptr);
 
@@ -3075,10 +3285,13 @@ void declare_runtime_functions(CodegenContext *ctx) {
     DECL("rt_unbox_list",   ptr,    ptr);
     DECL("rt_unbox_opaque", ptr,    ptr);
     DECL("rt_value_is_nil", i32,    ptr);
+    DECL("rt_value_is_nil_or_empty_list", i32, ptr);
+    DECL("rt_value_truthy", i32,    ptr);
     DECL("rt_print_value_newline", void_t, ptr);
 
     // --- Value construction ---
     DECL("rt_value_int",     ptr, i64);
+    DECL("rt_value_bool",    ptr, i32);
     DECL("rt_value_float",   ptr, dbl);
     DECL("rt_value_char",    ptr, i8);
     DECL("rt_value_string",  ptr, ptr);
@@ -3153,6 +3366,7 @@ void declare_runtime_functions(CodegenContext *ctx) {
     // --- String & Array Helpers ---
     DECL("rt_string_concat",  ptr, ptr, ptr);
     DECL("rt_char_string",    ptr, i64);
+    DECL("rt_int_to_string",  ptr, i64);
     DECL("rt_arr_concat",     ptr, ptr, i64, ptr, i64, i64);
     DECL("rt_coll_wrap",      ptr, ptr, ptr);
     DECL("rt_coll_empty",     ptr, ptr);
@@ -3222,6 +3436,17 @@ LLVMValueRef get_rt_char_string(CodegenContext *ctx) {
     return fn;
 }
 
+LLVMValueRef get_rt_int_to_string(CodegenContext *ctx) {
+    LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_int_to_string");
+    if (!fn) {
+        LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+        LLVMTypeRef ft = LLVMFunctionType(ptr, &i64, 1, 0);
+        fn = LLVMAddFunction(ctx->module, "rt_int_to_string", ft);
+    }
+    return fn;
+}
+
 ///  GET_RUNTIME_FUNCTION macro + definitions
 
 #define GET_RUNTIME_FUNCTION(name) \
@@ -3252,11 +3477,14 @@ GET_RUNTIME_FUNCTION(rt_ast_to_runtime_value)
 
 GET_RUNTIME_FUNCTION(rt_value_closure)
 GET_RUNTIME_FUNCTION(rt_value_closure_named)
+GET_RUNTIME_FUNCTION(rt_value_closure_with_context)
+GET_RUNTIME_FUNCTION(rt_value_closure_with_context_named)
 GET_RUNTIME_FUNCTION(rt_closure_calln)
 GET_RUNTIME_FUNCTION(rt_closure_get_fn_ptr)
 
 GET_RUNTIME_FUNCTION(rt_list_car)
 GET_RUNTIME_FUNCTION(rt_list_cdr)
+GET_RUNTIME_FUNCTION(rt_list_cdr_value)
 GET_RUNTIME_FUNCTION(rt_list_nth)
 GET_RUNTIME_FUNCTION(rt_list_length)
 GET_RUNTIME_FUNCTION(rt_list_append)
@@ -3278,9 +3506,12 @@ GET_RUNTIME_FUNCTION(rt_unbox_char)
 GET_RUNTIME_FUNCTION(rt_unbox_string)
 GET_RUNTIME_FUNCTION(rt_unbox_list)
 GET_RUNTIME_FUNCTION(rt_value_is_nil)
+GET_RUNTIME_FUNCTION(rt_value_is_nil_or_empty_list)
+GET_RUNTIME_FUNCTION(rt_value_truthy)
 GET_RUNTIME_FUNCTION(rt_print_value_newline)
 
 GET_RUNTIME_FUNCTION(rt_value_int)
+GET_RUNTIME_FUNCTION(rt_value_bool)
 GET_RUNTIME_FUNCTION(rt_value_float)
 GET_RUNTIME_FUNCTION(rt_value_char)
 GET_RUNTIME_FUNCTION(rt_value_string)

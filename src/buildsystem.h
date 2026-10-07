@@ -54,6 +54,16 @@ typedef struct {
     void       *env;                            // Env* - opaque to build layer
 } ModuleArtifact;
 
+/* The build graph owns discovery, freshness, and dependency order.  The
+ * compiler owns language semantics and native emission behind this boundary.
+ * A successful callback must make output_object linkable and may return the
+ * path actually emitted through object_path_out. */
+typedef bool (*BuildCompileModuleFn)(const char *source_path,
+                                     const char *output_object,
+                                     bool is_main_module,
+                                     char **object_path_out,
+                                     void *user_data);
+
 ModuleArtifact *build_artifact_create(const char *module_name,
                                       const char *source_path);
 void            build_artifact_free(ModuleArtifact *artifact);
@@ -81,6 +91,10 @@ typedef struct {
     bool                verbose;
     bool                force_rebuild;
 
+    BuildCompileModuleFn compile_module;
+    void               *compiler_user_data;
+    char               *root_source_path;
+
     struct BuildCache  *cache;            // persistent manifest (or NULL)
 } BuildContext;
 
@@ -89,6 +103,9 @@ void          build_context_free(BuildContext *ctx);
 void          build_context_set_build_dir(BuildContext *ctx, const char *dir);
 void          build_context_set_verbose(BuildContext *ctx, bool verbose);
 void          build_context_set_force_rebuild(BuildContext *ctx, bool force);
+void          build_context_set_compiler(BuildContext *ctx,
+                                         BuildCompileModuleFn compile_module,
+                                         void *user_data);
 void          build_context_add_artifact(BuildContext *ctx, ModuleArtifact *artifact);
 ModuleArtifact *build_context_find_artifact(BuildContext *ctx,
                                             const char *module_name);
@@ -138,6 +155,12 @@ bool            build_project(const char *source_path,
                               const char *output_name,
                               bool verbose,
                               bool force_rebuild);
+bool            build_project_with_compiler(const char *source_path,
+                                            const char *output_name,
+                                            bool verbose,
+                                            bool force_rebuild,
+                                            BuildCompileModuleFn compile_module,
+                                            void *user_data);
 
 
 /// §7  Utilities

@@ -1,0 +1,16 @@
+:TEST-ID tests.reader.syntax.underscore-not-circumfix
+:TEST-CONTEXT dec.reader.extension-boundary
+:TEST-PURPOSE Underscore alone is not accepted as a one-hole circumfix rule shape.
+:TEST-ATOM A bare _ rule is rejected with the reader-syntax usage diagnostic.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC BINDING-POWER
+:TEST-TIER regression
+;;; '_' describes operator spacing; it is not an expression placeholder.
+
+reader-syntax Int
+  |_| identity
+
+module Main
+
+define identity :: Int -> Int
+  value -> value

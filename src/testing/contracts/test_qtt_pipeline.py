@@ -14,7 +14,7 @@ class QttPipelineTests(unittest.TestCase):
     def test_real_compiler_reports_verified_and_unsupported_definitions(self):
         compiler = resolve_monad_binary()
         if not compiler.exists():
-            subprocess.run(["make", "-j2"], cwd=ROOT, check=True)
+            subprocess.run(["./make", "all"], cwd=ROOT, check=True)
         source = """\
 (module Main)
 (define answer (lambda () 42))

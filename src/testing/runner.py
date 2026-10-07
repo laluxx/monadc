@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .monad_binary import resolve_monad_binary
-from src.tooling.console import Console, color_enabled
+from src.tooling.console import Console, color_enabled, format_duration_ns
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -325,12 +325,6 @@ class Runner:
     def run(self, case: TestCase, suite_tmpdir: Path, *, suite_env: dict[str, str] | None = None,
             emit: bool = True) -> TestResult:
         section = section_key(case)
-        if emit and section != self.current_section:
-            if self.current_section is not None:
-                self.print_section_footer(self.current_section)
-            self.current_section = section
-            print_section_header(section)
-
         start = time.perf_counter_ns()
         safe = safe_name(case.name)
         test_tmpdir = suite_tmpdir / safe
@@ -421,6 +415,12 @@ class Runner:
         return result
 
     def record_result(self, case: TestCase, result: TestResult) -> None:
+        if result.section != self.current_section:
+            if self.current_section is not None:
+                self.print_section_footer(self.current_section)
+            self.current_section = result.section
+            print_section_header(result.section)
+
         self.results.append(result)
         if not result.passed and self.first_failure is None:
             self.first_failure = (case, result)
@@ -1772,12 +1772,13 @@ def print_box(title: str) -> None:
     UI.header(title.lower().replace(" ", "-"))
 
 
-def print_result_box(passed: bool) -> None:
+def print_result_box(passed: bool, executed: int, elapsed_ns: int) -> None:
     print()
+    noun = "test" if executed == 1 else "tests"
     if passed:
-        UI.ok("all selected tests passed")
+        UI.ok(f"verification green · {executed} {noun} · {format_duration(elapsed_ns)}")
     else:
-        UI.fail("test suite failed")
+        UI.fail(f"verification failed · {executed} {noun} · {format_duration(elapsed_ns)} · see diagnostics above")
 
 
 def section_style(section: str) -> tuple[str, str]:
@@ -1819,14 +1820,18 @@ def print_result(
     prefix_width: int,
     loc_width: int,
 ) -> None:
-    _ = (prefix_width, loc_width)
+    _ = loc_width
     status_kind = "ok" if result.passed else "fail"
     status_code = UI.theme.success if result.passed else UI.theme.error
     mark = UI.paint(status_code, UI.mark(status_kind))
-    counter = UI.dim(f"{index:04d}/{total:04d}")
-    timing = UI.dim(strip_ansi(format_duration(result.elapsed_ns)).strip())
-    name = result.name
-    print(f"  {mark} {counter}  {name}  {timing}")
+    digits = max(4, len(str(total)))
+    counter = UI.dim(f"{index:0{digits}d}/{total:0{digits}d}")
+    duration = strip_ansi(format_duration(result.elapsed_ns)).strip()
+    available_name = max(24, UI.width() - 48)
+    name_width = min(max(24, prefix_width), available_name)
+    name = result.name if len(result.name) >= name_width else result.name.ljust(name_width)
+    timing = UI.dim(duration.rjust(9))
+    print(f"{UI.timestamp_prefix()}{mark} {counter}  {name}  {timing}", flush=True)
 
     loc_path, loc_line, loc_col, severity = compilation_location(case, result)
     if VERBOSE_UI and result.passed:
@@ -2014,17 +2019,7 @@ def section_sort_key(section: str) -> tuple[int, str]:
 
 
 def format_duration(elapsed_ns: int) -> str:
-    if elapsed_ns < 1_000:
-        return f"{elapsed_ns}ns"
-    if elapsed_ns < 1_000_000:
-        return f"{elapsed_ns / 1_000:.0f}µs"
-    if elapsed_ns < 1_000_000_000:
-        return f"{elapsed_ns / 1_000_000:.1f}ms"
-    seconds = elapsed_ns / 1_000_000_000
-    if seconds < 60:
-        return f"{seconds:.2f}s"
-    minutes = int(seconds // 60)
-    return f"{minutes}m{seconds - minutes * 60:04.1f}s"
+    return format_duration_ns(elapsed_ns)
 
 
 def strip_ansi(value: str) -> str:
@@ -2096,6 +2091,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
                         help="run independent fixtures concurrently (default: bounded auto)")
     parser.add_argument("--glyphs", choices=("unicode", "ascii"), default=None,
                         help="UI glyph policy (default: unicode, including redirected output)")
+    parser.add_argument("--timestamps", choices=("wall", "elapsed", "off"), default=None,
+                        help="event timestamp policy (default: inherited wall clock)")
     parser.add_argument("--profile", action="store_true",
                         help="record compiler/fixture subprocess timings")
     parser.add_argument("--profile-output", default=None, metavar="PATH",
@@ -2110,6 +2107,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         disable_color()
     if args.glyphs is not None:
         UI.glyph_style = args.glyphs
+    if args.timestamps is not None:
+        UI.timestamp_mode = args.timestamps
+        UI.started_ns = time.perf_counter_ns()
+        os.environ["MONAD_TIMESTAMPS"] = args.timestamps
     global PROFILE_ENABLED, PROFILE_SAMPLES
     PROFILE_ENABLED = bool(args.profile)
     PROFILE_SAMPLES = []
@@ -2158,7 +2159,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     UI.row("tiers", active_tiers)
     UI.row("menu", active_filter)
     UI.row("jobs", str(resolve_test_jobs(args.jobs)))
-    print()
 
     if not tests:
         UI.warn("no tests matched the current selection")
@@ -2193,6 +2193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         env["HOME"] = str(suite_home)
         env["MONAD_CORE"] = str(ROOT / "core")
         env["MONAD_CORE_CACHE"] = str(suite_tmpdir / "core-cache")
+        env["MONAD_MODULE_PATH"] = str(ROOT / "tests" / "fixtures")
         MONAD_TEST_ENV = env
         try:
             # A one-fixture probe and early-stop run are faster without paying
@@ -2221,26 +2222,37 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     passed = len(runner.results) - runner.failures
 
-    print()
     print_section_summary(runner)
     print_failure_kind_summary(runner.results)
     print()
+    durations = sorted(result.elapsed_ns for result in runner.results)
+    mean_ns = sum(durations) // len(durations) if durations else 0
+    p95_index = min(len(durations) - 1, max(0, (95 * len(durations) + 99) // 100 - 1)) if durations else 0
+    p95_ns = durations[p95_index] if durations else 0
+    slowest = max(runner.results, key=lambda result: result.elapsed_ns, default=None)
+    throughput = (len(runner.results) / (suite_elapsed_ns / 1_000_000_000)) if suite_elapsed_ns else 0.0
+
     UI.section("Summary")
     UI.row("registered", str(len(all_tests)))
     UI.row("selected", str(len(tests)))
     UI.row("executed", str(len(runner.results)))
-    UI.row("passed", str(passed), UI.paint(UI.theme.success, UI.mark("ok")))
+    passed_mark = UI.paint(UI.theme.success, UI.mark("ok")) if passed else UI.dim(UI.glyph("·", "-"))
+    UI.row("passed", str(passed), passed_mark)
     failed_mark = UI.paint(UI.theme.error, UI.mark("fail")) if runner.failures else UI.dim(UI.glyph("·", "-"))
     UI.row("failed", str(runner.failures), failed_mark)
-    UI.row("time", format_duration(suite_elapsed_ns))
+    UI.row("wall", format_duration(suite_elapsed_ns))
+    UI.row("mean/test", format_duration(mean_ns))
+    UI.row("p95/test", format_duration(p95_ns))
+    UI.row("throughput", f"{throughput:.2f} tests/s")
+    if slowest is not None:
+        UI.row("slowest", f"{slowest.name} · {format_duration(slowest.elapsed_ns)}")
 
     regressions, fixes = compute_changes(previous, runner.results)
     print_changes(regressions, fixes)
     if not args.no_cleanup:
         cleanup_suite_artifacts()
 
-    print()
-    print_result_box(runner.failures == 0)
+    print_result_box(runner.failures == 0, len(runner.results), suite_elapsed_ns)
     return 1 if runner.failures else 0
 
 

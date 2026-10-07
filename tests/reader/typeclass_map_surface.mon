@@ -1,0 +1,13 @@
+:TEST-ID tests.reader.typeclass-map-surface
+:TEST-CONTEXT monadc.context.infer.expression-inference
+:TEST-PURPOSE Typeclass map dispatches for Wisp list literals and higher-order syntax.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU-PATH reader/typeclass
+
+map (+ 3) [1 2 3]
+show "." ++ take 3 "monad"
+
+tests
+  assert-eq (show (map (+ 3) [1 2 3])) "(4 5 6)" "map resolves the Coll Functor instance"
+  assert-eq (show ("." ++ take 3 "monad")) "\".mon\"" "append and take remain usable after map"

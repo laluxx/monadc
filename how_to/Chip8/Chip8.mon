@@ -1,8 +1,8 @@
 ;;; Chip8.mon --- a complete little CHIP-8 emulator in Monad
 
-:author "Laluxx"
-:version "0.2.0"
-:keywords "how-to chip8 emulator raylib interpreter"
+:author   Laluxx
+:version  0.2.0
+:keywords how-to chip8 emulator raylib interpreter
 
 ;;; Commentary:
 

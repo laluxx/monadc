@@ -11,7 +11,7 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/compilation-
 
 class CompilationUnitTests(unittest.TestCase):
     def test_state_remains_bound_until_unit_destruction(self):
-        subprocess.run(["make", "libmonad-compiler.a"], cwd=ROOT, check=True,
+        subprocess.run(["./make", "libmonad-compiler.a"], cwd=ROOT, check=True,
                        text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         with tempfile.TemporaryDirectory(prefix="monadc-compilation-unit-") as directory:
             executable = Path(directory) / "host"

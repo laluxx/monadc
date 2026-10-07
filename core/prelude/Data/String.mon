@@ -34,7 +34,7 @@ module Data.String
    byte-length startsWith? endsWith? includes? copy]
 
 
-(type String { chars ∈ [Char] | True })
+type String { chars ∈ [Char] | True }
 
 
 class IsString a where

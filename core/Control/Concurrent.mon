@@ -3,13 +3,13 @@
 :author   Laluxx
 :version  0.2.0
 :keywords concurrency structured tasks cancellation failures outcomes
-:reference-qtt "https://bentnib.org/quantitative-type-theory.pdf"
-:reference-idris2-qtt "https://doi.org/10.4230/LIPIcs.ECOOP.2021.9"
-:reference-algebraic-effects "https://arxiv.org/abs/1312.1399"
-:reference-scoped-effects "https://doi.org/10.1145/3731678"
-:reference-deep-finalization "https://www.microsoft.com/en-us/research/publication/algebraic-effect-handlers-resources-deep-finalization/"
-:reference-structured-concurrency "https://openjdk.org/jeps/505"
-:reference-proof-carrying-code "https://people.eecs.berkeley.edu/~necula/Papers/pcc.pdf"
+:reference-qtt                    https://bentnib.org/quantitative-type-theory.pdf
+:reference-idris2-qtt             https://doi.org/10.4230/LIPIcs.ECOOP.2021.9
+:reference-algebraic-effects      https://arxiv.org/abs/1312.1399
+:reference-scoped-effects         https://doi.org/10.1145/3731678
+:reference-deep-finalization      https://www.microsoft.com/en-us/research/publication/algebraic-effect-handlers-resources-deep-finalization/
+:reference-structured-concurrency https://openjdk.org/jeps/505
+:reference-proof-carrying-code    https://people.eecs.berkeley.edu/~necula/Papers/pcc.pdf
 
 ;;; Commentary:
 

@@ -5,7 +5,7 @@
 #include <string.h>
 
 extern Type *type_from_name(const char *name) __attribute__((weak));
-extern bool types_equal(Type *left, Type *right) __attribute__((weak));
+extern bool types_equal(const Type *left, const Type *right) __attribute__((weak));
 extern bool type_is_subtype(Type *sub, Type *sup) __attribute__((weak));
 extern bool infer_operation_scheme_accepts(
     const char *portable_scheme, Type *payload_type,

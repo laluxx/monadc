@@ -115,7 +115,8 @@ char *arena_strdup(Arena *a, const char *s) {
 
 char *arena_strndup(Arena *a, const char *s, size_t n) {
     if (!s) return NULL;
-    size_t len = strnlen(s, n);
+    size_t len = 0;
+    while (len < n && s[len] != '\0') len++;
     char  *p   = arena_alloc(a, len + 1);
     memcpy(p, s, len);
     p[len] = '\0';

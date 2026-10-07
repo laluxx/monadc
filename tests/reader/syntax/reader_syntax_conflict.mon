@@ -1,0 +1,14 @@
+:TEST-ID tests.reader.syntax.conflict
+:TEST-CONTEXT dec.reader.extension-boundary
+:TEST-PURPOSE Conflicting reader-syntax declarations are diagnosed instead of silently overriding.
+:TEST-ATOM Redeclaring the same prefix rule for one reader is a compile-time diagnostic.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC conflicting prefix rule
+:TEST-TIER regression
+;;; reader_syntax_conflict.mon --- Conflicting reader rule diagnostic
+
+reader-syntax Example
+  !_ first-target
+  !_ second-target
+
+module Main

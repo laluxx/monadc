@@ -43,10 +43,6 @@ void pmatch_field_accessor_name(char *buffer, size_t capacity,
 
 /// Pattern Parser
 
-static Token parser_peek(Parser *p) {
-    return p->current;
-}
-
 static Token parser_advance(Parser *p) {
     Token t = p->current;
     p->current = lexer_next_token(p->lexer);
@@ -529,9 +525,60 @@ static ASTPMatchClause parse_one_clause(Parser *p, int param_count) {
     int act_count = 0;
     int cap = 0;
 
-    if (parser_at(p, TOK_PIPE) ||
-        (parser_at(p, TOK_SYMBOL) && p->current.value && strcmp(p->current.value, "|") == 0)) {
+    bool leading_pipe = parser_at(p, TOK_PIPE) ||
+        (parser_at(p, TOK_SYMBOL) && p->current.value &&
+         strcmp(p->current.value, "|") == 0);
+    if (leading_pipe) {
         parser_advance(p);
+    }
+
+    /* A Wisp definition writes point-free guards as `| predicate args ->
+     * body`.  A grouped first token, by contrast, is ordinarily a pattern
+     * branch in an embedded match (`| (Left error) -> ...`).  Keep that
+     * distinction here so the guard shorthand does not consume pattern
+     * variables from unrelated nested matches. */
+    bool pointfree_guard = param_count == 0;
+    if (!pointfree_guard && leading_pipe &&
+        parser_at(p, TOK_SYMBOL) && p->current.value &&
+        p->current.value[0] >= 'a' && p->current.value[0] <= 'z') {
+        Lexer look = *p->lexer;
+        Token next = lexer_next_token(&look);
+        pointfree_guard = next.type != TOK_ARROW &&
+                          next.type != TOK_PIPE &&
+                          next.type != TOK_RPAREN &&
+                          next.type != TOK_EOF;
+        free(next.value);
+    }
+    if (!pointfree_guard && leading_pipe && parser_at(p, TOK_LPAREN)) {
+        /* Wisp's expression normalizer groups a guard call as
+         * `(predicate args)`.  Treat only a lowercase-headed group as a call;
+         * `(Left value)` and similar uppercase-headed groups remain ordinary
+         * constructor patterns. */
+        Lexer look = *p->lexer;
+        Token first = lexer_next_token(&look);
+        pointfree_guard = first.type == TOK_SYMBOL && first.value &&
+                          first.value[0] >= 'a' && first.value[0] <= 'z';
+        free(first.value);
+    }
+    if (pointfree_guard && leading_pipe) {
+        AST *cond = parse_guard_expr(p);
+        if (!parser_at(p, TOK_ARROW)) {
+            fprintf(stderr, "pmatch: expected '->' after nullary guard condition, got type=%d value='%s'\n",
+                    p->current.type,
+                    p->current.value ? p->current.value : "NULL");
+        } else {
+            parser_advance(p);
+        }
+        AST *body = parse_clause_body(p, param_count);
+        clause.patterns = NULL;
+        clause.pattern_count = 0;
+        clause.body = NULL;
+        clause.guard_conds = malloc(sizeof(AST *));
+        clause.guard_bodies = malloc(sizeof(AST *));
+        clause.guard_conds[0] = cond;
+        clause.guard_bodies[0] = body;
+        clause.guard_count = 1;
+        return clause;
     }
 
     while (!parser_at(p, TOK_ARROW) && !parser_at(p, TOK_PIPE) &&
@@ -718,24 +765,12 @@ static AST *make_true(void) {
     return sym("True");
 }
 
-// Helper: (list-length param)
-static AST *make_list_length(const char *param_name) {
-    AST *items[] = {sym("list-length"), sym(param_name)};
-    return make_list(items, 2);
-}
-
 // Helper: (__rt_count param)
 static AST *make_count(const char *param_name) {
     /* Pattern lowering is compiler-internal and must not depend on the
      * user-facing `count` binding being imported into a REPL session. */
     AST *items[] = {sym("__rt_count"), sym(param_name)};
     return make_list(items, 2);
-}
-
-// Helper: (rt_coll_wrap coll_param elem)
-static AST *make_coll_wrap(const char *coll_param, AST *elem) {
-    AST *items[] = {sym("rt_coll_wrap"), sym(coll_param), elem};
-    return make_list(items, 3);
 }
 
 // Helper: (rt_coll_is_empty param) -- O(1), safe for lazy/infinite lists
@@ -1043,6 +1078,49 @@ static AST *make_let(const char **names, AST **exprs, int count, AST *body) {
     for (int i = 0; i < count; i++)
         ast_free(resolved[i]);
     free(resolved);
+    return result;
+}
+
+/* Pattern bindings are in scope for clause bodies and user-written guards,
+ * but they must not rewrite the compiler-generated conditions which decide
+ * whether the pattern matched.  In particular, a conventional clause such
+ * as
+ *
+ *     xs | [x|xs] -> ...
+ *
+ * binds the tail with the same name as the scrutinee parameter.  Substituting
+ * that binding into the generated non-empty test changes it from a test of
+ * `xs` into a test of `drop xs 1`, incorrectly rejecting singleton lists.
+ *
+ * Nested-pattern conditions do depend on compiler-created extraction
+ * bindings, so retain substitutions whose names do not shadow parameters. */
+static AST *bind_pattern_guard(const char **names, AST **exprs, int count,
+                               ASTParam *params, int param_count, AST *guard) {
+    const char **guard_names = malloc(sizeof(char *) * (size_t)count);
+    AST **guard_exprs = malloc(sizeof(AST *) * (size_t)count);
+    int guard_bind_count = 0;
+
+    for (int i = 0; i < count; i++) {
+        bool shadows_parameter = false;
+        for (int pi = 0; pi < param_count; pi++) {
+            if (names[i] && params[pi].name &&
+                strcmp(names[i], params[pi].name) == 0) {
+                shadows_parameter = true;
+                break;
+            }
+        }
+        if (!shadows_parameter) {
+            guard_names[guard_bind_count] = names[i];
+            guard_exprs[guard_bind_count] = exprs[i];
+            guard_bind_count++;
+        }
+    }
+
+    AST *result = guard_bind_count > 0
+        ? make_let(guard_names, guard_exprs, guard_bind_count, guard)
+        : guard;
+    free(guard_names);
+    free(guard_exprs);
     return result;
 }
 
@@ -1539,7 +1617,13 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
             ASTPattern *pattern = &cl->patterns[pi];
             const char *annotation = params && params[pi].type_name
                                    ? params[pi].type_name : NULL;
+            /* Rest parameters are represented internally as lists even when
+             * the surface annotation is the element type (`. Int`).  Do not
+             * reinterpret their empty-list clause as a nominal ADT
+             * constructor; that would try to read `__pm_args.__tag` from the
+             * scalar element annotation. */
             if (pattern->kind != PAT_LIST_EMPTY || !annotation ||
+                (params && params[pi].is_rest) ||
                 pmatch_type_name_is_collection(annotation))
                 continue;
             const char *head = annotation;
@@ -1593,8 +1677,9 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
                 ? NULL
                 : make_and(guard_parts, guard_count);
             if (pattern_guard && bind_count > 0)
-                pattern_guard = make_let(bind_names, bind_exprs,
-                                         bind_count, pattern_guard);
+                pattern_guard = bind_pattern_guard(
+                    bind_names, bind_exprs, bind_count,
+                    params, param_count, pattern_guard);
 
             for (int gi = 0; gi < cl->guard_count; gi++) {
                 AST *gcond = ast_clone(cl->guard_conds[gi]);
@@ -1625,8 +1710,8 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
                 }
 
                 /* Polymorphic empty collection in guard body: [] -> (rt_coll_empty __p_N) */
-                if ((gbody->type == AST_LIST  && gbody->list.count == 0) ||
-                    (gbody->type == AST_ARRAY && gbody->array.element_count == 0)) {
+                if (gbody->type == AST_ARRAY &&
+                    gbody->array.element_count == 0) {
                     ast_free(gbody);
                     const char *coll_param =
                         pmatch_pick_collection_param(cl, params, param_count);
@@ -1639,7 +1724,8 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
                     }
                 }
 
-                if (cl->pattern_count < param_count) {
+                if (cl->pattern_count > 0 &&
+                    cl->pattern_count < param_count) {
                     AST *app = ast_new_list();
                     ast_list_append(app, gbody);
                     for (int k = cl->pattern_count; k < param_count; k++) {
@@ -1659,14 +1745,15 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
                 ? sym("else")
                 : make_and(guard_parts, guard_count);
             if (guard_count > 0 && bind_count > 0)
-                guard = make_let(bind_names, bind_exprs, bind_count, guard);
+                guard = bind_pattern_guard(bind_names, bind_exprs, bind_count,
+                                           params, param_count, guard);
 
             AST *body = ast_clone(cl->body);
 
             /* Polymorphic empty collection: if body is exactly [], desugar to
              * (rt_coll_empty __p_N) where __p_N is the first collection param. */
-            if ((body->type == AST_LIST  && body->list.count == 0) ||
-                (body->type == AST_ARRAY && body->array.element_count == 0)) {
+            if (body->type == AST_ARRAY &&
+                body->array.element_count == 0) {
                 ast_free(body);
                 const char *coll_param =
                     pmatch_pick_collection_param(cl, params, param_count);

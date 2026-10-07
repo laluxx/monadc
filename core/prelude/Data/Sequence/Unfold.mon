@@ -146,7 +146,7 @@ instance Evaluation e => InfiniteSequence (Coiterate e seed a)
 
 
 define unfold-test-step :: Int -> UnfoldStep Strict Int Int
-  seed | (>= seed 3) -> UnfoldStop
+  seed | >= 3 -> UnfoldStop
   seed -> UnfoldYield seed (total-defer (lambda (_) (seed + 1)))
 
 

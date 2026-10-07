@@ -12,15 +12,20 @@
 
 #define DA_PUSH(array, count, capacity, item) do {                 \
     if ((count) >= (capacity)) {                                   \
-        (capacity) = (capacity) == 0 ? 8 : (capacity) * 2;         \
-        (array) = realloc((array), sizeof(*(array)) * (capacity)); \
+        int _new_capacity = (capacity) == 0 ? 8 : (capacity) * 2;   \
+        void *_grown = realloc((array),                            \
+            sizeof(*(array)) * (size_t)_new_capacity);              \
+        if (!_grown)                                                \
+            READER_ERROR(1, 1, "out of memory while growing parser list"); \
+        (array) = _grown;                                           \
+        (capacity) = _new_capacity;                                \
     }                                                              \
     (array)[(count)++] = (item);                                   \
 } while(0)
 
 MONAD_THREAD_LOCAL jmp_buf  g_reader_escape;
 MONAD_THREAD_LOCAL bool     g_reader_escape_set = false;
-MONAD_THREAD_LOCAL char     g_reader_error_msg[512];
+MONAD_THREAD_LOCAL char     g_reader_error_msg[4096];
 
 MONAD_THREAD_LOCAL int g_quote_depth       = 0;
 MONAD_THREAD_LOCAL int g_srcmap_line_bias  = 0;
@@ -71,6 +76,17 @@ const char *layout_get_field_name(const char *layout_name, int index) {
         }
     }
     return NULL;
+}
+
+bool layout_registry_has_field(
+    const char *layout_name, const char *field_name) {
+    if (!layout_name || !field_name) return false;
+    for (int i = 0; i < g_layout_count; i++) {
+        if (strcmp(g_layouts[i].name, layout_name) != 0) continue;
+        for (int j = 0; j < g_layouts[i].field_count; j++)
+            if (strcmp(g_layouts[i].fields[j], field_name) == 0) return true;
+    }
+    return false;
 }
 
 typedef struct {
@@ -218,11 +234,17 @@ static void register_local_func_arity(const char *name, int arity) {
         }
     }
     if (g_local_func_count >= g_local_func_cap) {
-        g_local_func_cap = g_local_func_cap == 0 ? 8 : g_local_func_cap * 2;
-        g_local_funcs = realloc(g_local_funcs,
-                                sizeof(LocalFuncEntry) * g_local_func_cap);
+        int capacity = g_local_func_cap == 0 ? 8 : g_local_func_cap * 2;
+        LocalFuncEntry *grown = realloc(
+            g_local_funcs, sizeof(LocalFuncEntry) * (size_t)capacity);
+        if (!grown)
+            READER_ERROR(1, 1, "out of memory while tracking local functions");
+        g_local_funcs = grown;
+        g_local_func_cap = capacity;
     }
     g_local_funcs[g_local_func_count].name = malloc(strlen(name) + 1);
+    if (!g_local_funcs[g_local_func_count].name)
+        READER_ERROR(1, 1, "out of memory while tracking local functions");
     strcpy(g_local_funcs[g_local_func_count].name, name);
     g_local_funcs[g_local_func_count].arity = arity;
     g_local_func_count++;
@@ -521,6 +543,12 @@ void parser_set_context(const char *filename, const char *source) {
     current_filename   = filename;
     current_source     = source;
     original_source    = NULL;
+    /* Parsing is a fresh top-level unit.  A syntax error can escape from
+     * nested lambda/define parsing before its normal scope-depth decrement;
+     * carrying that depth into the next form makes every later top-level
+     * `define' look like an illegal local binding. */
+    g_scope_depth      = 0;
+    g_quote_depth      = 0;
     g_srcmap_line_bias = 0;
     g_srcmap_col_bias  = 0;
     g_srcmap_abs_line  = 0;
@@ -539,7 +567,7 @@ const char *parser_get_filename(void) {
     return current_filename ? current_filename : "<input>";
 }
 
-static void compiler_error_range(int line, int column, int end_column, const char *fmt, ...) {
+static __attribute__((noreturn)) void compiler_error_range(int line, int column, int end_column, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
     vsnprintf(g_reader_error_msg, sizeof(g_reader_error_msg), fmt, args);
@@ -587,7 +615,7 @@ static void compiler_error_range(int line, int column, int end_column, const cha
     exit(1);
 }
 
-static void compiler_error(int line, int column, const char *fmt, ...) {
+static __attribute__((noreturn)) void compiler_error(int line, int column, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
     vsnprintf(g_reader_error_msg, sizeof(g_reader_error_msg), fmt, args);
@@ -624,7 +652,10 @@ static void compiler_error(int line, int column, const char *fmt, ...) {
 
 static char *my_strndup(const char *s, size_t n) {
     char *r = malloc(n + 1);
-    if (!r) return NULL;
+    if (!r) {
+        READER_ERROR(1, 1, "out of memory while copying parser text");
+        return NULL;
+    }
     memcpy(r, s, n);
     r[n] = '\0';
     return r;
@@ -666,12 +697,17 @@ static bool reader_ast_ledger_unregister(AST *ast) {
 AST *ast_allocate(void) {
     AST *ast = calloc(1, sizeof(*ast));
     ReaderAstLedger *ledger = current_ast_ledger;
-    if (!ast || !ledger) return ast;
+    if (!ast) {
+        READER_ERROR(1, 1, "out of memory while allocating syntax tree");
+        return NULL;
+    }
+    if (!ledger) return ast;
     if (ledger->count == ledger->capacity) {
         size_t capacity = ledger->capacity ? ledger->capacity * 2 : 32;
         AST **nodes = realloc(ledger->nodes, capacity * sizeof(*nodes));
         if (!nodes) {
             free(ast);
+            READER_ERROR(1, 1, "out of memory while tracking syntax tree");
             return NULL;
         }
         ledger->nodes = nodes;
@@ -766,6 +802,8 @@ AST *ast_new_list(void) {
     a->type           = AST_LIST;
     a->list.capacity  = 4;
     a->list.items     = malloc(sizeof(AST *) * 4);
+    if (!a->list.items)
+        READER_ERROR(1, 1, "out of memory while allocating syntax list");
     return a;
 }
 
@@ -1082,12 +1120,18 @@ AST *ast_clone(AST *ast) {
         c->list.items    = malloc(sizeof(AST*) * (ast->list.capacity ? ast->list.capacity : 1));
         c->list.count    = ast->list.count;
         c->list.capacity = ast->list.capacity;
+        if (!c->list.items)
+            READER_ERROR(ast->line, ast->column,
+                         "out of memory while cloning list elements");
         for (size_t i = 0; i < ast->list.count; i++)
             c->list.items[i] = ast_clone(ast->list.items[i]);
         break;
     }
     case AST_LAMBDA: {
         c->lambda.params = malloc(sizeof(ASTParam) * (ast->lambda.param_count ? ast->lambda.param_count : 1));
+        if (!c->lambda.params)
+            READER_ERROR(ast->line, ast->column,
+                         "out of memory while cloning lambda parameters");
         for (int i = 0; i < ast->lambda.param_count; i++) {
             c->lambda.params[i].name      = ast->lambda.params[i].name
                                           ? strdup(ast->lambda.params[i].name) : NULL;
@@ -1121,6 +1165,9 @@ AST *ast_clone(AST *ast) {
         c->lambda.docstring   = ast->lambda.docstring   ? strdup(ast->lambda.docstring)   : NULL;
         c->lambda.alias_name  = ast->lambda.alias_name  ? strdup(ast->lambda.alias_name)  : NULL;
         c->lambda.body_exprs  = malloc(sizeof(AST*) * (ast->lambda.body_count ? ast->lambda.body_count : 1));
+        if (!c->lambda.body_exprs)
+            READER_ERROR(ast->line, ast->column,
+                         "out of memory while cloning lambda body");
         for (int i = 0; i < ast->lambda.body_count; i++)
             c->lambda.body_exprs[i] = ast_clone(ast->lambda.body_exprs[i]);
         c->lambda.pattern_match = ast_clone(ast->lambda.pattern_match);
@@ -1646,6 +1693,7 @@ void ast_print(AST *ast) {
         break;
 
     case AST_LAMBDA:
+    case TOK_LAMBDA_LIT:
         printf("(lambda (");
         for (int i = 0; i < ast->lambda.param_count; i++) {
             if (i > 0) printf(" ");
@@ -1692,6 +1740,15 @@ void ast_print(AST *ast) {
         }
         printf(" : ");
         ast_print(ast->judgment.claimed_type);
+        break;
+
+    case AST_TESTS:
+        printf("(tests");
+        for (int i = 0; i < ast->tests.count; i++) {
+            printf(" ");
+            ast_print(ast->tests.assertions[i]);
+        }
+        printf(")");
         break;
 
     case AST_ASM:
@@ -1753,6 +1810,23 @@ void ast_print(AST *ast) {
                             printf("_");
                     }
                     printf("]");
+                    break;
+                case PAT_LITERAL_STRING:
+                    printf("\"%s\"", pat->var_name ? pat->var_name : "");
+                    break;
+                case PAT_CONSTRUCTOR:
+                    printf("%s", pat->var_name ? pat->var_name : "?");
+                    for (int k = 0; k < pat->ctor_field_count; k++) {
+                        ASTPattern *fp = &pat->ctor_fields[k];
+                        printf(" ");
+                        switch (fp->kind) {
+                        case PAT_WILDCARD: printf("_"); break;
+                        case PAT_VAR:      printf("%s", fp->var_name); break;
+                        case PAT_LITERAL_INT:   printf("%lld", (long long)fp->lit_value); break;
+                        case PAT_LITERAL_FLOAT: printf("%g", fp->lit_value); break;
+                        default: printf("_"); break;
+                        }
+                    }
                     break;
                 }
             }
@@ -2125,9 +2199,18 @@ Token lexer_next_token(Lexer *lex) {
         /* read line number */
         size_t nstart = lex->pos;
         while (is_digit(peek(lex))) advance(lex);
-        char *linestr = my_strndup(lex->source + nstart, lex->pos - nstart);
-        int orig_line = atoi(linestr);
-        free(linestr);
+        /* This directive is on the parser's OOM-sensitive path.  Parse the
+         * decimal digits in place instead of allocating a temporary string;
+         * otherwise an injected allocation failure reaches atoi(NULL). */
+        int orig_line = 0;
+        for (size_t i = nstart; i < lex->pos; i++) {
+            int digit = lex->source[i] - '0';
+            if (orig_line > (INT32_MAX - digit) / 10) {
+                orig_line = INT32_MAX;
+                break;
+            }
+            orig_line = orig_line * 10 + digit;
+        }
         /* read col (currently unused but consumed) */
         advance(lex); // skip space
         while (is_digit(peek(lex))) advance(lex);
@@ -2142,6 +2225,47 @@ Token lexer_next_token(Lexer *lex) {
 
     // Feature directives: #+ and #---
     if (c == '#') {
+        /* Preserve the conventional Scheme boolean spellings alongside
+         * Monad's `True`/`False` literals. */
+        if ((peek_ahead(lex, 1) == 't' || peek_ahead(lex, 1) == 'f') &&
+            !is_symbol_char(peek_ahead(lex, 2))) {
+            bool truth = peek_ahead(lex, 1) == 't';
+            advance(lex); advance(lex);
+            tok.type = TOK_SYMBOL;
+            tok.value = my_strdup(truth ? "True" : "False");
+            return tok;
+        }
+        /* Scheme/Guile-compatible character literals.  The migrated Glemax
+         * sources and tests use both #\a and named controls such as
+         * #\space/#\newline; keep these as native AST_CHAR values so they
+         * retain Monad's Char type instead of becoming symbols. */
+        if (peek_ahead(lex, 1) == '\\') {
+            advance(lex); advance(lex);
+            size_t start = lex->pos;
+            while (is_symbol_char(peek(lex))) advance(lex);
+            size_t length = lex->pos - start;
+            char name[32] = {0};
+            if (length >= sizeof(name)) length = sizeof(name) - 1;
+            memcpy(name, lex->source + start, length);
+            unsigned char value = 0;
+            if (length == 1) value = (unsigned char)name[0];
+            else if (strcmp(name, "space") == 0) value = ' ';
+            else if (strcmp(name, "newline") == 0) value = '\n';
+            else if (strcmp(name, "tab") == 0) value = '\t';
+            else if (strcmp(name, "return") == 0) value = '\r';
+            else if (strcmp(name, "backspace") == 0) value = '\b';
+            else if (strcmp(name, "escape") == 0) value = 27;
+            else {
+                READER_ERROR(tok.line, tok.column,
+                             "invalid character literal #\\%s", name);
+                value = 0;
+            }
+            tok.value = malloc(2);
+            tok.value[0] = (char)value;
+            tok.value[1] = '\0';
+            tok.type = TOK_CHAR;
+            return tok;
+        }
         if (peek_ahead(lex, 1) == '+') {
             advance(lex); // skip '#'
             advance(lex); // skip '+'
@@ -2224,9 +2348,11 @@ Token lexer_next_token(Lexer *lex) {
         return tok;
     }
 
-    // Bare single colon — used as type separator in parameter brackets [x : Int]
-    if (c == ':' && peek_ahead(lex, 1) != ':' &&
-        (peek_ahead(lex, 1) == ' ' || peek_ahead(lex, 1) == '\t')) {
+    // Bare single colon — used as a type separator.  Accept adjacent spelling
+    // (`x: Bool`) as well as the spaced form (`x : Bool`); only `::` remains
+    // part of a signature token and keyword forms such as `:doc` are handled
+    // above.
+    if (c == ':' && peek_ahead(lex, 1) != ':') {
         advance(lex);
         tok.type  = TOK_COLON;
         tok.value = my_strdup(":");
@@ -2637,13 +2763,13 @@ Token lexer_next_token(Lexer *lex) {
         return tok;
     }
 
-    // && — Arrow-style fanout operator symbol. Keep single & available for
-    // address-of and bitwise-and handling below.
+    // && — surface alias for Core's short-circuit `and`. Keep single &
+    // available for address-of and bitwise-and handling below.
     if (c == '&' && peek_ahead(lex, 1) == '&') {
         advance(lex);
         advance(lex);
         tok.type  = TOK_SYMBOL;
-        tok.value = my_strdup("&&");
+        tok.value = my_strdup("and");
         return tok;
     }
 
@@ -2765,7 +2891,7 @@ Token lexer_next_token(Lexer *lex) {
             free(param_names[i]);
         }
 
-        tok.type  = TOK_LAMBDA_LIT;
+        tok.type  = (TokenType)TOK_LAMBDA_LIT;
         tok.value = joined;
         return tok;
     }
@@ -3168,6 +3294,40 @@ static bool law_signature_returns_bool(const char *type_str) {
 
 static char *parse_anonymous_finite_type(Parser *p);
 
+/* A braced annotation with one type expression is the set/collection
+ * spelling used by Core (`{a}`, `{Key}`).  Anonymous finite unions retain
+ * their comma-separated spelling (`{Red, Amber, Green}`).  Keep this
+ * distinction at the reader boundary so typed Wisp parameters and ordinary
+ * signatures agree on the same collection type. */
+static char *reader_normalize_braced_collection_type(char *type_name) {
+    if (!type_name) return NULL;
+    size_t len = strlen(type_name);
+    if (len < 3 || type_name[0] != '{' || type_name[len - 1] != '}' ||
+        strchr(type_name, ',') || strstr(type_name, "->"))
+        return type_name;
+
+    char *inner = strndup(type_name + 1, len - 2);
+    char *trimmed = inner;
+    while (*trimmed == ' ' || *trimmed == '\t') trimmed++;
+    char *trim_end = trimmed + strlen(trimmed);
+    while (trim_end > trimmed &&
+           (trim_end[-1] == ' ' || trim_end[-1] == '\t')) trim_end--;
+    char *trimmed_copy = strndup(trimmed, (size_t)(trim_end - trimmed));
+    free(inner);
+    trimmed = trimmed_copy;
+    if (!trimmed || !*trimmed) {
+        free(trimmed);
+        return type_name;
+    }
+
+    size_t out_len = strlen(trimmed) + 3;
+    char *normalized = malloc(out_len);
+    snprintf(normalized, out_len, "[%s]", trimmed);
+    free(trimmed);
+    free(type_name);
+    return normalized;
+}
+
 static ASTParam parse_one_param(Parser *p) {
     ASTParam param = {
         .name = NULL,
@@ -3196,7 +3356,8 @@ static ASTParam parse_one_param(Parser *p) {
             p->current = lexer_next_token(p->lexer);
 
             if (is_colon && p->current.type == TOK_LBRACE) {
-                param.type_name = parse_anonymous_finite_type(p);
+                param.type_name = reader_normalize_braced_collection_type(
+                    parse_anonymous_finite_type(p));
                 return param;
             }
 
@@ -3261,7 +3422,6 @@ static ASTParam parse_one_param(Parser *p) {
     return param;
 }
 
-static MONAD_THREAD_LOCAL int g_anon_param_counter = 0;
 static MONAD_THREAD_LOCAL int g_typevar_counter    = 0;
 
 static char *parse_anonymous_finite_type(Parser *p) {
@@ -3422,6 +3582,7 @@ static void parse_fn_signature(Parser *p, ASTParam **out_params,
     int       capacity = params ? 64 : 0;
     char     *ret_type = NULL;
     bool      has_effect_arrows = false;
+    char     *nullary_effect_name = NULL;
     /* Reset type variable counter per function so each function's
      * unannotated params get fresh 'a', 'b', 'c' from the start. */
     g_typevar_counter = 0;
@@ -3432,12 +3593,20 @@ static void parse_fn_signature(Parser *p, ASTParam **out_params,
 	        Token peek_tok = p->current;
         if (peek_tok.value) peek_tok.value = my_strdup(peek_tok.value);
         int depth = 0;
-        while (peek_tok.type != TOK_EOF) {
-            if (peek_tok.type == TOK_LPAREN || peek_tok.type == TOK_LBRACKET) {
-                depth++;
-            } else if (peek_tok.type == TOK_RPAREN || peek_tok.type == TOK_RBRACKET) {
-                if (depth > 0) {
-                    depth--;
+	        while (peek_tok.type != TOK_EOF) {
+	            /* An arrow inside a grouped type is not the function
+	             * signature's arrow.  In particular, {a -> b} is the
+	             * canonical Relation type and must reach
+	             * parse_anonymous_finite_type intact. */
+	            if (peek_tok.type == TOK_LPAREN ||
+	                peek_tok.type == TOK_LBRACKET ||
+	                peek_tok.type == TOK_LBRACE) {
+	                depth++;
+	            } else if (peek_tok.type == TOK_RPAREN ||
+	                       peek_tok.type == TOK_RBRACKET ||
+	                       peek_tok.type == TOK_RBRACE) {
+	                if (depth > 0) {
+	                    depth--;
                 } else if (peek_tok.type == TOK_RPAREN) {
                     break;
                 }
@@ -3613,17 +3782,29 @@ static void parse_fn_signature(Parser *p, ASTParam **out_params,
             break;
         }
         if (p->current.type == TOK_LBRACE) {
-            if (count >= capacity) {
-                capacity = capacity == 0 ? 4 : capacity * 2;
-                params = realloc(params, sizeof(ASTParam) * capacity);
+            char *brace_type = reader_normalize_braced_collection_type(
+                parse_anonymous_finite_type(p));
+            if (!is_arrow_sig) {
+                /* A complete brace expression with no outer arrow is the
+                 * return/value annotation itself.  Treating it as an
+                 * anonymous parameter turned `x :: {a -> b}` into a
+                 * one-argument function and erased Relation call/query
+                 * semantics. */
+                free(ret_type);
+                ret_type = brace_type;
+            } else {
+                if (count >= capacity) {
+                    capacity = capacity == 0 ? 4 : capacity * 2;
+                    params = realloc(params, sizeof(ASTParam) * capacity);
+                }
+                char gen_name[32];
+                snprintf(gen_name, sizeof(gen_name), "__p_%d", count);
+                params[count].name = my_strdup(gen_name);
+                params[count].type_name = brace_type;
+                params[count].is_rest = false;
+                params[count].is_anon = true;
+                count++;
             }
-            char gen_name[32];
-            snprintf(gen_name, sizeof(gen_name), "__p_%d", count);
-            params[count].name = my_strdup(gen_name);
-            params[count].type_name = parse_anonymous_finite_type(p);
-            params[count].is_rest = false;
-            params[count].is_anon = true;
-            count++;
         } else if (p->current.type == TOK_LBRACKET) {
             /* Typed or annotated parameter: [name] or [name :: Type] */
             p->current = lexer_next_token(p->lexer);
@@ -3815,10 +3996,15 @@ static void parse_fn_signature(Parser *p, ASTParam **out_params,
                 }
         } else if (p->current.type == TOK_ARROW ||
                    p->current.type == TOK_EFFECT_ARROW) {
-            if (p->current.type == TOK_EFFECT_ARROW && count > 0) {
+            if (p->current.type == TOK_EFFECT_ARROW) {
                 has_effect_arrows = true;
-                free(params[count - 1].effect_name);
-                params[count - 1].effect_name = my_strdup(p->current.value);
+                if (count > 0) {
+                    free(params[count - 1].effect_name);
+                    params[count - 1].effect_name = my_strdup(p->current.value);
+                } else {
+                    free(nullary_effect_name);
+                    nullary_effect_name = my_strdup(p->current.value);
+                }
             }
             p->current = lexer_next_token(p->lexer);
 
@@ -4194,10 +4380,15 @@ static void parse_fn_signature(Parser *p, ASTParam **out_params,
     // (common when the last param is a rest param and the loop broke early)
     if (p->current.type == TOK_ARROW ||
         p->current.type == TOK_EFFECT_ARROW) {
-        if (p->current.type == TOK_EFFECT_ARROW && count > 0) {
+        if (p->current.type == TOK_EFFECT_ARROW) {
             has_effect_arrows = true;
-            free(params[count - 1].effect_name);
-            params[count - 1].effect_name = my_strdup(p->current.value);
+            if (count > 0) {
+                free(params[count - 1].effect_name);
+                params[count - 1].effect_name = my_strdup(p->current.value);
+            } else {
+                free(nullary_effect_name);
+                nullary_effect_name = my_strdup(p->current.value);
+            }
         }
         p->current = lexer_next_token(p->lexer);
 
@@ -4333,6 +4524,24 @@ static void parse_fn_signature(Parser *p, ASTParam **out_params,
                        "Expected ')' to close function signature");
     p->current = lexer_next_token(p->lexer);
 
+    /* Preserve the effect on a zero-argument signature in the return-type
+     * spelling consumed by HM/codegen.  `[] -io-> T` therefore elaborates to
+     * the same semantic type as the surface `IO T` sugar, without creating a
+     * value parameter. */
+    if (count == 0 && nullary_effect_name && ret_type) {
+        size_t effect_len = strlen(nullary_effect_name);
+        size_t ret_len = strlen(ret_type);
+        char *effect_ret = malloc(effect_len + ret_len + 5);
+        if (!effect_ret)
+            compiler_error(p->current.line, p->current.column,
+                           "out of memory while parsing effect signature");
+        snprintf(effect_ret, effect_len + ret_len + 5, "-%s-> %s",
+                 nullary_effect_name, ret_type);
+        free(ret_type);
+        ret_type = effect_ret;
+    }
+    free(nullary_effect_name);
+
     *out_params      = params;
     *out_count       = count;
     *out_return_type = ret_type;
@@ -4366,6 +4575,7 @@ static AST *parse_lambda(Parser *p) {
         bool has_pmatch = false;
         Lexer peek_lex = *p->lexer;
         Token peek_tok = lexer_next_token(&peek_lex);
+        bool has_body = peek_tok.type != TOK_RPAREN && peek_tok.type != TOK_EOF;
         int depth = 0;
         while (!(peek_tok.type == TOK_RPAREN && depth == 0) && peek_tok.type != TOK_EOF && peek_tok.type != TOK_KEYWORD) {
             if (peek_tok.type == TOK_LPAREN || peek_tok.type == TOK_LBRACKET) depth++;
@@ -4381,7 +4591,7 @@ static AST *parse_lambda(Parser *p) {
         }
         if (!has_pmatch) free(peek_tok.value);
 
-        if (!has_pmatch) {
+        if (!has_pmatch && has_body) {
             docstring  = my_strdup(p->current.value);
             p->current = lexer_next_token(p->lexer);
         }
@@ -4400,11 +4610,8 @@ static AST *parse_lambda(Parser *p) {
         if (p->current.type == TOK_ARROW) {
             lambda_has_pmatch = true;
         } else {
-            Lexer peek_lex = *p->lexer;
-            Token peek_cur = p->current;
             /* scan forward from current token */
             int depth = 0;
-            Token scan = peek_cur;
             /* We need to scan starting from p->current without consuming it.
              * Clone the lexer and scan from there. */
             Lexer scan_lex = *p->lexer;
@@ -5009,6 +5216,7 @@ static bool is_infix_operator_symbol(const char *s) {
             strcmp(s, "<=") == 0 ||
             strcmp(s, ">=") == 0 ||
             strcmp(s, "&&") == 0 ||
+            strcmp(s, "$") == 0 ||
             strcmp(s, "mod") == 0 ||
             strcmp(s, "and") == 0 ||
             strcmp(s, "or") == 0);
@@ -5546,9 +5754,14 @@ static AST *parse_list(Parser *p) {
             DA_PUSH(inits, init_count, init_cap, init_expr);
         } else {
             while (p->current.type != TOK_RPAREN && p->current.type != TOK_EOF) {
-                if (p->current.type != TOK_LBRACKET)
+                /* Accept Guile/Scheme's parenthesized binding spelling as
+                 * well as Monad's bracket form: (let ((x expr)) body). */
+                TokenType binding_close = TOK_RBRACKET;
+                if (p->current.type == TOK_LPAREN)
+                    binding_close = TOK_RPAREN;
+                else if (p->current.type != TOK_LBRACKET)
                     compiler_error(p->current.line, p->current.column,
-                                   "Expected '[' in let binding");
+                                   "Expected '[' or '(' in let binding");
                 p->current = lexer_next_token(p->lexer);
                 if (p->current.type != TOK_SYMBOL)
                     compiler_error(p->current.line, p->current.column,
@@ -5557,9 +5770,11 @@ static AST *parse_list(Parser *p) {
                 register_local_func_arity(bname, 0);
                 p->current = lexer_next_token(p->lexer);
                 AST *init_expr = parse_expr(p);
-                if (p->current.type != TOK_RBRACKET)
+                if (p->current.type != binding_close)
                     compiler_error(p->current.line, p->current.column,
-                                   "Expected ']' after let binding value");
+                                   binding_close == TOK_RPAREN
+                                       ? "Expected ')' after let binding value"
+                                       : "Expected ']' after let binding value");
                 p->current = lexer_next_token(p->lexer);
                 ASTParam p_item = {
                     .name = bname,
@@ -5792,7 +6007,6 @@ static AST *parse_list(Parser *p) {
         }
 
         // Peek ahead to see if it's (define (fname ...) or (define name ...)
-        Token define_token = p->current;
         p->current = lexer_next_token(p->lexer);
 
         // Check if next token is '[' with no '->' inside — typed variable binding
@@ -6441,7 +6655,8 @@ static AST *parse_list(Parser *p) {
         int tline = p->current.line, tcol = p->current.column;
         p->current = lexer_next_token(p->lexer); // consume 'type'
 
-        if (p->current.type != TOK_SYMBOL) {
+        if (!p->current.value || p->current.type == TOK_EOF ||
+            p->current.type == TOK_RPAREN) {
             compiler_error(p->current.line, p->current.column,
                            "Expected type name after 'type'");
         }
@@ -6451,6 +6666,18 @@ static AST *parse_list(Parser *p) {
                     "%s:%d:%d: warning: type name '%s' should start with a capital letter\n",
                     parser_get_filename(), tline, tcol, type_name);
         p->current = lexer_next_token(p->lexer);
+        /* Declaration punctuation is accepted in both mathematical forms:
+         * `type T = {...}` and `type T :: {...}`.  It is not part of the
+         * represented type and must be consumed before set disambiguation. */
+        if (p->current.type == TOK_COLON) {
+            p->current = lexer_next_token(p->lexer);
+            if (p->current.type == TOK_COLON)
+                p->current = lexer_next_token(p->lexer);
+        } else if (p->current.type == TOK_SYMBOL && p->current.value &&
+                   (strcmp(p->current.value, "=") == 0 ||
+                    strcmp(p->current.value, "::") == 0)) {
+            p->current = lexer_next_token(p->lexer);
+        }
 
         /* Braced type definitions have two deliberately distinct forms:
          *   { x ∈ Base | predicate }  predicate refinement
@@ -6459,13 +6686,107 @@ static AST *parse_list(Parser *p) {
         if (p->current.type == TOK_LBRACE) {
             AST *body = parse_expr(p);
             if (!body || (body->type != AST_REFINEMENT &&
-                          body->type != AST_SET)) {
+                          body->type != AST_SET &&
+                          body->type != AST_RANGE)) {
                 compiler_error(p->current.line, p->current.column,
                                "Expected finite type set {v1 v2 ...} or "
                                "refinement {x ∈ T | predicate}");
             }
 
+            if (body->type == AST_RANGE) {
+                char integer_base[16];
+                int integer_policy = INTEGER_OVERFLOW_TRAP;
+                bool bounded_integer = integer_policy_name_parse(
+                    type_name, integer_base, sizeof(integer_base),
+                    &integer_policy);
+                if (!bounded_integer)
+                    compiler_error(body->line, body->column,
+                                   "Bare bounded ranges require an integer representation type");
+                if (p->current.type == TOK_SYMBOL && p->current.value &&
+                    (strcmp(p->current.value, "⟲") == 0 ||
+                     strcmp(p->current.value, "⊓") == 0 ||
+                     strcmp(p->current.value, "?") == 0))
+                    p->current = lexer_next_token(p->lexer);
+                if (p->current.type != TOK_RPAREN)
+                    compiler_error(p->current.line, p->current.column,
+                                   "Expected overflow policy or ')' after bounded integer type");
+                int end_col = p->current.column + 1;
+                p->current = lexer_next_token(p->lexer);
+                ast_free(body);
+                ast_free(list);
+                char hidden_name[64];
+                const char *bounded_name = type_name;
+                if (strcmp(type_name, integer_base) == 0) {
+                    snprintf(hidden_name, sizeof(hidden_name),
+                             "Builtin%sPolicy", integer_base);
+                    bounded_name = hidden_name;
+                }
+                AST *bounded = ast_new_refinement(bounded_name, NULL, integer_base,
+                                                  NULL, NULL, NULL);
+                bounded->line = tline;
+                bounded->column = tcol;
+                bounded->end_column = end_col;
+                free(type_name);
+                return bounded;
+            }
+
             if (body->type == AST_SET) {
+                if (strcmp(type_name, "◯") == 0) {
+                    if (p->current.type != TOK_RPAREN)
+                        compiler_error(p->current.line, p->current.column,
+                                       "Expected ')' after integer representation set");
+                    int end_col = p->current.column + 1;
+                    p->current = lexer_next_token(p->lexer);
+                    ast_free(body);
+                    ast_free(list);
+                    AST *family = ast_new_refinement(type_name, NULL, "Int",
+                                                     NULL, NULL, NULL);
+                    family->line = tline;
+                    family->column = tcol;
+                    family->end_column = end_col;
+                    free(type_name);
+                    return family;
+                }
+                /* Policy-marked bounded integer sets are representation
+                 * declarations, not finite enums.  Keep their native storage
+                 * type and consume the surface overflow algebra here; later
+                 * compiler phases attach the constructor policy. */
+                char integer_base[16];
+                int integer_policy = INTEGER_OVERFLOW_TRAP;
+                bool bounded_integer = body->set.element_count == 1 &&
+                    body->set.elements[0]->type == AST_RANGE &&
+                    integer_policy_name_parse(type_name, integer_base,
+                                              sizeof(integer_base),
+                                              &integer_policy);
+                if (bounded_integer) {
+                    if (p->current.type == TOK_SYMBOL && p->current.value &&
+                        (strcmp(p->current.value, "⟲") == 0 ||
+                         strcmp(p->current.value, "⊓") == 0 ||
+                         strcmp(p->current.value, "?") == 0))
+                        p->current = lexer_next_token(p->lexer);
+                    if (p->current.type != TOK_RPAREN)
+                        compiler_error(p->current.line, p->current.column,
+                                       "Expected overflow policy or ')' after bounded integer type");
+                    int end_col = p->current.column + 1;
+                    p->current = lexer_next_token(p->lexer);
+                    ast_free(body);
+                    ast_free(list);
+                    char hidden_name[64];
+                    const char *bounded_name = type_name;
+                    if (strcmp(type_name, integer_base) == 0) {
+                        snprintf(hidden_name, sizeof(hidden_name),
+                                 "Builtin%sPolicy", integer_base);
+                        bounded_name = hidden_name;
+                    }
+                    AST *bounded = ast_new_refinement(bounded_name, NULL,
+                                                      integer_base,
+                                                      NULL, NULL, NULL);
+                    bounded->line = tline;
+                    bounded->column = tcol;
+                    bounded->end_column = end_col;
+                    free(type_name);
+                    return bounded;
+                }
                 /* A closed integral range denotes the corresponding finite
                  * set of singleton types: {m..n} = {m, m+1, ..., n}. */
                 if (body->set.element_count == 1 &&
@@ -6702,6 +7023,11 @@ static AST *parse_list(Parser *p) {
                            "Expected class name after 'class'");
         char *cls_name = my_strdup(p->current.value);
         p->current = lexer_next_token(p->lexer);
+
+        if (p->current.type == TOK_RPAREN || p->current.type == TOK_EOF) {
+            compiler_error(p->current.line, p->current.column,
+                           "Expected type variable after class name");
+        }
 
         char *type_var = parse_class_constraint_type(p);
 
@@ -8392,16 +8718,16 @@ static AST *parse_list(Parser *p) {
                     for (int i = 0; i < actual_params; i++) {
                         mparams[i].name = my_strdup(pnames[i]);
                         if (i < nparts - 1 && parts[i][0]) {
-                            char pt_buf[256];
+                            char pt_buf[4096];
                             snprintf(pt_buf, sizeof(pt_buf), "%s", parts[i]);
                             char *self_pos;
                             while ((self_pos = strstr(pt_buf, "Self")) != NULL) {
-                                char tmp[256];
+                                char tmp[4096];
                                 size_t prefix_len = self_pos - pt_buf;
                                 snprintf(tmp, sizeof(tmp), "%.*s%s%s",
                                          (int)prefix_len, pt_buf,
                                          lay_name, self_pos + 4);
-                                strncpy(pt_buf, tmp, sizeof(pt_buf)-1);
+                                snprintf(pt_buf, sizeof(pt_buf), "%s", tmp);
                             }
                             mparams[i].type_name = my_strdup(pt_buf);
                         } else {
@@ -8416,15 +8742,15 @@ static AST *parse_list(Parser *p) {
                     char *ret_type = (nparts > 0 && parts[nparts-1][0])
                                      ? my_strdup(parts[nparts-1]) : NULL;
                     if (ret_type) {
-                        char rt_buf[256];
-                        strncpy(rt_buf, ret_type, sizeof(rt_buf)-1);
+                        char rt_buf[4096];
+                        snprintf(rt_buf, sizeof(rt_buf), "%s", ret_type);
                         char *self_pos;
                         while ((self_pos = strstr(rt_buf, "Self")) != NULL) {
-                            char tmp[256];
+                            char tmp[4096];
                             size_t prefix_len = self_pos - rt_buf;
                             snprintf(tmp, sizeof(tmp), "%.*s%s%s",
                                      (int)prefix_len, rt_buf, lay_name, self_pos + 4);
-                            strncpy(rt_buf, tmp, sizeof(rt_buf)-1);
+                            snprintf(rt_buf, sizeof(rt_buf), "%s", tmp);
                         }
                         free(ret_type);
                         ret_type = my_strdup(rt_buf);
@@ -8638,13 +8964,11 @@ static AST *parse_list(Parser *p) {
              *   bare ':'  before '->'  -> skip (it is the wisp separator)
              *   '::'                   -> keep as-is
              *   everything else        -> keep                           */
-            bool last_was_colon = false;
             while (p->current.type != TOK_RBRACKET &&
                    p->current.type != TOK_EOF) {
 
-                /* bare colon — wisp separator, skip but set flag */
+                /* bare colon — wisp separator, skip */
                 if (p->current.type == TOK_COLON) {
-                    last_was_colon = true;
                     p->current = lexer_next_token(p->lexer);
                     continue;
                 }
@@ -8661,7 +8985,6 @@ static AST *parse_list(Parser *p) {
                     strncat(sig_buf, emit,
                         sizeof(sig_buf) - strlen(sig_buf) - 1);
                 }
-                last_was_colon = false;
                 p->current = lexer_next_token(p->lexer);
             }
             if (p->current.type == TOK_RBRACKET)
@@ -8773,7 +9096,15 @@ static AST *parse_list(Parser *p) {
                     tv = "->";
                     current_is_arrow = true;
                 } else if (p->current.type == TOK_SYMBOL) {
-                    tv = p->current.value;
+                    /* In method signatures a bare dash is the compact
+                     * parameter separator: A - B -> C == A -> B -> C. */
+                    if (sig_depth == 0 && p->current.value &&
+                        strcmp(p->current.value, "-") == 0) {
+                        tv = "->";
+                        current_is_arrow = true;
+                    } else {
+                        tv = p->current.value;
+                    }
                 } else if (p->current.type == TOK_LPAREN) {
                     punct[0] = '(';
                     tv = punct;
@@ -8917,11 +9248,11 @@ static AST *parse_list(Parser *p) {
             mparams[i].name = my_strdup(pname_buf);
 
             if (i < nparts - 1 && parts[i][0]) {
-                char pt_buf[256];
+                char pt_buf[4096];
                 snprintf(pt_buf, sizeof(pt_buf), "%s", parts[i]);
                 char *self_pos2;
                 while ((self_pos2 = strstr(pt_buf, "Self")) != NULL) {
-                    char tmp2[256];
+                    char tmp2[4096];
                     size_t plen = self_pos2 - pt_buf;
                     snprintf(tmp2, sizeof(tmp2), "%.*s%s%s",
                              (int)plen, pt_buf, lay_name, self_pos2 + 4);
@@ -8942,12 +9273,12 @@ static AST *parse_list(Parser *p) {
         char *ret_type2 = (nparts > 0 && parts[nparts-1][0])
                           ? my_strdup(parts[nparts-1]) : NULL;
         if (ret_type2) {
-            char rt_buf2[256];
+            char rt_buf2[4096];
             strncpy(rt_buf2, ret_type2, sizeof(rt_buf2) - 1);
             rt_buf2[sizeof(rt_buf2) - 1] = '\0';
             char *self_pos3;
             while ((self_pos3 = strstr(rt_buf2, "Self")) != NULL) {
-                char tmp3[256];
+                char tmp3[4096];
                 size_t plen3 = self_pos3 - rt_buf2;
                 snprintf(tmp3, sizeof(tmp3), "%.*s%s%s",
                          (int)plen3, rt_buf2, lay_name, self_pos3 + 4);
@@ -9260,10 +9591,10 @@ static AST *parse_list(Parser *p) {
             if (buf[0] == '<') {
                 size_t blen = strlen(buf);
                 if (buf[blen-1] == '>') buf[blen-1] = '\0';
-                strncpy(header_name, buf + 1, sizeof(header_name) - 1);
+                snprintf(header_name, sizeof(header_name), "%s", buf + 1);
                 system_include = true;
             } else {
-                strncpy(header_name, buf, sizeof(header_name) - 1);
+                snprintf(header_name, sizeof(header_name), "%s", buf);
                 system_include = false;
             }
         }
@@ -9440,6 +9771,21 @@ static AST *parse_list(Parser *p) {
             return list;
         } else {
             AST *first = parse_expr(p);
+
+            /* parse_expr owns the unwrapped `start..end` form and may already
+             * have consumed the closing delimiter.  In a parenthesized range
+             * this is the complete expression, not a one-element application
+             * list (`((start..end))`). */
+            if (first && first->type == AST_RANGE &&
+                p->current.type == TOK_RPAREN) {
+                int end_col = p->current.column + 1;
+                p->current = lexer_next_token(p->lexer);
+                ast_free(list);
+                first->line = start_line;
+                first->column = start_column;
+                first->end_column = end_col;
+                return first;
+            }
 
             /* step syntax: (1,3..10) — comma between start and step */
             AST *step = NULL;
@@ -9641,10 +9987,14 @@ static AST *parse_list(Parser *p) {
                                 else if (strcmp(operators[i], "=") == 0 || strcmp(operators[i], "!=") == 0 ||
                                          strcmp(operators[i], "<") == 0 || strcmp(operators[i], ">") == 0 ||
                                          strcmp(operators[i], "<=") == 0 || strcmp(operators[i], ">=") == 0) prec = 3;
-                                else if (strcmp(operators[i], "and") == 0) prec = 2;
+                                else if (strcmp(operators[i], "$") == 0) prec = 0;
+                                else if (strcmp(operators[i], "and") == 0 ||
+                                         strcmp(operators[i], "&&") == 0) prec = 2;
                                 else if (strcmp(operators[i], "or") == 0) prec = 1;
 
-                                if (prec > max_prec) {
+                                if (prec > max_prec ||
+                                    (prec == max_prec &&
+                                     strcmp(operators[i], "$") == 0)) {
                                     max_prec = prec;
                                     best_idx = i;
                                 }
@@ -10316,6 +10666,7 @@ static AST *parse_set(Parser *p) {
         Token peek2 = lexer_next_token(p->lexer);
         bool has_membership = peek2.type == TOK_COLON ||
                               (peek2.value && is_elem_of(peek2.value));
+        bool unicode_membership = peek2.value && is_elem_of(peek2.value);
         free(peek2.value);
         *p->lexer = saved_lex; /* restore lexer position */
         /* `x : T` is shared by explicit judgment contexts and set builders.
@@ -10356,7 +10707,12 @@ static AST *parse_set(Parser *p) {
                 free(look.value);
             }
         }
-        bool is_ref = has_membership && has_top_level_pipe;
+        /* A Unicode ∈ builder is unambiguously refinement syntax even when
+         * its predicate separator is missing; route it through the dedicated
+         * parser so the user receives the expected `|` diagnostic instead of
+         * the finite-set singleton error.  Colon entries remain ambiguous
+         * context-set syntax until a top-level pipe is present. */
+        bool is_ref = has_membership && (has_top_level_pipe || unicode_membership);
         /* p->current is unchanged — still the var token */
         if (is_ref && declared_terms) {
             Lexer after_membership = saved_lex;
@@ -10412,6 +10768,21 @@ static AST *parse_set(Parser *p) {
         }
 
         AST *elem = parse_expr(p);
+
+        /* Preserve the historical context-entry spelling `x:` in explicit
+         * judgment contexts while allowing the lexer to recognize adjacent
+         * colons as delimiters elsewhere. */
+        if (p->current.type == TOK_COLON && elem &&
+            elem->type == AST_SYMBOL && elem->symbol) {
+            size_t len = strlen(elem->symbol);
+            char *joined = malloc(len + 2);
+            memcpy(joined, elem->symbol, len);
+            joined[len] = ':';
+            joined[len + 1] = '\0';
+            free(elem->symbol);
+            elem->symbol = joined;
+            p->current = lexer_next_token(p->lexer);
+        }
 
         /* A top-level arrow makes the brace literal a relation.  AST_MAP is
          * used only as a temporary pair collector; below it is lowered to the
@@ -10471,6 +10842,37 @@ static AST *parse_set(Parser *p) {
     node->line       = start_line;
     node->column     = start_col;
     node->end_column = end_col;
+
+    if (node->type == AST_MAP) {
+        /* Arrow braces are syntax for the ordinary Core Relation ADT, never
+         * the runtime Map representation used by #{}.  Lower before both
+         * dependent and HM inference so compilation, headers, and the REPL
+         * all observe exactly the same value and type. */
+        AST *edges = ast_new_list();
+        ast_list_append(edges, ast_new_symbol("list"));
+        for (size_t i = 0; i < node->map.count; i++) {
+            AST *edge = ast_new_list();
+            ast_list_append(edge, ast_new_symbol("relation-edge"));
+            ast_list_append(edge, node->map.keys[i]);
+            ast_list_append(edge, node->map.vals[i]);
+            ast_list_append(edges, edge);
+        }
+        free(node->map.keys);
+        free(node->map.vals);
+        node->map.keys = NULL;
+        node->map.vals = NULL;
+        node->map.count = 0;
+        node->map.capacity = 0;
+        ast_free_shell(node);
+
+        AST *relation = ast_new_list();
+        ast_list_append(relation, ast_new_symbol("relation-from-list"));
+        ast_list_append(relation, edges);
+        relation->line = start_line;
+        relation->column = start_col;
+        relation->end_column = end_col;
+        return relation;
+    }
 
     if (declared_terms) {
         if (node->set.element_count == 0) {
@@ -10860,23 +11262,9 @@ static AST *parse_expr_base(Parser *p) {
                 {
                     SB tmp; sb_init(&tmp);
                     sb_putc(&tmp, '(');
-                    /* Drain tokens into a source string until ⌟ */
-                    Lexer drain = *p->lexer;
-                    Token dtok  = p->current;
-                    /* We already have p->current as first token past ⌞.
-                     * Walk forward using a cloned lexer to build the string,
-                     * then reparse it fresh.                                 */
-                    /* Reset: re-lex from the same position using a clone */
-                    Lexer relex = *p->lexer;
                     /* p->current is already lexed; put its text in first */
                     bool first_dt = true;
                     Token cur = p->current;
-                    /* We need to collect the raw source between ⌞ and ⌟.
-                     * The cleanest way: use the lexer position directly.
-                     * p->lexer->pos points just AFTER p->current was lexed.
-                     * We scan source bytes from (pos - len(cur)) forward to
-                     * the ⌟ bytes and grab that slice.                      */
-                    const char *src   = p->lexer->source;
                     /* Find start: rewind by re-scanning from last known safe
                      * point is fragile. Instead just re-lex into SB.        */
                     /* Simpler: lex tokens from p->current forward into SB,
@@ -10966,6 +11354,17 @@ static AST *parse_expr_base(Parser *p) {
                     item = ast_new_range(item, step, end, false);
                     item->line = ql;
                     item->column = qc;
+                } else if (step && step->type == AST_RANGE &&
+                           step->range.start && !step->range.step &&
+                           !step->range.end &&
+                           p->current.type == TOK_QUASI_CLOSE) {
+                    /* parse_expr may consume the `..` while reading the
+                     * step operand.  Fold that recovered tail back into the
+                     * stepped infinite range. */
+                    AST *step_value = step->range.start;
+                    step->range.start = NULL;
+                    ast_free(step);
+                    item = ast_new_range(item, step_value, NULL, false);
                 } else if (step) {
                     compiler_error(p->current.line, p->current.column,
                                    "Unexpected ',' — did you mean a range start,step..end?");
@@ -11162,7 +11561,8 @@ static AST *parse_judgment_term(Parser *p) {
            p->current.type != TOK_RBRACKET &&
            p->current.type != TOK_RBRACE &&
            !token_is_symbol(&p->current, "≡") &&
-           !token_is_symbol(&p->current, "⊢")) {
+           !token_is_symbol(&p->current, "⊢") &&
+           !token_is_symbol(&p->current, ":")) {
         if (p->current.type == TOK_SYMBOL && p->current.value &&
             is_infix_operator_symbol(p->current.value)) {
             Token op = p->current;
@@ -11232,7 +11632,8 @@ static AST *parse_explicit_judgment(Parser *p, AST *context) {
             if (section && section->type == AST_LAMBDA &&
                 section->lambda.param_count == 1 &&
                 section->lambda.params[0].name &&
-                strcmp(section->lambda.params[0].name, ":") == 0 &&
+                (strcmp(section->lambda.params[0].name, ":") == 0 ||
+                 section->lambda.params[0].name[0] == '\0') &&
                 section->lambda.body_count == 1) {
                 AST *subject_tail = ast_clone(tail->array.elements[0]);
                 embedded_claim = ast_clone(section->lambda.body_exprs[0]);
@@ -11258,7 +11659,27 @@ static AST *parse_explicit_judgment(Parser *p, AST *context) {
             break;
         }
     }
-    if (p->current.type != TOK_COLON)
+    /* Wisp's infix bridge preserves `e : T` as a bracketed typed atom when
+     * the whole subject is parenthesized: `(+ x [3 : Int])`.  In a judgment
+     * that final bracket is the claim delimiter, not an array argument. */
+    if (!embedded_claim && p->current.type != TOK_COLON && claim_source &&
+        claim_source->type == AST_LIST && claim_source->list.count >= 2) {
+        size_t n = claim_source->list.count;
+        AST *tail = claim_source->list.items[n - 1];
+        if (tail && tail->type == AST_ARRAY && tail->array.element_count == 2) {
+            AST *candidate = tail->array.elements[1];
+            if (candidate && (candidate->type == AST_SYMBOL ||
+                              candidate->type == AST_LIST)) {
+                embedded_claim = candidate;
+                claim_source->list.items[n - 1] = tail->array.elements[0];
+                tail->array.elements[0] = NULL;
+                tail->array.elements[1] = NULL;
+                ast_free(tail);
+                claim_source->list.count = n;
+            }
+        }
+    }
+    if (p->current.type != TOK_COLON && !token_is_symbol(&p->current, ":"))
         if (!embedded_claim)
             compiler_error(p->current.line, p->current.column,
                            "Expected ':' in explicit judgment");
@@ -11615,8 +12036,16 @@ ASTList parse_all(const char *source) {
             AST *expr = parse_expr(&p);
 
             if (list.count >= capacity) {
-                capacity = capacity == 0 ? 4 : capacity * 2;
-                list.exprs = realloc(list.exprs, sizeof(AST *) * capacity);
+                size_t next_capacity = capacity == 0 ? 4 : capacity * 2;
+                AST **grown = realloc(list.exprs,
+                                      sizeof(AST *) * next_capacity);
+                if (!grown) {
+                    free(list.exprs);
+                    list.exprs = NULL;
+                    READER_ERROR(1, 1, "out of memory while growing parsed expressions");
+                }
+                list.exprs = grown;
+                capacity = next_capacity;
             }
             list.exprs[list.count++] = expr;
         }
@@ -11624,8 +12053,16 @@ ASTList parse_all(const char *source) {
         while (g_pending_define_count > 0) {
             AST *pending = g_pending_defines[--g_pending_define_count];
             if (list.count >= capacity) {
-                capacity = capacity == 0 ? 4 : capacity * 2;
-                list.exprs = realloc(list.exprs, sizeof(AST *) * capacity);
+                size_t next_capacity = capacity == 0 ? 4 : capacity * 2;
+                AST **grown = realloc(list.exprs,
+                                      sizeof(AST *) * next_capacity);
+                if (!grown) {
+                    free(list.exprs);
+                    list.exprs = NULL;
+                    READER_ERROR(1, 1, "out of memory while growing parsed expressions");
+                }
+                list.exprs = grown;
+                capacity = next_capacity;
             }
             list.exprs[list.count++] = pending;
         }
@@ -11640,7 +12077,14 @@ ASTList parse_all(const char *source) {
 
 /// String builder
 
-void sb_init(SB *b)  { b->data = malloc(256); b->data[0]='\0'; b->len=0; b->cap=256; }
+void sb_init(SB *b) {
+    if (!b) return;
+    b->data = malloc(256);
+    b->len = 0;
+    b->cap = b->data ? 256 : 0;
+    b->failed = b->data == NULL;
+    if (b->data) b->data[0] = '\0';
+}
 void sb_free(SB *b)  { free(b->data); }
 char *sb_take(SB *b) {
     if (!b || !b->data) return strdup("");
@@ -11652,21 +12096,33 @@ char *sb_take(SB *b) {
 }
 
 void sb_putc(SB *b, char c) {
-    if (!b || !b->data) return;
+    if (!b || b->failed || !b->data) return;
     if (b->len + 1 >= b->cap) {
-        b->cap *= 2;
-        b->data = realloc(b->data, b->cap);
+        size_t capacity = b->cap * 2;
+        char *grown = realloc(b->data, capacity);
+        if (!grown) {
+            b->failed = true;
+            return;
+        }
+        b->data = grown;
+        b->cap = capacity;
     }
     b->data[b->len++] = c;
     b->data[b->len]   = '\0';
 }
 
 void sb_puts(SB *b, const char *s) {
-    if (!b || !s) return;
+    if (!b || !s || b->failed || !b->data) return;
     size_t l = strlen(s);
     while (b->len + l + 1 >= b->cap) {
-        b->cap *= 2;
-        b->data = realloc(b->data, b->cap);
+        size_t capacity = b->cap * 2;
+        char *grown = realloc(b->data, capacity);
+        if (!grown) {
+            b->failed = true;
+            return;
+        }
+        b->data = grown;
+        b->cap = capacity;
     }
     memcpy(b->data + b->len, s, l + 1);
     b->len += l;
@@ -11759,6 +12215,10 @@ static void json_pattern(SB *b, ASTPattern *p) {
             }
             sb_puts(b, "]");
         }
+        break;
+    case PAT_LITERAL_STRING:
+        sb_puts(b, "\"literal_string\",\"value\":");
+        json_escape(b, p->var_name ? p->var_name : "");
         break;
     }
     sb_putc(b, '}');
