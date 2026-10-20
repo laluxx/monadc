@@ -1,5 +1,6 @@
-/* Tier plan heuristics: which lowering path should own a function.
- * Ported from Nytrix native/tier.c (MIT, Copyright (c) 2026 x3ric). */
+/// tier.c — native tier planning and handoff accounting
+//// Implementation
+/* Tier plan heuristics: which lowering path should own a function. */
 /*
  * Native tiering: classifies functions into baseline/stencil/fast/opt
  * tiers based on call frequency, size, and cache-pressure heuristics.
@@ -9,7 +10,7 @@
 #include <string.h>
 
 /*
- * Tier defaults and NYIR handoff accounting are independent of lowering,
+ * Tier defaults and IR handoff accounting are independent of lowering,
  * execution, and report formatting.
  */
 
@@ -30,7 +31,7 @@ bool native_tier_plan_init(native_tier_plan_t *plan,
   plan->resolved_tier = "baseline";
   /*
    * Honour explicit tier requests as resolved labels even while the executable
-   * path remains the shared NYIR→Machine IR→encode pipeline. Stencil/fast/opt
+   * path remains the shared IR→Machine IR→encode pipeline. Stencil/fast/opt
    * select budgets; llvm remains a top-level backend choice.
    */
   if (req && req->native_tier_raw && req->native_tier_raw[0]) {
@@ -68,7 +69,7 @@ bool native_tier_plan_init(native_tier_plan_t *plan,
     plan->hot_threshold = 8;
     plan->cold_threshold = 1;
     plan->cache_score = 20;
-    plan->prefer_nir_vm = true;
+    plan->prefer_ir_vm = true;
     break;
   case NATIVE_PROFILE_SIZE:
     plan->compile_budget = 75000;
@@ -96,27 +97,24 @@ bool native_tier_plan_init(native_tier_plan_t *plan,
     if (req->native_cache_score >= 0)
       plan->cache_score = (unsigned)req->native_cache_score;
     if (req->native_prefer_vm)
-      plan->prefer_nir_vm = true;
+      plan->prefer_ir_vm = true;
     if (req->native_prefer_asm)
-      plan->prefer_nir_vm = false;
+      plan->prefer_ir_vm = false;
   }
-  plan->prefer_ast_fallback =
-      target && (target->caps & (unsigned)NATIVE_CAP_AST_FALLBACK) != 0 &&
-      !plan->prefer_nir_vm;
   return true;
 }
 
-bool native_handoff_summary(const ir_func_t *nyir,
+bool native_handoff_summary(const ir_func_t *ir,
                                native_handoff_summary_t *summary) {
-  if (!nyir || !summary)
+  if (!ir || !summary)
     return false;
   memset(summary, 0, sizeof(*summary));
-  if (nyir->len == 0)
+  if (ir->len == 0)
     return true;
   summary->entry_points = 1;
   summary->deopt_safe_points = 1;
-  for (size_t i = 0; i < nyir->len; ++i) {
-    const ir_inst_t *in = &nyir->data[i];
+  for (size_t i = 0; i < ir->len; ++i) {
+    const ir_inst_t *in = &ir->data[i];
     switch (in->op) {
     case IR_RET:
       summary->return_points++;

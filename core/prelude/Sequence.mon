@@ -19,7 +19,7 @@
  A strict sequence satisfies Strategy S ~ Strict. A lazy sequence satisfies
  Strategy S ~ Lazy. Neither proposition introduces another sequence class.
 
-;;; Coalgebraic Semantics
+;;; =Coalgebraic Semantics=
 
  Fix a state type S, visible element type A, and Evaluation E. The sequence
  observation functor is
@@ -47,7 +47,7 @@
  example =[a]= is both a Sequence state and part of the Functor family =Coll=.
  Sequence-hood and representation-preserving mapping are orthogonal facts.
 
-;;; Evaluation as an Associated Modality
+;;; =Evaluation as an Associated Modality=
 
  Every Sequence state names exactly one Strategy, and sequence-hood carries the
  corresponding Evaluation dictionary as a superclass invariant:
@@ -64,7 +64,7 @@
  A future structure such as Tree should make the same separation at its recursive
  positions rather than inventing StrictTree and LazyTree semantics independently.
 
-;;; Productivity and Finiteness
+;;; =Productivity and Finiteness=
 
  Sequence alone permits divergence while obtaining a demanded observation.
  ProductiveSequence is an erased semantic certificate that the existing =uncons=
@@ -104,7 +104,7 @@
  names the semantic proposition; the compiler/proof layer justifies membership.
  Runtime observation remains owned by one =uncons= definition.
 
-;;; Functor Is Orthogonal
+;;; =Functor Is Orthogonal=
 
  The old Sequence class inherited Functor because lists happen to be polymorphic
  containers. That conflated two different structures.
@@ -120,7 +120,7 @@
  semantically false. Producer existentially hides private machine state from its public yielded
  element type and therefore provides the honest representation-changing layer.
 
-;;; Materialized Collection Compatibility
+;;; =Materialized Collection Compatibility=
 
  The historical Core Sequence module also owns a finite same-representation
  collection vocabulary: length, reverse, indexing, take/drop, filtering, zip,
@@ -136,7 +136,7 @@
  may state =forall a. FiniteSequence (c a)= directly. Until then this compatibility
  capability must not be mistaken for the mathematical definition of Sequence.
 
-;;; Strict and Lazy Sequences
+;;; =Strict and Lazy Sequences=
 
  =Strict sequence= and =Lazy sequence= are propositions, not classes:
 
@@ -147,7 +147,7 @@
  dictionaries or attaching methods. There must remain exactly one sequence
  coalgebra and exactly one owner of each evaluation strategy.
 
-;;; Producer Lowering and Fusion Boundary
+;;; =Producer Lowering and Fusion Boundary=
 
  Data.Sequence.Producer owns the intensional transition functor
 
@@ -187,7 +187,7 @@
  that richer normal form internal avoids adding a second public stream hierarchy
  merely to encode one optimizer implementation.
 
-;;; Indexed Boundary
+;;; =Indexed Boundary=
 
  The coalgebra above is regular: the continuation state has the same type S.
  Length-indexed vectors expose a genuinely different structure:
@@ -202,7 +202,7 @@
  We deliberately do not hide the distinction behind existential packaging just
  to make the base class appear universal.
 
-;;; Research Basis
+;;; =Research Basis=
 
  J.J.M.M. Rutten, "Universal Coalgebra: a Theory of Systems", Theoretical
  Computer Science 249(1), 2000.

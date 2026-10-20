@@ -51,6 +51,8 @@ int main(void) {
     QttDemandDerivation *proof =
         qtt_demand_prove(certificate, &branch, x, &error);
     assert(proof && error == QTT_DEMAND_OK);
+    assert(qtt_quantity_equal(
+        qtt_demand_runtime(certificate, &branch, x), proof->runtime));
     assert(proof->rule == QTT_DEMAND_RULE_IF);
     assert(proof->premise_count == 3);
     assert(proof->syntactic.finite == 3);
@@ -84,6 +86,8 @@ int main(void) {
     proof = qtt_demand_prove(
         write_certificate, &write, x, &error);
     assert(proof && proof->rule == QTT_DEMAND_RULE_WRITE);
+    assert(qtt_quantity_equal(
+        qtt_demand_runtime(write_certificate, &write, x), proof->runtime));
     assert(proof->premise_count == 1);
     assert(proof->syntactic.finite == 1);
     assert(proof->runtime.finite == 1);
@@ -91,6 +95,39 @@ int main(void) {
            QTT_DEMAND_PROOF_VALID);
     qtt_demand_derivation_free(proof);
     qtt_demand_certificate_free(write_certificate);
+
+    QttCoreVar y = {.module_id = 3, .binder_id = 10};
+    QttCoreVar parameters[] = {x};
+    QttCoreNode *body_items[] = {
+        &x1,
+        &(QttCoreNode){.kind = QTT_CORE_VAR, .var = y},
+    };
+    QttCoreNode body = {
+        .kind = QTT_CORE_SEQUENCE,
+        .sequence = {.items = body_items, .count = 2},
+    };
+    QttCoreNode lambda = {
+        .kind = QTT_CORE_LAMBDA,
+        .lambda = {.params = parameters, .param_count = 1, .body = &body},
+    };
+    QttCoreNode *arguments[] = {body_items[1]};
+    QttCoreNode application = {
+        .kind = QTT_CORE_APPLY,
+        .apply = {.callee = &lambda, .arguments = arguments,
+                  .argument_count = 1},
+    };
+    QttDemandCertificate *application_certificate =
+        qtt_demand_derive(&application, &error);
+    assert(application_certificate && error == QTT_DEMAND_OK);
+    proof = qtt_demand_prove(
+        application_certificate, &application, y, &error);
+    assert(proof && error == QTT_DEMAND_OK);
+    assert(qtt_quantity_equal(
+        qtt_demand_runtime(application_certificate, &application, y),
+        proof->runtime));
+    assert(proof->runtime.finite == 3);
+    qtt_demand_derivation_free(proof);
+    qtt_demand_certificate_free(application_certificate);
 
     QttCoreNode changed = branch;
     changed.conditional.else_branch = &x2;

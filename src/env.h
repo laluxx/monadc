@@ -1,5 +1,6 @@
 #ifndef ENV_H
 #define ENV_H
+#include <stdint.h>
 #include <llvm-c/Core.h>
 #include "types.h"
 #include "reader.h"
@@ -62,6 +63,13 @@ typedef struct EnvEntry {
     AST *source_ast;   // original define AST, NULL if not available
     bool source_ast_owned;
 
+    /* Source identity belongs to the definition, not to the current REPL
+     * request.  Help and diagnostics can therefore report where a live
+     * binding came from after its source loader has returned. */
+    char *source_name;
+    uint32_t source_line;
+    uint32_t source_column;
+
     char *source_text; // original define Source code, NULL if not available
     char *repl_ir;     // latest REPL-generated IR for this binding
     char *header_path; // path to C header for FFI symbols, NULL if not FFI
@@ -86,6 +94,8 @@ void env_free(Env *table);
  * an AST clone; a few short-lived child environments borrow an outer entry's
  * pointer and must pass owned=false. */
 void env_entry_set_source_ast(EnvEntry *entry, AST *source_ast, bool owned);
+void env_entry_set_source_location(EnvEntry *entry, const char *source_name,
+                                   uint32_t line, uint32_t column);
 
 void env_insert(Env *table, const char *name, Type *type,
                      LLVMValueRef value);

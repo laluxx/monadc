@@ -1,3 +1,5 @@
+/// opt_gvn_pre.c — IR optimization pass: gvn pre
+//// Implementation
 /*
  * GVN: global value numbering with dominance-checked redundancy
  * elimination (common-subexpression elimination) over SSA IR values.
@@ -15,7 +17,6 @@
  * Note: this is GVN, not partial-redundancy elimination — it does not do
  * code motion / anticipatability.
  *
- * Ported from Nytrix ir/opt/gvn_pre.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

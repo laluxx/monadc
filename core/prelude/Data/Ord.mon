@@ -195,15 +195,24 @@ instance Ord Char
   (dec x) => Char ((Int x) - 1)
 
 
-define float-nan-for-order? :: Float -> Bool
-  value -> not? (value = value)
-
-
+| Totalize IEEE Float using one NaN equivalence class above all numbers.
+| The <= comparisons used for NaN detection must be raw IEEE comparisons.
+| Keep them inside the primitive Ord Float instance: a free-standing helper
+| instead dispatches back to the totalized Ord Float instance, making
+| NaN detection silently incorrect (even if it compiles).
+| Check generated LLVM IR for ordered fcmp instructions, not dictionary
+| recursion or fast-math nnan flags, before native acceptance.
 instance Ord Float
-  lt?  x y -> (< x y)
-  lte? x y -> (<= x y)
-  inc  x   -> x + 1.0
-  dec  x   -> x - 1.0
+  lt? x y ->
+    if not? (<= x x) then False
+    else if not? (<= y y) then True
+    else (< x y)
+  lte? x y ->
+    if not? (<= x x) then (not? (<= y y))
+    else if not? (<= y y) then True
+    else (<= x y)
+  inc x -> x + 1.0
+  dec x -> x - 1.0
 
 
 method negate-for-comparing :: Int -> Int
@@ -316,10 +325,24 @@ tests
   :char-instance:
 
   :float-instance:
+  ;;; Total order: -inf < finite < +inf < NaN; all NaNs compare EQ.
+  assert-eq (compare (0.0 / 0.0) (0.0 / 0.0)) EQ "Float compare NaN equivalence"
+  assert-eq (compare 2.5 (0.0 / 0.0)) LT "Float finite ordered before NaN"
+  assert-eq (compare (0.0 / 0.0) 2.5) GT "Float NaN ordered after finite"
+  assert-eq (lte? (0.0 / 0.0) (0.0 / 0.0)) True "Float NaN order reflexive"
+  assert-eq (lt? (0.0 / 0.0) (0.0 / 0.0)) False "Float NaN not strictly less than NaN"
+  assert-eq (compare (1.0 / 0.0) (0.0 / 0.0)) LT "Float positive infinity before NaN"
+  assert-eq (compare (0.0 - (1.0 / 0.0)) (1.0 / 0.0)) LT "Float negative infinity before positive"
+  assert-eq (compare -0.0 0.0) EQ "Float signed zeros compare equally"
+  assert-eq (eq? (0.0 / 0.0) (0.0 / 0.0)) ((compare (0.0 / 0.0) (0.0 / 0.0)) = EQ) "Float Eq/Ord coherence for NaNs"
   assert-eq (min 2.5 1.5)       1.5  "Ord Float min default"
   assert-eq (max 2.5 1.5)       2.5  "Ord Float max default"
   assert-eq (clamp 0.0 1.0 1.5) 1.0  "Ord Float clamp default"
   assert-eq (between? 0.0 1.0 0.5) True "Ord Float between default"
+  assert-eq (float-total-less? 1.5 2.5) True "Float total LT finite values"
+  assert-eq (float-total-less-or-equal? 1.5 1.5) True "Float total LTE reflexivity finite"
+  assert-eq (compare 2.5 2.5) EQ "Float compare agrees with Eq for finite equality"
+  assert-eq (compare 1.5 2.5) LT "Float compare finite ascending"
   :float-instance:
 
   :comparing:

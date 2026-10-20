@@ -1,0 +1,20 @@
+:TEST-ID tests.codegen.let-direct-binding
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.30.control.flow.lexical.scope.let.direct.binding
+:TEST-QUALITY branch-regression
+:TEST-SUBSET lexical-scope
+:TEST-CATEGORY 30-control-flow
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.reader.sugar.let-desugar
+:TEST-PURPOSE Direct single-binding let syntax has the same value and body behavior as bracketed let.
+:TEST-ATOM (let cam value body) binds cam to value and evaluates body like (let ([cam value]) body).
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 OAo4Cg==
+:TEST-MENU branches/control-flow/lexical-scope/atom.codegen.30.control.flow.lexical.scope.let.direct.binding
+:TEST-MENU-PATH codegen/branches/control-flow/lexical-scope/atom.codegen.30.control.flow.lexical.scope.let.direct.binding
+:TEST-ATOM-LEAF atom.codegen.30.control.flow.lexical.scope.let.direct.binding
+:TEST-CLI-TARGET codegen branches control-flow lexical-scope
+
+(module Main)
+(show (let cam (+ 2 3) (+ cam 3)))
+(show (let ([cam (+ 2 3)]) (+ cam 3)))

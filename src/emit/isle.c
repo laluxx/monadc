@@ -1,8 +1,10 @@
+/// isle.c — declarative instruction selection and rewrite rules
+//// Implementation
 /* Declarative instruction-selection rule table (ISLE-inspired shape,
- * clean-room). Ported from Nytrix ir/isle.c (MIT, Copyright (c) 2026 x3ric). */
+ * clean-room). */
 /*
  * ISLE pattern matcher: instruction-selection rules expressed as
- * declarative patterns that match NYIR subgraphs for native lowering.
+ * declarative patterns that match IR subgraphs for native lowering.
  */
 #include "ir.h"
 #include "machine.h"
@@ -14,8 +16,8 @@
 
 /*
  * Typed rewrite/selection rules (ISLE-inspired shape, clean-room).
- * One shared applicator for NYIR text rewrites and machine form identity folds so
- * peepole (`ir_apply_rules` / `isle_apply_nir`) and machine form byte
+ * One shared applicator for IR text rewrites and machine form identity folds so
+ * peepole (`ir_apply_rules` / `isle_apply_ir`) and machine form byte
  * encoding share the same rule table.
  */
 
@@ -104,9 +106,9 @@ int isle_rule_cost(size_t i) {
 }
 
 /*
- * Map NYIR op to machine form opcode for shared identity folds.
+ * Map IR op to machine form opcode for shared identity folds.
  */
-static mach_opcode_t isle_nir_to_mir_op(ir_op_t op) {
+static mach_opcode_t isle_ir_to_mir_op(ir_op_t op) {
   switch (op) {
   case IR_ADD_I64:
     return MACH_ADD;
@@ -164,9 +166,9 @@ static int isle_same_block_const(const ir_func_t *f, size_t idx,
 }
 
 /*
- * Apply one rule to a NYIR instruction when rhs const / same-operands match.
+ * Apply one rule to a IR instruction when rhs const / same-operands match.
  */
-static bool isle_try_nir_inst(ir_func_t *f, size_t idx,
+static bool isle_try_ir_inst(ir_func_t *f, size_t idx,
                                   ir_inst_t *in, const bool *known,
                                   const int64_t *value) {
   if (!in || in->dst < 0 || in->a < 0)
@@ -233,7 +235,7 @@ static bool isle_try_nir_inst(ir_func_t *f, size_t idx,
   return false;
 }
 
-bool isle_apply_nir(ir_func_t *f) {
+bool isle_apply_ir(ir_func_t *f) {
   if (!f || f->next_value <= 0)
     return true;
   bool *known = calloc((size_t)f->next_value, sizeof(bool));
@@ -250,7 +252,7 @@ bool isle_apply_nir(ir_func_t *f) {
       known[in->dst] = true;
       value[in->dst] = in->imm;
     }
-    (void)isle_try_nir_inst(f, i, in, known, value);
+    (void)isle_try_ir_inst(f, i, in, known, value);
   }
   free(known);
   free(value);
@@ -267,7 +269,7 @@ bool isle_apply_mach(mach_func_t *mach) {
     mach_inst_t *in = &mach->insts[i];
     for (size_t r = 0; r < isle_rule_count(); ++r) {
       const isle_rule_t *rule = &isle_table[r];
-      mach_opcode_t mop = isle_nir_to_mir_op(rule->match_op);
+      mach_opcode_t mop = isle_ir_to_mir_op(rule->match_op);
       if (mop == MACH_NOP || in->opcode != mop)
         continue;
       if (rule->flags & ISLE_MATCH_SAME_AB) {
@@ -332,4 +334,4 @@ bool isle_apply_mach(mach_func_t *mach) {
 /*
  * Back-compat entry used by the optimizer.
  */
-bool ir_apply_rules(ir_func_t *f) { return isle_apply_nir(f); }
+bool ir_apply_rules(ir_func_t *f) { return isle_apply_ir(f); }

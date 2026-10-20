@@ -1,0 +1,28 @@
+:TEST-ID tests.codegen.let-delimiter-styles
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.30.control.flow.lexical.scope.let.delimiter.styles
+:TEST-QUALITY branch-regression
+:TEST-SUBSET lexical-scope
+:TEST-CATEGORY 30-control-flow
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.reader.sugar.let-desugar
+:TEST-PURPOSE Bracket and parenthesized binding pairs behave identically in let, let*, and letrec.
+:TEST-ATOM Both binding delimiter styles preserve parallel, sequential, and recursive let behavior.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MwozCjMKMwoyNAoyNAo=
+:TEST-MENU branches/control-flow/lexical-scope/atom.codegen.30.control.flow.lexical.scope.let.delimiter.styles
+:TEST-MENU-PATH codegen/branches/control-flow/lexical-scope/atom.codegen.30.control.flow.lexical.scope.let.delimiter.styles
+:TEST-ATOM-LEAF atom.codegen.30.control.flow.lexical.scope.let.delimiter.styles
+:TEST-CLI-TARGET codegen branches control-flow lexical-scope
+
+(module Main)
+(show (let ([x 1] [y 2]) (+ x y)))
+(show (let ((x 1) (y 2)) (+ x y)))
+(show (let* ([x 1] [y (+ x 2)]) y))
+(show (let* ((x 1) (y (+ x 2))) y))
+(show (letrec ([fact (lambda (n)
+                       (if (= n 0) 1 (* n (fact (- n 1)))))])
+        (fact 4)))
+(show (letrec ((fact (lambda (n)
+                       (if (= n 0) 1 (* n (fact (- n 1)))))))
+        (fact 4)))

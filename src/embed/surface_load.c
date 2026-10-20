@@ -144,6 +144,7 @@ monad_status_t monad_load_source(
                 if (status == MONAD_OK)
                     imports[import_count++] = (monad_compiler_native_import_t){
                         .name = info->name,
+                        .arity = 1,
                         .address = address,
                         .lifetime = lifetime,
                     };
@@ -216,6 +217,10 @@ monad_status_t monad_load_source(
 monad_status_t monad_load_string(
     monad_t *monad, const char *source_name, const char *source,
     monad_source_result_t **output, monad_error_t *error) {
+    if (!output)
+        return load_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                         "source result output is required");
+    *output = NULL;
     if (!source)
         return load_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
                          "source string is required");

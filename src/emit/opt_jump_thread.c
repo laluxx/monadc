@@ -1,3 +1,5 @@
+/// opt_jump_thread.c — IR optimization pass: jump thread
+//// Implementation
 /*
  * Jump threading through a branch-only block.
  *
@@ -5,7 +7,6 @@
  * successor gains the predecessor directly; its incoming value is copied from
  * the skipped block only when that value is not defined in the skipped block.
  *
- * Ported from Nytrix ir/opt/jump_thread.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -197,7 +198,7 @@ bool ir_jump_thread(ir_func_t *f) {
     free(known); free(values); free(defs);
     return false;
   }
-  if (!nir_collect_consts(f, known, values)) {
+  if (!ir_collect_consts(f, known, values)) {
     free(known); free(values); free(defs);
     return false;
   }

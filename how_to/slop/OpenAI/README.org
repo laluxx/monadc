@@ -1,0 +1,122 @@
+#+title: OpenAI slop — theory toys for Monad
+#+startup: overview
+
+These files are intentionally a little excessive.
+
+The goal is not to provide the shortest tutorial for basic syntax.  The rest of
+=how_to/= already does that.  This directory asks a different question:
+
+#+begin_quote
+What can we write in Monad that makes somebody stop scrolling and inspect the
+language underneath it?
+#+end_quote
+
+* =LispObjects.mon= — the object is an interface, not a prison
+
+This module grew directly out of the Glemax architecture discussion.
+
+A Lisp-compatible environment wants universal object semantics because symbols,
+conses, integers, buffers, strings, functions, and reflective values must all be
+able to cross common dynamic boundaries.  That does *not* imply every internal
+operation must remain a generic tagged-object operation.
+
+The example therefore has two simultaneous truths:
+
+1. =eval-object= implements one universal dynamic object universe.
+2. =infer-shape= + =specialize= recover enough information to replace generic
+   operations with specialized execution-plan nodes.
+
+The dynamic boundary remains whenever knowledge runs out.
+
+That is the important architecture for Glemax: Elisp semantics can be preserved
+while Monad's type/effect/quantity machinery learns more than Elisp itself says
+explicitly.
+
+* =Quantities.mon= — QTT looking at itself in a mirror
+
+The checker is intentionally tiny, but the resource algebra is real enough to
+show the important distinction:
+
+#+begin_example
+sequential use:    1 + 1 = w
+branch join:       1 join 1 = 1
+#+end_example
+
+So a variable used once in each arm of an =if= remains linear, while a variable
+used twice in one expression does not.
+
+Function application scales the argument's free-variable usage by the quantity
+on the arrow.  A zero-quantity argument erases those dependencies; an
+unrestricted argument promotes them.
+
+The full Monad type checker is much richer.  The joke is that its core idea is
+expressive enough to be modeled in Monad itself.
+
+* =Homology.mon= — holes from lists
+
+The entire topology pipeline is visible:
+
+#+begin_example
+simplices
+  -> incidence
+  -> boundary matrices over GF(2)
+  -> row bases
+  -> ranks
+  -> Betti numbers
+#+end_example
+
+A three-edge loop has =b1 = 1=.  Add its triangular face and that cycle becomes
+a boundary, so =b1 = 0=.  The boundary of a tetrahedron has =b2 = 1=.
+
+It is a particularly nice showpiece because almost none of the source looks
+"systems-language specific".  Monad simply has enough algebraic structure and
+recursion to state the mathematics directly.
+
+* =BDD.mon= — normalize semantics until equality becomes cheap
+
+A fixed variable order plus Shannon expansion yields a canonical reduced Boolean
+representation.
+
+After normalization:
+
+#+begin_example
+not (x and y)
+(not x) or (not y)
+#+end_example
+
+are no longer merely provably equivalent; their BDD values are structurally the
+same.
+
+This is also a compiler-shaped example: rich syntax is converted into a smaller
+semantic representation on which difficult questions become local operations.
+
+* =Mu.mon= — fixed points all the way down
+
+=Mu.mon= is the largest module in the collection and intentionally remains so.
+It models finite Kripke structures, positive modal mu-calculus formulae,
+least/greatest fixed points, CTL-derived operators, Boolean/modal duality,
+well-scoped de Bruijn binders, and concrete reachability witnesses.
+
+The most Monad-ish part is not that a temporal-logic solver exists.  It is that
+it is ordinary library code built out of Core's mathematical =Set= abstraction,
+ordinary functions, and explicit invariants.
+
+* Next candidates
+
+Ideas worth adding later:
+
+- normalization-by-evaluation for simply typed lambda calculus;
+- a tiny proof checker for multiplicative linear logic;
+- finite abstract interpretation with widening and counterexample traces;
+- a hash-consed e-graph + equality saturation example;
+- session-type duality with an executable protocol simulator;
+- a small Datalog engine whose fixed point is expressed using Core sets;
+- a parser written with derivative combinators rather than conventional
+  recursive descent;
+- an effect-handler example once the current handler surface is stable enough
+  that the source is executable rather than speculative;
+- a live Glemax-oriented module whose values can be inspected and rewritten
+  through the embedded persistent image while the program is running.
+
+The bar is intentionally high: future files should expose a *thesis* about the
+language, not merely prove that a familiar algorithm can be ported.

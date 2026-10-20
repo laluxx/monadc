@@ -1,8 +1,9 @@
+/// opt_compact.c — IR optimization pass: compact
+//// Implementation
 /*
  * IR compaction: renumbers SSA values and basic blocks into a dense
  * contiguous range after optimization removes dead entries.
  *
- * Ported from Nytrix ir/opt/compact.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -84,25 +85,25 @@ bool ir_compact(ir_func_t *f) {
 
   for (size_t i = 0; i < f->len; ++i) {
     ir_inst_t *in = &f->data[i];
-    if (!nir_remap_value(map, f->next_value, in->dst, &in->dst) ||
-        !nir_remap_value(map, f->next_value, in->a, &in->a) ||
-        !nir_remap_value(map, f->next_value, in->b, &in->b) ||
-        !nir_remap_value(map, f->next_value, in->c, &in->c) ||
-        !nir_remap_value(map, f->next_value, in->d, &in->d) ||
-        !nir_remap_value(map, f->next_value, in->e, &in->e) ||
-        !nir_remap_value(map, f->next_value, in->f, &in->f)) {
+    if (!ir_remap_value(map, f->next_value, in->dst, &in->dst) ||
+        !ir_remap_value(map, f->next_value, in->a, &in->a) ||
+        !ir_remap_value(map, f->next_value, in->b, &in->b) ||
+        !ir_remap_value(map, f->next_value, in->c, &in->c) ||
+        !ir_remap_value(map, f->next_value, in->d, &in->d) ||
+        !ir_remap_value(map, f->next_value, in->e, &in->e) ||
+        !ir_remap_value(map, f->next_value, in->f, &in->f)) {
       free(map);
       return false;
     }
     for (size_t k = 0; k < in->extra_args_len; ++k) {
-      if (!nir_remap_value(map, f->next_value, in->extra_args[k],
+      if (!ir_remap_value(map, f->next_value, in->extra_args[k],
                            &in->extra_args[k])) {
         free(map);
         return false;
       }
     }
     for (size_t k = 0; k < in->phi_incoming_len; ++k) {
-      if (!nir_remap_value(map, f->next_value, in->phi_incoming[k].value,
+      if (!ir_remap_value(map, f->next_value, in->phi_incoming[k].value,
                            &in->phi_incoming[k].value)) {
         free(map);
         return false;

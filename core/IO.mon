@@ -26,17 +26,18 @@ import Sequence
 import Data.Either
 
 module IO
-  [IOError IOEndOfInput IOWriteNoProgress IOStatus IOCombinedFailure
+  [IOError IOEndOfInput IOWriteNoProgress IOStatus IOSameFile IOCombinedFailure
    stdin stdout stderr
    read-byte write-byte write-text write-buffer
    read-byte-result write-byte-result write-text-result write-text-all-result]
 
-                    • The portable primitive currently distinguishes a byte from a negative
-                    • status. `IOStatus` deliberately retains that status rather than claiming an
-data IOError        • errno classification the backend has not supplied. Structured reads use
+                      • The portable primitive currently distinguishes a byte from a negative
+                      • status. `IOStatus` deliberately retains that status rather than claiming an
+data IOError          • errno classification the backend has not supplied. Structured reads use
   = IOEndOfInput      • the raw read count directly: zero is EOF, a negative status is failure, and
-  | IOWriteNoProgress • a zero-length write before exhaustion is explicit failure: exact-write loops
+  | IOWriteNoProgress • a zero write before completion is an explicit failure.
   | IOStatus Int      • must never spin forever or silently lose a suffix. IOCombinedFailure preserves
+  | IOSameFile        • a copy destination resolves to the already-open source inode; no truncate occurs.
   | IOCombinedFailure IOError IOError
                       • two independent failures when cleanup/secondary work also fails instead of
                       • silently discarding one cause. The legacy `read-byte` primitive remains
@@ -74,14 +75,15 @@ define classify-read-byte :: Int -> Int -> Either IOError Int
 
 
 define read-byte-result :: Int -io-> Either IOError Int
-  fd -> def byte 0
+  fd -> byte :: (Int 0)
         def status (read-buf fd &byte 1)
         classify-read-byte status byte
 
 
 define write-byte-result :: Int -> Int -io-> Either IOError Int
   fd byte -> def status (write-byte fd byte)
-             if status < 0 then Left (IOStatus status) else Right status
+             | < 0       -> Left (IOStatus status)
+             | otherwise -> Right status
 
 
 define write-text-result :: Int -> String -io-> Either IOError Int

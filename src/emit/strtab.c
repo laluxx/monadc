@@ -1,6 +1,7 @@
+/// strtab.c — interned strings, constants, globals, and literal-array symbols
+//// Implementation
 /* Interned string/const/array pools with open-addressing hashing — the
- * symbol/literal substrate for object emission.
- * Ported from Nytrix native/strtab.c (MIT, Copyright (c) 2026 x3ric). */
+ * symbol/literal substrate for object emission. */
 /*
  * Native string table: interned-symbol storage for ELF/Mach-O object
  * files, mapping symbol names to section-relative offsets.
@@ -16,9 +17,9 @@
 
 /*
  * Session-local C-string pool for the pure native path. Strings are interned
- * during NYIR lower as STR_SYMBOL_TEMPLATE symbols and emitted into the code blob after
+ * during IR lower as STR_SYMBOL_TEMPLATE symbols and emitted into the code blob after
  * functions so LEA/PC32 can resolve them without a separate .rodata section.
- * Each symbol points at the bytes, preceded by the standard 16-byte Nytrix
+ * Each symbol points at the bytes, preceded by the standard 16-byte runtime
  * string header.  This keeps the same address usable by C-string helpers and
  * by runtime diagnostics/type inspection.
  *
@@ -454,7 +455,7 @@ bool native_globaltab_append_defs(obj_buf_t *code,
 /*
  * Session-local pool of constant arrays (list literals with all-constant
  * elements). IR_E_LIST lowering interns the element values here and emits a
- * NYIR_ADDR_SYMBOL to the generated .Lnyarr.N symbol; the object emitters
+ * IR_ADDR_SYMBOL to the generated .Lmonad.arr.N symbol; the object emitters
  * write a 24-byte tbuf header followed by count * stride bytes of .data.
  */
 enum { ARRAYTAB_NAME = 32, ARRAYTAB_MAX_ELEMS = 65536 };
@@ -538,7 +539,7 @@ const char *native_arraytab_intern(const native_array_elem_t *v,
     return NULL;
   }
   memcpy(e->values, v, n * sizeof(*e->values));
-  snprintf(e->name, sizeof(e->name), ".Lnyarr.%zu", arraytab_len);
+  snprintf(e->name, sizeof(e->name), NATIVE_SYM_ARRAY_PREFIX "%zu", arraytab_len);
   e->count = n;
   e->stride = stride;
   for (size_t k = 0; k < n; ++k) {
@@ -721,7 +722,7 @@ bool native_arraytab_append_asm(native_writer_t *w, char *err,
   if (!w)
     return false;
   /*
-   * List literals live in this pool, and Ny lists are mutable
+   * List literals live in this pool, and Monad lists are mutable
    * (`msg[1] = 7` mutates in place).  The pool must therefore land in a
    * writable section; .rodata made any element store fault at runtime.
    */
@@ -789,7 +790,7 @@ bool obj_reloc_symbol(char *out, size_t out_len, const char *prefix,
   }
   if (native_globaltab_has(symbol) || native_consttab_has(symbol) ||
       native_sym_has_prefix(symbol, NATIVE_SYM_FN_PREFIX) ||
-      native_sym_has_prefix(symbol, NATIVE_SYM_RT_PREFIX)) {
+      native_sym_has_prefix(symbol, MONAD_RUNTIME_SYMBOL_PREFIX)) {
     int n = snprintf(out, out_len, "%s", symbol);
     return n > 0 && (size_t)n < out_len;
   }

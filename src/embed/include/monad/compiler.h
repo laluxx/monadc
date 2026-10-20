@@ -41,7 +41,8 @@ typedef enum monad_compiler_phase {
     MONAD_COMPILER_PHASE_PARSE = 2,
     MONAD_COMPILER_PHASE_TYPE = 3,
     MONAD_COMPILER_PHASE_QTT = 4,
-    MONAD_COMPILER_PHASE_CODEGEN = 5
+    MONAD_COMPILER_PHASE_CODEGEN = 5,
+    MONAD_COMPILER_PHASE_RUNTIME = 6
 } monad_compiler_phase_t;
 
 typedef struct monad_compiler_diagnostic {

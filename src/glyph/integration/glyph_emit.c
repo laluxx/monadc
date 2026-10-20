@@ -1,13 +1,16 @@
+/// glyph_emit.c — verified Glyph runtime projection into Monad Emit IR
+//// Implementation
 #include "glyph/glyph_emit.h"
 
 #include <inttypes.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "glyph/glyph_qtt_native.h"
-#include "../../emit/ir.h"
+#include "ir.h"
 
 /*
  * Glyph IR -> emitter IR lowering.
@@ -20,8 +23,9 @@
  *
  * Mapping conventions:
  *   - Function parameters are root-region IMPORTS; each becomes a caller frame
- *     slot addressed by IR_ADDR_LOCAL (params are places, so `var` reads them
- *     with a load and `place`/`write` address them directly).
+ *     slot loaded by IR_LOAD_LOCAL (the parameter carries a pointer-to-place;
+ *     `var` dereferences it, while `place`/`write` use the pointer itself).
+ *     The source type/ABI must establish the pointer contract before lowering.
  *   - qtt.var        -> IR_LOAD_I64 when the source is an address, alias else.
  *   - qtt.place      -> identity (result is the base address).
  *   - qtt.write      -> IR_STORE_I64 (base address, stored value).
@@ -63,6 +67,7 @@ typedef struct Lower {
     void *symbol_ctx;
 
     int64_t next_label;
+    /* 0 = unseen, 1 = visiting, 2 = lowered; detect producer cycles. */
     uint8_t *produced;
     int *port_value;
     uint8_t *port_kind;
@@ -233,6 +238,9 @@ static bool emit_ir(Lower *L, ir_inst_t inst, GlyphNodeId node,
     case IR_RET:
     case IR_STORE_LOCAL:
     case IR_NOP:
+        /* ir_inst_t's zero initializer is NOT a valid destination for a
+         * terminator. Every destination-free instruction must carry -1. */
+        inst.dst = -1;
         if (ir_emit(L->fn, inst) < -1)
             return fail(L, GLYPH_EMIT_IR_ERROR, node, port,
                         "emitter IR rejected instruction");
@@ -256,7 +264,8 @@ static int64_t new_label(Lower *L) {
 
 static int new_address_value(Lower *L, int64_t slot) {
     ir_inst_t inst = {0};
-    inst.op = IR_ADDR_LOCAL;
+    /* Import slots hold pointer arguments, not local frame addresses. */
+    inst.op = IR_LOAD_LOCAL;
     inst.imm = slot;
     inst.dst = -1;
     return ir_emit(L->fn, inst);
@@ -275,7 +284,7 @@ static int64_t current_block_label(Lower *L);
 
 /*
  * Resolve the runtime value carried by an input port of a node: the single
- * producer edge's source value. MySQL work is cached per port. `consumer` is
+ * producer edge's source value. Lowered work is cached per port. `consumer` is
  * used only for diagnostics.
  */
 static bool value_of_input(Lower *L, GlyphNodeId consumer,
@@ -318,10 +327,22 @@ static bool value_of_producer(Lower *L, GlyphPortId source_port,
         out->kind = L->port_kind[source_port];
         return true;
     }
-    if (desc.owner_kind == GLYPH_OWNER_NODE &&
-        !L->produced[owner] && !lower_node(L, owner)) {
-        return false;
+    if (desc.owner_kind == GLYPH_OWNER_NODE) {
+        if (L->produced[owner] == 1u)
+            return fail(L, GLYPH_EMIT_INVALID_ARGUMENT, owner, source_port,
+                        "cyclic runtime producer dependency");
+        if (L->produced[owner] == 0u) {
+            L->produced[owner] = 1u;
+            if (!lower_node(L, owner)) {
+                L->produced[owner] = 0u;
+                return false;
+            }
+            L->produced[owner] = 2u;
+        }
     }
+    if (L->port_value[source_port] < 0)
+        return fail(L, GLYPH_EMIT_MISSING_OPERAND, owner, source_port,
+                    "runtime producer did not produce a value");
     out->value = L->port_value[source_port];
     out->kind = L->port_kind[source_port];
     return true;
@@ -399,10 +420,15 @@ static bool lower_literal(Lower *L, GlyphNodeId node) {
     GlyphPortDesc desc;
     if (!port_desc(L, result, &desc, NULL))
         return false;
-    int64_t value = (int64_t)desc.type.payload;
-    if (L->resolve_constant &&
-        L->resolve_constant(L->constant_ctx, node, result, desc.type.payload,
-                            &value) == false)
+    /* A Glyph port's TypeId is NOT the source literal's numeric value.
+     * Lowering without source-owned constant evidence would turn a type handle
+     * into executable data and silently change program meaning. */
+    if (!L->resolve_constant)
+        return fail(L, GLYPH_EMIT_UNSUPPORTED_CORE, node, result,
+                    "literal requires a source-owned constant resolver");
+    int64_t value = 0;
+    if (!L->resolve_constant(L->constant_ctx, node, result, desc.type.payload,
+                             &value))
         return fail(L, GLYPH_EMIT_INVALID_ARGUMENT, node, result,
                     "constant resolver rejected literal");
     ir_inst_t inst = {0};
@@ -785,9 +811,11 @@ static bool lower_lambda_inline(Lower *L, GlyphNodeId lambda,
     }
     free(imports);
     for (size_t i = 0; i < param_count; ++i) {
-        if (param_index >= arg_count)
+        if (param_index >= arg_count) {
+            free(param_imports);
             return fail(L, GLYPH_EMIT_UNSUPPORTED_CORE, lambda, 0u,
                         "lambda inlining parameter count exceeds apply arity");
+        }
         L->port_value[param_imports[i]] = args[param_index].value;
         L->port_kind[param_imports[i]] = (uint8_t)args[param_index].kind;
         ++param_index;
@@ -915,12 +943,8 @@ static bool lower_node(Lower *L, GlyphNodeId node) {
         return lower_let_like(L, node);
     if (strcmp(name, "qtt.if") == 0)
         return lower_if(L, node);
-    /* Protocol, effect, resumption and quote cores are erased or require
-     * compiler-side staging; they carry no emitter representation here. */
-    if (strncmp(name, "qtt.resource.", 13) == 0 ||
-        strncmp(name, "qtt.effect.", 11) == 0 ||
-        strncmp(name, "qtt.resumption.", 15) == 0)
-        return true;
+    /* Semantic authority was filtered at the whole-graph admission gate.
+     * Reaching an unsupported node here remains a hard failure. */
     return fail(L, GLYPH_EMIT_UNSUPPORTED_CORE, node, 0u,
                 "unsupported core schema '%s'", name);
 }
@@ -929,7 +953,7 @@ static bool lower_node(Lower *L, GlyphNodeId node) {
 /* Root function lowering                                              */
 /* ------------------------------------------------------------------ */
 
-/* Root imports are the function parameters, addressed as frame places. */
+/* Root imports are pointer-valued function parameters. */
 static bool lower_root_imports(Lower *L, GlyphRegionId root,
                                GlyphNodeId function_node) {
     size_t port_count = glyph_graph_port_count(L->graph);
@@ -1029,12 +1053,53 @@ bool glyph_emit_lower(const GlyphGraph *graph,
                       void *symbol_ctx,
                       GlyphEmitFunction **out_function,
                       GlyphEmitError *error) {
-    if (!graph || !registry || !out_function)
-        return fail(NULL, GLYPH_EMIT_INVALID_ARGUMENT, GLYPH_NODE_INVALID,
-                    0u, "invalid glyph_emit_lower argument");
-    *out_function = NULL;
-
+    if (out_function)
+        *out_function = NULL;
     Lower L = {0};
+    L.err = error;
+    if (!graph || !registry || !out_function)
+        return fail(&L, GLYPH_EMIT_INVALID_ARGUMENT, GLYPH_NODE_INVALID,
+                    0u, "invalid glyph_emit_lower argument");
+
+    /* An artifact's existence is not verification evidence: check the sealed
+     * graph against its registry at every public runtime-projection boundary. */
+    GlyphVerifyError glyph_error = {0};
+    if (!glyph_verify(graph, registry, &glyph_error))
+        return fail(&L, GLYPH_EMIT_VERIFICATION_FAILED, function_node, 0u,
+                    "Glyph verifier rejected graph (%s)",
+                    glyph_verify_code_name(glyph_error.code));
+    /* A value-only DFS cannot execute detached resource/effect protocol
+     * transitions, effect handlers or quote staging. Reject the WHOLE graph,
+     * including protocol nodes not reachable by a runtime value edge, rather
+     * than silently erasing an observable source operation. */
+    for (size_t node = 0; node < glyph_graph_node_count(graph); ++node) {
+        GlyphNodeDesc description;
+        if (glyph_graph_node(graph, (GlyphNodeId)node, &description) !=
+            GLYPH_STATUS_OK)
+            return fail(&L, GLYPH_EMIT_INVALID_ARGUMENT, (GlyphNodeId)node,
+                        0u, "graph node descriptor unavailable");
+        const char *name =
+            glyph_schema_registry_name(registry, description.schema);
+        if (!name)
+            return fail(&L, GLYPH_EMIT_INVALID_ARGUMENT, (GlyphNodeId)node,
+                        0u, "graph node schema unavailable");
+        if (strncmp(name, "qtt.resource.", 13u) == 0 ||
+            strncmp(name, "qtt.effect.", 11u) == 0 ||
+            strncmp(name, "qtt.resumption.", 15u) == 0 ||
+            strcmp(name, "qtt.perform") == 0 ||
+            strcmp(name, "qtt.handle") == 0 ||
+            strcmp(name, "qtt.quote") == 0)
+            return fail(&L, GLYPH_EMIT_UNSUPPORTED_CORE, (GlyphNodeId)node,
+                        0u, "runtime semantics for '%s' not lowered", name);
+    }
+    GlyphNodeDesc function_desc;
+    if (glyph_graph_node(graph, function_node, &function_desc) != GLYPH_STATUS_OK ||
+        !glyph_schema_registry_name(registry, function_desc.schema) ||
+        strcmp(glyph_schema_registry_name(registry, function_desc.schema),
+               "qtt.function") != 0)
+        return fail(&L, GLYPH_EMIT_INVALID_ARGUMENT, function_node, 0u,
+                    "entry node must be qtt.function");
+
     L.graph = graph;
     L.registry = registry;
     L.err = error;
@@ -1046,6 +1111,13 @@ bool glyph_emit_lower(const GlyphGraph *graph,
 
     size_t port_count = glyph_graph_port_count(graph);
     size_t node_count = glyph_graph_node_count(graph);
+    if (port_count > SIZE_MAX / sizeof(*L.port_value) ||
+        port_count > (SIZE_MAX - port_count * sizeof(*L.port_value)) /
+                         sizeof(*L.port_kind) ||
+        node_count > SIZE_MAX - port_count *
+                             (sizeof(*L.port_value) + sizeof(*L.port_kind)))
+        return fail(&L, GLYPH_EMIT_ALLOCATION_FAILURE, function_node, 0u,
+                    "lowering state size overflow");
     L.port_value =
         (int *)malloc(port_count * sizeof(*L.port_value) +
                       port_count * sizeof(*L.port_kind) +
@@ -1077,28 +1149,19 @@ bool glyph_emit_lower(const GlyphGraph *graph,
         free(L.port_value);
         return false;
     }
+    char ir_error[256] = {0};
+    if (!ir_verify(L.fn, ir_error, sizeof(ir_error))) {
+        ir_func_free(L.fn);
+        free(L.port_value);
+        return fail(&L, GLYPH_EMIT_IR_ERROR, function_node, 0u,
+                    "output IR verifier rejected lowering: %.120s", ir_error);
+    }
 
     if (L.err)
         L.err->code = GLYPH_EMIT_OK;
     free(L.port_value);
     *out_function = (GlyphEmitFunction *)L.fn;
     return true;
-}
-
-bool glyph_emit_lower_artifact(const GlyphQttNativeArtifact *artifact,
-                               GlyphEmitConstantResolver resolve_constant,
-                               void *constant_ctx,
-                               GlyphEmitSymbolResolver resolve_symbol,
-                               void *symbol_ctx,
-                               GlyphEmitFunction **out_function,
-                               GlyphEmitError *error) {
-    if (!artifact)
-        return fail(NULL, GLYPH_EMIT_INVALID_ARGUMENT, GLYPH_NODE_INVALID,
-                    0u, "invalid glyph_emit_lower_artifact argument");
-    return glyph_emit_lower(artifact->graph, artifact->registry,
-                            artifact->function_node, resolve_constant,
-                            constant_ctx, resolve_symbol, symbol_ctx,
-                            out_function, error);
 }
 
 const char *glyph_emit_code_name(GlyphEmitCode code) {
@@ -1115,6 +1178,8 @@ const char *glyph_emit_code_name(GlyphEmitCode code) {
         return "IR error";
     case GLYPH_EMIT_ALLOCATION_FAILURE:
         return "allocation failure";
+    case GLYPH_EMIT_VERIFICATION_FAILED:
+        return "verification failed";
     }
     return "unknown";
 }

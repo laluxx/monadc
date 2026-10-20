@@ -1,7 +1,9 @@
+/// emit_compat.h — portable compatibility and diagnostics support
+//// Public contract
 /*
  * emit_compat.h — upstream base/ shims for the ported emit infrastructure.
  *
- * The Nytrix infrastructure files (ir/eval.c, the ir/opt pass family, ir/tv.c,
+ * The the compatibility-facing emitter files (ir/eval.c, the ir/opt pass family, ir/tv.c,
  * native/machine/stack.c, ...) include two upstream headers that describe
  * the *process*, not the emitter:
  *
@@ -13,7 +15,6 @@
  * those files actually use is reimplemented here, self-contained and with
  * the same semantics, and the two includes collapse to this one header.
  *
- * Ported from Nytrix base/common.h and base/compat.h (MIT).
  */
 #ifndef MONADC_EMIT_COMPAT_H
 #define MONADC_EMIT_COMPAT_H
@@ -34,6 +35,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define EMIT_ARRAY_LEN(array) (sizeof(array) / sizeof((array)[0]))
 
 #ifdef _WIN32
 #include <windows.h>
@@ -65,10 +68,27 @@ static inline bool emit_size_mul_ok(size_t a, size_t b, size_t *out) {
  * deliberately wider than the dump-color check in ir_internal.h: infra
  * files use it for opt-in feature gates. */
 
+static inline unsigned char emit_ascii_lower(unsigned char c) {
+  return c >= 'A' && c <= 'Z' ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
+static inline bool emit_ascii_ieq(const char *left, const char *right) {
+  if (!left || !right)
+    return false;
+  while (*left && *right) {
+    if (emit_ascii_lower((unsigned char)*left) !=
+        emit_ascii_lower((unsigned char)*right))
+      return false;
+    ++left;
+    ++right;
+  }
+  return *left == '\0' && *right == '\0';
+}
+
 static inline bool emit_env_truthy(const char *v) {
-  return v && *v && strcmp(v, "0") != 0 && strcasecmp(v, "false") != 0 &&
-         strcasecmp(v, "off") != 0 && strcasecmp(v, "no") != 0 &&
-         strcasecmp(v, "never") != 0;
+  return v && *v && strcmp(v, "0") != 0 && !emit_ascii_ieq(v, "false") &&
+         !emit_ascii_ieq(v, "off") && !emit_ascii_ieq(v, "no") &&
+         !emit_ascii_ieq(v, "never");
 }
 
 /* --- verbosity (base/common.h) -----------------------------------------
@@ -204,8 +224,8 @@ void emit_parallel_stats(emit_parallel_stats_t *out);
 void emit_parallel_stats_reset(void);
 
 /* --- tracing (base/trace.h) --------------------------------------------
- * Pass traces are opt-in per channel: TRACE_EMIT enables the shared emitter
- * trace, and each channel (TRACE_DEVIRT, TRACE_VECTORIZE, ...) its own. */
+ * Pass traces are opt-in per channel. MONAD_EMIT_TRACE enables all emitter
+ * traces; TRACE_FOO call-site keys map to MONAD_EMIT_TRACE_FOO externally. */
 
 bool trace_enabled(const char *channel);
 void trace_line(const char *tag, const char *fmt, ...)

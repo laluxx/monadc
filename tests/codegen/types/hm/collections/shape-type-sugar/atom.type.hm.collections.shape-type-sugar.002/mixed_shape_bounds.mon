@@ -1,0 +1,25 @@
+:TEST-ID tests.codegen.type.hm.collections.shape.type.sugar.002
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY types
+:TEST-SUBSET hm/collections/shape-type-sugar
+:TEST-QUALITY type-system-positive-regression
+:TEST-CODEGEN-ATOM atom.type.hm.collections.shape-type-sugar.002
+:TEST-TYPE-ATOM atom.type.hm.collections.shape-type-sugar.002
+:TEST-CONTEXT monadc.context.language.codegen-type-system-corpus
+:TEST-PURPOSE A shape can combine fixed outer dimensions with bounded or dynamic inner dimensions.
+:TEST-ATOM Per-dimension bounds elaborate to nested array types.
+:TEST-EXPECT compile, run
+:TEST-MENU types/hm/collections/shape-type-sugar/atom.type.hm.collections.shape-type-sugar.002
+:TEST-MENU-PATH codegen/types/hm/collections/shape-type-sugar/atom.type.hm.collections.shape-type-sugar.002
+:TEST-CLI-TARGET codegen types hm collections shape-type-sugar
+:TEST-EXPECT-STDOUT-B64 MgoxCjMKMgo=
+
+(module Main)
+(define [bounded-rows :: 2x..3[Int]] [[1 2] [3]])
+(define [dynamic-rows :: 2x?[Int]] [[4 5] [6 7 8]])
+(define [legacy-bounded :: [2x..3 Int]] [[9] [10 11]])
+(show (count bounded-rows))
+(show (count (nth bounded-rows 1)))
+(show (count (nth dynamic-rows 1)))
+(show (count (nth legacy-bounded 1)))

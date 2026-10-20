@@ -1,5 +1,6 @@
-/* Split linear-scan register allocation with coalescing and eviction.
- * Ported from Nytrix ir/regalloc.c (MIT, Copyright (c) 2026 x3ric). */
+/// regalloc.c — machine register allocation and spill placement
+//// Implementation
+/* Split linear-scan register allocation with coalescing and eviction. */
 /*
  * Register allocator: graph-coloring and linear-scan register
  * assignment for XMM, FPR, GPR, and NEON register classes on all targets.
@@ -7,7 +8,6 @@
 #include "ir_internal.h"
 #include "ir.h"
 #include "machine.h"
-#include "ir_internal.h"
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -275,7 +275,7 @@ static size_t *compute_loop_depth(size_t nb, const size_vec_t *succ) {
  * into per-block segments, so a value defined outside a loop but consumed on
  * every loop iteration gets the loop block's depth/heat on its live-in
  * segment.  Within that block we additionally protect values with a nearby
- * next use and high use density.  Loaded NyP profile heat is consumed through
+ * next use and high use density.  Loaded MEP profile heat is consumed through
  * the machine block's explicit source_pc bridge when available.
  *
  * Larger `no_future_use`/next-use distance and lower depth/heat/use-count make
@@ -1188,6 +1188,7 @@ fail:
   return false;
 }
 
+//// Allocation driver
 bool mach_regalloc_build(const mach_func_t *mach, size_t color_count,
                             mach_regalloc_t *out) {
   return mach_regalloc_build_class(mach, MACH_REGCLASS_GPR,

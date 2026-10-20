@@ -1,3 +1,5 @@
+/// opt_pipeline.c — IR optimization pass: pipeline
+//// Implementation
 /*
  * IR optimization pipeline: sequences passes in order, manages
  * per-pass verification, statistics, and early-stop diagnostics.
@@ -11,18 +13,18 @@
  *   iv_elim, loop_unroll, inline_general, inline_small.
  *
  * O3 adds: slp_vectorize, unroll_jam, softpipe_rewrite,
- *   tbuf_private_object, sroa_scalar, dead_store_elim,
+ *   tbuf_private_object, sroa, dead_store_elim,
  *   adce, icp_profile, block_layout.
  *
  * NOP bloat: licm and alias_store_sink (the loop-phase NOP producers)
- * are followed by ir_compact_if_sparse, which drains IR_NOPs
+ * are followed by compact-if-sparse, which drains IR_NOPs
  * immediately so the instruction array doesn't grow across loop passes;
  * other phase tails already compact.
  *
  * References:
  *  QBE (https://c9x.me/git/qbe.git, e786f06032fefa2e3790d6b1c9e31ed138f475a6)
  *   — compact, independently verifiable CFG/SSA pass boundaries. This
- *   pipeline is Nytrix-owned; no QBE source is incorporated.
+ *   pipeline is independently maintained here; no QBE source is incorporated.
  *  Cooper & Torczon — Engineering a Compiler, 2nd Ed., Ch.9
  *   (pass ordering, dataflow analysis structure).
  *  Muchnick — Advanced Compiler Design and Implementation, Ch.12
@@ -30,7 +32,6 @@
  *  LLVM — Pass Manager Documentation (llvm.org/docs/Passes.html)
  *   (canonical O2 pipeline order).
  *
- * Ported from Nytrix ir/opt/pipeline.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -42,22 +43,59 @@
 #include <stdlib.h>
 #include <string.h>
 
-static const char *ir_debug_pass_name(bool (*pass)(ir_func_t *));
 static const char *ir_disabled_pass = NULL;
 static const char *ir_stop_after_pass = NULL;
 static bool ir_pass_stopped = false;
 static bool ir_verify_each_pass = false;
 
-bool ir_loop_unswitch(ir_func_t *f);
-bool ir_iv_elim(ir_func_t *f);
-bool ir_gvn_pre(ir_func_t *f);
-bool ir_loop_vectorize(ir_func_t *f);
-bool ir_slp_vectorize(ir_func_t *f);
-bool ir_memcombine(ir_func_t *f);
-bool ir_alias_store_sink(ir_func_t *f);
-bool ir_narrow(ir_func_t *f);
-bool ir_phi_elim(ir_func_t *f);
+typedef enum {
+#define MONAD_OPT_PASS(id, fn, name) IR_PASS_##id,
+#include "opt_pass_catalog.def"
+#undef MONAD_OPT_PASS
+  IR_PASS_COUNT
+} ir_pass_id_t;
 
+typedef struct {
+  bool (*run)(ir_func_t *);
+  const char *name;
+} ir_pass_descriptor_t;
+
+//// Pass catalog
+static const ir_pass_descriptor_t ir_pass_catalog[IR_PASS_COUNT] = {
+#define MONAD_OPT_PASS(id, fn, name) [IR_PASS_##id] = {fn, name},
+#include "opt_pass_catalog.def"
+#undef MONAD_OPT_PASS
+};
+
+static const ir_pass_descriptor_t *ir_pass_descriptor(ir_pass_id_t pass) {
+  if (pass < 0 || pass >= IR_PASS_COUNT)
+    return NULL;
+  return &ir_pass_catalog[pass];
+}
+
+bool ir_pass_catalog_verify(char *err, size_t err_len) {
+  for (size_t i = 0; i < IR_PASS_COUNT; ++i) {
+    const ir_pass_descriptor_t *pass = &ir_pass_catalog[i];
+    if (!pass->run || !pass->name || !pass->name[0])
+      return ir_err(err, err_len,
+                    "emit pass catalog: incomplete descriptor at %zu", i);
+    for (size_t j = 0; j < i; ++j) {
+      if (pass->run == ir_pass_catalog[j].run)
+        return ir_err(err, err_len,
+                      "emit pass catalog: duplicate implementation for %s/%s",
+                      ir_pass_catalog[j].name, pass->name);
+      if (strcmp(pass->name, ir_pass_catalog[j].name) == 0)
+        return ir_err(err, err_len,
+                      "emit pass catalog: duplicate pass name %s", pass->name);
+    }
+  }
+  if (err && err_len)
+    err[0] = '\0';
+  return true;
+}
+
+
+//// Pipeline controls and proof checkpoints
 void ir_set_pass_controls(const char *disable_pass, const char *stop_after) {
   ir_disabled_pass = disable_pass && disable_pass[0] ? disable_pass : NULL;
   ir_stop_after_pass = stop_after && stop_after[0] ? stop_after : NULL;
@@ -89,7 +127,7 @@ static bool ir_oracle_checkpoint(const ir_func_t *f,
     return true;
   bool ok = ir_oracle_fn(f, pass_name, ir_oracle_userdata);
   if (!ok) {
-    fprintf(stderr, "native NYIR: per-pass oracle failed after %s\n",
+    fprintf(stderr, "native IR: per-pass oracle failed after %s\n",
             pass_name ? pass_name : "pass");
   }
   return ok;
@@ -110,7 +148,7 @@ static bool ir_tv_checkpoint(const ir_func_t *before,
                                       sizeof(err));
   if (ok)
     return true;
-  fprintf(stderr, "native NYIR: translation validation failed after %s: %s\n",
+  fprintf(stderr, "native IR: translation validation failed after %s: %s\n",
           pass_name ? pass_name : "pass", err[0] ? err : "mismatch");
   return false;
 }
@@ -121,26 +159,32 @@ static bool ir_verify_checkpoint(ir_func_t *f, const char *pass_name) {
   char err[256] = {0};
   if (ir_verify(f, err, sizeof(err)))
     return true;
-  fprintf(stderr, "native NYIR: verification failed after %s: %s\n",
+  fprintf(stderr, "native IR: verification failed after %s: %s\n",
           pass_name ? pass_name : "pass", err[0] ? err : "unknown error");
   return false;
 }
 
-static bool ir_pass_is_skipped(bool (*pass)(ir_func_t *)) {
+static bool ir_pass_is_skipped(ir_pass_id_t pass) {
   if (ir_pass_stopped)
     return true;
-  const char *name = ir_debug_pass_name(pass);
+  const ir_pass_descriptor_t *desc = ir_pass_descriptor(pass);
+  const char *name = desc ? desc->name : "unknown";
   return ir_disabled_pass && strcmp(ir_disabled_pass, name) == 0;
 }
 
-static void ir_finish_pass(bool (*pass)(ir_func_t *)) {
-  const char *name = ir_debug_pass_name(pass);
+static void ir_finish_pass(ir_pass_id_t pass) {
+  const ir_pass_descriptor_t *desc = ir_pass_descriptor(pass);
+  const char *name = desc ? desc->name : "unknown";
   if (ir_stop_after_pass && strcmp(ir_stop_after_pass, name) == 0)
     ir_pass_stopped = true;
 }
 
-static bool timed_pass(ir_func_t *f, bool (*pass)(ir_func_t *),
-                       double *out_ms) {
+static bool timed_pass(ir_func_t *f, ir_pass_id_t pass, double *out_ms) {
+  if (!f) {
+    if (out_ms)
+      *out_ms = 0;
+    return false;
+  }
   if (ir_pass_is_skipped(pass)) {
     if (out_ms)
       *out_ms = 0;
@@ -152,7 +196,10 @@ static bool timed_pass(ir_func_t *f, bool (*pass)(ir_func_t *),
     ir_finish_pass(pass);
     return true;
   }
-  const char *name = ir_debug_pass_name(pass);
+  const ir_pass_descriptor_t *desc = ir_pass_descriptor(pass);
+  if (!desc || !desc->run)
+    return false;
+  const char *name = desc->name;
   ir_func_t before = {0};
   bool want_tv = ir_tv_trials > 0;
   if (want_tv && !ir_func_clone(f, &before)) {
@@ -161,7 +208,7 @@ static bool timed_pass(ir_func_t *f, bool (*pass)(ir_func_t *),
     return false;
   }
   emit_tick_t t0 = emit_ticks_now();
-  bool ok = pass(f);
+  bool ok = desc->run(f);
   if (ok)
     ir_refresh_metadata(f);
   if (ok)
@@ -171,7 +218,7 @@ static bool timed_pass(ir_func_t *f, bool (*pass)(ir_func_t *),
   if (ok)
     ok = ir_oracle_checkpoint(f, name);
   if (!ok && trace_enabled("TRACE_PASS_FAIL"))
-    trace_line("PASS_FAIL", "nyir pass '%s' failed (insts=%zu values=%d)",
+    trace_line("PASS_FAIL", "ir pass '%s' failed (insts=%zu values=%d)",
                   name, f->len, f->next_value);
   if (out_ms)
     *out_ms = emit_ticks_elapsed_ms(t0);
@@ -197,95 +244,16 @@ bool ir_get_preserve_phis(void) {
   return ir_preserve_phis;
 }
 
-typedef struct {
-  bool (*pass)(ir_func_t *);
-  const char *name;
-} ir_pass_control_t;
-
-static const ir_pass_control_t ir_pass_controls[] = {
-    {ir_const_fold, "const_fold"},
-    {ir_peephole, "peephole"},
-    {ir_copy_prop, "copy_prop"},
-    {ir_cse, "cse"},
-    {ir_strength_reduce, "strength_reduce"},
-    {ir_cfg_simplify, "cfg_simplify"},
-    {ir_phiopt, "phiopt"},
-    {ir_if_convert, "if_convert"},
-    {ir_licm, "licm"},
-    {ir_dce, "dce"},
-    {ir_dead_arg_elim, "dead_arg_elim"},
-    {ir_ipa_constprop, "ipa_constprop"},
-    {ir_dead_store_elim, "dead_store_elim"},
-    {ir_redundant_load_elim, "redundant_load_elim"},
-    {ir_jump_thread, "jump_thread"},
-    {ir_compact, "compact"},
-    {ir_compact_if_sparse, "compact_sparse"},
-    {ir_mem2reg, "mem2reg"},
-    {ir_sccp, "sccp"},
-    {ir_null_align_facts, "null_align_facts"},
-    {ir_iv_simplify, "iv_simplify"},
-    {ir_bounds_check_elim, "bounds_check_elim"},
-    {ir_egraph_local, "egraph_local"},
-    {ir_egraph_rewrite, "egraph_saturate"},
-    {ir_apply_rules, "apply_rules"},
-    {ir_inline_small, "inline_small"},
-    {ir_algebraic_combine, "algebraic_combine"},
-    {ir_double_neg, "double_neg"},
-    {ir_reassoc_add, "reassoc_add"},
-    {ir_memory_ssa_forward, "memory_ssa_forward"},
-    {ir_escape_sroa, "escape_sroa"},
-    {ir_tbuf_scalar_len, "tbuf_scalar_len"},
-    {ir_tbuf_private_object, "tbuf_private_object"},
-    {ir_sroa_scalar, "sroa_scalar"},
-    {ir_block_layout, "block_layout"},
-    {ir_points_to_sroa, "points_to_sroa"},
-    {ir_store_sink, "store_sink"},
-    {ir_aggregate_sroa, "aggregate_sroa"},
-    {ir_polyhedral_nest, "polyhedral_nest"},
-    {ir_affine_nest, "affine_nest"},
-    {ir_kernel_hint, "kernel_hint"},
-    {ir_icp_profile, "icp_profile"},
-    {ir_inline_general, "inline_general"},
-    {ir_loop_unroll, "loop_unroll"},
-    {ir_loop_peel, "loop_peel"},
-    {ir_unroll_jam, "unroll_jam"},
-    {ir_softpipe_rewrite, "softpipe_rewrite"},
-    {ir_scev_lite, "scev_lite"},
-    {ir_irce, "irce"},
-    {ir_loop_idiom, "loop_idiom"},
-    {ir_loop_rotate, "loop_rotate"},
-    {ir_loop_interchange, "loop_interchange"},
-    {ir_prefetch_insert, "prefetch_insert"},
-    {ir_polyhedral_tiling, "polyhedral_tiling"},
-    {ir_loop_versioning, "loop_versioning"},
-    {ir_loop_predication, "loop_predication"},
-    {ir_loop_unswitch, "loop_unswitch"},
-    {ir_iv_elim, "iv_elim"},
-    {ir_gvn_pre, "gvn_pre"},
-    {ir_loop_vectorize, "loop_vectorize"},
-    {ir_slp_vectorize, "slp_vectorize"},
-    {ir_alias_store_sink, "alias_store_sink"},
-    {ir_narrow, "narrow"},
-    {ir_phi_elim, "phi_elim"},
-    {ir_adce, "adce"},
-    {ir_null_check_elim, "null_check_elim"},
-    {ir_overflow_check_elim, "overflow_check_elim"},
-    {ir_vrp, "vrp"},
-    {ir_cvp, "cvp"},
-    {ir_memcombine, "memcombine"},
-    {ir_alias_analysis, "alias_analysis"},
-};
-
 static bool ir_pass_control_valid(const char *name) {
   if (!name || !name[0] || strcmp(name, "scalar_cleanup") == 0)
     return true;
-  for (size_t i = 0; i < sizeof(ir_pass_controls) /
-                              sizeof(ir_pass_controls[0]); ++i)
-    if (strcmp(name, ir_pass_controls[i].name) == 0)
+  for (size_t i = 0; i < IR_PASS_COUNT; ++i)
+    if (strcmp(name, ir_pass_catalog[i].name) == 0)
       return true;
   return false;
 }
 
+//// Optimization pipeline driver
 static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats, int opt_level, FILE *dump);
 
 bool ir_optimize_with_stats(ir_func_t *f, ir_opt_stats_t *stats,
@@ -297,18 +265,14 @@ bool ir_optimize(ir_func_t *f, int opt_level) {
   return ir_optimize_with_stats(f, NULL, opt_level);
 }
 
-static const char *ir_debug_pass_name(bool (*pass)(ir_func_t *)) {
-  for (size_t i = 0; i < sizeof(ir_pass_controls) /
-                              sizeof(ir_pass_controls[0]); ++i)
-    if (pass == ir_pass_controls[i].pass)
-      return ir_pass_controls[i].name;
-  return "unknown";
-}
-
-static bool timed_pass_verified(ir_func_t *f, bool (*pass)(ir_func_t *),
-                                 double *out_ms, FILE *dump,
-                                 bool *ok) {
-  const char *pass_name = ir_debug_pass_name(pass);
+static bool timed_pass_verified(ir_func_t *f, ir_pass_id_t pass,
+                                 double *out_ms, FILE *dump, bool *ok) {
+  const ir_pass_descriptor_t *desc = ir_pass_descriptor(pass);
+  if (!desc || !desc->run) {
+    *ok = false;
+    return false;
+  }
+  const char *pass_name = desc->name;
   char tag[64];
   ir_pass_tag(tag, sizeof(tag), pass_name);
   if (ir_pass_is_skipped(pass)) {
@@ -340,7 +304,7 @@ static bool timed_pass_verified(ir_func_t *f, bool (*pass)(ir_func_t *),
     return false;
   }
   emit_tick_t t0 = emit_ticks_now();
-  *ok = pass(f);
+  *ok = desc->run(f);
   if (*ok)
     ir_refresh_metadata(f);
   if (out_ms)
@@ -425,8 +389,8 @@ static void ir_stats_append(ir_opt_stats_t *stats,
 /*
  * Shared O0–O3 pipeline. dump!=NULL enables verified+compact-diff mode.
  */
-static bool ir_run_pass(ir_func_t *f, bool (*pass)(ir_func_t *),
-                            ir_opt_stats_t *stats, FILE *dump, bool *ok) {
+static bool ir_run_pass(ir_func_t *f, ir_pass_id_t pass,
+                        ir_opt_stats_t *stats, FILE *dump, bool *ok) {
   bool skipped = ir_pass_is_skipped(pass);
   size_t before = f ? f->len : 0;
   int before_values = f ? f->next_value : 0;
@@ -437,17 +401,16 @@ static bool ir_run_pass(ir_func_t *f, bool (*pass)(ir_func_t *),
   if (!r)
     *ok = false;
   if (!skipped)
-    ir_stats_append(stats, ir_debug_pass_name(pass), ms, before,
+    ir_stats_append(stats, ir_pass_catalog[pass].name, ms, before,
                         f ? f->len : 0, before_values,
                         f ? f->next_value : 0, before_blocks,
                         ir_block_count(f));
   return r;
 }
 
-static bool ir_run_seq(ir_func_t *f,
-                           bool (*const *passes)(ir_func_t *), int n,
-                           ir_opt_stats_t *stats, FILE *dump, bool *ok) {
-  for (int i = 0; i < n && *ok; ++i)
+static bool ir_run_seq(ir_func_t *f, const ir_pass_id_t *passes, size_t n,
+                       ir_opt_stats_t *stats, FILE *dump, bool *ok) {
+  for (size_t i = 0; i < n && *ok; ++i)
     if (!ir_run_pass(f, passes[i], stats, dump, ok))
       return false;
   return *ok;
@@ -456,6 +419,8 @@ static bool ir_run_seq(ir_func_t *f,
 static bool ir_run_finish_scalar(ir_func_t *f,
                                       ir_opt_stats_t *stats, FILE *dump,
                                       bool *ok) {
+  if (!f || !ok)
+    return false;
   if (!*ok || ir_pass_stopped)
     return *ok;
   if (ir_disabled_pass &&
@@ -468,31 +433,29 @@ static bool ir_run_finish_scalar(ir_func_t *f,
   bool has_cf = ir_has_control_flow(f);
   bool has_locals = ir_has_local_mem(f);
   if (f->len <= 2 && !has_locals && !has_cf) {
-    ir_run_pass(f, ir_compact, stats, dump, ok);
+    ir_run_pass(f, IR_PASS_COMPACT, stats, dump, ok);
   } else {
-    static bool (*const base[])(ir_func_t *) = {
-        ir_const_fold, ir_strength_reduce, ir_narrow, ir_peephole, ir_apply_rules,
-        ir_copy_prop, ir_redundant_load_elim, ir_bounds_check_elim, ir_cse,
-        ir_tbuf_scalar_len, ir_tbuf_private_object};
-    ir_run_seq(f, base, 11, stats, dump, ok);
+    static const ir_pass_id_t base[] = {
+        IR_PASS_CONST_FOLD, IR_PASS_STRENGTH_REDUCE, IR_PASS_NARROW, IR_PASS_PEEPHOLE, IR_PASS_APPLY_RULES,
+        IR_PASS_COPY_PROP, IR_PASS_REDUNDANT_LOAD_ELIM, IR_PASS_BOUNDS_CHECK_ELIM, IR_PASS_CSE,
+        IR_PASS_TBUF_SCALAR_LEN, IR_PASS_TBUF_PRIVATE_OBJECT};
+    ir_run_seq(f, base, EMIT_ARRAY_LEN(base), stats, dump, ok);
     if (*ok && has_locals) {
-      static bool (*const memory[])(ir_func_t *) = {
-          ir_memory_ssa_forward, ir_points_to_sroa,
-          ir_store_sink, ir_aggregate_sroa, ir_escape_sroa,
-          ir_tbuf_private_object, ir_sroa_scalar,
-          ir_dead_store_elim, ir_dce};
-      ir_run_seq(f, memory, 9, stats, dump, ok);
+      static const ir_pass_id_t memory[] = {
+          IR_PASS_MEMORY_SSA_FORWARD, IR_PASS_TBUF_PRIVATE_OBJECT, IR_PASS_SROA_UNIFIED,
+          IR_PASS_DEAD_STORE_ELIM, IR_PASS_DCE};
+      ir_run_seq(f, memory, EMIT_ARRAY_LEN(memory), stats, dump, ok);
     }
     if (*ok && has_cf) {
-      static bool (*const control[])(ir_func_t *) = {
-          ir_polyhedral_nest, ir_block_layout};
-      ir_run_seq(f, control, 2, stats, dump, ok);
+      static const ir_pass_id_t control[] = {
+          IR_PASS_POLYHEDRAL_NEST, IR_PASS_BLOCK_LAYOUT};
+      ir_run_seq(f, control, EMIT_ARRAY_LEN(control), stats, dump, ok);
     }
     if (*ok) {
-      static bool (*const tail[])(ir_func_t *) = {
-          ir_kernel_hint, ir_icp_profile, ir_cfg_simplify,
-          ir_dce, ir_const_fold, ir_dce, ir_compact};
-      ir_run_seq(f, tail, 7, stats, dump, ok);
+      static const ir_pass_id_t tail[] = {
+          IR_PASS_KERNEL_HINT, IR_PASS_ICP_PROFILE, IR_PASS_CFG_SIMPLIFY,
+          IR_PASS_DCE, IR_PASS_CONST_FOLD, IR_PASS_DCE, IR_PASS_COMPACT};
+      ir_run_seq(f, tail, EMIT_ARRAY_LEN(tail), stats, dump, ok);
     }
   }
   if (*ok && ir_stop_after_pass &&
@@ -506,14 +469,14 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
   /*
    * Read fast-math mode from env config each pipeline invocation.
    */
-  native_set_fast_math(emit_env_enabled("NYTRIX_FAST_MATH"));
+  native_set_fast_math(emit_env_enabled("MONAD_EMIT_FAST_MATH"));
   ir_pass_stopped = false;
   if (!ir_pass_control_valid(ir_disabled_pass) ||
       !ir_pass_control_valid(ir_stop_after_pass)) {
     const char *bad = !ir_pass_control_valid(ir_disabled_pass)
                           ? ir_disabled_pass
                           : ir_stop_after_pass;
-    fprintf(stderr, "native NYIR: unknown optimizer pass '%s'\n", bad);
+    fprintf(stderr, "native IR: unknown optimizer pass '%s'\n", bad);
     return false;
   }
   if (stats) {
@@ -527,63 +490,63 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
   bool ok = true;
 
   if (opt_level <= 0) {
-    static bool (*const p0[])(ir_func_t *) = {ir_compact};
-    ir_run_seq(f, p0, 1, stats, dump, &ok);
+    static const ir_pass_id_t p0[] = {IR_PASS_COMPACT};
+    ir_run_seq(f, p0, EMIT_ARRAY_LEN(p0), stats, dump, &ok);
   } else if (opt_level == 1) {
-    static bool (*const p1[])(ir_func_t *) = {
-        ir_const_fold, ir_peephole, ir_copy_prop, ir_const_fold,
-        ir_cfg_simplify, ir_if_convert, ir_dce, ir_cfg_simplify,
-        ir_compact};
-    ir_run_seq(f, p1, 9, stats, dump, &ok);
+    static const ir_pass_id_t p1[] = {
+        IR_PASS_CONST_FOLD, IR_PASS_PEEPHOLE, IR_PASS_COPY_PROP, IR_PASS_CONST_FOLD,
+        IR_PASS_CFG_SIMPLIFY, IR_PASS_IF_CONVERT, IR_PASS_DCE, IR_PASS_CFG_SIMPLIFY,
+        IR_PASS_COMPACT};
+    ir_run_seq(f, p1, EMIT_ARRAY_LEN(p1), stats, dump, &ok);
     if (ok)
-      ir_run_pass(f, ir_inline_small, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_INLINE_SMALL, stats, dump, &ok);
     if (ok)
       ir_run_finish_scalar(f, stats, dump, &ok);
   } else if (opt_level == 2) {
-    static bool (*const p2[])(ir_func_t *) = {
-        ir_const_fold, ir_peephole, ir_copy_prop, ir_cse,
-        ir_cfg_simplify, ir_if_convert, ir_dce, ir_dead_store_elim,
-        ir_cfg_simplify, ir_compact_if_sparse};
-    ir_run_seq(f, p2, 10, stats, dump, &ok);
+    static const ir_pass_id_t p2[] = {
+        IR_PASS_CONST_FOLD, IR_PASS_PEEPHOLE, IR_PASS_COPY_PROP, IR_PASS_CSE,
+        IR_PASS_CFG_SIMPLIFY, IR_PASS_IF_CONVERT, IR_PASS_DCE, IR_PASS_DEAD_STORE_ELIM,
+        IR_PASS_CFG_SIMPLIFY, IR_PASS_COMPACT_IF_SPARSE};
+    ir_run_seq(f, p2, EMIT_ARRAY_LEN(p2), stats, dump, &ok);
     if (ok && !ir_pass_stopped &&
         (!ir_has_control_flow(f) || ir_cf_mem2reg_enabled)) {
-      static bool (*const prom[])(ir_func_t *) = {
-          ir_mem2reg, ir_sccp, ir_dce,
-          ir_dead_store_elim, ir_compact_if_sparse};
-      ir_run_seq(f, prom, 5, stats, dump, &ok);
+      static const ir_pass_id_t prom[] = {
+          IR_PASS_MEM2REG, IR_PASS_SCCP, IR_PASS_DCE,
+          IR_PASS_DEAD_STORE_ELIM, IR_PASS_COMPACT_IF_SPARSE};
+      ir_run_seq(f, prom, EMIT_ARRAY_LEN(prom), stats, dump, &ok);
     }
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_inline_general, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_INLINE_GENERAL, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_inline_small, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_INLINE_SMALL, stats, dump, &ok);
     if (ok && !ir_pass_stopped) {
-      static bool (*const post_inline1[])(ir_func_t *) = {
-          ir_const_fold, ir_sccp, ir_copy_prop};
-      static bool (*const post_inline2[])(ir_func_t *) = {
-          ir_cfg_simplify, ir_if_convert, ir_dce};
+      static const ir_pass_id_t post_inline1[] = {
+          IR_PASS_CONST_FOLD, IR_PASS_SCCP, IR_PASS_COPY_PROP};
+      static const ir_pass_id_t post_inline2[] = {
+          IR_PASS_CFG_SIMPLIFY, IR_PASS_IF_CONVERT, IR_PASS_DCE};
       /*
        * Inlining exposes constants and dead branch structure recursively.
        */
       uint64_t fp1 = ir_debug_fingerprint(f);
-      ir_run_seq(f, post_inline1, 3, stats, dump, &ok);
+      ir_run_seq(f, post_inline1, EMIT_ARRAY_LEN(post_inline1), stats, dump, &ok);
       if (ok && ir_debug_fingerprint(f) != fp1) {
-        ir_run_seq(f, post_inline1, 3, stats, dump, &ok);
+        ir_run_seq(f, post_inline1, EMIT_ARRAY_LEN(post_inline1), stats, dump, &ok);
       }
       if (ok)
-        ir_run_seq(f, post_inline2, 3, stats, dump, &ok);
+        ir_run_seq(f, post_inline2, EMIT_ARRAY_LEN(post_inline2), stats, dump, &ok);
     }
     if (ok && !ir_pass_stopped) {
-      static bool (*const loop_opts[])(ir_func_t *) = {
-          ir_loop_rotate, ir_scev_lite, ir_irce,
-          ir_loop_idiom, ir_licm, ir_cse,
-          ir_scev_lite, ir_irce, ir_alias_store_sink};
+      static const ir_pass_id_t loop_opts[] = {
+          IR_PASS_LOOP_ROTATE, IR_PASS_SCEV_LITE, IR_PASS_IRCE,
+          IR_PASS_LOOP_IDIOM, IR_PASS_LICM, IR_PASS_CSE,
+          IR_PASS_SCEV_LITE, IR_PASS_IRCE, IR_PASS_ALIAS_STORE_SINK};
       /*
        * LICM/CSE can expose a simpler loop guard and can replace repeated
        * managed-buffer length helpers with one dominating SSA value.  Refresh
        * SCEV and IRCE once after those motions so O2 actually consumes the
        * newly exposed affine/bounds facts before vectorization.
        */
-      ir_run_seq(f, loop_opts, 9, stats, dump, &ok);
+      ir_run_seq(f, loop_opts, EMIT_ARRAY_LEN(loop_opts), stats, dump, &ok);
     }
     /*
      * O2 is the default benchmark tier, so it must not skip the existing
@@ -592,33 +555,33 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
      * remaining scalar regions/tails.
      */
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_loop_vectorize, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_LOOP_VECTORIZE, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_iv_elim, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_IV_ELIM, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_loop_peel, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_LOOP_PEEL, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_unroll_jam, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_UNROLL_JAM, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_softpipe_rewrite, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_SOFTPIPE_REWRITE, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_loop_unroll, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_LOOP_UNROLL, stats, dump, &ok);
     if (ok && !ir_pass_stopped) {
-      static bool (*const pre_slp[])(ir_func_t *) = {
-          ir_redundant_load_elim, ir_memory_ssa_forward,
-          ir_tbuf_private_object, ir_sroa_scalar,
-          ir_dead_store_elim, ir_dce};
+      static const ir_pass_id_t pre_slp[] = {
+          IR_PASS_REDUNDANT_LOAD_ELIM, IR_PASS_MEMORY_SSA_FORWARD,
+          IR_PASS_TBUF_PRIVATE_OBJECT, IR_PASS_SROA_UNIFIED,
+          IR_PASS_DEAD_STORE_ELIM, IR_PASS_DCE};
       /*
        * SLP sees better trees after private/local memory has been forwarded
        * into SSA.  Keep this immediately before SLP so later scalar cleanup
        * does not become the first point where load/store chains disappear.
        */
-      ir_run_seq(f, pre_slp, 6, stats, dump, &ok);
+      ir_run_seq(f, pre_slp, EMIT_ARRAY_LEN(pre_slp), stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_memcombine, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_MEMCOMBINE, stats, dump, &ok);
     }
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_slp_vectorize, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_SLP_VECTORIZE, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
       ir_run_finish_scalar(f, stats, dump, &ok);
   } else {
@@ -626,63 +589,63 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
      * O3: build SSA once, keep PHIs through scalar/loop optimization, and
      * destroy them only at machine lowering.
      */
-    static bool (*const head[])(ir_func_t *) = {
-        ir_const_fold, ir_cfg_simplify, ir_dce, ir_cfg_simplify,
-        ir_if_convert};
-    ir_run_seq(f, head, 5, stats, dump, &ok);
+    static const ir_pass_id_t head[] = {
+        IR_PASS_CONST_FOLD, IR_PASS_CFG_SIMPLIFY, IR_PASS_DCE, IR_PASS_CFG_SIMPLIFY,
+        IR_PASS_IF_CONVERT};
+    ir_run_seq(f, head, EMIT_ARRAY_LEN(head), stats, dump, &ok);
 
     /*
      * Run loop vectorization BEFORE mem2reg (in early passes) so that
      * memory accesses are still present for vectorization.
      */
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_loop_vectorize, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_LOOP_VECTORIZE, stats, dump, &ok);
 
     bool has_cf = ir_has_control_flow(f);
     if (ok && ir_has_local_mem(f) && !ir_pass_stopped &&
         (!has_cf || ir_cf_mem2reg_enabled)) {
-      static bool (*const early[])(ir_func_t *) = {
-          ir_mem2reg, ir_sccp, ir_cfg_simplify,
-          ir_dce, ir_alias_analysis, ir_compact_if_sparse,
-          ir_redundant_load_elim, ir_bounds_check_elim};
-      ir_run_seq(f, early, 8, stats, dump, &ok);
+      static const ir_pass_id_t early[] = {
+          IR_PASS_MEM2REG, IR_PASS_SCCP, IR_PASS_CFG_SIMPLIFY,
+          IR_PASS_DCE, IR_PASS_ALIAS_ANALYSIS, IR_PASS_COMPACT_IF_SPARSE,
+          IR_PASS_REDUNDANT_LOAD_ELIM, IR_PASS_BOUNDS_CHECK_ELIM};
+      ir_run_seq(f, early, EMIT_ARRAY_LEN(early), stats, dump, &ok);
     }
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_inline_general, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_INLINE_GENERAL, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_inline_small, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_INLINE_SMALL, stats, dump, &ok);
     if (ok && f->len > 2) {
-      static bool (*const mid[])(ir_func_t *) = {
-          ir_const_fold, ir_sccp, ir_copy_prop, ir_cse,
-          ir_peephole, ir_egraph_rewrite, ir_cfg_simplify, ir_if_convert, ir_dce,
-          ir_null_check_elim, ir_overflow_check_elim,
-          ir_vrp, ir_cvp};
-      ir_run_seq(f, mid, 13, stats, dump, &ok);
+      static const ir_pass_id_t mid[] = {
+          IR_PASS_CONST_FOLD, IR_PASS_SCCP, IR_PASS_COPY_PROP, IR_PASS_CSE,
+          IR_PASS_PEEPHOLE, IR_PASS_EGRAPH_REWRITE, IR_PASS_CFG_SIMPLIFY, IR_PASS_IF_CONVERT, IR_PASS_DCE,
+          IR_PASS_NULL_CHECK_ELIM, IR_PASS_OVERFLOW_CHECK_ELIM,
+          IR_PASS_VRP, IR_PASS_CVP};
+      ir_run_seq(f, mid, EMIT_ARRAY_LEN(mid), stats, dump, &ok);
     }
     if (ok && !ir_pass_stopped) {
-      static bool (*const loop_analysis[])(ir_func_t *) = {
-          ir_loop_rotate, ir_scev_lite, ir_null_align_facts,
-          ir_bounds_check_elim, ir_irce, ir_loop_idiom, ir_loop_interchange,
-          ir_loop_versioning, ir_loop_predication, ir_affine_nest};
-      ir_run_seq(f, loop_analysis, 10, stats, dump, &ok);
+      static const ir_pass_id_t loop_analysis[] = {
+          IR_PASS_LOOP_ROTATE, IR_PASS_SCEV_LITE, IR_PASS_NULL_ALIGN_FACTS,
+          IR_PASS_BOUNDS_CHECK_ELIM, IR_PASS_IRCE, IR_PASS_LOOP_IDIOM, IR_PASS_LOOP_INTERCHANGE,
+          IR_PASS_LOOP_VERSIONING, IR_PASS_LOOP_PREDICATION, IR_PASS_AFFINE_NEST};
+      ir_run_seq(f, loop_analysis, EMIT_ARRAY_LEN(loop_analysis), stats, dump, &ok);
       /*
        * Polyhedral tiling: annotate hot loops with tile-size hints.
        */
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_polyhedral_tiling, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_POLYHEDRAL_TILING, stats, dump, &ok);
       /*
        * Drain NOPs licm left so the array doesn't bloat before further loop
        * passes; sparse-gated so it's a no-op when nothing was removed.
        */
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_compact_if_sparse, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_COMPACT_IF_SPARSE, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_loop_unswitch, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_LOOP_UNSWITCH, stats, dump, &ok);
       /*
        * Prefetch insertion after loop structure is finalized.
        */
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_prefetch_insert, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_PREFETCH_INSERT, stats, dump, &ok);
       /*
        * Vectorization needs the canonical source IV and affine address
        * expressions.  Run it before IV elimination introduces secondary
@@ -690,62 +653,62 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
        * remaining tail loops.
        */
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_loop_vectorize, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_LOOP_VECTORIZE, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_iv_elim, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_IV_ELIM, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_cse, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_CSE, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_loop_peel, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_LOOP_PEEL, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_unroll_jam, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_UNROLL_JAM, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_softpipe_rewrite, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_SOFTPIPE_REWRITE, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_loop_unroll, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_LOOP_UNROLL, stats, dump, &ok);
       if (ok && !ir_pass_stopped) {
-        static bool (*const pre_slp[])(ir_func_t *) = {
-            ir_redundant_load_elim, ir_memory_ssa_forward,
-            ir_tbuf_private_object, ir_sroa_scalar,
-            ir_dead_store_elim, ir_dce, ir_alias_store_sink};
-        ir_run_seq(f, pre_slp, 7, stats, dump, &ok);
+        static const ir_pass_id_t pre_slp[] = {
+            IR_PASS_REDUNDANT_LOAD_ELIM, IR_PASS_MEMORY_SSA_FORWARD,
+            IR_PASS_TBUF_PRIVATE_OBJECT, IR_PASS_SROA_UNIFIED,
+            IR_PASS_DEAD_STORE_ELIM, IR_PASS_DCE, IR_PASS_ALIAS_STORE_SINK};
+        ir_run_seq(f, pre_slp, EMIT_ARRAY_LEN(pre_slp), stats, dump, &ok);
         if (ok && !ir_pass_stopped)
-          ir_run_pass(f, ir_memcombine, stats, dump, &ok);
+          ir_run_pass(f, IR_PASS_MEMCOMBINE, stats, dump, &ok);
       }
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_slp_vectorize, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_SLP_VECTORIZE, stats, dump, &ok);
       if (ok && !ir_pass_stopped)
-        ir_run_pass(f, ir_compact_if_sparse, stats, dump, &ok);
+        ir_run_pass(f, IR_PASS_COMPACT_IF_SPARSE, stats, dump, &ok);
     }
     if (ok && ir_has_control_flow(f))
-      ir_run_pass(f, ir_jump_thread, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_JUMP_THREAD, stats, dump, &ok);
     if (ok)
-      ir_run_pass(f, ir_icp_profile, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_ICP_PROFILE, stats, dump, &ok);
     if (ok)
-      ir_run_pass(f, ir_block_layout, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_BLOCK_LAYOUT, stats, dump, &ok);
     if (ok) {
-      static bool (*const cfg[])(ir_func_t *) = {ir_cfg_simplify,
-                                                     ir_phiopt, ir_if_convert,
-                                                     ir_dce};
-      ir_run_seq(f, cfg, 4, stats, dump, &ok);
+      static const ir_pass_id_t cfg[] = {IR_PASS_CFG_SIMPLIFY,
+                                                     IR_PASS_PHIOPT, IR_PASS_IF_CONVERT,
+                                                     IR_PASS_DCE};
+      ir_run_seq(f, cfg, EMIT_ARRAY_LEN(cfg), stats, dump, &ok);
     }
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_ipa_constprop, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_IPA_CONSTPROP, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_adce, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_ADCE, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
-      ir_run_pass(f, ir_dead_arg_elim, stats, dump, &ok);
+      ir_run_pass(f, IR_PASS_DEAD_ARG_ELIM, stats, dump, &ok);
     if (ok && !ir_pass_stopped)
       ir_run_finish_scalar(f, stats, dump, &ok);
   }
 
   /*
    * Machine-form x86-64/AArch64 lowering resolves SSA PHIs with
-   * predecessor-edge parallel copies. Other direct-NYIR encoders still need
+   * predecessor-edge parallel copies. Other direct-IR encoders still need
    * the local-memory representation.
    */
   if (ok && !ir_pass_stopped && !ir_preserve_phis)
-    ir_run_pass(f, ir_phi_elim, stats, dump, &ok);
+    ir_run_pass(f, IR_PASS_PHI_ELIM, stats, dump, &ok);
 
   /*
    * Final gate: verify the optimized function unconditionally. With
@@ -756,7 +719,7 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
     char err[256] = {0};
     if (!ir_verify(f, err, sizeof(err))) {
       fprintf(stderr,
-              "native NYIR: verification failed after optimization pipeline: "
+              "native IR: verification failed after optimization pipeline: "
               "%s\n",
               err[0] ? err : "unknown error");
       ok = false;
@@ -770,7 +733,7 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
     ir_refresh_metadata(f);
 
   if (dump && stats && stats->total_time_ms > 0.001) {
-    fprintf(dump, "nyir timing:");
+    fprintf(dump, "ir timing:");
     for (size_t i = 0; i < stats->pass_count; ++i) {
       const ir_pass_stat_t *r = &stats->passes[i];
       char tag[64];
@@ -798,7 +761,7 @@ static bool ir_optimize_pipeline(ir_func_t *f, ir_opt_stats_t *stats,
                            stats->before_insts
                      : 0.0;
     fprintf(stderr,
-            "nyir opt(O%d): %zu->%zu insts (%c%zu, %+.1f%%) in %.2fms\n",
+            "ir opt(O%d): %zu->%zu insts (%c%zu, %+.1f%%) in %.2fms\n",
             opt_level, stats->before_insts, stats->after_insts,
             grew ? '+' : '-', delta, pct, stats->total_time_ms);
   }

@@ -1,0 +1,12 @@
+:TEST-ID tests.reader.matrix.grouped-literal
+:TEST-CONTEXT monadc.context.reader.matrix-literal-grouping
+:TEST-PURPOSE Bracket layout preserves matrix rows and heterogeneous literal nodes.
+:TEST-EXPECT parse-json
+:TEST-TIER regression
+:TEST-MENU-PATH reader/language
+:TEST-CLI-TARGET reader language
+:TEST-EXPECT-JSON-TABLE src/testing/data/reader-atoms.golden.jsonl
+:TEST-EXPECT-JSON-KEY matrix_grouped_literal
+
+[1 "text"
+0xA 0b10]

@@ -1,8 +1,9 @@
+/// opt_const_fold.c — IR optimization pass: const fold
+//// Implementation
 /*
  * Constant folding: evaluates compile-time-known arithmetic and
  * bitwise expressions in IR to replace ops with constant results.
  *
- * Ported from Nytrix ir/opt/const_fold.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -20,10 +21,10 @@ typedef struct {
   const int64_t *value;
   const bool *fknown;
   const double *fvalue;
-} nir_constfold_parallel_ctx_t;
+} ir_constfold_parallel_ctx_t;
 
-static bool nir_constfold_parallel_task(size_t i, void *opaque) {
-  nir_constfold_parallel_ctx_t *ctx = (nir_constfold_parallel_ctx_t *)opaque;
+static bool ir_constfold_parallel_task(size_t i, void *opaque) {
+  ir_constfold_parallel_ctx_t *ctx = (ir_constfold_parallel_ctx_t *)opaque;
   ir_inst_t *in = &ctx->f->data[i];
   if (in->dst < 0)
     return true;
@@ -77,7 +78,7 @@ static bool nir_constfold_parallel_task(size_t i, void *opaque) {
   return true;
 }
 
-static bool nir_constfold_parallel_pure(ir_func_t *f) {
+static bool ir_constfold_parallel_pure(ir_func_t *f) {
   if (!f || f->next_value <= 0)
     return true;
   size_t n = (size_t)f->next_value;
@@ -92,7 +93,7 @@ static bool nir_constfold_parallel_pure(ir_func_t *f) {
     if (n > 256) { free(known); free(value); free(fknown); free(fvalue); }
     return false;
   }
-  if (!nir_collect_consts(f, known, value)) {
+  if (!ir_collect_consts(f, known, value)) {
     if (n > 256) { free(known); free(value); free(fknown); free(fvalue); }
     return false;
   }
@@ -111,8 +112,8 @@ static bool nir_constfold_parallel_pure(ir_func_t *f) {
       fvalue[in->dst] = (double)v;
     }
   }
-  nir_constfold_parallel_ctx_t ctx = {f, known, value, fknown, fvalue};
-  bool ok = emit_parallel_for(f->len, f->len, nir_constfold_parallel_task, &ctx);
+  ir_constfold_parallel_ctx_t ctx = {f, known, value, fknown, fvalue};
+  bool ok = emit_parallel_for(f->len, f->len, ir_constfold_parallel_task, &ctx);
   if (n > 256) { free(known); free(value); free(fknown); free(fvalue); }
   return ok;
 }
@@ -120,7 +121,7 @@ static bool nir_constfold_parallel_pure(ir_func_t *f) {
 bool ir_const_fold(ir_func_t *f) {
   if (!f || f->next_value <= 0)
     return true;
-  if (!nir_constfold_parallel_pure(f))
+  if (!ir_constfold_parallel_pure(f))
     return false;
   size_t nv = (size_t)f->next_value;
   bool stk_known[256] = {0}, stk_fknown[256] = {0};

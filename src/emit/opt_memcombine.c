@@ -1,3 +1,5 @@
+/// opt_memcombine.c — IR optimization pass: memcombine
+//// Implementation
 /*
  * Memory combination seam.
  *
@@ -8,7 +10,6 @@
  * function to SLP; SLP still proves contiguity, lane ownership, trapping
  * order, and intervening effects before committing a candidate.
  *
- * Ported from Nytrix ir/opt/memcombine.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

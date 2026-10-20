@@ -76,15 +76,15 @@ layout VulkanProgram
   [fragment-word-count :: Int]
 
 
-define vulkan-physical-devices :: [8 VkPhysicalDevice]
-define vulkan-queue-properties :: [32 VkQueueFamilyProperties]
-define vulkan-swap-images      :: [8 VkImage]
-define vulkan-swap-views       :: [8 VkImageView]
-define vulkan-framebuffers     :: [8 VkFramebuffer]
-define vulkan-command-buffers  :: [8 VkCommandBuffer]
-define vulkan-render-finished  :: [8 VkSemaphore]
-define vulkan-pipeline-stages  :: [2 VkPipelineShaderStageCreateInfo]
-define vulkan-surface-formats  :: [64 VkSurfaceFormatKHR]
+define vulkan-physical-devices ::  8[VkPhysicalDevice]
+define vulkan-queue-properties :: 32[VkQueueFamilyProperties]
+define vulkan-swap-images      ::  8[VkImage]
+define vulkan-swap-views       ::  8[VkImageView]
+define vulkan-framebuffers     ::  8[VkFramebuffer]
+define vulkan-command-buffers  ::  8[VkCommandBuffer]
+define vulkan-render-finished  ::  8[VkSemaphore]
+define vulkan-pipeline-stages  ::  2[VkPipelineShaderStageCreateInfo]
+define vulkan-surface-formats  :: 64[VkSurfaceFormatKHR]
 
 define vulkan-clear-color      :: [4 F32]
   [0.018 0.006 0.009 1.0]
@@ -249,7 +249,6 @@ define fail-triangle-fragment :: VkDevice -> VulkanShader -> VulkanShader -io-> 
 
 define build-ready-triangle-pipeline :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanShader -> VulkanShader -io-> I32
   device render-pass extent vertex-result fragment-result ->
-    def vertex-module (shader-module-or nil vertex-result)
     def fragment-module (shader-module-or nil fragment-result)
     def status (build-triangle-pipeline device render-pass extent vertex-module fragment-module)
     destroy-shader-module device fragment-module
@@ -417,18 +416,31 @@ define init-vulkan-device -> Int
   if status != VK_SUCCESS then (Int status) else if device-count = 0 then -1 else init-first-vulkan-device device-count
 
 
+| The array has precisely eight slots. Every public route into the raw
+| Vulkan enumeration must independently enforce that bound *before* FFI.
+| A VK_INCOMPLETE response is not a complete device list; return its status
+| instead of selecting from a partial or unstable enumeration.
+define immediate-device-count-safe? :: U32 -> Bool
+  count -> if count = (U32 0) then False else count <= (U32 8)
+
+
 define init-first-vulkan-device :: U32 -io-> Int
-  count ->
-    if count > (U32 8) then (Int -1) else enumerate-immediate-devices count
+  count -> enumerate-immediate-devices count
 
 
 define enumerate-immediate-devices :: U32 -io-> Int
+  count | count = (U32 0) -> -1
+  count | count > (U32 8) -> -1
   count ->
     def status (vkEnumeratePhysicalDevices graphics-instance &count &vulkan-physical-devices)
-    if status != VK_SUCCESS then (Int status) else select-immediate-device count (U32 0)
+    if status != VK_SUCCESS then (Int status)
+    else if immediate-device-count-safe? count then select-immediate-device count (U32 0)
+    else -1
 
 
 define select-immediate-device :: U32 -> U32 -io-> Int
+  count _ | count = (U32 0) -> -1
+  count _ | count > (U32 8) -> -1
   count index | index >= count -> -1
   count index ->
     set! graphics-physical-device (vulkan-physical-devices index)
@@ -438,6 +450,8 @@ define select-immediate-device :: U32 -> U32 -io-> Int
 
 
 define select-immediate-queue :: U32 -> U32 -> U32 -io-> Int
+  _ _ queue-count | = (U32 0)  -> -1
+  _ _ queue-count | > (U32 32) -> -1
   device-count device-index queue-count ->
     vkGetPhysicalDeviceQueueFamilyProperties graphics-physical-device &queue-count &vulkan-queue-properties
     def queue-index (find-present-queue queue-count (U32 0))
@@ -479,7 +493,7 @@ define clamp-surface-extent :: U32 -> U32 -> U32 -> U32
 
 
 define finish-surface-capabilities :: I32 -> VkSurfaceCapabilitiesKHR -io-> Int
-  status _ | (!= status VK_SUCCESS) -> Int status
+  status _ | != VK_SUCCESS -> Int status
   _ capabilities -> configure-surface-extent capabilities
 
 
@@ -526,18 +540,26 @@ define query-immediate-surface-format :: VkSurfaceCapabilitiesKHR -io-> Int
 
 
 define choose-immediate-surface-format :: VkSurfaceCapabilitiesKHR -> U32 -io-> Int
+  _ count | count = (U32 0) -> -1
+  _ count | count > (U32 64) -> -1
   capabilities count ->
     def populate-status (vkGetPhysicalDeviceSurfaceFormatsKHR graphics-physical-device graphics-surface &count &vulkan-surface-formats)
-    if populate-status != VK_SUCCESS then (Int populate-status) else use-immediate-surface-formats capabilities count
+    if populate-status != VK_SUCCESS then (Int populate-status)
+    else if (count = (U32 0)) or (count > (U32 64)) then -1
+    else use-immediate-surface-formats capabilities count
 
 
 define use-immediate-surface-formats :: VkSurfaceCapabilitiesKHR -> U32 -io-> Int
+  _ count | count = (U32 0) -> -1
+  _ count | count > (U32 64) -> -1
   capabilities count ->
     set! graphics-surface-format (vulkan-surface-formats 0)
     create-immediate-swapchain capabilities (U32 0) count
 
 
 define create-immediate-swapchain :: VkSurfaceCapabilitiesKHR -> U32 -> U32 -io-> Int
+  _ _ count | count = (U32 0) -> -1
+  _ _ count | count > (U32 64) -> -1
   capabilities index count ->
     if index < count then prefer-immediate-surface-format capabilities index count else finish-immediate-swapchain capabilities
 
@@ -585,8 +607,15 @@ define finish-init-immediate-images :: I32 -io-> Int
 
 
 define create-immediate-image-views -> Int
+  if (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) then -1
+  else populate-immediate-image-views
+
+
+define populate-immediate-image-views -> Int
   def populate-status (vkGetSwapchainImagesKHR graphics-device graphics-swapchain &graphics-image-count &vulkan-swap-images)
-  if populate-status != VK_SUCCESS then (Int populate-status) else create-immediate-image-view-at (U32 0)
+  if populate-status != VK_SUCCESS then (Int populate-status)
+  else if (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) then -1
+  else create-immediate-image-view-at (U32 0)
 
 
 define create-immediate-image-view-at :: U32 -io-> Int
@@ -957,7 +986,7 @@ define terminate-glfw-if-ready :: Bool -io-> Int
     glfwTerminate
     0
 
-
+| TODO Delete me
 define reset-vulkan-lifecycle-state -> Int
   set! graphics-window-state.handle nil
   set! graphics-glfw-ready False
@@ -977,3 +1006,37 @@ define reset-vulkan-lifecycle-state -> Int
   set! graphics-image-index (U32 0)
   set! graphics-ready False
   0
+
+| TODO Make `a` align those =<-=
+| and rewrite me as:
+define reset-vulkan-lifecycle-state :: IO ()
+  graphics-window-state.handle <- nil
+  graphics-glfw-ready          <- False
+  graphics-instance-ready      <- False
+  graphics-surface-ready       <- False
+  graphics-device-ready        <- False
+  graphics-swapchain-ready     <- False
+  graphics-render-pass-ready   <- False
+  graphics-command-pool-ready  <- False
+  graphics-image-available-ready <- False
+  graphics-in-flight-ready       <- False
+  graphics-pipeline-ready        <- False
+  graphics-image-view-count      <- (U32 0)
+  graphics-framebuffer-count     <- (U32 0)
+  graphics-render-finished-count <- (U32 0)
+  graphics-image-count           <- (U32 0)
+  graphics-image-index           <- (U32 0)
+  graphics-ready                 <- False
+  
+
+
+| These tests exercise guards without requiring a GPU/GLFW environment.
+| The Monad compiler's Vulkan link and runtime tests remain separate.
+tests
+  :device-enumeration-capacity:
+  assert-eq (immediate-device-count-safe? (U32 0)) False "Cannot enumerate zero Vulkan devices"
+  assert-eq (immediate-device-count-safe? (U32 1)) True "Single Vulkan device fits"
+  assert-eq (immediate-device-count-safe? (U32 8)) True "Eight Vulkan devices fit"
+  assert-eq (immediate-device-count-safe? (U32 9)) False "Nine Vulkan devices exceed the fixed array"
+  assert-eq (immediate-device-count-safe? (U32 4294967295)) False "Untrusted Vulkan count cannot overflow the array"
+  :device-enumeration-capacity:

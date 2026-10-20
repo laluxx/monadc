@@ -21,6 +21,19 @@ define text-color  :: (Color 184 193 207 255)
 
 ;;; Mutable game state
 
+layout Pos
+  [x :: [Int]]
+  [y :: [Int]]
+
+layout Snake
+  Pos       :: (Pos [704 Int] [704 Int])
+  length    :: 4
+  direction :: (Pos 1 0)
+  food      :: (Pos 20 11)
+  score     :: 0
+  alive     :: True
+  tick      :: 0
+
 define snake-x :: [704 Int]
 define snake-y :: [704 Int]
 define snake-length :: (Int 4)
@@ -73,7 +86,7 @@ define place-food :: Int -io-> ()
       (GetRandomValue 1 (board-height - 2)) attempts
 
 
-define reset-game :: IO ()
+define reset-game :: ?
   snake-length <- 4
   direction-x  <- 1
   direction-y  <- 0
@@ -127,10 +140,10 @@ define turn-right :: IO ()
 
 type Key
   where   :arrows   :wasd  :vim
-  up    <: KEY_UP,   KEY_W, KEY_K
-  down  <: KEY_DOWN, KEY_S, KEY_J
-  left  <: KEY_LEFT, KEY_A, KEY_H
-  right <: KEY_RIGHT,KEY_D, KEY_L
+   up    <: KEY_UP,   KEY_W, KEY_K
+   down  <: KEY_DOWN, KEY_S, KEY_J
+   left  <: KEY_LEFT, KEY_A, KEY_H
+   right <: KEY_RIGHT,KEY_D, KEY_L
 
 | p = Key.up <: Key = True : True
 

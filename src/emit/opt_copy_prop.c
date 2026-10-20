@@ -1,3 +1,5 @@
+/// opt_copy_prop.c — IR optimization pass: copy prop
+//// Implementation
 /*
  * Copy propagation: replaces uses of register-copy results with the
  * original source value when the copy chain is provably transparent.
@@ -10,7 +12,6 @@
  * checks always succeed and the pass collapses the `mov` noise that
  * mem2reg and PHI simplification leave between PHIs and their uses.
  *
- * Ported from Nytrix ir/opt/copy_prop.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -22,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int nir_alias_find(const int *alias, int v) {
+static int ir_alias_find(const int *alias, int v) {
   if (!alias || v < 0)
     return v;
   int cur = v;
@@ -73,12 +74,12 @@ static bool copy_prop_cfg(ir_func_t *f) {
       /*
        * No definition here: nothing to alias, but operands may still fold.
        */
-      if (in->a >= 0) in->a = nir_alias_find(alias, in->a);
-      if (in->b >= 0) in->b = nir_alias_find(alias, in->b);
-      if (in->c >= 0) in->c = nir_alias_find(alias, in->c);
-      if (in->d >= 0) in->d = nir_alias_find(alias, in->d);
-      if (in->e >= 0) in->e = nir_alias_find(alias, in->e);
-      if (in->f >= 0) in->f = nir_alias_find(alias, in->f);
+      if (in->a >= 0) in->a = ir_alias_find(alias, in->a);
+      if (in->b >= 0) in->b = ir_alias_find(alias, in->b);
+      if (in->c >= 0) in->c = ir_alias_find(alias, in->c);
+      if (in->d >= 0) in->d = ir_alias_find(alias, in->d);
+      if (in->e >= 0) in->e = ir_alias_find(alias, in->e);
+      if (in->f >= 0) in->f = ir_alias_find(alias, in->f);
       continue;
     }
     size_t blk = cfg.inst_block[i];
@@ -86,42 +87,42 @@ static bool copy_prop_cfg(ir_func_t *f) {
      * Fold operands whose aliased source is available here.
      */
     if (in->a >= 0) {
-      int s = nir_alias_find(alias, in->a);
+      int s = ir_alias_find(alias, in->a);
       if (s != in->a &&
           (alias_blk[in->a] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[in->a], blk)))
         in->a = s;
     }
     if (in->b >= 0) {
-      int s = nir_alias_find(alias, in->b);
+      int s = ir_alias_find(alias, in->b);
       if (s != in->b &&
           (alias_blk[in->b] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[in->b], blk)))
         in->b = s;
     }
     if (in->c >= 0) {
-      int s = nir_alias_find(alias, in->c);
+      int s = ir_alias_find(alias, in->c);
       if (s != in->c &&
           (alias_blk[in->c] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[in->c], blk)))
         in->c = s;
     }
     if (in->d >= 0) {
-      int s = nir_alias_find(alias, in->d);
+      int s = ir_alias_find(alias, in->d);
       if (s != in->d &&
           (alias_blk[in->d] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[in->d], blk)))
         in->d = s;
     }
     if (in->e >= 0) {
-      int s = nir_alias_find(alias, in->e);
+      int s = ir_alias_find(alias, in->e);
       if (s != in->e &&
           (alias_blk[in->e] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[in->e], blk)))
         in->e = s;
     }
     if (in->f >= 0) {
-      int s = nir_alias_find(alias, in->f);
+      int s = ir_alias_find(alias, in->f);
       if (s != in->f &&
           (alias_blk[in->f] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[in->f], blk)))
@@ -131,7 +132,7 @@ static bool copy_prop_cfg(ir_func_t *f) {
       int v = in->extra_args[k];
       if (v < 0)
         continue;
-      int s = nir_alias_find(alias, v);
+      int s = ir_alias_find(alias, v);
       if (s != v &&
           (alias_blk[v] == SIZE_MAX ||
            ir_cfg_dominates(&cfg, alias_blk[v], blk)))
@@ -145,7 +146,7 @@ static bool copy_prop_cfg(ir_func_t *f) {
       int v = in->phi_incoming[k].value;
       if (v < 0)
         continue;
-      int s = nir_alias_find(alias, v);
+      int s = ir_alias_find(alias, v);
       if (s == v)
         continue;
       size_t pred_blk = SIZE_MAX;
@@ -165,7 +166,7 @@ static bool copy_prop_cfg(ir_func_t *f) {
     }
 
     if (in->op == IR_COPY && in->a >= 0) {
-      int s = nir_alias_find(alias, in->a);
+      int s = ir_alias_find(alias, in->a);
       bool safe = false;
       size_t src_blk = SIZE_MAX;
       if (defs[s] < 0) {
@@ -196,7 +197,7 @@ bool ir_copy_prop(ir_func_t *f) {
   if (!f || f->next_value <= 0)
     return true;
   /*
-   * The linear alias map below is sound only for straight-line NYIR; for
+   * The linear alias map below is sound only for straight-line IR; for
    * control flow the dominator-checked walk above keeps every rewrite on a
    * path where the copied source is actually available.
    */
@@ -212,28 +213,28 @@ bool ir_copy_prop(ir_func_t *f) {
   for (size_t i = 0; i < f->len; ++i) {
     ir_inst_t *in = &f->data[i];
     if (in->a >= 0)
-      in->a = nir_alias_find(alias, in->a);
+      in->a = ir_alias_find(alias, in->a);
     if (in->b >= 0)
-      in->b = nir_alias_find(alias, in->b);
+      in->b = ir_alias_find(alias, in->b);
     if (in->c >= 0)
-      in->c = nir_alias_find(alias, in->c);
+      in->c = ir_alias_find(alias, in->c);
     if (in->d >= 0)
-      in->d = nir_alias_find(alias, in->d);
+      in->d = ir_alias_find(alias, in->d);
     if (in->e >= 0)
-      in->e = nir_alias_find(alias, in->e);
+      in->e = ir_alias_find(alias, in->e);
     if (in->f >= 0)
-      in->f = nir_alias_find(alias, in->f);
+      in->f = ir_alias_find(alias, in->f);
     for (size_t k = 0; k < in->extra_args_len; ++k) {
       if (in->extra_args[k] >= 0)
-        in->extra_args[k] = nir_alias_find(alias, in->extra_args[k]);
+        in->extra_args[k] = ir_alias_find(alias, in->extra_args[k]);
     }
     for (size_t k = 0; k < in->phi_incoming_len; ++k)
       if (in->phi_incoming[k].value >= 0)
         in->phi_incoming[k].value =
-            nir_alias_find(alias, in->phi_incoming[k].value);
+            ir_alias_find(alias, in->phi_incoming[k].value);
     if (in->dst >= 0) {
       if (in->op == IR_COPY && in->a >= 0)
-        alias[in->dst] = nir_alias_find(alias, in->a);
+        alias[in->dst] = ir_alias_find(alias, in->a);
       else
         alias[in->dst] = in->dst;
     }

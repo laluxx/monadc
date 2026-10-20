@@ -1,6 +1,7 @@
+/// emit_backend.h — target emitter interface
+//// Public contract
 /* Backend emitter vtable: the seam between the machine-form pipeline and
- * per-target emitters. Generalized from Nytrix native/interface.h (MIT,
- * Copyright (c) 2026 x3ric). */
+ * per-target emitters. */
 #ifndef MONADC_EMIT_BACKEND_H
 #define MONADC_EMIT_BACKEND_H
 

@@ -20,6 +20,10 @@ static monad_status_t source_surface_fail(
 monad_status_t monad_prepare_string(
     monad_t *monad, const char *source_name, const char *source,
     monad_source_result_t **output, monad_error_t *error) {
+    if (!output)
+        return source_surface_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
+                                   "source result output is required");
+    *output = NULL;
     if (!source)
         return source_surface_fail(error, MONAD_ERROR_INVALID_ARGUMENT,
                                    "source is required");

@@ -36,7 +36,7 @@ int main(void) {
     monad_status_t status = monad_load_string(
         monad, "memory://host-import.mon",
         "define call_host :: Int -> Int\n"
-        "  value -> (host_increment value)\n",
+        "  value -> host_increment value\n",
         &result, &error);
     if (status != MONAD_OK)
         fprintf(stderr, "source load failed: %s\n", error.message);

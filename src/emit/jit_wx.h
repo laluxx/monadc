@@ -1,5 +1,6 @@
-/* Public W^X executable-image core (see jit_wx.c). Generalized from
- * Nytrix native/jit.c (MIT, Copyright (c) 2026 x3ric). */
+/// jit_wx.h — W^X JIT image construction and symbol resolution
+//// Public contract
+/* Public W^X executable-image core; implementation lives in jit_wx.c. */
 #ifndef MONADC_EMIT_JIT_WX_H
 #define MONADC_EMIT_JIT_WX_H
 

@@ -1,9 +1,10 @@
+/// native.h — target, ABI, tier, and native emission contract
+//// Public contract
 /*
  * Target model for the emit layer: target/ABI enumerations, per-target
  * capability bits, and the native_target_info_t ABI table (argument
  * register sequences, shadow space, red zone, stack alignment).
  *
- * Ported from Nytrix (MIT, Copyright (c) 2026 x3ric); reduced to the
  * frontend-free target model. The backend-facing entry points remain in
  * each emitter translation unit.
  */
@@ -54,7 +55,7 @@ typedef enum {
 } native_profile_kind_t;
 
 /* Frontend-free request describing what the caller wants from the target
- * table. Replaces Nytrix's global options struct. */
+ * table. Replaces a process-global options struct. */
 typedef struct native_target_request_t {
   const char *host_triple;
   native_backend_t native_backend;
@@ -93,10 +94,10 @@ typedef enum {
 } native_target_t;
 
 typedef enum {
-  NATIVE_CAP_NIR_ASM = 1u << 0,
-  NATIVE_CAP_AST_FALLBACK = 1u << 1,
+  NATIVE_CAP_IR_ASM = 1u << 0,
+  /* Bit 1 is intentionally unassigned; it was an obsolete frontend fallback. */
   NATIVE_CAP_ASM_OBJECT = 1u << 2,
-  NATIVE_CAP_NIR_VM = 1u << 3,
+  NATIVE_CAP_IR_VM = 1u << 3,
   NATIVE_CAP_ELF_OBJECT = 1u << 4,
   NATIVE_CAP_COFF_OBJECT = 1u << 5,
   NATIVE_CAP_MACHO_OBJECT = 1u << 6,
@@ -104,10 +105,10 @@ typedef enum {
    * architecture.  Text assembly or an object writer alone must not imply
    * that `--native-only` can execute it live. */
   NATIVE_CAP_LIVE_JIT = 1u << 7,
+  /* The target can lower IR_BOUNDS_CHECK to a native trap instruction. */
+  NATIVE_CAP_MACH_TRAP = 1u << 8,
   /* The target can lower pointer byte loads/stores through machine form. */
-  NATIVE_CAP_MACH_BYTE = 1u << 9,
-  /* The target can lower NYIR_BOUNDS_CHECK to a native trap instruction. */
-  NATIVE_CAP_MACH_TRAP = 1u << 8
+  NATIVE_CAP_MACH_BYTE = 1u << 9
 } native_target_cap_t;
 
 
@@ -140,8 +141,7 @@ typedef struct native_tier_plan_t {
   size_t hot_threshold;
   size_t cold_threshold;
   unsigned cache_score;
-  bool prefer_nir_vm;
-  bool prefer_ast_fallback;
+  bool prefer_ir_vm;
   const char *backend_name;
   const char *requested_tier;
   const char *resolved_tier;

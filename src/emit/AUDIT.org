@@ -1,0 +1,162 @@
+#+TITLE: Monad Emit — Cycle 3 Final Engineering Audit
+#+DATE: 2026-10-07
+#+LANGUAGE: en
+#+OPTIONS: toc:2
+
+* Acceptance criteria
+
+This cycle treats the previous clean Emit package as a baseline and closes the
+remaining architectural gaps rather than adding compatibility shims.  The
+acceptance contract is:
+
+1. no retired compiler identity/runtime vocabulary in the package;
+2. no literal artificial heading labels; semantic =///= / =////= navigation only;
+3. one runtime-helper vocabulary shared by effects, optimizers, and codegen;
+4. one canonical identity per optimization pass;
+5. no generic advanced-optimization catch-all translation unit;
+6. proof-like optimizer metadata cannot cross the untrusted =MDIR= boundary;
+7. independent GCC, Clang, sanitizer, analyzer, semantic, native, and hygiene evidence;
+8. package-level tests must pass again after a fresh extraction.
+
+* Runtime ABI consolidation
+
+Runtime helper names and operational effects previously had multiple partial
+owners.  Cycle 3 replaces those copies with =runtime_abi.def= plus generated
+=runtime_abi.h/.c= machinery.
+
+The manifest is now executable specification:
+
+- each helper has one typed identity;
+- each helper has one canonical symbol;
+- each helper has one conservative operational-effect summary;
+- lookup is deterministic and checked;
+- every helper must include =CALL=;
+- duplicate symbols/identities are rejected;
+- unknown calls produce a conservative external/unknown summary.
+
+Optimizer and encoder code now matches typed helper identities instead of raw
+helper strings.  During consolidation the audit exposed runtime helpers used by
+optimizers/codegen but absent from the previous effect table; they are now part
+of the same manifest, closing that synchronization hole.
+
+* Canonical pass catalog
+
+=opt_pass_catalog.def= is the single pass registry used to generate optimizer
+function declarations and =opt_pipeline.c= descriptors.  =ir_pass_catalog_verify=
+rejects missing descriptors, duplicate names, and duplicate implementation
+functions.
+
+This exposed a misleading historical pattern: multiple differently named SROA
+passes were aliases for the same implementation and were scheduled as though
+they were distinct algorithms.  They were removed.  =opt_sroa.c= now owns one
+canonical =sroa= transform, and the pipeline places that transform deliberately
+where scalar replacement is useful.
+
+Pass ordering uses typed pass IDs and array lengths derived mechanically rather
+than fragile hard-coded sequence counts.
+
+* Responsibility decomposition
+
+The generic advanced optimization translation unit was removed completely.
+Its remaining code is now owned by:
+
+- =opt_facts.c=: scalar/range/induction/bounds facts;
+- =opt_algebraic.c=: local algebraic normalization/rewrite closure;
+- =opt_loop_unroll.c=: counted-loop unrolling;
+- =opt_profile_layout.c=: profile-guided specialization and block layout;
+- =opt_polyhedral_nest.c=: nested-loop/polyhedral transforms;
+- existing =opt_inline.c= and =opt_tbuf.c=: interprocedural and typed-buffer concerns.
+
+Object path filenames were also normalized to =x64_object.c= and
+=i386_object.c= so active implementation files do not advertise migration-era
+status in their names.
+
+* Source identity and navigation
+
+All root source/manifests use semantic headings of the form:
+
+#+BEGIN_SRC c
+/// file.c — responsibility
+//// Section
+#+END_SRC
+
+=tests/audit_tree.py= rejects missing headings, missing final newlines, retired
+identity/capability tokens, and the retired literal heading words themselves.
+
+Migration provenance was removed from individual implementation comments and
+retained centrally in =LICENSE=.  This preserves the MIT attribution while
+keeping current source comments about current Monad architecture.
+
+* Trusted-boundary hardening retained from Cycle 2
+
+=MDIR= remains proof-erasing transport.  Derived ranges and ephemeral
+no-overflow/narrow/effects-known evidence cannot be imported as authority.
+Serialization verifies its input; decoding is bounded; malformed/truncated/
+trailing streams are rejected; baseline effects and canonical metadata are
+reconstructed from locally trusted semantics.
+
+The new runtime manifest strengthens that boundary because imported call
+symbols are interpreted through one audited runtime ABI rather than several
+independent string tables.
+
+* Build and verification matrix
+
+The Makefile now provides isolated configuration build directories, compiler
+dependency files, deterministic archive creation, and explicit gates:
+
+- =make check=: syntax, architecture audit, and all executable contracts;
+- =make check-gcc=: independent GCC warning-clean build/tests;
+- =make check-clang=: independent Clang pedantic warning-clean build/tests;
+- =make sanitize=: ASan+UBSan with fail-fast sanitizer recovery disabled;
+- =make analyze=: Clang analyzer over trust/ownership-critical units;
+- =make analyze-all=: optional full translation-unit analyzer sweep;
+- =make oracle=: VM/native differential corpus;
+- =make coverage=: instrumented coverage build;
+- =make fuzz-mdir=: libFuzzer+ASan+UBSan hostile binary-decoder harness;
+- =make release-check=: the handoff matrix plus a normal release oracle build.
+
+The hostile-input suite already performs deterministic binary serialization,
+complete every-prefix truncation rejection, magic corruption, and trailing-byte
+rejection.  =tests/fuzz_mdir.c= adds an open-ended byte-stream decoder target:
+any accepted stream must produce IR that also passes =ir_verify=.
+
+* Parent-repository cleanup
+
+The extracted Emit package cannot directly rewrite Monad files that were not in
+the uploaded archive.  The handoff therefore contains
+=integration/apply_cycle3.py=.  It applies the known parent cleanup from the
+repository root, removes obsolete one-shot import/extraction tooling, updates
+the project/context residue, converts semantic headings throughout =src=, and
+runs a final repository-level retired-identity scan.  It fails closed if any
+match remains.
+
+* Remaining non-claims
+
+This cycle deliberately does not claim machine-checked correctness for every
+optimization, universal equivalence from bounded differential tests, or native
+backend completeness for every target enum.  Those would be false claims.
+
+The remaining high-value research work is narrower and clearer: broader
+translation validation for memory/vector CFG fragments, randomized IR->MIR
+simulation, relocation/object property testing, emitted-byte differential
+decoding, and eventual retirement of direct-IR object paths after verified
+machine-path parity is demonstrated.
+
+* Final observed release evidence
+
+The final working tree was exercised with the following independent evidence
+before packaging:
+
+- GNU C warning-as-error full build and =make check=: pass;
+- Clang =-Wpedantic -Werror= full build and 64 x 24 O3 differential corpus: pass;
+- Clang ASan+UBSan full backend with 8 x 8 O3 differential corpus: pass;
+- focused Clang static analyzer over binary/runtime-ABI/pipeline/new split
+  transforms/verifier/machine ownership paths: no diagnostics;
+- VM/native differential oracle: 24 generated programs passed;
+- =MDIR= libFuzzer target built with the backend itself instrumented by
+  =fuzzer-no-link,address,undefined=; an initial 2,000-run smoke campaign found
+  no sanitizer failure;
+- parent-repository integration migration self-test: pass.
+
+The sanitizer and fuzzer builds are intentionally not shipped in the archive;
+only their source/build recipes and the clean source tree are handed off.

@@ -71,6 +71,7 @@ static MONAD_THREAD_LOCAL RSBlockReader *g_block_readers;
 static MONAD_THREAD_LOCAL size_t g_block_reader_count;
 static MONAD_THREAD_LOCAL size_t g_block_reader_capacity;
 static MONAD_THREAD_LOCAL int g_block_reader_error;
+static MONAD_THREAD_LOCAL bool g_reader_syntax_error;
 
 typedef struct RSScope {
     char *owner_file;
@@ -154,6 +155,7 @@ static int register_type_syntax(const char *pattern, const char *target,
                 "%s:%d:1: error: invalid type-syntax pattern '%s'\n"
                 "  expected: OPEN_CLOSE TARGET\n",
                 filename ? filename : "<input>", source_line, pattern);
+        g_reader_syntax_error = true;
         return -1;
     }
     char *open = strndup(pattern, (size_t)(hole - pattern));
@@ -177,6 +179,7 @@ static int register_type_syntax(const char *pattern, const char *target,
                 "  previous declaration: %s:%d\n",
                 filename ? filename : "<input>", source_line, pattern,
                 prior->owner_file, prior->source_line);
+        g_reader_syntax_error = true;
         free(open); free(close); free(owner);
         return -1;
     }
@@ -292,6 +295,7 @@ static RSBlockReader *find_block_reader(const char *keyword) {
                     g_scope ? g_scope->owner_file : "<input>", keyword,
                     found->owner_file, candidate->owner_file);
             g_block_reader_error = 1;
+            g_reader_syntax_error = true;
             return NULL;
         }
         found = candidate;
@@ -308,6 +312,7 @@ static int register_block_reader(const char *pattern, const char *target,
                 "%s:%d:1: error: invalid reader-block pattern '%s'\n"
                 "  expected: KEYWORD_ TARGET\n",
                 filename ? filename : "<input>", source_line, pattern);
+        g_reader_syntax_error = true;
         return -1;
     }
     char *keyword = strndup(pattern, pattern_length - 1);
@@ -327,6 +332,7 @@ static int register_block_reader(const char *pattern, const char *target,
                 "  previous declaration: %s:%d\n",
                 filename ? filename : "<input>", source_line, keyword,
                 prior->owner_file, prior->source_line);
+        g_reader_syntax_error = true;
         free(keyword);
         free(owner);
         return -1;
@@ -400,6 +406,7 @@ static RSReader *find_reader(const char *type) {
                     "%s:1:1: error: ambiguous reader-syntax %s imported from %s and %s\n",
                     g_scope ? g_scope->owner_file : "<input>", type,
                     found->owner_file, candidate->owner_file);
+            g_reader_syntax_error = true;
             return NULL;
         }
         found = candidate;
@@ -757,6 +764,7 @@ static int parse_declaration_line(RSReader *reader, const char *start,
                 "            _OP_ TARGET BINDING-POWER (left|right)\n"
                 "            BINDER_DELIMITER_ TARGET BINDING-POWER\n",
                 filename ? filename : "<input>", line_number, original);
+        g_reader_syntax_error = true;
         free(surface); free(delimiter); free(original); free(line);
         return -1;
     }
@@ -792,6 +800,7 @@ static int parse_declaration_line(RSReader *reader, const char *start,
                 candidate.source_file, candidate.source_line,
                 rule_kind_name(candidate.kind), candidate.token, reader->type,
                 prior->source_file, prior->source_line);
+        g_reader_syntax_error = true;
         free(candidate.token); free(candidate.target); free(candidate.delimiter); free(candidate.source_file);
         return -1;
     }
@@ -1024,6 +1033,7 @@ static char *expand_block_readers(const char *source, const char *filename) {
                     "%s:%d:1: error: reader-block '%s' requires an indented body\n",
                     filename ? filename : "<input>", line_number,
                     reader->keyword);
+            g_reader_syntax_error = true;
             free(output.data);
             return NULL;
         }
@@ -1106,6 +1116,7 @@ static char *normalize_source_newlines(const char *source) {
 }
 
 char *reader_syntax_expand(const char *source, const char *filename) {
+    g_reader_syntax_error = false;
     if (!g_cleanup_registered) {
         atexit(reader_syntax_clear);
         g_cleanup_registered = 1;
@@ -1189,6 +1200,7 @@ char *reader_syntax_expand(const char *source, const char *filename) {
                             filename ? filename : "<input>", line_number + 1,
                             body_indent + 1, type,
                             parser.error[0] ? parser.error : "unexpected trailing input");
+                    g_reader_syntax_error = true;
                     free(expanded);
                     free(out);
                     return NULL;
@@ -1224,6 +1236,8 @@ next_line:
     }
     return out;
 }
+
+bool reader_syntax_had_error(void) { return g_reader_syntax_error; }
 
 void reader_syntax_clear(void) {
     for (size_t i = 0; i < g_reader_count; i++) {
@@ -1274,6 +1288,7 @@ void reader_syntax_clear(void) {
     g_block_reader_count = 0;
     g_block_reader_capacity = 0;
     g_block_reader_error = 0;
+    g_reader_syntax_error = false;
     while (g_scope) reader_syntax_scope_pop();
 }
 

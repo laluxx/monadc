@@ -313,24 +313,24 @@ define scan-header-line :: HttpLimits -> String -> Int -> Int -> Int -> Queue Ht
 
 
 define scan-headers :: HttpLimits -> String -> Int -> Int -> Queue HttpHeader -> Int -> HeaderDecode
-  limits text offset size headers count
-    | crlf-at? text offset size ->
-        if (= (offset + 2) size) then finish-headers limits text headers count offset
-        else HeaderFailed 400 offset
-    | (>= count limits.header-count) -> HeaderFailed 431 offset
-    | (find-crlf text offset size) < 0 -> HeaderFailed 400 offset
-    | ((find-crlf text offset size) - offset) > limits.request-line-bytes ->
-        HeaderFailed 431 offset
-    | (http-byte text offset) = 0x20 -> HeaderFailed 400 offset
-    | (http-byte text offset) = 0x09 -> HeaderFailed 400 offset
-    | (find-byte text offset (find-crlf text offset size) 0x3a) < 0 ->
-        HeaderFailed 400 offset
-    | not (token-range? text offset (find-byte text offset (find-crlf text offset size) 0x3a)) ->
-        HeaderFailed 400 offset
-    | not (field-value? text ((find-byte text offset (find-crlf text offset size) 0x3a) + 1) (find-crlf text offset size)) ->
-        HeaderFailed 400 offset
-    | otherwise ->
-        scan-header-line limits text offset (find-crlf text offset size) size headers count
+  limits text offset size headers count ->
+    if crlf-at? text offset size then
+      if (= (offset + 2) size) then finish-headers limits text headers count offset
+      else HeaderFailed 400 offset
+    else if (>= count limits.header-count) then HeaderFailed 431 offset
+    else if (find-crlf text offset size) < 0 then HeaderFailed 400 offset
+    else if ((find-crlf text offset size) - offset) > limits.request-line-bytes then
+      HeaderFailed 431 offset
+    else if (http-byte text offset) = 0x20 then HeaderFailed 400 offset
+    else if (http-byte text offset) = 0x09 then HeaderFailed 400 offset
+    else if (find-byte text offset (find-crlf text offset size) 0x3a) < 0 then
+      HeaderFailed 400 offset
+    else if not (token-range? text offset (find-byte text offset (find-crlf text offset size) 0x3a)) then
+      HeaderFailed 400 offset
+    else if not (field-value? text ((find-byte text offset (find-crlf text offset size) 0x3a) + 1) (find-crlf text offset size)) then
+      HeaderFailed 400 offset
+    else
+      scan-header-line limits text offset (find-crlf text offset size) size headers count
 
 
 ;;; Request-line grammar

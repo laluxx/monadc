@@ -1,3 +1,5 @@
+/// opt_util.h — IR optimization pass: util
+//// Public contract
 #ifndef MONADC_EMIT_OPT_UTIL_H
 #define MONADC_EMIT_OPT_UTIL_H
 
@@ -11,39 +13,38 @@ bool ir_float_fold_binary(ir_op_t op, int64_t a_imm, int64_t b_imm,
                               unsigned char *out_kind);
 
 /* Constant collection used by peephole and cfg_simplify. */
-bool nir_collect_consts(const ir_func_t *f, bool *known, int64_t *value);
+bool ir_collect_consts(const ir_func_t *f, bool *known, int64_t *value);
 
 /* Instruction shape constructors used by peephole and strength_reduce. */
-void nir_make_copy(ir_inst_t *in, int src);
-void nir_make_const(ir_inst_t *in, int64_t value);
-void nir_make_f64_const(ir_inst_t *in, int64_t bitcast);
-void nir_make_f32_const(ir_inst_t *in, int64_t bitcast);
+void ir_make_copy(ir_inst_t *in, int src);
+void ir_make_const(ir_inst_t *in, int64_t value);
+void ir_make_f64_const(ir_inst_t *in, int64_t bitcast);
+void ir_make_f32_const(ir_inst_t *in, int64_t bitcast);
 
 /* Compare/range helpers used by peephole. */
-bool nir_cmp_same_value(ir_cmp_t cmp, int64_t *out);
-bool nir_cmp_range_fold(ir_cmp_t cmp, const ir_range_t *a,
+bool ir_cmp_same_value(ir_cmp_t cmp, int64_t *out);
+bool ir_cmp_range_fold(ir_cmp_t cmp, const ir_range_t *a,
                         const ir_range_t *b, int64_t *out);
-bool nir_range_excludes_zero(const ir_range_t *r);
-bool nir_range_excludes_int64_min(const ir_range_t *r);
+bool ir_range_excludes_zero(const ir_range_t *r);
+bool ir_range_excludes_int64_min(const ir_range_t *r);
 
 /* Value range recovery used by peephole and strength_reduce. */
-bool nir_recover_load_local_range(const ir_func_t *f,
+bool ir_recover_load_local_range(const ir_func_t *f,
                                   const ir_value_fact_t *facts, int value,
                                   size_t at, ir_range_t *out);
-bool nir_value_range_at(const ir_func_t *f,
+bool ir_value_range_at(const ir_func_t *f,
                         const ir_value_fact_t *facts, int value, size_t at,
                         ir_range_t *out);
-bool nir_operands_same_value(const ir_func_t *f, int a, int b, size_t at);
+bool ir_operands_same_value(const ir_func_t *f, int a, int b, size_t at);
 
 /* Rewriting helpers used by peephole and strength_reduce. */
-int nir_find_block_const0(const ir_func_t *f, size_t at);
-bool nir_rewrite_neg(ir_func_t *f, size_t *i, int src);
-bool nir_rewrite_shl(ir_func_t *f, size_t *i, int src, int shift);
-bool nir_ensure_inst_space(ir_func_t *f, size_t extra);
-size_t nir_next_non_nop(const ir_func_t *f, size_t start);
+int ir_find_block_const0(const ir_func_t *f, size_t at);
+bool ir_rewrite_neg(ir_func_t *f, size_t *i, int src);
+bool ir_rewrite_shl(ir_func_t *f, size_t *i, int src, int shift);
+size_t ir_next_non_nop(const ir_func_t *f, size_t start);
 
 /* Value remapping used by compact. */
-bool nir_remap_value(const int *map, int map_len, int value, int *out);
+bool ir_remap_value(const int *map, int map_len, int value, int *out);
 
 typedef struct {
   bool address_taken;

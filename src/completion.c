@@ -4,14 +4,17 @@
 
 #include <stdio.h>
 
-void print_usage(const char *prog)
-{
-    printf("Usage: %s <command> [options]\n", prog ? prog : "monad");
+void print_usage(const char *prog) {
+  printf("Usage: %s <command> [options]\n", prog ? prog : "monad");
+  printf("\nCommands: new, build, run, clean, install, test, batch, check, "
+         "header, lint, format, eval, repl, connect, jit, debug, lsp, spirv, "
+         "emit-x86-64, help\n");
+  printf("Compiler output: --emit-ir, --emit-bc, --emit-asm, --emit-obj, "
+         "--emit-json, --emit-typst, --emit-bytecode\n");
 }
 
-void print_subcommand_menu(const char *subcmd)
-{
-    printf("Monad %s\n", subcmd ? subcmd : "commands");
+void print_subcommand_menu(const char *subcmd) {
+  printf("Monad %s\n", subcmd ? subcmd : "commands");
 }
 
 #else
@@ -28,18 +31,18 @@ void print_subcommand_menu(const char *subcmd)
 #include <time.h>
 #include <unistd.h>
 
-#define RESET   "\x1b[0m"
-#define BOLD    "\x1b[1m"
-#define DIM     "\x1b[2m"
-#define REV     "\x1b[7m"
-#define CYAN    "\x1b[36m"
-#define YELLOW  "\x1b[33m"
+#define RESET "\x1b[0m"
+#define BOLD "\x1b[1m"
+#define DIM "\x1b[2m"
+#define REV "\x1b[7m"
+#define CYAN "\x1b[36m"
+#define YELLOW "\x1b[33m"
 #define MAGENTA "\x1b[35m"
-#define GREEN   "\x1b[32m"
-#define RED     "\x1b[31m"
-#define WHITE   "\x1b[97m"
-#define BG      "\x1b[48;5;236m"
-#define BG_HI   "\x1b[48;5;238m"
+#define GREEN "\x1b[32m"
+#define RED "\x1b[31m"
+#define WHITE "\x1b[97m"
+#define BG "\x1b[48;5;236m"
+#define BG_HI "\x1b[48;5;238m"
 
 #define ARRAY_LEN(a) ((int)(sizeof(a) / sizeof((a)[0])))
 #define QUERY_CAP 256
@@ -48,66 +51,106 @@ void print_subcommand_menu(const char *subcmd)
 #define CURSOR_DELAY_MS 500
 #define CURSOR_BLINK_MS 500
 
-typedef enum {
-    ENTRY_COMMAND,
-    ENTRY_FLAG
-} EntryKind;
+typedef enum { ENTRY_COMMAND, ENTRY_FLAG } EntryKind;
 
 typedef struct {
-    EntryKind kind;
-    const char *section;
-    char section_key;
-    const char *keys;
-    const char *name;
-    const char *args;
-    const char *usage;
-    const char *desc;
-    const char *detail;
+  EntryKind kind;
+  const char *section;
+  char section_key;
+  const char *keys;
+  const char *name;
+  const char *args;
+  const char *usage;
+  const char *desc;
+  const char *detail;
 } Entry;
 
 typedef struct {
-    char key;
-    const char *name;
-    const char *title;
+  char key;
+  const char *name;
+  const char *title;
 } Section;
 
 static const Entry ENTRIES[] = {
     {ENTRY_COMMAND, "commands", 'c', "n", "new", "<name>", "monad new <name>",
-     "Create a fresh package", "Scaffolds package.yaml, src/Main.mon, README.md, and .gitignore."},
+     "Create a fresh package",
+     "Scaffolds package.yaml, src/Main.mon, README.md, and .gitignore."},
     {ENTRY_COMMAND, "commands", 'c', "b", "build", "", "monad build",
-     "Build the current package", "Reads package.yaml and writes the executable under build/."},
+     "Build the current package",
+     "Reads package.yaml and writes the executable under build/."},
     {ENTRY_COMMAND, "commands", 'c', "r", "run", "", "monad run",
-     "Build and run the package", "Runs the binary immediately after a successful build."},
+     "Build and run the package",
+     "Runs the binary immediately after a successful build."},
     {ENTRY_COMMAND, "commands", 'c', "x", "clean", "", "monad clean",
-     "Remove build artifacts", "In packages, deletes build/ and generated source artifacts. In a standalone source directory, removes interfaces, objects, IR, assembly, bitcode, and executables whose names match local .mon files."},
+     "Remove build artifacts",
+     "In packages, deletes build/ and generated source artifacts. In a "
+     "standalone source directory, removes interfaces, objects, IR, assembly, "
+     "bitcode, and executables whose names match local .mon files."},
     {ENTRY_COMMAND, "commands", 'c', "i", "install", "", "monad install",
-     "Install into ~/.local/bin", "Builds if needed, then installs the executable."},
-    {ENTRY_COMMAND, "commands", 'c', "t", "test", "[suite|file.mon]", "monad test [list|runner|core|laws|windows|how-to|file.mon]",
-     "Run tests", "Without a file or with list, prints the self-documenting test suite menu. With a suite, runs it. With a file, builds and runs that test binary."},
-    {ENTRY_COMMAND, "commands", 'c', "B", "batch", "[options]", "monad batch [options] < jobs.tsv",
-     "Compile stdin jobs in one process", "Reads one <input.mon> TAB <output-path> job per line and compiles them linearly. This is useful for profiling compiler throughput and avoids per-job process startup."},
-    {ENTRY_COMMAND, "commands", 'c', "k", "check", "[file.mon]", "monad check file.mon",
-     "Type-check only", "Useful for editors because the exit status is the diagnostic result."},
-    {ENTRY_COMMAND, "commands", 'c', "H", "header", "<file.mon|directory>", "monad header <file.mon|directory>",
-     "Generate optional .mh interfaces", "Writes human-readable exported type declarations beside one Monad source, or recursively for every .mon file in a directory."},
-    {ENTRY_COMMAND, "commands", 'c', "L", "lint", "[--json|--fix] <path>", "monad lint core",
-     "Lint Monad source", "Checks one file or recursively checks every .mon file in a directory."},
-    {ENTRY_COMMAND, "commands", 'c', "F", "format", "[--control-flow=<glyph|ascii>] [--docstrings=<inline|glyph>] [--write|--check] <path>", "monad format --control-flow=glyph --docstrings=inline core",
-     "Format Monad source", "Deterministically switches control-flow and docstring notation between their canonical styles."},
-    {ENTRY_COMMAND, "commands", 'c', "e", "eval", "<code>", "monad eval \"3 + 3\"",
-     "Evaluate one expression", "Runs the REPL evaluator once and exits."},
-    {ENTRY_COMMAND, "commands", 'c', "R", "repl", "[--attach PID]", "monad repl [--attach PID]",
-     "Start or attach to a REPL", "Without arguments starts the language REPL. --attach opens the authenticated control session for a live Monad REPL."},
-    {ENTRY_COMMAND, "commands", 'c', "C", "connect", "<PID|ProcessName>", "monad connect <PID|ProcessName>",
-     "Connect to a live Monad process", "Finds an authenticated live endpoint by exact PID or executable name and opens its REPL control session."},
-    {ENTRY_COMMAND, "commands", 'c', "j", "jit", "<file.mon>", "monad jit file.mon",
-     "Use bytecode JIT path", "Requests the bytecode baseline JIT instead of the normal LLVM path."},
-    {ENTRY_COMMAND, "commands", 'c', "d", "debug", "<file.mon>", "monad debug file.mon",
-     "Open compiler debugger", "Starts the compiler debugger TUI for one source file."},
+     "Install into ~/.local/bin",
+     "Builds if needed, then installs the executable."},
+    {ENTRY_COMMAND, "commands", 'c', "t", "test", "[suite|file.mon]",
+     "monad test [list|runner|core|laws|windows|how-to|file.mon]", "Run tests",
+     "Without a file or with list, prints the self-documenting test suite "
+     "menu. With a suite, runs it. With a file, builds and runs that test "
+     "binary."},
+    {ENTRY_COMMAND, "commands", 'c', "B", "batch", "[options]",
+     "monad batch [options] < jobs.tsv", "Compile stdin jobs in one process",
+     "Reads one <input.mon> TAB <output-path> job per line and compiles them "
+     "linearly. This is useful for profiling compiler throughput and avoids "
+     "per-job process startup."},
+    {ENTRY_COMMAND, "commands", 'c', "k", "check", "[file.mon]",
+     "monad check file.mon", "Type-check only",
+     "Useful for editors because the exit status is the diagnostic result."},
+    {ENTRY_COMMAND, "commands", 'c', "H", "header", "<file.mon|directory>",
+     "monad header <file.mon|directory>", "Generate optional .mh interfaces",
+     "Writes human-readable exported type declarations beside one Monad "
+     "source, or recursively for every .mon file in a directory."},
+    {ENTRY_COMMAND, "commands", 'c', "L", "lint", "[--json|--fix] <path>",
+     "monad lint core", "Lint Monad source",
+     "Checks one file or recursively checks every .mon file in a directory."},
+    {ENTRY_COMMAND, "commands", 'c', "F", "format",
+     "[--control-flow=<glyph|ascii>] [--docstrings=<inline|glyph>] "
+     "[--write|--check] <path>",
+     "monad format --control-flow=glyph --docstrings=inline core",
+     "Format Monad source",
+     "Deterministically switches control-flow and docstring notation between "
+     "their canonical styles."},
+    {ENTRY_COMMAND, "commands", 'c', "e", "eval", "<code>",
+     "monad eval \"3 + 3\"", "Evaluate one expression",
+     "Runs the REPL evaluator once and exits."},
+    {ENTRY_COMMAND, "commands", 'c', "R", "repl", "[--attach PID]",
+     "monad repl [--attach PID]", "Start or attach to a REPL",
+     "Without arguments starts the language REPL. --attach opens the "
+     "authenticated control session for a live Monad REPL."},
+    {ENTRY_COMMAND, "commands", 'c', "C", "connect", "<PID|ProcessName>",
+     "monad connect <PID|ProcessName>", "Connect to a live Monad process",
+     "Finds an authenticated live endpoint by exact PID or executable name and "
+     "opens its REPL control session."},
+    {ENTRY_COMMAND, "commands", 'c', "j", "jit", "<file.mon>",
+     "monad jit file.mon", "Use bytecode JIT path",
+     "Requests the bytecode baseline JIT instead of the normal LLVM path."},
+    {ENTRY_COMMAND, "commands", 'c', "d", "debug", "<file.mon>",
+     "monad debug file.mon", "Open compiler debugger",
+     "Starts the compiler debugger TUI for one source file."},
     {ENTRY_COMMAND, "commands", 'c', "l", "lsp", "", "monad lsp",
-     "Start language server", "Starts the LSP server, or the LSP REPL when attached to a terminal."},
-    {ENTRY_COMMAND, "commands", 'c', "s", "spirv", "<shader> [-o <module.mon>] [--name <binding>]", "monad spirv triangle.vert",
-     "Embed a shader in Monad", "Compiles and validates GLSL for Vulkan 1.3, then writes its byte size and typed U32 words as an ordinary Monad module. Without -o the output is named after the shader stage (Triangle.vert becomes TriangleVert.mon); --name overrides the shader-derived binding name."},
+     "Start language server",
+     "Starts the LSP server, or the LSP REPL when attached to a terminal."},
+    {ENTRY_COMMAND, "commands", 's', "s", "spirv",
+     "<shader> [-o <module.mon>] [--name <binding>]",
+     "monad spirv triangle.vert", "Embed a shader in Monad",
+     "Compiles and validates GLSL for Vulkan 1.3, then writes its byte size "
+     "and typed U32 words as an ordinary Monad module. Without -o the output "
+     "is named after the shader stage (Triangle.vert becomes "
+     "TriangleVert.mon); --name overrides the shader-derived binding name."},
+    {ENTRY_COMMAND, "commands", 'N', "N", "emit-x86-64",
+     "<input.mdir> [-o <output.s>]",
+     "monad emit-x86-64 function.mdir -o function.s",
+     "Emit x86-64 assembly from verified Emit IR",
+     "Reads one untrusted MDIR function, verifies it, and uses the native "
+     "x86-64 assembly emitter. Monad source files still use the LLVM frontend "
+     "path; this command does not bypass frontend lowering or source-level "
+     "checks."},
     {ENTRY_COMMAND, "commands", 'c', "h", "help", "[topic]", "monad help build",
      "Show help", "Prints static help for a command or the top-level menu."},
 
@@ -115,12 +158,15 @@ static const Entry ENTRIES[] = {
      "Show top-level help", "Prints all commands and common options."},
     {ENTRY_FLAG, "general", 'g', "i", "-i, --repl", "", "monad -i",
      "Start interactive REPL", "Starts the normal interactive prompt."},
-    {ENTRY_FLAG, "general", 'g', "e", "-e <code>, eval <code>", "", "monad -e \"3 + 3\"",
-     "Evaluate one expression", "Shortcut for monad eval <code>."},
-    {ENTRY_FLAG, "general", 'g', "d", "-d, --debug", "<file>", "monad -d file.mon",
-     "Open debugger", "Shortcut for monad debug <file.mon>."},
-    {ENTRY_FLAG, "general", 'g', "o", "-o, --output", "<file>", "monad file.mon -o out",
-     "Set output path", "Overrides the executable or artifact output path."},
+    {ENTRY_FLAG, "general", 'g', "e", "-e <code>, eval <code>", "",
+     "monad -e \"3 + 3\"", "Evaluate one expression",
+     "Shortcut for monad eval <code>."},
+    {ENTRY_FLAG, "general", 'g', "d", "-d, --debug", "<file>",
+     "monad -d file.mon", "Open debugger",
+     "Shortcut for monad debug <file.mon>."},
+    {ENTRY_FLAG, "general", 'g', "o", "-o, --output", "<file>",
+     "monad file.mon -o out", "Set output path",
+     "Overrides the executable or artifact output path."},
     {ENTRY_FLAG, "general", 'g', "O", "-O, optimize", "", "monad file.mon -O2",
      "Enable optimizations", "Controls compiler optimization level."},
     {ENTRY_FLAG, "general", 'g', "q", "-q, --quiet", "", "monad file.mon -q",
@@ -129,230 +175,276 @@ static const Entry ENTRIES[] = {
      "Increase verbosity", "Adds one level of compile progress output."},
     {ENTRY_FLAG, "general", 'g', "V", "-vv", "", "monad file.mon -vv",
      "Increase verbosity twice", "Adds two levels of compile progress output."},
-    {ENTRY_FLAG, "general", 'g', "T", "--timings", "", "monad file.mon --timings",
-     "Emit phase timings", "Prints stable tab-separated [timing] records for benchmark and profiling tools."},
-    {ENTRY_FLAG, "general", 'g', "0", "--verbose=N", "", "monad file.mon --verbose=0",
-     "Set verbosity exactly", "Use N from 0 to 9."},
+    {ENTRY_FLAG, "general", 'g', "T", "--timings", "",
+     "monad file.mon --timings", "Emit phase timings",
+     "Prints stable tab-separated [timing] records for benchmark and profiling "
+     "tools."},
+    {ENTRY_FLAG, "general", 'g', "0", "--verbose=N", "",
+     "monad file.mon --verbose=0", "Set verbosity exactly",
+     "Use N from 0 to 9."},
     {ENTRY_FLAG, "general", 'g', "w", "-Wall", "", "monad file.mon -Wall",
      "Enable all warnings", "Currently accepted as a common compiler flag."},
     {ENTRY_FLAG, "general", 'g', "W", "-Wextra", "", "monad file.mon -Wextra",
      "Enable extra warnings", "Currently accepted as a common compiler flag."},
-    {ENTRY_FLAG, "general", 'g', "f", "--allow-implicit-effects, allow-implicit-effects", "",
-     "monad file.mon --allow-implicit-effects", "Allow inferred effects on plain arrows",
+    {ENTRY_FLAG, "general", 'g', "f",
+     "--allow-implicit-effects, allow-implicit-effects", "",
+     "monad file.mon --allow-implicit-effects",
+     "Allow inferred effects on plain arrows",
      "Disables mandatory effect labels in explicit function signatures."},
 
-    {ENTRY_FLAG, "emit", 'e', "i", "--emit-ir, emit-ir", "", "monad file.mon --emit-ir",
-     "Emit LLVM IR", "Writes a .ll file for inspection or debugger workflows."},
-    {ENTRY_FLAG, "emit", 'e', "b", "--emit-bc, emit-bc", "", "monad file.mon --emit-bc",
-     "Emit LLVM bitcode", "Writes LLVM bitcode (.bc)."},
-    {ENTRY_FLAG, "emit", 'e', "a", "--emit-asm, -S, asm", "", "monad file.mon -S",
-     "Emit assembly", "Writes target assembly (.s)."},
-    {ENTRY_FLAG, "emit", 'e', "o", "--emit-obj, -c, obj", "", "monad file.mon -c",
-     "Emit object file", "Writes an object file without necessarily keeping a final binary."},
-    {ENTRY_FLAG, "emit", 'e', "j", "--emit-json, emit-json", "", "monad file.mon --emit-json",
-     "Emit AST JSON", "Useful for tools, tests, and visualizers."},
-    {ENTRY_FLAG, "emit", 'e', "t", "--emit-typst, emit-typst", "", "monad file.mon --emit-typst",
-     "Emit Typst", "Writes a Typst document and can compile it to PDF."},
-    {ENTRY_FLAG, "emit", 'e', "y", "--emit-bytecode, emit-bytecode", "", "monad file.mon --emit-bytecode",
-     "Emit bytecode", "Writes Monad register bytecode."},
+    {ENTRY_FLAG, "emit", 'e', "i", "--emit-ir, emit-ir", "",
+     "monad file.mon --emit-ir", "Emit LLVM IR",
+     "Writes a .ll file for inspection or debugger workflows."},
+    {ENTRY_FLAG, "emit", 'e', "b", "--emit-bc, emit-bc", "",
+     "monad file.mon --emit-bc", "Emit LLVM bitcode",
+     "Writes LLVM bitcode (.bc)."},
+    {ENTRY_FLAG, "emit", 'e', "a", "--emit-asm, -S, asm", "",
+     "monad file.mon -S", "Emit assembly", "Writes target assembly (.s)."},
+    {ENTRY_FLAG, "emit", 'e', "o", "--emit-obj, -c, obj", "",
+     "monad file.mon -c", "Emit object file",
+     "Writes an object file without necessarily keeping a final binary."},
+    {ENTRY_FLAG, "emit", 'e', "j", "--emit-json, emit-json", "",
+     "monad file.mon --emit-json", "Emit AST JSON",
+     "Useful for tools, tests, and visualizers."},
+    {ENTRY_FLAG, "emit", 'e', "t", "--emit-typst, emit-typst", "",
+     "monad file.mon --emit-typst", "Emit Typst",
+     "Writes a Typst document and can compile it to PDF."},
+    {ENTRY_FLAG, "emit", 'e', "y", "--emit-bytecode, emit-bytecode", "",
+     "monad file.mon --emit-bytecode", "Emit bytecode",
+     "Writes Monad register bytecode."},
 
-    {ENTRY_FLAG, "trace", 't', "a", "--trace-all", "", "monad file.mon --trace-all",
-     "Enable all traces", "Turns on AST, semantic, dependency, and codegen tracing."},
-    {ENTRY_FLAG, "trace", 't', "x", "--trace-off, --no-trace", "", "monad file.mon --trace-off",
-     "Disable all traces", "Turns off every trace pass."},
-    {ENTRY_FLAG, "trace", 't', "r", "--trace-ast", "", "monad file.mon --trace-ast",
-     "Trace reader and AST", "Shows reader output, Wisp expansion, and desugared AST."},
-    {ENTRY_FLAG, "trace", 't', "s", "--trace-semantic", "", "monad file.mon --trace-semantic",
-     "Trace semantic passes", "Shows semantic lowering and optimization details."},
-    {ENTRY_FLAG, "trace", 't', "d", "--trace-dep", "", "monad file.mon --trace-dep",
-     "Trace type/dependency pass", "Shows dependency/type-checking progress."},
-    {ENTRY_FLAG, "trace", 't', "c", "--trace-codegen", "", "monad file.mon --trace-codegen",
-     "Trace codegen", "Shows LLVM/codegen details."},
-    {ENTRY_FLAG, "trace", 't', "m", "--trace=<list>", "", "monad file.mon --trace=ast,dep",
-     "Trace selected passes", "Comma list: ast, semantic, dep, codegen, all, off."},
+    {ENTRY_FLAG, "trace", 't', "a", "--trace-all", "",
+     "monad file.mon --trace-all", "Enable all traces",
+     "Turns on AST, semantic, dependency, and codegen tracing."},
+    {ENTRY_FLAG, "trace", 't', "x", "--trace-off, --no-trace", "",
+     "monad file.mon --trace-off", "Disable all traces",
+     "Turns off every trace pass."},
+    {ENTRY_FLAG, "trace", 't', "r", "--trace-ast", "",
+     "monad file.mon --trace-ast", "Trace reader and AST",
+     "Shows reader output, Wisp expansion, and desugared AST."},
+    {ENTRY_FLAG, "trace", 't', "s", "--trace-semantic", "",
+     "monad file.mon --trace-semantic", "Trace semantic passes",
+     "Shows semantic lowering and optimization details."},
+    {ENTRY_FLAG, "trace", 't', "d", "--trace-dep", "",
+     "monad file.mon --trace-dep", "Trace type/dependency pass",
+     "Shows dependency/type-checking progress."},
+    {ENTRY_FLAG, "trace", 't', "c", "--trace-codegen", "",
+     "monad file.mon --trace-codegen", "Trace codegen",
+     "Shows LLVM/codegen details."},
+    {ENTRY_FLAG, "trace", 't', "m", "--trace=<list>", "",
+     "monad file.mon --trace=ast,dep", "Trace selected passes",
+     "Comma list: ast, semantic, dep, codegen, all, off."},
 
-    {ENTRY_FLAG, "bytecode", 'b', "v", "--bytecode-verify", "", "monad file.mon --bytecode-verify",
-     "Verify bytecode", "Runs the bytecode linear verifier."},
-    {ENTRY_FLAG, "bytecode", 'b', "d", "--bytecode-disassemble, bytecode-disassemble", "", "monad file.mon --bytecode-disassemble",
-     "Disassemble bytecode", "Prints bytecode instruction listing."},
-    {ENTRY_FLAG, "bytecode", 'b', "p", "--bytecode-decompile", "", "monad file.mon --bytecode-decompile",
-     "Decompile bytecode", "Prints a Monad-like bytecode view."},
-    {ENTRY_FLAG, "bytecode", 'b', "s", "--bytecode-sections", "", "monad file.mon --bytecode-sections",
-     "Dump bytecode sections", "Prints bytecode binary sections."},
-    {ENTRY_FLAG, "bytecode", 'b', "t", "--bytecode-trace", "", "monad file.mon --bytecode-trace",
-     "Trace bytecode", "Traces bytecode execution/tooling."},
-    {ENTRY_FLAG, "bytecode", 'b', "j", "--bytecode-baseline-jit", "", "monad file.mon --bytecode-baseline-jit",
-     "Request baseline JIT", "Selects the baseline JIT bytecode tier."},
+    {ENTRY_FLAG, "bytecode", 'b', "v", "--bytecode-verify", "",
+     "monad file.mon --bytecode-verify", "Verify bytecode",
+     "Runs the bytecode linear verifier."},
+    {ENTRY_FLAG, "bytecode", 'b', "d",
+     "--bytecode-disassemble, bytecode-disassemble", "",
+     "monad file.mon --bytecode-disassemble", "Disassemble bytecode",
+     "Prints bytecode instruction listing."},
+    {ENTRY_FLAG, "bytecode", 'b', "p", "--bytecode-decompile", "",
+     "monad file.mon --bytecode-decompile", "Decompile bytecode",
+     "Prints a Monad-like bytecode view."},
+    {ENTRY_FLAG, "bytecode", 'b', "s", "--bytecode-sections", "",
+     "monad file.mon --bytecode-sections", "Dump bytecode sections",
+     "Prints bytecode binary sections."},
+    {ENTRY_FLAG, "bytecode", 'b', "t", "--bytecode-trace", "",
+     "monad file.mon --bytecode-trace", "Trace bytecode",
+     "Traces bytecode execution/tooling."},
+    {ENTRY_FLAG, "bytecode", 'b', "j", "--bytecode-baseline-jit", "",
+     "monad file.mon --bytecode-baseline-jit", "Request baseline JIT",
+     "Selects the baseline JIT bytecode tier."},
     {ENTRY_FLAG, "bytecode", 'b', "J", "-jit, jit", "", "monad -jit file.mon",
      "Use JIT path", "Shortcut that enables bytecode and baseline JIT."},
 
-    {ENTRY_FLAG, "debugger", 'd', "m", "--debug-no-mouse", "", "monad debug file.mon --debug-no-mouse",
-     "Disable mouse", "Turns off mouse reporting in the debugger TUI."},
-    {ENTRY_FLAG, "debugger", 'd', "t", "--debug-truecolor", "", "monad debug file.mon --debug-truecolor",
-     "Force truecolor", "Forces truecolor output in the debugger."},
-    {ENTRY_FLAG, "debugger", 'd', "f", "--debug-fps", "N", "monad debug file.mon --debug-fps 120",
-     "Set debugger FPS", "Controls debugger render tick rate."},
-    {ENTRY_FLAG, "debugger", 'd', "b", "--debug-blink-ms", "N", "monad debug file.mon --debug-blink-ms 500",
-     "Set blink period", "Controls debugger cursor blink period."},
-    {ENTRY_FLAG, "debugger", 'd', "n", "--debug-blinks", "N", "monad debug file.mon --debug-blinks 4",
-     "Set blink count", "Controls idle cursor blink count."},
+    {ENTRY_FLAG, "debugger", 'd', "m", "--debug-no-mouse", "",
+     "monad debug file.mon --debug-no-mouse", "Disable mouse",
+     "Turns off mouse reporting in the debugger TUI."},
+    {ENTRY_FLAG, "debugger", 'd', "t", "--debug-truecolor", "",
+     "monad debug file.mon --debug-truecolor", "Force truecolor",
+     "Forces truecolor output in the debugger."},
+    {ENTRY_FLAG, "debugger", 'd', "f", "--debug-fps", "N",
+     "monad debug file.mon --debug-fps 120", "Set debugger FPS",
+     "Controls debugger render tick rate."},
+    {ENTRY_FLAG, "debugger", 'd', "b", "--debug-blink-ms", "N",
+     "monad debug file.mon --debug-blink-ms 500", "Set blink period",
+     "Controls debugger cursor blink period."},
+    {ENTRY_FLAG, "debugger", 'd', "n", "--debug-blinks", "N",
+     "monad debug file.mon --debug-blinks 4", "Set blink count",
+     "Controls idle cursor blink count."},
 
-    {ENTRY_FLAG, "project", 'p', "T", "--test", "<file>", "monad --test file.mon",
-     "Embed tests", "Compiles tests into the binary and keeps the binary."},
-    {ENTRY_FLAG, "project", 'p', "t", "test", "[suite|file]", "monad test runner",
-     "Run tests", "Suites: list, runner, core, laws, windows, how-to, cmake, readme, bytecode, all. File paths keep the compile-and-run behavior."},
+    {ENTRY_FLAG, "project", 'p', "T", "--test", "<file>",
+     "monad --test file.mon", "Embed tests",
+     "Compiles tests into the binary and keeps the binary."},
+    {ENTRY_FLAG, "project", 'p', "t", "test", "[suite|file]",
+     "monad test runner", "Run tests",
+     "Suites: list, runner, core, laws, windows, how-to, cmake, readme, "
+     "bytecode, all."
+     " File paths keep the compile-and-run behavior."},
     {ENTRY_FLAG, "project", 'p', "c", "check", "[file]", "monad check file.mon",
      "Editor check mode", "Type-checks without keeping a final binary."},
 };
 
-static void row(const char *color, const char *name, const char *desc)
-{
-    fprintf(stderr, "    %s%-28s" RESET "  " DIM "%s" RESET "\n", color, name, desc);
+static void row(const char *color, const char *name, const char *desc) {
+  fprintf(stderr, "    %s%-28s" RESET "  " DIM "%s" RESET "\n", color, name,
+          desc);
 }
 
-static void row3(const char *color, const char *name, const char *args, const char *desc)
-{
-    char buf[96];
-    if (args && args[0])
-        snprintf(buf, sizeof(buf), "%s %s", name, args);
-    else
-        snprintf(buf, sizeof(buf), "%s", name);
-    row(color, buf, desc);
+static void row3(const char *color, const char *name, const char *args,
+                 const char *desc) {
+  char buf[96];
+  if (args && args[0])
+    snprintf(buf, sizeof(buf), "%s %s", name, args);
+  else
+    snprintf(buf, sizeof(buf), "%s", name);
+  row(color, buf, desc);
 }
 
-static void section(const char *title)
-{
-    fprintf(stderr, "\n  " DIM "%s" RESET "\n", title);
+static void section(const char *title) {
+  fprintf(stderr, "\n  " DIM "%s" RESET "\n", title);
 }
 
-static void gap(void)
-{
-    fprintf(stderr, "\n");
+static void gap(void) { fprintf(stderr, "\n"); }
+
+static bool streq(const char *a, const char *b) {
+  return a && b && strcmp(a, b) == 0;
 }
 
-static bool streq(const char *a, const char *b)
-{
-    return a && b && strcmp(a, b) == 0;
+static const Entry *find_command(const char *name) {
+  for (int i = 0; i < ARRAY_LEN(ENTRIES); i++)
+    if (ENTRIES[i].kind == ENTRY_COMMAND && streq(ENTRIES[i].name, name))
+      return &ENTRIES[i];
+  return NULL;
 }
 
-static const Entry *find_command(const char *name)
-{
-    for (int i = 0; i < ARRAY_LEN(ENTRIES); i++)
-        if (ENTRIES[i].kind == ENTRY_COMMAND && streq(ENTRIES[i].name, name))
-            return &ENTRIES[i];
-    return NULL;
+static void print_entries_for_section(const char *section_name) {
+  for (int i = 0; i < ARRAY_LEN(ENTRIES); i++) {
+    const Entry *e = &ENTRIES[i];
+    if (!streq(e->section, section_name))
+      continue;
+    row3(e->kind == ENTRY_COMMAND ? CYAN : YELLOW, e->name, e->args, e->desc);
+  }
 }
 
-static void print_entries_for_section(const char *section_name)
-{
-    for (int i = 0; i < ARRAY_LEN(ENTRIES); i++) {
-        const Entry *e = &ENTRIES[i];
-        if (!streq(e->section, section_name))
-            continue;
-        row3(e->kind == ENTRY_COMMAND ? CYAN : YELLOW, e->name, e->args, e->desc);
-    }
+void print_usage(const char *prog) {
+  fprintf(stderr,
+          "\n" BOLD "  Monad" RESET "  " DIM "v0.1" RESET "\n\n"
+          "  " DIM "Usage:" RESET "  %s " CYAN "<subcommand>" RESET " " YELLOW
+          "[options]" RESET " " DIM "[file]" RESET "\n",
+          prog ? prog : "monad");
+
+  section("subcommands");
+  print_entries_for_section("commands");
+
+  section("compiler output");
+  print_entries_for_section("emit");
+
+  section("common options");
+  print_entries_for_section("general");
+
+  gap();
+  fprintf(stderr,
+          "  " DIM
+          "Use `monad <command> help` for command-specific documentation." RESET
+          "\n\n");
 }
 
-void print_usage(const char *prog)
-{
+static void print_command_header(const Entry *cmd) {
+  fprintf(stderr, "\n" BOLD "  monad %s" RESET, cmd->name);
+  if (cmd->args && cmd->args[0])
+    fprintf(stderr, "  " MAGENTA "%s" RESET, cmd->args);
+  fprintf(stderr, "\n  " DIM "%s" RESET "\n",
+          cmd->detail ? cmd->detail : cmd->desc);
+  section("usage");
+  row(CYAN, cmd->usage, cmd->desc);
+}
+
+void print_subcommand_menu(const char *subcmd) {
+  if (!subcmd) {
+    print_usage("monad");
+    return;
+  }
+
+  const Entry *cmd = find_command(subcmd);
+  if (!cmd) {
     fprintf(stderr,
-            "\n" BOLD "  Monad" RESET "  " DIM "v0.1" RESET "\n\n"
-            "  " DIM "Usage:" RESET "  %s " CYAN "<subcommand>" RESET
-            " " YELLOW "[options]" RESET " " DIM "[file]" RESET "\n",
-            prog ? prog : "monad");
+            "\n  " DIM "No detailed help for '" RESET "%s" DIM "'." RESET "\n",
+            subcmd);
+    print_usage("monad");
+    return;
+  }
 
-    section("subcommands");
-    print_entries_for_section("commands");
+  print_command_header(cmd);
 
-    section("common options");
+  if (streq(subcmd, "format")) {
+    section("control-flow styles");
+    row(YELLOW, "--control-flow=glyph",
+        "render guards as canonical ├─ / ╰─╮ / ▶ trees");
+    row(YELLOW, "--control-flow=ascii",
+        "render glyph trees as receiver-relative | guards");
+    section("docstring styles");
+    row(YELLOW, "--docstrings=inline",
+        "place :doc metadata after the declaration body");
+    row(YELLOW, "--docstrings=glyph",
+        "place a ╭─ presentation heading before the declaration");
+    section("operation");
+    row(YELLOW, "--write", "rewrite files atomically in place");
+    row(YELLOW, "--check",
+        "report drift without changing files; exit 1 when changes exist");
+    section("laws");
+    row(GREEN, "idempotent", "formatting twice produces identical bytes");
+    row(GREEN, "round-trip", "ASCII → glyph → ASCII returns canonical ASCII");
+  } else if (streq(subcmd, "build") || streq(subcmd, "run")) {
+    section("emit flags");
+    print_entries_for_section("emit");
+    section("trace flags");
+    print_entries_for_section("trace");
+    section("project flags");
+    print_entries_for_section("project");
+  } else if (streq(subcmd, "test") || streq(subcmd, "check")) {
+    section("test/check flags");
+    print_entries_for_section("project");
+    section("quiet and trace flags");
+    print_entries_for_section("trace");
+  } else if (streq(subcmd, "debug")) {
+    section("debugger flags");
+    print_entries_for_section("debugger");
+    section("trace flags");
+    print_entries_for_section("trace");
+  } else if (streq(subcmd, "jit")) {
+    section("bytecode flags");
+    print_entries_for_section("bytecode");
+  } else if (streq(subcmd, "eval") || streq(subcmd, "repl") ||
+             streq(subcmd, "connect")) {
+    section("general flags");
     print_entries_for_section("general");
-
-    gap();
-    fprintf(stderr, "  " DIM "Use `monad <command> help` for command-specific documentation." RESET "\n\n");
-}
-
-static void print_command_header(const Entry *cmd)
-{
-    fprintf(stderr, "\n" BOLD "  monad %s" RESET, cmd->name);
-    if (cmd->args && cmd->args[0])
-        fprintf(stderr, "  " MAGENTA "%s" RESET, cmd->args);
-    fprintf(stderr, "\n  " DIM "%s" RESET "\n", cmd->detail ? cmd->detail : cmd->desc);
-    section("usage");
-    row(CYAN, cmd->usage, cmd->desc);
-}
-
-void print_subcommand_menu(const char *subcmd)
-{
-    if (!subcmd) {
-        print_usage("monad");
-        return;
+    if (streq(subcmd, "repl")) {
+      section("live process");
+      row(YELLOW, "--attach PID",
+          "pause and inspect a live Monad REPL by process ID");
+      row(GREEN, ":status / :threads",
+          "inspect control state and managed threads");
+      row(GREEN, ":bindings",
+          "list source-backed live bindings and their types");
+      row(GREEN, ":pause / :resume / :detach",
+          "control or leave the cooperative attach lease");
     }
-
-    const Entry *cmd = find_command(subcmd);
-    if (!cmd) {
-        fprintf(stderr, "\n  " DIM "No detailed help for '" RESET "%s" DIM "'." RESET "\n", subcmd);
-        print_usage("monad");
-        return;
+    if (streq(subcmd, "connect")) {
+      section("target resolution");
+      row(YELLOW, "PID", "connect to that exact live Monad process instance");
+      row(YELLOW, "ProcessName",
+          "connect when exactly one published executable has this name");
+      section("live REPL");
+      row(GREEN, ":t EXPR / :type EXPR", "show an expression's inferred type");
+      row(GREEN, ":status / :threads / :bindings",
+          "inspect the live target context");
+      row(GREEN, ":pause / :stop / :resume",
+          "control persistent execution state");
+      row(GREEN, ":detach", "leave the program running and close the REPL");
     }
+  }
 
-    print_command_header(cmd);
-
-    if (streq(subcmd, "format")) {
-        section("control-flow styles");
-        row(YELLOW, "--control-flow=glyph", "render guards as canonical ├─ / ╰─╮ / ▶ trees");
-        row(YELLOW, "--control-flow=ascii", "render glyph trees as receiver-relative | guards");
-        section("docstring styles");
-        row(YELLOW, "--docstrings=inline", "place :doc metadata after the declaration body");
-        row(YELLOW, "--docstrings=glyph", "place a ╭─ presentation heading before the declaration");
-        section("operation");
-        row(YELLOW, "--write", "rewrite files atomically in place");
-        row(YELLOW, "--check", "report drift without changing files; exit 1 when changes exist");
-        section("laws");
-        row(GREEN, "idempotent", "formatting twice produces identical bytes");
-        row(GREEN, "round-trip", "ASCII → glyph → ASCII returns canonical ASCII");
-    } else if (streq(subcmd, "build") || streq(subcmd, "run")) {
-        section("emit flags");
-        print_entries_for_section("emit");
-        section("trace flags");
-        print_entries_for_section("trace");
-        section("project flags");
-        print_entries_for_section("project");
-    } else if (streq(subcmd, "test") || streq(subcmd, "check")) {
-        section("test/check flags");
-        print_entries_for_section("project");
-        section("quiet and trace flags");
-        print_entries_for_section("trace");
-    } else if (streq(subcmd, "debug")) {
-        section("debugger flags");
-        print_entries_for_section("debugger");
-        section("trace flags");
-        print_entries_for_section("trace");
-    } else if (streq(subcmd, "jit")) {
-        section("bytecode flags");
-        print_entries_for_section("bytecode");
-    } else if (streq(subcmd, "eval") || streq(subcmd, "repl") || streq(subcmd, "connect")) {
-        section("general flags");
-        print_entries_for_section("general");
-        if (streq(subcmd, "repl")) {
-            section("live process");
-            row(YELLOW, "--attach PID", "pause and inspect a live Monad REPL by process ID");
-            row(GREEN, ":status / :threads", "inspect control state and managed threads");
-            row(GREEN, ":bindings", "list source-backed live bindings and their types");
-            row(GREEN, ":pause / :resume / :detach", "control or leave the cooperative attach lease");
-        }
-        if (streq(subcmd, "connect")) {
-            section("target resolution");
-            row(YELLOW, "PID", "connect to that exact live Monad process instance");
-            row(YELLOW, "ProcessName", "connect when exactly one published executable has this name");
-            section("live REPL");
-            row(GREEN, ":t EXPR / :type EXPR", "show an expression's inferred type");
-            row(GREEN, ":status / :threads / :bindings", "inspect the live target context");
-            row(GREEN, ":pause / :stop / :resume", "control persistent execution state");
-            row(GREEN, ":detach", "leave the program running and close the REPL");
-        }
-    }
-
-    gap();
+  gap();
 }
 
 /* The former interactive command browser is deliberately not part of the

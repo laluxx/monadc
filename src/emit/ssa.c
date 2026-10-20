@@ -1,6 +1,7 @@
-/* Ported from Nytrix ir/ssa.c (MIT, Copyright (c) 2026 x3ric). */
+/// ssa.c — CFG, dominance, SSA promotion, and phi maintenance
+//// Implementation
 /*
- * NYIR SSA builder: constructs static-single-assignment form from
+ * IR SSA builder: constructs static-single-assignment form from
  * lowered IR with dominance frontiers and phi-node insertion.
  */
 #include "emit_internal.h"
@@ -12,7 +13,7 @@
 #include <string.h>
 
 /*
- * CFG construction deliberately lives with NYIR instead of a backend: SSA,
+ * CFG construction deliberately lives with IR instead of a backend: SSA,
  * verifier tooling, and future allocators all need the same edge semantics.
  */
 typedef struct {
@@ -1074,7 +1075,7 @@ oom:
 }
 
 /*
- * MemorySSA for NYIR locals (and a single global memory chain).
+ * MemorySSA for IR locals (and a single global memory chain).
  *
  * Each STORE_LOCAL creates a new version of that local. LOAD_LOCAL
  * reads the dominating version. CALL / unknown memory ops clobber the

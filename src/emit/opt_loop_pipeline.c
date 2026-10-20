@@ -1,3 +1,5 @@
+/// opt_loop_pipeline.c — IR optimization pass: loop pipeline
+//// Implementation
 /*
  * Bounded software pipelining with a scalar prologue for canonical
  * two-block counted loops.
@@ -27,7 +29,6 @@
  * Transactional: rebuilt on a fresh buffer, committed only after
  * `ir_verify` accepts; otherwise the function is byte-for-byte unchanged.
  *
- * Ported from Nytrix ir/opt/loop_pipeline.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"

@@ -302,6 +302,22 @@ define least-fixed-point-on :: Eq a => {a} -> ({a} -> {a}) -> FixedPointResult a
     least-fixed-point-loop universe step empty-set 0 (cardinality universe)
 
 
+
+define greatest-fixed-point-loop :: Eq a => {a} -> ({a} -> {a}) -> {a} -> Int -> Int -> FixedPointResult a
+  universe step current iteration remaining
+    | remaining < 0 -> IterationLimit current iteration
+    _ -> def next (step current)
+         match '((subset? next universe)
+                 (subset? next current)
+                 (eq? current next))
+         with
+          [(f _ _) (EscapedUniverse next)]
+          [(t f _) (BrokeDescendingChain current next)]
+          [(t t t) (FixedPoint current iteration)]
+          [(t t f) (greatest-fixed-point-loop universe step next
+                     (iteration + 1) (remaining - 1))]
+
+
 define greatest-fixed-point-loop :: Eq a => {a} -> ({a} -> {a}) -> {a} -> Int -> Int -> FixedPointResult a
   universe step current iteration remaining
     | remaining < 0 -> IterationLimit current iteration

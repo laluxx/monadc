@@ -94,8 +94,37 @@ class ReplTests(unittest.TestCase):
         ]:
             self.assertIn(expected, output.splitlines())
         self.assertNotIn("REPL source-unit input requires", output)
+
+    def test_repl_and_compiler_accept_mat4_type_file_wisp_methods(self):
+        source = (ROOT / "core/Mat4.mon").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(prefix="monadc-mat4-source-unit-") as td:
+            path = Path(td) / "Mat4.mon"
+            path.write_text(source, encoding="utf-8")
+            compiled = subprocess.run(
+                [str(MONAD), "test", str(path)],
+                cwd=td,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout)
+            self.assertIn("rotate then translate", compiled.stdout)
+
+            result = self.run_repl(
+                f",load {path}\n"
+                "(define [matrix-point :: HomogeneousPoint] "
+                "(Mat4.transform-point (Mat4.translation 5.0 6.0 7.0) 2.0 3.0 4.0))\n"
+                "show matrix-point.x\n", timeout=30
+            )
+        output = clean_output(result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Mat4", output)
+        self.assertNotIn("Expected module name after 'module'", output)
         self.assertNotIn("unbound variable", output)
         self.assertNotIn("ORC lookup failed", output)
+        self.assertRegex(output.splitlines()[-1], r"^7(?:\.0+)?$", output)
 
     def test_repl_recognizes_an_interactively_pasted_source_unit(self):
         source = (
@@ -403,7 +432,7 @@ class ReplTests(unittest.TestCase):
         native_ir = output[output.index("define i64"):output.index("}\n") + 1]
         self.assertRegex(native_ir, r"call i64 @[^ ]*raw-answer")
         self.assertRegex(native_ir, r"call i64 @[^ ]*raw-step\(i64")
-        for erased_boundary in ("@rt_", "@malloc", "@free", "call ptr"):
+        for erased_boundary in ("@rt_closure_calln", "@malloc", "@free", "call ptr"):
             self.assertNotIn(erased_boundary, native_ir)
         self.assertEqual(output.splitlines()[-5:], ["46", "42", "42", "46", "104"])
 

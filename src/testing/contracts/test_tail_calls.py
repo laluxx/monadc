@@ -58,7 +58,7 @@ class TailCallTests(unittest.TestCase):
             self.assertRegex(
                 ir,
                 re.compile(
-                    r"define ptr @__anon_[^{]+\(ptr %env, i32 %[^,]+, ptr %[^)]+\)"
+                    r"define (?:internal )?ptr @__anon_[^{]+\(ptr %env, i32 %[^,]+, ptr %[^)]+\)"
                     r"\s*\{(?:(?!^}).)*musttail call ptr %tail_clo_fn"
                     r"\(ptr %tail_clo_env, i32 1, ptr %[^)]+\)\s+ret ptr",
                     re.MULTILINE | re.DOTALL,

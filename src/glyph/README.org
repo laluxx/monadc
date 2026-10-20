@@ -17,6 +17,21 @@ QTT dialect verifier verifies protocol semantics over that sealed artifact.
 See [[file:QTT_GLYPH_CYCLE_04.org][QTT_GLYPH_CYCLE_04.org]] for the complete cycle
 record and [[file:Glyph_IR_v0.7.md][Glyph_IR_v0.7.md]] for the architecture.
 
+* Cycle 5: verified runtime projection into Emit
+
+The QTT/Glyph-to-Emit boundary now has an independent integration gate:
+[[file:../emit/CYCLE5_GLYPH_QTT_BRIDGE.org][Emit Cycle 5 — verified runtime admission]].
+Generic =glyph_emit_lower= rechecks sealed graph validity and the emitted SSA
+function; =glyph_emit_lower_artifact= additionally rechecks QTT-specific
+resource/effect authority via the sealed artifact verifier before erasure.
+A separate executable test covers return values, caller-observable mutation,
+both structured branch arms, PHIs, IR-to-MIR acceptance and rejection paths.
+
+[FIX id:fix.glyph.c05-emit-bridge-2026-10-08 date:2026-10-08 by:chatgpt src:integration/glyph_emit.c,integration/glyph_emit_artifact.c,tests/test_glyph_emit.c,tests/test_glyph_emit_artifact.c conf:high]
+  The production bridge now checks authority and operational correctness at
+  separate boundaries. Passing the bridge regression does not imply all QTT
+  effects/cleanup semantics have a native interpretation.
+
 * Kernel invariants
 
 - Handles, not pointers, are semantic identity.
@@ -74,6 +89,7 @@ type-correct but is rejected because an effect step changes authority identity.
 make clean
 make test
 make qtt-native-check QTT_ROOT=/path/to/monad/src
+make emit-bridge-check EMIT_ROOT=../emit
 #+end_src
 
 CMake:
@@ -90,6 +106,19 @@ Production native bridge:
 cmake -S . -B build -DGLYPH_MONAD_ROOT=/path/to/monad/src
 cmake --build build --target glyph_monad_qtt_bridge
 #+end_src
+
+Optional CMake Emit adapter (build Emit separately first):
+
+#+begin_src sh
+cmake -S . -B build-emit \
+  -DGLYPH_EMIT_ROOT=../emit \
+  -DGLYPH_EMIT_LIBRARY=../emit/build/libmonad_emit.a
+cmake --build build-emit --target glyph_emit_bridge
+#+end_src
+
+If =GLYPH_MONAD_ROOT= is also configured, the QTT artifact wrapper is an
+additional =glyph_emit_qtt_artifact= target. It links a real QTT verifier;
+standalone builds do not pretend the mock fixture is source authority.
 
 * Source map
 

@@ -1,3 +1,5 @@
+/// opt_phiopt.c — IR optimization pass: phiopt
+//// Implementation
 /*
  * Conservative boolean PHI optimization.
  *
@@ -7,7 +9,6 @@
  * left untouched; this keeps the transform verifier-safe even when CFG
  * cleanup runs later (or is disabled).
  *
- * Ported from Nytrix ir/opt/phiopt.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -121,7 +122,7 @@ bool ir_phiopt(ir_func_t *f) {
     free(defs);
     return false;
   }
-  if (!nir_collect_consts(f, known, values)) {
+  if (!ir_collect_consts(f, known, values)) {
     free(known);
     free(values);
     free(defs);
@@ -162,7 +163,7 @@ bool ir_phiopt(ir_func_t *f) {
     free(phi->phi_incoming);
     phi->phi_incoming = NULL;
     phi->phi_incoming_len = 0;
-    nir_make_copy(phi, selected);
+    ir_make_copy(phi, selected);
   }
 
   free(known);

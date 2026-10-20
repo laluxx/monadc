@@ -1,4 +1,5 @@
-/* Ported from Nytrix native/target.c (MIT, Copyright (c) 2026 x3ric). */
+/// target.c — target and ABI capability resolution
+//// Implementation
 /*
  * Native target selection: resolves the target triple, ABI, and
  * CPU features for the selected native backend and optimization tier.
@@ -6,7 +7,6 @@
 #include "native.h"
 
 #include <stdlib.h>
-#include <string.h>
 #include <string.h>
 
 static bool native_triple_is_windows(const char *triple) {
@@ -20,7 +20,7 @@ static bool native_triple_is_macho(const char *triple) {
 }
 
 static const char *native_arm_float_abi_name(void) {
-  const char *abi = getenv("NYTRIX_ARM_FLOAT_ABI");
+  const char *abi = getenv("MONAD_EMIT_ARM_FLOAT_ABI");
   if (abi && *abi) {
     if (strcmp(abi, "hard") == 0 || strcmp(abi, "softfp") == 0 ||
         strcmp(abi, "soft") == 0)
@@ -149,8 +149,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->fp_arg_reg_count = 4;
     info->shadow_space_bytes = 32;
     info->red_zone = false;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_AST_FALLBACK |
-                 NATIVE_CAP_ASM_OBJECT | NATIVE_CAP_NIR_VM |
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_ASM_OBJECT | NATIVE_CAP_IR_VM |
                  NATIVE_CAP_LIVE_JIT | NATIVE_CAP_MACH_BYTE |
                  NATIVE_CAP_MACH_TRAP;
     if (strcmp(info->object_format, "elf") == 0)
@@ -171,8 +170,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->fp_arg_reg_count = 8;
     info->shadow_space_bytes = 0;
     info->red_zone = true;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_AST_FALLBACK |
-                 NATIVE_CAP_ASM_OBJECT | NATIVE_CAP_NIR_VM |
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_ASM_OBJECT | NATIVE_CAP_IR_VM |
                  NATIVE_CAP_LIVE_JIT | NATIVE_CAP_MACH_BYTE |
                  NATIVE_CAP_MACH_TRAP;
     if (strcmp(info->object_format, "elf") == 0)
@@ -195,7 +193,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->shadow_space_bytes = 0;
     info->red_zone = false;
     info->pointer_bits = 64;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM |
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM |
                  NATIVE_CAP_LIVE_JIT | NATIVE_CAP_MACH_TRAP;
     if (strcmp(info->object_format, "elf") == 0)
       info->caps |= NATIVE_CAP_ASM_OBJECT | NATIVE_CAP_ELF_OBJECT;
@@ -204,7 +202,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->shadow_space_bytes = 0;
     info->red_zone = false;
     info->pointer_bits = 32;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM |
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM |
                  NATIVE_CAP_ASM_OBJECT;
     if (strcmp(info->object_format, "elf") == 0)
       info->caps |= NATIVE_CAP_ELF_OBJECT;
@@ -220,7 +218,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->red_zone = false;
     info->pointer_bits = 32;
     info->float_abi_name = native_arm_float_abi_name();
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   } else if (info->target == NATIVE_TARGET_BPF) {
     static const char *bpf_regs[] = {"r1", "r2", "r3", "r4", "r5"};
     for (size_t i = 0; i < 5; i++)
@@ -230,7 +228,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->red_zone = false;
     info->pointer_bits = 64;
     info->stack_align = 8;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   } else if (info->target == NATIVE_TARGET_MIPS) {
     static const char *mips_regs[] = {"$a0", "$a1", "$a2", "$a3", "$a4",
                                       "$a5", "$a6", "$a7"};
@@ -240,7 +238,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->shadow_space_bytes = 0;
     info->red_zone = false;
     info->pointer_bits = 64;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   } else if (info->target == NATIVE_TARGET_POWERPC) {
     static const char *ppc_regs[] = {"r3", "r4", "r5", "r6", "r7", "r8",
                                      "r9", "r10"};
@@ -250,7 +248,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->shadow_space_bytes = 0;
     info->red_zone = false;
     info->pointer_bits = 64;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   } else if (info->target == NATIVE_TARGET_AVR) {
     static const char *avr_regs[] = {"r24:r31", "r16:r23"};
     for (size_t i = 0; i < 2; i++)
@@ -260,7 +258,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->red_zone = false;
     info->pointer_bits = 16;
     info->stack_align = 1;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   } else if (info->target == NATIVE_TARGET_WASM) {
     static const char *wasm_regs[] = {"$a0", "$a1", "$a2", "$a3"};
     for (size_t i = 0; i < 4; i++)
@@ -269,7 +267,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->shadow_space_bytes = 0;
     info->red_zone = false;
     info->pointer_bits = 32;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   } else if (info->target == NATIVE_TARGET_RISCV) {
     static const char *riscv_regs[] = {"a0", "a1", "a2", "a3", "a4", "a5",
                                        "a6", "a7"};
@@ -279,7 +277,7 @@ bool native_target_info_init(native_target_info_t *info,
     info->shadow_space_bytes = 0;
     info->red_zone = false;
     info->pointer_bits = 64;
-    info->caps = NATIVE_CAP_NIR_ASM | NATIVE_CAP_NIR_VM;
+    info->caps = NATIVE_CAP_IR_ASM | NATIVE_CAP_IR_VM;
   }
   return info->target != NATIVE_TARGET_UNKNOWN;
 }

@@ -73,76 +73,76 @@ module Data.Char where
 
 ;;; ASCII control constants
 
-define [nul :: Char] 0x00
+define [nul :: Char] (Char 0x00)
   :doc "ASCII NUL (null) control character."
 
-define [soh :: Char] 0x01
+define [soh :: Char] (Char 0x01)
   :doc "ASCII SOH (start of heading) control character."
-define [stx :: Char] 0x02
+define [stx :: Char] (Char 0x02)
   :doc "ASCII STX (start of text) control character."
-define [etx :: Char] 0x03
+define [etx :: Char] (Char 0x03)
   :doc "ASCII ETX (end of text) control character."
-define [eot :: Char] 0x04
+define [eot :: Char] (Char 0x04)
   :doc "ASCII EOT (end of transmission) control character."
-define [enq :: Char] 0x05
+define [enq :: Char] (Char 0x05)
   :doc "ASCII ENQ (enquiry) control character."
-define [ack :: Char] 0x06
+define [ack :: Char] (Char 0x06)
   :doc "ASCII ACK (acknowledge) control character."
-define [bel :: Char] 0x07
+define [bel :: Char] (Char 0x07)
   :doc "ASCII BEL (bell) control character."
-define [bs :: Char] 0x08
+define [bs :: Char] (Char 0x08)
   :doc "ASCII BS (backspace) control character."
-define [tab :: Char] 0x09
+define [tab :: Char] (Char 0x09)
   :doc "ASCII HT (horizontal tab) control character."
-define [lf :: Char] 0x0a
+define [lf :: Char] (Char 0x0a)
   :doc "ASCII LF (line feed) control character."
-define [vt :: Char] 0x0b
+define [vt :: Char] (Char 0x0b)
   :doc "ASCII VT (vertical tab) control character."
-define [ff :: Char] 0x0c
+define [ff :: Char] (Char 0x0c)
   :doc "ASCII FF (form feed) control character."
-define [cr :: Char] 0x0d
+define [cr :: Char] (Char 0x0d)
   :doc "ASCII CR (carriage return) control character."
-define [so :: Char] 0x0e
+define [so :: Char] (Char 0x0e)
   :doc "ASCII SO (shift out) control character."
-define [si :: Char] 0x0f
+define [si :: Char] (Char 0x0f)
   :doc "ASCII SI (shift in) control character."
-define [dle :: Char] 0x10
+define [dle :: Char] (Char 0x10)
   :doc "ASCII DLE (data link escape) control character."
-define [dc1 :: Char] 0x11
+define [dc1 :: Char] (Char 0x11)
   :doc "ASCII DC1 (device control 1) control character."
-define [dc2 :: Char] 0x12
+define [dc2 :: Char] (Char 0x12)
   :doc "ASCII DC2 (device control 2) control character."
-define [dc3 :: Char] 0x13
+define [dc3 :: Char] (Char 0x13)
   :doc "ASCII DC3 (device control 3) control character."
-define [dc4 :: Char] 0x14
+define [dc4 :: Char] (Char 0x14)
   :doc "ASCII DC4 (device control 4) control character."
-define [nak :: Char] 0x15
+define [nak :: Char] (Char 0x15)
   :doc "ASCII NAK (negative acknowledge) control character."
-define [syn :: Char] 0x16
+define [syn :: Char] (Char 0x16)
   :doc "ASCII SYN (synchronous idle) control character."
-define [etb :: Char] 0x17
+define [etb :: Char] (Char 0x17)
   :doc "ASCII ETB (end of transmission block) control character."
-define [can :: Char] 0x18
+define [can :: Char] (Char 0x18)
   :doc "ASCII CAN (cancel) control character."
-define [em :: Char] 0x19
+define [em :: Char] (Char 0x19)
   :doc "ASCII EM (end of medium) control character."
-define [sub :: Char] 0x1a
+define [sub :: Char] (Char 0x1a)
   :doc "ASCII SUB (substitute) control character."
-define [esc :: Char] 0x1b
+define [esc :: Char] (Char 0x1b)
   :doc "ASCII ESC (escape) control character."
-define [fs :: Char] 0x1c
+define [fs :: Char] (Char 0x1c)
   :doc "ASCII FS (file separator) control character."
-define [gs :: Char] 0x1d
+define [gs :: Char] (Char 0x1d)
   :doc "ASCII GS (group separator) control character."
-define [rs :: Char] 0x1e
+define [rs :: Char] (Char 0x1e)
   :doc "ASCII RS (record separator) control character."
-define [us :: Char] 0x1f
+define [us :: Char] (Char 0x1f)
   :doc "ASCII US (unit separator) control character."
 
-define [space :: Char] 0x20
-define [del   :: Char] 0x7f
+define [space :: Char] (Char 0x20)
+define [del   :: Char] (Char 0x7f)
 
-define [delta :: Int] 0x61 - 0x41
+define [delta :: Int] (Int 0x61) - (Int 0x41)
 ;; Distance between lowercase and uppercase ASCII letters.
 
 

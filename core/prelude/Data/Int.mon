@@ -164,6 +164,8 @@ tests
   assert-eq (Int.positive? (I128 3)) True "all methods: I128 positive?"
   assert-eq (Int.negative? (I128 -3)) True "all methods: I128 negative?"
   assert-eq (Int.divisible? (I128 12) (I128 3)) True "all methods: I128 divisible?"
+  assert-eq (Int.zero? (I128 18446744073709551616)) False "I128 zero? preserves high bits"
+  assert-eq (Int.divisible? (I128 18446744073709551616) (I128 3)) False "I128 modulo preserves high bits"
   assert-eq (Int.zero? (U128 0)) True "all methods: U128 zero?"
   assert-eq (Int.nonzero? (U128 3)) True "all methods: U128 nonzero?"
   assert-eq (Int.positive? (U128 3)) True "all methods: U128 positive?"

@@ -1,13 +1,12 @@
-/* Text writer, bounded error reporting, and trace hook for the emit layer.
- * Ported from Nytrix's native support routines (MIT, Copyright (c) 2026 x3ric). */
+/// emit_io.c — writer, errors, profiles, and tracing
+//// Implementation
+/* Text writer, bounded error reporting, and trace hook for the emit layer. */
 #include "emit_internal.h"
 #include "emit_compat.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
-#include <strings.h>
 
 bool native_writer_reserve(native_writer_t *w, size_t extra) {
   if (!w || extra == 0)
@@ -84,25 +83,28 @@ void native_set_err(char *err, size_t err_len, const char *fmt, ...) {
 }
 
 /*
- * Channel-aware trace gate. A channel fires when either its own variable or
- * the shared TRACE_EMIT switch is set, so "TRACE_EMIT=1 ./monad test" lights
- * up every emitter trace while a narrow "TRACE_VECTORIZE=1" run stays quiet
- * everywhere else.
+ * Channel-aware trace gate. The shared MONAD_EMIT_TRACE switch enables every
+ * channel. Internal callers may keep short TRACE_FOO channel keys; the public
+ * environment spelling is normalized to MONAD_EMIT_TRACE_FOO.
  */
 bool trace_enabled(const char *channel) {
-  if (channel && channel[0]) {
-    if (emit_env_truthy(getenv("TRACE_EMIT")))
-      return true;
-    const char *flag = getenv(channel);
-    if (emit_env_truthy(flag))
-      return true;
-    /* A channel given as "TRACE_X" is also gated by "TRACE_X=1" written
-     * without the prefix split, e.g. DEVIRT=1 for TRACE_DEVIRT. */
-    if (strncmp(channel, "TRACE_", 6) == 0)
-      return emit_env_truthy(getenv(channel + 6));
+  if (emit_env_truthy(getenv("MONAD_EMIT_TRACE")))
+    return true;
+  if (!channel || !channel[0])
     return false;
-  }
-  return emit_env_truthy(getenv("TRACE_EMIT"));
+
+  if (strncmp(channel, "MONAD_EMIT_", 11) == 0)
+    return emit_env_truthy(getenv(channel));
+
+  const char *suffix = channel;
+  if (strncmp(channel, "TRACE_", 6) == 0)
+    suffix = channel + 6;
+
+  char env_name[128];
+  int n = snprintf(env_name, sizeof(env_name), "MONAD_EMIT_TRACE_%s", suffix);
+  if (n <= 0 || (size_t)n >= sizeof(env_name))
+    return false;
+  return emit_env_truthy(getenv(env_name));
 }
 
 void trace_line(const char *tag, const char *fmt, ...) {
@@ -119,19 +121,19 @@ void trace_line(const char *tag, const char *fmt, ...) {
 native_profile_kind_t native_profile_kind_from_name(const char *profile_name) {
   if (!profile_name || !*profile_name)
     return NATIVE_PROFILE_DEFAULT;
-  if (strcasecmp(profile_name, "default") == 0)
+  if (emit_ascii_ieq(profile_name, "default"))
     return NATIVE_PROFILE_DEFAULT;
-  if (strcasecmp(profile_name, "speed") == 0)
+  if (emit_ascii_ieq(profile_name, "speed"))
     return NATIVE_PROFILE_SPEED;
-  if (strcasecmp(profile_name, "peak") == 0)
+  if (emit_ascii_ieq(profile_name, "peak"))
     return NATIVE_PROFILE_PEAK;
-  if (strcasecmp(profile_name, "balanced") == 0)
+  if (emit_ascii_ieq(profile_name, "balanced"))
     return NATIVE_PROFILE_BALANCED;
-  if (strcasecmp(profile_name, "compile") == 0)
+  if (emit_ascii_ieq(profile_name, "compile"))
     return NATIVE_PROFILE_COMPILE;
-  if (strcasecmp(profile_name, "none") == 0)
+  if (emit_ascii_ieq(profile_name, "none"))
     return NATIVE_PROFILE_NONE;
-  if (strcasecmp(profile_name, "size") == 0)
+  if (emit_ascii_ieq(profile_name, "size"))
     return NATIVE_PROFILE_SIZE;
   return NATIVE_PROFILE_CUSTOM;
 }

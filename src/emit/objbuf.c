@@ -1,6 +1,7 @@
+/// objbuf.c — object byte buffer and relocation utilities
+//// Implementation
 /* Growable byte buffer with LE primitive writers and patch points — the
- * substrate every object/JIT writer in this directory builds on.
- * Ported from Nytrix native/object.c (MIT, Copyright (c) 2026 x3ric). */
+ * substrate every object/JIT writer in this directory builds on. */
 #include "objbuf.h"
 
 #include <stdlib.h>
@@ -130,7 +131,7 @@ bool elf32_write_sh(obj_buf_t *b, uint32_t name, uint32_t type, uint32_t flags,
          obj_u32(b, addralign) && obj_u32(b, entsize);
 }
 
-/* Debug-line record appender (from Nytrix native/object.c). */
+/* Debug-line record appender (from object emission). */
 bool native_debug_line_append(native_debug_line_t **lines,
                                  size_t *count, size_t *cap,
                                  native_debug_line_t line) {

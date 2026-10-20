@@ -1,3 +1,5 @@
+/// opt_redundant_load_elim.c — IR optimization pass: redundant load elim
+//// Implementation
 /*
  * Redundant-load elimination: removes memory loads when the same
  * location was recently loaded and no intervening store can alias it.
@@ -6,7 +8,6 @@
  *  Cooper & Torczon — Engineering a Compiler, 2nd Ed., Ch.10 §10.3.
  *  Muchnick — Advanced Compiler Design and Implementation, Ch.13 §13.3.
  *
- * Ported from Nytrix ir/opt/redundant_load_elim.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -65,13 +66,13 @@ bool ir_redundant_load_elim(ir_func_t *f) {
         (size_t)in->imm < count)
       escaped[in->imm] = true;
   }
-  #define NY_MEM_FORWARD_MAX 64
+  #define EMIT_MEM_FORWARD_MAX 64
   typedef struct {
     int addr;
     int value;
     unsigned flags;
-  } ny_mem_avail_t;
-  ny_mem_avail_t mem_avail[NY_MEM_FORWARD_MAX];
+  } emit_mem_avail_t;
+  emit_mem_avail_t mem_avail[EMIT_MEM_FORWARD_MAX];
   size_t mem_avail_count = 0;
 
   unsigned epoch = 1;
@@ -129,9 +130,9 @@ bool ir_redundant_load_elim(ir_func_t *f) {
       }
       mem_avail_count = w;
       if (!stored_entry && addr >= 0 && val >= 0 &&
-          mem_avail_count < NY_MEM_FORWARD_MAX)
+          mem_avail_count < EMIT_MEM_FORWARD_MAX)
         mem_avail[mem_avail_count++] =
-            (ny_mem_avail_t){addr, val, flags};
+            (emit_mem_avail_t){addr, val, flags};
       continue;
     }
     /*
@@ -174,8 +175,8 @@ bool ir_redundant_load_elim(ir_func_t *f) {
               break;
             }
           }
-          if (!found && mem_avail_count < NY_MEM_FORWARD_MAX) {
-            mem_avail[mem_avail_count++] = (ny_mem_avail_t){addr, in->dst, flags};
+          if (!found && mem_avail_count < EMIT_MEM_FORWARD_MAX) {
+            mem_avail[mem_avail_count++] = (emit_mem_avail_t){addr, in->dst, flags};
           }
         }
       }
@@ -208,7 +209,7 @@ bool ir_redundant_load_elim(ir_func_t *f) {
       }
     }
   }
-  #undef NY_MEM_FORWARD_MAX
+  #undef EMIT_MEM_FORWARD_MAX
   free(available_value);
   free(available_epoch);
   free(escaped);

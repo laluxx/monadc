@@ -1779,10 +1779,14 @@ successful lookup of the exact certificate.
 * Cycle 51 — symmetric exact-byte source loading
 
 The simple facade now exposes =monad_load_source=, =monad_load_string=, and
-=monad_load_file= as one native transaction over an exact byte view.  File
+=monad_load_file= as one native transaction over an exact byte view. File
 preparation and file execution share one owned file reader, eliminating the
 previous duplicated I/O path and making preparation/execution input semantics
-match.
+match. =monad_load_string= and =monad_prepare_string= clear result outputs
+before rejecting a null input, matching the byte and file entry points.
+The installed-SDK contract exercises ignored storage beyond an explicit byte
+count, embedded-NUL rejection, all three input forms, and rejected-reload
+rollback over static and shared linkage.
 
 * Cycle 52 — signature-parametric frozen handles and coherent reads
 

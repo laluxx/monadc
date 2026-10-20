@@ -1,0 +1,329 @@
+;;; BDD.mon --- Canonical Boolean functions by Shannon expansion
+
+:author   OpenAI
+:version  0.1.0
+:keywords logic bdd shannon boolean canonical sat equivalence model-checking
+
+;;; Commentary:
+
+ Syntax is not semantics.  Two Boolean expressions can look completely
+ different while denoting exactly the same function:
+
+      not (x and y)
+      (not x) or (not y)
+
+ A reduced ordered binary decision diagram gives every Boolean function one
+ canonical tree shape for a fixed variable order.  The construction is almost
+ embarrassingly small:
+
+      f = if x then f[x := True] else f[x := False]
+
+ recursively for each variable, followed by one reduction rule:
+
+      Node x a a  ==>  a.
+
+ Because both branches are themselves canonical, structural equality of the
+ resulting BDD decides semantic equivalence.  There is no truth-table special
+ case and no SAT primitive in the compiler.
+
+ This module keeps the implementation intentionally transparent.  It does not
+ hash-cons nodes, so equal subgraphs remain physically duplicated; the value is
+ a canonical tree rather than a maximally shared DAG.  Hash-consing would be an
+ optimization that preserves every function below.
+
+ The nice conceptual connection to Monad is the same one that appears in the
+ compiler: normalize rich surface structure into a smaller semantic form, then
+ make expensive questions trivial on the normalized representation.
+
+;;; Code:
+
+import Data.Bool
+
+module OpenAI.BDD
+  [BoolExpr BTrue BFalse BVar BNot BAnd BOr BXor BIte
+   Binding bind lookup-binding eval-expr
+   BDD BLeaf BNode build-bdd bdd-eq? bdd-eval
+   equivalent-under? satisfiable-under? tautology-under?
+   sat-count-under node-count]
+
+
+;;; Surface Boolean expressions
+
+data BoolExpr
+  = BTrue
+  | BFalse
+  | BVar Int
+  | BNot BoolExpr
+  | BAnd BoolExpr BoolExpr
+  | BOr BoolExpr BoolExpr
+  | BXor BoolExpr BoolExpr
+  | BIte BoolExpr BoolExpr BoolExpr
+
+
+define expr-eq? :: BoolExpr -> BoolExpr -> Bool
+  BTrue BTrue -> True
+  BFalse BFalse -> True
+  [BVar a] [BVar b] -> (= a b)
+  [BNot a] [BNot b] -> expr-eq? a b
+  [BAnd a b] [BAnd c d] -> and? (expr-eq? a c) (expr-eq? b d)
+  [BOr a b] [BOr c d] -> and? (expr-eq? a c) (expr-eq? b d)
+  [BXor a b] [BXor c d] -> and? (expr-eq? a c) (expr-eq? b d)
+  [BIte a b c] [BIte d e f] ->
+    and? (expr-eq? a d) (and? (expr-eq? b e) (expr-eq? c f))
+  _ _ -> False
+
+
+;;; Small smart constructors used while taking cofactors
+
+define bnot :: BoolExpr -> BoolExpr
+  BTrue -> BFalse
+  BFalse -> BTrue
+  [BNot inner] -> inner
+  other -> BNot other
+
+
+define band :: BoolExpr -> BoolExpr -> BoolExpr
+  BFalse _ -> BFalse
+  _ BFalse -> BFalse
+  BTrue right -> right
+  left BTrue -> left
+  left right | expr-eq? left right -> left
+  left right -> BAnd left right
+
+
+define bor :: BoolExpr -> BoolExpr -> BoolExpr
+  BTrue _ -> BTrue
+  _ BTrue -> BTrue
+  BFalse right -> right
+  left BFalse -> left
+  left right | expr-eq? left right -> left
+  left right -> BOr left right
+
+
+define bxor :: BoolExpr -> BoolExpr -> BoolExpr
+  BFalse right -> right
+  left BFalse -> left
+  BTrue right -> bnot right
+  left BTrue -> bnot left
+  left right | expr-eq? left right -> BFalse
+  left right -> BXor left right
+
+
+define bite :: BoolExpr -> BoolExpr -> BoolExpr -> BoolExpr
+  BTrue yes _ -> yes
+  BFalse _ no -> no
+  _ yes no | expr-eq? yes no -> yes
+  condition BTrue BFalse -> condition
+  condition yes no -> BIte condition yes no
+
+
+;;; Dynamic evaluation for reference semantics
+
+data Binding
+  = Binding Int Bool
+
+
+define bind :: Int -> Bool -> Binding
+  variable value -> Binding variable value
+
+
+define lookup-binding :: [Binding] -> Int -> Bool
+  [] _ -> False
+  [[Binding variable value]|_] wanted | (= variable wanted) -> value
+  [_|rest] wanted -> lookup-binding rest wanted
+
+
+define eval-expr :: [Binding] -> BoolExpr -> Bool
+  _ BTrue -> True
+  _ BFalse -> False
+  env [BVar variable] -> lookup-binding env variable
+  env [BNot expression] -> not? (eval-expr env expression)
+  env [BAnd left right] -> and? (eval-expr env left) (eval-expr env right)
+  env [BOr left right] -> or? (eval-expr env left) (eval-expr env right)
+  env [BXor left right] -> xor? (eval-expr env left) (eval-expr env right)
+  env [BIte condition yes no] ->
+    if eval-expr env condition
+      then eval-expr env yes
+      else eval-expr env no
+
+
+;;; Shannon cofactors
+
+define cofactor :: Int -> Bool -> BoolExpr -> BoolExpr
+  _ _ BTrue -> BTrue
+  _ _ BFalse -> BFalse
+  variable value [BVar candidate]
+    | (= variable candidate) -> if value then BTrue else BFalse
+  _ _ [BVar candidate] -> BVar candidate
+  variable value [BNot expression] -> bnot (cofactor variable value expression)
+  variable value [BAnd left right] ->
+    band (cofactor variable value left) (cofactor variable value right)
+  variable value [BOr left right] ->
+    bor (cofactor variable value left) (cofactor variable value right)
+  variable value [BXor left right] ->
+    bxor (cofactor variable value left) (cofactor variable value right)
+  variable value [BIte condition yes no] ->
+    bite
+      (cofactor variable value condition)
+      (cofactor variable value yes)
+      (cofactor variable value no)
+
+
+;;; Reduced ordered BDD
+
+data BDD
+  = BLeaf Bool
+  | BNode Int BDD BDD
+
+
+define bdd-eq? :: BDD -> BDD -> Bool
+  [BLeaf left] [BLeaf right] -> (= left right)
+  [BNode variable low high] [BNode other other-low other-high] ->
+    and? (= variable other)
+      (and? (bdd-eq? low other-low) (bdd-eq? high other-high))
+  _ _ -> False
+
+
+define mk-node :: Int -> BDD -> BDD -> BDD
+  _ low high | bdd-eq? low high -> low
+  variable low high -> BNode variable low high
+
+
+define build-bdd :: [Int] -> BoolExpr -> BDD
+  [] expression -> BLeaf (eval-expr [] expression)
+  [variable|rest] expression ->
+    mk-node variable
+      (build-bdd rest (cofactor variable False expression))
+      (build-bdd rest (cofactor variable True expression))
+
+
+define bdd-eval :: [Binding] -> BDD -> Bool
+  _ [BLeaf value] -> value
+  env [BNode variable low high] ->
+    if lookup-binding env variable
+      then bdd-eval env high
+      else bdd-eval env low
+
+
+define node-count :: BDD -> Int
+  [BLeaf _] -> 1
+  [BNode _ low high] -> 1 + node-count low + node-count high
+
+
+define bdd-has-true? :: BDD -> Bool
+  [BLeaf value] -> value
+  [BNode _ low high] -> or? (bdd-has-true? low) (bdd-has-true? high)
+
+
+define bdd-all-true? :: BDD -> Bool
+  [BLeaf value] -> value
+  [BNode _ low high] -> and? (bdd-all-true? low) (bdd-all-true? high)
+
+
+define equivalent-under? :: [Int] -> BoolExpr -> BoolExpr -> Bool
+  ordering left right ->
+    bdd-eq? (build-bdd ordering left) (build-bdd ordering right)
+
+
+define satisfiable-under? :: [Int] -> BoolExpr -> Bool
+  ordering expression -> bdd-has-true? (build-bdd ordering expression)
+
+
+define tautology-under? :: [Int] -> BoolExpr -> Bool
+  ordering expression -> bdd-all-true? (build-bdd ordering expression)
+
+
+;;; Model counting by explicit assignments
+
+| The reduced BDD can skip variables, which makes direct path counting require
+| level information.  For a small how-to example, explicit assignment
+| enumeration keeps the reference implementation obvious.
+define assignments :: [Int] -> [[Binding]]
+  [] -> list []
+  [variable|rest] ->
+    append-bindings variable (assignments rest)
+
+
+define append-bindings :: Int -> [[Binding]] -> [[Binding]]
+  _ [] -> []
+  variable [env|rest] ->
+    prepend
+      (prepend (Binding variable False) env)
+      (prepend
+        (prepend (Binding variable True) env)
+        (append-bindings variable rest))
+
+
+define count-satisfying :: BoolExpr -> [[Binding]] -> Int
+  _ [] -> 0
+  expression [env|rest] ->
+    (if eval-expr env expression then 1 else 0)
+      + count-satisfying expression rest
+
+
+define sat-count-under :: [Int] -> BoolExpr -> Int
+  ordering expression -> count-satisfying expression (assignments ordering)
+
+
+;;; Examples
+
+define x :: BoolExpr
+  BVar 0
+
+
+define y :: BoolExpr
+  BVar 1
+
+
+define z :: BoolExpr
+  BVar 2
+
+
+define de-morgan-left :: BoolExpr
+  bnot (band x y)
+
+
+define de-morgan-right :: BoolExpr
+  bor (bnot x) (bnot y)
+
+
+define xor-expanded :: BoolExpr
+  bor (band x (bnot y)) (band (bnot x) y)
+
+
+define distributive-left :: BoolExpr
+  band x (bor y z)
+
+
+define distributive-right :: BoolExpr
+  bor (band x y) (band x z)
+
+
+define majority3 :: BoolExpr
+  bor (band x y) (bor (band x z) (band y z))
+
+
+tests
+  :canonical-equivalence:
+  assert-eq (equivalent-under? (list 0 1) de-morgan-left de-morgan-right) True "De Morgan laws collapse to the same ordered BDD"
+  assert-eq (equivalent-under? (list 0 1) (BXor x y) xor-expanded) True "XOR and its sum-of-products expansion are semantically identical"
+  assert-eq (equivalent-under? (list 0 1 2) distributive-left distributive-right) True "distributivity becomes structural equality after normalization"
+  :canonical-equivalence:
+
+  :decision-problems:
+  assert-eq (satisfiable-under? (list 0 1) (band x (bnot x))) False "x and not x is unsatisfiable"
+  assert-eq (tautology-under? (list 0 1) (bor x (bnot x))) True "excluded middle reduces to True"
+  assert-eq (satisfiable-under? (list 0 1 2) majority3) True "majority has satisfying assignments"
+  :decision-problems:
+
+  :model-counting:
+  assert-eq (sat-count-under (list 0 1) (BXor x y)) 2 "two of four assignments satisfy XOR"
+  assert-eq (sat-count-under (list 0 1 2) majority3) 4 "exactly half of three-bit assignments have majority True"
+  :model-counting:
+
+  :reduction:
+  assert-eq
+    (node-count (build-bdd (list 0 1 2) (band x x)))
+    (node-count (build-bdd (list 0 1 2) x))
+    "redundant tests disappear under Shannon reduction"
+  :reduction:

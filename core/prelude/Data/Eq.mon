@@ -13,8 +13,12 @@
  Primitive representations may optimize equality, but the public relation,
  its complement, and their law belong to this core abstraction.
 
- Float equality follows the primitive comparison surface, including IEEE NaN
- behavior.
+ Float equality is an equivalence relation, including NaN. All NaNs form one
+ equality class; signed zeroes compare equal, matching the primitive =
+ operator. Raw IEEE predicates remain available for floating arithmetic;
+ callers requiring bitwise Float identity should use a separate bit-level
+ representation. The compiler must not apply no-NaN/fast-math assumptions to
+ the reflexivity check below.
 
 ;;; Code:
 
@@ -62,8 +66,14 @@ instance Eq String
   (eq? x y) => (= x y)
 
 
+| Float is special: the compiler already lowers '=' to primitive IEEE
+| comparison *inside the Eq Float instance* (as in the original Core).
+| Placing a Float '=' in an independent helper requires an Eq Float dictionary
+| before the instance exists; that is the Cycle 01 compiler failure.
+| Keep IEEE reflexivity tests inside the instance until the compiler exposes
+| a dedicated raw Float comparison/NaN intrinsic for ordinary functions.
 instance Eq Float
-  (eq? x y) => (= x y)
+  (eq? x y) => (or? (= x y) (and? (not? (= x x)) (not? (= y y))))
 
 
 tests
@@ -91,6 +101,21 @@ tests
   assert-eq (eq?     "alpha" "beta") False "Eq String eq? false"
   assert-eq (not-eq? "alpha" "beta") True  "Eq String not-eq? true"
   :string-instance:
+
+  :float-lawful-eq:
+  ;;; IEEE NaNs and infinities are generated inside native Monad test cases.
+  assert-eq (eq? (0.0 / 0.0) (0.0 / 0.0)) True "Float Eq groups NaNs into one equivalence class"
+  assert-eq (eq? (0.0 / 0.0) 2.5) False "Float Eq distinguishes NaN from finite"
+  assert-eq (eq? (1.0 / 0.0) (1.0 / 0.0)) True "Float Eq positive infinity reflexive"
+  assert-eq (eq? (0.0 - (1.0 / 0.0)) (0.0 - (1.0 / 0.0))) True "Float Eq negative infinity reflexive"
+  assert-eq (eq? (1.0 / 0.0) (0.0 - (1.0 / 0.0))) False "Float Eq opposite infinities distinct"
+  assert-eq (eq? -0.0 0.0) True "Float Eq signed zero equivalence"
+  assert-eq (not-eq? (0.0 / 0.0) (0.0 / 0.0)) False "Float not-eq complements NaN equivalence"
+  assert-eq (eq? (0.0 - 0.0) (0.0 - 0.0)) True "Float Eq is reflexive on zero"
+  assert-eq (eq? 2.5 2.5) True "Float Eq is reflexive on finite numbers"
+  assert-eq (eq? 2.5 3.5) False "Float Eq distinguishes finite numbers"
+  assert-eq (not-eq? 2.5 3.5) True "Float not-eq? complements lawful Eq"
+  :float-lawful-eq:
 
   :equivalence-laws:
   assert-eq (eq? 7 7) True "Eq Int is reflexive"

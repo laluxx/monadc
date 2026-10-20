@@ -1,3 +1,5 @@
+/// emit_parallel.c — parallel execution shim
+//// Implementation
 /*
  * emit_parallel.c — portable fan-out behind emit_compat.h's parallel-for.
  *
@@ -11,16 +13,13 @@
  * backtrace meaningful. MONAD_EMIT_PARALLEL=1 turns on a bounded worker pool
  * for the large sweeps (whole-program const folding, loop vectorization).
  *
- * Ported from Nytrix base/parallel.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "emit_compat.h"
 
+#include <stdatomic.h>
 #if !defined(_WIN32) && defined(__unix__)
 #include <pthread.h>
-#include <stdatomic.h>
 #define EMIT_HAVE_PTHREADS 1
-#else
-#include <stdatomic.h>
 #endif
 
 #define EMIT_PARALLEL_MAX_THREADS 16

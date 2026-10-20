@@ -1,8 +1,13 @@
 #ifndef READER_SYNTAX_H
 #define READER_SYNTAX_H
 
+#include <stdbool.h>
+
 /* Language-declared, scoped expression and indentation-block readers. */
 char *reader_syntax_expand(const char *source, const char *filename);
+/* True after expansion emitted a syntax diagnostic; lets the caller avoid
+ * relabeling a declaration error as an allocation failure. */
+bool reader_syntax_had_error(void);
 /* Expand a declared one-hole type notation, returning a newly allocated
  * canonical type spelling, or NULL when no active notation matches. */
 char *reader_type_syntax_expand(const char *type_text);

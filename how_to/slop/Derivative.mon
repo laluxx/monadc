@@ -29,14 +29,14 @@
  three lines (`nullable?`, `derive`, `matches?`); ∧ and ~ each cost one
  more clause apiece, in each of the two functions.  No state machine is
  ever built.  Yet the *sequence of derivatives* is the state machine, and
- `trace-steps` lets you watch it.
+ =trace-steps= lets you watch it.
 
  The notation comes from the compiler knowing nothing about regexes:
 
      reader-syntax Pattern        infix ∣ ∧ ⋅, postfix ⋆, prefix ~
      oneormore_  optional_        compile-time transformers, like `twice_`
 
- `oneormore X` is rewritten to `X ⋅ X⋆` before type checking; the user never
+ =oneormore X= is rewritten to `X ⋅ X⋆` before type checking; the user never
  writes the duplication.
 
 ;;; Code:

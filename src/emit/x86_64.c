@@ -1,3 +1,5 @@
+/// x86_64.c — x86-64 textual and machine-form emission
+//// Implementation
 /*
  * x86-64 native backend.
  *
@@ -6,10 +8,8 @@
  *   2. finalized machine-form -> x86-64 scalar text emission
  *      (native_x86_64_emit_mach_scalar).
  *
- * The third Nytrix path (a small AST/debug emitter) is preserved but
- * DISABLED in emit_ast_path.disabled.inc: it walks Nytrix's frontend AST
- * (program_t/stmt_t/expr_t), which is deliberately not part of this
- * general emit layer. Revive it only with a real AST contract.
+ * Source/frontend emission is intentionally absent: this unit consumes only
+ * verified backend IR and machine form.
  *
  * Target-independent IR and machine-form semantics belong outside this file.
  * Everything here is x86-64-specific: ABI details, fixed-register constraints,
@@ -21,11 +21,10 @@
  * in a wider register. Memory width, ABI location, register clobbers, and fault
  * behavior are semantic properties and must be preserved explicitly.
  *
- * Ported from Nytrix native/machine/x86_64.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "emit_internal.h"
 
-#define X64_NIR_MAX_SLOTS 4096
+#define X64_IR_MAX_SLOTS 4096
 
 typedef struct {
   const char *name;
@@ -37,30 +36,30 @@ typedef struct {
 typedef struct {
   native_writer_t *w;
   const native_target_info_t *target;
-  const ir_func_t *nyir;
-  int slot_offset[X64_NIR_MAX_SLOTS];
+  const ir_func_t *ir;
+  int slot_offset[X64_IR_MAX_SLOTS];
   int frame_slots;
   int frame_bytes;
   int max_local_slot;
-  bool value_f64[X64_NIR_MAX_SLOTS];
-  bool value_f32[X64_NIR_MAX_SLOTS];
-  bool local_f64[X64_NIR_MAX_SLOTS];
-  bool local_f32[X64_NIR_MAX_SLOTS];
+  bool value_f64[X64_IR_MAX_SLOTS];
+  bool value_f32[X64_IR_MAX_SLOTS];
+  bool local_f64[X64_IR_MAX_SLOTS];
+  bool local_f32[X64_IR_MAX_SLOTS];
   /*
-   * valmap[i] = index of the NYIR instruction that defines value i,
+   * valmap[i] = index of the IR instruction that defines value i,
    * or -1 if not defined.  Used for immediate-operand detection.
    */
-  int def_index[X64_NIR_MAX_SLOTS];
-  int use_count[X64_NIR_MAX_SLOTS];
-  bool fused_cmp[X64_NIR_MAX_SLOTS];
-  bool fused_const[X64_NIR_MAX_SLOTS];
-  int64_t fused_imm[X64_NIR_MAX_SLOTS];
+  int def_index[X64_IR_MAX_SLOTS];
+  int use_count[X64_IR_MAX_SLOTS];
+  bool fused_cmp[X64_IR_MAX_SLOTS];
+  bool fused_const[X64_IR_MAX_SLOTS];
+  int64_t fused_imm[X64_IR_MAX_SLOTS];
   bool is_leaf;
   const char *label_prefix;
   char epilogue_label[128];
   char *err;
   size_t err_len;
-} x64_nir_ctx_t;
+} x64_ir_ctx_t;
 
 
 #include <inttypes.h>
@@ -68,18 +67,18 @@ typedef struct {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static int x64_nir_slot(x64_nir_ctx_t *c, int value_id) {
-  if (value_id < 0 || value_id >= c->nyir->next_value)
+static int x64_ir_slot(x64_ir_ctx_t *c, int value_id) {
+  if (value_id < 0 || value_id >= c->ir->next_value)
     return -1;
   int s = c->frame_slots + value_id * 2;
-  if (s < 0 || s + 1 >= X64_NIR_MAX_SLOTS)
+  if (s < 0 || s + 1 >= X64_IR_MAX_SLOTS)
     return -1;
   c->slot_offset[s] = (s + 1) * 8;
   c->slot_offset[s + 1] = (s + 2) * 8;
   return s;
 }
 
-static bool x64_nir_inst_uses_value(const ir_inst_t *in,
+static bool x64_ir_inst_uses_value(const ir_inst_t *in,
                                        int value_id) {
   const int args[] = {in->a, in->b, in->c, in->d, in->e, in->f};
   for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); ++i) {
@@ -95,40 +94,40 @@ static bool x64_nir_inst_uses_value(const ir_inst_t *in,
   return false;
 }
 
-static void x64_nir_compute_frame(x64_nir_ctx_t *c) {
-  int max_val = c->nyir->next_value;
-  int max_local = c->nyir->param_count > 0
-                      ? (int)c->nyir->param_count - 1
+static void x64_ir_compute_frame(x64_ir_ctx_t *c) {
+  int max_val = c->ir->next_value;
+  int max_local = c->ir->param_count > 0
+                      ? (int)c->ir->param_count - 1
                       : -1;
-  for (int v = 0; v < max_val && v < X64_NIR_MAX_SLOTS; ++v) {
+  for (int v = 0; v < max_val && v < X64_IR_MAX_SLOTS; ++v) {
     c->def_index[v] = -1;
     c->use_count[v] = 0;
   }
-  for (size_t i = 0; i < c->nyir->len; ++i) {
-    const ir_inst_t *in = &c->nyir->data[i];
+  for (size_t i = 0; i < c->ir->len; ++i) {
+    const ir_inst_t *in = &c->ir->data[i];
     if ((in->op == IR_LOAD_LOCAL || in->op == IR_STORE_LOCAL) &&
         (int)in->imm > max_local)
       max_local = (int)in->imm;
-    if (in->dst >= 0 && in->dst < X64_NIR_MAX_SLOTS)
+    if (in->dst >= 0 && in->dst < X64_IR_MAX_SLOTS)
       c->def_index[in->dst] = (int)i;
     /*
      * Count uses of input values for next-use fusion.
      */
     const int args[] = {in->a, in->b, in->c, in->d, in->e, in->f};
     for (size_t j = 0; j < sizeof(args) / sizeof(args[0]); ++j) {
-      if (args[j] >= 0 && args[j] < X64_NIR_MAX_SLOTS)
+      if (args[j] >= 0 && args[j] < X64_IR_MAX_SLOTS)
         c->use_count[args[j]]++;
     }
     if (in->op == IR_CALL && in->extra_args && in->extra_args_len > 0) {
       for (size_t j = 0; j < in->extra_args_len; ++j) {
         int a = in->extra_args[j];
-        if (a >= 0 && a < X64_NIR_MAX_SLOTS) c->use_count[a]++;
+        if (a >= 0 && a < X64_IR_MAX_SLOTS) c->use_count[a]++;
       }
     }
   }
   c->is_leaf = true;
-  for (size_t i = 0; i < c->nyir->len; ++i) {
-    ir_op_t op = c->nyir->data[i].op;
+  for (size_t i = 0; i < c->ir->len; ++i) {
+    ir_op_t op = c->ir->data[i].op;
     if (op == IR_CALL) {
       c->is_leaf = false;
       break;
@@ -154,13 +153,13 @@ static void x64_nir_compute_frame(x64_nir_ctx_t *c) {
   c->max_local_slot = max_local + 1;
   c->frame_slots = c->max_local_slot;
   /*
-   * Pre-compute two consecutive slots for every NYIR value. Vector values
+   * Pre-compute two consecutive slots for every IR value. Vector values
    * use the second slot for their upper half; scalar values simply leave it
    * unused.
    */
   for (int v = 0; v < max_val &&
-                   c->frame_slots + v * 2 + 1 < X64_NIR_MAX_SLOTS; ++v)
-    x64_nir_slot(c, v);
+                   c->frame_slots + v * 2 + 1 < X64_IR_MAX_SLOTS; ++v)
+    x64_ir_slot(c, v);
   int total = c->frame_slots + max_val * 2;
   int raw = total * 8;
   /*
@@ -170,8 +169,8 @@ static void x64_nir_compute_frame(x64_nir_ctx_t *c) {
   c->frame_bytes = (raw + 15) & ~15;
 }
 
-static void x64_nir_slot_str(x64_nir_ctx_t *c, int slot, char *buf, size_t len) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS) { buf[0] = '\0'; return; }
+static void x64_ir_slot_str(x64_ir_ctx_t *c, int slot, char *buf, size_t len) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS) { buf[0] = '\0'; return; }
   if (c->is_leaf) {
     snprintf(buf, len, "%d(%%rsp)", c->frame_bytes - (slot + 2) * 8);
   } else {
@@ -185,27 +184,27 @@ static void x64_nir_slot_str(x64_nir_ctx_t *c, int slot, char *buf, size_t len) 
  * fixed register.  The value's stack home is the conservative handoff across
  * those boundaries.
  */
-static bool x64_nir_is_fixed_clobber(x64_nir_ctx_t *c,
+static bool x64_ir_is_fixed_clobber(x64_ir_ctx_t *c,
                                         const ir_inst_t *in, size_t idx);
 
 /*
  * Resolve a value through explicit COPY definitions to its CONST_I64 root.
  * The complete chain must lie in one fixed-register-safe region.
  */
-static bool x64_nir_try_remat_i64(x64_nir_ctx_t *c, int value_id,
+static bool x64_ir_try_remat_i64(x64_ir_ctx_t *c, int value_id,
                                      size_t use_idx, int64_t *out) {
-  if (value_id < 0 || value_id >= X64_NIR_MAX_SLOTS ||
-      use_idx > c->nyir->len)
+  if (value_id < 0 || value_id >= X64_IR_MAX_SLOTS ||
+      use_idx > c->ir->len)
     return false;
   int current = value_id;
   size_t before = use_idx;
   size_t root = 0;
   int64_t imm = 0;
-  for (size_t hops = 0; hops < X64_NIR_MAX_SLOTS; ++hops) {
+  for (size_t hops = 0; hops < X64_IR_MAX_SLOTS; ++hops) {
     int di = c->def_index[current];
     if (di < 0 || (size_t)di >= before)
       return false;
-    const ir_inst_t *def = &c->nyir->data[di];
+    const ir_inst_t *def = &c->ir->data[di];
     if (def->dst != current)
       return false;
     if (def->op == IR_CONST_I64) {
@@ -214,22 +213,22 @@ static bool x64_nir_try_remat_i64(x64_nir_ctx_t *c, int value_id,
       break;
     }
     if (def->op != IR_COPY || def->a < 0 ||
-        def->a >= X64_NIR_MAX_SLOTS)
+        def->a >= X64_IR_MAX_SLOTS)
       return false;
     current = def->a;
     before = (size_t)di;
-    if (hops + 1 == X64_NIR_MAX_SLOTS)
+    if (hops + 1 == X64_IR_MAX_SLOTS)
       return false;
   }
   for (size_t i = root + 1; i < use_idx; ++i) {
-    if (x64_nir_is_fixed_clobber(c, &c->nyir->data[i], i))
+    if (x64_ir_is_fixed_clobber(c, &c->ir->data[i], i))
       return false;
   }
   *out = imm;
   return true;
 }
 
-static bool x64_nir_is_fixed_clobber(x64_nir_ctx_t *c,
+static bool x64_ir_is_fixed_clobber(x64_ir_ctx_t *c,
                                         const ir_inst_t *in, size_t idx) {
   switch (in->op) {
   case IR_CALL:
@@ -239,12 +238,12 @@ static bool x64_nir_is_fixed_clobber(x64_nir_ctx_t *c,
   case IR_SHL_I64:
   case IR_SAR_I64: {
     int64_t count = 0;
-    return !x64_nir_try_remat_i64(c, in->b, idx, &count) ||
+    return !x64_ir_try_remat_i64(c, in->b, idx, &count) ||
            count < 1 || count > 63;
   }
   case IR_ROR32_I64: {
     int64_t count = 0;
-    return !x64_nir_try_remat_i64(c, in->b, idx, &count) ||
+    return !x64_ir_try_remat_i64(c, in->b, idx, &count) ||
            count < 0 || count >= 32;
   }
   default:
@@ -252,17 +251,17 @@ static bool x64_nir_is_fixed_clobber(x64_nir_ctx_t *c,
   }
 }
 
-static bool x64_nir_find_const_val(x64_nir_ctx_t *c, int value_id, int64_t *out) {
-  if (!c || !c->nyir || value_id < 0 || value_id >= (int)c->nyir->next_value)
+static bool x64_ir_find_const_val(x64_ir_ctx_t *c, int value_id, int64_t *out) {
+  if (!c || !c->ir || value_id < 0 || value_id >= (int)c->ir->next_value)
     return false;
   int current = value_id;
   for (size_t hops = 0; hops < 32; ++hops) {
-    if (current < 0 || current >= (int)c->nyir->next_value)
+    if (current < 0 || current >= (int)c->ir->next_value)
       return false;
     int di = c->def_index[current];
-    if (di < 0 || (size_t)di >= c->nyir->len)
+    if (di < 0 || (size_t)di >= c->ir->len)
       return false;
-    const ir_inst_t *def = &c->nyir->data[di];
+    const ir_inst_t *def = &c->ir->data[di];
     if (def->dst != current)
       return false;
     if (def->op == IR_CONST_I64) {
@@ -282,11 +281,11 @@ static bool x64_nir_find_const_val(x64_nir_ctx_t *c, int value_id, int64_t *out)
  * Check whether value_id has a constant/COPY definition that fits an x86-64
  * sign-extended imm32.
  */
-static bool x64_nir_try_const_i32(x64_nir_ctx_t *c, int value_id,
+static bool x64_ir_try_const_i32(x64_ir_ctx_t *c, int value_id,
                                      size_t use_idx, int64_t *out) {
   (void)use_idx;
   int64_t v = 0;
-  if (!x64_nir_find_const_val(c, value_id, &v) ||
+  if (!x64_ir_find_const_val(c, value_id, &v) ||
       v < INT32_MIN || v > INT32_MAX)
     return false;
   *out = v;
@@ -297,11 +296,11 @@ static bool x64_nir_try_const_i32(x64_nir_ctx_t *c, int value_id,
  * Check whether value_id is a constant/COPY shift count.
  * x86-64 immediate shifts use counts 1 through 63.
  */
-static bool x64_nir_try_shift_imm(x64_nir_ctx_t *c, int value_id,
+static bool x64_ir_try_shift_imm(x64_ir_ctx_t *c, int value_id,
                                      size_t use_idx, int *out) {
   (void)use_idx;
   int64_t v = 0;
-  if (!x64_nir_find_const_val(c, value_id, &v) ||
+  if (!x64_ir_find_const_val(c, value_id, &v) ||
       v < 1 || v > 63)
     return false;
   *out = (int)v;
@@ -313,10 +312,10 @@ static bool x64_nir_try_shift_imm(x64_nir_ctx_t *c, int value_id,
  * operands accept any count; division and modulo must not confuse a literal
  * divisor such as 5 with a shift count of 5.
  */
-static bool x64_nir_try_pow2_divisor(x64_nir_ctx_t *c, int value_id,
+static bool x64_ir_try_pow2_divisor(x64_ir_ctx_t *c, int value_id,
                                         size_t use_idx, int *out) {
   int64_t divisor = 0;
-  if (!x64_nir_try_const_i32(c, value_id, use_idx, &divisor) ||
+  if (!x64_ir_try_const_i32(c, value_id, use_idx, &divisor) ||
       divisor <= 1 || (divisor & (divisor - 1)) != 0)
     return false;
   int shift = 0;
@@ -328,8 +327,8 @@ static bool x64_nir_try_pow2_divisor(x64_nir_ctx_t *c, int value_id,
   return true;
 }
 
-static bool x64_nir_remat_consumer(const ir_inst_t *in, int value_id) {
-  if (!x64_nir_inst_uses_value(in, value_id))
+static bool x64_ir_remat_consumer(const ir_inst_t *in, int value_id) {
+  if (!x64_ir_inst_uses_value(in, value_id))
     return false;
   switch (in->op) {
   case IR_ADD_I64: case IR_SUB_I64: case IR_MUL_I64:
@@ -346,36 +345,36 @@ static bool x64_nir_remat_consumer(const ir_inst_t *in, int value_id) {
  * A home may be skipped only when this value has one COPY-only path to a
  * consumer in the same safe region.  Any unknown segment keeps its home.
  */
-static bool x64_nir_can_fuse_const(x64_nir_ctx_t *c, int value_id,
+static bool x64_ir_can_fuse_const(x64_ir_ctx_t *c, int value_id,
                                       size_t def_idx, int64_t *out) {
   int current = value_id;
   size_t current_def = def_idx;
-  for (size_t hops = 0; hops < X64_NIR_MAX_SLOTS; ++hops) {
-    if (current < 0 || current >= X64_NIR_MAX_SLOTS ||
+  for (size_t hops = 0; hops < X64_IR_MAX_SLOTS; ++hops) {
+    if (current < 0 || current >= X64_IR_MAX_SLOTS ||
         c->use_count[current] != 1)
       return false;
     size_t use_idx = current_def + 1;
-    while (use_idx < c->nyir->len &&
-           !x64_nir_inst_uses_value(&c->nyir->data[use_idx], current))
+    while (use_idx < c->ir->len &&
+           !x64_ir_inst_uses_value(&c->ir->data[use_idx], current))
       use_idx++;
-    if (use_idx == c->nyir->len)
+    if (use_idx == c->ir->len)
       return false;
-    const ir_inst_t *use = &c->nyir->data[use_idx];
+    const ir_inst_t *use = &c->ir->data[use_idx];
     if (use->op == IR_COPY && use->a == current && use->dst >= 0 &&
-        use->dst < X64_NIR_MAX_SLOTS) {
+        use->dst < X64_IR_MAX_SLOTS) {
       current = use->dst;
       current_def = use_idx;
       continue;
     }
-    if (!x64_nir_remat_consumer(use, current))
+    if (!x64_ir_remat_consumer(use, current))
       return false;
-    return x64_nir_try_remat_i64(c, value_id, use_idx, out);
+    return x64_ir_try_remat_i64(c, value_id, use_idx, out);
   }
   return false;
 }
 
-static bool x64_nir_load(x64_nir_ctx_t *c, int slot) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS)
+static bool x64_ir_load(x64_ir_ctx_t *c, int slot) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS)
     return false;
   if (c->is_leaf) {
     int off = c->frame_bytes - (slot + 2) * 8;
@@ -386,8 +385,8 @@ static bool x64_nir_load(x64_nir_ctx_t *c, int slot) {
                           c->slot_offset[slot]);
 }
 
-static bool x64_nir_store(x64_nir_ctx_t *c, int slot) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS)
+static bool x64_ir_store(x64_ir_ctx_t *c, int slot) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS)
     return false;
   if (c->is_leaf) {
     int off = c->frame_bytes - (slot + 2) * 8;
@@ -398,7 +397,7 @@ static bool x64_nir_store(x64_nir_ctx_t *c, int slot) {
                           c->slot_offset[slot]);
 }
 
-static bool x64_nir_materialize_i64(x64_nir_ctx_t *c, int64_t imm) {
+static bool x64_ir_materialize_i64(x64_ir_ctx_t *c, int64_t imm) {
   if (imm >= INT32_MIN && imm <= INT32_MAX)
     return native_printf(c->w, "\tmovq\t$%" PRId64 ", %%rax\n", imm);
   return native_printf(c->w, "\tmovabsq\t$%" PRId64 ", %%rax\n", imm);
@@ -409,16 +408,16 @@ static bool x64_nir_materialize_i64(x64_nir_ctx_t *c, int64_t imm) {
  * skipped (see can_fuse_const).  Fused constants are rematerialized with the
  * signed form that preserves their full i64 value.
  */
-static bool x64_nir_load_value(x64_nir_ctx_t *c, int value_id) {
-  if (value_id >= 0 && value_id < X64_NIR_MAX_SLOTS &&
+static bool x64_ir_load_value(x64_ir_ctx_t *c, int value_id) {
+  if (value_id >= 0 && value_id < X64_IR_MAX_SLOTS &&
       c->fused_const[value_id]) {
-    return x64_nir_materialize_i64(c, c->fused_imm[value_id]);
+    return x64_ir_materialize_i64(c, c->fused_imm[value_id]);
   }
-  return x64_nir_load(c, x64_nir_slot(c, value_id));
+  return x64_ir_load(c, x64_ir_slot(c, value_id));
 }
 
-static bool x64_nir_load_xmm(x64_nir_ctx_t *c, int slot, int xmm) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS ||
+static bool x64_ir_load_xmm(x64_ir_ctx_t *c, int slot, int xmm) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS ||
       xmm < 0 || xmm > 15)
     return false;
   if (c->is_leaf) {
@@ -430,8 +429,8 @@ static bool x64_nir_load_xmm(x64_nir_ctx_t *c, int slot, int xmm) {
                           c->slot_offset[slot], xmm);
 }
 
-static bool x64_nir_store_xmm(x64_nir_ctx_t *c, int slot, int xmm) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS ||
+static bool x64_ir_store_xmm(x64_ir_ctx_t *c, int slot, int xmm) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS ||
       xmm < 0 || xmm > 15)
     return false;
   if (c->is_leaf) {
@@ -443,8 +442,8 @@ static bool x64_nir_store_xmm(x64_nir_ctx_t *c, int slot, int xmm) {
                           c->slot_offset[slot]);
 }
 
-static bool x64_nir_load_xmm_f32(x64_nir_ctx_t *c, int slot, int xmm) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS ||
+static bool x64_ir_load_xmm_f32(x64_ir_ctx_t *c, int slot, int xmm) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS ||
       xmm < 0 || xmm > 15)
     return false;
   if (c->is_leaf) {
@@ -456,8 +455,8 @@ static bool x64_nir_load_xmm_f32(x64_nir_ctx_t *c, int slot, int xmm) {
                           c->slot_offset[slot], xmm);
 }
 
-static bool x64_nir_store_xmm_f32(x64_nir_ctx_t *c, int slot, int xmm) {
-  if (slot < 0 || slot >= X64_NIR_MAX_SLOTS ||
+static bool x64_ir_store_xmm_f32(x64_ir_ctx_t *c, int slot, int xmm) {
+  if (slot < 0 || slot >= X64_IR_MAX_SLOTS ||
       xmm < 0 || xmm > 15)
     return false;
   if (c->is_leaf) {
@@ -469,24 +468,24 @@ static bool x64_nir_store_xmm_f32(x64_nir_ctx_t *c, int slot, int xmm) {
                           c->slot_offset[slot]);
 }
 
-static void x64_nir_classify_values(x64_nir_ctx_t *c) {
-  if (!c || !c->nyir)
+static void x64_ir_classify_values(x64_ir_ctx_t *c) {
+  if (!c || !c->ir)
     return;
-  size_t param_count = c->nyir->param_count < X64_NIR_MAX_SLOTS
-                           ? c->nyir->param_count
-                           : X64_NIR_MAX_SLOTS;
+  size_t param_count = c->ir->param_count < X64_IR_MAX_SLOTS
+                           ? c->ir->param_count
+                           : X64_IR_MAX_SLOTS;
   for (size_t i = 0; i < param_count; ++i) {
-    c->local_f64[i] = c->nyir->param_types[i] == IR_PARAM_F64;
-    c->local_f32[i] = c->nyir->param_types[i] == IR_PARAM_F32;
+    c->local_f64[i] = c->ir->param_types[i] == IR_PARAM_F64;
+    c->local_f32[i] = c->ir->param_types[i] == IR_PARAM_F32;
   }
-  for (size_t i = 0; i < c->nyir->len; ++i) {
-    const ir_inst_t *in = &c->nyir->data[i];
-    if (in->dst >= 0 && in->dst < X64_NIR_MAX_SLOTS &&
+  for (size_t i = 0; i < c->ir->len; ++i) {
+    const ir_inst_t *in = &c->ir->data[i];
+    if (in->dst >= 0 && in->dst < X64_IR_MAX_SLOTS &&
         (ir_op_is_f64(in->op) ||
          (in->op == IR_CALL && (in->flags & IR_INST_F_RET_F64)) ||
          (in->op == IR_LOAD_I64 && (in->flags & IR_INST_F_MEM_F64))))
       c->value_f64[in->dst] = true;
-    if (in->dst >= 0 && in->dst < X64_NIR_MAX_SLOTS &&
+    if (in->dst >= 0 && in->dst < X64_IR_MAX_SLOTS &&
         (ir_op_is_f32(in->op) ||
          ((in->flags & IR_INST_F_RET_F32) &&
           in->op == IR_CALL)))
@@ -495,51 +494,51 @@ static void x64_nir_classify_values(x64_nir_ctx_t *c) {
   bool changed = true;
   while (changed) {
     changed = false;
-    for (size_t i = 0; i < c->nyir->len; ++i) {
-      const ir_inst_t *in = &c->nyir->data[i];
+    for (size_t i = 0; i < c->ir->len; ++i) {
+      const ir_inst_t *in = &c->ir->data[i];
       if (in->op == IR_COPY && in->dst >= 0 && in->a >= 0 &&
-          in->dst < X64_NIR_MAX_SLOTS && in->a < X64_NIR_MAX_SLOTS &&
+          in->dst < X64_IR_MAX_SLOTS && in->a < X64_IR_MAX_SLOTS &&
           c->value_f64[in->a] && !c->value_f64[in->dst]) {
         c->value_f64[in->dst] = true;
         changed = true;
       } else if (in->op == IR_COPY && in->dst >= 0 && in->a >= 0 &&
-          in->dst < X64_NIR_MAX_SLOTS && in->a < X64_NIR_MAX_SLOTS &&
+          in->dst < X64_IR_MAX_SLOTS && in->a < X64_IR_MAX_SLOTS &&
           c->value_f32[in->a] && !c->value_f32[in->dst]) {
         c->value_f32[in->dst] = true;
         changed = true;
       } else if (in->op == IR_LOAD_LOCAL && in->dst >= 0 && in->imm >= 0 &&
-                 in->dst < X64_NIR_MAX_SLOTS &&
-                 in->imm < X64_NIR_MAX_SLOTS && c->local_f64[in->imm] &&
+                 in->dst < X64_IR_MAX_SLOTS &&
+                 in->imm < X64_IR_MAX_SLOTS && c->local_f64[in->imm] &&
                  !c->value_f64[in->dst]) {
         c->value_f64[in->dst] = true;
         changed = true;
       } else if (in->op == IR_LOAD_LOCAL && in->dst >= 0 && in->imm >= 0 &&
-                 in->dst < X64_NIR_MAX_SLOTS &&
-                 in->imm < X64_NIR_MAX_SLOTS && c->local_f32[in->imm] &&
+                 in->dst < X64_IR_MAX_SLOTS &&
+                 in->imm < X64_IR_MAX_SLOTS && c->local_f32[in->imm] &&
                  !c->value_f32[in->dst]) {
         c->value_f32[in->dst] = true;
         changed = true;
       } else if (in->op == IR_LOAD_LOCAL && in->dst >= 0 && in->imm >= 0 &&
-                 in->dst < X64_NIR_MAX_SLOTS &&
-                 in->imm < X64_NIR_MAX_SLOTS && c->value_f64[in->dst] &&
+                 in->dst < X64_IR_MAX_SLOTS &&
+                 in->imm < X64_IR_MAX_SLOTS && c->value_f64[in->dst] &&
                  !c->local_f64[in->imm]) {
         c->local_f64[in->imm] = true;
         changed = true;
       } else if (in->op == IR_LOAD_LOCAL && in->dst >= 0 && in->imm >= 0 &&
-                 in->dst < X64_NIR_MAX_SLOTS &&
-                 in->imm < X64_NIR_MAX_SLOTS && c->value_f32[in->dst] &&
+                 in->dst < X64_IR_MAX_SLOTS &&
+                 in->imm < X64_IR_MAX_SLOTS && c->value_f32[in->dst] &&
                  !c->local_f32[in->imm]) {
         c->local_f32[in->imm] = true;
         changed = true;
       } else if (in->op == IR_STORE_LOCAL && in->a >= 0 && in->imm >= 0 &&
-                 in->a < X64_NIR_MAX_SLOTS &&
-                 in->imm < X64_NIR_MAX_SLOTS && c->value_f64[in->a] &&
+                 in->a < X64_IR_MAX_SLOTS &&
+                 in->imm < X64_IR_MAX_SLOTS && c->value_f64[in->a] &&
                  !c->local_f64[in->imm]) {
         c->local_f64[in->imm] = true;
         changed = true;
       } else if (in->op == IR_STORE_LOCAL && in->a >= 0 && in->imm >= 0 &&
-                 in->a < X64_NIR_MAX_SLOTS &&
-                 in->imm < X64_NIR_MAX_SLOTS && c->value_f32[in->a] &&
+                 in->a < X64_IR_MAX_SLOTS &&
+                 in->imm < X64_IR_MAX_SLOTS && c->value_f32[in->a] &&
                  !c->local_f32[in->imm]) {
         c->local_f32[in->imm] = true;
         changed = true;
@@ -548,12 +547,12 @@ static void x64_nir_classify_values(x64_nir_ctx_t *c) {
            in->op == IR_MUL_F64 || in->op == IR_DIV_F64 ||
            in->op == IR_SQRT_F64 || in->op == IR_SIN_F64 ||
            in->op == IR_COS_F64)) {
-        if (in->a >= 0 && in->a < X64_NIR_MAX_SLOTS &&
+        if (in->a >= 0 && in->a < X64_IR_MAX_SLOTS &&
             !c->value_f64[in->a]) {
           c->value_f64[in->a] = true;
           changed = true;
         }
-        if (in->b >= 0 && in->b < X64_NIR_MAX_SLOTS &&
+        if (in->b >= 0 && in->b < X64_IR_MAX_SLOTS &&
             !c->value_f64[in->b]) {
           c->value_f64[in->b] = true;
           changed = true;
@@ -561,12 +560,12 @@ static void x64_nir_classify_values(x64_nir_ctx_t *c) {
       }
       if ((in->op == IR_ADD_F32 || in->op == IR_SUB_F32 ||
            in->op == IR_MUL_F32 || in->op == IR_DIV_F32)) {
-        if (in->a >= 0 && in->a < X64_NIR_MAX_SLOTS &&
+        if (in->a >= 0 && in->a < X64_IR_MAX_SLOTS &&
             !c->value_f32[in->a]) {
           c->value_f32[in->a] = true;
           changed = true;
         }
-        if (in->b >= 0 && in->b < X64_NIR_MAX_SLOTS &&
+        if (in->b >= 0 && in->b < X64_IR_MAX_SLOTS &&
             !c->value_f32[in->b]) {
           c->value_f32[in->b] = true;
           changed = true;
@@ -576,7 +575,7 @@ static void x64_nir_classify_values(x64_nir_ctx_t *c) {
   }
 }
 
-static const char *x64_nir_setcc(ir_cmp_t cmp) {
+static const char *x64_ir_setcc(ir_cmp_t cmp) {
   switch (cmp) {
   case IR_CMP_EQ:
     return "sete";
@@ -594,7 +593,7 @@ static const char *x64_nir_setcc(ir_cmp_t cmp) {
   return "sete";
 }
 
-static const char *x64_nir_jcc(ir_cmp_t cmp) {
+static const char *x64_ir_jcc(ir_cmp_t cmp) {
   switch (cmp) {
   case IR_CMP_EQ: return "je";
   case IR_CMP_NE: return "jne";
@@ -606,7 +605,7 @@ static const char *x64_nir_jcc(ir_cmp_t cmp) {
   return "jne";
 }
 
-static const char *x64_nir_f64_setcc(ir_cmp_t cmp) {
+static const char *x64_ir_f64_setcc(ir_cmp_t cmp) {
   switch (cmp) {
   case IR_CMP_EQ:
     return "sete";
@@ -628,10 +627,10 @@ static const char *x64_nir_f64_setcc(ir_cmp_t cmp) {
  * Check whether value_id has a full-width constant/COPY definition in this
  * use's safe region.
  */
-static bool x64_nir_try_const_i64(x64_nir_ctx_t *c, int value_id,
+static bool x64_ir_try_const_i64(x64_ir_ctx_t *c, int value_id,
                                      size_t use_idx, int64_t *out) {
   (void)use_idx;
-  return x64_nir_find_const_val(c, value_id, out);
+  return x64_ir_find_const_val(c, value_id, out);
 }
 
 /*
@@ -642,7 +641,7 @@ static bool x64_nir_try_const_i64(x64_nir_ctx_t *c, int value_id,
  *   q = mulhs(x, M); if (M < 0) q += x; q >>= s; q -= (x >> 63);
  * equals x / ad (C truncation toward zero).
  */
-static void x64_nir_sdiv_magic(uint64_t ad, int64_t *magic_out,
+static void x64_ir_sdiv_magic(uint64_t ad, int64_t *magic_out,
                                   unsigned *shift_out) {
   const uint64_t two63 = (uint64_t)1 << 63;
   uint64_t anc = two63 - 1 - (two63 % ad);
@@ -671,16 +670,16 @@ static void x64_nir_sdiv_magic(uint64_t ad, int64_t *magic_out,
  * divisor is a known non-power-of-2 constant and in->a holds the i64 dividend.
  * Leaves the result in %rax and stores it to in->dst.
  */
-static bool x64_nir_emit_sdiv_magic(x64_nir_ctx_t *c,
+static bool x64_ir_emit_sdiv_magic(x64_ir_ctx_t *c,
                                        const ir_inst_t *in,
                                        int64_t divisor, bool want_rem) {
   uint64_t ad = divisor >= 0 ? (uint64_t)divisor
                              : (uint64_t)(-(divisor + 1)) + 1;
   int64_t magic = 0;
   unsigned s = 0;
-  x64_nir_sdiv_magic(ad, &magic, &s);
+  x64_ir_sdiv_magic(ad, &magic, &s);
   bool negate = divisor < 0;
-  if (!x64_nir_load_value(c, in->a) ||
+  if (!x64_ir_load_value(c, in->a) ||
       !native_put(c->w, "\tmovq\t%rax, %r9\n") ||
       !native_printf(c->w, "\tmovabsq\t$%" PRId64 ", %%r10\n", magic) ||
       !native_put(c->w, "\timulq\t%r10\n\tmovq\t%rdx, %rax\n"))
@@ -709,10 +708,10 @@ static bool x64_nir_emit_sdiv_magic(x64_nir_ctx_t *c,
     if (!native_put(c->w, "\tsubq\t%r10, %rax\n"))
       return false;
   }
-  return x64_nir_store(c, x64_nir_slot(c, in->dst));
+  return x64_ir_store(c, x64_ir_slot(c, in->dst));
 }
 
-static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
+static bool x64_ir_emit_inst(x64_ir_ctx_t *c,
                                   const ir_inst_t *in, size_t idx) {
   switch (in->op) {
   case IR_NOP:
@@ -721,33 +720,33 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     int64_t imm = 0;
     if (in->dst < 0)
       return true;
-    x64_nir_slot(c, in->dst);
-    if (x64_nir_can_fuse_const(c, in->dst, idx, &imm)) {
+    x64_ir_slot(c, in->dst);
+    if (x64_ir_can_fuse_const(c, in->dst, idx, &imm)) {
       c->fused_const[in->dst] = true;
       c->fused_imm[in->dst] = imm;
       return true;
     }
-    return x64_nir_materialize_i64(c, in->imm) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+    return x64_ir_materialize_i64(c, in->imm) &&
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_CONST_F64:
   case IR_CONST_F32:
     if (in->dst < 0)
       return true;
-    x64_nir_slot(c, in->dst);
+    x64_ir_slot(c, in->dst);
     return native_printf(c->w, "\tmovabsq\t$%" PRId64 ", %%rax\n", in->imm) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_COPY: {
     int64_t imm = 0;
     if (in->dst < 0)
       return true;
-    if (x64_nir_can_fuse_const(c, in->dst, idx, &imm)) {
+    if (x64_ir_can_fuse_const(c, in->dst, idx, &imm)) {
       c->fused_const[in->dst] = true;
       c->fused_imm[in->dst] = imm;
       return true;
     }
-    return x64_nir_load_value(c, in->a) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->a) &&
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_LOAD_LOCAL:
     if (in->dst < 0)
@@ -757,29 +756,29 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
      */
     if (in->imm < 0 || (int)in->imm >= c->max_local_slot) {
       native_set_err(c->err, c->err_len,
-                        "nyir x86-64: load.local invalid slot %" PRId64, in->imm);
+                        "ir x86-64: load.local invalid slot %" PRId64, in->imm);
       return false;
     }
     c->slot_offset[in->imm] = (in->imm + 1) * 8;
-    if (getenv("NYTRIX_NATIVE_TRACE_LOCALS"))
+    if (getenv("MONAD_EMIT_TRACE_LOCALS"))
       fprintf(stderr, "[native-local] load slot=%" PRId64 " f64=%d f32=%d dst=%d\\n",
-              in->imm, in->imm < X64_NIR_MAX_SLOTS ? c->local_f64[in->imm] : 0,
-              in->imm < X64_NIR_MAX_SLOTS ? c->local_f32[in->imm] : 0,
+              in->imm, in->imm < X64_IR_MAX_SLOTS ? c->local_f64[in->imm] : 0,
+              in->imm < X64_IR_MAX_SLOTS ? c->local_f32[in->imm] : 0,
               in->dst);
-    if (in->imm < X64_NIR_MAX_SLOTS && c->local_f64[in->imm])
-      return x64_nir_load_xmm(c, (int)in->imm, 0) &&
-             x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
-    if (in->imm < X64_NIR_MAX_SLOTS && c->local_f32[in->imm])
-      return x64_nir_load_xmm_f32(c, (int)in->imm, 0) &&
-             x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
-    return x64_nir_load(c, (int)in->imm) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+    if (in->imm < X64_IR_MAX_SLOTS && c->local_f64[in->imm])
+      return x64_ir_load_xmm(c, (int)in->imm, 0) &&
+             x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
+    if (in->imm < X64_IR_MAX_SLOTS && c->local_f32[in->imm])
+      return x64_ir_load_xmm_f32(c, (int)in->imm, 0) &&
+             x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
+    return x64_ir_load(c, (int)in->imm) &&
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_ADDR_LOCAL:
     if (in->dst < 0)
       return true;
     if (in->imm < 0 || (int)in->imm >= c->max_local_slot) {
       native_set_err(c->err, c->err_len,
-                        "nyir x86-64: addr.local invalid slot %" PRId64,
+                        "ir x86-64: addr.local invalid slot %" PRId64,
                         in->imm);
       return false;
     }
@@ -789,30 +788,30 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
      * loads/stores so addr_of(local) aliases the actual O0 frame slot.
      */
     char addr[64];
-    x64_nir_slot_str(c, (int)in->imm, addr, sizeof(addr));
+    x64_ir_slot_str(c, (int)in->imm, addr, sizeof(addr));
     return native_printf(c->w, "\tleaq\t%s, %%rax\n", addr) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_ADDR_SYMBOL:
     if (in->dst < 0)
       return true;
     if (!in->symbol || !in->symbol[0]) {
       native_set_err(c->err, c->err_len,
-                        "nyir x86-64: addr.symbol missing symbol name");
+                        "ir x86-64: addr.symbol missing symbol name");
       return false;
     }
     return native_printf(c->w, "\tleaq\t%s(%%rip), %%rax\n", in->symbol) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_ALLOCA:
     if (in->dst < 0)
       return true;
     return native_printf(c->w, "\tsubq\t$%" PRId64 ", %%rsp\n\tandq\t$-16, %%rsp\n\tmovq\t%%rsp, %%rax\n", in->imm) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_COPY_STRUCT:
     if (in->imm <= 0)
       return true;
-    return x64_nir_load_value(c, in->b) &&
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %rsi\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovq\t%rax, %rdi\n") &&
            native_printf(c->w, "\tmovq\t$%" PRId64 ", %%rcx\n\trep movsb\n", in->imm);
   case IR_CAPTURE_RET:
@@ -835,197 +834,197 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
       break;
     default:
       native_set_err(c->err, c->err_len,
-                        "nyir x86-64: invalid capture.ret selector");
+                        "ir x86-64: invalid capture.ret selector");
       return false;
     }
-    return x64_nir_store(c, x64_nir_slot(c, in->dst));
+    return x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_VEC4_ADD_F64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovapd\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\taddpd\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_SUB_F64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovapd\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tsubpd\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_MUL_F64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovapd\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tmulpd\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_DIV_F64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovapd\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tdivpd\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_FMA_F64: {
-    int aslot = x64_nir_slot(c, in->a);
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, aslot, 0) &&
+    int aslot = x64_ir_slot(c, in->a);
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, aslot, 0) &&
            native_printf(c->w, "\tmovapd\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
-           x64_nir_load_xmm(c, x64_nir_slot(c, in->c), 2) &&
+           x64_ir_load_xmm(c, x64_ir_slot(c, in->c), 2) &&
            native_put(c->w, "\tmulpd\t%xmm1, %xmm0\n\taddpd\t%xmm2, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_SET1_F64: {
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_put(c->w, "\tmovddup\t%xmm0, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_LOAD_F64: {
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovupd\t(%rax), %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_STORE_F64: {
-    return x64_nir_load_value(c, in->a) &&
-           x64_nir_load_xmm(c, x64_nir_slot(c, in->b), 0) &&
+    return x64_ir_load_value(c, in->a) &&
+           x64_ir_load_xmm(c, x64_ir_slot(c, in->b), 0) &&
            native_put(c->w, "\tmovupd\t%xmm0, (%rax)\n");
   }
   case IR_VEC4_SHUFFLE_F64: {
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tshufpd\t$%" PRId64 ", %%xmm0, %%xmm0\n", in->imm & 3) &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_REDUCE_ADD_F64: {
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->b), 0) &&
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->b), 0) &&
            native_put(c->w, "\tmovapd\t%xmm0, %xmm1\n"
                                "\tshufpd\t$1, %xmm1, %xmm1\n"
                                "\taddsd\t%xmm1, %xmm0\n") &&
-           x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 1) &&
+           x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 1) &&
            native_put(c->w, "\taddsd\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_ADD_F32: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovaps\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\taddps\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_SUB_F32: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovaps\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tsubps\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_MUL_F32: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovaps\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tmulps\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_DIV_F32: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovaps\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tdivps\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_FMA_F32: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovaps\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
-           x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->c), 2) &&
+           x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->c), 2) &&
            native_put(c->w, "\tmulps\t%xmm1, %xmm0\n\taddps\t%xmm2, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_SET1_F32: {
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_put(c->w, "\tshufps\t$0, %xmm0, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_LOAD_F32: {
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovups\t(%rax), %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC8_STORE_F32: {
-    return x64_nir_load_value(c, in->a) &&
-           x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->b), 0) &&
+    return x64_ir_load_value(c, in->a) &&
+           x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->b), 0) &&
            native_put(c->w, "\tmovups\t%xmm0, (%rax)\n");
   }
   case IR_VEC8_SHUFFLE_F32: {
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tshufps\t$%" PRId64 ", %%xmm0, %%xmm0\n", in->imm & 0xff) &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_SET1_I64: {
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovq\t%rax, %xmm0\n"
                                "\tpunpcklqdq\t%xmm0, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_ADD_I64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovdqa\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tpaddq\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_SUB_I64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovdqa\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tpsubq\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_AND_I64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovdqa\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tpand\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_OR_I64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovdqa\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tpor\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_XOR_I64: {
-    int bslot = x64_nir_slot(c, in->b);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    int bslot = x64_ir_slot(c, in->b);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\tmovdqa\t-%d(%%rbp), %%xmm1\n", c->slot_offset[bslot]) &&
            native_put(c->w, "\tpxor\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_LOAD_I64: {
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovdqu\t(%rax), %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_STORE_I64: {
-    return x64_nir_load_value(c, in->a) &&
-           x64_nir_load_xmm(c, x64_nir_slot(c, in->b), 0) &&
+    return x64_ir_load_value(c, in->a) &&
+           x64_ir_load_xmm(c, x64_ir_slot(c, in->b), 0) &&
            native_put(c->w, "\tmovdqu\t%xmm0, (%rax)\n");
   }
   case IR_VEC4_SHL_I64: {
     int shift = 0;
-    if (x64_nir_try_shift_imm(c, in->b, idx, &shift))
-      return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    if (x64_ir_try_shift_imm(c, in->b, idx, &shift))
+      return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
              native_printf(c->w, "\tmovdqa\t%%xmm0, %%xmm1\n\tmovq\t$%d, %%r11\n"
                                     "\tmovq\t%%r11, %%xmm2\n"
                                     "\tpsllq\t%%xmm2, %%xmm0\n", shift) &&
-             x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
-           x64_nir_load_value(c, in->b) &&
+             x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
+           x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %xmm1\n") &&
            native_put(c->w, "\tshufps\t$0xe0, %xmm1, %xmm1\n") &&
            native_put(c->w, "\tpsllq\t%xmm1, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_VEC4_SAR_I64:
     /*
@@ -1036,44 +1035,44 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
      * whichever feature introduces a real producer.
      */
     native_set_err(c->err, c->err_len,
-                      "nyir x86-64: VEC4_SAR_I64 has no producer and no "
+                      "ir x86-64: VEC4_SAR_I64 has no producer and no "
                       "SSE2/AVX2 form");
     return false;
   case IR_STORE_LOCAL:
     if (in->imm < 0 || (int)in->imm >= c->max_local_slot) {
       native_set_err(c->err, c->err_len,
-                        "nyir x86-64: store.local invalid slot %" PRId64, in->imm);
+                        "ir x86-64: store.local invalid slot %" PRId64, in->imm);
       return false;
     }
     c->slot_offset[in->imm] = (in->imm + 1) * 8;
-    if (getenv("NYTRIX_NATIVE_TRACE_LOCALS"))
+    if (getenv("MONAD_EMIT_TRACE_LOCALS"))
       fprintf(stderr, "[native-local] store slot=%" PRId64 " f64=%d f32=%d value=%d vf64=%d\\n",
-              in->imm, in->imm < X64_NIR_MAX_SLOTS ? c->local_f64[in->imm] : 0,
-              in->imm < X64_NIR_MAX_SLOTS ? c->local_f32[in->imm] : 0,
-              in->a, in->a >= 0 && in->a < X64_NIR_MAX_SLOTS ? c->value_f64[in->a] : 0);
-    if (in->a >= 0 && in->a < X64_NIR_MAX_SLOTS &&
+              in->imm, in->imm < X64_IR_MAX_SLOTS ? c->local_f64[in->imm] : 0,
+              in->imm < X64_IR_MAX_SLOTS ? c->local_f32[in->imm] : 0,
+              in->a, in->a >= 0 && in->a < X64_IR_MAX_SLOTS ? c->value_f64[in->a] : 0);
+    if (in->a >= 0 && in->a < X64_IR_MAX_SLOTS &&
         c->value_f64[in->a])
-      return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
-             x64_nir_store_xmm(c, (int)in->imm, 0);
-    if (in->a >= 0 && in->a < X64_NIR_MAX_SLOTS &&
+      return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
+             x64_ir_store_xmm(c, (int)in->imm, 0);
+    if (in->a >= 0 && in->a < X64_IR_MAX_SLOTS &&
         c->value_f32[in->a])
-      return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
-             x64_nir_store_xmm_f32(c, (int)in->imm, 0);
-    return x64_nir_load_value(c, in->a) &&
-           x64_nir_store(c, (int)in->imm);
+      return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
+             x64_ir_store_xmm_f32(c, (int)in->imm, 0);
+    return x64_ir_load_value(c, in->a) &&
+           x64_ir_store(c, (int)in->imm);
   case IR_LOAD_I64:
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            ((in->flags & IR_INST_F_MEM_BYTE)
                 ? native_put(c->w, "\tmovzbl\t(%rax), %eax\n")
                 : native_put(c->w, "\tmovq\t(%rax), %rax\n")) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   case IR_STORE_I64: {
     const char *st = (in->flags & IR_INST_F_MEM_BYTE)
                          ? "\tmovb\t%r10b, (%rax)\n"
                          : "\tmovq\t%r10, (%rax)\n";
-    return x64_nir_load_value(c, in->c) &&
+    return x64_ir_load_value(c, in->c) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, st);
   }
   case IR_ADD_I64: {
@@ -1081,103 +1080,103 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     /*
      * addq $imm, %rax  (sign-extended 32-bit)
      */
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\taddq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    if (x64_nir_try_const_i32(c, in->a, idx, &imm))
-      return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    if (x64_ir_try_const_i32(c, in->a, idx, &imm))
+      return x64_ir_load_value(c, in->b) &&
              native_printf(c->w, "\taddq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\taddq\t%r10, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_SUB_I64: {
     int64_t imm = 0;
     /*
      * subq $imm, %rax
      */
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tsubq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tsubq\t%r10, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_MUL_I64: {
     int64_t imm = 0;
     /*
      * Power-of-2 strength reduction: a * 2^n → shlq $n, %rax
      */
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm) && imm > 0 && (imm & (imm - 1)) == 0) {
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm) && imm > 0 && (imm & (imm - 1)) == 0) {
       int shift = 0;
       int64_t v = imm;
       while (v > 1) { v >>= 1; shift++; }
-      return x64_nir_load_value(c, in->a) &&
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tshlq\t$%d, %%rax\n", shift) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
     }
-    if (x64_nir_try_const_i32(c, in->a, idx, &imm) && imm > 0 && (imm & (imm - 1)) == 0) {
+    if (x64_ir_try_const_i32(c, in->a, idx, &imm) && imm > 0 && (imm & (imm - 1)) == 0) {
       int shift = 0;
       int64_t v = imm;
       while (v > 1) { v >>= 1; shift++; }
-      return x64_nir_load_value(c, in->b) &&
+      return x64_ir_load_value(c, in->b) &&
              native_printf(c->w, "\tshlq\t$%d, %%rax\n", shift) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
     }
     /*
      * imulq $imm, %rax, %rax
      */
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\timulq\t$%" PRId64 ", %%rax, %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    if (x64_nir_try_const_i32(c, in->a, idx, &imm))
-      return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    if (x64_ir_try_const_i32(c, in->a, idx, &imm))
+      return x64_ir_load_value(c, in->b) &&
              native_printf(c->w, "\timulq\t$%" PRId64 ", %%rax, %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\timulq\t%r10, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_DIV_I64: {
     int shift = 0;
-    if (x64_nir_try_pow2_divisor(c, in->b, idx, &shift)) {
+    if (x64_ir_try_pow2_divisor(c, in->b, idx, &shift)) {
       int64_t mask = (1LL << shift) - 1;
-      return x64_nir_load_value(c, in->a) &&
+      return x64_ir_load_value(c, in->a) &&
              native_put(c->w, "\tmovq\t%rax, %rcx\n") &&
              native_put(c->w, "\tsarq\t$63, %rax\n") &&
              native_printf(c->w, "\tandq\t$%" PRId64 ", %%rax\n", mask) &&
              native_put(c->w, "\taddq\t%rcx, %rax\n") &&
              native_printf(c->w, "\tsarq\t$%d, %%rax\n", shift) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
     }
     int64_t d = 0;
-    if (x64_nir_try_const_i64(c, in->b, idx, &d) && d != 0 && d != 1 &&
+    if (x64_ir_try_const_i64(c, in->b, idx, &d) && d != 0 && d != 1 &&
         d != -1) {
       uint64_t ad = d >= 0 ? (uint64_t)d : (uint64_t)(-(d + 1)) + 1;
       if ((ad & (ad - 1)) != 0)
-        return x64_nir_emit_sdiv_magic(c, in, d, false);
+        return x64_ir_emit_sdiv_magic(c, in, d, false);
     }
-    return x64_nir_load_value(c, in->b) &&
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tcqto\n\tidivq\t%r10\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_MOD_I64: {
     int shift = 0;
-    if (x64_nir_try_pow2_divisor(c, in->b, idx, &shift)) {
+    if (x64_ir_try_pow2_divisor(c, in->b, idx, &shift)) {
       int64_t mask = (1LL << shift) - 1;
-      return x64_nir_load_value(c, in->a) &&
+      return x64_ir_load_value(c, in->a) &&
              native_put(c->w, "\tmovq\t%rax, %rcx\n") &&
              native_put(c->w, "\tmovq\t%rax, %rdx\n") &&
              native_put(c->w, "\tsarq\t$63, %rdx\n") &&
@@ -1187,106 +1186,106 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
              native_printf(c->w, "\tshlq\t$%d, %%rax\n", shift) &&
              native_put(c->w, "\tsubq\t%rax, %rcx\n") &&
              native_put(c->w, "\tmovq\t%rcx, %rax\n") &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
     }
     int64_t d = 0;
-    if (x64_nir_try_const_i64(c, in->b, idx, &d) && d != 0 && d != 1 &&
+    if (x64_ir_try_const_i64(c, in->b, idx, &d) && d != 0 && d != 1 &&
         d != -1) {
       uint64_t ad = d >= 0 ? (uint64_t)d : (uint64_t)(-(d + 1)) + 1;
       if ((ad & (ad - 1)) != 0)
-        return x64_nir_emit_sdiv_magic(c, in, d, true);
+        return x64_ir_emit_sdiv_magic(c, in, d, true);
     }
-    return x64_nir_load_value(c, in->b) &&
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tcqto\n\tidivq\t%r10\n\tmovq\t%rdx, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_AND_I64: {
     int64_t imm = 0;
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tandq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    if (x64_nir_try_const_i32(c, in->a, idx, &imm))
-      return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    if (x64_ir_try_const_i32(c, in->a, idx, &imm))
+      return x64_ir_load_value(c, in->b) &&
              native_printf(c->w, "\tandq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tandq\t%r10, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_OR_I64: {
     int64_t imm = 0;
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\torq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    if (x64_nir_try_const_i32(c, in->a, idx, &imm))
-      return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    if (x64_ir_try_const_i32(c, in->a, idx, &imm))
+      return x64_ir_load_value(c, in->b) &&
              native_printf(c->w, "\torq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\torq\t%r10, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_XOR_I64: {
     int64_t imm = 0;
-    if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\txorq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    if (x64_nir_try_const_i32(c, in->a, idx, &imm))
-      return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    if (x64_ir_try_const_i32(c, in->a, idx, &imm))
+      return x64_ir_load_value(c, in->b) &&
              native_printf(c->w, "\txorq\t$%" PRId64 ", %%rax\n", imm) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\txorq\t%r10, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_SHL_I64: {
     int shift = 0;
-    if (x64_nir_try_shift_imm(c, in->b, idx, &shift))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_shift_imm(c, in->b, idx, &shift))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tshlq\t$%d, %%rax\n", shift) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovb\t%r10b, %cl\n\tshlq\t%cl, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_SAR_I64: {
     int shift = 0;
-    if (x64_nir_try_shift_imm(c, in->b, idx, &shift))
-      return x64_nir_load_value(c, in->a) &&
+    if (x64_ir_try_shift_imm(c, in->b, idx, &shift))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tsarq\t$%d, %%rax\n", shift) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovb\t%r10b, %cl\n\tsarq\t%cl, %rax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_ROR32_I64: {
     int64_t shift = 0;
-    if (x64_nir_try_const_i32(c, in->b, idx, &shift) &&
+    if (x64_ir_try_const_i32(c, in->b, idx, &shift) &&
         shift >= 0 && shift < 32)
-      return x64_nir_load_value(c, in->a) &&
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tmovl\t%%eax, %%eax\n\trorl\t$%" PRId64 ", %%eax\n",
                               shift) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tmovl\t%eax, %eax\n\tmovb\t%r10b, %cl\n\trorl\t%cl, %eax\n") &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_ADD_F64:
   case IR_SUB_F64:
@@ -1295,28 +1294,28 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     const char *insn = in->op == IR_ADD_F64 ? "addsd" :
                        in->op == IR_SUB_F64 ? "subsd" :
                        in->op == IR_MUL_F64 ? "mulsd" : "divsd";
-    int bslot = x64_nir_slot(c, in->b);
+    int bslot = x64_ir_slot(c, in->b);
     char baddr[64];
-    x64_nir_slot_str(c, bslot, baddr, sizeof(baddr));
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    x64_ir_slot_str(c, bslot, baddr, sizeof(baddr));
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\t%s\t%s, %%xmm0\n", insn, baddr) &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_I64_TO_F64:
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tcvtsi2sdq\t%rax, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   case IR_SQRT_F64:
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_put(c->w, "\tsqrtsd\t%xmm0, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   case IR_SIN_F64:
   case IR_COS_F64: {
     char addr[64];
-    x64_nir_slot_str(c, x64_nir_slot(c, in->a), addr, sizeof(addr));
+    x64_ir_slot_str(c, x64_ir_slot(c, in->a), addr, sizeof(addr));
     return native_printf(c->w, "\tfldl\t%s\n\tf%s\n\tfstpl\t-%d(%%rbp)\n",
                             addr, in->op == IR_SIN_F64 ? "sin" : "cos",
-                            x64_nir_slot(c, in->dst));
+                            x64_ir_slot(c, in->dst));
   }
   case IR_ADD_F32:
   case IR_SUB_F32:
@@ -1325,25 +1324,25 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     const char *insn = in->op == IR_ADD_F32 ? "addss" :
                        in->op == IR_SUB_F32 ? "subss" :
                        in->op == IR_MUL_F32 ? "mulss" : "divss";
-    int bslot = x64_nir_slot(c, in->b);
+    int bslot = x64_ir_slot(c, in->b);
     char baddr[64];
-    x64_nir_slot_str(c, bslot, baddr, sizeof(baddr));
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    x64_ir_slot_str(c, bslot, baddr, sizeof(baddr));
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_printf(c->w, "\t%s\t%s, %%xmm0\n", insn, baddr) &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   }
   case IR_I64_TO_F32:
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tcvtsi2ssq\t%rax, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
   case IR_F32_TO_F64:
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
            native_put(c->w, "\tcvtss2sd\t%xmm0, %xmm0\n") &&
-           x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
   case IR_F64_TO_F32:
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
            native_put(c->w, "\tcvtsd2ss\t%xmm0, %xmm0\n") &&
-           x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
+           x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
    case IR_CMP_I64: {
      if (c->fused_cmp[in->dst])
        return true;
@@ -1351,19 +1350,19 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
      /*
       * cmpq $imm, %rax + setcc
       */
-     if (x64_nir_try_const_i32(c, in->b, idx, &imm))
-      return x64_nir_load_value(c, in->a) &&
+     if (x64_ir_try_const_i32(c, in->b, idx, &imm))
+      return x64_ir_load_value(c, in->a) &&
              native_printf(c->w, "\tcmpq\t$%" PRId64 ", %%rax\n", imm) &&
              native_printf(c->w, "\t%s\t%%al\n\tmovzbq\t%%al, %%rax\n",
-                             x64_nir_setcc(in->cmp)) &&
-             x64_nir_store(c, x64_nir_slot(c, in->dst));
-    return x64_nir_load_value(c, in->b) &&
+                             x64_ir_setcc(in->cmp)) &&
+             x64_ir_store(c, x64_ir_slot(c, in->dst));
+    return x64_ir_load_value(c, in->b) &&
            native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-           x64_nir_load_value(c, in->a) &&
+           x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\tcmpq\t%r10, %rax\n") &&
            native_printf(c->w, "\t%s\t%%al\n\tmovzbq\t%%al, %%rax\n",
-                           x64_nir_setcc(in->cmp)) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+                           x64_ir_setcc(in->cmp)) &&
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_CMP_F64: {
     char unordered[96];
@@ -1373,14 +1372,14 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     snprintf(done, sizeof(done), ".Lir_%s_fcmp_done_%d",
              c->label_prefix, in->dst);
     int unordered_result = in->cmp == IR_CMP_NE ? 1 : 0;
-    return x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0) &&
-           x64_nir_load_xmm(c, x64_nir_slot(c, in->b), 1) &&
+    return x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0) &&
+           x64_ir_load_xmm(c, x64_ir_slot(c, in->b), 1) &&
            native_put(c->w, "\tucomisd\t%xmm1, %xmm0\n") &&
            native_printf(c->w, "\tjp\t%s\n", unordered) &&
-           native_printf(c->w, "\t%s\t%%al\n\tjmp\t%s\n", x64_nir_f64_setcc(in->cmp), done) &&
+           native_printf(c->w, "\t%s\t%%al\n\tjmp\t%s\n", x64_ir_f64_setcc(in->cmp), done) &&
            native_printf(c->w, "%s:\n\tmovb\t$%d, %%al\n%s:\n\tmovzbq\t%%al, %%rax\n",
                             unordered, unordered_result, done) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_CMP_F32: {
     char unordered[96];
@@ -1390,36 +1389,36 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     snprintf(done, sizeof(done), ".Lir_%s_fcmp_done_%d",
              c->label_prefix, in->dst);
     int unordered_result = in->cmp == IR_CMP_NE ? 1 : 0;
-    return x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0) &&
-           x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->b), 1) &&
+    return x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0) &&
+           x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->b), 1) &&
            native_put(c->w, "\tucomiss\t%xmm1, %xmm0\n") &&
            native_printf(c->w, "\tjp\t%s\n", unordered) &&
            native_printf(c->w, "\t%s\t%%al\n\tjmp\t%s\n",
-                            x64_nir_f64_setcc(in->cmp), done) &&
+                            x64_ir_f64_setcc(in->cmp), done) &&
            native_printf(c->w, "%s:\n\tmovb\t$%d, %%al\n%s:\n\tmovzbq\t%%al, %%rax\n",
                             unordered, unordered_result, done) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_SELECT_I64: {
     char true_addr[64];
-    x64_nir_slot_str(c, x64_nir_slot(c, in->b), true_addr,
+    x64_ir_slot_str(c, x64_ir_slot(c, in->b), true_addr,
                         sizeof(true_addr));
-    return x64_nir_load_value(c, in->a) &&
+    return x64_ir_load_value(c, in->a) &&
            native_put(c->w, "\ttestq\t%rax, %rax\n") &&
-           x64_nir_load_value(c, in->c) &&
+           x64_ir_load_value(c, in->c) &&
            native_printf(c->w, "\tcmovne\t%s, %%rax\n", true_addr) &&
-           x64_nir_store(c, x64_nir_slot(c, in->dst));
+           x64_ir_store(c, x64_ir_slot(c, in->dst));
   }
   case IR_BOUNDS_CHECK: {
     char ok[128];
     snprintf(ok, sizeof(ok), ".Lir_%s_bounds_ok_%zu",
              c->label_prefix, idx);
-    if (!x64_nir_load_value(c, in->b))
+    if (!x64_ir_load_value(c, in->b))
       return false;
     if (in->c >= 0) {
-      if (!x64_nir_load_value(c, in->c) ||
+      if (!x64_ir_load_value(c, in->c) ||
           !native_put(c->w, "\tmovq\t%rax, %r10\n") ||
-          !x64_nir_load_value(c, in->b) ||
+          !x64_ir_load_value(c, in->b) ||
           !native_put(c->w, "\tcmpq\t%r10, %rax\n"))
         return false;
     } else if (!native_printf(c->w, "\tcmpq\t$%" PRId64 ", %%rax\n",
@@ -1435,31 +1434,31 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     return native_printf(c->w, "\tjmp\t.Lir_%s_L%" PRId64 "\n",
                             c->label_prefix, in->imm);
    case IR_BR_IF: {
-     if (in->a >= 0 && in->a < X64_NIR_MAX_SLOTS) {
+     if (in->a >= 0 && in->a < X64_IR_MAX_SLOTS) {
        int di = c->def_index[in->a];
-       if (di >= 0 && (size_t)di < c->nyir->len) {
-         const ir_inst_t *cmp = &c->nyir->data[di];
+       if (di >= 0 && (size_t)di < c->ir->len) {
+         const ir_inst_t *cmp = &c->ir->data[di];
          if (cmp->op == IR_CMP_I64 && cmp->dst == in->a) {
            c->fused_cmp[in->a] = true;
            int64_t bimm = 0;
-           bool b_is_imm = x64_nir_try_const_i32(c, cmp->b, idx, &bimm);
+           bool b_is_imm = x64_ir_try_const_i32(c, cmp->b, idx, &bimm);
            if (b_is_imm)
-             return x64_nir_load_value(c, cmp->a) &&
+             return x64_ir_load_value(c, cmp->a) &&
                     native_printf(c->w, "\tcmpq\t$%" PRId64 ", %%rax\n", bimm) &&
                     native_printf(c->w, "\t%s\t.Lir_%s_L%" PRId64 "\n",
-                                     x64_nir_jcc(cmp->cmp), c->label_prefix,
+                                     x64_ir_jcc(cmp->cmp), c->label_prefix,
                                      in->imm);
-           return x64_nir_load_value(c, cmp->b) &&
+           return x64_ir_load_value(c, cmp->b) &&
                   native_put(c->w, "\tmovq\t%rax, %r10\n") &&
-                  x64_nir_load_value(c, cmp->a) &&
+                  x64_ir_load_value(c, cmp->a) &&
                   native_printf(c->w, "\tcmpq\t%%r10, %%rax\n") &&
                   native_printf(c->w, "\t%s\t.Lir_%s_L%" PRId64 "\n",
-                                   x64_nir_jcc(cmp->cmp), c->label_prefix,
+                                   x64_ir_jcc(cmp->cmp), c->label_prefix,
                                    in->imm);
          }
        }
      }
-     return x64_nir_load_value(c, in->a) &&
+     return x64_ir_load_value(c, in->a) &&
             native_put(c->w, "\ttestq\t%rax, %rax\n") &&
             native_printf(c->w, "\tjne\t.Lir_%s_L%" PRId64 "\n",
                              c->label_prefix, in->imm);
@@ -1469,13 +1468,13 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
      * Load return value into %rax (skip if -1 = void return).
      */
       if (in->a >= 0) {
-      if (in->a < X64_NIR_MAX_SLOTS && c->value_f64[in->a]) {
-        if (!x64_nir_load_xmm(c, x64_nir_slot(c, in->a), 0))
+      if (in->a < X64_IR_MAX_SLOTS && c->value_f64[in->a]) {
+        if (!x64_ir_load_xmm(c, x64_ir_slot(c, in->a), 0))
           return false;
-      } else if (in->a < X64_NIR_MAX_SLOTS && c->value_f32[in->a]) {
-        if (!x64_nir_load_xmm_f32(c, x64_nir_slot(c, in->a), 0))
+      } else if (in->a < X64_IR_MAX_SLOTS && c->value_f32[in->a]) {
+        if (!x64_ir_load_xmm_f32(c, x64_ir_slot(c, in->a), 0))
           return false;
-      } else if (!x64_nir_load_value(c, in->a)) {
+      } else if (!x64_ir_load_value(c, in->a)) {
         return false;
       }
     } else {
@@ -1487,15 +1486,15 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
   case IR_CALL: {
     int argc = (int)in->imm;
     const char *sym_name = in->symbol ? in->symbol : "<null>";
-    if (in->symbol && strcmp(in->symbol, "rt_sqrt_f64") == 0 && argc == 1 && in->a >= 0 && in->dst >= 0) {
+    if (in->symbol && monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_SQRT_F64) && argc == 1 && in->a >= 0 && in->dst >= 0) {
       char val_str[64], dst_str[64];
-      x64_nir_slot_str(c, x64_nir_slot(c, in->a), val_str, sizeof(val_str));
-      x64_nir_slot_str(c, x64_nir_slot(c, in->dst), dst_str, sizeof(dst_str));
+      x64_ir_slot_str(c, x64_ir_slot(c, in->a), val_str, sizeof(val_str));
+      x64_ir_slot_str(c, x64_ir_slot(c, in->dst), dst_str, sizeof(dst_str));
       return native_printf(c->w, "\tmovsd\t%s, %%xmm0\n\tsqrtsd\t%%xmm0, %%xmm0\n\tmovsd\t%%xmm0, %s\n", val_str, dst_str);
     }
     if (argc < 0 || argc > IR_CALL_MAX_ARGS) {
       native_set_err(c->err, c->err_len,
-                        "nyir x86-64: call exceeds the maximum supported argument count");
+                        "ir x86-64: call exceeds the maximum supported argument count");
       return false;
     }
     int arg_vals[IR_CALL_MAX_ARGS];
@@ -1558,8 +1557,8 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
         }
         continue;
       }
-      arg_f64[i] = arg_vals[i] < X64_NIR_MAX_SLOTS && c->value_f64[arg_vals[i]];
-      arg_f32[i] = arg_vals[i] < X64_NIR_MAX_SLOTS && c->value_f32[arg_vals[i]];
+      arg_f64[i] = arg_vals[i] < X64_IR_MAX_SLOTS && c->value_f64[arg_vals[i]];
+      arg_f32[i] = arg_vals[i] < X64_IR_MAX_SLOTS && c->value_f32[arg_vals[i]];
       if (arg_f64[i] || arg_f32[i]) {
         if (sse < 8)
           sse_index[i] = sse++;
@@ -1594,7 +1593,7 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
         int slots = (int)((size + 7) / 8);
         if (!native_printf(c->w, "\tsubq\t$%d, %%rsp\n", slots * 8))
           return false;
-        if (!x64_nir_load_value(c, arg_vals[i]))
+        if (!x64_ir_load_value(c, arg_vals[i]))
           return false;
         if (!native_put(c->w, "\tmovq\t%rax, %rsi\n\tmovq\t%rsp, %rdi\n") ||
             !native_printf(c->w, "\tmovq\t$%" PRIu32 ", %%rcx\n\trep movsb\n", size))
@@ -1602,21 +1601,21 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
         continue;
       }
       if (arg_f64[i]) {
-        if (!x64_nir_load_xmm(c, x64_nir_slot(c, arg_vals[i]), 0) ||
+        if (!x64_ir_load_xmm(c, x64_ir_slot(c, arg_vals[i]), 0) ||
             !native_put(c->w, "\tsubq\t$8, %rsp\n\tmovsd\t%xmm0, (%rsp)\n"))
           return false;
       } else if (arg_f32[i]) {
-        if (!x64_nir_load_xmm_f32(c, x64_nir_slot(c, arg_vals[i]), 0) ||
+        if (!x64_ir_load_xmm_f32(c, x64_ir_slot(c, arg_vals[i]), 0) ||
             !native_put(c->w, "\tsubq\t$8, %rsp\n\tmovss\t%xmm0, (%rsp)\n"))
           return false;
-      } else if (!x64_nir_load_value(c, arg_vals[i]) ||
+      } else if (!x64_ir_load_value(c, arg_vals[i]) ||
                  !native_put(c->w, "\tpushq\t%rax\n")) {
         return false;
       }
     }
     for (int i = 0; i < argc; ++i) {
       if (agg_in_regs[i]) {
-        if (!x64_nir_load_value(c, arg_vals[i]))
+        if (!x64_ir_load_value(c, arg_vals[i]))
           return false;
         for (int chunk = 0; chunk < 2; ++chunk) {
           int off = chunk * 8;
@@ -1632,19 +1631,19 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
         }
       } else if (sse_index[i] >= 0) {
         if (arg_f32[i]) {
-          if (!x64_nir_load_xmm_f32(c, x64_nir_slot(c, arg_vals[i]), sse_index[i]))
+          if (!x64_ir_load_xmm_f32(c, x64_ir_slot(c, arg_vals[i]), sse_index[i]))
             return false;
-        } else if (!x64_nir_load_xmm(c, x64_nir_slot(c, arg_vals[i]), sse_index[i])) {
+        } else if (!x64_ir_load_xmm(c, x64_ir_slot(c, arg_vals[i]), sse_index[i])) {
           return false;
         }
       } else if (gp_index[i] >= 0) {
         int64_t carg_imm = 0;
-        if (x64_nir_try_const_i32(c, arg_vals[i], idx, &carg_imm)) {
+        if (x64_ir_try_const_i32(c, arg_vals[i], idx, &carg_imm)) {
           if (!native_printf(c->w, "\tmovq\t$%" PRId64 ", %s\n",
                                 carg_imm, c->target->gp_arg_regs[gp_index[i]]))
             return false;
         } else {
-          if (!x64_nir_load_value(c, arg_vals[i]) ||
+          if (!x64_ir_load_value(c, arg_vals[i]) ||
               !native_printf(c->w, "\tmovq\t%%rax, %s\n",
                                 c->target->gp_arg_regs[gp_index[i]]))
             return false;
@@ -1659,7 +1658,7 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
     if (in->flags & IR_INST_F_EXTERN) {
       snprintf(fn_label, sizeof(fn_label), "%s%s",
                c->target->symbol_prefix, sym_name);
-    } else if (strncmp(sym_name, "ny_fn_", 6) == 0) {
+    } else if (native_sym_has_prefix(sym_name, NATIVE_SYM_FN_PREFIX)) {
       snprintf(fn_label, sizeof(fn_label), "%s%s",
                c->target->symbol_prefix, sym_name);
     } else {
@@ -1677,36 +1676,37 @@ static bool x64_nir_emit_inst(x64_nir_ctx_t *c,
                           (stack_argc + pad) * 8))
       return false;
     if (in->dst >= 0) {
-      if (in->dst < X64_NIR_MAX_SLOTS && c->value_f64[in->dst])
-        return x64_nir_store_xmm(c, x64_nir_slot(c, in->dst), 0);
-      if (in->dst < X64_NIR_MAX_SLOTS && c->value_f32[in->dst])
-        return x64_nir_store_xmm_f32(c, x64_nir_slot(c, in->dst), 0);
-      return x64_nir_store(c, x64_nir_slot(c, in->dst));
+      if (in->dst < X64_IR_MAX_SLOTS && c->value_f64[in->dst])
+        return x64_ir_store_xmm(c, x64_ir_slot(c, in->dst), 0);
+      if (in->dst < X64_IR_MAX_SLOTS && c->value_f32[in->dst])
+        return x64_ir_store_xmm_f32(c, x64_ir_slot(c, in->dst), 0);
+      return x64_ir_store(c, x64_ir_slot(c, in->dst));
     }
     return true;
   }
   default:
     native_set_err(c->err, c->err_len,
-                      "nyir x86-64: unsupported opcode %s",
+                      "ir x86-64: unsupported opcode %s",
                       ir_op_name(in->op));
     return false;
   }
 }
 
+//// Verified IR text emission
 bool native_x86_64_emit_ir(native_writer_t *w,
                                const native_target_info_t *target,
-                               const ir_func_t *nyir,
+                               const ir_func_t *ir,
                                const char *func_name,
                                bool tag_return,
                                char *err, size_t err_len) {
-  if (!w || !target || !nyir)
+  if (!w || !target || !ir)
     return false;
 
-  const char *name = func_name && func_name[0] ? func_name : "rt_main";
+  const char *name = func_name && func_name[0] ? func_name : MONAD_RUNTIME_ENTRY_SYMBOL;
 
-  x64_nir_ctx_t ctx = {.w = w,
+  x64_ir_ctx_t ctx = {.w = w,
                           .target = target,
-                          .nyir = nyir,
+                          .ir = ir,
                           .frame_bytes = 0,
                           .max_local_slot = 0,
                           .label_prefix = name,
@@ -1716,8 +1716,8 @@ bool native_x86_64_emit_ir(native_writer_t *w,
            ".Lir_epilogue_%s", name);
   memset(ctx.slot_offset, 0, sizeof(ctx.slot_offset));
   memset(ctx.fused_cmp, 0, sizeof(ctx.fused_cmp));
-  x64_nir_compute_frame(&ctx);
-  x64_nir_classify_values(&ctx);
+  x64_ir_compute_frame(&ctx);
+  x64_ir_classify_values(&ctx);
 
   const char *sym = target->symbol_prefix;
 
@@ -1754,15 +1754,15 @@ bool native_x86_64_emit_ir(native_writer_t *w,
   bool *param_init = NULL;
   bool *stored = NULL;
   int max_local = ctx.max_local_slot;
-  if (strcmp(name, "rt_main") != 0 && max_local > 0) {
+  if (strcmp(name, MONAD_RUNTIME_ENTRY_SYMBOL) != 0 && max_local > 0) {
     param_init = (bool *)calloc((size_t)max_local, sizeof(bool));
     stored = (bool *)calloc((size_t)max_local, sizeof(bool));
-    if (nyir->param_count > 0 && nyir->param_count <= (size_t)max_local) {
-      for (size_t i = 0; i < nyir->param_count; ++i)
+    if (ir->param_count > 0 && ir->param_count <= (size_t)max_local) {
+      for (size_t i = 0; i < ir->param_count; ++i)
         param_init[i] = true;
     } else {
-      for (size_t i = 0; nyir && i < nyir->len && param_init && stored; ++i) {
-        const ir_inst_t *in = &nyir->data[i];
+      for (size_t i = 0; ir && i < ir->len && param_init && stored; ++i) {
+        const ir_inst_t *in = &ir->data[i];
         int lid = (int)in->imm;
         if (in->op == IR_STORE_LOCAL && lid >= 0 && lid < max_local)
           stored[lid] = true;
@@ -1777,10 +1777,10 @@ bool native_x86_64_emit_ir(native_writer_t *w,
     for (int i = 0; i < max_local; ++i) {
       if (!param_init || !param_init[i])
         continue;
-      bool is_f64 = i < X64_NIR_MAX_SLOTS && ctx.local_f64[i];
-      bool is_f32 = i < X64_NIR_MAX_SLOTS && ctx.local_f32[i];
+      bool is_f64 = i < X64_IR_MAX_SLOTS && ctx.local_f64[i];
+      bool is_f32 = i < X64_IR_MAX_SLOTS && ctx.local_f32[i];
       char dst[64];
-      x64_nir_slot_str(&ctx, i, dst, sizeof(dst));
+      x64_ir_slot_str(&ctx, i, dst, sizeof(dst));
       if ((is_f64 || is_f32) && sse < 8) {
         if (!native_printf(w, "\t%s\t%%xmm%d, %s\n",
                               is_f32 ? "movss" : "movsd", sse, dst)) {
@@ -1822,15 +1822,15 @@ bool native_x86_64_emit_ir(native_writer_t *w,
   }
 
   /*
-   * Emit each NYIR instruction.
+   * Emit each IR instruction.
    */
-  for (size_t i = 0; i < nyir->len; ++i) {
-    if (trace_enabled("NY_TRACE_EMIT"))
+  for (size_t i = 0; i < ir->len; ++i) {
+    if (trace_enabled("MONAD_EMIT_TRACE"))
       fprintf(stderr, "[emit %s] i=%zu op=%s\n", name, i,
-              ir_op_name(nyir->data[i].op));
-    if (!x64_nir_emit_inst(&ctx, &nyir->data[i], i)) {
-      fprintf(stderr, "native NYIR repro (x86-64 emit failed):\n");
-      ir_dump_compact(stderr, nyir, name);
+              ir_op_name(ir->data[i].op));
+    if (!x64_ir_emit_inst(&ctx, &ir->data[i], i)) {
+      fprintf(stderr, "native IR repro (x86-64 emit failed):\n");
+      ir_dump_compact(stderr, ir, name);
       return false;
     }
   }
@@ -1865,7 +1865,7 @@ bool native_x86_64_emit_ir(native_writer_t *w,
  *
  * This is deliberately small and conservative: it is the first live
  * consumer of finalized machine form, not a second full backend.  The
- * established NYIR emitter remains the fallback for floats, pointers,
+ * established IR emitter remains the fallback for floats, pointers,
  * calls, aggregates, vectors, and any unsupported target shape.
  */
 
@@ -2219,11 +2219,11 @@ bool native_x86_64_emit_mach_scalar(
     native_writer_t *w, const native_target_info_t *target,
     const mach_func_t *mach, const char *func_name, bool tag_return,
     char *err, size_t err_len) {
-  const char *name = func_name && func_name[0] ? func_name : "rt_main";
+  const char *name = func_name && func_name[0] ? func_name : MONAD_RUNTIME_ENTRY_SYMBOL;
   if (!w || !target)
     return false;
   if (!x64_mach_scalar_supported(mach, target, name)) {
-    if (getenv("NY_DUMP_MACH"))
+    if (getenv("MONAD_EMIT_DUMP_MACH"))
       mach_dump(mach, stderr);
     if (err && err_len)
       native_set_err(err, err_len,
@@ -2249,7 +2249,7 @@ bool native_x86_64_emit_mach_scalar(
                         sym, name, sym, name) ||
       (frame_bytes && !native_printf(w, "\tsubq\t$%d, %%rsp\n", frame_bytes)))
     return false;
-  if (strcmp(name, "rt_main") != 0 && mach->frame_slot_len) {
+  if (strcmp(name, MONAD_RUNTIME_ENTRY_SYMBOL) != 0 && mach->frame_slot_len) {
     bool *params = calloc(mach->frame_slot_len, sizeof(*params));
     if (!params)
       return false;
@@ -2551,7 +2551,7 @@ bool native_x86_64_emit_mach_scalar(
       case MACH_CALL:
         if (in->src0.kind == MACH_OPERAND_SYMBOL &&
             in->src0.as.symbol &&
-            strcmp(in->src0.as.symbol, "rt_sqrt_f64") == 0 &&
+            monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_SQRT_F64) &&
             in->args_len == 1) {
           int arg_off = x64_mach_offset(mach, &in->args[0]);
           if (!native_printf(w, "\tmovsd\t-%d(%%rbp), %%xmm0\n\tsqrtsd\t%%xmm0, %%xmm0\n\tmovsd\t%%xmm0, -%d(%%rbp)\n", arg_off, dst))
@@ -2618,8 +2618,9 @@ bool native_x86_64_emit_mach_scalar(
         }
         if (!native_printf(w, "\tcall\t%s%s%s\n", target->symbol_prefix,
                               !in->call_is_extern &&
-                                      strncmp(in->src0.as.symbol, "ny_fn_", 6) != 0
-                                  ? "ny_fn_"
+                                      !native_sym_has_prefix(in->src0.as.symbol,
+                                                             NATIVE_SYM_FN_PREFIX)
+                                  ? NATIVE_SYM_FN_PREFIX
                                   : "",
                               in->src0.as.symbol)) return false;
         if (stack_bytes &&
@@ -2661,1659 +2662,3 @@ bool native_x86_64_emit_mach_scalar(
   (void)err; (void)err_len;
   return true;
 }
-
-
-/* ---- disabled AST path (see file header comment) ---- */
-#if 0
-/*
- * x86-64 native encoder: machine-form -> object-code lowering for
- * the x86-64 backend including register allocation and instruction selection.
- * The machine-form and object encoders keep target-specific entry points
- * separate; their shared instruction invariants are checked by native
- * encoding regressions.
- */
-#include "emit_internal.h"
-
-#include <inttypes.h>
-#include <stdio.h>
-#include <limits.h>
-#include <string.h>
-
-
-
-
-
-
-
-
-
-
-
-
-
-static bool x64_emit_expr_raw(x64_ctx_t *ctx, const expr_t *e);
-static bool x64_expr_const(x64_ctx_t *ctx, const expr_t *e, int64_t *out);
-
-static void x64_forget_local_consts(x64_ctx_t *ctx) {
-  if (!ctx)
-    return;
-  for (size_t i = 0; i < ctx->local_count; ++i)
-    ctx->locals[i].known_const = false;
-}
-
-static bool x64_ignored_top_level_stmt(const stmt_t *s) {
-  return !s || s->kind == NY_S_USE || s->kind == NY_S_LINK ||
-         s->kind == NY_S_INCLUDE || s->kind == NY_S_DEFINE ||
-         s->kind == NY_S_EXPORT || s->kind == S_FUNC ||
-         s->kind == NY_S_MODULE;
-}
-
-static bool x64_ident_symbol_ok(const char *s) {
-  if (!s || !s[0])
-    return false;
-  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-    if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-        (*p >= '0' && *p <= '9') || *p == '_')
-      continue;
-    return false;
-  }
-  return true;
-}
-
-static const stmt_t *x64_find_func(const program_t *prog, const char *name) {
-  if (!prog || !name)
-    return NULL;
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    const stmt_t *s = prog->body.data[i];
-    if (s && s->kind == S_FUNC && s->as.fn.name &&
-        strcmp(s->as.fn.name, name) == 0)
-      return s;
-  }
-  return NULL;
-}
-
-static bool x64_func_label(char *buf, size_t buf_len, const char *name,
-                              char *err, size_t err_len) {
-  if (!x64_ident_symbol_ok(name)) {
-    native_set_err(err, err_len,
-                      "native x86_64 function name '%s' is not a simple native symbol",
-                      name ? name : "(null)");
-    return false;
-  }
-  snprintf(buf, buf_len, "ny_fn_%s", name);
-  return true;
-}
-
-static x64_local_t *x64_find_local(x64_ctx_t *ctx, const char *name) {
-  if (!ctx || !name)
-    return NULL;
-  for (size_t i = ctx->local_count; i > 0; --i) {
-    x64_local_t *l = &ctx->locals[i - 1];
-    if (l->name && strcmp(l->name, name) == 0)
-      return l;
-  }
-  return NULL;
-}
-
-static bool x64_add_local(x64_ctx_t *ctx, const char *name) {
-  if (!name || name[0] == '\0' || strcmp(name, "_") == 0)
-    return true;
-  if (x64_find_local(ctx, name))
-    return true;
-  if (ctx->local_count >= sizeof(ctx->locals) / sizeof(ctx->locals[0])) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 local limit exceeded");
-    return false;
-  }
-  ctx->local_count++;
-  ctx->locals[ctx->local_count - 1].name = name;
-  ctx->locals[ctx->local_count - 1].offset = (int)((ctx->local_count + 1) * 8);
-  return true;
-}
-
-static bool x64_collect_stmt_locals(x64_ctx_t *ctx, const stmt_t *s) {
-  if (!s)
-    return true;
-  switch (s->kind) {
-  case NY_S_BLOCK:
-    for (size_t i = 0; i < s->as.block.body.len; ++i) {
-      if (!x64_collect_stmt_locals(ctx, s->as.block.body.data[i]))
-        return false;
-    }
-    return true;
-  case NY_S_VAR:
-    if (s->as.var.is_del) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 locals only support simple def/mut bindings");
-      return false;
-    }
-    for (size_t i = 0; i < s->as.var.names.len; ++i) {
-      if (!x64_add_local(ctx, s->as.var.names.data[i]))
-        return false;
-    }
-    return true;
-  default:
-    return true;
-  }
-}
-
-static bool x64_collect_func_locals(x64_ctx_t *ctx, const stmt_t *fn) {
-  if (!fn || fn->kind != S_FUNC)
-    return false;
-  if (fn->as.fn.is_variadic || fn->as.fn.is_extern || fn->as.fn.params.len >
-                                                    ctx->target->gp_arg_reg_count) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 only supports simple non-variadic functions with up to %zu integer args",
-                      ctx->target->gp_arg_reg_count);
-    return false;
-  }
-  for (size_t i = 0; i < fn->as.fn.params.len; ++i) {
-    if (!x64_add_local(ctx, fn->as.fn.params.data[i].name))
-      return false;
-  }
-  if (!x64_collect_stmt_locals(ctx, fn->as.fn.body))
-    return false;
-  int raw = (int)(ctx->local_count * 8);
-  ctx->frame_bytes = (raw + 15) & ~15;
-  return true;
-}
-
-static bool x64_collect_program_locals(x64_ctx_t *ctx,
-                                          const program_t *prog) {
-  if (!prog)
-    return false;
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    stmt_t *s = prog->body.data[i];
-    if (x64_ignored_top_level_stmt(s))
-      continue;
-    if (!x64_collect_stmt_locals(ctx, s))
-      return false;
-  }
-  int raw = (int)(ctx->local_count * 8);
-  ctx->frame_bytes = (raw + 15) & ~15;
-  return true;
-}
-
-static bool x64_tag_rax(x64_ctx_t *ctx) {
-  return native_put(ctx->w, "\tleaq\t1(,%rax,2), %rax\n");
-}
-
-static bool x64_emit_literal_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (e->as.literal.kind != NY_LIT_INT || e->tok.kind == NY_T_NIL) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 integer path only supports int literals");
-    return false;
-  }
-  return native_printf(ctx->w, "\tmovabsq\t$%" PRId64 ", %%rax\n",
-                          e->as.literal.as.i);
-}
-
-static bool x64_emit_const_rax(x64_ctx_t *ctx, int64_t v) {
-  return native_printf(ctx->w, "\tmovabsq\t$%" PRId64 ", %%rax\n", v);
-}
-
-static bool x64_emit_ident_raw(x64_ctx_t *ctx, const expr_t *e) {
-  x64_local_t *l = x64_find_local(ctx, e->as.ident.name);
-  if (!l) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 unknown local '%s'",
-                      e->as.ident.name ? e->as.ident.name : "(null)");
-    return false;
-  }
-  if (l->known_const && !ctx->suppress_local_consts)
-    return x64_emit_const_rax(ctx, l->const_value);
-  return native_printf(ctx->w, "\tmovq\t-%d(%%rbp), %%rax\n", l->offset);
-}
-
-static bool x64_emit_unary_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (!e->as.unary.op || !e->as.unary.right) {
-    native_set_err(ctx->err, ctx->err_len, "malformed unary expression");
-    return false;
-  }
-  if (strcmp(e->as.unary.op, "+") == 0)
-    return x64_emit_expr_raw(ctx, e->as.unary.right);
-  if (strcmp(e->as.unary.op, "-") == 0) {
-    return x64_emit_expr_raw(ctx, e->as.unary.right) &&
-           native_put(ctx->w, "\tnegq\t%rax\n");
-  }
-  if (strcmp(e->as.unary.op, "!") == 0) {
-    return x64_emit_expr_raw(ctx, e->as.unary.right) &&
-           native_put(ctx->w,
-                         "\ttestq\t%rax, %rax\n"
-                         "\tsete\t%al\n"
-                         "\tmovzbq\t%al, %rax\n");
-  }
-  if (strcmp(e->as.unary.op, "~") == 0) {
-    return x64_emit_expr_raw(ctx, e->as.unary.right) &&
-           native_put(ctx->w, "\tnotq\t%rax\n");
-  }
-  native_set_err(ctx->err, ctx->err_len, "unsupported native unary operator '%s'",
-                    e->as.unary.op);
-  return false;
-}
-
-static bool x64_emit_binary_raw(x64_ctx_t *ctx, const expr_t *e) {
-  const char *op = e->as.binary.op;
-  int64_t folded = 0;
-  if (x64_expr_const(ctx, e, &folded))
-    return x64_emit_const_rax(ctx, folded);
-  if (!op || !e->as.binary.left || !e->as.binary.right) {
-    native_set_err(ctx->err, ctx->err_len, "malformed binary expression");
-    return false;
-  }
-  if (!x64_emit_expr_raw(ctx, e->as.binary.right) ||
-      !native_put(ctx->w, "\tpushq\t%rax\n") ||
-      !x64_emit_expr_raw(ctx, e->as.binary.left) ||
-      !native_put(ctx->w, "\tpopq\t%r10\n"))
-    return false;
-
-  if (strcmp(op, "+") == 0)
-    return native_put(ctx->w, "\taddq\t%r10, %rax\n");
-  if (strcmp(op, "-") == 0)
-    return native_put(ctx->w, "\tsubq\t%r10, %rax\n");
-  if (strcmp(op, "*") == 0)
-    return native_put(ctx->w, "\timulq\t%r10, %rax\n");
-  if (strcmp(op, "/") == 0)
-    return native_put(ctx->w, "\tcqto\n\tidivq\t%r10\n");
-  if (strcmp(op, "%") == 0)
-    return native_put(ctx->w,
-                         "\tcqto\n\tidivq\t%r10\n\tmovq\t%rdx, %rax\n");
-  if (strcmp(op, "&") == 0)
-    return native_put(ctx->w, "\tandq\t%r10, %rax\n");
-  if (strcmp(op, "|") == 0)
-    return native_put(ctx->w, "\torq\t%r10, %rax\n");
-  if (strcmp(op, "^^") == 0)
-    return native_put(ctx->w, "\txorq\t%r10, %rax\n");
-  if (strcmp(op, "<<") == 0)
-    return native_put(ctx->w, "\tmovb\t%r10b, %cl\n\tshlq\t%cl, %rax\n");
-  if (strcmp(op, ">>") == 0)
-    return native_put(ctx->w, "\tmovb\t%r10b, %cl\n\tsarq\t%cl, %rax\n");
-  if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
-      strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
-      strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
-    const char *setcc = strcmp(op, "<") == 0    ? "setl"
-                        : strcmp(op, "<=") == 0 ? "setle"
-                        : strcmp(op, ">") == 0  ? "setg"
-                        : strcmp(op, ">=") == 0 ? "setge"
-                        : strcmp(op, "==") == 0 ? "sete"
-                                                 : "setne";
-    return native_printf(ctx->w,
-                            "\tcmpq\t%%r10, %%rax\n\t%s\t%%al\n\tmovzbq\t%%al, %%rax\n",
-                            setcc);
-  }
-
-  native_set_err(ctx->err, ctx->err_len,
-                    "unsupported native binary operator '%s'", op);
-  return false;
-}
-
-static bool x64_expr_const(x64_ctx_t *ctx, const expr_t *e, int64_t *out) {
-  if (!e || !out)
-    return false;
-  switch (e->kind) {
-  case NY_E_LITERAL:
-    if (e->as.literal.kind != NY_LIT_INT || e->tok.kind == NY_T_NIL)
-      return false;
-    *out = e->as.literal.as.i;
-    return true;
-  case NY_E_IDENT: {
-    x64_local_t *l = x64_find_local(ctx, e->as.ident.name);
-    if (!l || !l->known_const || ctx->suppress_local_consts)
-      return false;
-    *out = l->const_value;
-    return true;
-  }
-  case NY_E_UNARY: {
-    int64_t rv = 0;
-    if (!e->as.unary.op || !x64_expr_const(ctx, e->as.unary.right, &rv))
-      return false;
-    if (strcmp(e->as.unary.op, "+") == 0) {
-      *out = rv;
-      return true;
-    }
-    if (strcmp(e->as.unary.op, "-") == 0) {
-      *out = -rv;
-      return true;
-    }
-    if (strcmp(e->as.unary.op, "!") == 0) {
-      *out = rv == 0;
-      return true;
-    }
-    if (strcmp(e->as.unary.op, "~") == 0) {
-      *out = ~rv;
-      return true;
-    }
-    return false;
-  }
-  case NY_E_BINARY: {
-    int64_t a = 0, b = 0;
-    const char *op = e->as.binary.op;
-    if (!op || !x64_expr_const(ctx, e->as.binary.left, &a) ||
-        !x64_expr_const(ctx, e->as.binary.right, &b))
-      return false;
-    if (strcmp(op, "+") == 0)
-      *out = a + b;
-    else if (strcmp(op, "-") == 0)
-      *out = a - b;
-    else if (strcmp(op, "*") == 0)
-      *out = a * b;
-    else if (strcmp(op, "/") == 0) {
-      if (b == 0)
-        return false;
-      *out = a / b;
-    } else if (strcmp(op, "%") == 0) {
-      if (b == 0)
-        return false;
-      *out = a % b;
-    } else if (strcmp(op, "&") == 0)
-      *out = a & b;
-    else if (strcmp(op, "|") == 0)
-      *out = a | b;
-    else if (strcmp(op, "^^") == 0)
-      *out = a ^ b;
-    else if (strcmp(op, "<<") == 0) {
-      if (b < 0 || b >= 63)
-        return false;
-      *out = a << b;
-    } else if (strcmp(op, ">>") == 0) {
-      if (b < 0 || b >= 63)
-        return false;
-      *out = a >> b;
-    } else if (strcmp(op, "<") == 0)
-      *out = a < b;
-    else if (strcmp(op, "<=") == 0)
-      *out = a <= b;
-    else if (strcmp(op, ">") == 0)
-      *out = a > b;
-    else if (strcmp(op, ">=") == 0)
-      *out = a >= b;
-    else if (strcmp(op, "==") == 0)
-      *out = a == b;
-    else if (strcmp(op, "!=") == 0)
-      *out = a != b;
-    else
-      return false;
-    return true;
-  }
-  default:
-    return false;
-  }
-}
-
-static bool x64_emit_call_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (!e->as.call.callee || e->as.call.callee->kind != NY_E_IDENT) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 only supports direct calls to local functions");
-    return false;
-  }
-  const char *name = e->as.call.callee->as.ident.name;
-  const stmt_t *fn = x64_find_func(ctx->prog, name);
-  if (!fn) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 unknown function '%s'",
-                      name ? name : "(null)");
-    return false;
-  }
-  size_t argc = e->as.call.args.len;
-  const call_arg_t *ordered[32] = {0};
-  call_arg_t defaults[32] = {0};
-  bool has_named = false;
-  for (size_t i = 0; i < argc; ++i)
-    has_named = has_named || e->as.call.args.data[i].name != NULL;
-  if (has_named) {
-    if (fn->as.fn.params.len > 32) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 named call has too many parameters");
-      return false;
-    }
-    bool assigned[32] = {0};
-    size_t next_pos = 0;
-    for (size_t i = 0; i < argc; ++i) {
-      const call_arg_t *arg = &e->as.call.args.data[i];
-      size_t idx = next_pos;
-      if (arg->name) {
-        idx = fn->as.fn.params.len;
-        for (size_t j = 0; j < fn->as.fn.params.len; ++j) {
-          if (fn->as.fn.params.data[j].name &&
-              strcmp(fn->as.fn.params.data[j].name, arg->name) == 0) {
-            idx = j;
-            break;
-          }
-        }
-        if (idx == fn->as.fn.params.len) {
-          native_set_err(ctx->err, ctx->err_len,
-                            "native x86_64 unknown named argument '%s'",
-                            arg->name);
-          return false;
-        }
-      } else {
-        while (idx < fn->as.fn.params.len && assigned[idx])
-          ++idx;
-        if (idx == fn->as.fn.params.len) {
-          native_set_err(ctx->err, ctx->err_len,
-                            "native x86_64 call has too many arguments");
-          return false;
-        }
-        next_pos = idx + 1;
-      }
-      if (assigned[idx]) {
-        native_set_err(ctx->err, ctx->err_len,
-                          "native x86_64 duplicate argument '%s'",
-                          fn->as.fn.params.data[idx].name
-                              ? fn->as.fn.params.data[idx].name
-                              : "<positional>");
-        return false;
-      }
-      ordered[idx] = arg;
-      assigned[idx] = true;
-    }
-    for (size_t i = 0; i < fn->as.fn.params.len; ++i) {
-      if (ordered[i])
-        continue;
-      defaults[i].val = fn->as.fn.params.data[i].def;
-      ordered[i] = &defaults[i];
-    }
-    argc = fn->as.fn.params.len;
-  } else {
-    for (size_t i = 0; i < argc; ++i)
-      ordered[i] = &e->as.call.args.data[i];
-  }
-  if (argc != fn->as.fn.params.len) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 call '%s' expects %zu args, got %zu",
-                      name, fn->as.fn.params.len, argc);
-    return false;
-  }
-  if (argc > ctx->target->gp_arg_reg_count) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 call '%s' has too many integer args", name);
-    return false;
-  }
-  for (size_t i = 0; i < argc; ++i) {
-    if (!ordered[i]->val) {
-      if (!native_put(ctx->w, "\txorq\t%rax, %rax\n"))
-        return false;
-    } else if (!x64_emit_expr_raw(ctx, ordered[i]->val)) {
-      return false;
-    }
-    if (!native_put(ctx->w, "\tpushq\t%rax\n"))
-      return false;
-  }
-  for (size_t i = argc; i > 0; --i) {
-    if (!native_printf(ctx->w, "\tpopq\t%s\n",
-                          ctx->target->gp_arg_regs[i - 1]))
-      return false;
-  }
-  char label[128];
-  if (!x64_func_label(label, sizeof(label), name, ctx->err, ctx->err_len))
-    return false;
-  if (ctx->target->shadow_space_bytes > 0 &&
-      !native_printf(ctx->w, "\tsubq\t$%zu, %%rsp\n",
-                        ctx->target->shadow_space_bytes))
-    return false;
-  if (!native_printf(ctx->w, "\tcall\t%s%s\n", ctx->target->symbol_prefix,
-                        label))
-    return false;
-  if (ctx->target->shadow_space_bytes > 0 &&
-      !native_printf(ctx->w, "\taddq\t$%zu, %%rsp\n",
-                        ctx->target->shadow_space_bytes))
-    return false;
-  return true;
-}
-
-static bool x64_emit_expr_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (!e) {
-    native_set_err(ctx->err, ctx->err_len, "missing expression");
-    return false;
-  }
-  int64_t folded = 0;
-  if (x64_expr_const(ctx, e, &folded))
-    return x64_emit_const_rax(ctx, folded);
-  switch (e->kind) {
-  case NY_E_IDENT:
-    return x64_emit_ident_raw(ctx, e);
-  case NY_E_LITERAL:
-    return x64_emit_literal_raw(ctx, e);
-  case NY_E_UNARY:
-    return x64_emit_unary_raw(ctx, e);
-  case NY_E_BINARY:
-    return x64_emit_binary_raw(ctx, e);
-  case NY_E_CALL:
-    return x64_emit_call_raw(ctx, e);
-  default:
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 debug path does not lower expression kind %d yet",
-                      (int)e->kind);
-    return false;
-  }
-}
-
-static bool x64_emit_stmt(x64_ctx_t *ctx, const stmt_t *s);
-
-static bool x64_emit_branch_false(x64_ctx_t *ctx, const expr_t *test,
-                                     const char *false_label) {
-  if (!test) {
-    native_set_err(ctx->err, ctx->err_len, "missing branch condition");
-    return false;
-  }
-  if (test->kind == NY_E_BINARY && test->as.binary.op &&
-      (strcmp(test->as.binary.op, "<") == 0 ||
-       strcmp(test->as.binary.op, "<=") == 0 ||
-       strcmp(test->as.binary.op, ">") == 0 ||
-       strcmp(test->as.binary.op, ">=") == 0 ||
-       strcmp(test->as.binary.op, "==") == 0 ||
-       strcmp(test->as.binary.op, "!=") == 0)) {
-    const char *op = test->as.binary.op;
-    const char *jfalse = strcmp(op, "<") == 0    ? "jge"
-                         : strcmp(op, "<=") == 0 ? "jg"
-                         : strcmp(op, ">") == 0  ? "jle"
-                         : strcmp(op, ">=") == 0 ? "jl"
-                         : strcmp(op, "==") == 0 ? "jne"
-                                                  : "je";
-    return x64_emit_expr_raw(ctx, test->as.binary.left) &&
-           native_put(ctx->w, "\tpushq\t%rax\n") &&
-           x64_emit_expr_raw(ctx, test->as.binary.right) &&
-           native_put(ctx->w, "\tmovq\t%rax, %r10\n") &&
-           native_put(ctx->w, "\tpopq\t%rax\n") &&
-           native_put(ctx->w, "\tcmpq\t%r10, %rax\n") &&
-           native_printf(ctx->w, "\t%s\t%s\n", jfalse, false_label);
-  }
-  return x64_emit_expr_raw(ctx, test) &&
-         native_put(ctx->w, "\ttestq\t%rax, %rax\n") &&
-         native_printf(ctx->w, "\tje\t%s\n", false_label);
-}
-
-static bool x64_emit_var(x64_ctx_t *ctx, const stmt_t *s) {
-  const stmt_var_t *v = &s->as.var;
-  if (v->is_del) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 locals only support simple def/mut bindings");
-    return false;
-  }
-  for (size_t i = 0; i < v->names.len; ++i) {
-    const char *name = v->names.data[i];
-    if (!name || strcmp(name, "_") == 0)
-      continue;
-    if (i >= v->exprs.len || !v->exprs.data[i]) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 local '%s' needs an initializer", name);
-      return false;
-    }
-    x64_local_t *l = x64_find_local(ctx, name);
-    if (!l) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 local planner missed '%s'", name);
-      return false;
-    }
-    if (!x64_emit_expr_raw(ctx, v->exprs.data[i]) ||
-        !native_printf(ctx->w, "\tmovq\t%%rax, -%d(%%rbp)\n", l->offset))
-      return false;
-    int64_t cv = 0;
-    if (x64_expr_const(ctx, v->exprs.data[i], &cv)) {
-      l->known_const = true;
-      l->const_value = cv;
-    } else {
-      l->known_const = false;
-    }
-  }
-  return true;
-}
-
-static bool x64_emit_return(x64_ctx_t *ctx, const stmt_t *s) {
-  if (s->as.ret.value) {
-    if (!x64_emit_expr_raw(ctx, s->as.ret.value))
-      return false;
-  } else if (!native_put(ctx->w, "\txorq\t%rax, %rax\n")) {
-    return false;
-  }
-  ctx->emitted_return = true;
-  return native_printf(ctx->w, "\tjmp\t%s\n", ctx->epilogue_label);
-}
-
-static bool x64_emit_if(x64_ctx_t *ctx, const stmt_t *s) {
-  char else_label[64];
-  char end_label[64];
-  size_t id = ctx->label_id++;
-  int64_t cv = 0;
-  if (s->as.iff.init && !x64_emit_stmt(ctx, s->as.iff.init))
-    return false;
-  if (x64_expr_const(ctx, s->as.iff.test, &cv)) {
-    if (cv)
-      return x64_emit_stmt(ctx, s->as.iff.conseq);
-    return s->as.iff.alt ? x64_emit_stmt(ctx, s->as.iff.alt) : true;
-  }
-  snprintf(else_label, sizeof(else_label), ".Lny_if_else_%zu", id);
-  snprintf(end_label, sizeof(end_label), ".Lny_if_end_%zu", id);
-  if (!x64_emit_branch_false(ctx, s->as.iff.test, else_label))
-    return false;
-  if (!x64_emit_stmt(ctx, s->as.iff.conseq))
-    return false;
-  if (!native_printf(ctx->w, "\tjmp\t%s\n%s:\n", end_label, else_label))
-    return false;
-  if (s->as.iff.alt && !x64_emit_stmt(ctx, s->as.iff.alt))
-    return false;
-  x64_forget_local_consts(ctx);
-  return native_printf(ctx->w, "%s:\n", end_label);
-}
-
-static bool x64_emit_while(x64_ctx_t *ctx, const stmt_t *s) {
-  char head_label[64];
-  char end_label[64];
-  size_t id = ctx->label_id++;
-  int64_t cv = 0;
-  if (s->as.whl.init && !x64_emit_stmt(ctx, s->as.whl.init))
-    return false;
-  if (x64_expr_const(ctx, s->as.whl.test, &cv) && !cv)
-    return true;
-  snprintf(head_label, sizeof(head_label), ".Lny_while_head_%zu", id);
-  snprintf(end_label, sizeof(end_label), ".Lny_while_end_%zu", id);
-  if (!native_printf(ctx->w, "%s:\n", head_label))
-    return false;
-  ctx->suppress_local_consts++;
-  if (!x64_emit_branch_false(ctx, s->as.whl.test, end_label))
-    return false;
-  if (!x64_emit_stmt(ctx, s->as.whl.body))
-    return false;
-  if (s->as.whl.update && !x64_emit_stmt(ctx, s->as.whl.update))
-    return false;
-  ctx->suppress_local_consts--;
-  x64_forget_local_consts(ctx);
-  return native_printf(ctx->w, "\tjmp\t%s\n%s:\n", head_label, end_label);
-}
-
-static bool x64_emit_stmt(x64_ctx_t *ctx, const stmt_t *s) {
-  if (x64_ignored_top_level_stmt(s))
-    return true;
-  switch (s->kind) {
-  case NY_S_BLOCK:
-    for (size_t i = 0; i < s->as.block.body.len; ++i) {
-      if (!x64_emit_stmt(ctx, s->as.block.body.data[i]))
-        return false;
-      if (ctx->emitted_return)
-        break;
-    }
-    return true;
-  case NY_S_VAR:
-    return x64_emit_var(ctx, s);
-  case NY_S_EXPR:
-    return x64_emit_expr_raw(ctx, s->as.expr.expr);
-  case NY_S_IF:
-    return x64_emit_if(ctx, s);
-  case NY_S_WHILE:
-    return x64_emit_while(ctx, s);
-  case NY_S_RETURN:
-    return x64_emit_return(ctx, s);
-  default:
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 debug path does not lower statement kind %d yet",
-                      (int)s->kind);
-    return false;
-  }
-}
-
-static bool x64_emit_prologue(x64_ctx_t *ctx) {
-  return native_put(ctx->w, "\tpushq\t%rbp\n\tmovq\t%rsp, %rbp\n") &&
-         (ctx->frame_bytes <= 0 ||
-          native_printf(ctx->w, "\tsubq\t$%d, %%rsp\n", ctx->frame_bytes)) &&
-         native_put(ctx->w, "\txorq\t%rax, %rax\n");
-}
-
-static bool x64_emit_epilogue(x64_ctx_t *ctx) {
-  if (!native_printf(ctx->w, "%s:\n", ctx->epilogue_label))
-    return false;
-  if (!ctx->raw_return && !x64_tag_rax(ctx))
-    return false;
-  return native_put(ctx->w, "\tleave\n\tret\n");
-}
-
-static bool x64_emit_func(native_writer_t *w,
-                             const native_target_info_t *target,
-                             const program_t *prog, const stmt_t *fn,
-                             char *err, size_t err_len) {
-  char label[128];
-  if (!x64_func_label(label, sizeof(label), fn->as.fn.name, err, err_len))
-    return false;
-  x64_ctx_t ctx = {.w = w,
-                      .target = target,
-                      .prog = prog,
-                      .raw_return = true,
-                      .err = err,
-                      .err_len = err_len};
-  snprintf(ctx.epilogue_label, sizeof(ctx.epilogue_label), ".L%s_done", label);
-  if (!x64_collect_func_locals(&ctx, fn))
-    return false;
-  if (strcmp(target->object_format, "macho") == 0) {
-    if (!native_put(w, "\t.p2align 4, 0x90\n"))
-      return false;
-  } else if (!native_printf(w, "\t.type\t%s%s,@function\n",
-                               target->symbol_prefix, label)) {
-    return false;
-  }
-  if (!native_printf(w, "\t.globl\t%s%s\n%s%s:\n", target->symbol_prefix,
-                        label, target->symbol_prefix, label))
-    return false;
-  if (!x64_emit_prologue(&ctx))
-    return false;
-  for (size_t i = 0; i < fn->as.fn.params.len; ++i) {
-    x64_local_t *l = x64_find_local(&ctx, fn->as.fn.params.data[i].name);
-    if (!l) {
-      native_set_err(err, err_len,
-                        "native x86_64 parameter planner missed '%s'",
-                        fn->as.fn.params.data[i].name);
-      return false;
-    }
-    if (!native_printf(w, "\tmovq\t%s, -%d(%%rbp)\n",
-                          target->gp_arg_regs[i], l->offset))
-      return false;
-  }
-  if (!x64_emit_stmt(&ctx, fn->as.fn.body))
-    return false;
-  if (!x64_emit_epilogue(&ctx))
-    return false;
-  if (strcmp(target->object_format, "macho") != 0) {
-    if (!native_printf(w, "\t.size\t%s%s, .-%s%s\n",
-                          target->symbol_prefix, label, target->symbol_prefix,
-                          label))
-      return false;
-  }
-  return true;
-}
-
-static bool x64_emit_all_funcs(native_writer_t *w,
-                                  const native_target_info_t *target,
-                                  const program_t *prog, char *err,
-                                  size_t err_len) {
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    const stmt_t *s = prog->body.data[i];
-    if (!s || s->kind != S_FUNC)
-      continue;
-    if (!x64_emit_func(w, target, prog, s, err, err_len))
-      return false;
-  }
-  return true;
-}
-
-bool native_x86_64_emit_rt_main(native_writer_t *w,
-                                   const native_target_info_t *target,
-                                   const program_t *prog, char *err,
-                                   size_t err_len) {
-  const char *sym = target->symbol_prefix;
-  x64_ctx_t ctx = {
-      .w = w, .target = target, .prog = prog, .err = err, .err_len = err_len};
-  snprintf(ctx.epilogue_label, sizeof(ctx.epilogue_label), ".Lny_rt_main_done");
-  if (!x64_collect_program_locals(&ctx, prog))
-    return false;
-
-  if (!native_put(w, "# Nytrix native x86-64 backend output\n"))
-    return false;
-  if (!native_printf(w, "# target=%s abi=%s object=%s red_zone=%s shadow_space=%zu\n",
-                        target->target_name, target->abi_name,
-                        target->object_format, target->red_zone ? "yes" : "no",
-                        target->shadow_space_bytes))
-    return false;
-  if (!native_put(w, "\t.text\n"))
-    return false;
-  if (!x64_emit_all_funcs(w, target, prog, err, err_len))
-    return false;
-  if (strcmp(target->object_format, "macho") == 0) {
-    if (!native_put(w, "\t.p2align 4, 0x90\n"))
-      return false;
-  } else {
-    if (!native_printf(w, "\t.type\t%srt_main,@function\n", sym))
-      return false;
-  }
-  if (!native_printf(w, "\t.globl\t%srt_main\n%srt_main:\n", sym, sym))
-    return false;
-  if (!x64_emit_prologue(&ctx))
-    return false;
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    if (!x64_emit_stmt(&ctx, prog->body.data[i]))
-      return false;
-    if (ctx.emitted_return)
-      break;
-  }
-  if (!ctx.emitted_return && prog->body.len == 0) {
-    native_set_err(err, err_len,
-                      "native x86_64 debug path needs a result expression or return");
-    return false;
-  }
-  if (!x64_emit_epilogue(&ctx))
-    return false;
-  if (strcmp(target->object_format, "macho") != 0) {
-    if (!native_printf(w, "\t.size\t%srt_main, .-%srt_main\n", sym, sym))
-      return false;
-  }
-  return true;
-}
-
-/*
- * NYIR -> x86-64 instruction selection
- *
- * The NYIR is already optimized (constant-folded, copy-propagated,
- * DCE'd).  We map each live NYIR value to a dedicated stack slot so
- * that multi-use values survive across instruction boundaries.  The
- * optimizer has already removed most redundant slots.
- *
- * When one operand of a binop is CONST_I64 with a 32-bit immediate,
- * we emit the compact immediate form (e.g. addq $imm, %rax) instead
- * of the full load-load-operate-store sequence.
- */
-
-#define X64_NIR_MAX_SLOTS 16384
-
-
-
-
-static bool x64_emit_expr_raw(x64_ctx_t *ctx, const expr_t *e);
-static bool x64_expr_const(x64_ctx_t *ctx, const expr_t *e, int64_t *out);
-
-static void x64_forget_local_consts(x64_ctx_t *ctx) {
-  if (!ctx)
-    return;
-  for (size_t i = 0; i < ctx->local_count; ++i)
-    ctx->locals[i].known_const = false;
-}
-
-static bool x64_ignored_top_level_stmt(const stmt_t *s) {
-  return !s || s->kind == NY_S_USE || s->kind == NY_S_LINK ||
-         s->kind == NY_S_INCLUDE || s->kind == NY_S_DEFINE ||
-         s->kind == NY_S_EXPORT || s->kind == S_FUNC ||
-         s->kind == NY_S_MODULE;
-}
-
-static bool x64_ident_symbol_ok(const char *s) {
-  if (!s || !s[0])
-    return false;
-  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-    if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-        (*p >= '0' && *p <= '9') || *p == '_')
-      continue;
-    return false;
-  }
-  return true;
-}
-
-static const stmt_t *x64_find_func(const program_t *prog, const char *name) {
-  if (!prog || !name)
-    return NULL;
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    const stmt_t *s = prog->body.data[i];
-    if (s && s->kind == S_FUNC && s->as.fn.name &&
-        strcmp(s->as.fn.name, name) == 0)
-      return s;
-  }
-  return NULL;
-}
-
-static bool x64_func_label(char *buf, size_t buf_len, const char *name,
-                              char *err, size_t err_len) {
-  if (!x64_ident_symbol_ok(name)) {
-    native_set_err(err, err_len,
-                      "native x86_64 function name '%s' is not a simple native symbol",
-                      name ? name : "(null)");
-    return false;
-  }
-  snprintf(buf, buf_len, "ny_fn_%s", name);
-  return true;
-}
-
-static x64_local_t *x64_find_local(x64_ctx_t *ctx, const char *name) {
-  if (!ctx || !name)
-    return NULL;
-  for (size_t i = ctx->local_count; i > 0; --i) {
-    x64_local_t *l = &ctx->locals[i - 1];
-    if (l->name && strcmp(l->name, name) == 0)
-      return l;
-  }
-  return NULL;
-}
-
-static bool x64_add_local(x64_ctx_t *ctx, const char *name) {
-  if (!name || name[0] == '\0' || strcmp(name, "_") == 0)
-    return true;
-  if (x64_find_local(ctx, name))
-    return true;
-  if (ctx->local_count >= sizeof(ctx->locals) / sizeof(ctx->locals[0])) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 local limit exceeded");
-    return false;
-  }
-  ctx->local_count++;
-  ctx->locals[ctx->local_count - 1].name = name;
-  ctx->locals[ctx->local_count - 1].offset = (int)((ctx->local_count + 1) * 8);
-  return true;
-}
-
-static bool x64_collect_stmt_locals(x64_ctx_t *ctx, const stmt_t *s) {
-  if (!s)
-    return true;
-  switch (s->kind) {
-  case NY_S_BLOCK:
-    for (size_t i = 0; i < s->as.block.body.len; ++i) {
-      if (!x64_collect_stmt_locals(ctx, s->as.block.body.data[i]))
-        return false;
-    }
-    return true;
-  case NY_S_VAR:
-    if (s->as.var.is_del) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 locals only support simple def/mut bindings");
-      return false;
-    }
-    for (size_t i = 0; i < s->as.var.names.len; ++i) {
-      if (!x64_add_local(ctx, s->as.var.names.data[i]))
-        return false;
-    }
-    return true;
-  default:
-    return true;
-  }
-}
-
-static bool x64_collect_func_locals(x64_ctx_t *ctx, const stmt_t *fn) {
-  if (!fn || fn->kind != S_FUNC)
-    return false;
-  if (fn->as.fn.is_variadic || fn->as.fn.is_extern || fn->as.fn.params.len >
-                                                    ctx->target->gp_arg_reg_count) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 only supports simple non-variadic functions with up to %zu integer args",
-                      ctx->target->gp_arg_reg_count);
-    return false;
-  }
-  for (size_t i = 0; i < fn->as.fn.params.len; ++i) {
-    if (!x64_add_local(ctx, fn->as.fn.params.data[i].name))
-      return false;
-  }
-  if (!x64_collect_stmt_locals(ctx, fn->as.fn.body))
-    return false;
-  int raw = (int)(ctx->local_count * 8);
-  ctx->frame_bytes = (raw + 15) & ~15;
-  return true;
-}
-
-static bool x64_collect_program_locals(x64_ctx_t *ctx,
-                                          const program_t *prog) {
-  if (!prog)
-    return false;
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    stmt_t *s = prog->body.data[i];
-    if (x64_ignored_top_level_stmt(s))
-      continue;
-    if (!x64_collect_stmt_locals(ctx, s))
-      return false;
-  }
-  int raw = (int)(ctx->local_count * 8);
-  ctx->frame_bytes = (raw + 15) & ~15;
-  return true;
-}
-
-static bool x64_tag_rax(x64_ctx_t *ctx) {
-  return native_put(ctx->w, "\tleaq\t1(,%rax,2), %rax\n");
-}
-
-static bool x64_emit_literal_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (e->as.literal.kind != NY_LIT_INT || e->tok.kind == NY_T_NIL) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 integer path only supports int literals");
-    return false;
-  }
-  return native_printf(ctx->w, "\tmovabsq\t$%" PRId64 ", %%rax\n",
-                          e->as.literal.as.i);
-}
-
-static bool x64_emit_const_rax(x64_ctx_t *ctx, int64_t v) {
-  return native_printf(ctx->w, "\tmovabsq\t$%" PRId64 ", %%rax\n", v);
-}
-
-static bool x64_emit_ident_raw(x64_ctx_t *ctx, const expr_t *e) {
-  x64_local_t *l = x64_find_local(ctx, e->as.ident.name);
-  if (!l) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 unknown local '%s'",
-                      e->as.ident.name ? e->as.ident.name : "(null)");
-    return false;
-  }
-  if (l->known_const && !ctx->suppress_local_consts)
-    return x64_emit_const_rax(ctx, l->const_value);
-  return native_printf(ctx->w, "\tmovq\t-%d(%%rbp), %%rax\n", l->offset);
-}
-
-static bool x64_emit_unary_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (!e->as.unary.op || !e->as.unary.right) {
-    native_set_err(ctx->err, ctx->err_len, "malformed unary expression");
-    return false;
-  }
-  if (strcmp(e->as.unary.op, "+") == 0)
-    return x64_emit_expr_raw(ctx, e->as.unary.right);
-  if (strcmp(e->as.unary.op, "-") == 0) {
-    return x64_emit_expr_raw(ctx, e->as.unary.right) &&
-           native_put(ctx->w, "\tnegq\t%rax\n");
-  }
-  if (strcmp(e->as.unary.op, "!") == 0) {
-    return x64_emit_expr_raw(ctx, e->as.unary.right) &&
-           native_put(ctx->w,
-                         "\ttestq\t%rax, %rax\n"
-                         "\tsete\t%al\n"
-                         "\tmovzbq\t%al, %rax\n");
-  }
-  if (strcmp(e->as.unary.op, "~") == 0) {
-    return x64_emit_expr_raw(ctx, e->as.unary.right) &&
-           native_put(ctx->w, "\tnotq\t%rax\n");
-  }
-  native_set_err(ctx->err, ctx->err_len, "unsupported native unary operator '%s'",
-                    e->as.unary.op);
-  return false;
-}
-
-static bool x64_emit_binary_raw(x64_ctx_t *ctx, const expr_t *e) {
-  const char *op = e->as.binary.op;
-  int64_t folded = 0;
-  if (x64_expr_const(ctx, e, &folded))
-    return x64_emit_const_rax(ctx, folded);
-  if (!op || !e->as.binary.left || !e->as.binary.right) {
-    native_set_err(ctx->err, ctx->err_len, "malformed binary expression");
-    return false;
-  }
-  if (!x64_emit_expr_raw(ctx, e->as.binary.right) ||
-      !native_put(ctx->w, "\tpushq\t%rax\n") ||
-      !x64_emit_expr_raw(ctx, e->as.binary.left) ||
-      !native_put(ctx->w, "\tpopq\t%r10\n"))
-    return false;
-
-  if (strcmp(op, "+") == 0)
-    return native_put(ctx->w, "\taddq\t%r10, %rax\n");
-  if (strcmp(op, "-") == 0)
-    return native_put(ctx->w, "\tsubq\t%r10, %rax\n");
-  if (strcmp(op, "*") == 0)
-    return native_put(ctx->w, "\timulq\t%r10, %rax\n");
-  if (strcmp(op, "/") == 0)
-    return native_put(ctx->w, "\tcqto\n\tidivq\t%r10\n");
-  if (strcmp(op, "%") == 0)
-    return native_put(ctx->w,
-                         "\tcqto\n\tidivq\t%r10\n\tmovq\t%rdx, %rax\n");
-  if (strcmp(op, "&") == 0)
-    return native_put(ctx->w, "\tandq\t%r10, %rax\n");
-  if (strcmp(op, "|") == 0)
-    return native_put(ctx->w, "\torq\t%r10, %rax\n");
-  if (strcmp(op, "^^") == 0)
-    return native_put(ctx->w, "\txorq\t%r10, %rax\n");
-  if (strcmp(op, "<<") == 0)
-    return native_put(ctx->w, "\tmovb\t%r10b, %cl\n\tshlq\t%cl, %rax\n");
-  if (strcmp(op, ">>") == 0)
-    return native_put(ctx->w, "\tmovb\t%r10b, %cl\n\tsarq\t%cl, %rax\n");
-  if (strcmp(op, "<") == 0 || strcmp(op, "<=") == 0 ||
-      strcmp(op, ">") == 0 || strcmp(op, ">=") == 0 ||
-      strcmp(op, "==") == 0 || strcmp(op, "!=") == 0) {
-    const char *setcc = strcmp(op, "<") == 0    ? "setl"
-                        : strcmp(op, "<=") == 0 ? "setle"
-                        : strcmp(op, ">") == 0  ? "setg"
-                        : strcmp(op, ">=") == 0 ? "setge"
-                        : strcmp(op, "==") == 0 ? "sete"
-                                                 : "setne";
-    return native_printf(ctx->w,
-                            "\tcmpq\t%%r10, %%rax\n\t%s\t%%al\n\tmovzbq\t%%al, %%rax\n",
-                            setcc);
-  }
-
-  native_set_err(ctx->err, ctx->err_len,
-                    "unsupported native binary operator '%s'", op);
-  return false;
-}
-
-static bool x64_expr_const(x64_ctx_t *ctx, const expr_t *e, int64_t *out) {
-  if (!e || !out)
-    return false;
-  switch (e->kind) {
-  case NY_E_LITERAL:
-    if (e->as.literal.kind != NY_LIT_INT || e->tok.kind == NY_T_NIL)
-      return false;
-    *out = e->as.literal.as.i;
-    return true;
-  case NY_E_IDENT: {
-    x64_local_t *l = x64_find_local(ctx, e->as.ident.name);
-    if (!l || !l->known_const || ctx->suppress_local_consts)
-      return false;
-    *out = l->const_value;
-    return true;
-  }
-  case NY_E_UNARY: {
-    int64_t rv = 0;
-    if (!e->as.unary.op || !x64_expr_const(ctx, e->as.unary.right, &rv))
-      return false;
-    if (strcmp(e->as.unary.op, "+") == 0) {
-      *out = rv;
-      return true;
-    }
-    if (strcmp(e->as.unary.op, "-") == 0) {
-      *out = -rv;
-      return true;
-    }
-    if (strcmp(e->as.unary.op, "!") == 0) {
-      *out = rv == 0;
-      return true;
-    }
-    if (strcmp(e->as.unary.op, "~") == 0) {
-      *out = ~rv;
-      return true;
-    }
-    return false;
-  }
-  case NY_E_BINARY: {
-    int64_t a = 0, b = 0;
-    const char *op = e->as.binary.op;
-    if (!op || !x64_expr_const(ctx, e->as.binary.left, &a) ||
-        !x64_expr_const(ctx, e->as.binary.right, &b))
-      return false;
-    if (strcmp(op, "+") == 0)
-      *out = a + b;
-    else if (strcmp(op, "-") == 0)
-      *out = a - b;
-    else if (strcmp(op, "*") == 0)
-      *out = a * b;
-    else if (strcmp(op, "/") == 0) {
-      if (b == 0)
-        return false;
-      *out = a / b;
-    } else if (strcmp(op, "%") == 0) {
-      if (b == 0)
-        return false;
-      *out = a % b;
-    } else if (strcmp(op, "&") == 0)
-      *out = a & b;
-    else if (strcmp(op, "|") == 0)
-      *out = a | b;
-    else if (strcmp(op, "^^") == 0)
-      *out = a ^ b;
-    else if (strcmp(op, "<<") == 0) {
-      if (b < 0 || b >= 63)
-        return false;
-      *out = a << b;
-    } else if (strcmp(op, ">>") == 0) {
-      if (b < 0 || b >= 63)
-        return false;
-      *out = a >> b;
-    } else if (strcmp(op, "<") == 0)
-      *out = a < b;
-    else if (strcmp(op, "<=") == 0)
-      *out = a <= b;
-    else if (strcmp(op, ">") == 0)
-      *out = a > b;
-    else if (strcmp(op, ">=") == 0)
-      *out = a >= b;
-    else if (strcmp(op, "==") == 0)
-      *out = a == b;
-    else if (strcmp(op, "!=") == 0)
-      *out = a != b;
-    else
-      return false;
-    return true;
-  }
-  default:
-    return false;
-  }
-}
-
-static bool x64_emit_call_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (!e->as.call.callee || e->as.call.callee->kind != NY_E_IDENT) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 only supports direct calls to local functions");
-    return false;
-  }
-  const char *name = e->as.call.callee->as.ident.name;
-  const stmt_t *fn = x64_find_func(ctx->prog, name);
-  if (!fn) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 unknown function '%s'",
-                      name ? name : "(null)");
-    return false;
-  }
-  size_t argc = e->as.call.args.len;
-  const call_arg_t *ordered[32] = {0};
-  call_arg_t defaults[32] = {0};
-  bool has_named = false;
-  for (size_t i = 0; i < argc; ++i)
-    has_named = has_named || e->as.call.args.data[i].name != NULL;
-  if (has_named) {
-    if (fn->as.fn.params.len > 32) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 named call has too many parameters");
-      return false;
-    }
-    bool assigned[32] = {0};
-    size_t next_pos = 0;
-    for (size_t i = 0; i < argc; ++i) {
-      const call_arg_t *arg = &e->as.call.args.data[i];
-      size_t idx = next_pos;
-      if (arg->name) {
-        idx = fn->as.fn.params.len;
-        for (size_t j = 0; j < fn->as.fn.params.len; ++j) {
-          if (fn->as.fn.params.data[j].name &&
-              strcmp(fn->as.fn.params.data[j].name, arg->name) == 0) {
-            idx = j;
-            break;
-          }
-        }
-        if (idx == fn->as.fn.params.len) {
-          native_set_err(ctx->err, ctx->err_len,
-                            "native x86_64 unknown named argument '%s'",
-                            arg->name);
-          return false;
-        }
-      } else {
-        while (idx < fn->as.fn.params.len && assigned[idx])
-          ++idx;
-        if (idx == fn->as.fn.params.len) {
-          native_set_err(ctx->err, ctx->err_len,
-                            "native x86_64 call has too many arguments");
-          return false;
-        }
-        next_pos = idx + 1;
-      }
-      if (assigned[idx]) {
-        native_set_err(ctx->err, ctx->err_len,
-                          "native x86_64 duplicate argument '%s'",
-                          fn->as.fn.params.data[idx].name
-                              ? fn->as.fn.params.data[idx].name
-                              : "<positional>");
-        return false;
-      }
-      ordered[idx] = arg;
-      assigned[idx] = true;
-    }
-    for (size_t i = 0; i < fn->as.fn.params.len; ++i) {
-      if (ordered[i])
-        continue;
-      defaults[i].val = fn->as.fn.params.data[i].def;
-      ordered[i] = &defaults[i];
-    }
-    argc = fn->as.fn.params.len;
-  } else {
-    for (size_t i = 0; i < argc; ++i)
-      ordered[i] = &e->as.call.args.data[i];
-  }
-  if (argc != fn->as.fn.params.len) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 call '%s' expects %zu args, got %zu",
-                      name, fn->as.fn.params.len, argc);
-    return false;
-  }
-  if (argc > ctx->target->gp_arg_reg_count) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 call '%s' has too many integer args", name);
-    return false;
-  }
-  for (size_t i = 0; i < argc; ++i) {
-    if (!ordered[i]->val) {
-      if (!native_put(ctx->w, "\txorq\t%rax, %rax\n"))
-        return false;
-    } else if (!x64_emit_expr_raw(ctx, ordered[i]->val)) {
-      return false;
-    }
-    if (!native_put(ctx->w, "\tpushq\t%rax\n"))
-      return false;
-  }
-  for (size_t i = argc; i > 0; --i) {
-    if (!native_printf(ctx->w, "\tpopq\t%s\n",
-                          ctx->target->gp_arg_regs[i - 1]))
-      return false;
-  }
-  char label[128];
-  if (!x64_func_label(label, sizeof(label), name, ctx->err, ctx->err_len))
-    return false;
-  if (ctx->target->shadow_space_bytes > 0 &&
-      !native_printf(ctx->w, "\tsubq\t$%zu, %%rsp\n",
-                        ctx->target->shadow_space_bytes))
-    return false;
-  if (!native_printf(ctx->w, "\tcall\t%s%s\n", ctx->target->symbol_prefix,
-                        label))
-    return false;
-  if (ctx->target->shadow_space_bytes > 0 &&
-      !native_printf(ctx->w, "\taddq\t$%zu, %%rsp\n",
-                        ctx->target->shadow_space_bytes))
-    return false;
-  return true;
-}
-
-static bool x64_emit_expr_raw(x64_ctx_t *ctx, const expr_t *e) {
-  if (!e) {
-    native_set_err(ctx->err, ctx->err_len, "missing expression");
-    return false;
-  }
-  int64_t folded = 0;
-  if (x64_expr_const(ctx, e, &folded))
-    return x64_emit_const_rax(ctx, folded);
-  switch (e->kind) {
-  case NY_E_IDENT:
-    return x64_emit_ident_raw(ctx, e);
-  case NY_E_LITERAL:
-    return x64_emit_literal_raw(ctx, e);
-  case NY_E_UNARY:
-    return x64_emit_unary_raw(ctx, e);
-  case NY_E_BINARY:
-    return x64_emit_binary_raw(ctx, e);
-  case NY_E_CALL:
-    return x64_emit_call_raw(ctx, e);
-  default:
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 debug path does not lower expression kind %d yet",
-                      (int)e->kind);
-    return false;
-  }
-}
-
-static bool x64_emit_stmt(x64_ctx_t *ctx, const stmt_t *s);
-
-static bool x64_emit_branch_false(x64_ctx_t *ctx, const expr_t *test,
-                                     const char *false_label) {
-  if (!test) {
-    native_set_err(ctx->err, ctx->err_len, "missing branch condition");
-    return false;
-  }
-  if (test->kind == NY_E_BINARY && test->as.binary.op &&
-      (strcmp(test->as.binary.op, "<") == 0 ||
-       strcmp(test->as.binary.op, "<=") == 0 ||
-       strcmp(test->as.binary.op, ">") == 0 ||
-       strcmp(test->as.binary.op, ">=") == 0 ||
-       strcmp(test->as.binary.op, "==") == 0 ||
-       strcmp(test->as.binary.op, "!=") == 0)) {
-    const char *op = test->as.binary.op;
-    const char *jfalse = strcmp(op, "<") == 0    ? "jge"
-                         : strcmp(op, "<=") == 0 ? "jg"
-                         : strcmp(op, ">") == 0  ? "jle"
-                         : strcmp(op, ">=") == 0 ? "jl"
-                         : strcmp(op, "==") == 0 ? "jne"
-                                                  : "je";
-    return x64_emit_expr_raw(ctx, test->as.binary.left) &&
-           native_put(ctx->w, "\tpushq\t%rax\n") &&
-           x64_emit_expr_raw(ctx, test->as.binary.right) &&
-           native_put(ctx->w, "\tmovq\t%rax, %r10\n") &&
-           native_put(ctx->w, "\tpopq\t%rax\n") &&
-           native_put(ctx->w, "\tcmpq\t%r10, %rax\n") &&
-           native_printf(ctx->w, "\t%s\t%s\n", jfalse, false_label);
-  }
-  return x64_emit_expr_raw(ctx, test) &&
-         native_put(ctx->w, "\ttestq\t%rax, %rax\n") &&
-         native_printf(ctx->w, "\tje\t%s\n", false_label);
-}
-
-static bool x64_emit_var(x64_ctx_t *ctx, const stmt_t *s) {
-  const stmt_var_t *v = &s->as.var;
-  if (v->is_del) {
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 locals only support simple def/mut bindings");
-    return false;
-  }
-  for (size_t i = 0; i < v->names.len; ++i) {
-    const char *name = v->names.data[i];
-    if (!name || strcmp(name, "_") == 0)
-      continue;
-    if (i >= v->exprs.len || !v->exprs.data[i]) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 local '%s' needs an initializer", name);
-      return false;
-    }
-    x64_local_t *l = x64_find_local(ctx, name);
-    if (!l) {
-      native_set_err(ctx->err, ctx->err_len,
-                        "native x86_64 local planner missed '%s'", name);
-      return false;
-    }
-    if (!x64_emit_expr_raw(ctx, v->exprs.data[i]) ||
-        !native_printf(ctx->w, "\tmovq\t%%rax, -%d(%%rbp)\n", l->offset))
-      return false;
-    int64_t cv = 0;
-    if (x64_expr_const(ctx, v->exprs.data[i], &cv)) {
-      l->known_const = true;
-      l->const_value = cv;
-    } else {
-      l->known_const = false;
-    }
-  }
-  return true;
-}
-
-static bool x64_emit_return(x64_ctx_t *ctx, const stmt_t *s) {
-  if (s->as.ret.value) {
-    if (!x64_emit_expr_raw(ctx, s->as.ret.value))
-      return false;
-  } else if (!native_put(ctx->w, "\txorq\t%rax, %rax\n")) {
-    return false;
-  }
-  ctx->emitted_return = true;
-  return native_printf(ctx->w, "\tjmp\t%s\n", ctx->epilogue_label);
-}
-
-static bool x64_emit_if(x64_ctx_t *ctx, const stmt_t *s) {
-  char else_label[64];
-  char end_label[64];
-  size_t id = ctx->label_id++;
-  int64_t cv = 0;
-  if (s->as.iff.init && !x64_emit_stmt(ctx, s->as.iff.init))
-    return false;
-  if (x64_expr_const(ctx, s->as.iff.test, &cv)) {
-    if (cv)
-      return x64_emit_stmt(ctx, s->as.iff.conseq);
-    return s->as.iff.alt ? x64_emit_stmt(ctx, s->as.iff.alt) : true;
-  }
-  snprintf(else_label, sizeof(else_label), ".Lny_if_else_%zu", id);
-  snprintf(end_label, sizeof(end_label), ".Lny_if_end_%zu", id);
-  if (!x64_emit_branch_false(ctx, s->as.iff.test, else_label))
-    return false;
-  if (!x64_emit_stmt(ctx, s->as.iff.conseq))
-    return false;
-  if (!native_printf(ctx->w, "\tjmp\t%s\n%s:\n", end_label, else_label))
-    return false;
-  if (s->as.iff.alt && !x64_emit_stmt(ctx, s->as.iff.alt))
-    return false;
-  x64_forget_local_consts(ctx);
-  return native_printf(ctx->w, "%s:\n", end_label);
-}
-
-static bool x64_emit_while(x64_ctx_t *ctx, const stmt_t *s) {
-  char head_label[64];
-  char end_label[64];
-  size_t id = ctx->label_id++;
-  int64_t cv = 0;
-  if (s->as.whl.init && !x64_emit_stmt(ctx, s->as.whl.init))
-    return false;
-  if (x64_expr_const(ctx, s->as.whl.test, &cv) && !cv)
-    return true;
-  snprintf(head_label, sizeof(head_label), ".Lny_while_head_%zu", id);
-  snprintf(end_label, sizeof(end_label), ".Lny_while_end_%zu", id);
-  if (!native_printf(ctx->w, "%s:\n", head_label))
-    return false;
-  ctx->suppress_local_consts++;
-  if (!x64_emit_branch_false(ctx, s->as.whl.test, end_label))
-    return false;
-  if (!x64_emit_stmt(ctx, s->as.whl.body))
-    return false;
-  if (s->as.whl.update && !x64_emit_stmt(ctx, s->as.whl.update))
-    return false;
-  ctx->suppress_local_consts--;
-  x64_forget_local_consts(ctx);
-  return native_printf(ctx->w, "\tjmp\t%s\n%s:\n", head_label, end_label);
-}
-
-static bool x64_emit_stmt(x64_ctx_t *ctx, const stmt_t *s) {
-  if (x64_ignored_top_level_stmt(s))
-    return true;
-  switch (s->kind) {
-  case NY_S_BLOCK:
-    for (size_t i = 0; i < s->as.block.body.len; ++i) {
-      if (!x64_emit_stmt(ctx, s->as.block.body.data[i]))
-        return false;
-      if (ctx->emitted_return)
-        break;
-    }
-    return true;
-  case NY_S_VAR:
-    return x64_emit_var(ctx, s);
-  case NY_S_EXPR:
-    return x64_emit_expr_raw(ctx, s->as.expr.expr);
-  case NY_S_IF:
-    return x64_emit_if(ctx, s);
-  case NY_S_WHILE:
-    return x64_emit_while(ctx, s);
-  case NY_S_RETURN:
-    return x64_emit_return(ctx, s);
-  default:
-    native_set_err(ctx->err, ctx->err_len,
-                      "native x86_64 debug path does not lower statement kind %d yet",
-                      (int)s->kind);
-    return false;
-  }
-}
-
-static bool x64_emit_prologue(x64_ctx_t *ctx) {
-  return native_put(ctx->w, "\tpushq\t%rbp\n\tmovq\t%rsp, %rbp\n") &&
-         (ctx->frame_bytes <= 0 ||
-          native_printf(ctx->w, "\tsubq\t$%d, %%rsp\n", ctx->frame_bytes)) &&
-         native_put(ctx->w, "\txorq\t%rax, %rax\n");
-}
-
-static bool x64_emit_epilogue(x64_ctx_t *ctx) {
-  if (!native_printf(ctx->w, "%s:\n", ctx->epilogue_label))
-    return false;
-  if (!ctx->raw_return && !x64_tag_rax(ctx))
-    return false;
-  return native_put(ctx->w, "\tleave\n\tret\n");
-}
-
-static bool x64_emit_func(native_writer_t *w,
-                             const native_target_info_t *target,
-                             const program_t *prog, const stmt_t *fn,
-                             char *err, size_t err_len) {
-  char label[128];
-  if (!x64_func_label(label, sizeof(label), fn->as.fn.name, err, err_len))
-    return false;
-  x64_ctx_t ctx = {.w = w,
-                      .target = target,
-                      .prog = prog,
-                      .raw_return = true,
-                      .err = err,
-                      .err_len = err_len};
-  snprintf(ctx.epilogue_label, sizeof(ctx.epilogue_label), ".L%s_done", label);
-  if (!x64_collect_func_locals(&ctx, fn))
-    return false;
-  if (strcmp(target->object_format, "macho") == 0) {
-    if (!native_put(w, "\t.p2align 4, 0x90\n"))
-      return false;
-  } else if (!native_printf(w, "\t.type\t%s%s,@function\n",
-                               target->symbol_prefix, label)) {
-    return false;
-  }
-  if (!native_printf(w, "\t.globl\t%s%s\n%s%s:\n", target->symbol_prefix,
-                        label, target->symbol_prefix, label))
-    return false;
-  if (!x64_emit_prologue(&ctx))
-    return false;
-  for (size_t i = 0; i < fn->as.fn.params.len; ++i) {
-    x64_local_t *l = x64_find_local(&ctx, fn->as.fn.params.data[i].name);
-    if (!l) {
-      native_set_err(err, err_len,
-                        "native x86_64 parameter planner missed '%s'",
-                        fn->as.fn.params.data[i].name);
-      return false;
-    }
-    if (!native_printf(w, "\tmovq\t%s, -%d(%%rbp)\n",
-                          target->gp_arg_regs[i], l->offset))
-      return false;
-  }
-  if (!x64_emit_stmt(&ctx, fn->as.fn.body))
-    return false;
-  if (!x64_emit_epilogue(&ctx))
-    return false;
-  if (strcmp(target->object_format, "macho") != 0) {
-    if (!native_printf(w, "\t.size\t%s%s, .-%s%s\n",
-                          target->symbol_prefix, label, target->symbol_prefix,
-                          label))
-      return false;
-  }
-  return true;
-}
-
-static bool x64_emit_all_funcs(native_writer_t *w,
-                                  const native_target_info_t *target,
-                                  const program_t *prog, char *err,
-                                  size_t err_len) {
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    const stmt_t *s = prog->body.data[i];
-    if (!s || s->kind != S_FUNC)
-      continue;
-    if (!x64_emit_func(w, target, prog, s, err, err_len))
-      return false;
-  }
-  return true;
-}
-
-bool native_x86_64_emit_rt_main(native_writer_t *w,
-                                   const native_target_info_t *target,
-                                   const program_t *prog, char *err,
-                                   size_t err_len) {
-  const char *sym = target->symbol_prefix;
-  x64_ctx_t ctx = {
-      .w = w, .target = target, .prog = prog, .err = err, .err_len = err_len};
-  snprintf(ctx.epilogue_label, sizeof(ctx.epilogue_label), ".Lny_rt_main_done");
-  if (!x64_collect_program_locals(&ctx, prog))
-    return false;
-
-  if (!native_put(w, "# Nytrix native x86-64 backend output\n"))
-    return false;
-  if (!native_printf(w, "# target=%s abi=%s object=%s red_zone=%s shadow_space=%zu\n",
-                        target->target_name, target->abi_name,
-                        target->object_format, target->red_zone ? "yes" : "no",
-                        target->shadow_space_bytes))
-    return false;
-  if (!native_put(w, "\t.text\n"))
-    return false;
-  if (!x64_emit_all_funcs(w, target, prog, err, err_len))
-    return false;
-  if (strcmp(target->object_format, "macho") == 0) {
-    if (!native_put(w, "\t.p2align 4, 0x90\n"))
-      return false;
-  } else {
-    if (!native_printf(w, "\t.type\t%srt_main,@function\n", sym))
-      return false;
-  }
-  if (!native_printf(w, "\t.globl\t%srt_main\n%srt_main:\n", sym, sym))
-    return false;
-  if (!x64_emit_prologue(&ctx))
-    return false;
-  for (size_t i = 0; i < prog->body.len; ++i) {
-    if (!x64_emit_stmt(&ctx, prog->body.data[i]))
-      return false;
-    if (ctx.emitted_return)
-      break;
-  }
-  if (!ctx.emitted_return && prog->body.len == 0) {
-    native_set_err(err, err_len,
-                      "native x86_64 debug path needs a result expression or return");
-    return false;
-  }
-  if (!x64_emit_epilogue(&ctx))
-    return false;
-  if (strcmp(target->object_format, "macho") != 0) {
-    if (!native_printf(w, "\t.size\t%srt_main, .-%srt_main\n", sym, sym))
-      return false;
-  }
-  return true;
-}
-
-/*
- * NYIR -> x86-64 instruction selection
- *
- * The NYIR is already optimized (constant-folded, copy-propagated,
- * DCE'd).  We map each live NYIR value to a dedicated stack slot so
- * that multi-use values survive across instruction boundaries.  The
- * optimizer has already removed most redundant slots.
- *
- * When one operand of a binop is CONST_I64 with a 32-bit immediate,
- * we emit the compact immediate form (e.g. addq $imm, %rax) instead
- * of the full load-load-operate-store sequence.
- */
-
-#define X64_NIR_MAX_SLOTS 16384
-
-
-
-#endif /* disabled AST path */

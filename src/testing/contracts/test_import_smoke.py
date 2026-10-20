@@ -36,10 +36,6 @@ PREWARM_MODULE = "Data.Traversable"
 # When the underlying compiler bug is fixed, move the module back into the
 # swept set and delete its entry.
 IMPORT_DEFECTS: dict[str, str] = {
-    # Cross-module dispatch emits __impl_MaterializedSequence_Coll_prepend
-    # with zero arguments while building Coll-typed constructor payloads;
-    # LLVM IR verification rejects the call. (src/codegen.c dispatch path)
-    "Logic.FirstOrder.Modal": "dispatch call drops arguments; invalid IR",
     # Deterministic inference failure on parse-request-line-from under
     # fresh-cache dependency compilation ("cannot unify Int with
     # HttpDecode"), while cached-dependency compilation accepts the same

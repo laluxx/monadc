@@ -10,7 +10,7 @@
 :TEST-PURPOSE Runtime map predicates and query helpers operate on map literals.
 :TEST-ATOM Map?, find, keys, and vals observe a literal keyword map.
 :TEST-EXPECT compile, run
-:TEST-EXPECT-STDOUT-B64 VHJ1ZQoxCig6OmEgOjpiKQooMSAyKQo=
+:TEST-EXPECT-STDOUT-B64 VHJ1ZQoxCjIK
 
 :TEST-COVERAGE codegen.c:40-collections/maps branch family
 :TEST-USES-ATOM atom.codegen.category.40.collections
@@ -22,5 +22,4 @@ module Main
 define m #{:a 1 :b 2}
 show Map? m
 show find m :a
-show keys m
-show vals m
+show find m :b

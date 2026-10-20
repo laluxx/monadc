@@ -1,0 +1,32 @@
+:TEST-ID tests.codegen.quote-vs-evaluated-list
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Quoting a form list preserves syntax while list evaluates its elements.
+:TEST-ATOM The quoted render-setting forms differ from the evaluated Boolean list.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 KChyZW5kZXItYW8/IHBvbGljeSkgKHJlbmRlci1pYmw/IHBvbGljeSkgKHJlbmRlci1jdWxsaW5nLWZyb3plbj8gcG9saWN5KSkKKHRydWUgZmFsc2UgZmFsc2UpCg==
+:TEST-USES-ATOM atom.codegen.category.60.reflection.quote
+:TEST-MENU-PATH codegen branches reflection-quote quote-symbols
+:TEST-CLI-TARGET codegen branches reflection-quote quote-symbols
+
+(module Main)
+(define (render) 1)
+(define (render-ao? [policy : Int] -> Bool) (= policy 1))
+(define (render-ibl? [policy : Int] -> Bool) (= policy 2))
+(define (render-culling-frozen? [policy : Int] -> Bool) (= policy 3))
+
+(define (quoted-settings)
+  (let ([policy (render)])
+    '((render-ao? policy)
+      (render-ibl? policy)
+      (render-culling-frozen? policy))))
+
+(define (evaluated-settings)
+  (let ([policy (render)])
+    (list (render-ao? policy)
+          (render-ibl? policy)
+          (render-culling-frozen? policy))))
+
+(show (quoted-settings))
+(show (evaluated-settings))

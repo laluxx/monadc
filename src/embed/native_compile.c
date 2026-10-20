@@ -42,6 +42,51 @@ struct MonadNativeImage {
     size_t import_count;
 };
 
+/* The exported shared-library ABI intentionally hides runtime internals, so
+ * ORC's process lookup cannot resolve these three symbols even though the
+ * compiler and runtime live in the same shared object. Bind them directly
+ * into each JIT dylib instead of widening the compiler's public ELF ABI. */
+static bool native_define_profile_hooks(LLVMOrcLLJITRef jit,
+                                        LLVMErrorRef *llvm_error) {
+    LLVMOrcCSymbolMapPair symbols[3] = {0};
+    const char *names[] = {
+        "rt_profile_call_stack_enabled",
+        "rt_profile_call_enter",
+        "rt_profile_call_exit",
+    };
+    const LLVMOrcExecutorAddress addresses[] = {
+        (LLVMOrcExecutorAddress)(uintptr_t)&rt_profile_call_stack_enabled,
+        (LLVMOrcExecutorAddress)(uintptr_t)&rt_profile_call_enter,
+        (LLVMOrcExecutorAddress)(uintptr_t)&rt_profile_call_exit,
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        symbols[i].Name = LLVMOrcLLJITMangleAndIntern(jit, names[i]);
+        symbols[i].Sym.Address = addresses[i];
+        symbols[i].Sym.Flags.GenericFlags =
+            LLVMJITSymbolGenericFlagsExported |
+            (i ? LLVMJITSymbolGenericFlagsCallable : 0);
+        if (!symbols[i].Name) {
+            for (size_t j = 0; j < i; ++j)
+                LLVMOrcReleaseSymbolStringPoolEntry(symbols[j].Name);
+            return false;
+        }
+    }
+    LLVMOrcMaterializationUnitRef definitions =
+        LLVMOrcAbsoluteSymbols(symbols, 3);
+    if (!definitions) {
+        for (size_t i = 0; i < 3; ++i)
+            LLVMOrcReleaseSymbolStringPoolEntry(symbols[i].Name);
+        return false;
+    }
+    *llvm_error = LLVMOrcJITDylibDefine(
+        LLVMOrcLLJITGetMainJITDylib(jit), definitions);
+    if (*llvm_error) {
+        LLVMOrcDisposeMaterializationUnit(definitions);
+        return false;
+    }
+    return true;
+}
+
 static char *native_copy(const char *text) {
     if (!text) return NULL;
     size_t size = strlen(text) + 1;
@@ -528,6 +573,19 @@ bool monad_native_image_build(
     }
     LLVMOrcJITDylibAddGenerator(
         LLVMOrcLLJITGetMainJITDylib(jit), process_generator);
+    if (!native_define_profile_hooks(jit, &llvm_error)) {
+        if (llvm_error)
+            native_error_from_llvm(error, MONAD_NATIVE_BUILD_ORC, NULL,
+                llvm_error, "could not define native profiling hooks");
+        else
+            native_error_set(error, MONAD_NATIVE_BUILD_ORC, NULL,
+                             "could not define native profiling hooks");
+        LLVMOrcDisposeLLJIT(jit);
+        LLVMDisposeModule(module);
+        LLVMContextDispose(context);
+        monad_native_image_destroy(image);
+        return false;
+    }
     if (image->import_count) {
         LLVMOrcCSymbolMapPairs symbols = calloc(
             image->import_count, sizeof(*symbols));

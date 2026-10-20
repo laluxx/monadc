@@ -1,3 +1,5 @@
+/// opt_egraph.c — IR optimization pass: egraph
+//// Implementation
 /*
  * Equality-saturation e-graph over IR pure scalar integer operations.
  *
@@ -20,7 +22,6 @@
  *   - A value is rewritten only when its extracted form is strictly cheaper
  *     than the original; rewritten instructions carry no semantic flags.
  *
- * Ported from Nytrix ir/opt/egraph.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -32,36 +33,36 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NY_EG_LEAF (-1)
-#define NY_EG_MAX_ITERS 48
-#define NY_EG_NODE_FUEL 2048
+#define EMIT_EG_LEAF (-1)
+#define EMIT_EG_MAX_ITERS 48
+#define EMIT_EG_NODE_FUEL 2048
 
-static unsigned long long ny_eg_runs;
-static unsigned long long ny_eg_fuel_exhausted;
+static unsigned long long emit_eg_runs;
+static unsigned long long emit_eg_fuel_exhausted;
 
 void ir_egraph_stats(unsigned long long *runs,
                        unsigned long long *fuel_exhausted) {
   if (runs)
-    *runs = ny_eg_runs;
+    *runs = emit_eg_runs;
   if (fuel_exhausted)
-    *fuel_exhausted = ny_eg_fuel_exhausted;
+    *fuel_exhausted = emit_eg_fuel_exhausted;
 }
 
 typedef struct {
-  int op;       /* ir_op_t, or NY_EG_LEAF */
+  int op;       /* ir_op_t, or EMIT_EG_LEAF */
   int64_t imm;
   int nchild; /* 0 | 1 | 2 */
   int child0; /* canonical e-class handles (node indices), or -1 */
   int child1;
-} ny_eg_node_t;
+} emit_eg_node_t;
 
 typedef struct {
-  ny_eg_node_t *nodes;
+  emit_eg_node_t *nodes;
   int n, cap;
   int *uf;
-} ny_egraph_t;
+} emit_egraph_t;
 
-static int eg_find(ny_egraph_t *g, int n) {
+static int eg_find(emit_egraph_t *g, int n) {
   int root = n;
   while (g->uf[root] != root)
     root = g->uf[root];
@@ -73,20 +74,20 @@ static int eg_find(ny_egraph_t *g, int n) {
   return root;
 }
 
-static void eg_union(ny_egraph_t *g, int a, int b) {
+static void eg_union(emit_egraph_t *g, int a, int b) {
   a = eg_find(g, a);
   b = eg_find(g, b);
   if (a != b)
     g->uf[a] = b;
 }
 
-static int eg_new(ny_egraph_t *g, int op, int64_t imm, int nchild,
+static int eg_new(emit_egraph_t *g, int op, int64_t imm, int nchild,
                   int c0, int c1) {
-  if (g->n >= NY_EG_NODE_FUEL)
+  if (g->n >= EMIT_EG_NODE_FUEL)
     return -1;
   if (g->n == g->cap) {
     int nc = g->cap ? g->cap * 2 : 64;
-    ny_eg_node_t *nn = native_realloc_array(g->nodes, (size_t)nc, sizeof(*nn));
+    emit_eg_node_t *nn = native_realloc_array(g->nodes, (size_t)nc, sizeof(*nn));
     if (!nn)
       return -1;
     g->nodes = nn;
@@ -111,10 +112,10 @@ static int eg_new(ny_egraph_t *g, int op, int64_t imm, int nchild,
   return i;
 }
 
-static int eg_find_node(ny_egraph_t *g, int op, int64_t imm, int nchild,
+static int eg_find_node(emit_egraph_t *g, int op, int64_t imm, int nchild,
                         int c0, int c1) {
   for (int i = 0; i < g->n; ++i) {
-    const ny_eg_node_t *n = &g->nodes[i];
+    const emit_eg_node_t *n = &g->nodes[i];
     if (n->op != op || n->imm != imm || n->nchild != nchild)
       continue;
     int e0 = n->nchild > 0 ? n->child0 : -1;
@@ -125,7 +126,7 @@ static int eg_find_node(ny_egraph_t *g, int op, int64_t imm, int nchild,
   return -1;
 }
 
-static int eg_intern(ny_egraph_t *g, int op, int64_t imm, int nchild,
+static int eg_intern(emit_egraph_t *g, int op, int64_t imm, int nchild,
                      int c0, int c1) {
   if (nchild > 0)
     c0 = eg_find(g, c0);
@@ -137,17 +138,17 @@ static int eg_intern(ny_egraph_t *g, int op, int64_t imm, int nchild,
   return eg_new(g, op, imm, nchild, c0, c1);
 }
 
-static int eg_class_for_leaf(ny_egraph_t *g, int value_id) {
-  return eg_find(g, eg_intern(g, NY_EG_LEAF, value_id, 0, -1, -1));
+static int eg_class_for_leaf(emit_egraph_t *g, int value_id) {
+  return eg_find(g, eg_intern(g, EMIT_EG_LEAF, value_id, 0, -1, -1));
 }
 
-static int eg_class_for_const(ny_egraph_t *g, int64_t imm) {
+static int eg_class_for_const(emit_egraph_t *g, int64_t imm) {
   return eg_find(g, eg_intern(g, IR_CONST_I64, imm, 0, -1, -1));
 }
 
-static bool eg_class_has_const(const ny_egraph_t *g, int c, int64_t imm) {
+static bool eg_class_has_const(const emit_egraph_t *g, int c, int64_t imm) {
   for (int i = 0; i < g->n; ++i) {
-    if (eg_find((ny_egraph_t *)g, i) != eg_find((ny_egraph_t *)g, c))
+    if (eg_find((emit_egraph_t *)g, i) != eg_find((emit_egraph_t *)g, c))
       continue;
     if (g->nodes[i].op == IR_CONST_I64 && g->nodes[i].imm == imm)
       return true;
@@ -155,9 +156,9 @@ static bool eg_class_has_const(const ny_egraph_t *g, int c, int64_t imm) {
   return false;
 }
 
-static int64_t eg_class_first_const(const ny_egraph_t *g, int c) {
+static int64_t eg_class_first_const(const emit_egraph_t *g, int c) {
   for (int i = 0; i < g->n; ++i) {
-    if (eg_find((ny_egraph_t *)g, i) != eg_find((ny_egraph_t *)g, c))
+    if (eg_find((emit_egraph_t *)g, i) != eg_find((emit_egraph_t *)g, c))
       continue;
     if (g->nodes[i].op == IR_CONST_I64)
       return g->nodes[i].imm;
@@ -184,9 +185,9 @@ typedef struct {
   ir_op_t rhs_op;
   int rhs_child;
   int64_t rhs_imm;
-} ny_eg_rule_t;
+} emit_eg_rule_t;
 
-static const ny_eg_rule_t ny_eg_rules[] = {
+static const emit_eg_rule_t emit_eg_rules[] = {
     /*
      * add: x+0 -> x (both orders); x+x -> shl(x,1)
      */
@@ -248,8 +249,8 @@ static const ny_eg_rule_t ny_eg_rules[] = {
     {IR_MOD_I64, 0, 0, 1, 1, 0, EG_RH_LIT, IR_OP_COUNT, 0, 0},
 };
 
-static size_t ny_eg_rule_count(void) {
-  return sizeof(ny_eg_rules) / sizeof(ny_eg_rules[0]);
+static size_t emit_eg_rule_count(void) {
+  return sizeof(emit_eg_rules) / sizeof(emit_eg_rules[0]);
 }
 
 static bool eg_is_i64_scalar(ir_op_t op) {
@@ -286,7 +287,7 @@ static int eg_op_cost(int op, size_t loop_depth, uint64_t trip_hint) {
   switch (op) {
   case IR_COPY:
   case IR_CONST_I64:
-  case NY_EG_LEAF:
+  case EMIT_EG_LEAF:
     cost = 1;
     break;
   case IR_ADD_I64:
@@ -358,7 +359,7 @@ typedef struct {
   int out_b; /* operand value id, or -1 */
   int fresh; /* !=0 materialize a fresh const (imm in out_cimm) */
   int64_t out_cimm;
-} ny_eg_vm_t;
+} emit_eg_vm_t;
 
 static bool eg_inst_pure_scalar(const ir_inst_t *in);
 
@@ -386,7 +387,7 @@ static void eg_compute_dominated_reuse(const ir_func_t *f,
                            : ir_cfg_dominates(cfg, def_block, use_block);
       if (dominates) {
         reuse[in->dst] = candidate->dst;
-        if (trace_enabled("NY_EGRAPH_TRACE"))
+        if (trace_enabled("MONAD_EMIT_EGRAPH_TRACE"))
           fprintf(stderr,
                   "[egraph] reuse value=%d from=%d blocks=%zu->%zu\n",
                   in->dst, candidate->dst, def_block, use_block);
@@ -399,7 +400,7 @@ static void eg_compute_dominated_reuse(const ir_func_t *f,
 /*
  * Ensure the operand value `q` is registered (const class or leaf).
  */
-static int eg_class_for_value(ny_egraph_t *g, ny_eg_vm_t *vm, int q,
+static int eg_class_for_value(emit_egraph_t *g, emit_eg_vm_t *vm, int q,
                               const bool *is_const, const int64_t *const_imm,
                               size_t next_value) {
   if (q >= 0 && (size_t)q < next_value && is_const[q]) {
@@ -420,7 +421,7 @@ static int eg_class_for_value(ny_egraph_t *g, ny_eg_vm_t *vm, int q,
  * materialized, -2 with *out_imm set when the class carries a constant that
  * must be materialized fresh, or -1 when not realizable.
  */
-static int eg_resolve_child(const ny_egraph_t *g, const ny_eg_vm_t *vm,
+static int eg_resolve_child(const emit_egraph_t *g, const emit_eg_vm_t *vm,
                             size_t next_value, const int *def_at,
                             size_t cur_idx, int goal, int cc,
                             int64_t *out_imm) {
@@ -435,7 +436,7 @@ static int eg_resolve_child(const ny_egraph_t *g, const ny_eg_vm_t *vm,
      */
     if (!def_at || def_at[q] < 0 || (size_t)def_at[q] >= cur_idx)
       continue;
-    if (eg_find((ny_egraph_t *)g, vm[q].class_id) == eg_find((ny_egraph_t *)g, cc))
+    if (eg_find((emit_egraph_t *)g, vm[q].class_id) == eg_find((emit_egraph_t *)g, cc))
       return q;
   }
   if (eg_class_has_const(g, cc, eg_class_first_const(g, cc))) {
@@ -451,24 +452,24 @@ static int eg_resolve_child(const ny_egraph_t *g, const ny_eg_vm_t *vm,
  * 0 with *best == -1 when the original is cheapest, and -1 when nothing is
  * realizable.
  */
-static int eg_extract(const ny_egraph_t *g, const ny_eg_vm_t *vm, int goal,
+static int eg_extract(const emit_egraph_t *g, const emit_eg_vm_t *vm, int goal,
                       size_t next_value, const int *def_at, size_t cur_idx,
                       int gc, int orig_cost, size_t loop_depth,
                       uint64_t trip_hint, int *best, int *best_cost) {
-  int target = eg_find((ny_egraph_t *)g, gc);
+  int target = eg_find((emit_egraph_t *)g, gc);
   int best_node = -1;
   int min_cost = INT_MAX;
   for (int i = 0; i < g->n; ++i) {
-    if (eg_find((ny_egraph_t *)g, i) != target)
+    if (eg_find((emit_egraph_t *)g, i) != target)
       continue;
-    const ny_eg_node_t *n = &g->nodes[i];
+    const emit_eg_node_t *n = &g->nodes[i];
     int cost = 0;
     bool ok = true;
     switch (n->op) {
     case IR_CONST_I64:
       cost = 1;
       break;
-    case NY_EG_LEAF: {
+    case EMIT_EG_LEAF: {
       int src = (int)n->imm;
       if (src == goal || src < 0 || src >= (int)next_value) {
         ok = false;
@@ -479,8 +480,8 @@ static int eg_extract(const ny_egraph_t *g, const ny_eg_vm_t *vm, int goal,
     }
     default:
       if (n->op == IR_COPY || n->nchild >= 1) {
-        int c0 = eg_find((ny_egraph_t *)g, n->child0);
-        int c1 = n->nchild > 1 ? eg_find((ny_egraph_t *)g, n->child1) : -1;
+        int c0 = eg_find((emit_egraph_t *)g, n->child0);
+        int c1 = n->nchild > 1 ? eg_find((emit_egraph_t *)g, n->child1) : -1;
         if (c0 == target) {
           ok = false;
           break;
@@ -538,10 +539,10 @@ static int eg_extract(const ny_egraph_t *g, const ny_eg_vm_t *vm, int goal,
 bool ir_egraph_rewrite(ir_func_t *f) {
   if (!f || f->len < 2 || f->next_value <= 0)
     return true;
-  const char *env = getenv("NY_EGRAPH");
+  const char *env = getenv("MONAD_EMIT_EGRAPH");
   if (env && (*env == '0' || strcmp(env, "false") == 0))
     return true;
-  ++ny_eg_runs;
+  ++emit_eg_runs;
   ir_cfg_t cfg = {0};
   if (!ir_cfg_build(f, &cfg)) {
     return false;
@@ -589,6 +590,8 @@ bool ir_egraph_rewrite(ir_func_t *f) {
   ir_inst_t *out = native_malloc_array(out_cap, sizeof(*out));
   if (!out) {
     free(dominated_reuse);
+    free(const_imm);
+    free(is_const);
     ir_scev_free(&scev);
     ir_cfg_free(&cfg);
     return false;
@@ -633,7 +636,7 @@ bool ir_egraph_rewrite(ir_func_t *f) {
       continue;
     }
 
-    ny_eg_vm_t *vm = native_calloc_array(next_value > 0 ? next_value : 1,
+    emit_eg_vm_t *vm = native_calloc_array(next_value > 0 ? next_value : 1,
                                      sizeof(*vm));
     if (!vm)
       goto eg_oom;
@@ -649,8 +652,8 @@ bool ir_egraph_rewrite(ir_func_t *f) {
       }
     }
 
-    ny_egraph_t g = {0};
-    if (eg_new(&g, NY_EG_LEAF, 0, 0, -1, -1) < 0) {
+    emit_egraph_t g = {0};
+    if (eg_new(&g, EMIT_EG_LEAF, 0, 0, -1, -1) < 0) {
       free(vm);
       goto eg_oom;
     }
@@ -693,8 +696,8 @@ bool ir_egraph_rewrite(ir_func_t *f) {
     /*
      * Bound pathological blocks: emit unchanged and process the next.
      */
-    if (g.n >= NY_EG_NODE_FUEL) {
-      ++ny_eg_fuel_exhausted;
+    if (g.n >= EMIT_EG_NODE_FUEL) {
+      ++emit_eg_fuel_exhausted;
       for (size_t i = start; i < end; ++i)
         EG_PUSH(f->data[i]);
       free(g.nodes);
@@ -707,12 +710,12 @@ bool ir_egraph_rewrite(ir_func_t *f) {
      * Saturate.
      */
     bool fuel_exhausted = false;
-    for (int iter = 0; iter < NY_EG_MAX_ITERS; ++iter) {
+    for (int iter = 0; iter < EMIT_EG_MAX_ITERS; ++iter) {
       int unions = 0;
       for (int a = 0; a < g.n; ++a) {
         if (eg_find(&g, a) != a)
           continue;
-        const ny_eg_node_t *na = &g.nodes[a];
+        const emit_eg_node_t *na = &g.nodes[a];
         for (int q = a + 1; q < g.n; ++q) {
           if (eg_find(&g, q) != q)
             continue;
@@ -732,14 +735,14 @@ bool ir_egraph_rewrite(ir_func_t *f) {
       for (int i = 0; i < g.n; ++i) {
         if (fuel_exhausted)
           break;
-        const ny_eg_node_t *n = &g.nodes[i];
+        const emit_eg_node_t *n = &g.nodes[i];
         if (!eg_is_i64_scalar(n->op) || n->nchild != 2)
           continue;
         int ci = eg_find(&g, i);
         int c0 = eg_find(&g, n->child0);
         int c1 = eg_find(&g, n->child1);
-        for (size_t r = 0; r < ny_eg_rule_count(); ++r) {
-          const ny_eg_rule_t *rule = &ny_eg_rules[r];
+        for (size_t r = 0; r < emit_eg_rule_count(); ++r) {
+          const emit_eg_rule_t *rule = &emit_eg_rules[r];
           if ((int)rule->lhs != n->op)
             continue;
           if (rule->same && c0 != c1)
@@ -782,7 +785,7 @@ bool ir_egraph_rewrite(ir_func_t *f) {
         break;
     }
     if (fuel_exhausted)
-      ++ny_eg_fuel_exhausted;
+      ++emit_eg_fuel_exhausted;
     /*
      * Extraction + plan. def_at[q] records WHERE each value is defined in
      * this block so a planned replacement can never reference a value
@@ -812,7 +815,7 @@ bool ir_egraph_rewrite(ir_func_t *f) {
         vm[v].rewrite = 1;
         vm[v].out_op = IR_COPY;
         vm[v].out_a = vm[v].forced_reuse;
-        if (trace_enabled("NY_EGRAPH_TRACE"))
+        if (trace_enabled("MONAD_EMIT_EGRAPH_TRACE"))
           fprintf(stderr, "[egraph] forced plan value=%d from=%d\n",
                   v, vm[v].forced_reuse);
         vm[v].out_b = -1;
@@ -850,7 +853,7 @@ bool ir_egraph_rewrite(ir_func_t *f) {
         vm[v].cost = orig_cost;
         continue;
       }
-      const ny_eg_node_t *rn = &g.nodes[best];
+      const emit_eg_node_t *rn = &g.nodes[best];
       vm[v].cost = best_cost;
       vm[v].materialized = 1;
       if (rn->op == IR_CONST_I64) {
@@ -859,7 +862,7 @@ bool ir_egraph_rewrite(ir_func_t *f) {
         vm[v].out_a = -1;
         vm[v].out_b = -1;
         vm[v].out_cimm = rn->imm;
-      } else if (rn->op == NY_EG_LEAF) {
+      } else if (rn->op == EMIT_EG_LEAF) {
         vm[v].rewrite = 1;
         vm[v].out_op = IR_COPY;
         vm[v].out_a = (int)rn->imm;
@@ -959,7 +962,7 @@ bool ir_egraph_rewrite(ir_func_t *f) {
       f->cap = candidate.cap;
       f->next_value = candidate.next_value;
       out = NULL; /* Ownership transferred to f->data, do not free in eg_oom */
-    } else if (trace_enabled("NY_EGRAPH_TRACE")) {
+    } else if (trace_enabled("MONAD_EMIT_EGRAPH_TRACE")) {
       fprintf(stderr, "[egraph] candidate rejected: %s\n",
               err[0] ? err : "unknown verifier error");
       ir_dump(stderr, &candidate, "egraph-candidate");

@@ -1,176 +1,530 @@
-#+TITLE: The Emit Layer — Theoretical Model
-#+DATE: 2026-10-06
+#+TITLE: Monad Emit — Semantic Preservation and Native Lowering Contracts
+#+DATE: 2026-10-07
 #+LANGUAGE: en
-#+OPTIONS: toc:2 num:t
-#+FILETAGS: :monadc:emit:theory:ir:ssa:regalloc:encoding:
-#+PROPERTY: CONTEXT_ID_PREFIX monadc.emit.theory
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:emit:theory:qtt:glyph:ir:verification:codegen:
+#+PROPERTY: CONTEXT_ID_PREFIX monad.emit.theory
 
-This document states the theory behind =src/emit=: what the pipeline is,
-which invariants each stage must preserve, and where the ideas come
-from. The layer is ported from the Nytrix backend (MIT) and generalized;
-the point of this document is that the code is not a bag of tricks — it
-is a chain of structure-preserving translations, each with a checker.
+* Scope: what Emit is allowed to claim
 
-* The pipeline as a chain of translations
+Emit begins after source typing/resource checking and after the executable
+portion of the program has crossed the Glyph verification boundary.  It claims
+*operational preservation* from verified Emit IR to native artifacts.  It does
+not claim to prove the source program, reconstruct QTT quantities, or infer
+capabilities that were not present upstream.
+
+Let:
+
+- =Q= be a QTT-checked source/core term;
+- =G= be a sealed, verified Glyph graph;
+- =pi_rt(G)= be Glyph's runtime-value projection;
+- =P= be the Emit IR produced from that projection;
+- =L_T(P)= be target/ABI-specific lowering to machine IR for target =T=;
+- =A_T= be register allocation and frame assignment;
+- =E_T= be instruction encoding plus relocation production;
+- =O_T= be object/JIT artifact construction.
+
+The intended compiler relation is:
 
 #+BEGIN_EXAMPLE
-  IR (semantic values, effect-annotated)
-    |  mach_lower_nir          (machine.c)          lower + ABI selection
-    v
-  MIR (machine form: vregs, frame slots, physical regs)
-    |  mach_regalloc_build     (regalloc.c)         split linear scan
-    |  isle_apply_mach         (isle.c)             selection folds
-    v
-  MIR (colored: every vreg has a home: preg or stack slot)
-    |  x64_mach_build_bundle   (x64_encode.c)       encoding + fixups
-    v
-  Bytes + Relocations + Symbol defs
-    |  native_emit_elf64_*     (object_format.c)    container synthesis
-    v
-  ELF64 relocatable object --(system linker)--> executable
+Q  --QTT checks-->  G  --seal/verify-->  pi_rt(G)  -->  P
+                                                   |
+                                                   | Emit starts here
+                                                   v
+                         O_T(E_T(A_T(L_T(P))))
 #+END_EXAMPLE
 
-Every arrow is a *total function with a checker*: the IR verifier
-(=verify.c=) rejects malformed IR before lowering; =mach_verify=
-rejects malformed machine form; the ELF output is differentially
-audited against binutils (=readelf=) in the contracts. The end-to-end
-contract compiles =CONST 40; CONST 2; ADD; RET= from IR to a linked,
-executed binary printing 42.
+The central claim is conditional:
 
-* The IR value model: SSA-ish with an effect system
+#+BEGIN_EXAMPLE
+Verified_QTT(Q) ∧ Sealed_Glyph(G) ∧ RuntimeProjection(G, P) ∧ WF_IR(P)
+------------------------------------------------------------------------
+Obs_IR(P, σ) = Obs_T(O_T(E_T(A_T(L_T(P)))), σ)
+#+END_EXAMPLE
 
-- Each instruction defines at most one value (=dst=); the verifier
-  enforces single definition ("destination value is already defined").
-  Uses read fixed positional operands (=a..f=, plus =extra_args= for
-  variadic calls; =ir_call_args= is the shared decoding boundary so no
-  backend can mis-read operand positions).
-- Unlike pure SSA there are no phi *instructions*: control flow is
-  expressed with labels/branches over a linear instruction sequence, and
-  block structure is recovered by =ir_cfg_build= (ssa.c). This is the
-  "sea of values with basic blocks" model (Cliff Click's sea-of-nodes
-  simplified to a linear form): cheap to emit, cheap to lower.
-- Every opcode carries a static *effect mask* (read/write local, call,
-  control, read/write memory, may-trap). This is a type-and-effect
-  discipline in the sense of Gifford & Lucassen: passes may only reorder
-  instructions whose effects commute, and the verifier rejects programs
-  whose declared effects disagree with the opcode (the first thing the
-  end-to-end fixture had to get right). Optimizations use the mask to
-  justify motion (=opt_licm=, =opt_dse=, =opt_redundant_load_elim=).
+for executions =σ= in the supported target/ABI domain, modulo explicitly
+specified implementation observations such as object metadata and diagnostic
+text.
 
-* CFG theory
+This is a refinement claim, not a theorem mechanically proved for every pass.
+The implementation therefore pairs transformations with executable checkers,
+translation validators, and differential oracles wherever practical.
 
-- =ssa.c= builds the dominator tree (reverse postorder, Lengauer-Tarjan
-  style idoms), dominance frontiers, natural loops, and =ir_mem2reg=
-  performs SSA *promotion*: allocas become values, joins receive phi
-  nodes (Cytron et al. 1991), and =ir_prune_phis= trims dead ones.
-- Phi elimination (=opt_phi_elim.c=) lowers phis to *parallel copies on
-  CFG edges*. Parallel-copy semantics (simultaneous moves, no
-  cross-clobbering) is preserved by the edge-copy sequence, and the
-  register allocator's loop-edge coalescing ("carried" segments) can
-  remove the copies entirely — the encoder then skips the redundant
-  home store / edge copy / header reload triple.
-- Translation validation (=tv.c=) checks that a pass preserved
-  semantics by differential interpretation of before/after functions on
-  straight-line fragments, with an optional S3/Z3 bit-vector backend for
-  full equivalence. This is the Pnueli–Necula–Proust translation
-  validation discipline, applied per-pass instead of trusting each pass
-  to be correct.
+* The authority theorem: proof information flows one way
 
-* Register allocation theory
+QTT and Emit use the word "effect" for related but non-identical purposes.
+QTT effects/quantities govern language-level authority and resource use.  Emit
+IR effects govern operational ordering and optimization legality.
 
-- =regalloc.c= implements *split linear scan* (Poletto & Sarkar 1999,
-  extended in the Traub/Holloway/Smith lineage): live intervals per
-  vreg, split boundaries at joins, eviction with second chances, and
-  *loop-edge coalescing* (a value live across a backedge keeps its
-  color — the "carried" segment).
-- Homes are *canonical at joins*: a value whose lifetime crosses a join
-  gets a stack home; single-predecessor forward edges may keep a
-  register. This trades a little code size for deterministic,
-  allocation-order-independent correctness at merge points.
-- The layer also retains graph-coloring machinery (Chaitin 1982
-  lineage) for the non-linear-scan path; =mach_regalloc_summarize=
-  reports the longest colored segment per vreg, which is what the
-  encoder's rematerialization maps consume.
-- Spill model: vregs whose color is spilled get frame slots
-  (=frame_slots=); the encoder folds loads into operands where the
-  x86-64 memory grammar allows (ModRM disp32), else emits explicit
-  reloads. Rematerialization of constants beats spilling them.
+Write =Auth_Q(v)= for source authority and =Eff_E(i)= for an Emit instruction's
+operational effect set.  The backend must obey:
 
-* Instruction selection and rewriting
+#+BEGIN_EXAMPLE
+Emit cannot derive Auth_Q' from Eff_E.
+Emit may only consume runtime facts already justified by the QTT/Glyph boundary.
+#+END_EXAMPLE
 
-- =isle.c= is a declarative *selection rule table* (the ISLE idea from
-  Cranelift, clean-room): rules map IR op patterns to machine op +
-  immediates with a cost, applied by one shared engine both before
-  lowering (IR peephole) and after (machine folds). Strength identities
-  (x*2 = x<<1, x/2^k = magic-shift, etc.) are stated as equations, not
-  scattered ifs — QBE/Cranelift-style.
-- =opt_egraph.c= carries the e-graph idea (Tate et al., "egg"): equality
-  saturation over IR patterns for the rewrite-heavy passes, with the
-  same identities the ISLE table uses.
-- Magic-number signed division (=x64_ir_emit_sdiv_magic= /
-  =mach_sdiv_magic=) implements the Granlund–Montgomery/LaTour–Waldron
-  algorithm: division by a constant becomes a multiply-high + shift
-  sequence, with the magic computed at compile time.
+Erasure is permitted after an upstream proof obligation has been discharged;
+strengthening is not.  In particular, protocol/proof-only Glyph edges may
+disappear under =pi_rt=, but Emit cannot recreate a wider capability because
+those edges are absent.
 
-* Encoding algebra (x86-64 as a term language)
+This gives a clean trust partition:
 
-- The encoder (x64_encode.c) treats the ISA as constructors:
-  =mach_rex(w,r,x,b)= builds the REX prefix; ModRM/SIB resolution
-  (=mach_mem_modrm=) turns {base, index, scale, disp} into the canonical
-  byte triple; opcode tables select 0x81/0x83 immediate forms,
-  0x03/0x2b direction forms, 0x69/0x0f-0xaf multiply forms.
-- *Fixups as deferred equations*: every label reference records a patch
-  site (offset, kind); after layout, the patcher solves
-  =target - (site + insn_len)= for PC-relative or =target= for absolute.
-  Relocations the system linker must finish (PLT32 for cross-object
-  calls, PC32, ABS64) are emitted into the object with addends —
-  relocation algebra, where the addend composes with the section offset.
-- The "no target-specific fold merely because the values fit" rule in
-  x86_64.c is a semantic-preservation theorem stated operationally:
-  width, ABI location, clobbers, and fault behavior must survive any
-  fold.
+| Layer | Owns | Must not invent |
+|-------+------+-----------------|
+| QTT | quantities, typing, source effects/authority | backend layout facts |
+| Glyph | sealed executable topology, dialect/protocol validity | new source authority |
+| Emit IR | runtime values, CFG/SSA, operational effects | source capabilities |
+| Machine IR | ABI locations, vregs/pregs, frame slots | new IR semantics |
+| Encoder/Object | bytes, fixups, relocations, container layout | new machine behavior |
 
-* The object model
+* Semantic state versus ephemeral optimization evidence
 
-- ELF64/COFF/Mach-O writers (object_format.c) are total functions from
-  (bytes, symbol defs, relocations) to a valid container. Section
-  layout, symbol table, and relocation entries are synthesized; the
-  string table comes from =strtab.c= (open-addressing interning —
-  identity by content).
-- Differential testing is part of the theory: the contract compares the
-  emitted object's section count against binutils =readelf= and executes
-  linked output. Trust, but cross-examine against an oracle.
+Emit contains two different classes of facts and they must not be conflated.
+Let =S(P)= be the semantic/ABI state of an IR program and =A(P)= its ephemeral
+optimization evidence: derived ranges, known-effect certification, narrowing
+proofs, and no-overflow proofs.  In-memory optimization may refine both:
 
-* The JIT path and the W^X security property
+#+BEGIN_EXAMPLE
+      analyse / verify
+(S, A) --------------> (S, A')       with A <= A' only when proved
+#+END_EXAMPLE
 
-- =jit_wx.c= allocates RW memory, promotes to RX only after emission
-  (=native_jit_seal=, with cache maintenance on ARM), and keeps literal
-  pools in a separate RW mapping. This preserves W^X (writeable-xor-
-  executable) so a code-injection write cannot both target and execute
-  the image (van der Veen et al. survey the threat; W^X is the standard
-  mitigation).
+The byte boundary deliberately applies the projection =rho=: 
 
-* Literature map
+#+BEGIN_EXAMPLE
+rho(S, A) = (S, bottom)
+#+END_EXAMPLE
 
-| Component                  | Idea source                                             |
-|----------------------------+---------------------------------------------------------|
-| SSA construction (mem2reg) | Cytron et al., "Efficiently computing SSA", TOPLAS 1991 |
-| Linear scan + splitting    | Poletto & Sarkar 1999; Traub, Holloway & Smith 1998     |
-| Graph coloring             | Chaitin 1982                                            |
-| Selection DSL              | Cranelift ISLE; QBE strength identities                 |
-| E-graphs                   | Tate, Stepp, Tate & Lerner (egg)                        |
-| Magic division             | Granlund & Montgomery 1994; LaTour & Waldron            |
-| Translation validation     | Pnueli et al. 1998; Necula 2000; Proust et al. (LLVM)   |
-| Effect masks               | Gifford & Lucassen type-and-effect systems              |
-| W^X                         | van der Veen et al. memory-corruption survey            |
-| Sea-of-nodes (linear form) | Click 1995, simplified                                  |
+where =bottom= means "no imported optimizer authority".  Therefore a serialized
+artifact may preserve executable meaning while forgetting proof acceleration:
 
-* Honesty section
+#+BEGIN_EXAMPLE
+P wf  =>  [[rho(P)]] = [[P]]
+          Auth_opt(load(d)) subseteq Auth_semantic(d)
+#+END_EXAMPLE
 
-- The verifier catches structural violations (single definition, effect
-  agreement, dominance of uses, phi edges), not full semantic
-  equivalence; translation validation covers straight-line fragments
-  only, and Z3 support is optional. The end-to-end run + differential
-  ELF audit are the behavioral backstop.
-- The linear-scan allocator is correctness-first, not allocation-quality
-  optimal; homes-at-joins is the trade that makes it predictable.
+In the implementation, =IR_INST_F_EPHEMERAL_PROOF_MASK= names the flags erased
+by =binary.c=.  Serialized range records and effect claims are parsed only for
+format compatibility; they are not trusted.  Baseline effects are reconstructed
+from opcode/helper semantics and canonical local facts are recomputed by
+=ir_refresh_metadata=.
+
+This is a non-amplification rule: an untrusted cache cannot turn bytes into a
+new proof obligation already considered discharged.  The canonical decoder also
+requires whole-stream consumption and places aggregate allocation budgets on
+instructions, values, parameters, auxiliary operands, and strings.
+
+* IR well-formedness judgement
+
+Let =Γv= map SSA value IDs to definitions/types, =Γl= map locals, and =C= be
+the recovered CFG.  We write:
+
+#+BEGIN_EXAMPLE
+Γv ; Γl ; C ⊢ P wf
+#+END_EXAMPLE
+
+when =ir_verify(P)= succeeds.  The executable checker enforces the concrete
+version of the following obligations.
+
+** Definition uniqueness
+
+Every value has at most one definition:
+
+#+BEGIN_EXAMPLE
+def(v, i) ∧ def(v, j)  =>  i = j
+#+END_EXAMPLE
+
+Every non-phi use is dominated by its definition; phi incoming values obey the
+edge-specific predecessor rule rather than ordinary in-block dominance.
+
+** CFG closure
+
+Every branch target denotes a label, predecessor/successor tables agree, and
+phi predecessor labels correspond exactly to incoming CFG edges.  Analyses that
+need dominance call =ir_cfg_build=; transformations that only need topology may
+use =ir_cfg_build_topology= and therefore do not accidentally depend on a
+stronger fact than required.
+
+** Operand shape
+
+Each opcode has a fixed operand contract.  Variadic call operands cross one
+shared =ir_call_args= boundary so x86 text emission, object emission, the
+evaluator, and optimizers cannot independently reinterpret =a..f/extra_args=.
+
+** Metadata conservatism
+
+Range, alias, semantic representation, mutability, and effect metadata are
+optimization evidence.  A pass may forget evidence.  It may only strengthen
+evidence when its analysis establishes the stronger proposition.
+
+* Operational effects as a finite lattice
+
+Let the effect universe be the finite set encoded by =ir_effect_t=:
+
+#+BEGIN_EXAMPLE
+{ ReadLocal, WriteLocal, Call, Control, ReadMem, WriteMem,
+  MayTrap, Volatile, Allocation, Unknown, IO, Thread, FFI, FEnv }
+#+END_EXAMPLE
+
+Instruction effects live in the powerset lattice
+=(P(E), subseteq, union, intersection)= with =∅= as pure bottom.
+
+For two instructions =i,j=, a reordering is legal only when the pass can show
+that their operational observations commute.  A conservative sufficient rule
+is to forbid exchange when either side has control/unknown/volatile/IO/thread/
+FFI/fenv effects, or when memory reads/writes may alias, or when trap ordering
+is observable.
+
+Thus a pass does not gain permission from absence of a bit unless the producer
+and verifier contract make that absence trustworthy.
+
+* Runtime ABI as a conservative interpretation
+
+Runtime calls cross a second semantic boundary: the compiler sees a symbol,
+while optimization needs a typed helper identity and an operational effect
+summary.  Let =Sigma= be runtime symbol strings, =H= the finite helper
+identities, and =E= the effect lattice above.  Emit defines the partial
+interpretation:
+
+#+BEGIN_EXAMPLE
+rho_rt : Sigma ⇀ H x P(E)
+#+END_EXAMPLE
+
+=runtime_abi.def= is the executable graph of =rho_rt=.  Its generated verifier
+requires unique non-empty symbols, one helper identity per entry, only known
+effect bits, and =Call= on every known helper.  Lookup and effect semantics are
+therefore generated from the same manifest rather than synchronized by
+convention.
+
+For an unknown symbol =s notin dom(rho_rt)=, Emit deliberately uses the
+conservative completion:
+
+#+BEGIN_EXAMPLE
+rho_rt?(s) = (Unknown, { Call, FFI, Unknown })
+#+END_EXAMPLE
+
+so failure to recognize a runtime helper is monotone toward *less*
+optimization freedom.  In lattice terms, unknown external behavior is a
+barrier-like upper approximation, never accidental pure bottom.
+
+The manifest has another useful invariant: optimizer legality and codegen
+identity cannot disagree about a helper merely because two files spell or
+classify it differently.  A raw symbol is converted to one typed identity;
+subsystems compare that identity.
+
+* Optimization as checked refinement
+
+For optimization pass =F=, the desired obligation is:
+
+#+BEGIN_EXAMPLE
+P wf ∧ F(P) = P'
+-----------------
+P' wf ∧ P ≈ P'
+#+END_EXAMPLE
+
+where =≈= is equality of observable behavior over the supported domain.
+
+No single implementation technique discharges this for all passes, so the
+pipeline composes several defenses:
+
+1. pass-local preconditions and conservative analyses;
+2. =ir_refresh_metadata= after mutation;
+3. optional verify-after-each-pass;
+4. optional translation validation (=tv.c=);
+5. optional per-pass semantic oracle;
+6. unconditional final verification before leaving the optimizer.
+
+A failed checker stops the pipeline; it is not converted into permission to
+emit questionable code.
+
+** Canonical pass identity and compositional refinement
+
+Let the pass catalog be a finite injective relation between pass IDs, stable
+names, and implementations:
+
+#+BEGIN_EXAMPLE
+C_pass ⊆ PassId x Name x (IR -> IR)
+
+(id_i = id_j) or (name_i = name_j) or (impl_i = impl_j)  =>  i = j
+#+END_EXAMPLE
+
+=opt_pass_catalog.def= is the executable specification of that relation and
+=ir_pass_catalog_verify= checks the uniqueness conditions.  This matters
+semantically: one algorithm must not acquire several names that make a
+pipeline appear to apply independent refinements while actually invoking the
+same transformation repeatedly.
+
+For a sequence =F_1 ... F_n=, if every enabled step preserves well-formedness
+and observation,
+
+#+BEGIN_EXAMPLE
+forall k.  P_k wf ∧ P_k ≈ P_(k+1)
+---------------------------------
+P_0 wf ∧ P_0 ≈ P_n
+#+END_EXAMPLE
+
+by transitivity of observational equivalence.  Repetition is still legal when
+it is deliberate fixed-point engineering, but it is represented by repeated
+placement of the *same canonical pass*, not aliases.
+
+Profile data is advisory in this composition.  It may choose profitability,
+layout, or specialization candidates only after ordinary semantic legality is
+established; frequency is never proof that a path or value is impossible.
+
+** SSA-preserving rewrites
+
+For a replacement =v -> w=, correctness requires that =w= is defined on every
+path reaching each rewritten use and that the replacement preserves the
+operation's representation/effect obligations.  =ir_replace_all_uses= handles
+the mechanical rewrite; the pass remains responsible for the proof premise.
+
+** Loop transforms
+
+Loop optimizations consume dominance, backedge, induction/range, and effect
+facts.  Vectorization/unrolling legality therefore has two layers: control-flow
+proof (iteration correspondence) and memory/effect proof (reordering or lane
+packing does not change observations).  Unsupported loop shapes remain
+scalar.
+
+** Equality saturation / selection rewrites
+
+E-graph and ISLE-style rewrites encode equations over a restricted term
+language.  Extraction is only valid when the chosen representative respects
+the original width, signedness/wrapping semantics, floating-point mode, and
+side-effect class.  Fast-math is explicit policy, never an accidental default.
+
+* Translation validation relation
+
+For a supported fragment, =tv.c= attempts to establish equivalence between
+pre/post-pass IR.  Conceptually:
+
+#+BEGIN_EXAMPLE
+TV(P, P') = true  =>  for sampled/proved inputs x, Eval(P,x) = Eval(P',x)
+#+END_EXAMPLE
+
+The SMT path can prove stronger facts for fragments it models; differential
+execution covers additional finite samples.  A successful bounded validator is
+still not a universal proof outside its modeled domain.  This limitation is
+intentional and documented rather than hidden.
+
+* Lowering simulation: IR -> machine IR
+
+Let =s= be an IR state and =m= a machine-IR state.  A simulation relation
+=R_T(s,m)= connects values, locals, control position, memory, and pending call
+state under target ABI =T=.
+
+For each supported IR step:
+
+#+BEGIN_EXAMPLE
+s --IR--> s'  ∧  R_T(s,m)
+-------------------------
+∃m'. m --MIR*--> m' ∧ R_T(s',m')
+#+END_EXAMPLE
+
+=mach_lower_ir= materializes this relation.  =source_pc= on machine
+instructions is a witness back to the source IR position for diagnostics,
+audits, and fallback accounting; it is not semantic authority.
+
+Unsupported IR opcodes or machine shapes fail lowering.  There is no AST path
+to bypass this simulation obligation.
+
+* Machine IR well-formedness
+
+=mach_verify= checks the executable shape expected by allocators/encoders:
+operand kinds, register classes/types, block structure, opcode-specific shape,
+frame references, and call/branch constraints.
+
+This produces a second explicit judgement:
+
+#+BEGIN_EXAMPLE
+T ⊢ M wf_mach
+#+END_EXAMPLE
+
+Encoding requires this judgement or an equivalent construction path whose
+invariants are locally checked.
+
+* Register allocation and frame assignment
+
+For liveness interval =Live(v)= and assigned physical color =c(v)=, interfering
+values may not share a register:
+
+#+BEGIN_EXAMPLE
+Live(v) ∩ Live(w) != ∅  =>  c(v) != c(w)
+#+END_EXAMPLE
+
+unless the allocator has established a legal coalescing equivalence.
+
+A spilled value receives a frame home with required size/alignment.  Reloads,
+stores, rematerialization, and edge copies must preserve the value represented
+by each virtual register.  Phi elimination is interpreted as parallel-copy
+semantics on predecessor edges; scheduling may not serialize a copy cycle
+incorrectly.
+
+The allocator is allowed to be suboptimal.  It is not allowed to make register
+pressure a semantic heuristic.
+
+* ABI preservation
+
+For a call with logical arguments =a_0..a_n=, target =T= defines a placement
+function:
+
+#+BEGIN_EXAMPLE
+Place_T(a_i) ∈ { GP register, FP register, stack slot, by-reference area }
+#+END_EXAMPLE
+
+and a return placement =Ret_T=.  Aggregate classification in
+=abi_aggregates.c= is expressed over a neutral field view so source frontend
+objects never enter the backend contract.
+
+Lowering/encoding must preserve:
+
+- independent GP/FP argument sequences where required;
+- stack alignment at call boundaries;
+- Win64 shadow space;
+- SysV red-zone policy;
+- aggregate class/size rules;
+- caller/callee clobber contracts;
+- sret and secondary-return conventions.
+
+A target capability advertises only behavior the implementation can actually
+perform.  Dead frontend fallback capabilities are therefore forbidden.
+
+* Encoding as a homomorphism over machine forms
+
+The x86-64 encoder maps machine instructions to byte strings plus relocations:
+
+#+BEGIN_EXAMPLE
+E_T : MIR -> Bytes × Relocs
+#+END_EXAMPLE
+
+Composition over a block is byte concatenation plus offset-adjusted relocation
+composition.  Register operands determine REX/ModRM/SIB fields; immediate
+width selection is valid only when the represented integer fits the chosen
+encoding without changing machine semantics.
+
+** Relocation equation
+
+For ELF-style PC-relative relocation, the linker solves the conventional
+relation:
+
+#+BEGIN_EXAMPLE
+value = S + A - P
+#+END_EXAMPLE
+
+where =S= is symbol value, =A= the encoded addend, and =P= the relocation
+place.  Absolute forms use the corresponding target rule.  Emit records the
+symbol/kind/addend explicitly rather than baking unresolved cross-object
+addresses into code bytes.
+
+** Layout and fixups
+
+Local labels are deferred equations: emission records patch sites, final layout
+assigns block offsets, then the patcher computes relative displacement from the
+end of the encoded instruction.  Range checks are part of correctness; an
+overflow is an error, not truncation.
+
+* Object construction
+
+Object writers are functions from sections/symbols/relocations/debug records
+to a target container:
+
+#+BEGIN_EXAMPLE
+O_T : (Sections, Symbols, Relocs, Debug) -> Artifact_T
+#+END_EXAMPLE
+
+Container synthesis must preserve encoder offsets and relocation meaning while
+respecting target alignment/table rules.  The object layer owns representation
+of ELF/COFF/Mach-O metadata, not program semantics.
+
+Deterministic symbol vocabulary is important here: two subsystems must never
+independently guess whether a callable needs =mdfn_= or whether a pooled literal
+is already fully qualified.  =emit_internal.h= is the single naming authority.
+
+* JIT publication and the W^X state machine
+
+The JIT image follows a small permission-state machine:
+
+#+BEGIN_EXAMPLE
+Unmapped -> RW(build/fixup) -> RX(published)
+                       \-> RW data pool
+#+END_EXAMPLE
+
+There is no valid =RWX= steady state.  Publication also performs required
+instruction-cache maintenance on architectures that need it.  External symbol
+resolution is separate from compiler-generated symbol normalization.
+
+* Determinism and reproducibility
+
+Given equal verified IR, target description, optimization policy, profile data,
+and relevant environment controls, Emit should produce the same pass ordering,
+symbol spellings, machine decisions, and object layout.  Sources of incidental
+nondeterminism (pointer addresses, hash iteration without stable ordering,
+parallel completion order) must not leak into artifact semantics.
+
+This is why symbol prefixes, pass registries, target caps, and bundle ordering
+are explicit data rather than conventions distributed across files.
+
+Two executable properties now pin this down at byte boundaries.  For verified
+=P=, repeated serialization under fixed inputs must satisfy
+=D(P) = D(P)= byte-for-byte, and repeated object construction under fixed
+target/options must produce identical object bytes.  These are reproducibility
+contracts, not claims that two distinct but equivalent IR programs must share a
+canonical normal form.
+
+* Checker matrix
+
+| Obligation | Primary implementation check | Secondary evidence |
+|------------+------------------------------+--------------------|
+| IR structure / SSA / CFG | =ir_verify= | negative verifier contracts |
+| imported bytes cannot mint proof state | =binary.c= erasure/rebuild | import-authority regression test |
+| binary parser is fail-closed | bounded decoder + whole-stream check | every-prefix truncation + fuzz target |
+| runtime ABI identity/effects agree | =monad_runtime_abi_verify= | typed-helper round-trip contracts |
+| pass identity is one-to-one | =ir_pass_catalog_verify= | catalog contract test |
+| pass preserves IR validity | verify-after-each-pass | final verifier |
+| pass preserves behavior | =tv.c= / per-pass oracle | seeded source-vs-O3 evaluator differential |
+| IR lowers to legal MIR | =mach_lower_ir= | explicit unsupported-op failure |
+| MIR shape valid | =mach_verify= | encoder shape checks |
+| allocation non-interference | allocator/liveness invariants | machine verifier/audits |
+| ABI placement | target + aggregate classifiers | call-shape checks |
+| encoding/fixup ranges | x64 encoder checks | object writer checks |
+| object reproducibility | deterministic writers | repeated-byte object contract |
+| VM/native agreement | native differential oracle | seeded corpus |
+| C memory/UB discipline | normal tests | ASan + UBSan gate |
+| compiler portability discipline | GCC warning-clean build | Clang pedantic warning-clean build |
+| static ownership/path defects | compiler diagnostics | focused/full Clang analyzer targets |
+| hostile binary memory safety | bounded decoder | libFuzzer + ASan/UBSan harness |
+| executable publication | W^X transition | platform memory APIs |
+
+* Non-claims and open proof obligations
+
+The subsystem intentionally does *not* claim that every optimizer pass is
+formally verified, that bounded differential tests prove universal equivalence,
+or that every target enum has a complete native encoder.  =MDIR= is not a
+cryptographic signature or proof-carrying-code format, and the runtime ABI
+manifest remains an audited operational interpretation rather than a
+mechanized derivation from QTT.  Target capabilities are the executable truth
+of what is available.
+
+The highest-value future work is therefore not to add clever fallback paths,
+but to reduce the trusted base:
+
+1. make translation validation cover more CFG/memory/vector fragments;
+2. attach machine-lowering simulation checks to randomized verified IR;
+3. differentially decode emitted x86-64 bytes and compare operand semantics;
+4. property-test relocation algebra and object round-trips;
+5. derive more target capability entries from executable self-tests;
+6. preserve a small, explicit runtime projection contract from Glyph so proof
+   erasure remains auditable;
+7. eventually replace remaining direct-IR object fallbacks with the verified
+   machine path once parity is demonstrated.
+
+* Engineering principle
+
+The backend should get *less magical* as it gets faster.  Optimization may
+change representation aggressively, but each stage should expose a narrower
+contract, a smaller authority surface, and a stronger checker than the stage
+before it.  QTT proves what the program is allowed to mean; Glyph seals what is
+executable; Emit proves, as far as its checkers can establish, that native
+lowering does not change that runtime meaning.

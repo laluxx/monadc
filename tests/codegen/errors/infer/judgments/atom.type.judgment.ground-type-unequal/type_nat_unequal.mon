@@ -1,0 +1,21 @@
+:TEST-ID tests.type.judgment.type-unequal-nat-int
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION codegen
+:TEST-CATEGORY 90-diagnostics
+:TEST-SUBSET judgments
+:TEST-QUALITY semantic-regression
+:TEST-CODEGEN-ATOM atom.type.judgment.type-unequal-nat-int
+:TEST-CONTEXT monadc.context.type-theory.first-class-judgments
+:TEST-PURPOSE Dependent conversion keeps Nat distinct from embedded Int rather than coercing natural numbers into machine integers.
+:TEST-ATOM Empty Gamma rejects Nat definitionally equal to Int at Type.
+:TEST-EXPECT fail:compile
+:TEST-MENU errors/infer/judgments/atom.type.judgment.ground-type-unequal
+:TEST-MENU-PATH codegen/errors/infer/judgments/atom.type.judgment.ground-type-unequal
+:TEST-ATOM-LEAF atom.type.judgment.type-unequal-nat-int
+:TEST-CLI-TARGET codegen errors infer judgments
+:TEST-COVERAGE dep.c:structural mismatch between Nat and embedded Int
+:TEST-USES-ATOM atom.type.judgment.type-unequal
+
+(module Main)
+{} ⊢ Nat ≡ Int : Type

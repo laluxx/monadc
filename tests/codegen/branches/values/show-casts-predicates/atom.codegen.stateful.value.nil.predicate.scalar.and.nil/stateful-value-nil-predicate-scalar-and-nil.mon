@@ -22,9 +22,18 @@
 :TEST-MENU-PATH codegen/branches/values/show-casts-predicates/atom.codegen.stateful.value.nil.predicate.scalar.and.nil
 :TEST-ATOM-LEAF atom.codegen.stateful.value.nil.predicate.scalar.and.nil
 :TEST-CLI-TARGET codegen branches values show-casts-predicates
-:TEST-EXPECT-STDOUT-B64 VHJ1ZQpGYWxzZQpGYWxzZQo=
+:TEST-EXPECT-STDOUT-B64 VHJ1ZQpGYWxzZQpGYWxzZQowCjAKMQoxCjAK
 
 (module Main)
 (show (nil? nil))
 (show (nil? 0))
 (show (nil? False))
+
+;; Quantified parameters cross the boxed ABI. Zero and False are values,
+;; whereas nil and the empty list satisfy the nil predicate.
+(define (generic-nil value) (nil? value))
+(show (generic-nil 0))
+(show (generic-nil False))
+(show (generic-nil nil))
+(show (generic-nil '()))
+(show (generic-nil '(0)))

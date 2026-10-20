@@ -1,3 +1,5 @@
+/// machine.h — machine IR, lowering, scheduling, and verification
+//// Public contract
 #ifndef MONADC_EMIT_MACHINE_H
 #define MONADC_EMIT_MACHINE_H
 
@@ -256,7 +258,7 @@ bool mach_audit_size_candidates(const mach_func_t *funcs,
                                    mach_outline_audit_t *out);
 /* Deterministic candidate-audit regression. */
 bool mach_audit_size_candidates_selftest(void);
-bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
+bool mach_lower_ir(const ir_func_t *ir, mach_func_t *out,
                       unsigned caps, char *err, size_t err_len);
 bool mach_opcode_supported(ir_op_t op);
 void mach_opcode_coverage(size_t *supported, size_t *total);

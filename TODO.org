@@ -6,7 +6,142 @@
 #+TODO: DOING(g) NEXT(n) TODO(t) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
 #+TAGS: compiler(c) core(k) types(y) qtt(q) effects(e) modal(m) runtime(r) bytecode(b) repl(p) syntax(s) tooling(o) ffi(f) unicode(u) research(h)
 
-implement the input function
+the user will write toplevel text after the tags, that text should be cleaned up automatically by llms, and become TODO's
+or whatever is appropriate based on what it is
+
+# TODO Make sure that Spirv shaders work just like HTML
+
+# TODO Verify that (camera) costant folds even if it's a function call
+# expecially in src/emit/
+#+begin_src monad
+(define (nudge-forward)
+  (camera-move! (camera) 0.1 0.0 0.0))
+#+end_src
+
+
+* Inbox — newly recorded user requests
+
+** TODO Restore the full compiler verification gate [0/4] :compiler:core:tests:
+:PROPERTIES:
+:CUSTOM_ID: todo-restore-full-compiler-verification
+:CONTEXT: src/env.c :: src/wisp.c :: src/testing/runner.py :: ./make test
+:END:
+
+Goal: the core cache prewarm, all selected authored `.mon` regressions, and all
+host contracts pass without weakening expectations or removing user-authored
+syntax. Fix compiler behavior at its owner and retain the profiling evidence
+needed to find regressions in the core.
+
+- [X] Profile baseline captured with
+      =MONAD_CORE=core build/bin/monad --timings tests/core/core_data_list_algorithms.mon=.
+      Three-run =perf stat= reported 0.651 s elapsed and 0.629 s task-clock;
+      25,857 page faults and 2.059B sampled CPU cycles. The compiler's
+      inclusive phase timings attribute about 308 ms to the workload's
+      frontend/dependency setup; imported =Data/Relation=, =Data/Set=, and
+      =Sequence= dependency setup measured about 209 ms, 135 ms, and 112 ms.
+      A 99 Hz callgraph sample (80 samples) attributed 18.66% to =calloc=,
+      7.39% to =cfree=, 5.85% to =flatten=, and 2.45% to
+      =qtt_source_grade_scheme=. These are one-machine diagnostic samples,
+      not stable benchmark baselines.
+- [X] Keep the `String?` quantitative-source cache warmup and affected host
+      contracts green.
+- [X] Specialize finite-set literal comparisons at compile time so string and
+      character members compare against their enum tags without runtime casts;
+      `codegen.type.dep.finite-type-set.literal-members` passes.
+- [ ] Fix the compiler roots behind the current authored regression failures;
+      preserve test expectations and syntax.
+- [ ] Compile `how_to/Vterm.mon` with its existing Wisp syntax and smoke the
+      behavior it exercises.
+- [ ] Run the full `./make test` gate and record the actual result.
+
+** DONE Wire Monad's language server into OMP [4/4] :tooling:
+:PROPERTIES:
+:CUSTOM_ID: todo-wire-monad-lsp-into-omp
+:CONTEXT: .omp/lsp.json :: src/tooling/lsp.c :: OMP lsp tool
+:END:
+
+Goal: OMP's built-in LSP tool discovers and starts this project's existing
+Monad server without a per-user server setup. Compiler-backed analysis
+products are tracked separately below until the analysis bridge is complete.
+
+- [X] Configure OMP to run =monad lsp= for =.mon= files from this repository.
+- [X] Verify the project root and installed compiler requirements are met and
+      OMP reports the Monad server as configured.
+- [X] Exercise OMP LSP diagnostics on Monad source and observe the server
+      start and return a lint diagnostic.
+- [X] Document the project-level OMP configuration and compiler install
+      requirement.
+
+Evidence (2026-10-12): OMP's LSP =reload= reported =Reloaded monad= and
+=status= reported =monad (ready)=. Diagnostics returned =OK= for
+=tests/core/wisp_local_binding_guards.mon= and a =style/unary-receiver=
+warning for a temporary guarded-definition smoke source; the temporary files
+were removed. OMP's source repository is not part of this checkout, so no
+OMP-suite regression was added; the project-level server config and live OMP
+tool smoke are the integration coverage here.
+
+** TODO Finish compiler-backed Monad LSP tooling [1/5] :tooling:
+:PROPERTIES:
+:CUSTOM_ID: todo-connect-compiler-analysis-to-lsp
+:CONTEXT: src/tooling/lsp.c :: src/tooling/lsp.h :: src/reader.h
+:END:
+
+Goal: make OMP's LSP surface the authoritative editor-facing entry point for
+Monad diagnostics and code intelligence. Results must be grounded in the
+compiler/linter, with honest capability advertisement; a registered LSP method
+is not complete merely because it returns JSON.
+
+- [ ] Feed parser, HM, dependent/QTT, and effect diagnostics from their actual
+      compiler phases through one structured LSP diagnostic pipeline; preserve
+      source ranges and tolerate incomplete editor buffers.
+- [ ] Keep lint rules compiler-owned, publish them as LSP diagnostics, and
+      route machine-applicable edits through LSP code actions without a second
+      lint implementation.
+- [ ] Back symbols, references, rename, hover, completion, semantic tokens,
+      inlay hints, folding, and hierarchy requests with parsed/typed source and
+      real cross-file identities; disable capabilities that remain unbacked.
+- [X] Add JSON-RPC contracts for syntax diagnostics, typed symbols/navigation,
+      imported Wisp method arities, and compiler-owned lint quick fixes.
+- [ ] Verify project-level OMP discovery and requests against the completed
+      behavior, then update this task's evidence and the LSP context.
+
+** TODO Use VTerm as the end-to-end Monad LSP workhorse [0/3] :tooling:syntax:tests:
+:PROPERTIES:
+:CUSTOM_ID: todo-vterm-lsp-workhorse
+:CONTEXT: how_to/Vterm.mon :: src/tooling/lsp_analysis.c :: context/lsp.org
+:END:
+
+Goal: use `how_to/Vterm.mon` as the real, large Wisp workload for LSP
+diagnostics and navigation; fix its actual language/compiler errors without
+rewriting valid syntax to placate the parser.
+
+- [ ] Drive edits from VTerm's LSP diagnostics, symbols, hover, and navigation;
+      fix source-position or imported-arity problems at their owning layer.
+- [ ] Compile `how_to/Vterm.mon` with the project compiler and execute its local
+      laws; resolve any blocking core/compiler failures rather than claiming
+      VTerm compiles when a dependency fails first.
+- [ ] Re-run OMP/LSP operations after the source is valid and record diagnostics,
+      symbol/navigation output, compile result, and local-law result.
+
+** TODO Add prompt-aware line input to Core IO [0/4] :core:tooling:
+:PROPERTIES:
+:CUSTOM_ID: todo-core-prompted-line-input
+:CONTEXT: core/IO/Console.mon :: core/IO/Readline.mon :: context/core-libs.org
+:END:
+
+Goal: provide an ordinary effectful Core API for prompted line input, using the
+existing IO boundary rather than compiler magic. The prompt is written exactly
+as supplied; the returned line preserves entered whitespace and excludes its
+line terminator. EOF and syscall failures remain structured IO errors.
+
+- [ ] Add the public line-input API using the existing Core IO/readline path.
+- [ ] Preserve blank lines and leading/trailing spaces; return EOF and read
+      failures through the existing error type without runtime casts.
+- [ ] Cover both interactive-terminal and piped-stdin behavior, including exact
+      prompt output and the final line without a newline.
+- [ ] Document the API and its text/encoding contract.
+
+*** Evidence: expected prompt and returned-line behavior
 #+begin_src txt
 ~ λ p
 bash: p: command not found
@@ -25,6 +160,26 @@ M-x dsddd
 >>> 
 #+end_src
 
+** TODO Make live native FFI calls safe and usable [0/4] :repl:ffi:
+:PROPERTIES:
+:CUSTOM_ID: todo-live-native-ffi-evaluation
+:CONTEXT: src/tooling/repl.c :: src/codegen.c :: how_to/RaylibSpeedrun.mon
+:END:
+
+Goal: a rebuilt attached process can evaluate a native FFI function such as
+=BeginDrawing()= without a stale-control-protocol failure or compiler crash.
+An incompatible process must receive a clear reconnect/rebuild diagnostic;
+valid native function types must reach LLVM without an invalid type handle.
+
+- [ ] Reproduce the protocol mismatch and the native-call crash independently
+      with a minimal fixture plus the Raylib example.
+- [ ] Fix the owning type/codegen boundary so =LLVMCountParamTypes= only sees a
+      validated function type; retain the FFI function's actual ABI signature.
+- [ ] Verify a rebuilt process can call =BeginDrawing()= through live eval and
+      that stale protocol versions fail safely before evaluating.
+- [ ] Record the protocol compatibility behavior in the REPL documentation.
+
+*** Evidence: attached REPL behavior
 #+begin_src txt
 ~/xos/projects/c/monadc λ monad connect RaylibSpeedrun
 attached pid=42496
@@ -49,6 +204,7 @@ control reconnect failed: control connection failed
 ~/xos/projects/c/monadc λ monad connect RaylibSpeedrun
 #+end_src
 
+*** Evidence: native FFI compilation and crash report
 #+begin_src txt
 -*- mode: compilation; default-directory: "~/xos/projects/c/monadc/how_to/" -*-
 Compilation started at Sat Sep 26 21:37:10
@@ -299,6 +455,7 @@ FFI: loaded libraylib.so for JIT symbol resolution
 Compilation segmentation fault (core dumped) at Sat Sep 26 21:37:49, duration 38.9 s
 #+end_src
 
+*** Evidence: captured LLVM type-query crash
 #+begin_src txt
            PID: 42496 (RaylibSpeedrun)
            TID: 42503 (RaylibSpeedrun)
@@ -1262,7 +1419,7 @@ definition/call codegen menus pass 5/5 and 14/14. This is correctness at the
 boxed closure boundary and is not evidence that dynamic host primitives are
 unboxed end to end.
 
-** DOING Inject deterministic allocation failures into embedding publication [3/4] :runtime:embedding:ownership:tests:
+** BLOCKED Inject deterministic allocation failures into embedding publication [3/4] :runtime:embedding:ownership:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-allocator-failure-injection
 :CONTEXT: src/embed/README.org :: Cycle 42 What should be done next :: src/embed/monad.c :: src/embed/surface_load.c
@@ -1372,8 +1529,10 @@ Integrated gate refresh (2026-10-06): =./make test-embedding= now builds and
 stages the current SDK libraries before running fixtures, then passes 64 SDK
 contracts and 3 QTT proof tests. The added command contract verifies staging
 from its own build output instead of relying on stale checkout-root libraries.
-The worktree contains extensive uncommitted changes, so commit/push/CI remains
-open until an isolated, reviewable integrated change set is available.
+Blocker: the worktree contains extensive user/repository changes, so committing
+or pushing the whole tree would risk publishing unrelated work. Resume this
+last step only after an isolated, reviewable change set is available; do not
+commit the workspace wholesale.
 
 ** DOING Unify the two QTT semantic generations [3/5] :qtt:types:
 :PROPERTIES:
@@ -1470,12 +1629,16 @@ from here merely because it appears first.
 
 ** Compiler diagnostics
 
-*** TODO Improve superclass-resolution diagnostics                    :compiler:types:
+*** DONE Improve superclass-resolution diagnostics                    :compiler:types:
+   CLOSED: [2026-10-20]
 
-> Control/Applicative.mon:47:15: error: superclass constraint references unknown class 'Functor' in class 'Applicative'
+   - [X] Report an unknown superclass directly, identifying the missing
+         superclass and the class that requires it while preserving the
+         source location.
 
-I think this is an horrible error message and should follow the standard folled in @env.c it should follow
-the standard for error messages and be up to the standards already set in the past.
+   The diagnostic now follows the compiler's `file:line:column: error:`
+   convention and reads `unknown superclass 'Functor' for class
+   'Applicative'`.
 
 ** Type system, inference, and proof
 
@@ -1955,20 +2118,20 @@ Acceptance example:
  eligible for the bytecode path. Anything boxed -> existing LLVM path,
  completely untouched.
 
-**** TODO Fix bytecode.c crash bugs before this VM sees real eval traffic [0/3]
+**** TODO Fix bytecode.c crash bugs before this VM sees real eval traffic [3/4]
    eval calling into a VM that can SIGFPE on (/ x 0) is strictly worse than
    the status quo of always-LLVM.
-   - [ ] INT64_MIN / -1 and INT64_MIN % -1 trap (SIGFPE from idiv itself,
-         not just C UB) in value_i64_binary (constant folder), bc_vm_run
-         (interpreter), and the baseline JIT's emitted idiv
-   - [ ] Runtime zero divisor in bc_vm_run's I64 fast path is completely
-         unguarded (the constant folder checks b.as.i64 == 0, the
-         interpreter does not)
-   - [ ] Both should become a recoverable BcError, not a crash — mirrors
-         repl.c's existing pattern of catching SIGSEGV/SIGBUS from JIT code
-         and longjmp'ing back to the eval loop; note repl_signal_handler
-         does NOT currently catch SIGFPE either, same gap exists on the
-         LLVM side
+   - [X] Guard INT64_MIN / -1 and INT64_MIN % -1 in the constant folder,
+         interpreter, and baseline JIT; invalid constant JIT divmod fails
+         with a source-located BcError before idiv emission.
+   - [X] Reject zero divisors in the interpreter, constant folder, and
+         baseline JIT with source-located BcErrors.
+   - [X] The bytecode VM and optimizer return recoverable BcErrors. The
+         baseline JIT accepts only divmod operands it can prove constant and
+         safe because its entry ABI has no runtime error result.
+   - [ ] Separately catch SIGFPE on the LLVM/repl path; src/tooling/repl.c has
+         concurrent edits, so leave that owner untouched until those changes
+         are ready.
 
 **** TODO Eligibility classifier: AST/inferred-type -> bytecode-eligible? [0/1]
    - [ ] Pure function over post-inference AST, called before codegen_expr
@@ -1977,14 +2140,14 @@ Acceptance example:
          heuristic, since a fuzzy boundary here is exactly what rots over
          time into "sometimes the fast path silently doesn't fire"
 
-**** TODO BcProgram <-> AST lowering for the eligible subset [0/1]
+**** TODO BcProgram <-> AST lowering for the eligible subset [1/2]
    - [ ] Lower eligible forms to BcInstr sequences (arithmetic, comparison,
-         structured if/loop via BC_OP_IF/BC_OP_ELSE/BC_OP_END,
-         BC_OP_LOOP already exists in the verifier/format but bc_vm_run's
-         BC_OP_LOOP never decrements the count register today — only
-         zero-iterations or infinite unless the lowered bytecode itself
-         emits a SUB back into r[a]; needs to be either documented as the
-         contract or fixed before this lowering depends on it)
+         structured if/loop via BC_OP_IF/BC_OP_ELSE/BC_OP_END).
+   - [X] Fix BC_OP_LOOP execution before lowering depends on it: the VM now
+         decrements the remaining count at the matching END and repeats the
+         body until exhausted, including correctly nested loops. Verification
+         rejects writes to any active loop's counter, preventing the body from
+         resetting its bound and making the loop unbounded.
 
 **** TODO repl_eval_line dispatch wiring [0/2]
    - [ ] Eligible forms: lower to BcProgram, run via bc_vm_run. Track a
@@ -2007,29 +2170,46 @@ Acceptance example:
          BcTierPlan.loop_hot_threshold / call_hot_threshold as the signal,
          same engine, same module-accumulation model
 
-**** TODO Bytecode: precompute branch targets instead of runtime rescans [0/1]
-   - [ ] find_else_or_end / find_end rescan the instruction stream from ip
-         on every if/else/loop taken at runtime. Precompute a target table
-         during bc_verify (which already walks the whole program once) and
-         store it on BcProgram, so bc_vm_run and the eventual LLVM lowering
-         both get O(1) branch dispatch instead of O(code_count) per branch.
+**** TODO Bytecode: precompute branch targets instead of runtime rescans [2/2]
+   - [X] Build structured targets after verification into reusable BcVM
+         scratch storage; bc_vm_run now dispatches branches/loops in O(1)
+         instead of rescanning instructions. Rebuild the table each execution
+         to observe direct edits to the public instruction array while
+         retaining its allocation.
+   - [X] Keep derived targets in BcVM, not BcProgram: BcProgram exposes
+         mutable code and has no mutation/version contract. No LLVM bytecode
+         lowering exists yet, and the current baseline JIT rejects control
+         flow. A future lowering can build its own target table once per
+         compilation; sharing a cache now would add invalidation and race
+         hazards without a second consumer.
 
-**** TODO Bytecode: BC_OP_CALL / BC_OP_TAILCALL [0/2]
-   - [ ] No opcode exists for calling another BcProgram/closure -- only
-         CALL_NATIVE (fixed C function pointers) exists today. Tiering
-         plan assumes "pure arithmetic/control flow" forms only, but real
-         eval traffic (define, recursive functions) needs this before the
-         bytecode tier can cover more than leaf expressions.
-   - [ ] Must be tail-call-safe from day one to match the musttail TODO
-         above -- same O(1) stack-depth requirement applies to bytecode
-         tail position, not just the LLVM closure-ABI path.
+**** DONE Bytecode: BC_OP_CALL / BC_OP_TAILCALL [2/2]
+   - [X] Add function descriptors, typed parameters/captures/results, closure
+         creation, calls across programs, verifier/runtime signature checks,
+         binary function metadata, optimizer range remapping, and call-aware
+         disassembly/decompilation. Closure constants remain runtime-only:
+         binary writing rejects them because closure/program/capture storage
+         is borrowed.
+   - [X] Implement call frames on a reusable VM register stack and replace the
+         current frame on tail calls. One million self-tailcalls and mutual
+         tail recursion run with a fixed eight-frame allocation. Call-target
+         tables are per-VM and rebuilt per run because BcProgram code is
+         publicly mutable. This is a bytecode VM capability only; AST lowering
+         and baseline JIT support for functions remain separate TODOs.
 
-**** TODO Bytecode: overflow paths abort() instead of BcError [0/1]
-   - [ ] bc_program_add_const/add_native/add_inline_cache/add_deopt_point
-         all abort() the whole process on count overflow (> UINT32_MAX)
-         rather than returning a recoverable BcError. Same "crash is worse
-         than always-LLVM" argument as the existing div-by-zero TODO
-         applies here, just less likely to trigger in practice.
+**** DONE Bytecode verifier: validate register operands [1/1]
+   - [X] Validate used register operands and contiguous native argument ranges
+         before verifier type-array access. =bc_verify= and =bc_verify_trace=
+         now return =BcError= for malformed register metadata rather than
+         indexing beyond the allocated type state. Regression coverage is in
+         =tests.bytecode.verifier-and-jit-boundary=.
+
+**** TODO Bytecode: overflow paths abort() instead of BcError [1/1]
+   - [X] Index-table insertion APIs now return bool, write their uint32 index
+         only on success, and report counts above UINT32_MAX through BcError.
+         They check before growing arrays; bc_optimize_program propagates a
+         failed constant insertion before rewriting its instruction. OOM in
+         the general capacity allocator remains a separate abort path.
 
 *** TODO nil bubble tracing
 nil cannot crash. ?? catching a nil in debug mode prints a trace.
@@ -2073,84 +2253,116 @@ def [x|xs] (list 1 2 3)     ; x = 1, xs = [2 3]
 def #{name age} (get-user)  ; assumes map with keys :name and :age
 #+end_src
 
-*** TODO Sweet Matrix
+*** TODO Port GLM vector and matrix semantics into Monad [2/11] :compiler:core:syntax:
+:PROPERTIES:
+:CUSTOM_ID: todo-port-glm-vectors-and-matrices
+:CONTEXT: historical Main.mon at 87552a89^ :: src/reader.c :: src/infer.c :: src/codegen.c
+:END:
 
-#+begin_src monad
+Goal: port GLM's vector and matrix API into Monad itself, not through a C
+wrapper. Make homogeneous vectors and multidimensional matrices first-class
+values with compile-time shape and element-type evidence, callable indexing,
+and native operations. This recovers the detailed design in the deleted
+=Main.mon= scratch file (available as =git show 87552a89^:Main.mon=), rather
+than treating the later =Sweet Matrix= sketch as the full specification.
 
-No sugar, Bleh!
+- [ ] Inventory GLM's vector/matrix types, operators, and core functions from
+      the local =~/test/glm= headers and manual; track each API as implemented
+      or explicitly excluded, including the reason for exclusions.
+- [ ] Define Monad's surface and type contract: =#[...]= constructs a
+      homogeneous vector; nested rows or whitespace-grouped values construct a
+      rectangular matrix with inferred or explicit shape such as =[3x3]= and
+      =[3x3x3]=. Preserve arbitrary rank and reject ragged shapes.
+- [X] Specify whitespace grouping as shape syntax: repeated horizontal spaces
+      separate same-row groups; blank lines separate row groups/planes. The
+      original single-spaced 6x6 grid remains a 6-by-6 matrix, while the
+      user's double-spaced and blank-line examples preserve their indicated
+      nested grouping.
+- [X] Implement callable indexing for direct grouped matrix literals with
+      variadic indices: positive indices are one-based, negative indices count
+      from the end, and zero/out-of-range indices fail. Each index removes one
+      nested matrix layer.
+- [ ] Extend callable indexing through general named-function parameters and
+      global definitions, retaining the selected slot type for heterogeneous
+      matrices. Direct matrix literals, immediate local =let= bindings, and
+      matrix literals passed to immediate lambdas are implemented. Homogeneous
+      =#[...]= vectors support zero-based and negative indexing, including
+      dynamic indices and local/function parameter bindings.
+- [ ] Complete vector/matrix slicing across named function parameters and
+      heterogeneous runtime-bounded matrix ranges. Direct vector literals
+      support inclusive start/end/step ranges, omitted bounds, negative
+      endpoints, and bounds/zero-step checks. Matrix literals and immediate
+      local/lambda bindings support inclusive one-based ranges, omitted bounds,
+      negative endpoints, positive/negative steps, empty reversed ranges, and
+      runtime endpoints for homogeneous slots. Heterogeneous matrix slices
+      require compile-time endpoints to retain selected slot types. Dynamic
+      homogeneous slices do not yet retain exact result shape/type evidence;
+      named-function vector slicing is not established.
+- [ ] Implement elementwise arithmetic, comparisons, and boolean-mask
+      selection. Scalars recycle across elements; vector recycling follows the
+      archived examples, including repeating a shorter vector when its length
+      does not divide the longer vector.
+- [ ] Port GLM core vector/matrix operations, including component-wise and
+      linear-algebra multiplication, relational/geometric functions, transpose,
+      determinant, and inverse where supported by GLM.
+- [ ] Lower homogeneous numeric operations to native contiguous storage and
+      add vectorized/matrix-optimized code generation without per-element
+      dynamic type dispatch. Keep ordinary scalar behavior unchanged.
+- [ ] Add authored regressions for shape inference and rejection, all index
+      ranks, slicing boundaries, scalar/vector recycling, masks, and observable
+      numeric results; document the syntax, shape/indexing rules, and GLM API
+      coverage.
+- [ ] Later, make Unicode spellings/glyphs used by matrix syntax configurable
+      through a simple language-level declaration. Keep the default readable
+      syntax usable without configuration and do not make this extension a
+      prerequisite for the core vector/matrix implementation.
 
-[ 1 1 1 1 1 1
-  1 0 0 0 0 1
-  1 0 1 0 1 1
-  0 0 1 0 0 0
-  1 0 1 1 0 1
-  1 1 1 1 1 1 ]
+The motivating representation is the six-by-six grid and its whitespace
+groupings above. Related design evidence: the archived =Main.mon= section
+=;;;; TODO Vector= specifies homogeneous storage, SIMD, scalar recycling,
+boolean masks, indexing, and ranges; =;;;; TODO Matrix= extends those rules to
+arbitrary rank, where each additional index removes one dimension.
 
-You can rewrite as:
+Reader milestone: bracket literals preserve row, repeated-space group, and
+blank-line plane nesting. Independently inferred slots retain Int, Float,
+String, Char, Keyword, Path, Ratio, Nil, Bool, and radix =Hex=, =Bin=, or
+=Oct= types inside a distinct =Matrix= type. Non-matrix radix literals retain
+their existing =Int= inference behavior. The registered =.mon= reader fixture
+and focused contracts cover grouped shape, flat-array compatibility, ragged
+rejection, typed slots, and heterogeneous JIT display. Runtime storage is
+currently nested lists. Direct grouped matrix literals support callable,
+variadic indexing, rank reduction, and compile-time inclusive slicing. Direct
+homogeneous vector literals support callable indexing and slicing. Matrix
+slice results preserve selected nested slot types when endpoints are static.
+Runtime endpoints work when every selectable slot has the same structural
+type; heterogeneous matrix ranges require static endpoints.
+First-class named-function matrix/vector operations, dynamic slicing of
+heterogeneous matrix slots, native vectorization, and the GLM API remain open.
 
-╭─
-  1 1 1 1 1 1
-  1 0 0 0 0 1
-  1 0 1 0 1 1
-  0 0 1 0 0 0
-  1 0 1 1 0 1
-  1 1 1 1 1 1
-             ─╯
-
-You can rewrite as:
-
-╭─
-  ■ ■ ■ ■ ■ ■
-  ■ □ □ □ □ ■
-  ■ □ ■ □ ■ ■
-  □ □ ■ □ □ □
-  ■ □ ■ ■ □ ■
-  ■ ■ ■ ■ ■ ■
-             ─╯
-
-2 is the right path:
-
-╭─
-  ■ ■ ■ ■ ■ ■
-  ■ 2 2 2 □ ■
-  ■ 2 ■ 2 ■ ■
-  2 2 ■ 2 2 2
-  ■ □ ■ ■ □ ■
-  ■ ■ ■ ■ ■ ■
-             ─╯
-
-You can rewrite as:
-
-╭─
-  ■ ■ ■ ■ ■ ■
-  ■ ┌───┐ □ ■
-  ■ │ ■ │ ■ ■
-  ──┘ ■ └────
-  ■ □ ■ ■ □ ■
-  ■ ■ ■ ■ ■ ■
-             ─╯
-
-This achieves no distinction between the problem representation
-and the data rappresentation.
-
-
-Btw, This is a 2x2x2 matrix:
-
-╭─
-  0 1  0 1
-  1 0  1 0
-
-  0 1  1 0
-  1 0  0 1
-          ─╯
-#+end_src
+GLM scope inventory: the local =glm/glm.hpp= core umbrella exposes vector
+types of lengths 2–4, all nine 2×2 through 4×4 matrix shapes, and the GLSL
+core function groups common, exponential, geometric, integer, matrix, packing,
+trigonometric, and vector-relational. =EXT=, =GTC=, and =GTX= extensions are
+separate APIs and are not covered by the core-umbrella inventory yet. Monad's
+current grouped literal/Matrix type is not GLM's homogeneous floating-point
+vector/matrix representation; storage, operations, and the API mapping remain
+design work.
 
 ** Tooling and developer experience
 
-*** TODO Generate =.mh= Monad header files [0/1] :tooling:compiler:
+*** DONE Generate =.mh= Monad header files [3/3] :tooling:compiler:
 
-- [ ] Add a CLI path that generates =.mh= files containing the exported arrow
-      signatures for a module.
+- [X] Generate deterministic sibling interfaces for one module or a recursively
+      scanned directory, with exported nominal type names and value signatures.
+- [X] Prefer checked source annotations and principal HM schemes so effect
+      arrows and polymorphic signatures survive instead of degrading to ABI
+      parameter/return approximations.
+- [X] Add focused contracts for selected exports, ADT constructors, effectful
+      signatures, generic signatures, generated formatting, and CLI help.
+
+The generated interface remains a human-readable view, not compiler input.
+Verification: =python3 -B -m unittest src.testing.contracts.test_header_command
+src.testing.contracts.test_cli_duality src.testing.contracts.test_semantic_module_cache=.
 
 *** TODO monad-mode [0/2]
 - [ ] in monad-mode add a function to type check the function and

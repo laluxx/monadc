@@ -1,3 +1,5 @@
+/// opt_overflow_check_elim.c — IR optimization pass: overflow check elim
+//// Implementation
 /*
  * Overflow check elimination: removes proven-safe overflow guards.
  *
@@ -10,14 +12,13 @@
  *   (ICSE 2012). Survey of compiler handling of signed overflow
  *   (UB) vs unsigned (wrap). §4: elimination strategies.
  *
- *  Nytrix VRP (vrp.c): provides range facts consumed by this pass.
+ *  the range-analysis pass (vrp.c): provides range facts consumed by this pass.
  *
- * ── Nytrix implementation ──
+ * ── implementation ──
  *  Eliminates overflow checks when VRP/SCCP prove the operation
  *  result stays within representable range. Tags proven operations
  *  with IR_INST_F_NO_OVERFLOW for codegen to skip checking.
  *
- * Ported from Nytrix ir/opt/overflow_check_elim.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"

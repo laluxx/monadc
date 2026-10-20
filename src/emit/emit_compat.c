@@ -1,7 +1,8 @@
+/// emit_compat.c — portable compatibility and diagnostics support
+//// Implementation
 /*
  * emit_compat.c — sink behind the emit_compat.h logging shims.
  *
- * Ported from Nytrix base/common.h logging behaviour (MIT): default sink is
  * stderr with per-level prefixes, level filtering reads MONAD_EMIT_LOG, and
  * callers may substitute their own sink so the emit layer never depends on
  * the compiler driver's logger.
@@ -33,13 +34,13 @@ static emit_log_level_t emit_log_threshold(void) {
   const char *flag = getenv("MONAD_EMIT_LOG");
   if (!flag || !*flag || strcmp(flag, "0") == 0)
     return EMIT_LOG_ERR + 1; /* everything filtered out */
-  if (strcasecmp(flag, "debug") == 0)
+  if (emit_ascii_ieq(flag, "debug"))
     return EMIT_LOG_DEBUG;
-  if (strcasecmp(flag, "info") == 0)
+  if (emit_ascii_ieq(flag, "info"))
     return EMIT_LOG_INFO;
-  if (strcasecmp(flag, "warn") == 0)
+  if (emit_ascii_ieq(flag, "warn"))
     return EMIT_LOG_WARN;
-  if (strcasecmp(flag, "err") == 0 || strcasecmp(flag, "error") == 0)
+  if (emit_ascii_ieq(flag, "err") || emit_ascii_ieq(flag, "error"))
     return EMIT_LOG_ERR;
   return EMIT_LOG_DEBUG;
 }

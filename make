@@ -394,14 +394,14 @@ def parse_timestamp_mode(raw: str | None) -> str:
 
 
 def color_enabled(mode: str) -> bool:
-    if "NO_COLOR" in os.environ or os.environ.get("CLICOLOR", "").strip() == "0":
-        return False
     if mode == "never":
+        return False
+    if mode == "always":
+        return True
+    if "NO_COLOR" in os.environ or os.environ.get("CLICOLOR", "").strip() == "0":
         return False
     force = os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE")
     if force is not None and force.strip().lower() not in {"", "0", "false", "no", "off"}:
-        return True
-    if mode == "always":
         return True
     return (sys.stdout.isatty() or sys.stderr.isatty()) and os.environ.get("TERM", "") != "dumb"
 
@@ -944,6 +944,7 @@ def _source_sets() -> dict[str, list[Path]]:
         compiler = [path for path in compiler if path.name != "debugger.c"]
     for directory in ("qtt", "concurrency", "effects", "tooling", "emit"):
         compiler.extend(sorted((src / directory).glob("*.c")))
+    compiler.append(src / "embed" / "frontend_transaction.c")
 
     embed = [
         src / "embed" / name
@@ -6110,7 +6111,7 @@ HELP_TOKENS = {"-h", "--help", "help"}
 GLOBAL_OPTIONS: tuple[tuple[str, str], ...] = (
     ("-j, --jobs N", "Parallel jobs. The default is capped from both CPU count and available system memory."),
     ("-v, --verbose", "Show executed subprocesses and fine-grained timing information."),
-    ("--color MODE", "Color policy: always (default), auto, or never."),
+    ("--color MODE", "Color policy: always (default), auto, or never; explicit modes override NO_COLOR."),
     ("--no-color", "Disable ANSI color while preserving the same textual hierarchy."),
     ("--glyphs MODE", "UI glyph policy: unicode (default, including redirected output) or ascii."),
     ("--timestamps MODE", "Event timestamps: wall (default), elapsed, or off."),

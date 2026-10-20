@@ -1,7 +1,8 @@
+/// opt_licm.c — IR optimization pass: licm
+//// Implementation
 /*
  * Loop-invariant code motion over CFG-proven natural loops.
  *
- * Ported from Nytrix ir/opt/licm.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -461,7 +462,7 @@ static bool licm_hoist_one(ir_func_t *f, bool *changed) {
                                           positive_trip);
             bool stable_managed_read =
                 in->op == IR_CALL && in->symbol &&
-                strcmp(in->symbol, "rt_tbuf_len_raw") == 0 && in->a >= 0 &&
+                monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_LEN_RAW) && in->a >= 0 &&
                 licm_tbuf_len_header_stable(f, &cfg, in_loop, facts, defs,
                                             in->a);
             if (selected_inst[i] ||
@@ -572,7 +573,7 @@ static bool licm_hoist_one(ir_func_t *f, bool *changed) {
         return false;
       }
       size_t need = f->len + move_count;
-      if (!nir_ensure_inst_space(f, move_count)) {
+      if (!ir_ensure_inst_space(f, move_count)) {
         free(moves);
         free(stored_local);
         free(addr_taken_local);

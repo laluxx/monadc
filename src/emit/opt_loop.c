@@ -1,8 +1,9 @@
+/// opt_loop.c — IR optimization pass: loop
+//// Implementation
 /*
  * Compact scalar loop transforms; large pipeline and vector passes live in
  * loop_pipeline.c and loop_vectorize.c. Shared analysis is declared by loop.h.
  *
- * Ported from Nytrix ir/opt/loop.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -16,7 +17,7 @@
 #include <string.h>
 
 /*
- * Narrow counted-loop idioms that are exact under NyIR wrapping i64 semantics.
+ * Narrow counted-loop idioms that are exact under IR wrapping i64 semantics.
  */
 
 static int idiom_root_copy(const ir_func_t *f, const int *defs, int value) {
@@ -44,11 +45,11 @@ typedef struct {
   size_t pos;
   int src;
   int shift;
-} nir_loop_idiom_mul_t;
+} ir_loop_idiom_mul_t;
 
 /*
  * Canonicalize `iv * C` (C a power of 2 >= 2) to `iv << log2(C)` inside
- * a counted positive-step natural loop.  Exact under Nytrix's wrapping i64
+ * a counted positive-step natural loop.  Exact under wrapping i64 semantics
  * multiply for any shift in [1, 63): (iv * 2^s) mod 2^64 == (iv << s).
  *
  *   iv * 2  -> iv << 1
@@ -82,7 +83,7 @@ bool ir_loop_idiom(ir_func_t *f) {
     ir_scev_free(&info);
     return false;
   }
-  nir_loop_idiom_mul_t *cands = NULL;
+  ir_loop_idiom_mul_t *cands = NULL;
   size_t cand_count = 0, cand_cap = 0;
   for (size_t li = 0; li < info.count; ++li) {
     const ir_scev_loop_t *loop = &info.loops[li];
@@ -124,7 +125,7 @@ bool ir_loop_idiom(ir_func_t *f) {
           continue;
         if (cand_count == cand_cap) {
           size_t new_cap = cand_cap ? cand_cap * 2 : 16;
-          nir_loop_idiom_mul_t *grown = realloc(cands, new_cap * sizeof(*grown));
+          ir_loop_idiom_mul_t *grown = realloc(cands, new_cap * sizeof(*grown));
           if (!grown) {
             free(cands);
             free(in_loop);
@@ -136,14 +137,14 @@ bool ir_loop_idiom(ir_func_t *f) {
           cands = grown;
           cand_cap = new_cap;
         }
-        cands[cand_count++] = (nir_loop_idiom_mul_t){.pos = i,
+        cands[cand_count++] = (ir_loop_idiom_mul_t){.pos = i,
                                                      .src = iv_operand,
                                                      .shift = shift};
       }
     }
   }
   for (size_t ci = cand_count; ci > 0; --ci) {
-    const nir_loop_idiom_mul_t *c = &cands[ci - 1];
+    const ir_loop_idiom_mul_t *c = &cands[ci - 1];
     size_t i = c->pos;
     /*
      * Another candidate may already have rewritten this position (nested
@@ -152,7 +153,7 @@ bool ir_loop_idiom(ir_func_t *f) {
     if (i >= f->len || f->data[i].op != IR_MUL_I64)
       continue;
     int shift_dst = f->next_value++;
-    if (!nir_ensure_inst_space(f, 1)) {
+    if (!ir_ensure_inst_space(f, 1)) {
       free(cands);
       free(in_loop);
       free(defs);
@@ -318,7 +319,7 @@ static bool bodies_stateless(const ir_func_t *f, const ir_cfg_t *cfg,
  * Interchanging an empty rectangular nest is observable in the IR/CFG and in
  * trip ordering, but cannot change program data.  Requiring unused IVs, equal
  * starts/steps/predicates, and constant bounds is the smallest interchange the
- * current scalar NyIR can prove without an affine memory descriptor.
+ * current scalar IR can prove without an affine memory descriptor.
  */
 bool ir_loop_interchange(ir_func_t *f) {
   if (!f)
@@ -722,7 +723,7 @@ static bool jam_try_one(ir_func_t *work, const ir_scev_loop_t *loop) {
     in.d = jam_map_value(map, map_len, in.d);
     in.e = jam_map_value(map, map_len, in.e);
     in.f = jam_map_value(map, map_len, in.f);
-    if (!nir_ensure_inst_space(work, 1))
+    if (!ir_ensure_inst_space(work, 1))
       goto out;
     memmove(&work->data[insert_at + 1], &work->data[insert_at],
             (work->len - insert_at) * sizeof(*work->data));
@@ -1080,7 +1081,7 @@ static bool peel_try_one(ir_func_t *work, const ir_scev_loop_t *loop) {
    */
   size_t insert = cfg.block_start[h];
   size_t add = clone_len + 2;
-  if (!nir_ensure_inst_space(work, add))
+  if (!ir_ensure_inst_space(work, add))
     goto out;
   memmove(&work->data[insert + add], &work->data[insert],
           (work->len - insert) * sizeof(*work->data));
@@ -1156,7 +1157,7 @@ bool ir_loop_peel(ir_func_t *f) {
  * The transform is deliberately general (it is not a vector-tail guard), but
  * only fires when both arms contain no executable instruction other than their
  * branch to the same merge, both selected values dominate the condition, and
- * the condition is verifier-proven boolean.  Nothing is speculated and NyIR's
+ * the condition is verifier-proven boolean.  Nothing is speculated and IR's
  * wrapping integer semantics make the select identity exact.
  */
 
@@ -1244,7 +1245,7 @@ static bool value_dominates_block(const ir_cfg_t *cfg, const int *defs,
 
 static bool replace_with_five(ir_func_t *f, size_t at,
                               const ir_inst_t replacement[5]) {
-  if (!nir_ensure_inst_space(f, 4))
+  if (!ir_ensure_inst_space(f, 4))
     return false;
   memmove(&f->data[at + 5], &f->data[at + 1],
           (f->len - at - 1) * sizeof(*f->data));
@@ -1361,7 +1362,7 @@ bool ir_loop_predication(ir_func_t *f) {
 }
 
 /*
- * Loop rotation proof pass. Canonical NyIR while loops already have a rotated
+ * Loop rotation proof pass. Canonical IR while loops already have a rotated
  * latch; this pass removes a redundant unconditional branch immediately before
  * a header label only when fallthrough reaches the same header.
  */

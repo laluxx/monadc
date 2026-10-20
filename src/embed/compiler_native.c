@@ -38,8 +38,11 @@ static bool build_native(
         failure->code = "MONAD-C0004";
         break;
     }
-    snprintf(failure->message, sizeof(failure->message), "%s",
-             native.message[0] ? native.message : "native compilation failed");
+    snprintf(failure->message, sizeof(failure->message), "%s%s%s%s",
+             native.message[0] ? native.message : "native compilation failed",
+             native.definition ? " (definition: " : "",
+             native.definition ? native.definition : "",
+             native.definition ? ")" : "");
     return false;
 }
 

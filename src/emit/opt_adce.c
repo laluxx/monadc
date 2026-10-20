@@ -1,3 +1,5 @@
+/// opt_adce.c — IR optimization pass: adce
+//// Implementation
 /*
  * ADCE: Aggressive Dead Code Elimination using control dependence.
  * Removes instructions whose results are not live, including those
@@ -12,7 +14,6 @@
  *   + unreachable elimination. ADCE extends with post-dominator
  *   control-dependence pruning for side-effect-free ops.
  *
- * Ported from Nytrix ir/opt/adce.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

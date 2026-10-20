@@ -1,0 +1,849 @@
+#+TITLE: Monad — Programmable Method Chains
+#+SUBTITLE: A typed, inspectable alternative to importing CLOS
+#+AUTHOR: Design proposal
+#+DATE: 2026-10-16
+#+LANGUAGE: en
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Status
+
+- State: PROPOSAL / DESIGN RFC; not an implementation claim.
+- Primary motivation: =before=, =after=, =around=, and a first-class ordered list of methods that can be inspected and invoked by index.
+- Target: Monad's semantics, libraries and compiler; potential consumers include the Obsidian Vulkan engine and the M editor.
+- Scope: programmable function composition, not a new class hierarchy.
+- Syntax in this document is *illustrative pseudo-Monad*. It must be reconciled with the actual grammar, effect model, QTT rules, and compiler representation before implementation.
+
+* Executive decision
+
+Build a small, typed, inspectable *method-chain facility* around ordinary functions. Make a function explicitly extensible; allow separately declared =before=, =after=, and =around= contributions; make the resulting method collection a first-class, ordered snapshot; let callers invoke individual methods by index or stable identity when permitted.
+
+Do *not* implement the Common Lisp Object System (CLOS), inheritance, runtime class mutation, or a full Metaobject Protocol (MOP) merely to obtain this facility. Do *not* require multiple dispatch in the first version.
+
+The facility should be useful even if Monad never adopts object-oriented programming. Think of it as *programmable function composition plus typed reflection*.
+
+The simplest useful program should remain an ordinary function. Extensibility is opt-in; a chain of zero hooks should collapse to the original call without an additional dynamic dispatch penalty.
+
+* The idea in one screen
+
+#+begin_src monad
+-- PROPOSED SYNTAX ONLY: not asserted to compile today.
+
+extensible define render :: Scene -> Render ()
+  scene -> draw-scene scene
+
+before render as update-transforms priority 100
+  scene -> update-transformations scene
+
+before render as upload-resources priority 50
+  scene -> upload-pending-resources scene
+
+around render as gpu-label priority 100
+  scene, next ->
+    with-gpu-debug-label "scene.render" (next scene)
+
+after render as gather-statistics priority 10
+  scene, result -> collect-frame-statistics scene
+
+-- Normal execution runs the composed chain:
+render scene
+
+-- Explicit inspection is also possible:
+let m = methods render
+m.before[0]                      -- typed method descriptor
+invoke m.before[0] scene         -- direct invocation, not the whole chain
+invoke m.primary[0] scene        -- underlying render body only
+m.around[0]                      -- descriptor; requires a `next` to execute
+#+end_src
+
+The examples above express four independent ideas:
+
+1. *Contribution*: extensions can be written outside the original function body.
+2. *Composition*: ordinary calls execute a well-defined method chain.
+3. *Introspection*: the chain's applicable parts and execution plan can be inspected.
+4. *Direct invocation*: each permitted method can be addressed and executed separately.
+
+The fourth point is a deliberate design feature, not an implementation detail.
+
+* Non-goals
+
+- Recreating CLOS syntax or classes.
+- Multiple inheritance or class precedence lists.
+- Implicit dynamic multiple dispatch.
+- Treating every function as an overridable virtual method.
+- Runtime patching of arbitrary code without permission.
+- Making every function call pay for reflection, registration, or a dispatch table.
+- Promising that method index =2= retains the same meaning across hot reloads.
+- Erasing static function signatures into unchecked =Any= arguments and results.
+- Letting a plugin violate QTT ownership or call Vulkan on an unauthorized thread.
+
+* Why this feature may be worth implementing
+
+Ordinary functional composition is already powerful. However, several distinct use cases otherwise force each subsystem to invent its own extension system:
+
+- Render-pipeline hooks.
+- Compiler and optimizer pass instrumentation.
+- Editor command hooks.
+- Debugging and profiling wrappers.
+- Logging and tracing.
+- Plugin-provided commands and behaviors.
+- Hot-reload inspection and replacement.
+- Test-time overrides and fault injection.
+
+The differentiator is not that a wrapper can run before a function. Anyone can write =f -> log; f=. The differentiator is *standardized, typed, open contribution and inspectability*, with predictable semantics and efficient lowering.
+
+If an existing combination of higher-order functions, macros, modules and effect handlers already provides all these properties with comparable ergonomics and performance, this feature should remain a library. The RFC does not assume it must be a language primitive.
+
+* Semantic model
+
+** An extensible function
+
+An extensible function is an ordinary function with a statically known signature and an associated set of method contributions.
+
+Let its signature be:
+
+#+begin_src text
+F : A -> R ! E
+#+end_src
+
+where =A= represents the complete argument tuple, =R= the return type, and =E= the declared effect row or compatible effect context. The notation is abstract, *not* a commitment to Monad's exact effect syntax.
+
+The function body is its *base primary method*. Version 1 requires exactly one base primary. A missing primary is a definition error; alternative primaries and dispatch policies are separate future work.
+
+Methods do not belong to objects and do not imply classes. They belong to a named extension point, typically a function.
+
+** Four method kinds
+
+#+begin_src text
+Primary<A, R, E> : A -> R ! E
+Before <A, E>    : A -> Unit ! E
+After  <A, R, E> : (A, Borrow<R>) -> Unit ! E
+Around <A, R, E> : (A, Next<A, R, E>) -> R ! E
+#+end_src
+
+These are conceptual types. Exact result borrowing, effect polymorphism, and resource signatures must be selected against the real Monad core.
+
+- =primary= implements the normal operation and supplies the result.
+- =before= performs work before the primary chain starts.
+- =after= observes a *successful* result after the primary chain completes.
+- =around= controls whether, when, and how the remaining chain runs through an explicit =next= continuation.
+
+The =Borrow<R>= sketch is intentional: an observer should not steal or invalidate an owned result that the function must return. If a result cannot be safely borrowed, constrain or specialize the available =after= hooks rather than silently copying it.
+
+** Effective invocation order
+
+Given selected method sequences:
+
+- =around=: A0, A1, ... (outermost to innermost).
+- =before=: B0, B1, ... (forward order).
+- =primary=: P0 (required base implementation in the MVP).
+- =after=: T0, T1, ... (stored in declared order, run in reverse order).
+
+The effective method is conceptually:
+
+#+begin_src text
+A0(
+  A1(
+    ... (
+      B0; B1; ...;
+      result = P0(...);
+      ...; T1; T0;
+      return result
+    )
+  )
+)
+#+end_src
+
+An =around= method may decide *not* to call =next=, subject to the chosen continuation contract. If it skips =next=, the inner =before=, =primary=, and =after= methods do not run. When an =around= calls =next=, the invocation resumes where it left off.
+
+The model resembles CLOS standard method combination but is *not* a claim of identical CLOS semantics. In particular, there is no method specificity lattice in version 1, and the explicit priorities below are Monad's own proposed policy.
+
+** Result and failure behavior
+
+- A =before= failure aborts the core invocation unless an enclosing =around= handles it.
+- The =primary= computes the result.
+- =after= runs only when the inner invocation returns successfully.
+- If an =after= fails, remaining =after= methods stop unless the composition explicitly handles that failure.
+- An =around= may transform or handle an error if the effect/type system permits it.
+- =after= is *not* a guaranteed cleanup construct.
+
+Always-run cleanup belongs to a separate =finally= / =defer= / scoped-resource mechanism. Do not misleadingly make =after= sometimes mean success-only and sometimes mean guaranteed execution.
+
+Cancellation and asynchronous effects need the same explicit rule: =after= does not automatically run on cancellation; cleanup must be provided by cancellation-safe scope finalization.
+
+** Reentrancy
+
+An extension calling =render scene= normally starts a *new complete invocation*. That can recurse. Calling =next scene= continues the current invocation and does not redispatch from the beginning.
+
+A compiler diagnostic should identify suspicious self-calls inside =around= and recommend =next= when appropriate. Legitimate recursion remains legal; there should be no mysterious thread-local bypass.
+
+* Declaration design
+
+** Minimal surface
+
+A possible compact syntax is:
+
+#+begin_src monad
+extensible define save :: Document -> IO SaveResult
+  doc -> save-to-disk doc
+
+before save as validate
+  doc -> validate-document doc
+
+after save as update-status
+  doc, result -> update-save-indicator doc result
+
+around save as timed
+  doc, next -> time "save" (next doc)
+#+end_src
+
+Names are mandatory for exported methods so that plugins, diagnostics, and tools can identify them without depending on source order.
+
+** Explicit opt-in
+
+Only declared extension points permit external registrations. Examples of possible mechanisms:
+
+#+begin_src text
+extensible define f ...
+-- or a module-level declaration:
+export extension-point f
+#+end_src
+
+Do not make normal functions externally extensible by default. This protects optimization assumptions and API ownership.
+
+** Contribution locality and visibility
+
+A method declaration records:
+
+- Owning extension point.
+- Stable declared name, qualified by package/module identity.
+- Method kind.
+- Priority and optional ordering constraints.
+- Source module and source position (debug metadata only).
+- Signature/effect requirements.
+- Visibility and export policy.
+- Registration phase: static or explicitly dynamic.
+
+Module owners may constrain who can extend a function. A library may export a function without exporting the right to register arbitrary methods on it.
+
+* First-class method lists
+
+** The user-facing contract
+
+The user specifically wants *a list of methods, indexed by position*. Keep that first-class and ergonomic.
+
+#+begin_src monad
+let snapshot = methods render
+
+snapshot.around         -- Array<MethodRef<Render, Around>>
+snapshot.before         -- Array<MethodRef<Render, Before>>
+snapshot.primary        -- Array<MethodRef<Render, Primary>>
+snapshot.after          -- Array<MethodRef<Render, After>>
+
+snapshot.before[0]      -- Option/checked reference, or provably valid statically
+snapshot.before.len
+snapshot.revision
+#+end_src
+
+A convenience =snapshot.all= may expose a tagged heterogeneous descriptor collection for inspection. It is *not* an unchecked homogeneous array of callable values, because each kind has a different invocation contract.
+
+The two essential operations are *describe* and *invoke*. The representation may be immutable and opaque.
+
+** Indexes vs identities
+
+An index answers: "Which method occupies slot 3 *in this snapshot*?"
+
+An identity answers: "Which method was declared as =obsidian.render.update-transforms=?"
+
+They are different concepts.
+
+#+begin_src monad
+let s = methods render
+
+-- Positional access (interactive exploration, deliberate ordering):
+let selected = s.before.at 0
+
+-- Stable lookup (saved configuration, tooling, plugin references):
+let selected = s.before.find-id #"obsidian.render.update-transforms"
+#+end_src
+
+Rules:
+
+1. A snapshot has stable ordering during its own lifetime.
+2. Indices are *not* stable across registration changes, build changes, or reloads.
+3. Stable IDs identify declarations, not positions; replacement may change a method's revision.
+4. Index access is bounds-checked unless static proof discharges the check.
+5. Direct invocation of a stale or unloaded dynamic method is either prevented by a valid lease or returns a typed failure. Never jump through a freed function pointer.
+
+** Direct invocation must be typed
+
+#+begin_src monad
+let s = methods render
+
+-- The primary is a normal invocation:
+invoke s.primary[0] scene
+
+-- A before hook accepts arguments but has no primary result:
+invoke s.before[0] scene
+
+-- An after hook requires a valid, borrowed result:
+invoke-after s.after[0] scene result
+
+-- Around cannot be called meaningfully without a continuation:
+invoke-around s.around[0] scene next
+#+end_src
+
+=next= must be a valid continuation associated with a compatible plan and effect/ownership context. The API must not synthesize a fake continuation without the caller's explicit choice. A higher-level =wrap= API can compose one:
+
+#+begin_src monad
+let custom = wrap s.around[0] (method-function s.primary[0])
+custom scene
+#+end_src
+
+The type checker must ensure that =custom= is a well-formed function with the correct signature and effects.
+
+** A possible typed public API
+
+#+begin_src text
+-- Conceptual API, not finalized compiler signatures.
+methods       : ExtensibleFn<A,R,E> -> MethodSnapshot<A,R,E>
+method-id     : MethodRef<A,R,E,K> -> MethodId
+method-info   : MethodRef<A,R,E,K> -> MethodInfo
+find-method   : MethodSnapshot<A,R,E> x MethodId -> Option<MethodInfo>
+select-before : MethodSnapshot<A,R,E> x Index -> Option<BeforeRef<A,E>>
+select-after  : MethodSnapshot<A,R,E> x Index -> Option<AfterRef<A,R,E>>
+select-around : MethodSnapshot<A,R,E> x Index -> Option<AroundRef<A,R,E>>
+select-primary: MethodSnapshot<A,R,E> x Index -> Option<PrimaryRef<A,R,E>>
+compose       : MethodSnapshot<A,R,E> -> Callable<A,R,E>
+#+end_src
+
+Names and generics here are schematic. It is a design requirement that a typed method reference preserves the calling convention and signature *without an unsafe erased-argument cast*.
+
+** Discovery vs applicability
+
+There should be two clearly distinct queries if conditional methods are added later:
+
+- =registered-methods f=: every registered contribution, whether applicable or not.
+- =methods f [context]=: the ordered applicable snapshot for the given context.
+
+The MVP, with no dynamic specializers, can make these equivalent except for capability gating and enabled/disabled policy. Do not silently change the meaning once dynamic applicability is introduced.
+
+* Deterministic ordering
+
+Order must be reproducible, not an accident of link order, address layout, or thread scheduling.
+
+** Proposed default ordering
+
+- Higher numeric priority is outermost/earliest for =around= and earliest for =before=.
+- =after= uses the *reverse* of its ordered list, giving symmetrical unwinding.
+- A specific function's primary base has no ordering ambiguity in version 1.
+- At equal priority, use explicit =before:/=after: dependency constraints if provided.
+- For otherwise independent equal-priority methods, break ties by canonical stable MethodId, with a diagnostic when potentially unintended order matters.
+- Cyclic ordering constraints are build/registration errors, not arbitrary fallback orders.
+
+An alternative policy could require every tie to be resolved explicitly. That is safer but imposes considerable ceremony on plugin ecosystems. Treat this as a design choice to validate empirically.
+
+** Example
+
+#+begin_src monad
+before render as transform priority 100
+  scene -> update-transformations scene
+
+before render as upload priority 50
+  scene -> upload-resources scene
+
+before render as trace priority 10
+  scene -> trace-frame scene
+#+end_src
+
+The ordered =before= list is =[transform, upload, trace]=. Therefore:
+
+#+begin_src monad
+(methods render).before[0]   -- transform
+(methods render).before[1]   -- upload
+(methods render).before[2]   -- trace
+#+end_src
+
+** Editor-visible execution plan
+
+Expose the *computed* order separately from the raw groups:
+
+#+begin_src text
+render (revision 42)
+  around   [0] gpu-label
+    before [0] transform
+    before [1] upload
+    primary[0] draw-scene
+    after  [1] statistics      ; effective runtime traversal
+    after  [0] telemetry
+#+end_src
+
+The method lists have their own stable per-snapshot order. The execution plan also shows nesting, so an =around= hook is not misleadingly represented as merely one flat step.
+
+* Around methods and continuations
+
+** Why =around= is special
+
+A =before= or =after= method is essentially a typed hook. =around= is a *higher-order wrapper*: it receives the rest of the invocation as a value.
+
+#+begin_src monad
+around render as profile
+  scene, next ->
+    let start = clock-now ()
+    let result = next scene
+    record-duration "render" (clock-now () - start)
+    result
+#+end_src
+
+The profiler above measures only successful completion unless cleanup/finalization handles failure as well. This distinction is intentional.
+
+** QTT / linearity requirements
+
+=next= is not necessarily an unrestricted function. It may close over owned resources, a command buffer, a transaction, or an effect handler continuation.
+
+A sound initial rule:
+
+- Treat =Next= as *affine / at-most-once* by default, if Monad's actual QTT permits that representation.
+- An =around= method may call it zero or one time.
+- Repeating =next= requires a separately proven =ReusableNext= capability, safe under the relevant effects, ownership, and lifetime constraints.
+- It may not leak a short-lived =next= outside the invocation's lifetime.
+- A stricter =must-call-next= contract can demand *exactly once* in extension points where the core action cannot be skipped.
+
+If the type system does not have the exact combination of affine and linear primitives needed, design the smallest sound encoding rather than assuming unchecked duplication is acceptable.
+
+** Contract-aware extension points
+
+An extension point could declare one of these invocation contracts:
+
+#+begin_src text
+skippable       -- around may replace/bypass the core operation
+must-call-next  -- around must invoke the continuation exactly once
+reusable        -- invocation may repeat only with explicit proof/capability
+#+end_src
+
+A Vulkan frame submission, database commit, or ownership transfer may require =must-call-next= or may simply not allow =around= at that seam. The feature should not make important invariants optional accidentally.
+
+** Effect preservation
+
+The composed function's effect row is the union or constrained combination of the effects of its applicable methods. A hook must not introduce an undeclared effect into a caller that was statically promised to be pure.
+
+Two plausible policies:
+
+1. *Closed-effect*: contributions may use only effects allowed by the extension-point signature. Easiest to reason about for a stable public API.
+2. *Open-effect*: effects are polymorphic and contribute to the inferred row of the composed invocation. More expressive, but complicates separate compilation and dynamic registration.
+
+Recommend *closed-effect* for the first implementation, with explicit capability constraints and a well-specified upgrade path.
+
+* Static composition first, dynamic mutation later
+
+** Static method registration (MVP)
+
+- Contributions exist in the module graph at compile/link time.
+- Compiler forms a deterministic method table per extension point.
+- =methods f= can be materialized from compile-time metadata.
+- Calls inline and specialize where profitable.
+- No mutable registry is required.
+- Dead extensions and unused reflective metadata can be removed when reflection is not observable.
+
+A prelinked plugin could still contribute at build/link time. This is not the same as unrestricted live runtime registration.
+
+** Dynamic registration (later)
+
+Live editor plugins may eventually want to register, disable, replace, and reorder contributions. Do not pretend that this is free: it introduces state, synchronization, trust, code lifetime, and invalidation.
+
+Suggested architecture:
+
+- A per-extension-point *immutable versioned dispatch snapshot*.
+- Updates validate a new plan, then publish it atomically.
+- In-flight calls finish using their leased old snapshot.
+- New calls use the new snapshot.
+- Old code is reclaimed only after all active references/releases are safe.
+- A MethodRef never points to unloaded code without an associated generation check or lifetime lease.
+
+This is a design direction, not a commitment to a specific reclamation algorithm such as epochs, RCU or reference counting. Choose based on runtime and platform constraints.
+
+** Hot reload and editor introspection
+
+An editor can display:
+
+- Method ID and name.
+- Method kind.
+- Index in the current snapshot.
+- Priority and ordering dependencies.
+- Source location and owning module.
+- Effect and capability requirements.
+- Enabled/disabled state.
+- Code generation/revision.
+- Last invocation count and timing, *if* instrumentation is enabled.
+
+Editor operations could include selecting a method, navigating to its definition, viewing a call plan, requesting a replacement, and selectively enabling a hook. Disabling a critical hook must still pass the extension point's invariants and policy checks.
+
+** Security and trust
+
+Untrusted plugins must not obtain registration or direct-invocation rights merely by knowing a function name. Require an export/capability/authority model for these actions.
+
+Reflection may reveal method metadata that is safe to inspect, while invocation or mutation may require stronger capability tokens. A real-time render thread must not be forced into arbitrary plugin heap allocation or blocking work by the registry implementation.
+
+* Compiler and runtime lowering
+
+** Representation
+
+A reasonable intermediate representation could distinguish:
+
+#+begin_src text
+ExtensionPoint {
+  symbol_id, signature, effect_policy, invocation_contract,
+  visibility, static_method_set, dynamic_registry_optional
+}
+
+MethodEntry {
+  stable_id, owner, kind, priority, ordering_constraints,
+  typed_entry, required_capabilities, generation
+}
+
+MethodSnapshot {
+  revision, around[], before[], primary[], after[],
+  computed_plan, lifetime_token_optional
+}
+#+end_src
+
+This is logical schema, not a mandate to store exactly those fields or to allocate heap objects for static invocations.
+
+** Fast path
+
+- No extensions: direct function call; no method registry lookup.
+- Statically known method set: inline/compose as normal IR, with effect-aware optimization.
+- Static index: constant-fold the method lookup, preserve bounds proofs.
+- Dynamic but stable revision: dispatch through versioned compact tables with an optional inline cache.
+- Reflection disabled/unobservable: erase unused metadata.
+
+No performance claim should be made without measurements against direct calls and ordinary hand-written wrappers.
+
+** Why indexed invocation must not undermine optimization
+
+Index access is potentially dynamic and observable. A compiler can still optimize:
+
+#+begin_src monad
+let m = methods render
+invoke m.before[0] scene
+#+end_src
+
+when the method set is statically sealed and the index known. Where plugins change the table dynamically, the runtime must validate the snapshot and use an appropriate indirect call.
+
+A compiler must not assume the mapping of index to method is immutable across a reload unless a snapshot's lifetime/identity proves it.
+
+** Separate compilation
+
+- Registration symbols must have canonical names and a deterministic merge protocol.
+- Duplicate IDs are errors unless explicit replacement is authorized.
+- Ordering cycles and incompatible method signatures are rejected before publication.
+- A plugin binary must advertise compatible ABI/signature/effect metadata.
+- Link-time composition must be reproducible across platforms.
+
+If fully open linking would violate whole-program assumptions (especially with QTT and effects), the extension point can be sealed at a compilation boundary and dynamically opened only through a separately validated ABI.
+
+* Use cases
+
+** Obsidian: Vulkan scene rendering
+
+#+begin_src monad
+extensible define render-scene :: Scene -> Render ()
+  scene -> execute-scene-draws scene
+
+before render-scene as update-world-transforms priority 100
+  scene -> update-world-transforms scene
+
+before render-scene as schedule-uploads priority 60
+  scene -> schedule-ready-gpu-uploads scene
+
+around render-scene as gpu-debug-region priority 100
+  scene, next -> gpu-debug-region "scene" (next scene)
+
+after render-scene as read-frame-metrics priority 20
+  scene, result -> record-frame-metrics scene
+#+end_src
+
+Thread-affinity and GPU synchronization remain rules of the rendering API. Hooks cannot smuggle Vulkan commands onto unapproved threads or wait on GPU operations in a supposedly nonblocking path.
+
+** M editor: interactive method browser
+
+For any extensible editor command =save-buffer=, the editor could display:
+
+#+begin_src text
+SAVE-BUFFER — METHOD CHAIN (revision 18)
+
+AROUND
+  [0] editor.trace.command       priority 100
+BEFORE
+  [0] editor.validate.document   priority 80
+  [1] plugin.format.before-save  priority 50
+PRIMARY
+  [0] editor.save-buffer        base
+AFTER
+  [0] editor.refresh.status     priority 20
+  [1] plugin.notify.saved        priority 10
+
+Actions: inspect | jump to source | invoke | compare revisions
+#+end_src
+
+A user invoking a method by index is intentionally calling that method, not automatically executing the whole chain. The UI should distinguish =invoke selected= from =invoke complete function= to prevent surprises.
+
+** Compiler: instrumentation without a rewrite
+
+#+begin_src monad
+extensible define optimize :: IR -> Compiler IR
+  ir -> optimize-ir ir
+
+around optimize as count-and-time
+  ir, next -> profile-pass "optimize" (next ir)
+
+before optimize as verify-input
+  ir -> verify-ir-invariants ir
+
+after optimize as verify-output
+  ir, optimized -> verify-ir-invariants optimized
+#+end_src
+
+Compiler passes can be tracked via stable IDs and method snapshots. Whether any hooks run in production compiler builds can be a compile-time policy decision.
+
+** Testing and fault injection
+
+An explicit extension point can accept test-scoped methods in a controlled registry. Instead of global monkey-patching arbitrary function bodies, tests can register a named wrapper and inspect the resulting chain.
+
+Tests must restore or release their snapshot lease; parallel test runs should not mutate a shared global registry without isolation.
+
+* Open questions to resolve before changing the language
+
+1. Does Monad already have enough macro, function-value, and handler machinery to implement the first version fully as a library?
+2. What is the actual callable/effect type representation for =Next=?
+3. Should =after= receive a borrow of the result, the result by value under suitable restrictions, or an explicit outcome object?
+4. Are methods allowed to be generic over type parameters, and when is their set monomorphized?
+5. Is priority sufficient, or are explicit ordering dependencies necessary from day one?
+6. Does a method's stable ID survive a rename? Is an explicit persistent ID attribute needed?
+7. What visibility/capability policy governs introspection, invocation, and mutation?
+8. Are dynamic registrations scoped to a module, application, thread, scene, editor buffer, or invocation context?
+9. Is a direct call to =around[0]= allowed only inside a controlled composition builder, or can callers construct independent valid continuations?
+10. How will changes to plugin ABI and effect signatures invalidate old snapshots?
+11. Can a compiled extension point be sealed for AOT while still exposing a read-only method list?
+12. What is the exact semantics of throwing, aborting, cancellation, and cleanup at each method boundary?
+13. Are method lists eagerly materialized arrays, immutable views, or compiler-generated lazy descriptors?
+14. Can a later dispatch model reuse these primitives without redefining current code's ordering and invocation semantics?
+
+* Recommended incremental development
+
+** Phase 0 — Prove it as a library
+
+Build a small experimental =Generic.mon= / =MethodChain.mon= prototype, or a standalone design model if current Monad features are not ready.
+
+- One normal function as base primary.
+- =before=, =after=, =around= combinators.
+- Typed method descriptors and ordered immutable arrays.
+- Direct index invocation with checked access.
+- Stable IDs and deterministic ordering.
+- Explicit =next= continuation with a sound invocation discipline.
+- Handwritten examples for render, editor and compiler hooks.
+
+*Exit criterion:* useful semantics can be demonstrated without new syntax or unsafe type erasure. If not, record precisely which missing general-purpose primitive blocks the design.
+
+** Phase 1 — Ergonomic syntax, only if justified
+
+If macro expansion becomes repetitive or obscures source diagnostics, propose lightweight syntax sugar that lowers into library constructs.
+
+- =extensible= declaration.
+- Named =before=, =after= and =around= declarations.
+- =methods f= typed snapshot expression.
+- Direct =invoke= and =wrap= operations.
+- Good compiler errors for ordering cycles and signature mismatches.
+
+*Exit criterion:* emitted IR is equivalent to hand-composed functions; no mandatory dynamic overhead in the static case.
+
+** Phase 2 — Reflection and tool integration
+
+- A documented typed method descriptor interface.
+- Stable IDs and source navigation.
+- Editor chain browser.
+- Debuggable effective invocation plan.
+- Index lookup and stable-ID lookup exposed consistently.
+
+*Exit criterion:* the M editor can inspect and invoke permitted methods without bypassing type/effect checks.
+
+** Phase 3 — Optional live registry
+
+Only after static composition is sound:
+
+- Atomic publication of validated dispatch revisions.
+- Dynamic registration capability checks.
+- Safe snapshot leases and unload semantics.
+- Hot-reload replacement and invalidation.
+- Concurrency/reentrancy testing.
+
+*Exit criterion:* live replacement cannot expose partial method sets or stale code pointers, including under stress and sanitizers.
+
+** Phase 4 — Optional specialization, not mandatory CLOS
+
+Investigate *multiple dispatch* separately, if the library ecosystem actually needs it. Do not couple the success of method chains to a class system, specificity lattice, or MOP.
+
+* Verification plan
+
+** Semantic tests
+
+- Baseline function with zero auxiliary methods is observationally equivalent to the original function.
+- =before= methods execute in declared deterministic order.
+- =after= methods execute in reverse order on success only.
+- Nested =around= methods enter and exit in a documented order.
+- Skipping =next= skips the enclosed chain when policy allows it.
+- =must-call-next= rejects skipping and duplication.
+- Result types, borrow lifetimes and effects are preserved.
+- Recursing through the outer function differs from calling =next=.
+- Incompatible signatures, duplicate IDs and cycles are errors.
+
+** Indexed-invocation tests
+
+- =methods f= exposes the expected typed groups and ordering.
+- =before.at 0= invokes only the selected =before= method.
+- =primary.at 0= invokes only the base primary.
+- Direct =after= requires a valid result value/borrow.
+- Direct =around= requires a valid =next=.
+- Negative and out-of-range indexes produce explicit failures, not UB.
+- A method ID remains the same across reorderings when its declaration remains the same.
+- Index positions may change across snapshots without changing their old snapshot's meaning.
+
+** Ownership/effect tests
+
+- An =around= continuation cannot be duplicated when it owns linear state.
+- A continuation cannot escape a shorter lifetime.
+- An =after= observer cannot consume the result out from under the caller.
+- Unauthorized effects and missing capability requirements are rejected.
+- Cleanup behavior during cancellation/failure is explicit and tested.
+
+** Dynamic/hot-reload tests (only if Phase 3 ships)
+
+- In-flight calls complete safely against old snapshots.
+- Publication of new snapshots is atomic.
+- Unload waits for or otherwise safely invalidates active uses.
+- Concurrent query/invoke/register operations do not expose torn state.
+- Malformed or unauthorized registrations are rejected without modifying the live plan.
+- Static and dynamic ABI incompatibilities fail safely.
+
+** Performance evidence
+
+Benchmark at least:
+
+- Plain function vs =extensible= function with no hooks.
+- Static chain of 1, 4 and 16 methods vs equivalent handwritten compositions.
+- Direct method-by-index invocation with statically known and dynamic indexes.
+- Reflection metadata enabled vs fully unused.
+- Dynamic snapshot lookup vs cached stable revision (if supported).
+- Allocation counts, instruction footprint and cold-start behavior.
+
+No regressions should be waved away as "the JIT will fix it"; Monad also targets native AOT work.
+
+* Rejected shortcuts
+
+- *Global monkey patching*: too easy to break invariants and optimization assumptions.
+- *Unchecked =Any -> Any= reflection*: sacrifices type safety precisely where plugins are risky.
+- *Index-only identities*: unsafe for persisted settings and hot reload.
+- *Calling =around= like =before=*: forgets the crucial continuation contract.
+- *Implicit universal wrapping of all functions*: bloats compiler and runtime semantics.
+- *Making =after= promise cleanup*: encourages resource leaks under exceptions and cancellation.
+- *Unbounded repeatable continuations*: unsound with linear resources or one-shot effects.
+- *Runtime registry as version 1*: multiplies risk before the feature's value is established.
+- *CLOS inheritance as a prerequisite*: adds an unrelated paradigm to obtain three combinators.
+
+* Condensed recommendation
+
+Monad should aspire to support many programming styles by offering a compact set of composable, general-purpose mechanisms. This feature earns consideration *only insofar as it improves that foundation*.
+
+The desirable core is:
+
+#+begin_src text
+ordinary function
+  + optional named methods
+  + before / after / around
+  + explicit typed continuation
+  + deterministic ordered snapshot
+  + index and stable-ID lookup
+  + safe direct invocation
+  + compiler-friendly static composition
+  + optional future hot reload
+#+end_src
+
+If all of that can be expressed cleanly as a library, *keep it a library*. If not, add the smallest missing compiler/type-system primitive; do not absorb a whole object model.
+
+The guiding phrase is:
+
+*Methods are inspectable compositional behaviors, not possessions of classes.*
+
+* References and intellectual lineage
+
+- [[https://lisp-lang.org/wiki/article/clos][Common Lisp Object System — Lisp-Lang Wiki]] (initial inspiration; the linked page itself is a brief overview).
+- [[https://www.chiark.greenend.org.uk/doc/gcl-doc/gcl/Standard-Method-Combination.html][Common Lisp standard method combination]] (precise background for =before=, =after=, =around=, and =call-next-method=).
+- [[https://www.gnu.org/software/emacs/manual/html_node/elisp/Generic-Functions.html][GNU Emacs Lisp generic functions]] (practical method dispatch / =cl-call-next-method= precedent).
+
+These sources inform the comparison; the proposed Monad rules, indexing API, QTT contracts, and versioned snapshots are independent design choices.
+
+* Appendix A — Example: direct index calls vs composed call
+
+#+begin_src monad
+extensible define command :: Input -> IO Result
+  input -> execute-command input
+
+before command as audit priority 100
+  input -> audit-input input
+
+before command as sanitize priority 50
+  input -> sanitize-input input
+
+after command as notify priority 20
+  input, result -> emit-result-notification result
+
+around command as trace priority 100
+  input, next -> with-trace "command" (next input)
+
+let s = methods command
+
+command input                     -- around -> before -> primary -> after
+invoke s.before[0] input          -- audit ONLY
+invoke s.before[1] input          -- sanitize ONLY
+invoke s.primary[0] input         -- execute-command ONLY
+invoke-after s.after[0] input r   -- notify ONLY; r is a valid result
+
+let traced = wrap s.around[0] (method-function s.primary[0])
+traced input                      -- trace -> execute-command; no before/after
+#+end_src
+
+The ability to compose *only selected methods* is intentional. It makes the chain a usable programming abstraction instead of merely a debugging artifact.
+
+* Appendix B — A potential plan descriptor
+
+#+begin_src text
+MethodInfo {
+  id: MethodId,
+  display_name: Text,
+  group: Around | Before | Primary | After,
+  priority: Int,
+  source: Optional<SourceLocation>,
+  owner: ModuleId,
+  revision: Revision,
+  signature: TypeDescriptor,
+  effects: EffectDescriptor,
+  capabilities: CapabilityDescriptor,
+}
+
+MethodPlan {
+  revision: Revision,
+  methods: MethodSnapshot,
+  invocation_graph: PlanGraph,
+}
+#+end_src
+
+The =invocation_graph= is preferable to presenting =around= as a flat instruction list, because an =around= wrapper may skip its continuation, and each continuation may contain nested wrappers.
+
+* Final design principle
+
+Do not ask "How can Monad implement everything CLOS implements?"
+
+Ask "What is the smallest safe abstraction that gives us named before/after/around behaviors and inspectable, indexed method composition — while keeping ordinary code ordinary?"
+
+That is the feature worth prototyping.

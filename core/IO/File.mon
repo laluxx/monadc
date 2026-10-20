@@ -347,13 +347,66 @@ define copy-with-handles :: FileHandle -> FileHandle -io-> Either IOError Int
   source target -> finish-copy (copy-loop source target 0) source target
 
 
+| Copy destinations must NOT use WriteOnly: that flag includes O_TRUNC,
+| which would destroy the source before an identity check for same-file
+| paths, symbolic-link aliases, or hard links. We open without O_TRUNC,
+| check the *opened descriptors* (not race-prone path names), and only then
+| truncate the destination. O_CREAT retains the previous create behavior.
+define open-copy-target :: Path -io-> Either IOError FileHandle
+  path -> def status (sys-open path (bit-or O_WRONLY O_CREAT) 420)
+          if status < 0 then Left (IOStatus status) else Right (FileHandle status)
+
+
+define same-device-and-inode? :: Int -> Int -> Int -> Int -> Bool
+  source-device source-inode target-device target-inode ->
+    (source-device = target-device) and (source-inode = target-inode)
+
+
+define same-open-file? :: PosixStatBuffer -> PosixStatBuffer -> Bool
+  source target ->
+    same-device-and-inode? source.device source.inode target.device target.inode
+
+
+| fstat observes an already-open file, including aliases reached via symlink.
+| A failure to determine identity must abort rather than risk truncation.
+define stat-open-file :: FileHandle -io-> Either IOError PosixStatBuffer
+  handle ->
+    def information (PosixStatBuffer 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)
+    def status (sys-fstat handle.descriptor &information)
+    if status < 0 then Left (IOStatus status) else Right information
+
+
+define copy-checked-handles :: FileHandle -> FileHandle -io-> Either IOError Int
+  source target ->
+    def status (sys-ftruncate target.descriptor 0)
+    if status < 0 then finish-copy (Left (IOStatus status)) source target
+    else copy-with-handles source target
+
+
+define copy-after-target-stat :: FileHandle -> FileHandle -> PosixStatBuffer -> Either IOError PosixStatBuffer -io-> Either IOError Int
+  source target _ [Left error] -> finish-copy (Left error) source target
+  source target source-stat [Right target-stat] ->
+    if same-open-file? source-stat target-stat
+    then finish-copy (Left IOSameFile) source target
+    else copy-checked-handles source target
+
+
+define copy-after-source-stat :: FileHandle -> FileHandle -> Either IOError PosixStatBuffer -io-> Either IOError Int
+  source target [Left error] -> finish-copy (Left error) source target
+  source target [Right source-stat] ->
+    copy-after-target-stat source target source-stat (stat-open-file target)
+
+
 define copy-open-target-failed :: FileHandle -> IOError -io-> Either IOError Int
-  source error -> (match (close-file source) with | (Left _) -> (Left error) | (Right _) -> (Left error))
+  source error -> finish-file-scope (Left error) (close-file source)
 
 
 define copy-after-source-open :: FileHandle -> Path -io-> Either IOError Int
-  source target-path -> def target-opened (open-file target-path WriteOnly)
-                        (match target-opened with | (Left error) -> (copy-open-target-failed source error) | (Right target) -> (copy-with-handles source target))
+  source target-path ->
+    def target-opened (open-copy-target target-path)
+    (match target-opened with
+     | (Left error) -> (copy-open-target-failed source error)
+     | (Right target) -> (copy-after-source-stat source target (stat-open-file source)))
 
 
 define copy-file :: Path -> Path -io-> Either IOError Int
@@ -608,3 +661,9 @@ tests
   assert-eq (clear-status-bit O_APPEND O_NONBLOCK) O_APPEND "IO.File clearing an absent bit is idempotent"
   assert-eq (clear-status-bit (bit-or FD_CLOEXEC 4) FD_CLOEXEC) 4 "IO.File clears FD_CLOEXEC independently"
   :flag-algebra:
+
+  :copy-identity-policy:
+  assert-eq (same-device-and-inode? 1 42 1 42) True "Same inode on same device is the same opened file"
+  assert-eq (same-device-and-inode? 1 42 1 43) False "Different inode is safe to copy"
+  assert-eq (same-device-and-inode? 1 42 2 42) False "Inode numbers alone are not globally unique"
+  :copy-identity-policy:

@@ -1,25 +1,18 @@
+/// jit_wx.c — W^X JIT image construction and symbol resolution
+//// Implementation
 /* W^X in-memory executable image support: RW->RX allocation, cache
  * maintenance, external symbol resolution, and image lifetimes.
- * Ported from Nytrix native/jit.c (MIT, Copyright (c) 2026 x3ric).
  * Deviation: the LLVM-ORC resolver hook is replaced by dlsym-only. */
 /*
- * Native JIT: compiles NYIR to native code in-process, manages
+ * Native JIT: compiles IR to native code in-process, manages
  * writable-executable code pages, and provides a native call trampoline.
  */
 #include "emit_internal.h"
 #include "jit_wx.h"
 #include "objbuf.h"
 #include "machine.h"
-/* The upstream ORC-based resolver hook is replaced with dlsym-only
- * resolution: monadc's emit layer has no LLVM JIT session to consult. */
-#include <dlfcn.h>
-
-static void *native_jit_orc_resolve(const char *name) {
-  (void)name;
-  return NULL;
-}
-
-
+/* Process symbol resolution is deliberately local: this subsystem has no
+ * external JIT-session authority to consult. */
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -70,7 +63,7 @@ void *native_jit_alloc_data(size_t size) {
 
 /*
  * Native C imports must bind to the process ABI before consulting the LLVM
- * symbol table.  Unqualified names such as `div` can also exist as Nytrix
+ * symbol table.  Unqualified names such as `div` can also exist as a runtime helper
  * functions in an LLVM module; resolving LLVM first silently selects the
  * wrong calling convention and corrupts aggregate returns.
  */
@@ -82,13 +75,13 @@ void *native_jit_resolve_external(const char *name) {
       return ptr;
   }
 #endif
-  return native_jit_orc_resolve(name);
+  return NULL;
 }
 
 /* Upstream compile orchestration uses this; kept for the integration.
    */
 static bool __attribute__((unused)) native_jit_def_is_data(const char *name) {
-  return name && (strncmp(name, ".Lnyarr.", 8) == 0 ||
+  return name && (native_sym_has_prefix(name, NATIVE_SYM_ARRAY_PREFIX) ||
                   native_globaltab_has(name) ||
                   /*
                    * String literals are emitted by the native object
@@ -101,6 +94,7 @@ static bool __attribute__((unused)) native_jit_def_is_data(const char *name) {
                   native_strtab_get(name, NULL) != NULL);
 }
 
+//// W^X sealing and executable publication
 bool native_jit_seal(void *memory, size_t size) {
 #ifdef _WIN32
   DWORD old_protect = 0;
@@ -149,15 +143,15 @@ void *native_jit_symbol(
    * When exactly one definition matches either exactly or with one
    * trailing `_mod` module segment dropped, link it.
    */
-  if (name && strncmp(name, "ny_fn_", 6) == 0) {
-    const char *fully = name + 6;
+  if (name && native_sym_has_prefix(name, NATIVE_SYM_FN_PREFIX)) {
+    const char *fully = name + NATIVE_SYM_PREFIX_LEN(NATIVE_SYM_FN_PREFIX);
     int match = -1;
     size_t matches = 0;
     for (size_t z = 0; z < def_count; ++z) {
       const char *cand = defs[z].name;
-      if (strncmp(cand, "ny_fn_", 6) != 0)
+      if (!native_sym_has_prefix(cand, NATIVE_SYM_FN_PREFIX))
         continue;
-      cand += 6;
+      cand += NATIVE_SYM_PREFIX_LEN(NATIVE_SYM_FN_PREFIX);
       if (strcmp(cand, fully) == 0) {
         match = (int)z;
         matches++;

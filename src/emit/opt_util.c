@@ -1,3 +1,5 @@
+/// opt_util.c — IR optimization pass: util
+//// Implementation
 /*
  * IR opt utilities: shared helpers for pass registration, IR
  * traversal, dead-block removal, and value-replacement bookkeeping.
@@ -9,7 +11,6 @@
  *   renaming pass for SSA construction.
  *  Cooper & Torczon — Engineering a Compiler, 2nd Ed., Ch.8 §8.5.
  *
- * Ported from Nytrix ir/opt/util.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -157,7 +158,7 @@ bool ir_analyze_local_escapes(const ir_func_t *f,
   return true;
 }
 
-bool nir_collect_consts(const ir_func_t *f, bool *known, int64_t *value) {
+bool ir_collect_consts(const ir_func_t *f, bool *known, int64_t *value) {
   if (!f || !known || !value)
     return false;
   for (size_t i = 0; i < f->len; ++i) {
@@ -178,7 +179,7 @@ bool nir_collect_consts(const ir_func_t *f, bool *known, int64_t *value) {
   return true;
 }
 
-void nir_make_copy(ir_inst_t *in, int src) {
+void ir_make_copy(ir_inst_t *in, int src) {
   int dst = in->dst;
   ir_debug_loc_t debug = in->debug;
   ir_range_t range = in->range;
@@ -187,7 +188,7 @@ void nir_make_copy(ir_inst_t *in, int src) {
                       .debug = debug, .range = range};
 }
 
-void nir_make_const(ir_inst_t *in, int64_t value) {
+void ir_make_const(ir_inst_t *in, int64_t value) {
   int dst = in->dst;
   ir_debug_loc_t debug = in->debug;
   *in = (ir_inst_t){.op = IR_CONST_I64,
@@ -200,7 +201,7 @@ void nir_make_const(ir_inst_t *in, int64_t value) {
                                 .min = value, .max = value}};
 }
 
-void nir_make_f64_const(ir_inst_t *in, int64_t bitcast) {
+void ir_make_f64_const(ir_inst_t *in, int64_t bitcast) {
   int dst = in->dst;
   ir_debug_loc_t debug = in->debug;
   *in = (ir_inst_t){.op = IR_CONST_F64,
@@ -211,7 +212,7 @@ void nir_make_f64_const(ir_inst_t *in, int64_t bitcast) {
                       .debug = debug};
 }
 
-void nir_make_f32_const(ir_inst_t *in, int64_t bitcast) {
+void ir_make_f32_const(ir_inst_t *in, int64_t bitcast) {
   int dst = in->dst;
   *in = (ir_inst_t){.op = IR_CONST_F32,
                         .dst = dst,
@@ -220,7 +221,7 @@ void nir_make_f32_const(ir_inst_t *in, int64_t bitcast) {
                         .imm = bitcast};
 }
 
-bool nir_cmp_same_value(ir_cmp_t cmp, int64_t *out) {
+bool ir_cmp_same_value(ir_cmp_t cmp, int64_t *out) {
   if (!out)
     return false;
   switch (cmp) {
@@ -238,7 +239,7 @@ bool nir_cmp_same_value(ir_cmp_t cmp, int64_t *out) {
   return false;
 }
 
-bool nir_cmp_range_fold(ir_cmp_t cmp, const ir_range_t *a,
+bool ir_cmp_range_fold(ir_cmp_t cmp, const ir_range_t *a,
                         const ir_range_t *b, int64_t *out) {
   if (!a || !b || !out || !a->has_min || !a->has_max || !b->has_min ||
       !b->has_max)
@@ -301,7 +302,7 @@ bool nir_cmp_range_fold(ir_cmp_t cmp, const ir_range_t *a,
   return false;
 }
 
-bool nir_range_excludes_zero(const ir_range_t *r) {
+bool ir_range_excludes_zero(const ir_range_t *r) {
   if (!r)
     return false;
   if (r->has_min && r->min > 0)
@@ -311,7 +312,7 @@ bool nir_range_excludes_zero(const ir_range_t *r) {
   return false;
 }
 
-static bool nir_local_address_taken(const ir_func_t *f, int64_t local) {
+static bool ir_local_address_taken(const ir_func_t *f, int64_t local) {
   if (!f || local < 0)
     return true;
   for (size_t i = 0; i < f->len; ++i) {
@@ -322,13 +323,13 @@ static bool nir_local_address_taken(const ir_func_t *f, int64_t local) {
   return false;
 }
 
-static bool nir_inst_may_clobber_escaped_local(const ir_inst_t *in) {
+static bool ir_inst_may_clobber_escaped_local(const ir_inst_t *in) {
   unsigned effects = ir_effective_effects(in);
   return (effects & (IR_EFFECT_WRITE_MEMORY | IR_EFFECT_UNKNOWN_SIDE_EFFECT |
                      IR_EFFECT_FFI | IR_EFFECT_THREAD | IR_EFFECT_VOLATILE)) != 0;
 }
 
-bool nir_recover_load_local_range(const ir_func_t *f,
+bool ir_recover_load_local_range(const ir_func_t *f,
                                   const ir_value_fact_t *facts, int value,
                                   size_t at, ir_range_t *out) {
   if (!f || !facts || !out || value < 0 || value >= f->next_value)
@@ -339,7 +340,7 @@ bool nir_recover_load_local_range(const ir_func_t *f,
       continue;
     if (def->op != IR_LOAD_LOCAL)
       return false;
-    bool escaped = nir_local_address_taken(f, def->imm);
+    bool escaped = ir_local_address_taken(f, def->imm);
     for (size_t k = j - 1; k > 0; --k) {
       const ir_inst_t *store = &f->data[k - 1];
       if (store->op == IR_STORE_LOCAL && store->imm == def->imm) {
@@ -353,7 +354,7 @@ bool nir_recover_load_local_range(const ir_func_t *f,
       if (store->op == IR_LABEL || store->op == IR_BR ||
           store->op == IR_BR_IF)
         return false;
-      if (escaped && nir_inst_may_clobber_escaped_local(store))
+      if (escaped && ir_inst_may_clobber_escaped_local(store))
         return false;
     }
     return false;
@@ -361,7 +362,7 @@ bool nir_recover_load_local_range(const ir_func_t *f,
   return false;
 }
 
-static ir_cmp_t nir_cmp_invert(ir_cmp_t cmp) {
+static ir_cmp_t ir_cmp_invert(ir_cmp_t cmp) {
   switch (cmp) {
   case IR_CMP_EQ: return IR_CMP_NE;
   case IR_CMP_NE: return IR_CMP_EQ;
@@ -373,7 +374,7 @@ static ir_cmp_t nir_cmp_invert(ir_cmp_t cmp) {
   return cmp;
 }
 
-static ir_cmp_t nir_cmp_swap(ir_cmp_t cmp) {
+static ir_cmp_t ir_cmp_swap(ir_cmp_t cmp) {
   switch (cmp) {
   case IR_CMP_LT: return IR_CMP_GT;
   case IR_CMP_LE: return IR_CMP_GE;
@@ -383,7 +384,7 @@ static ir_cmp_t nir_cmp_swap(ir_cmp_t cmp) {
   }
 }
 
-static int nir_strip_copy_value(const ir_func_t *f, const int *defs,
+static int ir_strip_copy_value(const ir_func_t *f, const int *defs,
                                 int value) {
   for (unsigned depth = 0; f && defs && depth < 16 && value >= 0 &&
                            value < f->next_value; ++depth) {
@@ -395,7 +396,7 @@ static int nir_strip_copy_value(const ir_func_t *f, const int *defs,
   return value;
 }
 
-static bool nir_fact_singleton(const ir_value_fact_t *facts, size_t count,
+static bool ir_fact_singleton(const ir_value_fact_t *facts, size_t count,
                                int value, int64_t *out) {
   if (!facts || !out || value < 0 || (size_t)value >= count)
     return false;
@@ -411,7 +412,7 @@ static bool nir_fact_singleton(const ir_value_fact_t *facts, size_t count,
   return false;
 }
 
-static bool nir_intersect_cmp_bound(ir_range_t *r, ir_cmp_t cmp,
+static bool ir_intersect_cmp_bound(ir_range_t *r, ir_cmp_t cmp,
                                     int64_t c) {
   if (!r)
     return false;
@@ -466,7 +467,7 @@ static bool nir_intersect_cmp_bound(ir_range_t *r, ir_cmp_t cmp,
  * only on that path.  It lets BCE/peepholes consume branch facts without
  * making branch-local assumptions global metadata.
  */
-static void nir_refine_range_from_edges(const ir_func_t *f,
+static void ir_refine_range_from_edges(const ir_func_t *f,
                                         const ir_value_fact_t *facts,
                                         int value, size_t at,
                                         ir_range_t *range) {
@@ -483,7 +484,7 @@ static void nir_refine_range_from_edges(const ir_func_t *f,
     ir_cfg_free(&cfg);
     return;
   }
-  int root_value = nir_strip_copy_value(f, defs, value);
+  int root_value = ir_strip_copy_value(f, defs, value);
   size_t child = cfg.inst_block[at];
   for (unsigned depth = 0; depth < 8 && child < cfg.block_count; ++depth) {
     size_t pb = cfg.pred_offsets[child], pe = cfg.pred_offsets[child + 1];
@@ -543,23 +544,23 @@ static void nir_refine_range_from_edges(const ir_func_t *f,
          * that fail on the other path.
          */
         if (!(true_edge && false_edge) && (true_edge || false_edge)) {
-          int lhs = nir_strip_copy_value(f, defs, cmp->a);
-          int rhs = nir_strip_copy_value(f, defs, cmp->b);
+          int lhs = ir_strip_copy_value(f, defs, cmp->a);
+          int rhs = ir_strip_copy_value(f, defs, cmp->b);
           ir_cmp_t relation = cmp->cmp;
           int other = -1;
           if (lhs == root_value) {
             other = rhs;
           } else if (rhs == root_value) {
             other = lhs;
-            relation = nir_cmp_swap(relation);
+            relation = ir_cmp_swap(relation);
           }
           if (!true_edge)
-            relation = nir_cmp_invert(relation);
+            relation = ir_cmp_invert(relation);
           int64_t constant = 0;
           if (other >= 0 &&
-              nir_fact_singleton(facts, (size_t)f->next_value, other,
+              ir_fact_singleton(facts, (size_t)f->next_value, other,
                                  &constant))
-            (void)nir_intersect_cmp_bound(range, relation, constant);
+            (void)ir_intersect_cmp_bound(range, relation, constant);
         }
       }
     }
@@ -569,7 +570,7 @@ static void nir_refine_range_from_edges(const ir_func_t *f,
   ir_cfg_free(&cfg);
 }
 
-bool nir_value_range_at(const ir_func_t *f,
+bool ir_value_range_at(const ir_func_t *f,
                         const ir_value_fact_t *facts, int value, size_t at,
                         ir_range_t *out) {
   if (!f || !facts || !out || value < 0 || value >= f->next_value)
@@ -579,16 +580,16 @@ bool nir_value_range_at(const ir_func_t *f,
     *out = facts[value].range;
     have = true;
   } else {
-    have = nir_recover_load_local_range(f, facts, value, at, out);
+    have = ir_recover_load_local_range(f, facts, value, at, out);
   }
   if (!have)
     *out = (ir_range_t){0};
   if (at < f->len)
-    nir_refine_range_from_edges(f, facts, value, at, out);
+    ir_refine_range_from_edges(f, facts, value, at, out);
   return out->has_min || out->has_max;
 }
 
-bool nir_operands_same_value(const ir_func_t *f, int a, int b, size_t at) {
+bool ir_operands_same_value(const ir_func_t *f, int a, int b, size_t at) {
   if (a >= 0 && a == b)
     return true;
   if (!f || a < 0 || b < 0)
@@ -624,7 +625,7 @@ bool nir_operands_same_value(const ir_func_t *f, int a, int b, size_t at) {
     size_t lo = ia < ib ? ia : ib;
     size_t hi = ia < ib ? ib : ia;
     int64_t local = da->imm;
-    bool escaped = nir_local_address_taken(f, local);
+    bool escaped = ir_local_address_taken(f, local);
     for (size_t k = lo + 1; k < hi; ++k) {
       const ir_inst_t *mid = &f->data[k];
       if (mid->op == IR_STORE_LOCAL && mid->imm == local)
@@ -632,7 +633,7 @@ bool nir_operands_same_value(const ir_func_t *f, int a, int b, size_t at) {
       if (mid->op == IR_LABEL || mid->op == IR_BR ||
           mid->op == IR_BR_IF)
         return false;
-      if (escaped && nir_inst_may_clobber_escaped_local(mid))
+      if (escaped && ir_inst_may_clobber_escaped_local(mid))
         return false;
     }
     return true;
@@ -640,11 +641,11 @@ bool nir_operands_same_value(const ir_func_t *f, int a, int b, size_t at) {
   return false;
 }
 
-bool nir_range_excludes_int64_min(const ir_range_t *r) {
+bool ir_range_excludes_int64_min(const ir_range_t *r) {
   return r && r->has_min && r->min > INT64_MIN;
 }
 
-int nir_find_block_const0(const ir_func_t *f, size_t at) {
+int ir_find_block_const0(const ir_func_t *f, size_t at) {
   if (!f)
     return -1;
   int found = -1;
@@ -660,7 +661,7 @@ int nir_find_block_const0(const ir_func_t *f, size_t at) {
   return found;
 }
 
-bool nir_rewrite_shl(ir_func_t *f, size_t *i, int src, int shift) {
+bool ir_rewrite_shl(ir_func_t *f, size_t *i, int src, int shift) {
   if (!f || !i || *i >= f->len || src < 0 || shift <= 0 || shift >= 63)
     return false;
   int dst = f->data[*i].dst;
@@ -695,13 +696,13 @@ bool nir_rewrite_shl(ir_func_t *f, size_t *i, int src, int shift) {
   return true;
 }
 
-bool nir_rewrite_neg(ir_func_t *f, size_t *i, int src) {
+bool ir_rewrite_neg(ir_func_t *f, size_t *i, int src) {
   if (!f || !i || *i >= f->len || src < 0)
     return false;
   int dst = f->data[*i].dst;
   if (dst < 0)
     return false;
-  int zero = nir_find_block_const0(f, *i);
+  int zero = ir_find_block_const0(f, *i);
   if (zero < 0) {
     zero = f->next_value++;
     if (f->len + 1 > f->cap) {
@@ -733,7 +734,7 @@ bool nir_rewrite_neg(ir_func_t *f, size_t *i, int src) {
   return true;
 }
 
-size_t nir_next_non_nop(const ir_func_t *f, size_t start) {
+size_t ir_next_non_nop(const ir_func_t *f, size_t start) {
   if (!f)
     return 0;
   for (size_t i = start; i < f->len; ++i) {
@@ -743,7 +744,7 @@ size_t nir_next_non_nop(const ir_func_t *f, size_t start) {
   return f->len;
 }
 
-bool nir_remap_value(const int *map, int map_len, int value, int *out) {
+bool ir_remap_value(const int *map, int map_len, int value, int *out) {
   if (!out)
     return false;
   if (value < 0) {
@@ -756,22 +757,6 @@ bool nir_remap_value(const int *map, int map_len, int value, int *out) {
   return true;
 }
 
-bool nir_ensure_inst_space(ir_func_t *f, size_t extra) {
-  if (!f)
-    return false;
-  if (f->len + extra <= f->cap)
-    return true;
-  size_t new_cap = f->cap ? f->cap : 64;
-  while (new_cap < f->len + extra)
-    new_cap *= 2;
-  ir_inst_t *new_data =
-      (ir_inst_t *)realloc(f->data, new_cap * sizeof(ir_inst_t));
-  if (!new_data)
-    return false;
-  f->data = new_data;
-  f->cap = new_cap;
-  return true;
-}
 
 bool ir_has_control_flow(const ir_func_t *f) {
   if (!f)
@@ -889,37 +874,37 @@ uint64_t ir_debug_fingerprint(const ir_func_t *f) {
   uint64_t hash = UINT64_C(1469598103934665603);
   if (!f)
     return hash;
-#define NIR_HASH(v)                                                            \
+#define IR_HASH(v)                                                            \
   do {                                                                         \
     hash ^= (uint64_t)(v);                                                     \
     hash *= UINT64_C(1099511628211);                                           \
   } while (0)
-  NIR_HASH(f->len);
-  NIR_HASH(f->next_value);
+  IR_HASH(f->len);
+  IR_HASH(f->next_value);
   for (size_t i = 0; i < f->len; ++i) {
     const ir_inst_t *in = &f->data[i];
-    NIR_HASH(in->op);
-    NIR_HASH(in->cmp);
-    NIR_HASH(in->dst);
-    NIR_HASH(in->a);
-    NIR_HASH(in->b);
-    NIR_HASH(in->c);
-    NIR_HASH(in->d);
-    NIR_HASH(in->e);
-    NIR_HASH(in->f);
-    NIR_HASH(in->imm);
-    NIR_HASH(in->flags);
-    NIR_HASH(in->effects);
-    NIR_HASH(in->extra_args_len);
-    NIR_HASH(in->phi_incoming_len);
+    IR_HASH(in->op);
+    IR_HASH(in->cmp);
+    IR_HASH(in->dst);
+    IR_HASH(in->a);
+    IR_HASH(in->b);
+    IR_HASH(in->c);
+    IR_HASH(in->d);
+    IR_HASH(in->e);
+    IR_HASH(in->f);
+    IR_HASH(in->imm);
+    IR_HASH(in->flags);
+    IR_HASH(in->effects);
+    IR_HASH(in->extra_args_len);
+    IR_HASH(in->phi_incoming_len);
     for (size_t k = 0; k < in->extra_args_len; ++k)
-      NIR_HASH(in->extra_args[k]);
+      IR_HASH(in->extra_args[k]);
     for (size_t k = 0; k < in->phi_incoming_len; ++k) {
-      NIR_HASH(in->phi_incoming[k].predecessor_label);
-      NIR_HASH(in->phi_incoming[k].value);
+      IR_HASH(in->phi_incoming[k].predecessor_label);
+      IR_HASH(in->phi_incoming[k].value);
     }
   }
-#undef NIR_HASH
+#undef IR_HASH
   return hash;
 }
 

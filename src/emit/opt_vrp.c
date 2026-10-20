@@ -1,3 +1,5 @@
+/// opt_vrp.c — IR optimization pass: vrp
+//// Implementation
 /*
  * VRP: value range propagation through SSA.
  *
@@ -9,11 +11,10 @@
  *  GCC tree-vrp.c: range lattice [min,max] feeding branch
  *   prediction, BCE, and overflow elimination.
  *
- * ── Nytrix implementation ──
+ * ── implementation ──
  *  Forward CFG propagation with narrowing at conditionals.
  *  Consumed by IRCE, BCE, overflow/null check elimination.
  *
- * Ported from Nytrix ir/opt/vrp.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

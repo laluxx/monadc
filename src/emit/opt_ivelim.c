@@ -1,3 +1,5 @@
+/// opt_ivelim.c — IR optimization pass: ivelim
+//// Implementation
 /*
  * Induction-variable elimination: strength-reduces and removes
  * loop induction variables, replacing multiplies with additions.
@@ -23,7 +25,6 @@
  *
  * See also: strength_reduce.c, loop_vectorize.c.
  *
- * Ported from Nytrix ir/opt/ivelim.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -197,7 +198,7 @@ static bool iv_const_fold(const ir_func_t *f, const int *defs, int v,
 }
 
 static bool insert_inst(ir_func_t *f, size_t at, ir_inst_t in) {
-  if (!f || at > f->len || !nir_ensure_inst_space(f, 1))
+  if (!f || at > f->len || !ir_ensure_inst_space(f, 1))
     return false;
   memmove(&f->data[at + 1], &f->data[at], (f->len - at) * sizeof(*f->data));
   f->data[at] = in;
@@ -1012,7 +1013,7 @@ static bool closed_form_constant_sum(ir_func_t *f, const ir_cfg_t *cfg,
   int64_t exit_label = branch->imm;
   size_t body_removed = exit_idx - (lp->header_idx + 1);
   size_t tail_len = f->len - exit_idx;
-  if (!nir_ensure_inst_space(f, formula_count + 1))
+  if (!ir_ensure_inst_space(f, formula_count + 1))
     return false;
   memmove(&f->data[lp->header_idx + formula_count + 2], &f->data[exit_idx],
           tail_len * sizeof(*f->data));
@@ -1152,7 +1153,7 @@ static int eliminate_redundant_once(ir_func_t *f, const ir_cfg_t *cfg,
       int delta_v = f->next_value++;
       int adjusted = f->next_value++;
       size_t at = header_phi_end(f, lp->header_idx);
-      if (!nir_ensure_inst_space(f, 2)) {
+      if (!ir_ensure_inst_space(f, 2)) {
         ir_use_def_free(&uses);
         return -1;
       }
@@ -1260,7 +1261,7 @@ static int strength_reduce_once(ir_func_t *f, const ir_cfg_t *cfg,
       int dnext = f->next_value++;
       int64_t d0 = wrap_mul64(iv->init, factor);
       int64_t ds = wrap_mul64(iv->step, factor);
-      if (!nir_ensure_inst_space(f, 4)) {
+      if (!ir_ensure_inst_space(f, 4)) {
         ir_use_def_free(&uses);
         free(member);
         return -1;

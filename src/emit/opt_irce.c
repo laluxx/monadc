@@ -1,3 +1,5 @@
+/// opt_irce.c — IR optimization pass: irce
+//// Implementation
 /*
  * Inductive range-check elimination driven only by SCEV-lite proofs.
  *
@@ -13,7 +15,6 @@
  *   Indices, and Accessed Memory Regions" (PLDI 2000).
  *  Pop, Cohen, Silber — SCEV (INRIA TR, 2004). §2–3.
  *
- * Ported from Nytrix ir/opt/irce.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -163,6 +164,9 @@ static bool irce_hoist_one_invariant_check(ir_func_t *f, bool *moved) {
     if (!ir_cfg_natural_loop_blocks(&cfg, l->latch_block, l->header_block,
                                      in_loop, cfg.block_count)) {
       free(in_loop);
+      free(iv_known);
+      free(iv_min);
+      free(iv_max);
       free(defs);
       ir_scev_free(&info);
       ir_cfg_free(&cfg);
@@ -326,12 +330,12 @@ static bool relational_check_safe(const ir_func_t *f,
   if (!f || !facts || !check || check->b < 0)
     return false;
   ir_range_t index = {0};
-  if (!nir_value_range_at(f, facts, check->b, at, &index) ||
+  if (!ir_value_range_at(f, facts, check->b, at, &index) ||
       !index.has_min || !index.has_max || index.min < 0)
     return false;
   ir_range_t length = {0};
   if (check->c >= 0) {
-    if (!nir_value_range_at(f, facts, check->c, at, &length))
+    if (!ir_value_range_at(f, facts, check->c, at, &length))
       return false;
   } else {
     length = (ir_range_t){.has_min = true,
@@ -349,7 +353,7 @@ static bool irce_value_nonnegative(const ir_func_t *f, const int *defs,
   if (!f || !defs || !facts || value < 0 || value >= f->next_value)
     return false;
   ir_range_t r = {0};
-  if (nir_value_range_at(f, facts, value, at, &r) && r.has_min && r.min >= 0)
+  if (ir_value_range_at(f, facts, value, at, &r) && r.has_min && r.min >= 0)
     return true;
   int64_t c = 0;
   if (const_i64(f, defs, value, &c))
@@ -387,7 +391,7 @@ static bool irce_value_nonnegative(const ir_func_t *f, const int *defs,
     ir_range_t sr = {0};
     if (step < 0 ||
         (!const_i64(f, defs, step, &c) &&
-         !(nir_value_range_at(f, facts, step, at, &sr) && sr.has_min)))
+         !(ir_value_range_at(f, facts, step, at, &sr) && sr.has_min)))
       return false;
     int64_t step_min = sr.has_min ? sr.min : c;
     if (step_min < 0)

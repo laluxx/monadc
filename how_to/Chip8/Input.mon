@@ -69,7 +69,7 @@ define refresh-keys :: Int -io-> Int
 ;; -1 means that no CHIP-8 key is currently held.
 define first-key-down-from :: Int -> Int
   key | >= key-count  -> 0 - 1
-  key | key-down? key -> key
+      | key-down? key -> key
       | otherwise     -> first-key-down-from (key + 1)
 
 

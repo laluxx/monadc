@@ -1,3 +1,5 @@
+/// test_glyph_emit.c — QTT-shaped Glyph to verified Emit IR and MIR
+//// Integration regression
 /*
  * End-to-end test for the Glyph IR -> emitter IR bridge
  * (integration/glyph_emit.c).
@@ -22,7 +24,8 @@
 #include "glyph/glyph.h"
 #include "glyph/glyph_emit.h"
 #include "glyph/glyph_qtt_native.h"
-#include "../../emit/ir.h"
+#include "ir.h"
+#include "machine.h"
 
 #define CHECK(cond, ...)                                                     \
     do {                                                                     \
@@ -53,6 +56,7 @@ typedef struct {
     GlyphSchemaId place;
     GlyphSchemaId write;
     GlyphSchemaId borrow;
+    GlyphSchemaId effect_perform;
 } Catalog;
 
 #define GLYPH_ROLE_BODY ((GlyphRoleId)GLYPH_QTT_ROLE_BODY)
@@ -184,7 +188,10 @@ static bool register_dialect(GlyphSchemaRegistry *registry, Catalog *out) {
                                 write_ports, 3u, NULL, 0u, &out->write) &&
            make_instance_schema(registry, "qtt.borrow",
                                 GLYPH_SCHEMA_STRUCTURED, place_ports, 2u,
-                                body_role, 1u, &out->borrow);
+                                body_role, 1u, &out->borrow) &&
+           make_instance_schema(registry, "qtt.effect.perform",
+                                GLYPH_SCHEMA_NONE, NULL, 0u, NULL, 0u,
+                                &out->effect_perform);
 }
 
 /* ------------------------------------------------------------------ */
@@ -281,6 +288,19 @@ static bool set_global_identity(GlyphBuilder *builder, GlyphNodeId node,
 /* VM symbol/constant resolvers                                        */
 /* ------------------------------------------------------------------ */
 
+/* Synthetic fixture only: type handles 0,1,3,4 denote matching test
+ * constants. Production must look up actual source literals independently. */
+static bool fixture_constant(void *ctx, GlyphNodeId node, uint32_t port,
+                             GlyphTypeId payload, int64_t *out_value) {
+    (void)ctx;
+    (void)node;
+    (void)port;
+    if (!out_value)
+        return false;
+    *out_value = (int64_t)payload;
+    return true;
+}
+
 static bool resolve_symbol(void *ctx, uint64_t module_id, uint64_t binder_id,
                            char *symbol, size_t symbol_cap) {
     (void)ctx;
@@ -298,7 +318,6 @@ static bool resolve_symbol(void *ctx, uint64_t module_id, uint64_t binder_id,
 static bool vm_call(void *ctx, const char *symbol, const int64_t *args,
                     size_t arg_count, int64_t *result, char *err,
                     size_t err_len) {
-    (void)ctx;
     (void)err;
     (void)err_len;
     if (arg_count != 2u)
@@ -308,7 +327,9 @@ static bool vm_call(void *ctx, const char *symbol, const int64_t *args,
         return true;
     }
     if (strcmp(symbol, "ge") == 0) {
-        *result = args[0] >= args[1] ? 1 : 0;
+        /* Independently execute both arms of the same lowered CFG. */
+        *result = (ctx && *(const bool *)ctx) ? 0 :
+                  (args[0] >= args[1] ? 1 : 0);
         return true;
     }
     return false;
@@ -318,6 +339,52 @@ static bool vm_call(void *ctx, const char *symbol, const int64_t *args,
 static void keep_symbols(void) {
     (void)vm_call;
     (void)resolve_symbol;
+}
+
+/* Protocol nodes outside the value dependency graph must still prevent an
+ * incomplete backend from publishing an artifact that silently erases them. */
+static bool test_detached_effect_rejection(const GlyphSchemaRegistry *registry,
+                                           const Catalog *catalog) {
+    GlyphBuilder *builder = glyph_builder_create(registry);
+    if (!builder)
+        return false;
+    GlyphRegionId root = GLYPH_REGION_INVALID;
+    GlyphNodeId function = GLYPH_NODE_INVALID;
+    GlyphNodeId literal = GLYPH_NODE_INVALID;
+    GlyphNodeId perform = GLYPH_NODE_INVALID;
+    GlyphGraph *graph = NULL;
+    GlyphPortId result = GLYPH_PORT_INVALID;
+    GlyphPortType value = value_type();
+    GlyphNodePortGroup groups[] = {{&value, 1u}};
+    bool ok = glyph_builder_add_region(builder, &(GlyphRegionDesc){
+                  .kind = 0u, .parent = GLYPH_REGION_INVALID,
+                  .owner_node = GLYPH_NODE_INVALID}, &root) == GLYPH_STATUS_OK &&
+              glyph_builder_add_node(builder, root, catalog->function,
+                                     &function) == GLYPH_STATUS_OK &&
+              set_source_identity(builder, function) &&
+              add_node_instance(builder, root, catalog->literal, groups, 1u,
+                                &literal) == GLYPH_STATUS_OK &&
+              node_port(builder, literal, 0u, 0u, &result) == GLYPH_STATUS_OK &&
+              glyph_builder_add_node(builder, root, catalog->effect_perform,
+                                     &perform) == GLYPH_STATUS_OK &&
+              add_result_exit(builder, root, result, NULL) &&
+              glyph_builder_seal(builder, &graph) == GLYPH_STATUS_OK;
+    glyph_builder_destroy(builder);
+    if (ok) {
+        GlyphVerifyError diagnostic = {0};
+        ok = glyph_verify(graph, registry, &diagnostic);
+        if (ok) {
+            GlyphEmitFunction *output = (GlyphEmitFunction *)(uintptr_t)1u;
+            GlyphEmitError emit_error = {0};
+            ok = !glyph_emit_lower(graph, registry, function, NULL, NULL,
+                                   NULL, NULL, &output, &emit_error) &&
+                 output == NULL &&
+                 emit_error.code == GLYPH_EMIT_UNSUPPORTED_CORE &&
+                 emit_error.node == perform;
+        }
+    }
+    glyph_graph_destroy(graph);
+    return ok;
 }
 
 /* ------------------------------------------------------------------ */
@@ -838,10 +905,15 @@ int main(void) {
     CHECK(glyph_verify(graph, registry, &verify_error), "glyph verify: %s",
           glyph_verify_code_name(verify_error.code));
 
-    /* Lower through the bridge. */
-    GlyphEmitFunction *emitted = NULL;
-    GlyphEmitError emit_error;
-    CHECK(glyph_emit_lower(graph, registry, function_node, NULL, NULL,
+    /* Missing source literal authority is a hard semantic failure. */
+    GlyphEmitFunction *emitted = (GlyphEmitFunction *)(uintptr_t)1u;
+    GlyphEmitError emit_error = {0};
+    CHECK(!glyph_emit_lower(graph, registry, function_node, NULL, NULL,
+                            resolve_symbol, NULL, &emitted, &emit_error) &&
+              emitted == NULL && emit_error.code == GLYPH_EMIT_UNSUPPORTED_CORE,
+          "type identity was incorrectly used as a literal value");
+    CHECK(glyph_emit_lower(graph, registry, function_node,
+                           fixture_constant, NULL,
                            resolve_symbol, NULL, &emitted, &emit_error),
           "glyph_emit_lower: %s", emit_error.detail);
     CHECK(emitted != NULL, "no emitter function");
@@ -850,6 +922,20 @@ int main(void) {
     char verify_buf[256];
     CHECK(ir_verify(f, verify_buf, sizeof(verify_buf)), "ir_verify: %s",
           verify_buf);
+
+    /* The first real compiler boundary is verified IR -> verified MIR.
+     * Testing only the debug VM cannot establish that the backend accepts
+     * the produced control-flow and memory topology. */
+    mach_func_t mir = {0};
+    char machine_error[512] = {0};
+    CHECK(mach_lower_ir(f, &mir, 0u, machine_error,
+                        sizeof(machine_error)), "machine lowering: %s",
+          machine_error);
+    CHECK(mach_verify(&mir, 0u, machine_error, sizeof(machine_error)),
+          "machine verifier: %s", machine_error);
+    CHECK(mir.block_len >= 3u && mir.inst_len != 0u,
+          "machine lowering discarded structured control flow");
+    mach_func_free(&mir);
 
     ir_dump(stdout, f, "glyph_emit_fn");
 
@@ -871,6 +957,40 @@ int main(void) {
           (int64_t)scratch);
 
     ir_eval_result_free(&result);
+    bool force_else = true;
+    scratch = 0;
+    CHECK(ir_eval_with_calls(f, locals, 1u, 100000u, &result, vm_call,
+                             &force_else, eval_buf, sizeof(eval_buf)),
+          "ir_eval else arm: %s", eval_buf);
+    CHECK(result.returned && result.result == 8 && scratch == 7,
+          "else arm was not preserved (result=%" PRId64 ", scratch=%" PRId64 ")",
+          (int64_t)result.result, scratch);
+    ir_eval_result_free(&result);
+
+    /* Public entry points must reject invalid references and leave no
+     * published output, including when the caller passes non-NULL garbage. */
+    GlyphEmitFunction *invalid = (GlyphEmitFunction *)(uintptr_t)1u;
+    CHECK(!glyph_emit_lower(graph, registry, GLYPH_NODE_INVALID,
+                            NULL, NULL, NULL, NULL, &invalid, &emit_error) &&
+              invalid == NULL && emit_error.code == GLYPH_EMIT_INVALID_ARGUMENT,
+          "invalid entry node was published");
+    invalid = (GlyphEmitFunction *)(uintptr_t)1u;
+    CHECK(!glyph_emit_lower(graph, NULL, function_node,
+                            NULL, NULL, NULL, NULL, &invalid, &emit_error) &&
+              invalid == NULL && emit_error.code == GLYPH_EMIT_INVALID_ARGUMENT,
+          "unverified registry was published");
+    GlyphSchemaRegistry *wrong_registry = glyph_schema_registry_create();
+    CHECK(wrong_registry != NULL &&
+              glyph_schema_registry_freeze(wrong_registry) == GLYPH_STATUS_OK,
+          "wrong registry fixture");
+    invalid = (GlyphEmitFunction *)(uintptr_t)1u;
+    CHECK(!glyph_emit_lower(graph, wrong_registry, function_node,
+                            NULL, NULL, NULL, NULL, &invalid, &emit_error) &&
+              invalid == NULL && emit_error.code == GLYPH_EMIT_VERIFICATION_FAILED,
+          "mismatched schema digest was not rejected");
+    glyph_schema_registry_destroy(wrong_registry);
+    CHECK(test_detached_effect_rejection(registry, &catalog),
+          "detached effect passed through value-only runtime projection");
     ir_func_free(f);
     glyph_graph_destroy(graph);
     glyph_schema_registry_destroy(registry);

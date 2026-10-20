@@ -1,0 +1,12 @@
+:TEST-ID tests.reader.syntax.function-quote
+:TEST-TIER regression
+:TEST-PURPOSE Reader-macro function quote preserves function values for normal inference.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 NDIKNDIKKDEgMikK
+
+(module Main)
+(def increment (lambda ([x : Int] -> Int) (+ x 1)))
+(define apply1 (lambda ([f : Fn] [x : Int] -> Int) (f x)))
+(show (apply1 #'increment 41))
+(show (apply1 #'(lambda ([x : Int] -> Int) (+ x 1)) 41))
+(show '(1 2))

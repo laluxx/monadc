@@ -1,3 +1,5 @@
+/// opt_loop.h — IR optimization pass: loop
+//// Public contract
 #ifndef MONADC_EMIT_OPT_LOOP_H
 #define MONADC_EMIT_OPT_LOOP_H
 

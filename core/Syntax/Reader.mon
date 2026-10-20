@@ -29,6 +29,10 @@
  =syntax-keyword= constructs keyword Syntax from computed text, while
  =syntax-list-append= composes generated argument sequences without exposing
  mutable AST storage.
+ =syntax-lambda= constructs a lambda Syntax node from an untyped parameter
+ list and a non-empty body list.  A leading string is retained as the
+ procedure's documentation.  It exists for source transformers that need to
+ introduce callable definitions without reparsing generated source.
 
  A top-level =reader-block PATTERN TARGET= declaration gives TARGET ownership
  of a following indented region. The initial pattern form is =KEYWORD_=: the

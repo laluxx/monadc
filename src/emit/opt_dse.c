@@ -1,8 +1,9 @@
+/// opt_dse.c — IR optimization pass: dse
+//// Implementation
 /*
  * Dead-store elimination: removes memory stores to locations that
  * are never subsequently read before being overwritten or going dead.
  *
- * Ported from Nytrix ir/opt/dse.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -101,7 +102,7 @@ static int find_alloc_root_depth(const ir_func_t *f, const int *defs, int v, int
   if (in->op == IR_ALLOCA)
     return v;
   if (in->op == IR_CALL && in->symbol &&
-      (strcmp(in->symbol, "rt_tbuf_new_raw") == 0 ||
+      (monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_NEW_RAW) ||
        strcmp(in->symbol, "malloc") == 0 ||
        strcmp(in->symbol, "calloc") == 0)) {
     return v;

@@ -1,0 +1,212 @@
+;;; Dust.mon --- Incremental lazy disk-usage trees
+
+:author "Monad Core"
+:version "0.1.0"
+:keywords "how-to incremental lazy tree filesystem dust"
+
+;;; Commentary:
+
+ This is the use-case layer for Control.Incremental: a directory node stores
+ its aggregate size as a revision-keyed lazy cell. Updating one file creates a
+ fresh cell for each affected ancestor; unchanged subtrees keep their cells.
+ Reading a total forces only the requested aggregate, and call-by-need shares
+ that result.
+
+ Dust itself does not persist an incremental tree cache. This example shows
+ the cache as an explicit Monad extension, not as a claim about Dust internals.
+ It focuses on the core data-structure contract and a small deterministic
+ directory-shaped example; it is not a full replacement for Dust's CLI,
+ filesystem walker, terminal sizing, LS_COLORS integration, filters, or
+ platform-specific ANSI decisions. Dust's renderer uses █▓▒░ space to encode
+ directory depth and colors the largest sibling's size red; actual name colors
+ depend on LS_COLORS and terminal behavior.
+
+;;; Code:
+
+import Control.Incremental
+import Control.Lazy
+import IO
+
+module Main
+
+
+data DustTree
+  = DustDirectory String Int (IncrementalCell Int) (IncrementalCell Int) (IncrementalCell Int) [DustTree]
+  | DustFile String (IncrementalCell Int)
+
+
+define dust-node-size :: DustTree -> Int
+  [DustDirectory _ _ _ _ total _] -> force (incremental-result total)
+  [DustFile _ total] -> force (incremental-result total)
+
+
+define dust-child-sizes :: [DustTree] -> Int
+  [] -> 0
+  [child|remaining] -> (dust-node-size child) + (dust-child-sizes remaining)
+
+
+define dust-file :: String -> Int -> Int -> DustTree
+  name revision bytes ->
+    DustFile name (incremental-cell revision (lambda (_) bytes))
+
+
+define dust-empty-total :: IncrementalCell Int
+  incremental-cell 0 (lambda (_) 0)
+
+
+define dust-directory ::
+  String -> Int -> Int -> Int -> Int -> [DustTree] -> DustTree
+  name key own-revision children-revision own-bytes children ->
+    def own-total (incremental-cell own-revision (lambda (_) own-bytes))
+    def child-total (incremental-cell children-revision (lambda (_) (dust-child-sizes children)))
+    def total (incremental-zip-with key (lambda (own children) (own + children)) own-total child-total dust-empty-total)
+    DustDirectory name key own-total child-total total children
+
+
+define dust-refresh-directory ::
+  Int -> Int ->            [DustTree] -> DustTree -> DustTree
+  key    children-revision children      previous ->
+    def own-total (dust-directory-own-cache previous)
+    def child-total
+      (incremental-refresh children-revision
+        (lambda _ (dust-child-sizes children))
+        (dust-directory-children-cache previous))
+    def total
+      (incremental-zip-with key (lambda (own child-size) (own + child-size))
+        own-total child-total (dust-directory-total-cache previous))
+    (DustDirectory (dust-tree-name previous) key own-total child-total total children)
+
+
+define dust-tree-name :: DustTree -> String
+  [DustDirectory name _ _ _ _ _] -> name
+  [DustFile name _] -> name
+
+
+define dust-directory-children :: DustTree -> [DustTree]
+  [DustDirectory _ _ _ _ _ children] -> children
+  [DustFile _ _] -> []
+
+
+define dust-first-child :: DustTree -> DustTree
+  [DustDirectory _ _ _ _ _ children] -> dust-first-in children
+  [DustFile _ _] -> error "Dust tree file has no children"
+
+
+define dust-second-child :: DustTree -> DustTree
+  [DustDirectory _ _ _ _ _ children] -> dust-second-in children
+  [DustFile _ _] -> error "Dust tree file has no children"
+
+
+define dust-first-in :: [DustTree] -> DustTree
+  [child|_] -> child
+  [] -> error "Dust tree directory has no first child"
+
+
+define dust-second-in :: [DustTree] -> DustTree
+  [_|remaining] -> dust-first-in remaining
+  [] -> error "Dust tree directory has no second child"
+
+
+define dust-refresh-file :: String -> Int -> Int -> DustTree -> DustTree
+  name revision bytes previous ->
+    DustFile name
+      (incremental-refresh revision
+        (lambda (_) bytes)
+        (dust-file-cache previous))
+
+
+define dust-directory-own-cache :: DustTree -> IncrementalCell Int
+  [DustDirectory _ _ own _ _ _] -> own
+  [DustFile _ total] -> total
+
+
+define dust-directory-children-cache :: DustTree -> IncrementalCell Int
+  [DustDirectory _ _ _ children _ _] -> children
+  [DustFile _ total] -> total
+
+
+define dust-directory-total-cache :: DustTree -> IncrementalCell Int
+  [DustDirectory _ _ _ _ total _] -> total
+  [DustFile _ total] -> total
+
+
+define dust-file-cache :: DustTree -> IncrementalCell Int
+  [DustFile _ total] -> total
+  [DustDirectory _ _ _ _ total _] -> total
+
+
+define dust-projects-before :: () -> DustTree
+  _ -> dust-directory "projects" 20 1 1 0
+    (list
+      (dust-file "compiler.c" 1 12)
+      (dust-file "notes.txt" 1 8))
+
+
+define dust-games-before :: () -> DustTree
+  _ -> dust-directory "games" 30 1 1 0
+    (list (dust-file "save.dat" 1 10))
+
+
+define dust-sample-before :: () -> DustTree
+  _ ->
+    dust-directory "home" 10 1 1 0
+      (list (dust-projects-before ()) (dust-games-before ()))
+
+
+define dust-sample-after :: DustTree -> DustTree
+  previous ->
+    dust-refresh-directory 10 2
+      (list
+        (dust-refresh-directory 20 2
+          (list
+            (dust-refresh-file "compiler.c" 2 21
+              (dust-first-child (dust-first-child previous)))
+            (dust-file "notes.txt" 1 8))
+          (dust-first-child previous))
+        (dust-second-child previous))
+      previous
+
+
+define dust-sample-report :: () -> String
+  _ ->
+    def before (dust-sample-before ())
+    def after (dust-sample-after before)
+    ("dust-style cached tree: "
+      ++ (show (dust-node-size before))
+      ++ " -> "
+      ++ (show (dust-node-size after))
+      ++ " bytes (one file changed)")
+
+
+define main :: Int -io-> Int
+  _ -> write-text stdout (dust-sample-report ())
+
+
+main 0
+
+
+tests
+  :incremental-directory-totals:
+  define dust-test-before (dust-sample-before ())
+  define dust-test-after (dust-sample-after dust-test-before)
+  assert-eq (dust-node-size dust-test-before) 30 "initial tree demand computes the aggregate"
+  assert-eq (dust-node-size dust-test-after) 39 "a changed leaf invalidates and recomputes its ancestors"
+  assert-eq
+    (incremental-same-revision?
+      (dust-directory-total-cache (dust-second-child dust-test-before))
+      (dust-directory-total-cache (dust-second-child dust-test-after)))
+    True
+    "the unchanged game subtree retains its cached aggregate node"
+  assert-eq
+    (dust-node-size
+      (dust-refresh-directory 20 1
+        (list
+          (dust-file "compiler.c" 2 21)
+          (dust-file "notes.txt" 1 8))
+        (dust-directory "projects" 20 1 1 0
+          (list
+            (dust-file "compiler.c" 1 12)
+            (dust-file "notes.txt" 1 8))))
+    20
+    "an equal revision reuses its prior cached total"
+  :incremental-directory-totals:

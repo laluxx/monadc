@@ -1,3 +1,5 @@
+/// opt_devirtualize.c — IR optimization pass: devirtualize
+//// Implementation
 /*
  * Devirtualization: converts indirect calls (function pointer calls,
  * virtual calls) into direct calls when the target can be determined
@@ -12,7 +14,6 @@
  *   Programs Using Static Class Hierarchy Analysis" (ECOOP 1995).
  *   CHA (Class Hierarchy Analysis) for devirtualization.
  *
- * Ported from Nytrix ir/opt/devirtualize.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

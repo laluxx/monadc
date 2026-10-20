@@ -1,8 +1,9 @@
+/// opt_cse.c — IR optimization pass: cse
+//// Implementation
 /*
  * Common-subexpression elimination: detects and deduplicates
  * repeated computations with identical operands within a basic block.
  *
- * Ported from Nytrix ir/opt/cse.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -239,7 +240,7 @@ static bool cse_run_range(ir_func_t *f, size_t begin, size_t end) {
       continue;
     int existing = -1;
     if (cse_lookup(table, in, cap, &existing)) {
-      nir_make_copy(in, existing);
+      ir_make_copy(in, existing);
     } else {
       cse_insert(table, in, cap, in->dst);
     }

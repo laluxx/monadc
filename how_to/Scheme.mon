@@ -210,8 +210,8 @@ define truthy? :: Scm -> Bool
 
 define evaluate-values :: [Scm] -> [ScmBinding] -> [Scm]
   [] _ -> []
-  [value|rest] environment ->
-    prepend (evaluate value environment) (evaluate-values rest environment)
+  [value|rest] env ->
+    prepend (evaluate value env) (evaluate-values rest env)
 
 
 define sum-values :: Int -> [Scm] -> Scm
@@ -255,34 +255,34 @@ define apply-scm :: String -> [Scm] -> Scm
 ;;;; Special forms and evaluation
 
 define evaluate-if :: [Scm] -> [ScmBinding] -> Scm
-  [condition, consequent, alternative] environment
-    | truthy? (evaluate condition environment) -> evaluate consequent environment
-    | otherwise                                -> evaluate alternative environment
+  [condition, consequent, alternative] env
+    | truthy? (evaluate condition env) -> evaluate consequent env
+    | otherwise                        -> evaluate alternative env
   _ _ -> ScmError "if expects three expressions"
 
 
 define evaluate-form :: String -> [Scm] -> [ScmBinding] -> Scm
-  name [value] _ | name = "quote" -> value
-  name values environment | name = "if" -> evaluate-if values environment
-  name values environment ->
-    apply-scm name (evaluate-values values environment)
+  name [value] _  | name = "quote" -> value
+  name values env | name = "if"    -> evaluate-if values env
+  name values env ->
+    apply-scm name (evaluate-values values env)
 
 
 define evaluate-list :: [Scm] -> [ScmBinding] -> Scm
   [] _ -> ScmList []
-  [head|values] environment -> evaluate-call head values environment
+  [head|values] env -> evaluate-call head values env
 
 
 define evaluate-call :: Scm -> [Scm] -> [ScmBinding] -> Scm
-  [ScmSymbol name] values environment -> evaluate-form name values environment
+  [ScmSymbol name] values env -> evaluate-form name values env
   _ _ _ -> ScmError "procedure position must be a symbol"
 
 
 define evaluate :: Scm -> [ScmBinding] -> Scm
   [ScmNumber value] _  -> ScmNumber value
   [ScmBoolean value] _ -> ScmBoolean value
-  [ScmSymbol name] environment -> environment-find name environment
-  [ScmList values] environment -> evaluate-list values environment
+  [ScmSymbol name] env -> environment-find name env
+  [ScmList values] env -> evaluate-list values env
   [ScmError message] _ -> ScmError message
 
 
@@ -308,10 +308,10 @@ define render-scm :: Scm -> String
 
 
 define interpret :: String -> [ScmBinding] -> String
-  source environment ->
+  source env ->
     def parsed (scm-read (decode-utf8 source))
     def expression (reply-value-or (ScmError "parse failed") parsed)
-    render-scm (evaluate expression environment)
+    render-scm (evaluate expression env)
 
 
 ;;; Interactive use

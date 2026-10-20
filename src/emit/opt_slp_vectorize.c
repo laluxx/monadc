@@ -1,8 +1,9 @@
+/// opt_slp_vectorize.c — IR optimization pass: slp vectorize
+//// Implementation
 /*
  * SLP vectorization: groups isomorphic independent scalar operations
  * into packed SIMD instructions using a bottom-up tree-matching pass.
  *
- * Ported from Nytrix ir/opt/slp_vectorize.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

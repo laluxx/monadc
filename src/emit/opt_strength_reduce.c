@@ -1,8 +1,9 @@
+/// opt_strength_reduce.c — IR optimization pass: strength reduce
+//// Implementation
 /*
  * Strength reduction: replaces expensive operations (mul, div, mod
  * by constants) with cheaper equivalent sequences (shift, add, lea).
  *
- * Ported from Nytrix ir/opt/strength_reduce.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -60,11 +61,11 @@ bool ir_strength_reduce(ir_func_t *f) {
      * x + x → x << 1 (same SSA value or load_local pair of one local).
      */
     if (in->op == IR_ADD_I64 &&
-        nir_operands_same_value(f, in->a, in->b, i)) {
+        ir_operands_same_value(f, in->a, in->b, i)) {
       int saved_dst = in->dst;
       int saved_a = in->a;
       int shift_value = f->next_value++;
-      if (!nir_ensure_inst_space(f, 1)) {
+      if (!ir_ensure_inst_space(f, 1)) {
         free(facts);
         return false;
       }
@@ -114,7 +115,7 @@ bool ir_strength_reduce(ir_func_t *f) {
          */
         int saved_dst = in->dst;
         int shift_value = f->next_value++;
-        if (!nir_ensure_inst_space(f, 1)) {
+        if (!ir_ensure_inst_space(f, 1)) {
           free(facts);
           return false;
         }
@@ -139,7 +140,7 @@ bool ir_strength_reduce(ir_func_t *f) {
       }
       /*
        * LEA-style: x * (2^k + 1) → (x << k) + x for k in {1,2,3}
-       * (factors 3, 5, 9). Wrapping mul matches under Nytrix i64 wrap.
+       * (factors 3, 5, 9). Wrapping mul matches under wrapping i64 semantics.
        */
       if ((imm == 3 || imm == 5 || imm == 9) && other >= 0) {
         int shift_amt = imm == 3 ? 1 : imm == 5 ? 2 : 3;
@@ -147,7 +148,7 @@ bool ir_strength_reduce(ir_func_t *f) {
         int saved_a = other;
         int shift_imm = f->next_value++;
         int shift_res = f->next_value++;
-        if (!nir_ensure_inst_space(f, 2)) {
+        if (!ir_ensure_inst_space(f, 2)) {
           free(facts);
           return false;
         }
@@ -182,7 +183,7 @@ bool ir_strength_reduce(ir_func_t *f) {
         int saved_a = other;
         int shift_imm = f->next_value++;
         int shift_res = f->next_value++;
-        if (!nir_ensure_inst_space(f, 2)) {
+        if (!ir_ensure_inst_space(f, 2)) {
           free(facts);
           return false;
         }
@@ -211,7 +212,7 @@ bool ir_strength_reduce(ir_func_t *f) {
     if (in->op == IR_DIV_I64 || in->op == IR_MOD_I64) {
       const ir_range_t *dividend_range = &facts[in->a].range;
       /*
-       * Loads intentionally do not carry an immutable range in NYIR. For a
+       * Loads intentionally do not carry an immutable range in IR. For a
        * local whose latest store dominates this straight-line use, recover the
        * stored value's fact without pretending this is general MemorySSA.
        */
@@ -286,7 +287,7 @@ bool ir_strength_reduce(ir_func_t *f) {
          * An earlier attempt at this rewrite used the low 64 bits of the
          * product, SAR, and a naive 2*r1 update whose overflow zeroed r1 and
          * made the search loop spin forever on real IR (repro: gcbench's
-         * rt_main at --nyir-dump with PHIs preserved, divisor 3).  It never
+         * rt_main at --ir-dump with PHIs preserved, divisor 3).  It never
          * emitted correct code for any divisor, so it is removed rather than
          * patched; revisit with IR_SHR_I64 + IR_MULHI_I64 in place.
          */

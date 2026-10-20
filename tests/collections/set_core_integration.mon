@@ -1,14 +1,16 @@
 :TEST-ID tests.set.core-integration
 :TEST-CONTEXT dec.core-libs.set-api-methods-2026-07-16
 :TEST-PURPOSE Core Set API integration: cardinality over image, member? over unions, and set-builder comprehension.
-:TEST-ATOM Set.member? over {x ∈ xs | p} comprehension parses once comprehension sugar exists.
+:TEST-ATOM Set.member? over documented bounded comprehension {x in xs | p x}.
 :TEST-EXPECT compile
-:TEST-TIER future
+:TEST-TIER regression
 import Data.Set
 
 module Main
 
 show (cardinality (image (lambda (x) 0) {1 2 3}))
 show (Set.member? 3 (union {1 2} {2 3}))
-show (Set.member? 4 {x ∈ {1 2 3 4} | x > 2})
+show (Set.member? 3 {2 3})
+show (to-ascending-list (union {1 2} {2 3}))
+show (Set.member? 4 {x in {1 2 3 4} | x > 2})
 show (in-set? 3 (union {1 2} {2 3}))

@@ -1,0 +1,109 @@
+#+TITLE: Monad Core — Haskell Prelude Incremental Cycle 04
+#+SUBTITLE: UTF-8 quoted literal decoding, Read/Show integration, lexical validation and defensive byte budgets
+#+DATE: 2026-10-18
+#+OPTIONS: toc:2 num:t
+
+* Reproducible baseline
+
+Apply in ascending order:
+- =core.tar(20261018-115955).gz=
+- =core-haskell-prelude-cycle01-incremental-20261018.tar.gz=
+- =core-haskell-prelude-cycle02-incremental-20261018.tar.gz=
+- =core-haskell-prelude-cycle03-incremental-20261018.tar.gz=
+- Then this Cycle 04 archive, containing *only* files listed below.
+
+Reference specification (normative Haskell 2010, not unqualified modern GHC semantics):
+- https://www.haskell.org/onlinereport/haskell2010/haskellch2.html (especially §2.6)
+- https://www.haskell.org/onlinereport/haskell2010/haskellch9.html (§9.2)
+- https://haskell.foundation/haskell-2010-revised-report/predefined-types.html (§6.1.2)
+
+* File-level changes
+
+| File | Kind | Responsibility |
+|------+-------+----------------|
+| =core/prelude/Text/Literal.mon= | NEW | Haskell-like escaped scalar/UTF-8 string literal parser & renderer; scalar-safe number parsing, named/control escapes, string gaps, bounded decode. |
+| =core/prelude/Text/Lex.mon= | MODIFIED | Quote boundary recognizer handles gaps and rejects invalid escaped tokens; explicit =lexTokenWithin= byte limit. |
+| =core/prelude/Text/Read.mon= | MODIFIED | =Read String= and ASCII-intersection =Read Char=; exported =readWithin?= for untrusted input. |
+| =core/prelude/Text/Show.mon= | MODIFIED | Quoted =Show String=, ASCII-intersection =Show Char=, no modification to builtin diagnostic =show=. |
+| =core/tests/test_prelude_haskell2010_cycle04.py= | NEW | Independent Python model: escape grammar, ASCII names, malformed cases, seeded Unicode round trips, static source/import DAG gates. |
+| =core/tests/run_prelude_cycle04_native.sh= | NEW | Fail-closed native acceptance. |
+| =core/prelude/PRELUDE_HASKELL2010_CYCLE04.org= | NEW | This record and the concrete remaining work. |
+
+* Semantic contracts
+
+** Unicode scalar versus byte Char
+
+=String= is byte-addressed UTF-8 (=core/prelude/Data/String.mon=); =Char=
+represents a runtime byte (=Data.Char=). Haskell =Char= is a Unicode scalar.
+This ABI distinction cannot be solved by pretending =chr 955= is a lawful
+Haskell Char. The new =Text.Literal.readCharLiteralScalar?= accepts the
+complete Unicode scalar range via =Int?= and can parse ='λ'= or ='\\x3bb'=.
+The actual =Read Char=/=Show Char= instances intentionally accept *only ASCII*
+to avoid loss/corruption above U+007F. A native UnicodeScalar Char type and
+compiler/FFI string iteration agreement are prerequisites for full Haskell
+Unicode =Char= compliance. =String= remains distinct from Haskell =[Char]=.
+
+** Lexical correctness and round-trip safety
+
+- Quoted input must be canonical valid UTF-8. Unicode surrogates and values
+  above U+10FFFF cannot enter the decoded scalar list.
+- Numeric escapes are maximal-munch in decimal/octal/hex. The scanner bounds
+  intermediate values *before multiplication* and rejects overlong values.
+- Haskell ASCII mnemonics (NUL..US, SP, DEL), caret-controls, simple escapes,
+  quote escapes, string-only =\\&= and whitespace gaps are supported.
+- =\\&= is the empty *string* escape; it is forbidden inside Char literals.
+- The renderer emits =\\xHEX\\&= if a directly following scalar could
+  otherwise be swallowed by the numeric escape. This is a semantic invariant.
+- Raw CR/LF and ASCII control characters are not silently admitted; a
+  newline may be spanned only inside a properly terminated string gap.
+- Empty string/zero codepoint are real values; they are not treated as parse
+  failure. Invalid/malformed fragments fail without manufacturing U+FFFD.
+- Whitespace and comments outside tokens continue to be governed by
+  =Text.Lex= rather than the literal decoder.
+- =Show String= follows the lawful quoted-literal round-trip contract for
+  valid UTF-8; its exact choice of escape spelling is *not* GHC-identical.
+
+** Demand / resource controls
+
+=lexTokenWithin=, =readWithin?= and =readStringLiteralWithin?= are additive,
+opt-in interfaces taking nonnegative byte budgets. Oversized input is
+rejected whole, never truncated into a superficially complete token. Their
+purpose is to protect recursive parsing paths for explicitly bounded data.
+Unbounded Haskell-style =read=, =lexToken= and =showStringLiteral= still have
+stack-depth and String-concatenation limitations. This cycle does *not* claim
+an amortized-linear byte builder or hostile-input parser time budgets.
+
+* Verification performed / interpretation
+
+- =python3 -m unittest discover -s core/tests -p 'test_prelude_haskell2010*.py'=-
+  is a Python source/reference-model suite; it does NOT compile Monad code.
+- =python3 -m pytest core/tests -q --disable-warnings --maxfail=1= runs the
+  available repository Python regressions. It does NOT exercise new Monad
+  methods unless explicitly wired to a native compiler.
+- =bash core/tests/run_prelude_cycle04_native.sh= must exit with status 2
+  when =build/bin/monad= is absent. Only full compiler checks, embedded
+  assertions, and =./make test-core= establish native acceptance.
+- A clean original+Cycles01/02/03 overlay is diffed against the staged tree,
+  and patch archive members are hashed against the staged files. No stale IR,
+  binaries, =.mo=, =.module.o=, =.mldstate= or caches are packaged.
+
+* Remaining issues / next concrete cycle
+
+1. **Critical — native compiler acceptance.** Supply the real Monad compiler
+   and project =make= to typecheck/harness all new and prior .mon modules,
+   resolve diagnostics, and prove dictionary/instance dispatch links.
+2. **Critical — Char ABI.** Replace byte-specific Char with a proper Unicode
+   scalar value type (or explicitly scoped compatibility newtype), auditing
+   FFI, String iteration, =ord/chr=, pattern matching, =Show= and =Read=.
+3. **Full Haskell lexical syntax.** Unicode categories for identifiers and
+   whitespace, multiline/comment trivia edge cases, and layout interactions.
+4. **Performance.** Nonrecursive/iterative UTF-8 lexer and chunked builder to
+   remove stack and quadratic concatenation risk on long literals.
+5. **Full derived Read/Show.** Tuple, infix, record, floating literals,
+   consistent precedence, and generated datatype instances with native
+   round-trip and malformed-input fuzzing.
+6. **Other Prelude/IO/numeric work.** Full RealFloat and effect/IO contracts,
+   proper Haskell lazy evaluation and exporter facade, not yet finished.
+
+This is a substantial *source implementation*, not a declaration of native
+compiler acceptance or of complete Haskell Prelude equivalence.

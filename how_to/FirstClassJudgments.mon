@@ -21,7 +21,7 @@ ascii-identity = \value. value
 ; A colon in expression position constructs evidence, not an annotation that
 ; gets erased.  The result is a sealed, first-class Proof value.
 proof-of-three = 3 : Int
-proof-of-identity = λ[value]. value : (Int -> Int)
+proof-of-identity = λ[value]. value : ([a] -> a)
 
 define preserve-proof :: Proof -> Proof
   evidence -> evidence

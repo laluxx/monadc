@@ -1,3 +1,5 @@
+/// opt_cfg_simplify.c — IR optimization pass: cfg simplify
+//// Implementation
 /*
  * CFG simplification: constant-branch folding, empty-block merging,
  * and trampoline branch threading (BR→LABEL→BR chains flattened,
@@ -9,7 +11,6 @@
  *  Cytron, Ferrante, Rosen, Wegman, Zadeck — "Efficiently Computing
  *   SSA Form and the Control Dependence Graph" (TOPLAS 1991).
  *
- * Ported from Nytrix ir/opt/cfg_simplify.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -56,7 +57,7 @@ bool ir_cfg_simplify(ir_func_t *f) {
       free(value);
       return false;
     }
-    if (!nir_collect_consts(f, known, value)) {
+    if (!ir_collect_consts(f, known, value)) {
       free(known);
       free(value);
       return false;
@@ -125,7 +126,7 @@ bool ir_cfg_simplify(ir_func_t *f) {
         int64_t next_target = -1;
         for (size_t k = 0; k < f->len; ++k) {
           if (f->data[k].op == IR_LABEL && f->data[k].imm == target) {
-            size_t next = nir_next_non_nop(f, k + 1);
+            size_t next = ir_next_non_nop(f, k + 1);
             if (next < f->len && f->data[next].op == IR_BR &&
                 f->data[next].imm != target) {
               if (!cfg_simplify_block_has_phi(f, f->data[next].imm))

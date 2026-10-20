@@ -21,7 +21,7 @@
  that is evidence either the operation is inherently evaluation-sensitive or the
  Evaluation abstraction is missing a lawful generic operation.
 
-;;; Construction and Functoriality
+;;; =Construction and Functoriality=
 
  =branch= receives callbacks rather than already-built children and delegates the
  timing decision entirely to =defer=. Under Strict both callbacks are evaluated
@@ -41,7 +41,7 @@
  This is the same factorization used by Spine and is the intended pattern for
  future recursive structures: shape owns positions, Evaluation owns timing.
 
-;;; Research Basis
+;;; =Research Basis=
 
  Michael Abbott, Thorsten Altenkirch, and Neil Ghani, "Containers: Constructing
  Strictly Positive Types", Theoretical Computer Science 342(1), 2005.

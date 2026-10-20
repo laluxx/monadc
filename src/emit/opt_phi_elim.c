@@ -1,7 +1,9 @@
+/// opt_phi_elim.c — IR optimization pass: phi elim
+//// Implementation
 /*
- * PHI elimination for direct-NYIR backends.
+ * PHI elimination for direct-IR backends.
  *
- * The IR optimizer produces SSA PHIs at O2/O3, but the direct-NYIR
+ * The IR optimizer produces SSA PHIs at O2/O3, but the direct-IR
  * encoders (x86-64 assembler, object encoders, portable/stack backends)
  * have no IR_PHI support.  This pass runs as the last optimization
  * step and lowers every PHI through memory while keeping the
@@ -20,7 +22,6 @@
  * after the branch, and cross-dependent PHIs (v1 = phi(.., v2),
  * v2 = phi(.., v1)) read the live SSA values of their own block.
  *
- * Ported from Nytrix ir/opt/phi_elim.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -59,7 +60,7 @@ bool ir_phi_elim(ir_func_t *f) {
   size_t stk_next_lbl[257] = {0};
   size_t *next_label = f->len <= 256 ? stk_next_lbl : (size_t *)calloc(f->len + 1, sizeof(*next_label));
   if (!next_label)
-    return true;
+    return false;
   next_label[f->len] = f->len;
   for (size_t i = f->len; i-- > 0;)
     next_label[i] = f->data[i].op == IR_LABEL ? i : next_label[i + 1];
@@ -215,7 +216,7 @@ bool ir_phi_elim(ir_func_t *f) {
   }
   for (size_t i = 0; i < store_count; ++i) {
     size_t at = stores[i].insert_at;
-    if (!nir_ensure_inst_space(f, 1)) {
+    if (!ir_ensure_inst_space(f, 1)) {
       ok = false;
       goto done;
     }

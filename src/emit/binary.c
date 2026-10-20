@@ -1,8 +1,9 @@
+/// binary.c — versioned IR serialization
+//// Implementation
 /*
  * IR binary format: reads and writes the versioned, pointer-free
  * IR program bundle for cross-session caching and diagnostics.
  *
- * Ported from Nytrix ir/binary.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "ir_internal.h"
 #include "emit_internal.h"
@@ -20,7 +21,7 @@
  */
 
 enum {
-  IR_BINARY_VERSION = 12,
+  IR_BINARY_VERSION = 13,
   IR_BINARY_MIN_VERSION = 1,
   IR_PHI_VERSION = 8,
   IR_PARAM_TYPES_VERSION = 10,
@@ -43,6 +44,23 @@ enum {
   IR_BINARY_MAX_AUX_ENTRIES = 16 * 1024 * 1024,
   IR_BINARY_MAX_STRING_BYTES = 64 * 1024 * 1024,
 };
+
+static const unsigned char IR_BINARY_MAGIC[4] = {'M', 'D', 'I', 'R'};
+
+/*
+ * Binary IR is an untrusted transport format.  Derived range/effect proofs and
+ * proof-minting flags belong to the current verified optimization session and
+ * must not cross a byte boundary as authority.  Persist only semantic/ABI
+ * flags; reconstruct opcode effects and canonical constant/compare ranges after
+ * loading.
+ */
+static uint32_t ir_binary_semantic_flags(const ir_inst_t *in) {
+  return in ? in->flags & ~IR_INST_F_EPHEMERAL_PROOF_MASK : 0u;
+}
+
+static unsigned ir_binary_semantic_effects(const ir_inst_t *in) {
+  return ir_inst_effects(in);
+}
 
 static const char *ir_func_own_symbol(ir_func_t *f, char *s) {
   if (!f || !s)
@@ -107,9 +125,11 @@ static bool ir_write_i64le(FILE *out, int64_t v) {
   return out && fwrite(b, 1, sizeof(b), out) == sizeof(b);
 }
 
-static bool ir_write_str(FILE *out, const char *s) {
-  uint32_t n = s ? (uint32_t)strlen(s) : 0;
-  return ir_write_u32le(out, n) &&
+static bool ir_write_str(FILE *out, const char *s, uint32_t max_len) {
+  size_t n = s ? strlen(s) : 0u;
+  if (n > max_len || n > UINT32_MAX)
+    return false;
+  return ir_write_u32le(out, (uint32_t)n) &&
          (n == 0 || fwrite(s, 1, n, out) == n);
 }
 
@@ -189,19 +209,20 @@ static bool ir_decode_opcode(uint16_t encoded, uint16_t version,
   return true;
 }
 
+//// Canonical proof-erasing writer
 bool ir_dump_binary(FILE *out, const ir_func_t *f, const char *name) {
-  if (!out || !f)
+  if (!out || !f || !ir_verify(f, NULL, 0))
     return false;
   if (f->len > UINT32_MAX || f->len > IR_BINARY_MAX_INSTRUCTIONS ||
       f->next_value < 0 || f->next_value > IR_BINARY_MAX_VALUES ||
       f->param_count > UINT32_MAX || f->param_count > IR_BINARY_MAX_PARAMS ||
       (f->param_count && !f->param_types))
     return false;
-  if (fwrite("NYIR", 1, 4, out) != 4)
+  if (fwrite(IR_BINARY_MAGIC, 1, sizeof(IR_BINARY_MAGIC), out) != sizeof(IR_BINARY_MAGIC))
     return false;
   if (!ir_write_u16le(out, IR_BINARY_VERSION) || /* format version */
       !ir_write_u16le(out, 0) ||              /* flags */
-      !ir_write_str(out, name && name[0] ? name : "<anon>") ||
+      !ir_write_str(out, name && name[0] ? name : "<anon>", 1024) ||
       !ir_write_i32le(out, f->next_value) ||
       !ir_write_u32le(out, (uint32_t)f->len) ||
       !ir_write_u32le(out, (uint32_t)f->param_count))
@@ -210,11 +231,17 @@ bool ir_dump_binary(FILE *out, const ir_func_t *f, const char *name) {
     if (f->param_types[i] > IR_PARAM_F64 ||
         !ir_write_u8(out, (uint8_t)f->param_types[i]))
       return false;
+  size_t aux_entries = 0;
   for (size_t i = 0; i < f->len; ++i) {
     const ir_inst_t *in = &f->data[i];
-    if (in->op >= IR_OP_COUNT || in->extra_args_len > UINT32_MAX ||
-        in->phi_incoming_len > UINT32_MAX)
+    if (in->op < 0 || in->op >= IR_OP_COUNT || in->cmp < 0 ||
+        in->cmp > IR_CMP_GE || in->extra_args_len > IR_CALL_MAX_ARGS ||
+        in->phi_incoming_len > f->len ||
+        aux_entries > IR_BINARY_MAX_AUX_ENTRIES - in->extra_args_len ||
+        aux_entries + in->extra_args_len >
+            IR_BINARY_MAX_AUX_ENTRIES - in->phi_incoming_len)
       return false;
+    aux_entries += in->extra_args_len + in->phi_incoming_len;
     if (in->arg_sizes &&
         (in->op != IR_CALL || in->imm <= 0 ||
          in->imm > IR_CALL_MAX_ARGS))
@@ -232,16 +259,16 @@ bool ir_dump_binary(FILE *out, const ir_func_t *f, const char *name) {
         !ir_write_i32le(out, in->e) ||
         !ir_write_i32le(out, in->f) ||
         !ir_write_i64le(out, in->imm) ||
-        !ir_write_u32le(out, in->flags) ||
-        !ir_write_u32le(out, in->effects) ||
+        !ir_write_u32le(out, ir_binary_semantic_flags(in)) ||
+        !ir_write_u32le(out, ir_binary_semantic_effects(in)) ||
         !ir_write_u32le(out, in->debug.line) ||
         !ir_write_u32le(out, in->debug.column) ||
-        !ir_write_u8(out, in->range.has_min ? 1 : 0) ||
-        !ir_write_u8(out, in->range.has_max ? 1 : 0) ||
-        !ir_write_i64le(out, in->range.min) ||
-        !ir_write_i64le(out, in->range.max) ||
-        !ir_write_str(out, in->debug.file) ||
-        !ir_write_str(out, in->symbol) ||
+        !ir_write_u8(out, 0) || /* derived range facts are not authority */
+        !ir_write_u8(out, 0) ||
+        !ir_write_i64le(out, 0) ||
+        !ir_write_i64le(out, 0) ||
+        !ir_write_str(out, in->debug.file, 4096) ||
+        !ir_write_str(out, in->symbol, 4096) ||
         !ir_write_u32le(out, (uint32_t)in->extra_args_len))
       return false;
     for (size_t k = 0; k < in->extra_args_len; ++k) {
@@ -265,6 +292,7 @@ bool ir_dump_binary(FILE *out, const ir_func_t *f, const char *name) {
   return true;
 }
 
+//// Hostile-input decoder and trust-boundary reconstruction
 bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
                         size_t name_len, char *err, size_t err_len) {
   if (!in || !out)
@@ -278,7 +306,7 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
   uint32_t inst_count = 0;
 
   if (!ir_read_exact(in, magic, sizeof(magic)) ||
-      memcmp(magic, "NYIR", 4) != 0)
+      memcmp(magic, IR_BINARY_MAGIC, sizeof(IR_BINARY_MAGIC)) != 0)
     goto malformed;
   if (!ir_read_u16le(in, &version) || !ir_read_u16le(in, &flags))
     goto malformed;
@@ -293,9 +321,12 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
       !ir_read_u32le(in, &inst_count))
     goto malformed;
   if (next_value < 0 || next_value > IR_BINARY_MAX_VALUES ||
-      inst_count > IR_BINARY_MAX_INSTRUCTIONS)
+      inst_count > IR_BINARY_MAX_INSTRUCTIONS) {
+    free(loaded_name);
+    ir_func_free(&loaded);
     return ir_err(err, err_len,
-                    "native IR load: artifact exceeds decode budget");
+                  "native IR load: artifact exceeds decode budget");
+  }
   if (version >= IR_PARAM_TYPES_VERSION) {
     uint32_t param_count = 0;
     if (!ir_read_u32le(in, &param_count) || param_count > INT32_MAX ||
@@ -316,12 +347,16 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
       }
     }
   }
-  if (inst_count > (uint32_t)(SIZE_MAX / sizeof(*loaded.data)))
+  if (inst_count > (uint32_t)(SIZE_MAX / sizeof(*loaded.data))) {
+    free(loaded_name);
+    ir_func_free(&loaded);
     return ir_err(err, err_len, "native IR load: instruction count too large");
+  }
   if (inst_count > 0) {
     loaded.data = (ir_inst_t *)calloc(inst_count, sizeof(*loaded.data));
     if (!loaded.data) {
       free(loaded_name);
+      ir_func_free(&loaded);
       return ir_err(err, err_len, NATIVE_LOAD_OOM);
     }
     loaded.cap = inst_count;
@@ -399,6 +434,7 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
       if (extra_len > 0) {
         extra = (int *)malloc((size_t)extra_len * sizeof(*extra));
         if (!extra) {
+          free(debug_file);
           free(symbol);
           free(loaded_name);
           ir_func_free(&loaded);
@@ -407,6 +443,7 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
         for (uint32_t k = 0; k < extra_len; ++k) {
           int32_t v = 0;
           if (!ir_read_i32le(in, &v)) {
+            free(debug_file);
             free(extra);
             free(symbol);
             goto malformed;
@@ -432,6 +469,7 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
       if (arg_sizes_len > 0) {
         arg_sizes = (uint32_t *)malloc((size_t)arg_sizes_len * sizeof(*arg_sizes));
         if (!arg_sizes) {
+          free(debug_file);
           free(extra);
           free(symbol);
           free(loaded_name);
@@ -440,6 +478,7 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
         }
         for (uint32_t k = 0; k < arg_sizes_len; ++k) {
           if (!ir_read_u32le(in, &arg_sizes[k])) {
+            free(debug_file);
             free(arg_sizes);
             free(extra);
             free(symbol);
@@ -461,19 +500,20 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
     }
     aux_entries += phi_len;
     if (phi_len) {
-      if (op != IR_PHI) { free(arg_sizes); free(extra); free(symbol); goto malformed; }
+      if (op != IR_PHI) { free(debug_file); free(arg_sizes); free(extra); free(symbol); goto malformed; }
       phi = malloc((size_t)phi_len * sizeof(*phi));
-      if (!phi) { free(arg_sizes); free(extra); free(symbol); goto malformed; }
+      if (!phi) { free(debug_file); free(arg_sizes); free(extra); free(symbol); goto malformed; }
       for (uint32_t k = 0; k < phi_len; ++k) {
         int32_t value = 0;
         if (!ir_read_i64le(in, &phi[k].predecessor_label) ||
             !ir_read_i32le(in, &value)) {
-          free(phi); free(arg_sizes); free(extra); free(symbol); goto malformed;
+          free(debug_file); free(phi); free(arg_sizes); free(extra); free(symbol); goto malformed;
         }
         phi[k].value = (int)value;
       }
     }
     if (op >= IR_OP_COUNT || cmp > IR_CMP_GE) {
+      free(debug_file);
       free(phi);
       free(arg_sizes);
       free(extra);
@@ -490,12 +530,19 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
     inst.dst = dst;
     inst.a = a;
     inst.b = b;
-    inst.flags = flags32;
-    inst.effects = effects32;
+    /*
+     * Never let serialized optimization evidence mint authority.  Keep only
+     * semantic/ABI flags and reconstruct the opcode's baseline effects.  The
+     * serialized range bytes are parsed for format compatibility but ignored.
+     */
+    (void)effects32;
+    (void)has_min;
+    (void)has_max;
+    inst.flags = flags32 & ~IR_INST_F_EPHEMERAL_PROOF_MASK;
+    inst.effects = ir_inst_effects(&inst);
     inst.debug.line = debug_line;
     inst.debug.column = debug_column;
-    inst.range.has_min = has_min != 0;
-    inst.range.has_max = has_max != 0;
+    inst.range = (ir_range_t){0};
     size_t debug_bytes = debug_file ? strlen(debug_file) + 1 : 0;
     size_t symbol_bytes = symbol ? strlen(symbol) + 1 : 0;
     if (debug_bytes > IR_BINARY_MAX_STRING_BYTES - owned_string_bytes ||
@@ -508,13 +555,6 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
       goto malformed;
     }
     owned_string_bytes += debug_bytes + symbol_bytes;
-    /*
-     * Version 8 serialized the earlier, coarser pointer-memory effect
-     * classification.  Recompute it before verification so valid v8 IR
-     * remains loadable while v9 writes the precise canonical mask.
-     */
-    if (version == 8)
-      inst.effects = ir_inst_effects(&inst);
     if (debug_file && debug_file[0]) {
       inst.debug.file = ir_func_own_symbol(&loaded, debug_file);
       if (!inst.debug.file) {
@@ -544,6 +584,11 @@ bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
     }
     loaded.data[loaded.len++] = inst;
   }
+
+  /* Canonical MDIR consumes the whole stream; reject polyglot/trailing data. */
+  int trailing = fgetc(in);
+  if (trailing != EOF || ferror(in))
+    goto malformed;
 
   if (!ir_verify(&loaded, err, err_len)) {
     free(loaded_name);

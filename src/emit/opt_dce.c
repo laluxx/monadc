@@ -1,8 +1,9 @@
+/// opt_dce.c — IR optimization pass: dce
+//// Implementation
 /*
  * Dead-code elimination: removes unused instructions and unreachable
  * basic blocks from IR after other passes produce dead values.
  *
- * Ported from Nytrix ir/opt/dce.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -85,7 +86,7 @@ bool ir_dce(ir_func_t *f) {
       }
     }
   }
-#define NIR_LABEL_REFERENCED(label)                                            \
+#define IR_LABEL_REFERENCED(label)                                            \
   (label_referenced && (label) >= 0 && (label) <= max_label                    \
        ? label_referenced[(size_t)(label)]                                     \
        : ir_label_referenced(f, (label)))
@@ -106,7 +107,7 @@ bool ir_dce(ir_func_t *f) {
                    IR_EFFECT_MAY_TRAP)) != IR_EFFECT_NONE ||
           in->op == IR_RET || in->op == IR_BR || in->op == IR_BR_IF;
       if (in->op == IR_LABEL)
-        side_effect = NIR_LABEL_REFERENCED(in->imm);
+        side_effect = IR_LABEL_REFERENCED(in->imm);
       bool keep = side_effect || (in->dst >= 0 && used[in->dst]);
       if (!keep)
         continue;
@@ -140,12 +141,12 @@ bool ir_dce(ir_func_t *f) {
                  IR_EFFECT_MAY_TRAP)) != IR_EFFECT_NONE ||
         in->op == IR_RET || in->op == IR_BR || in->op == IR_BR_IF;
     if (in->op == IR_LABEL)
-      side_effect = NIR_LABEL_REFERENCED(in->imm);
+      side_effect = IR_LABEL_REFERENCED(in->imm);
     if (!side_effect && !(in->dst >= 0 && used[in->dst]))
       (void)ir_erase_instruction(f, i - 1);
   }
   if (ml_sz > 256) free(label_referenced);
   if (nv > 256) free(used);
-#undef NIR_LABEL_REFERENCED
+#undef IR_LABEL_REFERENCED
   return true;
 }

@@ -1,3 +1,5 @@
+/// opt_if_convert.c — IR optimization pass: if convert
+//// Implementation
 /*
  * Exact i64 diamond if-conversion.
  *
@@ -5,7 +7,6 @@
  * requires header -> {false,true} -> join with two exclusive predecessors and
  * exactly one join PHI, then moves both bounded arms before SELECT_I64.
  *
- * Ported from Nytrix ir/opt/if_convert.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -206,7 +207,7 @@ static bool ifc_rewrite(ir_func_t *f, size_t branch, const ifc_arm_t *false_arm,
     moved[n++] = f->data[true_arm->insts[i]];
   ir_inst_t old_branch = f->data[branch];
   ir_inst_t phi = f->data[phi_index];
-  if (!nir_ensure_inst_space(f, delta))
+  if (!ir_ensure_inst_space(f, delta))
     return false;
   memmove(&f->data[branch + inserted], &f->data[branch + 1],
           (f->len - branch - 1) * sizeof(*f->data));

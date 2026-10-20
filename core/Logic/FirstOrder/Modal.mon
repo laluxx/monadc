@@ -124,8 +124,8 @@ data BranchStatus
 
 
 layout Tableau
-  entries :: [TableauEntry]
-  status  :: BranchStatus
+  [entries :: [TableauEntry]]
+  [status :: BranchStatus]
 
 data DomainPolicy
   = ConstantDomains
@@ -298,10 +298,12 @@ define render-tableau :: Tableau -> String
 
 
 define tableau-closed? :: Tableau -> Bool
-  tableau.status
-    | [ClosedBranch _ _] -> True
-    | OpenBranch         -> False
-    | IncompleteBranch   -> False
+  tableau ->
+    def branch-status tableau.status
+    branch-status
+      | [ClosedBranch _ _] -> True
+      | OpenBranch         -> False
+      | IncompleteBranch   -> False
 
 
 define predicate-application1 :: String -> Term -> Formula
@@ -479,7 +481,7 @@ define closed-branch-tableau :: [Formula] -> Tableau
 
 
 define open-branch-tableau :: [Formula] -> Tableau
-  formulas -> Tableau (branch-formula-entries 1 formulas) OpenBranch
+  formulas -> (Tableau (branch-formula-entries 1 formulas) OpenBranch)
 
 
 define first-closed-tableau :: [[Formula]] -> Tableau

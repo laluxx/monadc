@@ -1,3 +1,5 @@
+/// opt_tail_call.c — IR optimization pass: tail call
+//// Implementation
 /*
  * Tail Call Optimization: converts SELF-recursive calls in true tail
  * position into argument rebinding plus a jump to the function entry,
@@ -26,7 +28,6 @@
  *    into its parameter slot before branching to the entry label.
  *  - Aggregate (SRET) returns and two-register captures never convert.
  *
- * Ported from Nytrix ir/opt/tail_call.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -134,7 +135,7 @@ bool ir_tail_call(ir_func_t *f, const char *func_name) {
      * cleared call dst leaves no dangling use behind.
      */
     size_t add = (size_t)arity + 1;
-    if (!nir_ensure_inst_space(f, add))
+    if (!ir_ensure_inst_space(f, add))
       return false;
     memmove(&f->data[i + add], &f->data[i],
             (f->len - i) * sizeof(*f->data));

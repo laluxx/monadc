@@ -1,8 +1,9 @@
+/// eval.c — reference IR interpreter
+//// Implementation
 /*
  * IR debug VM: evaluates IR programs in-process for diagnostics,
  * result-oracle comparison, and single-step execution tracing.
  *
- * Ported from Nytrix ir/eval.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "ir_internal.h"
 #include "ir.h"
@@ -510,8 +511,7 @@ bool ir_eval_with_calls(const ir_func_t *f, int64_t *locals,
         else if (native_globaltab_has(in->symbol))
           addr = (uintptr_t)ir_eval_global_cell(in->symbol);
         else if (native_sym_has_prefix(in->symbol,
-                                      NATIVE_SYM_FN_PREFIX) ||
-                 strncmp(in->symbol, "__ny_lambda_", 12) == 0)
+                                      NATIVE_SYM_FN_PREFIX))
           /*
            * Function values are lowered to direct IR calls when invoked;
            * the VM only needs a non-null opaque value for the intermediate

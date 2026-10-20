@@ -1,8 +1,12 @@
 from pathlib import Path
+import subprocess
 import unittest
+
+from src.testing.monad_binary import resolve_monad_binary
 
 
 ROOT = Path(__file__).resolve().parents[3]
+MONAD = resolve_monad_binary()
 
 
 def read(name: str) -> str:
@@ -87,11 +91,46 @@ class CliFlagDualityTests(unittest.TestCase):
         self.assertIn("monad jit file.mon", completion_c)
         self.assertIn("monad -jit file.mon", completion_c)
         self.assertIn("monad test [list|runner|core|laws|windows|how-to|file.mon]", completion_c)
-        self.assertIn("Suites: list, runner, core, laws, windows, how-to, cmake, readme, bytecode, all", completion_c)
         self.assertIn("-S, asm", completion_c)
         self.assertIn("-c, obj", completion_c)
         self.assertIn("-O, optimize", completion_c)
         self.assertIn("--allow-implicit-effects, allow-implicit-effects", completion_c)
+
+    def test_top_level_help_shows_native_emitter_and_compiler_outputs(self):
+        result = subprocess.run(
+            [str(MONAD), "help"],
+            cwd=ROOT,
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for feature in (
+            "emit-x86-64",
+            "header",
+            "compiler output",
+            "--emit-ir",
+            "--emit-bytecode",
+        ):
+            self.assertIn(feature, result.stdout)
+
+    def test_test_suite_menu_lists_executable_suites(self):
+        result = subprocess.run(
+            [str(MONAD), "test", "list"],
+            cwd=ROOT,
+            text=True,
+            encoding="utf-8",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for suite in ("runner", "core", "laws", "bytecode", "windows"):
+            self.assertIn(suite, result.stdout)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
-/* PGO block/edge heat file read/write for the emit layer.
- * Ported from Nytrix ir/profile.c (MIT, Copyright (c) 2026 x3ric). */
+/// profile.c — profile data model and persistence
+//// Implementation
+/* PGO block/edge heat file read/write for the emit layer. */
 /*
- * NYIR profile I/O: reads and writes block/edge heat data for
+ * IR profile I/O: reads and writes block/edge heat data for
  * profile-guided optimization (PGO) tiering and layout decisions.
  */
 #include "ir.h"
@@ -101,7 +102,7 @@ bool native_profile_load_path(const char *path, char *err, size_t err_len) {
   while (fgets(line, sizeof(line), in)) {
     char name[128] = {0};
     uint64_t steps = 0;
-    if (sscanf(line, "NYP2 function=%127s steps=%" SCNu64, name, &steps) == 2) {
+    if (sscanf(line, "MEP2 function=%127s steps=%" SCNu64, name, &steps) == 2) {
       snprintf(loaded_profile.name, sizeof(loaded_profile.name), "%s", name);
       loaded_profile.steps = steps;
       header = true;
@@ -124,7 +125,7 @@ bool native_profile_load_path(const char *path, char *err, size_t err_len) {
   fclose(in);
   if (!header) {
     if (err && err_len)
-      snprintf(err, err_len, "profile '%s' is not NyP2", path);
+      snprintf(err, err_len, "profile '%s' is not MEP2", path);
     native_profile_clear();
     return false;
   }
@@ -188,7 +189,7 @@ bool native_fast_math(void) {
 
 bool native_profile_write(FILE *out, uint64_t edge_count, uint64_t steps,
                              uint64_t hash) {
-  return out && fprintf(out, "NyP2 edges=%" PRIu64 " steps=%" PRIu64
+  return out && fprintf(out, "MEP2 edges=%" PRIu64 " steps=%" PRIu64
                              " hash=%" PRIu64 "\n",
                         edge_count, steps, hash) > 0;
 }
@@ -197,7 +198,7 @@ bool native_profile_read(FILE *in, uint64_t *edge_count, uint64_t *steps,
                             uint64_t *hash) {
   if (!in || !edge_count || !steps || !hash)
     return false;
-  return fscanf(in, "NyP2 edges=%" SCNu64 " steps=%" SCNu64
+  return fscanf(in, "MEP2 edges=%" SCNu64 " steps=%" SCNu64
                     " hash=%" SCNu64,
                 edge_count, steps, hash) == 3;
 }

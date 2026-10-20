@@ -1,98 +1,284 @@
-#+TITLE: src/emit — Native x86-64 Emitter Layer
-#+DATE: 2026-10-06
+#+TITLE: Monad Emit — Verified Native Emission Layer
+#+DATE: 2026-10-07
 #+LANGUAGE: en
-#+FILETAGS: :monadc:emit:x86-64:native:porting:
+#+OPTIONS: toc:2 num:t
+#+FILETAGS: :monad:compiler:emit:ir:machine:native:
 
-This directory is MonadC's general native-emitter layer: target-agnostic
-IR and machine-form infrastructure plus the x86-64 emitter. It is ported
-from the Nytrix compiler's backend (MIT, Copyright (c) 2026 x3ric — see
-[[file:LICENSE]]) by the same method as the original =x86_64.c=
-extraction: mechanical prefix removal (=nyir_→ir_=, =ny_mach_→mach_=,
-=ny_native_→native_=, =ny_x64_→x64_=), dependency reduction to
-self-contained support headers, and upstream-faithful structure kept so
-future upstream improvements can be diffed in.
+* Purpose
 
-* Layout
+=emit= is Monad's operational lowering and native-emission subsystem.  Its
+input is already-lowered compiler IR; its output is optimized IR, machine IR,
+object bytes, or a W^X executable image.  It is deliberately not a parser,
+source-language lowering layer, or QTT authority checker.
 
-** Support layer (frontend-free infrastructure)
-| File                       | Origin (Nytrix)          | Role                                                     |
-|----------------------------+--------------------------+----------------------------------------------------------|
-| =emit_internal.h=          | =native/internal.h=      | Writer/error/alloc/hash support (frontend-free)          |
-| =emit_io.c=                | (reduced) =native.c=     | Writer, bounded errors, trace hook                       |
-| =emit_stats.c=             | =object/format.c=        | Encode-outcome telemetry counters                        |
-| =objbuf.h/.c=              | =native/object.c=        | Byte buffer, LE writers/patches, symbol helpers, debug lines |
-| =strtab.c=                 | =native/strtab.c=        | Interning pools: strings, consts, globals, literal arrays |
-| =emit_backend.h=           | =native/interface.h=     | Per-target emitter vtable                                |
-| =jit_wx.h/.c=              | =native/jit.c=           | W^X executable images (dlsym resolution deviation)       |
-| =emit_parallel.c= / =emit_compat.c= | (local)         | Thread-pool shims and port compatibility glue            |
+The intended authority flow is:
 
-** IR layer (target-agnostic)
-| =ir.h= / =ir_internal.h=   | =ir/ir.h=, =ir/internal.h= | ~70 scalar/SIMD ops, effects, CFG view, type maps     |
-| =ir_core.c=                | =ir/init.c= (+ =opt/util= hoists) | op names, use-def, clones, dumps, growth       |
-| =machine.h/.c=             | =ir/machine.h/.c=        | Machine form: regs, operands, relocs; NYIR->MIR lowering; post-RA scheduler |
-| =ssa.c=                    | =ir/ssa.c=               | CFG, dominators, mem2reg, phi pruning                    |
-| =verify.c=                 | =ir/verify.c=            | Full structural verifier (verify-after-every-pass)       |
-| =regalloc.c=               | =ir/regalloc.c=          | Split linear scan + coalescing/eviction                  |
-| =isle.c=                   | =ir/isle.c=              | Declarative selection-rule table                         |
-| =profile.c=                | =ir/profile.c=           | PGO block/edge heat files                                |
-| =phi_elim.c→=opt_phi_elim.c= | =ir/opt/phi_elim.c=    | Phi -> parallel copies                                   |
-| =eval.c=                   | =ir/eval.c=              | Debug interpreter VM (the differential oracle)           |
-| =binary.c=                 | =ir/binary.c=            | Versioned IR serialization                               |
-| =tv.c=                     | =ir/tv.c=                | Translation validation (differential + optional Z3)      |
-| =advanced.c=               | =ir/advanced.c=          | BCE, unrolling, strength reduction, inlining, layout     |
-| =opt_*.c= (44 files)       | =ir/opt/*=               | The optimizer suite: const-fold, sccp, cse, gvn, licm, dse, sroa, vectorizers, egraph, scev, pipeline, ... |
+#+BEGIN_EXAMPLE
+QTT meaning
+   |
+   | explicit runtime projection
+   v
+sealed Glyph graph
+   |
+   | verified operational lowering
+   v
+Emit IR -> optimized IR -> machine IR -> allocated MIR -> bytes/relocations
+                                                        -> object or W^X image
+#+END_EXAMPLE
 
-** Object layer
-| =native.h= / =target.c=    | =native/native.h/.c=, =target.c= | Target model + SysV/Win64 ABI tables           |
-| =x64_encode.c=             | =native/object/x64.c=    | Machine-form byte encoder (REX/ModRM/SIB, SSE, magic div) |
-| =x64_obj_legacy.c=         | =native/object.c=        | NYIR-path x86-64 byte encoder (fallback)                 |
-| =i386_obj_legacy.c=        | =native/object.c=        | NYIR-path i386 encoder (ELF32 path)                      |
-| =object_format.c=          | =native/object/format.c= | ELF64/ELF32/COFF/Mach-O containers + debug lines         |
-| =x86_64.c=                 | =native/machine/x86_64.c=| Text emitter: IR isel + machine-form scalar paths        |
-| =emit_ast_path.disabled.inc= | (same)                 | The frontend-AST path, disabled (see below)              |
+QTT owns quantity/effect/capability meaning.  Glyph owns its verified executable
+graph.  Emit owns preservation of runtime behavior below that boundary.  An
+Emit effect bit is therefore an operational code-motion fact, never permission
+to invent or widen a source-level capability.
 
-The theoretical model of the whole chain: [[file:THEORY.org]].
+There is no frontend AST escape hatch in this directory.
 
-* Conventions (match the existing extraction)
+* Architecture
 
-- Functions return =bool= and report through =native_set_err(char*, size_t, ...)=.
-- Plain =malloc= family with overflow-checked growth helpers
-  (=native_malloc_array= etc. in =emit_internal.h=); no arena.
-- Output through =native_writer_t= (=native_put=/=native_printf=).
-- Trace: =trace_enabled("...")=, enabled with =TRACE_EMIT=1=.
-- Dump colors: =MONAD_EMIT_COLOR=1= (dumps are plain by default).
+** IR and trust boundaries
 
-* The disabled AST path
+| Files | Responsibility |
+|-------+----------------|
+| =ir.h=, =ir_core.c= | operational IR vocabulary, ownership, metadata, cloning, diagnostics |
+| =ir_internal.h= | private IR/compiler contracts |
+| =verify.c= | fail-closed structural and semantic IR verifier |
+| =ssa.c= | CFG, dominance, SSA construction/maintenance, phi mechanics |
+| =eval.c= | reference evaluator used by semantic differential tests |
+| =tv.c= | translation validation for modeled fragments |
+| =binary.c= | versioned proof-erasing =MDIR= transport |
+| =profile.c= | profile transport and counters |
+| =oracle.c= | randomized/differential optimization oracle |
 
-Nytrix's =x86_64.c= contains a third lowering path: a small AST/debug
-emitter walking Nytrix's frontend types (=program_t/stmt_t/expr_t=).
-Those types are frontend property and are deliberately not part of this
-general layer, so that path is preserved verbatim in
-=emit_ast_path.disabled.inc= behind =#if 0= (17 of the file's ~90
-top-level blocks stayed live; the disabled region keeps its internal
-structure for diffing). Revive it only with a real AST contract.
+=MDIR= is untrusted transport, not a proof certificate.  Derived range facts,
+no-overflow/narrowing evidence, and =EFFECTS_KNOWN= authority do not survive the
+byte boundary.  Imported IR is structurally verified and canonical metadata is
+reconstructed from semantics that are locally derivable.
 
-* Status of the port (2026-10-06)
+** Runtime ABI as executable specification
 
-The x86-64-relevant surface is COMPLETE and proven end-to-end: the
-contract suite builds a hand-written IR function (CONST 40, CONST 2,
-ADD, RET), verifies it, lowers it to machine form, register-allocates,
-encodes bytes, writes an ELF64 object, links it with a C harness, and
-executes it (prints 42). Structural output is differentially audited
-against binutils readelf. See THEORY.org for the model and
-test_emit_extraction.py for the executable proof.
+=runtime_abi.def= is the single source of truth for compiler-known runtime
+helpers.  It binds each helper identity to exactly one symbol spelling and one
+conservative operational-effect summary.  =runtime_abi.h/.c= generate the typed
+helper vocabulary, lookup/classification APIs, effect summaries, and catalog
+self-check from that manifest.
 
-Not ported, deliberately:
-- =native/aarch64.c= (190 KB) — ISA work, not general infrastructure;
-  revisit when an ARM target is wanted.
-- =native/lower.c= + =lower/*.h= — the Nytrix frontend lowering; only
-  the SysV/AAPCS aggregate classifiers are worth mining later.
-- =native/llvm/= — monadc already has its own LLVM pipeline.
-- =emit.c= / =native.c= orchestration — frontend-coupled; the general
-  entries (=native_emit_elf64_object_from_nirs=, =x64_mach_build_bundle=,
-  =emit_backend_emitter_t=) replace them.
+Optimizers and encoders therefore ask whether a call is, for example,
+=MONAD_RUNTIME_TBUF_INDEX_READ_RAW= instead of scattering raw runtime strings
+through unrelated passes.  Unknown calls remain conservative barriers
+(=CALL | FFI | UNKNOWN_SIDE_EFFECT=).
+
+This removes a particularly dangerous class of drift: code generation,
+optimization legality, and effect reasoning can no longer maintain independent
+lists of what the runtime means.
+
+** Optimization ownership
+
+=opt_pipeline.c= is orchestration, not a home for transformation semantics.
+Pass identity is defined once in =opt_pass_catalog.def=.  The same manifest
+generates the canonical declarations consumed by =ir.h= and the descriptors
+consumed by =opt_pipeline.c=.  Every descriptor has one canonical name and one
+implementation; =ir_pass_catalog_verify= rejects empty descriptors, duplicate
+names, and duplicate implementation aliases.
+
+The old advanced optimization catch-all no longer exists.  Its responsibilities
+now have explicit owners:
+
+| Files | Responsibility |
+|-------+----------------|
+| =opt_facts.c= | scalar facts, induction simplification, range/bounds proofs |
+| =opt_algebraic.c= | local algebraic normalization and restricted rewrite closure |
+| =opt_loop_unroll.c= | counted-loop unrolling with explicit CFG legality |
+| =opt_profile_layout.c= | profile specialization, kernel hints, block layout |
+| =opt_polyhedral_nest.c= | polyhedral/range-driven nested-loop transforms |
+| =opt_inline.c= | interprocedural registry, propagation, and inlining |
+| =opt_tbuf.c= | typed-buffer/private-object transforms |
+| =opt_sroa.c= | one canonical scalar-replacement pass |
+| =opt_loop*.c= | loop discovery, legality, pipeline, vectorization |
+| remaining =opt_*.c= | one named transformation family per translation unit |
+
+Several historical pass names that all invoked the same SROA implementation
+were deleted.  The pipeline now contains one =sroa= identity rather than
+pretending one algorithm is five independent transformations.
+
+** Machine lowering and native emission
+
+| Files | Responsibility |
+|-------+----------------|
+| =machine.h/.c= | machine IR, IR->MIR lowering, machine verification, scheduling |
+| =regalloc.c= | allocation, splitting, spilling, homes, edge copies |
+| =isle.c= | declarative machine-selection/rewrite rules |
+| =abi_aggregates.c= | frontend-neutral aggregate ABI classification |
+| =target.c= | target/ABI/capability description |
+| =tier.c= | compilation-tier policy |
+| =x64_encode.c= | x86-64 machine encoding and relocations |
+| =x86_64.c= | x86-64 textual and machine-form emission |
+| =x64_object.c=, =i386_object.c= | direct IR object paths retained behind explicit ownership |
+| =object_format.c= | ELF/COFF/Mach-O container synthesis |
+| =objbuf.c=, =strtab.c= | byte buffers, symbols, literal pools |
+| =jit_wx.c= | W^X executable-image publication and external resolution |
+| =emit_backend.h= | target emitter interface |
+
+* Core invariants
+
+** Verify before trusting structure
+
+=ir_verify= is the structural gate before machine lowering.  The optimization
+pipeline can verify after every pass and can apply translation-validation and
+semantic-oracle checkpoints.  =mach_verify= checks the executable machine shape
+expected by allocation and encoding.
+
+** Evidence is monotone in authority
+
+A downstream phase may forget proof-only facts.  It may strengthen an
+optimization fact only when a local analysis establishes it.  Serialized bytes,
+profile counts, names, and target preferences are never accepted as semantic
+proof.
+
+** Runtime effects are conservative
+
+Runtime helper effects form a finite operational lattice.  The manifest is
+self-auditing, all known helpers include =CALL=, and unknown calls become an
+optimization barrier rather than accidentally appearing pure.
+
+** Pass identity is unique
+
+A pass name denotes one implementation.  A pass implementation has one
+canonical catalog identity.  Re-running a transform may be useful when the
+pipeline intentionally reaches a new fixed point, but that is expressed by
+sequence placement—not by manufacturing aliases.
+
+** Fail closed
+
+Malformed IR, unsupported machine shapes, impossible ABI assignments, invalid
+relocations, failed validators, and malformed artifacts return errors.  There
+is no source-AST fallback that silently changes the contract.
+
+** Deterministic output
+
+Under identical verified IR, target, policy, profile data, and relevant
+compiler controls, serialization and object emission must be byte-identical.
+The test suite checks both =MDIR= and ELF determinism.
+
+** W^X publication
+
+JIT code is produced in writable memory and published executable only after
+emission/fixups.  Writable data remains separate.  RWX is not a steady state.
+
+* Naming and navigation
+
+Compiler-owned environment controls use =MONAD_EMIT_*=.  Private artifact and
+symbol vocabulary is Monad-owned (=MDIR=, =MEP2=, =mdfn_=, =mdlit_=,
+=.Lmonad.arr.=).
+
+Source navigation deliberately uses semantic comments rather than artificial
+heading labels:
+
+#+BEGIN_SRC c
+/// x86_64.c — x86-64 textual and machine-form emission
+//// Implementation
+#+END_SRC
+
+Every =.c=, =.h=, and manifest =.def= file is audited for a leading semantic
+=///= heading and at least one =////= section boundary.  The old literal heading
+markers are forbidden by the tree audit.
+
+* Build and test contract
+
+The ordinary development gate is:
+
+#+BEGIN_SRC sh
+make check
+#+END_SRC
+
+It performs warning-as-error syntax checks, source-tree architecture/hygiene
+auditing, builds the static library, and executes all =tests/test_*.c= contracts.
+The current suite includes:
+
+- verified IR -> O2 -> evaluator -> =MDIR= -> verified MIR -> ELF smoke coverage;
+- runtime-ABI and optimizer-pass catalog invariants;
+- symbol/import/verifier contracts;
+- deterministic =MDIR= plus every-prefix truncation, bad-magic, and trailing-byte rejection;
+- seeded source-vs-O3 semantic differential testing (64 programs x 24 inputs by default);
+- repeated ELF emission byte determinism.
+
+Additional gates are explicit:
+
+#+BEGIN_SRC sh
+make check-gcc      # independent GCC build/test directory
+make check-clang    # independent Clang -Wpedantic build/test directory
+make sanitize       # ASan + UBSan, O3 semantic corpus retained at reduced size
+make analyze        # Clang analyzer over trust/ownership-critical units
+make analyze-all    # analyzer over every Emit translation unit
+make oracle         # VM/native differential oracle
+make coverage       # gcov-compatible coverage build
+make fuzz-mdir      # build libFuzzer + ASan/UBSan hostile MDIR harness
+#+END_SRC
+
+The handoff contract is:
+
+#+BEGIN_SRC sh
+make release-check
+#+END_SRC
+
+Each compiler/instrumentation mode owns a separate build directory, so a release
+matrix cannot accidentally reuse objects produced under incompatible flags.
+Object dependencies are tracked with =-MMD -MP=, and the static archive is
+created deterministically.
+
+The randomized optimizer corpus is configurable with
+=MONAD_EMIT_TEST_PROGRAMS= and =MONAD_EMIT_TEST_INPUTS=.  The sanitizer gate
+uses a smaller deterministic corpus to keep instrumentation practical without
+removing optimizer semantics from the check.
+
+* Repository integration
+
+This package is self-contained Emit source.  =integration/apply_cycle3.py= in
+the handoff archive is intended to be run from the Monad compiler repository
+root.  It performs the parent-tree cleanup that cannot be represented inside
+this extracted subsystem: removal of obsolete one-shot import tooling and its
+historical extraction contract, cleanup of the old project blurb/context note,
+conversion of semantic comment headings throughout =src=, retirement of an old
+Emit snapshot if still present, and a final repository-level identity scan.
+
+The integration script constructs retired spellings at runtime, so the script
+itself does not reintroduce the vocabulary it is designed to eliminate.
+
+** Monad CLI entry
+
+The parent compiler exposes the verified IR-to-x86-64 text emitter as
+=monad emit-x86-64 <input.mdir> [-o <output.s>]=. The command treats MDIR as
+untrusted transport, reuses =ir_load_binary= verification, and emits one
+function as =monad_native_entry= using the host ABI. It does not translate
+Monad source or replace the LLVM frontend backend: source-to-Emit lowering
+remains a separate integration boundary, and no AST escape hatch is added here.
 
 * Attribution
 
-Ported from Nytrix (MIT). Every ported file carries a header comment
-naming its upstream origin; the license text is in [[file:LICENSE]].
+Some implementation portions derive from MIT-licensed third-party work by
+x3ric.  The required copyright and MIT terms are retained centrally in
+[[file:LICENSE]].  Source files describe their current Monad responsibility,
+not migration history.  Centralizing attribution keeps the legal obligation
+intact while preventing historical implementation identity from becoming API,
+runtime, or architectural identity.
+
+* Theory
+
+[[file:THEORY.org]] states the refinement and authority model in more formal
+terms: verified IR judgements, proof-erasing serialization, operational-effect
+lattice, runtime-helper interpretation, pass composition, lowering simulation,
+register-allocation interference, ABI placement, relocation algebra,
+determinism, W^X publication, and explicit non-claims.
+
+[[file:AUDIT.org]] records the concrete final-cycle engineering changes and the
+release evidence used for handoff.
+
+* Native correctness Cycle 1 (2026-10-08)
+
+See [[file:CYCLE1.org][Cycle 1 invariants, fixes and evidence]] and
+[[file:CYCLE1_RELEASE.org][source-only release contract]].  This Emit-only
+cycle preserves the QTT/Glyph authority separation while strengthening
+native bounds checks, immutable machine encoding, transactional object
+fallbacks, x86-64 rel32 checks, and SSA-safe algebraic transforms.  The
+new native integer differential test runs 256 evaluator/native comparisons
+on supported Linux x86-64 hosts.  It is a bounded test corpus, not a
+claim of complete opcode legalization or production ABI conformance.

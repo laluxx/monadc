@@ -1,3 +1,5 @@
+/// emit_stats.c — emission telemetry and fallback counters
+//// Implementation
 /* Encode-outcome telemetry for the emit layer: how often the machine-form
  * encoder succeeded vs how often the IR encoder fell back, plus the scalar
  * division strategy and per-register-class allocation shapes that explain
@@ -5,14 +7,14 @@
  *
  * This file owns every encode-outcome counter. Encoders call the record
  * functions on their hot paths; tooling reads them through the paired
- * *_stats accessors. Ported from Nytrix native/object/format.c stats
+ * *_stats accessors.
  * (MIT, Copyright (c) 2026 x3ric). */
 #include "emit_internal.h"
 
 #include <stdio.h>
 
 unsigned long long native_stat_mach_ok = 0;
-unsigned long long native_stat_nir_fallback = 0;
+unsigned long long native_stat_ir_fallback = 0;
 unsigned long long native_stat_mach_div_magic = 0;
 unsigned long long native_stat_mach_div_idiv = 0;
 unsigned long long native_stat_regalloc_segments = 0;
@@ -37,14 +39,14 @@ static char first_mach_fallback[512];
 static int first_mach_fallback_set;
 
 void native_mach_encode_stats(unsigned long long *mach_ok,
-                              unsigned long long *nir_fallback) {
+                              unsigned long long *ir_fallback) {
   if (mach_ok)
     *mach_ok = __atomic_load_n(&native_stat_mach_ok, __ATOMIC_RELAXED);
-  if (nir_fallback)
-    *nir_fallback = __atomic_load_n(&native_stat_nir_fallback, __ATOMIC_RELAXED);
+  if (ir_fallback)
+    *ir_fallback = __atomic_load_n(&native_stat_ir_fallback, __ATOMIC_RELAXED);
 }
 
-/* Independence metrics: machine form encode success vs per-function NYIR
+/* Independence metrics: machine form encode success vs per-function IR
  * object fallback. Unsupported machine shapes remain explicit in the
  * per-function reason so a mixed bundle cannot hide its owner. */
 static void native_mach_record(bool machine, const char *symbol,
@@ -53,7 +55,7 @@ static void native_mach_record(bool machine, const char *symbol,
     __atomic_fetch_add(&native_stat_mach_ok, 1, __ATOMIC_RELAXED);
     return;
   }
-  __atomic_fetch_add(&native_stat_nir_fallback, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&native_stat_ir_fallback, 1, __ATOMIC_RELAXED);
   if (__sync_bool_compare_and_swap(&first_mach_fallback_set, 0, 1))
     snprintf(first_mach_fallback, sizeof(first_mach_fallback), "%s: %s",
              symbol && symbol[0] ? symbol : "<unknown>",

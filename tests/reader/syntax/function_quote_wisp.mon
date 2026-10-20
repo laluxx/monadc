@@ -1,0 +1,10 @@
+:TEST-ID tests.reader.syntax.function-quote-wisp
+:TEST-TIER regression
+:TEST-PURPOSE Wisp preserves #' as a prefix reader macro in a map call.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 WzQyXQo=
+
+module Main
+define increment :: Int -> Int
+  x -> x + 1
+show map #'increment [41]

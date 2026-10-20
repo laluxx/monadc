@@ -1,6 +1,7 @@
+/// object_format.c — ELF, COFF, and Mach-O object container synthesis
+//// Implementation
 /* Object container writers: ELF64/ELF32, COFF, Mach-O, plus the DWARF-style
- * debug-line section builder and the x64 bundle orchestrator.
- * Ported from Nytrix native/object/format.c (MIT, Copyright (c) 2026 x3ric). */
+ * debug-line section builder and the x64 bundle orchestrator. */
 /*
  * Object format dispatch: routes machine-form to the correct object
  * encoder (x64, aarch64) and format writer (ELF, COFF, Mach-O).
@@ -505,12 +506,12 @@ static bool native_build_codeview_lines(
     return true;
   if (!obj_u32(out, 4))
     goto fail;
-  size_t name_len = strlen(path && path[0] ? path : "nytrix");
+  size_t name_len = strlen(path && path[0] ? path : "monad");
   size_t obj_payload = 4 + name_len + 1;
   if (obj_payload > UINT16_MAX - 2 ||
       !obj_u16(out, (uint16_t)(obj_payload + 2)) ||
       !obj_u16(out, 0x1101) || !obj_u32(out, 0) ||
-      !obj_emit(out, path && path[0] ? path : "nytrix", name_len + 1))
+      !obj_emit(out, path && path[0] ? path : "monad", name_len + 1))
     goto fail;
   while (out->len & 3u)
     if (!obj_u8(out, 0))
@@ -562,9 +563,6 @@ static bool native_emit_elf64_x64_object_bundle_code(
   uint32_t *reloc_name_offs =
       calloc(X64_OBJ_MAX_RELOCS, sizeof(*reloc_name_offs));
   if (!reloc_symbols || !def_name_offs || !reloc_name_offs) {
-    free(reloc_symbols);
-    free(def_name_offs);
-    free(reloc_name_offs);
     native_set_err(err, err_len, "x86-64 ELF object writer: allocation failed");
     goto done;
   }
@@ -800,9 +798,6 @@ static bool native_emit_coff_x64_object_bundle_code(
   uint32_t *reloc_name_offs =
       calloc(X64_OBJ_MAX_RELOCS, sizeof(*reloc_name_offs));
   if (!reloc_symbols || !def_name_offs || !reloc_name_offs) {
-    free(reloc_symbols);
-    free(def_name_offs);
-    free(reloc_name_offs);
     native_set_err(err, err_len, "x86-64 COFF object writer: allocation failed");
     goto done;
   }
@@ -948,11 +943,6 @@ static bool native_emit_macho_x64_object_bundle_code(
       calloc(X64_OBJ_MAX_RELOCS, sizeof(*macho_relocs));
   if (!reloc_symbols || !def_name_offs || !reloc_name_offs ||
       !macho_defs || !macho_relocs) {
-    free(reloc_symbols);
-    free(def_name_offs);
-    free(reloc_name_offs);
-    free(macho_defs);
-    free(macho_relocs);
     native_set_err(err, err_len, "x86-64 Mach-O object writer: allocation failed");
     goto done;
   }
@@ -1081,6 +1071,56 @@ done:
   return ok;
 }
 
+/* The direct-IR encoder cannot consume PHIs. Never mutate caller-owned IR
+ * while preparing its legacy fallback: the same IR may be concurrently used
+ * for translation validation, repeated compilation, and diagnostics. */
+static bool native_x64_append_phi_safe(
+    obj_buf_t *code, x64_obj_symbol_def_t *defs, size_t *def_count,
+    x64_obj_reloc_t *relocs, size_t *reloc_count,
+    const ir_func_t *source, const native_target_info_t *target,
+    const char *symbol, bool tag_return,
+    native_debug_line_t **debug_lines, size_t *debug_line_count,
+    size_t *debug_line_cap, char *err, size_t err_len) {
+  bool has_phi = false;
+  for (size_t i = 0; i < source->len; ++i)
+    if (source->data[i].op == IR_PHI) {
+      has_phi = true;
+      break;
+    }
+  if (!has_phi)
+    return x64_obj_append_function_debug(
+        code, defs, def_count, relocs, reloc_count, source, target,
+        symbol, tag_return, source, debug_lines, debug_line_count,
+        debug_line_cap, err, err_len);
+  ir_func_t lowered = {0};
+  if (!ir_func_clone(source, &lowered)) {
+    native_set_err(err, err_len, "x86-64 IR fallback: cannot clone input IR");
+    return false;
+  }
+  bool ok = ir_phi_elim(&lowered);
+  if (!ok)
+    native_set_err(err, err_len, "x86-64 IR fallback: PHI elimination failed");
+  /* Some PHI shapes are intentionally left for the machine pipeline.
+   * Never silently pass a partially lowered function to the direct encoder. */
+  if (ok) {
+    for (size_t i = 0; i < lowered.len; ++i) {
+      if (lowered.data[i].op == IR_PHI) {
+        native_set_err(err, err_len,
+                       "x86-64 IR fallback: unsupported PHI edge shape");
+        ok = false;
+        break;
+      }
+    }
+  }
+  if (ok)
+    ok = x64_obj_append_function_debug(
+        code, defs, def_count, relocs, reloc_count, &lowered, target,
+        symbol, tag_return, &lowered, debug_lines, debug_line_count,
+        debug_line_cap, err, err_len);
+  ir_func_free(&lowered);
+  return ok;
+}
+
 bool x64_obj_build_bundle(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
@@ -1089,26 +1129,19 @@ bool x64_obj_build_bundle(
     size_t *def_count, x64_obj_reloc_t *relocs, size_t *reloc_count,
     char *err, size_t err_len) {
   if (!rt_main || !target || !entry_symbol || !entry_symbol[0] || !code ||
-      !defs || !def_count || !relocs || !reloc_count)
+      !defs || !def_count || !relocs || !reloc_count ||
+      (func_count && !funcs))
     return false;
   *def_count = 0;
   *reloc_count = 0;
-  /*
-   * The NYIR object writer cannot encode PHIs.  Callers that keep PHIs alive
-   * through optimization (preserve-phi backends) must destroy them before
-   * reaching this encoder.
-   */
-  ir_phi_elim((ir_func_t *)rt_main);
-  for (size_t i = 0; i < func_count; ++i)
-    ir_phi_elim((ir_func_t *)&funcs[i]);
   for (size_t i = 0; i < func_count; ++i) {
     const char *name = func_names && func_names[i] ? func_names[i] : "unknown_fn";
     char symbol[256];
     snprintf(symbol, sizeof(symbol), NATIVE_FMT_FN,
              target->symbol_prefix ? target->symbol_prefix : "", name);
-    if (!x64_obj_append_function(code, defs, def_count, relocs, reloc_count,
-                                    &funcs[i], target, symbol, false, err,
-                                    err_len)) {
+    if (!native_x64_append_phi_safe(
+            code, defs, def_count, relocs, reloc_count, &funcs[i], target,
+            symbol, false, NULL, NULL, NULL, err, err_len)) {
       if (err && err_len && !err[0])
         native_set_err(err, err_len,
                           "x86-64 object writer: function append failed for %s",
@@ -1119,9 +1152,9 @@ bool x64_obj_build_bundle(
   char entry[256];
   snprintf(entry, sizeof(entry), "%s%s", target->symbol_prefix ? target->symbol_prefix : "",
            entry_symbol);
-  if (!x64_obj_append_function(code, defs, def_count, relocs, reloc_count,
-                                  rt_main, target, entry, tag_return, err,
-                                  err_len))
+  if (!native_x64_append_phi_safe(
+          code, defs, def_count, relocs, reloc_count, rt_main, target,
+          entry, tag_return, NULL, NULL, NULL, err, err_len))
     return false;
   if (!native_strtab_append_defs(code, defs, def_count, err, err_len))
     return false;
@@ -1131,7 +1164,7 @@ bool x64_obj_build_bundle(
 /*
  * Build an x86-64 object bundle one function at a time.  A machine-form
  * failure is recorded with its symbol and owning reason, then only that
- * function uses the established NYIR object encoder.
+ * function uses the established IR object encoder.
  */
 static bool native_x64_build_mixed_bundle_debug(
     const ir_func_t *rt_main, const ir_func_t *funcs,
@@ -1162,8 +1195,14 @@ static bool native_x64_build_mixed_bundle_debug(
     if (x64_obj_def_index(defs, *def_count, symbol) >= 0)
       continue;
     char reason[256] = {0};
+    /* A machine append may fail after publishing bytes, relocations, or
+     * source-map entries. Its fallback must begin at exactly this snapshot. */
+    const size_t start_code = code->len;
+    const size_t start_defs = *def_count;
+    const size_t start_relocs = *reloc_count;
+    const size_t start_debug = debug_line_count ? *debug_line_count : 0;
     mach_func_t mach = {0};
-    bool machine = mach_lower_nir(&funcs[i], &mach, target->caps, reason,
+    bool machine = mach_lower_ir(&funcs[i], &mach, target->caps, reason,
                                      sizeof(reason));
     if (machine)
       machine = x64_mach_append_function_debug(
@@ -1176,25 +1215,29 @@ static bool native_x64_build_mixed_bundle_debug(
       continue;
     }
     native_mach_note_encode(false, symbol, reason);
+    code->len = start_code;
+    *def_count = start_defs;
+    *reloc_count = start_relocs;
+    if (debug_line_count)
+      *debug_line_count = start_debug;
     char fallback_err[256] = {0};
     /*
-     * The NYIR object writer has no PHI support.  When the machine path is
+     * The IR object writer has no PHI support.  When the machine path is
      * unavailable (e.g. shapes mach lowering rejects), destroy PHIs in this
      * function first instead of failing the whole object with
      * "unsupported op phi".
      */
-    ir_phi_elim((ir_func_t *)&funcs[i]);
-    if (!x64_obj_append_function_debug(
+    if (!native_x64_append_phi_safe(
             code, defs, def_count, relocs, reloc_count, &funcs[i], target,
-            symbol, false, &funcs[i], debug_lines, debug_line_count,
-            debug_line_cap, fallback_err, sizeof(fallback_err))) {
+            symbol, false, debug_lines, debug_line_count, debug_line_cap,
+            fallback_err, sizeof(fallback_err))) {
       if (getenv("DUMP_MACH"))
-        fprintf(stderr, "native bundle fallback failed %s: machine=%s nir=%s\n",
+        fprintf(stderr, "native bundle fallback failed %s: machine=%s ir=%s\n",
                 symbol, reason[0] ? reason : "unsupported",
                 fallback_err[0] ? fallback_err : "unknown");
       native_set_err(
           err, err_len,
-          "native function %s: machine form failed: %s; NYIR fallback failed: %s",
+          "native function %s: machine form failed: %s; IR fallback failed: %s",
           symbol, reason[0] ? reason : "unsupported machine shape",
           fallback_err[0] ? fallback_err : "object emission failed");
       return false;
@@ -1204,8 +1247,12 @@ static bool native_x64_build_mixed_bundle_debug(
   snprintf(entry, sizeof(entry), "%s%s",
            target->symbol_prefix ? target->symbol_prefix : "", entry_symbol);
   char reason[256] = {0};
+  const size_t start_code = code->len;
+  const size_t start_defs = *def_count;
+  const size_t start_relocs = *reloc_count;
+  const size_t start_debug = debug_line_count ? *debug_line_count : 0;
   mach_func_t top_mach = {0};
-  bool machine = mach_lower_nir(rt_main, &top_mach, target->caps, reason,
+  bool machine = mach_lower_ir(rt_main, &top_mach, target->caps, reason,
                                    sizeof(reason));
   if (machine)
     machine = x64_mach_append_function_debug(
@@ -1216,18 +1263,22 @@ static bool native_x64_build_mixed_bundle_debug(
   if (machine) {
     native_mach_note_encode(true, entry, NULL);
   } else {
+    code->len = start_code;
+    *def_count = start_defs;
+    *reloc_count = start_relocs;
+    if (debug_line_count)
+      *debug_line_count = start_debug;
     if (getenv("DUMP_MACH"))
       fprintf(stderr, "ENTRY-FALLBACK %s reason=%s\n", entry, reason);
     native_mach_note_encode(false, entry, reason);
     char fallback_err[256] = {0};
-    ir_phi_elim((ir_func_t *)rt_main);
-    if (!x64_obj_append_function_debug(
-            code, defs, def_count, relocs, reloc_count, rt_main, target, entry,
-            tag_return, rt_main, debug_lines, debug_line_count, debug_line_cap,
-            fallback_err, sizeof(fallback_err))) {
+    if (!native_x64_append_phi_safe(
+            code, defs, def_count, relocs, reloc_count, rt_main, target,
+            entry, tag_return, debug_lines, debug_line_count,
+            debug_line_cap, fallback_err, sizeof(fallback_err))) {
       native_set_err(
           err, err_len,
-          "native function %s: machine form failed: %s; NYIR fallback failed: %s",
+          "native function %s: machine form failed: %s; IR fallback failed: %s",
           entry, reason[0] ? reason : "unsupported machine shape",
           fallback_err[0] ? fallback_err : "object emission failed");
       return false;
@@ -1255,7 +1306,8 @@ bool native_x64_build_mixed_bundle(
       err_len);
 }
 
-bool native_emit_elf64_object_from_nirs(
+//// ELF object emission from verified IR
+bool native_emit_elf64_object_from_ir_set(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *path,
@@ -1278,7 +1330,7 @@ bool native_emit_elf64_object_from_nirs(
   size_t debug_line_cap = 0;
   bool ok = native_x64_build_mixed_bundle_debug(
       rt_main, funcs, func_names, func_count, target,
-      entry_symbol ? entry_symbol : "rt_main", tag_return, &code, defs,
+      entry_symbol ? entry_symbol : MONAD_RUNTIME_ENTRY_SYMBOL, tag_return, &code, defs,
       &def_count, relocs, &reloc_count, &debug_lines, &debug_line_count,
       &debug_line_cap, err, err_len);
   if (ok && target && target->target == NATIVE_TARGET_X86_64) {
@@ -1319,7 +1371,7 @@ bool native_emit_elf64_object_from_nirs(
       }
       const char *entry = entry_symbol && entry_symbol[0]
                               ? entry_symbol
-                              : "rt_main";
+                              : MONAD_RUNTIME_ENTRY_SYMBOL;
       char entry_name[256];
       snprintf(entry_name, sizeof(entry_name), "%s%s",
                target->symbol_prefix ? target->symbol_prefix : "", entry);
@@ -1341,7 +1393,7 @@ bool native_emit_elf64_object_from_nirs(
     }
   }
   /*
-   * Prefer denser I-cache when NyP heat is high: keep hot entry last, sort
+   * Prefer denser I-cache when MEP heat is high: keep hot entry last, sort
    * helpers by ascending size (already emit order in machine form bundle).
    */
   ok = ok && native_emit_elf64_x64_object_bundle_code(
@@ -1412,7 +1464,7 @@ static bool native_append_bundle_source_map(
   char entry[256];
   snprintf(entry, sizeof(entry), "%s%s",
            target->symbol_prefix ? target->symbol_prefix : "",
-           entry_symbol && entry_symbol[0] ? entry_symbol : "rt_main");
+           entry_symbol && entry_symbol[0] ? entry_symbol : MONAD_RUNTIME_ENTRY_SYMBOL);
   int entry_i = x64_obj_def_index(defs, def_count, entry);
   if (entry_i >= 0 && !defs[entry_i].is_data && rt_main) {
     for (size_t j = 0; j < rt_main->len; ++j) {
@@ -1432,7 +1484,7 @@ static bool native_append_bundle_source_map(
   return true;
 }
 
-static bool native_emit_x64_object_from_nirs(
+static bool native_emit_x64_object_from_ir_set(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *path,
@@ -1473,16 +1525,16 @@ static bool native_emit_x64_object_from_nirs(
   return ok;
 }
 
-static bool native_emit_x64_object_from_nir(
-    const ir_func_t *nyir, const native_target_info_t *target,
+static bool native_emit_x64_object_from_ir(
+    const ir_func_t *ir, const native_target_info_t *target,
     const char *path, const char *symbol_name, bool tag_return, char *err,
     size_t err_len, const char *missing_msg, x64_single_writer_fn write) {
-  if (!nyir || !path || !symbol_name || !symbol_name[0]) {
+  if (!ir || !path || !symbol_name || !symbol_name[0]) {
     native_set_err(err, err_len, "%s", missing_msg);
     return false;
   }
   x64_obj_ctx_t ctx = {.target = target, .err = err, .err_len = err_len};
-  if (!x64_obj_emit_code(&ctx, nyir, tag_return)) {
+  if (!x64_obj_emit_code(&ctx, ir, tag_return)) {
     x64_obj_ctx_free(&ctx);
     return false;
   }
@@ -1492,63 +1544,63 @@ static bool native_emit_x64_object_from_nir(
   return ok;
 }
 
-bool native_emit_coff_x64_object_from_nirs(
+bool native_emit_coff_x64_object_from_ir_set(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *path,
     const char *entry_symbol, bool tag_return, char *err, size_t err_len) {
-  return native_emit_x64_object_from_nirs(
+  return native_emit_x64_object_from_ir_set(
       rt_main, funcs, func_names, func_count, target, path, entry_symbol,
       tag_return, err, err_len, native_emit_coff_x64_object_bundle_code);
 }
 
-bool native_emit_macho_x64_object_from_nirs(
+bool native_emit_macho_x64_object_from_ir_set(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *path,
     const char *entry_symbol, bool tag_return, char *err, size_t err_len) {
-  return native_emit_x64_object_from_nirs(
+  return native_emit_x64_object_from_ir_set(
       rt_main, funcs, func_names, func_count, target, path, entry_symbol,
       tag_return, err, err_len, native_emit_macho_x64_object_bundle_code);
 }
 
-bool native_emit_coff_x64_object_from_nir(const ir_func_t *nyir,
+bool native_emit_coff_x64_object_from_ir(const ir_func_t *ir,
                                              const native_target_info_t *target,
                                              const char *path,
                                              const char *symbol_name,
                                              bool tag_return, char *err,
                                              size_t err_len) {
-  return native_emit_x64_object_from_nir(
-      nyir, target, path, symbol_name, tag_return, err, err_len,
+  return native_emit_x64_object_from_ir(
+      ir, target, path, symbol_name, tag_return, err, err_len,
       "x86-64 COFF object writer: missing input",
       native_emit_coff_x64_object_code);
 }
 
-bool native_emit_macho_x64_object_from_nir(const ir_func_t *nyir,
+bool native_emit_macho_x64_object_from_ir(const ir_func_t *ir,
                                               const native_target_info_t *target,
                                               const char *path,
                                               const char *symbol_name,
                                               bool tag_return, char *err,
                                               size_t err_len) {
-  return native_emit_x64_object_from_nir(
-      nyir, target, path, symbol_name, tag_return, err, err_len,
+  return native_emit_x64_object_from_ir(
+      ir, target, path, symbol_name, tag_return, err, err_len,
       "x86-64 Mach-O object writer: missing input",
       native_emit_macho_x64_object_code);
 }
 
-bool native_emit_elf64_object_from_nir(const ir_func_t *nyir,
+bool native_emit_elf64_object_from_ir(const ir_func_t *ir,
                                           const native_target_info_t *target,
                                           const char *path,
                                           const char *symbol_name,
                                           bool tag_return, char *err,
                                           size_t err_len) {
-  if (!nyir || !path || !symbol_name || !symbol_name[0]) {
+  if (!ir || !path || !symbol_name || !symbol_name[0]) {
     native_set_err(err, err_len,
                       "x86-64 ELF object writer: missing input");
     return false;
   }
   x64_obj_ctx_t ctx = {.target = target, .err = err, .err_len = err_len};
-  if (!x64_obj_emit_code(&ctx, nyir, tag_return)) {
+  if (!x64_obj_emit_code(&ctx, ir, tag_return)) {
     x64_obj_ctx_free(&ctx);
     return false;
   }
@@ -1660,7 +1712,7 @@ done:
   return ok;
 }
 
-bool native_emit_elf32_i386_object_from_nirs(
+bool native_emit_elf32_i386_object_from_ir_set(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *path,
@@ -1804,6 +1856,12 @@ bool native_emit_elf32_i386_object_from_nirs(
           relocs, reloc_count, defs, def_count, reloc_symbols,
           &reloc_symbol_count, err, err_len))
     goto done;
+
+  if (reloc_symbol_count > 0 && !reloc_name_offs) {
+    native_set_err(err, err_len,
+                   "i386 ELF object writer: missing relocation-name table");
+    goto done;
+  }
 
   const char shstr[] = "\0.text\0.rel.text\0.symtab\0.strtab\0.shstrtab\0";
   const uint32_t sh_text = 1;

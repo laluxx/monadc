@@ -1,0 +1,26 @@
+:TEST-ID tests.codegen.type.hm.collections.self-type-alias.000
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY types
+:TEST-SUBSET hm/collections/self-type-alias
+:TEST-QUALITY type-system-positive-regression
+:TEST-CODEGEN-ATOM atom.type.hm.collections.self-type-alias.000
+:TEST-TYPE-ATOM atom.type.hm.collections.self-type-alias.000
+:TEST-CONTEXT monadc.context.types.self-type-set-alias
+:TEST-PURPOSE A type module's circle Self alias targets the module type, not the first set member.
+:TEST-ATOM A module-scoped method specializes for every member of its Self set.
+:TEST-EXPECT compile, run
+:TEST-MENU types/hm/collections/self-type-alias/atom.type.hm.collections.self-type-alias.000
+:TEST-MENU-PATH codegen/types/hm/collections/self-type-alias/atom.type.hm.collections.self-type-alias.000
+:TEST-CLI-TARGET codegen types hm collections self-type-alias
+:TEST-EXPECT-STDOUT-B64 My41CjQyCjMuNQo=
+
+(module Main)
+(type ◯ :: {Int Float})
+define self-id :: ◯ -> ◯
+  value -> value
+method self-method-id :: ◯ -> ◯
+  value -> value
+show (Float.self-method-id 3.5)
+show (Int.self-method-id 42)
+show (self-id 3.5)

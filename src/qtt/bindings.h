@@ -9,16 +9,16 @@
 #define QTT_BINDER_UNRESOLVED UINT64_C(0)
 
 typedef enum {
-    QTT_BINDINGS_OK = 0,
-    QTT_BINDINGS_OUT_OF_MEMORY,
-    QTT_BINDINGS_DUPLICATE_BINDER,
+  QTT_BINDINGS_OK = 0,
+  QTT_BINDINGS_OUT_OF_MEMORY,
+  QTT_BINDINGS_DUPLICATE_BINDER,
 } QttBindingError;
 
 typedef struct {
-    QttBindingError error;
-    uint64_t binder_count;
-    uint64_t closure_count;
-    const char *duplicate_name;
+  QttBindingError error;
+  uint64_t binder_count;
+  uint64_t closure_count;
+  const char *duplicate_name;
 } QttBindingSummary;
 
 /*
@@ -33,6 +33,9 @@ typedef struct {
  */
 QttBindingSummary qtt_bindings_resolve(AST *root);
 QttBindingSummary qtt_bindings_resolve_many(AST **roots, size_t count);
+/* Resolve compiler-created trees after a module's source bindings. Preserve
+ * the module's layout metadata and continue its binder/closure ID sequence. */
+QttBindingSummary qtt_bindings_resolve_generated(AST *root);
 const Type *qtt_bindings_layout_type(const char *name);
 
 #endif

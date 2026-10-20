@@ -1,3 +1,5 @@
+/// objbuf.h — object byte buffer and relocation utilities
+//// Public contract
 #ifndef NATIVE_OBJECT_INTERNAL_H
 #define NATIVE_OBJECT_INTERNAL_H
 
@@ -17,7 +19,7 @@ typedef struct {
 #define OBJ_RELOC_AARCH64_ADR_PREL_PG_HI21 4
 #define OBJ_RELOC_AARCH64_ADD_ABS_LO12_NC 5
 
-/* A single straight-line Nytrix function can legitimately contain hundreds
+/* A single straight-line function can legitimately contain hundreds
  * of calls. Keep the program-level relocation transport larger than the
  * function-count limit so x86-64 JIT/object emission does not reject such a
  * program before the encoder or linker sees it. */
@@ -116,7 +118,7 @@ bool native_arraytab_append_defs(obj_buf_t *code,
 typedef struct {
   obj_buf_t code;
   const native_target_info_t *target;
-  const ir_func_t *nyir;
+  const ir_func_t *ir;
   x64_obj_valmap_t valmap;
   int value_slots, spill_slots, callee_save_slots, local_slots, frame_bytes;
   bool *value_f64, *value_f32, *local_f64, *local_f32;
@@ -153,11 +155,11 @@ void obj_free(obj_buf_t *b);
 bool obj_emit(obj_buf_t *b, const void *data, size_t len);
 
 /* Format a relocation symbol name for `prefix`: pooled data symbols pass
- * through verbatim, callables gain the "ny_fn_" function prefix. */
+ * through verbatim, callables gain the canonical generated-function prefix. */
 
-/* Top-level entry: emit a set of NYIR functions (rt_main first) into an
+/* Top-level entry: emit a set of IR functions (rt_main first) into an
  * ELF64 x86-64 relocatable object at `path`. (object_format.c) */
-bool native_emit_elf64_object_from_nirs(
+bool native_emit_elf64_object_from_ir_set(
     const ir_func_t *rt_main, const ir_func_t *funcs,
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *path,
@@ -167,10 +169,9 @@ bool obj_reloc_symbol(char *out, size_t out_len, const char *prefix,
                       const char *symbol);
 
 /* Value-ID -> defining-instruction map. Owned by the x86-64 encoder
- * (x64_obj_legacy.c) because only it builds one per function emission. */
-void x64_obj_valmap_init(x64_obj_valmap_t *m, const ir_func_t *nyir);
+ * (x64_object.c) because only it builds one per function emission. */
+void x64_obj_valmap_init(x64_obj_valmap_t *m, const ir_func_t *ir);
 void x64_obj_valmap_free(x64_obj_valmap_t *m);
-const ir_inst_t *x64_obj_valmap_def(x64_obj_valmap_t *m, int v);
 const ir_inst_t *x64_obj_valmap_def(x64_obj_valmap_t *m, int v);
 bool obj_pad_to(obj_buf_t *b, size_t align);
 bool obj_zero(obj_buf_t *b, size_t len);
@@ -189,7 +190,7 @@ bool elf32_write_sh(obj_buf_t *b, uint32_t name, uint32_t type,
                        uint32_t entsize);
 
 void x64_obj_ctx_free(x64_obj_ctx_t *c);
-bool x64_obj_emit_code(x64_obj_ctx_t *c, const ir_func_t *nyir,
+bool x64_obj_emit_code(x64_obj_ctx_t *c, const ir_func_t *ir,
                           bool tag_return);
 int x64_obj_symbol_index(char symbols[][256], size_t count,
                             const char *name);
@@ -209,12 +210,12 @@ bool x64_obj_collect_reloc_symbols(const x64_obj_reloc_t *relocs,
 bool x64_obj_append_function(
     obj_buf_t *code, x64_obj_symbol_def_t *defs, size_t *def_count,
     x64_obj_reloc_t *relocs, size_t *reloc_count,
-    const ir_func_t *nyir, const native_target_info_t *target,
+    const ir_func_t *ir, const native_target_info_t *target,
     const char *symbol, bool tag_return, char *err, size_t err_len);
 bool x64_obj_append_function_debug(
     obj_buf_t *code, x64_obj_symbol_def_t *defs, size_t *def_count,
     x64_obj_reloc_t *relocs, size_t *reloc_count,
-    const ir_func_t *nyir, const native_target_info_t *target,
+    const ir_func_t *ir, const native_target_info_t *target,
     const char *symbol, bool tag_return, const ir_func_t *source,
     native_debug_line_t **debug_lines, size_t *debug_line_count,
     size_t *debug_line_cap, char *err, size_t err_len);
@@ -284,7 +285,7 @@ bool a64_obj_build_bundle(
     char *err, size_t err_len);
 
 void i386_obj_ctx_free(i386_obj_ctx_t *c);
-bool i386_obj_emit_code(i386_obj_ctx_t *c, const ir_func_t *nyir,
+bool i386_obj_emit_code(i386_obj_ctx_t *c, const ir_func_t *ir,
                            bool tag_return);
 int i386_obj_symbol_index(char symbols[][256], size_t count,
                              const char *name);

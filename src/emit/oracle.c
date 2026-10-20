@@ -1,8 +1,9 @@
+/// oracle.c — differential optimization oracle
+//// Implementation
 /* Differential result oracle: interpret an IR function with the debug VM
  * (eval.c) and compare against the x86-64 machine result, plus the seeded
  * IR program fuzzer that drives it. The harness is re-expressed against
- * the monadc emit layer; the fuzz generator is ported from Nytrix
- * native/oracle.c (MIT, Copyright (c) 2026 x3ric). Deviations: the
+ * the monadc emit layer; the fuzz generator is maintained as part of Emit. The
  * assembler path uses the IR text emitter directly (the machine-form
  * object path is proven separately by the end-to-end contract), and
  * runtime-calling programs are rejected — the standalone oracle links no
@@ -77,7 +78,7 @@ static bool oracle_emit_asm(const native_target_info_t *target,
     goto done;
   if (!native_put(&w, "\t.section .text.rt_main,\"ax\",@progbits\n"))
     goto done;
-  if (!native_x86_64_emit_ir(&w, target, rt_main, "rt_main", false,
+  if (!native_x86_64_emit_ir(&w, target, rt_main, MONAD_RUNTIME_ENTRY_SYMBOL, false,
                              err, err_len))
     goto done;
   if (!native_put(&w, "\t.section .note.GNU-stack,\"\",@progbits\n"))

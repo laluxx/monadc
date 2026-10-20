@@ -41,6 +41,33 @@ if(GLYPH_MONAD_ROOT)
     glyph_strict(glyph_monad_qtt_bridge)
 endif()
 
+# Optional operational backend adapter. Emit remains a sibling compiler
+# subsystem; Glyph's trusted kernel does not depend on machine code generation.
+# Consumers must provide both an Include root and an independently built Emit
+# static archive, not an accidental build-order or relative path assumption.
+set(GLYPH_EMIT_ROOT "" CACHE PATH "Monad Emit source directory (contains ir.h)")
+set(GLYPH_EMIT_LIBRARY "" CACHE FILEPATH "Compiled Monad Emit static archive")
+if(GLYPH_EMIT_ROOT)
+    if(NOT EXISTS "${GLYPH_EMIT_ROOT}/ir.h")
+        message(FATAL_ERROR "GLYPH_EMIT_ROOT must contain ir.h")
+    endif()
+    if(NOT EXISTS "${GLYPH_EMIT_LIBRARY}")
+        message(FATAL_ERROR "GLYPH_EMIT_LIBRARY must name the built Emit archive")
+    endif()
+    add_library(glyph_emit_bridge STATIC integration/glyph_emit.c)
+    target_include_directories(glyph_emit_bridge PRIVATE ${GLYPH_EMIT_ROOT})
+    target_include_directories(glyph_emit_bridge PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(glyph_emit_bridge PUBLIC glyph ${GLYPH_EMIT_LIBRARY})
+    glyph_strict(glyph_emit_bridge)
+    if(GLYPH_MONAD_ROOT)
+        add_library(glyph_emit_qtt_artifact STATIC integration/glyph_emit_artifact.c)
+        target_include_directories(glyph_emit_qtt_artifact PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+        target_link_libraries(glyph_emit_qtt_artifact PUBLIC
+            glyph_emit_bridge glyph_monad_qtt_bridge)
+        glyph_strict(glyph_emit_qtt_artifact)
+    endif()
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
     foreach(test_name kernel qtt_import render instance_schema)

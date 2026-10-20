@@ -1,3 +1,5 @@
+/// ir_internal.h — internal IR analysis and transformation contract
+//// Internal shared facilities
 #ifndef MONADC_EMIT_IR_INTERNAL_H
 #define MONADC_EMIT_IR_INTERNAL_H
 
@@ -6,9 +8,16 @@
 #endif
 
 #include "ir.h"
-#include <unistd.h>
+#include "runtime_abi.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Dump-color facility (was base/common.h). Dumps stay plain unless the
  * caller opts in via MONAD_EMIT_COLOR. */
@@ -25,15 +34,6 @@ static inline bool color_enabled(void) {
   const char *flag = getenv("MONAD_EMIT_COLOR");
   return flag && flag[0] && strcmp(flag, "0") != 0 && isatty(2);
 }
-#include <stdarg.h>
-#include <stdlib.h>
-#include <string.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-
 /* init.c — bit cast helpers shared by eval and display. */
 int64_t ir_f64_to_bits(double v);
 double ir_bits_to_f64(int64_t bits);
@@ -57,6 +57,10 @@ bool ir_analyze_binary_fold(ir_op_t op, int64_t a, int64_t b,
 bool ir_analyze_cmp_fold(ir_cmp_t cmp, int64_t a, int64_t b,
                              int64_t *out);
 bool ir_label_referenced(const ir_func_t *f, int64_t label);
+
+/* ir_effects.c — one owner for effect-lattice vocabulary and catalog checks. */
+unsigned ir_effect_known_mask(void);
+bool ir_pass_catalog_verify(char *err, size_t err_len);
 
 /* ssa.c — repair PHIs after CFG edge deletion. */
 bool ir_prune_phis(ir_func_t *f);

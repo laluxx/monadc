@@ -1,7 +1,8 @@
-/* IR core runtime: op names, use-def, clones, dumps.
- * Ported from Nytrix ir/ (MIT, Copyright (c) 2026 x3ric). */
+/// ir_core.c — semantic IR storage, ownership, metadata, and diagnostics
+//// Implementation
+/* IR core runtime: op names, use-def, clones, dumps. */
 /*
- * NYIR init: bootstraps the NYIR subsystem by amalgamating core,
+ * IR init: bootstraps the IR subsystem by amalgamating core,
  * binary, eval, verify, ssa, regalloc, machine, and isle sources.
  */
 #include "ir_internal.h"
@@ -18,14 +19,14 @@ bool ir_call_args(const ir_inst_t *in, int value_count, int *args,
                       size_t err_len) {
   if (!in || in->op != IR_CALL || !args || !argc_out) {
     if (err && err_len)
-      snprintf(err, err_len, "native NYIR call: invalid input");
+      snprintf(err, err_len, "native IR call: invalid input");
     return false;
   }
   int argc = (int)in->imm;
   if (argc < 0 || argc > IR_CALL_MAX_ARGS || (size_t)argc > args_cap) {
     if (err && err_len)
       snprintf(err, err_len,
-               "native NYIR call: argument count %d exceeds capacity %zu",
+               "native IR call: argument count %d exceeds capacity %zu",
                argc, args_cap);
     return false;
   }
@@ -38,7 +39,7 @@ bool ir_call_args(const ir_inst_t *in, int value_count, int *args,
     if (value < 0 || value >= value_count) {
       if (err && err_len)
         snprintf(err, err_len,
-                 "native NYIR call: invalid argument %d value v%d", i,
+                 "native IR call: invalid argument %d value v%d", i,
                  value);
       return false;
     }
@@ -129,12 +130,12 @@ void ir_type_map_free(ir_type_map_t *map) {
   *map = (ir_type_map_t){0};
 }
 
-bool ir_type_map_init(ir_type_map_t *map, const ir_func_t *nyir,
+bool ir_type_map_init(ir_type_map_t *map, const ir_func_t *ir,
                           size_t local_count) {
-  if (!map || !nyir) return false;
-  if (nyir->param_count && !nyir->param_types)
+  if (!map || !ir) return false;
+  if (ir->param_count && !ir->param_types)
     return false;
-  *map = (ir_type_map_t){.value_count = (size_t)nyir->next_value,
+  *map = (ir_type_map_t){.value_count = (size_t)ir->next_value,
                              .local_count = local_count};
   if (map->value_count) {
     map->value_f64 = calloc(map->value_count, sizeof(bool));
@@ -179,8 +180,8 @@ bool ir_type_map_init(ir_type_map_t *map, const ir_func_t *nyir,
    * once so long chains remain near-linear rather than requiring fixed-point
    * rescans of the complete function.
    */
-  for (size_t i = 0; i < nyir->len; ++i) {
-    const ir_inst_t *in = &nyir->data[i];
+  for (size_t i = 0; i < ir->len; ++i) {
+    const ir_inst_t *in = &ir->data[i];
     if (in->op == IR_COPY && in->dst >= 0 && in->a >= 0 &&
         (size_t)in->dst < map->value_count &&
         (size_t)in->a < map->value_count)
@@ -195,19 +196,19 @@ bool ir_type_map_init(ir_type_map_t *map, const ir_func_t *nyir,
                         map->value_count + (size_t)in->imm);
   }
 
-  size_t param_count = nyir->param_count < local_count
-                           ? nyir->param_count
+  size_t param_count = ir->param_count < local_count
+                           ? ir->param_count
                            : local_count;
   for (size_t i = 0; i < param_count; ++i) {
     size_t root = ir_type_root(parents, map->value_count + i);
-    if (nyir->param_types[i] == IR_PARAM_F64)
+    if (ir->param_types[i] == IR_PARAM_F64)
       root_types[root] |= 1u;
-    else if (nyir->param_types[i] == IR_PARAM_F32)
+    else if (ir->param_types[i] == IR_PARAM_F32)
       root_types[root] |= 2u;
   }
 
-  for (size_t i = 0; i < nyir->len; ++i) {
-    const ir_inst_t *in = &nyir->data[i];
+  for (size_t i = 0; i < ir->len; ++i) {
+    const ir_inst_t *in = &ir->data[i];
     bool f64_result = ir_op_f64(in->op) ||
         (in->op == IR_LOAD_I64 && (in->flags & IR_INST_F_MEM_F64)) ||
         ((in->op == IR_CALL || in->op == IR_RET) &&
@@ -580,7 +581,7 @@ bool ir_build_use_def(const ir_func_t *f, ir_use_def_t *out) {
   size_t *offsets = calloc(values + 1, sizeof(*offsets));
   if (!offsets)
     return false;
-#define NIR_COUNT_USE(v) do {                                             \
+#define IR_COUNT_USE(v) do {                                             \
   if ((v) >= 0) {                                                         \
     if ((size_t)(v) >= values || offsets[(size_t)(v) + 1] == SIZE_MAX)    \
       goto fail;                                                          \
@@ -589,12 +590,12 @@ bool ir_build_use_def(const ir_func_t *f, ir_use_def_t *out) {
 } while (0)
   for (size_t i = 0; i < f->len; ++i) {
     const ir_inst_t *in = &f->data[i];
-    NIR_COUNT_USE(in->a); NIR_COUNT_USE(in->b); NIR_COUNT_USE(in->c);
-    NIR_COUNT_USE(in->d); NIR_COUNT_USE(in->e); NIR_COUNT_USE(in->f);
+    IR_COUNT_USE(in->a); IR_COUNT_USE(in->b); IR_COUNT_USE(in->c);
+    IR_COUNT_USE(in->d); IR_COUNT_USE(in->e); IR_COUNT_USE(in->f);
     for (size_t k = 0; k < in->extra_args_len; ++k)
-      NIR_COUNT_USE(in->extra_args[k]);
+      IR_COUNT_USE(in->extra_args[k]);
     for (size_t k = 0; k < in->phi_incoming_len; ++k)
-      NIR_COUNT_USE(in->phi_incoming[k].value);
+      IR_COUNT_USE(in->phi_incoming[k].value);
   }
   for (size_t v = 1; v <= values; ++v) {
     if (offsets[v] > SIZE_MAX - offsets[v - 1])
@@ -611,21 +612,21 @@ bool ir_build_use_def(const ir_func_t *f, ir_use_def_t *out) {
   }
   if (values)
     memcpy(cursor, offsets, values * sizeof(*cursor));
-#define NIR_ADD_USE(v) do {                                               \
+#define IR_ADD_USE(v) do {                                               \
   if ((v) >= 0)                                                           \
     users[cursor[(size_t)(v)]++] = i;                                     \
 } while (0)
   for (size_t i = 0; i < f->len; ++i) {
     const ir_inst_t *in = &f->data[i];
-    NIR_ADD_USE(in->a); NIR_ADD_USE(in->b); NIR_ADD_USE(in->c);
-    NIR_ADD_USE(in->d); NIR_ADD_USE(in->e); NIR_ADD_USE(in->f);
+    IR_ADD_USE(in->a); IR_ADD_USE(in->b); IR_ADD_USE(in->c);
+    IR_ADD_USE(in->d); IR_ADD_USE(in->e); IR_ADD_USE(in->f);
     for (size_t k = 0; k < in->extra_args_len; ++k)
-      NIR_ADD_USE(in->extra_args[k]);
+      IR_ADD_USE(in->extra_args[k]);
     for (size_t k = 0; k < in->phi_incoming_len; ++k)
-      NIR_ADD_USE(in->phi_incoming[k].value);
+      IR_ADD_USE(in->phi_incoming[k].value);
   }
-#undef NIR_ADD_USE
-#undef NIR_COUNT_USE
+#undef IR_ADD_USE
+#undef IR_COUNT_USE
   free(cursor);
   out->value_count = values;
   out->use_count = total;
@@ -633,7 +634,7 @@ bool ir_build_use_def(const ir_func_t *f, ir_use_def_t *out) {
   out->users = users;
   return true;
 fail:
-#undef NIR_COUNT_USE
+#undef IR_COUNT_USE
   free(offsets);
   return false;
 }
@@ -1113,6 +1114,7 @@ void ir_refresh_metadata(ir_func_t *f) {
   }
 }
 
+//// IR construction and ownership
 int ir_emit(ir_func_t *f, ir_inst_t inst) {
   if (!f)
     return -1;
@@ -1139,6 +1141,7 @@ int ir_emit(ir_func_t *f, ir_inst_t inst) {
   return inst.dst;
 }
 
+//// Diagnostics and textual views
 bool ir_err(char *err, size_t err_len, const char *fmt, ...) {
   if (err && err_len > 0) {
     va_list ap;
@@ -1154,21 +1157,21 @@ bool ir_inst_err(char *err, size_t err_len, const ir_inst_t *in,
   if (in && in->debug.line) {
     if (in->debug.file && in->debug.file[0]) {
       return ir_err(err, err_len,
-                      "native NYIR verify: inst %zu opcode=%s dst=v%d a=v%d b=v%d "
+                      "native IR verify: inst %zu opcode=%s dst=v%d a=v%d b=v%d "
                       "imm=%" PRId64 " at %s:%u:%u: %s",
                       index, ir_op_name(in->op), in->dst, in->a, in->b, in->imm,
                       in->debug.file, in->debug.line, in->debug.column,
                       reason ? reason : "invalid instruction");
     }
     return ir_err(err, err_len,
-                    "native NYIR verify: inst %zu opcode=%s dst=v%d a=v%d b=v%d "
+                    "native IR verify: inst %zu opcode=%s dst=v%d a=v%d b=v%d "
                     "imm=%" PRId64 " at line %u:%u: %s",
                     index, ir_op_name(in->op), in->dst, in->a, in->b, in->imm,
                     in->debug.line, in->debug.column,
                     reason ? reason : "invalid instruction");
   }
   return ir_err(err, err_len,
-                  "native NYIR verify: inst %zu opcode=%s dst=v%d a=v%d b=v%d "
+                  "native IR verify: inst %zu opcode=%s dst=v%d a=v%d b=v%d "
                   "imm=%" PRId64 ": %s",
                   index, in ? ir_op_name(in->op) : "<null>",
                   in ? in->dst : -1, in ? in->a : -1, in ? in->b : -1,
@@ -1377,7 +1380,7 @@ void ir_dump(FILE *out, const ir_func_t *f, const char *name) {
         ++nops;
     }
   }
-  fprintf(out, "%snyir%s %s%s%s  %s%dv %zui%s", heading, reset, value,
+  fprintf(out, "%sir%s %s%s%s  %s%dv %zui%s", heading, reset, value,
           name && name[0] ? name : "<anon>", reset, muted,
           f ? f->next_value : 0, f ? f->len : 0, reset);
   if (nops)
@@ -1448,10 +1451,10 @@ void ir_dump_compact(FILE *out, const ir_func_t *f, const char *name) {
   if (!out)
     out = stderr;
   if (!f) {
-    fprintf(out, "nyir %s unavailable\n", name && name[0] ? name : "<anon>");
+    fprintf(out, "ir %s unavailable\n", name && name[0] ? name : "<anon>");
     return;
   }
-  fprintf(out, "nyir %s %dv/%zu ", name && name[0] ? name : "<anon>",
+  fprintf(out, "ir %s %dv/%zu ", name && name[0] ? name : "<anon>",
           f->next_value, f->len);
   char ibuf[256];
   size_t shown = 0;
@@ -1539,17 +1542,17 @@ void ir_dump_cfg(FILE *out, const ir_func_t *f, const char *name) {
   if (!out)
     out = stderr;
   if (!f) {
-    fprintf(out, "nyir cfg function %s unavailable\n",
+    fprintf(out, "ir cfg function %s unavailable\n",
             name && name[0] ? name : "<anon>");
     return;
   }
   ir_cfg_t cfg = {0};
   if (!ir_cfg_build(f, &cfg)) {
-    fprintf(out, "nyir cfg function %s unavailable (build failed)\n",
+    fprintf(out, "ir cfg function %s unavailable (build failed)\n",
             name && name[0] ? name : "<anon>");
     return;
   }
-  fprintf(out, "nyir cfg function %s blocks=%zu\n",
+  fprintf(out, "ir cfg function %s blocks=%zu\n",
           name && name[0] ? name : "<anon>", cfg.block_count);
   size_t *rpo = NULL;
   size_t rpo_len = 0;
@@ -1593,8 +1596,8 @@ void ir_eval_result_dump(FILE *out, const char *name,
   const char *heading = ir_dump_color(out, CLR_BRIGHT_CYAN CLR_BOLD);
   const char *value = ir_dump_color(out, CLR_BRIGHT_MAGENTA);
   fprintf(out,
-          "%snyir vm profile%s function=%s%s%s returned=%s result=%" PRId64 " steps=%zu branches_taken=%zu branches_not_taken=%zu calls=%zu max_pc=%zu max_value=%zu max_local=%zu\n",
-          heading, reset, value, name && name[0] ? name : "rt_main", reset,
+          "%sir vm profile%s function=%s%s%s returned=%s result=%" PRId64 " steps=%zu branches_taken=%zu branches_not_taken=%zu calls=%zu max_pc=%zu max_value=%zu max_local=%zu\n",
+          heading, reset, value, name && name[0] ? name : MONAD_RUNTIME_ENTRY_SYMBOL, reset,
           result && result->returned ? "yes" : "no",
           result ? result->result : 0, result ? result->steps : 0,
           result ? result->branch_taken : 0,
@@ -1605,8 +1608,8 @@ void ir_eval_result_dump(FILE *out, const char *name,
           result ? result->max_local_index : 0);
   if (!result)
     return;
-  fprintf(out, "NYP2 function=%s steps=%zu\n",
-          name && name[0] ? name : "rt_main", result->steps);
+  fprintf(out, "MEP2 function=%s steps=%zu\n",
+          name && name[0] ? name : MONAD_RUNTIME_ENTRY_SYMBOL, result->steps);
   for (size_t i = 0; i < result->pc_count_len; ++i)
     if (result->pc_counts && result->pc_counts[i])
       fprintf(out, "pc %zu count=%" PRIu64 "\n", i, result->pc_counts[i]);
@@ -1647,7 +1650,7 @@ void ir_dump_stats(FILE *out, const ir_opt_stats_t *stats) {
                        ? stats->before_insts - stats->after_insts
                        : 0;
   fprintf(out,
-          "%snyir optimize%s before_insts=%zu after_insts=%zu removed=%zu "
+          "%sir optimize%s before_insts=%zu after_insts=%zu removed=%zu "
           "before_values=%d after_values=%d\n",
           ir_dump_color(out, CLR_BRIGHT_CYAN CLR_BOLD),
           ir_dump_color(out, CLR_RESET), stats->before_insts,
@@ -1669,7 +1672,7 @@ void ir_dump_stats(FILE *out, const ir_opt_stats_t *stats) {
   size_t call_after   = stats->after_ops[IR_CALL];
   if (bce_before || bce_after || alloc_before || alloc_after ||
       call_before || call_after) {
-    fprintf(out, "%snyir key metrics%s"
+    fprintf(out, "%sir key metrics%s"
             " bounds_checks=%zu->%zu(-%zu)"
             " allocs=%zu->%zu"
             " calls=%zu->%zu(-%zu)\n",
@@ -1681,7 +1684,7 @@ void ir_dump_stats(FILE *out, const ir_opt_stats_t *stats) {
             call_before, call_after,
             call_before > call_after ? call_before - call_after : 0);
   }
-  fprintf(out, "%snyir optimize ops%s",
+  fprintf(out, "%sir optimize ops%s",
           ir_dump_color(out, CLR_BRIGHT_CYAN CLR_BOLD),
           ir_dump_color(out, CLR_RESET));
   for (size_t op = 0; op < (size_t)IR_OP_COUNT; ++op) {
@@ -1696,12 +1699,12 @@ void ir_dump_stats(FILE *out, const ir_opt_stats_t *stats) {
   }
   fputc('\n', out);
   {
-    unsigned long long mach_ok = 0, nir_fb = 0;
-    native_mach_encode_stats(&mach_ok, &nir_fb);
+    unsigned long long mach_ok = 0, ir_fb = 0;
+    native_mach_encode_stats(&mach_ok, &ir_fb);
     fprintf(out,
-            "%smach encode%s mach_ok=%llu nir_fallback=%llu\n",
+            "%smach encode%s mach_ok=%llu ir_fallback=%llu\n",
             ir_dump_color(out, CLR_BRIGHT_CYAN CLR_BOLD),
-            ir_dump_color(out, CLR_RESET), mach_ok, nir_fb);
+            ir_dump_color(out, CLR_RESET), mach_ok, ir_fb);
   }
 }
 
@@ -1720,7 +1723,7 @@ size_t ir_max_local(const ir_func_t *f) {
 }
 
 /*
- * Value -> defining-instruction map (from Nytrix ir/opt/util.c).
+ * Value -> defining-instruction map (shared with optimizer utility analysis).
  * Small and universally useful; hoisted here so machine lowering and the
  * verifiers do not depend on the optimizer utility layer.
  */

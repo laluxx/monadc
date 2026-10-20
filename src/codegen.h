@@ -1,19 +1,19 @@
 #ifndef CODEGEN_H
 #define CODEGEN_H
 
+#include "env.h"
+#include "reader.h"
+#include "types.h"
 #include <llvm-c/Core.h>
 #include <setjmp.h>
 #include <stddef.h>
-#include "reader.h"
-#include "types.h"
-#include "env.h"
 
 // Forward declaration
 typedef struct ModuleContext ModuleContext;
 
 /// Algebraic Data Types
 
-int  adt_constructor_tag(const char *name);
+int adt_constructor_tag(const char *name);
 
 /// Monomorphization cache
 //
@@ -22,71 +22,73 @@ int  adt_constructor_tag(const char *name);
 // find an existing specialization or generate a new one.
 //
 typedef struct MonoKey {
-    char   *fn_name;        // original function name
-    Type  **type_args;      // concrete types for each type variable
-    int     type_arg_count;
+  char *fn_name;    // original function name
+  Type **type_args; // concrete types for each type variable
+  int type_arg_count;
 } MonoKey;
 
 typedef struct MonoCacheEntry {
-    MonoKey       key;
-    LLVMValueRef  fn;               // specialized LLVM function
-    char         *specialized_name; // e.g. "id_Int", "id_String"
+  MonoKey key;
+  LLVMValueRef fn;        // specialized LLVM function
+  char *specialized_name; // e.g. "id_Int", "id_String"
 } MonoCacheEntry;
 
 typedef struct MonoCache {
-    MonoCacheEntry *entries;
-    int             count;
-    int             capacity;
+  MonoCacheEntry *entries;
+  int count;
+  int capacity;
 } MonoCache;
 
-
 typedef struct CodegenContext {
-    LLVMModuleRef module;
-    LLVMBuilderRef builder;
-    LLVMContextRef context;
-    Env *env;
-    ModuleContext *module_ctx;  // Module system context
-    bool is_top_level;          // Are we generating top-level (global init) code?
-    LLVMValueRef init_fn;       // The __module_init_<name> function for side-effects
-    LLVMValueRef top_level_fn;  // The original top-level init, never overwritten
-    // Cached format strings
-    LLVMValueRef fmt_str;
-    LLVMValueRef fmt_char;
-    LLVMValueRef fmt_int;
-    LLVMValueRef fmt_float;
-    LLVMValueRef fmt_hex;
-    LLVMValueRef fmt_bin;
-    LLVMValueRef fmt_oct;
-    bool test_mode;
-    const char *current_function_name;  // NULL at top level, set when inside a define
-    bool current_function_polymorphic;
-    int in_coalesce_depth;
-    bool tail_position;
-    bool current_closure_abi;
-    int current_closure_param_count;
-    bool repl_host_globals;
-    bool live_debug;
-    int optimization_level;
-    int core_inline_depth;
-    int string_value_depth;
-    struct QttCodegenReplacementScope *qtt_replacement_scope;
-    struct QttCodegenLifetimeScope *qtt_lifetime_scope;
-    struct QttBackendCleanup *qtt_materializing_closure;
+  LLVMModuleRef module;
+  LLVMBuilderRef builder;
+  LLVMContextRef context;
+  Env *env;
+  ModuleContext *module_ctx; // Module system context
+  bool is_top_level;         // Are we generating top-level (global init) code?
+  LLVMValueRef init_fn; // The __module_init_<name> function for side-effects
+  LLVMValueRef top_level_fn; // The original top-level init, never overwritten
+  // Cached format strings
+  LLVMValueRef fmt_str;
+  LLVMValueRef fmt_char;
+  LLVMValueRef fmt_int;
+  LLVMValueRef fmt_float;
+  LLVMValueRef fmt_hex;
+  LLVMValueRef fmt_bin;
+  LLVMValueRef fmt_oct;
+  bool test_mode;
+  const char
+      *current_function_name; // NULL at top level, set when inside a define
+  Type *current_function_return_type; // borrowed while emitting a function body
+  bool current_function_polymorphic;
+  int in_coalesce_depth;
+  bool tail_position;
+  bool current_closure_abi;
+  int current_closure_param_count;
+  bool tail_profile_closed;
+  bool repl_host_globals;
+  bool live_debug;
+  int optimization_level;
+  int core_inline_depth;
+  int string_value_depth;
+  struct QttCodegenReplacementScope *qtt_replacement_scope;
+  struct QttCodegenLifetimeScope *qtt_lifetime_scope;
+  struct QttBackendCleanup *qtt_materializing_closure;
 
-    // Monomorphization cache
-    MonoCache mono_cache;
-    struct TypeClassRegistry *tc_registry;
+  // Monomorphization cache
+  MonoCache mono_cache;
+  struct TypeClassRegistry *tc_registry;
 
-    /* Error recovery — set by CODEGEN_ERROR, caught by codegen_expr callers */
-    jmp_buf  error_jmp;
-    bool     error_jmp_set;   // true while a recovery point is active
-    struct FFIContext *ffi;   /* NULL until first (include ...) */
-    char     error_msg[2048]; // last error message, including focused derivations
+  /* Error recovery — set by CODEGEN_ERROR, caught by codegen_expr callers */
+  jmp_buf error_jmp;
+  bool error_jmp_set;     // true while a recovery point is active
+  struct FFIContext *ffi; /* NULL until first (include ...) */
+  char error_msg[2048];   // last error message, including focused derivations
 } CodegenContext;
 
 typedef struct {
-    LLVMValueRef value;
-    Type *type;
+  LLVMValueRef value;
+  Type *type;
 } CodegenResult;
 
 void codegen_init(CodegenContext *ctx, const char *module_name);
@@ -134,34 +136,33 @@ void register_builtins(CodegenContext *ctx);
 
 // Declare an external symbol (from another module) into this module's env.
 // Creates an LLVMAddGlobal / LLVMAddFunction declaration and inserts it.
-void codegen_declare_external_var(CodegenContext *ctx,
-                                  const char *mangled_name,
+void codegen_declare_external_var(CodegenContext *ctx, const char *mangled_name,
                                   Type *type);
 
 void codegen_declare_external_func(CodegenContext *ctx,
-                                   const char *mangled_name,
-                                   EnvParam *params, int param_count,
-                                   Type *return_type);
+                                   const char *mangled_name, EnvParam *params,
+                                   int param_count, Type *return_type);
 
 // Build and register an LLVM struct type from an AST_LAYOUT node.
 // Resolves field types, computes offsets, calls layout_register.
 void codegen_layout(CodegenContext *ctx, AST *ast);
 
 char *mangle_unicode_name(const char *name);
-void monad_repl_global_getter_name(const char *global_name, char *buf, size_t buf_size);
-
+void monad_repl_global_getter_name(const char *global_name, char *buf,
+                                   size_t buf_size);
 
 /// Fat arrays
 
-LLVMValueRef arr_fat_data(CodegenContext *ctx, LLVMValueRef fat_ptr, Type *elem_type);
+LLVMValueRef arr_fat_data(CodegenContext *ctx, LLVMValueRef fat_ptr,
+                          Type *elem_type);
 LLVMValueRef arr_fat_size(CodegenContext *ctx, LLVMValueRef fat_ptr);
 
 /// Monomorphization API
 LLVMValueRef mono_cache_lookup(MonoCache *cache, const char *fn_name,
-                                Type **type_args, int type_arg_count);
-void mono_cache_insert(MonoCache *cache, const char *fn_name,
-                                Type **type_args, int type_arg_count,
-                                LLVMValueRef fn, const char *specialized_name);
+                               Type **type_args, int type_arg_count);
+void mono_cache_insert(MonoCache *cache, const char *fn_name, Type **type_args,
+                       int type_arg_count, LLVMValueRef fn,
+                       const char *specialized_name);
 void mono_cache_free(MonoCache *cache);
 
 #endif // CODEGEN_H

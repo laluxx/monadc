@@ -1,0 +1,224 @@
+;;; SpirvShader.mon --- write a Vulkan fragment shader as ordinary Monad
+
+:author   Monad Graphics examples
+:version  0.1.0
+:keywords graphics vulkan spirv shader edsl staged-computation
+
+;;; Commentary:
+
+ This is a HOW_TO, not a GLSL string and not a GPU interpreter.
+
+ Importing Graphics.Spirv gives us a small, typed *object language*:
+ F32Expr describes an expression that will execute on the GPU; RGBA
+ describes a fragment result. A Monad function composes those values, and
+ `fragment` stages that function into a SPIR-V 1.3 module.
+
+ The examples deliberately stay within the CURRENT backend: FragCoord.xy,
+ f32 literals (specified by exact IEEE-754 bits), + - * /, and one RGBA
+ output. All colors are analytic and texture-free. No invented `sin`, `pow`,
+ conditional, uniforms, vertex stage, or arbitrary shader-effect syntax.
+
+ We paint three worlds on a 1024 x 512 canvas:
+
+   1. Chromatic Dawn  — a smooth two-axis color field.
+   2. Binary Stars    — two luminous gravitational wells.
+   3. Causal Fork     — two diverging, colored spacetime paths.
+
+ The interesting thing is that ordinary reusable MONAD functions (square,
+ point, distance-squared, glow, ridge, tint) construct a typed GPU program.
+ None of these functions is called once per pixel by the host.
+
+ To emit bytes, the host evaluates `spirv-bytes binary-stars-module` and
+ copies each Int (0..255) into an owned byte buffer. `spirv-bytes` returns
+ values, NOT a pointer or a file. A Vulkan caller must own aligned U32
+ storage before calling vkCreateShaderModule and validate the module.
+
+ Install Graphics.Spirv from the preceding Core module release. Its backend
+ currently needs a real MonadC + spirv-val + Vulkan run for certification.
+ This HOW_TO cannot replace that acceptance gate.
+
+;;; Code:
+
+import Graphics.Spirv
+import Sequence
+
+module SpirvShader
+  [ShaderPoint point shader-uv square distance-squared soft-glow soft-ridge
+   chromatic-dawn binary-stars causal-fork
+   chromatic-dawn-module binary-stars-module causal-fork-module
+   shader-module-words shader-module-bytes]
+
+
+;; 0. An f32 palette with EXACT encodings, not host Float -> Int casts.
+;;    Shader constants are binary32 words, decoded by OpConstant on the GPU.
+
+
+define k-eighth     :: F32Expr (literal-bits 0x3e000000)  ; 0.125
+define k-quarter    :: F32Expr (literal-bits 0x3e800000)  ; 0.25
+define k-half       :: F32Expr (literal-bits 0x3f000000)  ; 0.5
+define k-three-q    :: F32Expr (literal-bits 0x3f400000)  ; 0.75
+define k-one        :: F32Expr (literal-bits 0x3f800000)  ; 1.0
+define k-four       :: F32Expr (literal-bits 0x40800000)  ; 4.0
+define k-thirtytwo  :: F32Expr (literal-bits 0x42000000)  ; 32.0
+define k-sixtyfour  :: F32Expr (literal-bits 0x42800000)  ; 64.0
+define k-pixel-256  :: F32Expr (literal-bits 0x43800000)  ; 256.0
+define k-pixel-512  :: F32Expr (literal-bits 0x44000000)  ; 512.0
+
+
+;; 1. A tiny shader *vocabulary*. It is pure typed Monad code.
+
+layout ShaderPoint
+  [x :: F32Expr]
+  [y :: F32Expr]
+
+
+define point :: F32Expr -> F32Expr -> ShaderPoint
+  x y -> ShaderPoint x y
+
+
+define square :: F32Expr -> F32Expr
+  x -> f32-mul x x
+
+
+define distance-squared :: ShaderPoint -> ShaderPoint -> F32Expr
+  a b ->
+    def dx (f32-sub a.x b.x)
+    def dy (f32-sub a.y b.y)
+    f32-add (square dx) (square dy)
+
+
+;; Pixel (512,256) is world origin. Both axes have the SAME pixel scale:
+;; x in [-1,+1], y in [-0.5,+0.5]; circles remain circular at 1024x512.
+
+define shader-uv :: F32Expr -> F32Expr -> ShaderPoint
+  px py -> point
+    (f32-div (f32-sub px k-pixel-512) k-pixel-512)
+    (f32-div (f32-sub py k-pixel-256) k-pixel-512)
+
+
+;; For positive spread, denominator >= 1.0 on all finite screen points.
+;; These glows avoid square roots, transcendental functions, and branches.
+
+define soft-glow :: ShaderPoint -> ShaderPoint -> F32Expr -> F32Expr -> F32Expr
+  uv center intensity spread ->
+    f32-div intensity
+      (f32-add k-one (f32-mul spread (distance-squared uv center)))
+
+
+define soft-ridge :: F32Expr -> F32Expr -> F32Expr -> F32Expr
+  distance intensity sharpness ->
+    f32-div intensity
+      (f32-add k-one (f32-mul sharpness (square distance)))
+
+
+define brighten :: F32Expr -> F32Expr -> F32Expr -> F32Expr
+  base light amount -> f32-add base (f32-mul light amount)
+
+
+;; 2. Scene I: CHROMATIC DAWN.
+;;    The arguments are GPU expressions, not CPU framebuffer coordinates.
+;;    Building this expression does not render or evaluate a single pixel.
+
+define chromatic-dawn :: F32Expr -> F32Expr -> RGBA
+  px py ->
+    def uv (shader-uv px py)
+    def horizontal (f32-add k-half (f32-mul uv.x k-half))
+    def vertical (f32-add k-half uv.y)
+    rgba
+      (f32-mul horizontal k-three-q)
+      (f32-mul vertical k-half)
+      (f32-sub k-one (f32-mul horizontal k-half))
+      k-one
+
+
+;; 3. Scene II: BINARY STARS.
+;;    Two colored inverse-quadratic wells and a soft, diagonal tidal bridge.
+;;    This is just a composition of typed F32Expr values.
+
+define binary-stars :: F32Expr -> F32Expr -> RGBA
+  px py ->
+    def uv (shader-uv px py)
+    def star-a (point (f32-sub f32-zero k-half) k-eighth)
+    def star-b (point k-half (f32-sub f32-zero k-eighth))
+    def cyan (soft-glow uv star-a k-three-q k-thirtytwo)
+    def rose (soft-glow uv star-b k-three-q k-thirtytwo)
+    def tidal-line (f32-add uv.y (f32-mul uv.x k-quarter))
+    def tidal (soft-ridge tidal-line k-eighth k-sixtyfour)
+    rgba
+      (brighten (brighten k-eighth rose k-three-q) tidal k-quarter)
+      (brighten (brighten f32-zero cyan k-three-q) tidal k-half)
+      (brighten (brighten (brighten k-eighth cyan k-half) rose k-half) tidal k-half)
+      k-one
+
+
+;; 4. Scene III: THE CAUSAL FORK.
+;;    A bright event at the origin and two possible futures. The branches
+;;    use analytic distances to straight lines. They are NOT conditional
+;;    control flow and do not rely on shader features the backend lacks.
+
+
+define causal-fork :: F32Expr -> F32Expr -> RGBA
+  px py ->
+    def uv (shader-uv px py)
+    def fork-center (point f32-zero f32-zero)
+    def pulse (soft-glow uv fork-center k-three-q k-sixtyfour)
+    def above (f32-sub uv.y (f32-mul uv.x k-half))
+    def below (f32-add uv.y (f32-mul uv.x k-half))
+    def blue-line (soft-ridge above k-quarter k-sixtyfour)
+    def pink-line (soft-ridge below k-quarter k-sixtyfour)
+    def fading (soft-glow uv (point k-half f32-zero) k-half k-four)
+    rgba
+      (brighten (brighten f32-zero pink-line k-three-q) pulse k-half)
+      (brighten (brighten f32-zero blue-line k-half) fading k-quarter)
+      (brighten (brighten k-eighth blue-line k-three-q) pulse k-half)
+      k-one
+
+
+;; 5. STAGING BOUNDARY.
+;;    The host executes each Monad function ONCE to construct an expression
+;;    graph. `fragment` emits a complete SPIR-V 1.3 fragment module.
+;;    Vulkan subsequently runs those instructions for every fragment.
+
+
+define chromatic-dawn-module :: FragmentResult
+  fragment chromatic-dawn
+
+
+define binary-stars-module :: FragmentResult
+  fragment binary-stars
+
+
+define causal-fork-module :: FragmentResult
+  fragment causal-fork
+
+
+define shader-module-words :: FragmentResult -> [Int]
+  module-result -> words-or [] module-result
+
+
+define shader-module-bytes :: FragmentResult -> [Int]
+  module-result -> spirv-bytes module-result
+
+
+;; 6. Assertions stay inside Monad like the other how_to chapters.
+;;    These establish the staging contract, NOT Khronos validation.
+
+tests
+  assert-eq (fragment-ok? chromatic-dawn-module) True "gradient compiles to typed shader words"
+  assert-eq (fragment-ok? binary-stars-module) True "two analytic lights compile"
+  assert-eq (fragment-ok? causal-fork-module) True "branching timeline light field compiles"
+  assert-eq (take 2 (shader-module-words chromatic-dawn-module))
+    (list 0x07230203 0x00010300) "SPIR-V magic and version"
+  assert-eq (take 2 (shader-module-words binary-stars-module))
+    (list 0x07230203 0x00010300) "binary-stars has valid SPIR-V header prefix"
+  assert-eq (take 2 (shader-module-words causal-fork-module))
+    (list 0x07230203 0x00010300) "causal-fork has valid SPIR-V header prefix"
+  assert-eq (count (shader-module-bytes binary-stars-module))
+    ((spirv-word-count binary-stars-module) * 4)
+    "each emitted SPIR-V word becomes four little-endian bytes"
+
+  assert-eq (spirv-word-count chromatic-dawn-module) 197 "dawn binary matches independent reference size"
+  assert-eq (spirv-word-count binary-stars-module) 1077 "stars binary matches independent reference size"
+  assert-eq (spirv-word-count causal-fork-module) 901 "fork binary matches independent reference size"
+  assert-eq (fragment-ok? (compile-fragment (rgba (literal-bits -1) f32-zero f32-zero f32-one)))
+    False "out-of-range f32 literal rejected"

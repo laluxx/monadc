@@ -1,3 +1,5 @@
+/// opt_cvp.c — IR optimization pass: cvp
+//// Implementation
 /*
  * Correlated Value Propagation (CVP): tracks equalities and affine
  * relationships between SSA values across basic blocks. Enables
@@ -11,7 +13,6 @@
  *  Muchnick — Advanced Compiler Design and Implementation, Ch.14 §14.2:
  *   value numbering and redundancy elimination.
  *
- * Ported from Nytrix ir/opt/cvp.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

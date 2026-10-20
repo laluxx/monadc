@@ -1,0 +1,47 @@
+#+TITLE: Monad Emit Cycle 1 — Reproducible Source Handoff
+#+DATE: 2026-10-08
+#+STARTUP: showeverything
+#+OPTIONS: toc:2 num:t
+
+* Archive boundary
+
+- Source: user-uploaded =emit.tar(3).gz=, with previously audited Emit-only
+  correctness changes reapplied and new Cycle 1 changes made within Emit.
+- Top-level archive content: =emit/= only.
+- No =glyph/=, =qtt/=, parent-tree migration script or build directory.
+- Release documentation: =CYCLE1.org= plus this release ledger.
+- Source/data checksum manifest: =SHA256SUMS=.
+
+* Changed files
+
+| File | Responsibility |
+|------+----------------|
+| =machine.c= | bounds-check predicates; machine verification fixes |
+| =object_format.c= | transactional failed-machine fallback; caller ownership |
+| =opt_phi_elim.c= | fail-closed PHI allocation behavior |
+| =opt_algebraic.c= | SSA identity, fact capacity, wrapping reassociation |
+| =x64_encode.c= | private ISLE selection storage and checked rel32 branches |
+| =tests/test_emit_bounds.c= | native bounds/trap regression |
+| =tests/test_emit_ownership.c= | non-destructive deterministic encoding |
+| =tests/test_emit_native_integer.c= | native/VM exact 64-bit differential |
+| =tests/test_emit_algebraic.c= | SSA verifier + rewrite semantics |
+| =README.org= | cycle link and scope |
+| =CYCLE1.org= | invariants, FIX/DEC/TODO and proof frontier |
+
+* Verification commands
+
+#+begin_src sh
+make -C emit -j8 BUILD=build/local all
+MONAD_EMIT_TEST_PROGRAMS=4 MONAD_EMIT_TEST_INPUTS=4 \
+  make -C emit -j8 BUILD=build/local check
+make -C emit BUILD=build/local oracle
+# Run the full slower optimizer suite as an independent release gate:
+make -C emit BUILD=build/local check
+#+end_src
+
+* Known limitations
+
+This is an incremental correctness cycle, not a complete backend legalization,
+ABI certification or performance-optimization milestone.  The two completed
+native differential corpora do not span all machine operations or operating
+systems.  See =CYCLE1.org= for explicit supported and unsupported claims.

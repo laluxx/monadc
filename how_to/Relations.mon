@@ -1,8 +1,8 @@
 ;;; Relations.mon --- Finite facts and simple relational queries
 
-:author "Laluxx"
-:version  "1.0.0"
-:keywords "how-to relation predicate query symbol map converse"
+:author   Laluxx
+:version  1.0.0
+:keywords how-to relation predicate query symbol map converse
 
 ;;; Commentary:
 
@@ -20,6 +20,10 @@
 
      { 'alice -> 'pizza }   ;; Relation
      #{'alice 'pizza}       ;; Map
+
+
+type Map = blablabla
+  syntax = #{...}
 
  The type ={a -> b}= means =Relation a b=.  For symbolic facts the compact
  type ={'a -> 'b}= means =Relation Symbol Symbol=; the names =a= and =b=

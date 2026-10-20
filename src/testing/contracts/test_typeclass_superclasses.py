@@ -90,6 +90,21 @@ class TypeclassSuperclassTests(unittest.TestCase):
                 run_output = "<compiler returned success without creating output>\n" + result.stdout
             return result, run_output
 
+    def test_unknown_superclass_diagnostic_names_missing_class_and_owner(self):
+        result, _ = self.run_monad(
+            """
+            (module Main)
+            (class Missing a => Child a where (child) :: a -> a)
+            (show 42)
+            """
+        )
+
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(
+            result.stdout,
+            r"case\.mon:2:\d+: error: unknown superclass 'Missing' for class 'Child'",
+        )
+
     def test_superclass_instance_requires_parent_instance(self):
         result, _ = self.run_monad(
             """

@@ -1,8 +1,9 @@
-/* Machine-form containers, lowering, and scheduling.
- * Ported from Nytrix ir/ (MIT, Copyright (c) 2026 x3ric). */
+/// machine.c — machine IR, lowering, scheduling, and verification
+//// Implementation
+/* Machine-form containers, lowering, and scheduling. */
 /*
  * Machine-form IR: target-specific intermediate representation
- * between NYIR and object code with register operands and addressing modes.
+ * between IR and object code with register operands and addressing modes.
  */
 #include "machine.h"
 #include "ir_internal.h"
@@ -277,7 +278,7 @@ static bool mach_is_scalar_value_or_frame(const mach_func_t *func,
             type == MACH_TYPE_F64);
   }
   if (operand->kind == MACH_OPERAND_FRAME) {
-    return operand->as.frame_index < 1024 &&
+    return operand->as.frame_index < func->frame_slot_len &&
            (type == MACH_TYPE_NONE || type == MACH_TYPE_I64 ||
             type == MACH_TYPE_PTR || type == MACH_TYPE_F32 ||
             type == MACH_TYPE_F64);
@@ -637,7 +638,7 @@ void mach_dump(const mach_func_t *func, FILE *out) {
       fprintf(out, "    %s%s", mach_opcode_name(inst->opcode),
               mach_cond_name(inst->condition));
       if (inst->source_pc != UINT32_MAX)
-        fprintf(out, "  [nir=%u]", inst->source_pc);
+        fprintf(out, "  [ir=%u]", inst->source_pc);
       if (mach_is_value(&inst->dst)) {
         fprintf(out, "  ");
         mach_dump_operand(&inst->dst, out);
@@ -673,6 +674,7 @@ void mach_dump(const mach_func_t *func, FILE *out) {
   }
 }
 
+//// Machine-IR verification
 bool mach_verify(const mach_func_t *func, unsigned caps, char *err, size_t err_len) {
   (void)caps;
   if (!func)
@@ -733,7 +735,7 @@ bool mach_verify(const mach_func_t *func, unsigned caps, char *err, size_t err_l
   for (size_t i = 0; i < func->inst_len; ++i) {
     const mach_inst_t *inst = &func->insts[i];
     if (inst->opcode > MACH_REDUCE_ADD ||
-        inst->condition > MACH_COND_GE ||
+        inst->condition > MACH_COND_A ||
         (inst->effects & ~(MACH_EFFECT_READ_MEMORY | MACH_EFFECT_WRITE_MEMORY |
                            MACH_EFFECT_CALL | MACH_EFFECT_CONTROL)) != 0 ||
         !mach_verify_operand(func, &inst->dst) ||
@@ -803,9 +805,11 @@ bool mach_verify(const mach_func_t *func, unsigned caps, char *err, size_t err_l
 }
 
 static mach_operand_t mach_vreg(const mach_func_t *func, mach_reg_t reg) {
+  if (!func || !func->vreg_classes || reg >= func->vreg_len)
+    return (mach_operand_t){0};
   return (mach_operand_t){.kind = MACH_OPERAND_VREG,
-                            .reg_class = func->vreg_classes[reg],
-                            .as.reg = reg};
+                          .reg_class = func->vreg_classes[reg],
+                          .as.reg = reg};
 }
 
 static mach_operand_t mach_frame(uint32_t index) {
@@ -824,7 +828,7 @@ static int mach_label_block_cmp(const void *left, const void *right) {
   return a->label < b->label ? -1 : a->label > b->label;
 }
 
-static int mach_find_nir_block(const mach_label_block_t *labels, size_t len,
+static int mach_find_ir_block(const mach_label_block_t *labels, size_t len,
                               int64_t label) {
   size_t low = 0;
   size_t high = len;
@@ -979,7 +983,7 @@ static bool mach_copy_metadata(const mach_func_t *src, mach_func_t *dst) {
   return true;
 }
 
-static bool mach_lower_phi_edges(const ir_func_t *nyir,
+static bool mach_lower_phi_edges(const ir_func_t *ir,
                                  const ir_cfg_t *cfg,
                                  const mach_reg_t *values,
                                  mach_func_t *base, char *err,
@@ -987,9 +991,9 @@ static bool mach_lower_phi_edges(const ir_func_t *nyir,
   size_t edge_count = 0;
   for (size_t succ = 0; succ < cfg->block_count; ++succ) {
     size_t at = cfg->block_start[succ];
-    if (at < cfg->block_end[succ] && nyir->data[at].op == IR_LABEL)
+    if (at < cfg->block_end[succ] && ir->data[at].op == IR_LABEL)
       ++at;
-    if (at >= cfg->block_end[succ] || nyir->data[at].op != IR_PHI)
+    if (at >= cfg->block_end[succ] || ir->data[at].op != IR_PHI)
       continue;
     edge_count += cfg->pred_offsets[succ + 1] - cfg->pred_offsets[succ];
   }
@@ -1002,11 +1006,11 @@ static bool mach_lower_phi_edges(const ir_func_t *nyir,
   size_t ei = 0;
   for (size_t succ = 0; succ < cfg->block_count; ++succ) {
     size_t first = cfg->block_start[succ];
-    if (first < cfg->block_end[succ] && nyir->data[first].op == IR_LABEL)
+    if (first < cfg->block_end[succ] && ir->data[first].op == IR_LABEL)
       ++first;
     size_t phi_count = 0;
     while (first + phi_count < cfg->block_end[succ] &&
-           nyir->data[first + phi_count].op == IR_PHI)
+           ir->data[first + phi_count].op == IR_PHI)
       ++phi_count;
     if (!phi_count)
       continue;
@@ -1025,7 +1029,7 @@ static bool mach_lower_phi_edges(const ir_func_t *nyir,
       }
       int64_t pred_label = cfg->block_label[pred];
       for (size_t k = 0; k < phi_count; ++k) {
-        const ir_inst_t *phi = &nyir->data[first + k];
+        const ir_inst_t *phi = &ir->data[first + k];
         int incoming = -1;
         for (size_t n = 0; n < phi->phi_incoming_len; ++n) {
           if (phi->phi_incoming[n].predecessor_label == pred_label) {
@@ -1122,7 +1126,7 @@ fail:
   return false;
 }
 
-static bool mach_opcode_from_nir(ir_op_t op, mach_opcode_t *out) {
+static bool mach_opcode_from_ir(ir_op_t op, mach_opcode_t *out) {
   if (!out)
     return false;
   switch (op) {
@@ -1162,7 +1166,7 @@ static bool mach_opcode_from_nir(ir_op_t op, mach_opcode_t *out) {
   }
 }
 
-static bool mach_condition_from_nir(int64_t condition, mach_cond_t *out) {
+static bool mach_condition_from_ir(int64_t condition, mach_cond_t *out) {
   if (!out || condition < IR_CMP_EQ || condition > IR_CMP_GE)
     return false;
   switch ((ir_cmp_t)condition) {
@@ -1176,32 +1180,32 @@ static bool mach_condition_from_nir(int64_t condition, mach_cond_t *out) {
   return false;
 }
 
-static bool mach_nir_value_is_cmp_result(const ir_func_t *nyir,
+static bool mach_ir_value_is_cmp_result(const ir_func_t *ir,
                                          const int *definitions, int value,
                                          unsigned depth) {
-  if (!nyir || !definitions || value < 0 || value >= nyir->next_value ||
+  if (!ir || !definitions || value < 0 || value >= ir->next_value ||
       depth > 16)
     return false;
   int di = definitions[value];
-  if (di < 0 || (size_t)di >= nyir->len)
+  if (di < 0 || (size_t)di >= ir->len)
     return false;
-  const ir_inst_t *in = &nyir->data[(size_t)di];
+  const ir_inst_t *in = &ir->data[(size_t)di];
   if (in->op == IR_CMP_I64 || in->op == IR_CMP_F64 ||
       in->op == IR_CMP_F32)
     return true;
   if (in->op == IR_COPY)
-    return mach_nir_value_is_cmp_result(nyir, definitions, in->a, depth + 1);
+    return mach_ir_value_is_cmp_result(ir, definitions, in->a, depth + 1);
   return false;
 }
 
-static mach_type_t mach_nir_value_type(const ir_type_map_t *types,
+static mach_type_t mach_ir_value_type(const ir_type_map_t *types,
                                           const bool *pointer_values,
                                           const int *definitions, int value,
-                                          const ir_func_t *nyir) {
+                                          const ir_func_t *ir) {
   if (pointer_values && value >= 0 && pointer_values[value])
     return MACH_TYPE_PTR;
   if (types && value >= 0 && (size_t)value < types->value_count) {
-    if (mach_nir_value_is_cmp_result(nyir, definitions, value, 0))
+    if (mach_ir_value_is_cmp_result(ir, definitions, value, 0))
       return MACH_TYPE_I64;
     if (types->value_v128_f64 && types->value_v128_f64[value])
       return MACH_TYPE_V128_F64;
@@ -1331,16 +1335,17 @@ void mach_opcode_coverage(size_t *supported, size_t *total) {
     *total = IR_OP_COUNT;
 }
 
-bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
+//// Verified IR to machine-IR lowering
+bool mach_lower_ir(const ir_func_t *ir, mach_func_t *out,
                       unsigned caps, char *err, size_t err_len) {
   if (trace_enabled("TRACE_EMIT"))
-    fprintf(stderr, "[mach enter] len=%zu\n", nyir ? nyir->len : 0);
-  if (!nyir || !out)
+    fprintf(stderr, "[mach enter] len=%zu\n", ir ? ir->len : 0);
+  if (!ir || !out)
     return ir_err(err, err_len, "machine lower: missing input or output");
   char verify_err[256] = {0};
-  if (!ir_verify(nyir, verify_err, sizeof(verify_err)))
-    return ir_err(err, err_len, "machine lower: invalid NYIR: %s", verify_err);
-  mach_func_t lowered = {.param_count = nyir->param_count};
+  if (!ir_verify(ir, verify_err, sizeof(verify_err)))
+    return ir_err(err, err_len, "machine lower: invalid IR: %s", verify_err);
+  mach_func_t lowered = {.param_count = ir->param_count};
   mach_reg_t *values = NULL;
   int *definitions = NULL;
   bool *pointer_values = NULL;
@@ -1348,23 +1353,23 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
   size_t label_block_len = 0;
   ir_type_map_t types = {0};
   ir_cfg_t cfg = {0};
-  size_t local_count = nyir->param_count;
+  size_t local_count = ir->param_count;
   bool *local_address_taken = NULL;
   bool has_bounds_checks = false;
   bool ok = false;
-  if (nyir->next_value > 0) {
-    definitions = ir_build_defs(nyir);
+  if (ir->next_value > 0) {
+    definitions = ir_build_defs(ir);
     if (!definitions)
       return ir_err(err, err_len, "machine lower: out of memory");
   }
-  for (size_t i = 0; i < nyir->len; ++i) {
-    const ir_inst_t *in = &nyir->data[i];
+  for (size_t i = 0; i < ir->len; ++i) {
+    const ir_inst_t *in = &ir->data[i];
     if ((in->op == IR_LOAD_LOCAL || in->op == IR_STORE_LOCAL ||
          in->op == IR_ADDR_LOCAL) &&
         in->imm >= 0 && (size_t)in->imm + 1 > local_count)
       local_count = (size_t)in->imm + 1;
   }
-  if (!ir_cfg_build(nyir, &cfg)) {
+  if (!ir_cfg_build(ir, &cfg)) {
     ir_err(err, err_len, "machine lower: failed to build CFG");
     goto done;
   }
@@ -1383,14 +1388,14 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
     qsort(label_blocks, label_block_len, sizeof(*label_blocks),
           mach_label_block_cmp);
   }
-  if (!ir_type_map_init(&types, nyir, local_count))
+  if (!ir_type_map_init(&types, ir, local_count))
     goto oom;
   if (local_count) {
     local_address_taken = native_calloc_array(local_count, sizeof(*local_address_taken));
     if (!local_address_taken)
       goto oom;
-    for (size_t i = 0; i < nyir->len; ++i) {
-      const ir_inst_t *in = &nyir->data[i];
+    for (size_t i = 0; i < ir->len; ++i) {
+      const ir_inst_t *in = &ir->data[i];
       if (in->op == IR_ADDR_LOCAL && in->imm >= 0 &&
           (size_t)in->imm < local_count)
         local_address_taken[in->imm] = true;
@@ -1402,7 +1407,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
      * instructions still require verifier-valid SSA indices; the one-slot
      * allocation prevents a malformed/empty function from indexing NULL.
      */
-    size_t value_count = nyir->next_value > 0 ? (size_t)nyir->next_value : 1u;
+    size_t value_count = ir->next_value > 0 ? (size_t)ir->next_value : 1u;
     values = native_calloc_array(value_count, sizeof(*values));
     pointer_values = native_calloc_array(value_count, sizeof(*pointer_values));
     if (!values || !pointer_values)
@@ -1412,21 +1417,21 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
      * address arithmetic.  Propagate that class with the existing use-def
      * graph rather than rescanning the complete function to a fixed point.
      */
-    if (nyir->next_value > 0) {
+    if (ir->next_value > 0) {
     ir_use_def_t pointer_uses = {0};
     int *pointer_queue =
-        native_malloc_array((size_t)nyir->next_value, sizeof(*pointer_queue));
-    if (!pointer_queue || !ir_build_use_def(nyir, &pointer_uses)) {
+        native_malloc_array((size_t)ir->next_value, sizeof(*pointer_queue));
+    if (!pointer_queue || !ir_build_use_def(ir, &pointer_uses)) {
       free(pointer_queue);
       ir_use_def_free(&pointer_uses);
       goto oom;
     }
     size_t pointer_head = 0, pointer_tail = 0;
-    for (size_t i = 0; i < nyir->len; ++i) {
-      const ir_inst_t *in = &nyir->data[i];
+    for (size_t i = 0; i < ir->len; ++i) {
+      const ir_inst_t *in = &ir->data[i];
       if ((in->op == IR_ADDR_LOCAL || in->op == IR_ADDR_SYMBOL ||
            in->op == IR_ALLOCA) &&
-          in->dst >= 0 && in->dst < nyir->next_value &&
+          in->dst >= 0 && in->dst < ir->next_value &&
           !pointer_values[in->dst]) {
         pointer_values[in->dst] = true;
         pointer_queue[pointer_tail++] = in->dst;
@@ -1439,11 +1444,11 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
       for (size_t u = pointer_uses.offsets[value];
            u < pointer_uses.offsets[value + 1]; ++u) {
         size_t user_idx = pointer_uses.users[u];
-        if (user_idx >= nyir->len)
+        if (user_idx >= ir->len)
           continue;
-        const ir_inst_t *user = &nyir->data[user_idx];
+        const ir_inst_t *user = &ir->data[user_idx];
         if ((user->op != IR_COPY && user->op != IR_PHI) ||
-            user->dst < 0 || user->dst >= nyir->next_value ||
+            user->dst < 0 || user->dst >= ir->next_value ||
             pointer_values[user->dst])
           continue;
         pointer_values[user->dst] = true;
@@ -1452,18 +1457,18 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
     }
     free(pointer_queue);
     ir_use_def_free(&pointer_uses);
-    for (int value = 0; value < nyir->next_value; ++value) {
+    for (int value = 0; value < ir->next_value; ++value) {
       if (!mach_alloc_typed_vreg(
-              &lowered, mach_nir_value_type(&types, pointer_values, definitions,
-                                            value, nyir),
+              &lowered, mach_ir_value_type(&types, pointer_values, definitions,
+                                            value, ir),
               &values[value]))
         goto oom;
     }
-    for (size_t i = 0; i < nyir->len; ++i) {
-      const ir_inst_t *in = &nyir->data[i];
+    for (size_t i = 0; i < ir->len; ++i) {
+      const ir_inst_t *in = &ir->data[i];
       if ((in->op == IR_CMP_I64 || in->op == IR_CMP_F64 ||
            in->op == IR_CMP_F32) &&
-          in->dst >= 0 && in->dst < nyir->next_value) {
+          in->dst >= 0 && in->dst < ir->next_value) {
         mach_reg_t reg = values[in->dst];
         lowered.vreg_classes[reg] = MACH_REGCLASS_GPR;
         lowered.vreg_types[reg] = MACH_TYPE_I64;
@@ -1497,8 +1502,8 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
         slot != local)
       goto oom;
   }
-  for (size_t i = 0, block = 0; i < nyir->len; ++i) {
-    const ir_inst_t *in = &nyir->data[i];
+  for (size_t i = 0, block = 0; i < ir->len; ++i) {
+    const ir_inst_t *in = &ir->data[i];
     if ((in->op == IR_LOAD_I64 || in->op == IR_STORE_I64) &&
         (in->flags & IR_INST_F_MEM_BYTE) &&
         !(caps & NATIVE_CAP_MACH_BYTE))
@@ -1508,7 +1513,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
     if (block < cfg.block_count && cfg.block_start[block] == i) {
       uint32_t emitted_block = 0;
       /*
-       * Machine blocks use stable dense IDs. Source labels remain NYIR
+       * Machine blocks use stable dense IDs. Source labels remain IR
        * metadata; branches below resolve them to these canonical IDs.
        */
       if (!mach_begin_block(&lowered, (uint32_t)block, &emitted_block) ||
@@ -1560,7 +1565,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
       }
       if (in->dst < 0) {
         ir_err(err, err_len,
-                 "machine lower: NYIR opcode %s has no destination",
+                 "machine lower: IR opcode %s has no destination",
                  ir_op_name(in->op));
         goto done;
       }
@@ -1574,7 +1579,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
        */
       if (in->dst < 0) {
         ir_err(err, err_len,
-                 "machine lower: NYIR opcode %s has no destination",
+                 "machine lower: IR opcode %s has no destination",
                  ir_op_name(in->op));
         goto done;
       }
@@ -1589,7 +1594,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
        */
       if (in->a < 0 || in->b < 0 || in->imm <= 0) {
         ir_err(err, err_len,
-                 "machine lower: NYIR opcode %s has invalid size or operands",
+                 "machine lower: IR opcode %s has invalid size or operands",
                  ir_op_name(in->op));
         goto done;
       }
@@ -1623,7 +1628,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
         inst.src0 = mach_vreg(&lowered, values[in->a]);
       inst.effects = MACH_EFFECT_CONTROL;
     } else if (in->op == IR_BR || in->op == IR_BR_IF) {
-      int target = mach_find_nir_block(label_blocks, label_block_len, in->imm);
+      int target = mach_find_ir_block(label_blocks, label_block_len, in->imm);
       if (target < 0) {
         ir_err(err, err_len, "machine lower: branch target is missing");
         goto done;
@@ -1645,7 +1650,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
         int args[IR_CALL_MAX_ARGS] = {0};
         int arg_count = 0;
         char args_err[128] = {0};
-        if (!ir_call_args(in, nyir->next_value, args,
+        if (!ir_call_args(in, ir->next_value, args,
                               sizeof(args) / sizeof(args[0]), &arg_count,
                               args_err, sizeof(args_err))) {
           ir_err(err, err_len, "machine lower: invalid call arguments: %s",
@@ -1713,7 +1718,6 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
         if (!mach_alloc_typed_frame_slot(&lowered, 8, 8, MACH_TYPE_F64,
                                            false, &dst_frame))
           goto oom;
-        dst = mach_frame(dst_frame);
       }
       inst.opcode = (in->op == IR_SQRT_F64) ? MACH_SQRT :
                     (in->op == IR_SIN_F64) ? MACH_SIN : MACH_COS;
@@ -1735,7 +1739,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
           goto oom;
       }
       continue;
-    } else if (mach_opcode_from_nir(in->op, &inst.opcode)) {
+    } else if (mach_opcode_from_ir(in->op, &inst.opcode)) {
       inst.dst = mach_vreg(&lowered, values[in->dst]);
       inst.src0 = mach_vreg(&lowered, values[in->a]);
       inst.narrow32 = (in->flags & IR_INST_F_NARROW32) != 0;
@@ -1754,24 +1758,24 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
         inst.src1 = mach_vreg(&lowered, values[in->b]);
       if (inst.opcode == MACH_CMP) {
         inst.dst = mach_vreg(&lowered, values[in->dst]);
-        if (in->a >= 0 && in->a < nyir->next_value) {
+        if (in->a >= 0 && in->a < ir->next_value) {
           int di = definitions ? definitions[in->a] : -1;
           bool cmp_result = di >= 0 &&
-              (nyir->data[di].op == IR_CMP_I64 ||
-               nyir->data[di].op == IR_CMP_F64 ||
-               nyir->data[di].op == IR_CMP_F32);
+              (ir->data[di].op == IR_CMP_I64 ||
+               ir->data[di].op == IR_CMP_F64 ||
+               ir->data[di].op == IR_CMP_F32);
           if (cmp_result) {
             lowered.vreg_classes[values[in->a]] = MACH_REGCLASS_GPR;
             lowered.vreg_types[values[in->a]] = MACH_TYPE_I64;
           }
           inst.src0 = mach_vreg(&lowered, values[in->a]);
         }
-        if (in->b >= 0 && in->b < nyir->next_value) {
+        if (in->b >= 0 && in->b < ir->next_value) {
           int di = definitions ? definitions[in->b] : -1;
           bool cmp_result = di >= 0 &&
-              (nyir->data[di].op == IR_CMP_I64 ||
-               nyir->data[di].op == IR_CMP_F64 ||
-               nyir->data[di].op == IR_CMP_F32);
+              (ir->data[di].op == IR_CMP_I64 ||
+               ir->data[di].op == IR_CMP_F64 ||
+               ir->data[di].op == IR_CMP_F32);
           if (cmp_result) {
             lowered.vreg_classes[values[in->b]] = MACH_REGCLASS_GPR;
             lowered.vreg_types[values[in->b]] = MACH_TYPE_I64;
@@ -1796,24 +1800,24 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
           in->op != IR_SIN_F64 && in->op != IR_COS_F64)
         inst.src1 = mach_vreg(&lowered, values[in->b]);
       if (inst.opcode == MACH_CMP) {
-        if (in->a >= 0 && in->a < nyir->next_value) {
+        if (in->a >= 0 && in->a < ir->next_value) {
           int di = definitions ? definitions[in->a] : -1;
           bool cmp_result = di >= 0 &&
-              (nyir->data[di].op == IR_CMP_I64 ||
-               nyir->data[di].op == IR_CMP_F64 ||
-               nyir->data[di].op == IR_CMP_F32);
+              (ir->data[di].op == IR_CMP_I64 ||
+               ir->data[di].op == IR_CMP_F64 ||
+               ir->data[di].op == IR_CMP_F32);
           if (cmp_result) {
             lowered.vreg_classes[values[in->a]] = MACH_REGCLASS_GPR;
             lowered.vreg_types[values[in->a]] = MACH_TYPE_I64;
             inst.src0 = mach_vreg(&lowered, values[in->a]);
           }
         }
-        if (in->b >= 0 && in->b < nyir->next_value) {
+        if (in->b >= 0 && in->b < ir->next_value) {
           int di = definitions ? definitions[in->b] : -1;
           bool cmp_result = di >= 0 &&
-              (nyir->data[di].op == IR_CMP_I64 ||
-               nyir->data[di].op == IR_CMP_F64 ||
-               nyir->data[di].op == IR_CMP_F32);
+              (ir->data[di].op == IR_CMP_I64 ||
+               ir->data[di].op == IR_CMP_F64 ||
+               ir->data[di].op == IR_CMP_F32);
           if (cmp_result) {
             lowered.vreg_classes[values[in->b]] = MACH_REGCLASS_GPR;
             lowered.vreg_types[values[in->b]] = MACH_TYPE_I64;
@@ -1822,7 +1826,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
         }
       }
       if (inst.opcode == MACH_CMP &&
-          !mach_condition_from_nir(in->cmp, &inst.condition)) {
+          !mach_condition_from_ir(in->cmp, &inst.condition)) {
         ir_err(err, err_len, "machine lower: invalid comparison condition");
         goto done;
       }
@@ -1907,13 +1911,16 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
     } else if (in->op == IR_BOUNDS_CHECK) {
       if (!(caps & NATIVE_CAP_MACH_TRAP)) {
         ir_err(err, err_len,
-                 "machine lower: NYIR opcode %s requires machine trap capability",
+                 "machine lower: IR opcode %s requires machine trap capability",
                  ir_op_name(in->op));
         goto done;
       }
       /*
-       * Compare offset against byte_len; branch to trap block on violation.
-       * .a=base(ignored here), .b=offset(vreg), .imm=byte_len
+       * The evaluator rejects offset < 0 || offset >= length, including a
+       * negative dynamic length.  An unsigned offset >= length comparison
+       * rejects negative offsets in one instruction when length >= 0.
+       * Guard negative dynamic lengths separately before that comparison.
+       * .a=base(ignored here), .b=offset(vreg), .imm=byte_len.
        */
       mach_reg_t len_vreg;
       if (!mach_alloc_typed_vreg(&lowered, MACH_TYPE_I64, &len_vreg))
@@ -1925,9 +1932,35 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
           .src0 = in->c >= 0
                       ? mach_vreg(&lowered, values[in->c])
                       : (mach_operand_t){.kind = MACH_OPERAND_IMM,
-                                            .as.imm = in->imm}};
+                                            .as.imm = in->imm < 0 ? 0 : in->imm}};
       if (!mach_emit(&lowered, copy_len))
         goto oom;
+      if (in->c >= 0) {
+        mach_reg_t zero, negative;
+        if (!mach_alloc_typed_vreg(&lowered, MACH_TYPE_I64, &zero) ||
+            !mach_alloc_typed_vreg(&lowered, MACH_TYPE_I64, &negative))
+          goto oom;
+        mach_inst_t zero_inst = {
+            .opcode = MACH_COPY, .source_pc = (uint32_t)i,
+            .dst = mach_vreg(&lowered, zero),
+            .src0 = {.kind = MACH_OPERAND_IMM, .as.imm = 0}};
+        mach_inst_t negative_cmp = {
+            .opcode = MACH_CMP, .source_pc = (uint32_t)i,
+            .dst = mach_vreg(&lowered, negative),
+            .src0 = mach_vreg(&lowered, len_vreg),
+            .src1 = mach_vreg(&lowered, zero),
+            .condition = MACH_COND_LT};
+        mach_inst_t negative_br = {
+            .opcode = MACH_BR_IF, .source_pc = (uint32_t)i,
+            .src0 = mach_vreg(&lowered, negative),
+            .src1 = {.kind = MACH_OPERAND_BLOCK,
+                     .as.block_index = UINT32_MAX},
+            .effects = MACH_EFFECT_CONTROL};
+        if (!mach_emit(&lowered, zero_inst) ||
+            !mach_emit(&lowered, negative_cmp) ||
+            !mach_emit(&lowered, negative_br))
+          goto oom;
+      }
       mach_reg_t cmp_vreg;
       if (!mach_alloc_typed_vreg(&lowered, MACH_TYPE_I64, &cmp_vreg))
         goto oom;
@@ -1937,7 +1970,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
           .dst = mach_vreg(&lowered, cmp_vreg),
           .src0 = mach_vreg(&lowered, values[in->b]),
           .src1 = mach_vreg(&lowered, len_vreg),
-          .condition = MACH_COND_GE};
+          .condition = MACH_COND_AE};
       if (!mach_emit(&lowered, cmp))
         goto oom;
       /*
@@ -1963,7 +1996,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
       continue;
     } else {
       ir_err(err, err_len,
-               "machine lower: unsupported NYIR opcode %s",
+               "machine lower: unsupported IR opcode %s",
                ir_op_name(in->op));
       goto done;
     }
@@ -1999,16 +2032,16 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
     }
     if (!mach_verify_opcode_shape(&lowered, &inst)) {
       const char *a_def = "none";
-      if (in->a >= 0 && in->a < nyir->next_value && definitions) {
+      if (in->a >= 0 && in->a < ir->next_value && definitions) {
         int di = definitions[in->a];
         if (di >= 0)
-          a_def = ir_op_name(nyir->data[di].op);
+          a_def = ir_op_name(ir->data[di].op);
       }
       const char *file = in->debug.file ? in->debug.file : "<unknown>";
       if (trace_enabled("TRACE_MACHINE"))
-        ir_dump_compact(stderr, nyir, "machine-fail");
+        ir_dump_compact(stderr, ir, "machine-fail");
       ir_err(err, err_len,
-               "machine lower: NYIR instruction %zu (%s v%d v%d -> v%d) has invalid machine shape"
+               "machine lower: IR instruction %zu (%s v%d v%d -> v%d) has invalid machine shape"
                " [dst=%s src0=%s src1=%s a_def=%s at %s:%d]",
                i, ir_op_name(in->op), in->a, in->b, in->dst,
                mach_type_name(mach_value_type(&lowered, &inst.dst)),
@@ -2025,7 +2058,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
       goto oom;
     }
   }
-  if (!mach_lower_phi_edges(nyir, &cfg, values, &lowered, err, err_len))
+  if (!mach_lower_phi_edges(ir, &cfg, values, &lowered, err, err_len))
     goto done;
   if (has_bounds_checks) {
     uint32_t trap_block_idx = 0;
@@ -2052,7 +2085,7 @@ bool mach_lower_nir(const ir_func_t *nyir, mach_func_t *out,
      * Bounds-check traps are lowered to CMP+BR_IF+TRAP for backends
      * with NATIVE_CAP_MACH_TRAP (x86-64 ud2, AArch64 brk #0).
      * Other backends skip the machine-form lowering and retain the
-     * NYIR VM guard path (eval.c bounds_violation).
+     * IR VM guard path (eval.c bounds_violation).
      */
   }
   if (!mach_verify(&lowered, 0, err, err_len))
@@ -2226,7 +2259,7 @@ static bool mach_schedule_block(mach_func_t *func,
     if (!mach_schedule_inst_safe(&insts[i]))
       return true;
 
-  if (count > SIZE_MAX / count)
+  if (count != 0 && count > SIZE_MAX / count)
     return false;
   const size_t edge_count = count * count;
   unsigned char *edges = calloc(edge_count, sizeof(*edges));
@@ -2474,7 +2507,8 @@ static bool mach_outline_operand_equal(const mach_func_t *left,
   if (a->kind == MACH_OPERAND_IMM)
     return a->as.imm == b->as.imm;
   if (a->kind != MACH_OPERAND_VREG ||
-      !mach_outline_operand_ok(left, a) || !mach_outline_operand_ok(right, b))
+      !mach_outline_operand_ok(left, a) || !mach_outline_operand_ok(right, b) ||
+      !left_map || !right_map)
     return false;
   uint32_t al = left_map[a->as.reg], br = right_map[b->as.reg];
   if (al == UINT32_MAX)
@@ -2631,6 +2665,7 @@ bool mach_audit_size_candidates_selftest(void) {
   return ok;
 }
 
+//// Post-allocation scheduling
 bool mach_schedule_post_ra(mach_func_t *func) {
   if (!func || !func->insts || !func->blocks)
     return true;

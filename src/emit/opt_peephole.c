@@ -1,3 +1,5 @@
+/// opt_peephole.c — IR optimization pass: peephole
+//// Implementation
 /*
  * Peephole optimizer: local instruction-sequence rewriting for
  * common patterns — algebraic identities, bitwise simplifications,
@@ -13,7 +15,6 @@
  *  Bansal & Aiken — "Automatic Generation of Peephole Superoptimizers"
  *   (ASPLOS 2006). Exhaustive enumeration, Alive2-style validation.
  *
- * Ported from Nytrix ir/opt/peephole.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -30,17 +31,17 @@ typedef struct {
   const bool *known;
   const int64_t *value;
   const ir_value_fact_t *facts;
-} nir_peephole_parallel_ctx_t;
+} ir_peephole_parallel_ctx_t;
 
 
 /*
  * A def-map entry is only trusted while it still points at the instruction
- * that defines the value.  Inserting rewrites (nir_rewrite_shl/neg) shift
+ * that defines the value.  Inserting rewrites (ir_rewrite_shl/neg) shift
  * later indices and make cached entries stale; matching on a stale entry
  * turned algebraic identities into unsound cancellations (sha256 schedule
  * corruption).  Re-derive validity at each use instead.
  */
-static const ir_inst_t *nir_def_inst(const ir_func_t *f, const int *defs,
+static const ir_inst_t *ir_def_inst(const ir_func_t *f, const int *defs,
                                         int value) {
   if (!defs || value < 0 || value >= f->next_value)
     return NULL;
@@ -51,28 +52,28 @@ static const ir_inst_t *nir_def_inst(const ir_func_t *f, const int *defs,
   return def->dst == value ? def : NULL;
 }
 
-static bool nir_is_const_value(const ir_func_t *f, const int *defs,
+static bool ir_is_const_value(const ir_func_t *f, const int *defs,
                                int value, int64_t expected) {
-  const ir_inst_t *def = nir_def_inst(f, defs, value);
+  const ir_inst_t *def = ir_def_inst(f, defs, value);
   return def && def->op == IR_CONST_I64 && def->imm == expected;
 }
 
 
-static bool nir_is_ror32_count(const ir_func_t *f, const int *defs,
+static bool ir_is_ror32_count(const ir_func_t *f, const int *defs,
                                const bool *known, const int64_t *value,
                                int count) {
   if (count < 0 || count >= f->next_value)
     return false;
   if (known[count])
     return value[count] >= 0 && value[count] < 32;
-  const ir_inst_t *def = nir_def_inst(f, defs, count);
+  const ir_inst_t *def = ir_def_inst(f, defs, count);
   return def && def->op == IR_AND_I64 &&
-         (nir_is_const_value(f, defs, def->a, 31) ||
-          nir_is_const_value(f, defs, def->b, 31));
+         (ir_is_const_value(f, defs, def->a, 31) ||
+          ir_is_const_value(f, defs, def->b, 31));
 }
 
-static bool nir_peephole_parallel_task(size_t i, void *opaque) {
-  nir_peephole_parallel_ctx_t *ctx = (nir_peephole_parallel_ctx_t *)opaque;
+static bool ir_peephole_parallel_task(size_t i, void *opaque) {
+  ir_peephole_parallel_ctx_t *ctx = (ir_peephole_parallel_ctx_t *)opaque;
   ir_inst_t *in = &ctx->f->data[i];
   if (in->dst < 0 || in->a < 0 || in->b < 0)
     return true;
@@ -82,75 +83,75 @@ static bool nir_peephole_parallel_task(size_t i, void *opaque) {
   int64_t bv = bk ? ctx->value[in->b] : 0;
   switch (in->op) {
   case IR_ADD_I64:
-    if (bk && bv == 0) nir_make_copy(in, in->a);
-    else if (ak && av == 0) nir_make_copy(in, in->b);
+    if (bk && bv == 0) ir_make_copy(in, in->a);
+    else if (ak && av == 0) ir_make_copy(in, in->b);
     break;
   case IR_SUB_I64:
-    if (in->a == in->b) nir_make_const(in, 0);
-    else if (bk && bv == 0) nir_make_copy(in, in->a);
+    if (in->a == in->b) ir_make_const(in, 0);
+    else if (bk && bv == 0) ir_make_copy(in, in->a);
     break;
   case IR_MUL_I64:
-    if ((bk && bv == 0) || (ak && av == 0)) nir_make_const(in, 0);
-    else if (bk && bv == 1) nir_make_copy(in, in->a);
-    else if (ak && av == 1) nir_make_copy(in, in->b);
+    if ((bk && bv == 0) || (ak && av == 0)) ir_make_const(in, 0);
+    else if (bk && bv == 1) ir_make_copy(in, in->a);
+    else if (ak && av == 1) ir_make_copy(in, in->b);
     break;
   case IR_DIV_I64: {
     if (bk && bv == 1) {
-      nir_make_copy(in, in->a);
+      ir_make_copy(in, in->a);
     } else if (ak && av == 0 && bk && bv != 0) {
-      nir_make_const(in, 0);
+      ir_make_const(in, 0);
     } else if (in->a == in->b) {
       ir_range_t range = {0};
       if ((ak && av != 0) ||
-          (ctx->facts && nir_value_range_at(ctx->f, ctx->facts, in->a, i, &range) &&
-           nir_range_excludes_zero(&range)))
-        nir_make_const(in, 1);
+          (ctx->facts && ir_value_range_at(ctx->f, ctx->facts, in->a, i, &range) &&
+           ir_range_excludes_zero(&range)))
+        ir_make_const(in, 1);
     }
     break;
   }
   case IR_MOD_I64: {
     if (bk && bv == 1) {
-      nir_make_const(in, 0);
+      ir_make_const(in, 0);
     } else if (bk && bv == -1) {
       ir_range_t range = {0};
       bool safe = ak && av != INT64_MIN;
       if (!safe && ctx->facts &&
-          nir_value_range_at(ctx->f, ctx->facts, in->a, i, &range))
-        safe = nir_range_excludes_int64_min(&range);
+          ir_value_range_at(ctx->f, ctx->facts, in->a, i, &range))
+        safe = ir_range_excludes_int64_min(&range);
       if (safe)
-        nir_make_const(in, 0);
+        ir_make_const(in, 0);
     } else if (ak && av == 0 && bk && bv != 0) {
-      nir_make_const(in, 0);
+      ir_make_const(in, 0);
     } else if (in->a == in->b) {
       ir_range_t range = {0};
       if ((ak && av != 0) ||
-          (ctx->facts && nir_value_range_at(ctx->f, ctx->facts, in->a, i, &range) &&
-           nir_range_excludes_zero(&range)))
-        nir_make_const(in, 0);
+          (ctx->facts && ir_value_range_at(ctx->f, ctx->facts, in->a, i, &range) &&
+           ir_range_excludes_zero(&range)))
+        ir_make_const(in, 0);
     }
     break;
   }
   case IR_AND_I64:
-    if (in->a == in->b) nir_make_copy(in, in->a);
-    else if ((bk && bv == 0) || (ak && av == 0)) nir_make_const(in, 0);
-    else if (bk && bv == -1) nir_make_copy(in, in->a);
-    else if (ak && av == -1) nir_make_copy(in, in->b);
+    if (in->a == in->b) ir_make_copy(in, in->a);
+    else if ((bk && bv == 0) || (ak && av == 0)) ir_make_const(in, 0);
+    else if (bk && bv == -1) ir_make_copy(in, in->a);
+    else if (ak && av == -1) ir_make_copy(in, in->b);
     break;
   case IR_OR_I64:
-    if (in->a == in->b) nir_make_copy(in, in->a);
-    else if ((bk && bv == -1) || (ak && av == -1)) nir_make_const(in, -1);
-    else if (bk && bv == 0) nir_make_copy(in, in->a);
-    else if (ak && av == 0) nir_make_copy(in, in->b);
+    if (in->a == in->b) ir_make_copy(in, in->a);
+    else if ((bk && bv == -1) || (ak && av == -1)) ir_make_const(in, -1);
+    else if (bk && bv == 0) ir_make_copy(in, in->a);
+    else if (ak && av == 0) ir_make_copy(in, in->b);
     break;
   case IR_XOR_I64:
-    if (in->a == in->b) nir_make_const(in, 0);
-    else if (bk && bv == 0) nir_make_copy(in, in->a);
-    else if (ak && av == 0) nir_make_copy(in, in->b);
+    if (in->a == in->b) ir_make_const(in, 0);
+    else if (bk && bv == 0) ir_make_copy(in, in->a);
+    else if (ak && av == 0) ir_make_copy(in, in->b);
     break;
   case IR_SHL_I64:
   case IR_SAR_I64:
-    if (bk && bv == 0) nir_make_copy(in, in->a);
-    else if (ak && av == 0) nir_make_const(in, 0);
+    if (bk && bv == 0) ir_make_copy(in, in->a);
+    else if (ak && av == 0) ir_make_const(in, 0);
     break;
   case IR_ADD_F64:
   case IR_SUB_F64:
@@ -160,9 +161,9 @@ static bool nir_peephole_parallel_task(size_t i, void *opaque) {
      * +0.0), so the add forms are fast-math only.
      */
     if (in->op == IR_SUB_F64) {
-      if (bk && bv == INT64_C(0)) nir_make_copy(in, in->a);
+      if (bk && bv == INT64_C(0)) ir_make_copy(in, in->a);
     } else if ((bk && bv == INT64_C(0)) || (ak && av == INT64_C(0))) {
-      if (native_fast_math()) nir_make_copy(in, bk ? in->a : in->b);
+      if (native_fast_math()) ir_make_copy(in, bk ? in->a : in->b);
     }
     break;
   case IR_MUL_F64:
@@ -171,12 +172,12 @@ static bool nir_peephole_parallel_task(size_t i, void *opaque) {
      */
     if (((bk && bv == INT64_C(0)) || (ak && av == INT64_C(0))) &&
         native_fast_math())
-      nir_make_f64_const(in, INT64_C(0));
-    else if (bk && bv == INT64_C(4607182418800017408)) nir_make_copy(in, in->a);
-    else if (ak && av == INT64_C(4607182418800017408)) nir_make_copy(in, in->b);
+      ir_make_f64_const(in, INT64_C(0));
+    else if (bk && bv == INT64_C(4607182418800017408)) ir_make_copy(in, in->a);
+    else if (ak && av == INT64_C(4607182418800017408)) ir_make_copy(in, in->b);
     break;
   case IR_DIV_F64:
-    if (bk && bv == INT64_C(4607182418800017408)) nir_make_copy(in, in->a);
+    if (bk && bv == INT64_C(4607182418800017408)) ir_make_copy(in, in->a);
     break;
   case IR_ADD_F32:
   case IR_SUB_F32:
@@ -184,19 +185,19 @@ static bool nir_peephole_parallel_task(size_t i, void *opaque) {
      * See the f64 note: sub is exact, add is fast-math only.
      */
     if (in->op == IR_SUB_F32) {
-      if (bk && bv == 0) nir_make_copy(in, in->a);
+      if (bk && bv == 0) ir_make_copy(in, in->a);
     } else if ((bk && bv == 0) || (ak && av == 0)) {
-      if (native_fast_math()) nir_make_copy(in, bk ? in->a : in->b);
+      if (native_fast_math()) ir_make_copy(in, bk ? in->a : in->b);
     }
     break;
   case IR_MUL_F32:
     if (((bk && bv == 0) || (ak && av == 0)) && native_fast_math())
-      nir_make_f32_const(in, 0);
-    else if (bk && bv == INT64_C(1065353216)) nir_make_copy(in, in->a);
-    else if (ak && av == INT64_C(1065353216)) nir_make_copy(in, in->b);
+      ir_make_f32_const(in, 0);
+    else if (bk && bv == INT64_C(1065353216)) ir_make_copy(in, in->a);
+    else if (ak && av == INT64_C(1065353216)) ir_make_copy(in, in->b);
     break;
   case IR_DIV_F32:
-    if (bk && bv == INT64_C(1065353216)) nir_make_copy(in, in->a);
+    if (bk && bv == INT64_C(1065353216)) ir_make_copy(in, in->a);
     break;
   default:
     break;
@@ -217,15 +218,15 @@ bool ir_peephole(ir_func_t *f) {
     free(facts);
     return false;
   }
-  if (!nir_collect_consts(f, known, value) ||
+  if (!ir_collect_consts(f, known, value) ||
       !ir_analyze_values(f, facts, (size_t)f->next_value, NULL, 0)) {
     free(known);
     free(value);
     free(facts);
     return false;
   }
-  nir_peephole_parallel_ctx_t parallel_ctx = {f, known, value, facts};
-  if (!emit_parallel_for(f->len, f->len, nir_peephole_parallel_task,
+  ir_peephole_parallel_ctx_t parallel_ctx = {f, known, value, facts};
+  if (!emit_parallel_for(f->len, f->len, ir_peephole_parallel_task,
                        &parallel_ctx)) {
     free(known);
     free(value);
@@ -244,52 +245,52 @@ bool ir_peephole(ir_func_t *f) {
     switch (in->op) {
     case IR_ADD_I64:
       if (bk && bv == 0)
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
       else if (ak && av == 0)
-        nir_make_copy(in, in->b);
+        ir_make_copy(in, in->b);
       else if (defs && in->a >= 0 && in->a < f->next_value && in->b >= 0 && in->b < f->next_value) {
-        const ir_inst_t *da = nir_def_inst(f, defs, in->a);
-        const ir_inst_t *db = nir_def_inst(f, defs, in->b);
+        const ir_inst_t *da = ir_def_inst(f, defs, in->a);
+        const ir_inst_t *db = ir_def_inst(f, defs, in->b);
         if (da && da->op == IR_SUB_I64 && da->b == in->b) {
-          nir_make_copy(in, da->a);
+          ir_make_copy(in, da->a);
           break;
         }
         if (db && db->op == IR_SUB_I64 && db->b == in->a) {
-          nir_make_copy(in, db->a);
+          ir_make_copy(in, db->a);
           break;
         }
       }
       break;
     case IR_SUB_I64:
-      if (nir_operands_same_value(f, in->a, in->b, i))
-        nir_make_const(in, 0);
+      if (ir_operands_same_value(f, in->a, in->b, i))
+        ir_make_const(in, 0);
       else if (bk && bv == 0)
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
       else if (defs && in->a >= 0 && in->a < f->next_value && in->b >= 0 && in->b < f->next_value) {
-        const ir_inst_t *da = nir_def_inst(f, defs, in->a);
-        const ir_inst_t *db = nir_def_inst(f, defs, in->b);
+        const ir_inst_t *da = ir_def_inst(f, defs, in->a);
+        const ir_inst_t *db = ir_def_inst(f, defs, in->b);
         if (da && da->op == IR_ADD_I64) {
-          if (da->a == in->b) { nir_make_copy(in, da->b); break; }
-          if (da->b == in->b) { nir_make_copy(in, da->a); break; }
+          if (da->a == in->b) { ir_make_copy(in, da->b); break; }
+          if (da->b == in->b) { ir_make_copy(in, da->a); break; }
         }
         if (db && db->op == IR_SUB_I64 && db->a == in->a) {
-          nir_make_copy(in, db->b);
+          ir_make_copy(in, db->b);
           break;
         }
       }
       break;
     case IR_MUL_I64:
       if ((bk && bv == 0) || (ak && av == 0))
-        nir_make_const(in, 0);
+        ir_make_const(in, 0);
       else if (bk && bv == 1)
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
       else if (ak && av == 1)
-        nir_make_copy(in, in->b);
+        ir_make_copy(in, in->b);
       else if (bk && bv == -1) {
         /*
-         * x * -1 == 0 - x under Nytrix's wrapping i64 mul.
+         * x * -1 == 0 - x under wrapping i64 multiplication.
          */
-        if (!nir_rewrite_neg(f, &i, in->a)) {
+        if (!ir_rewrite_neg(f, &i, in->a)) {
           free(known);
           free(value);
           free(facts);
@@ -297,7 +298,7 @@ bool ir_peephole(ir_func_t *f) {
         }
         continue;
       } else if (ak && av == -1) {
-        if (!nir_rewrite_neg(f, &i, in->b)) {
+        if (!ir_rewrite_neg(f, &i, in->b)) {
           free(known);
           free(value);
           free(facts);
@@ -314,7 +315,7 @@ bool ir_peephole(ir_func_t *f) {
         int64_t v = bv;
         while (v > 1) { v >>= 1; shift++; }
         if (shift >= 1 && shift <= 62) {
-          if (!nir_rewrite_shl(f, &i, in->a, shift)) {
+          if (!ir_rewrite_shl(f, &i, in->a, shift)) {
             free(known);
             free(value);
             free(facts);
@@ -327,7 +328,7 @@ bool ir_peephole(ir_func_t *f) {
         int64_t v = av;
         while (v > 1) { v >>= 1; shift++; }
         if (shift >= 1 && shift <= 62) {
-          if (!nir_rewrite_shl(f, &i, in->b, shift)) {
+          if (!ir_rewrite_shl(f, &i, in->b, shift)) {
             free(known);
             free(value);
             free(facts);
@@ -339,25 +340,25 @@ bool ir_peephole(ir_func_t *f) {
       break;
     case IR_DIV_I64: {
       if (bk && bv == 1)
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
       else if (ak && av == 0 && bk && bv != 0)
-        nir_make_const(in, 0);
-      else if (nir_operands_same_value(f, in->a, in->b, i)) {
+        ir_make_const(in, 0);
+      else if (ir_operands_same_value(f, in->a, in->b, i)) {
         ir_range_t range = {0};
         if ((ak && av != 0) ||
-            (nir_value_range_at(f, facts, in->a, i, &range) &&
-             nir_range_excludes_zero(&range)))
-          nir_make_const(in, 1);
+            (ir_value_range_at(f, facts, in->a, i, &range) &&
+             ir_range_excludes_zero(&range)))
+          ir_make_const(in, 1);
       } else if (bk && bv == -1) {
         /*
          * x / -1 == 0 - x only when INT64_MIN is impossible (trap case).
          */
         ir_range_t range = {0};
         bool safe = ak && av != INT64_MIN;
-        if (!safe && nir_value_range_at(f, facts, in->a, i, &range))
-          safe = nir_range_excludes_int64_min(&range);
+        if (!safe && ir_value_range_at(f, facts, in->a, i, &range))
+          safe = ir_range_excludes_int64_min(&range);
         if (safe) {
-          if (!nir_rewrite_neg(f, &i, in->a)) {
+          if (!ir_rewrite_neg(f, &i, in->a)) {
             free(known);
             free(value);
             free(facts);
@@ -370,23 +371,23 @@ bool ir_peephole(ir_func_t *f) {
     }
     case IR_MOD_I64: {
       if (bk && bv == 1)
-        nir_make_const(in, 0);
+        ir_make_const(in, 0);
       else if (bk && bv == -1) {
         ir_range_t range = {0};
         bool safe = ak && av != INT64_MIN;
-        if (!safe && nir_value_range_at(f, facts, in->a, i, &range))
-          safe = nir_range_excludes_int64_min(&range);
+        if (!safe && ir_value_range_at(f, facts, in->a, i, &range))
+          safe = ir_range_excludes_int64_min(&range);
         if (safe)
-          nir_make_const(in, 0);
+          ir_make_const(in, 0);
       }
       else if (ak && av == 0 && bk && bv != 0)
-        nir_make_const(in, 0);
-      else if (nir_operands_same_value(f, in->a, in->b, i)) {
+        ir_make_const(in, 0);
+      else if (ir_operands_same_value(f, in->a, in->b, i)) {
         ir_range_t range = {0};
         if ((ak && av != 0) ||
-            (nir_value_range_at(f, facts, in->a, i, &range) &&
-             nir_range_excludes_zero(&range)))
-          nir_make_const(in, 0);
+            (ir_value_range_at(f, facts, in->a, i, &range) &&
+             ir_range_excludes_zero(&range)))
+          ir_make_const(in, 0);
       }
       break;
     }
@@ -403,10 +404,10 @@ bool ir_peephole(ir_func_t *f) {
           or_value = in->a;
         else if (ak && av == 0xffffffffLL)
           or_value = in->b;
-        const ir_inst_t *or_inst = nir_def_inst(f, defs, or_value);
+        const ir_inst_t *or_inst = ir_def_inst(f, defs, or_value);
         if (or_inst && or_inst->op == IR_OR_I64) {
-          const ir_inst_t *left = nir_def_inst(f, defs, or_inst->a);
-          const ir_inst_t *right = nir_def_inst(f, defs, or_inst->b);
+          const ir_inst_t *left = ir_def_inst(f, defs, or_inst->a);
+          const ir_inst_t *right = ir_def_inst(f, defs, or_inst->b);
           const ir_inst_t *shr =
               left && left->op == IR_SAR_I64 ? left
               : right && right->op == IR_SAR_I64 ? right
@@ -416,18 +417,18 @@ bool ir_peephole(ir_func_t *f) {
               : right && right->op == IR_SHL_I64 ? right
                                                    : NULL;
           const ir_inst_t *complement =
-              shl ? nir_def_inst(f, defs, shl->b) : NULL;
+              shl ? ir_def_inst(f, defs, shl->b) : NULL;
           bool constant_complement =
               shr && shl && shr->b >= 0 && shl->b >= 0 &&
               known[shr->b] && known[shl->b] &&
               value[shr->b] >= 0 && value[shr->b] < 32 &&
               value[shl->b] == 32 - value[shr->b];
           bool symbolic_complement =
-              complement && complement->op == IR_SUB_I64 &&
-              nir_is_const_value(f, defs, complement->a, 32) &&
+              shr && complement && complement->op == IR_SUB_I64 &&
+              ir_is_const_value(f, defs, complement->a, 32) &&
               complement->b == shr->b;
           if (shr && shl && shr->a == shl->a &&
-              nir_is_ror32_count(f, defs, known, value, shr->b) &&
+              ir_is_ror32_count(f, defs, known, value, shr->b) &&
               (constant_complement || symbolic_complement)) {
             in->op = IR_ROR32_I64;
             in->a = shr->a;
@@ -438,53 +439,53 @@ bool ir_peephole(ir_func_t *f) {
           }
         }
       }
-      if (nir_operands_same_value(f, in->a, in->b, i))
-        nir_make_copy(in, in->a);
+      if (ir_operands_same_value(f, in->a, in->b, i))
+        ir_make_copy(in, in->a);
       else if ((bk && bv == 0) || (ak && av == 0))
-        nir_make_const(in, 0);
+        ir_make_const(in, 0);
       else if (bk && bv == -1)
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
       else if (ak && av == -1)
-        nir_make_copy(in, in->b);
+        ir_make_copy(in, in->b);
       break;
     case IR_OR_I64:
     case IR_XOR_I64:
-      if (nir_operands_same_value(f, in->a, in->b, i)) {
+      if (ir_operands_same_value(f, in->a, in->b, i)) {
         if (in->op == IR_OR_I64)
-          nir_make_copy(in, in->a);
+          ir_make_copy(in, in->a);
         else
-          nir_make_const(in, 0);
+          ir_make_const(in, 0);
         break;
       }
       if (bk && bv == 0) {
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
         break;
       }
       if (ak && av == 0) {
-        nir_make_copy(in, in->b);
+        ir_make_copy(in, in->b);
         break;
       }
       if (in->op == IR_OR_I64 && ((bk && bv == -1) || (ak && av == -1))) {
-        nir_make_const(in, -1);
+        ir_make_const(in, -1);
         break;
       }
       if (in->op == IR_XOR_I64 && defs && in->a >= 0 &&
           in->a < f->next_value && in->b >= 0 && in->b < f->next_value) {
-        const ir_inst_t *da = nir_def_inst(f, defs, in->a);
-        const ir_inst_t *db = nir_def_inst(f, defs, in->b);
+        const ir_inst_t *da = ir_def_inst(f, defs, in->a);
+        const ir_inst_t *db = ir_def_inst(f, defs, in->b);
         if (da && da->op == IR_XOR_I64) {
-          if (da->b == in->b) { nir_make_copy(in, da->a); break; }
-          if (da->a == in->b) { nir_make_copy(in, da->b); break; }
+          if (da->b == in->b) { ir_make_copy(in, da->a); break; }
+          if (da->a == in->b) { ir_make_copy(in, da->b); break; }
         }
         if (db && db->op == IR_XOR_I64) {
-          if (db->b == in->a) { nir_make_copy(in, db->a); break; }
-          if (db->a == in->a) { nir_make_copy(in, db->b); break; }
+          if (db->b == in->a) { ir_make_copy(in, db->a); break; }
+          if (db->a == in->a) { ir_make_copy(in, db->b); break; }
         }
       }
       if (defs && in->a >= 0 && in->a < f->next_value && in->b >= 0 &&
           in->b < f->next_value) {
-        const ir_inst_t *da = nir_def_inst(f, defs, in->a);
-        const ir_inst_t *db = nir_def_inst(f, defs, in->b);
+        const ir_inst_t *da = ir_def_inst(f, defs, in->a);
+        const ir_inst_t *db = ir_def_inst(f, defs, in->b);
         if (da && db) {
           if ((da->op == IR_SAR_I64 && db->op == IR_SHL_I64) ||
               (da->op == IR_SHL_I64 && db->op == IR_SAR_I64)) {
@@ -514,7 +515,7 @@ bool ir_peephole(ir_func_t *f) {
               /* Widen a not-yet-tight recorded range; the result only tells
                * us whether the source is provably non-negative. */
               if (!rr.has_min || !rr.has_max)
-                (void)nir_value_range_at(f, facts, shr_src, i, &rr);
+                (void)ir_value_range_at(f, facts, shr_src, i, &rr);
               src_nonneg = rr.has_min && rr.min >= 0;
             }
             if (src_nonneg && shr_src == shl_src && shr_amt > 0 &&
@@ -537,80 +538,80 @@ bool ir_peephole(ir_func_t *f) {
     case IR_SHL_I64:
     case IR_SAR_I64:
       if (bk && bv == 0)
-        nir_make_copy(in, in->a);
+        ir_make_copy(in, in->a);
       else if (ak && av == 0)
-        nir_make_const(in, 0);
+        ir_make_const(in, 0);
       break;
     case IR_CMP_I64: {
       int64_t folded = 0;
-      if (nir_operands_same_value(f, in->a, in->b, i)) {
-        if (nir_cmp_same_value(in->cmp, &folded))
-          nir_make_const(in, folded);
+      if (ir_operands_same_value(f, in->a, in->b, i)) {
+        if (ir_cmp_same_value(in->cmp, &folded))
+          ir_make_const(in, folded);
       } else if (in->a >= 0 && in->b >= 0) {
         ir_range_t ra = {0};
         ir_range_t rb = {0};
         const ir_range_t *pa = &facts[in->a].range;
         const ir_range_t *pb = &facts[in->b].range;
         if (!(pa->has_min || pa->has_max) &&
-            nir_value_range_at(f, facts, in->a, i, &ra))
+            ir_value_range_at(f, facts, in->a, i, &ra))
           pa = &ra;
         if (!(pb->has_min || pb->has_max) &&
-            nir_value_range_at(f, facts, in->b, i, &rb))
+            ir_value_range_at(f, facts, in->b, i, &rb))
           pb = &rb;
-        if (nir_cmp_range_fold(in->cmp, pa, pb, &folded))
-          nir_make_const(in, folded);
+        if (ir_cmp_range_fold(in->cmp, pa, pb, &folded))
+          ir_make_const(in, folded);
       }
       break;
     }
     /*
      * Float identity folds.  Constants are stored as int64 bitcasts.
      */
-#define NY_F64_BITCAST_0   INT64_C(0)
-#define NY_F64_BITCAST_1   INT64_C(4607182418800017408)
-#define NY_F64_BITCAST_N1  INT64_C(-4616189618054758400)
+#define EMIT_F64_BITCAST_0   INT64_C(0)
+#define EMIT_F64_BITCAST_1   INT64_C(4607182418800017408)
+#define EMIT_F64_BITCAST_N1  INT64_C(-4616189618054758400)
     case IR_ADD_F64:
       /*
        * x + (+0.0) is x only for non-negative-zero x; fast-math only.
        */
       if (native_fast_math() &&
-          ((bk && bv == NY_F64_BITCAST_0) || (ak && av == NY_F64_BITCAST_0)))
-        nir_make_copy(in, bk ? in->a : in->b);
+          ((bk && bv == EMIT_F64_BITCAST_0) || (ak && av == EMIT_F64_BITCAST_0)))
+        ir_make_copy(in, bk ? in->a : in->b);
       break;
     case IR_SUB_F64:
       /*
        * x - x is +0.0 only for finite x (NaN/Inf give NaN): fast-math.
        */
-      if (nir_operands_same_value(f, in->a, in->b, i)) {
+      if (ir_operands_same_value(f, in->a, in->b, i)) {
         if (native_fast_math())
-          nir_make_f64_const(in, NY_F64_BITCAST_0);
-      } else if (bk && bv == NY_F64_BITCAST_0)
-        nir_make_copy(in, in->a);
+          ir_make_f64_const(in, EMIT_F64_BITCAST_0);
+      } else if (bk && bv == EMIT_F64_BITCAST_0)
+        ir_make_copy(in, in->a);
       break;
     case IR_MUL_F64:
       /*
        * x * (+0.0) is +0.0 only for finite nonzero x: fast-math.
        */
-      if (((bk && bv == NY_F64_BITCAST_0) || (ak && av == NY_F64_BITCAST_0)) &&
+      if (((bk && bv == EMIT_F64_BITCAST_0) || (ak && av == EMIT_F64_BITCAST_0)) &&
           native_fast_math())
-        nir_make_f64_const(in, NY_F64_BITCAST_0);
-      else if (bk && bv == NY_F64_BITCAST_1)
-        nir_make_copy(in, in->a);
-      else if (ak && av == NY_F64_BITCAST_1)
-        nir_make_copy(in, in->b);
+        ir_make_f64_const(in, EMIT_F64_BITCAST_0);
+      else if (bk && bv == EMIT_F64_BITCAST_1)
+        ir_make_copy(in, in->a);
+      else if (ak && av == EMIT_F64_BITCAST_1)
+        ir_make_copy(in, in->b);
       break;
     case IR_DIV_F64:
-      if (bk && bv == NY_F64_BITCAST_1)
-        nir_make_copy(in, in->a);
-      else if (native_fast_math() && ak && av == NY_F64_BITCAST_0 &&
-               bk && bv != NY_F64_BITCAST_0)
-        nir_make_f64_const(in, NY_F64_BITCAST_0);
-      else if (nir_operands_same_value(f, in->a, in->b, i)) {
+      if (bk && bv == EMIT_F64_BITCAST_1)
+        ir_make_copy(in, in->a);
+      else if (native_fast_math() && ak && av == EMIT_F64_BITCAST_0 &&
+               bk && bv != EMIT_F64_BITCAST_0)
+        ir_make_f64_const(in, EMIT_F64_BITCAST_0);
+      else if (ir_operands_same_value(f, in->a, in->b, i)) {
         /*
          * 0/0 and Inf/Inf are NaN: fast-math only.
          */
         if (native_fast_math())
-          nir_make_f64_const(in, NY_F64_BITCAST_1);
-      } else if (bk && bv != NY_F64_BITCAST_0) {
+          ir_make_f64_const(in, EMIT_F64_BITCAST_1);
+      } else if (bk && bv != EMIT_F64_BITCAST_0) {
         if (!native_fast_math())
           break;
         uint64_t ubits = (uint64_t)bv;
@@ -657,48 +658,48 @@ bool ir_peephole(ir_func_t *f) {
     /*
      * Float32 identity folds.
      */
-#define NY_F32_BITCAST_0   INT64_C(0)
-#define NY_F32_BITCAST_1   INT64_C(1065353216)
+#define EMIT_F32_BITCAST_0   INT64_C(0)
+#define EMIT_F32_BITCAST_1   INT64_C(1065353216)
     case IR_ADD_F32:
       /*
        * See the f64 note: fast-math only.
        */
       if (native_fast_math() &&
-          ((bk && bv == NY_F32_BITCAST_0) || (ak && av == NY_F32_BITCAST_0)))
-        nir_make_copy(in, bk ? in->a : in->b);
+          ((bk && bv == EMIT_F32_BITCAST_0) || (ak && av == EMIT_F32_BITCAST_0)))
+        ir_make_copy(in, bk ? in->a : in->b);
       break;
     case IR_SUB_F32:
-      if (nir_operands_same_value(f, in->a, in->b, i)) {
+      if (ir_operands_same_value(f, in->a, in->b, i)) {
         if (native_fast_math())
-          nir_make_f32_const(in, NY_F32_BITCAST_0);
-      } else if (bk && bv == NY_F32_BITCAST_0)
-        nir_make_copy(in, in->a);
+          ir_make_f32_const(in, EMIT_F32_BITCAST_0);
+      } else if (bk && bv == EMIT_F32_BITCAST_0)
+        ir_make_copy(in, in->a);
       break;
     case IR_MUL_F32:
-      if (((bk && bv == NY_F32_BITCAST_0) || (ak && av == NY_F32_BITCAST_0)) &&
+      if (((bk && bv == EMIT_F32_BITCAST_0) || (ak && av == EMIT_F32_BITCAST_0)) &&
           native_fast_math())
-        nir_make_f32_const(in, NY_F32_BITCAST_0);
-      else if (bk && bv == NY_F32_BITCAST_1)
-        nir_make_copy(in, in->a);
-      else if (ak && av == NY_F32_BITCAST_1)
-        nir_make_copy(in, in->b);
+        ir_make_f32_const(in, EMIT_F32_BITCAST_0);
+      else if (bk && bv == EMIT_F32_BITCAST_1)
+        ir_make_copy(in, in->a);
+      else if (ak && av == EMIT_F32_BITCAST_1)
+        ir_make_copy(in, in->b);
       break;
     case IR_DIV_F32:
-      if (bk && bv == NY_F32_BITCAST_1)
-        nir_make_copy(in, in->a);
-      else if (native_fast_math() && ak && av == NY_F32_BITCAST_0 &&
-               bk && bv != NY_F32_BITCAST_0)
-        nir_make_f32_const(in, NY_F32_BITCAST_0);
-      else if (nir_operands_same_value(f, in->a, in->b, i)) {
+      if (bk && bv == EMIT_F32_BITCAST_1)
+        ir_make_copy(in, in->a);
+      else if (native_fast_math() && ak && av == EMIT_F32_BITCAST_0 &&
+               bk && bv != EMIT_F32_BITCAST_0)
+        ir_make_f32_const(in, EMIT_F32_BITCAST_0);
+      else if (ir_operands_same_value(f, in->a, in->b, i)) {
         if (native_fast_math())
-          nir_make_f32_const(in, NY_F32_BITCAST_1);
+          ir_make_f32_const(in, EMIT_F32_BITCAST_1);
       }
       break;
-#undef NY_F32_BITCAST_0
-#undef NY_F32_BITCAST_1
-#undef NY_F64_BITCAST_0
-#undef NY_F64_BITCAST_1
-#undef NY_F64_BITCAST_N1
+#undef EMIT_F32_BITCAST_0
+#undef EMIT_F32_BITCAST_1
+#undef EMIT_F64_BITCAST_0
+#undef EMIT_F64_BITCAST_1
+#undef EMIT_F64_BITCAST_N1
     default:
       break;
     }

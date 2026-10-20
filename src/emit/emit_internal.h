@@ -1,10 +1,11 @@
+/// emit_internal.h — shared emit runtime utilities, contracts, and symbol vocabulary
+//// Checked allocation, diagnostics, and symbol vocabulary
 /*
  * MonadC emit-layer support infrastructure.
  *
  * General facilities every native backend needs: a growable text writer,
  * bounded error reporting, checked arithmetic, allocation helpers, and a
- * trace hook. Ported from Nytrix's native support layer (MIT,
- * Copyright (c) 2026 x3ric) and reduced to what is target-agnostic.
+ * trace hook.
  *
  * Conventions for this directory (match src/emit/x86_64.c):
  *   - functions return bool and report through native_set_err();
@@ -15,6 +16,7 @@
 #define MONADC_EMIT_INTERNAL_H
 
 #include "ir.h"
+#include "runtime_abi.h"
 #include "machine.h"
 #include "native.h"
 
@@ -79,7 +81,7 @@ void native_set_err(char *err, size_t err_len, const char *fmt, ...)
 
 /* Typed-buffer magic header for interned literal arrays ('MGFUTBN'
  * little-endian), from the upstream runtime support layer. */
-#define NATIVE_TBUF_MAGIC UINT64_C(0x4e59544255464d47)
+#define NATIVE_TBUF_MAGIC UINT64_C(0x4d4f4e4144544246) /* "MONADTBF" */
 
 /* Literal-array element for the arraytab pool (see strtab.c). */
 typedef struct native_array_elem_t {
@@ -126,7 +128,7 @@ bool native_arraytab_append_asm(native_writer_t *w, char *err, size_t err_len);
 /* Encode-outcome telemetry. Every counter and its accessors live in
  * emit_stats.c; encoders record, tooling reads. */
 void native_mach_encode_stats(unsigned long long *mach_ok,
-                              unsigned long long *nir_fallback);
+                              unsigned long long *ir_fallback);
 void native_mach_encode_fallback_detail(char *out, size_t out_len);
 void native_mach_note_encode(bool machine, const char *symbol,
                              const char *reason);
@@ -156,20 +158,20 @@ void native_mach_vector_stats(unsigned long long *segments,
                               unsigned long long *reloads,
                               unsigned long long *peak_live);
 extern unsigned long long native_stat_mach_ok;
-extern unsigned long long native_stat_nir_fallback;
+extern unsigned long long native_stat_ir_fallback;
 
 /* Emitted-symbol naming vocabulary.
  *
  * Lowering mints three symbol families and every writer must agree on them:
  *   NATIVE_SYM_FN_PREFIX  - functions this compiler generates
  *   NATIVE_SYM_LIT_PREFIX - interned literal payloads (strtab.c)
- *   "rt_"                 - the external C runtime, which passes through
+ *   MONAD_RUNTIME_SYMBOL_PREFIX - external C runtime symbols pass through
  *                           untouched so its ABI stays linker-visible
  * Centralizing them here keeps producers (strtab, lowering) and consumers
  * (object writers, textual emitters) from drifting apart. */
 #define NATIVE_SYM_FN_PREFIX "mdfn_"
 #define NATIVE_SYM_LIT_PREFIX "mdlit_"
-#define NATIVE_SYM_RT_PREFIX "rt_"
+#define NATIVE_SYM_ARRAY_PREFIX ".Lmonad.arr."
 #define NATIVE_SYM_PREFIX_LEN(p) (sizeof(p) - 1u)
 /* printf format for "<target prefix><fn prefix><name>" (target prefix may be
  * empty on ELF, "_" on Mach-O). */
@@ -180,12 +182,15 @@ extern unsigned long long native_stat_nir_fallback;
 static inline bool native_sym_has_prefix(const char *s, const char *prefix) {
   if (!s || !prefix || !prefix[0])
     return false;
-  size_t n = NATIVE_SYM_PREFIX_LEN(prefix);
+  /* `prefix` is a pointer here: sizeof(prefix) would measure the pointer, not
+   * the string. Keep the literal-only NATIVE_SYM_PREFIX_LEN macro for places
+   * that need a compile-time constant, and use strlen at this generic API. */
+  size_t n = strlen(prefix);
   return strncmp(s, prefix, n) == 0;
 }
 
 /* Trace hook: replace the frontend's trace facility with a env-var check
- * so the emit layer stays self-contained. Enable with TRACE_EMIT=1. */
+ * so the emit layer stays self-contained. Enable globally with MONAD_EMIT_TRACE=1. */
 bool trace_enabled(const char *channel);
 
 #endif

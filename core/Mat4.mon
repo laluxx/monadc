@@ -1,0 +1,123 @@
+;;; Mat4.mon --- Column-major homogeneous matrix algebra
+
+:author Laluxx
+:version 1.0.0
+:keywords matrix geometry transform
+
+;;; Commentary:
+
+ Mat4 stores sixteen Float fields in GLM-compatible column-major order
+ (ordering only; this is not a GLM Float32 binary ABI). Field mRC names row R
+ and column C; constructor arguments traverse columns.
+ Vectors are columns. multiply A B applies B first, then A. Coordinates are
+ right-handed; positive rotations follow the right-hand rule. Angles are
+ radians, evaluated by Math.Angle. transform-point multiplies (x,y,z,1) and
+ returns a HomogeneousPoint without perspective division. No C matrix operations
+ participate in this module.
+
+;;; Code:
+
+import Math.Angle
+
+module Mat4 [Mat4 HomogeneousPoint identity translation rotation-x rotation-y rotation-z multiply transform-point]
+
+layout Mat4
+  [m00 :: Float] [m10 :: Float] [m20 :: Float] [m30 :: Float]
+  [m01 :: Float] [m11 :: Float] [m21 :: Float] [m31 :: Float]
+  [m02 :: Float] [m12 :: Float] [m22 :: Float] [m32 :: Float]
+  [m03 :: Float] [m13 :: Float] [m23 :: Float] [m33 :: Float]
+
+layout HomogeneousPoint
+  [x :: Float] [y :: Float] [z :: Float] [w :: Float]
+
+
+╭─ Identity transformation
+method identity :: Mat4
+  -> Mat4 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0
+
+
+╭─ Translate a column point by (x,y,z)
+method translation :: Float -> Float -> Float -> Mat4
+  x y z -> Mat4 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 x y z 1.0
+
+
+╭─ Right-handed X-axis rotation in radians.
+method rotation-x :: Float -> Mat4
+  angle ->
+    def s (sin-radians angle)
+    def c (cos-radians angle)
+    Mat4 1.0 0.0 0.0 0.0 0.0 c s 0.0 0.0 (0.0 - s) c 0.0 0.0 0.0 0.0 1.0
+
+╭─ Right-handed Y-axis rotation in radians.
+method rotation-y :: Float -> Mat4
+  angle ->
+    def s (sin-radians angle)
+    def c (cos-radians angle)
+    Mat4 c 0.0 (0.0 - s) 0.0 0.0 1.0 0.0 0.0 s 0.0 c 0.0 0.0 0.0 0.0 1.0
+
+╭─ Right-handed Z-axis rotation in radians.
+method rotation-z :: Float -> Mat4
+  angle ->
+    def s (sin-radians angle)
+    def c (cos-radians angle)
+    Mat4 c s 0.0 0.0 (0.0 - s) c 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0
+
+
+| TODO This syntax should work as is!
+| Fix the reader if it doesn't work
+define dot4 :: Float - Float - Float
+               Float - Float - Float
+               Float - Float -> Float
+  a b c d x y z w -> a * x + b * y + c * z + d * w
+
+
+method multiply :: Mat4 -> Mat4 -> Mat4
+  :doc "Matrix product A B: apply B, then A."
+  a b ->
+    Mat4
+      (dot4 a.m00 a.m01 a.m02 a.m03 b.m00 b.m10 b.m20 b.m30)
+      (dot4 a.m10 a.m11 a.m12 a.m13 b.m00 b.m10 b.m20 b.m30)
+      (dot4 a.m20 a.m21 a.m22 a.m23 b.m00 b.m10 b.m20 b.m30)
+      (dot4 a.m30 a.m31 a.m32 a.m33 b.m00 b.m10 b.m20 b.m30)
+      (dot4 a.m00 a.m01 a.m02 a.m03 b.m01 b.m11 b.m21 b.m31)
+      (dot4 a.m10 a.m11 a.m12 a.m13 b.m01 b.m11 b.m21 b.m31)
+      (dot4 a.m20 a.m21 a.m22 a.m23 b.m01 b.m11 b.m21 b.m31)
+      (dot4 a.m30 a.m31 a.m32 a.m33 b.m01 b.m11 b.m21 b.m31)
+      (dot4 a.m00 a.m01 a.m02 a.m03 b.m02 b.m12 b.m22 b.m32)
+      (dot4 a.m10 a.m11 a.m12 a.m13 b.m02 b.m12 b.m22 b.m32)
+      (dot4 a.m20 a.m21 a.m22 a.m23 b.m02 b.m12 b.m22 b.m32)
+      (dot4 a.m30 a.m31 a.m32 a.m33 b.m02 b.m12 b.m22 b.m32)
+      (dot4 a.m00 a.m01 a.m02 a.m03 b.m03 b.m13 b.m23 b.m33)
+      (dot4 a.m10 a.m11 a.m12 a.m13 b.m03 b.m13 b.m23 b.m33)
+      (dot4 a.m20 a.m21 a.m22 a.m23 b.m03 b.m13 b.m23 b.m33)
+      (dot4 a.m30 a.m31 a.m32 a.m33 b.m03 b.m13 b.m23 b.m33)
+
+method transform-point :: Mat4 -> Float -> Float -> Float -> HomogeneousPoint
+  :doc "Transform the column point (x,y,z,1), preserving homogeneous w."
+  a x y z ->
+    HomogeneousPoint
+      (dot4 a.m00 a.m01 a.m02 a.m03 x y z 1.0)
+      (dot4 a.m10 a.m11 a.m12 a.m13 x y z 1.0)
+      (dot4 a.m20 a.m21 a.m22 a.m23 x y z 1.0)
+      (dot4 a.m30 a.m31 a.m32 a.m33 x y z 1.0)
+
+method close :: Float -> Float -> Bool
+  :doc "Private numerical tolerance predicate for matrix verification."
+  a b -> ((a - b) < 0.000001) and ((b - a) < 0.000001)
+
+define point-close :: HomogeneousPoint -> Float -> Float -> Float -> Float -> Bool
+  p x y z w -> (close p.x x) and (close p.y y) and (close p.z z) and (close p.w w)
+
+tests
+  assert-eq (point-close (transform-point (Mat4.identity) 2.0 3.0 4.0) 2.0 3.0 4.0 1.0) True "identity point"
+  assert-eq (point-close (transform-point (translation 5.0 -2.0 7.0) 2.0 3.0 4.0) 7.0 1.0 11.0 1.0) True "translation non-origin"
+  assert-eq (point-close (transform-point (rotation-x 1.5707963267948966) 2.0 3.0 4.0) 2.0 -4.0 3.0 1.0) True "X right hand"
+  assert-eq (point-close (transform-point (rotation-y 1.5707963267948966) 2.0 3.0 4.0) 4.0 3.0 -2.0 1.0) True "Y right hand"
+  assert-eq (point-close (transform-point (rotation-z 1.5707963267948966) 2.0 3.0 4.0) -3.0 2.0 4.0 1.0) True "Z right hand"
+  assert-eq (point-close (transform-point (rotation-x -1.5707963267948966) 2.0 3.0 4.0) 2.0 4.0 -3.0 1.0) True "negative X"
+  assert-eq (point-close (transform-point (rotation-y -1.5707963267948966) 2.0 3.0 4.0) -4.0 3.0 2.0 1.0) True "negative Y"
+  assert-eq (point-close (transform-point (rotation-z -1.5707963267948966) 2.0 3.0 4.0) 3.0 -2.0 4.0 1.0) True "negative Z"
+  assert-eq (point-close (transform-point (multiply (translation 5.0 6.0 7.0) (rotation-z 1.5707963267948966)) 2.0 3.0 4.0) 2.0 8.0 11.0 1.0) True "rotate then translate"
+  assert-eq (point-close (transform-point (multiply (rotation-z 1.5707963267948966) (translation 5.0 6.0 7.0)) 2.0 3.0 4.0) -9.0 7.0 11.0 1.0) True "translate then rotate"
+  assert-eq (point-close (transform-point (multiply (Mat4.identity) (translation 5.0 6.0 7.0)) 2.0 3.0 4.0) 7.0 9.0 11.0 1.0) True "left identity product"
+  assert-eq (point-close (transform-point (multiply (translation 5.0 6.0 7.0) (Mat4.identity)) 2.0 3.0 4.0) 7.0 9.0 11.0 1.0) True "right identity product"

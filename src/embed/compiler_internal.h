@@ -18,6 +18,8 @@ typedef bool (*monad_compiler_unit_hook_t)(
 
 typedef struct monad_compiler_native_import {
     const char *name;
+    /* Wisp application arity, derived from the validated host signature. */
+    int arity;
     monad_native_address_t address;
     monad_native_import_t *lifetime;
 } monad_compiler_native_import_t;

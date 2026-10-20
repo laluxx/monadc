@@ -1,0 +1,2604 @@
+#+TITLE: Monad Embed + QTT Convergence Work Queue — Route to 100%
+#+AUTHOR: human+OpenAI
+#+DATE: 2026-10-07
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:nil
+#+TODO: DOING(g) NEXT(n) TODO(t) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
+#+TAGS: embed(e) qtt(k) compiler(c) semantics(s) ir(i) proof(f) certificate(z) identity(d) lifetime(l) runtime(r) api(a) abi(b) memory(m) perf(p) tests(t) concurrency(n) ffi(x) backend(v) llvm(y) glemax(g) scheme(q) elisp(h) docs(u) research(w) deletion(j)
+
+- Baseline estimate on 2026-10-07: the combined embed/QTT architecture is about
+  =73%= complete against the intended end state, not against the narrower claim
+  “the current code builds and runs.”
+- End state: Monad's compiler owns language semantics, QTT owns quantitative and
+  resource authority, Semantic IR is the canonical proof-bearing semantic
+  object, backends consume verified facts rather than reconstructing them, and
+  the embedding runtime implements only representation, lifetime, publication,
+  synchronization, host capabilities, and narrow dynamic reification.
+- The goal is not to move a Lisp runtime from Glemax into =src/embed=.  The goal
+  is to make the compiler own enough semantics that a second Lisp runtime is no
+  longer necessary.
+- Preserve the zero-wrapper native contract: a closed, inferred, non-reflective
+  native call must never be forced through =monad_value_t= merely because the
+  same process also hosts Scheme/Elisp-style dynamic code.
+- “100%” in this file means the explicit completion contract below is true.
+  It does not mean “there are no future language features left to invent.”
+
+* Operating contract
+
+This file is the canonical *execution index* for the convergence of
+=src/embed=, =src/qtt=, compiler integration, native lowering, and the Glemax
+migration that exercises them.
+
+It answers one question quickly:
+
+#+begin_quote
+What work may start next, what invariant does it establish, and what evidence
+proves that Monad moved closer to one compiler-owned semantic authority?
+#+end_quote
+
+Durable semantic theory belongs in =context/= and the normative subsystem
+READMEs. Historical cycle narratives belong in those READMEs or an archive.
+This queue may state laws and acceptance criteria, but it must not become a
+second incompatible specification.
+
+** Agent selection algorithm
+
+When a prompt does not name a specific task or subsystem:
+
+1. Read only [[*Execution queue][Execution queue]] first.
+2. Continue the first =DOING= task from top to bottom.
+3. If no =DOING= task exists, start the first =NEXT= task from top to bottom.
+4. Skip =BLOCKED= tasks.
+5. Never auto-select =TODO=, =RESEARCH=, Inbox, Incubator, Reference, or Archive.
+6. A user-named task overrides queue selection but does not silently mutate the
+   queue state.
+7. If implementation would require inventing a language semantic, ownership
+   law, ABI fact, or proof rule that is not specified, stop implementation and
+   improve the semantic contract or mark the task =BLOCKED=.
+8. New work must *reduce semantic multiplicity*.  Do not add a third analysis
+   when two analyses disagree; strengthen the canonical one and/or the
+   independent checker.
+9. When a task touches both =embed= and =qtt=, QTT owns semantic legality and
+   embed owns host/runtime mechanics unless the task explicitly proves a
+   different ownership split.
+10. When a task touches a hash/fingerprint, ask first whether the structural
+    object being hashed remains available for equality or independent replay.
+    A digest is never semantic authority by itself.
+
+Multiple =DOING= entries are permitted for parallel human work. For an
+unscoped autonomous agent, top-to-bottom order is the tie-breaker.
+
+** Lifecycle keywords
+
+- =DOING= — implementation is actively in progress.
+- =NEXT= — implementation-ready and explicitly ordered next.
+- =TODO= — accepted backlog; not scheduled.
+- =BLOCKED= — accepted work with a named missing dependency or semantic fact.
+- =RESEARCH= — investigation/design only; it does not authorize production
+  implementation.
+- =DONE= — all stated completion evidence passed.
+- =SUPERSEDED= — retained history with a named replacement.
+
+Only actionable headings carry lifecycle keywords. Roadmap/container headings
+must not carry a lifecycle keyword when their children are the work items.
+
+** Task contract
+
+Every =DOING= and =NEXT= heading must contain:
+
+- a one-paragraph *Goal*;
+- canonical source locations in =:CONTEXT:=;
+- an observable *Completion contract* with checkboxes;
+- named dependencies when completion depends on earlier semantic work;
+- explicit *Guardrails* for changes that can affect semantics, ownership, ABI,
+  concurrency, lifetime, or compiler trust;
+- a *Proof / validation* statement naming tests, independent verification, or
+  differential evidence;
+- a *Performance contract* whenever the task can touch a native hot path,
+  dynamic lookup, compilation latency, allocation count, or editor latency;
+- a *Deletion dividend* when the purpose of a new abstraction is to eliminate
+  duplicated semantics or compatibility code.
+
+A =TODO= may become =NEXT= only when a fresh contributor can implement it
+without reconstructing design intent from chat history.
+
+Checkboxes are evidence inside a task; they are not independent queue items.
+
+** Definition of done
+
+Unless a task explicitly narrows the contract, =DONE= means:
+
+- public C boundaries remain versioned, opaque, C11/C++ compatible, and state
+  ownership for every borrowed/retained/transferred object;
+- no language failure unwinds, =longjmp=s, aborts, or exits through an arbitrary
+  host C frame;
+- inferred closed native calls retain exact compiler-emitted representations
+  with no universal dynamic wrapper, allocation, reflection, or per-call
+  signature dispatcher on the hot path;
+- all long-lived semantic artifacts own their contents or reference a lifetime
+  domain that is mechanically guaranteed to outlive them;
+- no process-global mutable compiler/QTT semantic state remains on a path that
+  claims independent sessions or concurrent compilation;
+- hashes/fingerprints are cache/index/comparison accelerators only; independent
+  structural verification or source-free replay remains authoritative;
+- new semantic rules have executable law tests and an independent checker or
+  proof-replay boundary where feasible;
+- strict compilation, regression, allocation-failure, ASan/UBSan, and relevant
+  TSan gates pass;
+- changes to code generation have structural IR/ABI evidence and differential
+  object-file/ORC or equivalent backend validation;
+- changes to ownership lowering have evaluator/model agreement plus generated
+  code/runtime behavior tests for every newly claimed fragment;
+- performance-sensitive changes have before/after numbers and do not quietly
+  regress the zero-wrapper native path;
+- docs describe only the semantic fragment that actually ships;
+- compatibility shims are marked as such and have a named deletion condition;
+- no task is closed by suppressing a diagnostic, fabricating missing evidence,
+  resetting a global analysis state, or falling back to an unsafe dynamic path;
+- repository CI/commit/push gates are complete when closure is being claimed in
+  the canonical checkout.
+
+** Editing rules
+
+- New raw ideas go to [[*Inbox][Inbox]] or [[*Incubator][Incubator]].
+- Do not duplicate a task just because QTT, embed, the compiler, and Glemax
+  expose the same symptom. Choose one canonical semantic owner and link the
+  other layers as consumers.
+- Preserve historical proof evidence; move completed cycle narratives to
+  [[*Archive][Archive]] or subsystem READMEs rather than erasing them.
+- Keep [[*Execution queue][Execution queue]] short enough to scan in one screen.
+- Keep progress cookies truthful.
+- Split representation, semantic policy, and API migration when they can fail
+  independently.
+- Do not widen the public ABI merely to simplify an internal migration.
+- Do not add a language-specific primitive to the base runtime if the operation
+  can be a compiler-owned language/library semantic over generic mechanisms.
+- Do not make a compiler optimization proof depend on a test-only implementation
+  path.
+- Prefer deleting duplicated semantic machinery over synchronizing it forever.
+
+** Scoring contract
+
+Percentages in this file are engineering completion estimates, not theorem
+coverage and not line-count ratios.
+
+A score may increase only when a named exit criterion closes with executable
+or mechanized evidence. Adding a struct field, syntax node, TODO comment, or
+README paragraph does not move the score.
+
+The combined score is intentionally conservative. A 98% ownership calculus
+cannot compensate for process-global semantic state; perfect runtime lookup
+cannot compensate for an unproved backend; excellent effect typing cannot
+compensate for missing dependent QTT if the end-state claim includes it.
+
+* Current baseline — 2026-10-07
+
+The baseline below is the planning calibration for this queue.
+
+| Dimension                                | Current | 100% means                                                                                            |
+|------------------------------------------+---------+-------------------------------------------------------------------------------------------------------|
+| Embed runtime core                       |     92% | all lifecycle/concurrency/failure/ABI invariants closed; compatibility policy removed from primitives |
+| Native registry / generation model       |     94% | publication/reload authority is fully canonical and proven under failure/concurrency                  |
+| Object space / reified values            |     89% | generic language spaces, explicit graph policy, no hidden Lisp-2 universal policy                     |
+| Public embed API                         |     87% | capability/space/snapshot-oriented vNext boundary; internal compiler primitives are private           |
+| QTT theory/model                         |     85% | language-wide integrated judgment, explicit unsupported boundary eliminated for target language       |
+| QTT concrete implementation              |     76% | grades/effects/resources/loans/erasure/higher-order/dependent fragments authoritative end-to-end      |
+| Ownership/resource calculus              |     98% | remaining general aggregate/escape/recursive/shared cases closed and backend-consumed                 |
+| Effect system                            |     97% | arbitrary functional values, handlers, replay, manifests, and integrated source judgment complete     |
+| Dependent QTT / erasure                  |      5% | graded Pi/relevance/type-level usage and certified zero-grade erasure implemented                     |
+| Semantic IR design                       |     84% | all semantic facts needed by backend/certificates live here canonically                               |
+| Semantic IR as sole authority            |     58% | no backend/embed semantic reconstruction; all lowering enters through verified Semantic IR            |
+| Coherence / independent checking         |     68% | mandatory promotion gate until old path is deleted or retained solely as checker                      |
+| Certificate architecture                 |     60% | QTT-owned canonical source-free replayable certificate with versioning and full semantic commitment   |
+| Compiler/session isolation               |     48% | no mutable process-global QTT/compiler semantic state; independent sessions are real                  |
+| Persistent semantic lifetimes            |     55% | no persistent artifact borrows AST/Type/solver storage with shorter lifetime                          |
+| Identity model                           |     72% | canonical module/binder/callable/type/authority identity APIs; collision-safe structural identity     |
+| Embed <-> QTT integration                |     62% | embed transports certified facts; QTT alone establishes semantic legality                             |
+| Native backend proof consumption         |     70% | backend lowering is evidence-directed and fails closed outside certified fragments                    |
+| Testing / sanitizers / failure injection |     91% | full allocation/concurrency/differential/property/fuzz gates integrated and hermetic                  |
+| Mechanized metatheory                    |      5% | preservation/progress/erasure/lowering simulations mechanized for claimed core                        |
+| Glemax Lisp-runtime elimination path     |     66% | editor no longer implements language semantics in C                                                   |
+| Overall integrated end state             |    ~73% | every item in [[*The 100% completion contract][The 100% completion contract]] is true                                                    |
+
+The next ~13 percentage points should come primarily from *convergence*, not
+feature growth: state isolation, owned artifacts, canonical identities,
+canonical certificates, Semantic-IR authority, mandatory coherence, and one
+backend path.
+
+* The 100% completion contract
+
+The subsystem is allowed to call itself architecturally complete only when all
+of the following are simultaneously true.
+
+** Semantic authority [0/10]
+
+- [ ] Exactly one compiler-owned source semantic judgment determines type,
+      quantities, effects, capabilities, and resource transitions for the
+      language fragment claimed as supported.
+- [ ] Semantic IR is the canonical proof-bearing representation crossing from
+      semantic analysis into optimization/lowering.
+- [ ] Typed-Core demand/resource machinery is either an independent checker of
+      that authority or is explicitly part of the one canonical derivation; it
+      is not a parallel truth source.
+- [ ] =src/embed= never combines unrelated QTT analyses to manufacture a stronger
+      certificate than QTT itself proves.
+- [ ] Every semantic fact exported to embed/native lowering is either contained
+      in or derivable from one verified QTT-owned artifact.
+- [ ] Representation, quantity, ownership, loans, effects, nominal authority,
+      and ABI facts remain distinct and cannot silently substitute for one
+      another.
+- [ ] Unsupported language constructs fail closed at the claimed proof boundary
+      or are explicitly compiled by a documented conservative semantics.
+- [ ] No backend pass re-infers move/drop/borrow legality from LLVM types,
+      pointer shapes, names, or syntactic heuristics.
+- [ ] No runtime helper determines language truth/equality/scope/control policy
+      unless that policy is explicitly parameterized by a compiler-owned
+      language contract.
+- [ ] The same certified definition can be independently replayed/validated
+      without the original mutable inference solver.
+
+** State, lifetime, and concurrency [0/10]
+
+- [ ] Every compiler/QTT session owns its module registry, trace configuration,
+      user-module policy, type arena, foreign environment, interning/proof state,
+      and generation counters.
+- [ ] No mutable =static= compiler semantic state remains in =src/qtt=.
+- [ ] Two compiler sessions can compile different modules concurrently without
+      observing or mutating each other's semantic state.
+- [ ] A REPL/session may retain its semantic image intentionally; batch sessions
+      release everything deterministically.
+- [ ] Persistent QTT definitions contain no borrowed AST pointer whose lifetime
+      ends with a compilation unit.
+- [ ] Persistent QTT definitions contain no borrowed =Type *= whose authority is
+      tied to a destroyed frontend arena unless the lifetime domain is retained.
+- [ ] Persistent interfaces/certificates own portable type/effect/grade/resource
+      forms or reference immutable session-owned interned objects with explicit
+      lifetime.
+- [ ] Destroying a compilation unit cannot invalidate any published certificate,
+      native image metadata, QTT module signature, or interface object.
+- [ ] TSan covers concurrent independent sessions and concurrent runtime
+      read/publish paths.
+- [ ] Every teardown path is idempotent or mechanically guarded against double
+      destruction and use-after-session.
+
+** Identity and certificates [0/10]
+
+- [ ] One canonical module identity routine is used everywhere.
+- [ ] Module identity retains enough structural identity to disambiguate hash
+      collisions; a 64-bit digest alone never constitutes authority.
+- [ ] Binder, callable, closure, type, effect, foreign nominal authority, source,
+      and generation identities have explicit domains and collision rules.
+- [ ] No duplicate private hash algorithm exists for the same semantic identity.
+- [ ] QTT alone constructs the semantic certificate/fingerprint.
+- [ ] The certificate commits to every semantic field that can affect codegen,
+      ownership, effects, call authority, cleanup, or ABI.
+- [ ] Certificate encoding is deterministic, versioned, endian/width explicit,
+      and independent of process-local addresses.
+- [ ] Runtime/process-local capability stamps never enter a portable semantic
+      certificate as stable authority.
+- [ ] Structural equality or independent proof replay is authoritative; hashes
+      accelerate but do not replace it.
+- [ ] Mutating any proof-relevant field causes certificate verification to fail.
+
+** Backend and runtime [0/10]
+
+- [ ] Native object emission and ORC/JIT emission consume the same verified
+      semantic/ABI certificate.
+- [ ] Backend lowering is fail-closed when required evidence is absent,
+      incomplete, stale, or mismatched.
+- [ ] Zero-use/type-only evidence can be erased only under an explicit checked
+      erasure theorem/contract.
+- [ ] Drop/move/dup/rehome/replace/borrow/shared-retain operations are generated
+      from verified resource transitions, not pointer heuristics.
+- [ ] Aggregate/projected destruction follows verified layout/place/mask evidence.
+- [ ] Foreign ABI calls validate structural type identity plus nominal authority
+      plus ownership mode/call-transfer evidence.
+- [ ] Runtime retains no hidden compiler semantic policy required only because
+      lowering failed to encode it.
+- [ ] Closed native scalar and aggregate calls preserve their native
+      representations without mandatory dynamic boxing.
+- [ ] Every runtime operation reachable from untrusted/public C validates the
+      authority it needs; compiler-trusted shortcuts live behind a private ABI.
+- [ ] Reload/publication never mixes code, ABI, certificate, metadata, or QTT
+      generations from different source generations.
+
+** Language completeness and proof [0/10]
+
+- [ ] Surface grades/annotations and inferred grades survive all relevant type
+      operations, polymorphic generalization/instantiation, imports, and
+      serialization.
+- [ ] Higher-order and partially applied callables retain correlated grade/effect
+      evidence through arbitrary supported flow.
+- [ ] Dependent Pi/relevance checking is implemented for the target dependent
+      fragment.
+- [ ] Certified zero-grade erasure exists and is checked against runtime Core.
+- [ ] Recursive/SCC grade/effect/resource invariants are represented explicitly
+      and independently checked.
+- [ ] Loans/reborrows/place projections/general escape behavior have one coherent
+      capability model.
+- [ ] Shared ownership retain/release behavior is generated from explicit
+      capability semantics rather than ad hoc FFI rules.
+- [ ] Separate compilation loads enough source-free interface evidence to verify
+      imported calls without recovering provider AST.
+- [ ] Preservation/progress for the trusted typed core and erasure/lowering
+      simulation for the claimed fragment are mechanized or accompanied by an
+      explicitly narrower formal claim.
+- [ ] Release builds may erase proof data only after a checked compilation step
+      has consumed it; debug/replay builds can retain/reconstruct evidence.
+
+** Hosted-language / Glemax end state [0/10]
+
+- [ ] Scheme-like one-namespace and Elisp-like Lisp-2 personalities use the same
+      compiler/runtime kernel without base-runtime branches on language names.
+- [ ] Binding spaces are language-defined identities rather than fixed
+      value/function fields in the universal object-space binding record.
+- [ ] Truth, equality, application, dynamic scope, conditions/non-local control,
+      metadata, reader/macro behavior, and hook/command policy are compiler or
+      language-module semantics.
+- [ ] C/Glemax owns OS/editor capabilities and unavoidable native resources, not
+      Lisp evaluation policy.
+- [ ] Reified dynamic values exist only where reflection/dynamic language
+      semantics require them.
+- [ ] Compiled closures can be reified and invoked without becoming native C
+      callback impostors.
+- [ ] Symbol identity is coherent between compiler modules, runtime interning,
+      dynamic binding spaces, and reload generations.
+- [ ] One complete vertical editor slice runs with no C-side semantic mirror.
+- [ ] Differential compatibility tests cover the supported Elisp/Scheme
+      semantics before old C policy is deleted.
+- [ ] The old editor-owned Lisp evaluator/runtime boundary is deleted rather than
+      left as an unused fallback.
+
+** Engineering closure [0/10]
+
+- [ ] All public and private APIs have documented ownership/threading/lifetime
+      contracts.
+- [ ] Allocation-failure sweeps cover every prepare/stage/commit/publication path.
+- [ ] Fuzz/property tests cover parsers/interfaces/certificates/semantic IR and
+      dynamic graph operations within their supported contracts.
+- [ ] Strict, ASan/UBSan, TSan, differential backend, and integration gates are
+      hermetic and one-command reproducible.
+- [ ] Performance budgets exist for compile latency, semantic verification,
+      dynamic lookup, native resolution, publication, reification, and hot calls.
+- [ ] Benchmarks use distributions/repetitions and detect regressions rather than
+      recording one-off best numbers.
+- [ ] The exported ABI has compatibility/versioning policy and no accidental
+      compiler-internal primitives.
+- [ ] Historical docs are separated from normative specifications and the active
+      work queue.
+- [ ] Every compatibility shim has a deletion condition and no shim is required
+      for the canonical pipeline.
+- [ ] The final deletion ledger is empty except for intentionally supported
+      compatibility surfaces.
+
+* Target architecture
+
+The architectural destination is deliberately singular:
+
+#+begin_example
+                        hosted source languages
+              Monad / Scheme / Elisp / editor DSL / ...
+                                |
+                                v
+                    reader + syntax + macros
+                                |
+                                v
+                  authoritative elaboration
+      types + grades + effects + capabilities + provenance
+                                |
+                                v
+                     typed / semantic Core
+                                |
+                                v
+              +--------------------------------+
+              |      QttCertifiedDefinition    |
+              |--------------------------------|
+              | canonical source identity      |
+              | canonical type / HM scheme     |
+              | grade obligations/evidence     |
+              | effect judgment/evidence       |
+              | resource capabilities          |
+              | loans / places / transitions   |
+              | destructor obligations         |
+              | representation facts           |
+              | callable/foreign authority     |
+              | verified Semantic IR           |
+              | canonical certificate          |
+              +---------------+----------------+
+                              |
+               +--------------+--------------+
+               |                             |
+               v                             v
+        optimizing/native backend       reflection/embed view
+               |                             |
+               v                             v
+       object / ORC / JIT image        immutable snapshots
+               |                             |
+               +--------------+--------------+
+                              |
+                              v
+                         Monad runtime
+          generations / publication / lifetimes / capabilities
+                              |
+                              v
+                           C host
+                              |
+                              v
+                            Glemax
+#+end_example
+
+The anti-targets are:
+
+#+begin_example
+Glemax -> C Lisp runtime -> Monad runtime -> compiler
+#+end_example
+
+#+begin_example
+source -> QTT analysis A ----+
+source -> QTT analysis B ----+--> embed guesses one certificate
+source -> backend heuristic --+
+#+end_example
+
+#+begin_example
+Semantic IR -> LLVM
+AST ---------> LLVM special case
+names -------> ownership guess
+pointer type -> uniqueness guess
+#+end_example
+
+The compiler owns *meaning*. QTT owns *proof of semantic/resource legality*.
+The runtime owns *representation, lifetime, publication, synchronization, and
+host capability enforcement*. The backend owns *lowering of certified meaning*,
+not a second semantic interpretation.
+
+* Non-negotiable invariants
+
+** I1 — One semantic authority
+
+For every supported construct there is one authoritative semantic derivation.
+Independent checkers may rederive and compare the result, but no consumer may
+pick whichever analysis gives the desired answer.
+
+** I2 — Session locality
+
+Compiler sessions are real isolation domains. A process-global cache may exist
+only when it is immutable/content-addressed or synchronized and semantically
+independent of one session's mutable environment.
+
+** I3 — Persistent artifacts own persistent meaning
+
+An object that survives a compilation unit cannot borrow AST/type/solver data
+that dies with that unit. Persistent evidence must be self-contained, interned
+in a retained lifetime domain, or serialized into a portable representation.
+
+** I4 — Hashes locate; structure authorizes
+
+A hash may index, cache, accelerate comparison, or identify a likely candidate.
+It must not be the sole proof that two modules, callables, types, effects,
+resources, or certificates are semantically equal.
+
+** I5 — Representation is not authority
+
+A pointer does not imply ownership. Heap representation does not imply unique
+capability. ABI compatibility does not imply resource-transfer legality.
+Nominal authority does not imply structural type equality.
+
+** I6 — Quantitative validity is not ownership
+
+Usage evidence answers how a binding may be used. Ownership capability answers
+who may move/destroy/borrow storage. The two may constrain one another but are
+not interchangeable.
+
+** I7 — Coherence before promotion
+
+While two semantic generations remain, a construct may enter the production
+certified path only when their common-fragment coherence contract passes or the
+older generation has been formally retired for that construct.
+
+** I8 — Backend consumes, never invents
+
+Backend lowering may choose machine strategy, but it may not invent move/drop,
+erasure, effect, borrow, callable, or foreign authority facts.
+
+** I9 — Native code stays native
+
+Closed inferred non-reflective code remains in native representation. Dynamic
+reification is explicit and semantically motivated.
+
+** I10 — Public runtime validates public authority
+
+If a public C function can be called independently of compiler proof, it must
+validate the resource/ownership/capability preconditions itself. Trusted
+compiler-only shortcuts belong in a private ABI.
+
+** I11 — Publication is generation-atomic
+
+Source identity, QTT certificate, ABI descriptor, metadata, native addresses,
+and dynamic reflection state become visible as one coherent generation or not
+at all.
+
+** I12 — Deletion is a feature
+
+When one canonical path replaces two semantic implementations, delete the
+obsolete implementation after differential evidence. Leaving dead fallback
+semantics indefinitely is not completion.
+
+* Execution queue
+
+** DOING Make QTT compiler state session-owned and persistent lifetimes sound [0/12] :qtt:compiler:lifetime:concurrency:identity:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-qtt-session-context
+:CONTEXT: src/qtt/compiler.c :: src/qtt/compiler.h :: src/qtt/compiler_module.c :: src/embed/compiler.c :: src/embed/compiler_internal.h :: src/embed/frontend_transaction.c
+:BASELINE: 48% session isolation / 55% persistent lifetime safety
+:TARGET: 80%+
+:END:
+
+Goal: replace mutable process-global QTT compiler authority with an explicit
+session-owned context and ensure every definition retained by that context owns
+or safely retains the semantic data it needs. This is the highest-leverage
+correctness change because every later certificate/coherence claim depends on
+knowing *which compiler world owns the evidence*.
+
+Known concrete debt in the reviewed tree:
+
+- =src/qtt/compiler.c= contains process-global =compiler_verbosity=,
+  =compiler_explicit_trace=, and =compiler_user_module=.
+- =src/qtt/compiler_module.c= contains process-global
+  =static QttCompilerModule *compiler_modules=.
+- =QttCoreNode= and signatures contain borrowed =AST *= / =Type *= provenance.
+- definitions stored in the QTT module registry can outlive the compilation-unit
+  frontend storage from which they were lowered.
+
+Completion contract:
+
+- [ ] Introduce opaque =QttCompilerContext= (name may differ only with a stronger
+      architecture) owning module registry, trace policy, user-module policy,
+      interning/caches that are session-specific, and semantic generation state.
+- [ ] Replace every compiler-level QTT API that currently relies on implicit
+      globals with an explicit context parameter or an object method over the
+      context.
+- [ ] Embed =QttCompilerContext= directly into or behind
+      =monad_compiler_session_t=; define creation, reset, REPL retention, and
+      destruction order explicitly.
+- [ ] Make =qtt_compiler_reset= a context operation; batch compilation cannot
+      accidentally reset another session.
+- [ ] Audit every QTT registry/cache =static= and classify it as immutable
+      process-wide data, synchronized content-addressed cache, or session state.
+- [ ] Remove persistent borrowed AST authority from retained QTT definitions.
+      Preserve source identity/ranges in owned portable form instead.
+- [ ] Remove or lifetime-bind persistent borrowed =Type *= authority. Canonical
+      =QttTypeId= / structural type data must remain sufficient after frontend
+      arena teardown.
+- [ ] Prove a compilation unit can be destroyed immediately after producing a
+      certified definition while module/interface lookup and certificate replay
+      remain valid.
+- [ ] Add two-session regression tests that compile conflicting same-name modules
+      and prove zero cross-session leakage.
+- [ ] Add concurrent two-session TSan stress with repeated register/reset/destroy
+      cycles.
+- [ ] Add failure-injection sweeps for context/module/definition insertion and
+      prove no half-registered semantic state remains visible.
+- [ ] Update docs so REPL persistence is an explicit retained context property,
+      not a reason for process-global state.
+
+Proof / validation:
+
+- independent-session tests must fail on the pre-change implementation;
+- strict + ASan/UBSan + TSan gates;
+- a test must destroy frontend AST/type arenas before querying retained portable
+  QTT authority;
+- old global symbols must disappear from =nm=/grep-based architecture checks.
+
+Performance contract:
+
+- context lookup must not add allocation to ordinary definition lookup;
+- single-session compile time may not regress >2% median without an explained
+  tradeoff;
+- per-session module lookup should remain O(1)-expected or demonstrably better
+  for compiler workloads.
+
+Deletion dividend:
+
+- delete global compiler-module list and global trace/user-module variables;
+- delete any defensive global reset choreography in callers.
+
+Guardrails: do not solve isolation by putting one giant global mutex around the
+current global registry. The state itself must belong to a session.
+
+** DOING Close the remaining runtime/backend correctness gates [0/7] :embed:tests:abi:memory:backend:
+:PROPERTIES:
+:CUSTOM_ID: work-embedding-correctness-gates
+:CONTEXT: src/embed/Makefile :: src/embed/tests :: src/embed/bench :: native_compile.c :: compiler_native.c
+:BASELINE: runtime ~92%, test infrastructure ~91%
+:TARGET: correctness floor before ABI widening
+:END:
+
+Goal: finish the already-started failure/differential work so later semantic
+convergence cannot hide behind backend or rollback ambiguity.
+
+Completion contract:
+
+- [ ] Finish deterministic allocator-failure injection across every remaining
+      prepare/stage/commit path, including immutable compiler/QTT snapshot and
+      native-image publication boundaries not yet swept.
+- [ ] Prove every injected failure leaves no partially visible binding,
+      generation, certificate, source result, native registration, owner, or
+      retained diagnostic object.
+- [ ] Extend object-file-versus-ORC differential coverage to nullary,
+      multi-parameter, pointer, and aggregate shapes before enabling those
+      shapes generally.
+- [ ] Compare ownership/lifetime behavior across object and ORC paths, not only
+      ABI signatures and scalar results.
+- [ ] Keep the extracted =src/embed= test gate hermetic; parent report tooling
+      remains a separate explicit gate.
+- [ ] Run strict, ASan/UBSan, TSan, and differential gates in CI with exact
+      commands documented.
+- [ ] Keep ABI widening blocked until all above gates are green.
+
+Proof / validation: one-command hermetic gates plus a failure-sweep summary and
+backend differential matrix checked into the cycle record.
+
+Performance contract: instrumentation may be compiled out of production builds;
+normal allocation/publication fast paths must remain unchanged when failure
+injection is disabled.
+
+Guardrails: no semantic redesign inside this task.
+
+** NEXT Introduce one QTT-owned =QttCertifiedDefinition= boundary [0/14] :qtt:certificate:semantics:ir:compiler:api:
+:PROPERTIES:
+:CUSTOM_ID: work-qtt-certified-definition
+:CONTEXT: src/qtt/semantic_ir.* :: src/qtt/signature.* :: src/qtt/interface.* :: src/qtt/compiler_module.c :: src/embed/frontend_transaction.c :: src/embed/native_compile.c
+:DEPENDS: work-qtt-session-context
+:TARGET: one artifact leaves QTT
+:END:
+
+Goal: create the single immutable artifact that represents “QTT has accepted
+this definition and here is everything downstream is permitted to rely on.”
+Embed and native lowering must consume this object rather than assembling a
+report from source grading, shadow/resource analysis, signatures, and private
+fingerprint logic.
+
+Minimum semantic contents:
+
+#+begin_example
+QttCertifiedDefinition
+  source/module/definition identity
+  canonical HM/type identity
+  quantitative scheme + observed evidence
+  effect judgment + constraints/capabilities
+  callable/closure authority
+  verified Semantic IR
+  resource/loan/place transitions
+  representation facts
+  destructor/drop obligations
+  foreign nominal authority where relevant
+  backend ABI projection/certificate
+  canonical versioned semantic certificate
+#+end_example
+
+Completion contract:
+
+- [ ] Define the immutable object and exact ownership/lifetime contract.
+- [ ] Object creation succeeds only after all mandatory semantic validators for
+      the supported fragment pass.
+- [ ] Object creation records explicit coverage status for unsupported optional
+      fragments; absence cannot masquerade as successful evidence.
+- [ ] All fields required by code generation are owned, interned in the retained
+      QTT context, or encoded portably; no raw frontend AST ownership leaks.
+- [ ] Provide narrow query APIs rather than exposing mutable internal structs.
+- [ ] Make source/module/definition identity part of the root judgment.
+- [ ] Bind the verified Semantic IR instance or canonical serialized equivalent
+      to the certified object.
+- [ ] Bind ABI projection to semantic type/resource facts rather than recomputing
+      it independently in embed.
+- [ ] Bind the canonical certificate/version to the complete artifact.
+- [ ] Add independent =verify/replay= API that does not trust cached boolean
+      flags from construction.
+- [ ] Make source-free interface import capable of reconstructing the subset of
+      certified authority needed for imported calls.
+- [ ] Replace =monad_qtt_report= internals with a view over certified definitions
+      or mark the old report API compatibility-only.
+- [ ] Make native image preparation accept certified definitions, not loose QTT
+      fingerprints extracted by embed.
+- [ ] Add mutation tests proving every proof-relevant field is detected by
+      verification/certificate mismatch.
+
+Proof / validation:
+
+- round-trip/canonicalization tests;
+- mutation corpus covering grade/effect/resource/loan/place/type/ABI/authority;
+- teardown test after frontend destruction;
+- source-free imported-call replay test.
+
+Performance contract: certification may allocate during compilation, but native
+call execution must not consult the certificate. Querying a compiled definition
+should remain O(1) for common metadata.
+
+Deletion dividend: delete embed-side semantic aggregation once all callers move.
+
+Guardrails: this object is not “a bag of every internal pointer.” It is the
+portable/retained proof boundary and therefore must survive internal solver and
+frontend lifetimes.
+
+** NEXT Make Semantic IR authoritative and coherence a mandatory promotion gate [0/12] :qtt:ir:proof:coherence:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-semantic-ir-authority
+:CONTEXT: src/qtt/semantic_ir.* :: src/qtt/coherence.* :: src/qtt/core_usage.* :: src/qtt/demand.* :: src/qtt/pipeline.* :: src/qtt/compiler_module.c
+:DEPENDS: work-qtt-certified-definition
+:TARGET: one semantic path + independent checker
+:END:
+
+Goal: finish the migration explicitly described by QTT's own README: the
+symbolic/compiler-owned judgment converges into Semantic IR, while the compact
+typed-Core path becomes an independent checker/lowering witness rather than an
+alternate authority.
+
+Completion contract:
+
+- [ ] Enumerate every currently duplicated semantic rule across source symbolic,
+      typed-Core/demand, shadow/resource, Semantic IR, and backend helper paths.
+- [ ] For each rule, name the canonical producer and independent checker.
+- [ ] Make Semantic IR construction consume the authoritative type/grade/effect/
+      resource judgments rather than synthesizing placeholder facts.
+- [ ] Import non-empty inferred effect rows and globally qualified
+      interprocedural closure/call evidence instead of local stand-ins.
+- [ ] Make =qtt_coherence_*= mandatory before a common-fragment definition is
+      promoted to =QttCertifiedDefinition= while two generations coexist.
+- [ ] Return explicit =unsupported= / =boundary= status rather than “coherence
+      not checked” success.
+- [ ] Expand common-fragment coherence until every production-certified rule has
+      either independent agreement or a documented retirement of the old path.
+- [ ] Ensure Semantic-IR verification is observationally pure and cannot mutate
+      the evidence arena it verifies.
+- [ ] Remove embed calls that independently combine
+      =qtt_source_grade_scheme= and =qtt_shadow_collect_lambda_in_env=.
+- [ ] Make backend resource/ABI queries consume verified Semantic IR/certified
+      definition queries only.
+- [ ] Add architecture tests that grep/link-fail if forbidden old producer APIs
+      are called from embed/backend layers.
+- [ ] Delete each superseded semantic producer after its independent-checker role
+      is either preserved intentionally or replaced by a smaller checker.
+
+Proof / validation: differential coherence corpus, forged-evidence mutation
+suite, source->SemanticIR->replay pipeline, and negative unsupported-boundary
+tests.
+
+Performance contract: mandatory coherence may be debug/compiler-costly, but
+release compiler modes must have an explicit policy for retaining enough
+independent validation without doubling all work accidentally. Measure before
+optimizing it away.
+
+Guardrails: do not “unify” by making both checkers call the same implementation
+for the semantic equation being tested; independence is the value of coherence.
+
+** NEXT Canonicalize module/resource/callable identity and QTT-owned certificates [0/12] :qtt:identity:certificate:embed:abi:
+:PROPERTIES:
+:CUSTOM_ID: work-canonical-identity-certificate
+:CONTEXT: src/qtt/compiler.c :: src/qtt/compiler_module.c :: src/qtt/type_identity.* :: src/qtt/interface.* :: src/embed/frontend_transaction.c
+:DEPENDS: work-qtt-session-context :: work-qtt-certified-definition
+:END:
+
+Goal: remove duplicated identity algorithms and make certificate identity
+complete, versioned, and owned by QTT.
+
+Concrete reviewed defect to close first:
+
+#+begin_example
+src/embed/frontend_transaction.c frontend_module_id basis:
+  14695981039346656037
+
+src/qtt/compiler.c qtt_compiler_module_id basis:
+  1469598103934665603
+#+end_example
+
+Those are different values. Two analyses of the same source can therefore
+assign different module IDs.
+
+Completion contract:
+
+- [ ] Export/use exactly one canonical module identity API.
+- [ ] Store structural module identity beside the digest and resolve collisions
+      by structural equality, not “same uint64_t means same module.”
+- [ ] Define identity domains for module, source generation, binder, callable,
+      closure, resource, effect constructor/capability, foreign nominal
+      authority, type, and ABI certificate.
+- [ ] Document which identities are portable, process-local, session-local, or
+      generation-local.
+- [ ] Remove =frontend_module_id= and every other duplicate implementation.
+- [ ] Move resource/certification fingerprint construction out of embed into QTT.
+- [ ] Canonical certificate must commit to all semantics that can alter codegen:
+      types, grades, effects, call transfers, representations, nominal authority,
+      source/result resources, loans/parents, places, control paths, destructor
+      masks/plans, and ABI projection as applicable.
+- [ ] Version and domain-separate every certificate encoding.
+- [ ] Make byte order/integer width/string encoding deterministic and test golden
+      vectors across at least two build configurations.
+- [ ] Treat fingerprint equality as an acceleration; provide structural/replay
+      verification on boundary crossings where authority matters.
+- [ ] Add deliberate collision-injection tests by replacing the hash callback
+      with a constant/test hash and proving structural identities stay distinct.
+- [ ] Update interface format/version only after migration and maintain explicit
+      rejection/upgrade behavior for older contracts.
+
+Proof / validation: golden vectors, mutation tests, forced-collision tests,
+separate-compilation round trips, cross-process deterministic encoding test.
+
+Performance contract: structural collision fallback must not penalize the common
+case; index by digest, confirm by canonical identity only on candidate matches.
+
+Guardrails: do not replace one private FNV implementation with another private
+FNV implementation in a different file. Identity and hashing are different
+concepts; centralize the former first.
+
+* Milestone ladder — 73% to 100%
+
+These are architecture gates, not calendar promises.
+
+| Milestone | Approx. integrated score | Exit condition |
+|-----------+--------------------------+----------------|
+| M0 Baseline | 73% | current reviewed tree |
+| M1 Isolated authority | 80% | session-owned QTT state + lifetime-safe persistent artifacts + canonical module identity |
+| M2 Certified convergence | 86% | =QttCertifiedDefinition= exists; QTT owns certificate; mandatory coherence; embed no longer aggregates semantics |
+| M3 Semantic backend | 91% | Semantic IR is sole semantic backend input; object/ORC differential and fail-closed evidence lowering cover production fragment |
+| M4 Language-wide resource proof | 95% | higher-order/recursive/shared/aggregate/FFI resource gaps closed; source-free interfaces and general reclamation proven |
+| M5 Literature-grade QTT | 98% | graded function types, dependent Pi/relevance, certified erasure, full higher-order grade flow, recursive constraints |
+| M6 100% contract | 100% | mechanized core theorems + hosted-language kernel + Glemax Lisp-runtime deletion + all engineering/deletion gates closed |
+
+A milestone may not be marked complete by averaging strong areas against an
+unclosed architectural blocker.
+
+* Roadmap A — session ownership, lifetime, and generations
+
+** TODO Make compiler/QTT generation identity explicit [0/8] :compiler:qtt:lifetime:identity:
+:PROPERTIES:
+:CUSTOM_ID: work-semantic-generations
+:CONTEXT: src/embed/compiler.c :: src/qtt/compiler_module.c :: src/embed/runtime.c :: src/embed/registry.c
+:DEPENDS: work-qtt-session-context
+:END:
+
+Goal: define the exact relationship among compiler session, compilation unit,
+QTT semantic generation, source publication generation, native generation, and
+dynamic reflection generation.
+
+Completion contract:
+- [ ] Define stable vocabulary and ownership for all generation kinds.
+- [ ] Record parent/session identity where needed to reject cross-session use.
+- [ ] Make stale semantic/native/reflection handles fail deterministically.
+- [ ] Define when a REPL redefinition supersedes versus coexists with old code.
+- [ ] Define how old native code pins the QTT/ABI facts required for safe calls.
+- [ ] Prove atomic source reconciliation never publishes mixed generations.
+- [ ] Add stale-generation negative tests across QTT, ABI, native, and dynamic
+      reflection surfaces.
+- [ ] Document reclamation conditions for every generation-owned object.
+
+** TODO Replace retained raw source pointers with owned provenance [0/8] :qtt:lifetime:compiler:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-owned-provenance
+:CONTEXT: src/qtt/core.h :: src/qtt/signature.h :: src/qtt/semantic_ir.h :: src/qtt/compiler_module.c
+:DEPENDS: work-qtt-session-context
+:END:
+
+Goal: keep diagnostics/debug provenance without letting persistent proof objects
+borrow frontend AST memory.
+
+Completion contract:
+- [ ] Define =QttSourceId= / owned source range representation.
+- [ ] Persist filename/module/source digest and byte/token ranges as needed.
+- [ ] Keep optional debug backpointers only inside a compilation-unit lifetime
+      wrapper that cannot escape certification.
+- [ ] Make release certification structurally independent of AST addresses.
+- [ ] Update diagnostics to recover source through source manager + range rather
+      than raw AST authority.
+- [ ] Add post-AST-destruction diagnostics/replay regression.
+- [ ] ASan poison/free frontend arena before proof replay in a test build.
+- [ ] Delete persistent raw =AST *= fields where no longer needed.
+
+** TODO Give portable type evidence an owned lifetime [0/8] :qtt:types:lifetime:interface:
+:PROPERTIES:
+:CUSTOM_ID: work-owned-type-evidence
+:CONTEXT: src/qtt/type_identity.* :: src/qtt/signature.* :: src/qtt/interface.* :: src/qtt/semantic_ir.*
+:DEPENDS: work-qtt-session-context
+:END:
+
+Goal: ensure =Type *= is never accidentally treated as the portable or
+persistent identity of a semantic type.
+
+Completion contract:
+- [ ] Classify all =const Type *= fields as transient debug convenience or
+      retained-lifetime semantic object.
+- [ ] Make =QttTypeId= plus structural canonical type evidence sufficient for
+      persistent verification.
+- [ ] Preserve required kind/layout/refinement information in portable evidence.
+- [ ] Ensure canonical type equality does not depend on arena address.
+- [ ] Interface serialization round-trips the complete required structure.
+- [ ] Imported-call verification works without provider type arena.
+- [ ] Mutation test rejects mismatched structural type with same superficial ABI.
+- [ ] Delete raw type borrow from portable certificate path.
+
+** TODO Formalize reset, reuse, and teardown state machines [0/7] :compiler:qtt:lifetime:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-session-state-machine
+:CONTEXT: src/embed/compiler.c :: src/qtt/compiler.* :: src/qtt/compiler_module.c
+:DEPENDS: work-qtt-session-context
+:END:
+
+Goal: make batch compile, REPL reuse, live reload, failure rollback, and final
+teardown explicit states rather than convention.
+
+Completion contract:
+- [ ] Define context state machine and legal transitions.
+- [ ] Reset cannot occur with borrowed public snapshots that require state.
+- [ ] Failed compile leaves previous committed generation intact.
+- [ ] REPL redefinition has deterministic replace/coexist policy.
+- [ ] Teardown rejects or drains live pins according to one documented rule.
+- [ ] Add state-machine property tests with randomized legal/illegal operations.
+- [ ] TSan/ASan cover repeated create/reset/fail/reuse/destroy loops.
+
+* Roadmap B — canonical semantic artifact and certificates
+
+** TODO Define canonical certificate schema and versioning law [0/10] :qtt:certificate:proof:interface:
+:PROPERTIES:
+:CUSTOM_ID: work-certificate-schema
+:CONTEXT: src/qtt/interface.* :: src/qtt/semantic_ir.* :: src/qtt/signature.*
+:DEPENDS: work-qtt-certified-definition :: work-canonical-identity-certificate
+:END:
+
+Goal: make the certificate a stable commitment to semantic facts, not an ad hoc
+hash of whichever fields a caller happened to inspect.
+
+Completion contract:
+- [ ] Specify canonical field order and domain-separation tags.
+- [ ] Specify integer, enum, bool, string, collection, optional, and graph
+      encodings.
+- [ ] Canonically encode graph identities without pointer addresses.
+- [ ] Include semantic/certificate schema version.
+- [ ] Define forward/backward compatibility and rejection rules.
+- [ ] Define process-local capability exclusion rules.
+- [ ] Define deterministic sorting/canonical traversal for unordered maps/sets.
+- [ ] Provide byte-level golden vectors.
+- [ ] Provide independent decoder/verifier tests.
+- [ ] Document exactly what a matching certificate proves and does not prove.
+
+** TODO Make proof replay source-free for imported definitions [0/9] :qtt:interface:proof:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-source-free-proof-replay
+:CONTEXT: src/qtt/interface.* :: src/qtt/compiler_module.c :: src/qtt/signature.* :: src/qtt/semantic_ir.*
+:DEPENDS: work-certificate-schema
+:END:
+
+Goal: imported calls should be checked from the provider's portable semantic
+contract, not by retaining/reconstructing provider AST.
+
+Completion contract:
+- [ ] Serialize canonical type/HM scheme evidence required by consumers.
+- [ ] Serialize grade/callable/effect/resource transfer contracts needed across
+      module boundaries.
+- [ ] Serialize/commit to result ownership/representation/nominal authority.
+- [ ] Bind interface to exact artifact/source semantic identity.
+- [ ] Reject interfaces whose certificate verifies internally but mismatches the
+      loaded artifact identity.
+- [ ] Load imported authority into session-local immutable environment.
+- [ ] Prove source files and AST can be unavailable at consumer compile time.
+- [ ] Add separate-process producer/consumer regression.
+- [ ] Add stale-interface and forged-interface negative corpus.
+
+** TODO Separate portable semantic authority from runtime capability authority [0/7] :qtt:ffi:runtime:certificate:
+:PROPERTIES:
+:CUSTOM_ID: work-portable-v-runtime-authority
+:CONTEXT: src/qtt/signature.h :: src/qtt/foreign_type.* :: src/embed/foreign.c :: src/embed/runtime.c
+:END:
+
+Goal: make it impossible to serialize a process-local pointer/capability stamp as
+if it were portable proof authority.
+
+Completion contract:
+- [ ] Classify all nominal authorities by domain.
+- [ ] Portable foreign type contract names structural + nominal class identity,
+      not live pointer authority.
+- [ ] Runtime import instantiates a process/session-local authority token.
+- [ ] Certificates commit to the portable class contract and required ownership
+      mode, not a process address.
+- [ ] Runtime call checks bind portable contract to current live authority.
+- [ ] Cross-process interface tests prove deterministic semantic certificate.
+- [ ] Tests reject replay of a stale process-local capability in a new runtime.
+
+** TODO Canonicalize ABI projection from certified semantics [0/8] :qtt:abi:backend:certificate:
+:PROPERTIES:
+:CUSTOM_ID: work-certified-abi-projection
+:CONTEXT: src/embed/native_compile.c :: src/qtt/backend.* :: src/qtt/semantic_ir.* :: src/qtt/type_identity.*
+:DEPENDS: work-qtt-certified-definition
+:END:
+
+Goal: the machine call shape must be a checked projection of semantic type and
+resource facts rather than a second interpretation in embed.
+
+Completion contract:
+- [ ] Define QTT/compiler-owned ABI projection object.
+- [ ] Bind parameter/result machine shape to canonical semantic types.
+- [ ] Bind ownership transfer modes to parameter/result contracts.
+- [ ] Bind foreign nominal requirements independently of machine shape.
+- [ ] Encode target triple/data-layout/ABI-version dependencies where needed.
+- [ ] Object and ORC paths consume the exact same projection.
+- [ ] Structural ABI verifier rejects same-size/different-semantics confusion.
+- [ ] Old embed-side certificate construction becomes compatibility-only then
+      deleted.
+
+* Roadmap C — Semantic IR convergence
+
+** TODO Import authoritative effect judgments into Semantic IR [0/8] :qtt:ir:effects:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-semantic-ir-effects
+:CONTEXT: src/qtt/semantic_ir.* :: src/qtt/core_effect.* :: src/qtt/effect.* :: src/qtt/compiler_module.c
+:DEPENDS: work-semantic-ir-authority
+:END:
+
+Goal: eliminate synthesized/local placeholder effect authority and carry the
+same compiler-owned effect judgment that typing accepted.
+
+Completion contract:
+- [ ] Non-empty rows survive into Semantic IR.
+- [ ] Open rows/constraints preserve canonical variable/provenance identity.
+- [ ] Handler/effect capabilities survive where codegen needs them.
+- [ ] Interprocedural callable effects use imported/same-module authority.
+- [ ] Semantic IR verifier independently reconstructs/validates expected row.
+- [ ] Forged row with valid type/resource facts fails.
+- [ ] Partial application/staged latent effects remain correlated.
+- [ ] Backend receives no effect fact from AST/name heuristics.
+
+** TODO Make closure/call authority globally qualified in Semantic IR [0/9] :qtt:ir:closure:identity:
+:PROPERTIES:
+:CUSTOM_ID: work-global-call-authority
+:CONTEXT: src/qtt/semantic_ir.* :: src/qtt/call.* :: src/qtt/closure.* :: src/qtt/signature_env.*
+:END:
+
+Goal: callable evidence must remain correct across module boundaries, returned
+closures, partial application, and reload generations.
+
+Completion contract:
+- [ ] Callable identity includes module/generation domain where semantically
+      required.
+- [ ] Closure identity cannot alias another module's same ordinal.
+- [ ] Captures retain binder/place/type/grade/resource provenance.
+- [ ] Returned arrows preserve latent stage evidence.
+- [ ] Partial application preserves remaining-domain correlations.
+- [ ] Imported callable contracts resolve without provider AST.
+- [ ] Reloaded same-name callable cannot satisfy stale certificate accidentally.
+- [ ] Semantic IR verifier checks global identity/provenance.
+- [ ] Runtime reflection can map a reified closure back to canonical metadata
+      without making metadata the authority for invocation.
+
+** TODO Finish place/projection/resource coverage in Semantic IR [0/9] :qtt:ir:resource:memory:
+:PROPERTIES:
+:CUSTOM_ID: work-semantic-ir-place-coverage
+:CONTEXT: src/qtt/place.* :: src/qtt/resource.* :: src/qtt/rir.* :: src/qtt/semantic_ir.*
+:END:
+
+Goal: all ownership-affecting aggregate operations use one canonical place and
+capability vocabulary end-to-end.
+
+Completion contract:
+- [ ] Dynamic indices have explicit supported/rejected semantics.
+- [ ] Union/sum active-variant ownership is represented.
+- [ ] Nested projected moves/writes/borrows retain canonical paths.
+- [ ] Partial initialization masks remain prefix-safe and canonical.
+- [ ] Branch joins require compatible capability/mask states.
+- [ ] Reborrow parent chains remain explicit.
+- [ ] Semantic IR and ownership ANF correspondence covers every supported place
+      operation.
+- [ ] Backend projected cleanup consumes the same mask/descriptor evidence.
+- [ ] Fuzz malformed place/mask graphs and fail closed.
+
+** TODO Remove shadow evidence as a production authority [0/6] :qtt:ir:deletion:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-retire-shadow-authority
+:CONTEXT: src/embed/frontend_transaction.c :: src/qtt/resource.* :: src/qtt/semantic_ir.*
+:DEPENDS: work-semantic-ir-authority
+:END:
+
+Goal: retain shadow/resource analysis only where it is a deliberately independent
+checker; do not let embed treat it as the production certificate.
+
+Completion contract:
+- [ ] Catalog all shadow evidence consumers.
+- [ ] Redirect production lowering/certification to verified Semantic IR.
+- [ ] Keep a smaller independent checker if it provides real differential value.
+- [ ] Move its comparison into QTT coherence, not embed.
+- [ ] Remove embed-side resource fingerprint synthesis.
+- [ ] Delete obsolete public/internal APIs after migration.
+
+** TODO Define Semantic IR serialization/debug dump without pointer authority [0/7] :qtt:ir:docs:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-semantic-ir-portable-dump
+:CONTEXT: src/qtt/semantic_ir.* :: src/qtt/interface.*
+:END:
+
+Goal: make proof inspection/replay/test fixtures stable across processes and
+allocators.
+
+Completion contract:
+- [ ] Deterministic textual or binary canonical dump format.
+- [ ] No pointer addresses in semantic identity.
+- [ ] Stable source/type/binder/callable provenance representation.
+- [ ] Round-trip for supported certified fragment.
+- [ ] Human-readable tree mode for debugging remains available.
+- [ ] Golden fixtures can be diffed meaningfully in review.
+- [ ] Dump version is independent of cosmetic terminal styling.
+
+* Roadmap D — QTT language-wide completion
+
+This roadmap follows QTT's own =A -> B -> C -> D/E -> F -> G= critical path,
+but phrases the work as completion gates for the integrated compiler.
+
+** TODO Complete authoritative graded function types and elaboration [0/12] :qtt:types:compiler:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-phase-b
+:CONTEXT: src/qtt/constraints.* :: src/qtt/elaboration.* :: src/qtt/graded.* :: type inference / TypeScheme integration
+:END:
+
+Goal: quantities must live in the authoritative type/elaboration story, not as
+an analysis attached after ordinary HM typing.
+
+Completion contract:
+- [ ] Arrow/Pi domains carry grade expressions in canonical type evidence.
+- [ ] Omitted grades infer variables/constraints.
+- [ ] Explicit annotations are checked, not decorative.
+- [ ] Grades survive substitution/unification/zonking.
+- [ ] Grades survive generalization/instantiation with correct correlation.
+- [ ] Grades survive cloning/import/interface serialization.
+- [ ] Closure latent grades and domain grades generalize jointly where equations
+      relate them.
+- [ ] Higher-order domain variance/subusage is specified and tested.
+- [ ] Calls reject allowance violations during typing before resource lowering.
+- [ ] Principal-solution evidence is explicit for the supported solver fragment.
+- [ ] Unsupported nonlinear/recursive constraints are explicit, not approximated
+      as success.
+- [ ] Semantic IR consumes the authoritative solved grade judgment.
+
+** TODO Complete constraint solving for recursive/nonlinear grade flow [0/9] :qtt:proof:types:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-constraints
+:CONTEXT: src/qtt/constraints.* :: src/qtt/quantity.* :: src/qtt/rules.*
+:DEPENDS: work-qtti-phase-b
+:END:
+
+Goal: close the current symbolic-constraint maturity gap without sacrificing
+principal/inferable behavior.
+
+Completion contract:
+- [ ] Variable upper-bound propagation.
+- [ ] Recursive constraint graph/SCC representation.
+- [ ] Explicit supported nonlinear multiplication fragment.
+- [ ] Occurs/cycle handling has proof-producing diagnostics.
+- [ ] Minimal/principal solution criterion is stated.
+- [ ] Solver produces independently checkable certificate.
+- [ ] Property tests compare against bounded exhaustive models.
+- [ ] Solver termination/resource bounds are documented.
+- [ ] Path joins and semimodule laws remain exact over =N union {omega}=.
+
+** TODO Implement dependent Pi/relevance checking [0/12] :qtt:types:proof:research:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-dependent
+:CONTEXT: src/qtt/kind.* :: core type/elaboration :: context/type-theory.org
+:DEPENDS: work-qtti-phase-b
+:END:
+
+Goal: move dependent QTT from vocabulary/roadmap into the actual trusted
+elaborator for a clearly defined fragment.
+
+Completion contract:
+- [ ] Define graded Pi formation/introduction/elimination rules.
+- [ ] Distinguish compile-time/type usage from runtime usage.
+- [ ] Track layer/relevance in the elaboration context.
+- [ ] Reject runtime dependence on erased zero-grade evidence.
+- [ ] Preserve dependent substitutions with quantitative constraints.
+- [ ] Integrate kinds/universes required by the selected fragment.
+- [ ] Type equality/normalization cannot observe erased runtime data illegally.
+- [ ] Semantic IR records only runtime-relevant facts plus proof provenance.
+- [ ] Add positive dependent examples requiring grade zero.
+- [ ] Add negative examples that attempt to use erased values at runtime.
+- [ ] Imported dependent contracts serialize source-free.
+- [ ] State explicitly which dependent constructs remain outside the claim.
+
+** TODO Certified zero-grade erasure [0/10] :qtt:backend:proof:perf:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-erasure
+:CONTEXT: typed Core :: Semantic IR :: backend lowering
+:DEPENDS: work-qtti-dependent
+:END:
+
+Goal: make type-only/zero-use values disappear from runtime representation only
+when a checked erasure theorem/contract authorizes it.
+
+Completion contract:
+- [ ] Define erasure function over certified Core/Semantic IR.
+- [ ] Define relevance judgment needed to authorize erasure.
+- [ ] Erasure never removes effectful/resource-owning runtime obligations.
+- [ ] Erasure preserves callable ABI after projection.
+- [ ] Independent checker compares unerased/erased observable semantics for the
+      supported model.
+- [ ] Backend emits no storage/code for certified erased values.
+- [ ] Debug mapping preserves useful source diagnostics.
+- [ ] Cross-module erased parameters agree through interfaces.
+- [ ] Benchmark demonstrates actual code/stack/register reduction.
+- [ ] Formal/mechanized erasure statement is linked from the proof roadmap.
+
+** TODO General higher-order, partial application, and closure flow [0/11] :qtt:closure:types:effects:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-higher-order
+:CONTEXT: src/qtt/call.* :: src/qtt/closure.* :: src/qtt/closure_policy.* :: src/qtt/signature.* :: src/qtt/elaboration.*
+:END:
+
+Goal: remove the distinction between “known syntactic lambda works” and general
+first-class callable flow for the supported language.
+
+Completion contract:
+- [ ] Calls through variables retain certified callable contracts.
+- [ ] Returned closures retain grade/effect/resource contracts.
+- [ ] Closures stored in aggregates retain capture ownership authority.
+- [ ] Partial application preserves remaining-domain grade/effect correlation.
+- [ ] Arbitrary expression-valued functional arguments are supported.
+- [ ] Closure construction demand remains separate from invocation demand.
+- [ ] Recursive closures have explicit fixed-point contract.
+- [ ] Imported higher-order contracts are source-free.
+- [ ] Semantic IR encodes all callable transfers.
+- [ ] Backend closure layout/call sequence consumes certified representation.
+- [ ] Differential tests cover direct/indirect/returned/stored/partial calls.
+
+** TODO Recursive functions/SCC semantic invariants [0/10] :qtt:proof:compiler:resource:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-recursion
+:CONTEXT: src/qtt/compiler_module.c :: signature/effect/resource fixed-point code
+:END:
+
+Goal: generalize existing tail-transfer/fixed-point work into an explicit
+interprocedural invariant for recursive groups.
+
+Completion contract:
+- [ ] Build SCCs from canonical callable identities.
+- [ ] Solve grade/effect/capability constraints over SCCs.
+- [ ] Define monotonicity/lattice conditions required for convergence.
+- [ ] Represent non-tail recursive ownership invariants.
+- [ ] Reject recursive cycles that require impossible unique duplication.
+- [ ] Handle recursive structural encodings under explicit layout invariants.
+- [ ] Emit/replay SCC certificates source-free.
+- [ ] Prove result independent of declaration traversal order.
+- [ ] Add mutually recursive positive/negative corpus.
+- [ ] Bound or diagnose non-convergent analysis.
+
+** TODO Finish loans, sharing, escape analysis, and FFI resource semantics [0/13] :qtt:memory:ffi:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-resource-completeness
+:CONTEXT: src/qtt/resource.* :: src/qtt/rir.* :: src/qtt/place.* :: src/qtt/foreign_lowering.* :: src/qtt/foreign_type.*
+:END:
+
+Goal: close the remaining resource-calculus gaps required for a language-wide
+memory-safety/reclamation claim.
+
+Completion contract:
+- [ ] Shared ownership has explicit retain/release transitions.
+- [ ] Unique->shared and shared borrow rules are specified.
+- [ ] Escape analysis covers returned/stored/captured/foreign escapes.
+- [ ] Dynamic indices use checked conservative place/alias semantics.
+- [ ] Sum/union active-field destruction is represented.
+- [ ] Reborrow chains and region endpoints remain dependency ordered.
+- [ ] Exceptional/effectful control closes loans and cleanup correctly.
+- [ ] Foreign borrowed imports cannot outlive scoped host authority.
+- [ ] Foreign callbacks/closures state ownership in both directions.
+- [ ] Thread-crossing capability transfer has explicit semantics or rejection.
+- [ ] Resource evaluator, Semantic IR, ownership ANF, and runtime observations
+      agree on allocation/destruction counts for supported cases.
+- [ ] No backend path manufactures retain/release because a pointer “looks
+      shared.”
+- [ ] Unsupported unsafe FFI shapes fail closed with diagnostics.
+
+** TODO Verified production reclamation for every certified representation [0/11] :qtt:backend:memory:llvm:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-production-reclamation
+:CONTEXT: src/qtt/backend.* :: ownership ANF :: LLVM/codegen :: src/qtt/drop.*
+:DEPENDS: work-qtti-resource-completeness
+:END:
+
+Goal: make production code generation follow the ownership proof for the whole
+claimed fragment, not selected String/layout slices.
+
+Completion contract:
+- [ ] Every owned representation has verified destructor descriptor.
+- [ ] Every exit path has complete drop obligations.
+- [ ] Aggregates/projected evacuation use certified masks.
+- [ ] Calls returning fresh/transferred/shared/borrowed results lower correctly.
+- [ ] Indirect calls consume imported/retained call contracts.
+- [ ] Effectful/exceptional exits preserve cleanup semantics.
+- [ ] Closure environments are reclaimed according to certified policy.
+- [ ] Shared retains/releases balance under normal and exceptional control.
+- [ ] Backend replacement/move/drop certificates are generated from Semantic IR.
+- [ ] Runtime model and actual emitted code agree across a differential corpus.
+- [ ] Conservative fallback is explicit and never claims proof-backed static
+      reclamation when evidence is incomplete.
+
+** TODO Mechanize the trusted metatheory [0/10] :qtt:proof:research:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-qtti-metatheory
+:CONTEXT: context/type-theory.org :: Semantic IR semantics :: ownership ANF semantics
+:DEPENDS: work-qtti-dependent :: work-qtti-production-reclamation
+:END:
+
+Goal: raise the final language-wide claim from strong executable checking to a
+mechanized metatheoretic foundation for the trusted core.
+
+Completion contract:
+- [ ] Formal syntax/contexts/values/dynamics for the trusted core.
+- [ ] Formal quantitative typing judgment.
+- [ ] Formal capability/resource transition judgment.
+- [ ] Formal effect judgment for the selected core.
+- [ ] Progress for closed well-typed terms under stated assumptions.
+- [ ] Preservation including quantitative/resource contexts.
+- [ ] Erasure correctness for the certified erased fragment.
+- [ ] Semantic-IR lowering simulation/refinement theorem.
+- [ ] Ownership-ANF/backend abstract simulation for certified memory actions.
+- [ ] Machine-checkable development linked to exact compiler rule identifiers so
+      implementation drift becomes review-visible.
+
+Guardrails: formalize the actual trusted core, not an elegant toy language that
+cannot explain production certificates.
+
+* Roadmap E — backend and code-generation convergence
+
+** TODO Make native lowering accept only verified Semantic IR / certified definitions [0/9] :backend:compiler:qtt:deletion:
+:PROPERTIES:
+:CUSTOM_ID: work-backend-single-input
+:CONTEXT: src/embed/native_compile.c :: compiler codegen :: src/qtt/backend.*
+:DEPENDS: work-semantic-ir-authority :: work-certified-abi-projection
+:END:
+
+Goal: remove AST/name/type-shape semantic side channels from native lowering.
+
+Completion contract:
+- [ ] Define one backend entry object derived from =QttCertifiedDefinition=.
+- [ ] Backend cannot query frontend AST for move/drop/borrow/effect legality.
+- [ ] Backend cannot call source/shadow analyzers.
+- [ ] Missing evidence rejects proof-backed optimization/lowering.
+- [ ] Non-QTT conservative codegen path is separately named and cannot publish a
+      QTT certificate.
+- [ ] ABI lowering consumes certified projection.
+- [ ] Resource actions consume certified transitions.
+- [ ] Architecture test forbids selected semantic producer symbols from backend.
+- [ ] Delete redundant backend semantic reconstruction helpers.
+
+** TODO Complete object-file / ORC semantic equivalence [0/8] :backend:abi:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-backend-equivalence
+:CONTEXT: src/embed/native_compile.c :: object emitter :: ORC publisher :: tests
+:END:
+
+Goal: object and JIT/ORC backends must differ in transport/linkage, not semantic
+ABI/resource behavior.
+
+Completion contract:
+- [ ] Nullary functions.
+- [ ] Multi-parameter scalar functions.
+- [ ] Pointer/foreign handles.
+- [ ] Struct/layout aggregates.
+- [ ] Ownership transfer modes.
+- [ ] Closure/callable values.
+- [ ] Failure/unwind/cleanup where supported.
+- [ ] Exact certificate/ABI projection equality.
+
+** TODO Expand ABI only from certified type/layout evidence [0/9] :abi:qtt:backend:
+:PROPERTIES:
+:CUSTOM_ID: work-abi-expansion
+:CONTEXT: src/embed/native_compile.* :: type/layout code :: src/qtt/type_identity.*
+:DEPENDS: work-backend-equivalence
+:END:
+
+Goal: grow beyond scalar ABI without turning the embed layer into a parallel type
+system.
+
+Completion contract:
+- [ ] Canonical pointer/foreign handle rules.
+- [ ] Struct layout uses target data layout + canonical semantic structure.
+- [ ] Alignment/padding participate in ABI certificate where required.
+- [ ] Calling convention is explicit.
+- [ ] Return-by-value/sret rules are certified per target.
+- [ ] Ownership mode is orthogonal to physical ABI shape.
+- [ ] Cross-target fixtures cover at least two ABI families when infrastructure
+      permits.
+- [ ] Mismatch diagnostics identify semantic versus physical disagreement.
+- [ ] Dynamic reification adapters are generated explicitly rather than changing
+      native ABI.
+
+** TODO Prove optimization preserves certified resource semantics [0/9] :backend:proof:perf:
+:PROPERTIES:
+:CUSTOM_ID: work-optimization-resource-proof
+:CONTEXT: optimization pipeline :: Semantic IR :: ownership ANF :: backend
+:END:
+
+Goal: allow aggressive optimization without invalidating resource/effect
+certificates.
+
+Completion contract:
+- [ ] Classify passes before/after semantic/resource lowering.
+- [ ] Passes that reorder resource actions have explicit legality conditions.
+- [ ] DCE respects destructor/effect obligations.
+- [ ] Inlining composes grades/effects/resource transfers correctly.
+- [ ] Tail-call transforms preserve cleanup obligations.
+- [ ] SROA/scalarization preserve projected ownership masks.
+- [ ] Escape-based stack promotion consumes proven non-escape.
+- [ ] Debug verifier can compare pre/post resource action model.
+- [ ] Optimization regression corpus includes intentionally adversarial ownership
+      patterns.
+
+** TODO Selective dynamic materialization and devirtualization [0/8] :compiler:perf:embed:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-selective-reification
+:CONTEXT: src/embed/value.* :: object space :: compiler lowering
+:END:
+
+Goal: dynamic-language support should cost only reflective/dynamic sites.
+
+Completion contract:
+- [ ] Mark reification boundaries explicitly in IR.
+- [ ] Prove closed native call graphs contain no accidental dynamic bridge.
+- [ ] Reified closure/value adapters are generation-safe.
+- [ ] Reflection can deopt/specialize without changing semantics.
+- [ ] Dynamic call sites cache only under explicit generation/shape guards.
+- [ ] No cache retains stale semantic authority after reload.
+- [ ] Benchmark native baseline before/after language-personality enablement.
+- [ ] Benchmark reflective sites separately from static sites.
+
+* Roadmap F — embed runtime, FFI, and public API
+
+** TODO Make compiler-trusted resource primitives private or self-validating [0/7] :embed:runtime:api:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-private-trusted-primitives
+:CONTEXT: src/embed/foreign.c :: public embed headers :: codegen helpers
+:END:
+
+Goal: public callers must not be able to invoke an operation whose safety relies
+only on compiler proof that the C API itself does not validate.
+
+Completion contract:
+- [ ] Inventory public functions that assume QTT proof.
+- [ ] Specifically audit shared retain/release, move/rehome, borrowed access,
+      generation pinning, and native invocation helpers.
+- [ ] Move trusted-only operations behind private/internal ABI where practical.
+- [ ] Otherwise add runtime authority/type/ownership validation.
+- [ ] Negative public-C tests attempt illegal operations and fail safely.
+- [ ] Compiler fast path retains zero redundant checks only when call target is a
+      private proof-gated primitive.
+- [ ] Public documentation states trust requirements precisely.
+
+** TODO Generalize hard-coded Lisp-2 object-space binding cells [0/8] :embed:semantics:api:glemax:perf:
+:PROPERTIES:
+:CUSTOM_ID: work-language-defined-binding-spaces
+:CONTEXT: src/embed/object_space_internal.h :: src/embed/object_space.c :: src/embed/value.c
+:END:
+
+Goal: replace the physical value/function dual-cell policy with generic,
+language-defined binding spaces while preserving O(1)-expected lookup.
+
+Completion contract:
+- [ ] Stable =BindingSpaceId= / equivalent.
+- [ ] Key represents =K_L x SymbolId= without hot-path allocation.
+- [ ] Scheme one-space and Elisp two-space profiles pass common law suite.
+- [ ] Existing handles remain stable across table growth.
+- [ ] Dynamic call wrappers use generic apply/binding-space semantics.
+- [ ] Hook/command policy leaves the primitive namespace layer.
+- [ ] Migration wrappers are marked compatibility-only.
+- [ ] Lookup benchmark matches current editor path within agreed budget.
+
+Guardrails: do not replace two hard-coded fields with a fixed enum of five Lisp
+spaces. The set of spaces belongs to the language profile.
+
+** TODO Make reified dynamic graph semantics explicit [0/10] :embed:runtime:memory:scheme:elisp:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-graph-semantics
+:CONTEXT: src/embed/value.* :: object_space.*
+:END:
+
+Goal: decide and implement the memory/identity semantics required for serious
+Scheme/Elisp reified values without contaminating the native ABI.
+
+Completion contract:
+- [ ] State whether mutable cons/vector/string/object graphs are supported.
+- [ ] State cycle semantics.
+- [ ] Choose/reference-counting + cycle strategy, tracing, arena/image lifetime,
+      or a typed hybrid with explicit proof boundary.
+- [ ] Structural equality is cycle-safe for supported cyclic graphs.
+- [ ] Printing/debug traversal is cycle-safe.
+- [ ] Host refs remain nominal/capability objects, not traversed raw pointers.
+- [ ] QTT describes ownership of reified graph roots versus internal aliases.
+- [ ] Cross-runtime/object-space transfer is reject/copy/serialize by explicit
+      policy.
+- [ ] Fuzz cyclic/malformed graphs within API contract.
+- [ ] Native closed values are unaffected unless explicitly reified.
+
+** TODO Unify compiled and reified symbol identity [0/8] :embed:compiler:identity:glemax:
+:PROPERTIES:
+:CUSTOM_ID: work-symbol-identity
+:CONTEXT: compiler symbol tables :: src/embed/object_space.c :: language metadata
+:END:
+
+Goal: one language symbol must not acquire unrelated identities merely because
+one reference is compiled and another is reified dynamically.
+
+Completion contract:
+- [ ] Canonical symbol identity domain.
+- [ ] Namespace/binding-space identity remains separate.
+- [ ] Runtime interning can resolve compiler-known symbols without string-only
+      semantic authority.
+- [ ] Reload policy for symbol identity is explicit.
+- [ ] Gensym/uninterned symbol semantics remain distinct.
+- [ ] Cross-session symbol transfer is explicit.
+- [ ] Reflection metadata points to canonical symbol identity.
+- [ ] Compatibility string APIs become adapters.
+
+** TODO Design vNext embed API around capabilities, spaces, snapshots, and certified definitions [0/10] :embed:api:docs:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-embed-api-vnext
+:CONTEXT: public embed/compiler headers :: runtime/object-space/compiler APIs
+:END:
+
+Goal: simplify the public boundary after semantic convergence, not before.
+
+Completion contract:
+- [ ] Separate runtime, compiler session, certified-definition, dynamic-space,
+      native-generation, and host-capability object types.
+- [ ] Every object documents thread affinity and ownership.
+- [ ] Snapshots are immutable and generation-stamped.
+- [ ] Public lookup APIs do not expose mutable registry internals.
+- [ ] Compiler-internal QTT/codegen primitives are not exported publicly.
+- [ ] Compatibility API version is maintained deliberately or bumped with clear
+      migration.
+- [ ] C++ compile smoke tests.
+- [ ] ABI symbol/version test.
+- [ ] Minimal host example demonstrates static native + dynamic reflection in the
+      same process.
+- [ ] Old wrappers have deletion dates/conditions.
+
+** TODO Structured diagnostics across every boundary [0/7] :embed:compiler:api:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-structured-diagnostics
+:CONTEXT: compiler diagnostics :: QTT validation statuses :: runtime results
+:END:
+
+Goal: every failure should preserve stage, source/provenance, semantic reason,
+and generation without parsing strings.
+
+Completion contract:
+- [ ] Common status/category vocabulary.
+- [ ] QTT unsupported vs invalid vs OOM vs internal bug are distinct.
+- [ ] Certificate mismatch names field/domain where safe.
+- [ ] ABI mismatch distinguishes physical from semantic/resource mismatch.
+- [ ] Dynamic/runtime failures carry capability/generation context.
+- [ ] Human formatting remains separate from structured payload.
+- [ ] Fuzz malformed inputs and guarantee diagnostic construction cannot recurse
+      into unsafe semantic work.
+
+Progress (2026-10-07, Glemax debugger): the live evaluator publishes a borrowed
+=monad_compiler_diagnostic_t= observation and separately owned full formatted
+output, invalidated by next evaluation/error or disposal. Parse diagnostics use
+the reader's structured sink and preserve source/caret; runtime callback errors
+use a compiler-owned guard and emitted file/line/byte-column; type failures
+identify the rejected top-level form (not an invented precise call site).
+Glemax copies metadata into owned text properties before evaluator reentry.
+Regression: Glemax =tests/monad-image.c= repeats 40 errors with recovery and
+checks syntax source/phase; =tests/diagnostic-contract.mon= checks output and
+RET navigation. This is partial progress: versioned source-manager provenance,
+QTT status vocabulary and capability/generation evidence remain open.
+
+* Roadmap G — compiler-owned hosted languages and Glemax deletion path
+
+** TODO Specify the compiler-owned language-personality kernel [0/10] :compiler:semantics:scheme:elisp:qtt:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-language-personality-kernel
+:CONTEXT: context/embedding-language-kernel.org :: compiler frontend :: src/embed public/runtime primitives
+:END:
+
+Goal: define the minimal generic semantic kernel that can host Scheme and Elisp
+without one C mini-runtime per language.
+
+Completion contract:
+- [ ] Syntax/reader ownership.
+- [ ] Binding-space algebra.
+- [ ] Native/reified representation laws =N[tau] <-> D[L]=.
+- [ ] Truth observation.
+- [ ] Equality family.
+- [ ] Application/callable protocol.
+- [ ] Dynamic scope/control/effects.
+- [ ] Metadata/reflection schema.
+- [ ] Host capability import.
+- [ ] Two different language profiles work without name-based base-runtime
+      branches.
+
+** TODO Compile hosted forms through syntax objects into ordinary Monad Core [0/8] :compiler:syntax:scheme:elisp:
+:PROPERTIES:
+:CUSTOM_ID: work-hosted-syntax-to-core
+:CONTEXT: reader/macro frontend :: typed Core :: language personality kernel
+:DEPENDS: work-language-personality-kernel
+:END:
+
+Goal: Scheme/Elisp syntax should elaborate to the same compiler-owned semantic
+core rather than invoking a separate evaluator.
+
+Completion contract:
+- [ ] Language-tagged syntax objects.
+- [ ] Hygienic/explicit capture rules.
+- [ ] Reader state is session-owned.
+- [ ] Macro expansion is phase-aware.
+- [ ] Expanded forms enter normal type/effect/QTT pipeline.
+- [ ] Source mapping survives expansion.
+- [ ] One Scheme and one Elisp module compile end-to-end.
+- [ ] No C evaluator is called for their supported forms.
+
+** TODO Define dynamic truth/equality/application as language semantics [0/8] :semantics:scheme:elisp:embed:
+:PROPERTIES:
+:CUSTOM_ID: work-dynamic-language-semantics
+:CONTEXT: language personality kernel :: dynamic value primitives
+:END:
+
+Goal: keep generic representation primitives in C while making language-specific
+meaning compiled semantics.
+
+Completion contract:
+- [ ] Scheme and Elisp truth differ only in language profile/library code.
+- [ ] Identity/equivalence/structural/numeric equality families are explicit.
+- [ ] Dynamic apply uses a compiler-owned callable protocol.
+- [ ] Arity and metadata are checked through callable contract.
+- [ ] Native callable values may be reified without changing native ABI.
+- [ ] Compiled closures may be reified without pretending to be C callbacks.
+- [ ] Differential tests against chosen compatibility oracle.
+- [ ] Base runtime contains no =if language == ELISP= branches.
+
+** TODO Move dynamic extent, conditions, and non-local control into effect semantics [0/9] :compiler:qtt:semantics:elisp:scheme:
+:PROPERTIES:
+:CUSTOM_ID: work-hosted-control-effects
+:CONTEXT: effect system :: language personality kernel :: host boundary
+:END:
+
+Goal: catch/throw/conditions/dynamic binding/unwind-protect-style cleanup must be
+compiler/runtime effects whose cleanup obligations remain visible to QTT.
+
+Completion contract:
+- [ ] Dynamic binding effect/handler model.
+- [ ] Non-local exit model.
+- [ ] Condition signaling/handling model.
+- [ ] Cleanup/finalizer ordering law.
+- [ ] No language unwind crosses unmanaged C frames.
+- [ ] Resource loans/owners close correctly on non-local exit.
+- [ ] Zero-cost/no-handler fast path for code proven not to use control effects.
+- [ ] Scheme/Elisp surface differences live in profiles/modules.
+- [ ] Differential editor tests.
+
+** TODO Make metadata, properties, commands, hooks, advice, and autoload library semantics [0/10] :compiler:glemax:elisp:metadata:
+:PROPERTIES:
+:CUSTOM_ID: work-language-metadata
+:CONTEXT: callable metadata :: dynamic symbol metadata :: Glemax command/property registries
+:END:
+
+Goal: editor conventions belong to the hosted language/editor modules, not the
+universal embedding runtime.
+
+Completion contract:
+- [ ] Persistent property-map values.
+- [ ] Callable metadata descriptor with docs/source/attributes.
+- [ ] Interactive specification is typed/validated metadata.
+- [ ] Command discovery queries metadata snapshots.
+- [ ] Hook policy is compiled language/editor code.
+- [ ] Advice policy is compiled language/editor code.
+- [ ] Autoload convention is compiler/library-owned.
+- [ ] Reload updates metadata atomically with code generation.
+- [ ] M-x/help lookup benchmark remains low latency.
+- [ ] Delete editor-owned parallel registries after differential migration.
+
+** TODO Unify compiler environment snapshots with live language reflection [0/8] :compiler:embed:glemax:identity:
+:PROPERTIES:
+:CUSTOM_ID: work-live-reflection-unification
+:CONTEXT: compiler environment snapshots :: object space :: metadata
+:END:
+
+Goal: hosts should not reconcile a compiler namespace and a separate dynamic
+runtime namespace manually.
+
+Completion contract:
+- [ ] One generation-coherent reflection snapshot.
+- [ ] Compiled definitions and dynamic mutations have explicit precedence/laws.
+- [ ] Metadata and callable addresses correspond to same generation.
+- [ ] Prefix/name lookup uses canonical symbol/binding identities.
+- [ ] Reload updates snapshot atomically.
+- [ ] Old snapshot pins its generation safely.
+- [ ] Completion/help/debugger can use snapshot without compiler internals.
+- [ ] Remove duplicate host-side reconciliation logic.
+
+** TODO Migrate one vertical Glemax slice with no C-side Lisp semantic mirror [0/10] :glemax:compiler:elisp:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-glemax-vertical-slice
+:CONTEXT: Glemax command/buffer/editor path :: language personality kernel
+:END:
+
+Goal: prove the architecture with one real editor feature from reader to command
+execution, metadata, dynamic binding/control, native host capability, and reload.
+
+Completion contract:
+- [ ] Choose a non-trivial feature using bindings + command metadata + buffer
+      capability + error/control behavior.
+- [ ] Implement semantics in hosted language/Monad modules.
+- [ ] C exposes only buffer/editor host capabilities.
+- [ ] Static native inner calls remain unboxed.
+- [ ] Reflection/command invocation uses reified values only at dynamic boundary.
+- [ ] Live redefine/reload works generation-safely.
+- [ ] Differential compatibility behavior passes.
+- [ ] Performance meets editor latency budget.
+- [ ] Delete the corresponding C semantic implementation.
+- [ ] Record the pattern for subsequent vertical migrations.
+
+** TODO Move reader/printer/property/condition protocol out of Glemax C [0/9] :glemax:elisp:scheme:deletion:
+:PROPERTIES:
+:CUSTOM_ID: work-glemax-language-services
+:CONTEXT: Glemax Lisp compatibility layer :: compiler language modules
+:DEPENDS: work-glemax-vertical-slice
+:END:
+
+Goal: remove broad language services after the first vertical proof validates the
+kernel.
+
+Completion contract:
+- [ ] Reader migrated.
+- [ ] Printer migrated.
+- [ ] Symbol/property protocol migrated.
+- [ ] Dynamic binding migrated.
+- [ ] Conditions/non-local control migrated.
+- [ ] Hook/command conventions migrated.
+- [ ] Compatibility suite passes.
+- [ ] C implementation deleted.
+- [ ] No fallback silently re-enters the old evaluator.
+
+** TODO Delete the editor-owned Lisp runtime boundary [0/10] :glemax:deletion:compiler:api:
+:PROPERTIES:
+:CUSTOM_ID: work-delete-glemax-lisp-runtime
+:CONTEXT: Glemax Lisp runtime/evaluator boundary :: embed compatibility APIs
+:DEPENDS: work-glemax-language-services
+:END:
+
+Goal: make “Glemax no longer implements Lisp” literally true for the supported
+language profile.
+
+Completion contract:
+- [ ] No editor-owned evaluator dispatch.
+- [ ] No duplicate lexical/dynamic environment implementation.
+- [ ] No duplicate callable/procedure semantics.
+- [ ] No duplicate condition/unwind semantics.
+- [ ] No duplicate property/command metadata authority.
+- [ ] No duplicate symbol identity authority.
+- [ ] No fallback evaluator retained “just in case.”
+- [ ] Startup/editor integration tests pass with old runtime removed from build.
+- [ ] Binary/symbol audit proves old runtime is not linked.
+- [ ] Documentation states remaining intentional host capabilities only.
+
+* Roadmap H — testing, proof, fuzzing, and failure engineering
+
+** TODO Property-based laws for grades, effects, capabilities, places, and identities [0/11] :tests:qtt:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-property-laws
+:CONTEXT: src/qtt tests :: property harness
+:END:
+
+Goal: supplement example regressions with generated law checking.
+
+Completion contract:
+- [ ] Quantity semiring laws.
+- [ ] Subusage preorder laws.
+- [ ] Grade-expression substitution/generalization laws.
+- [ ] Effect row normalization/inclusion/handling laws.
+- [ ] Capability transition legality invariants.
+- [ ] Place overlap/prefix/disjoint laws.
+- [ ] Loan/reborrow parent ordering laws.
+- [ ] Destructor mask canonicality laws.
+- [ ] Identity structural equality/hash consistency.
+- [ ] Certificate deterministic encoding.
+- [ ] Shrinking produces useful minimal counterexamples.
+
+** TODO Differential semantic-generation corpus [0/8] :tests:qtt:coherence:
+:PROPERTIES:
+:CUSTOM_ID: work-coherence-corpus
+:CONTEXT: src/qtt/coherence.* :: tests
+:END:
+
+Goal: turn semantic convergence into a measurable shrinking frontier.
+
+Completion contract:
+- [ ] Variables/constants/sequences.
+- [ ] Conditionals/path joins.
+- [ ] Graded lets/aliases.
+- [ ] Closure construction.
+- [ ] Direct application.
+- [ ] General callables as they become supported.
+- [ ] Mutation/place/resource operations as they become supported.
+- [ ] Dashboard/test output names exact remaining unsupported categories.
+
+** TODO Whole-boundary fuzzing [0/10] :tests:embed:qtt:api:memory:
+:PROPERTIES:
+:CUSTOM_ID: work-boundary-fuzzing
+:CONTEXT: interface decoder :: certificate decoder :: dynamic values :: host refs :: public C API
+:END:
+
+Goal: fuzz the places where malformed external data or API sequences can cross a
+trust boundary.
+
+Completion contract:
+- [ ] QTT interface bytes.
+- [ ] Certificate bytes.
+- [ ] Semantic IR portable dump/decoder.
+- [ ] ABI descriptor inputs.
+- [ ] Dynamic strings/symbols/containers.
+- [ ] Host ref import/release sequences.
+- [ ] Runtime publication transactions.
+- [ ] Compiler session/reset operation sequences.
+- [ ] Sanitizer-backed continuous corpus.
+- [ ] Crashes/OOMs never publish partial authority.
+
+** TODO Deterministic allocation-failure coverage ledger [0/8] :tests:memory:embed:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-allocation-failure-ledger
+:CONTEXT: embed + qtt allocators/tests
+:END:
+
+Goal: know exactly which allocation boundaries are swept rather than assuming the
+suite is complete because many sweeps exist.
+
+Completion contract:
+- [ ] Enumerate every public allocation-bearing constructor/transaction.
+- [ ] Enumerate every internal stage that mutates a to-be-published aggregate.
+- [ ] Map each to fail-on-N test coverage.
+- [ ] Prove output pointers/handles clear on failure.
+- [ ] Prove previous committed state remains unchanged.
+- [ ] Prove retry succeeds in same context where contract allows.
+- [ ] Track peak/live allocation balance.
+- [ ] CI fails when a new allocation-bearing transaction lacks ledger coverage.
+
+** TODO Concurrency/TSan architecture suite [0/9] :tests:concurrency:embed:qtt:
+:PROPERTIES:
+:CUSTOM_ID: work-concurrency-suite
+:CONTEXT: runtime registry :: compiler sessions :: snapshots :: publication
+:END:
+
+Goal: make thread-safety claims explicit by object/domain.
+
+Completion contract:
+- [ ] Independent compiler sessions compile concurrently.
+- [ ] Same session concurrent use rejects or synchronizes per contract.
+- [ ] Runtime lookup during publication.
+- [ ] Snapshot pin during generation replacement.
+- [ ] Host-ref retain/release concurrency where supported.
+- [ ] Object-space thread-affinity violations fail predictably.
+- [ ] Teardown waits/rejects live pins correctly.
+- [ ] TSan suite has no ignored race suppressions for owned code.
+- [ ] Docs list thread-safe, thread-affine, immutable, and externally serialized
+      objects separately.
+
+** TODO Proof-forgery mutation matrix [0/10] :tests:qtt:certificate:proof:
+:PROPERTIES:
+:CUSTOM_ID: work-proof-forgery-matrix
+:CONTEXT: graded/effect/resource/Semantic IR/certificate validators
+:END:
+
+Goal: prove validators check meaning, not merely object well-formedness.
+
+Completion contract:
+- [ ] Mutate module/source identity.
+- [ ] Mutate binder/resource identity.
+- [ ] Mutate type/type-id.
+- [ ] Mutate quantity/grade role/expression.
+- [ ] Mutate effect row/constraint authority.
+- [ ] Mutate callable/closure contract.
+- [ ] Mutate loan parent/kind/place.
+- [ ] Mutate capability transition/control path.
+- [ ] Mutate destructor mask/descriptor.
+- [ ] Mutate ABI projection/certificate version.
+
+Every mutation must either be semantically irrelevant by specification or cause
+verification to fail for a named reason.
+
+** TODO Hermetic one-command proof matrix [0/8] :tests:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-hermetic-proof-matrix
+:CONTEXT: Makefiles / root ./make / CI
+:END:
+
+Goal: make architectural claims reproducible by another contributor without
+private environment state.
+
+Completion contract:
+- [ ] =test-embed-runtime=.
+- [ ] =test-qtt=.
+- [ ] integrated embedding/compiler gate.
+- [ ] ASan/UBSan.
+- [ ] TSan.
+- [ ] backend differential.
+- [ ] property/fuzz smoke corpus.
+- [ ] one root “all convergence gates” command with documented dependencies.
+
+* Roadmap I — performance and microarchitecture
+
+** TODO Establish reproducible benchmark methodology [0/8] :perf:tests:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-benchmark-methodology
+:CONTEXT: src/embed/bench :: compiler/QTT benchmark harness
+:END:
+
+Goal: move from useful microbenchmarks to regression-grade measurements.
+
+Completion contract:
+- [ ] Warmup policy.
+- [ ] Iteration/repetition policy.
+- [ ] Median/p50/p95 or appropriate distribution reporting.
+- [ ] CPU pinning/governor/noise guidance where available.
+- [ ] Baseline artifact comparison.
+- [ ] Significance/regression threshold policy.
+- [ ] Machine metadata recorded.
+- [ ] Bench code cannot change production semantics.
+
+** TODO Runtime lookup/publish performance budget [0/8] :perf:embed:runtime:
+:PROPERTIES:
+:CUSTOM_ID: work-runtime-perf-budget
+:CONTEXT: registry.c :: object_space.c :: runtime.c :: benches
+:END:
+
+Goal: preserve current runtime strengths while architecture generalizes.
+
+Completion contract:
+- [ ] Native lookup budget.
+- [ ] Dynamic binding lookup budget.
+- [ ] Symbol intern hit budget.
+- [ ] Host-ref canonicalization hit budget.
+- [ ] Publication/reconciliation budget versus batch size.
+- [ ] Snapshot creation/read budget.
+- [ ] Contention benchmark budget.
+- [ ] Regression alerts tied to methodology.
+
+** TODO Compiler/QTT certification performance budget [0/9] :perf:qtt:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-qtt-perf-budget
+:CONTEXT: QTT pipeline :: Semantic IR :: certificate encoding
+:END:
+
+Goal: ensure stronger proof architecture does not accidentally make interactive
+compilation unusable.
+
+Completion contract:
+- [ ] Per-definition QTT analysis time.
+- [ ] Semantic IR build/verify time.
+- [ ] Coherence checker time.
+- [ ] Certificate canonicalization/hash time.
+- [ ] Interface serialize/load time.
+- [ ] Incremental/redefinition time.
+- [ ] Peak allocations/bytes.
+- [ ] Cache hit/miss behavior where caches are semantically safe.
+- [ ] Large-module scaling curve.
+
+** TODO Zero-dynamic-bridge performance theorem as executable regression [0/7] :perf:compiler:embed:
+:PROPERTIES:
+:CUSTOM_ID: work-zero-dynamic-bridge
+:CONTEXT: native codegen :: hosted language profiles :: disassembly/IR tests
+:END:
+
+Goal: prove dynamic language support does not tax static native code.
+
+Completion contract:
+- [ ] Closed inferred calls contain no =monad_value_t= bridge.
+- [ ] No dynamic allocation appears solely because language personality is loaded.
+- [ ] No runtime signature dispatch on certified direct calls.
+- [ ] No reflection lookup on certified direct calls.
+- [ ] Generated IR/disassembly regression checks these conditions.
+- [ ] Microbench native call baseline stays within noise.
+- [ ] Reified boundary cost is measured separately.
+
+** TODO Optimize Semantic IR/certificate memory locality after architecture stabilizes [0/7] :perf:qtt:ir:
+:PROPERTIES:
+:CUSTOM_ID: work-semantic-ir-layout-opt
+:CONTEXT: src/qtt/semantic_ir.* :: certificate storage
+:DEPENDS: work-semantic-ir-authority
+:END:
+
+Goal: optimize proof data like a systems compiler without sacrificing structural
+clarity or independent verification.
+
+Completion contract:
+- [ ] Profile actual cache/allocation hotspots first.
+- [ ] Consider arena/SoA/compact-index layouts for cold proof records.
+- [ ] Separate hot lowering projection from cold debug proof tree.
+- [ ] Intern repeated canonical type/effect/identity records safely.
+- [ ] Preserve deterministic serialization independent of in-memory layout.
+- [ ] Verification remains complete after compaction.
+- [ ] Record measured compile-time/memory wins.
+
+* Roadmap J — documentation, migration, and deletion discipline
+
+** TODO Split normative architecture from historical cycle ledgers [0/6] :docs:architecture:
+:PROPERTIES:
+:CUSTOM_ID: work-doc-structure
+:CONTEXT: src/embed/README.org :: src/qtt/README.org :: context/
+:END:
+
+Goal: keep rich cycle history without making contributors infer the current law
+from thousands of chronological lines.
+
+Completion contract:
+- [ ] Normative embed architecture section/document.
+- [ ] Normative QTT authority/proof-boundary section/document.
+- [ ] Normative Semantic IR/certificate contract.
+- [ ] Historical cycles preserved and linked.
+- [ ] This =TODO.org= is the only live execution index.
+- [ ] Old “next cycle” prose in historical sections is clearly historical.
+
+** TODO Maintain an API/semantic deletion ledger [0/8] :deletion:api:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-deletion-ledger
+:CONTEXT: this file :: headers :: deprecated compatibility code
+:END:
+
+Goal: ensure convergence actually removes duplicated semantics.
+
+Track at minimum:
+- [ ] global QTT compiler registry/state;
+- [ ] embed-side module-id hashing;
+- [ ] embed-side resource certificate hashing;
+- [ ] embed aggregation of source-grade + shadow evidence;
+- [ ] backend AST/name ownership heuristics;
+- [ ] hard-coded Lisp-2 binding layout;
+- [ ] policy-specific hook/command helpers in base runtime;
+- [ ] Glemax editor-owned Lisp evaluator/runtime.
+
+Each ledger entry must name replacement, migration gate, and deletion proof.
+
+** TODO Public API compatibility/version policy [0/7] :api:abi:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-api-version-policy
+:CONTEXT: public headers :: export lists
+:END:
+
+Goal: convergence will change internal ownership boundaries; make public
+compatibility deliberate rather than accidental.
+
+Completion contract:
+- [ ] Semantic version/version macro policy.
+- [ ] Symbol visibility/export policy.
+- [ ] Opaque struct ABI rules.
+- [ ] Additive versus breaking change rules.
+- [ ] Compatibility adapter lifetime/deletion policy.
+- [ ] Interface/certificate versioning distinguished from C ABI version.
+- [ ] ABI checker in CI.
+
+** TODO Architecture checks as code [0/8] :tests:deletion:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-architecture-checks
+:CONTEXT: build scripts / CI
+:END:
+
+Goal: make forbidden dependency directions mechanically visible.
+
+Completion contract:
+- [ ] Embed may not call deprecated source/shadow semantic producers.
+- [ ] Backend may not include frontend AST semantic helpers after convergence.
+- [ ] QTT compiler globals forbidden by static scan/link check.
+- [ ] Duplicate module-id hash helper forbidden.
+- [ ] Public export list checked for internal proof primitives.
+- [ ] Old Glemax evaluator symbols absent after deletion milestone.
+- [ ] Generated dependency graph artifact for review.
+- [ ] Exceptions require explicit allowlist rationale.
+
+* Critical dependency graph
+
+#+begin_example
+A0  session-owned QTT + lifetime safety
+ |\
+ | +--> A1 generation model
+ | +--> A2 owned provenance/types
+ |
+ +--> B0 QttCertifiedDefinition
+       |\
+       | +--> B1 canonical identities/certificate
+       |       |
+       |       +--> B2 source-free interfaces
+       |
+       +--> C0 Semantic IR authority + mandatory coherence
+               |\
+               | +--> C1 effect/call/resource completeness
+               | +--> E0 backend single semantic input
+               |       |
+               |       +--> E1 object/ORC equivalence
+               |       +--> E2 ABI expansion
+               |
+               +--> D1 graded type/elaboration completion
+                       |
+                       +--> D2 dependent Pi/relevance
+                       |       |
+                       |       +--> D3 certified erasure
+                       |
+                       +--> D4 higher-order/recursive grades
+                       +--> D5 resource/loan/shared/FFI completion
+                               |
+                               +--> D6 verified production reclamation
+                                       |
+                                       +--> D7 mechanized metatheory
+
+Language-hosting path:
+
+B0/C0 -> F0 generic runtime/API primitives
+      -> G0 language-personality kernel
+      -> G1 hosted syntax -> Core
+      -> G2/G3 truth/apply/control/metadata
+      -> G4 live reflection
+      -> G5 first Glemax vertical slice
+      -> G6 migrate language services
+      -> G7 DELETE editor Lisp runtime
+
+100% requires both branches plus H/I/J engineering gates.
+#+end_example
+
+* Gate matrix
+
+No phase promotion occurs until the relevant row is green.
+
+| Gate | Required evidence |
+|------+-------------------|
+| G0 strict build | =-Wall -Wextra -Wpedantic -Werror= or repository equivalent |
+| G1 unit/regression | affected QTT/embed/compiler tests |
+| G2 allocation failure | deterministic fail-on-N rollback/retry proof |
+| G3 ASan/UBSan | no memory/UB failures in affected paths |
+| G4 TSan | no races in claimed concurrent paths |
+| G5 coherence | old/new independent semantics agree on promoted common fragment |
+| G6 forgery | proof/certificate mutation is rejected |
+| G7 source-free | imported/certified authority survives frontend teardown |
+| G8 backend differential | object vs ORC/JIT semantic+ABI+ownership agreement |
+| G9 runtime observation | actual allocation/destruction/result behavior matches model |
+| G10 performance | before/after measured within budget or justified |
+| G11 deletion | obsolete semantic path removed and absent from symbol/dependency audit |
+| G12 docs | normative claim matches executable supported fragment |
+
+* Benchmark matrix and budgets
+
+Budgets should be calibrated on the project's benchmark machine; the values
+below define *what must be measured*, not universal nanosecond promises.
+
+| Path | Baseline evidence to retain | Regression policy |
+|------+-----------------------------+-------------------|
+| native registry lookup | current tens-of-ns class | investigate >5% median regression |
+| dynamic binding lookup | current indexed O(1) path | investigate >5% median regression |
+| host-ref/symbol intern hit | allocation-free indexed hit | no new allocation; investigate latency regression |
+| direct certified native call | exact native ABI | no dynamic boxing/dispatch; within noise |
+| runtime publication | batch/generation atomic | report scaling by export count |
+| QTT definition analysis | establish per-size curve | track p50/p95 + allocation bytes |
+| Semantic IR verify | establish per-node curve | near-linear expected for normal cases |
+| coherence check | establish per-node curve | explicit compile-cost budget |
+| certificate encode/hash | establish per-byte/node curve | deterministic; no quadratic traversal |
+| interface load | establish per-contract curve | source-free validation included |
+| Glemax command lookup | establish interactive latency | no per-frame full compiler reflection |
+| reified dynamic call | establish separately | never compared to static direct-call budget |
+
+Performance work must not weaken proof boundaries silently. A faster path may
+cache a verified result under exact generation/certificate guards; it may not
+replace structural proof with “the hash probably matches.”
+
+* Deletion ledger
+
+This ledger is part of the definition of 100%.
+
+| Obsolete responsibility | Replacement | Delete when |
+|-------------------------+-------------+-------------|
+| process-global QTT module registry | =QttCompilerContext= | two-session + TSan + teardown tests pass |
+| global QTT trace/user-module state | context configuration | all callers migrated |
+| =frontend_module_id= | canonical QTT/compiler identity API | all source/QTT consumers agree |
+| module lookup by uint64 hash alone | hash-index + structural identity | forced-collision tests pass |
+| embed resource fingerprint builder | QTT canonical certificate | =QttCertifiedDefinition= drives native image |
+| embed source-grade + shadow evidence aggregation | certified Semantic IR/QTT artifact | report API becomes a view |
+| shadow analysis as production authority | Semantic IR + independent checker role | coherence coverage migrated |
+| backend AST/name resource heuristics | certified backend input | backend architecture check passes |
+| hard-coded value/function binding fields | language-defined binding spaces | Scheme+Elisp common law suite passes |
+| runtime hook/command policy helpers | compiled language/editor semantics | Glemax vertical migration passes |
+| duplicate compiler/runtime symbol worlds | canonical symbol identity/reflection snapshot | reload/differential tests pass |
+| Glemax C Lisp evaluator/runtime | compiler-hosted language profile | full migration + symbol audit passes |
+
+* Failure-mode register
+
+These are architectural failures the roadmap must actively prevent.
+
+** F1 Split semantic authority
+
+Symptom: grade report says valid, resource pass says valid, backend invents a
+third interpretation, and embed hashes the union.
+
+Prevention: =QttCertifiedDefinition= + mandatory coherence + backend single-input
+rule.
+
+** F2 Hidden global compiler world
+
+Symptom: two sessions contaminate module/effect/callable environments or reset
+one another.
+
+Prevention: explicit =QttCompilerContext= and TSan multi-session tests.
+
+** F3 Dangling proof provenance
+
+Symptom: QTT registry retains Core/signature nodes whose =AST *= or =Type *= was
+owned by a destroyed unit/arena.
+
+Prevention: owned portable provenance/type evidence and post-teardown replay.
+
+** F4 Digest-as-authority
+
+Symptom: same 64-bit module/certificate digest is accepted without structural
+identity/proof replay.
+
+Prevention: structural equality, forced-collision tests, canonical certificates.
+
+** F5 Pointer-means-owned
+
+Symptom: backend/runtime infer unique/shared semantics from physical pointer
+representation.
+
+Prevention: orthogonal representation + capability evidence throughout Semantic
+IR and ABI projection.
+
+** F6 Dynamic-language tax on native code
+
+Symptom: every call/value gets boxed because Scheme/Elisp reflection exists.
+
+Prevention: executable zero-dynamic-bridge regression.
+
+** F7 Compatibility fallback becomes permanent architecture
+
+Symptom: new compiler path works but old C evaluator remains reachable and starts
+absorbing unsupported cases indefinitely.
+
+Prevention: vertical migration, explicit unsupported diagnostics, deletion ledger.
+
+** F8 Proof checker shares all producer bugs
+
+Symptom: “independent” validation calls the same helper that produced the fact.
+
+Prevention: distinguish canonical arithmetic kernels from independent semantic
+traversals; keep mutation/differential tests.
+
+** F9 Portable certificate captures process-local authority
+
+Symptom: serialized pointer/generation token is accepted in another process.
+
+Prevention: portable/runtime authority split and cross-process replay tests.
+
+** F10 Optimization invalidates cleanup
+
+Symptom: DCE/inlining/SROA reorders or erases resource actions without proof.
+
+Prevention: resource-aware optimization legality and pre/post model verification.
+
+* Research agenda
+
+These headings do not authorize production implementation until promoted.
+
+** RESEARCH Mechanized target: Lean, Rocq/Coq, Agda, or executable proof DSL :research:qtt:proof:
+
+Compare the cost of formalizing the actual trusted Monad core in Lean,
+Rocq/Coq, Agda, or a deliberately tiny internal proof checker. Evaluate:
+
+- ease of expressing =N union {omega}= quantities and semiring/subusage laws;
+- indexed capability contexts and place/resource transitions;
+- effect rows/handlers;
+- dependent erasure;
+- extraction/replay relationship with C implementation;
+- CI/runtime cost;
+- drift detection between rule identifiers and implementation.
+
+The output must choose a proof boundary, not a language based on taste.
+
+** RESEARCH Proof-carrying Semantic IR versus replay-only certificates :research:qtt:certificate:
+
+Compare storing detailed proof trees, compact replay witnesses, or a hybrid:
+
+- compile-time memory;
+- interface size;
+- independent verification cost;
+- debuggability;
+- optimization interaction;
+- release stripping;
+- incremental compilation.
+
+Prefer the smallest artifact that can independently re-establish the claims the
+backend relies on.
+
+** RESEARCH Content-addressed immutable QTT caches :research:perf:compiler:
+
+After session state is explicit, investigate process-wide immutable caches keyed
+by canonical portable identity/certificate. A cache entry must be semantically
+independent of any session's mutable environment and safe under collision
+confirmation.
+
+** RESEARCH Dynamic graph memory model for full Elisp/Scheme compatibility :research:memory:scheme:elisp:
+
+Compare tracing, RC+cycle collection, arena/image lifetime, and typed hybrid
+schemes for reified mutable cyclic graphs. Keep native QTT-owned values outside
+this mechanism unless explicitly reified.
+
+** RESEARCH Effect-handler formulation of editor control :research:qtt:elisp:scheme:
+
+Study one efficient effect/control model for dynamic binding, conditions,
+catch/throw, cleanup, interactive abort, and command boundaries. Prove code that
+does not use these effects pays no mandatory handler-frame cost.
+
+** RESEARCH Persistent metadata/reflection structures :research:perf:glemax:
+
+Compare HAMTs, immutable sorted arrays + indexes, copy-on-write hash tables, and
+content-addressed snapshots for low-latency command/help/completion queries under
+live reload.
+
+** RESEARCH Tiered specialization of reflective call sites :research:perf:embed:
+
+Only after generation/certificate guards are canonical, investigate inline
+caches/JIT specialization of dynamic call sites. Deoptimization must preserve
+language semantics and never weaken authority checks.
+
+* Reference — concrete findings from the reviewed tree
+
+This section records why the first tasks are ordered as they are. It is not a
+second specification.
+
+** QTT process-global state
+
+Reviewed on 2026-10-07:
+
+#+begin_src c
+/* src/qtt/compiler.c */
+static int compiler_verbosity;
+static int compiler_explicit_trace;
+static bool compiler_user_module;
+#+end_src
+
+and:
+
+#+begin_src c
+/* src/qtt/compiler_module.c */
+static QttCompilerModule *compiler_modules;
+#+end_src
+
+This conflicts with the session-oriented embedding architecture unless QTT is
+made an explicit child of a compiler session.
+
+** Module identity mismatch
+
+Reviewed on 2026-10-07:
+
+#+begin_example
+src/embed/frontend_transaction.c
+  14695981039346656037
+
+src/qtt/compiler.c
+  1469598103934665603
+#+end_example
+
+Both are used as FNV-style starting values for module identity, but they are not
+the same constant. The correct architectural fix is one canonical identity API,
+not merely editing one digit and retaining duplicate implementations.
+
+** Persistent borrowed semantic data
+
+=QttCoreNode= and QTT signatures/Semantic IR currently retain selected raw
+frontend =Type *= / source pointers. This is useful during compilation but is not
+sufficient as a persistent module/certificate ownership model. The roadmap
+therefore requires portable/owned provenance and type evidence before calling
+the module registry fully session-safe.
+
+** Embed currently combines multiple QTT paths
+
+The reviewed =src/embed/frontend_transaction.c= uses both source grade analysis
+and shadow/resource evidence and constructs a resource certificate fingerprint
+in embed. QTT itself already has =coherence= and Semantic IR machinery. The
+roadmap makes QTT responsible for combining/proving those facts and makes embed
+a consumer.
+
+** Certificate fingerprint is currently narrower than semantic evidence
+
+The current embed resource fingerprint hashes selected instruction/resource
+fields. The long-term certificate must commit to every fact that can change
+code generation or ownership legality, including call transfers, loan/parent
+identity, places/control paths, type/representation/authority, and destructor
+obligations where relevant.
+
+** Runtime baseline worth preserving
+
+The runtime side already has strong generation-aware registry/publication,
+indexed object-space lookup, immutable snapshot patterns, failure testing,
+immediate-value fast paths, and concurrency engineering. The roadmap should not
+rewrite those merely to make QTT cleaner. It should tighten the boundary so the
+runtime receives better certified inputs.
+
+** Standalone test observation
+
+The extracted runtime regressions reviewed with the current archive passed,
+including sanitizer runs in the prior review. Keep the standalone test gate
+hermetic and keep parent-tree comparator/report dependencies explicit rather
+than accidental.
+
+* Reference — ownership split at 100%
+
+#+begin_example
+C / Glemax owns
+  OS/window/input/event integration
+  buffers/windows/frames/processes as host capabilities
+  Vulkan/GPU/native resources
+  scheduling primitives and unavoidable platform handles
+
+Monad runtime owns
+  code generations and safe reclamation
+  generic reified value storage where reflection requires it
+  generic language spaces/intern authorities
+  host capability handles and runtime authority validation
+  native registry, snapshots, publication, synchronization
+  narrow private compiler-trusted primitives
+
+Monad compiler + QTT own
+  parsing/reader composition contracts
+  syntax/macros/elaboration
+  types / kinds / dependent relevance
+  quantities / grade inference / subusage
+  effects / handlers / capabilities
+  binding-space semantics
+  resource/loan/place transitions
+  erasure decisions
+  Semantic IR
+  canonical certificates and ABI projection
+  reification/specialization decisions
+  source provenance and diagnostics
+
+Language/editor modules own
+  Scheme/Elisp surface semantics
+  truth/equality/application conventions
+  hooks/commands/advice/autoload
+  property conventions
+  ports/printing policy
+  editor DSLs/themes and other personalities
+
+Backend owns
+  machine lowering of certified semantics
+  register/stack/layout strategy
+  target-specific ABI realization
+  optimization subject to semantic/resource legality
+#+end_example
+
+Success does not mean C disappears. Success means C stops defining the hosted
+programming language and the backend stops inventing semantic authority.
+
+* 100% final audit checklist
+
+Run this only after all roadmap work claims completion.
+
+** Architecture [0/12]
+- [ ] No mutable process-global QTT compiler semantic state.
+- [ ] No persistent borrowed frontend authority in certified artifacts.
+- [ ] One canonical module/binder/callable/type identity framework.
+- [ ] One QTT-owned certificate schema.
+- [ ] One =QttCertifiedDefinition= boundary.
+- [ ] Semantic IR is the canonical semantic backend input.
+- [ ] Coherence is either mandatory where two generations exist or the obsolete
+      generation has been deleted.
+- [ ] Embed does not manufacture semantic proof.
+- [ ] Backend does not manufacture resource/effect proof.
+- [ ] Runtime does not contain hidden language policy.
+- [ ] Publication is generation-atomic across semantics/ABI/code/metadata.
+- [ ] Zero-dynamic-bridge invariant passes.
+
+** QTT [0/12]
+- [ ] Authoritative graded function types.
+- [ ] Principal supported grade solver with replayable evidence.
+- [ ] Higher-order/partial/returned/stored closure contracts.
+- [ ] Recursive/SCC semantics.
+- [ ] Dependent Pi/relevance fragment.
+- [ ] Certified zero-grade erasure.
+- [ ] Effect system complete for claimed language fragment.
+- [ ] Loans/reborrows/places complete for claimed fragment.
+- [ ] Shared ownership semantics.
+- [ ] Foreign ownership/capability semantics.
+- [ ] Source-free module interfaces.
+- [ ] Production reclamation consumes proof everywhere claimed.
+
+** Verification [0/10]
+- [ ] Independent semantic checker/coherence corpus.
+- [ ] Proof-forgery matrix.
+- [ ] Property laws.
+- [ ] Interface/certificate fuzzing.
+- [ ] Allocation-failure ledger complete.
+- [ ] ASan/UBSan clean.
+- [ ] TSan clean for claimed concurrent paths.
+- [ ] Object/ORC differential clean.
+- [ ] Runtime observations match resource model.
+- [ ] Mechanized trusted-core theorem suite green.
+
+** Hosted language / Glemax [0/10]
+- [ ] Generic language personality kernel.
+- [ ] Scheme profile.
+- [ ] Elisp/Lisp-2 profile.
+- [ ] Hosted syntax -> ordinary compiler Core.
+- [ ] Compiler-owned control/dynamic scope.
+- [ ] Compiler/library-owned metadata/commands/hooks.
+- [ ] Unified reflection/symbol identity.
+- [ ] At least one no-mirror vertical editor slice.
+- [ ] Full supported compatibility suite.
+- [ ] Old C Lisp runtime absent from build/link graph.
+
+** Engineering [0/10]
+- [ ] Public API vNext ownership/threading docs.
+- [ ] ABI/interface/certificate version policies.
+- [ ] Hermetic one-command convergence gate.
+- [ ] Runtime performance budgets green.
+- [ ] Compiler/QTT performance budgets green.
+- [ ] Native direct-call baseline green.
+- [ ] Interactive Glemax latency budgets green.
+- [ ] Deletion ledger empty except intentional compatibility surfaces.
+- [ ] Normative docs separated from history.
+- [ ] Release/debug proof-retention policy documented and tested.
+
+When every checkbox in this audit is true, the roadmap may be marked =100%=.
+Future work after that is language evolution, optimization, broader theorem
+coverage, new targets, and new hosted personalities—not closure of known
+fundamental architectural contradictions.
+
+* Inbox
+
+- Consider a dedicated =QttDefinitionId= composed of canonical module identity +
+  stable source definition identity rather than exposing raw names at semantic
+  boundaries.
+- Consider content-addressed certified-definition caching only after structural
+  collision confirmation and session-local mutable state are separated.
+- Consider a typed =Syntax L= parameter for language-profile provenance.
+- Consider deriving host-binding descriptors from Monad types/QTT contracts.
+- Consider a lazy snapshot iterator for very large reflection namespaces.
+- Consider whether language profiles should be ordinary compiled modules plus a
+  distinguished typed =Language= dictionary or a compiler-recognized declaration.
+- Consider proof artifact compression after deterministic canonical encoding is
+  stable and independently replayable.
+- Consider deterministic binary Semantic IR fixtures for bisect-friendly
+  compiler regressions.
+
+* Incubator
+
+These are deliberately not scheduled until the 100% critical path no longer
+needs architectural convergence work.
+
+- Tiered/JIT specialization of reflective dynamic call sites.
+- Multi-runtime cross-language object sharing beyond serialize/copy boundaries.
+- Whole-program content-addressed proof caches.
+- Weak maps/ephemerons for editor metadata if the chosen reified graph collector
+  requires them.
+- First-class continuations for a Scheme personality after effect/control and
+  C-frame interaction are formally settled.
+- Proof-carrying remote compilation/cache artifacts across machines.
+- GPU/shader hosted-language profile as a stress test of the same semantic
+  personality kernel.
+
+* Archive
+
+Preserve existing embed/QTT cycle histories in their READMEs. Do not duplicate
+thousands of lines of completed cycle narrative here.
+
+The previous embed execution queue remains valuable historical design input,
+especially its language-personality, binding-space, metadata, dynamic-value,
+compiler/native convergence, Glemax migration, testing, and documentation
+items. The current file subsumes those goals into a single cross-subsystem
+critical path and adds the QTT/session/certificate/Semantic-IR convergence work
+identified by the 2026-10-07 review.
+
+When a task completes:
+
+1. record its proof summary in the relevant normative/history document;
+2. update the baseline score only if an exit criterion genuinely crossed;
+3. move/remove the live task from the execution queue;
+4. promote its first unblocked dependent task;
+5. claim the deletion dividend immediately when safe rather than postponing it
+   indefinitely.
+
+The final architectural statement this roadmap is driving toward is:
+
+#+begin_quote
+Monad does not embed a second Lisp runtime. Monad compiles hosted language
+semantics into one typed, quantitative, effectful, resource-certified semantic
+pipeline; QTT proves the authority required by lowering; the runtime provides
+only the generic mechanisms that those certified programs need.
+#+end_quote

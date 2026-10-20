@@ -461,6 +461,22 @@ static monad_status_t compiler_environment_create(
     return MONAD_OK;
 }
 
+typedef struct compiler_wisp_import_arities {
+    const monad_compiler_native_import_t *imports;
+    size_t count;
+} compiler_wisp_import_arities_t;
+
+static int compiler_wisp_import_arity(void *opaque, const char *name) {
+    const compiler_wisp_import_arities_t *arities = opaque;
+    if (!arities || !name)
+        return -2;
+    for (size_t i = 0; i < arities->count; i++)
+        if (arities->imports[i].name &&
+            strcmp(arities->imports[i].name, name) == 0)
+            return arities->imports[i].arity;
+    return -2;
+}
+
 static monad_status_t compiler_analyze_source_impl(
     monad_compiler_session_t *session, const monad_compiler_source_t *source,
     monad_compiler_diagnostic_set_t **diagnostics,
@@ -527,8 +543,14 @@ static monad_status_t compiler_analyze_source_impl(
                                  "could not create compilation unit");
         }
         MonadFrontendResult parsed;
-        bool accepted = monad_compilation_unit_parse(
-            unit, source->bytes, source->name, &parsed);
+        compiler_wisp_import_arities_t wisp_arities = {
+            .imports = imports,
+            .count = import_count,
+        };
+        bool accepted = monad_compilation_unit_parse_with_arity_lookup(
+            unit, source->bytes, source->name,
+            import_count ? compiler_wisp_import_arity : NULL,
+            import_count ? &wisp_arities : NULL, &parsed);
         size_t imports_added = 0;
         while (accepted && imports_added < import_count) {
             if (monad_compilation_unit_declares_name(

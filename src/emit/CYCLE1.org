@@ -1,0 +1,260 @@
+#+TITLE: Monad Emit — Native Correctness Cycle 1
+#+DATE: 2026-10-08
+#+STARTUP: showeverything
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:emit:compiler:ir:ssa:x86_64:correctness:
+
+* Purpose and claim boundary
+
+This cycle operates *only* on =src/emit= (distributed as top-level =emit/=).
+QTT and Glyph have been read only as architectural references.  They are
+not copied or modified, and none of their claims are silently inherited by
+Emit.  Source and test changes are not a formal correctness proof.
+
+The narrow established fragment is:
+
+#+begin_example
+verified Emit IR
+  -> machine lowering and machine verifier
+  -> (private) ISLE rewrite and x86-64 encoder
+  -> W^X native image
+  -> separately executed exact-result comparison to Emit's evaluator
+#+end_example
+
+This fragment covers selected scalar integer operations and 2-argument SysV
+entry calls in this release.  CFG/PHI execution, object-linker parity,
+variadic calls, floating exceptional values, 256-bit vector legalization,
+Win64 conformance, target-feature specialization, and complete machine-level
+semantic preservation are not certified by these tests.
+
+* Source of truth and architectural commitments
+
+- QTT owns quantities, resource authority, typed effects and capabilities.
+- Glyph owns the verified graph and its source-level lowering obligations.
+- Emit owns preservation of operational IR through machine lowering,
+  optimization, ABI mapping, instruction selection and emitted artifacts.
+- Machine opcode enumeration is a *vocabulary*, not a certificate that every
+  opcode/type/target/ABI combination encodes correctly.
+- =ir_verify= and =mach_verify= prove only the properties actually checked.
+  They do not establish dynamic semantics or native ABI conformance.
+- The native execution oracle is independent evidence for a bounded fragment.
+
+[DEC id:dec.emit.cycle1.scope-2026-10-08 src:emit/CYCLE1.org conf:high]
+  Emit has an independent release contract. A tarball delivered for an Emit
+  cycle has one top-level directory (=emit/=), not =glyph/= or =qtt/=.
+  Other subsystems may be referenced in reasoning, but are not packaged.
+
+[DEC id:dec.emit.cycle1.executable-evidence-2026-10-08 src:emit/tests/test_emit_native_integer.c conf:high]
+  A successful machine verifier is not evidence of complete semantics;
+  value-exact native execution must be tested separately.  Regressions
+  compare 64-bit results, not truncated process exit codes.
+
+* Invariants
+
+** SSA identity
+
+- A transformation must preserve an existing result's SSA destination.
+- A fresh inserted temporary must have a unique destination.
+- Every operand of a fresh instruction must refer to a previously available
+  value along that program point; inserts must not invalidate CFG structure.
+- Ephemeral narrowing/no-overflow metadata cannot be transferred to a changed
+  operation unless independently re-established.
+
+** Defined arithmetic
+
+- =IR_ADD_I64= has modulo-2^64 wrapping behavior.
+- C signed-overflow UB must not be used to implement arithmetic rewrites.
+- A combination of constants may be reordered when IR semantics permit it,
+  not simply because a C compiler optimizes the undefined case away.
+
+** Ownership and deterministic emission
+
+- A const encoding request must not mutate caller-owned machine IR.
+- Failed mixed machine/direct-IR encoding cannot commit partial bytes,
+  symbol definitions, relocation entries or source-map entries.
+- The fallback must transform a clone rather than cast away caller =const=.
+- Encoding the same verified machine function twice must produce equal bytes.
+
+** Native code safety
+
+- Signed negative bounds indices must trap for valid positive lengths;
+  unsigned comparisons alone are insufficient for a signed dynamic length.
+- x86 relative-32 branch displacements must be range checked before emission;
+  truncating arithmetic must never manufacture a false branch target.
+- Native execution tests run generated functions in child processes, so an
+  illegal instruction or other fault cannot terminate the test orchestrator.
+- Publish executable memory only after writing and sealing (W^X).
+
+* Engineering work completed
+
+** [FIX] Reapply verified Emit-only native boundary repairs
+
+[FIX id:fix.emit.cycle1.bounds-signedness-2026-10-08 date:2026-10-08 src:emit/machine.c,emit/tests/test_emit_bounds.c conf:high]
+  Reintegrated the previously audited signed-length/unsigned-index bounds
+  conditions.  The native regression checks twelve boundary cases, dynamic
+  and constant lengths, negative offsets, overflow-adjacent values and the
+  hardware trap outcome.  The test is host gated to Linux x86-64.
+
+[FIX id:fix.emit.cycle1.encoder-const-ownership-2026-10-08 date:2026-10-08 src:emit/x64_encode.c,emit/tests/test_emit_ownership.c conf:high]
+  Selection mutates an encoder-owned copy of machine instructions, not the
+  input's instruction stream.  A genuine =x + x= selection rewrite is used
+  as the regression: the source MIR stays identical and native bytes remain
+  deterministic over two encodes.
+
+[FIX id:fix.emit.cycle1.object-rollback-2026-10-08 date:2026-10-08 src:emit/object_format.c,emit/opt_phi_elim.c conf:high]
+  The fallback owns a cloned IR; the object path rolls back state after a
+  failed machine append.  A failed allocation in PHI elimination is not
+  reported as success.
+
+** [FIX] Make SSA algebraic insertion preserve its result
+
+[FIX id:fix.emit.cycle1.ssa-insert-2026-10-08 date:2026-10-08 src:emit/opt_algebraic.c,emit/tests/test_emit_algebraic.c conf:high]
+  The old =(x+c1)+c2= and =(x&m1)&m2= insertion code performed =memmove=
+  and then read =in->dst= from the newly overwritten insertion point.  This
+  could assign both the new constant and rewritten binary to the same SSA
+  destination.  The implementation now snapshots the original operation,
+  operand identity and destination *before* array mutation.  It verifies
+  the corrected insertion indirectly using =ir_verify= in the regression.
+
+[FIX id:fix.emit.cycle1.ssa-fact-limits-2026-10-08 date:2026-10-08 src:emit/opt_algebraic.c conf:high]
+  Algebraic and additive reassociation previously resized/advanced the
+  definition namespace after mutating IR; =ir_reassoc_add= did not resize its
+  definition-index and known-value arrays at all.  Both passes now reserve
+  fact capacity for one temporary per original instruction up front, check
+  integer limits, and advance =next_value= only after the insertion has
+  sufficient capacity.  The add/and implementation is deduplicated.
+
+[FIX id:fix.emit.cycle1.wrapping-arithmetic-2026-10-08 date:2026-10-08 src:emit/opt_algebraic.c,emit/tests/test_emit_algebraic.c conf:high]
+  Reassociation now delegates addition to the canonical =ir_analyze_binary_fold=
+  instead of evaluating potentially overflowing signed C addition.  Tests
+  include =INT64_MAX + 1= and compare original versus rewritten evaluator
+  results.  Reassociated operations drop ephemeral analysis proofs.
+
+** [FIX] Reject invalid x86 branch displacement
+
+[FIX id:fix.emit.cycle1.rel32-range-2026-10-08 date:2026-10-08 src:emit/x64_encode.c conf:high]
+  The x86 branch patch loop previously performed a narrowing =int32_t= cast
+  from a =int64_t= displacement without checking representability.  It now
+  validates block and patch ranges and explicitly rejects an unrepresentable
+  signed relative-32 displacement.  The in-range result is serialized via
+  unsigned shifts; the sign-shift behavior is not inherited from C signed
+  right shifting.  *Coverage limit:* this exact overflow branch has not been
+  exercised by allocating a >2GiB branch fixture in this cycle.
+
+** [TEST] Native oracle of scalar integer operations
+
+[FIX id:fix.emit.cycle1.native-int-oracle-2026-10-08 date:2026-10-08 src:emit/tests/test_emit_native_integer.c conf:high]
+  Added dynamic 2-argument SysV functions for ten integer operations and six
+  comparison predicates.  Each passes structural verification, machine
+  lowering/verification, machine encoding, W^X publication and native
+  execution.  The evaluator is invoked separately on sixteen cases per
+  operation, including min/max integer values, high-bit patterns, negative
+  shifts and counts 64, 65 and 127.  Results are transported in a pipe as
+  64-bit values; per-call native execution is isolated with =fork=.
+
+  - 10 scalar arithmetic/bitwise/shift/rotate operations x 16 cases = 160
+  - 6 integer comparison conditions x 16 cases = 96
+  - total = *256* value-exact native comparisons in this corpus
+
+  Division/modulo, signed fault behavior, memory, vector and floating-point
+  cases are intentionally *not* claimed in this corpus.
+
+** [TEST] Correctness of rewrite and SSA preservation
+
+[FIX id:fix.emit.cycle1.algebraic-oracle-2026-10-08 date:2026-10-08 src:emit/tests/test_emit_algebraic.c conf:high]
+  Four fixtures cover nested and sequential =ADD= / =AND= expressions.
+  Where the transform is eligible, the test requires instruction insertion
+  (so a no-op cannot make the test falsely pass). Each fixture verifies the
+  before/after IR and checks six reference-evaluator input pairs.
+
+* Executed verification ledger
+
+| Gate | Result | Scope and limitations |
+|------+--------+-----------------------|
+| GCC build | PASS | Full Emit static library and all test executables |
+| GCC =check= | PASS | 9 test binaries, optimizer reduced to 4x4 to bound runtime |
+| Native exact oracle | PASS | 256 comparisons, Linux x86-64 SysV, child isolation |
+| Algebraic SSA/eval | PASS | 4 fixtures, 24 result comparisons |
+| Bounds native traps | PASS | 12 fixture cases |
+| Encoding ownership | PASS | ISLE rewrite input immutability and deterministic bytes |
+| MDIR hostile inputs | PASS | 415 truncated prefixes rejected |
+| Existing object determinism | PASS | ELF byte parity in regression |
+| VM/native seeded oracle | PASS | 24 programs |
+| Clang =-Wpedantic -Werror= | PASS | Full static library and test executables compile |
+| Clang individual tests | PASS | Log reports tests including 64x24 optimizer corpus |
+| Clang enclosing =make test= | INCOMPLETE | Execution limit during later audit step |
+| ASan + UBSan | NOT RUN | No sanitizer authority claimed |
+| Windows/macOS interop | NOT RUN | Non-Linux host unavailable |
+| Complete opcode/ABI matrix | NOT DONE | Partial native oracle only |
+| Branch >2 GiB stress | NOT RUN | Range check is defensive, not stress-tested |
+
+These are release observations, not permanent truths about subsequent edits.
+Run the Makefile gates again after merging into the parent repository.
+
+* Proof frontier and immediate next cycle
+
+The next cycle should raise *native coverage* before attempting another broad
+optimizer expansion.  Priorities:
+
+1. Build a per-op/type/ABI/feature legality registry with an explicit outcome:
+   directly selected, must lower, runtime libcall, or unsupported.  Do not
+   conflate =mach_opcode_supported= with executable target support.
+2. Add native differential tests for signed division/modulo including divide
+   by zero and =INT64_MIN / -1= traps, and native CFG/PHI programs with loops.
+3. Expand memory parity using byte/word loads, pointer mutation and alignment;
+   include non-escaping locals, calls and observable side effects.
+4. Exercise SysV >6 integer argument registers/stack, aggregate calls, sret,
+   varargs and all ABI-preserved registers.  Then test Win64 independently.
+5. Add property tests for all relocations and object formats and per-function
+   failure injection, checking that the object builder rolls back atomically.
+6. Build a machine independent reference semantics for supported MIR, then
+   differential tests for IR->MIR and MIR->bytes, including flags/carry.
+7. Add a dedicated x86 ISA description with feature-gated legality, register
+   constraints, implicit defs/uses and instruction selections; keep generic MIR
+   conceptually distinct from selected target instructions.
+8. Establish stable benchmark kernels for compile time, code size, branch
+   structure, spills and runtime. Do not claim parity with GCC/Clang/Cranelift
+   until measured on comparable input sets.
+
+[TODO id:todo.emit.cycle2.div-mod-faults-2026-10-08 src:emit/tests conf:high]
+  Add isolated signed division/modulo correctness and hardware-fault tests.
+[TODO id:todo.emit.cycle2.legality-matrix-2026-10-08 src:emit/machine.h,emit/x64_encode.c conf:high]
+  Implement explicit native x86-64 opcode x type x feature x ABI legality.
+[TODO id:todo.emit.cycle2.cfg-phi-2026-10-08 src:emit/tests conf:high]
+  Emit and execute control-flow/PHI graph-generated test functions.
+[TODO id:todo.emit.cycle2.object-transaction-2026-10-08 src:emit/object_format.c conf:high]
+  Add forced failure injection and verify transactional object emission.
+
+* Literature reference and non-claim
+
+LLVM GlobalISel documents legalization as a set of explicit rules requiring
+selectability and spill/load support for legal machine values:
+https://llvm.org/docs/GlobalISel/Legalizer.html
+
+This is an architectural comparator, not evidence that Emit implements the
+entire LLVM legalizer.  Likewise, =isle.c= contains selected rewrites but is
+not interchangeable with Cranelift's complete target lowering infrastructure.
+
+* Distribution and extraction contract
+
+The handoff file is =emit-cycle1.tar.gz=. It has exactly one top-level
+=emit/= tree. There are no build artifacts, source changes outside =emit/=,
+or parent-repository file edits. Extract in the parent =src/= directory using:
+
+#+begin_src sh
+tar -tzf emit-cycle1.tar.gz | head
+tar -xzvf emit-cycle1.tar.gz
+make -C emit BUILD=build/local check
+#+end_src
+
+A plain =tar -tzf= listing is the recommended first integrity check.  The
+SHA256 manifest inside the archive covers each distributed source/document
+except itself.  Check it with =cd emit && sha256sum -c SHA256SUMS=.
+
+* Provenance / license caveat
+
+The original uploaded Emit archive's old =AUDIT.org= refers to license and
+parent-integration files that are not present in the uploaded directory.
+This cycle does not invent or represent missing legal/provenance records.
+Before redistributing upstream, reconcile the source license against the
+original parent repository.

@@ -1,7 +1,8 @@
+/// x64_encode.c — x86-64 machine encoder and relocation builder
+//// Implementation
 /* x86-64 machine-form byte encoder: register allocation consumers,
  * REX/ModRM/SIB encoding, immediate fusion, SSE families, and the
  * function/bundle appenders that produce symbol defs and relocations.
- * Ported from Nytrix native/object/x64.c (MIT, Copyright (c) 2026 x3ric).
  * Deviation: x64_mach_build_bundle encodes sequentially instead of via
  * the upstream parallel-for pool; per-function encoding is identical. */
 /*
@@ -30,8 +31,8 @@
 /*
  * machine form-owned x86-64 byte encoder for scalar machine form.
  *
- * This is the independence path: NYIR → machine form → bytes without
- * going through the NYIR object encoder. Matches the machine form text
+ * This is the independence path: IR → machine form → bytes without
+ * going through the IR object encoder. Matches the machine form text
  * emitter's stack-slot model so JIT and text-asm share semantics.
  */
 
@@ -565,6 +566,10 @@ static unsigned char mach_cond_setcc(mach_cond_t cond, bool is_float) {
       0x9E, /* LE  -> setle */
       0x9F, /* GT  -> setg  */
       0x9D, /* GE  -> setge */
+      0x92, /* B   -> setb  */
+      0x93, /* AE  -> setae */
+      0x96, /* BE  -> setbe */
+      0x97, /* A   -> seta  */
   };
   static const unsigned char float_tab[] = {
       0x94, /* EQ  -> sete  (ZF=1)         */
@@ -573,10 +578,14 @@ static unsigned char mach_cond_setcc(mach_cond_t cond, bool is_float) {
       0x96, /* LE  -> setbe (CF=1 or ZF=1) */
       0x97, /* GT  -> seta  (CF=0, ZF=0)   */
       0x93, /* GE  -> setae (CF=0)         */
+      0x92, /* B   -> setb  */
+      0x93, /* AE  -> setae */
+      0x96, /* BE  -> setbe */
+      0x97, /* A   -> seta  */
   };
   const unsigned char *tab = is_float ? float_tab : int_tab;
   unsigned idx = (unsigned)cond - (unsigned)MACH_COND_EQ;
-  if (idx >= 6)
+  if (idx >= 10)
     return 0;
   return tab[idx];
 }
@@ -594,6 +603,10 @@ static unsigned char mach_cond_jcc(mach_cond_t cond, bool is_float) {
       0x8E, /* LE  -> jle */
       0x8F, /* GT  -> jg  */
       0x8D, /* GE  -> jge */
+      0x82, /* B   -> jb  */
+      0x83, /* AE  -> jae */
+      0x86, /* BE  -> jbe */
+      0x87, /* A   -> ja  */
   };
   static const unsigned char float_tab[] = {
       0x84, /* EQ  -> je  */
@@ -602,10 +615,14 @@ static unsigned char mach_cond_jcc(mach_cond_t cond, bool is_float) {
       0x86, /* LE  -> jbe */
       0x87, /* GT  -> ja  */
       0x83, /* GE  -> jae */
+      0x82, /* B   -> jb  */
+      0x83, /* AE  -> jae */
+      0x86, /* BE  -> jbe */
+      0x87, /* A   -> ja  */
   };
   const unsigned char *tab = is_float ? float_tab : int_tab;
   unsigned idx = (unsigned)cond - (unsigned)MACH_COND_EQ;
-  if (idx >= 6)
+  if (idx >= 10)
     return 0;
   return tab[idx];
 }
@@ -3206,12 +3223,12 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
     const mach_inst_t *in = &mach->insts[i];
     if (in->opcode == MACH_CALL &&
         in->src0.kind == MACH_OPERAND_SYMBOL && in->src0.as.symbol &&
-        (strcmp(in->src0.as.symbol, "rt_list_new") == 0 ||
-         strcmp(in->src0.as.symbol, "rt_list_new_sized") == 0 ||
-         strcmp(in->src0.as.symbol, "rt_malloc") == 0 ||
-         strcmp(in->src0.as.symbol, "rt_malloc_i64") == 0 ||
-         strcmp(in->src0.as.symbol, "rt_zalloc_raw") == 0 ||
-         strcmp(in->src0.as.symbol, "rt_tbuf_new_raw") == 0)) {
+        (monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_LIST_NEW) ||
+         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_LIST_NEW_SIZED) ||
+         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_MALLOC) ||
+         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_MALLOC_I64) ||
+         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_ZALLOC_RAW) ||
+         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_TBUF_NEW_RAW))) {
       has_pointer_constructor_call = true;
     }
   }
@@ -3284,7 +3301,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   }
 
   /*
-   * One-time constant map: NYIR CONST_I64 lowers to COPY vreg <- IMM. COPY
+   * One-time constant map: IR CONST_I64 lowers to COPY vreg <- IMM. COPY
    * chains preserve that value identity across block layout and compaction, so
    * integer consumers can fold the final vreg without reading its home.
    */
@@ -3390,14 +3407,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   if (base_name && strcmp(base_name, "main") == 0 &&
       e->target && e->target->abi == NATIVE_ABI_SYSV) {
     char set_args[256];
-    snprintf(set_args, sizeof(set_args), "%s_ny_aot_set_args",
-             symbol_prefix);
+    snprintf(set_args, sizeof(set_args), "%s%s%s", symbol_prefix,
+             MONAD_RUNTIME_SYMBOL_PREFIX, "aot_set_args");
     if (!mach_u8(e, 0xe8) ||
         !mach_add_reloc(e, set_args, OBJ_RELOC_PLT32) ||
         !mach_i32(e, 0))
       return false;
   }
-  if (base_name && strcmp(base_name, "rt_main") != 0 &&
+  if (base_name && strcmp(base_name, MONAD_RUNTIME_ENTRY_SYMBOL) != 0 &&
       strcmp(base_name, "main") != 0 && !mach_spill_params(e))
     return false;
 
@@ -4643,7 +4660,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         /*
          * Signed 64-bit remainder by 2^31-1 using the exact reciprocal
          * sequence selected by GCC. `imul` produces the high half needed for
-         * the quotient; do not replace this with NYIR's low-half MUL.
+         * the quotient; do not replace this with IR's low-half MUL.
          */
         int64_t divisor_imm = 0;
         bool mersenne31 =
@@ -4710,7 +4727,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          * Signed division/modulo by a non-power-of-2 compile-time constant
          * uses the Granlund-Montgomery magic-reciprocal sequence (the shape
          * GCC emits).  `imulq %r8` yields the high half of x*M, so this must
-         * not be replaced by NYIR's low-half MUL.  Negative divisors divide
+         * not be replaced by IR's low-half MUL.  Negative divisors divide
          * by |d| and negate the quotient; remainders use |d| directly because
          * x % d == x % |d|.
          */
@@ -5185,7 +5202,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             e->target && e->target->symbol_prefix ? e->target->symbol_prefix
                                                   : "";
         if (in->call_is_extern ||
-            native_sym_has_prefix(raw, NATIVE_SYM_RT_PREFIX) ||
+            native_sym_has_prefix(raw, MONAD_RUNTIME_SYMBOL_PREFIX) ||
             native_sym_has_prefix(raw, NATIVE_SYM_FN_PREFIX))
           snprintf(call_sym, sizeof(call_sym), "%s%s", pref, raw);
         else
@@ -5376,7 +5393,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         break;
       }
       default:
-        return mach_err(e, "x64 machine form encode: unsupported opcode (NYIR fallback)");
+        return mach_err(e, "x64 machine form encode: unsupported opcode (IR fallback)");
       }
       if (in->dst.kind == MACH_OPERAND_VREG && e->color_seeded &&
           in->dst.as.reg < e->colors_len &&
@@ -5471,7 +5488,16 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
     uint32_t blk = e->patch_block[i];
     if (blk >= mach->block_len)
       return mach_err(e, "x64 machine form encode: bad branch target");
-    int32_t rel = (int32_t)((int64_t)e->block_off[blk] - (int64_t)(at + 4));
+    /* Branch displacement is relative to the end of its four-byte field.
+     * The truncating cast previously turned oversized branches into jumps
+     * to unrelated code. Reject both malformed patch offsets and overflow. */
+    if (at > e->code.len || e->code.len - at < 4 ||
+        e->block_off[blk] > e->code.len || e->code.len > INT64_MAX)
+      return mach_err(e, "x64 machine form encode: invalid branch patch");
+    int64_t distance = (int64_t)e->block_off[blk] - (int64_t)(at + 4);
+    if (distance < INT32_MIN || distance > INT32_MAX)
+      return mach_err(e, "x64 machine form encode: branch rel32 overflow");
+    uint32_t rel = (uint32_t)(int32_t)distance;
     e->code.data[at] = (unsigned char)(rel & 0xff);
     e->code.data[at + 1] = (unsigned char)((rel >> 8) & 0xff);
     e->code.data[at + 2] = (unsigned char)((rel >> 16) & 0xff);
@@ -5510,7 +5536,25 @@ bool x64_mach_append_function_debug(
     return false;
   }
   mach_func_t mach_mut = *mach;
-  (void)isle_apply_mach(&mach_mut);
+  /* ISLE rewrites instructions in place. A shallow function copy would still
+   * rewrite the caller's instruction buffer, making a const encode operation
+   * destructive (and invalidating any already-built allocation views). */
+  mach_inst_t *selected_insts = NULL;
+  if (mach->inst_len) {
+    selected_insts = native_malloc_array(mach->inst_len, sizeof(*selected_insts));
+    if (!selected_insts) {
+      native_set_err(err, err_len, "x86-64 machine form append: selection OOM");
+      return false;
+    }
+    memcpy(selected_insts, mach->insts,
+           mach->inst_len * sizeof(*selected_insts));
+    mach_mut.insts = selected_insts;
+  }
+  if (!isle_apply_mach(&mach_mut)) {
+    free(selected_insts);
+    native_set_err(err, err_len, "x86-64 machine form append: selection failed");
+    return false;
+  }
   x64_mach_enc_t enc = {0};
   enc.mach = &mach_mut;
   enc.target = target;
@@ -5523,6 +5567,22 @@ bool x64_mach_append_function_debug(
     free(enc.block_off);
     free(enc.patch_at);
     free(enc.patch_block);
+    free(selected_insts);
+    return false;
+  }
+  /* Reject overflow before publishing any bytes or symbol definitions. */
+  if (*reloc_count > X64_OBJ_MAX_RELOCS ||
+      enc.reloc_count > X64_OBJ_MAX_RELOCS - *reloc_count ||
+      *def_count >= NATIVE_MAX_DEFS) {
+    native_set_err(err, err_len,
+                   "x86-64 machine form append: definition/relocation limit");
+    mach_free_remat_maps(&enc);
+    free(enc.code.data);
+    free(enc.relocs);
+    free(enc.block_off);
+    free(enc.patch_at);
+    free(enc.patch_block);
+    free(selected_insts);
     return false;
   }
   size_t start = code->len;
@@ -5546,6 +5606,7 @@ bool x64_mach_append_function_debug(
           free(enc.block_off);
           free(enc.patch_at);
           free(enc.patch_block);
+          free(selected_insts);
           return false;
         }
         *debug_lines = grown;
@@ -5566,6 +5627,7 @@ bool x64_mach_append_function_debug(
     free(enc.block_off);
     free(enc.patch_at);
     free(enc.patch_block);
+    free(selected_insts);
     return false;
   }
   start = code->len - enc.code.len;
@@ -5582,6 +5644,7 @@ bool x64_mach_append_function_debug(
       free(enc.block_off);
       free(enc.patch_at);
       free(enc.patch_block);
+      free(selected_insts);
       return false;
     }
     relocs[*reloc_count] = enc.relocs[i];
@@ -5593,6 +5656,7 @@ bool x64_mach_append_function_debug(
   free(enc.block_off);
   free(enc.patch_at);
   free(enc.patch_block);
+  free(selected_insts);
   return true;
 }
 
@@ -5606,6 +5670,7 @@ bool x64_mach_append_function(
       tag_return, NULL, NULL, NULL, NULL, err, err_len);
 }
 
+//// Function bundles and relocation assembly
 bool x64_mach_build_bundle(
     const mach_func_t *rt_main_mir, const mach_func_t *func_mirs,
     const char *const *func_names, size_t func_count,
@@ -5613,7 +5678,7 @@ bool x64_mach_build_bundle(
     bool tag_return, obj_buf_t *code, x64_obj_symbol_def_t *defs,
     size_t *def_count, x64_obj_reloc_t *relocs, size_t *reloc_count,
     char *err, size_t err_len) {
-  /* Sequential deviation from upstream: Nytrix reorders functions by
+  /* Sequential emission is intentional: reordering functions by
    * instruction count and encodes them on a parallel pool, then splices the
    * results in original order. The per-function byte encoder is identical;
    * here it simply runs in original order on the calling thread. */
@@ -5757,7 +5822,7 @@ static bool x64_stencil_fold_helper(const ir_func_t *fn, const int64_t *args,
   }
   /*
    * Params: first argc LOAD_LOCAL of local#0.. or param convention as first
-   * values — NYIR uses load.local for params after store at entry. Scan for
+   * values — IR uses load.local for params after store at entry. Scan for
    * store.local of const/args pattern; simpler: seed locals[0..argc) = args.
    */
   for (int i = 0; i < argc && i < 64; ++i) {

@@ -1632,10 +1632,12 @@ void ffi_inject_into_env(FFIContext *ffi, CodegenContext *cg) {
                         f->return_type ? type_clone(f->return_type) : NULL,
                         fn_ref, f->doc ? f->doc : NULL, NULL);
         const char *f_short = strip_prefix(ffi, f->name);
-        if (f_short && !env_lookup(cg->env, f_short))
-            env_insert_func(cg->env, f_short, ep, f->param_count,
+        if (f_short && !env_lookup(cg->env, f_short)) {
+            EnvParam *short_params = clone_params(ep, f->param_count);
+            env_insert_func(cg->env, f_short, short_params, f->param_count,
                             f->return_type ? type_clone(f->return_type) : NULL,
                             fn_ref, f->doc ? f->doc : NULL, NULL);
+        }
 
         EnvEntry *e = env_lookup(cg->env, f->name);
         if (e) {
@@ -1644,6 +1646,18 @@ void ffi_inject_into_env(FFIContext *ffi, CodegenContext *cg) {
             /* Store the header path so the REPL can jump to it */
             if (ffi->included_count > 0 && !e->header_path)
                 e->header_path = strdup(ffi->included[0]);
+        }
+        if (f_short) {
+            EnvEntry *short_entry = env_lookup(cg->env, f_short);
+            if (short_entry && short_entry->func_ref == fn_ref) {
+                short_entry->is_closure_abi = false;
+                short_entry->lifted_count = 0;
+                short_entry->is_ffi = true;
+                if (!short_entry->llvm_name)
+                    short_entry->llvm_name = strdup(f->name);
+                if (ffi->included_count > 0 && !short_entry->header_path)
+                    short_entry->header_path = strdup(ffi->included[0]);
+            }
         }
         if (pt) free(pt);
     }

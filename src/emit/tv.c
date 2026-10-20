@@ -1,8 +1,9 @@
+/// tv.c — translation validation
+//// Implementation
 /*
  * Translation validation: after each IR pass, re-runs a bounded
  * set of deterministic pure-i64 programs to catch optimizer regressions.
  *
- * Ported from Nytrix ir/tv.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "ir_internal.h"
 #include "emit_compat.h"

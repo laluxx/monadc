@@ -1,0 +1,30 @@
+:TEST-ID tests.codegen.type.hm.collections.shape.type.sugar.000
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY types
+:TEST-SUBSET hm/collections/shape-type-sugar
+:TEST-QUALITY type-system-positive-regression
+:TEST-CODEGEN-ATOM atom.type.hm.collections.shape-type-sugar.000
+:TEST-TYPE-ATOM atom.type.hm.collections.shape-type-sugar.000
+:TEST-CONTEXT monadc.context.language.codegen-type-system-corpus
+:TEST-PURPOSE Fixed dimensions and upper/lower length bounds parse into fixed or runtime-sized array types.
+:TEST-ATOM Array annotations preserve fixed sizes, ranges, and nested shape structure.
+:TEST-EXPECT compile, run
+:TEST-MENU types/hm/collections/shape-type-sugar/atom.type.hm.collections.shape-type-sugar.000
+:TEST-MENU-PATH codegen/types/hm/collections/shape-type-sugar/atom.type.hm.collections.shape-type-sugar.000
+:TEST-CLI-TARGET codegen types hm collections shape-type-sugar
+:TEST-EXPECT-STDOUT-B64 Mgo2CjEyCjIKMwo0Cg==
+
+(module Main)
+(define [flat :: 4[Int]] [1 2 3 4])
+(define [square :: 2x2[Int]] [[5 6] [7 8]])
+(define [legacy :: [4 Int]] [9 10 11 12])
+(define [at-most-three :: ..3[Int]] [20 21])
+(define [one-to-three :: 1..3 [Int]] [30 31 32])
+(define [dynamic :: ? [Int]] [40 41 42 43])
+(show (nth flat 1))
+(show (nth (nth square 0) 1))
+(show (nth legacy 3))
+(show (count at-most-three))
+(show (count one-to-three))
+(show (count dynamic))

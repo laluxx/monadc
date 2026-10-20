@@ -1,0 +1,20 @@
+:TEST-ID tests.codegen.arity-name-aliases.001
+:TEST-TIER regression
+:TEST-STATUS core-regression
+:TEST-CODEGEN-ATOM atom.codegen.functions.arity-name-aliases
+:TEST-QUALITY core-regression
+:TEST-SUBSET arity-name-aliases
+:TEST-CATEGORY functions
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A numeric function suffix that disagrees with declared parameter count warns and does not register the base alias.
+:TEST-ATOM A function named zip3 with two parameters warns that its encoded arity is wrong.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC encodes arity 3 but declares 2 parameters
+:TEST-MENU branches/functions/arity-name-aliases/atom.codegen.functions.arity.name.aliases.001
+:TEST-MENU-PATH codegen/branches/functions/arity-name-aliases/atom.codegen.functions.arity.name.aliases.001
+:TEST-CLI-TARGET codegen branches functions arity-name-aliases
+
+(module Main)
+(define (zip3 a b) (+ a b))
+(show (zip 1 2))

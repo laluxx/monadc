@@ -1,0 +1,309 @@
+;;; Quantities.mon --- A tiny quantitative type checker written in Monad
+
+:author   OpenAI
+:version  0.1.0
+:keywords qtt quantities linear affine unrestricted typechecker metacircular
+
+;;; Commentary:
+
+ Monad's own type system reasons about how values are used.  This module turns
+ that philosophy back onto itself: it implements a miniature quantitative type
+ checker as an ordinary Monad program.
+
+ The quantity semiring is intentionally tiny:
+
+      0   erased / unavailable
+      1   exactly once
+      w   unrestricted (zero, one, or many uses)
+
+ Sequential composition adds usage.  Applying a function scales the resources
+ used by its argument by the quantity on the arrow.  Branches are different:
+ only one branch executes, so their usage vectors are joined rather than added.
+ That one distinction is enough to make this example pleasantly nontrivial:
+
+      \x -> if flag then x else x
+
+ uses x once, not twice, while
+
+      \x -> x + x
+
+ really does duplicate x.
+
+ This is not Monad's implementation of QTT and it does not pretend to capture
+ the full language theory.  It is a small executable model of the algebra that
+ makes quantitative typing useful.  The fun part is that Monad is expressive
+ enough to host the model of one of its own central ideas in a few hundred
+ lines of ordinary source.
+
+;;; Code:
+
+import Data.Bool
+
+module OpenAI.Quantities
+  [Quantity Q0 Q1 QW qadd qscale qjoin quantity-allows?
+   QType QInt QBool QArrow type-eq?
+   QTerm QIntLit QBoolLit QVar QAdd QIf QLam QApp
+   Typing TypeError Typed typing-ok? typing-type-or typing-usage-or
+   infer]
+
+
+;;; The usage algebra
+
+data Quantity
+  = Q0
+  | Q1
+  | QW
+
+
+define quantity-eq? :: Quantity -> Quantity -> Bool
+  Q0 Q0 -> True
+  Q1 Q1 -> True
+  QW QW -> True
+  _ _ -> False
+
+
+| Sequential use.  Two linear uses become unrestricted/many.
+define qadd :: Quantity -> Quantity -> Quantity
+  Q0 q -> q
+  q Q0 -> q
+  Q1 Q1 -> QW
+  _ _ -> QW
+
+
+| Scalar multiplication.  An erased argument erases every resource needed to
+| produce it; an unrestricted argument promotes every actual use to QW.
+define qscale :: Quantity -> Quantity -> Quantity
+  Q0 _ -> Q0
+  Q1 q -> q
+  QW Q0 -> Q0
+  QW _ -> QW
+
+
+| Branch join.  At run time only one arm happens, so Q1 joined with Q1 is Q1.
+define qjoin :: Quantity -> Quantity -> Quantity
+  QW _ -> QW
+  _ QW -> QW
+  Q1 _ -> Q1
+  _ Q1 -> Q1
+  _ _ -> Q0
+
+
+| Q0 and Q1 are exact in this tiny calculus.  QW is an upper world where the
+| binder may be discarded, used once, or duplicated.
+define quantity-allows? :: Quantity -> Quantity -> Bool
+  Q0 Q0 -> True
+  Q1 Q1 -> True
+  QW _ -> True
+  _ _ -> False
+
+
+;;; Types and terms
+
+data QType
+  = QInt
+  | QBool
+  | QArrow Quantity QType QType
+
+
+define type-eq? :: QType -> QType -> Bool
+  QInt QInt -> True
+  QBool QBool -> True
+  [QArrow q1 a1 b1] [QArrow q2 a2 b2] ->
+    and? (quantity-eq? q1 q2)
+      (and? (type-eq? a1 a2) (type-eq? b1 b2))
+  _ _ -> False
+
+
+data QTerm
+  = QIntLit Int
+  | QBoolLit Bool
+  | QVar Int
+  | QAdd QTerm QTerm
+  | QIf QTerm QTerm QTerm
+  | QLam Quantity QType QTerm
+  | QApp QTerm QTerm
+
+
+;;; Environments and usage vectors
+
+data Lookup
+  = Missing
+  | Found QType
+
+
+define lookup-type :: [QType] -> Int -> Lookup
+  [] _ -> Missing
+  [ty|_] 0 -> Found ty
+  [_|rest] index -> lookup-type rest (index - 1)
+
+
+define zeros :: [QType] -> [Quantity]
+  [] -> []
+  [_|rest] -> prepend Q0 (zeros rest)
+
+
+define one-hot :: [QType] -> Int -> [Quantity]
+  [] _ -> []
+  [_|rest] 0 -> prepend Q1 (zeros rest)
+  [_|rest] index -> prepend Q0 (one-hot rest (index - 1))
+
+
+define usage-add :: [Quantity] -> [Quantity] -> [Quantity]
+  [] [] -> []
+  [a|as] [b|bs] -> prepend (qadd a b) (usage-add as bs)
+  _ _ -> []
+
+
+define usage-scale :: Quantity -> [Quantity] -> [Quantity]
+  _ [] -> []
+  q [u|rest] -> prepend (qscale q u) (usage-scale q rest)
+
+
+define usage-join :: [Quantity] -> [Quantity] -> [Quantity]
+  [] [] -> []
+  [a|as] [b|bs] -> prepend (qjoin a b) (usage-join as bs)
+  _ _ -> []
+
+
+define usage-head :: [Quantity] -> Quantity
+  [q|_] -> q
+  [] -> Q0
+
+
+define usage-tail :: [Quantity] -> [Quantity]
+  [_|rest] -> rest
+  [] -> []
+
+
+;;; Typing result
+
+data Typing
+  = TypeError
+  | Typed QType [Quantity]
+
+
+define typing-ok? :: Typing -> Bool
+  [Typed _ _] -> True
+  _ -> False
+
+
+define typing-type-or :: QType -> Typing -> QType
+  _ [Typed ty _] -> ty
+  fallback _ -> fallback
+
+
+define typing-usage-or :: [Quantity] -> Typing -> [Quantity]
+  _ [Typed _ usage] -> usage
+  fallback _ -> fallback
+
+
+;;; The checker
+
+define infer-add :: Typing -> Typing -> Typing
+  [Typed QInt left-use] [Typed QInt right-use] ->
+    Typed QInt (usage-add left-use right-use)
+  _ _ -> TypeError
+
+
+define infer-if :: Typing -> Typing -> Typing -> Typing
+  [Typed QBool condition-use] [Typed yes-type yes-use] [Typed no-type no-use]
+    | type-eq? yes-type no-type ->
+      Typed yes-type (usage-add condition-use (usage-join yes-use no-use))
+  _ _ _ -> TypeError
+
+
+define infer-lambda :: Quantity -> QType -> Typing -> Typing
+  quantity argument-type [Typed result-type usage]
+    | quantity-allows? quantity (usage-head usage) ->
+      Typed (QArrow quantity argument-type result-type) (usage-tail usage)
+  _ _ _ -> TypeError
+
+
+define infer-application :: Typing -> Typing -> Typing
+  [Typed [QArrow quantity domain codomain] function-use]
+  [Typed argument-type argument-use]
+    | type-eq? domain argument-type ->
+      Typed codomain
+        (usage-add function-use (usage-scale quantity argument-use))
+  _ _ -> TypeError
+
+
+define infer-variable :: [QType] -> Int -> Typing
+  env index -> infer-variable-found env index (lookup-type env index)
+
+
+define infer-variable-found :: [QType] -> Int -> Lookup -> Typing
+  env index [Found ty] -> Typed ty (one-hot env index)
+  _ _ Missing -> TypeError
+
+
+define infer :: [QType] -> QTerm -> Typing
+  env [QIntLit _]  -> Typed QInt  (zeros env)
+  env [QBoolLit _] -> Typed QBool (zeros env)
+  env [QVar index] -> infer-variable env index
+  env [QAdd left right] -> infer-add (infer env left) (infer env right)
+  env [QIf condition yes no] ->
+    infer-if (infer env condition) (infer env yes) (infer env no)
+  env [QLam quantity argument-type body] ->
+    infer-lambda quantity argument-type (infer (prepend argument-type env) body)
+  env [QApp function argument] ->
+    infer-application (infer env function) (infer env argument)
+
+
+;;; Small terms that expose the algebra
+
+define linear-id :: QTerm
+  QLam Q1 QInt (QVar 0)
+
+
+define erased-constant :: QTerm
+  QLam Q0 QInt (QIntLit 7)
+
+
+define illegal-duplication :: QTerm
+  QLam Q1 QInt (QAdd (QVar 0) (QVar 0))
+
+
+define unrestricted-duplication :: QTerm
+  QLam QW QInt (QAdd (QVar 0) (QVar 0))
+
+
+define branch-linear :: QTerm
+  QLam Q1 QInt (QIf (QBoolLit True) (QVar 0) (QVar 0))
+
+
+define consume-linear :: QTerm
+  QApp linear-id (QIntLit 42)
+
+
+tests
+  :algebra:
+  assert-eq (quantity-eq? (qadd Q1 Q1) QW)   True "two sequential linear uses become many"
+  assert-eq (quantity-eq? (qjoin Q1 Q1) Q1)  True "two alternative linear uses are still one use"
+  assert-eq (quantity-eq? (qscale Q0 QW) Q0) True "erased arguments erase the resources needed to produce them"
+  assert-eq (quantity-eq? (qscale QW Q1) QW) True "unrestricted use promotes a captured linear dependency"
+  :algebra:
+
+  :binders:
+  assert-eq (typing-ok? (infer [] linear-id)) True "linear identity consumes its binder exactly once"
+  assert-eq (typing-ok? (infer [] erased-constant)) True "zero-quantity binder may be erased"
+  assert-eq (typing-ok? (infer [] illegal-duplication)) False "a Q1 binder cannot be duplicated"
+  assert-eq (typing-ok? (infer [] unrestricted-duplication)) True "a QW binder may be duplicated"
+  :binders:
+
+  :control-flow:
+  assert-eq (typing-ok? (infer [] branch-linear)) True "branch join does not count mutually exclusive uses twice"
+  assert-eq
+    (quantity-eq?
+      (usage-head
+        (typing-usage-or []
+          (infer (list QInt) (QIf (QBoolLit True) (QVar 0) (QVar 0)))))
+      Q1)
+    True
+    "the free variable is quantitatively linear across the conditional"
+  :control-flow:
+
+  :application:
+  assert-eq (typing-ok? (infer [] consume-linear)) True "application checks domain equality and scales argument usage"
+  assert-eq (type-eq? (typing-type-or QBool (infer [] consume-linear)) QInt) True "the application result is Int"
+  :application:

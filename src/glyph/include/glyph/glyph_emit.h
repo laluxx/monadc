@@ -37,7 +37,8 @@ typedef enum GlyphEmitCode {
     GLYPH_EMIT_UNSUPPORTED_CORE,
     GLYPH_EMIT_MISSING_OPERAND,
     GLYPH_EMIT_IR_ERROR,
-    GLYPH_EMIT_ALLOCATION_FAILURE
+    GLYPH_EMIT_ALLOCATION_FAILURE,
+    GLYPH_EMIT_VERIFICATION_FAILED
 } GlyphEmitCode;
 
 typedef struct GlyphEmitError {
@@ -50,8 +51,9 @@ typedef struct GlyphEmitError {
 /*
  * The sealed graph carries no literal payloads or global names; those live in
  * QTT/AST compiler-side state. These resolvers let the compiler recover them.
- * Either may be NULL, in which case the bridge falls back to the recording
- * type payload / a deterministic handle-derived symbol name.
+ * A constant resolver is REQUIRED when a lowered value depends on qtt.literal:
+ * type identity is not constant data. The symbol resolver may be NULL; direct
+ * globals then use the stable module/binder-derived symbol convention.
  */
 typedef bool (*GlyphEmitConstantResolver)(void *ctx, GlyphNodeId node,
                                           uint32_t port,
@@ -68,8 +70,9 @@ size_t glyph_format_emit_error(const GlyphEmitError *error, char *buffer,
 /*
  * Lower `function_node` (a qtt.function in the graph root region) to emitter
  * IR.  On success *out_function is owned by the caller and released with
- * ir_func_free.  On failure *out_function is unchanged (NULL) and `error` is
- * populated when non-NULL.
+ * ir_func_free. Generic Glyph verification and output IR verification are
+ * mandatory inside the call. On failure *out_function is set to NULL and
+ * `error` is populated when non-NULL.
  */
 bool glyph_emit_lower(const GlyphGraph *graph,
                       const GlyphSchemaRegistry *registry,
@@ -83,6 +86,9 @@ bool glyph_emit_lower(const GlyphGraph *graph,
 
 /* Convenience entry over a sealed QttNativeArtifact produced by the native
  * bridge (uses artifact->graph / registry / function_node). */
+/* The artifact overload additionally replays the sealed QTT dialect verifier
+ * before runtime erasure. Link integration/glyph_emit_artifact.c and the QTT
+ * native adapter when using this entry point. */
 bool glyph_emit_lower_artifact(const GlyphQttNativeArtifact *artifact,
                                GlyphEmitConstantResolver resolve_constant,
                                void *constant_ctx,

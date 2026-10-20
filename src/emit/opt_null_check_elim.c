@@ -1,3 +1,5 @@
+/// opt_null_check_elim.c — IR optimization pass: null check elim
+//// Implementation
 /*
  * Null Check Elimination: removes redundant null pointer checks when the
  * pointer is proven non-null by range facts, dominating checks, or
@@ -12,7 +14,6 @@
  *  Muchnick — Advanced Compiler Design and Implementation, Ch.14 §14.3:
  *   redundancy elimination for null checks.
  *
- * Ported from Nytrix ir/opt/null_check_elim.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -82,7 +83,7 @@ static bool value_nonnull_at(const ir_func_t *f, const int *defs,
   /*
    * A counted IV with a strictly positive constant start and positive step
    * never takes the value 0 -- but ONLY once wraparound is excluded:
-   * NyIR i64 induction updates wrap, so e.g. init = 2^62 with step = 2^62
+   * IR i64 induction updates wrap, so e.g. init = 2^62 with step = 2^62
    * passes through 0. Require a known positive trip count whose final
    * value still fits int64; then the sequence is strictly increasing
    * from init > 0 and can never reach zero.

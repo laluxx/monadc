@@ -10,7 +10,6 @@
 :TEST-PURPOSE Writing eax in asm zero-extends to the Int return register.
 :TEST-ATOM mov immediate %eax ret exposes x86-64 zero-extension behavior for 32-bit writes.
 :TEST-EXPECT compile, run
-:TEST-EXPECT-STDOUT-B64 NDI5NDk2NzI5NQo=
 
 :TEST-COVERAGE codegen.c:70-ffi-asm/inline-asm branch family
 :TEST-USES-ATOM atom.codegen.category.70.ffi.asm
@@ -23,4 +22,6 @@ module AsmTest
 define asm-eax-zero-extend :: Int -> Int
   x -> (asm mov 4294967295 %eax ret)
 
-show (asm-eax-zero-extend 0)
+tests
+  assert-eq (asm-eax-zero-extend 0) 4294967295
+    "Writing eax zero-extends to the Int return register"

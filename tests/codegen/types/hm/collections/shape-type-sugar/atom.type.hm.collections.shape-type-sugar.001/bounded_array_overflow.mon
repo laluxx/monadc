@@ -1,0 +1,19 @@
+:TEST-ID tests.codegen.type.hm.collections.shape.type.sugar.001
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY types
+:TEST-SUBSET hm/collections/shape-type-sugar
+:TEST-QUALITY type-system-negative-regression
+:TEST-CODEGEN-ATOM atom.type.hm.collections.shape-type-sugar.001
+:TEST-TYPE-ATOM atom.type.hm.collections.shape-type-sugar.001
+:TEST-CONTEXT monadc.context.language.codegen-type-system-corpus
+:TEST-PURPOSE A statically known array literal longer than its declared maximum is rejected.
+:TEST-ATOM Bounded arrays enforce their inclusive upper length bound.
+:TEST-EXPECT fail:compile
+:TEST-READER-ERROR array length 3 exceeds the declared maximum 2
+:TEST-MENU types/hm/collections/shape-type-sugar/atom.type.hm.collections.shape-type-sugar.001
+:TEST-MENU-PATH codegen/types/hm/collections/shape-type-sugar/atom.type.hm.collections.shape-type-sugar.001
+:TEST-CLI-TARGET codegen types hm collections shape-type-sugar
+
+(module Main)
+(define [too-long :: ..2[Int]] [1 2 3])

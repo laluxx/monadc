@@ -1,0 +1,281 @@
+#+TITLE: Monad Emit — Native Correctness Cycle 2
+#+SUBTITLE: Verified MIR selection boundary, CFG/PHI execution, division traps and SysV entry ABI
+#+DATE: 2026-10-08
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:emit:compiler:ir:machine-ir:legalization:x86_64:differential:
+
+* Release authority and scope
+
+This is an *incremental* development cycle over the verified top-level
+=emit/= tree distributed by =emit-cycle1.tar.gz=.  No files from QTT, Glyph,
+other compiler subtrees, or generated build products are distributed here.
+The patch has one top-level prefix: =emit/=.  The cycle modifies the public
+machine encoder trust boundary and instruction selection, adds native tests,
+and adds a corresponding verifier rule for immediate-count machine shifts.
+
+The claim boundary is deliberately narrow: the fixtures in this release
+independently pass Emit's semantic IR verifier, machine lowerer/verifier,
+ISLE selection, x86-64 machine encoder, W^X publication and execution on
+Linux x86-64 System V. The old evaluator supplies reference values or
+expected division faults. This is *evidence*, not proof for all accepted IR.
+
+#+begin_example
+                         ┌───────────┐
+ verified IR ────────────>│ mach_lower│─────> verified MIR
+       │                 └───────────┘           │
+       │                                         ▼
+       │                              input MIR verifier
+       │                                         │
+       ▼                                         ▼
+  IR evaluator                         ISLE(private copy)
+       │                                         │
+       │                                         ▼
+       │                             post-selection verifier
+       │                                         │
+       │                                         ▼
+       │                              x86-64 machine encoder
+       │                                         │
+       │                                         ▼
+       └────── independent comparison <── W^X isolated execution
+#+end_example
+
+* Invariants
+
+** I1 — the public machine encoder accepts no malformed machine IR
+
+The x86-64 function appender verifies caller MIR before selection.  A
+malformed operand register index must fail with no bytes, symbols or
+relocations added to the destination.  Calling this API must not require
+the caller to have run =mach_verify= separately.
+
+** I2 — instruction selection is a typed MIR-to-MIR transformation
+
+After ISLE, output MIR must still pass =mach_verify=. Rewriting an operand
+changes its entire identity: kind, register class, relocation, addend and
+payload are a single value. Changing =kind= alone leaves stale machine
+metadata and violates verifier invariants.
+
+** I3 — verified immediates have explicit legal shapes
+
+Integer shifts (including the 32-bit rotate variant) can use a literal
+count. Other operations are not globally permitted arbitrary immediates
+merely because the x86-64 encoder has some accumulator-immediate paths.
+The verifier matches the shapes actually produced by selection.
+
+** I4 — dynamic arithmetic faults remain observable
+
+IR i64 signed divide/modulo semantics are truncation toward zero for
+defined operands.  Zero divisor and =INT64_MIN / -1= are rejected by the
+IR evaluator; native variable division must raise =SIGFPE= on the Linux
+host used in these tests.  A constant zero divisor is rejected by IR
+verification *before* machine code generation.
+
+** I5 — CFG SSA edge identity is observable
+
+Every PHI receives the definition associated with the predecessor edge,
+including conditional taken/not-taken diamond paths and the induction
+backedge.  Integer values are compared at full 64-bit width, including
+wraparound-adjacent inputs.
+
+** I6 — memory effects must survive lowering
+
+For pointer loads, additions, and stores, native return values and the
+resulting pointed-to memory must agree with the separately executed IR
+interpreter. Byte stores truncate the stored value to eight bits; the
+register result remains i64.
+
+** I7 — host ABI entry is an independent oracle
+
+An ordinary C compiler calls emitted SysV functions with eight i64
+arguments. The generated callee must load six GP-register and two
+stack-passed arguments correctly, and preserve the returned 64-bit result.
+This does not demonstrate aggregate, FP, variadic or outgoing call ABI.
+
+* Engineering changes
+
+** [FIX] Validate the public encoder input and selected IR
+
+[FIX id:fix.emit.cycle2.x64-boundary-verify-2026-10-08 date:2026-10-08 src:emit/x64_encode.c conf:high]
+
+=x64_mach_append_function_debug= now runs =mach_verify= against the input
+function, then validates its privately selected MIR. Invalid source MIR
+cannot advance into ISLE or the encoder. A failed verification occurs
+before appending bytes, symbol definitions, and relocations.
+
+[DEC id:dec.emit.cycle2.output-contract-2026-10-08 src:emit/x64_encode.c conf:high]
+
+A post-selection legality check is mandatory for machine code generation.
+This avoids treating the instruction selector as an unverified rewrite
+mechanism. Structural verification is necessary, not sufficient, for code
+semantics, register-bank legalization or target feature legality.
+
+** [FIX] Construct fresh immediate and empty operands in ISLE
+
+[FIX id:fix.emit.cycle2.isle-operand-normalization-2026-10-08 date:2026-10-08 src:emit/isle.c conf:high]
+
+The old machine rules changed operand =kind= in place when folding to
+immediates, clearing an operand or selecting a shift. This left a stale
+=reg_class= from the original VREG.  Pre-selection MIR was valid but
+post-selection MIR failed at its operand-shape check.
+
+The fixed path replaces the entire =mach_operand_t= with a canonical
+immediate or empty operand. Existing non-operand fields, destination SSA
+identity, and source ownership remain unchanged.
+
+** [FIX] Bring MIR shape verification into alignment with legal selection
+
+[FIX id:fix.emit.cycle2.verified-immediate-shifts-2026-10-08 date:2026-10-08 src:emit/machine.c conf:high]
+
+=MACH_SHL=, =MACH_SAR=, =MACH_ROR= and =MACH_ROR32= accept a legal
+immediate shift-count operand as well as the existing register variant.
+The immediate exception is local to these opcodes, not a blanket
+weakening of the machine verifier.
+
+** [TEST] Typed selection and rejected machine form
+
+[FIX id:fix.emit.cycle2.selection-regressions-2026-10-08 date:2026-10-08 src:emit/tests/test_emit_ownership.c conf:high]
+
+The existing =x+x= fixture applies ISLE to an independent copy and
+requires =mach_verify= after the rewrite. A second test supplies an
+out-of-range register index and requires the public encoder to reject it
+without publishing bytes, definitions or relocations. The previous
+immutability and byte-determinism checks are retained.
+
+** [TEST] Native semantic matrix
+
+[FIX id:fix.emit.cycle2.differential-cfg-div-memory-2026-10-08 date:2026-10-08 src:emit/tests/test_emit_native_semantics.c conf:high]
+
+The new test compiles, seals and executes native functions in isolated
+child processes, transporting exact 64-bit results and memory effects over
+a pipe. It exercises:
+
+| Fragment | Oracle | Distinguishing case |
+|----------+--------+---------------------|
+| Diamond CFG | evaluator vs native | both edges and high-bit differences |
+| Loop PHI | evaluator vs native | backedge value and exit condition |
+| Signed DIV | evaluator/fault vs native | constant/dynamic divisor, zero, MIN/-1 |
+| Signed MOD | evaluator/fault vs native | negative operands and large divisors |
+| Memory i64 | evaluator vs native | return and pointee after store |
+| Memory byte | evaluator vs native | truncated pointee, full-width SSA result |
+| SysV 8 i64 args | host C caller and evaluator | arguments 7/8 passed on stack |
+
+The deterministic corpus runs 1,396 checked executions on Linux x86-64,
+including expected hardware =SIGFPE= cases. No process-exit-code truncation
+is used as a value oracle. Counterexamples report exact inputs and outputs.
+
+[DEC id:dec.emit.cycle2.corpus-restrictions-2026-10-08 src:emit/tests/test_emit_native_semantics.c conf:high]
+
+The corpus is deliberately finite and deterministic. Memory fixtures use
+valid allocated addresses, and execution is Linux SysV x86-64 only.
+Signal expectations are not exported as portable cross-platform language
+semantics. The test is skipped on other host configurations.
+
+* Verification evidence and exact limitations
+
+| Gate | Result | Evidence and coverage |
+|------+--------+-----------------------|
+| GCC clean-semantics suite | PASS | =make check= with 8x8 optimizer budget, 10 test binaries |
+| Clang =-Wpedantic -Werror= suite | PASS | separate build directory, same reduced test budget |
+| New semantic differential | PASS | 1,396 native executions (both toolchains) |
+| Original scalar integer oracle | PASS | 256 native comparisons (both toolchains) |
+| Original 24-program VM/native oracle | PASS | GCC build, standalone =make oracle= |
+| O3 full optimizer corpus | PASS | GCC 64 programs x 24 inputs |
+| Post-ISLE MIR verifier | PASS | x+x immediate-count shift fixture |
+| Encoder malformed-input rollback | PASS | invalid VREG; no bytes/defs/relocs |
+| Static source audit | PASS | headers, newline, retired token checks |
+| ASan/UBSan build | INCOMPLETE | execution limit during compilation; no final binary/test run |
+
+These gates do not prove complete instruction legality, Win64 ABI,
+ELF/Mach-O/COFF linker parity, external symbol resolution, vector/FP
+NaN treatment, CFI/unwind metadata or native optimizer performance.
+Successful =mach_verify= validates structural MIR only; it cannot establish
+an instruction is encodable for every target CPU feature.
+
+* Patch authority and application
+
+The patch archive contains only changed and newly added =emit/= files:
+
+- =emit/isle.c=
+- =emit/machine.c=
+- =emit/x64_encode.c=
+- =emit/tests/test_emit_ownership.c=
+- =emit/tests/test_emit_native_semantics.c=
+- =emit/CYCLE2.org=
+- =emit/SHA256SUMS=
+
+It is intentionally *not* a complete standalone source archive. Apply
+it after extracting =emit-cycle1.tar.gz= in your compiler's =src/= tree.
+The checksum manifest is regenerated for the *whole* resulting Emit tree,
+not just the incremental files.
+
+#+begin_src sh
+cd ~/xos/projects/c/monadc/src
+# Ensure your existing Cycle 1 tree is unmodified before applying:
+(cd emit && sha256sum -c SHA256SUMS)
+# Archive is rooted at emit/; changed files overwrite only corresponding paths.
+tar -tzf emit-cycle2-incremental.tar.gz
+tar -xzvf emit-cycle2-incremental.tar.gz
+(cd emit && sha256sum -c SHA256SUMS && \
+  MONAD_EMIT_TEST_PROGRAMS=8 MONAD_EMIT_TEST_INPUTS=8 make -j8 check)
+#+end_src
+
+The precheck fails if Cycle 1 differs from its manifest; in that case
+reconcile local edits before overlaying. The patch is not a rebase engine
+and will not resolve divergent local changes.
+
+* Proof frontier and Cycle 3
+
+** [TODO] Native external-call ABI parity
+
+[TODO id:todo.emit.cycle3.sysv-calls-2026-10-08 src:emit/x64_encode.c conf:high]
+
+Test emitted caller -> independently compiled C callee (including >6 GP
+args, FP register assignments, stack alignment, callee-saved GPRs, long
+doubles if required by language ABI, and struct returns). Compare native
+object-linked and JIT behavior. Keep Win64 as an independent target gate.
+
+** [TODO] Executable opcode/type/feature legality table
+
+[TODO id:todo.emit.cycle3.target-legality-matrix-2026-10-08 src:emit/machine.c,emit/x64_encode.c conf:high]
+
+Replace implicit legal-by-opcode assumptions with an explicit legality
+result keyed by machine type, opcode, operand shape, target features and
+ABI. Distinguish legal, legal-after-expansion, and rejected forms. Both
+pre- and post-selection checks must be testable from a table-driven
+corpus, not just encoder switch coverage.
+
+** [TODO] Loop/PHI randomized CFG and memory aliasing
+
+[TODO id:todo.emit.cycle3.cfg-phi-alias-2026-10-08 src:emit/tests/test_emit_native_semantics.c conf:high]
+
+Generate verifier-valid reducible CFGs, multiple PHIs and critical edges,
+including overlapping memory regions and mixed byte/i64 accesses. Compare
+evaluator/native results and check for termination. Preserve minimized
+counterexample artifacts and seeds.
+
+** [TODO] Complete native exception / fault contract
+
+[TODO id:todo.emit.cycle3.faults-2026-10-08 src:emit/verify.c,emit/x64_encode.c conf:high]
+
+Specify traps for division by zero/overflow, bounds checks, memory
+faults, host FENV/rounding, and any language-defined exception object.
+Distinguish intentional hardware faults from source-language effects.
+
+** [TODO] Independent sanitizer and optimized release evidence
+
+[TODO id:todo.emit.cycle3.sanitizer-gate-2026-10-08 src:emit/Makefile conf:high]
+
+Run ASan/UBSan on a completed instrumented build, measure sanitizer
+compatibility with child-process native execution, and add independent
+Clang optimized O3 oracle runs without imposing wall-clock-specific claims.
+
+* Release decision
+
+[DEC id:dec.emit.cycle2.release-gate-2026-10-08 src:emit/CYCLE2.org conf:high]
+
+Release as an incremental patch, *not* as a complete replacement archive.
+Every changed file is covered by the final whole-tree SHA-256 manifest.
+The deliverable is limited to Emit and is verified by a clean Cycle 1
+extraction plus patch application. The source-level invariants are
+stronger; the overall compiler is not yet claimed production complete.

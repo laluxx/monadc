@@ -1,0 +1,24 @@
+:TEST-ID tests.codegen.backtick-evaluated-list
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.60.reflection.quote.quasiquote.unquote.backtick-evaluated-list
+:TEST-QUALITY branch-regression
+:TEST-SUBSET quasiquote-unquote
+:TEST-CATEGORY 60-reflection-quote
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Backtick evaluates each direct list component and matches explicit corner-unquote construction.
+:TEST-ATOM Quoted list components remain literal while backtick and corner-unquote produce the evaluated list.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 KCgrIDEgMikgKCsgMyA0KSkKKDMgNykKKDMgNykK
+:TEST-MENU branches/reflection-quote/quasiquote-unquote/atom.codegen.60.reflection.quote.quasiquote.unquote.backtick-evaluated-list
+:TEST-MENU-PATH codegen/branches/reflection-quote/quasiquote-unquote/atom.codegen.60.reflection.quote.quasiquote.unquote.backtick-evaluated-list
+:TEST-ATOM-LEAF atom.codegen.60.reflection.quote.quasiquote.unquote.backtick-evaluated-list
+:TEST-CLI-TARGET codegen branches reflection-quote quasiquote-unquote
+
+(module Main)
+(define literal '((+ 1 2) (+ 3 4)))
+(define backtick-value `((+ 1 2) (+ 3 4)))
+(define corner-value ⌜⌞1 + 2⌟ ⌞3 + 4⌟⌝)
+(show-value literal)
+(show-value backtick-value)
+(show-value corner-value)

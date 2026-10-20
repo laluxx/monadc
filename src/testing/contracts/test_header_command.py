@@ -31,11 +31,19 @@ class HeaderCommandContracts(unittest.TestCase):
             first = tree / "Numbers.mon"
             second = nested / "Names.mon"
             first.write_text(
-                "module Numbers [answer add-one]\n"
+                "module Numbers [answer add-one identity effectful Maybe]\n"
+                "data Maybe Nothing | Just Int\n"
+                "data Hidden Hidden\n"
                 "define answer :: Int\n"
                 "  42\n"
                 "define add-one :: Int -> Int\n"
-                "  x -> x + 1\n",
+                "  x -> x + 1\n"
+                "define identity :: a -> a\n"
+                "  x -> x\n"
+                "define effectful :: Int -io-> Int\n"
+                "  value -> value\n"
+                "define hidden-value :: Int\n"
+                "  7\n",
                 encoding="utf-8",
             )
             second.write_text(
@@ -55,8 +63,18 @@ class HeaderCommandContracts(unittest.TestCase):
             self.assertEqual(one.returncode, 0, one.stdout)
             first_header = first.with_suffix(".mh")
             self.assertTrue(first_header.exists())
-            self.assertIn("answer :: Int", first_header.read_text())
-            self.assertIn("add-one :: Int -> Int", first_header.read_text())
+            first_text = first_header.read_text(encoding="utf-8")
+            self.assertIn(";;; Monad interface", first_text)
+            self.assertIn(";;; Types", first_text)
+            self.assertIn("type Maybe", first_text)
+            self.assertNotIn("type Hidden", first_text)
+            self.assertIn("answer :: Int", first_text)
+            self.assertIn("add-one :: Int -> Int", first_text)
+            self.assertIn("identity :: a -> a", first_text)
+            self.assertIn("effectful :: Int -io-> Int", first_text)
+            self.assertIn("Nothing :: Maybe", first_text)
+            self.assertIn("Just :: Int -> Maybe", first_text)
+            self.assertNotIn("hidden-value", first_text)
 
             first_header.unlink()
             recursive = subprocess.run(

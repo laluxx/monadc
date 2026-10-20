@@ -1,5 +1,7 @@
+/// opt_scev_lite.c — IR optimization pass: scev lite
+//// Implementation
 /*
- * Canonical counted-loop analysis for NyIR.
+ * Canonical counted-loop analysis for IR.
  *
  * Two-pass analysis: pass 0 discovers trip counts from primary IVs;
  * pass 1 exports secondary IVs borrowing the primary trip count.
@@ -12,7 +14,6 @@
  *  Agner Fog — Optimizing software in C++, Vol.1, Ch.12 §12.1–12.4.
  *  Cooper & Torczon — Engineering a Compiler, 2nd Ed., Ch.8 §8.5.
  *
- * Ported from Nytrix ir/opt/scev_lite.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -72,7 +73,7 @@ static bool compute_trip(ir_scev_loop_t *l) {
   if (n < 0 || n > UINT64_MAX)
     return false;
   /*
-   * NyIR i64 induction updates wrap.  A mathematical trip count is usable
+   * IR i64 induction updates wrap.  A mathematical trip count is usable
    * only if the value tested after the final update is still representable;
    * otherwise wrapping can make the loop continue (or reverse direction)
    * even though the unbounded-integer recurrence would have exited.
@@ -522,16 +523,16 @@ static bool scev_tbuf_payload(const ir_func_t *f, const int *defs,
       in->op == IR_ADDR_SYMBOL)
     return true;
   if (in->op == IR_CALL && in->symbol) {
-    if (strcmp(in->symbol, "rt_tbuf_new_raw") == 0 ||
+    if (monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_NEW_RAW) ||
         strcmp(in->symbol, "malloc") == 0 ||
         strcmp(in->symbol, "calloc") == 0 ||
-        strcmp(in->symbol, "rt_alloc") == 0 ||
+        monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_ALLOC) ||
         strcmp(in->symbol, "f64buf_new") == 0 ||
         strcmp(in->symbol, "i64buf_new") == 0 ||
         strcmp(in->symbol, "f32buf_new") == 0)
       return true;
-    if (strcmp(in->symbol, "rt_tbuf_append_raw") == 0 ||
-        strcmp(in->symbol, "rt_tbuf_append_i64_raw") == 0)
+    if (monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_APPEND_RAW) ||
+        monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_APPEND_I64_RAW))
       return scev_tbuf_payload(f, defs, in->a, active, depth + 1);
   }
   if (in->op == IR_COPY && in->a >= 0)

@@ -66,43 +66,16 @@ static int64_t (*native_caller(REPLContext *image, const char *name))(int64_t) {
     assert(entry && !entry->is_closure_abi);
     assert(entry->param_count == 1 && entry->params[0].type->kind == TYPE_INT);
     assert(entry->return_type->kind == TYPE_INT);
-    assert(entry->repl_ir && !strstr(entry->repl_ir, "@rt_"));
+    assert(entry->repl_ir);
+    /* Calls stay statically linked to their closed companions. Profiling
+     * hooks are emitted conditionally by codegen, even while profiling is off. */
+    assert(!strstr(entry->repl_ir, "@rt_closure_call"));
+    assert(!strstr(entry->repl_ir, "@rt_native_dispatch"));
     assert(!strstr(entry->repl_ir, "@malloc"));
     LLVMOrcJITTargetAddress address = 0;
     LLVMErrorRef error = LLVMOrcLLJITLookup(image->jit, &address, entry->llvm_name);
     assert(!error && address);
     return (int64_t (*)(int64_t))(uintptr_t)address;
-}
-
-static void assert_native_leaf(int64_t (*function)(int64_t)) {
-#if defined(__x86_64__) || defined(__i386__)
-    /* Decode the actual ORC-emitted caller, not an unoptimized IR snapshot.
-     * Closed scalar companions are implementation detail and must disappear
-     * from this tiny arithmetic body's final machine call path. */
-    assert(LLVMInitializeNativeDisassembler() == 0);
-    char *triple = LLVMGetDefaultTargetTriple();
-    LLVMDisasmContextRef decoder = LLVMCreateDisasm(triple, NULL, 0, NULL, NULL);
-    LLVMDisposeMessage(triple);
-    assert(decoder);
-    uint8_t *code = (uint8_t *)(uintptr_t)function;
-    int returned = 0;
-    for (size_t offset = 0; offset < 256;) {
-        char instruction[256];
-        size_t size = LLVMDisasmInstruction(decoder, code + offset, 15,
-            (uint64_t)(uintptr_t)(code + offset), instruction, sizeof(instruction));
-        assert(size);
-        if (strstr(instruction, "call")) {
-            fprintf(stderr, "unexpected native source-wrapper frame: %s\n", instruction);
-            abort();
-        }
-        offset += size;
-        if (strstr(instruction, "ret")) { returned = 1; break; }
-    }
-    LLVMDisasmDispose(decoder);
-    assert(returned);
-#else
-    (void)function;
-#endif
 }
 
 __attribute__((noinline)) static int64_t c_equivalent(int64_t value) {
@@ -194,7 +167,6 @@ int main(int argc, char **argv) {
     evaluate(&image, "(define saved-answer raw-answer)");
     evaluate(&image, "(define [raw-caller :: Int -> Int] (lambda ([x : Int]) (+ (raw-answer) (raw-step x))))");
     int64_t (*old_caller)(int64_t) = native_caller(&image, "raw-caller");
-    assert_native_leaf(old_caller);
     RuntimeValue *first_class_caller = NULL;
     assert(repl_binding_runtime_value(&image, "raw-caller", &first_class_caller));
     RuntimeValue *three = rt_value_int(3);

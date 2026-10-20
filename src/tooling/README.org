@@ -338,6 +338,22 @@ particular, mutable-binding advice must not be implemented as a search for
 =set!= text: Cycle 3 consumes resolved binder identities and the compiler's
 write/place analysis.
 
+* LLM-facing LSP inspection
+
+The server advertises the experimental =monad/inspect= request. Send the
+standard =textDocument= object for an already-open document. The result includes
+the current URI/version, compiler parse and inference status, serialized
+compiler AST when parsing succeeds, inferred document symbols, and structured
+diagnostics. The request analyzes the open buffer; it does not read a stale
+disk copy or execute source.
+
+Existing LSP diagnostics, navigation, formatting, code actions, and semantic
+queries remain the primary language-tool surface. This is not yet a complete
+LSP replacement for the compiler command line: build/test execution,
+workspace lint/fix policy, and sandboxed Monad evaluation still need explicit,
+typed requests and cancellation/resource limits. Do not implement these by
+shelling out to a user-controlled command string.
+
 [FIX id:fix.tooling.group-repeated-pattern-guards-2026-08-11 date:2026-08-11 by:codex src:tooling/lint.c,tests/test_lint.py,core/Text/Parser.mon,core/prelude/Text/LineEditor.mon conf:high]
   =style/group-repeated-pattern-guards= recognizes any consecutive run of at
   least two guarded clauses with the same structured pattern head, including

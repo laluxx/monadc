@@ -25,11 +25,11 @@
  Two things are doing the work, and the compiler knows nothing about either
  chemistry or arithmetic:
 
-   1. `reader-syntax Chem` gives the Chem type its own infix notation.  The
-      notation is selected because the definition says `:: Chem`, and it
+   1. =reader-syntax Chem= gives the Chem type its own infix notation.  The
+      notation is selected because the definition says =:: Chem=, and it
       lowers to ordinary constructors.
 
-   2. `combustion_` is a compile-time transformer.  `combustion X` is not a
+   2. =combustion_= is a compile-time transformer.  =combustion X= is not a
       function call: it is rewritten, before type checking, into the full
       equation  X ⊕ O₂ ⇒ CO₂ ⊕ H₂O.  The user writes one word; the program
       sees a whole reaction.

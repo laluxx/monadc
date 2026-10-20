@@ -1,12 +1,13 @@
 #ifndef RUNTIME_H
 #define RUNTIME_H
 
-#include <stddef.h>
-#include <stdint.h>
-#include <llvm-c/Core.h>
-#include <gmp.h>
 #include "arena.h"
 #include "codegen.h"
+#include <gmp.h>
+#include <llvm-c/Core.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
 
 /// Arena
 
@@ -14,7 +15,7 @@ extern volatile int rt_interrupted;
 extern Arena g_eval_arena;
 
 /* Cooperative process attachment lifecycle used by compiler safe points. */
-int  __monad_live_start(void);
+int __monad_live_start(void);
 void __monad_live_checkpoint(void);
 void __monad_live_stop(void);
 void __monad_live_register_source(const char *source_path);
@@ -25,30 +26,28 @@ void __monad_live_register_function(const char *name, const char *symbol,
                                     const char *scheme, void *address,
                                     int closure_abi);
 
-
 /// Value Types
 
 typedef enum {
-    RT_INT,
-    RT_BOOL,
-    RT_FLOAT,
-    RT_CHAR,
-    RT_STRING,
-    RT_SYMBOL,
-    RT_KEYWORD,
-    RT_LIST,
-    RT_RATIO,
-    RT_ARRAY,
-    RT_NIL,
-    RT_THUNK,
-    RT_BIGNUM,
-    RT_SET,
-    RT_MAP,
-    RT_OPAQUE,
-    RT_CLOSURE,
-    RT_PROOF,
+  RT_INT,
+  RT_BOOL,
+  RT_FLOAT,
+  RT_CHAR,
+  RT_STRING,
+  RT_SYMBOL,
+  RT_KEYWORD,
+  RT_LIST,
+  RT_RATIO,
+  RT_ARRAY,
+  RT_NIL,
+  RT_THUNK,
+  RT_BIGNUM,
+  RT_SET,
+  RT_MAP,
+  RT_OPAQUE,
+  RT_CLOSURE,
+  RT_PROOF,
 } RuntimeValueType;
-
 
 /// Forward Declarations
 
@@ -64,70 +63,80 @@ typedef struct RuntimeValue *(*ThunkFn)(void *env);
 /// RuntimeThunk
 
 typedef struct RuntimeThunk {
-    ThunkFn              fn;
-    void                *env;
-    struct RuntimeValue *value;
-    int                  forced;
+  ThunkFn fn;
+  void *env;
+  struct RuntimeValue *value;
+  int forced;
 } RuntimeThunk;
 
 /// RuntimeValue
 
 typedef struct {
-    void  *fn_ptr;    // LLVM-compiled function pointer
-    void **env;       // heap array of captured RuntimeValue* pointers
-    int    env_size;  // number of captured variables
-    int    arity;     // number of declared (non-captured) parameters
-    char  *name;      // optional debug name, NULL if anonymous
-    void  *opaque_env; // host-owned context for imported closure-ABI calls
+  void *fn_ptr;     // LLVM-compiled function pointer
+  void **env;       // heap array of captured RuntimeValue* pointers
+  int env_size;     // number of captured variables
+  int arity;        // number of declared (non-captured) parameters
+  char *name;       // optional debug name, NULL if anonymous
+  void *opaque_env; // host-owned context for imported closure-ABI calls
 } RuntimeClosure;
 
 typedef struct RuntimeValue {
-    RuntimeValueType type;
-    union {
-        int64_t       int_val;
-        double        float_val;
-        char          char_val;
-        char         *string_val;
-        char         *symbol_val;
-        char         *keyword_val;
-        mpz_t         bignum_val;
-        struct RuntimeList  *list_val;
-        struct RuntimeSet   *set_val;
-        struct RuntimeMap   *map_val;
-        RuntimeThunk        *thunk_val;
-        RuntimeClosure      *closure_val;
-        struct RuntimeProof *proof_val;
-        void                *opaque_val;
+  RuntimeValueType type;
+  union {
+    int64_t int_val;
+    double float_val;
+    char char_val;
+    char *string_val;
+    char *symbol_val;
+    char *keyword_val;
+    mpz_t bignum_val;
+    struct RuntimeList *list_val;
+    struct RuntimeSet *set_val;
+    struct RuntimeMap *map_val;
+    RuntimeThunk *thunk_val;
+    RuntimeClosure *closure_val;
+    struct RuntimeProof *proof_val;
+    void *opaque_val;
 
-        struct {
-            int64_t numerator;
-            int64_t denominator;
-        } ratio_val;
+    struct {
+      int64_t numerator;
+      int64_t denominator;
+    } ratio_val;
 
-        struct {
-            struct RuntimeValue **elements;
-            size_t                length;
-        } array_val;
-    } data;
+    struct {
+      struct RuntimeValue **elements;
+      size_t length;
+    } array_val;
+  } data;
 } RuntimeValue;
-
 
 /// Closure
 
-RuntimeValue *rt_value_closure(void *fn_ptr, void **env, int env_size, int arity);
-RuntimeValue *rt_value_closure_named(void *fn_ptr, void **env, int env_size, int arity, const char *name);
-RuntimeValue *rt_value_closure_with_context(void *fn_ptr, void *context, int arity);
+RuntimeValue *rt_value_closure(void *fn_ptr, void **env, int env_size,
+                               int arity);
+RuntimeValue *rt_value_closure_named(void *fn_ptr, void **env, int env_size,
+                                     int arity, const char *name);
+RuntimeValue *rt_value_closure_with_context(void *fn_ptr, void *context,
+                                            int arity);
 RuntimeValue *rt_value_closure_with_context_named(void *fn_ptr, void *context,
-                                                   int arity, const char *name);
-RuntimeValue *rt_closure_calln(RuntimeValue *closure, int n, RuntimeValue **args);
+                                                  int arity, const char *name);
+RuntimeValue *rt_closure_calln(RuntimeValue *closure, int n,
+                               RuntimeValue **args);
 /* The closure currently being invoked on this thread.  Hosts using the
  * closure ABI can use this to recover stable call identity when the ABI's
  * environment slot is intentionally null for imported functions. */
 RuntimeValue *rt_current_call_closure(void);
-void          rt_closure_destroy_unique(RuntimeValue *closure,
-                                        uint64_t moved_fields);
-void         *rt_closure_get_env(RuntimeValue *closure);
-void         *rt_closure_get_fn_ptr(RuntimeValue *closure);
+/* Optional, bounded call-stack snapshot for native profilers.  The snapshot
+ * is innermost-first and performs no allocation; return 0 if a call frame is
+ * being changed or capture is disabled. */
+void rt_profile_call_stack_enable(bool enabled);
+extern volatile sig_atomic_t rt_profile_call_stack_enabled;
+void rt_profile_call_enter(const char *name);
+void rt_profile_call_exit(void);
+size_t rt_profile_call_stack_snapshot(char (*frames)[64], size_t capacity);
+void rt_closure_destroy_unique(RuntimeValue *closure, uint64_t moved_fields);
+void *rt_closure_get_env(RuntimeValue *closure);
+void *rt_closure_get_fn_ptr(RuntimeValue *closure);
 
 /// HOF Callback Types
 
@@ -135,7 +144,7 @@ void         *rt_closure_get_fn_ptr(RuntimeValue *closure);
 /* typedef RuntimeValue *(*RT_BinaryFn)(RuntimeValue *, RuntimeValue *); */
 typedef RuntimeValue *(*RT_UnaryFn)(void *env, int n, RuntimeValue **args);
 typedef RuntimeValue *(*RT_BinaryFn)(void *env, int n, RuntimeValue **args);
-typedef int           (*RT_PredFn)(RuntimeValue *);
+typedef int (*RT_PredFn)(RuntimeValue *);
 
 /// ConsCell
 //
@@ -144,26 +153,24 @@ typedef int           (*RT_PredFn)(RuntimeValue *);
 //  A NULL tail_val with tail_forced=1 signals end-of-list.
 
 typedef struct ConsCell {
-    ThunkFn       head_fn;
-    void         *head_env;
-    RuntimeValue *head_val;
-    int           head_forced;
+  ThunkFn head_fn;
+  void *head_env;
+  RuntimeValue *head_val;
+  int head_forced;
 
-    ThunkFn       tail_fn;
-    void         *tail_env;
-    RuntimeValue *tail_val;
-    int           tail_forced;
+  ThunkFn tail_fn;
+  void *tail_env;
+  RuntimeValue *tail_val;
+  int tail_forced;
 } ConsCell;
-
 
 /// RuntimeList
 //
 //  Thin wrapper around ConsCell*.  NULL cell == empty list.
 
 typedef struct RuntimeList {
-    ConsCell *cell;
+  ConsCell *cell;
 } RuntimeList;
-
 
 /// RuntimeSet
 //
@@ -172,35 +179,33 @@ typedef struct RuntimeList {
 //  Capacity is always a power of two.  Load factor threshold: 0.7.
 
 typedef struct RuntimeSet {
-    RuntimeValue **buckets;
-    size_t         capacity;
-    size_t         count;
-    size_t         tombstones;
-    RuntimeValue  *membership_predicate;
-    bool            is_integer_range;
-    bool            range_has_end;
-    int64_t         range_start;
-    int64_t         range_step;
-    int64_t         range_end;
+  RuntimeValue **buckets;
+  size_t capacity;
+  size_t count;
+  size_t tombstones;
+  RuntimeValue *membership_predicate;
+  bool is_integer_range;
+  bool range_has_end;
+  int64_t range_start;
+  int64_t range_step;
+  int64_t range_end;
 } RuntimeSet;
-
 
 /// RuntimeSet
 //
 // TODO Write description
 
 typedef struct RuntimeMapEntry {
-    RuntimeValue *key;
-    RuntimeValue *val;
+  RuntimeValue *key;
+  RuntimeValue *val;
 } RuntimeMapEntry;
 
 typedef struct RuntimeMap {
-    RuntimeMapEntry *buckets;
-    size_t           capacity;
-    size_t           count;
-    size_t           tombstones;
+  RuntimeMapEntry *buckets;
+  size_t capacity;
+  size_t count;
+  size_t tombstones;
 } RuntimeMap;
-
 
 /// Thunks
 
@@ -208,26 +213,26 @@ RuntimeThunk *rt_thunk_of_value(RuntimeValue *val);
 RuntimeThunk *rt_thunk_create(ThunkFn fn, void *env);
 RuntimeValue *rt_force(RuntimeThunk *thunk);
 
-
 /// List
 
 RuntimeList *rt_list_new(void);
 RuntimeList *rt_list_empty(void);
-int          rt_list_is_empty_list(RuntimeList *list);
-int          rt_is_pair(RuntimeValue *v);
+int rt_list_is_empty_list(RuntimeList *list);
+int rt_is_pair(RuntimeValue *v);
 
-RuntimeList  *rt_list_lazy_cons(RuntimeThunk *head_thunk, RuntimeThunk *tail_thunk);
-RuntimeList  *rt_list_cons(RuntimeValue *head_val, RuntimeList *tail_list);
+RuntimeList *rt_list_lazy_cons(RuntimeThunk *head_thunk,
+                               RuntimeThunk *tail_thunk);
+RuntimeList *rt_list_cons(RuntimeValue *head_val, RuntimeList *tail_list);
 RuntimeValue *rt_list_car(RuntimeList *list);
-RuntimeList  *rt_list_cdr(RuntimeList *list);
+RuntimeList *rt_list_cdr(RuntimeList *list);
 /* Exact pair-tail access preserves improper tails; sequence algorithms should
  * continue to use rt_list_cdr, which intentionally truncates non-list tails. */
 RuntimeValue *rt_list_cdr_value(RuntimeList *list);
 RuntimeValue *rt_value_cons(RuntimeValue *head, RuntimeValue *tail);
 RuntimeValue *rt_list_nth(RuntimeList *list, int64_t index);
-int64_t       rt_list_length(RuntimeList *list);
+int64_t rt_list_length(RuntimeList *list);
 
-void         rt_list_append(RuntimeList *list, RuntimeValue *value);
+void rt_list_append(RuntimeList *list, RuntimeValue *value);
 RuntimeList *rt_list_append_lists(RuntimeList *a, RuntimeList *b);
 RuntimeList *rt_list_copy(RuntimeList *src);
 RuntimeList *rt_make_list(int64_t n, RuntimeValue *fill_val);
@@ -238,64 +243,66 @@ RuntimeList *rt_list_from_step(int64_t lo, int64_t step);
 RuntimeList *rt_list_take(RuntimeList *list, int64_t n);
 RuntimeList *rt_list_drop(RuntimeList *list, int64_t n);
 
-RuntimeList  *rt_list_map(RuntimeList *list, void *env, RT_UnaryFn fn);
-RuntimeValue *__rt_coll_map_closure(RuntimeValue *closure, RuntimeValue *collection);
-RuntimeValue *rt_list_foldl(RuntimeList *list, RuntimeValue *init, void *env, RT_BinaryFn fn);
-RuntimeValue *rt_list_foldr(RuntimeList *list, RuntimeValue *init, void *env, RT_BinaryFn fn);
-RuntimeList  *rt_list_filter(RuntimeList *list, void *env, RT_UnaryFn pred);
-RuntimeList  *rt_list_zipwith(RuntimeList *a, RuntimeList *b, void *env, RT_BinaryFn fn);
-
-
+RuntimeList *rt_list_map(RuntimeList *list, void *env, RT_UnaryFn fn);
+RuntimeValue *__rt_coll_map_closure(RuntimeValue *closure,
+                                    RuntimeValue *collection);
+RuntimeValue *rt_list_foldl(RuntimeList *list, RuntimeValue *init, void *env,
+                            RT_BinaryFn fn);
+RuntimeValue *rt_list_foldr(RuntimeList *list, RuntimeValue *init, void *env,
+                            RT_BinaryFn fn);
+RuntimeList *rt_list_filter(RuntimeList *list, void *env, RT_UnaryFn pred);
+RuntimeList *rt_list_zipwith(RuntimeList *a, RuntimeList *b, void *env,
+                             RT_BinaryFn fn);
 
 /// Set
 
-RuntimeSet   *rt_set_new(void);
-RuntimeSet   *rt_set_of(RuntimeValue **vals, size_t n);
-RuntimeSet   *rt_set_from_list(RuntimeList *list);
-RuntimeSet   *rt_set_from_array(RuntimeValue *array_rv);
-RuntimeSet   *rt_set_from_predicate(RuntimeValue *predicate);
-RuntimeSet   *rt_set_range(int64_t start, int64_t step,
-                           int64_t end, int has_end);
-RuntimeSet   *rt_set_conj(RuntimeSet *s, RuntimeValue *val);
-RuntimeSet   *rt_set_disj(RuntimeSet *s, RuntimeValue *val);
-RuntimeSet   *rt_set_conj_mut(RuntimeSet *s, RuntimeValue *val);
-RuntimeSet   *rt_set_disj_mut(RuntimeSet *s, RuntimeValue *val);
-int           rt_set_contains(RuntimeSet *s, RuntimeValue *val);
+RuntimeSet *rt_set_new(void);
+RuntimeSet *rt_set_of(RuntimeValue **vals, size_t n);
+RuntimeSet *rt_set_from_list(RuntimeList *list);
+RuntimeSet *rt_set_from_array(RuntimeValue *array_rv);
+RuntimeSet *rt_set_from_predicate(RuntimeValue *predicate);
+RuntimeSet *rt_set_range(int64_t start, int64_t step, int64_t end, int has_end);
+RuntimeSet *rt_set_conj(RuntimeSet *s, RuntimeValue *val);
+RuntimeSet *rt_set_disj(RuntimeSet *s, RuntimeValue *val);
+RuntimeSet *rt_set_conj_mut(RuntimeSet *s, RuntimeValue *val);
+RuntimeSet *rt_set_disj_mut(RuntimeSet *s, RuntimeValue *val);
+int rt_set_contains(RuntimeSet *s, RuntimeValue *val);
 RuntimeValue *rt_set_get(RuntimeSet *s, RuntimeValue *key);
-int64_t       rt_set_count(RuntimeSet *s);
-RuntimeList  *rt_set_seq(RuntimeSet *s);
-int           rt_set_equal(RuntimeSet *a, RuntimeSet *b);
-void          rt_set_free(RuntimeSet *s);
+int64_t rt_set_count(RuntimeSet *s);
+RuntimeList *rt_set_seq(RuntimeSet *s);
+int rt_set_equal(RuntimeSet *a, RuntimeSet *b);
+void rt_set_free(RuntimeSet *s);
 
-RuntimeValue *rt_set_foldl(RuntimeSet *s, RuntimeValue *init, void *env, RT_BinaryFn fn);
-RuntimeList  *rt_set_map(RuntimeSet *s, void *env, RT_UnaryFn fn);
-RuntimeSet   *rt_set_filter(RuntimeSet *s, void *env, RT_UnaryFn pred);
-
+RuntimeValue *rt_set_foldl(RuntimeSet *s, RuntimeValue *init, void *env,
+                           RT_BinaryFn fn);
+RuntimeList *rt_set_map(RuntimeSet *s, void *env, RT_UnaryFn fn);
+RuntimeSet *rt_set_filter(RuntimeSet *s, void *env, RT_UnaryFn pred);
 
 /// Map
 
-RuntimeMap   *rt_map_new(void);
-RuntimeMap   *rt_map_assoc(RuntimeMap *m, RuntimeValue *key, RuntimeValue *val);
-RuntimeMap   *rt_map_assoc_mut(RuntimeMap *m, RuntimeValue *key, RuntimeValue *val);
-RuntimeMap   *rt_map_dissoc(RuntimeMap *m, RuntimeValue *key);
-RuntimeMap   *rt_map_dissoc_mut(RuntimeMap *m, RuntimeValue *key);
-RuntimeValue *rt_map_get(RuntimeMap *m, RuntimeValue *key, RuntimeValue *default_val);
-int           rt_map_contains(RuntimeMap *m, RuntimeValue *key);
+RuntimeMap *rt_map_new(void);
+RuntimeMap *rt_map_assoc(RuntimeMap *m, RuntimeValue *key, RuntimeValue *val);
+RuntimeMap *rt_map_assoc_mut(RuntimeMap *m, RuntimeValue *key,
+                             RuntimeValue *val);
+RuntimeMap *rt_map_dissoc(RuntimeMap *m, RuntimeValue *key);
+RuntimeMap *rt_map_dissoc_mut(RuntimeMap *m, RuntimeValue *key);
+RuntimeValue *rt_map_get(RuntimeMap *m, RuntimeValue *key,
+                         RuntimeValue *default_val);
+int rt_map_contains(RuntimeMap *m, RuntimeValue *key);
 RuntimeValue *rt_map_find(RuntimeMap *m, RuntimeValue *key);
-int64_t       rt_map_count(RuntimeMap *m);
-RuntimeList  *rt_map_keys(RuntimeMap *m);
-RuntimeList  *rt_map_vals(RuntimeMap *m);
-RuntimeMap   *rt_map_merge(RuntimeMap *a, RuntimeMap *b);
-RuntimeMap   *rt_map_merge_with(RuntimeMap *a, RuntimeMap *b, RuntimeValue *(*fn)(RuntimeValue *, RuntimeValue *));
-int           rt_map_equal(RuntimeMap *a, RuntimeMap *b);
-void          rt_map_free(RuntimeMap *m);
-
-
+int64_t rt_map_count(RuntimeMap *m);
+RuntimeList *rt_map_keys(RuntimeMap *m);
+RuntimeList *rt_map_vals(RuntimeMap *m);
+RuntimeMap *rt_map_merge(RuntimeMap *a, RuntimeMap *b);
+RuntimeMap *rt_map_merge_with(RuntimeMap *a, RuntimeMap *b,
+                              RuntimeValue *(*fn)(RuntimeValue *,
+                                                  RuntimeValue *));
+int rt_map_equal(RuntimeMap *a, RuntimeMap *b);
+void rt_map_free(RuntimeMap *m);
 
 /// Equality
 
 int rt_equal_p(RuntimeValue *a, RuntimeValue *b);
-
 
 /// Value Construction
 //
@@ -325,30 +332,27 @@ RuntimeValue *rt_value_proof(const char *conclusion);
 RuntimeValue *rt_value_persist(RuntimeValue *value);
 void *rt_unbox_opaque(RuntimeValue *v);
 
-
 /// Unboxing
 
-int64_t      rt_unbox_int(RuntimeValue *v);
-double       rt_unbox_float(RuntimeValue *v);
-char         rt_unbox_char(RuntimeValue *v);
-char        *rt_unbox_string(RuntimeValue *v);
+int64_t rt_unbox_int(RuntimeValue *v);
+double rt_unbox_float(RuntimeValue *v);
+char rt_unbox_char(RuntimeValue *v);
+char *rt_unbox_string(RuntimeValue *v);
 RuntimeList *rt_unbox_list(RuntimeValue *v);
-RuntimeSet  *rt_unbox_set(RuntimeValue *v);
-RuntimeMap  *rt_unbox_map(RuntimeValue *v);
-int          rt_value_is_nil(RuntimeValue *v);
+RuntimeSet *rt_unbox_set(RuntimeValue *v);
+RuntimeMap *rt_unbox_map(RuntimeValue *v);
+int rt_value_is_nil(RuntimeValue *v);
 /* Scheme nil? treats the empty list as nil as well as the explicit nil box.
  * The helper accepts both erased RuntimeValue* boxes and native RuntimeList*
  * values used by typed sequence functions. */
-int          rt_value_is_nil_or_empty_list(RuntimeValue *v);
-int          rt_value_truthy(RuntimeValue *v);
-
+int rt_value_is_nil_or_empty_list(RuntimeValue *v);
+int rt_value_truthy(RuntimeValue *v);
 
 /// Array
 
-void          rt_array_set(RuntimeValue *array, size_t index, RuntimeValue *value);
+void rt_array_set(RuntimeValue *array, size_t index, RuntimeValue *value);
 RuntimeValue *rt_array_get(RuntimeValue *array, size_t index);
-int64_t       rt_array_length(RuntimeValue *array);
-
+int64_t rt_array_length(RuntimeValue *array);
 
 /// Ratio
 
@@ -357,21 +361,19 @@ RuntimeValue *rt_ratio_add(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_ratio_sub(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_ratio_mul(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_ratio_div(RuntimeValue *a, RuntimeValue *b);
-int64_t       rt_ratio_to_int(RuntimeValue *ratio);
-double        rt_ratio_to_float(RuntimeValue *ratio);
-
+int64_t rt_ratio_to_int(RuntimeValue *ratio);
+double rt_ratio_to_float(RuntimeValue *ratio);
 
 /// Bignum
 
 RuntimeValue *rt_value_bignum_from_str(const char *s);
 RuntimeValue *rt_value_bignum_from_i64(int64_t n);
 RuntimeValue *rt_promote_to_bignum(RuntimeValue *v);
-int           rt_value_is_bignum(RuntimeValue *v);
+int rt_value_is_bignum(RuntimeValue *v);
 RuntimeValue *rt_bignum_add(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_bignum_sub(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_bignum_mul(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_bignum_div(RuntimeValue *a, RuntimeValue *b);
-
 
 /// Printing
 
@@ -392,42 +394,42 @@ void rt_thunk_free(RuntimeThunk *thunk);
 void rt_set_free(RuntimeSet *s);
 
 /// Layout pointer registry
-void  __layout_ptr_set(const char *name, void *ptr);
+void __layout_ptr_set(const char *name, void *ptr);
 void *__layout_ptr_get(const char *name);
 
 /// Assert
 
 void __monad_assert_fail(const char *label);
-void __monad_runtime_error(const char *file, long line, long col, const char *msg);
-
-
+void __monad_runtime_error(const char *file, long line, long col,
+                           const char *msg);
 
 /// AST Conversion
 
 RuntimeValue *rt_ast_to_runtime_value(AST *ast);
-char         *rt_string_take(const char *s, int64_t n);
-char         *rt_string_drop(const char *s, int64_t n);
-int64_t       rt_string_byte(const char *s, int64_t index);
-char         *rt_char_string(int64_t codepoint);
-char         *rt_int_to_string(int64_t value);
-char         *rt_string_concat(const char *a, const char *b);
-RuntimeList  *rt_string_to_list(const char *s);
-void         *rt_arr_concat(void *d1, int64_t l1, void *d2, int64_t l2, int64_t elem_size);
+char *rt_string_take(const char *s, int64_t n);
+char *rt_string_drop(const char *s, int64_t n);
+int64_t rt_string_byte(const char *s, int64_t index);
+char *rt_char_string(int64_t codepoint);
+char *rt_int_to_string(int64_t value);
+char *rt_string_concat(const char *a, const char *b);
+RuntimeList *rt_string_to_list(const char *s);
+void *rt_arr_concat(void *d1, int64_t l1, void *d2, int64_t l2,
+                    int64_t elem_size);
 RuntimeValue *rt_coll_wrap(RuntimeValue *coll, RuntimeValue *item);
 RuntimeValue *rt_coll_empty(RuntimeValue *coll);
 RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b);
 RuntimeValue *rt_coll_lazy_cons(RuntimeValue *head, RuntimeThunk *tail_thunk);
 RuntimeValue *rt_coll_drop(RuntimeValue *coll, int64_t n);
-int64_t       rt_coll_count(RuntimeValue *coll);
-int64_t       __rt_count(RuntimeValue *coll);
+int64_t rt_coll_count(RuntimeValue *coll);
+int64_t __rt_count(RuntimeValue *coll);
 RuntimeValue *__rt_directory_names(const char *path, int64_t *status);
-char         *__rt_join_path(const char *parent, const char *child);
-bool          __rt_set_singleton(RuntimeValue *set);
+char *__rt_join_path(const char *parent, const char *child);
+bool __rt_set_singleton(RuntimeValue *set);
 RuntimeValue *__rt_set_intersection(RuntimeValue *left, RuntimeValue *right);
-int           rt_coll_contains(RuntimeValue *coll, RuntimeValue *value);
-int           rt_coll_starts_with(RuntimeValue *coll, RuntimeValue *prefix);
-int           rt_coll_ends_with(RuntimeValue *coll, RuntimeValue *suffix);
-int           rt_coll_is_empty(RuntimeValue *coll);
+int rt_coll_contains(RuntimeValue *coll, RuntimeValue *value);
+int rt_coll_starts_with(RuntimeValue *coll, RuntimeValue *prefix);
+int rt_coll_ends_with(RuntimeValue *coll, RuntimeValue *suffix);
+int rt_coll_is_empty(RuntimeValue *coll);
 
 /// LLVM
 //// Runtime Declaration

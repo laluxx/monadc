@@ -826,21 +826,22 @@ static QttCoreNode *lower_list(Lowering *lowering, const AST *ast) {
             return NULL;
         }
     }
-    /* Application result types are determined by the recovered callee
-     * contract, not by potentially stale legacy AST metadata.  This matters
-     * for lexical callable aliases: their arrow type is reconstructed from
-     * the type scope even when inference left the call annotated as code. */
-    const Type *application_type = node->apply.callee->type;
-    for (size_t i = 0;
-         application_type && i < node->apply.argument_count; i++) {
-        if (application_type->kind != TYPE_ARROW) {
-            application_type = NULL;
-            break;
+    /* A local callable alias gets its authoritative type from the lexical
+     * type scope.  Global applications keep the expression's inferred type:
+     * imported AST type graphs may contain legacy/incomplete arrow tails. */
+    if (node->apply.callee->kind == QTT_CORE_VAR) {
+        const Type *application_type = node->apply.callee->type;
+        for (size_t i = 0;
+             application_type && i < node->apply.argument_count; i++) {
+            if (application_type->kind != TYPE_ARROW) {
+                application_type = NULL;
+                break;
+            }
+            application_type = application_type->arrow_ret;
         }
-        application_type = application_type->arrow_ret;
+        if (application_type)
+            node->type = application_type;
     }
-    if (application_type)
-        node->type = application_type;
     return node;
 }
 

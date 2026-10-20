@@ -1,3 +1,5 @@
+/// opt_alias.c — IR optimization pass: alias
+//// Implementation
 /*
  * Alias Analysis: flow-insensitive union-find points-to analysis.
  *
@@ -26,7 +28,6 @@
  *  Hardekopf & Lin — "The Ant and the Grasshopper: Fast and
  *   Accurate Points-to Analysis" (PLDI 2007). Hybrid approach.
  *
- * Ported from Nytrix ir/opt/alias.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -361,7 +362,6 @@ bool ir_alias_analysis(ir_func_t *f) {
  * and independent operations using flow-insensitive points-to alias classes.
  */
 
-bool ir_sroa_unified(ir_func_t *f);
 
 static bool alias_sink_stores(ir_func_t *f) {
   if (!f || f->len < 2 || f->next_value <= 0)
@@ -442,7 +442,6 @@ bool ir_alias_store_sink(ir_func_t *f) {
   if (!f || f->len < 2)
     return true;
 
-  (void)ir_sroa_unified(f);
   (void)alias_sink_stores(f);
   return true;
 }

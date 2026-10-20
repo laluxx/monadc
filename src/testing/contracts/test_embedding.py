@@ -23,8 +23,10 @@ TYPE_REFLECTION_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branc
 COMPILER_IMPORT_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/compiler-session/atom.embedding.10.compiler-session.transactional-foreign-import"
 INSTALLED_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/installed-sdk/atom.embedding.13.installed-sdk.c-cpp-static-shared"
 SOURCE_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/source-unit/atom.embedding.15.source-unit.owned-versioned-buffer"
+SYMMETRIC_LOAD_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/source-unit/atom.embedding.51.source-unit.symmetric-byte-load"
 DIAGNOSTIC_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/diagnostics/atom.embedding.16.diagnostics.immutable-input-check"
 HOST_IMPORT_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/compiler-import/atom.embedding.46.compiler-import.runtime-scalar"
+MAT4_FRONTEND_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/frontend/atom.embedding.50.frontend.mat4-type-file-method"
 ALLOC_FAILURE_FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/allocation-failure/atom.embedding.47.allocation-failure.native-reload"
 
 
@@ -54,10 +56,13 @@ class EmbeddingApiTests(unittest.TestCase):
                                  stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, timeout=180)
             self.assertEqual(ran.returncode, 0, ran.stdout)
-            self.assertRegex(
+            checked = re.search(
+                r"source analysis allocation failures checked: (\d+) of (\d+)",
                 ran.stdout,
-                r"source analysis allocation failures checked: 1829 of 1829",
             )
+            self.assertIsNotNone(checked, ran.stdout)
+            self.assertEqual(checked.group(1), checked.group(2), ran.stdout)
+            self.assertGreater(int(checked.group(1)), 0, ran.stdout)
 
     def test_source_calls_registered_scalar_host_function(self):
         with tempfile.TemporaryDirectory(prefix="monadc-source-host-import-") as directory:
@@ -85,6 +90,37 @@ class EmbeddingApiTests(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, ran.stdout)
             self.assertEqual(ran.stdout,
                              (HOST_IMPORT_FIXTURE / "stdout").read_text())
+
+    def test_public_frontend_associates_mat4_method_with_source_filename(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-mat4-frontend-") as directory:
+            directory = Path(directory)
+            prefix = directory / "sdk"
+            installed = subprocess.run(
+                ["./make", "install", f"PREFIX={prefix}"], cwd=ROOT, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertEqual(installed.returncode, 0, installed.stdout)
+            executable = directory / "host"
+            llvm_flags = subprocess.check_output(
+                ["llvm-config", "--ldflags", "--libs", "core", "orcjit",
+                 "native", "passes", "--system-libs"], text=True).split()
+            built = subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(prefix / "include"),
+                 str(MAT4_FRONTEND_FIXTURE / "host.c"),
+                 str(prefix / "lib/libmonad-compiler.a"),
+                 str(prefix / "lib/libmonad-embed.a"), "-pthread", "-lm",
+                 "-lgmp", "-lclang", *llvm_flags, "-o", str(executable)],
+                cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT)
+            self.assertEqual(built.returncode, 0, built.stdout)
+            ran = subprocess.run([str(executable)], cwd=ROOT, text=True,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=60)
+            self.assertEqual(ran.returncode, 0, ran.stdout)
+            self.assertEqual(
+                ran.stdout,
+                "Mat4 type-file Wisp method parsed and associated by filename\n",
+            )
 
     def test_embedding_inference_shim_covers_dependent_family_query(self):
         """The embedding compiler must not inherit unresolved CLI checker calls."""
@@ -200,9 +236,13 @@ class EmbeddingApiTests(unittest.TestCase):
                 programs.append((cpp_program,
                     (INSTALLED_FIXTURE / "stdout").read_text()))
 
+            llvm_flags = subprocess.check_output(
+                ["llvm-config", "--ldflags", "--libs", "core", "orcjit",
+                 "native", "passes", "--system-libs"], text=True).split()
             for linkage, libraries in (
                 ("static", [str(prefix / "lib/libmonad-compiler.a"),
-                            str(prefix / "lib/libmonad-embed.a")]),
+                            str(prefix / "lib/libmonad-embed.a"), "-pthread",
+                            "-lm", "-lgmp", "-lclang", *llvm_flags]),
                 ("shared", ["-L", str(prefix / "lib"), "-lmonad-compiler",
                             "-lmonad-embed", f"-Wl,-rpath,{prefix / 'lib'}"]),
             ):
@@ -229,6 +269,18 @@ class EmbeddingApiTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout)
                 programs.append((source_program,
                     (SOURCE_FIXTURE / "stdout").read_text()))
+
+                symmetric_load_program = prefix / f"symmetric-load-{linkage}"
+                result = subprocess.run(
+                    ["cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                     "-I", str(prefix / "include"),
+                     str(SYMMETRIC_LOAD_FIXTURE / "host.c"), *libraries,
+                     "-pthread", "-o", str(symmetric_load_program)],
+                    cwd=prefix, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                programs.append((symmetric_load_program,
+                    (SYMMETRIC_LOAD_FIXTURE / "stdout").read_text()))
 
                 diagnostic_program = prefix / f"diagnostics-{linkage}"
                 result = subprocess.run(

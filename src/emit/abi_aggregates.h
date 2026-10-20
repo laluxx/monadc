@@ -1,3 +1,5 @@
+/// abi_aggregates.h — frontend-neutral aggregate ABI classification
+//// Public contract
 /*
  * ABI aggregate classification: the System V x86-64 eightbyte algorithm
  * and the AAPCS (ARM 32-bit) homogeneous-float-aggregate rule, expressed

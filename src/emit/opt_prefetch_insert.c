@@ -1,3 +1,5 @@
+/// opt_prefetch_insert.c — IR optimization pass: prefetch insert
+//// Implementation
 /*
  * Software Prefetch Insertion: identify hot counted loops containing
  * loads with data-dependent addresses (pointer chasing) or strided
@@ -12,7 +14,6 @@
  *  Cooper & Torczon — Engineering a Compiler, 2nd Ed., Ch.9 §9.4.
  *  Fog — Optimizing software in C++ (Vol.1), Ch.15: cache prefetch.
  *
- * Ported from Nytrix ir/opt/prefetch_insert.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -81,7 +82,7 @@ static bool tbuf_payload_address(const ir_func_t *f, const int *defs,
     return false;
   const ir_inst_t *in = &f->data[def];
   if (in->op == IR_CALL)
-    return in->symbol && strcmp(in->symbol, "rt_tbuf_new_raw") == 0;
+    return in->symbol && monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_NEW_RAW);
   if (in->op == IR_COPY)
     return tbuf_payload_address(f, defs, in->a, depth + 1);
   if (in->op != IR_ADD_I64)
@@ -99,7 +100,7 @@ static bool tbuf_payload_address(const ir_func_t *f, const int *defs,
  * We need CONST_I64 for rw and locality; emit them before the call.
  */
 static bool insert_prefetch_call(ir_func_t *f, size_t pos, int addr_val) {
-  if (!nir_ensure_inst_space(f, 3))
+  if (!ir_ensure_inst_space(f, 3))
     return false;
 
   /*

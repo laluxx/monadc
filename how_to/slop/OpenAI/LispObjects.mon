@@ -1,0 +1,362 @@
+;;; LispObjects.mon --- The universal Lisp object as an optimization boundary
+
+:author   OpenAI
+:version  0.1.0
+:keywords lisp objects gradual specialization abstract-interpretation glemax compiler
+
+;;; Commentary:
+
+ A Lisp system wants to tell a wonderfully simple story:
+
+      every value is an object.
+
+ Integers, booleans, nil and cons cells all cross the same semantic boundary.
+ That story is excellent for reflection and terrible as a mandate that every
+ operation must remain dynamically tagged forever.
+
+ This module turns the idea discussed while building Glemax into a tiny,
+ executable model.  Expr has ordinary Lisp-style dynamic semantics over one
+ universal Object datatype.  A second pass performs a small abstract
+ interpretation over Shape values.  When the surrounding environment proves
+ enough, SPECIALIZE replaces generic object operations with Plan nodes whose
+ contracts are already known:
+
+      EAdd (EVar 0) (EInt 1)
+
+ under an environment where variable zero has shape SInt becomes
+
+      PAddInt (PVar 0) (PInt 1)
+
+ rather than a generic EAdd that must rediscover both tags at run time.
+
+ The important point is not this toy optimizer.  It is the boundary:
+
+      surface semantics                         implementation knowledge
+
+      Object                         <---->      inferred Shape
+      "everything is a Lisp value"               "this one is an Int"
+
+ A real Glemax/Monad pipeline can make the right-hand side dramatically richer:
+ inferred native types, effects, quantities, capabilities, source provenance,
+ specialized calling conventions, and object-space escape analysis.  Yet code
+ crossing genuinely reflective operations may still fall back to a real
+ universal LispObject representation.
+
+ In other words: the Lisp object model can be semantically true without being
+ the physical representation of every intermediate value.
+
+ This module intentionally has no compiler primitive for Lisp.  The illusion is
+ ordinary algebraic data + ordinary inference + ordinary specialization.
+
+;;; Code:
+
+import Data.Bool
+
+module OpenAI.LispObjects
+  [Object OFixnum OBool ONil OCons OTypeError
+   Expr EInt EBool ENil EVar EAdd EEq EIf ECons ECar ECdr EIsInt
+   Shape SInt SBool SNil SCons SAny SError
+   Plan PInt PBool PNil PVar PAddInt PEqInt PIfBool PCons PCarCons PCdrCons PIsInt PDynamic
+   eval-object infer-shape specialize eval-plan
+   object-eq? shape-eq? same-semantics?
+   generic-nodes specialized-nodes]
+
+
+;;; A deliberately tiny Lisp object universe
+
+data Object
+  = OFixnum Int
+  | OBool Bool
+  | ONil
+  | OCons Object Object
+  | OTypeError
+
+
+data Expr
+  = EInt Int
+  | EBool Bool
+  | ENil
+  | EVar Int
+  | EAdd Expr Expr
+  | EEq Expr Expr
+  | EIf Expr Expr Expr
+  | ECons Expr Expr
+  | ECar Expr
+  | ECdr Expr
+  | EIsInt Expr
+
+
+;;; Dynamic semantics
+
+define object-eq? :: Object -> Object -> Bool
+  [OFixnum a] [OFixnum b] -> (= a b)
+  [OBool a] [OBool b] -> (= a b)
+  ONil ONil -> True
+  [OCons ah at] [OCons bh bt] -> and? (object-eq? ah bh) (object-eq? at bt)
+  OTypeError OTypeError -> True
+  _ _ -> False
+
+
+define object-truthy? :: Object -> Bool
+  ONil -> False
+  [OBool False] -> False
+  OTypeError -> False
+  _ -> True
+
+
+define object-at :: [Object] -> Int -> Object
+  [] _ -> OTypeError
+  [value|_] 0 -> value
+  [_|rest] index -> object-at rest (index - 1)
+
+
+define add-objects :: Object -> Object -> Object
+  [OFixnum left] [OFixnum right] -> OFixnum (left + right)
+  _ _ -> OTypeError
+
+
+define car-object :: Object -> Object
+  [OCons head _] -> head
+  _ -> OTypeError
+
+
+define cdr-object :: Object -> Object
+  [OCons _ tail] -> tail
+  _ -> OTypeError
+
+
+define is-int-object :: Object -> Object
+  [OFixnum _] -> OBool True
+  _ -> OBool False
+
+
+define eval-object :: [Object] -> Expr -> Object
+  _ [EInt value] -> OFixnum value
+  _ [EBool value] -> OBool value
+  _ ENil -> ONil
+  env [EVar index] -> object-at env index
+  env [EAdd left right] -> add-objects (eval-object env left) (eval-object env right)
+  env [EEq left right] -> OBool (object-eq? (eval-object env left) (eval-object env right))
+  env [EIf condition yes no] ->
+    if object-truthy? (eval-object env condition)
+      then eval-object env yes
+      else eval-object env no
+  env [ECons head tail] -> OCons (eval-object env head) (eval-object env tail)
+  env [ECar pair] -> car-object (eval-object env pair)
+  env [ECdr pair] -> cdr-object (eval-object env pair)
+  env [EIsInt value] -> is-int-object (eval-object env value)
+
+
+;;; Abstract object shapes
+
+data Shape
+  = SInt
+  | SBool
+  | SNil
+  | SCons Shape Shape
+  | SAny
+  | SError
+
+
+define shape-eq? :: Shape -> Shape -> Bool
+  SInt SInt -> True
+  SBool SBool -> True
+  SNil SNil -> True
+  SAny SAny -> True
+  SError SError -> True
+  [SCons ah at] [SCons bh bt] -> and? (shape-eq? ah bh) (shape-eq? at bt)
+  _ _ -> False
+
+
+define shape-at :: [Shape] -> Int -> Shape
+  [] _ -> SAny
+  [shape|_] 0 -> shape
+  [_|rest] index -> shape-at rest (index - 1)
+
+
+define join-shape :: Shape -> Shape -> Shape
+  left right | shape-eq? left right -> left
+  SError other -> other
+  other SError -> other
+  _ _ -> SAny
+
+
+define add-shape :: Shape -> Shape -> Shape
+  SInt SInt -> SInt
+  SAny _ -> SAny
+  _ SAny -> SAny
+  _ _ -> SError
+
+
+define car-shape :: Shape -> Shape
+  [SCons head _] -> head
+  SAny -> SAny
+  _ -> SError
+
+
+define cdr-shape :: Shape -> Shape
+  [SCons _ tail] -> tail
+  SAny -> SAny
+  _ -> SError
+
+
+define infer-shape :: [Shape] -> Expr -> Shape
+  _ [EInt _] -> SInt
+  _ [EBool _] -> SBool
+  _ ENil -> SNil
+  env [EVar index] -> shape-at env index
+  env [EAdd left right] -> add-shape (infer-shape env left) (infer-shape env right)
+  _ [EEq _ _] -> SBool
+  env [EIf _ yes no] -> join-shape (infer-shape env yes) (infer-shape env no)
+  env [ECons head tail] -> SCons (infer-shape env head) (infer-shape env tail)
+  env [ECar pair] -> car-shape (infer-shape env pair)
+  env [ECdr pair] -> cdr-shape (infer-shape env pair)
+  _ [EIsInt _] -> SBool
+
+
+;;; Specialized execution plan
+
+| PDynamic is the escape hatch.  Reflection, unknown foreign values, eval,
+| advice, dynamic symbol lookup and similar operations in a real Lisp host can
+| force values back across this boundary.  Known code need not pay that cost.
+data Plan
+  = PInt Int
+  | PBool Bool
+  | PNil
+  | PVar Int
+  | PAddInt Plan Plan
+  | PEqInt Plan Plan
+  | PIfBool Plan Plan Plan
+  | PCons Plan Plan
+  | PCarCons Plan
+  | PCdrCons Plan
+  | PIsInt Plan
+  | PDynamic Expr
+
+
+define specialize :: [Shape] -> Expr -> Plan
+  _ [EInt value] -> PInt value
+  _ [EBool value] -> PBool value
+  _ ENil -> PNil
+  _ [EVar index] -> PVar index
+  shapes [EAdd left right]
+    | and? (shape-eq? (infer-shape shapes left) SInt)
+           (shape-eq? (infer-shape shapes right) SInt)
+      -> PAddInt (specialize shapes left) (specialize shapes right)
+  _ [EAdd left right] -> PDynamic (EAdd left right)
+  shapes [EEq left right]
+    | and? (shape-eq? (infer-shape shapes left) SInt)
+           (shape-eq? (infer-shape shapes right) SInt)
+      -> PEqInt (specialize shapes left) (specialize shapes right)
+  _ [EEq left right] -> PDynamic (EEq left right)
+  shapes [EIf condition yes no]
+    | shape-eq? (infer-shape shapes condition) SBool
+      -> PIfBool (specialize shapes condition)
+                  (specialize shapes yes)
+                  (specialize shapes no)
+  _ [EIf condition yes no] -> PDynamic (EIf condition yes no)
+  shapes [ECons head tail] -> PCons (specialize shapes head) (specialize shapes tail)
+  shapes [ECar pair]
+    | cons-shape? (infer-shape shapes pair) -> PCarCons (specialize shapes pair)
+  _ [ECar pair] -> PDynamic (ECar pair)
+  shapes [ECdr pair]
+    | cons-shape? (infer-shape shapes pair) -> PCdrCons (specialize shapes pair)
+  _ [ECdr pair] -> PDynamic (ECdr pair)
+  shapes [EIsInt value] -> PIsInt (specialize shapes value)
+
+
+define cons-shape? :: Shape -> Bool
+  [SCons _ _] -> True
+  _ -> False
+
+
+define eval-plan :: [Object] -> Plan -> Object
+  _ [PInt value] -> OFixnum value
+  _ [PBool value] -> OBool value
+  _ PNil -> ONil
+  env [PVar index] -> object-at env index
+  env [PAddInt left right] -> add-objects (eval-plan env left) (eval-plan env right)
+  env [PEqInt left right] -> OBool (object-eq? (eval-plan env left) (eval-plan env right))
+  env [PIfBool condition yes no] ->
+    if object-truthy? (eval-plan env condition)
+      then eval-plan env yes
+      else eval-plan env no
+  env [PCons head tail] -> OCons (eval-plan env head) (eval-plan env tail)
+  env [PCarCons pair] -> car-object (eval-plan env pair)
+  env [PCdrCons pair] -> cdr-object (eval-plan env pair)
+  env [PIsInt value] -> is-int-object (eval-plan env value)
+  env [PDynamic expression] -> eval-object env expression
+
+
+;;; Introspection for the demo
+
+define generic-nodes :: Plan -> Int
+  [PDynamic _] -> 1
+  [PAddInt left right] -> generic-nodes left + generic-nodes right
+  [PEqInt left right] -> generic-nodes left + generic-nodes right
+  [PIfBool condition yes no] -> generic-nodes condition + generic-nodes yes + generic-nodes no
+  [PCons head tail] -> generic-nodes head + generic-nodes tail
+  [PCarCons pair] -> generic-nodes pair
+  [PCdrCons pair] -> generic-nodes pair
+  [PIsInt value] -> generic-nodes value
+  _ -> 0
+
+
+define specialized-nodes :: Plan -> Int
+  [PAddInt left right] -> 1 + specialized-nodes left + specialized-nodes right
+  [PEqInt left right] -> 1 + specialized-nodes left + specialized-nodes right
+  [PIfBool condition yes no] -> 1 + specialized-nodes condition + specialized-nodes yes + specialized-nodes no
+  [PCons head tail] -> 1 + specialized-nodes head + specialized-nodes tail
+  [PCarCons pair] -> 1 + specialized-nodes pair
+  [PCdrCons pair] -> 1 + specialized-nodes pair
+  [PIsInt value] -> 1 + specialized-nodes value
+  _ -> 0
+
+
+define same-semantics? :: [Object] -> [Shape] -> Expr -> Bool
+  objects shapes expression ->
+    object-eq?
+      (eval-object objects expression)
+      (eval-plan objects (specialize shapes expression))
+
+
+;;; Examples
+
+define add-one :: Expr
+  EAdd (EVar 0) (EInt 1)
+
+
+define list-head-plus-one :: Expr
+  EAdd (ECar (EVar 0)) (EInt 1)
+
+
+define uncertain-add :: Expr
+  EAdd (EVar 0) (EInt 10)
+
+
+tests
+  :dynamic-semantics:
+  assert-eq (object-eq? (eval-object (list (OFixnum 41)) add-one) (OFixnum 42)) True "dynamic Lisp-object semantics still works"
+  assert-eq (object-eq? (eval-object (list (OCons (OFixnum 9) ONil)) list-head-plus-one) (OFixnum 10)) True "cons/car semantics is ordinary universal-object evaluation"
+  :dynamic-semantics:
+
+  :inference:
+  assert-eq (shape-eq? (infer-shape (list SInt) add-one) SInt) True "shape inference proves integer addition"
+  assert-eq (shape-eq? (infer-shape (list (SCons SInt SNil)) list-head-plus-one) SInt) True "shape inference sees through a known cons"
+  assert-eq (shape-eq? (infer-shape (list SAny) uncertain-add) SAny) True "unknown dynamic inputs stay dynamic"
+  :inference:
+
+  :specialization:
+  def int-plan (specialize (list SInt) add-one)
+  assert-eq (generic-nodes int-plan) 0 "known integer code does not need a generic object operation"
+  assert-eq ((specialized-nodes int-plan) > 0) True "the optimizer emitted specialized plan nodes"
+
+  def unknown-plan (specialize (list SAny) uncertain-add)
+  assert-eq ((generic-nodes unknown-plan) > 0) True "genuinely unknown object code retains a dynamic escape hatch"
+  :specialization:
+
+  :semantic-preservation:
+  assert-eq (same-semantics? (list (OFixnum 7)) (list SInt) add-one) True "specialization preserves the dynamic object semantics"
+  assert-eq (same-semantics? (list (OCons (OFixnum 9) ONil)) (list (SCons SInt SNil)) list-head-plus-one) True "specialized car/add agrees with generic evaluation"
+  assert-eq (same-semantics? (list (OFixnum 5)) (list SAny) uncertain-add) True "falling back to the universal object boundary is observationally identical"
+  :semantic-preservation:

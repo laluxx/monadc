@@ -1,3 +1,5 @@
+/// opt_dead_arg_elim.c — IR optimization pass: dead arg elim
+//// Implementation
 /*
  * Remove dead results from calls whose callee is audited as pure.
  *
@@ -6,7 +8,6 @@
  * audited runtime helper with a CALL-only summary, can be removed when its
  * result has no uses.
  *
- * Ported from Nytrix ir/opt/dead_arg_elim.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

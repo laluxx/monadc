@@ -1,3 +1,5 @@
+/// ir.h — semantic IR contract and public API
+//// Public contract
 #ifndef MONADC_EMIT_IR_H
 #define MONADC_EMIT_IR_H
 
@@ -89,7 +91,7 @@ typedef enum {
   IR_VEC4_SAR_I64,
   IR_VEC4_REDUCE_ADD_I64, /* dst = scalar a + sum of four lanes in b */
   /* SIMD vec8 packed i64 (256-bit, 4--i64).  Verifier/type-map/vectorizer
-   * are fully wired.  Object encoders lower these through the NIR-fallback
+   * are fully wired.  Object encoders lower these through the IR-fallback
    * path until native ymm (x86-64) / SVE (AArch64) emission is added. */
   IR_VEC8_LOAD_I64,
   IR_VEC8_STORE_I64,
@@ -173,6 +175,15 @@ typedef enum {
  * the operation cannot overflow. Allows codegen to emit non-checking variants.
  */
 #define IR_INST_F_NO_OVERFLOW 256u
+
+/*
+ * Ephemeral proof/analysis flags.  These may be minted only by verified Emit
+ * transforms in the current process.  They are deliberately erased at binary
+ * import/export boundaries: a cache file is a transport artifact, not a proof
+ * certificate capable of granting stronger optimization authority.
+ */
+#define IR_INST_F_EPHEMERAL_PROOF_MASK \
+  (IR_INST_F_EFFECTS_KNOWN | IR_INST_F_NARROW32 | IR_INST_F_NO_OVERFLOW)
 
 /* Packed IR_CALL aggregate-argument metadata. */
 #define IR_ARG_AGG_SIZE_MASK 0x00ffffffu
@@ -287,7 +298,7 @@ typedef bool (*ir_call_resolver_t)(void *ctx, const char *symbol,
  *
  * These describe runtime representation, not source syntax. The IR owns this
  * vocabulary because the field lives on the instruction: lowering records the
- * facts at the AST-to-IR boundary, and the optimization passes read them back
+ * facts at the verified producer-to-IR boundary, and the optimization passes read them back
  * to reason about aliasing and null-check elimination. A value known to be
  * IR_SEM_REP_OBJECT or IR_SEM_REP_STRING is never a raw pointer, so passes
  * must not insert null checks around it.
@@ -326,7 +337,7 @@ typedef struct {
   unsigned flags;
   unsigned effects;
   /* Immutable source-semantic facts for the produced value. Numeric values
-   * match semantic-rep / semantic-ownership at the AST-to-IR boundary. */
+   * match semantic-rep / semantic-ownership at the verified IR boundary. */
   uint8_t semantic_rep;
   uint8_t semantic_ownership;
   bool semantic_mutable;
@@ -429,7 +440,7 @@ typedef struct {
   int *idom;
 } ir_cfg_t;
 
-bool ir_type_map_init(ir_type_map_t *map, const ir_func_t *nyir,
+bool ir_type_map_init(ir_type_map_t *map, const ir_func_t *ir,
                           size_t local_count);
 void ir_type_map_free(ir_type_map_t *map);
 
@@ -501,7 +512,6 @@ bool ir_cfg_natural_loop_blocks(const ir_cfg_t *cfg, size_t latch,
  * On success `f` contains owned IR_PHI metadata. Optimizers preserve
  * those PHIs; machine lowering destroys them with predecessor-edge copies.
  */
-bool ir_mem2reg(ir_func_t *f);
 bool ir_validate_constraints(const ir_func_t *f, char *err,
                                  size_t err_len);
 bool ir_metadata_summary(const ir_func_t *f,
@@ -532,32 +542,23 @@ void ir_dump_diff(FILE *out, const ir_func_t *before,
 void ir_dump_cfg(FILE *out, const ir_func_t *f, const char *name);
 void ir_dump_stats(FILE *out, const ir_opt_stats_t *stats);
 bool ir_dump_binary(FILE *out, const ir_func_t *f, const char *name);
-/** Load a versioned IR binary into `out`, freeing its old contents.
- * Current output is v11; v1--v7 are normalized into the current opcode table,
- * v8 effect metadata is normalized to the current effect model, v10 adds
- * parameter-type serialization, and v11 appends f64 reduction opcodes without
- * renumbering the older serialized opcode table.
- * Rejects incompatible format versions and writes a diagnostic to `err`. */
+/** Load a versioned, untrusted IR transport into `out`, freeing its old contents.
+ * Current output is v13.  v1--v7 are normalized into the current opcode table;
+ * v8 introduces phi/effect fields, v10 parameter types, and v11 f64 reductions.
+ * v13 makes the trust boundary explicit: serialized range facts and ephemeral
+ * optimizer-proof flags never grant authority on import, baseline effects are
+ * reconstructed from opcode/symbol semantics, and canonical streams must end
+ * exactly after the function payload.  Rejects incompatible/corrupt formats
+ * and writes a diagnostic to `err`. */
 bool ir_load_binary(FILE *in, ir_func_t *out, char *name,
                         size_t name_len, char *err, size_t err_len);
-bool ir_const_fold(ir_func_t *f);
-/* Sparse conditional constant propagation for SSA/PHI IR. */
-bool ir_sccp(ir_func_t *f);
-bool ir_copy_prop(ir_func_t *f);
-bool ir_peephole(ir_func_t *f);
-bool ir_dce(ir_func_t *f);
-bool ir_cfg_simplify(ir_func_t *f);
-/* Convert exact, short, side-effect-free i64 diamonds to IR_SELECT_I64. */
-bool ir_if_convert(ir_func_t *f);
-/* Fold boolean PHIs in proven-constant, side-effect-free diamonds. */
-bool ir_phiopt(ir_func_t *f);
-bool ir_compact(ir_func_t *f);
-bool ir_cse(ir_func_t *f);
-bool ir_strength_reduce(ir_func_t *f);
-bool ir_dead_store_elim(ir_func_t *f);
-bool ir_redundant_load_elim(ir_func_t *f);
-bool ir_licm(ir_func_t *f);
-bool ir_jump_thread(ir_func_t *f);
+/* Canonical optimizer pass surface.  Declarations and pipeline identity are
+ * generated from one manifest so pass names and implementation prototypes
+ * cannot drift independently. */
+#define MONAD_OPT_PASS(id, fn, name) bool fn(ir_func_t *f);
+#include "opt_pass_catalog.def"
+#undef MONAD_OPT_PASS
+
 /** Optimize `f` at O0--O3. `stats` may be NULL; when supplied it receives
  * before/after counts and per-pass timings. O2+ preserve SSA PHIs until
  * machine lowering. */
@@ -593,9 +594,7 @@ bool ir_tv_equiv_straightline(const ir_func_t *before,
  * multi-input interpreter TV for branches or when Z3 is unavailable. */
 bool ir_tv_smt_equiv(const ir_func_t *before, const ir_func_t *after,
                          char *err, size_t err_len);
-bool ir_memory_ssa_forward(ir_func_t *f);
 
-/* Roadmap seed passes (bounded, correctness-first). */
 /*
  * Return the audited effects for a known runtime call. Unknown calls retain
  * the conservative CALL|UNKNOWN_SIDE_EFFECT summary.
@@ -607,46 +606,7 @@ unsigned ir_effective_effects(const ir_inst_t *inst);
 bool ir_effect_summary(const ir_func_t *f, unsigned *out_mask,
                            size_t *out_reads, size_t *out_writes,
                            size_t *out_calls);
-bool ir_null_align_facts(ir_func_t *f);
-bool ir_iv_simplify(ir_func_t *f);
-bool ir_bounds_check_elim(ir_func_t *f);
-bool ir_null_check_elim(ir_func_t *f);
-bool ir_overflow_check_elim(ir_func_t *f);
-bool ir_egraph_local(ir_func_t *f);
-bool ir_apply_rules(ir_func_t *f);
-bool ir_inline_small(ir_func_t *f);
-bool ir_inline_general(ir_func_t *f);
-/* Propagate constants through conservative local pure calls. */
-bool ir_ipa_constprop(ir_func_t *f);
-bool ir_loop_unroll(ir_func_t *f);
-bool ir_scev_lite(ir_func_t *f);
-bool ir_irce(ir_func_t *f);
-bool ir_loop_idiom(ir_func_t *f);
-bool ir_loop_rotate(ir_func_t *f);
-bool ir_loop_interchange(ir_func_t *f);
-bool ir_memcombine(ir_func_t *f);
-bool ir_loop_versioning(ir_func_t *f);
-bool ir_loop_unswitch(ir_func_t *f);
-bool ir_iv_elim(ir_func_t *f);
-bool ir_gvn_pre(ir_func_t *f);
-bool ir_loop_vectorize(ir_func_t *f);
-bool ir_slp_vectorize(ir_func_t *f);
-bool ir_alias_store_sink(ir_func_t *f);
-bool ir_narrow(ir_func_t *f);
-bool ir_phi_elim(ir_func_t *f);
-bool ir_tbuf_scalar_len(ir_func_t *f);
-bool ir_tbuf_private_object(ir_func_t *f);
 bool ir_tbuf_promote_alloca(ir_func_t *f);
-bool ir_points_to_sroa(ir_func_t *f);
-bool ir_store_sink(ir_func_t *f);
-bool ir_aggregate_sroa(ir_func_t *f);
-bool ir_polyhedral_nest(ir_func_t *f);
-bool ir_kernel_hint(ir_func_t *f);
-bool ir_block_layout(ir_func_t *f);
-bool ir_escape_sroa(ir_func_t *f);
-bool ir_sroa_scalar(ir_func_t *f);
-bool ir_alias_analysis(ir_func_t *f);
-bool ir_cvp(ir_func_t *f);
 bool ir_devirtualize(ir_func_t *f);
 bool ir_func_specialize(ir_func_t *f);
 /* Self-tail-call conversion. `func_name` is the name of the function
@@ -656,24 +616,15 @@ bool ir_func_specialize(ir_func_t *f);
  * Argument rebinding relies on the ABI convention that parameters live in
  * local slots 0..param_count-1, spilled by the machine prologue. */
 bool ir_tail_call(ir_func_t *f, const char *func_name);
-bool ir_adce(ir_func_t *f);
-bool ir_dead_arg_elim(ir_func_t *f);
-bool ir_vrp(ir_func_t *f);
-bool ir_prefetch_insert(ir_func_t *f);
-bool ir_polyhedral_tiling(ir_func_t *f);
 
 
 size_t isle_rule_count(void);
 const char *isle_rule_name(size_t i);
 int isle_rule_cost(size_t i);
 /** Shared ISLE applicator for IR (text/optimizer path). */
-bool isle_apply_nir(ir_func_t *f);
-bool ir_algebraic_combine(ir_func_t *f);
-bool ir_double_neg(ir_func_t *f);
-bool ir_reassoc_add(ir_func_t *f);
+bool isle_apply_ir(ir_func_t *f);
 bool ir_rewrite_fuel(ir_func_t *f);
 /** Equality-saturation e-graph over pure scalar integer ops (see opt/egraph.c). */
-bool ir_egraph_rewrite(ir_func_t *f);
 void ir_egraph_stats(unsigned long long *runs,
                        unsigned long long *fuel_exhausted);
 
@@ -690,7 +641,6 @@ bool native_profile_read(FILE *in, uint64_t *edge_count, uint64_t *steps,
                             uint64_t *hash);
 void native_profile_set_runtime(uint64_t edges, uint64_t steps);
 bool native_profile_should_inline(size_t callee_insts);
-bool ir_icp_profile(ir_func_t *f);
 uint64_t native_profile_edges(void);
 uint64_t native_profile_steps(void);
 bool native_profile_load_path(const char *path, char *err, size_t err_len);
@@ -701,7 +651,7 @@ uint64_t native_profile_edge_hot(size_t from_pc, size_t to_pc);
 uint64_t native_profile_loop_hot(size_t header_pc);
 
 /*
- * Fast-math mode: when enabled (MONADC_EMIT_FAST_MATH=1), the optimizer may
+ * Fast-math mode: when enabled (MONAD_EMIT_FAST_MATH=1), the optimizer may
  * reorder floating-point operations, fold NaN/Inf checks, and use
  * reciprocal-based strength reduction.
  */

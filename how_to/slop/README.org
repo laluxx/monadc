@@ -1,65 +1,115 @@
-#+title: slop
+#+title: slop — curated language showpieces
+#+startup: overview
 
-Sixteen original programs plus two classics, all self-contained, all
-compiling against the current compiler.  Each file carries its own
-commentary and (where the subject is pure) its own tests.  Read
-=NOTES.org= first -- it is the field map of which corners of the current
-compiler bite and which idioms are proven.
+This directory is deliberately small now.
 
-* Terminal eye-candy (truecolor, no libc)
+=slop/= used to contain a large pile of terminal demos, fractals, games, and
+"look, the compiler can run this" programs.  Those were useful while Monad was
+young.  They are much less interesting now that the language can host serious
+syntax extensions, live programs, temporal logic, quantitative reasoning, and
+compiler-shaped experiments in ordinary source.
 
-| file           | what you see                           | what it shows off                                                   |
-|----------------+----------------------------------------+---------------------------------------------------------------------|
-| =Mandelbrot.mon= | a breathing zoom into Seahorse Valley  | escape-time kernels, cosine palettes, the canonical frame engine    |
-| =Julia.mon=      | Julia sets as the seed walks a circle  | same kernel, new fixed point: c is now the animation                |
-| =Plasma.mon=     | four sines through a vaporwave palette | stateless fields: the picture is a pure function of (x, y, t)       |
-| =Fire.mon=       | the classic demoscene fire             | hash noise instead of diffusion, smoothed flicker octaves           |
-| =Matrix.mon=     | digital rain                           | pure per-column physics, glyph tables by pattern match              |
-| =Fern.mon=       | a Barnsley fern from the chaos game    | affine IFS maps, an iterated-LCG dice roller, cursor-addressed dots |
-| =SortViz.mon=    | bubble sort as a wall chart            | sorting as a fold over frames, cursor-addressed bars                |
-| =Life.mon=       | Conway with a Gosper gun               | the universe is one list threaded through the loop                  |
-| =Langton.mon=    | the ant and its emergent highway       | a two-rule machine, 11k steps of pure recursion per second          |
+The new rule is simple:
 
-* Interactive
+#+begin_quote
+Keep an example only when it is visually excellent, theoretically interesting,
+or reveals something specifically Monad-shaped.
+#+end_quote
 
-| file      | what you do                | what it shows off                                                             |
-|-----------+----------------------------+-------------------------------------------------------------------------------|
-| =Snake.mon= | steer with wasd, q resigns | termios raw mode, non-blocking =sys-read=, the body is the loop's one parameter |
+Generated =.mo= files are intentionally absent.  This directory is source.
 
-* Windows (raylib FFI)
+* The survivors
 
-| file            | what you see                      | what it shows off                                  |
-|-----------------+-----------------------------------+----------------------------------------------------|
-| =Starfield.mon=   | warp-speed stars, mouse-reactive  | 220 stateless stars: deterministic hash orbits     |
-| =FractalTree.mon= | a swaying cherry-blossom tree     | recursion as structure, wind as one global         |
-| =Lorenz.mon=      | the butterfly attractor, orbiting | Euler integration + a hand-rolled 3D→2D projection |
+** ZCode
 
-* Language showpieces
+| file              | why it stays |
+|-------------------+--------------|
+| =Starfield.mon=   | A beautiful stateless animation: the complete field is a pure function of star index and time.  It is a very good demonstration that "animation" does not imply a mutable object graph. |
+| =FractalTree.mon= | Small recursive graphics with a strong visual payoff.  The structure of the picture is visibly the structure of the recursion. |
 
-| file                         | what it does                                  | what it shows off                           |
-|------------------------------+-----------------------------------------------+---------------------------------------------|
-| =Brainfuck.mon=                | runs real Brainfuck programs ("Hello World!") | a whole interpreter as one pure fold        |
-| =Primes.mon=                   | the infinite sieve + a skyline of prime gaps  | =Lazy= streams, =delay=/=force=, infinite data  |
-| =Sierpinski.mon=               | one fractal, two algorithms                   | string recursion vs Pascal mod 2            |
-| =Alchemy.mon=                  | chemical equations in reader syntax           | reader macros and compile-time transformers |
-| =Derivative.mon=               | regex with AND and NOT                        | Brzozowski derivatives, DSL notation        |
-| =Boids.mon= / =Harmonograph.mon= | flocking / pendulum art                       | live-tunable globals via =monad connect=      |
+These are the two examples marked =:author "ZCode"= in the supplied tree and
+are preserved intact.
 
-* Run them
+** Claude, selectively
 
-#+begin_src sh
-./make all                # build the compiler
-./make install local      # optional: install under ./local without sudo
-monad how_to/slop/Mandelbrot.mon && ./Mandelbrot
-#+end_src
+| file               | why it survives the purge |
+|--------------------+---------------------------|
+| =Alchemy.mon=      | The best old example in the directory.  Chemical notation becomes typed source syntax and =combustion= is a compile-time transformer.  This actually demonstrates Monad rather than merely implementing an algorithm. |
+| =Derivative.mon=   | Brzozowski derivatives plus type-directed reader syntax.  Intersection and complement make the example more than a toy regexp matcher. |
+| =Harmonograph.mon= | Tiny, visual, and live-tunable through =monad connect=.  It demonstrates the running image rather than only batch compilation. |
 
-Terminal demos assume an 80x24-or-bigger truecolor terminal.  Window demos
-want a display.  =Snake.mon= wants a real TTY (it takes the terminal raw
-and restores it on exit).  If links fail with =undefined symbol:
-rt_value_*= after a compiler rebuild, clear the module cache:
-=rm -rf ~/.cache/monad=.
+The old non-runnable =Amb.mon= sketch and the generic demo pile were removed.
+There is nothing wrong with Mandelbrot sets, Conway Life, Snake, Matrix rain,
+Brainfuck interpreters, Julia sets, sorting animations, or prime sieves; they
+simply no longer represent the most interesting thing about Monad.
 
-=NOTES.org= documents every compiler quirk these demos work around; several
-tricks (inline-asm =nanosleep=, list-as-world state, iterated-LCG
-randomness, pure string builders + one builtin write) are reusable patterns
-rather than one-offs.
+* OpenAI
+
+The =OpenAI/= directory is intentionally different.  These are language/theory
+showpieces rather than generic programming exercises.
+
+| file                    | subject | central idea |
+|-------------------------+---------+--------------|
+| =OpenAI/LispObjects.mon= | hosted Lisp / Glemax | A universal Lisp object model can be semantically real while inference specializes most values away from the generic object representation. |
+| =OpenAI/Quantities.mon= | QTT | A miniature 0/1/w quantitative checker implemented in Monad itself; sequential resource use adds, branch use joins, application scales. |
+| =OpenAI/Homology.mon= | algebraic topology | Build simplicial boundary matrices over GF(2), row-reduce them, and compute Betti numbers for a circle, disk, disconnected space, and triangulated sphere. |
+| =OpenAI/BDD.mon= | Boolean semantics | Shannon expansion + reduction gives a canonical ordered BDD, making semantic equivalence structural equality. |
+| =OpenAI/Mu.mon= | temporal logic | Finite modal mu-calculus model checking, least/greatest fixed points, CTL encodings, duality, and concrete witnesses. |
+
+Read =OpenAI/README.org= for the philosophy connecting these examples.
+
+* What was removed
+
+The supplied directory also contained:
+
+- =Amb.mon= — explicitly a non-runnable sketch with invented syntax.
+- =Boids.mon=
+- =Brainfuck.mon=
+- =Fern.mon=
+- =Fire.mon=
+- =Julia.mon=
+- =Langton.mon=
+- =Life.mon=
+- =Lorenz.mon=
+- =Mandelbrot.mon=
+- =Matrix.mon=
+- =Plasma.mon=
+- =Primes.mon=
+- =Sierpinski.mon=
+- =Snake.mon=
+- =SortViz.mon=
+
+Most of those are perfectly respectable examples in isolation.  The problem is
+curatorial: together they make Monad look like a language being demonstrated by
+the same benchmark toys used for every other language.
+
+A language with reader extensions, quantitative typing, algebraic effects,
+first-class syntax, native compilation, a persistent embedded image, and an
+Emacs-class stress test should have stranger examples.
+
+* Validation note
+
+The retained original files came from the supplied tree.  The new OpenAI
+modules were written against the syntax and Core APIs in the supplied Monad
+=core= snapshot.  The packaging environment used to curate this tar did not
+contain the =monad= compiler executable, so the new sources could be checked
+structurally and against Core vocabulary but could not be compiler-executed
+here.  They deliberately avoid invented language syntax and keep to patterns
+already present in Core and the compiling =how_to= corpus.
+
+* Curatorial direction
+
+Good future additions should satisfy at least one of these:
+
+1. *It makes a mathematical idea executable.*
+2. *It demonstrates a language facility that is difficult to fake in a toy
+   language.*
+3. *It is visually strong enough that the implementation technique itself is
+   worth studying.*
+4. *It exercises the persistent/live/embedded nature of Monad.*
+5. *It would be interesting even if it were not filed under =how_to/=.*
+
+Bad future additions are examples whose only thesis is "Monad has loops,
+recursion, arithmetic, and terminal escape codes".
+
+That battle has been won.

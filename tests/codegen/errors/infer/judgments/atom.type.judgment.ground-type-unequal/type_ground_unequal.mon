@@ -1,0 +1,21 @@
+:TEST-ID tests.type.judgment.type-unequal-ground
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION codegen
+:TEST-CATEGORY 90-diagnostics
+:TEST-SUBSET judgments
+:TEST-QUALITY semantic-regression
+:TEST-CODEGEN-ATOM atom.type.judgment.type-unequal-ground
+:TEST-CONTEXT monadc.context.type-theory.first-class-judgments
+:TEST-PURPOSE Dependent conversion does not equate embedded Int and Float types through numeric coercion.
+:TEST-ATOM Empty Gamma rejects Int definitionally equal to Float at Type.
+:TEST-EXPECT fail:compile
+:TEST-MENU errors/infer/judgments/atom.type.judgment.ground-type-unequal
+:TEST-MENU-PATH codegen/errors/infer/judgments/atom.type.judgment.ground-type-unequal
+:TEST-ATOM-LEAF atom.type.judgment.type-unequal-ground
+:TEST-CLI-TARGET codegen errors infer judgments
+:TEST-COVERAGE dep.c:embedded ground type comparison
+:TEST-USES-ATOM atom.type.judgment.type-unequal
+
+(module Main)
+{} ⊢ Int ≡ Float : Type

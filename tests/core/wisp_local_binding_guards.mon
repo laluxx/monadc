@@ -1,0 +1,25 @@
+:TEST-ID tests.core.wisp.local-binding-guards
+:TEST-PURPOSE Local `def` and `name = value` bindings own following guard clauses.
+:TEST-ATOM Verify guards compare the bound local value, not the function arguments.
+:TEST-EXPECT parse-json
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/wisp/local-binding-guards
+
+
+define status-from-assignment :: Int -> Int
+  value -> status = (value - 1)
+             | < 0       -> 10
+             | otherwise -> 20
+
+
+define status-from-def :: Int -> Int
+  value -> def status (value - 1)
+             | < 0       -> 30
+             | otherwise -> 40
+
+tests
+  assert-eq (status-from-assignment 0) 10 "assignment binding feeds the guard subject"
+  assert-eq (status-from-assignment 2) 20 "assignment binding fallback"
+  assert-eq (status-from-def 0) 30 "def binding feeds the guard subject"
+  assert-eq (status-from-def 2) 40 "def binding fallback"

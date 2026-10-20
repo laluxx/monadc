@@ -1,0 +1,96 @@
+#+TITLE: Monad Native Cycle 5 — Source Release and Verification Ledger
+#+DATE: 2026-10-08
+#+STARTUP: showeverything
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:emit:glyph:qtt:verification:release:
+
+* Delivery contract
+
+This source archive is a connected sibling tree containing =emit/=, =glyph/=
+and =qtt/=. =qtt/= is the UNMODIFIED supplied QTT source snapshot used as
+semantic reference, not a claimed fully compiled compiler/frontend. The change
+set is in =glyph/= (Glyph-to-Emit admission, tests, build integration) and
+=emit/= (Cycle 5 documentation and explicit integration gate). Cycle 4's
+Emit native correctness changes are carried forward unchanged.
+
+The package contains *source and documents only*, not stale object files,
+prebuilt archives, generated test executables or toolchain caches. The original
+=emit= backend library still builds independently of =glyph= or =qtt=.
+
+* Release gates exercised on the full worktree
+
+| Gate | Outcome / evidence | Scope |
+|------+--------------------+-------|
+| Emit GCC standalone release | PASS: make check oracle, full 64 x 24 optimizer corpus | Existing Emit semantics plus native 24-program oracle |
+| Glyph standalone Make | PASS | Kernel, importer, render, instance schemas, mock-QTT-native dialect fixture |
+| Glyph/Emit Make integration | PASS | Sealed graph -> IR -> MIR, both branches, caller memory state, rejected inputs |
+| Glyph CMake GCC | PASS: 5/5 CTest | Independent CMake target compiled for Glyph Emit adapter |
+| Glyph CMake Clang | PASS: 5/5 CTest | Independent strict compiler build |
+| Glyph/Emit Clang direct fixture | PASS | The source adapter and its test compile with Clang -Werror |
+| QTT full frontend/compiler | NOT RUN | This snapshot does not contain surrounding frontend, imported types/effects and harness |
+| Glyph graph emitted as native x86-64 bytes | NOT RUN | MIR verifier != native semantic equivalence |
+| ABI SysV/Win64 matrix | NOT RUN | Scope of Cycle 6/7 |
+
+Use the following reproducible commands from the containing directory. GCC
+and Clang must be installed for independent dual-toolchain gates.
+
+#+begin_src sh
+make -C emit BUILD=build/cycle5 check oracle
+make -C glyph test
+make -C emit BUILD=build/cycle5 integration-check
+cmake -S glyph -B glyph/build-integration \
+  -DGLYPH_EMIT_ROOT="$PWD/emit" \
+  -DGLYPH_EMIT_LIBRARY="$PWD/emit/build/cycle5/libmonad_emit.a" \
+  -DBUILD_TESTING=ON
+cmake --build glyph/build-integration -j
+ctest --test-dir glyph/build-integration --output-on-failure
+(cd glyph && sha256sum -c MANIFEST.sha256)
+sha256sum -c MANIFEST.sha256
+#+end_src
+
+* Specific landed changes
+
+- =glyph/integration/glyph_emit.c=: generic graph+IR verification; runtime
+  protocol fail-closed admission; correct SSA destination for terminators;
+  imported pointer-to-place semantics; cycle-detecting DFS; allocation and
+  inliner error handling; mandatory source literal resolver.
+- =glyph/integration/glyph_emit_artifact.c=: mandatory QTT dialect artifact
+  verification before generic runtime projection (separate link boundary).
+- =glyph/include/glyph/glyph_emit.h=: explicit verification failure result,
+  constant-resolver and ownership/publication contract.
+- =glyph/tests/test_glyph_emit.c=: positive CFG, PHI, pointer mutation, both
+  branch edges, IR/MIR validation; negative schema and literal authority.
+- =glyph/tests/test_glyph_emit_artifact.c=: negative absent/forged artifacts.
+- =glyph/Makefile=, =glyph/CMakeLists.txt=, =emit/Makefile=: opt-in cross-target
+  graph while preserving independent standalone builds.
+- =emit/CYCLE5_GLYPH_QTT_BRIDGE.org=: detailed research-grade correction
+  ledger, architectural proof frontier and Cycle 6 action items.
+
+* Claim boundary
+
+[DEC id:dec.emit.c05-release-scope-2026-10-08 src:emit/CYCLE5_GLYPH_QTT_BRIDGE.org,glyph/tests/test_glyph_emit.c conf:high]
+  Passing machine-IR verification is not proof of native code correctness.
+  Passing the mock QTT-native dialect fixture is not end-to-end authority from
+  the whole source-level compiler. The runtime import ABI is currently a
+  pointer-to-place fragment, not a general type-classified ABI. Resource,
+  effect and resumption protocols remain rejected until runtime semantics are
+  independently modeled. A separate linkable integration test must replace
+  optimistic assumptions about the optimizer and x86-64 encoder.
+
+* Documentation navigation
+
+- [[file:emit/CYCLE5_GLYPH_QTT_BRIDGE.org][Cross-subsystem proof and fix ledger]]
+- [[file:emit/README.org][Native Emit architecture and invariants]]
+- [[file:emit/THEORY.org][Native lowering theory]]
+- [[file:emit/CYCLE4_AUDIT.org][Preceding native backend audit]]
+- [[file:glyph/README.org][Glyph IR kernel, QTT dialect and bridges]]
+- [[file:glyph/QTT_GLYPH_CYCLE_04.org][Glyph/QTT Cycle 04 notes]]
+- [[file:qtt/README.org][QTT reference rigor and source authority]]
+
+* Packaging integrity
+
+The =glyph/MANIFEST.sha256= tracks only Glyph source and documentation files.
+The root =MANIFEST.sha256= tracks all shipped files except itself. A successful
+manifest verification means source bytes were transferred intact, not that
+compiler transformations are proved correct. The provided archives do not
+invent or assert licensing absent in the supplied source.

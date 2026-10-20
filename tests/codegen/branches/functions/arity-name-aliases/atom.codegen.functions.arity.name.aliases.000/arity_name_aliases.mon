@@ -1,0 +1,24 @@
+:TEST-ID tests.codegen.arity-name-aliases.000
+:TEST-TIER regression
+:TEST-STATUS core-regression
+:TEST-CODEGEN-ATOM atom.codegen.functions.arity-name-aliases
+:TEST-QUALITY core-regression
+:TEST-SUBSET arity-name-aliases
+:TEST-CATEGORY functions
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Numeric and slash arity spellings resolve to a function's declared canonical name.
+:TEST-ATOM A three-argument function can be called by its base, numeric-suffix, or slash-arity name.
+:TEST-EXPECT compile, run
+:TEST-MENU branches/functions/arity-name-aliases/atom.codegen.functions.arity.name.aliases.000
+:TEST-MENU-PATH codegen/branches/functions/arity-name-aliases/atom.codegen.functions.arity.name.aliases.000
+:TEST-CLI-TARGET codegen branches functions arity-name-aliases
+:TEST-EXPECT-STDOUT-B64 NgoxNQo2CjE1Cg==
+
+(module Main)
+(define (zip a b c) (+ a b c))
+(define (sum3 a b c) (+ a b c))
+(show (zip3 1 2 3))
+(show (zip/3 4 5 6))
+(show (sum 1 2 3))
+(show (sum/3 4 5 6))

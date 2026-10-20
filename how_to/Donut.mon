@@ -58,7 +58,7 @@ module Donut
    compute-sample visible? pixel-index shade-for
    repeat-char repeat-float blank-chars far-depths
    update-buffers scan-phi scan-theta prepare-frame draw-frame
-   spin-frames]
+   spin-frames start-animation]
 
 ;;; The shade ramp, darkest to brightest.
 
@@ -301,9 +301,6 @@ define start-animation :: -io-> ()
   def started (begin-terminal-animation stdout)
   def status (spin-frames 0.0 0.0 120)
   def ended (end-terminal-animation stdout)
-
-
-start-animation
 
 
 tests

@@ -25,9 +25,76 @@ class BytecodeModuleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             harness = Path(td) / "bytecode_harness.c"
             exe = Path(td) / "bytecode_harness"
-            harness.write_text(source, encoding="utf-8")
+            harness.write_text(
+                textwrap.dedent(
+                    r'''
+                    #include "bytecode.h"
+                    #include <stdio.h>
+                    #include <stdlib.h>
 
-            subprocess.run(
+                    static uint32_t bc_test_index(bool ok, uint32_t index,
+                                                  const BcError *error) {
+                        if (!ok) {
+                            fprintf(stderr, "bytecode insertion failed: %s\n",
+                                    error->message);
+                            exit(99);
+                        }
+                        return index;
+                    }
+
+                    static uint32_t bc_test_add_const(BcProgram *program,
+                                                      BcValue value) {
+                        uint32_t index = 0;
+                        BcError error;
+                        bool ok =
+                            bc_program_add_const(program, value, &index, &error);
+                        return bc_test_index(ok, index, &error);
+                    }
+
+                    static uint32_t bc_test_add_native_typed(
+                        BcProgram *program, const char *name, BcNativeFn fn,
+                        void *userdata, BcType return_type, uint8_t min_arity,
+                        uint8_t max_arity) {
+                        uint32_t index = 0;
+                        BcError error;
+                        bool ok = bc_program_add_native_typed(
+                            program, name, fn, userdata, return_type,
+                            min_arity, max_arity, &index, &error);
+                        return bc_test_index(ok, index, &error);
+                    }
+
+                    static uint32_t bc_test_add_inline_cache(BcProgram *program,
+                                                             uint32_t callsite) {
+                        uint32_t index = 0;
+                        BcError error;
+                        bool ok = bc_program_add_inline_cache(
+                            program, callsite, &index, &error);
+                        return bc_test_index(ok, index, &error);
+                    }
+
+                    static uint32_t bc_test_add_deopt_point(
+                        BcProgram *program, uint32_t safepoint,
+                        uint32_t first_register, uint32_t register_count,
+                        uint32_t source_id) {
+                        uint32_t index = 0;
+                        BcError error;
+                        bool ok = bc_program_add_deopt_point(
+                            program, safepoint, first_register, register_count,
+                            source_id, &index, &error);
+                        return bc_test_index(ok, index, &error);
+                    }
+
+                    #define bc_program_add_const bc_test_add_const
+                    #define bc_program_add_native_typed bc_test_add_native_typed
+                    #define bc_program_add_inline_cache bc_test_add_inline_cache
+                    #define bc_program_add_deopt_point bc_test_add_deopt_point
+                    '''
+                )
+                + source,
+                encoding="utf-8",
+            )
+
+            compilation = subprocess.run(
                 [
                     "gcc",
                     "-std=c99",
@@ -42,12 +109,14 @@ class BytecodeModuleTests(unittest.TestCase):
                     "-o",
                     str(exe),
                 ],
-                check=True,
+                check=False,
                 cwd=ROOT,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
+            if compilation.returncode != 0:
+                return compilation
 
             return subprocess.run(
                 [str(exe)],
@@ -143,9 +212,9 @@ class BytecodeModuleTests(unittest.TestCase):
                 if (read_leb(bin) != BC_MAGIC) return 6;
                 if (read_leb(bin) != BC_VERSION_MAJOR) return 7;
                 if (read_leb(bin) != BC_VERSION_MINOR) return 8;
-                if (read_leb(bin) != 6) return 9;
-                uint64_t saw_code = 0, saw_const = 0, saw_debug = 0, saw_deopt = 0, saw_ic = 0;
-                for (int i = 0; i < 6; i++) {
+                if (read_leb(bin) != 7) return 9;
+                uint64_t saw_code = 0, saw_const = 0, saw_debug = 0, saw_deopt = 0, saw_ic = 0, saw_functions = 0;
+                for (int i = 0; i < 7; i++) {
                     uint64_t id = read_leb(bin);
                     uint64_t size = read_leb(bin);
                     if (id == BC_SECTION_CODE) saw_code = 1;
@@ -153,9 +222,10 @@ class BytecodeModuleTests(unittest.TestCase):
                     if (id == BC_SECTION_DEBUG) saw_debug = 1;
                     if (id == BC_SECTION_DEOPT) saw_deopt = 1;
                     if (id == BC_SECTION_IC) saw_ic = 1;
+                    if (id == BC_SECTION_FUNCTIONS) saw_functions = 1;
                     fseek(bin, (long)size, SEEK_CUR);
                 }
-                if (!saw_code || !saw_const || !saw_debug || !saw_deopt || !saw_ic) return 10;
+                if (!saw_code || !saw_const || !saw_debug || !saw_deopt || !saw_ic || !saw_functions) return 10;
 
                 char dump_buf[2048] = {0};
                 char dec_buf[2048] = {0};
@@ -172,6 +242,114 @@ class BytecodeModuleTests(unittest.TestCase):
 
                 bc_vm_free(&vm);
                 bc_program_free(&program);
+                return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_program_table_index_overflow_returns_bcerrors(self):
+        """TEST-ID: tests.bytecode.table-index-overflow
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: constant, native, inline-cache, and deopt table overflow returns BcError without changing counts or output indexes.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode.h, bytecode.c:bc_program_add_const/native/inline_cache/deopt_point
+        """
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode.h"
+            #include <stdio.h>
+            #include <string.h>
+
+            #undef bc_program_add_const
+            #undef bc_program_add_native_typed
+            #undef bc_program_add_inline_cache
+            #undef bc_program_add_deopt_point
+
+            static int rejected(BcError *error, uint32_t index,
+                               const char *message, size_t count,
+                               size_t expected_count) {
+                if (index != 77 || count != expected_count ||
+                    !strstr(error->message, message)) {
+                    fprintf(stderr, "unexpected overflow result: %s\n",
+                            error->message);
+                    return 1;
+                }
+                return 0;
+            }
+
+            int main(void) {
+                if (SIZE_MAX <= UINT32_MAX) return 0;
+                size_t too_many = (size_t)UINT32_MAX + 1u;
+                BcProgram program;
+                bc_program_init(&program, "table-overflow");
+                BcError error;
+                uint32_t index = 77;
+
+                program.const_count = too_many;
+                if (bc_program_add_const(&program, bc_value_i64(1), &index,
+                                         &error) ||
+                    rejected(&error, index, "constant count exceeds",
+                             program.const_count, too_many))
+                    return 1;
+
+                program.native_count = too_many;
+                if (bc_program_add_native(&program, "native", NULL, NULL,
+                                          0, 0, &index, &error) ||
+                    rejected(&error, index, "native count exceeds",
+                             program.native_count, too_many))
+                    return 2;
+                if (bc_program_add_native_typed(
+                        &program, "native", NULL, NULL, BC_TYPE_NIL, 0, 0,
+                        &index, &error) ||
+                    rejected(&error, index, "native count exceeds",
+                             program.native_count, too_many))
+                    return 3;
+
+                program.inline_cache_count = too_many;
+                if (bc_program_add_inline_cache(&program, 0, &index, &error) ||
+                    rejected(&error, index, "inline cache count exceeds",
+                             program.inline_cache_count, too_many))
+                    return 4;
+
+                program.deopt_count = too_many;
+                if (bc_program_add_deopt_point(&program, 0, 0, 0, 0, &index,
+                                               &error) ||
+                    rejected(&error, index, "deopt point count exceeds",
+                             program.deopt_count, too_many))
+                    return 5;
+
+                program.const_count = 0;
+                program.native_count = 0;
+                program.inline_cache_count = 0;
+                program.deopt_count = 0;
+                bc_program_free(&program);
+
+                #define bc_program_add_const bc_test_add_const
+                BcProgram optimizer;
+                bc_program_init(&optimizer, "optimizer-table-overflow");
+                uint32_t c1 = bc_program_add_const(&optimizer,
+                                                   bc_value_i64(1));
+                uint32_t c2 = bc_program_add_const(&optimizer,
+                                                   bc_value_i64(2));
+                bc_emit_const(&optimizer, 0, c1, bc_span("overflow.mon", 1, 1));
+                bc_emit_const(&optimizer, 1, c2, bc_span("overflow.mon", 1, 3));
+                bc_emit_abc(&optimizer, BC_OP_ADD, 2, 0, 1,
+                            bc_span("overflow.mon", 1, 5));
+                bc_emit_return(&optimizer, 2, bc_span("overflow.mon", 1, 7));
+                optimizer.const_count = too_many;
+                BcOptimizeOptions options = bc_optimize_options_default();
+                if (bc_optimize_program(&optimizer, &options, NULL, &error) ||
+                    !strstr(error.message, "constant count exceeds") ||
+                    optimizer.code[2].op != BC_OP_ADD)
+                    return 6;
+                optimizer.const_count = 2;
+                bc_program_free(&optimizer);
                 return 0;
             }
             '''
@@ -232,6 +410,26 @@ class BytecodeModuleTests(unittest.TestCase):
                 bc_program_free(&control);
                 if (rc) return rc;
 
+                BcProgram bad_register;
+                bc_program_init(&bad_register, "bad-register");
+                uint32_t value = bc_program_add_const(&bad_register, bc_value_i64(1));
+                bc_emit_const(&bad_register, 0, value, bc_span("<bad>", 3, 1));
+                bc_emit_return(&bad_register, 0, bc_span("<bad>", 3, 3));
+                bad_register.register_count = 0;
+                rc = expect_reject(&bad_register, "register r0 out of range");
+                if (rc) return 5;
+                FILE *trace = tmpfile();
+                if (!trace) return 6;
+                BcError trace_error;
+                if (bc_verify_trace(&bad_register, trace, &trace_error) ||
+                    !strstr(trace_error.message, "register r0 out of range")) {
+                    fprintf(stderr, "trace verifier did not reject bad register: %s\n",
+                            trace_error.message);
+                    return 7;
+                }
+                fclose(trace);
+                bc_program_free(&bad_register);
+
                 BcProgram jit_program;
                 bc_program_init(&jit_program, "jit-boundary");
                 uint32_t c = bc_program_add_const(&jit_program, bc_value_i64(7));
@@ -254,6 +452,362 @@ class BytecodeModuleTests(unittest.TestCase):
                 }
                 bc_jit_artifact_free(&artifact);
                 bc_program_free(&jit_program);
+                return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_calls_captures_mutual_recursion_and_tailcall_replacement(self):
+        """TEST-ID: tests.bytecode.call-tailcall-contract
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: bytecode calls preserve capture and argument layout, mutual recursion returns correctly, and tail recursion reuses one frame.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode.h, bytecode.c
+        """
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode.h"
+            #include <stdio.h>
+            #include <string.h>
+
+            static bool add_const(BcProgram *program, BcValue value, uint32_t *out) {
+                *out = bc_program_add_const(program, value);
+                return true;
+            }
+
+            static bool add_function(BcProgram *program, const char *name,
+                                     uint32_t entry, uint32_t end, uint32_t regs,
+                                     const BcType *params, uint16_t argc,
+                                     const BcType *captures, uint16_t capturec,
+                                     BcType result) {
+                BcError error;
+                uint32_t index;
+                if (!bc_program_add_function(program, name, entry, end, regs,
+                                             params, argc, captures, capturec,
+                                             result, &index, &error)) {
+                    fprintf(stderr, "function failed: %s\n", error.message);
+                    return false;
+                }
+                return true;
+            }
+
+            int main(void) {
+                BcError error;
+                BcProgram captured;
+                bc_program_init(&captured, "captured-call");
+                uint32_t two, forty;
+                if (!add_const(&captured, bc_value_i64(2), &two) ||
+                    !add_const(&captured, bc_value_i64(40), &forty)) return 1;
+                bc_emit(&captured, (BcInstr){BC_OP_NOP, 0, 0, 0, 0},
+                        bc_span("call.mon", 1, 0));
+                bc_emit_const(&captured, 0, two, bc_span("call.mon", 1, 1));
+                bc_emit(&captured, (BcInstr){BC_OP_MAKE_CLOSURE, 1, 0, 1, 1},
+                        bc_span("call.mon", 1, 3));
+                bc_emit_const(&captured, 2, forty, bc_span("call.mon", 1, 5));
+                bc_emit(&captured, (BcInstr){BC_OP_CALL, 3, 1, 2, 1},
+                        bc_span("call.mon", 1, 7));
+                bc_emit_return(&captured, 3, bc_span("call.mon", 1, 9));
+                bc_emit(&captured, (BcInstr){BC_OP_ADD, 2, 0, 1, 0},
+                        bc_span("call.mon", 2, 1));
+                bc_emit_return(&captured, 2, bc_span("call.mon", 2, 3));
+                BcType i64 = BC_TYPE_I64;
+                if (!add_function(&captured, "entry", 0, 6, 4, NULL, 0, NULL, 0,
+                                  BC_TYPE_I64) ||
+                    !add_function(&captured, "captured-add", 6, 8, 3, &i64, 1,
+                                  &i64, 1, BC_TYPE_I64)) return 2;
+                bool optimized = bc_optimize_program(&captured, NULL, NULL, &error);
+                if (!optimized ||
+                    captured.functions[0].end != 5 ||
+                    captured.functions[1].entry != 5 ||
+                    captured.functions[1].end != 7) {
+                    fprintf(stderr, "function offset compaction failed: %s "
+                            "(ok=%d, f0=%u, f1=%u..%u)\n", error.message,
+                            optimized, captured.functions[0].end,
+                            captured.functions[1].entry,
+                            captured.functions[1].end);
+                    return 18;
+                }
+                FILE *decompiled = tmpfile();
+                if (!decompiled) return 19;
+                bc_decompile_monad(&captured, decompiled);
+                rewind(decompiled);
+                char decompile_text[1024] = {0};
+                fread(decompile_text, 1, sizeof(decompile_text) - 1, decompiled);
+                fclose(decompiled);
+                if (!strstr(decompile_text, "function captured-add") ||
+                    !strstr(decompile_text, "(call ")) {
+                    fprintf(stderr, "decompiler omitted function/call boundary:\n%s\n",
+                            decompile_text);
+                    return 20;
+                }
+                BcVM vm;
+                bc_vm_init(&vm);
+                BcValue result;
+                if (!bc_vm_run(&vm, &captured, &result, &error) ||
+                    result.kind != BC_VALUE_I64 || result.as.i64 != 42) {
+                    fprintf(stderr, "captured call failed: %s\n", error.message);
+                    return 3;
+                }
+                FILE *binary = tmpfile();
+                if (!binary || !bc_write_binary(&captured, binary, &error)) {
+                    fprintf(stderr, "function serialization failed: %s\n",
+                            error.message);
+                    return 4;
+                }
+                rewind(binary);
+                BcBinaryInfo binary_info;
+                if (!bc_read_binary_info(binary, &binary_info, &error) ||
+                    binary_info.major != BC_VERSION_MAJOR ||
+                    binary_info.minor != BC_VERSION_MINOR ||
+                    binary_info.unknown_section_count != 0) return 5;
+                fclose(binary);
+                bc_vm_free(&vm);
+                bc_program_free(&captured);
+
+                BcProgram tail;
+                bc_program_init(&tail, "tail-recursion");
+                BcClosure self = {.program = &tail, .function_index = 1};
+                uint32_t self_const, n_const, zero, minus_one;
+                if (!add_const(&tail, bc_value_closure(&self), &self_const) ||
+                    !add_const(&tail, bc_value_i64(1000000), &n_const) ||
+                    !add_const(&tail, bc_value_i64(0), &zero) ||
+                    !add_const(&tail, bc_value_i64(-1), &minus_one)) return 6;
+                bc_emit_const(&tail, 0, self_const, bc_span("tail.mon", 1, 1));
+                bc_emit_const(&tail, 1, n_const, bc_span("tail.mon", 1, 2));
+                bc_emit(&tail, (BcInstr){BC_OP_CALL, 2, 0, 1, 1},
+                        bc_span("tail.mon", 1, 3));
+                bc_emit_return(&tail, 2, bc_span("tail.mon", 1, 4));
+                bc_emit_const(&tail, 1, zero, bc_span("tail.mon", 2, 1));
+                bc_emit(&tail, (BcInstr){BC_OP_LE, 2, 0, 1, 0},
+                        bc_span("tail.mon", 2, 2));
+                bc_emit(&tail, (BcInstr){BC_OP_IF, 2, 0, 0, 0},
+                        bc_span("tail.mon", 2, 3));
+                bc_emit_return(&tail, 1, bc_span("tail.mon", 2, 4));
+                bc_emit(&tail, (BcInstr){BC_OP_ELSE, 0, 0, 0, 0},
+                        bc_span("tail.mon", 2, 5));
+                bc_emit_const(&tail, 3, minus_one, bc_span("tail.mon", 2, 6));
+                bc_emit(&tail, (BcInstr){BC_OP_ADD, 4, 0, 3, 0},
+                        bc_span("tail.mon", 2, 7));
+                bc_emit_const(&tail, 5, self_const, bc_span("tail.mon", 2, 8));
+                bc_emit(&tail, (BcInstr){BC_OP_TAILCALL, 5, 4, 1, 0},
+                        bc_span("tail.mon", 2, 9));
+                bc_emit(&tail, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("tail.mon", 2, 10));
+                bc_emit_return(&tail, 1, bc_span("tail.mon", 2, 11));
+                if (!add_function(&tail, "entry", 0, 4, 3, NULL, 0, NULL, 0,
+                                  BC_TYPE_I64) ||
+                    !add_function(&tail, "countdown", 4, 15, 6, &i64, 1, NULL, 0,
+                                  BC_TYPE_I64)) return 7;
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &tail, &result, &error) ||
+                    result.kind != BC_VALUE_I64 || result.as.i64 != 0 ||
+                    vm.call_frame_capacity != 8) {
+                    fprintf(stderr, "tail call failed: %s (frames=%zu)\n",
+                            error.message, vm.call_frame_capacity);
+                    return 8;
+                }
+                bc_vm_free(&vm);
+                bc_program_free(&tail);
+
+                BcProgram mutually;
+                bc_program_init(&mutually, "mutual-tailcalls");
+                BcClosure even = {.program = &mutually, .function_index = 1};
+                BcClosure odd = {.program = &mutually, .function_index = 2};
+                uint32_t even_const, odd_const, mutual_zero, mutual_minus_one;
+                uint32_t mutual_n;
+                if (!add_const(&mutually, bc_value_closure(&even), &even_const) ||
+                    !add_const(&mutually, bc_value_closure(&odd), &odd_const) ||
+                    !add_const(&mutually, bc_value_i64(0), &mutual_zero) ||
+                    !add_const(&mutually, bc_value_i64(-1), &mutual_minus_one) ||
+                    !add_const(&mutually, bc_value_i64(100000), &mutual_n))
+                    return 11;
+                bc_emit_const(&mutually, 0, even_const, bc_span("mutual.mon", 1, 1));
+                bc_emit_const(&mutually, 1, mutual_n, bc_span("mutual.mon", 1, 2));
+                bc_emit(&mutually, (BcInstr){BC_OP_CALL, 2, 0, 1, 1},
+                        bc_span("mutual.mon", 1, 3));
+                bc_emit_return(&mutually, 2, bc_span("mutual.mon", 1, 4));
+                bc_emit_const(&mutually, 1, mutual_zero, bc_span("mutual.mon", 2, 1));
+                bc_emit(&mutually, (BcInstr){BC_OP_EQ, 2, 0, 1, 0},
+                        bc_span("mutual.mon", 2, 2));
+                bc_emit(&mutually, (BcInstr){BC_OP_IF, 2, 0, 0, 0},
+                        bc_span("mutual.mon", 2, 3));
+                bc_emit(&mutually, (BcInstr){BC_OP_BOOL, 3, 0, 0, 1},
+                        bc_span("mutual.mon", 2, 4));
+                bc_emit_return(&mutually, 3, bc_span("mutual.mon", 2, 5));
+                bc_emit(&mutually, (BcInstr){BC_OP_ELSE, 0, 0, 0, 0},
+                        bc_span("mutual.mon", 2, 6));
+                bc_emit_const(&mutually, 4, mutual_minus_one,
+                              bc_span("mutual.mon", 2, 7));
+                bc_emit(&mutually, (BcInstr){BC_OP_ADD, 5, 0, 4, 0},
+                        bc_span("mutual.mon", 2, 8));
+                bc_emit_const(&mutually, 6, odd_const,
+                              bc_span("mutual.mon", 2, 9));
+                bc_emit(&mutually, (BcInstr){BC_OP_TAILCALL, 6, 5, 1, 0},
+                        bc_span("mutual.mon", 2, 10));
+                bc_emit(&mutually, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("mutual.mon", 2, 11));
+                bc_emit_return(&mutually, 3, bc_span("mutual.mon", 2, 12));
+                bc_emit_const(&mutually, 1, mutual_zero,
+                              bc_span("mutual.mon", 3, 1));
+                bc_emit(&mutually, (BcInstr){BC_OP_EQ, 2, 0, 1, 0},
+                        bc_span("mutual.mon", 3, 2));
+                bc_emit(&mutually, (BcInstr){BC_OP_IF, 2, 0, 0, 0},
+                        bc_span("mutual.mon", 3, 3));
+                bc_emit(&mutually, (BcInstr){BC_OP_BOOL, 3, 0, 0, 0},
+                        bc_span("mutual.mon", 3, 4));
+                bc_emit_return(&mutually, 3, bc_span("mutual.mon", 3, 5));
+                bc_emit(&mutually, (BcInstr){BC_OP_ELSE, 0, 0, 0, 0},
+                        bc_span("mutual.mon", 3, 6));
+                bc_emit_const(&mutually, 4, mutual_minus_one,
+                              bc_span("mutual.mon", 3, 7));
+                bc_emit(&mutually, (BcInstr){BC_OP_ADD, 5, 0, 4, 0},
+                        bc_span("mutual.mon", 3, 8));
+                bc_emit_const(&mutually, 6, even_const,
+                              bc_span("mutual.mon", 3, 9));
+                bc_emit(&mutually, (BcInstr){BC_OP_TAILCALL, 6, 5, 1, 0},
+                        bc_span("mutual.mon", 3, 10));
+                bc_emit(&mutually, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("mutual.mon", 3, 11));
+                bc_emit_return(&mutually, 3, bc_span("mutual.mon", 3, 12));
+                if (!add_function(&mutually, "entry", 0, 4, 3, NULL, 0,
+                                  NULL, 0, BC_TYPE_BOOL) ||
+                    !add_function(&mutually, "even", 4, 16, 7, &i64, 1,
+                                  NULL, 0, BC_TYPE_BOOL) ||
+                    !add_function(&mutually, "odd", 16, 28, 7, &i64, 1,
+                                  NULL, 0, BC_TYPE_BOOL)) return 12;
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &mutually, &result, &error) ||
+                    result.kind != BC_VALUE_BOOL || !result.as.boolean ||
+                    vm.call_frame_capacity != 8) {
+                    fprintf(stderr, "mutual tailcall failed: %s\n",
+                            error.message);
+                    return 13;
+                }
+                bc_vm_free(&vm);
+                bc_program_free(&mutually);
+
+                BcProgram external;
+                bc_program_init(&external, "external-function");
+                BcProgram caller;
+                bc_program_init(&caller, "cross-program-caller");
+                uint32_t external_two, closure_const, external_forty;
+                if (!add_const(&external, bc_value_i64(2), &external_two) ||
+                    !add_const(&caller, bc_value_i64(40), &external_forty))
+                    return 14;
+                bc_emit_const(&external, 1, external_two,
+                              bc_span("external.mon", 1, 1));
+                bc_emit(&external, (BcInstr){BC_OP_ADD, 2, 0, 1, 0},
+                        bc_span("external.mon", 1, 2));
+                bc_emit_return(&external, 2, bc_span("external.mon", 1, 3));
+                if (!add_function(&external, "add-two", 0, 3, 3, &i64, 1,
+                                  NULL, 0, BC_TYPE_I64)) return 15;
+                BcClosure external_closure = {
+                    .program = &external, .function_index = 0};
+                if (!add_const(&caller, bc_value_closure(&external_closure),
+                               &closure_const)) return 16;
+                bc_emit_const(&caller, 0, closure_const,
+                              bc_span("external.mon", 2, 1));
+                bc_emit_const(&caller, 1, external_forty,
+                              bc_span("external.mon", 2, 2));
+                bc_emit(&caller, (BcInstr){BC_OP_CALL, 2, 0, 1, 1},
+                        bc_span("external.mon", 2, 3));
+                bc_emit_return(&caller, 2, bc_span("external.mon", 2, 4));
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &caller, &result, &error) ||
+                    result.kind != BC_VALUE_I64 || result.as.i64 != 42) {
+                    fprintf(stderr, "cross-program call failed: %s\n",
+                            error.message);
+                    return 17;
+                }
+                bc_vm_free(&vm);
+                bc_program_free(&caller);
+                bc_program_free(&external);
+
+                BcProgram mutable_target;
+                bc_program_init(&mutable_target, "mutable-target");
+                BcProgram mutable_caller;
+                bc_program_init(&mutable_caller, "mutable-caller");
+                uint32_t two_result, three_result, bool_false, mutable_closure_const;
+                if (!add_const(&mutable_target, bc_value_i64(2), &two_result) ||
+                    !add_const(&mutable_target, bc_value_i64(3), &three_result) ||
+                    !add_const(&mutable_caller, bc_value_bool(false), &bool_false))
+                    return 19;
+                bc_emit(&mutable_target, (BcInstr){BC_OP_IF, 0, 0, 0, 0},
+                        bc_span("mutable.mon", 1, 1));
+                bc_emit_const(&mutable_target, 1, two_result,
+                              bc_span("mutable.mon", 1, 2));
+                size_t mutable_else =
+                    bc_emit(&mutable_target, (BcInstr){BC_OP_ELSE, 0, 0, 0, 0},
+                            bc_span("mutable.mon", 1, 3));
+                bc_emit_const(&mutable_target, 1, three_result,
+                              bc_span("mutable.mon", 1, 4));
+                bc_emit(&mutable_target, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("mutable.mon", 1, 5));
+                bc_emit_return(&mutable_target, 1, bc_span("mutable.mon", 1, 6));
+                BcType boolean = BC_TYPE_BOOL;
+                if (!add_function(&mutable_target, "choose", 0, 6, 2,
+                                  &boolean, 1, NULL, 0, BC_TYPE_I64)) return 20;
+                BcClosure mutable_closure = {
+                    .program = &mutable_target, .function_index = 0};
+                if (!add_const(&mutable_caller, bc_value_closure(&mutable_closure),
+                               &mutable_closure_const)) return 21;
+                bc_emit_const(&mutable_caller, 0, mutable_closure_const,
+                              bc_span("mutable.mon", 2, 1));
+                bc_emit_const(&mutable_caller, 1, bool_false,
+                              bc_span("mutable.mon", 2, 2));
+                bc_emit(&mutable_caller, (BcInstr){BC_OP_CALL, 2, 0, 1, 1},
+                        bc_span("mutable.mon", 2, 3));
+                bc_emit_return(&mutable_caller, 2,
+                               bc_span("mutable.mon", 2, 4));
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &mutable_caller, &result, &error) ||
+                    result.kind != BC_VALUE_I64 || result.as.i64 != 3)
+                    return 22;
+                mutable_target.code[mutable_else].op = BC_OP_NOP;
+                if (bc_vm_run(&vm, &mutable_caller, &result, &error) ||
+                    !strstr(error.message, "runtime return type")) {
+                    fprintf(stderr, "callee target cache was not refreshed: %s\n",
+                            error.message);
+                    return 23;
+                }
+                bc_vm_free(&vm);
+                bc_program_free(&mutable_caller);
+                bc_program_free(&mutable_target);
+
+                BcProgram bad;
+                bc_program_init(&bad, "bad-call");
+                BcClosure invalid = {.program = &bad, .function_index = 9};
+                uint32_t invalid_const;
+                if (!add_const(&bad, bc_value_closure(&invalid), &invalid_const))
+                    return 9;
+                bc_emit_const(&bad, 0, invalid_const, bc_span("bad.mon", 1, 1));
+                bc_emit(&bad, (BcInstr){BC_OP_CALL, 1, 0, 2, 0},
+                        bc_span("bad.mon", 1, 2));
+                bc_emit_return(&bad, 1, bc_span("bad.mon", 1, 3));
+                bc_vm_init(&vm);
+                if (bc_vm_run(&vm, &bad, &result, &error) ||
+                    !strstr(error.message, "function index out of range")) {
+                    fprintf(stderr, "malformed call did not fail safely: %s\n",
+                            error.message);
+                    return 10;
+                }
+                FILE *bad_binary = tmpfile();
+                if (!bad_binary ||
+                    bc_write_binary(&bad, bad_binary, &error) ||
+                    !strstr(error.message, "runtime closure constants")) {
+                    fprintf(stderr, "nonportable closure constant serialized: %s\n",
+                            error.message);
+                    return 24;
+                }
+                fclose(bad_binary);
+                bc_vm_free(&vm);
+                bc_program_free(&bad);
                 return 0;
             }
             '''
@@ -443,6 +997,7 @@ class BytecodeModuleTests(unittest.TestCase):
                 BcError error;
                 BcVM vm;
                 BcValue result = bc_value_nil();
+                bc_error_clear(&error);
                 bc_vm_init(&vm);
                 if (!bc_verify(program, &error)) {
                     fprintf(stderr, "verify failed: %s\n", error.message);
@@ -506,6 +1061,228 @@ class BytecodeModuleTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_vm_bounded_loop_consumes_remaining_count(self):
+        """TEST-ID: tests.bytecode.vm-bounded-loop-count
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: bounded loops execute the positive remaining count and reject body writes to that counter.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode.c:bc_vm_run BC_OP_LOOP/BC_OP_END
+        """
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode.h"
+            #include <stdio.h>
+            #include <string.h>
+
+            static int check_count(int64_t count, int64_t expected) {
+                BcProgram program;
+                bc_program_init(&program, "bounded-loop");
+                uint32_t c_count = bc_program_add_const(&program, bc_value_i64(count));
+                uint32_t c_one = bc_program_add_const(&program, bc_value_i64(1));
+                uint32_t c_zero = bc_program_add_const(&program, bc_value_i64(0));
+                bc_emit_const(&program, 0, c_count, bc_span("loop.mon", 1, 1));
+                bc_emit_const(&program, 1, c_one, bc_span("loop.mon", 1, 3));
+                bc_emit_const(&program, 2, c_zero, bc_span("loop.mon", 1, 5));
+                bc_emit(&program, (BcInstr){BC_OP_LOOP, 0, 0, 0, 0},
+                        bc_span("loop.mon", 2, 1));
+                bc_emit_abc(&program, BC_OP_ADD, 2, 2, 1,
+                            bc_span("loop.mon", 3, 3));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("loop.mon", 4, 1));
+                bc_emit_return(&program, 2, bc_span("loop.mon", 5, 1));
+
+                BcError error;
+                BcVM vm;
+                BcValue result = bc_value_nil();
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &program, &result, &error)) {
+                    fprintf(stderr, "loop failed: %s\n", error.message);
+                    bc_vm_free(&vm);
+                    bc_program_free(&program);
+                    return 1;
+                }
+                int64_t remaining = vm.registers[0].as.i64;
+                bc_vm_free(&vm);
+                bc_program_free(&program);
+                if (result.kind != BC_VALUE_I64 || result.as.i64 != expected) {
+                    fprintf(stderr, "count=%lld: expected result %lld, got %lld\n",
+                            (long long)count, (long long)expected,
+                            (long long)result.as.i64);
+                    return 2;
+                }
+                int64_t expected_remaining = count > 0 ? 0 : count;
+                if (remaining != expected_remaining) {
+                    fprintf(stderr, "count=%lld: expected remaining %lld, got %lld\n",
+                            (long long)count, (long long)expected_remaining,
+                            (long long)remaining);
+                    return 3;
+                }
+                return 0;
+            }
+
+            static int check_nested_loops(void) {
+                BcProgram program;
+                bc_program_init(&program, "nested-bounded-loops");
+                uint32_t c_outer = bc_program_add_const(&program, bc_value_i64(2));
+                uint32_t c_inner = bc_program_add_const(&program, bc_value_i64(3));
+                uint32_t c_one = bc_program_add_const(&program, bc_value_i64(1));
+                uint32_t c_zero = bc_program_add_const(&program, bc_value_i64(0));
+                uint32_t c_true = bc_program_add_const(&program, bc_value_bool(true));
+                bc_emit_const(&program, 0, c_outer, bc_span("nested.mon", 1, 1));
+                bc_emit_const(&program, 2, c_zero, bc_span("nested.mon", 1, 3));
+                bc_emit_const(&program, 3, c_one, bc_span("nested.mon", 1, 5));
+                bc_emit_const(&program, 4, c_true, bc_span("nested.mon", 1, 7));
+                bc_emit(&program, (BcInstr){BC_OP_LOOP, 0, 0, 0, 0},
+                        bc_span("nested.mon", 2, 1));
+                bc_emit_const(&program, 1, c_inner, bc_span("nested.mon", 3, 3));
+                bc_emit(&program, (BcInstr){BC_OP_LOOP, 1, 0, 0, 0},
+                        bc_span("nested.mon", 4, 3));
+                bc_emit(&program, (BcInstr){BC_OP_IF, 4, 0, 0, 0},
+                        bc_span("nested.mon", 5, 5));
+                bc_emit_abc(&program, BC_OP_ADD, 2, 2, 3,
+                            bc_span("nested.mon", 6, 7));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("nested.mon", 7, 5));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("nested.mon", 8, 3));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("nested.mon", 9, 1));
+                bc_emit_return(&program, 2, bc_span("nested.mon", 10, 1));
+
+                BcError error;
+                BcVM vm;
+                BcValue result = bc_value_nil();
+                bc_error_clear(&error);
+                bc_vm_init(&vm);
+                bool ok = bc_vm_run(&vm, &program, &result, &error);
+                int64_t outer_remaining = vm.registers[0].as.i64;
+                int64_t inner_remaining = vm.registers[1].as.i64;
+                bc_vm_free(&vm);
+                bc_program_free(&program);
+                if (!ok || result.kind != BC_VALUE_I64 || result.as.i64 != 6 ||
+                    outer_remaining != 0 || inner_remaining != 0) {
+                    fprintf(stderr,
+                            "nested loop mismatch: ok=%d result=%lld counters=%lld,%lld error=%s\n",
+                            ok, (long long)result.as.i64,
+                            (long long)outer_remaining, (long long)inner_remaining,
+                            error.message);
+                    return 1;
+                }
+                return 0;
+            }
+
+            static int check_loop_counter_mutation(void) {
+                BcProgram program;
+                bc_program_init(&program, "mutated-loop-counter");
+                uint32_t c_count = bc_program_add_const(&program, bc_value_i64(2));
+                uint32_t c_one = bc_program_add_const(&program, bc_value_i64(1));
+                bc_emit_const(&program, 2, c_count, bc_span("mutate.mon", 1, 5));
+                bc_emit_const(&program, 0, c_count, bc_span("mutate.mon", 1, 1));
+                bc_emit_const(&program, 1, c_one, bc_span("mutate.mon", 1, 3));
+                bc_emit(&program, (BcInstr){BC_OP_LOOP, 0, 0, 0, 0},
+                        bc_span("mutate.mon", 2, 1));
+                bc_emit(&program, (BcInstr){BC_OP_LOOP, 2, 0, 0, 0},
+                        bc_span("mutate.mon", 3, 1));
+                bc_emit_abc(&program, BC_OP_ADD, 0, 0, 1,
+                            bc_span("mutate.mon", 3, 3));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("mutate.mon", 4, 1));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("mutate.mon", 5, 1));
+                bc_emit_return(&program, 0, bc_span("mutate.mon", 6, 1));
+
+                BcError error;
+                int ok = bc_verify(&program, &error);
+                bc_program_free(&program);
+                if (ok || !strstr(error.message, "modified inside its loop")) {
+                    fprintf(stderr, "mutated loop counter was not rejected: %s\n",
+                            error.message);
+                    return 1;
+                }
+                return 0;
+            }
+
+            int main(void) {
+                if (check_count(-2, 0)) return 1;
+                if (check_count(0, 0)) return 2;
+                if (check_count(1, 1)) return 3;
+                if (check_count(3, 3)) return 4;
+                if (check_nested_loops()) return 5;
+                if (check_loop_counter_mutation()) return 6;
+                return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_vm_rebuilds_control_targets_for_changed_program(self):
+        """TEST-ID: tests.bytecode.vm-control-target-refresh
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: reusable VM target storage is rebuilt after control-flow bytecode changes.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode.c:bc_build_control_targets
+        """
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode.h"
+            #include <stdio.h>
+
+            int main(void) {
+                BcProgram program;
+                bc_program_init(&program, "target-refresh");
+                uint32_t false_value = bc_program_add_const(&program, bc_value_bool(false));
+                bc_emit_const(&program, 0, false_value, bc_span("target.mon", 1, 1));
+                bc_emit_const(&program, 1, false_value, bc_span("target.mon", 1, 3));
+                bc_emit(&program, (BcInstr){BC_OP_IF, 0, 0, 0, 0},
+                        bc_span("target.mon", 2, 1));
+                size_t else_ip = bc_emit(&program, (BcInstr){BC_OP_ELSE, 0, 0, 0, 0},
+                                         bc_span("target.mon", 3, 1));
+                bc_emit(&program, (BcInstr){BC_OP_BOOL, 1, 0, 0, 1},
+                        bc_span("target.mon", 4, 1));
+                bc_emit(&program, (BcInstr){BC_OP_END, 0, 0, 0, 0},
+                        bc_span("target.mon", 5, 1));
+                bc_emit_return(&program, 1, bc_span("target.mon", 6, 1));
+
+                BcVM vm;
+                BcError error;
+                BcValue result = bc_value_nil();
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &program, &result, &error) ||
+                    result.kind != BC_VALUE_BOOL || !result.as.boolean) {
+                    fprintf(stderr, "initial branch failed: %s\n", error.message);
+                    bc_vm_free(&vm);
+                    bc_program_free(&program);
+                    return 1;
+                }
+
+                program.code[else_ip].op = BC_OP_NOP;
+                if (!bc_vm_run(&vm, &program, &result, &error) ||
+                    result.kind != BC_VALUE_BOOL || result.as.boolean) {
+                    fprintf(stderr, "updated branch target stale: %s\n",
+                            error.message);
+                    bc_vm_free(&vm);
+                    bc_program_free(&program);
+                    return 2;
+                }
+
+                bc_vm_free(&vm);
+                bc_program_free(&program);
+                return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_native_calls_inline_cache_and_vm_trace(self):
         """TEST-ID: tests.bytecode.native-ic-trace
         TEST-CONTEXT: monadc.context.bytecode.core
@@ -526,6 +1303,17 @@ class BytecodeModuleTests(unittest.TestCase):
                 (void)userdata;
                 if (argc != 2 || args[0].kind != BC_VALUE_I64 || args[1].kind != BC_VALUE_I64) return false;
                 *result = bc_value_i64(args[0].as.i64 + args[1].as.i64);
+                return true;
+            }
+
+            static bool native_wrong_result(BcVM *vm, const BcValue *args,
+                                            uint8_t argc, BcValue *result,
+                                            void *userdata) {
+                (void)vm;
+                (void)args;
+                (void)argc;
+                (void)userdata;
+                *result = bc_value_bool(true);
                 return true;
             }
 
@@ -580,6 +1368,25 @@ class BytecodeModuleTests(unittest.TestCase):
                     fprintf(stderr, "wrong arity error: %s\n", error.message);
                     return 7;
                 }
+
+                BcProgram bad_result;
+                bc_program_init(&bad_result, "bad-native-result");
+                uint32_t bad_native = bc_program_add_native_typed(
+                    &bad_result, "wrong-result", native_wrong_result, NULL,
+                    BC_TYPE_I64, 0, 0);
+                bc_emit(&bad_result,
+                        (BcInstr){BC_OP_CALL_NATIVE, 0, 0, 0, bad_native},
+                        bc_span("bad-result.mon", 1, 1));
+                bc_emit_return(&bad_result, 0, bc_span("bad-result.mon", 1, 2));
+                bc_vm_init(&vm);
+                if (bc_vm_run(&vm, &bad_result, &result, &error) ||
+                    !strstr(error.message, "violates its signature")) {
+                    fprintf(stderr, "native result signature was not enforced: %s\n",
+                            error.message);
+                    return 8;
+                }
+                bc_vm_free(&vm);
+                bc_program_free(&bad_result);
 
                 bc_program_free(&bad);
                 bc_program_free(&program);
@@ -832,6 +1639,156 @@ class BytecodeModuleTests(unittest.TestCase):
                 bc_jit_artifact_free(&artifact);
                 bc_program_free(&program);
                 return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_vm_and_optimizer_report_i64_divmod_traps(self):
+        """TEST-ID: tests.bytecode.i64-divmod-traps
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: I64 division and remainder by zero or INT64_MIN/-1 fail recoverably in the VM and constant folder.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode.c:value_i64_binary, bc_vm_run
+        """
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode.h"
+            #include <stdint.h>
+            #include <stdio.h>
+            #include <string.h>
+
+            static int check_error(BcProgram *program, bool optimize,
+                                   const char *expected) {
+                BcError error;
+                BcVM vm;
+                BcValue result = bc_value_nil();
+                bc_vm_init(&vm);
+                bool ok = optimize
+                    ? bc_optimize_program(program, NULL, NULL, &error)
+                    : bc_vm_run(&vm, program, &result, &error);
+                bc_vm_free(&vm);
+                if (ok || !strstr(error.message, expected) ||
+                    error.instr != 2 || error.span.line != 3 ||
+                    error.span.column != 7) {
+                    fprintf(stderr, "wrong failure: ok=%d instr=%zu span=%u:%u error=%s\n",
+                            ok, error.instr, error.span.line, error.span.column,
+                            error.message);
+                    return 1;
+                }
+                return 0;
+            }
+
+            static int check_case(BcOp op, int64_t dividend, int64_t divisor,
+                                  const char *expected) {
+                for (int optimize = 0; optimize <= 1; optimize++) {
+                    BcProgram program;
+                    bc_program_init(&program, "divmod-trap");
+                    bc_program_set_debug_mode(&program, BC_DEBUG_FULL_SPANS);
+                    uint32_t a = bc_program_add_const(&program, bc_value_i64(dividend));
+                    uint32_t b = bc_program_add_const(&program, bc_value_i64(divisor));
+                    bc_emit_const(&program, 0, a, bc_span("divmod.mon", 1, 1));
+                    bc_emit_const(&program, 1, b, bc_span("divmod.mon", 2, 1));
+                    bc_emit_abc(&program, op, 2, 0, 1, bc_span("divmod.mon", 3, 7));
+                    bc_emit_return(&program, 2, bc_span("divmod.mon", 4, 1));
+                    int rc = check_error(&program, optimize != 0, expected);
+                    bc_program_free(&program);
+                    if (rc) return rc;
+                }
+                return 0;
+            }
+
+            int main(void) {
+                if (check_case(BC_OP_DIV, 1, 0, "integer division by zero")) return 1;
+                if (check_case(BC_OP_MOD, 1, 0, "integer division by zero")) return 2;
+                if (check_case(BC_OP_DIV, INT64_MIN, -1, "signed integer division overflow")) return 3;
+                if (check_case(BC_OP_MOD, INT64_MIN, -1, "signed integer division overflow")) return 4;
+                return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_baseline_jit_rejects_unsafe_i64_divmod_and_keeps_safe_results(self):
+        """TEST-ID: tests.bytecode.baseline-jit-i64-divmod
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: baseline JIT reports invalid constant I64 divmod and preserves valid constant division.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode.c:bc_jit_check_divmod
+        """
+        if not host_supports_baseline_jit():
+            self.skipTest("baseline JIT is available only on Linux x86_64")
+
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode.h"
+            #include <stdint.h>
+            #include <stdio.h>
+            #include <string.h>
+
+            static int check_bad(BcOp op, int64_t a, int64_t b,
+                                 const char *message) {
+                BcProgram program;
+                bc_program_init(&program, "jit-divmod-error");
+                bc_program_set_debug_mode(&program, BC_DEBUG_FULL_SPANS);
+                uint32_t ca = bc_program_add_const(&program, bc_value_i64(a));
+                uint32_t cb = bc_program_add_const(&program, bc_value_i64(b));
+                bc_emit_const(&program, 0, ca, bc_span("jit-divmod.mon", 1, 1));
+                bc_emit_const(&program, 1, cb, bc_span("jit-divmod.mon", 2, 1));
+                bc_emit_abc(&program, op, 2, 0, 1, bc_span("jit-divmod.mon", 3, 9));
+                bc_emit_return(&program, 2, bc_span("jit-divmod.mon", 4, 1));
+                BcJitArtifact artifact;
+                BcError error;
+                if (bc_jit_compile_baseline(&program, NULL, &artifact, &error) ||
+                    !strstr(error.message, message) || error.instr != 2 ||
+                    error.span.line != 3 || error.span.column != 9) {
+                    fprintf(stderr, "wrong JIT result: instr=%zu span=%u:%u error=%s\n",
+                            error.instr, error.span.line, error.span.column,
+                            error.message);
+                    bc_jit_artifact_free(&artifact);
+                    bc_program_free(&program);
+                    return 1;
+                }
+                bc_jit_artifact_free(&artifact);
+                bc_program_free(&program);
+                return 0;
+            }
+
+            int main(void) {
+                if (check_bad(BC_OP_DIV, 1, 0, "integer division by zero")) return 1;
+                if (check_bad(BC_OP_MOD, INT64_MIN, -1, "signed integer division overflow")) return 2;
+
+                BcProgram program;
+                bc_program_init(&program, "jit-safe-divmod");
+                uint32_t ca = bc_program_add_const(&program, bc_value_i64(21));
+                uint32_t cb = bc_program_add_const(&program, bc_value_i64(3));
+                bc_emit_const(&program, 0, ca, bc_span("safe.mon", 1, 1));
+                bc_emit_const(&program, 1, cb, bc_span("safe.mon", 1, 3));
+                bc_emit_abc(&program, BC_OP_DIV, 2, 0, 1, bc_span("safe.mon", 1, 5));
+                bc_emit_return(&program, 2, bc_span("safe.mon", 1, 7));
+                BcJitArtifact artifact;
+                BcError error;
+                if (!bc_jit_compile_baseline(&program, NULL, &artifact, &error)) {
+                    fprintf(stderr, "safe JIT division failed: %s\n", error.message);
+                    bc_program_free(&program);
+                    return 3;
+                }
+                typedef int64_t (*EntryFn)(void);
+                EntryFn entry = (EntryFn)artifact.entry;
+                int64_t result = entry();
+                bc_jit_artifact_free(&artifact);
+                bc_program_free(&program);
+                return result == 7 ? 0 : 4;
             }
             '''
         )

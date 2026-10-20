@@ -43,7 +43,7 @@ type FailureCause {Cancelled Fault CleanupFault}
 
 
 layout TaskIdentity
-  number :: Int
+  [number :: Int]
 
 
 data FailureTree

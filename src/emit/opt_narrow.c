@@ -1,9 +1,10 @@
+/// opt_narrow.c — IR optimization pass: narrow
+//// Implementation
 /*
  * Range-based i32 narrowing pass: identifies 64-bit integer operations
  * whose operands and results are provably within [INT32_MIN, INT32_MAX]
  * using value facts, enabling machine codegen to emit 32-bit register forms.
  *
- * Ported from Nytrix ir/opt/narrow.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"

@@ -1,0 +1,23 @@
+:TEST-ID tests.parser.multiline-adt-constructors
+:TEST-CONTEXT monadc.context.core-libs.text-parser
+:TEST-PURPOSE Multiline data declarations preserve every pipe-separated constructor.
+:TEST-EXPECT compile, run, all constructors are available
+:TEST-TIER regression
+
+module Parser.MultilineAdtConstructors []
+
+
+data Step e s a
+  = Stop
+  | Skip a
+  | Yield a a
+
+step-tag :: Step e s a -> Int
+  Stop -> 0
+  [Skip _] -> 1
+  [Yield _ _] -> 2
+
+tests
+  assert-eq (step-tag Stop) 0 "first constructor"
+  assert-eq (step-tag (Skip 1)) 1 "second constructor"
+  assert-eq (step-tag (Yield 1 2)) 2 "third constructor"

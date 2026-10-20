@@ -75,22 +75,39 @@ class UnifiedTestEntrypointTests(unittest.TestCase):
         self.assertIn('env["PYTHONUTF8"] = "1"', suites)
 
     def test_tests_tree_is_authored_monad_only(self):
-        files = [p for p in (ROOT / "tests").rglob("*") if p.is_file()]
+        tests_root = ROOT / "tests"
+        # Keep this contract scoped to the fixture corpus, not its sibling
+        # profiling project, documentation inbox, or generated failure state.
+        support_roots = {
+            tests_root / "machine-code-branch-coverage",
+            tests_root / "inbox",
+        }
+        support_files = {tests_root / "README.org"}
+        files = [
+            p for p in tests_root.rglob("*")
+            if p.is_file()
+            and not any(root == p or root in p.parents for root in support_roots)
+            and p not in support_files
+        ]
         self.assertTrue(files)
-        # ``.mo``/``.mqti`` are compiler-generated module/interface artifacts
-        # and ``.json`` files are checked-in AST goldens; none is a second
-        # executable test language. They may coexist with authored ``.mon`` fixtures.
+        # Compiler state and failed LLVM dumps are generated artifacts, while
+        # JSON files are checked-in goldens; none is a second test language.
         json_goldens = {
             ROOT / "tests" / "web_html_reader.json",
             ROOT / "tests" / "codegen" / "branches" / "wisp-codegen"
             / "where-guards" / "atom.codegen.80.wisp.codegen.where.guarded.helper.param"
             / "rt_wisp_where_guarded_helper_param.json",
-            ROOT / "tests" / "codegen" / "errors" / "codegen"
+            ROOT / "tests" / "codegen" / "errors"
             / "finite-type-set" / "atom.type.dep.finite-type-set.non-member-literal"
             / "finite-type-set-non-member-literal.json",
         }
-        non_monad = [p.relative_to(ROOT) for p in files
-                     if p.suffix not in {".mon", ".mo", ".mqti"} and p not in json_goldens]
+        generated_artifacts = {".mo", ".mqti", ".mldstate"}
+        non_monad = [
+            p.relative_to(ROOT) for p in files
+            if p.suffix not in {".mon"} | generated_artifacts
+            and not p.name.endswith(".bad.ll")
+            and p not in json_goldens
+        ]
         self.assertEqual(non_monad, [])
 
     def test_readme_advertises_public_test_front_doors_not_python_scripts(self):

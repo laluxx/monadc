@@ -1,0 +1,10 @@
+:TEST-ID tests.codegen.scheme-return-annotation
+:TEST-TIER regression
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Scheme-style function headers accept a return annotation after the parameter list.
+:TEST-ATOM (define (camera-position) -> List (list 1 2 3))
+:TEST-EXPECT compile, run
+
+(module Main)
+(define (camera-position) -> List (list 1 2 3))
+(assert-eq (camera-position) (list 1 2 3) "return-only annotation")

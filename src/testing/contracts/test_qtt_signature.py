@@ -15,6 +15,11 @@ class QttSignatureTests(unittest.TestCase):
 #include "qtt/anf.h"
 #include <assert.h>
 
+Type *type_bool(void) {
+    static Type boolean = {.kind = TYPE_BOOL};
+    return &boolean;
+}
+
 int main(void) {
     Type string_type = {.kind = TYPE_STRING};
     QttCoreVar owned = {.module_id = 4, .binder_id = 10};

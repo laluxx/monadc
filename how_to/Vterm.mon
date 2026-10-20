@@ -48,6 +48,8 @@
 | keeps those boundaries narrow so protocol reasoning does not depend on I/O.
 
 ;;; Module surface
+module System.Terminal.Vterm where
+
 import Data.Bool
 import Data.Char
 import Data.String
@@ -63,8 +65,6 @@ include <pty.h>
 include <unistd.h>
 include <signal.h>
 include <stdlib.h>
-
-module System.Terminal.Vterm where
 
   :types
     Cell VTerm VTermResult VTermReady VTermFailure
@@ -175,49 +175,31 @@ module System.Terminal.Vterm where
     [alt-cells          :: *Cell]
     [history            :: *Cell]
     [history-capacity   :: Int]
-    [history-count      :: Int]
-    [history-head       :: Int]
+    [history-state      :: Int]
     [read-buffer        :: *U8]
-    [read-capacity      :: Int]
     [pending-output     :: String]
     [master-fd          :: Int]
     [child-pid          :: Int]
-
     [cursor-x           :: Int]
     [cursor-y           :: Int]
-    [saved-x            :: Int]
-    [saved-y            :: Int]
-    [saved-fg           :: U32]
-    [saved-bg           :: U32]
+    [saved-position     :: Int]
+    [saved-colors       :: Int]
     [saved-attr         :: U32]
-    [saved-modes        :: Int]
-    [scroll-top         :: Int]
-    [scroll-bottom      :: Int]
-
+    [scroll-region      :: Int]
     [current-fg         :: U32]
     [current-bg         :: U32]
     [default-fg         :: U32]
     [default-bg         :: U32]
     [current-attr       :: U32]
     [modes              :: Int]
-    [cursor-visible     :: Bool]
-    [cursor-shape       :: Int]
-
+    [cursor-state       :: Int]
     [parser-state       :: Int]
     [string-kind        :: Int]
-    [string-escape      :: Bool]
     [string-buffer      :: String]
     [title-text         :: String]
-
-    [utf8-code          :: Int]
-    [utf8-needed        :: Int]
-    [utf8-minimum       :: Int]
-
-    [csi-private        :: Int]
-    [csi-intermediate   :: Int]
-    [csi-count          :: Int]
+    [utf8-state         :: Int]
+    [csi-markers        :: Int]
     [csi-current        :: Int]
-    [csi-have-current   :: Bool]
     [csi-p0             :: Int]
     [csi-p1             :: Int]
     [csi-p2             :: Int]
@@ -234,87 +216,85 @@ module System.Terminal.Vterm where
     [csi-p13            :: Int]
     [csi-p14            :: Int]
     [csi-p15            :: Int]
-
-    [kitty-keyboard     :: Int]
+    [activity           :: Int]
     [kitty-stack        :: [Int]]
-    [dirty              :: Int]
 
 ;;;;; Representation invariants
 
-|   I1. cols > 0 and rows-count > 0 for every constructed terminal.
-|   I2. cursor-x and cursor-y are clamped to the active geometry.
-|   I3. 0 <= scroll-top <= scroll-bottom < rows-count.
-|   I4. history-count <= history-capacity and history-head names the oldest row.
-|   I5. cells and alt-cells contain exactly cols * rows-count Cell values.
-|   I6. current-cells is selected solely by mode-alt-screen.
-|   I7. parser scratch state is bounded; CSI stores at most sixteen parameters.
-|   I8. dirty is monotone and changes whenever observable screen state changes.
-| Those invariants are more important than the concrete parser organization: the
-| parser may evolve without forcing a renderer or transport backend to change.
+; I1. cols > 0 and rows-count > 0 for every constructed terminal.
+; I2. cursor-x and cursor-y are clamped to the active geometry.
+; I3. 0 <= scroll-top <= scroll-bottom < rows-count.
+; I4. history-count <= history-capacity and history-head names the oldest row.
+; I5. cells and alt-cells contain exactly cols * rows-count Cell values.
+; I6. current-cells is selected solely by mode-alt-screen.
+; I7. parser scratch state is bounded; CSI stores at most sixteen parameters.
+; I8. dirty is monotone and changes whenever observable screen state changes.
+; Those invariants are more important than the concrete parser organization: the
+; parser may evolve without forcing a renderer or transport backend to change.
 
 ;;;; Constants and protocol bits
 ;;;;; Parser states
-    define parser-ground 0
-    define parser-escape 1
-    define parser-csi 2
-    define parser-string 3
+  define parser-ground 0
+  define parser-escape 1
+  define parser-csi 2
+  define parser-string 3
 
-    define string-osc 1
-    define string-dcs 2
-    define string-apc 3
-    define string-pm  4
+  define string-osc 1
+  define string-dcs 2
+  define string-apc 3
+  define string-pm  4
 
 ;;;;; Cell attributes
-    define attr-bold       0x0001
-    define attr-faint      0x0002
-    define attr-italic     0x0004
-    define attr-underline  0x0008
-    define attr-blink      0x0010
-    define attr-reverse    0x0020
-    define attr-invisible  0x0040
-    define attr-strike     0x0080
-    define attr-wide       0x0100
-    define attr-wide-dummy 0x0200
-    define attr-wrapped    0x0400
-    define attr-overline   0x0800
+  define attr-bold       0x0001
+  define attr-faint      0x0002
+  define attr-italic     0x0004
+  define attr-underline  0x0008
+  define attr-blink      0x0010
+  define attr-reverse    0x0020
+  define attr-invisible  0x0040
+  define attr-strike     0x0080
+  define attr-wide       0x0100
+  define attr-wide-dummy 0x0200
+  define attr-wrapped    0x0400
+  define attr-overline   0x0800
 
 ;;;;; Terminal modes
-    define mode-wrap            0x00000001
-    define mode-origin          0x00000002
-    define mode-insert          0x00000004
-    define mode-alt-screen      0x00000008
-    define mode-app-cursor      0x00000010
-    define mode-app-keypad      0x00000020
-    define mode-bracketed-paste 0x00000040
-    define mode-focus-report    0x00000080
-    define mode-mouse-1000      0x00000100
-    define mode-mouse-1002      0x00000200
-    define mode-mouse-1003      0x00000400
-    define mode-mouse-sgr       0x00000800
-    define mode-sync-update     0x00001000
-    define mode-cursor-blink    0x00002000
+  define mode-wrap            0x00000001
+  define mode-origin          0x00000002
+  define mode-insert          0x00000004
+  define mode-alt-screen      0x00000008
+  define mode-app-cursor      0x00000010
+  define mode-app-keypad      0x00000020
+  define mode-bracketed-paste 0x00000040
+  define mode-focus-report    0x00000080
+  define mode-mouse-1000      0x00000100
+  define mode-mouse-1002      0x00000200
+  define mode-mouse-1003      0x00000400
+  define mode-mouse-sgr       0x00000800
+  define mode-sync-update     0x00001000
+  define mode-cursor-blink    0x00002000
 
 ;;;;; Keyboard modifiers
-    define mod-shift   0x01
-    define mod-alt     0x02
-    define mod-control 0x04
-    define mod-super   0x08
-    define mod-meta    0x20
+  define mod-shift   0x01
+  define mod-alt     0x02
+  define mod-control 0x04
+  define mod-super   0x08
+  define mod-meta    0x20
 
 ;;;;; Kitty keyboard flags
-    define kitty-disambiguate 1
-    define kitty-report-events 2
-    define kitty-report-all    8
+  define kitty-disambiguate 1
+  define kitty-report-events 2
+  define kitty-report-all    8
 
 ;;;;; Defaults
-    define default-cell-fg (U32 0xffe5e5e5)
-    define default-cell-bg (U32 0xff000000)
-    define default-history-lines 4096
-    define default-read-capacity 262144
+  define default-cell-fg (U32 0xffe5e5e5)
+  define default-cell-bg (U32 0xff000000)
+  define default-history-lines 4096
+  define default-read-capacity 262144
 
 
-    define default-modes :: Int
-      bit-or mode-wrap mode-cursor-blink
+  define default-modes :: Int
+    bit-or mode-wrap mode-cursor-blink
 
 ;;; Platform seam
 
@@ -327,7 +307,7 @@ module System.Terminal.Vterm where
 | mmap/munmap keep the screen and input buffers contiguous and outside the GC
 | object graph.  The renderer can therefore read cells without boxing.
 
-    define sys-vterm-allocate :: Int -foreign-> *U8
+  define sys-vterm-allocate :: Int -foreign-> *U8
       size ->
         asm mov 9      %rax
             mov size   %rsi
@@ -339,7 +319,7 @@ module System.Terminal.Vterm where
             syscall ret
 
 
-    define sys-vterm-release :: *U8 -> Int -foreign-> Int
+  define sys-vterm-release :: *U8 -> Int -foreign-> Int
       buffer size ->
         asm mov 11     %rax
             mov buffer %rdi
@@ -347,7 +327,7 @@ module System.Terminal.Vterm where
             syscall ret
 
 
-    define sys-vterm-allocate-cells :: Int -foreign-> *Cell
+  define sys-vterm-allocate-cells :: Int -foreign-> *Cell
       count ->
         asm mov 9      %rax
             mov count  %rsi
@@ -360,7 +340,7 @@ module System.Terminal.Vterm where
             syscall ret
 
 
-    define sys-vterm-release-cells :: *Cell -> Int -foreign-> Int
+  define sys-vterm-release-cells :: *Cell -> Int -foreign-> Int
       cells count ->
         asm mov count %rsi
             shl 4     %rsi
@@ -369,13 +349,13 @@ module System.Terminal.Vterm where
             syscall ret
 
 
-    define sys-pointer-int :: *a -foreign-> Int
+  define sys-pointer-int :: *a -foreign-> Int
       pointer ->
         asm mov pointer %rax
             ret
 
 ;;;;; Process control
-    define sys-close-range :: Int -> Int -> Int -foreign-> Int
+  define sys-close-range :: Int -> Int -> Int -foreign-> Int
       first last flags ->
         asm mov 436   %rax
             mov first %rdi
@@ -384,7 +364,7 @@ module System.Terminal.Vterm where
             syscall ret
 
 
-    define sys-kill :: Int -> Int -foreign-> Int
+  define sys-kill :: Int -> Int -foreign-> Int
       pid signal ->
         asm mov 62     %rax
             mov pid    %rdi
@@ -392,15 +372,15 @@ module System.Terminal.Vterm where
             syscall ret
 
 ;;;;; Allocation policy
-    define allocation-failed? :: *a -> Bool
+  define allocation-failed? :: *a -> Bool
       pointer -> (sys-pointer-int pointer) < 0
 
 
-    define allocate-cells :: Int -io-> *Cell
+  define allocate-cells :: Int -io-> *Cell
       count -> sys-vterm-allocate-cells count
 
 
-    define release-cells :: *Cell -> Int -io-> Int
+  define release-cells :: *Cell -> Int -io-> Int
       cells count -> sys-vterm-release-cells cells count
 
 ;;; Pure foundations and cell storage
@@ -410,62 +390,95 @@ module System.Terminal.Vterm where
 
 ;;;; Pure scalar algebra
 ;;;;; Value-level helpers
-    define imin :: Int -> Int -> Int
+  define imin :: Int -> Int -> Int
       a b -> if a < b then a else b
 
 
-    define imax :: Int -> Int -> Int
+  define imax :: Int -> Int -> Int
       a b -> if a > b then a else b
 
 
-    define clamp :: Int -> Int -> Int -> Int
+  define clamp :: Int -> Int -> Int -> Int
       value low high -> if value < low then low else if value > high then high else value
 
 
-    define bit-state :: Int -> Int -> Bool -> Int
+  define bit-state :: Int -> Int -> Bool -> Int
       state bit True  -> bit-or state bit
       state bit False -> state & (~ bit)
 
 
-    define attribute-state :: U32 -> Int -> Bool -> U32
+  define attribute-state :: U32 -> Int -> Bool -> U32
       attributes bit enabled -> U32 (bit-state (Int attributes) bit enabled)
 
 
-    define cursor-min-row :: VTerm -> Int
-      vt -> if (vt.modes & mode-origin) != 0 then vt.scroll-top else 0
+  define cursor-min-row :: VTerm -> Int
+      vt -> if ((vt.modes & mode-origin) != 0) then scroll-top-value vt else 0
 
 
-    define cursor-max-row :: VTerm -> Int
-      vt -> if (vt.modes & mode-origin) != 0 then vt.scroll-bottom else vt.rows-count - 1
+  define scroll-top-value :: VTerm -> Int
+      vt -> vt.scroll-region >> 32
 
 
-    define clamped-cursor-column :: VTerm -> Int -> Int
+  define scroll-bottom-value :: VTerm -> Int
+      vt -> vt.scroll-region & 0xffffffff
+
+
+  define set-scroll-top :: VTerm -> Int -io-> VTerm
+      vt top ->
+        vt.scroll-region <- bit-or (vt.scroll-region & 0xffffffff) ((top & 0xffffffff) << 32)
+        vt
+
+
+  define set-scroll-bottom :: VTerm -> Int -io-> VTerm
+      vt bottom ->
+        vt.scroll-region <- bit-or (vt.scroll-region & 0xffffffff00000000) (bottom & 0xffffffff)
+        vt
+
+
+  define cursor-max-row :: VTerm -> Int
+      vt -> if ((vt.modes & mode-origin) != 0) then scroll-bottom-value vt else vt.rows-count - 1
+
+
+  define clamped-cursor-column :: VTerm -> Int -> Int
       vt column -> clamp column 0 (vt.cols - 1)
 
 
-    define clamped-cursor-row :: VTerm -> Int -> Int
+  define clamped-cursor-row :: VTerm -> Int -> Int
       vt row -> clamp row (cursor-min-row vt) (cursor-max-row vt)
 
 
-    define cell-index :: VTerm -> Int -> Int -> Int
+  define cell-index :: VTerm -> Int -> Int -> Int
       vt row column -> (row * vt.cols) + column
 
 
-    define current-cells :: VTerm -> *Cell
-      vt -> if (vt.modes & mode-alt-screen) != 0 then vt.alt-cells else vt.cells
+  define current-cells :: VTerm -> *Cell
+      vt -> if ((vt.modes & mode-alt-screen) != 0) then vt.alt-cells else vt.cells
 
 
-    define blank-cell :: VTerm -> Cell
+  define blank-cell :: VTerm -> Cell
       vt -> Cell (U32 32) vt.current-fg vt.current-bg (U32 0)
 
 
-    define blank-default-cell :: VTerm -> Cell
+  define blank-default-cell :: VTerm -> Cell
       vt -> Cell (U32 32) vt.default-fg vt.default-bg (U32 0)
 
-;;;;; Owned state mutation
-    define mark-dirty :: VTerm -io-> VTerm
+;;;; Owned state mutation
+  define mark-dirty :: VTerm -io-> VTerm
       vt ->
-        vt.dirty <- vt.dirty + 1
+        def dirty (vt.activity >> 16)
+        def flags (vt.activity & 0xffff)
+        vt.activity <- bit-or ((dirty + 1) << 16) flags
+        vt
+
+
+  define kitty-keyboard-flags :: VTerm -> Int
+      vt -> vt.activity & 0xffff
+
+
+  define set-kitty-keyboard-flags :: VTerm -> Int -io-> VTerm
+      vt flags ->
+        def dirty (vt.activity >> 16)
+        vt.activity <- bit-or (dirty << 16) (flags & 0xffff)
         vt
 
 ;;;; Effectful storage algebra
@@ -584,7 +597,8 @@ module System.Terminal.Vterm where
 
 
   define cube-component :: Int -> Int
-    value -> if value = 0 then 0 else 55 + (value * 40)
+    value | = 0 -> 0
+          _     -> 55 + (value * 40)
 
 
   ╭─ Resolve one xterm 0..255 palette index to an opaque terminal color.
@@ -673,22 +687,22 @@ module System.Terminal.Vterm where
 
 ;;;; Construction and reset
 ;;;;; Construction
-    define initial-vterm :: Int -> Int -> *Cell -> *Cell -> *Cell -> Int -> *U8 -> Int -> VTerm
-      cols rows cells alt history history-capacity read-buffer read-capacity ->
+  define initial-vterm :: Int -> Int -> *Cell -> *Cell -> *Cell -> Int -> *U8 -> VTerm
+      cols rows cells alt history history-capacity read-buffer ->
         VTerm
-          cols rows cells alt history history-capacity 0 0 read-buffer read-capacity "" -1 0
-          0 0 0 0 default-cell-fg default-cell-bg (U32 0) default-modes 0 (rows - 1)
+          cols rows cells alt history history-capacity 0 read-buffer "" -1 0
+          0 0 (bit-or (Int default-cell-fg) ((Int default-cell-bg) << 32)) (U32 0) ((rows - 1) << 32)
           default-cell-fg default-cell-bg default-cell-fg default-cell-bg (U32 0)
-          default-modes True 2
-          parser-ground 0 False "" "Terminal"
-          0 0 0
-          0 0 0 0 False
+          default-modes 10
+          parser-ground 0 "" "Terminal"
+          0
+          0 -1
           0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-          0 [] 1
+          65536 []
 
 
     ╭─ Allocate a terminal with explicit geometry and fixed scrollback capacity.
-    define new-with-scrollback :: Int -> Int -> Int -io-> VTermResult
+  define new-with-scrollback :: Int -> Int -> Int -io-> VTermResult
       cols rows history-capacity
         | cols <= 0 -> VTermFailure -22
         | rows <= 0 -> VTermFailure -22
@@ -715,26 +729,26 @@ module System.Terminal.Vterm where
                 def released-c (release-cells cells (cols * rows))
                 VTermFailure -12
               else
-                def vt (initial-vterm cols rows cells alt history history-capacity read-buffer default-read-capacity)
+                def vt (initial-vterm cols rows cells alt history history-capacity read-buffer)
                 def cleared-a (fill-cells cells (cols * rows) (blank-default-cell vt))
                 def cleared-b (fill-cells alt (cols * rows) (blank-default-cell vt))
                 VTermReady vt
 
 
     ╭─ Allocate a terminal with the default scrollback capacity.
-    define new :: Int -> Int -io-> VTermResult
+  define new :: Int -> Int -io-> VTermResult
       cols rows -> new-with-scrollback cols rows default-history-lines
 
 
     ╭─ Terminate the owned child if present and release every VTerm resource.
-    define close :: VTerm -io-> Int
+  define close :: VTerm -io-> Int
       vt ->
         def killed (if vt.child-pid > 0 then sys-kill vt.child-pid 15 else 0)
         def descriptor-status (if vt.master-fd >= 0 then sys-close vt.master-fd else 0)
         def cells-status (release-cells vt.cells (vt.cols * vt.rows-count))
         def alt-status (release-cells vt.alt-cells (vt.cols * vt.rows-count))
         def history-status (release-cells vt.history (imax 1 (vt.history-capacity * vt.cols)))
-        def read-status (sys-vterm-release vt.read-buffer vt.read-capacity)
+        def read-status (sys-vterm-release vt.read-buffer default-read-capacity)
         if descriptor-status < 0 then descriptor-status
         else if cells-status < 0 then cells-status
         else if alt-status < 0 then alt-status
@@ -742,40 +756,31 @@ module System.Terminal.Vterm where
         else read-status
 
 ;;;;; Reset
-    define reset-parser :: VTerm -io-> VTerm
+  define reset-parser :: VTerm -io-> VTerm
       vt ->
         vt.parser-state  <- parser-ground
         vt.string-kind   <- 0
-        vt.string-escape <- False
         vt.string-buffer <- ""
-        vt.utf8-code     <- 0
-        vt.utf8-needed   <- 0
-        vt.utf8-minimum  <- 0
+        vt.utf8-state    <- 0
         vt
 
 
     ╭─ Restore terminal modes, cursor, parser and both screens to initial state.
-    define reset :: VTerm -io-> VTerm
+  define reset :: VTerm -io-> VTerm
       vt ->
         vt.cursor-x       <- 0
         vt.cursor-y       <- 0
-        vt.saved-x        <- 0
-        vt.saved-y        <- 0
-        vt.saved-fg       <- vt.default-fg
-        vt.saved-bg       <- vt.default-bg
+        vt.saved-position <- 0
+        vt.saved-colors   <- bit-or (Int vt.default-fg) ((Int vt.default-bg) << 32)
         vt.saved-attr     <- (U32 0)
-        vt.saved-modes    <- default-modes
-        vt.scroll-top     <- 0
-        vt.scroll-bottom  <- vt.rows-count - 1
+        vt.scroll-region <- (vt.rows-count - 1) << 32
         vt.current-fg     <- vt.default-fg
         vt.current-bg     <- vt.default-bg
         vt.current-attr   <- (U32 0)
         vt.modes          <- default-modes
-        vt.cursor-visible <- True
-        vt.cursor-shape   <- 2
-        vt.history-count  <- 0
-        vt.history-head   <- 0
-        vt.kitty-keyboard <- 0
+        vt.cursor-state   <- 10
+        vt.history-state  <- 0
+        vt.activity       <- 0
         vt.kitty-stack    <- []
         def p (reset-parser vt)
         def a (clear-screen-buffer vt vt.cells)
@@ -784,16 +789,16 @@ module System.Terminal.Vterm where
 
 ;;;; PTY attachment, spawning and draining
 ;;;;; Descriptor identity and attachment
-    define descriptor :: VTerm -> Int
+  define descriptor :: VTerm -> Int
       vt -> vt.master-fd
 
 
-    define process-id :: VTerm -> Int
+  define process-id :: VTerm -> Int
       vt -> vt.child-pid
 
 
     ╭─ Attach a nonblocking close-on-exec PTY master descriptor to VT.
-    define attach :: VTerm -> Int -io-> VTermResult
+  define attach :: VTerm -> Int -io-> VTermResult
       vt fd | fd < 0 -> VTermFailure fd
       vt fd ->
         def old-flags (sys-fcntl fd F_GETFL 0)
@@ -813,7 +818,7 @@ module System.Terminal.Vterm where
 
 ;;;;; Process spawning
     ╭─ Spawn SHELL on a fresh PTY and attach VT to the PTY master.
-    define spawn-shell :: VTerm -> String -io-> VTermResult
+  define spawn-shell :: VTerm -> String -io-> VTermResult
       vt shell ->
         def master -1
         def pid (forkpty &master nil nil nil)
@@ -838,10 +843,10 @@ module System.Terminal.Vterm where
 
 
     ╭─ Poll child liveness without blocking; descriptor-only terminals remain live.
-    define is-running :: VTerm -io-> Bool
+  define is-running :: VTerm -io-> Bool
       vt | vt.child-pid <= 0 -> vt.master-fd >= 0
       vt ->
-        | wait4 with WNOHANG, preserving an inexpensive poll path for embedders.
+        ; wait4 with WNOHANG, preserving an inexpensive poll path for embedders.
         def status 0
         def result (sys-wait-nohang vt.child-pid &status)
         if result = 0 then True
@@ -852,7 +857,7 @@ module System.Terminal.Vterm where
         else False
 
 
-    define sys-wait-nohang :: Int -> *Int -foreign-> Int
+  define sys-wait-nohang :: Int -> *Int -foreign-> Int
       pid status ->
         asm mov 61     %rax
             mov pid    %rdi
@@ -863,7 +868,7 @@ module System.Terminal.Vterm where
 
 ;;;;; Byte transport
     ╭─ Flush queued child input without blocking; EAGAIN leaves the unsent tail owned by VT.
-    define flush-output :: VTerm -io-> Int
+  define flush-output :: VTerm -io-> Int
       vt | vt.master-fd < 0 -> -9
       vt | length vt.pending-output = 0 -> 0
       vt ->
@@ -879,7 +884,7 @@ module System.Terminal.Vterm where
 
 
     ╭─ Queue TEXT for the nonblocking PTY and opportunistically flush it.
-    define send-text :: VTerm -> String -io-> Int
+  define send-text :: VTerm -> String -io-> Int
       vt _ | vt.master-fd < 0 -> -9
       vt text ->
         vt.pending-output <- vt.pending-output ++ text
@@ -888,17 +893,17 @@ module System.Terminal.Vterm where
 
 
     ╭─ Flush pending input and drain currently available PTY output.
-    define update :: VTerm -io-> VTerm
+  define update :: VTerm -io-> VTerm
       vt | vt.master-fd < 0 -> vt
       vt ->
         def flushed (flush-output vt)
         update-read vt 0
 
 
-    define update-read :: VTerm -> Int -io-> VTerm
-      vt consumed | consumed >= (vt.read-capacity * 4) -> vt
+  define update-read :: VTerm -> Int -io-> VTerm
+      vt consumed | consumed >= (default-read-capacity * 4) -> vt
       vt consumed ->
-        def count (sys-read vt.master-fd vt.read-buffer vt.read-capacity)
+        def count (sys-read vt.master-fd vt.read-buffer default-read-capacity)
         if count > 0 then
           def fed (feed-buffer vt vt.read-buffer count 0)
           update-read vt (consumed + count)
@@ -906,7 +911,7 @@ module System.Terminal.Vterm where
         else vt
 
 
-    define feed-buffer :: VTerm -> *U8 -> Int -> Int -io-> VTerm
+  define feed-buffer :: VTerm -> *U8 -> Int -> Int -io-> VTerm
       vt _ count index | index >= count -> vt
       vt buffer count index ->
         def next (feed-byte vt (Int (buffer index)))
@@ -914,11 +919,11 @@ module System.Terminal.Vterm where
 
 
     ╭─ Interpret TEXT as terminal output without requiring a PTY.
-    define feed :: VTerm -> String -io-> VTerm
+  define feed :: VTerm -> String -io-> VTerm
       vt text -> feed-string vt text 0
 
 
-    define feed-string :: VTerm -> String -> Int -io-> VTerm
+  define feed-string :: VTerm -> String -> Int -io-> VTerm
       vt text index | index >= length text -> vt
       vt text index -> feed-string (feed-byte vt (ord (text index))) text (index + 1)
 
@@ -929,48 +934,63 @@ module System.Terminal.Vterm where
 
 ;;;; Scrollback and movement
   define history-physical-row :: VTerm -> Int -> Int
-    vt logical -> (vt.history-head + logical) % (imax 1 vt.history-capacity)
+    vt logical -> (% (+ (history-head-value vt) logical) (imax 1 vt.history-capacity))
+
+
+  define history-count-value :: VTerm -> Int
+      vt -> vt.history-state & 0xffffffff
+
+
+  define history-head-value :: VTerm -> Int
+      vt -> vt.history-state >> 32
+
+
+  define set-history-count :: VTerm -> Int -io-> VTerm
+      vt count ->
+        vt.history-state <- bit-or (vt.history-state & 0xffffffff00000000) (count & 0xffffffff)
+        vt
+
+
+  define set-history-head :: VTerm -> Int -io-> VTerm
+      vt head ->
+        vt.history-state <- bit-or (vt.history-state & 0xffffffff) ((head & 0xffffffff) << 32)
+        vt
 
 
   define push-history-row :: VTerm -> *Cell -> Int -io-> VTerm
     vt _ _ | vt.history-capacity <= 0 -> vt
     vt source row ->
-      def slot (if vt.history-count < vt.history-capacity
-                   then history-physical-row vt vt.history-count
-                   else vt.history-head)
+      def slot (if (history-count-value vt) < vt.history-capacity
+                   then history-physical-row vt (history-count-value vt)
+                   else history-head-value vt)
       def destination (slot * vt.cols)
       def source-start (row * vt.cols)
       def copied (copy-cells-forward vt.history destination source source-start 0 vt.cols)
-      if vt.history-count < vt.history-capacity then
-        vt.history-count <- vt.history-count + 1
+      if (history-count-value vt) < vt.history-capacity then
+        def incremented (set-history-count vt (+ (history-count-value vt) 1))
       else
-        vt.history-head <- (vt.history-head + 1) % vt.history-capacity
+        def advanced (set-history-head vt (% (+ (history-head-value vt) 1) vt.history-capacity))
       vt
 
 
   define scroll-up-from-one :: VTerm -> *Cell -> Int -> Bool -io-> VTerm
     vt cells origin keep-history ->
-      def bottom vt.scroll-bottom
+      def bottom (scroll-bottom-value vt)
       def full-region
-        (keep-history and
-         origin = 0 and
-         bottom = vt.rows-count - 1 and
-         (vt.modes & mode-alt-screen) = 0)
+        (and keep-history
+             (and (= origin 0)
+                  (and (= bottom (- vt.rows-count 1))
+                       (= (& vt.modes mode-alt-screen) 0))))
       def with-history (if full-region then push-history-row vt cells origin else vt)
       def rows-to-move (bottom - origin)
-      def moved (if rows-to-move > 0
-                    then copy-cells-forward
-                           cells (origin * vt.cols)
-                           cells ((origin + 1) * vt.cols)
-                           0 (rows-to-move * vt.cols)
-                    else 0)
+      def moved (if rows-to-move > 0 then (copy-cells-forward cells (origin * vt.cols) cells ((origin + 1) * vt.cols) 0 (rows-to-move * vt.cols)) else 0)
       def cleared (clear-row vt cells bottom)
       mark-dirty vt
 
 
   define scroll-down-from-one :: VTerm -> *Cell -> Int -io-> VTerm
     vt cells origin ->
-      def bottom vt.scroll-bottom
+      def bottom (scroll-bottom-value vt)
       def count ((bottom - origin) * vt.cols)
       def moved (if count > 0
                     then copy-cells-backward cells ((origin + 1) * vt.cols) cells (origin * vt.cols) count
@@ -980,16 +1000,16 @@ module System.Terminal.Vterm where
 
 
   define scroll-region-up-one :: VTerm -> *Cell -io-> VTerm
-    vt cells -> scroll-up-from-one vt cells vt.scroll-top True
+    vt cells -> scroll-up-from-one vt cells (scroll-top-value vt) True
 
 
   define scroll-region-down-one :: VTerm -> *Cell -io-> VTerm
-    vt cells -> scroll-down-from-one vt cells vt.scroll-top
+    vt cells -> scroll-down-from-one vt cells (scroll-top-value vt)
 
 
   define line-feed :: VTerm -io-> VTerm
     vt ->
-      if vt.cursor-y = vt.scroll-bottom then
+      if (vt.cursor-y = (scroll-bottom-value vt)) then
         def moved (scroll-region-up-one vt (current-cells vt))
         vt
       else
@@ -999,7 +1019,7 @@ module System.Terminal.Vterm where
 
   define reverse-index :: VTerm -io-> VTerm
     vt ->
-      if vt.cursor-y = vt.scroll-top then
+      if (vt.cursor-y = (scroll-top-value vt)) then
         def moved (scroll-region-down-one vt (current-cells vt))
         vt
       else
@@ -1105,17 +1125,14 @@ module System.Terminal.Vterm where
 
   define reset-utf8 :: VTerm -io-> VTerm
     vt ->
-      vt.utf8-code    <- 0
-      vt.utf8-needed  <- 0
-      vt.utf8-minimum <- 0
+      vt.utf8-state <- 0
       vt
 
 
   define begin-utf8 :: VTerm -> Int -> Int -> Int -io-> VTerm
     vt code needed minimum ->
-      vt.utf8-code    <- code
-      vt.utf8-needed  <- needed
-      vt.utf8-minimum <- minimum
+      def sequence-class (if minimum = 0x80 then 0 else if minimum = 0x800 then 4 else 8)
+      vt.utf8-state <- bit-or (code << 4) (sequence-class + needed)
       vt
 
 
@@ -1141,73 +1158,103 @@ module System.Terminal.Vterm where
       def reset (reset-utf8 vt)
       feed-byte vt byte
     vt byte ->
-      vt.utf8-code   <- (bit-or (vt.utf8-code << 6) (byte & 0x3f))
-      vt.utf8-needed <- vt.utf8-needed - 1
-      if vt.utf8-needed > 0 then vt
+      def remaining (vt.utf8-state & 3)
+      def sequence-class (vt.utf8-state & 12)
+      def code (vt.utf8-state >> 4)
+      def next-code (bit-or (code << 6) (byte & 0x3f))
+      vt.utf8-state <- bit-or (next-code << 4) (sequence-class + remaining - 1)
+      if remaining > 1 then vt
       else
-        def scalar vt.utf8-code
-        def minimum vt.utf8-minimum
+        def scalar next-code
+        def minimum (if sequence-class = 0 then 0x80 else if sequence-class = 4 then 0x800 else 0x10000)
         def reset (reset-utf8 vt)
         if valid-decoded-scalar? scalar minimum then put-scalar vt scalar else put-scalar vt 0xfffd
 
 ;;;; Bounded CSI parameter accumulator
   define csi-clear :: VTerm -io-> VTerm
     vt ->
-      vt.csi-private      <- 0
-      vt.csi-intermediate <- 0
-      vt.csi-count        <- 0
-      vt.csi-current      <- 0
-      vt.csi-have-current <- False
+      vt.csi-markers      <- 0
+      vt.csi-current      <- -1
       vt
+
+
+  define csi-private-value :: VTerm -> Int
+      vt -> vt.csi-markers & 0xff
+
+
+  define csi-count-value :: VTerm -> Int
+      vt -> (vt.csi-markers >> 16) & 0x1f
+
+
+  define csi-intermediate-value :: VTerm -> Int
+      vt -> (vt.csi-markers >> 8) & 0xff
+
+
+  define set-csi-private :: VTerm -> Int -io-> VTerm
+      vt value ->
+        vt.csi-markers <- bit-or (vt.csi-markers & 0x1fff00) (value & 0xff)
+        vt
+
+
+  define set-csi-intermediate :: VTerm -> Int -io-> VTerm
+      vt value ->
+        vt.csi-markers <- bit-or (vt.csi-markers & 0x1f00ff) ((value & 0xff) << 8)
+        vt
+
+
+  define set-csi-count :: VTerm -> Int -io-> VTerm
+      vt value ->
+        vt.csi-markers <- bit-or (vt.csi-markers & 0xffff) ((value & 0x1f) << 16)
+        vt
 
 
   define csi-store-at :: VTerm -> Int -> Int -io-> VTerm
-    vt 0 value ->
+    vt 0 value  ->
       vt.csi-p0 <- value
       vt
-    vt 1 value ->
+    vt 1 value  ->
       vt.csi-p1 <- value
       vt
-    vt 2 value ->
+    vt 2 value  ->
       vt.csi-p2 <- value
       vt
-    vt 3 value ->
+    vt 3 value  ->
       vt.csi-p3 <- value
       vt
-    vt 4 value ->
+    vt 4 value  ->
       vt.csi-p4 <- value
       vt
-    vt 5 value ->
+    vt 5 value  ->
       vt.csi-p5 <- value
       vt
-    vt 6 value ->
+    vt 6 value  ->
       vt.csi-p6 <- value
       vt
-    vt 7 value ->
+    vt 7 value  ->
       vt.csi-p7 <- value
       vt
-    vt 8 value ->
+    vt 8 value  ->
       vt.csi-p8 <- value
       vt
-    vt 9 value ->
+    vt 9 value  ->
       vt.csi-p9 <- value
       vt
-    vt 10 value ->
+    vt 10 value  ->
       vt.csi-p10 <- value
       vt
-    vt 11 value ->
+    vt 11 value  ->
       vt.csi-p11 <- value
       vt
-    vt 12 value ->
+    vt 12 value  ->
       vt.csi-p12 <- value
       vt
-    vt 13 value ->
+    vt 13 value  ->
       vt.csi-p13 <- value
       vt
-    vt 14 value ->
+    vt 14 value  ->
       vt.csi-p14 <- value
       vt
-    vt 15 value ->
+    vt 15 value  ->
       vt.csi-p15 <- value
       vt
     vt _ _ -> vt
@@ -1235,19 +1282,18 @@ module System.Terminal.Vterm where
 
   define csi-finish-current :: VTerm -io-> VTerm
     vt ->
-      if vt.csi-count < 16 then
-        def value (if vt.csi-have-current then vt.csi-current else 0)
-        def stored (csi-store-at vt vt.csi-count value)
-        vt.csi-count <- vt.csi-count + 1
+      if (csi-count-value vt) < 16 then
+        def value (if vt.csi-current >= 0 then vt.csi-current else 0)
+        def stored (csi-store-at vt (csi-count-value vt) value)
+        def incremented (set-csi-count vt (+ (csi-count-value vt) 1))
       else 0
-      vt.csi-current      <- 0
-      vt.csi-have-current <- False
+      vt.csi-current      <- -1
       vt
 
 
   define csi-value :: VTerm -> Int -> Int -> Int
     vt index fallback ->
-      if index >= vt.csi-count then fallback
+      if index >= (csi-count-value vt) then fallback
       else
         def value (csi-param vt index)
         if value = 0 then fallback else value
@@ -1258,8 +1304,7 @@ module System.Terminal.Vterm where
       def cells (current-cells vt)
       if mode = 2 then clear-screen-buffer vt cells
       else if mode = 3 then
-        vt.history-count <- 0
-        vt.history-head  <- 0
+        vt.history-state <- 0
         clear-screen-buffer vt cells
       else if mode = 1 then
         def before-rows (fill-rows vt cells 0 (vt.cursor-y - 1))
@@ -1285,11 +1330,7 @@ module System.Terminal.Vterm where
       def cells (current-cells vt)
       def count (imin (imax 1 requested) (vt.cols - vt.cursor-x))
       def remaining (vt.cols - vt.cursor-x - count)
-      def moved (if remaining > 0
-                    then copy-cells-forward cells (cell-index vt vt.cursor-y vt.cursor-x)
-                                            cells (cell-index vt vt.cursor-y (vt.cursor-x + count))
-                                            0 remaining
-                    else 0)
+      def moved (if remaining > 0 then (copy-cells-forward cells (cell-index vt vt.cursor-y vt.cursor-x) cells (cell-index vt vt.cursor-y (vt.cursor-x + count)) 0 remaining) else 0)
       clear-row-range vt cells vt.cursor-y (vt.cols - count) (vt.cols - 1)
 
 
@@ -1300,9 +1341,9 @@ module System.Terminal.Vterm where
 
 
   define insert-lines :: VTerm -> Int -io-> VTerm
-    vt _ | vt.cursor-y < vt.scroll-top -> vt
-    vt _ | vt.cursor-y > vt.scroll-bottom -> vt
-    vt requested -> insert-lines-loop vt (imin (imax 1 requested) (vt.scroll-bottom - vt.cursor-y + 1))
+    vt _ | vt.cursor-y < (scroll-top-value vt) -> vt
+    vt _ | vt.cursor-y > (scroll-bottom-value vt) -> vt
+    vt requested -> insert-lines-loop vt (imin (imax 1 requested) (scroll-bottom-value vt - vt.cursor-y + 1))
 
 
   define insert-lines-loop :: VTerm -> Int -io-> VTerm
@@ -1311,9 +1352,9 @@ module System.Terminal.Vterm where
 
 
   define delete-lines :: VTerm -> Int -io-> VTerm
-    vt _ | vt.cursor-y < vt.scroll-top -> vt
-    vt _ | vt.cursor-y > vt.scroll-bottom -> vt
-    vt requested -> delete-lines-loop vt (imin (imax 1 requested) (vt.scroll-bottom - vt.cursor-y + 1))
+    vt _ | vt.cursor-y < (scroll-top-value vt) -> vt
+    vt _ | vt.cursor-y > (scroll-bottom-value vt) -> vt
+    vt requested -> delete-lines-loop vt (imin (imax 1 requested) (scroll-bottom-value vt - vt.cursor-y + 1))
 
 
   define delete-lines-loop :: VTerm -> Int -io-> VTerm
@@ -1322,7 +1363,7 @@ module System.Terminal.Vterm where
 
 ;;;; Rendition state (SGR)
 ;;;;; Pure rendition classification
-    define sgr-enable-attribute :: Int -> Int
+  define sgr-enable-attribute :: Int -> Int
       1  -> attr-bold
       2  -> attr-faint
       3  -> attr-italic
@@ -1336,7 +1377,7 @@ module System.Terminal.Vterm where
       _  -> 0
 
 
-    define sgr-disable-attribute :: Int -> Int
+  define sgr-disable-attribute :: Int -> Int
       23 -> attr-italic
       24 -> attr-underline
       25 -> attr-blink
@@ -1347,38 +1388,41 @@ module System.Terminal.Vterm where
       _  -> 0
 
 
-    define sgr-foreground-index :: Int -> Int
+  define sgr-foreground-index :: Int -> Int
       code | >= 30 and <= 37 -> code - 30
            | >= 90 and <= 97 -> code - 90 + 8
            _                  -> -1
 
 
-    define sgr-background-index :: Int -> Int
+  define sgr-background-index :: Int -> Int
       code | >= 40 and <= 47   -> code - 40
            | >= 100 and <= 107 -> code - 100 + 8
            _                   -> -1
 
 ;;;;; Owned rendition mutation
-    define set-attr-bit :: VTerm -> Int -> Bool -io-> VTerm
+  define set-attr-bit :: VTerm -> Int -> Bool -io-> VTerm
       vt bit enabled ->
         vt.current-attr <- attribute-state vt.current-attr bit enabled
         vt
 
 
-    define sgr-extended :: VTerm -> Int -> Int -io-> Int
-      vt index foreground ->
-        if (index + 1) >= vt.csi-count then 1
+  define sgr-extended :: VTerm -> Int -> Int -io-> Int
+      vt csi-offset foreground ->
+        if (csi-offset + 1) >= (csi-count-value vt) then 1
         else
-          def mode (csi-param vt (index + 1))
+          def mode (csi-param vt (csi-offset + 1))
           if mode = 5 then
-            if (index + 2) >= vt.csi-count then 2 else
-              def color (xterm-color (csi-param vt (index + 2)))
+            if (csi-offset + 2) >= (csi-count-value vt) then 2 else
+              def color (xterm-color (csi-param vt (csi-offset + 2)))
               if foreground != 0 then vt.current-fg <- color else vt.current-bg <- color
               3
           else if mode = 2 then
-            if (index + 4) >= vt.csi-count then 2 else
-              def has-color-space ((index + 5 < vt.csi-count) and (= (csi-param vt (index + 2)) 0))
-              def red-index (if has-color-space then index + 3 else index + 2)
+            if (csi-offset + 4) >= (csi-count-value vt) then 2 else
+              def has-color-space-parameter (csi-param vt (+ csi-offset 2))
+              def has-color-space (if (< (+ csi-offset 5) (csi-count-value vt))
+                                      (= has-color-space-parameter 0)
+                                      False)
+              def red-index (if has-color-space then csi-offset + 3 else csi-offset + 2)
               def green-index (red-index + 1)
               def blue-index (red-index + 2)
               def color (rgb-color (csi-param vt red-index) (csi-param vt green-index) (csi-param vt blue-index))
@@ -1387,8 +1431,8 @@ module System.Terminal.Vterm where
           else 2
 
 
-    define sgr-at :: VTerm -> Int -io-> VTerm
-      vt index | index >= vt.csi-count -> vt
+  define sgr-at :: VTerm -> Int -io-> VTerm
+      vt index | index >= (csi-count-value vt) -> vt
       vt index ->
         def code (csi-param vt index)
         def enable-attribute (sgr-enable-attribute code)
@@ -1424,8 +1468,8 @@ module System.Terminal.Vterm where
         else if code = 48 then sgr-at vt (index + (sgr-extended vt index 0))
         else sgr-at vt (index + 1)
 
-    define apply-sgr :: VTerm -io-> VTerm
-      vt -> if vt.csi-count = 0 then
+  define apply-sgr :: VTerm -io-> VTerm
+      vt -> if (csi-count-value vt) = 0 then
               vt.current-fg   <- vt.default-fg
               vt.current-bg   <- vt.default-bg
               vt.current-attr <- (U32 0)
@@ -1434,7 +1478,7 @@ module System.Terminal.Vterm where
 
 ;;;; DEC modes and alternate screen
 ;;;;; Pure mode decoding
-    define private-mode-bit :: Int -> Int
+  define private-mode-bit :: Int -> Int
       1    -> mode-app-cursor
       7    -> mode-wrap
       12   -> mode-cursor-blink
@@ -1448,42 +1492,41 @@ module System.Terminal.Vterm where
       _    -> 0
 
 
-    define regular-mode-bit :: Int -> Int
+  define regular-mode-bit :: Int -> Int
       4 -> mode-insert
       _ -> 0
 
 ;;;;; Owned mode mutation
-    define set-mode-bit :: VTerm -> Int -> Bool -io-> VTerm
+  define set-mode-bit :: VTerm -> Int -> Bool -io-> VTerm
       vt bit enabled ->
         vt.modes <- bit-state vt.modes bit enabled
         vt
 
 
-    define saved-mode-mask :: Int
+  define saved-mode-mask :: Int
       bit-or mode-wrap mode-origin
 
 
-    define save-cursor-state :: VTerm -io-> VTerm
+  define save-cursor-state :: VTerm -io-> VTerm
       vt ->
-        vt.saved-x     <- vt.cursor-x
-        vt.saved-y     <- vt.cursor-y
-        vt.saved-fg    <- vt.current-fg
-        vt.saved-bg    <- vt.current-bg
-        vt.saved-attr  <- vt.current-attr
-        vt.saved-modes <- vt.modes & saved-mode-mask
+        vt.saved-position <- bit-or (vt.cursor-x & 0xffffffff) (vt.cursor-y << 32)
+        vt.saved-colors <- bit-or (Int vt.current-fg) ((Int vt.current-bg) << 32)
+        ; Pack the small saved mode mask above the rendition bits. This keeps
+        ; the owned VTerm record within the compiler's layout-field bound.
+        vt.saved-attr <- U32 (bit-or (Int vt.current-attr) ((vt.modes & saved-mode-mask) << 16))
         vt
 
 
-    define restore-cursor-state :: VTerm -io-> VTerm
+  define restore-cursor-state :: VTerm -io-> VTerm
       vt ->
-        vt.current-fg   <- vt.saved-fg
-        vt.current-bg   <- vt.saved-bg
-        vt.current-attr <- vt.saved-attr
-        vt.modes        <- bit-or (vt.modes & (~ saved-mode-mask)) (vt.saved-modes & saved-mode-mask)
-        move-cursor vt vt.saved-x vt.saved-y
+        vt.current-fg   <- U32 (vt.saved-colors & 0xffffffff)
+        vt.current-bg   <- U32 (vt.saved-colors >> 32)
+        vt.current-attr <- U32 ((Int vt.saved-attr) & 0xffff)
+        vt.modes        <- bit-or (vt.modes & (~ saved-mode-mask)) (((Int vt.saved-attr) >> 16) & saved-mode-mask)
+        move-cursor vt (vt.saved-position & 0xffffffff) (vt.saved-position >> 32)
 
 
-    define enter-alt-screen :: VTerm -> Bool -io-> VTerm
+  define enter-alt-screen :: VTerm -> Bool -io-> VTerm
       vt clear? ->
         vt.modes    <- bit-state vt.modes mode-alt-screen True
         vt.cursor-x <- 0
@@ -1491,19 +1534,19 @@ module System.Terminal.Vterm where
         if clear? then clear-screen-buffer vt vt.alt-cells else mark-dirty vt
 
 
-    define leave-alt-screen :: VTerm -> Bool -io-> VTerm
+  define leave-alt-screen :: VTerm -> Bool -io-> VTerm
       vt clear? ->
         vt.modes <- bit-state vt.modes mode-alt-screen False
         def dirtied (mark-dirty vt)
         if clear? then clear-screen-buffer vt vt.alt-cells else vt
 
 
-    define set-private-mode :: VTerm -> Int -> Bool -io-> VTerm
+  define set-private-mode :: VTerm -> Int -> Bool -io-> VTerm
       vt 6 enabled ->
         def changed (set-mode-bit vt mode-origin enabled)
-        move-cursor vt 0 (if enabled then vt.scroll-top else 0)
+        move-cursor vt 0 (if enabled then scroll-top-value vt else 0)
       vt 25 enabled ->
-        vt.cursor-visible <- enabled
+        vt.cursor-state <- bit-state vt.cursor-state 8 enabled
         vt
       vt 47 enabled ->
         if enabled then enter-alt-screen vt False else leave-alt-screen vt False
@@ -1523,8 +1566,8 @@ module System.Terminal.Vterm where
         if bit = 0 then vt else set-mode-bit vt bit enabled
 
 
-    define apply-private-modes :: VTerm -> Bool -> Int -io-> VTerm
-      vt _ index | index >= vt.csi-count -> vt
+  define apply-private-modes :: VTerm -> Bool -io-> VTerm
+      vt _ index | index >= (csi-count-value vt) -> vt
       vt enabled index -> apply-private-modes (set-private-mode vt (csi-param vt index) enabled) enabled (index + 1)
 
 ;;;; CSI semantics and reports
@@ -1539,7 +1582,7 @@ module System.Terminal.Vterm where
     vt ->
       def row (csi-value vt 0 1)
       def column (csi-value vt 1 1)
-      def base (if (vt.modes & mode-origin) != 0 then vt.scroll-top else 0)
+      def base (if (vt.modes & mode-origin) != 0 then scroll-top-value vt else 0)
       move-cursor vt (column - 1) (base + row - 1)
 
 
@@ -1550,7 +1593,7 @@ module System.Terminal.Vterm where
 
   define set-cursor-style :: VTerm -io-> VTerm
     vt ->
-      vt.cursor-shape <- normalized-cursor-style (csi-param vt 0)
+      vt.cursor-state <- bit-or (vt.cursor-state & 8) (normalized-cursor-style (csi-param vt 0))
       mark-dirty vt
 
 
@@ -1560,28 +1603,28 @@ module System.Terminal.Vterm where
       def bottom (clamp ((csi-value vt 1 vt.rows-count) - 1) 0 (vt.rows-count - 1))
       if top >= bottom then vt
       else
-        vt.scroll-top    <- top
-        vt.scroll-bottom <- bottom
+        def set-top (set-scroll-top vt top)
+        def set-bottom (set-scroll-bottom vt bottom)
         def moved (move-cursor vt 0 (if (vt.modes & mode-origin) != 0 then top else 0))
         vt
 
 
   define cursor-position-report :: VTerm -> String
     vt ->
-      def prefix (if vt.csi-private = 63 then "\x1b[?" else "\x1b[")
+      def prefix (if (csi-private-value vt) = 63 then "\x1b[?" else "\x1b[")
       prefix ++ int->text (vt.cursor-y + 1) ++ ";" ++ int->text (vt.cursor-x + 1) ++ "R"
 
 
   define device-attributes-report :: VTerm -> String
-    vt | .csi-private = 62 -> "\x1b[>0;0;0c"
-       | .csi-private = 61 -> "\x1bP!|00000000\x1b\\"
+    vt | (csi-private-value vt) = 62 -> "\x1b[>0;0;0c"
+       | (csi-private-value vt) = 61 -> "\x1bP!|00000000\x1b\\"
        _                   -> "\x1b[?62;4c"
 
 
   define csi-device-status :: VTerm -io-> VTerm
     vt ->
       def code (csi-param vt 0)
-      if (code = 5) and (vt.csi-private = 0) then
+      if (code = 5) and ((csi-private-value vt) = 0) then
         def sent (send-text vt "\x1b[0n")
         vt
       else if code = 6 then
@@ -1594,53 +1637,51 @@ module System.Terminal.Vterm where
     vt count _ | count <= 0 -> vt
     vt _ [] -> vt
     vt count [flags|rest] ->
-      vt.kitty-keyboard <- flags
+      def changed (set-kitty-keyboard-flags vt flags)
       vt.kitty-stack    <- rest
       pop-kitty-keyboard vt (count - 1) rest
 
 
   define kitty-keyboard-command :: VTerm -> Int -io-> VTerm
     vt _ ->
-      if vt.csi-private = 61 then
-        | CSI = flags ; mode u : set/add/remove protocol flags.
+      if (csi-private-value vt) = 61 then
+        ; CSI = flags ; mode u : set/add/remove protocol flags.
         def flags (csi-param vt 0)
         def mode (csi-value vt 1 1)
-        if mode = 1 then vt.kitty-keyboard      <- flags
-        else if mode = 2 then vt.kitty-keyboard <- bit-or vt.kitty-keyboard flags
-        else if mode = 3 then vt.kitty-keyboard <- vt.kitty-keyboard & (~ flags)
+        if mode = 1 then set-kitty-keyboard-flags vt flags
+        else if mode = 2 then set-kitty-keyboard-flags vt (bit-or (kitty-keyboard-flags vt) flags)
+        else if mode = 3 then set-kitty-keyboard-flags vt (& (kitty-keyboard-flags vt) (~ flags))
         else 0
+      else if (csi-private-value vt) = 63 then
+        ; CSI ? u : query current flags.
+        def sent (send-text vt (++ "\x1b[?" (++ (int->text (kitty-keyboard-flags vt)) "u")))
         vt
-      else if vt.csi-private = 63 then
-        | CSI ? u : query current flags.
-        def sent (send-text vt ("\x1b[?" ++ int->text vt.kitty-keyboard ++ "u"))
-        vt
-      else if vt.csi-private = 62 then
-        | CSI > flags u : push current flags and install the requested set.
-        vt.kitty-stack    <- prepend vt.kitty-keyboard vt.kitty-stack
-        vt.kitty-keyboard <- if vt.csi-count > 0 then csi-param vt 0 else 0
-        vt
-      else if vt.csi-private = 60 then
-        | CSI < n u : pop N negotiated flag sets, defaulting to one.
+      else if (csi-private-value vt) = 62 then
+        ; CSI > flags u : push current flags and install the requested set.
+        vt.kitty-stack <- (prepend (kitty-keyboard-flags vt) vt.kitty-stack)
+        set-kitty-keyboard-flags vt (if (csi-count-value vt) > 0 then csi-param vt 0 else 0)
+      else if (csi-private-value vt) = 60 then
+        ; CSI < n u : pop N negotiated flag sets, defaulting to one.
         pop-kitty-keyboard vt (csi-value vt 0 1) vt.kitty-stack
       else vt
 
 
   define prepare-csi :: VTerm -io-> VTerm
     vt ->
-      if vt.csi-have-current or (vt.csi-count > 0)
+      if (vt.csi-current >= 0) or ((csi-count-value vt) > 0)
         then csi-finish-current vt
         else vt
 
 
   define dispatch-csi-ready :: VTerm -> Int -io-> VTerm
     vt 0x40 -> shift-row-right vt (current-cells vt) vt.cursor-y vt.cursor-x (csi-value vt 0 1)
-    vt 0x41 -> move-cursor vt vt.cursor-x (vt.cursor-y - csi-value vt 0 1)
-    vt 0x42 -> move-cursor vt vt.cursor-x (vt.cursor-y + csi-value vt 0 1)
-    vt 0x43 -> move-cursor vt (vt.cursor-x + csi-value vt 0 1) vt.cursor-y
-    vt 0x44 -> move-cursor vt (vt.cursor-x - csi-value vt 0 1) vt.cursor-y
-    vt 0x45 -> move-cursor vt 0 (vt.cursor-y + csi-value vt 0 1)
-    vt 0x46 -> move-cursor vt 0 (vt.cursor-y - csi-value vt 0 1)
-    vt 0x47 -> move-cursor vt (csi-value vt 0 1 - 1) vt.cursor-y
+    vt 0x41 -> move-cursor vt vt.cursor-x (- vt.cursor-y (csi-value vt 0 1))
+    vt 0x42 -> move-cursor vt vt.cursor-x (+ vt.cursor-y (csi-value vt 0 1))
+    vt 0x43 -> move-cursor vt (+ vt.cursor-x (csi-value vt 0 1)) vt.cursor-y
+    vt 0x44 -> move-cursor vt (- vt.cursor-x (csi-value vt 0 1)) vt.cursor-y
+    vt 0x45 -> move-cursor vt 0 (+ vt.cursor-y (csi-value vt 0 1))
+    vt 0x46 -> move-cursor vt 0 (- vt.cursor-y (csi-value vt 0 1))
+    vt 0x47 -> move-cursor vt (- (csi-value vt 0 1) 1) vt.cursor-y
     vt 0x48 -> csi-position vt
     vt 0x4a -> erase-display vt (csi-param vt 0)
     vt 0x4b -> erase-line vt (csi-param vt 0)
@@ -1654,25 +1695,25 @@ module System.Terminal.Vterm where
       def sent (send-text vt (device-attributes-report vt))
       vt
     vt 0x64 ->
-      def base (if (vt.modes & mode-origin) != 0 then vt.scroll-top else 0)
-      move-cursor vt vt.cursor-x (base + csi-value vt 0 1 - 1)
+      def base (if (vt.modes & mode-origin) != 0 then scroll-top-value vt else 0)
+      move-cursor vt vt.cursor-x (+ base (- (csi-value vt 0 1) 1))
     vt 0x66 -> csi-position vt
     vt 0x68 ->
-      if vt.csi-private = 63
+      if (csi-private-value vt) = 63
         then apply-private-modes vt True 0
         else apply-regular-modes vt True 0
     vt 0x6c ->
-      if vt.csi-private = 63
+      if (csi-private-value vt) = 63
         then apply-private-modes vt False 0
         else apply-regular-modes vt False 0
     vt 0x6d -> apply-sgr vt
     vt 0x6e -> csi-device-status vt
     vt 0x71 ->
-      if vt.csi-intermediate = 0x20 then set-cursor-style vt else vt
+      if csi-intermediate-value vt = 0x20 then set-cursor-style vt else vt
     vt 0x72 -> set-scroll-region vt
     vt 0x73 -> save-cursor-state vt
     vt 0x75 ->
-      if vt.csi-private != 0 then kitty-keyboard-command vt 0x75 else restore-cursor-state vt
+      if (csi-private-value vt) != 0 then kitty-keyboard-command vt 0x75 else restore-cursor-state vt
     vt _ -> vt
 
 
@@ -1728,14 +1769,26 @@ module System.Terminal.Vterm where
         else vt
 
 
-  define finish-string :: VTerm -io-> VTerm
+  define abort-string :: VTerm -io-> VTerm
     vt ->
-      def handled (if vt.string-kind = string-osc then handle-osc vt else vt)
+      def handled (if string-base-kind vt = string-osc then handle-osc vt else vt)
       vt.string-buffer <- ""
       vt.string-kind   <- 0
-      vt.string-escape <- False
       vt.parser-state  <- parser-ground
       vt
+
+
+  define string-base-kind :: VTerm -> Int
+      vt -> vt.string-kind & 0xff
+
+
+  define string-escape? :: VTerm -> Bool
+      vt -> (vt.string-kind & 0x100) != 0
+
+
+  define string-escape-state :: VTerm -> Bool -> Int
+      vt enabled ->
+        if enabled then bit-or vt.string-kind 0x100 else vt.string-kind & (~ 0x100)
 
 ;;;; Byte-stream state machine
 
@@ -1744,12 +1797,12 @@ module System.Terminal.Vterm where
 | until BEL or ST.  CAN/SUB abort control sequences back to Ground.
 
 ;;;;; Pure byte classification
-    define ascii-digit-byte? :: Int -> Bool
+  define ascii-digit-byte? :: Int -> Bool
       byte | >= 0x30 and <= 0x39 -> True
            _                     -> False
 
 
-    define csi-private-byte? :: Int -> Bool
+  define csi-private-byte? :: Int -> Bool
       0x3c -> True
       0x3d -> True
       0x3e -> True
@@ -1757,17 +1810,17 @@ module System.Terminal.Vterm where
       _    -> False
 
 
-    define csi-intermediate-byte? :: Int -> Bool
+  define csi-intermediate-byte? :: Int -> Bool
       byte | >= 0x20 and <= 0x2f -> True
            _                     -> False
 
 
-    define csi-final-byte? :: Int -> Bool
+  define csi-final-byte? :: Int -> Bool
       byte | >= 0x40 and <= 0x7e -> True
            _                     -> False
 
 
-    define escape-string-kind :: Int -> Int
+  define escape-string-kind :: Int -> Int
       0x5d -> string-osc
       0x50 -> string-dcs
       0x5f -> string-apc
@@ -1775,7 +1828,7 @@ module System.Terminal.Vterm where
       _    -> 0
 
 ;;;;; Effectful parser transition
-    define dispatch-control-or-print :: VTerm -> Int -io-> VTerm
+  define dispatch-control-or-print :: VTerm -> Int -io-> VTerm
       vt 0x00 -> vt
       vt 0x07 -> vt
       vt 0x08 ->
@@ -1793,7 +1846,7 @@ module System.Terminal.Vterm where
       vt scalar -> put-scalar vt scalar
 
 
-    define dispatch-escape :: VTerm -> Int -io-> VTerm
+  define dispatch-escape :: VTerm -> Int -io-> VTerm
       vt byte ->
         vt.parser-state <- parser-ground
         def string-kind (escape-string-kind byte)
@@ -1815,66 +1868,66 @@ module System.Terminal.Vterm where
         else vt
 
 
-    define start-string :: VTerm -> Int -io-> VTerm
+  define start-string :: VTerm -> Int -io-> VTerm
       vt kind ->
         vt.parser-state  <- parser-string
         vt.string-kind   <- kind
         vt.string-buffer <- ""
-        vt.string-escape <- False
         vt
 
 
-    define abort-string :: VTerm -io-> VTerm
+  define abort-string :: VTerm -io-> VTerm
       vt ->
         vt.string-buffer <- ""
         vt.string-kind   <- 0
-        vt.string-escape <- False
         vt.parser-state  <- parser-ground
         vt
 
 
-    define feed-string-control :: VTerm -> Int -io-> VTerm
-      vt 0x07 -> finish-string vt
-      vt 0x18 -> abort-string vt
-      vt 0x1a -> abort-string vt
-      vt byte ->
-        if vt.string-escape then
-          vt.string-escape <- False
-          if byte = 0x5c then finish-string vt
-          else
-            if (length vt.string-buffer) < 8192 then
-              vt.string-buffer <- (vt.string-buffer ++ "\x1b" ++ (char->text (chr byte)))
-            else 0
-            vt
-        else if byte = 0x1b then
-          vt.string-escape <- True
-          vt
-        else
-          | Bounded strings prevent hostile OSC/DCS streams from growing without
-          | limit while still retaining generous title/report payload space.
-          if (length vt.string-buffer) < 8192 then
-            vt.string-buffer <- (vt.string-buffer ++ (char->text (chr byte)))
-          else 0
-          vt
+  (define (feed-string-control [vt : VTerm] [byte : Int] -io-> VTerm)
+    (if (= byte 0x07)
+      (finish-string vt)
+      (if (= byte 0x18)
+        (abort-string vt)
+        (if (= byte 0x1a)
+          (abort-string vt)
+          (if (string-escape? vt)
+            (begin
+              (set! vt.string-kind (string-escape-state vt False))
+              (if (= byte 0x5c)
+                (finish-string vt)
+                (begin
+                  (if (< (length vt.string-buffer) 8192)
+                    (set! vt.string-buffer (++ (++ vt.string-buffer "\x1b") (char->text (chr byte))))
+                    0)
+                  vt)))
+            (if (= byte 0x1b)
+              (begin
+                (set! vt.string-kind (string-escape-state vt True))
+                vt)
+              (begin
+                ; Bounded strings prevent hostile OSC/DCS streams from growing without
+                ; limit while still retaining generous title/report payload space.
+                (if (< (length vt.string-buffer) 8192)
+                  (set! vt.string-buffer (++ vt.string-buffer (char->text (chr byte))))
+                  0)
+                vt)))))))
 
 
-    define feed-csi :: VTerm -> Int -io-> VTerm
+  define feed-csi :: VTerm -> Int -io-> VTerm
       vt 0x18 -> vt.parser-state <- parser-ground
                  csi-clear vt
       vt 0x1a -> vt.parser-state <- parser-ground
                  csi-clear vt
       vt byte | ascii-digit-byte? byte ->
-        vt.csi-current      <- (vt.csi-current * 10) + byte - 48
-        vt.csi-have-current <- True
+        vt.csi-current <- if vt.csi-current < 0 then byte - 48 else (vt.csi-current * 10) + byte - 48
         vt
       vt 0x3b -> csi-finish-current vt
       vt 0x3a -> csi-finish-current vt
-      vt byte | (csi-private-byte? byte) and (= vt.csi-count 0) and (not vt.csi-have-current) ->
-        vt.csi-private <- byte
-        vt
+      vt byte | (csi-private-byte? byte) and (= (csi-count-value vt) 0) and (vt.csi-current < 0) ->
+        set-csi-private vt byte
       vt byte | csi-intermediate-byte? byte ->
-        vt.csi-intermediate <- byte
-        vt
+        set-csi-intermediate vt byte
       vt byte | csi-final-byte? byte ->
         def handled (dispatch-csi vt byte)
         def cleared (csi-clear vt)
@@ -1887,70 +1940,73 @@ module System.Terminal.Vterm where
 
 
     ╭─ Advance the output parser by one unsigned input byte.
-    define feed-byte :: VTerm -> Int -io-> VTerm
+  define feed-byte :: VTerm -> Int -io-> VTerm
       vt raw-byte ->
         def byte (raw-byte & 255)
         if vt.parser-state = parser-string then feed-string-control vt byte
         else if vt.parser-state = parser-csi then feed-csi vt byte
         else if vt.parser-state = parser-escape then dispatch-escape vt byte
-        else if vt.utf8-needed > 0 then feed-utf8-continuation vt byte
+        else if (vt.utf8-state & 3) > 0 then feed-utf8-continuation vt byte
         else feed-utf8-ground vt byte
 
 ;;; Input protocol encoding
 
-| Host events are encoded from the *current negotiated terminal mode*.  This is
-| the dual of output parsing: structured host input becomes child-facing bytes.
+; Host events are encoded from the *current negotiated terminal mode*.  This is
+; the dual of output parsing: structured host input becomes child-facing bytes.
 
 ;;;; Keyboard, paste, focus and mouse encoding
 ;;;;; Pure host-event encoding
-    define xterm-modifier :: Int -> Int
+  define xterm-modifier :: Int -> Int
       modifiers ->
-        1 +
-        (if (modifiers & mod-shift) != 0 then 1 else 0) +
-        (if (modifiers & mod-alt) != 0 then 2 else 0) +
-        (if (modifiers & mod-control) != 0 then 4 else 0)
+        def shift (if (modifiers & mod-shift) != 0 then 1 else 0)
+        def alt (if (modifiers & mod-alt) != 0 then 2 else 0)
+        def control (if (modifiers & mod-control) != 0 then 4 else 0)
+        (+ (+ (+ 1 shift) alt) control)
 
 
-    define kitty-modifier :: Int -> Int
+  define kitty-modifier :: Int -> Int
       modifiers ->
-        1 +
-        (if (modifiers & mod-shift) != 0 then 1 else 0) +
-        (if (modifiers & mod-alt) != 0 then 2 else 0) +
-        (if (modifiers & mod-control) != 0 then 4 else 0) +
-        (if (modifiers & mod-super) != 0 then 8 else 0) +
-        (if (modifiers & mod-meta) != 0 then 32 else 0)
+        def shift (if (modifiers & mod-shift) != 0 then 1 else 0)
+        def alt (if (modifiers & mod-alt) != 0 then 2 else 0)
+        def control (if (modifiers & mod-control) != 0 then 4 else 0)
+        def super (if (modifiers & mod-super) != 0 then 8 else 0)
+        def meta (if (modifiers & mod-meta) != 0 then 32 else 0)
+        (+ (+ (+ (+ (+ 1 shift) alt) control) super) meta)
 
 
-    define kitty-key-sequence :: Int -> Int -> Int -> String
+  define kitty-key-sequence :: Int -> Int -> Int -> String
       code modifiers event ->
         def encoded-modifier (kitty-modifier modifiers)
+        def base (++ "\x1b[" (int->text code))
+        def modified (++ base (++ ";" (int->text encoded-modifier)))
+        def event-modified (++ modified (++ ":" (int->text event)))
         if event <= 1 then
           if encoded-modifier = 1
-            then "\x1b[" ++ (int->text code) ++ "u"
-            else "\x1b[" ++ (int->text code) ++ ";" ++ (int->text encoded-modifier) ++ "u"
-        else "\x1b[" ++ (int->text code) ++ ";" ++ (int->text encoded-modifier) ++ ":" ++ (int->text event) ++ "u"
+            then (++ base "u")
+            else (++ modified "u")
+        else (++ event-modified "u")
 
 
-    define arrow-sequence :: VTerm -> String -> Int -> String
+  define arrow-sequence :: VTerm -> String -> Int -> String
       vt suffix modifiers ->
         def parameter (xterm-modifier modifiers)
-        if parameter != 1 then "\x1b[1;" ++ (int->text parameter) ++ suffix
-        else if (vt.modes & mode-app-cursor) != 0 then "\x1bO" ++ suffix
-        else "\x1b[" ++ suffix
+        if parameter != 1 then (++ "\x1b[1;" (++ (int->text parameter) suffix))
+        else if (vt.modes & mode-app-cursor) != 0 then (++ "\x1bO" suffix)
+        else (++ "\x1b[" suffix)
 
 
-    define kitty-disambiguated? :: VTerm -> Bool
-      vt -> (vt.kitty-keyboard & (bit-or kitty-disambiguate kitty-report-all)) != 0
+  define kitty-disambiguated? :: VTerm -> Bool
+      vt -> (& (kitty-keyboard-flags vt) (bit-or kitty-disambiguate kitty-report-all)) != 0
 
 
-    define function-key-ss3-suffix :: Int -> String
+  define function-key-ss3-suffix :: Int -> String
       1 -> "P"
       2 -> "Q"
       3 -> "R"
       _ -> "S"
 
 
-    define function-key-tilde-code :: Int -> Int
+  define function-key-tilde-code :: Int -> Int
       5  -> 15
       6  -> 17
       7  -> 18
@@ -1961,44 +2017,45 @@ module System.Terminal.Vterm where
       _  -> 24
 
 
-    define tilde-key-sequence :: Int -> Int -> String
+  define tilde-key-sequence :: Int -> Int -> String
       code modifiers ->
         def parameter (xterm-modifier modifiers)
+        def prefix (++ "\x1b[" (int->text code))
         if parameter = 1
-          then "\x1b[" ++ int->text code ++ "~"
-          else "\x1b[" ++ int->text code ++ ";" ++ int->text parameter ++ "~"
+          then (++ prefix "~")
+          else (++ prefix (++ ";" (++ (int->text parameter) "~")))
 
 
-    define home-end-sequence :: VTerm -> String -> Int -> String
+  define home-end-sequence :: VTerm -> String -> Int -> String
       vt suffix modifiers ->
         def parameter (xterm-modifier modifiers)
-        if parameter != 1 then "\x1b[1;" ++ int->text parameter ++ suffix
-        else if (vt.modes & mode-app-cursor) != 0 then "\x1bO" ++ suffix
-        else "\x1b[" ++ suffix
+        if parameter != 1 then (++ "\x1b[1;" (++ (int->text parameter) suffix))
+        else if (vt.modes & mode-app-cursor) != 0 then (++ "\x1bO" suffix)
+        else (++ "\x1b[" suffix)
 
 
-    define function-key-sequence :: Int -> Int -> String
+  define function-key-sequence :: Int -> Int -> String
       number modifiers ->
         def parameter (xterm-modifier modifiers)
         if number <= 4 then
           def suffix (function-key-ss3-suffix number)
           if parameter = 1
-            then "\x1bO" ++ suffix
-            else "\x1b[1;" ++ int->text parameter ++ suffix
+            then (++ "\x1bO" suffix)
+            else (++ "\x1b[1;" (++ (int->text parameter) suffix))
         else tilde-key-sequence (function-key-tilde-code number) modifiers
 
-    define encode-codepoint-key :: VTerm -> Int -> Int -> Int -> String
+  define encode-codepoint-key :: VTerm -> Int -> Int -> Int -> String
       vt scalar modifiers event ->
         if kitty-disambiguated? vt then kitty-key-sequence scalar modifiers event
         else if (modifiers & mod-control) != 0 then
           if (scalar >= 0x40) and (scalar <= 0x5f) then char->text (chr (scalar & 0x1f))
           else if (scalar >= 0x61) and (scalar <= 0x7a) then char->text (chr ((scalar - 0x60) & 0x1f))
           else encode-scalar scalar
-        else if (modifiers & mod-alt) != 0 then "\x1b" ++ (encode-scalar scalar)
+        else if (modifiers & mod-alt) != 0 then (++ "\x1b" (encode-scalar scalar))
         else encode-scalar scalar
 
 
-    define special-key-sequence :: VTerm -> Key -> Int -> Int -> String
+  define special-key-sequence :: VTerm -> Key -> Int -> Int -> String
       vt Enter modifiers event ->
         if kitty-disambiguated? vt then kitty-key-sequence 13 modifiers event else "\r"
       vt Tab modifiers event ->
@@ -2032,74 +2089,76 @@ module System.Terminal.Vterm where
       _ F12 modifiers _ -> function-key-sequence 12 modifiers
       vt [Codepoint scalar] modifiers event -> encode-codepoint-key vt scalar modifiers event
 
-    define paste-sequence :: VTerm -> String -> String
+  define paste-sequence :: VTerm -> String -> String
       vt text ->
         if (vt.modes & mode-bracketed-paste) != 0
           then "\x1b[200~" ++ text ++ "\x1b[201~"
           else text
 
 
-    define focus-sequence :: VTerm -> Bool -> String
+  define focus-sequence :: VTerm -> Bool -> String
       vt _ | (vt.modes & mode-focus-report) = 0 -> ""
       _ focused -> if focused then "\x1b[I" else "\x1b[O"
 
 
-    define legacy-mouse-sequence :: Int -> Int -> Int -> String
+  define legacy-mouse-sequence :: Int -> Int -> Int -> String
       button column row ->
         def x (clamp (column + 33) 33 255)
         def y (clamp (row + 33) 33 255)
-        "\x1b[M" ++
-          (char->text (chr (clamp (button + 32) 32 255))) ++
-          (char->text (chr x)) ++
-          (char->text (chr y))
+        def encoded-button (char->text (chr (clamp (button + 32) 32 255)))
+        (++ "\x1b[M" (++ encoded-button (++ (char->text (chr x)) (char->text (chr y)))))
 
 
-    define sgr-mouse-sequence :: Int -> Int -> Int -> Bool -> String
+  define sgr-mouse-sequence :: Int -> Int -> Int -> Bool -> String
       button column row release ->
-        "\x1b[<" ++ int->text button ++ ";" ++
-          int->text (column + 1) ++ ";" ++ int->text (row + 1) ++
-          (if release then "m" else "M")
+        def prefix (++ "\x1b[<" (int->text button))
+        def column-part (++ ";" (int->text (+ column 1)))
+        def row-part (++ ";" (int->text (+ row 1)))
+        def terminator (if release then "m" else "M")
+        (++ prefix (++ column-part (++ row-part terminator)))
 
-    define mouse-enabled? :: VTerm -> Bool
+  define mouse-enabled? :: VTerm -> Bool
       vt -> (vt.modes & (bit-or (bit-or mode-mouse-1000 mode-mouse-1002) mode-mouse-1003)) != 0
 
 
-    define mouse-modifier-bits :: Int -> Int
+  define mouse-modifier-bits :: Int -> Int
       modifiers ->
-        (if (modifiers & mod-shift) != 0 then 4 else 0) |
-        (if (modifiers & mod-alt) != 0 then 8 else 0) |
-        (if (modifiers & mod-control) != 0 then 16 else 0)
+        bit-or
+          (if (modifiers & mod-shift) != 0 then 4 else 0)
+          (bit-or
+            (if (modifiers & mod-alt) != 0 then 8 else 0)
+            (if (modifiers & mod-control) != 0 then 16 else 0))
 
 ;;;;; Effectful transmission
 
     ╭─ Encode one key under the current xterm/Kitty keyboard negotiation.
-    define send-key :: VTerm -> Key -> Int -> Int -io-> Int
+  define send-key :: VTerm -> Key -> Int -> Int -io-> Int
       vt key modifiers event ->
-        if (event = 3) and ((vt.kitty-keyboard & kitty-report-events) = 0) then 0
+        if (event = 3) and ((& (kitty-keyboard-flags vt) kitty-report-events) = 0) then 0
         else send-text vt (special-key-sequence vt key modifiers event)
 
 
     ╭─ Send pasted text, honoring negotiated bracketed-paste mode.
-    define paste :: VTerm -> String -io-> Int
+  define paste :: VTerm -> String -io-> Int
       vt text -> send-text vt (paste-sequence vt text)
 
 
     ╭─ Report host focus when focus-report mode is enabled.
-    define send-focus :: VTerm -> Bool -io-> Int
+  define send-focus :: VTerm -> Bool -io-> Int
       vt focused ->
         def sequence (focus-sequence vt focused)
         if length sequence = 0 then 0 else send-text vt sequence
 
 
-    define send-legacy-mouse :: VTerm -> Int -> Int -> Int -io-> Int
+  define send-legacy-mouse :: VTerm -> Int -> Int -> Int -io-> Int
       vt button column row -> send-text vt (legacy-mouse-sequence button column row)
 
 
-    define legacy-release-button :: Int -> Int
-      encoded-button -> (encoded-button & (~ 3)) + 3
+  define legacy-release-button :: Int -> Int
+      encoded-button -> (+ (& encoded-button (~ 3)) 3)
 
 
-    define send-sgr-mouse :: VTerm -> Int -> Int -> Int -> Bool -io-> Int
+  define send-sgr-mouse :: VTerm -> Int -> Int -> Int -> Bool -io-> Int
       vt button column row release ->
         if (vt.modes & mode-mouse-sgr) != 0
           then send-text vt (sgr-mouse-sequence button column row release)
@@ -2107,19 +2166,19 @@ module System.Terminal.Vterm where
 
 
     ╭─ Encode one host mouse event using the child-selected mouse protocol.
-    define send-mouse :: VTerm -> MouseEvent -io-> Int
+  define send-mouse :: VTerm -> MouseEvent -io-> Int
       vt _ | not (mouse-enabled? vt) -> 0
       vt [MousePress button column row modifiers] ->
-        send-sgr-mouse vt (button + mouse-modifier-bits modifiers) column row False
+        send-sgr-mouse vt (+ button (mouse-modifier-bits modifiers)) column row False
       vt [MouseRelease button column row modifiers] ->
-        send-sgr-mouse vt (button + mouse-modifier-bits modifiers) column row True
+        send-sgr-mouse vt (+ button (mouse-modifier-bits modifiers)) column row True
       vt [MouseMove button column row modifiers] ->
         if ((vt.modes & mode-mouse-1003) != 0) or (((vt.modes & mode-mouse-1002) != 0) and (button >= 0))
-          then send-sgr-mouse vt ((imax 0 button) + 32 + mouse-modifier-bits modifiers) column row False
+          then send-sgr-mouse vt (+ (+ (imax 0 button) 32) (mouse-modifier-bits modifiers)) column row False
           else 0
       vt [MouseWheel delta column row modifiers] ->
         def button (if delta > 0 then 64 else 65)
-        send-sgr-mouse vt (button + mouse-modifier-bits modifiers) column row False
+        send-sgr-mouse vt (+ button (mouse-modifier-bits modifiers)) column row False
 
 ;;; Geometry and observation
 
@@ -2137,7 +2196,7 @@ module System.Terminal.Vterm where
   define copy-history-resize :: VTerm -> *Cell -> Int -> Int -> Int -> Int -io-> Int
     _ _ _ index count _ | index >= count -> count
     vt destination new-cols index count columns ->
-      def source-logical (vt.history-count - count + index)
+      def source-logical (+ (- (history-count-value vt) count) index)
       def source-physical (history-physical-row vt source-logical)
       def copied (copy-cells-forward destination (index * new-cols) vt.history (source-physical * vt.cols) 0 columns)
       copy-history-resize vt destination new-cols (index + 1) count columns
@@ -2165,7 +2224,7 @@ module System.Terminal.Vterm where
             def scratch
               (initial-vterm
                 new-cols new-rows next-cells next-alt next-history
-                vt.history-capacity vt.read-buffer vt.read-capacity)
+                vt.history-capacity vt.read-buffer)
             scratch.default-fg <- vt.default-fg
             scratch.default-bg <- vt.default-bg
             scratch.current-fg <- vt.current-fg
@@ -2177,27 +2236,27 @@ module System.Terminal.Vterm where
             def copy-cols (imin vt.cols new-cols)
             def main-copy (copy-rect-row next-cells new-cols vt.cells vt.cols 0 copy-rows copy-cols)
             def alt-copy (copy-rect-row next-alt new-cols vt.alt-cells vt.cols 0 copy-rows copy-cols)
-            def preserved-history (imin vt.history-count vt.history-capacity)
+            def preserved-history (imin (history-count-value vt) vt.history-capacity)
             def history-copy (copy-history-resize vt next-history new-cols 0 preserved-history copy-cols)
             def released-main (release-cells vt.cells (vt.cols * vt.rows-count))
             def released-alt (release-cells vt.alt-cells (vt.cols * vt.rows-count))
             def released-history (release-cells vt.history (imax 1 (vt.history-capacity * vt.cols)))
-            def next-scroll-top (clamp vt.scroll-top 0 (new-rows - 1))
-            def next-scroll-bottom (clamp vt.scroll-bottom 0 (new-rows - 1))
+            def next-scroll-top (clamp (scroll-top-value vt) 0 (new-rows - 1))
+            def next-scroll-bottom (clamp (scroll-bottom-value vt) 0 (new-rows - 1))
             def preserve-scroll-region (next-scroll-top < next-scroll-bottom)
             vt.cols          <- new-cols
             vt.rows-count    <- new-rows
             vt.cells         <- next-cells
             vt.alt-cells     <- next-alt
             vt.history       <- next-history
-            vt.history-count <- preserved-history
-            vt.history-head  <- 0
+            def count-set (set-history-count vt preserved-history)
+            def head-set (set-history-head vt 0)
             vt.cursor-x      <- clamp vt.cursor-x 0 (new-cols - 1)
             vt.cursor-y      <- clamp vt.cursor-y 0 (new-rows - 1)
-            vt.saved-x       <- clamp vt.saved-x 0 (new-cols - 1)
-            vt.saved-y       <- clamp vt.saved-y 0 (new-rows - 1)
-            vt.scroll-top    <- if preserve-scroll-region then next-scroll-top else 0
-            vt.scroll-bottom <- if preserve-scroll-region then next-scroll-bottom else new-rows - 1
+            vt.saved-position <- bit-or (clamp (vt.saved-position & 0xffffffff) 0 (new-cols - 1))
+                                        (clamp (vt.saved-position >> 32) 0 (new-rows - 1) << 32)
+            def scroll-top-set (set-scroll-top vt (if preserve-scroll-region then next-scroll-top else 0))
+            def scroll-bottom-set (set-scroll-bottom vt (if preserve-scroll-region then next-scroll-bottom else new-rows - 1))
             if vt.master-fd >= 0 then
               def resized (set-winsize vt.master-fd (WinSize (U16 new-rows) (U16 new-cols) (U16 0) (U16 0)))
             else 0
@@ -2211,68 +2270,68 @@ module System.Terminal.Vterm where
 | access.  The host may cache dirty-generation and defer presentation while
 | render-ready? is false during synchronized-update mode.
 
-    define columns :: VTerm -> Int
+  define columns :: VTerm -> Int
       vt -> vt.cols
 
 
-    define rows :: VTerm -> Int
+  define rows :: VTerm -> Int
       vt -> vt.rows-count
 
 
-    define cursor-column :: VTerm -> Int
+  define cursor-column :: VTerm -> Int
       vt -> vt.cursor-x
 
 
-    define cursor-row :: VTerm -> Int
+  define cursor-row :: VTerm -> Int
       vt -> vt.cursor-y
 
 
-    define cursor-visible? :: VTerm -> Bool
-      vt -> vt.cursor-visible
+  define cursor-visible? :: VTerm -> Bool
+      vt -> (vt.cursor-state & 8) != 0
 
 
-    define cursor-style :: VTerm -> Int
-      vt -> vt.cursor-shape
+  define cursor-style :: VTerm -> Int
+      vt -> vt.cursor-state & 7
 
 
-    define title :: VTerm -> String
+  define title :: VTerm -> String
       vt -> vt.title-text
 
 
-    define mode-enabled? :: VTerm -> Int -> Bool
+  define mode-enabled? :: VTerm -> Int -> Bool
       vt mode -> (vt.modes & mode) != 0
 
 
-    define dirty-generation :: VTerm -> Int
-      vt -> vt.dirty
+  define dirty-generation :: VTerm -> Int
+      vt -> vt.activity >> 16
 
 
     ╭─ False while DEC synchronized-update mode asks the host to defer presentation.
-    define render-ready? :: VTerm -> Bool
+  define render-ready? :: VTerm -> Bool
       vt -> (vt.modes & mode-sync-update) = 0
 
 
-    define default-background :: VTerm -> U32
+  define default-background :: VTerm -> U32
       vt -> vt.default-bg
 
 
-    define default-foreground :: VTerm -> U32
+  define default-foreground :: VTerm -> U32
       vt -> vt.default-fg
 
 
-    define cell-size :: Int
+  define cell-size :: Int
       16
 
 
-    define screen-buffer :: VTerm -> *Cell
+  define screen-buffer :: VTerm -> *Cell
       vt -> current-cells vt
 
 
-    define history-buffer :: VTerm -> *Cell
+  define history-buffer :: VTerm -> *Cell
       vt -> vt.history
 
 ;;;;; Owned presentation defaults
-    define set-default-colors :: VTerm -> U32 -> U32 -io-> VTerm
+  define set-default-colors :: VTerm -> U32 -> U32 -io-> VTerm
       vt foreground background ->
         def replace-fg (= vt.current-fg vt.default-fg)
         def replace-bg (= vt.current-bg vt.default-bg)
@@ -2284,34 +2343,34 @@ module System.Terminal.Vterm where
 
 
     ╭─ Read one clamped cell from the currently active screen.
-    define cell-at :: VTerm -> Int -> Int -> Cell
+  define cell-at :: VTerm -> Int -> Int -> Cell
       vt row column ->
         def safe-row (clamp row 0 (vt.rows-count - 1))
         def safe-column (clamp column 0 (vt.cols - 1))
         (current-cells vt) (cell-index vt safe-row safe-column)
 
 
-    define history-lines :: VTerm -> Int
-      vt -> vt.history-count
+  define history-lines :: VTerm -> Int
+      vt -> history-count-value vt
 
 
     ╭─ Read one clamped logical cell from the scrollback ring.
-    define history-cell :: VTerm -> Int -> Int -> Cell
+  define history-cell :: VTerm -> Int -> Int -> Cell
       vt logical-row column ->
-        def safe-row (clamp logical-row 0 (imax 0 (vt.history-count - 1)))
+        def safe-row (clamp logical-row 0 (imax 0 (- (history-count-value vt) 1)))
         def safe-column (clamp column 0 (vt.cols - 1))
         def physical (history-physical-row vt safe-row)
         vt.history ((physical * vt.cols) + safe-column)
 
 
     ╭─ Read viewport ROW/COLUMN with SCROLLBACK-OFFSET lines above the live screen.
-    define visible-cell :: VTerm -> Int -> Int -> Int -> Cell
+  define visible-cell :: VTerm -> Int -> Int -> Int -> Cell
       vt row column scrollback-offset ->
-        def offset (clamp scrollback-offset 0 vt.history-count)
-        def absolute ((vt.history-count - offset) + row)
-        if absolute < vt.history-count
+        def offset (clamp scrollback-offset 0 (history-count-value vt))
+        def absolute (+ (- (history-count-value vt) offset) row)
+        if absolute < (history-count-value vt)
           then history-cell vt absolute column
-          else cell-at vt (absolute - vt.history-count) column
+          else cell-at vt (absolute - (history-count-value vt)) column
 
 ;;; Executable local laws
 

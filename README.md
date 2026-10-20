@@ -6,6 +6,8 @@ inference, dependent-type experiments, algebraic data types, type classes, C
 FFI, inline assembly, a REPL, language-server tooling, and a large executable
 language specification.
 
+Monad is a language where you can love or hate parentheses as much as you want.
+
 The repository is deliberately split between **implementation**, **language
 source**, and **generated state**. Generated state does not belong beside source
 files.
@@ -75,6 +77,24 @@ The important boundary is simple:
   `src/testing/`;
 - generated state belongs under `build/` and is disposable.
 
+## Native Emit CLI
+
+`monad emit-x86-64 <input.mdir> [-o <output.s>]` loads one versioned MDIR
+function, verifies the untrusted IR artifact, and emits x86-64 assembly for the
+host ABI under the entry symbol `monad_native_entry`. Without `-o`, it writes
+an adjacent `.s` file. The native Emit subsystem is compiled into Monad, but
+the source-language frontend does not yet lower Monad programs into this IR.
+Ordinary `.mon` compilation remains on the LLVM path. This command does not
+bypass QTT, source checking, or frontend lowering.
+
+## Quantitative Source Analysis
+
+Source-grade extraction refines an accepted Hindley–Milner scheme when the
+source AST has the binder identities and shape required by the QTT analyzer.
+If that optional extraction cannot interpret evaluator-generated or
+macro-shaped source, compilation keeps the accepted HM scheme and omits the
+grade refinement; only allocation failure is a hard analysis error.
+
 ## Building
 
 ### Canonical Python build
@@ -142,6 +162,24 @@ Make and Bear are not involved in its generation.
 Successful `./make all`, `./make debug`, and `./make release` refresh the
 database automatically. Set `MAKE_COMPDB=0` only when you explicitly do not want
 that behavior.
+
+### OMP language server
+
+This repository includes a project-level OMP LSP configuration at
+`.omp/lsp.json`. It starts `monad lsp` for `.mon` files when OMP is launched
+from this repository. Install or build Monad so `monad` is available on
+`PATH`; OMP's `lsp` tool then connects to the Monad server. Check discovery
+with the OMP `lsp` tool's `status` action and request diagnostics with its
+`diagnostics` action. The server runs the Monad reader/parser and HM inference
+for open documents, publishes parser diagnostics and lint findings, and
+provides source-backed document symbols, inferred top-level types, hover,
+definition, workspace-index entries, lint quick fixes, lexical semantic
+tokens, top-level inferred-type hints, and indentation-based folding ranges.
+HM inference currently supplies symbol type details, not a complete compiler
+diagnostic pass; dependent/QTT compilation phases are not run. The LSP must
+not be treated as a complete build check. OMP's `lsp` tool owns the editor-facing
+diagnostics and navigation requests; compiler and lint rules remain implemented
+by their respective Monad subsystems.
 
 ## Tests
 
@@ -440,6 +478,15 @@ The checked-in GitHub Actions workflow builds and verifies Linux and MSYS2
 Windows configurations.
 
 ## Language Surface
+
+Compiler files, the REPL, and embedded compiler analysis use the same Wisp
+parser. Wisp application grouping depends on function arities: source-local
+definitions are discovered before parsing, and supported scalar native imports
+are supplied to the embedded compiler's parser for that compilation only.
+Declaration syntax such as `module Mat4` preserves the bare module name even
+when a constructor has the same name. A `Mat4.mon` module can therefore declare
+the `Mat4` type and its top-level `method` operations without rewriting the
+source into parenthesized REPL forms.
 
 Monad currently explores:
 

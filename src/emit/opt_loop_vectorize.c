@@ -1,3 +1,5 @@
+/// opt_loop_vectorize.c — IR optimization pass: loop vectorize
+//// Implementation
 /*
  * Loop vectorization: widens scalar loop operations into SIMD
  * vector operations when memory-access patterns are stride-1 aligned.
@@ -18,7 +20,6 @@
  *
  * See also: slp_vectorize.c (bottom-up SLP), ivelim.c (IV elimination).
  *
- * Ported from Nytrix ir/opt/loop_vectorize.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "ir_internal.h"
@@ -44,7 +45,7 @@ static void ir_vector_trace(const ir_func_t *f, size_t pc,
   unsigned line = in ? in->debug.line : 0;
   unsigned column = in ? in->debug.column : 0;
   trace_line("VECTORIZE",
-                "nyir vectorize: %s pc=%zu op=%s vf=%d at %s:%u:%u reason=%s",
+                "ir vectorize: %s pc=%zu op=%s vf=%d at %s:%u:%u reason=%s",
                 status ? status : "remark", pc,
                 in ? ir_op_name(in->op) : "<none>", vf, file, line, column,
                 reason ? reason : "none");
@@ -282,7 +283,7 @@ static bool root_is_private_memory(const ir_func_t *f, const int *defs,
     return true;
   if (def->op != IR_CALL || !def->symbol)
     return false;
-  if (strcmp(def->symbol, "rt_tbuf_new_raw") == 0)
+  if (monad_runtime_symbol_is(def->symbol, MONAD_RUNTIME_TBUF_NEW_RAW))
     return true;
   emit_builtin_alloc_kind_t kind = emit_builtin_alloc_kind(def->symbol);
   return kind == EMIT_BUILTIN_ALLOC_MALLOC ||
@@ -300,7 +301,7 @@ static bool known_alloc_bytes(const ir_func_t *f, const int *defs, int root,
   }
   if (def->op != IR_CALL || !def->symbol)
     return false;
-  if (strcmp(def->symbol, "rt_tbuf_new_raw") == 0) {
+  if (monad_runtime_symbol_is(def->symbol, MONAD_RUNTIME_TBUF_NEW_RAW)) {
     int args[2] = {-1, -1};
     int argc = 0;
     int64_t count = 0, elem = 0;
@@ -355,7 +356,7 @@ static int tbuf_payload_root(const ir_func_t *f, const int *defs, int value,
     return -1;
   const ir_inst_t *in = &f->data[(size_t)defs[value]];
   if (in->op == IR_CALL && in->symbol &&
-      strcmp(in->symbol, "rt_tbuf_new_raw") == 0)
+      monad_runtime_symbol_is(in->symbol, MONAD_RUNTIME_TBUF_NEW_RAW))
     return value;
   if (in->op == IR_COPY)
     return tbuf_payload_root(f, defs, in->a, depth + 1);
@@ -718,7 +719,7 @@ static void replace_uses_outside_loop(ir_func_t *f,
  * The predicate is deliberately computed from the original operands, before
  * the subtraction.  Testing the potentially wrapped difference would turn an
  * overflowing positive range into a zero-trip loop (or a reversed range into
- * work).  NyIR integer arithmetic is wrapping, so masking the wrapped value is
+ * work).  IR integer arithmetic is wrapping, so masking the wrapped value is
  * safe after the original-order predicate has proved the range non-empty.
  */
 #define IR_VEC_END_PREHEADER_LEN 8
@@ -754,7 +755,7 @@ static int emit_vec_end(ir_func_t *f, size_t insert_at,
   };
 
   size_t n = sizeof(preheader) / sizeof(preheader[0]);
-  if (!nir_ensure_inst_space(f, n))
+  if (!ir_ensure_inst_space(f, n))
     return -1;
   memmove(&f->data[insert_at + n], &f->data[insert_at],
           (f->len - insert_at) * sizeof(*f->data));
@@ -866,7 +867,7 @@ static bool emit_scalar_tail(ir_func_t *f, const ir_inst_t *saved_body,
    */
   size_t header_at = f->len;
   size_t hdr_n = old_reduction_phi >= 0 ? 5u : 4u;
-  if (!nir_ensure_inst_space(f, hdr_n)) {
+  if (!ir_ensure_inst_space(f, hdr_n)) {
     free(remap);
     return false;
   }
@@ -920,7 +921,7 @@ static bool emit_scalar_tail(ir_func_t *f, const ir_inst_t *saved_body,
       }
     }
 
-    if (!nir_ensure_inst_space(f, 1)) {
+    if (!ir_ensure_inst_space(f, 1)) {
       free(remap);
       return false;
     }
@@ -932,7 +933,7 @@ static bool emit_scalar_tail(ir_func_t *f, const ir_inst_t *saved_body,
    * Emit scalar latch: constant one, label, ADD, BR.
    */
   int one_v = f->next_value++;
-  if (!nir_ensure_inst_space(f, 4)) {
+  if (!ir_ensure_inst_space(f, 4)) {
     free(remap);
     return false;
   }
@@ -1890,7 +1891,7 @@ static int vectorize_once(ir_func_t *f) {
         free(broadcast_map); free(in_loop); continue;
       }
       size_t at = block_insert_before_terminator(f, &cfg, preheader);
-      if (!nir_ensure_inst_space(f, broadcast_count)) {
+      if (!ir_ensure_inst_space(f, broadcast_count)) {
         free(saved_body); free(vec); free(rewrite); free(broadcast_value);
         free(broadcast_map); free(in_loop); free(defs); ir_cfg_free(&cfg);
         return -1;
@@ -1925,7 +1926,7 @@ static int vectorize_once(ir_func_t *f) {
      * no unrelated constant users are perturbed.
      */
     int two = f->next_value++;
-    if (!nir_ensure_inst_space(f, 1)) {
+    if (!ir_ensure_inst_space(f, 1)) {
       free(vec); free(rewrite); free(broadcast_value); free(broadcast_map); free(in_loop); free(defs); ir_cfg_free(&cfg);
       return -1;
     }
@@ -1952,7 +1953,7 @@ static int vectorize_once(ir_func_t *f) {
         ir_cfg_free(&cfg);
         return -1;
       }
-      if (!nir_ensure_inst_space(f, 1)) {
+      if (!ir_ensure_inst_space(f, 1)) {
         free(vec); free(rewrite); free(broadcast_value); free(broadcast_map); free(in_loop); free(defs);
         ir_cfg_free(&cfg);
         return -1;
@@ -2001,7 +2002,7 @@ static int vectorize_once(ir_func_t *f) {
        * Redirect the vector-header false edge through a named dispatch block
        * so the scalar PHI predecessor is an actual CFG label.
        */
-      if (!nir_ensure_inst_space(f, 2)) {
+      if (!ir_ensure_inst_space(f, 2)) {
         free(saved_body); free(vec); free(rewrite); free(broadcast_value); free(broadcast_map); free(in_loop);
         free(defs); ir_cfg_free(&cfg);
         return -1;
@@ -2067,7 +2068,7 @@ bool ir_loop_vectorize(ir_func_t *f) {
   char err[256] = {0};
   if (!ir_verify(&work, err, sizeof(err))) {
     if (ir_vector_trace_enabled())
-      fprintf(stderr, "nyir vectorize: rollback verifier rejected transform: %s\n",
+      fprintf(stderr, "ir vectorize: rollback verifier rejected transform: %s\n",
               err[0] ? err : "unknown verifier failure");
     ir_func_free(&work);
     return true; /* reject the speculative transform, preserve input */

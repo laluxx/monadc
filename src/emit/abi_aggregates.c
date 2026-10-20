@@ -1,5 +1,7 @@
+/// abi_aggregates.c — frontend-neutral aggregate ABI classification
+//// Implementation
 /* See abi_aggregates.h for the theory and contract. The merge/eightbyte
- * machinery follows the System V algorithm upstream Nytrix implements in
+ * machinery follows the System V algorithm used by the reference implementation in
  * native/lower.c (MIT, Copyright (c) 2026 x3ric), re-expressed over a
  * frontend-neutral flattened field view. */
 #include "abi_aggregates.h"

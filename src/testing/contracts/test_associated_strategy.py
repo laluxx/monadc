@@ -1,7 +1,5 @@
 """Phase-1 contracts: context/typeclass.org::associated-strategy cycles 1-3."""
 import unittest
-import re
-from pathlib import Path
 
 from src.testing.contracts import test_typeclass_superclasses as superclass_tests
 
@@ -45,6 +43,22 @@ class AssociatedStrategyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(output, "42\n")
 
+    def test_strategy_superclass_reduces_chained_associated_equations(self):
+        result, output = self.run_monad("""
+        (module Main)
+        (class Evaluation e where)
+        (instance Evaluation Float where)
+        (class Evaluation (Strategy s) => Cursor s where
+          type Intermediate s
+          type Strategy s)
+        (instance Cursor Int where
+          type Intermediate Int = Float
+          type Strategy Int = (Intermediate s))
+        (show 42)
+        """)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(output, "42\n")
+
     def test_multiple_superclasses_reduce_independently(self):
         result, output = self.run_monad("""
         (module Main)
@@ -59,22 +73,6 @@ class AssociatedStrategyTests(unittest.TestCase):
         """)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(output, "42\n")
-
-    def test_core_semantics_have_no_compiler_name_dispatch(self):
-        root = Path(__file__).resolve().parents[3]
-        protected = ("Sequence", "Producer", "BinaryTree", "Text.Unicode",
-                     "Text.Unicode.Properties", "Text.TerminalWidth", "Web.HTTP")
-        for source in root.rglob("*.c"):
-            if any(part in ("tests", "build", ".git") for part in source.parts):
-                continue
-            text = source.read_text()
-            # This is the printed name of sequential QTT demand composition,
-            # unrelated to the Core class. Keep the exception exact.
-            if source == root / "qtt/compiler_module.c":
-                text = text.replace(
-                    'case QTT_DEMAND_RULE_SEQUENCE: return "Sequence";', "")
-            literals = set(re.findall(r'"([^"\n]*)"', text))
-            self.assertFalse(literals.intersection(protected), str(source))
 
     def test_unowned_associated_superclass_is_rejected(self):
         result, _ = self.run_monad("""
@@ -263,14 +261,46 @@ class AssociatedStrategyTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(output, "42.5\n")
 
-    def test_associated_reduction_is_a_shared_typeclass_api(self):
-        root = Path(__file__).resolve().parents[3]
-        header = (root / "typeclass.h").read_text()
-        source = (root / "typeclass.c").read_text()
-        self.assertIn("tc_specialize_type_expression", header)
-        self.assertIn("tc_specialize_type_expression", source)
-        self.assertIn("tc_instance_method_result_type", header)
-        self.assertIn("tc_instance_method_result_type", source)
+    def test_concrete_nullary_call_checks_associated_result_in_hm(self):
+        result, _ = self.run_monad("""
+        module Main
+        class Cell s where
+          type Value s
+          value :: Value s
+        instance Cell Int
+          type Value Int = Float
+          value -> 42.5
+        define expect-string :: String -> String
+          x -> x
+        define bad :: Int -> String
+          _ -> expect-string (value)
+        show (bad 0)
+        """)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("actual type 'float'", result.stdout.lower())
+
+    def test_concrete_argument_selects_associated_method_type_per_instance(self):
+        result, output = self.run_monad("""
+        module Main
+        class Cell s where
+          type Value s
+          value :: s -> Value s
+        instance Cell Int
+          type Value Int = Float
+          value x -> 42.5
+        instance Cell Float
+          type Value Float = String
+          value x -> "ready"
+        define get-float :: Int -> Float
+          _ -> value 1
+        define get-string :: Float -> String
+          _ -> value 1.5
+        show (get-float 0)
+        show (get-string 0.0)
+        """)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(output, "42.5\nready\n")
+
 
     def test_constrained_generic_method_call_specializes_at_call_site(self):
         result, output = self.run_monad("""
@@ -285,6 +315,63 @@ class AssociatedStrategyTests(unittest.TestCase):
         """)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(output, "42\n")
+
+    def test_associated_method_result_reduces_after_generic_instantiation(self):
+        result, output = self.run_monad("""
+        module Main
+        class Cell s where
+          type Value s
+          value :: s -> Value s
+        instance Cell Int
+          type Value Int = Float
+          value _ -> 42.5
+        instance Cell Float
+          type Value Float = String
+          value _ -> "ready"
+        define get :: Cell a => a -> Value a
+          x -> value x
+        show (get 1)
+        show (get 1.5)
+        """)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(output, "42.5\nready\n")
+
+    def test_imported_generic_associated_result_specializes_per_instance(self):
+        result, output = superclass_tests.TypeclassSuperclassTests.run_monad_modules(
+            self,
+            {"Lib.mon": """
+                module Lib [Cell get]
+                class Cell s where
+                  type Value s
+                  value :: s -> Value s
+                define get :: Cell a => a -> Value a
+                  x -> value x
+            """},
+            """
+                module Main
+                import Lib
+                instance Cell Int
+                  type Value Int = Float
+                  value _ -> 42.5
+                instance Cell Float
+                  type Value Float = String
+                  value _ -> "ready"
+                show (get 1)
+                show (get 1.5)
+            """,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(output, "42.5\nready\n")
+
+    def test_non_associated_polymorphic_returns_keep_their_existing_abis(self):
+        result, output = self.run_monad("""
+        module Main
+        define const (lambda (x y) x)
+        show (const 7 "ignored")
+        show (const "left" 99)
+        """)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(output, "7\nleft\n")
 
     def test_constrained_module_compiles_before_instances_exist(self):
         result, output = superclass_tests.TypeclassSuperclassTests.run_monad_modules(

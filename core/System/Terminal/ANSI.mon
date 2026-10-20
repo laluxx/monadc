@@ -6,6 +6,10 @@
 
 ;;; Commentary:
 
+ TODO Build our own parser for literal Escape types
+ we could evene separate all the informations of it by parsing it
+ into subcategories of the type
+
  This module owns the small, deterministic ANSI control vocabulary used by
  terminal applications. Constants are plain text; effectful helpers do exactly
  one descriptor write and return the underlying write status unchanged.
@@ -19,14 +23,16 @@ module System.Terminal.ANSI
    animation-start animation-end
    home-terminal begin-terminal-animation end-terminal-animation]
 
+Type Escape where
+  Syntax is \x..
 
-define escape          :: String "\x1b["
-define cursor-home     :: String "\x1b[H"
-define clear-screen    :: String "\x1b[2J"
-define hide-cursor     :: String "\x1b[?25l"
-define show-cursor     :: String "\x1b[?25h"
-define animation-start :: String "\x1b[2J\x1b[?25l"
-define animation-end   :: String "\x1b[?25h\n"
+define escape          \x1b[
+define cursor-home     \x1b[H
+define clear-screen    \x1b[2J
+define hide-cursor     \x1b[?25l
+define show-cursor     \x1b[?25h
+define animation-start \x1b[2J\x1b[?25l
+define animation-end   \x1b[?25h\n
 
 
 define home-terminal :: Int -io-> Int
@@ -42,8 +48,8 @@ define end-terminal-animation :: Int -io-> Int
 
 
 tests
-  assert-eq (length escape) 2 "ANSI escape introducer width"
-  assert-eq (length cursor-home) 3 "ANSI cursor home width"
+  assert-eq (length escape)       2 "ANSI escape introducer width"
+  assert-eq (length cursor-home)  3 "ANSI cursor home width"
   assert-eq (length clear-screen) 4 "ANSI clear-screen width"
-  assert-eq (length hide-cursor) 6 "ANSI hide cursor width"
-  assert-eq (length show-cursor) 6 "ANSI show cursor width"
+  assert-eq (length hide-cursor)  6 "ANSI hide cursor width"
+  assert-eq (length show-cursor)  6 "ANSI show cursor width"

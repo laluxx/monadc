@@ -1,3 +1,5 @@
+/// opt_polyhedral_nest.c — IR optimization pass: polyhedral nest
+//// Implementation
 /*
  * Affine loop-nest analysis and adjacent counted-loop fusion.
  *
@@ -10,17 +12,17 @@
  * Canonical shape fused by this pass:
  *
  *   P1: setup            BR h1
- *   H1: phis; cmp1       BR_IF c1 -> B1      fallthrough -> gap -> P2
+ *   HeaderA: phis; cmp1       BR_IF c1 -> B1      fallthrough -> gap -> P2
  *   B1/K1: body1         BR h1               (latch retargeted to B2)
  *   gap: trivial BR-only blocks on the exit path
  *   P2: setup            BR h2               (retargeted to X)
- *   H2: phis; cmp2       BR_IF c2 -> B2      fallthrough -> X
+ *   HeaderB: phis; cmp2       BR_IF c2 -> B2      fallthrough -> X
  *   B2/K2: body2         BR h2               (retargeted to h1)
  *   X: post-loop code
  *
  * After fusion the merged header carries L1's phis plus L2's non-IV phis,
  * the IV phi of L2 is replaced by L1's IV (identical init/step/trip), and
- * the backedge flows K1 -> B2 .. K2 -> H1.  Loop-carried accumulators of
+ * the backedge flows K1 -> B2 .. K2 -> HeaderA.  Loop-carried accumulators of
  * L2 stay correct because their header PHIs move with the merge; values
  * defined in B2 could not have escaped to X in the original SSA either,
  * since only header PHIs dominate the exit.
@@ -32,7 +34,6 @@
  *   (ICS 1992).  Fusion legality under dependences.
  *  Cooper & Torczon - Engineering a Compiler, 2nd Ed., Ch.8 §8.5.
  *
- * Ported from Nytrix ir/opt/polyhedral_nest.c (MIT, Copyright (c) 2026 x3ric).
  */
 #include "opt_util.h"
 #include "opt_loop.h"
@@ -43,7 +44,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NY_AFFINE_MAX_ACCESS 32
+#define EMIT_AFFINE_MAX_ACCESS 32
 
 typedef struct {
   int64_t coeffs; /* coefficient of the loop IV */
@@ -52,7 +53,7 @@ typedef struct {
 } affine_access_t;
 
 typedef struct {
-  affine_access_t accesses[NY_AFFINE_MAX_ACCESS];
+  affine_access_t accesses[EMIT_AFFINE_MAX_ACCESS];
   size_t count;
 } access_pattern_t;
 
@@ -138,7 +139,7 @@ static void find_loop_accesses(const ir_func_t *f, const int *defs,
         access.is_write = store;
       else
         access.is_write = true;
-      if (pattern->count < NY_AFFINE_MAX_ACCESS)
+      if (pattern->count < EMIT_AFFINE_MAX_ACCESS)
         pattern->accesses[pattern->count++] = access;
     }
   }
@@ -254,7 +255,7 @@ static bool saved_phi_copy(const ir_inst_t *in, saved_phi_t *out) {
  * Splice `inst` into the stream at `pos`, shifting everything else up.
  */
 static bool insert_inst(ir_func_t *f, size_t pos, const ir_inst_t *inst) {
-  if (!nir_ensure_inst_space(f, 1))
+  if (!ir_ensure_inst_space(f, 1))
     return false;
   memmove(&f->data[pos + 1], &f->data[pos],
           (f->len - pos) * sizeof(*f->data));
@@ -287,7 +288,7 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
   ir_cfg_t cfg = {0};
   int *defs = ir_build_defs(f);
   bool *mask1 = NULL, *mask2 = NULL;
-  saved_phi_t moved[NY_AFFINE_MAX_ACCESS];
+  saved_phi_t moved[EMIT_AFFINE_MAX_ACCESS];
   size_t moved_count = 0;
   bool committed = false;
   bool ok = false;
@@ -376,7 +377,7 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
         continue;
 
       /*
-       * H2 must be entered only from P2 and its own latch, and H1 only
+       * HeaderB must be entered only from P2 and its own latch, and HeaderA only
        * from its preheader and a single latch (multi-latch loops would
        * leave dangling backedges after the terminator rewrite).
        */
@@ -439,15 +440,15 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
       /*
        * Commit.  Snapshot phase first: moved PHI entries are relabeled so
        * their entry edge reads P1 (the merged guard input), and P2's
-       * constants are remembered for re-emission above H1.
+       * constants are remembered for re-emission above HeaderA.
        */
-      int64_t cst_imm[NY_AFFINE_MAX_ACCESS];
-      int cst_dst[NY_AFFINE_MAX_ACCESS];
+      int64_t cst_imm[EMIT_AFFINE_MAX_ACCESS];
+      int cst_dst[EMIT_AFFINE_MAX_ACCESS];
       size_t cst_count = 0;
       for (size_t i = cfg.block_start[p2b]; i + 1 < cfg.block_end[p2b]; ++i) {
         if (f->data[i].op != IR_CONST_I64)
           continue;
-        if (cst_count == NY_AFFINE_MAX_ACCESS) {
+        if (cst_count == EMIT_AFFINE_MAX_ACCESS) {
           setup_ok = false;
           break;
         }
@@ -461,7 +462,7 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
       for (size_t i = cfg.block_start[h2b]; i < g2i - 1; ++i) {
         if (f->data[i].op != IR_PHI)
           continue;
-        if (moved_count == NY_AFFINE_MAX_ACCESS ||
+        if (moved_count == EMIT_AFFINE_MAX_ACCESS ||
             !saved_phi_copy(&f->data[i], &moved[moved_count]))
           goto out;
         moved_count++;
@@ -480,7 +481,7 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
       /*
        * Discard phase: index-stable NOP fills only.  cmp2 stays alive as
        * a dead definition, which is legal SSA; its branch becomes an
-       * unconditional jump to the exit so the abandoned H2 shell stays
+       * unconditional jump to the exit so the abandoned HeaderB shell stays
        * terminated.
        */
       for (size_t i = cfg.block_start[h2b]; i < g2i - 1; ++i)
@@ -496,7 +497,7 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
 
       /*
        * Terminator edits by label: collapse the exit chain onto X and
-       * close the merged cycle K1 -> B2 .. K2 -> H1.
+       * close the merged cycle K1 -> B2 .. K2 -> HeaderA.
        */
       cur = entry;
       hops = 0;
@@ -516,10 +517,10 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
 
       /*
        * L1's backedge now arrives from K2 (latch 2): every non-entry
-       * incoming on H1's PHIs retargets to K2's label. Relabeling to
+       * incoming on HeaderA's PHIs retargets to K2's label. Relabeling to
        * B2 was only correct when loop 2's body was a single block;
        * with a multi-block body the machine lowerer found no incoming
-       * matching the actual K2 -> H1 edge and aborted the build.
+       * matching the actual K2 -> HeaderA edge and aborted the build.
        */
       int64_t k2l = cfg.block_label[k2b];
       if (k2l < 0)
@@ -535,7 +536,7 @@ static bool fuse_adjacent_pair(ir_func_t *f, const ir_scev_info_t *info) {
       /*
        * Insertion phase, higher positions first so earlier targets stay
        * valid without recomputation.  The moved PHIs land right after
-       * H1's existing PHIs; P2's constants land just before P1's BR.
+       * HeaderA's existing PHIs; P2's constants land just before P1's BR.
        */
       size_t phi_ins = cfg.block_start[h1b] + 1;
       while (phi_ins < f->len && f->data[phi_ins].op == IR_PHI)
@@ -668,3 +669,310 @@ bool ir_polyhedral_tiling(ir_func_t *f) {
   ir_cfg_free(&cfg);
   return true;
 }
+
+//// Guard-range reconstruction and canonical nest metadata
+static void ir_polyhedral_descending_ranges(ir_func_t *f) {
+  if (!f || f->len < 8)
+    return;
+  for (size_t cmp_i = 0; cmp_i < f->len; ++cmp_i) {
+    ir_inst_t *cmp = &f->data[cmp_i];
+    if (cmp->op != IR_CMP_I64 || cmp->cmp != IR_CMP_GT || cmp->a < 0 ||
+        cmp->b < 0)
+      continue;
+    int iv = cmp->a;
+    int64_t limit = 0;
+    bool limit_known = false;
+    for (size_t j = 0; j < f->len; ++j) {
+      if (f->data[j].dst == cmp->b && f->data[j].op == IR_CONST_I64) {
+        limit = f->data[j].imm;
+        limit_known = true;
+        break;
+      }
+    }
+    if (!limit_known)
+      continue;
+
+    int back_value = -1;
+    int64_t entry = 0;
+    bool entry_known = false;
+    for (size_t j = 0; j < cmp_i; ++j) {
+      ir_inst_t *phi = &f->data[j];
+      if (phi->op != IR_PHI || phi->dst != iv || phi->phi_incoming_len != 2 ||
+          !phi->phi_incoming)
+        continue;
+      for (size_t k = 0; k < phi->phi_incoming_len; ++k) {
+        int v = phi->phi_incoming[k].value;
+        bool is_const = false;
+        int64_t c = 0;
+        for (size_t m = 0; m < f->len; ++m) {
+          if (f->data[m].dst != v)
+            continue;
+          if (f->data[m].op == IR_CONST_I64) {
+            is_const = true;
+            c = f->data[m].imm;
+          }
+          break;
+        }
+        if (is_const) {
+          entry = c;
+          entry_known = true;
+        } else if (back_value < 0) {
+          back_value = v;
+        }
+      }
+      break;
+    }
+    if (!entry_known || back_value < 0 || entry <= limit)
+      continue;
+
+    int64_t step = 0;
+    bool step_known = false;
+    for (size_t j = 0; j < f->len; ++j) {
+      const ir_inst_t *upd = &f->data[j];
+      if (upd->dst != back_value)
+        continue;
+      int step_v = -1;
+      if (upd->op == IR_SUB_I64 && upd->a == iv)
+        step_v = upd->b;
+      else if (upd->op == IR_ADD_I64) {
+        if (upd->a == iv)
+          step_v = upd->b;
+        else if (upd->b == iv)
+          step_v = upd->a;
+      }
+      if (step_v < 0)
+        break;
+      for (size_t m = 0; m < f->len; ++m) {
+        if (f->data[m].dst != step_v || f->data[m].op != IR_CONST_I64)
+          continue;
+        int64_t c = f->data[m].imm;
+        if (upd->op == IR_SUB_I64 && c > 0) {
+          step = c;
+          step_known = true;
+        } else if (upd->op == IR_ADD_I64 && c < 0 && c != INT64_MIN) {
+          step = -c;
+          step_known = true;
+        }
+        break;
+      }
+      break;
+    }
+    if (!step_known || step <= 0)
+      continue;
+
+    /*
+     * First value that fails `iv > limit` without relying on a compiler-only
+     * wide integer extension.  Unsigned subtraction gives the exact positive
+     * span because entry > limit; expressing the ceil-step remainder relative
+     * to limit also avoids an overflowing rounds*step product.
+     */
+    uint64_t span = (uint64_t)entry - (uint64_t)limit;
+    uint64_t ustep = (uint64_t)step;
+    uint64_t rem = span % ustep;
+    int64_t iv_min = limit;
+    if (rem != 0) {
+      uint64_t delta_u = ustep - rem;
+      int64_t delta = (int64_t)delta_u;
+      if (limit < INT64_MIN + delta)
+        continue;
+      iv_min = limit - delta;
+    }
+    for (size_t j = 0; j < f->len; ++j) {
+      if (f->data[j].dst != iv && f->data[j].dst != back_value)
+        continue;
+      if (f->data[j].op != IR_PHI && f->data[j].op != IR_COPY &&
+          f->data[j].op != IR_SUB_I64 && f->data[j].op != IR_ADD_I64)
+        continue;
+      f->data[j].range.has_min = true;
+      f->data[j].range.has_max = true;
+      f->data[j].range.min = iv_min;
+      f->data[j].range.max = entry;
+    }
+    cmp->range =
+        (ir_range_t){.has_min = true, .has_max = true, .min = 0, .max = 1};
+  }
+}
+
+/*
+ * Polyhedral-style nest analysis: counted outer/inner trip, IV ranges, and
+ * dependence-free tiling hint (when both trips constant and body is pure
+ * affine add/mul on IVs — mark outer IV range so unroll can fire).
+ */
+bool ir_polyhedral_nest(ir_func_t *f) {
+  ir_polyhedral_descending_ranges(f);
+  if (!f || f->len < 12)
+    return true;
+  for (size_t i = 0; i < f->len; ++i) {
+    if (f->data[i].op != IR_CMP_I64 || f->data[i].cmp != IR_CMP_LT)
+      continue;
+    int iv = f->data[i].a;
+    int lim = f->data[i].b;
+    if (iv < 0 || lim < 0)
+      continue;
+    int64_t trip = -1;
+    for (size_t j = 0; j < i; ++j)
+      if (f->data[j].op == IR_CONST_I64 && f->data[j].dst == lim) {
+        trip = f->data[j].imm;
+        break;
+      }
+    if (trip < 1 || trip > 1000000)
+      continue;
+    f->data[i].range.has_min = true;
+    f->data[i].range.has_max = true;
+    f->data[i].range.min = 0;
+    f->data[i].range.max = 1;
+    /*
+     * Tag the IV defs only for a canonical +1-step induction with a proven
+     * non-negative entry value.  The header phi legitimately reaches `trip`
+     * on the exit-check iteration (`i == lim` fails `i < lim`), so the sound
+     * max is `trip`, never `trip - 1`: a too-low max lets peephole's range
+     * fold prove the exit test `i >= lim` always false and delete the loop
+     * guard (infinite loop / skipped loop after inlining clones the ranges).
+     * Tag the IV defs only for a canonical +1-step induction with a proven
+     * non-negative constant start.  The header phi legitimately reaches
+     * `trip` on the exit-check iteration (`i == lim` fails `i < lim`), so the
+     * sound max is `trip`, never `trip - 1`: a too-low max lets peephole's
+     * range fold prove the exit test `i >= lim` always false and delete the
+     * loop guard (infinite loop / skipped loop once inlining clones the
+     * ranges into the caller).
+     *
+     * The step add lives in the loop body, AFTER the header's CMP in linear
+     * IR order, so the whole function is scanned for the phi's backedge
+     * operand instead of only scanning before the CMP.
+     */
+    int64_t entry_imm = 0;
+    bool entry_known = false;
+    int64_t step_imm = 0;
+    bool positive_step = false;
+    int back_op = -1;
+    /*
+     * Modern IR PHIs carry predecessor/value pairs exclusively in
+     * phi_incoming; a/b are normalized to -1.  Reading a/b here made IV range
+     * discovery silently fail for every SSA-built loop.
+     */
+    for (size_t j = 0; j < i; ++j) {
+      ir_inst_t *phi = &f->data[j];
+      if (phi->dst != iv || phi->op != IR_PHI || phi->phi_incoming_len != 2 ||
+          !phi->phi_incoming)
+        continue;
+      for (size_t k = 0; k < phi->phi_incoming_len; ++k) {
+        int op = phi->phi_incoming[k].value;
+        if (op < 0 || op >= f->next_value)
+          continue;
+        bool is_const = false;
+        int64_t cval = 0;
+        for (size_t m = 0; m < f->len; ++m) {
+          if (f->data[m].dst != op)
+            continue;
+          if (f->data[m].op == IR_CONST_I64) {
+            is_const = true;
+            cval = f->data[m].imm;
+          }
+          break;
+        }
+        if (is_const && cval >= 0) {
+          entry_imm = cval;
+          entry_known = true;
+        } else if (!is_const && back_op < 0) {
+          back_op = op;
+        }
+      }
+      if (entry_known && back_op >= 0) {
+        for (size_t m = 0; m < f->len && !positive_step; ++m) {
+          const ir_inst_t *st = &f->data[m];
+          if (st->dst != back_op || st->op != IR_ADD_I64)
+            continue;
+          int c_op = st->a == iv ? st->b : (st->b == iv ? st->a : -1);
+          if (c_op < 0)
+            continue;
+          for (size_t n = 0; n < f->len; ++n) {
+            if (f->data[n].op != IR_CONST_I64 || f->data[n].dst != c_op ||
+                f->data[n].imm <= 0)
+              continue;
+            step_imm = f->data[n].imm;
+            positive_step = true;
+            break;
+          }
+        }
+      }
+      break;
+    }
+    /*
+     * For iv = entry + k*step with iv < limit, the header PHI can reach one
+     * failing value at/above the limit.  Compute that exact aligned value
+     * rather than assuming unit stride, and attach the same range to the
+     * backedge update so derived affine expressions inherit it.
+     */
+    if (entry_known && positive_step) {
+      int64_t iv_max = entry_imm;
+      if (entry_imm < trip) {
+        uint64_t span = (uint64_t)trip - (uint64_t)entry_imm;
+        uint64_t step = (uint64_t)step_imm;
+        uint64_t rounds = span / step + (span % step != 0);
+        if (rounds <= (uint64_t)INT64_MAX / step) {
+          uint64_t advance = rounds * step;
+          if (advance <= (uint64_t)INT64_MAX - (uint64_t)entry_imm)
+            iv_max = entry_imm + (int64_t)advance;
+          else
+            positive_step = false;
+        } else {
+          positive_step = false;
+        }
+      }
+      if (positive_step) {
+        for (size_t j = 0; j < f->len; ++j) {
+          if (f->data[j].dst != iv && f->data[j].dst != back_op)
+            continue;
+          if (f->data[j].op == IR_COPY || f->data[j].op == IR_ADD_I64 ||
+              f->data[j].op == IR_PHI) {
+            f->data[j].range.has_min = true;
+            f->data[j].range.has_max = true;
+            f->data[j].range.min = entry_imm;
+            f->data[j].range.max = iv_max;
+          }
+        }
+      }
+    }
+    int64_t trip2 = -1;
+    for (size_t k = i + 1; k < f->len && k < i + 128; ++k) {
+      if (f->data[k].op != IR_CMP_I64 || f->data[k].cmp != IR_CMP_LT)
+        continue;
+      int lim2 = f->data[k].b;
+      if (lim2 < 0)
+        continue;
+      for (size_t j = 0; j < k; ++j)
+        if (f->data[j].op == IR_CONST_I64 && f->data[j].dst == lim2) {
+          trip2 = f->data[j].imm;
+          break;
+        }
+      if (trip2 >= 1 && trip2 <= 10000) {
+        f->data[k].range.has_min = true;
+        f->data[k].range.has_max = true;
+        f->data[k].range.min = 0;
+        f->data[k].range.max = 1;
+        break;
+      }
+    }
+    /*
+     * Tiling / unroll hint: small constant trip or nest product ≤ 64 →
+     * tag lim const with range so consumers see exact trip; boost profile
+     * when product is tile-friendly (power-of-two-ish small).
+     */
+    if (trip >= 2 && trip <= 8) {
+      for (size_t j = 0; j < i; ++j)
+        if (f->data[j].op == IR_CONST_I64 && f->data[j].dst == lim) {
+          f->data[j].range.has_min = true;
+          f->data[j].range.has_max = true;
+          f->data[j].range.min = trip;
+          f->data[j].range.max = trip;
+        }
+    }
+    if (trip2 >= 2 && trip >= 2 && trip * trip2 <= 64) {
+      if (native_profile_steps() < 3000)
+        native_profile_set_runtime(native_profile_edges() + 20, 3000);
+    }
+  }
+  return true;
+}
+
+

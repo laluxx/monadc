@@ -20,11 +20,11 @@ module Main
 | attribute values are contextually escaped during construction.
 
 define notice-attributes :: [Attribute]
-  ⌞attribute "class" "notice"⌟
+  list (attribute "class" "notice")
                      
 
 define notice-children :: [HTML]
-  ⌞text "Safe <text> & attributes"⌟
+  list (text "Safe <text> & attributes")
 
 
 define canonical :: HTML

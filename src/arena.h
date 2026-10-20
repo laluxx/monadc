@@ -1,9 +1,9 @@
 #ifndef ARENA_H
 #define ARENA_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdbool.h>
 
 ///  Arena allocator
 //
@@ -41,37 +41,40 @@
 #define ARENA_ALIGN 8
 
 typedef struct ArenaBlock {
-    char             *base;     // first byte of usable memory
-    size_t            used;     // bytes consumed so far
-    size_t            size;     // total usable bytes in this block
-    struct ArenaBlock *next;    // older block (NULL = oldest)
+  char *base;              // first byte of usable memory
+  size_t used;             // bytes consumed so far
+  size_t size;             // total usable bytes in this block
+  struct ArenaBlock *next; // older block (NULL = oldest)
 } ArenaBlock;
 
 typedef struct {
-    ArenaBlock *current;         // newest (active) block
-    size_t      block_size;      // default size for new blocks
-    size_t      total_allocated; // running total for diagnostics
-    size_t      total_used;      // running used bytes for diagnostics
+  ArenaBlock *current;    // newest (active) block
+  size_t block_size;      // default size for new blocks
+  size_t total_allocated; // running total for diagnostics
+  size_t total_used;      // running used bytes for diagnostics
 } Arena;
+
+typedef void (*ArenaAllocationHook)(size_t aligned_size, void *context);
+void arena_set_allocation_hook(ArenaAllocationHook hook, void *context);
 
 // Saved position inside an arena — for cheap stack-like rollback.
 typedef struct {
-    ArenaBlock *block;
-    size_t      used;
+  ArenaBlock *block;
+  size_t used;
 } ArenaCheckpoint;
 
 ///  Lifecycle
 
 // Initialise arena.  block_size=0 uses ARENA_DEFAULT_BLOCK.
-void  arena_init(Arena *a, size_t block_size);
+void arena_init(Arena *a, size_t block_size);
 
 // Free ALL memory owned by the arena.  The Arena struct itself is not freed.
 // After this call arena_init may be used again.
-void  arena_free(Arena *a);
+void arena_free(Arena *a);
 
 // Reset the arena: all blocks are rewound to empty but OS memory is kept.
 // The arena is immediately reusable with zero mallocs in the common case.
-void  arena_reset(Arena *a);
+void arena_reset(Arena *a);
 
 ///  Allocation
 
@@ -88,7 +91,8 @@ void *arena_memdup(Arena *a, const void *src, size_t size);
 // Duplicate a NUL-terminated string into the arena.
 char *arena_strdup(Arena *a, const char *s);
 
-// Duplicate at most `n` bytes of a string into the arena (always NUL-terminates).
+// Duplicate at most `n` bytes of a string into the arena (always
+// NUL-terminates).
 char *arena_strndup(Arena *a, const char *s, size_t n);
 
 // printf into the arena — returns pointer to NUL-terminated result.
