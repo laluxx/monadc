@@ -5243,7 +5243,7 @@ Token lexer_next_token(Lexer *lex) {
       free(param_names[i]);
     }
 
-    tok.type = (TokenType)TOK_LAMBDA_LIT;
+    tok.type = (ReaderTokenType)TOK_LAMBDA_LIT;
     tok.value = joined;
     return tok;
   }
@@ -5679,7 +5679,7 @@ static char *parse_class_constraint_type(Parser *p) {
                     p->current.column,
                     "Expected type argument after class name");
   char buf[512] = {0};
-  TokenType closing[512];
+  ReaderTokenType closing[512];
   int depth = 0;
   do {
     if (p->current.type == TOK_EOF)
@@ -6095,7 +6095,7 @@ static char *reader_normalize_shape_parameter_type(const char *source) {
   return normalized;
 }
 
-static ASTParam parse_one_param(Parser *p, TokenType closing, bool bare) {
+static ASTParam parse_one_param(Parser *p, ReaderTokenType closing, bool bare) {
   ASTParam param = {
       .name = NULL,
       .type_name = NULL,
@@ -8537,7 +8537,7 @@ static AST *parse_cond(Parser *p) {
 
   int clause_line = p->current.line;
   int clause_col = p->current.column;
-  TokenType clause_close =
+  ReaderTokenType clause_close =
       p->current.type == TOK_LBRACKET ? TOK_RBRACKET : TOK_RPAREN;
 
   p->current = lexer_next_token(p->lexer); // consume clause opener
@@ -9249,7 +9249,7 @@ static void data_type_append(char *buf, size_t cap, const char *text) {
 static void data_parse_parameter_group(Parser *p, ASTDataParameter **params,
                                        int *param_count) {
   bool implicit = p->current.type == TOK_LBRACE;
-  TokenType closing = implicit ? TOK_RBRACE : TOK_RPAREN;
+  ReaderTokenType closing = implicit ? TOK_RBRACE : TOK_RPAREN;
   p->current = lexer_next_token(p->lexer);
 
   char **names = NULL;
@@ -9729,7 +9729,7 @@ static AST *parse_list(Parser *p) {
     return form;
   }
 
-  if (p->current.type == (TokenType)TOK_LAMBDA_LIT) {
+  if (p->current.type == (ReaderTokenType)TOK_LAMBDA_LIT) {
     AST *lam = parse_expr(p);
     if (p->current.type == TOK_RPAREN) {
       int end_column = p->current.column + 1;
@@ -9886,7 +9886,7 @@ static AST *parse_list(Parser *p) {
       while (p->current.type != TOK_RPAREN && p->current.type != TOK_EOF) {
         /* Accept Guile/Scheme's parenthesized binding spelling as
          * well as Monad's bracket form: (let ((x expr)) body). */
-        TokenType binding_close = TOK_RBRACKET;
+        ReaderTokenType binding_close = TOK_RBRACKET;
         if (p->current.type == TOK_LPAREN)
           binding_close = TOK_RPAREN;
         else if (p->current.type != TOK_LBRACKET)
@@ -11587,12 +11587,12 @@ static AST *parse_list(Parser *p) {
     if (type_parameter_count > 0) {
       char target_buf[4096] = {0};
       size_t target_len = 0;
-      TokenType previous_type = TOK_EOF;
+      ReaderTokenType previous_type = TOK_EOF;
       int target_depth = 0;
       while (p->current.type != TOK_EOF) {
         if (p->current.type == TOK_RPAREN && target_depth == 0)
           break;
-        TokenType token_type = p->current.type;
+        ReaderTokenType token_type = p->current.type;
         const char *text = p->current.value;
         char punctuation[2] = {0};
         if (token_type == TOK_LPAREN || token_type == TOK_LBRACKET ||
@@ -11647,10 +11647,10 @@ static AST *parse_list(Parser *p) {
       char target_buf[4096] = {0};
       size_t target_len = 0;
       int depth = 1;
-      TokenType previous_type = TOK_EOF;
+      ReaderTokenType previous_type = TOK_EOF;
       p->current = lexer_next_token(p->lexer);
       while (depth > 0 && p->current.type != TOK_EOF) {
-        TokenType token_type = p->current.type;
+        ReaderTokenType token_type = p->current.type;
         const char *text = p->current.value;
         char punctuation[2] = {0};
         if (token_type == TOK_LPAREN) {
@@ -17261,7 +17261,7 @@ static AST *parse_map(Parser *p) {
 
 typedef AST *(*ReaderMacroHandler)(Parser *, Token);
 typedef struct {
-  TokenType token;
+  ReaderTokenType token;
   ReaderMacroHandler handler;
 } ReaderMacro;
 

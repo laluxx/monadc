@@ -5,7 +5,14 @@
 #include "env.h"
 #include "module.h"
 #include "types.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #include <clang-c/Index.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdbool.h>
