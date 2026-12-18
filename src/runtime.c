@@ -1,13 +1,12 @@
 #include <errno.h>
+#include <inttypes.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
-#define TokenType WindowsTokenType
 #include <windows.h>
-#undef TokenType
 #ifdef RT_STRING
 #undef RT_STRING
 #endif
@@ -17,8 +16,8 @@
 #endif
 #include "arena.h"
 #include "compiler_diagnostic.h"
-#include "runtime.h"
 #include "embed/include/monad/process.h"
+#include "runtime.h"
 
 static uint64_t rt_hash_value(RuntimeValue *v);
 
@@ -104,7 +103,8 @@ int64_t monad_text_write_file(const char *path, const char *text) {
   if (!file)
     return process_io_error();
   size_t length = strlen(text);
-  int64_t status = fwrite(text, 1, length, file) == length ? 0 : process_io_error();
+  int64_t status =
+      fwrite(text, 1, length, file) == length ? 0 : process_io_error();
   if (fclose(file) != 0 && status == 0)
     status = process_io_error();
   return status;
@@ -3515,9 +3515,9 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
     break;
   case RT_RATIO:
     if (val->data.ratio_val.denominator == 1)
-      printf("%ld", val->data.ratio_val.numerator);
+      printf("%" PRId64, val->data.ratio_val.numerator);
     else
-      printf("%ld/%ld", val->data.ratio_val.numerator,
+      printf("%" PRId64 "/%" PRId64, val->data.ratio_val.numerator,
              val->data.ratio_val.denominator);
     break;
   case RT_ARRAY:
@@ -3613,7 +3613,7 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
         w = snprintf(buf, sizeof(buf), "%s", k->data.symbol_val);
         break;
       case RT_INT:
-        w = snprintf(buf, sizeof(buf), "%ld", k->data.int_val);
+        w = snprintf(buf, sizeof(buf), "%" PRId64, k->data.int_val);
         break;
       case RT_BOOL:
         w = snprintf(buf, sizeof(buf), "%s",
@@ -3649,7 +3649,7 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
         w = printf("%s", k->data.symbol_val);
         break;
       case RT_INT:
-        w = printf("%ld", k->data.int_val);
+        w = printf("%" PRId64, k->data.int_val);
         break;
       case RT_BOOL:
         w = printf("%s", k->data.int_val ? "true" : "false");

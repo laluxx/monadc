@@ -69,7 +69,7 @@ static Token parser_advance(Parser *p) {
   return t;
 }
 
-static bool parser_at(Parser *p, TokenType t) { return p->current.type == t; }
+static bool parser_at(Parser *p, ReaderTokenType t) { return p->current.type == t; }
 
 static void pmatch_pattern_alias_free(PmatchPatternAlias *alias) {
   if (!alias)
@@ -790,7 +790,7 @@ ASTPattern parse_single_pattern(Parser *p) {
 
   // [Constructor field1 field2 ...] — destructuring constructor pattern
   if (parser_at(p, TOK_LBRACKET) || parser_at(p, TOK_LPAREN)) {
-    TokenType close_tok =
+    ReaderTokenType close_tok =
         parser_at(p, TOK_LBRACKET) ? TOK_RBRACKET : TOK_RPAREN;
     parser_advance(p); // consume '[' or '('
 
