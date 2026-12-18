@@ -1,0 +1,346 @@
+#+title: Monad Core — Cycle 88: Ordered Inductive Elimination, Native ι, and Annotation-Directed λ Synthesis
+#+author: Laluxx
+#+language: en
+#+options: toc:3 num:t
+#+startup: overview
+
+* Abstract
+
+Cycle 87 introduced an ordered inductive signature whose later closed
+families may depend on earlier admitted closed families. Formation and
+introduction were expressible in Monad, but the native case checker still
+only recognized entries admitted by =KernelData=. A source term with a
+scrutinee of a =KernelLinkedData= family could be introduced and typed, yet
+could not be eliminated by the same kernel. This made the inductive slice
+asymmetric and made a dependent reduction program fail before it could
+attempt the actual ι-computation.
+
+Cycle 88 removes that particular asymmetry. It extends the existing
+=KernelNativeCase= and =KernelHasType= judgments with linked-family
+membership, constructs the original checked constructor-branch telescope,
+and independently replays source claims about the case and its ι-reduct.
+A single canonical branch selector now produces equality witnesses for
+both the scrutinee head and its selected branch. A missing capability in
+native bidirectional synthesis is also supplied: explicitly annotated
+lambda terms synthesize Π types after proof-relevant formation of the
+domain, codomain, and body. That latter operation is necessary because
+an ι-reduct may have the form =(λ x → body) argument=.
+
+The result is a source-level, proof-producing vertical slice. This paper
+is *not* a claim that the modules have been accepted by production
+=monadc=, nor that dependent subject reduction has been mechanically
+proved. The native execution gate remains blocked in this environment.
+
+* I. One syntax, one nominal kernel signature
+
+All terms are the existing =Term n= (the =SCExpr= representation). Every
+new judgment consumes the existing =KernelSignature Σ keys= and the
+existing =Context n=. No parallel expression language, constructor
+registry, or new typechecker authority is introduced.
+
+The ordered signature spine has the relevant constructors:
+
+#+begin_src monad
+KernelData       : KernelSignature Σ occupied → ... → KernelSignature Σ new
+KernelLinkedData : KernelSignature Σ occupied → ... → KernelSignature Σ new
+#+end_src
+
+In each case the source constructor ID, module ID, family ID, and
+formation certificate belong to the original member of the spine.
+Identifier equality alone is not a membership proof. A later module
+re-exporting a printed name does not alter its original constructor
+origin. Indexed formation and record formation do not gain closed
+inductive elimination authority merely by occupying nominal keys.
+
+* II. Why introduction did not imply elimination
+
+Given an admitted linked family =D= and a constructor =c : A → D=,
+Cycle 87 can construct the proof
+
+\[
+ K;\Gamma\vdash c\,a:D,
+ \qquad K;\Gamma\vdash a:A.
+\]
+
+It does *not* follow from the introduction rule alone that the dependent
+case =case(c a; P; branches)= is well formed. To inhabit =P (c a)= the
+checker must validate the actual motive and its dependent branch types
+against *that same* certified family. This can neither be implemented by
+matching constructor ID nor by delegating to ordinary =HasType Σ=, whose
+fixed ordinary global signature has no entry for the linked family.
+
+* III. Formation and typing of the linked dependent eliminator
+
+For a linked family =D=, its original constructor inventory
+=c₀,…,cₘ₋₁=, and a term =s= of type =D=, the intended rule is
+
+\[
+\frac{
+  K;\Gamma\vdash s:D
+  \quad
+  K;\Gamma,x:D\vdash P(x):\mathcal U_\ell
+  \quad
+  \forall i.\;K;\Gamma\vdash b_i:B_i(P)
+}{
+  K;\Gamma\vdash \operatorname{case}(s;P;\vec b):P(s)
+}.
+\]
+
+The branch type =Bᵢ(P)= is derived from the *original constructor
+telescope*, not from a caller's assertion about the number of arguments.
+A branch is checked at the exact scoped type =branch-goal n cᵢ P=.
+Every checked branch carries =KernelHasType=; coverage is exact with
+respect to the constructor inventory, and duplicate, missing, or foreign
+branch keys are rejected.
+
+The Monad proof constructor =KernelLinkedCaseRule= is a new constructor
+of the *existing* =KernelNativeCase= GADT. There is no =LinkedTerm= or
+=LinkedHasType= copy. =KNativeCase= remains the introduction of a type
+judgment for an already-constructed native case.
+
+** III.1. Source checking
+
+=check-native-case= first asks the original closed-family lookup. Only
+when there is no such member does it try =check-native-linked-case=.
+That checker obtains the =FoundLinked declaration formation member=
+certificate from =lookup-kernel-linked=. It then:
+
+1. checks that the family is a type in the kernel;
+2. extends the proven context with the original family;
+3. checks that the dependent motive has a universe sort;
+4. reconstructs and checks exact constructor coverage;
+5. checks each original branch at its dependent branch goal;
+6. returns =KernelLinkedCaseRule=, not a Boolean success result.
+
+This operation is intentionally restricted to the admitted closed
+fragment. It does not treat a =KernelIndexed= formation certificate as
+permission to eliminate an indexed family, and it does not construct
+induction hypotheses for a recursive field.
+
+* IV. Exact canonical branch selection
+
+An evaluator seeing a value =Con id args= can choose an arm; but
+selection is not a typing rule. The ι-conversion constructor requires
+proofs of two equations:
+
+\[
+\operatorname{scrutinee}(case) \equiv
+  \operatorname{Con}(id,\vec a),
+\]
+
+\[
+\operatorname{branchFor}(id,\operatorname{branches}(case))
+  \equiv \operatorname{Just}(body).
+\]
+
+=KernelNativeBranchSelection.mon= produces =CaseConstructorHead= and
+=CaseBranchSelection= witnesses with these equations as GADT indices.
+The joined =CaseIotaRedex= contains precisely the premises required by
+the original =KCIotaNative= rule. Its =native-redex-target= projection
+computes =apply-constructor-branch body args= rather than accepting an
+arbitrary external term as the reduct.
+
+A neutral scrutinee and a missing selected arm return =Nothing= and
+never yield a fabricated =KernelConverts=. The branch selector owns
+*no conversion constructor*; conversion still requires checking the
+actual reduct at =P(Con id args)=.
+
+* V. Typed ι-reduction and subject-reduction boundary
+
+For a canonical linked case, we require:
+
+\[
+ K;\Gamma\vdash
+   \operatorname{case}(c\,\vec a;P;\vec b):P(c\,\vec a),
+\]
+
+\[
+ K;\Gamma\vdash b_c\,\vec a:P(c\,\vec a),
+\]
+
+\[
+ \operatorname{case}(c\,\vec a;P;\vec b)
+   \equiv_\iota b_c\,\vec a.
+\]
+
+=KernelNativeIotaReplay= is shared between original and linked closed
+families. It requires the case typing derivation, selects the canonical
+branch with =CaseIotaRedex=, recomputes the exact reduct and demands a
+new =KernelHasType= derivation at the exact instantiated motive type.
+Then and only then does it construct the original =KCIotaNative= proof.
+
+=KernelLinkedIotaReplay= independently replays *all* exact source,
+target, type, motive, and branch claims. It additionally demands that
+=kernel-native-provenance= is =LinkedCaseOrigin=, ruling out use of an
+unrelated original-family case certificate.
+
+This is an important fail-closed improvement, but it is not a mechanical
+proof of the general dependent branch-substitution lemma. Such a lemma
+must prove preservation for arbitrarily typed constructor arguments and
+branch telescopes; it remains a future formalization obligation.
+
+* VI. Why the reduct needs lambda synthesis
+
+For the constructor =ink : Shade → Pigment= and the constant motive
+=P(_) = Shade=, the checked branch may be
+
+#+begin_src monad
+λ (shade : Shade) → shade
+#+end_src
+
+The ι-reduct is then
+
+#+begin_src monad
+(λ (shade : Shade) → shade) dark
+#+end_src
+
+The previous =synth-native= implementation rejected every lambda with
+=NativeLambdaNeedsPi= unless an expected Π type was provided. Thus even
+an explicitly annotated, well-formed reduct could fail rechecking.
+
+Cycle 88 adds the following *annotation-directed* synthesis rule:
+
+\[
+\frac{
+ K;\Gamma\vdash A:\mathcal U_\ell
+ \qquad K;\Gamma,x:A\vdash b\Rightarrow B
+ \qquad K;\Gamma,x:A\vdash B:\mathcal U_k
+}{
+ K;\Gamma\vdash\lambda(x:A).b\Rightarrow\Pi(x:A).B
+}.
+\]
+
+The implementation first checks the annotated domain's formation,
+recursively synthesizes the body in the extended certified context,
+then checks the *inferred* codomain's formation. Its typing witness is
+=KLambda formed body-proof=. It does not guess an unannotated domain,
+and it does not infer an ill-formed codomain by unchecked projection.
+
+* VII. Original program, original proof-carrying compiler path
+
+The new source goals are:
+
+#+begin_src monad
+GoalLinkedCase : Nat → Term n → Term (S n) →
+                 List (Nat, Term n) → Term n → Term n → KernelGoal n
+
+GoalLinkedIota : Nat → Term n → Term (S n) →
+                 List (Nat, Term n) → Term n → Term n →
+                 Term n → KernelGoal n
+#+end_src
+
+=KernelProgramChecking= calls =replay-linked-case= or
+=replay-exact-linked-iota= before issuing =CheckedKernelGoal=.
+=KernelProgramEvidence= converts these proofs into the existing
+=KernelJudgment= worklist entries. The unchanged
+=KernelTypedHandoff= therefore retains complete source typing and
+conversion evidence through the existing program admission path.
+
+The batch remains atomic: a rejected last goal cannot publish the
+successful earlier prefix or a partially accepted signature.
+
+* VIII. Concrete Monad source programs
+
+=KernelLinkedEliminationExamples.mon= uses the Cycle 87 source
+families =Shade=, =Pigment= and =Palette=, with the same original
+constructor IDs and admission order. Two positive examples exercise:
+
+- extracting a =Shade= from the =ink= constructor of =Pigment=;
+- case-analysis of the recursive =extend= constructor of =Palette=.
+
+The latter is a single dependent case layer and returns a =Palette=;
+it is not a recursion principle and never manufactures an induction
+hypothesis. Both programs flow through =replay-program-report= and
+=inspect-kernel-work= using the original raw =SigNil= signature.
+
+Negative source programs exercise missing branches, foreign heads,
+forged ι targets, wrong motive instances, wrong branch results,
+unsaturated constructors, and a bad final goal after an accepted prefix.
+
+* IX. Verification and limits
+
+** IX.1. What automated tests establish
+
+The new Python test suite checks the module and judgment connections
+and runs an independently implemented bounded finite model. Its
+constructor signatures match the restricted example fragment but it
+cannot construct or evaluate Monad =KernelHasType= proof objects.
+
+The ι model includes accepted linked reductions, recursive one-layer
+cases, coverage rejection and thousands of deterministic invalid
+constructor mutations. Existing focused tests are rerun. Import-closure
+analysis requires zero unresolved local imports.
+
+** IX.2. What is not established
+
+- The new Monad modules have not been compiled by production =monadc=.
+- Agda has not mechanically checked dependent subject reduction.
+- Strong normalization, no-K injectivity, general induction, and
+  indexed case splitting are not implemented by this slice.
+- Python source contracts are not a substitute for the production
+  compiler's parser, elaborator, typechecker, and evaluator.
+- A successful in-memory GADT value is not a serialized, independently
+  authenticated proof in the native compiler.
+
+The native test script returns =BLOCKED= with exit code 2 when a real
+=MONAD_CYCLE88_NATIVE_DRIVER= is absent. It must not be counted as a pass.
+
+* X. Remaining proof obligations and suggested Cycle 89
+
+1. Establish general substitution and branch-application preservation
+   in the Monad-written calculus and mechanically check the relevant
+   metatheory with an external trusted checker.
+2. Replace ad hoc conversion replay in native synthesis with a unified
+   normalization and conversion procedure that handles β/ι reductions,
+   while avoiding unchecked conversion evidence.
+3. Develop signature weakening under admissible later extensions so
+   certified previous-family eliminators remain stable in new contexts.
+4. Move from nonrecursive case analysis to justified recursive induction,
+   with positivity, termination and indexed coverage premises.
+5. Supply production =monadc= plus a native acceptance driver, compile
+   the source examples, and replay their proofs independently.
+
+* XI. Architectural criterion
+
+Progress toward total self-hosting must be counted by the number of
+real Monad-owned judgments and algorithms participating in the same
+source-to-kernel-to-typed-compiler path, *and* by evidence that the
+production compiler actually accepts and executes them.
+
+Cycle 88 strengthens that path but does not satisfy the native execution
+criterion. No paper, source-contract test, or finite reference model can
+legitimately replace that acceptance test.
+
+* XII. Agda-parity maturity dashboard (end of Cycle 88)
+
+This is an *approximate engineering assessment*, not a measured Agda
+compatibility percentage or mechanically validated completeness score.
+100% means state-of-the-art Agda-level functionality with implementation,
+correctness, native integration and meaningful verification.
+
+| Area                                          | Cycle 87 | Cycle 88 |
+|-----------------------------------------------+----------+----------|
+| Well-scoped terms, contexts and binders        |       59 |       59 |
+| Renaming and dependent substitution           |       56 |       56 |
+| Universes and level constraints               |       29 |       29 |
+| Π, Σ, identity and J typing                   |       48 |       50 |
+| Global signatures and declaration admission   |       47 |       47 |
+| Definitional equality and conversion evidence |       41 |       44 |
+| Environment/stack evaluation                  |       37 |       38 |
+| First-class ADTs and inductive signatures     |       49 |       51 |
+| Indexed GADTs and dependent constructors      |       32 |       32 |
+| Records, fields and projections               |       27 |       27 |
+| Case trees and coverage checking              |       48 |       53 |
+| Strict positivity and termination             |       16 |       16 |
+| First-class parameterized modules             |       33 |       33 |
+| Instance resolution and erased quantities     |       16 |       16 |
+| Reflection and metaprogramming                |       12 |       12 |
+| Unicode source parsing and elaboration        |       30 |       30 |
+| Typed HIR and native reference checker        |       37 |       40 |
+| Mechanically verified metatheory              |        2 |        2 |
+| Production monadc integration                 |        0 |        0 |
+| End-to-end self-hosting                       |        0 |        0 |
+
+These estimates do not convert source-contract passes into native acceptance.
+The last two rows stay at zero until a working production compiler provides
+independent, end-to-end evidence.

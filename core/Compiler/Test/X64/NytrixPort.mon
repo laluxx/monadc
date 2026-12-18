@@ -1,0 +1,290 @@
+;;; NytrixPort.mon --- Cycle 37 native operand and ABI canaries
+;;;
+;;; The byte expectations are architectural bytes, cross-checked by the
+;;; GNU assembler reference suite. These laws call the real Monad encoder
+;;; and selector, rather than a second Python compiler implementation.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.CallPlan
+import Compiler.IR.Machine
+import Compiler.IR.Operation
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.RelativeEncoding
+import Compiler.Target.X64.Encode
+import Compiler.Target.X64.Select
+import Compiler.Target.X64.Layout
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Format.ELF64.Verify
+import Compiler.Format.ELF64.Write
+import Compiler.Support.Bytes
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Lower
+import Compiler.Bootstrap.Text.Assembly
+
+module Compiler.Test.X64.NytrixPort where
+
+matches-field? : Either FieldError ByteVector → ByteVector → Bool
+matches-field? (Left _) _ = False
+matches-field? (Right actual) expected = byte-vector=? actual expected
+
+reject-field? : Either FieldError ByteVector → Bool
+reject-field? (Left _) = True
+reject-field? (Right _) = False
+
+port-frame : FramePlan
+port-frame = NativeFrame 40 [ParameterInFrame 99 40] 336
+
+matches-port-instruction? : Instruction → ByteVector → Bool
+matches-port-instruction? instruction expected =
+  encode-instruction port-frame instruction
+    | Left _ = False
+    | Right actual = byte-vector=? actual expected
+
+reject-port-instruction? : Instruction → Bool
+reject-port-instruction? instruction =
+  encode-instruction port-frame instruction
+    | Left _ = True
+    | Right _ = False
+
+;;; Frame and general address encoding, without weakening frame ownership.
+
+frame-disp8-boundary-law : Bool
+frame-disp8-boundary-law =
+  matches-port-instruction? (Move64 R10 (FromMemory (LocalWord 15)))
+    [76, 139, 85, 128] and
+  matches-port-instruction? (Move64 R10 (FromMemory (LocalWord 16)))
+    [76, 139, 149, 120, 255, 255, 255] and
+  matches-port-instruction? (Move64 R9 (FromMemory (IncomingArgument 127)))
+    [76, 139, 77, 127] and
+  matches-port-instruction? (Move64 R10 (FromMemory (IncomingArgument 128)))
+    [76, 139, 149, 128, 0, 0, 0]
+
+frame-ownership-law : Bool
+frame-ownership-law =
+  reject-port-instruction? (Move64 R10 (FromMemory (LocalWord 40))) and
+  reject-port-instruction? (Move64 R10 (FromMemory (ParameterWord 17))) and
+  reject-port-instruction? (Move64 R10 (FromMemory (IncomingArgument 8)))
+
+base-special-cases-law : Bool
+base-special-cases-law =
+  matches-field? (field-load64 RAX (BaseAddress RAX (pos 0))) [72, 139, 0] and
+  matches-field? (field-load64 RAX (BaseAddress RBP (pos 0))) [72, 139, 69, 0] and
+  matches-field? (field-load64 R9 (BaseAddress R13 (pos 0))) [77, 139, 77, 0] and
+  matches-field? (field-load64 RAX (BaseAddress RSP (pos 0))) [72, 139, 4, 36] and
+  matches-field? (field-load64 RAX (BaseAddress R12 (negsuc 0))) [73, 139, 68, 36, 255]
+
+index-and-rip-law : Bool
+index-and-rip-law =
+  matches-field? (field-lea64 R10 (BaseIndexAddress R13 R12 ScaleFour (pos 0)))
+    [79, 141, 84, 165, 0] and
+  matches-field? (field-load64 RAX (IndexAddress R12 ScaleEight (pos 4)))
+    [74, 139, 4, 229, 4, 0, 0, 0] and
+  matches-field? (field-load64 R9 (InstructionPointerAddress (negsuc 3)))
+    [76, 139, 13, 252, 255, 255, 255] and
+  reject-field? (field-lea64 RAX (BaseIndexAddress RBX RSP ScaleTwo (pos 0))) and
+  reject-field? (field-load64 RAX (BaseAddress RBP (pos 2147483648)))
+
+;;; Immediate widths, with RFLAGS preserved during materialization.
+
+materialization-law : Bool
+materialization-law =
+  matches-port-instruction? (MoveImmediate64 RAX (pos 0)) [184, 0, 0, 0, 0] and
+  matches-port-instruction? (MoveImmediate64 R8 (pos 4294967295))
+    [65, 184, 255, 255, 255, 255] and
+  matches-port-instruction? (MoveImmediate64 R8 (negsuc 0))
+    [73, 199, 192, 255, 255, 255, 255] and
+  matches-port-instruction? (MoveImmediate64 RAX (pos 4294967296))
+    [72, 184, 0, 0, 0, 0, 1, 0, 0, 0] and
+  reject-port-instruction? (MoveImmediate64 RAX (pos 9223372036854775808)) and
+  reject-port-instruction? (Move64 RAX (FromSigned32 (pos 2147483648)))
+
+alu-immediate-width-law : Bool
+alu-immediate-width-law =
+  matches-port-instruction? (Add64 R9 (FromSigned32 (negsuc 127)))
+    [73, 131, 193, 128] and
+  matches-port-instruction? (Add64 R9 (FromSigned32 (negsuc 128)))
+    [73, 129, 193, 127, 255, 255, 255] and
+  matches-port-instruction? (Sub64 R10 (FromSigned32 (pos 127)))
+    [73, 131, 234, 127] and
+  matches-port-instruction? (Sub64 R10 (FromSigned32 (pos 128)))
+    [73, 129, 234, 128, 0, 0, 0] and
+  matches-port-instruction? (Compare64 RAX (FromSigned32 (pos 0)))
+    [72, 131, 248, 0] and
+  reject-field? (field-group-immediate 8 RAX (pos 0))
+
+multiply-immediate-width-law : Bool
+multiply-immediate-width-law =
+  matches-port-instruction? (Multiply64 R9 (FromSigned32 (pos 127)))
+    [77, 107, 201, 127] and
+  matches-port-instruction? (Multiply64 R9 (FromSigned32 (pos 128)))
+    [77, 105, 201, 128, 0, 0, 0] and
+  matches-field? (field-imul-immediate R10 R12 (negsuc 127))
+    [77, 107, 212, 128] and
+  reject-port-instruction? (Multiply64 RAX (FromSigned32 (pos 2147483648)))
+
+;;; The actual selector emits immediate IMUL, not a literal scratch load.
+port-selector : Selector
+port-selector = SelectWith amd64-binding port-frame R10 R11
+
+selected-imul-law : Bool
+selected-imul-law =
+  select-binary port-selector RAX Mul (ReadPhysical physical-one) (ReadImmediate (pos 7))
+    | Left _ = False
+    | Right code = instructions=? code [Multiply64 RAX (FromSigned32 (pos 7))]
+
+selected-wide-multiply-law : Bool
+selected-wide-multiply-law =
+  select-binary port-selector RAX Mul (ReadPhysical physical-one)
+    (ReadImmediate (pos 2147483648))
+      | Left _ = False
+      | Right code = instructions=? code
+          [MultiplyLiteral64 RAX (FromGPR RAX) (pos 2147483648)]
+
+;;; Direct RHS forms also reach the stack-homed effect compiler.
+
+port-effect-frame : EffectFrame
+port-effect-frame = StackFrame (NativeFrame 2 [] 16)
+  [EffectValueAt 1 0, EffectValueAt 2 1] 2 0 2 0 0
+
+effect-immediate-law : Bool
+effect-immediate-law =
+  lower-compute port-effect-frame 2 Mul [Register 1, Constant (pos 7)]
+    | Left _ = False
+    | Right code =
+        call-atoms=? code
+          [ExistingInstruction (MultiplyLiteral64 RAX (FromMemory (LocalWord 0)) (pos 7)),
+           ExistingInstruction (Move64ToMemory (LocalWord 1) RAX)]
+
+effect-direct-memory-law : Bool
+effect-direct-memory-law =
+  lower-compute port-effect-frame 2 Add [Register 1, Register 2]
+    | Left _ = False
+    | Right code =
+        call-atoms=? code
+          [ExistingInstruction (Move64 RAX (FromMemory (LocalWord 0))),
+           ExistingInstruction (Add64 RAX (FromMemory (LocalWord 1))),
+           ExistingInstruction (Move64ToMemory (LocalWord 1) RAX)]
+
+;;; The new low-level families remain separate from source-language admission.
+
+zero-extension-rex-law : Bool
+zero-extension-rex-law =
+  byte-vector=? (field-movzx ZeroExtendByte RAX RSP) [64, 15, 182, 196] and
+  byte-vector=? (field-movzx ZeroExtendByte R10 R12) [69, 15, 182, 212] and
+  byte-vector=? (field-movzx ZeroExtendHalf RAX RSP) [15, 183, 196]
+
+condition-and-stack-law : Bool
+condition-and-stack-law =
+  byte-vector=? (field-cmov64 ConditionSignedLess R10 R12) [77, 15, 76, 212] and
+  byte-vector=? (field-setcc ConditionEqual RSP) [64, 15, 148, 196] and
+  byte-vector=? (field-push64 R12) [65, 84] and
+  byte-vector=? (field-pop64 R12) [65, 92] and
+  matches-field? (field-jcc-rel32 ConditionNotEqual (negsuc 3))
+    [15, 133, 252, 255, 255, 255] and
+  matches-field? (field-jump-rel32 (pos 1)) [233, 1, 0, 0, 0]
+
+shift-and-lea-law : Bool
+shift-and-lea-law =
+  matches-field? (field-shift-immediate ShiftLeftWord RAX 0) [] and
+  matches-field? (field-shift-immediate ShiftRightArithmeticWord R9 1) [73, 209, 249] and
+  matches-field? (field-shift-immediate RotateRightWord R9 63) [73, 193, 201, 63] and
+  reject-field? (field-shift-immediate ShiftLeftWord RAX 64) and
+  matches-field? (field-lea-multiply R9 R13 ScaleFour) [79, 141, 76, 173, 0]
+
+;;; Compact widths must propagate to byte layout, not merely instruction dumps.
+
+port-native : NativeProgram
+port-native = NativeCFG 9 [] (NativeFrame 0 [] 0)
+  [PushFramePointer, SetFramePointer, ReserveFrame 0]
+  [NativeBasicBlock 2 [] [] ReturnWord,
+   NativeBasicBlock 9 [[MoveImmediate64 RAX (pos 42)]] [] (JumpBlock 2)]
+
+compact-branch-layout-law : Bool
+compact-branch-layout-law =
+  layout-native port-native
+    | Left _ = False
+    | Right laid =
+        byte-vector=? (text-bytes laid)
+          [85, 72, 137, 229, 72, 131, 236, 0, 235, 7,
+           102, 15, 31, 68, 0, 0, 195, 184, 42, 0, 0, 0, 235, 248] and
+        text-entry-address laid == 17 and
+        branch-refinement-accepts? port-native laid
+
+;;; Calls retain the exact relocation offset; a narrower preceding MOV
+;;; shifts the E8 field, but never changes its PLT32 semantics.
+
+compact-external-call-law : Bool
+compact-external-call-law =
+  encode-call-atoms port-frame
+    [ExistingInstruction (MoveImmediate64 RAX (pos 42)), ExternalJumpAndLink "f"]
+      | Left _ = False
+      | Right emitted =
+          byte-vector=? (call-byte-content emitted) [184, 42, 0, 0, 0, 232, 0, 0, 0, 0] and
+          call-relocation-at-six? (call-byte-relocations emitted)
+
+call-relocation-at-six? : List ExternalRelocation → Bool
+call-relocation-at-six? [ReferenceAt 6 symbol PLTRelative32 (negsuc 3)] =
+  primStringEquality symbol "f"
+call-relocation-at-six? _ = False
+
+;;; Actual closed text compiler admission (no fabricated AST).
+bootstrap-seven-arguments-law : Bool
+bootstrap-seven-arguments-law =
+  compile-word-assembly
+    "module Example where\nf : Signed64 -> Signed64 -> Signed64 -> Signed64 -> Signed64 -> Signed64 -> Signed64 -> Signed64\nf a b c d e x y = sub(y, a)\nmain : Signed64\nmain = f(1,2,3,4,5,6,43)\n"
+      | Left _ = False
+      | Right _ = True
+
+bootstrap-immediate-code-law : Bool
+bootstrap-immediate-code-law =
+  compile-word-assembly "module Example where\nmain : Signed64\nmain = mul(6, 7)\n"
+    | Left _ = False
+    | Right assembly = primStringEquality assembly
+        ".text\nmonad_main:\n  pushq %rbp\n  movq %rsp, %rbp\n  subq $16, %rsp\n  movl $6, %eax\n  imulq $7, %rax, %rax\n  movq %rax, -8(%rbp)\n  movq -8(%rbp), %rax\n  leave\n  ret\n.globl _start\n_start:\n  call monad_main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n.section .note.GNU-stack,\"\",@progbits\n"
+
+matches-relative? : Either RelativeError ByteVector → ByteVector → Bool
+matches-relative? (Left _) _ = False
+matches-relative? (Right bytes) expected = byte-vector=? bytes expected
+
+reject-relative? : Either RelativeError ByteVector → Bool
+reject-relative? (Left _) = True
+reject-relative? (Right _) = False
+
+relative-boundaries-law : Bool
+relative-boundaries-law =
+  matches-field? (short-jump (negsuc 127)) [235, 128] and
+  matches-field? (short-jcc ConditionEqual (pos 127)) [116, 127] and
+  reject-field? (short-jump (pos 128)) and
+  reject-field? (short-jcc ConditionEqual (negsuc 128)) and
+  matches-relative? (relative-patch Relative8 1 4 [235, 0, 144, 195]) [235, 2, 144, 195] and
+  matches-relative? (relative-patch Relative32 1 0 [233, 0, 0, 0, 0])
+    [233, 251, 255, 255, 255] and
+  reject-relative? (relative-patch Relative8 2 0 [235, 0]) and
+  reject-relative? (relative-patch Relative8 1 4 [235, 0]) and
+  reject-relative? (relative-patch Relative8 1 0 [235, 7])
+
+alignment-padding-law : Bool
+alignment-padding-law =
+  byte-vector=? (nop-padding 0) [] and
+  byte-vector=? (nop-padding 10) [102, 15, 31, 132, 0, 0, 0, 0, 0, 144] and
+  matches-relative? (code-alignment-padding Align16 13) [15, 31, 0] and
+  matches-relative? (code-alignment-padding Align32 32) [] and
+  (length (nop-padding 63) == 63)
+
+port-all-laws : Bool
+port-all-laws =
+  frame-disp8-boundary-law and frame-ownership-law and base-special-cases-law and
+  index-and-rip-law and materialization-law and alu-immediate-width-law and
+  multiply-immediate-width-law and selected-imul-law and selected-wide-multiply-law and
+  zero-extension-rex-law and condition-and-stack-law and shift-and-lea-law and
+  compact-branch-layout-law and compact-external-call-law and bootstrap-seven-arguments-law and
+  relative-boundaries-law and alignment-padding-law and effect-immediate-law and
+  effect-direct-memory-law and bootstrap-immediate-code-law

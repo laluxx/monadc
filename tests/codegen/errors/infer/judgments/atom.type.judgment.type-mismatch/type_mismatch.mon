@@ -7,9 +7,10 @@
 :TEST-QUALITY semantic-regression
 :TEST-CODEGEN-ATOM atom.type.judgment.type-mismatch
 :TEST-CONTEXT monadc.context.type-theory.first-class-judgments
-:TEST-PURPOSE A typing judgment rejects a false claimed type.
-:TEST-ATOM Empty Gamma does not derive integer one at type String.
+:TEST-PURPOSE A typing judgment rejects an expression whose claimed type disagrees with its explicit context.
+:TEST-ATOM An Int expression cannot be claimed to have type Bool under an Int assumption.
 :TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC MON-00092
 :TEST-COVERAGE infer.c:explicit judgment type checking
 :TEST-USES-ATOM atom.type.judgment.type-mismatch
 :TEST-MENU errors/infer/judgments/atom.type.judgment.type-mismatch
@@ -18,5 +19,6 @@
 :TEST-CLI-TARGET codegen errors infer judgments
 
 (module Main)
-{} ⊢ 1 : String
+x = 3
+proof = {x: Int} ⊢ x + 3 : Bool
 

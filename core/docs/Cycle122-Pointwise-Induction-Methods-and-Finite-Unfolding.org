@@ -1,0 +1,271 @@
+#+TITLE: Cycle 122 — Pointwise Induction Methods, Protected Motives and Typed Finite Unfolding
+#+STARTUP: overview
+
+* Result and scope correction
+
+Cycle 122 implements checked induction-method formation for admitted closed
+and linked families, including functional recursive fields, and elaborates
+explicit finite unfoldings into the ORIGINAL lambda/case syntax. It also fixes
+protected motive weakening in the shared constructor branch-goal builder.
+
+This is SOURCE_READY for that bounded slice. It is NOT publication of an
+unbounded recursive global, a new induction primitive or proof of total
+self-hosting. Original SCExpr has no recursive binder, and KernelDefine admits
+only nonrecursive bodies. Publishing an unbounded recursor is therefore gated
+on the structural recursive-call/termination evidence in Cycle 123. The roadmap
+now states that dependency explicitly; the unfinished publication gate is not
+counted as completed by finite unfolding.
+
+All computed applications retain their explicit seed and depth. Depth zero
+really is the seed. A shallow unfolding may return a different result from
+induction. The implementation does not disguise that behavior as fuel-exhaustion
+success or as an unbounded fixed point.
+
+* Original ownership and the mathematical method scheme
+
+RecursorOwner is indexed by the ORIGINAL constructor inventory and retains
+DataMember plus CertifiedInductive, or LinkedDataMember plus the actual linked
+formation proof. Both certificates already require Cycle 121's strict-positive
+formation and universe bounds. A record, indexed staging entry, external list
+or matching printed name cannot acquire this ownership.
+
+Let the closed motive be P in the context x : D. For an original constructor
+c with field telescope xs, the method type is
+
+#+begin_example
+  Method(c,P) = Π (xs : OriginalFields(c)).
+                  Π (hs : RecursiveHypotheses(P,xs)). P (Con c xs)
+#+end_example
+
+ALL original field binders precede the generated hypothesis binders. This
+preserves dependencies between later original fields; an inserted hypothesis
+is never mistaken for a source field. Pending terms and goals are weakened
+when crossing an original field, and again when adding hypothesis binders.
+
+The hypothesis graph has these substantive recursive cases:
+
+#+begin_example
+  IH(Global D, value, P) = P[value]
+
+  IH(Π (a : A). B, f, P) =
+    Π (a : A). IH(B, f a, P under the new ambient binder)
+#+end_example
+
+Each function domain carries NoSelf D A evidence. A whole self-free field
+has NO hypothesis. Negative, mixed or otherwise unsupported recursive shapes
+reject; they are not silently reclassified as nonrecursive.
+
+For children : A → D, this gives Π a : A. P (children a), with candidate witness
+λ a. recursive (children a). Applying P directly to children would be ill typed.
+RecursorHypothesis retains the original field type, value, motive and generated
+goal. Its witness builder constructs only an ordinary term; it grants no typing.
+
+* A shared dependent-motive binder bug
+
+The previous shared DependentBranches builder used uniform weakening of the
+entire motive when crossing a constructor field. A motive contains its OWN
+scrutinee binder, which must remain newest. Uniform weakening moved that binder
+onto the newly introduced field.
+
+For P(x) = Equal D x x and constructor next : D → D, the branch result must be
+Equal D (next child) (next child). The old action instead produced the fibre
+Equal D child child. These are different requests, even though both are scoped.
+
+The new shared operation is
+
+#+begin_example
+  weaken-motive n P = rename (lift-renaming (shift-renaming (identity-renaming n))) P
+
+  scrutinee zero ↦ zero
+  ambient (suc i) ↦ suc (suc i)
+#+end_example
+
+It protects the motive binder and shifts only ambient variables. Both the old
+branch-goal builder and the new recursor algorithms use it. The existing Cycle
+71 source contract now requires this protected operation. An independent named
+binding model checks 1,000 ambient insertions, including lambdas and J's two
+binders; a concrete counterexample distinguishes uniform and protected actions.
+The Agda model also proves the finite-variable distinction. This is not a claim
+of a full mechanical refinement proof for Monad's renaming implementation.
+
+* Every generated method and the one-step functional are independently typed
+
+The checker recovers the actual owner and checks the motive under x : D.
+It requires exactly one method per original constructor, in original order;
+missing, reordered, duplicate and extra entries reject.
+
+For each constructor it computes Method(c,P), retains a computational receipt
+for that exact generated goal, forms the goal with native-sort and checks the
+method using the existing check-native-term. The receipt describes syntax
+generation; the actual KernelHasType premises provide typing authority.
+
+With R = Π x : D. P x, the syntax elaborator constructs
+
+#+begin_example
+  step : R → R
+  step = λ recursive. λ x.
+    case x P {
+      c xs → method_c xs (pointwise applications of recursive to recursive fields)
+    }
+#+end_example
+
+That entire generated step term is checked again in the original kernel.
+Only then does CheckedRecursor retain owner, motive typing, original-inventory
+method proofs, exact generated syntax and the native step typing. The complete
+step check catches malformed hypothesis applications or captures even if a
+syntactic generation receipt exists.
+
+This cycle supports closed motives and methods. It does not claim general
+open-context recursor elaboration, indexed induction or mutual recursors.
+
+* Finite unfolding is typed ordinary computation
+
+The syntax-level unfolding graph retains the exact step, seed and depth:
+
+#+begin_example
+  unfold zero seed = seed
+  unfold (suc depth) seed = step (unfold depth seed)
+#+end_example
+
+An expansion budget independently bounds construction of this finite term.
+The checker requires seed : R, input : D and unfolded-function : R, computes
+the exact result fibre P[input], compares it with the requested type, then uses
+the EXISTING typed weak-head β/ι replay on unfolded-function input.
+
+CheckedRecursorApproximation retains the plan, seed/input/function typings,
+structural unfolding graph, result-fibre identity and ExactWeakHead certificate.
+GoalRecursorApproximation reaches the original compiler worklist and exposes
+HasTypedConversion with both endpoint typings and the original kernel equality.
+There is no new KernelHasType or KernelConverts constructor for recursors.
+
+The replay remains limited to the existing recognized head reductions. It does
+not promise strong normalization inside arbitrary constructor fields, automatic
+transparent-global unfolding or evaluation of every well-typed method. Exact
+requested endpoints reject when that existing replay cannot establish them.
+A head budget exhausted at a recognized redex is failure.
+
+* Concrete vertical examples and adversaries
+
+The twenty-four original Monad assertions cover:
+
+- Direct chain recursion through a typed induction hypothesis, with deep enough
+  and deliberately shallow unfoldings producing observably different answers.
+- A functional child field whose method APPLIES its pointwise hypothesis.
+- The same scheme for an original linked family and a dependent W-style field,
+  retaining the earlier type binder A in Π a : A. P (children a).
+- A genuinely dependent motive Equal D x x whose method result concerns the
+  constructed value, exercising the protected shared branch-goal fix.
+- Missing/reordered/duplicate/extra methods, forged direct or functional IHs,
+  captured W domains, invalid seeds, foreign inputs, both budgets, forged
+  computed endpoints, wrong fibres and record-as-inductive-owner rejection.
+
+Positive finite computations demand original HasTypedConversion evidence,
+not an evaluator report. None of these assertions has executed in Monad yet.
+
+* Research correspondence
+
+The pointwise construction follows Figure 4 of
+[[https://jmchapman.io/papers/levitation.pdf][Chapman, Dagand, McBride and Morris, The Gentle Art of Levitation (2010)]].
+Its higher-order All case collects a motive result at each application of a
+functional recursive child; its accompanying operation constructs those results
+pointwise. This cycle uses that idea to generate method telescopes over existing
+nominal declarations. It does not adopt the paper's datatype-description universe,
+self-encoding construction or its unstratified presentation notation.
+
+The pinned Agda Core reference remains
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][0c2d2cf]]. Its
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda#L110-L115][case substitution]] extends substitution under the motive binder. That is the
+source correspondence for protecting a motive's own variable during ambient
+action, rather than uniformly shifting it. Monad retains original SCExpr.
+[[https://agda.readthedocs.io/en/latest/language/termination-checking.html][Agda's termination requirements]] motivate the separate publication gate:
+finite iteration does not establish termination of an unrestricted recursive
+global. These primary links also appear beside the relevant Monad definitions.
+
+* Mechanical and independent evidence
+
+Cycle122.FiniteRecursor checks with --safe --without-K. Its reference defines
+actual dependent induction on functional trees with pointwise hypotheses and
+a separately seeded dependent approximant. It proves the approximant's one-step
+functional equation. For a selected-branch Boolean fold, explicit uniform finite
+coverage implies agreement with structural folding and independence from the
+seed. Coverage is a PREMISE: arbitrary infinitary trees need not have a uniform
+finite natural depth. This theorem is not asserted for every method algebra.
+The module also proves protected finite-variable motive action differs from
+uniform shifting. It does not prove Monad elaborator refinement or kernel
+soundness, and its unbounded Agda induction is not claimed as implemented in
+Monad's global-definition subsystem.
+
+Four separately generated Agda examples reject a scalar functional hypothesis,
+application of a motive to a child FUNCTION, use of the child function as the
+preceding type binder, and returning a child's equality proof at its parent's
+fibre. Each fails with an actual type diagnostic, not a parser rejection.
+
+The independent Python method-goal reference uses NAMED binders before reifying
+to the existing closure-NbE reference calculus. It checks whole generated goals
+and methods, including dependent constructors and multiple recursive fields.
+It does not share Monad's pending-goal weakening algorithm. A separate finite
+functional-tree model checks explicit seed behavior and lazy pointwise calls.
+One thousand named scope experiments and one thousand covered finite-fold
+experiments run. Neither reference executes Monad or creates kernel evidence.
+
+* Observed verification
+
+- New Cycle 122 suite: 30/30 pass (10 source/trust contracts, 18 independent
+  semantic tests and two actual Agda gates, including four rejection examples).
+- Registered safe Agda proof submission gate passes.
+- Selected older suites: 340/340 pass: 25 Cycle 71 branch tests, 119 tests from
+  Cycles 116–119, 65 from Cycles 120–121, and 131 legacy tests from 107–111.
+  The Cycle 71 contract explicitly changed with protected motive weakening.
+  Legacy tests run unchanged in a source snapshot with their own generators.
+- The current canary dependency closure has 170 acyclic modules. Hash manifests
+  and generated fixtures live under build/test/cycle122.
+- The NORMAL filtered ./make core gate detects 24 assertions but stops on five
+  unclassified Compiler/SSA source roles. It executes no new assertion.
+- A separate supported MONAD_CORE_ROOT diagnostic uses a temporary source
+  snapshot omitting only those five unrelated SSA files. All 170 dependency
+  modules are checked byte-identical to the checkout before the normal runner's
+  materialization. Inventory then passes, but compilation stops at
+  Syntax/Agda/Core/Syntax/Parameters.mon with MON-90027: generated ADT tag symbol
+  refers to unknown constructor A. It executes no new assertion and is NOT a
+  passing full-tree gate. The snapshot is removed after the diagnostic.
+- Full-core import audit still lacks Syntax.Agda.ScopeGraph. Historical intake
+  provenance and the absent cycle81_core_audit remain unresolved; these are not
+  relabelled passed by the selected suites.
+- Global context validation reports 1,692 source/category errors; none names
+  the new Cycle 122/core-libs records.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle122*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle71*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[6789]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle12[01]*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelRecursorCanaries \
+  --manifest build/test/cycle122/recursor-closure.json --write
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelRecursorCanaries \
+  --manifest build/test/cycle122/recursor-closure.json --check
+MONAD_CORE_TEST_FILTER=KernelRecursorCanaries ./make --no-color core
+#+end_src
+
+The isolated diagnostic and legacy helpers are respectively
+build/test/cycle122/native-diagnostic.py and build/test/cycle122/legacy-replay.py.
+Their logs distinguish full-tree inventory, isolated compiler, source/model and
+mechanical model outcomes. Generated historical hashes are consistency snapshots,
+not authentication of missing archive provenance. Coarse maturity estimates hold;
+production compiler integration and end-to-end self-hosting remain 0%.
+
+* What should be done next
+
+Cycle 123: structural recursive-call certificates and guarded recursor publication.
+The new step term identifies recursive requests explicitly; each direct child
+or applied functional child must be justified as a strict structural descendant
+of the original scrutinee before a recursive global can be admitted.
+
+Exit gates: source-owned call/decrease certificates tied to original family and
+constructor membership; checked recursive bodies with exact motive fibres;
+rejection of nondecreasing/self/cyclic and foreign-child calls; unbounded
+publication only after those obligations; independent models, mechanical local
+laws and the actual native gate. The current compiler blockers remain separate
+observed failures until the source closure compiles and executes.

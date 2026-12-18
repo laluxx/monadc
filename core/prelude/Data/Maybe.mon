@@ -94,8 +94,8 @@ method transform :: Maybe a -> (a -> b) -> Maybe b
 
 
 method flatMap :: Maybe a -> (a -> Maybe b) -> Maybe b
-  ;; Keep the compatibility wrapper direct until polymorphic typeclass calls
-  ;; carrying closures share the ordinary closure ABI in both parser paths.
+  | Keep the compatibility wrapper direct until polymorphic typeclass calls
+  | carrying closures share the ordinary closure ABI in both parser paths.
   Nothing _  -> Nothing
   [Just x] f -> f x
 
@@ -169,6 +169,13 @@ method maybe-test-add3 :: Int -> Int -> Int -> Int
   x y z -> (+ (+ x y) z)
 
 
+define maybe-test-just-int :: Int -> Maybe Int
+  value -> Just value
+
+
+define [maybe-test-nothing-int :: Maybe Int] Nothing
+
+
 | Structural equality: two Maybes are equal when both are Nothing or both
 | wrap equal values. The instance reaches the patterned kernel through one
 | pattern-free wrapper, the same hop Data.Set uses; direct first-position
@@ -222,11 +229,11 @@ tests
   :inherited-effects:
 
   :equality:
-  assert-eq (eq? (Just 1 :: Maybe Int) (Just 1 :: Maybe Int)) True "Maybe eq? agrees on equal values"
-  assert-eq (eq? (Just 1 :: Maybe Int) (Just 2 :: Maybe Int)) False "Maybe eq? distinguishes values"
-  assert-eq (eq? (Nothing :: Maybe Int) (Nothing :: Maybe Int)) True "Maybe eq? identifies two absences"
-  assert-eq (eq? (Just 1 :: Maybe Int) (Nothing :: Maybe Int)) False "Maybe eq? separates presence from absence"
-  assert-eq (not-eq? (Just 1 :: Maybe Int) (Just 2 :: Maybe Int)) True "Maybe not-eq? is the complement"
+  assert-eq (eq? (maybe-test-just-int 1) (maybe-test-just-int 1)) True "Maybe eq? agrees on equal values"
+  assert-eq (eq? (maybe-test-just-int 1) (maybe-test-just-int 2)) False "Maybe eq? distinguishes values"
+  assert-eq (eq? maybe-test-nothing-int maybe-test-nothing-int) True "Maybe eq? identifies two absences"
+  assert-eq (eq? (maybe-test-just-int 1) maybe-test-nothing-int) False "Maybe eq? separates presence from absence"
+  assert-eq (not-eq? (maybe-test-just-int 1) (maybe-test-just-int 2)) True "Maybe not-eq? is the complement"
   :equality:
 
   :list:

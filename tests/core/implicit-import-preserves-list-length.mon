@@ -1,0 +1,22 @@
+:TEST-ID tests.core.imports.implicit-preserves-list-length
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Synthetic primitive imports do not replace an explicit list API binding.
+:TEST-ATOM The built-in List length remains structural Nat length in a module importing Data.Nat.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/imports/implicit-preserves-list-length
+
+import Builtin.List
+import Data.Nat
+
+module Main
+
+numbers : List Nat
+numbers = [Z, S Z, S (S Z)]
+
+tests
+  assert-eq (nat-equal? (S (S (S Z))) (S (S (S Z)))) True
+    "structural Nat equality recognizes identical successors"
+  assert-eq (nat-equal? (Builtin.List.length numbers) (S (S (S Z)))) True
+    "implicit Sequence methods preserve explicit List length"

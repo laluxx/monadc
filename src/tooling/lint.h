@@ -1,9 +1,9 @@
 #ifndef MONAD_TOOLING_LINT_H
 #define MONAD_TOOLING_LINT_H
 
+#include "diagnostic.h"
 #include <stdbool.h>
 #include <stddef.h>
-#include "diagnostic.h"
 
 typedef DiagnosticSeverity LintSeverity;
 #define LINT_ERROR DIAGNOSTIC_ERROR
@@ -18,17 +18,18 @@ typedef DiagnosticPhase LintPhase;
 #define LINT_PHASE_EFFECT DIAGNOSTIC_PHASE_EFFECT
 
 typedef enum {
-    LINT_FIX_NONE,
-    LINT_FIX_SAFE,
-    LINT_FIX_SUGGESTED,
+  LINT_FIX_NONE,
+  LINT_FIX_SAFE,
+  LINT_FIX_SUGGESTED,
 } LintFixSafety;
 
 typedef struct {
-    const char *id;
-    const char *title;
-    LintPhase phase;
-    LintSeverity default_severity;
-    LintFixSafety fix_safety;
+  const char *id;
+  MonDiagnosticId diagnostic_id;
+  const char *title;
+  LintPhase phase;
+  LintSeverity default_severity;
+  LintFixSafety fix_safety;
 } LintRule;
 
 typedef Diagnostic LintDiagnostic;
@@ -39,6 +40,7 @@ void lint_result_dispose(LintResult *result);
 const LintRule *lint_rule_find(const char *id);
 bool lint_source(const char *path, const char *source, LintResult *result);
 bool lint_path(const char *path, LintResult *result);
-int cmd_lint(const char *path, bool json, bool fix);
+int cmd_lint(const char *path, bool json, bool fix,
+             const MonDiagnosticPolicy *diagnostic_policy);
 
 #endif

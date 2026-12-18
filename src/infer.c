@@ -1,5 +1,6 @@
 #include "infer.h"
 #include "compat.h"
+#include "compiler_diagnostic.h"
 #include "dep.h"
 #include "effects/constraints.h"
 #include "effects/effect.h"
@@ -10,7 +11,9 @@
 #include "typeclass.h"
 #include "types.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +25,115 @@ extern void shared_trace_indent(void);
 static bool g_infer_trace_enabled = false;
 
 void infer_set_trace(bool enabled) { g_infer_trace_enabled = enabled; }
+
+static bool infer_refinement_base_matches(const char *name,
+                                          const char *ground_name) {
+  if (!name || !ground_name)
+    return false;
+  for (RefinementEntry *entry = g_refinements; entry; entry = entry->next)
+    if (entry->name && strcmp(entry->name, name) == 0 && entry->base_type)
+      return strcmp(entry->base_type, ground_name) == 0;
+  return false;
+}
+
+static bool infer_is_nat_type(const Type *type) {
+  if (!type)
+    return false;
+  if (type->kind == TYPE_LAYOUT)
+    return type->layout_name && strcmp(type->layout_name, "Nat") == 0;
+  return type->kind == TYPE_APP && type->app_constructor &&
+         strcmp(type->app_constructor, "Nat") == 0;
+}
+
+bool infer_nat_literal_value(const AST *ast, uint64_t *value) {
+  if (!ast || ast->type != AST_NUMBER || ast->number < 0.0 ||
+      ast->number >= 2147483648.0)
+    return false;
+  if (ast->literal_str) {
+    bool radix_literal =
+        ast->literal_str[0] == '0' &&
+        (ast->literal_str[1] == 'x' || ast->literal_str[1] == 'X' ||
+         ast->literal_str[1] == 'b' || ast->literal_str[1] == 'B' ||
+         ast->literal_str[1] == 'o' || ast->literal_str[1] == 'O');
+    if (!radix_literal)
+      for (const char *p = ast->literal_str; *p; p++)
+        if (*p == '.' || *p == 'e' || *p == 'E')
+          return false;
+  }
+  uint64_t integer = 0;
+  if (ast->has_raw_int) {
+    integer = (uint64_t)ast->raw_int;
+  } else {
+    integer = (uint64_t)ast->number;
+    if ((double)integer != ast->number)
+      return false;
+  }
+  if (integer > 2147483647ULL)
+    return false;
+  if (value)
+    *value = integer;
+  return true;
+}
+
+static Type *infer_type_from_annotation(const char *name) {
+  Type *type = type_from_name(name);
+  if (type || !name || strcmp(name, "T") != 0 ||
+      type_nominal_is_registered(name))
+    return type;
+  return type_unknown();
+}
+
+static Type *infer_narrowing_predicate_type(const AST *condition,
+                                            const char **binding_name) {
+  if (!condition || condition->type != AST_LIST || condition->list.count != 2 ||
+      !condition->list.items[0] || !condition->list.items[1] ||
+      condition->list.items[0]->type != AST_SYMBOL ||
+      condition->list.items[1]->type != AST_SYMBOL)
+    return NULL;
+  const char *predicate = condition->list.items[0]->symbol;
+  if (strcmp(predicate, "Int?") == 0) {
+    *binding_name = condition->list.items[1]->symbol;
+    return type_int();
+  }
+  if (strcmp(predicate, "Bool?") == 0) {
+    *binding_name = condition->list.items[1]->symbol;
+    return type_bool();
+  }
+  if (strcmp(predicate, "nil?") == 0 || strcmp(predicate, "__is-nil") == 0) {
+    *binding_name = condition->list.items[1]->symbol;
+    return type_nil();
+  }
+  return NULL;
+}
+
+static Type *infer_narrowing_false_type(Type *original, Type *excluded) {
+  if (!original || !excluded)
+    return NULL;
+  if (original->kind == TYPE_OPTIONAL && original->element_type &&
+      type_is_subtype(original->element_type, excluded))
+    return type_nil();
+  if (original->kind == TYPE_OPTIONAL && original->element_type &&
+      excluded->kind == TYPE_NIL)
+    return type_clone(original->element_type);
+  if (original->kind != TYPE_UNION)
+    return NULL;
+  Type **remaining = calloc((size_t)original->list_count, sizeof(*remaining));
+  if (!remaining)
+    return NULL;
+  size_t count = 0;
+  for (int i = 0; i < original->list_count; i++) {
+    Type *member = original->list_types[i];
+    if (!type_is_subtype(member, excluded))
+      remaining[count++] = member;
+  }
+  Type *result = NULL;
+  if (count == 1)
+    result = type_clone(remaining[0]);
+  else if (count > 1)
+    result = type_union(remaining, count);
+  free(remaining);
+  return result;
+}
 
 static bool infer_runtime_collection_helper(const char *name) {
   return name && (strcmp(name, "rt_coll_concat") == 0 ||
@@ -62,7 +174,9 @@ Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t, int *from,
   }
 
   switch (t->kind) {
-  case TYPE_LIST: {
+  case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION: {
     Type **items = NULL;
     if (t->list_count > 0) {
       items = malloc(sizeof(Type *) * t->list_count);
@@ -70,7 +184,10 @@ Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t, int *from,
         items[i] = infer_freshen_annotation_vars(ctx, t->list_types[i], from,
                                                  to, count);
     }
-    Type *ret = type_list(items, t->list_count);
+    Type *ret = t->kind == TYPE_UNION ? type_union(items, t->list_count)
+                : t->kind == TYPE_INTERSECTION
+                    ? type_intersection(items, t->list_count)
+                    : type_list(items, t->list_count);
     free(items);
     if (t->list_elem)
       ret->list_elem =
@@ -98,6 +215,7 @@ Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t, int *from,
                          t->arr_size);
     ret->arr_is_fat = t->arr_is_fat;
     ret->arr_is_heap = t->arr_is_heap;
+    ret->arr_is_matrix = t->arr_is_matrix;
     ret->arr_min_size = t->arr_min_size;
     ret->arr_max_size = t->arr_max_size;
     return ret;
@@ -110,6 +228,16 @@ Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t, int *from,
         t->map_value_type ? infer_freshen_annotation_vars(
                                 ctx, t->map_value_type, from, to, count)
                           : NULL);
+  case TYPE_LAYOUT:
+    if (t->layout_name && strcmp(t->layout_name, "Mat") == 0) {
+      Type *mat = type_layout_ref("Mat");
+      mat->element_type =
+          t->element_type ? infer_freshen_annotation_vars(ctx, t->element_type,
+                                                          from, to, count)
+                          : infer_fresh(ctx);
+      return mat;
+    }
+    return type_clone(t);
   case TYPE_ARROW: {
     Type *arrow = type_arrow(
         infer_freshen_annotation_vars(ctx, t->arrow_param, from, to, count),
@@ -138,6 +266,14 @@ Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t, int *from,
   }
 }
 
+Type *infer_freshen_lexical_type(InferCtx *ctx, Type *type) {
+  if (!ctx || !type)
+    return NULL;
+  return infer_freshen_annotation_vars(ctx, type, ctx->lexical_type_var_from,
+                                       ctx->lexical_type_var_to,
+                                       &ctx->lexical_type_var_count);
+}
+
 static Type *infer_normalize_annotation_type(Type *t) {
   if (!t)
     return NULL;
@@ -155,139 +291,6 @@ static Type *infer_normalize_annotation_type(Type *t) {
   }
 
   return t;
-}
-
-/// InferEnv
-
-#define INFER_ENV_BUCKETS 64
-
-static size_t infer_env_hash(const char *name) {
-  size_t h = 5381;
-  for (; *name; name++)
-    h = h * 33 ^ (unsigned char)*name;
-  return h % INFER_ENV_BUCKETS;
-}
-
-InferEnv *infer_env_create(void) {
-  InferEnv *e = calloc(1, sizeof(InferEnv));
-  if (!e)
-    return NULL;
-  e->buckets = calloc(INFER_ENV_BUCKETS, sizeof(InferEnvEntry *));
-  if (!e->buckets) {
-    free(e);
-    return NULL;
-  }
-  e->size = INFER_ENV_BUCKETS;
-  e->parent = NULL;
-  return e;
-}
-
-InferEnv *infer_env_create_child(InferEnv *parent) {
-  InferEnv *e = infer_env_create();
-  if (!e)
-    return NULL;
-  e->parent = parent;
-  e->tc_registry = parent ? parent->tc_registry : NULL;
-  return e;
-}
-
-void infer_env_free(InferEnv *env) {
-  if (!env)
-    return;
-  for (size_t i = 0; i < env->size; i++) {
-    InferEnvEntry *e = env->buckets[i];
-    while (e) {
-      InferEnvEntry *next = e->next;
-      free(e->name);
-      /* schemes are owned by the context — do not free here */
-      free(e);
-      e = next;
-    }
-  }
-  free(env->buckets);
-  free(env);
-}
-
-void infer_env_free_owned_schemes(InferEnv *env) {
-  if (!env)
-    return;
-  TypeScheme **owned = NULL;
-  size_t count = 0;
-  size_t capacity = 0;
-  for (size_t i = 0; i < env->size; i++) {
-    for (InferEnvEntry *entry = env->buckets[i]; entry; entry = entry->next) {
-      bool seen = false;
-      for (size_t j = 0; j < count; j++)
-        if (owned[j] == entry->scheme) {
-          seen = true;
-          break;
-        }
-      if (seen || !entry->scheme)
-        continue;
-      if (count == capacity) {
-        size_t next = capacity ? capacity * 2 : 32;
-        TypeScheme **grown = realloc(owned, next * sizeof(*grown));
-        if (!grown) {
-          /* Preserve safety under allocation failure: leaking an
-           * unrecorded scheme is preferable to double-freeing it. */
-          continue;
-        }
-        owned = grown;
-        capacity = next;
-      }
-      owned[count++] = entry->scheme;
-    }
-  }
-  for (size_t i = 0; i < count; i++)
-    scheme_free(owned[i]);
-  free(owned);
-  infer_env_free(env);
-}
-
-void infer_env_insert(InferEnv *env, const char *name, TypeScheme *scheme) {
-  size_t idx = infer_env_hash(name);
-  /* Overwrite existing entry for this name if present */
-  for (InferEnvEntry *e = env->buckets[idx]; e; e = e->next) {
-    if (strcmp(e->name, name) == 0) {
-      e->scheme = scheme; /* old scheme freed by caller or ctx   */
-      return;
-    }
-  }
-  /* Not found — prepend new entry */
-  InferEnvEntry *e = calloc(1, sizeof(InferEnvEntry));
-  if (!e) {
-    READER_ERROR(1, 1, "out of memory while extending inference environment");
-  }
-  e->name = strdup(name);
-  if (!e->name) {
-    free(e);
-    READER_ERROR(1, 1, "out of memory while extending inference environment");
-  }
-  e->scheme = scheme;
-  e->next = env->buckets[idx];
-  env->buckets[idx] = e;
-}
-
-TypeScheme *infer_env_lookup(InferCtx *ctx, const char *name) {
-  if (!ctx || !name)
-    return NULL;
-  // 1. Check local HM environment (for lambda params, local lets)
-  for (InferEnv *cur = ctx->env; cur; cur = cur->parent) {
-    size_t idx = infer_env_hash(name);
-    InferEnvEntry *e = cur->buckets[idx];
-    while (e) {
-      if (strcmp(e->name, name) == 0)
-        return e->scheme;
-      e = e->next;
-    }
-  }
-  // 2. Fallback to TT Global Environment (The Idris Bridge)
-  // DISABLED: The LLVM Codegen phase occasionally passes a stale/freed dctx
-  // pointer, leading to severe Use-After-Free segfaults. This bridge is no
-  // longer necessary because the Dependent Elaborator now pre-seeds
-  // `ast->inferred_type` on all nodes, giving HM inference the exact
-  // mathematical types without needing global environment lookups.
-  return NULL;
 }
 
 /// Substitution
@@ -319,11 +322,61 @@ void subst_free(Substitution *s) {
   free(s);
 }
 
-int subst_fresh(Substitution *s) {
-  if (s->next_id >= s->capacity) {
-    fprintf(stderr, "infer: type variable limit (%d) exceeded\n", s->capacity);
+static void subst_grow_to(Substitution *s, int required_capacity) {
+  if (required_capacity <= s->capacity)
+    return;
+
+  int new_capacity = s->capacity;
+  while (new_capacity < required_capacity) {
+    if (new_capacity > INT_MAX / 2) {
+      new_capacity = required_capacity;
+      break;
+    }
+    new_capacity *= 2;
+  }
+  if (new_capacity <= s->capacity ||
+      (size_t)new_capacity > SIZE_MAX / sizeof(*s->union_find) ||
+      (size_t)new_capacity > SIZE_MAX / sizeof(*s->bound)) {
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0,
+                        0, 0, 0,
+                        "type-variable substitution capacity overflow");
     exit(1);
   }
+
+  int *grown_union_find =
+      malloc((size_t)new_capacity * sizeof(*grown_union_find));
+  Type **grown_bound = calloc((size_t)new_capacity, sizeof(*grown_bound));
+  if (!grown_union_find || !grown_bound) {
+    free(grown_union_find);
+    free(grown_bound);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0,
+                        0, 0, 0,
+                        "out of memory growing type-variable substitution");
+    exit(1);
+  }
+  memcpy(grown_union_find, s->union_find,
+         (size_t)s->capacity * sizeof(*grown_union_find));
+  memcpy(grown_bound, s->bound, (size_t)s->capacity * sizeof(*grown_bound));
+  for (int i = s->capacity; i < new_capacity; i++)
+    grown_union_find[i] = i;
+  free(s->union_find);
+  free(s->bound);
+  s->union_find = grown_union_find;
+  s->bound = grown_bound;
+  s->capacity = new_capacity;
+}
+
+int subst_fresh(Substitution *s) {
+  if (s->next_id == INT_MAX) {
+    char message[128];
+    snprintf(message, sizeof(message),
+             "type variable identifier range exceeded");
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_INTERNAL_TYPE_VARIABLE_LIMIT,
+                        NULL, 0, 0, 0, 0, message);
+    exit(1);
+  }
+  if (s->next_id >= s->capacity)
+    subst_grow_to(s, s->next_id + 1);
   int id = s->next_id++;
   s->union_find[id] = id;
   s->bound[id] = NULL;
@@ -331,6 +384,19 @@ int subst_fresh(Substitution *s) {
 }
 
 int subst_find(Substitution *s, int id) {
+  if (!s || id < 0 || id == INT_MAX) {
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_INTERNAL_TYPE_VARIABLE_LIMIT,
+                        NULL, 0, 0, 0, 0,
+                        "invalid type-variable identifier in substitution");
+    exit(1);
+  }
+  /* Monomorphic bindings can retain free variables in the shared inference
+   * environment.  Each top-level inference run owns a fresh substitution, so
+   * adopt those stable IDs before following their union-find links. */
+  if (id >= s->capacity)
+    subst_grow_to(s, id + 1);
+  if (s->next_id <= id)
+    s->next_id = id + 1;
   /* path compression */
   while (s->union_find[id] != id) {
     s->union_find[id] = s->union_find[s->union_find[id]]; /* path halving */
@@ -389,6 +455,78 @@ static bool infer_optional_like(InferCtx *ctx, Type *t) {
          (resolved->kind == TYPE_OPTIONAL || resolved->kind == TYPE_NIL);
 }
 
+static bool infer_optional_match_needs_nil_branch(const AST *lambda) {
+  const AST *pmatch = lambda && lambda->type == AST_LAMBDA
+                          ? lambda->lambda.pattern_match
+                          : NULL;
+  if (!lambda || !lambda->lambda.pattern_match_expression || !pmatch ||
+      pmatch->type != AST_PMATCH || pmatch->pmatch.clause_count == 0)
+    return false;
+
+  bool has_variable_pattern = false;
+  for (int i = 0; i < pmatch->pmatch.clause_count; i++) {
+    const ASTPMatchClause *clause = &pmatch->pmatch.clauses[i];
+    if (clause->pattern_count != 1)
+      return false;
+    if (clause->patterns[0].kind == PAT_LITERAL_NIL)
+      return false;
+    if (clause->patterns[0].kind == PAT_VAR)
+      has_variable_pattern = true;
+  }
+  return has_variable_pattern;
+}
+
+static bool infer_wrap_optional_match(AST *lambda, Type *argument_type) {
+  if (!lambda || !argument_type || argument_type->kind != TYPE_OPTIONAL ||
+      lambda->lambda.param_count != 1 || !lambda->lambda.params[0].name ||
+      lambda->lambda.body_count <= 0 ||
+      !infer_optional_match_needs_nil_branch(lambda))
+    return true;
+
+  AST *old_body = lambda->lambda.body_exprs[lambda->lambda.body_count - 1];
+  if (old_body && old_body->type == AST_LIST && old_body->list.count == 4 &&
+      old_body->list.items[0] && old_body->list.items[0]->type == AST_SYMBOL &&
+      strcmp(old_body->list.items[0]->symbol, "if") == 0 &&
+      old_body->list.items[1] && old_body->list.items[1]->type == AST_LIST &&
+      old_body->list.items[1]->list.count == 2 &&
+      old_body->list.items[1]->list.items[0] &&
+      old_body->list.items[1]->list.items[0]->type == AST_SYMBOL &&
+      strcmp(old_body->list.items[1]->list.items[0]->symbol, "__is-nil") == 0 &&
+      old_body->list.items[1]->list.items[1] &&
+      old_body->list.items[1]->list.items[1]->type == AST_SYMBOL &&
+      strcmp(old_body->list.items[1]->list.items[1]->symbol,
+             lambda->lambda.params[0].name) == 0)
+    return true;
+
+  AST *nil_test = ast_new_list();
+  AST *wrapped = ast_new_list();
+  AST *test_name = ast_new_symbol("__is-nil");
+  AST *parameter = ast_new_symbol(lambda->lambda.params[0].name);
+  AST *if_name = ast_new_symbol("if");
+  AST *nil_value = ast_new_symbol("nil");
+  if (!old_body || !nil_test || !wrapped || !test_name || !parameter ||
+      !if_name || !nil_value) {
+    ast_free(nil_test);
+    ast_free(wrapped);
+    ast_free(test_name);
+    ast_free(parameter);
+    ast_free(if_name);
+    ast_free(nil_value);
+    return false;
+  }
+
+  ast_list_append(nil_test, test_name);
+  ast_list_append(nil_test, parameter);
+  ast_list_append(wrapped, if_name);
+  ast_list_append(wrapped, nil_test);
+  ast_list_append(wrapped, nil_value);
+  ast_list_append(wrapped, old_body);
+  lambda->lambda.body_exprs[lambda->lambda.body_count - 1] = wrapped;
+  lambda->lambda.body = wrapped;
+  lambda->inferred_type = NULL;
+  return true;
+}
+
 static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
   if (!t)
     return NULL;
@@ -402,13 +540,16 @@ static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
   case TYPE_VAR:
     return t; /* unresolved free variable — leave as-is */
 
-  case TYPE_LIST: {
+  case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION: {
     if (t->list_count == 0)
       return t;
     bool changed = false;
     Type **new_types = malloc(t->list_count * sizeof(Type *));
     if (!new_types)
-      READER_ERROR(1, 1, "out of memory while applying type substitution");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while applying type substitution");
     for (int i = 0; i < t->list_count; i++) {
       new_types[i] = subst_apply_depth(s, t->list_types[i], depth + 1);
       if (new_types[i] != t->list_types[i])
@@ -418,7 +559,10 @@ static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
       free(new_types);
       return t;
     }
-    Type *ret = type_list(new_types, t->list_count);
+    Type *ret = t->kind == TYPE_UNION ? type_union(new_types, t->list_count)
+                : t->kind == TYPE_INTERSECTION
+                    ? type_intersection(new_types, t->list_count)
+                    : type_list(new_types, t->list_count);
     free(new_types);
     return ret;
   }
@@ -446,6 +590,7 @@ static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
       return t;
     Type *ret = type_arr(inner, t->arr_size);
     ret->arr_is_fat = t->arr_is_fat;
+    ret->arr_is_matrix = t->arr_is_matrix;
     ret->arr_min_size = t->arr_min_size;
     ret->arr_max_size = t->arr_max_size;
     return ret;
@@ -461,6 +606,18 @@ static Type *subst_apply_depth(Substitution *s, Type *t, int depth) {
     if (key == t->map_key_type && value == t->map_value_type)
       return t;
     return type_map_of(key, value);
+  }
+
+  case TYPE_LAYOUT: {
+    if (!t->layout_name || strcmp(t->layout_name, "Mat") != 0 ||
+        !t->element_type)
+      return t;
+    Type *element = subst_apply_depth(s, t->element_type, depth + 1);
+    if (element == t->element_type)
+      return t;
+    Type *mat = type_layout_ref("Mat");
+    mat->element_type = element;
+    return mat;
   }
 
   case TYPE_ARROW: {
@@ -526,11 +683,24 @@ InferCtx *infer_ctx_create(InferEnv *env, struct DepCtx *dctx,
   return ctx;
 }
 
+void infer_ctx_set_diagnostic_format(InferCtx *ctx,
+                                     MonDiagnosticFormat format) {
+  if (ctx)
+    ctx->diagnostic_format = format;
+}
+
 void infer_ctx_free(InferCtx *ctx) {
   if (!ctx)
     return;
   subst_free(ctx->subst);
   free(ctx->constraints);
+  for (size_t i = 0; i < ctx->class_obligation_count; i++) {
+    free(ctx->class_obligations[i].class_name);
+    type_free(ctx->class_obligations[i].type);
+  }
+  free(ctx->class_obligations);
+  for (int i = 0; i < ctx->lexical_type_var_count; i++)
+    type_free(ctx->lexical_type_var_to[i]);
   for (size_t i = 0; i < ctx->grade_application_count; i++) {
     free(ctx->grade_applications[i].domain_grades);
     free(ctx->grade_applications[i].closure_module_ids);
@@ -589,6 +759,8 @@ bool infer_occurs(Substitution *s, int var_id, Type *t) {
   case TYPE_VAR:
     return subst_find(s, t->var_id) == subst_find(s, var_id);
   case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION:
     for (int i = 0; i < t->list_count; i++) {
       if (infer_occurs(s, var_id, t->list_types[i]))
         return true;
@@ -600,6 +772,9 @@ bool infer_occurs(Substitution *s, int var_id, Type *t) {
     return infer_occurs(s, var_id, t->element_type);
   case TYPE_ARR:
     return infer_occurs(s, var_id, t->arr_element_type);
+  case TYPE_LAYOUT:
+    return t->layout_name && strcmp(t->layout_name, "Mat") == 0 &&
+           infer_occurs(s, var_id, t->element_type);
   case TYPE_ARROW:
     return infer_occurs(s, var_id, t->arrow_param) ||
            infer_occurs(s, var_id, t->arrow_ret);
@@ -621,7 +796,8 @@ void infer_constrain(InferCtx *ctx, Type *a, Type *b, int line, int col) {
     ctx->constraints =
         realloc(ctx->constraints, sizeof(TypeConstraint) * ctx->constraint_cap);
   }
-  if (getenv("MONAD_INFER_CONSTRAINT_DEBUG")) {
+  if (ctx->diagnostic_format != MON_DIAGNOSTIC_FORMAT_JSON &&
+      getenv("MONAD_INFER_CONSTRAINT_DEBUG")) {
     fprintf(stderr, "[infer-constraint] %s:%d:%d %s ~ %s\n",
             ctx && ctx->filename ? ctx->filename : "<unknown>", line, col,
             type_to_string(a), type_to_string(b));
@@ -634,8 +810,23 @@ void infer_constrain(InferCtx *ctx, Type *a, Type *b, int line, int col) {
 static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
                                      int col);
 
+static void infer_set_diagnostic(InferCtx *ctx, MonDiagnosticId id, int line,
+                                 int column) {
+  if (!ctx || ctx->diagnostic_id != MON_DIAG_NONE)
+    return;
+  ctx->diagnostic_id = id;
+  ctx->diagnostic_line = line > 0 ? line : 0;
+  ctx->diagnostic_column = column > 0 ? column : 0;
+}
+
 bool infer_unify_one(InferCtx *ctx, Type *a, Type *b, int line, int col) {
-  if (g_trace_enabled) {
+  MonDiagnosticId saved_diagnostic_id =
+      ctx ? ctx->diagnostic_id : MON_DIAG_NONE;
+  int saved_diagnostic_line = ctx ? ctx->diagnostic_line : 0;
+  int saved_diagnostic_column = ctx ? ctx->diagnostic_column : 0;
+  bool trace = ctx && ctx->diagnostic_format != MON_DIAGNOSTIC_FORMAT_JSON &&
+               g_trace_enabled;
+  if (trace) {
     shared_trace_indent();
     fprintf(stderr, "├─ \033[36mHM Unify\033[0m ");
     infer_print_type(a, ctx->subst);
@@ -646,8 +837,18 @@ bool infer_unify_one(InferCtx *ctx, Type *a, Type *b, int line, int col) {
   }
 
   bool ok = infer_unify_one_internal(ctx, a, b, line, col);
+  if (ctx && ok) {
+    /* A nested unification can fail while an enclosing structural
+     * unification selects a different successful rule. Do not let that
+     * abandoned branch leak its provisional diagnostic into the result. */
+    ctx->diagnostic_id = saved_diagnostic_id;
+    ctx->diagnostic_line = saved_diagnostic_line;
+    ctx->diagnostic_column = saved_diagnostic_column;
+  } else if (ctx && ctx->had_error && ctx->diagnostic_id == MON_DIAG_NONE) {
+    infer_set_diagnostic(ctx, MON_DIAG_INCOMPATIBLE_TYPES, line, col);
+  }
 
-  if (g_trace_enabled) {
+  if (trace) {
     g_trace_depth--;
     shared_trace_indent();
     if (ok)
@@ -658,12 +859,90 @@ bool infer_unify_one(InferCtx *ctx, Type *a, Type *b, int line, int col) {
   return ok;
 }
 
+static bool infer_try_unify_matrix_arrow(InferCtx *ctx, Type *matrix,
+                                         Type *arrow, int line, int col,
+                                         bool *handled) {
+  *handled = false;
+  if (!matrix || matrix->kind != TYPE_ARR || !matrix->arr_is_matrix || !arrow ||
+      arrow->kind != TYPE_ARROW)
+    return true;
+
+  Type *matrix_cursor = subst_apply_shallow(ctx->subst, matrix);
+  Type *arrow_cursor = subst_apply_shallow(ctx->subst, arrow);
+  size_t index_count = 0;
+  while (matrix_cursor && matrix_cursor->kind == TYPE_ARR &&
+         matrix_cursor->arr_is_matrix && arrow_cursor &&
+         arrow_cursor->kind == TYPE_ARROW) {
+    if (arrow_cursor->arrow_effect_name)
+      return true;
+    matrix_cursor =
+        subst_apply_shallow(ctx->subst, matrix_cursor->arr_element_type);
+    arrow_cursor = subst_apply_shallow(ctx->subst, arrow_cursor->arrow_ret);
+    index_count++;
+  }
+
+  /* A variadic matrix call consumes a prefix of its axes. Once the matrix
+   * rank is exhausted, the function type must also end; otherwise this would
+   * permit calling a scalar result as another array dimension. */
+  if (index_count == 0 || !arrow_cursor || arrow_cursor->kind == TYPE_ARROW)
+    return true;
+
+  *handled = true;
+  matrix_cursor = subst_apply_shallow(ctx->subst, matrix);
+  arrow_cursor = subst_apply_shallow(ctx->subst, arrow);
+  for (size_t i = 0; i < index_count; i++) {
+    if (!infer_unify_one(ctx, arrow_cursor->arrow_param, type_int(), line, col))
+      return false;
+    matrix_cursor =
+        subst_apply_shallow(ctx->subst, matrix_cursor->arr_element_type);
+    arrow_cursor = subst_apply_shallow(ctx->subst, arrow_cursor->arrow_ret);
+  }
+  return infer_unify_one(ctx, matrix_cursor, arrow_cursor, line, col);
+}
+
+static bool infer_try_unify_matrix_app_arrow(InferCtx *ctx, Type *matrix,
+                                             Type *arrow, int line, int col,
+                                             bool *handled) {
+  *handled = false;
+  if (!matrix || matrix->kind != TYPE_APP || !matrix->app_constructor ||
+      strcmp(matrix->app_constructor, "Matrix") != 0 || !matrix->app_arg ||
+      matrix->app_arg->kind != TYPE_LIST || !arrow ||
+      arrow->kind != TYPE_ARROW || arrow->arrow_effect_name)
+    return true;
+
+  Type *slots = matrix->app_arg;
+  if (slots->list_count <= 0)
+    return true;
+
+  *handled = true;
+  if (!infer_unify_one(ctx, arrow->arrow_param, type_int(), line, col))
+    return false;
+  for (int i = 0; i < slots->list_count; i++)
+    if (!infer_unify_one(ctx, slots->list_types[i], arrow->arrow_ret, line,
+                         col))
+      return false;
+  return true;
+}
+
 // Rename your existing function
 static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
                                      int col) {
   Substitution *s = ctx->subst;
   a = subst_apply_shallow(s, a);
   b = subst_apply_shallow(s, b);
+  if (getenv("MONAD_FIN_DEBUG") && line == 1395 &&
+      ((a && strstr(type_to_string(a), "Fin")) ||
+       (b && strstr(type_to_string(b), "Fin")))) {
+    fprintf(stderr,
+            "[infer-fin-shape] %s(kind=%d, ctor=%s) ~ "
+            "%s(kind=%d, ctor=%s)\n",
+            a ? type_to_string(a) : "(null)", a ? (int)a->kind : -1,
+            a && a->kind == TYPE_APP && a->app_constructor ? a->app_constructor
+                                                           : "-",
+            b ? type_to_string(b) : "(null)", b ? (int)b->kind : -1,
+            b && b->kind == TYPE_APP && b->app_constructor ? b->app_constructor
+                                                           : "-");
+  }
 
   if (!a || !b)
     return true; /* NULL ~ anything: allow for now */
@@ -724,8 +1003,8 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
           subst_find(s, inner->var_id) == root)
         return true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: infinite type (occurs check failed)",
-               ctx->filename, line, col);
+               "infinite type (occurs check failed)");
+      infer_set_diagnostic(ctx, MON_DIAG_INFINITE_TYPE, line, col);
       ctx->had_error = true;
       return false;
     }
@@ -758,8 +1037,8 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
           subst_find(s, inner->var_id) == root)
         return true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: infinite type (occurs check failed)",
-               ctx->filename, line, col);
+               "infinite type (occurs check failed)");
+      infer_set_diagnostic(ctx, MON_DIAG_INFINITE_TYPE, line, col);
       ctx->had_error = true;
       return false;
     }
@@ -814,8 +1093,70 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
       (strcmp(a->layout_name, "Set") == 0 ||
        strncmp(a->layout_name, "Set ", 4) == 0))
     return true;
+  if (a->kind == TYPE_ARR && a->arr_is_matrix && b->kind == TYPE_ARROW) {
+    bool handled = false;
+    bool ok = infer_try_unify_matrix_arrow(ctx, a, b, line, col, &handled);
+    if (handled || !ok)
+      return ok;
+  }
+  if (b->kind == TYPE_ARR && b->arr_is_matrix && a->kind == TYPE_ARROW) {
+    bool handled = false;
+    bool ok = infer_try_unify_matrix_arrow(ctx, b, a, line, col, &handled);
+    if (handled || !ok)
+      return ok;
+  }
+  if (a->kind == TYPE_APP && b->kind == TYPE_ARROW) {
+    bool handled = false;
+    bool ok = infer_try_unify_matrix_app_arrow(ctx, a, b, line, col, &handled);
+    if (handled || !ok)
+      return ok;
+  }
+  if (b->kind == TYPE_APP && a->kind == TYPE_ARROW) {
+    bool handled = false;
+    bool ok = infer_try_unify_matrix_app_arrow(ctx, b, a, line, col, &handled);
+    if (handled || !ok)
+      return ok;
+  }
   // Both ground — must match structurally
   if (a->kind != b->kind) {
+    if ((a->kind == TYPE_NEVER || b->kind == TYPE_UNION ||
+         b->kind == TYPE_INTERSECTION || b->kind == TYPE_ANY) &&
+        type_is_subtype(a, b))
+      return true;
+    Type *matrix_type = a->kind == TYPE_APP && a->app_constructor &&
+                                strcmp(a->app_constructor, "Matrix") == 0
+                            ? a
+                        : b->kind == TYPE_APP && b->app_constructor &&
+                                strcmp(b->app_constructor, "Matrix") == 0
+                            ? b
+                            : NULL;
+    Type *tensor_type = matrix_type == a ? b : matrix_type == b ? a : NULL;
+    if (matrix_type && matrix_type->app_arg &&
+        matrix_type->app_arg->kind == TYPE_LIST && tensor_type &&
+        tensor_type->kind == TYPE_ARR && tensor_type->arr_is_matrix &&
+        tensor_type->arr_element_type) {
+      Type *slots = matrix_type->app_arg;
+      int64_t count = slots->list_count;
+      bool shape_matches =
+          (tensor_type->arr_size < 0 || tensor_type->arr_size == count) &&
+          count >= tensor_type->arr_min_size &&
+          (tensor_type->arr_max_size < 0 || count <= tensor_type->arr_max_size);
+      if (!shape_matches) {
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "matrix literal shape does not match %s",
+                 type_to_string(tensor_type));
+        infer_set_diagnostic(ctx, MON_DIAG_MATRIX_LITERAL_SHAPE_MISMATCH, line,
+                             col);
+        ctx->had_error = true;
+        return false;
+      }
+      for (int i = 0; i < slots->list_count; i++)
+        if (!infer_unify_one(ctx, slots->list_types[i],
+                             tensor_type->arr_element_type, line, col))
+          return false;
+      return true;
+    }
+
     /* A literal's ground representation may be checked against a finite
      * set here; infer_validate_calls performs the value-level membership
      * proof and annotates the literal with the finite type. */
@@ -1062,6 +1403,39 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
       return infer_unify_one(ctx, b->element_type, a->arr_element_type, line,
                              col);
     }
+    if (a->kind == TYPE_COLL && b->kind == TYPE_LAYOUT && b->layout_name &&
+        strcmp(b->layout_name, "Mat") == 0) {
+      return !a->element_type || !b->element_type ||
+             infer_unify_one(ctx, a->element_type, b->element_type, line, col);
+    }
+    if (b->kind == TYPE_COLL && a->kind == TYPE_LAYOUT && a->layout_name &&
+        strcmp(a->layout_name, "Mat") == 0) {
+      return !b->element_type || !a->element_type ||
+             infer_unify_one(ctx, b->element_type, a->element_type, line, col);
+    }
+    /* Mat is the source-level family name for compiler-owned shaped values.
+     * Its signatures are shape-polymorphic; an inferred array supplies the
+     * concrete rank, while the Mat occurrence retains the scalar constraint. */
+    if (a->kind == TYPE_LAYOUT && a->layout_name &&
+        strcmp(a->layout_name, "Mat") == 0 && b->kind == TYPE_ARR &&
+        b->arr_element_type) {
+      Type *element = b->arr_is_matrix ? b : b->arr_element_type;
+      while (element->kind == TYPE_ARR && element->arr_is_matrix &&
+             element->arr_element_type)
+        element = element->arr_element_type;
+      return !a->element_type ||
+             infer_unify_one(ctx, a->element_type, element, line, col);
+    }
+    if (b->kind == TYPE_LAYOUT && b->layout_name &&
+        strcmp(b->layout_name, "Mat") == 0 && a->kind == TYPE_ARR &&
+        a->arr_element_type) {
+      Type *element = a->arr_is_matrix ? a : a->arr_element_type;
+      while (element->kind == TYPE_ARR && element->arr_is_matrix &&
+             element->arr_element_type)
+        element = element->arr_element_type;
+      return !b->element_type ||
+             infer_unify_one(ctx, b->element_type, element, line, col);
+    }
     if (a->kind == TYPE_COLL && b->kind == TYPE_STRING) {
       Type *tc = type_char();
       /* Substitutions retain concrete type pointers, so TC becomes
@@ -1088,16 +1462,21 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
       if (a->app_constructor && b->app_constructor &&
           strcmp(a->app_constructor, b->app_constructor) == 0) {
         /* Same constructor: unify arguments */
-        if (a->app_arg && b->app_arg && ctx->dctx &&
-            dep_is_indexed_family(ctx->dctx, a->app_constructor) &&
-            a->app_arg->kind == TYPE_LIST && b->app_arg->kind == TYPE_LIST &&
-            a->app_arg->list_count > 0 && b->app_arg->list_count > 0) {
+        if (strcmp(a->app_constructor, "Fin") == 0 ||
+            (ctx->dctx &&
+             dep_is_indexed_family(ctx->dctx, a->app_constructor))) {
           /* Indices are compile-time evidence and are checked by
            * dependent unification.  HM only relates the final,
-           * runtime type parameter. */
-          return infer_unify_one(
-              ctx, a->app_arg->list_types[a->app_arg->list_count - 1],
-              b->app_arg->list_types[b->app_arg->list_count - 1], line, col);
+           * runtime type parameter.  A family with only an index (Fin n)
+           * has no HM-visible argument to relate. */
+          if (a->app_arg && b->app_arg && a->app_arg->kind == TYPE_LIST &&
+              b->app_arg->kind == TYPE_LIST && a->app_arg->list_count > 0 &&
+              b->app_arg->list_count > 0) {
+            return infer_unify_one(
+                ctx, a->app_arg->list_types[a->app_arg->list_count - 1],
+                b->app_arg->list_types[b->app_arg->list_count - 1], line, col);
+          }
+          return true;
         }
         if (a->app_arg && b->app_arg)
           return infer_unify_one(ctx, a->app_arg, b->app_arg, line, col);
@@ -1107,8 +1486,7 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
       snprintf(a_str, sizeof(a_str), "%s", type_to_string(a));
       snprintf(b_str, sizeof(b_str), "%s", type_to_string(b));
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: cannot unify %s with %s", ctx->filename,
-               line, col, a_str, b_str);
+               "cannot unify %s with %s", a_str, b_str);
       ctx->had_error = true;
       return false;
     }
@@ -1138,6 +1516,41 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
         return true;
     }
 
+    /* A dependent refinement is usable by HM through its declared ground
+     * type.  The layout name carries the internal __type_ prefix. */
+    if (a->kind == TYPE_LAYOUT && a->layout_name && b->kind == TYPE_INT) {
+      const char *alias = a->layout_name;
+      if (strncmp(alias, "__type_", 7) == 0)
+        alias += 7;
+      if (type_alias_target_head_matches(alias, "Int") ||
+          infer_refinement_base_matches(alias, "Int"))
+        return true;
+    }
+    if (b->kind == TYPE_LAYOUT && b->layout_name && a->kind == TYPE_INT) {
+      const char *alias = b->layout_name;
+      if (strncmp(alias, "__type_", 7) == 0)
+        alias += 7;
+      if (type_alias_target_head_matches(alias, "Int") ||
+          infer_refinement_base_matches(alias, "Int"))
+        return true;
+    }
+    if (a->kind == TYPE_APP && a->app_constructor && b->kind == TYPE_INT) {
+      const char *alias = a->app_constructor;
+      if (strncmp(alias, "__type_", 7) == 0)
+        alias += 7;
+      if (type_alias_target_head_matches(alias, "Int") ||
+          infer_refinement_base_matches(alias, "Int"))
+        return true;
+    }
+    if (b->kind == TYPE_APP && b->app_constructor && a->kind == TYPE_INT) {
+      const char *alias = b->app_constructor;
+      if (strncmp(alias, "__type_", 7) == 0)
+        alias += 7;
+      if (type_alias_target_head_matches(alias, "Int") ||
+          infer_refinement_base_matches(alias, "Int"))
+        return true;
+    }
+
     /* Hard error: Coll cannot be a scalar primitive */
     /* TYPE_OPTIONAL ~ TYPE_OPTIONAL */
     if (a->kind == TYPE_OPTIONAL && b->kind == TYPE_OPTIONAL)
@@ -1161,9 +1574,10 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
       snprintf(a_str, sizeof(a_str), "%s", type_to_string(a));
       snprintf(b_str, sizeof(b_str), "%s", type_to_string(b));
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: cannot use %s as a Collection (%s)",
-               ctx->filename, line, col, (a->kind == TYPE_COLL ? b_str : a_str),
+               "cannot use %s as a Collection (%s)",
+               (a->kind == TYPE_COLL ? b_str : a_str),
                (a->kind == TYPE_COLL ? a_str : b_str));
+      infer_set_diagnostic(ctx, MON_DIAG_NOT_A_COLLECTION, line, col);
       ctx->had_error = true;
       return false;
     }
@@ -1178,14 +1592,12 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
       char req_str[64];
       snprintf(req_str, sizeof(req_str), "%s", type_to_string(non_opt));
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: cannot unify %s with %s.\n"
-               "  - Hint: If a function can return nil, its return type should "
-               "end with '?' (e.g. %s?)",
-               ctx->filename, line, col, a_str, b_str, req_str);
+               "cannot unify %s with %s; if a function can return nil, "
+               "declare an optional return type such as %s?",
+               a_str, b_str, req_str);
     } else {
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: cannot unify %s with %s", ctx->filename,
-               line, col, a_str, b_str);
+               "cannot unify %s with %s", a_str, b_str);
     }
     ctx->had_error = true;
     return false;
@@ -1216,8 +1628,8 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
     }
     if (a->list_count != b->list_count) {
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: tuple size mismatch (%d vs %d)",
-               ctx->filename, line, col, a->list_count, b->list_count);
+               "tuple size mismatch (%d vs %d)", a->list_count, b->list_count);
+      infer_set_diagnostic(ctx, MON_DIAG_TUPLE_SIZE_MISMATCH, line, col);
       ctx->had_error = true;
       return false;
     }
@@ -1226,13 +1638,25 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
         return false;
     }
     return true;
+  case TYPE_UNION:
+  case TYPE_INTERSECTION:
+    return types_equal(a, b);
 
   case TYPE_APP:
+    if (type_is_bindings(a) && type_is_bindings(b) &&
+        a->app_arg->kind == TYPE_LIST && b->app_arg->kind == TYPE_LIST &&
+        a->app_arg->list_count != b->app_arg->list_count) {
+      snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+               "binding contexts have different names");
+      infer_set_diagnostic(ctx, MON_DIAG_BINDING_CONTEXT_NAMES_MISMATCH, line,
+                           col);
+      ctx->had_error = true;
+      return false;
+    }
     if (a->app_constructor && b->app_constructor &&
         strcmp(a->app_constructor, b->app_constructor) != 0) {
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: type error: cannot unify %s with %s", ctx->filename,
-               line, col, type_to_string(a), type_to_string(b));
+               "cannot unify %s with %s", type_to_string(a), type_to_string(b));
       ctx->had_error = true;
       return false;
     }
@@ -1259,6 +1683,13 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
     return infer_unify_one(ctx, a->arr_element_type, b->arr_element_type, line,
                            col);
 
+  case TYPE_LAYOUT:
+    if (a->layout_name && b->layout_name &&
+        strcmp(a->layout_name, "Mat") == 0 &&
+        strcmp(b->layout_name, "Mat") == 0)
+      return infer_unify_one(ctx, a->element_type, b->element_type, line, col);
+    return true;
+
   case TYPE_ARROW:
     if (a->arrow_is_nullary != b->arrow_is_nullary)
       return false;
@@ -1271,13 +1702,203 @@ static bool infer_unify_one_internal(InferCtx *ctx, Type *a, Type *b, int line,
   }
 }
 
+/* Class predicates are typing obligations, independently of method dispatch.
+ * Concrete obligations require a registered instance; unresolved ones remain
+ * in the generalized scheme and are instantiated with its value type. */
+bool scheme_add_class_predicate(TypeScheme *scheme, const char *name,
+                                Type *type) {
+  for (size_t i = 0; i < scheme->class_predicate_count; i++)
+    if (!strcmp(scheme->class_predicates[i].class_name, name) &&
+        types_equal(scheme->class_predicates[i].type, type))
+      return true;
+  InferClassPredicate *grown =
+      realloc(scheme->class_predicates,
+              (scheme->class_predicate_count + 1) * sizeof(*grown));
+  if (!grown)
+    return false;
+  scheme->class_predicates = grown;
+  grown[scheme->class_predicate_count++] =
+      (InferClassPredicate){strdup(name), type_clone(type)};
+  return true;
+}
+
+/* Find a source annotation's type argument in the inferred value signature.
+ * This keeps the source binder spelling independent of HM variable IDs. */
+static Type *scheme_find_source_argument(Type *source, Type *actual,
+                                         Type *wanted) {
+  if (!source || !actual)
+    return NULL;
+  if (types_equal(source, wanted))
+    return actual;
+  if (source->kind != actual->kind)
+    return NULL;
+  Type *found = NULL;
+#define FIND(s, a)                                                             \
+  do {                                                                         \
+    found = scheme_find_source_argument((s), (a), wanted);                     \
+    if (found)                                                                 \
+      return found;                                                            \
+  } while (0)
+  switch (source->kind) {
+  case TYPE_ARROW:
+    FIND(source->arrow_param, actual->arrow_param);
+    FIND(source->arrow_ret, actual->arrow_ret);
+    break;
+  case TYPE_APP:
+    FIND(source->app_arg, actual->app_arg);
+    break;
+  case TYPE_COLL:
+  case TYPE_OPTIONAL:
+    FIND(source->element_type, actual->element_type);
+    break;
+  case TYPE_ARR:
+    FIND(source->arr_element_type, actual->arr_element_type);
+    break;
+  case TYPE_LIST:
+    for (int i = 0; i < source->list_count && i < actual->list_count; i++)
+      FIND(source->list_types[i], actual->list_types[i]);
+    break;
+  case TYPE_MAP:
+    FIND(source->map_key_type, actual->map_key_type);
+    FIND(source->map_value_type, actual->map_value_type);
+    break;
+  default:
+    break;
+  }
+#undef FIND
+  return NULL;
+}
+
+bool scheme_add_lambda_class_predicates(TypeScheme *scheme, const AST *lambda) {
+  if (!scheme || !lambda || lambda->type != AST_LAMBDA ||
+      !lambda->lambda.class_context)
+    return true;
+  char *context = strdup(lambda->lambda.class_context);
+  char *begin = context;
+  while (*begin == ' ' || *begin == '\t')
+    begin++;
+  char *end = begin + strlen(begin);
+  while (end > begin && (end[-1] == ' ' || end[-1] == '\t'))
+    *--end = '\0';
+  if (*begin == '(' && end > begin && end[-1] == ')') {
+    begin++;
+    *--end = '\0';
+  }
+  bool ok = true;
+  for (char *clause = begin; clause && *clause;) {
+    char *next = clause;
+    int depth = 0;
+    while (*next) {
+      if (*next == '(' || *next == '[' || *next == '{')
+        depth++;
+      else if (*next == ')' || *next == ']' || *next == '}')
+        depth--;
+      if (*next == ',' && depth == 0)
+        break;
+      next++;
+    }
+    if (*next)
+      *next++ = '\0';
+    else
+      next = NULL;
+    while (*clause == ' ' || *clause == '\t')
+      clause++;
+    char *argument = clause;
+    while (*argument && *argument != ' ' && *argument != '\t')
+      argument++;
+    if (!*argument) {
+      ok = false;
+      break;
+    }
+    *argument++ = '\0';
+    while (*argument == ' ' || *argument == '\t')
+      argument++;
+    Type *wanted = type_from_name(argument);
+    Type *resolved = NULL;
+    Type *actual = scheme->type;
+    for (int i = lambda->lambda.hidden_index_count;
+         i < lambda->lambda.param_count && actual && actual->kind == TYPE_ARROW;
+         i++, actual = actual->arrow_ret) {
+      Type *source = lambda->lambda.params[i].type_name
+                         ? type_from_name(lambda->lambda.params[i].type_name)
+                         : NULL;
+      resolved =
+          scheme_find_source_argument(source, actual->arrow_param, wanted);
+      type_free(source);
+      if (resolved)
+        break;
+    }
+    if (!resolved && lambda->lambda.return_type) {
+      actual = scheme->type;
+      for (int i = lambda->lambda.hidden_index_count;
+           i < lambda->lambda.param_count && actual &&
+           actual->kind == TYPE_ARROW;
+           i++)
+        actual = actual->arrow_ret;
+      Type *source = type_from_name(lambda->lambda.return_type);
+      resolved = scheme_find_source_argument(source, actual, wanted);
+      type_free(source);
+    }
+    /* A ground predicate needs no quantified binder in the value type. */
+    if (!resolved && wanted && wanted->kind != TYPE_VAR &&
+        wanted->kind != TYPE_UNKNOWN)
+      resolved = wanted;
+    if (!resolved || !scheme_add_class_predicate(scheme, clause, resolved))
+      ok = false;
+    type_free(wanted);
+    if (!ok)
+      break;
+    clause = next;
+  }
+  free(context);
+  return ok;
+}
+
+static void infer_class_obligation(InferCtx *ctx, const char *name,
+                                   Type *type) {
+  InferClassPredicate *grown =
+      realloc(ctx->class_obligations,
+              (ctx->class_obligation_count + 1) * sizeof(*grown));
+  if (!grown)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory collecting class predicates");
+  ctx->class_obligations = grown;
+  grown[ctx->class_obligation_count++] =
+      (InferClassPredicate){strdup(name), type_clone(type)};
+}
+
+static bool infer_check_class_obligations(InferCtx *ctx) {
+  TypeClassRegistry *registry = ctx->env ? ctx->env->tc_registry : NULL;
+  if (!registry)
+    return true;
+  for (size_t i = 0; i < ctx->class_obligation_count; i++) {
+    InferClassPredicate *predicate = &ctx->class_obligations[i];
+    Type *type = subst_apply(ctx->subst, predicate->type);
+    int free_vars[INFER_MAX_VARS], free_count = 0;
+    infer_free_vars_type(ctx->subst, type, free_vars, &free_count,
+                         INFER_MAX_VARS);
+    if (free_count || !type || type->kind == TYPE_UNKNOWN)
+      continue;
+    const char *name = type_to_string(type);
+    if (!tc_find_instance(registry, predicate->class_name, name)) {
+      ctx->had_error = true;
+      ctx->diagnostic_id = MON_DIAG_INCOMPATIBLE_TYPES;
+      snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+               "No instance '%s %s' satisfies declared class constraint",
+               predicate->class_name, name);
+      return false;
+    }
+  }
+  return true;
+}
+
 bool infer_unify_all(InferCtx *ctx) {
   for (size_t i = 0; i < ctx->constraint_count; i++) {
     TypeConstraint *c = &ctx->constraints[i];
     if (!infer_unify_one(ctx, c->lhs, c->rhs, c->line, c->col))
       return false;
   }
-  return true;
+  return infer_check_class_obligations(ctx);
 }
 
 /// Free Variables
@@ -1307,6 +1928,8 @@ void infer_free_vars_type(Substitution *s, Type *t, int *out, int *count,
     break;
   }
   case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION:
     for (int i = 0; i < t->list_count; i++) {
       infer_free_vars_type(s, t->list_types[i], out, count, cap);
     }
@@ -1318,6 +1941,10 @@ void infer_free_vars_type(Substitution *s, Type *t, int *out, int *count,
     break;
   case TYPE_ARR:
     infer_free_vars_type(s, t->arr_element_type, out, count, cap);
+    break;
+  case TYPE_LAYOUT:
+    if (t->layout_name && strcmp(t->layout_name, "Mat") == 0)
+      infer_free_vars_type(s, t->element_type, out, count, cap);
     break;
   case TYPE_APP:
     infer_free_vars_type(s, t->app_arg, out, count, cap);
@@ -1376,6 +2003,9 @@ static void infer_free_vars_env_excluding(InferCtx *ctx, InferEnv *env,
       }
     }
   }
+  if (env->free_vars_resolver)
+    env->free_vars_resolver(env->resolver_context, ctx, env, excluded_name, out,
+                            count, cap);
 }
 
 void infer_free_vars_env(InferCtx *ctx, InferEnv *env, int *out, int *count,
@@ -1405,11 +2035,13 @@ TypeScheme *infer_generalise_excluding(InferCtx *ctx, Type *t,
   /* Quantify vars that are free in t but not free in the environment */
   TypeScheme *sc = calloc(1, sizeof(TypeScheme));
   if (!sc)
-    READER_ERROR(1, 1, "out of memory while generalising inferred type");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while generalising inferred type");
   sc->quantified = malloc(sizeof(int) * type_free_count);
   if (type_free_count && !sc->quantified) {
     free(sc);
-    READER_ERROR(1, 1, "out of memory while generalising inferred type");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while generalising inferred type");
   }
   sc->quantified_count = 0;
   sc->type = t;
@@ -1419,6 +2051,18 @@ TypeScheme *infer_generalise_excluding(InferCtx *ctx, Type *t,
       sc->quantified[sc->quantified_count++] = type_free[i];
   }
 
+  for (size_t i = 0; i < ctx->class_obligation_count; i++) {
+    InferClassPredicate *predicate = &ctx->class_obligations[i];
+    Type *wanted = subst_apply(ctx->subst, predicate->type);
+    int free_vars[INFER_MAX_VARS], count = 0;
+    infer_free_vars_type(ctx->subst, wanted, free_vars, &count, INFER_MAX_VARS);
+    bool relevant = count > 0;
+    for (int j = 0; j < count; j++)
+      if (!int_array_contains(type_free, type_free_count, free_vars[j]))
+        relevant = false;
+    if (relevant)
+      (void)scheme_add_class_predicate(sc, predicate->class_name, wanted);
+  }
   return sc;
 }
 
@@ -1454,12 +2098,17 @@ static Type *infer_substitute_vars(Type *t, int *from, Type **to, int count) {
     return arrow;
   }
 
-  case TYPE_LIST: {
+  case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION: {
     if (t->list_count > 0 && t->list_types) {
       Type **items = malloc(sizeof(Type *) * t->list_count);
       for (int i = 0; i < t->list_count; i++)
         items[i] = infer_substitute_vars(t->list_types[i], from, to, count);
-      Type *ret = type_list(items, t->list_count);
+      Type *ret = t->kind == TYPE_UNION ? type_union(items, t->list_count)
+                  : t->kind == TYPE_INTERSECTION
+                      ? type_intersection(items, t->list_count)
+                      : type_list(items, t->list_count);
       for (int i = 0; i < t->list_count; i++)
         type_free(items[i]);
       free(items);
@@ -1487,10 +2136,22 @@ static Type *infer_substitute_vars(Type *t, int *from, Type **to, int count) {
     Type *ret = type_arr(elem, t->arr_size);
     ret->arr_is_fat = t->arr_is_fat;
     ret->arr_is_heap = t->arr_is_heap;
+    ret->arr_is_matrix = t->arr_is_matrix;
     ret->arr_min_size = t->arr_min_size;
     ret->arr_max_size = t->arr_max_size;
     return ret;
   }
+
+  case TYPE_LAYOUT:
+    if (t->layout_name && strcmp(t->layout_name, "Mat") == 0) {
+      Type *ret = type_layout_ref("Mat");
+      ret->element_type =
+          t->element_type
+              ? infer_substitute_vars(t->element_type, from, to, count)
+              : NULL;
+      return ret;
+    }
+    return type_clone(t);
 
   case TYPE_PTR:
     return type_ptr(t->element_type ? infer_substitute_vars(t->element_type,
@@ -1555,8 +2216,12 @@ static int infer_fresh_not_quantified(InferCtx *ctx, int *quantified,
 }
 
 Type *infer_instantiate(InferCtx *ctx, TypeScheme *scheme) {
-  if (scheme->quantified_count == 0)
+  if (scheme->quantified_count == 0) {
+    for (size_t i = 0; i < scheme->class_predicate_count; i++)
+      infer_class_obligation(ctx, scheme->class_predicates[i].class_name,
+                             scheme->class_predicates[i].type);
     return subst_apply(ctx->subst, scheme->type);
+  }
 
   Type *fresh[INFER_MAX_VARS];
   for (int i = 0; i < scheme->quantified_count; i++) {
@@ -1564,8 +2229,19 @@ Type *infer_instantiate(InferCtx *ctx, TypeScheme *scheme) {
                                                    scheme->quantified_count));
   }
 
+  for (size_t i = 0; i < scheme->class_predicate_count; i++) {
+    Type *wanted = infer_substitute_vars(scheme->class_predicates[i].type,
+                                         scheme->quantified, fresh,
+                                         scheme->quantified_count);
+    infer_class_obligation(ctx, scheme->class_predicates[i].class_name, wanted);
+    type_free(wanted);
+  }
   return infer_substitute_vars(scheme->type, scheme->quantified, fresh,
                                scheme->quantified_count);
+}
+
+static Type *infer_type_scheme_in_context(InferCtx *ctx, TypeScheme *scheme) {
+  return ctx && scheme ? infer_instantiate(ctx, scheme) : NULL;
 }
 
 static size_t infer_arrow_domain_count(Type *type) {
@@ -2196,6 +2872,12 @@ Type *infer_instantiate_with_subst(InferCtx *ctx, TypeScheme *scheme,
                                                     scheme->quantified_count));
   }
 
+  for (size_t i = 0; i < scheme->class_predicate_count; i++) {
+    Type *wanted = infer_substitute_vars(scheme->class_predicates[i].type,
+                                         ts->from, ts->to, ts->count);
+    infer_class_obligation(ctx, scheme->class_predicates[i].class_name, wanted);
+    type_free(wanted);
+  }
   return infer_substitute_vars(scheme->type, ts->from, ts->to, ts->count);
 }
 
@@ -2204,7 +2886,8 @@ Type *infer_instantiate_with_subst(InferCtx *ctx, TypeScheme *scheme,
 TypeScheme *scheme_mono(Type *t) {
   TypeScheme *sc = calloc(1, sizeof(TypeScheme));
   if (!sc)
-    READER_ERROR(1, 1, "out of memory while creating type scheme");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while creating type scheme");
   sc->quantified = NULL;
   sc->quantified_count = 0;
   sc->type = t;
@@ -2233,6 +2916,12 @@ TypeScheme *scheme_clone(TypeScheme *s) {
     free(c);
     return NULL;
   }
+  for (size_t i = 0; i < s->class_predicate_count; i++)
+    if (!scheme_add_class_predicate(c, s->class_predicates[i].class_name,
+                                    s->class_predicates[i].type)) {
+      scheme_free(c);
+      return NULL;
+    }
   c->grade_scheme = qtt_grade_scheme_retain(s->grade_scheme);
   c->effect_scheme = qtt_effect_scheme_retain(s->effect_scheme);
   c->effects_complete = s->effects_complete;
@@ -2256,6 +2945,11 @@ void scheme_free(TypeScheme *s) {
   if (!s)
     return;
   free(s->quantified);
+  for (size_t i = 0; i < s->class_predicate_count; i++) {
+    free(s->class_predicates[i].class_name);
+    type_free(s->class_predicates[i].type);
+  }
+  free(s->class_predicates);
   qtt_grade_scheme_free(s->grade_scheme);
   qtt_effect_scheme_free(s->effect_scheme);
   for (size_t i = 0; i < s->arrow_effect_count; i++)
@@ -2396,6 +3090,8 @@ static bool scheme_canonicalize_type(Type *type, const TypeScheme *scheme,
     WALK(type->return_type);
     break;
   case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION:
     for (int i = 0; i < type->list_count; i++)
       WALK(type->list_types[i]);
     break;
@@ -2435,7 +3131,97 @@ static uint64_t scheme_text_fingerprint(const char *text) {
   return hash ? hash : 1;
 }
 
+static char *scheme_serialize_qualified(const TypeScheme *scheme) {
+  TypeScheme base = *scheme;
+  base.class_predicate_count = 0;
+  char *inner = infer_type_scheme_serialize(&base);
+  if (!inner)
+    return NULL;
+  char **types = calloc(scheme->class_predicate_count, sizeof(*types));
+  size_t size = strlen(inner) + 160;
+  bool ok = types != NULL;
+  for (size_t i = 0; ok && i < scheme->class_predicate_count; i++) {
+    Type *type = type_clone(scheme->class_predicates[i].type);
+    ok = type && scheme_canonicalize_type(type, scheme, 0);
+    if (ok)
+      types[i] = qtt_type_serialize(type);
+    type_free(type);
+    ok = ok && types[i];
+    if (ok)
+      size += strlen(types[i]) +
+              strlen(scheme->class_predicates[i].class_name) + 64;
+  }
+  char *payload = ok ? malloc(size) : NULL;
+  char *result = payload ? malloc(size + 80) : NULL;
+  if (result) {
+    size_t used = (size_t)snprintf(payload, size, "%zu:%s%zu:", strlen(inner),
+                                   inner, scheme->class_predicate_count);
+    for (size_t i = 0; i < scheme->class_predicate_count; i++) {
+      const char *name = scheme->class_predicates[i].class_name;
+      used += (size_t)snprintf(payload + used, size - used, "%zu:%s%zu:%s",
+                               strlen(name), name, strlen(types[i]), types[i]);
+    }
+    snprintf(result, size + 80, "monad-hm-qualified-v1|%016llx|%s",
+             (unsigned long long)scheme_text_fingerprint(payload), payload);
+  }
+  for (size_t i = 0; types && i < scheme->class_predicate_count; i++)
+    free(types[i]);
+  free(types);
+  free(inner);
+  free(payload);
+  return result;
+}
+
+static char *scheme_take_frame(const char **cursor) {
+  const char *start = *cursor;
+  char *end = NULL;
+  errno = 0;
+  unsigned long count = strtoul(start, &end, 10);
+  if (errno || end == start || *end != ':' || count > strlen(end + 1))
+    return NULL;
+  char *value = strndup(end + 1, count);
+  *cursor = end + 1 + count;
+  return value;
+}
+
+static TypeScheme *scheme_deserialize_qualified(const char *text) {
+  const char *fingerprint = text + strlen("monad-hm-qualified-v1|");
+  char *end = NULL;
+  errno = 0;
+  unsigned long long expected = strtoull(fingerprint, &end, 16);
+  if (errno || end != fingerprint + 16 || *end != '|' ||
+      scheme_text_fingerprint(end + 1) != (uint64_t)expected)
+    return NULL;
+  const char *cursor = end + 1;
+  char *inner = scheme_take_frame(&cursor);
+  TypeScheme *scheme = inner ? infer_type_scheme_deserialize(inner) : NULL;
+  free(inner);
+  if (!scheme)
+    return NULL;
+  errno = 0;
+  unsigned long count = strtoul(cursor, &end, 10);
+  bool ok = !errno && end != cursor && *end == ':' && count <= 4096;
+  cursor = ok ? end + 1 : cursor;
+  for (size_t i = 0; ok && i < count; i++) {
+    char *name = scheme_take_frame(&cursor);
+    char *body = name ? scheme_take_frame(&cursor) : NULL;
+    Type *type = body ? qtt_type_deserialize(body) : NULL;
+    ok = name && *name && type && scheme_canonicalize_type(type, scheme, 0) &&
+         scheme_add_class_predicate(scheme, name, type);
+    free(name);
+    free(body);
+    qtt_type_free_owned(type);
+  }
+  if (!ok || *cursor) {
+    scheme_free(scheme);
+    return NULL;
+  }
+  return scheme;
+}
+
 char *infer_type_scheme_serialize(const TypeScheme *scheme) {
+  if (scheme && scheme->class_predicate_count)
+    return scheme_serialize_qualified(scheme);
   if (!scheme || !scheme->type || scheme->quantified_count < 0 ||
       scheme->quantified_count > 4096)
     return NULL;
@@ -2486,6 +3272,9 @@ char *infer_type_scheme_serialize(const TypeScheme *scheme) {
 }
 
 TypeScheme *infer_type_scheme_deserialize(const char *text) {
+  if (text && !strncmp(text, "monad-hm-qualified-v1|",
+                       strlen("monad-hm-qualified-v1|")))
+    return scheme_deserialize_qualified(text);
   static const char header_v1[] = "monad-hm-scheme-v1|";
   static const char header_v2[] = "monad-hm-scheme-v2|";
   bool v2 = text && !strncmp(text, header_v2, sizeof(header_v2) - 1);
@@ -4135,7 +4924,8 @@ void infer_zonk_ast(InferCtx *ctx, AST *ast) {
   case AST_LAMBDA: {
     InferEnv *child = infer_env_create_child(ctx->env);
     if (!child)
-      READER_ERROR(1, 1, "out of memory while creating zonk inference scope");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while creating zonk inference scope");
     InferEnv *saved = ctx->env;
     ctx->env = child;
     for (int i = 0; i < ast->lambda.param_count; i++) {
@@ -4215,28 +5005,8 @@ static bool infer_ast_was_postfix_index(AST *call, AST *receiver) {
   if (!call || !receiver)
     return false;
 
-  return call->line == receiver->line && call->column == receiver->end_column;
-}
-
-static void infer_env_remove(InferEnv *env, const char *name) {
-  if (!env || !name)
-    return;
-  size_t idx = infer_env_hash(name);
-  InferEnvEntry *prev = NULL;
-  for (InferEnvEntry *e = env->buckets[idx]; e; e = e->next) {
-    if (strcmp(e->name, name) == 0) {
-      if (prev)
-        prev->next = e->next;
-      else
-        env->buckets[idx] = e->next;
-      scheme_free(e->scheme);
-      free((char *)e->name);
-      free(e);
-      env->size--;
-      return;
-    }
-    prev = e;
-  }
+  return (call->type == AST_LIST && call->list.is_postfix_index) ||
+         (call->line == receiver->line && call->column == receiver->end_column);
 }
 
 static bool infer_type_contains_unknown_or_var(Type *t) {
@@ -4256,6 +5026,8 @@ static bool infer_type_contains_unknown_or_var(Type *t) {
         return true;
     return infer_type_contains_unknown_or_var(t->return_type);
   case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION:
     if (t->list_elem && infer_type_contains_unknown_or_var(t->list_elem))
       return true;
     for (int i = 0; i < t->list_count; i++)
@@ -4266,6 +5038,15 @@ static bool infer_type_contains_unknown_or_var(Type *t) {
     return infer_type_contains_unknown_or_var(t->element_type);
   case TYPE_ARR:
     return infer_type_contains_unknown_or_var(t->arr_element_type);
+  case TYPE_FINITE_SET:
+    /* The Mat finite-set spelling is the source declaration's intrinsic
+     * family marker, not ground scalar evidence. In particular, a
+     * dependent-layer `Mat` hint must not bind an indexed scalar variable to
+     * the whole matrix family. */
+    return t->finite_name && strcmp(t->finite_name, "Mat") == 0;
+  case TYPE_LAYOUT:
+    return t->layout_name && strcmp(t->layout_name, "Mat") == 0 &&
+           infer_type_contains_unknown_or_var(t->element_type);
   case TYPE_SET:
     return infer_type_contains_unknown_or_var(t->element_type);
   case TYPE_MAP:
@@ -4392,9 +5173,17 @@ static bool judgment_eval_int(const AST *term, const JudgmentIntBinding *env,
   return false;
 }
 
-static Type *infer_matrix_radix_literal_type(const AST *ast) {
+static bool infer_is_radix_literal(const AST *ast) {
   if (!ast || ast->type != AST_NUMBER || !ast->literal_str ||
       ast->literal_str[0] != '0')
+    return false;
+  return ast->literal_str[1] == 'x' || ast->literal_str[1] == 'X' ||
+         ast->literal_str[1] == 'b' || ast->literal_str[1] == 'B' ||
+         ast->literal_str[1] == 'o' || ast->literal_str[1] == 'O';
+}
+
+static Type *infer_matrix_radix_literal_type(const AST *ast) {
+  if (!infer_is_radix_literal(ast))
     return NULL;
   switch (ast->literal_str[1]) {
   case 'x':
@@ -4415,6 +5204,33 @@ static bool infer_is_matrix_type(const Type *type) {
   return type && type->kind == TYPE_APP && type->app_constructor &&
          strcmp(type->app_constructor, "Matrix") == 0 && type->app_arg &&
          type->app_arg->kind == TYPE_LIST;
+}
+
+static bool infer_is_intrinsic_mat_type(const Type *type) {
+  return type && ((type->kind == TYPE_APP && type->app_constructor &&
+                   strcmp(type->app_constructor, "Mat") == 0) ||
+                  (type->kind == TYPE_LAYOUT && type->layout_name &&
+                   strcmp(type->layout_name, "Mat") == 0) ||
+                  (type->kind == TYPE_FINITE_SET && type->finite_name &&
+                   strcmp(type->finite_name, "Mat") == 0));
+}
+
+static Type *infer_intrinsic_mat_element_type(const Type *type) {
+  if (!type)
+    return NULL;
+  if (type->kind == TYPE_LAYOUT && type->layout_name &&
+      strcmp(type->layout_name, "Mat") == 0)
+    return type->element_type;
+  if (type->kind == TYPE_APP && type->app_constructor &&
+      strcmp(type->app_constructor, "Mat") == 0)
+    return type->app_arg;
+  return NULL;
+}
+
+static bool infer_is_tensor_index_type(const Type *type) {
+  return infer_is_matrix_type(type) || infer_is_intrinsic_mat_type(type) ||
+         (type && type->kind == TYPE_ARR && type->arr_is_matrix &&
+          type->arr_element_type);
 }
 
 static Type *infer_vector_slice_type(InferCtx *ctx, const Type *vector,
@@ -4469,19 +5285,21 @@ static Type *infer_vector_slice_type(InferCtx *ctx, const Type *vector,
     if (end < 0)
       end += length;
     if (step == 0) {
+      infer_set_diagnostic(ctx, MON_DIAG_SLICE_STEP_ZERO, range->line,
+                           range->column);
       ctx->had_error = true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: error: vector slice step must not be zero",
-               ctx->filename, range->line, range->column);
+               "vector slice step must not be zero");
       return type_unknown();
     }
     if (length == 0 && !range->range.start && !range->range.end) {
       result_size = 0;
     } else if (start < 0 || start >= length || end < 0 || end >= length) {
+      infer_set_diagnostic(ctx, MON_DIAG_SLICE_BOUNDS_OUT_OF_RANGE, range->line,
+                           range->column);
       ctx->had_error = true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: error: vector slice bounds are out of range",
-               ctx->filename, range->line, range->column);
+               "vector slice bounds are out of range");
       return type_unknown();
     } else if ((step > 0 && end < start) || (step < 0 && end > start)) {
       result_size = 0;
@@ -4525,6 +5343,89 @@ static bool infer_matrix_slot_types_equal(const Type *left, const Type *right) {
 
 static Type *infer_matrix_slice_type(InferCtx *ctx, const Type *matrix,
                                      AST *range) {
+  if (ctx && matrix && matrix->kind == TYPE_ARR && matrix->arr_is_matrix &&
+      range && range->type == AST_RANGE && range->range.is_array) {
+    AST *bounds[] = {range->range.start, range->range.step, range->range.end};
+    for (size_t i = 0; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+      if (!bounds[i])
+        continue;
+      Type *bound_type = infer_expr(ctx, bounds[i]);
+      infer_constrain(ctx, bound_type, type_int(), bounds[i]->line,
+                      bounds[i]->column);
+    }
+    long long length = matrix->arr_size;
+    long long start = 1;
+    long long end = length;
+    long long step = 1;
+    bool start_known = !range->range.start;
+    bool end_known = !range->range.end;
+    bool step_known = !range->range.step;
+    if (range->range.start && range->range.start->type == AST_NUMBER &&
+        (double)(long long)range->range.start->number ==
+            range->range.start->number) {
+      start = (long long)range->range.start->number;
+      start_known = true;
+    }
+    if (range->range.end && range->range.end->type == AST_NUMBER &&
+        (double)(long long)range->range.end->number ==
+            range->range.end->number) {
+      end = (long long)range->range.end->number;
+      end_known = true;
+    }
+    if (range->range.step && range->range.start &&
+        range->range.step->type == AST_NUMBER &&
+        range->range.start->type == AST_NUMBER &&
+        (double)(long long)range->range.step->number ==
+            range->range.step->number &&
+        (double)(long long)range->range.start->number ==
+            range->range.start->number) {
+      step = (long long)range->range.step->number - start;
+      step_known = true;
+    }
+    Type *element = matrix->arr_element_type;
+    if (!start_known || !end_known || !step_known) {
+      Type *result = type_arr_fat(type_clone(element));
+      if (result)
+        result->arr_is_matrix = true;
+      return result ? result : type_unknown();
+    }
+    if (start < 0)
+      start += length + 1;
+    if (end < 0)
+      end += length + 1;
+    if (!step) {
+      infer_set_diagnostic(ctx, MON_DIAG_SLICE_STEP_ZERO, range->line,
+                           range->column);
+      ctx->had_error = true;
+      snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+               "matrix slice step must not be zero");
+      return type_unknown();
+    }
+    long long first = start - 1;
+    long long last = end - 1;
+    size_t count = 0;
+    if (!(length == 0 && !range->range.start && !range->range.end)) {
+      if (start == 0 || end == 0 || first < 0 || last < 0 || first >= length ||
+          last >= length) {
+        infer_set_diagnostic(ctx, MON_DIAG_SLICE_BOUNDS_OUT_OF_RANGE,
+                             range->line, range->column);
+        ctx->had_error = true;
+        snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                 "matrix slice bounds are out of range");
+        return type_unknown();
+      }
+      if (!((step > 0 && last < first) || (step < 0 && last > first))) {
+        long long distance = last - first;
+        long long absolute_distance = distance > 0 ? distance : -distance;
+        long long magnitude = step > 0 ? step : -step;
+        count = (size_t)(absolute_distance / magnitude + 1);
+      }
+    }
+    Type *result = type_arr(type_clone(element), (int64_t)count);
+    if (result)
+      result->arr_is_matrix = true;
+    return result ? result : type_unknown();
+  }
   if (!ctx || !infer_is_matrix_type(matrix) || !range ||
       range->type != AST_RANGE || !range->range.is_array)
     return NULL;
@@ -4574,24 +5475,31 @@ static Type *infer_matrix_slice_type(InferCtx *ctx, const Type *matrix,
       homogeneous =
           infer_matrix_slot_types_equal(element, slots->list_types[i]);
     if (!homogeneous) {
+      infer_set_diagnostic(ctx, MON_DIAG_DYNAMIC_MATRIX_SLICE_HETEROGENEOUS,
+                           range->line, range->column);
       ctx->had_error = true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: error: dynamic matrix slice bounds require "
-               "homogeneous slots",
-               ctx->filename, range->line, range->column);
+               "dynamic matrix slice bounds require homogeneous slots");
       return type_unknown();
     }
-    return type_app("Matrix", type_list(NULL, 0));
+    Type *result = type_arr_fat(type_clone(element));
+    if (!result)
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, range->line,
+                      range->column,
+                      "out of memory while inferring dynamic matrix slice");
+    result->arr_is_matrix = true;
+    return result;
   }
   if (start < 0)
     start += (long long)length + 1;
   if (end < 0)
     end += (long long)length + 1;
   if (step == 0) {
+    infer_set_diagnostic(ctx, MON_DIAG_SLICE_STEP_ZERO, range->line,
+                         range->column);
     ctx->had_error = true;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-             "%s:%d:%d: error: matrix slice step must not be zero",
-             ctx->filename, range->line, range->column);
+             "matrix slice step must not be zero");
     return type_unknown();
   }
 
@@ -4602,10 +5510,11 @@ static Type *infer_matrix_slice_type(InferCtx *ctx, const Type *matrix,
     count = 0;
   } else if (start == 0 || end == 0 || first < 0 || last < 0 ||
              first >= (long long)length || last >= (long long)length) {
+    infer_set_diagnostic(ctx, MON_DIAG_SLICE_BOUNDS_OUT_OF_RANGE, range->line,
+                         range->column);
     ctx->had_error = true;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-             "%s:%d:%d: error: matrix slice bounds are out of range",
-             ctx->filename, range->line, range->column);
+             "matrix slice bounds are out of range");
     return type_unknown();
   } else if (!((step > 0 && last < first) || (step < 0 && last > first))) {
     long long distance = last - first;
@@ -4616,8 +5525,8 @@ static Type *infer_matrix_slice_type(InferCtx *ctx, const Type *matrix,
 
   Type **selected = count ? malloc(count * sizeof(*selected)) : NULL;
   if (count && !selected)
-    READER_ERROR(range->line, range->column,
-                 "out of memory while inferring matrix slice");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, range->line, range->column,
+                    "out of memory while inferring matrix slice");
   long long index = first;
   for (size_t i = 0; i < count; i++, index += step)
     selected[i] = type_clone(slots->list_types[index]);
@@ -4630,25 +5539,70 @@ static Type *infer_matrix_slice_type(InferCtx *ctx, const Type *matrix,
 
 static Type *infer_matrix_index_result(InferCtx *ctx, Type *matrix,
                                        AST *const *indices, size_t count,
-                                       AST *application) {
+                                       AST *application, bool zero_based) {
   Type *current = type_clone(matrix);
   for (size_t dimension = 0; dimension < count; dimension++) {
-    if (!infer_is_matrix_type(current)) {
+    if (!infer_is_tensor_index_type(current)) {
       if (ctx && !ctx->had_error) {
+        infer_set_diagnostic(ctx, MON_DIAG_MATRIX_INDEX_COUNT_EXCEEDS_RANK,
+                             application->line, application->column);
         ctx->had_error = true;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                 "%s:%d:%d: error: matrix index count exceeds its rank",
-                 ctx->filename, application->line, application->column);
+                 "matrix index count exceeds its rank");
       }
       type_free(current);
       return type_unknown();
+    }
+
+    AST *index_ast = indices[dimension];
+    if (current->kind == TYPE_ARR) {
+      Type *index_type = infer_expr(ctx, index_ast);
+      infer_constrain(ctx, index_type, type_int(), index_ast->line,
+                      index_ast->column);
+      long long source_index = 0;
+      bool constant = index_ast && index_ast->type == AST_NUMBER &&
+                      index_ast->number >= -9223372036854775808.0 &&
+                      index_ast->number < 9223372036854775808.0 &&
+                      (double)(source_index = (long long)index_ast->number) ==
+                          index_ast->number;
+      int64_t extent = current->arr_size;
+      if (extent < 0 && current->arr_max_size >= 0 &&
+          current->arr_min_size == current->arr_max_size)
+        extent = current->arr_max_size;
+      bool invalid_index = !zero_based && source_index == 0;
+      if (extent >= 0) {
+        if (zero_based)
+          invalid_index =
+              invalid_index || source_index >= extent || source_index < -extent;
+        else
+          invalid_index =
+              invalid_index || source_index > extent || source_index < -extent;
+      }
+      if (constant && invalid_index) {
+        if (ctx && !ctx->had_error) {
+          infer_set_diagnostic(ctx, MON_DIAG_MATRIX_INDEX_OUT_OF_BOUNDS,
+                               index_ast->line, index_ast->column);
+          ctx->had_error = true;
+          snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+                   "matrix index %lld is out of bounds (%s; negative indices "
+                   "count from the end)",
+                   source_index,
+                   zero_based ? "indices are zero-based"
+                              : "positive indices are one-based");
+        }
+        type_free(current);
+        return type_unknown();
+      }
+      Type *selected = type_clone(current->arr_element_type);
+      type_free(current);
+      current = selected ? selected : type_unknown();
+      continue;
     }
 
     Type *slots = current->app_arg;
     long long source_index = 0;
     long long index = 0;
     bool constant = false;
-    AST *index_ast = indices[dimension];
     if (index_ast && index_ast->type == AST_NUMBER &&
         index_ast->number >= -9223372036854775808.0 &&
         index_ast->number < 9223372036854775808.0) {
@@ -4658,17 +5612,21 @@ static Type *infer_matrix_index_result(InferCtx *ctx, Type *matrix,
     Type *selected = NULL;
     if (constant) {
       index = source_index < 0 ? (long long)slots->list_count + source_index
-                               : source_index - 1;
-      if (source_index == 0 || index < 0 || index >= slots->list_count ||
-          !slots->list_types || !slots->list_types[index]) {
+                               : source_index - (zero_based ? 0 : 1);
+      if ((!zero_based && source_index == 0) || index < 0 ||
+          index >= slots->list_count || !slots->list_types ||
+          !slots->list_types[index]) {
         if (ctx && !ctx->had_error) {
+          infer_set_diagnostic(ctx, MON_DIAG_MATRIX_INDEX_OUT_OF_BOUNDS,
+                               indices[dimension]->line,
+                               indices[dimension]->column);
           ctx->had_error = true;
           snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                   "%s:%d:%d: error: matrix index %lld is out of bounds "
-                   "(positive indices are one-based; negative indices count "
-                   "from the end)",
-                   ctx->filename, indices[dimension]->line,
-                   indices[dimension]->column, source_index);
+                   "matrix index %lld is out of bounds (%s; negative indices "
+                   "count from the end)",
+                   source_index,
+                   zero_based ? "indices are zero-based"
+                              : "positive indices are one-based");
         }
         type_free(current);
         return type_unknown();
@@ -4691,6 +5649,142 @@ static Type *infer_matrix_index_result(InferCtx *ctx, Type *matrix,
     current = selected;
   }
   return current;
+}
+
+typedef struct {
+  const char *names[64];
+  Type *types[64];
+  size_t count;
+} InferPrimitiveTypeVars;
+
+static Type *infer_primitive_type_expr(InferCtx *ctx, AST *ast,
+                                       InferPrimitiveTypeVars *vars);
+
+static Type *infer_primitive_type_atom(InferCtx *ctx, AST *ast,
+                                       InferPrimitiveTypeVars *vars) {
+  if (!ast)
+    return type_unknown();
+  if (ast->type == AST_LIST)
+    return infer_primitive_type_expr(ctx, ast, vars);
+  if (ast->type != AST_SYMBOL || !ast->symbol)
+    return type_unknown();
+
+  Type *known = type_from_name(ast->symbol);
+  if (known)
+    return known;
+
+  for (size_t i = 0; i < vars->count; i++)
+    if (strcmp(vars->names[i], ast->symbol) == 0)
+      return type_clone(vars->types[i]);
+
+  Type *fresh = infer_fresh(ctx);
+  if (vars->count < sizeof(vars->names) / sizeof(vars->names[0])) {
+    vars->names[vars->count] = ast->symbol;
+    vars->types[vars->count] = type_clone(fresh);
+    vars->count++;
+  }
+  return fresh;
+}
+
+static bool infer_primitive_type_arrow(AST *ast) {
+  return ast && ast->type == AST_SYMBOL && ast->symbol &&
+         (strcmp(ast->symbol, "->") == 0 || strcmp(ast->symbol, "→") == 0);
+}
+
+static Type *infer_primitive_type_sequence(InferCtx *ctx, AST **items,
+                                           size_t start, size_t end,
+                                           InferPrimitiveTypeVars *vars) {
+  if (start >= end)
+    return type_unknown();
+  if (end - start == 1)
+    return infer_primitive_type_atom(ctx, items[start], vars);
+
+  AST *head = items[start];
+  const char *constructor =
+      head && head->type == AST_SYMBOL && head->symbol ? head->symbol : NULL;
+  if (!constructor)
+    return infer_primitive_type_expr(ctx, head, vars);
+
+  if (strcmp(constructor, "List") == 0 && end - start == 2) {
+    Type *element = infer_primitive_type_atom(ctx, items[start + 1], vars);
+    Type *elements[] = {element};
+    return type_list(elements, 1);
+  }
+  if (strcmp(constructor, "Set") == 0 && end - start == 2)
+    return type_set_of(infer_primitive_type_atom(ctx, items[start + 1], vars));
+  if (strcmp(constructor, "Map") == 0 && end - start == 3)
+    return type_map_of(infer_primitive_type_atom(ctx, items[start + 1], vars),
+                       infer_primitive_type_atom(ctx, items[start + 2], vars));
+
+  if (strcmp(constructor, "Σ") == 0 || strcmp(constructor, "Sigma") == 0)
+    return type_app("Sigma", type_unknown());
+
+  Type *argument = infer_primitive_type_atom(ctx, items[start + 1], vars);
+  return type_app(constructor, argument);
+}
+
+static Type *infer_primitive_type_expr(InferCtx *ctx, AST *ast,
+                                       InferPrimitiveTypeVars *vars) {
+  if (!ast)
+    return type_unknown();
+  if (ast->type != AST_LIST)
+    return infer_primitive_type_atom(ctx, ast, vars);
+
+  AST **items = ast->list.items;
+  size_t count = ast->list.count;
+  size_t segment_start = 0;
+  size_t segment_count = 0;
+  Type **segments = calloc(count + 1, sizeof(*segments));
+  if (!segments)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line, ast->column,
+                    "out of memory while inferring primitive signature");
+
+  for (size_t i = 0; i < count; i++) {
+    if (!infer_primitive_type_arrow(items[i]))
+      continue;
+    segments[segment_count++] =
+        infer_primitive_type_sequence(ctx, items, segment_start, i, vars);
+    segment_start = i + 1;
+  }
+  if (segment_count) {
+    segments[segment_count++] =
+        infer_primitive_type_sequence(ctx, items, segment_start, count, vars);
+    Type *result = segments[segment_count - 1];
+    for (size_t i = segment_count - 1; i > 0; i--)
+      result = type_arrow(segments[i - 1], result);
+    free(segments);
+    return result;
+  }
+  free(segments);
+
+  if (count == 0)
+    return type_unknown();
+  return infer_primitive_type_sequence(ctx, items, 0, count, vars);
+}
+
+static void infer_register_primitive_signature(InferCtx *ctx, AST *ast) {
+  AST *name = ast->judgment.expression;
+  AST *claimed_type = ast->judgment.claimed_type;
+  if (!name || name->type != AST_SYMBOL || !name->symbol || !claimed_type)
+    return;
+
+  InferPrimitiveTypeVars vars = {0};
+  Type *signature = infer_primitive_type_expr(ctx, claimed_type, &vars);
+  infer_env_insert(ctx->env, name->symbol,
+                   infer_generalise(ctx, signature, ctx->env));
+}
+
+static bool infer_is_law_type_name(const AST *ast) {
+  if (!ast)
+    return false;
+  if (ast->type == AST_SYMBOL)
+    return ast->symbol != NULL;
+  if (ast->type == AST_LIST)
+    return ast->list.count == 1 && infer_is_law_type_name(ast->list.items[0]);
+  if (ast->type == AST_SET)
+    return ast->set.element_count == 1 &&
+           infer_is_law_type_name(ast->set.elements[0]);
+  return false;
 }
 
 Type *infer_expr(InferCtx *ctx, AST *ast) {
@@ -4753,8 +5847,20 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
   case AST_SYMBOL: {
     TypeScheme *sc = infer_env_lookup(ctx, ast->symbol);
+    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+        (strcmp(ast->symbol, "fuel") == 0 || strcmp(ast->symbol, "env") == 0 ||
+         strcmp(ast->symbol, "expand-level") == 0)) {
+      const char *debug_type =
+          sc && sc->type ? type_to_string(sc->type) : "(none)";
+      fprintf(stderr, "[level-lambda-use] %s at %d:%d => %s\n", ast->symbol,
+              ast->line, ast->column, debug_type);
+    }
+    if (getenv("MONAD_MAT_INFER_DEBUG") &&
+        strcmp(ast->symbol, "swap-rows") == 0)
+      fprintf(stderr, "[matrix-scope] swap-rows symbol scheme=%s\n",
+              sc && sc->type ? type_to_string(sc->type) : "(none)");
     if (strcmp(ast->symbol, "*context*") == 0) {
-      result = type_set();
+      result = type_app("Bindings", type_unknown());
       break;
     }
     const FiniteTypeSetEntry *named_finite =
@@ -4784,6 +5890,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       result = infer_fresh(ctx);
       break;
     }
+    if (!sc && (strcmp(ast->symbol, "true") == 0 ||
+                strcmp(ast->symbol, "false") == 0)) {
+      result = type_bool();
+      break;
+    }
     /* Explicit expression hole — ? becomes a fresh type variable.
      * The solved type will be printed after inference completes.  */
     if (strcmp(ast->symbol, "?") == 0) {
@@ -4796,17 +5907,14 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     }
 
     if (!sc) {
-      /* Unbound variable — allocate a fresh type var but mark the
-       * AST node so that if unification later fails we can emit a
-       * precise "unbound variable" diagnostic instead of a cryptic
-       * unification error.  We store the name in error_msg only if
-       * no prior error has been recorded.                          */
+      /* An unresolved name can flow through dynamic constraints. Preserve it
+       * as context for a later failure; it is not itself a warning because
+       * this inference path may still resolve the fresh type variable. */
       result = infer_fresh(ctx);
       if (!ctx->had_error && ctx->error_msg[0] == '\0') {
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                 "%s:%d:%d: warning: unbound variable '%s' "
-                 "(type inferred from context)",
-                 ctx->filename, ast->line, ast->column, ast->symbol);
+                 "unbound variable '%s' (type inferred from context)",
+                 ast->symbol);
       }
       break;
     }
@@ -4827,11 +5935,12 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
   case AST_TYPE_SET: {
     if (!finite_type_set_register_ast(ast->type_set.name, ast->type_set.members,
                                       ast->type_set.member_count)) {
+      infer_set_diagnostic(ctx, MON_DIAG_FINITE_TYPE_SET_CONFLICT, ast->line,
+                           ast->column);
       ctx->had_error = true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-               "%s:%d:%d: error: finite type set '%s' has invalid or duplicate "
-               "members",
-               ctx->filename, ast->line, ast->column, ast->type_set.name);
+               "finite type set '%s' conflicts with an existing definition",
+               ast->type_set.name);
     }
     result = type_unit();
     break;
@@ -4866,8 +5975,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       size_t count = ast->array.element_count;
       Type **slot_types = count ? malloc(count * sizeof(*slot_types)) : NULL;
       if (count && !slot_types)
-        READER_ERROR(ast->line, ast->column,
-                     "out of memory while inferring matrix literal slots");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line, ast->column,
+                        "out of memory while inferring matrix literal slots");
       for (size_t i = 0; i < count; i++)
         slot_types[i] = infer_matrix_radix_literal_type(ast->array.elements[i]);
       for (size_t i = 0; i < count; i++)
@@ -4898,6 +6007,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     result = ast->array.is_heap
                  ? type_arr_heap(elem_t)
                  : type_arr(elem_t, (int)ast->array.element_count);
+    if (ast->array.is_matrix) {
+      for (Type *axis = result; axis && axis->kind == TYPE_ARR;
+           axis = axis->arr_element_type)
+        axis->arr_is_matrix = true;
+    }
     break;
   }
 
@@ -4908,7 +6022,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     ctx->lambda_argument_hint_count = 0;
     InferEnv *child = infer_env_create_child(ctx->env);
     if (!child)
-      READER_ERROR(1, 1, "out of memory while creating lambda inference scope");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while creating lambda inference scope");
     InferEnv *saved = ctx->env;
     ctx->env = child;
 
@@ -4916,7 +6031,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (!param_types) {
       ctx->env = saved;
       infer_env_free(child);
-      READER_ERROR(1, 1, "out of memory while inferring lambda parameters");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while inferring lambda parameters");
     }
     int ann_from[64];
     Type *ann_to[64];
@@ -4927,7 +6043,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       if (p->is_rest) {
         Type *elem = NULL;
         if (p->type_name) {
-          elem = type_from_name(p->type_name);
+          elem = infer_type_from_annotation(p->type_name);
           if (elem)
             elem = infer_freshen_annotation_vars(ctx, elem, ann_from, ann_to,
                                                  &ann_count);
@@ -4955,7 +6071,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
          * callback's full arrow type.                                */
         if (strncmp(tname, "Pointer :: ", 11) == 0)
           tname += 11;
-        pt = type_from_name(tname);
+        pt = infer_type_from_annotation(tname);
         if (pt)
           pt = infer_freshen_annotation_vars(ctx, pt, ann_from, ann_to,
                                              &ann_count);
@@ -4969,7 +6085,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           pt = infer_fresh(ctx);
         if (pt->kind == TYPE_VAR && (size_t)i < lambda_argument_hint_count &&
             lambda_argument_hints && lambda_argument_hints[i] &&
-            infer_is_matrix_type(lambda_argument_hints[i])) {
+            lambda_argument_hints[i]->kind != TYPE_UNKNOWN) {
           infer_constrain(ctx, pt, lambda_argument_hints[i], ast->line,
                           ast->column);
           pt = type_clone(lambda_argument_hints[i]);
@@ -4983,10 +6099,10 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
          * like "(a)" or "[a]" should get TYPE_COLL — bare names get 'a. */
         if ((size_t)i < lambda_argument_hint_count && lambda_argument_hints &&
             lambda_argument_hints[i] &&
-            infer_is_matrix_type(lambda_argument_hints[i])) {
+            lambda_argument_hints[i]->kind != TYPE_UNKNOWN) {
           pt = type_clone(lambda_argument_hints[i]);
         } else if (p->type_name) {
-          pt = type_from_name(p->type_name);
+          pt = infer_type_from_annotation(p->type_name);
           if (pt) {
             pt = infer_freshen_annotation_vars(ctx, pt, ann_from, ann_to,
                                                &ann_count);
@@ -5000,6 +6116,12 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       }
 
       param_types[i] = pt;
+      if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193) {
+        const char *debug_type = type_to_string(pt);
+        fprintf(stderr, "[level-lambda-param] %s : %s => %s\n", p->name,
+                p->type_name ? p->type_name : "(none)",
+                debug_type ? debug_type : "(null)");
+      }
       infer_env_insert(child, p->name, scheme_mono(pt));
     }
 
@@ -5008,7 +6130,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       Type *bt = infer_expr(ctx, ast->lambda.body_exprs[i]);
       if (i == ast->lambda.body_count - 1) {
         if (ast->lambda.return_type) {
-          Type *ann = type_from_name(ast->lambda.return_type);
+          Type *ann = infer_type_from_annotation(ast->lambda.return_type);
           if (ann) {
             ann = infer_freshen_annotation_vars(ctx, ann, ann_from, ann_to,
                                                 &ann_count);
@@ -5022,14 +6144,18 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         ret_t = bt;
       }
     }
-
     ctx->env = saved;
     infer_env_free(child);
     ctx->lambda_argument_hints = lambda_argument_hints;
     ctx->lambda_argument_hint_count = lambda_argument_hint_count;
 
+    int first_visible_param = ast->lambda.hidden_index_count;
+    if (first_visible_param < 0)
+      first_visible_param = 0;
+    if (first_visible_param > ast->lambda.param_count)
+      first_visible_param = ast->lambda.param_count;
     Type *arrow = ret_t;
-    for (int i = ast->lambda.param_count - 1; i >= 0; i--)
+    for (int i = ast->lambda.param_count - 1; i >= first_visible_param; i--)
       arrow = type_arrow(param_types[i], arrow);
     free(param_types);
 
@@ -5038,10 +6164,18 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
   }
 
   case AST_JUDGMENT: {
+    if (ast->is_primitive) {
+      infer_register_primitive_signature(ctx, ast);
+      result = type_unit();
+      break;
+    }
     char judgment_error[2048] = {0};
     if (!ctx->dctx ||
         !dep_check_surface_judgment(ctx->dctx, ast, judgment_error,
                                     sizeof(judgment_error))) {
+      if (ctx->dctx && ctx->dctx->error_id != MON_DIAG_NONE)
+        infer_set_diagnostic(ctx, ctx->dctx->error_id, ctx->dctx->error_line,
+                             ctx->dctx->error_column);
       ctx->had_error = true;
       snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
                judgment_error[0] ? judgment_error
@@ -5066,15 +6200,187 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     }
 
     AST *head = ast->list.items[0];
+    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG")) {
+      for (size_t i = 0; i < ast->list.count; i++) {
+        AST *item = ast->list.items[i];
+        if (item && item->type == AST_SYMBOL &&
+            strcmp(item->symbol, "fuel") == 0 && item->line == 193) {
+          fprintf(
+              stderr,
+              "[level-direct-list] list=%d:%d count=%zu head-type=%d head=%s\n",
+              ast->line, ast->column, ast->list.count,
+              head ? (int)head->type : -1,
+              head && head->type == AST_SYMBOL ? head->symbol : "(non-symbol)");
+          break;
+        }
+      }
+    }
+
+    if (head->type == AST_SYMBOL &&
+        strcmp(head->symbol, "__binding_set") == 0) {
+      if (ast->list.count % 2 != 1)
+        READER_ERROR_ID(MON_DIAG_INVALID_BINDING_SET_SHAPE, ast->line,
+                        ast->column, "Invalid binding set");
+      int count = (int)((ast->list.count - 1) / 2);
+      FnParam *fields = calloc((size_t)count, sizeof(*fields));
+      if (count && !fields)
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line, ast->column,
+                        "out of memory inferring bindings");
+      for (int i = 0; i < count; i++) {
+        AST *name = ast->list.items[1 + 2 * i];
+        if (!name || name->type != AST_STRING)
+          READER_ERROR_ID(MON_DIAG_BINDING_SET_NAME_NOT_STRING,
+                          name ? name->line : ast->line,
+                          name ? name->column : ast->column,
+                          "Binding name must be a string");
+        for (int j = 0; j < i; j++)
+          if (strcmp(fields[j].name, name->string) == 0)
+            READER_ERROR_ID(
+                MON_DIAG_DUPLICATE_BINDING_SET_NAME, name->line, name->column,
+                "duplicate binder '%s' in binding set", name->string);
+        fields[i].name = name->string;
+        fields[i].type = infer_expr(ctx, ast->list.items[2 + 2 * i]);
+      }
+      result = type_bindings(fields, count);
+      free(fields);
+      break;
+    }
+    if (head->type == AST_SYMBOL &&
+        strcmp(head->symbol, "__binding_get") == 0) {
+      if (ast->list.count != 3 || !ast->list.items[1] || !ast->list.items[2] ||
+          ast->list.items[2]->type != AST_STRING)
+        READER_ERROR_ID(MON_DIAG_INVALID_BINDING_PROJECTION, ast->line,
+                        ast->column, "Invalid binding projection");
+      Type *context = infer_expr(ctx, ast->list.items[1]);
+      Type *field = type_binding_field(subst_apply(ctx->subst, context),
+                                       ast->list.items[2]->string);
+      if (!field)
+        READER_ERROR_ID(MON_DIAG_UNKNOWN_BINDING_CONTEXT_FIELD, ast->line,
+                        ast->column, "Binding context does not declare '%s'",
+                        ast->list.items[2]->string);
+      result = type_clone(field);
+      break;
+    }
+
+    if (head->type == AST_SYMBOL && strcmp(head->symbol, "generate") == 0 &&
+        ast->list.count == 3 && ast->list.items[1] &&
+        ast->list.items[1]->type == AST_ARRAY && ast->list.items[2] &&
+        ast->list.items[2]->type == AST_LAMBDA) {
+      AST *dimensions = ast->list.items[1];
+      AST *callback = ast->list.items[2];
+      if ((size_t)callback->lambda.param_count !=
+          dimensions->array.element_count) {
+        READER_ERROR_ID(MON_DIAG_GENERATE_CALLBACK_ARITY, ast->line,
+                        ast->column,
+                        "generate callback must bind one index per dimension");
+      }
+      for (size_t i = 0; i < dimensions->array.element_count; i++) {
+        Type *dimension_type = infer_expr(ctx, dimensions->array.elements[i]);
+        infer_constrain(ctx, dimension_type, type_int(),
+                        dimensions->array.elements[i]->line,
+                        dimensions->array.elements[i]->column);
+      }
+
+      Type *callback_type = infer_expr(ctx, callback);
+      Type *callback_result = callback_type;
+      for (size_t i = 0; i < dimensions->array.element_count &&
+                         callback_result && callback_result->kind == TYPE_ARROW;
+           i++) {
+        infer_constrain(ctx, callback_result->arrow_param, type_int(),
+                        callback->line, callback->column);
+        callback_result = callback_result->arrow_ret;
+      }
+      if (!callback_result) {
+        type_free(callback_type);
+        result = type_unknown();
+        break;
+      }
+
+      Type *generated = type_clone(subst_apply(ctx->subst, callback_result));
+      for (size_t i = dimensions->array.element_count; i > 0; i--) {
+        Type *axis = type_arr_fat(generated);
+        if (!axis) {
+          type_free(generated);
+          READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line,
+                          ast->column,
+                          "out of memory inferring generated matrix shape");
+        }
+        axis->arr_is_matrix = true;
+        AST *extent = dimensions->array.elements[i - 1];
+        if (extent->type == AST_NUMBER && extent->number >= 0.0 &&
+            extent->number < 9223372036854775808.0 &&
+            (double)(int64_t)extent->number == extent->number)
+          axis->arr_size = (int64_t)extent->number;
+        generated = axis;
+      }
+      result = generated;
+      break;
+    }
+
+    if (head->type == AST_SYMBOL && strcmp(head->symbol, "extent") == 0) {
+      if (ast->list.count != 3 || !ast->list.items[1] || !ast->list.items[2] ||
+          ast->list.items[2]->type != AST_NUMBER ||
+          ast->list.items[2]->number < 0.0 ||
+          ast->list.items[2]->number > (double)INT64_MAX ||
+          (double)(int64_t)ast->list.items[2]->number !=
+              ast->list.items[2]->number) {
+        READER_ERROR_ID(
+            MON_DIAG_INVALID_EXTENT_FORM, ast->line, ast->column,
+            "extent expects an array and a nonnegative constant axis");
+      }
+      Type *array_type = infer_expr(ctx, ast->list.items[1]);
+      Type *axis_type = infer_expr(ctx, ast->list.items[2]);
+      infer_constrain(ctx, axis_type, type_int(), ast->line, ast->column);
+      int64_t dimension = 0;
+      bool is_intrinsic_mat =
+          array_type &&
+          ((array_type->kind == TYPE_APP && array_type->app_constructor &&
+            strcmp(array_type->app_constructor, "Mat") == 0) ||
+           (array_type->kind == TYPE_LAYOUT && array_type->layout_name &&
+            strcmp(array_type->layout_name, "Mat") == 0) ||
+           (array_type->kind == TYPE_FINITE_SET && array_type->finite_name &&
+            strcmp(array_type->finite_name, "Mat") == 0));
+      if (array_type && array_type->kind == TYPE_VAR) {
+        Type *mat_family = type_layout("Mat", NULL, 0, 0, false, 0);
+        if (!infer_unify_one(ctx, array_type, mat_family, ast->line,
+                             ast->column))
+          break;
+        is_intrinsic_mat = true;
+      }
+      Type *axis = subst_apply(ctx->subst, array_type);
+      size_t depth = (size_t)ast->list.items[2]->number;
+      while (axis && axis->kind == TYPE_ARR && axis->arr_is_matrix && depth) {
+        axis = axis->arr_element_type;
+        depth--;
+      }
+      bool runtime_axis =
+          axis && axis->kind == TYPE_ARR && axis->arr_is_matrix && depth == 0;
+      if (!type_array_extent(array_type, (size_t)ast->list.items[2]->number,
+                             &dimension) &&
+          !is_intrinsic_mat && !runtime_axis) {
+        const char *actual =
+            array_type ? type_to_string(array_type) : "unknown";
+        READER_ERROR_ID(MON_DIAG_EXTENT_AXIS_NOT_STATIC, ast->line, ast->column,
+                        "extent axis %zu requires a statically known array "
+                        "dimension, got %s",
+                        (size_t)ast->list.items[2]->number, actual);
+      }
+      result = type_int();
+      break;
+    }
 
     if (head->type == AST_SYMBOL && strcmp(head->symbol, "__judgment") == 0) {
       if ((ast->list.count != 4 && ast->list.count != 5) ||
-          ast->list.items[1]->type != AST_SET ||
+          !ast->list.items[1] || ast->list.items[1]->type != AST_SET ||
+          !ast->list.items[2] ||
+          (ast->list.count == 5 && !ast->list.items[3]) ||
+          !ast->list.items[ast->list.count - 1] ||
           ast->list.items[ast->list.count - 1]->type != AST_SYMBOL) {
+        infer_set_diagnostic(ctx, MON_DIAG_INVALID_EXPLICIT_JUDGMENT_FORM,
+                             ast->line, ast->column);
         ctx->had_error = true;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                 "%s:%d:%d: error: malformed explicit judgment", ctx->filename,
-                 ast->line, ast->column);
+                 "malformed explicit judgment");
         result = type_unknown();
         break;
       }
@@ -5084,11 +6390,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       AST *type_node = ast->list.items[ast->list.count - 1];
       if (!judgment_term_is_closed(left, gamma, NULL, false) ||
           (right && !judgment_term_is_closed(right, gamma, NULL, false))) {
+        infer_set_diagnostic(ctx, MON_DIAG_INCOMPLETE_DEPENDENT_CONTEXT,
+                             ast->line, ast->column);
         ctx->had_error = true;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                 "%s:%d:%d: error: explicit context does not bind every free "
-                 "variable",
-                 ctx->filename, ast->line, ast->column);
+                 "explicit context does not bind every free variable");
         result = type_unknown();
         break;
       }
@@ -5125,10 +6431,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         long long lv, rv;
         if (!judgment_eval_int(left, NULL, &lv) ||
             !judgment_eval_int(right, NULL, &rv) || lv != rv) {
+          infer_set_diagnostic(ctx, MON_DIAG_UNEQUAL_DEPENDENT_JUDGMENT,
+                               ast->line, ast->column);
           ctx->had_error = true;
           snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                   "%s:%d:%d: error: terms are not definitionally equal",
-                   ctx->filename, ast->line, ast->column);
+                   "terms are not definitionally equal");
         }
       }
       result = claimed;
@@ -5142,15 +6449,21 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         (strcmp(head->symbol, "check-laws") == 0 ||
          strcmp(head->symbol, "check-laws-seeded") == 0)) {
       bool seeded = strcmp(head->symbol, "check-laws-seeded") == 0;
-      if (ast->list.count != (seeded ? 5u : 3u) ||
-          ast->list.items[1]->type != AST_SYMBOL ||
-          ast->list.items[2]->type != AST_SYMBOL ||
-          (seeded && (ast->list.items[3]->type != AST_NUMBER ||
-                      ast->list.items[4]->type != AST_NUMBER))) {
-        READER_ERROR(ast->line, ast->column,
-                     "%s expects a class name, a type name%s", head->symbol,
-                     seeded ? ", a positive case count, and a seed" : "");
+      if (ast->list.count != (seeded ? 5u : 3u) || !ast->list.items[1] ||
+          ast->list.items[1]->type != AST_SYMBOL || !ast->list.items[2] ||
+          !infer_is_law_type_name(ast->list.items[2])) {
+        READER_ERROR_ID(MON_DIAG_INVALID_LAW_CHECK_INVOCATION, ast->line,
+                        ast->column, "%s expects a class name, a type name%s",
+                        head->symbol,
+                        seeded ? ", a positive case count, and a seed" : "");
       }
+      if (seeded &&
+          (!ast->list.items[3] || ast->list.items[3]->type != AST_NUMBER ||
+           !ast->list.items[4] || ast->list.items[4]->type != AST_NUMBER))
+        READER_ERROR_ID(MON_DIAG_INVALID_LAW_CHECK_SEEDED_ARGUMENTS, ast->line,
+                        ast->column,
+                        "check-laws-seeded count and seed must be exact Int "
+                        "literals");
       result = type_int();
       break;
     }
@@ -5201,8 +6514,9 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
        * scheme_mono never escapes into the persistent outer env. */
       InferEnv *def_child = infer_env_create_child(ctx->env);
       if (!def_child)
-        READER_ERROR(1, 1,
-                     "out of memory while creating definition inference scope");
+        READER_ERROR_ID(
+            MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+            "out of memory while creating definition inference scope");
       InferEnv *saved_env = ctx->env;
       ctx->env = def_child;
 
@@ -5214,6 +6528,24 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         body_idx--;
 
       Type *val_t = infer_expr(ctx, ast->list.items[body_idx]);
+      if (getenv("MONAD_MAT_INFER_DEBUG") &&
+          (!strcmp(name, "upper") || !strcmp(name, "left") ||
+           !strcmp(name, "corner") || !strcmp(name, "northwest"))) {
+        fprintf(stderr, "[matrix-scope] local %s at %d:%d type=%s value=", name,
+                ast->line, ast->column,
+                val_t ? type_to_string(val_t) : "(null)");
+        ast_print(ast->list.items[body_idx]);
+        fprintf(stderr, "\n");
+      }
+      if (getenv("MONAD_MAT_INFER_DEBUG") && strcmp(name, "exchanged") == 0) {
+        fprintf(stderr,
+                "[matrix-scope] define exchanged at %d:%d value=", ast->line,
+                ast->column);
+        ast_print(ast->list.items[body_idx]);
+        fprintf(stderr, " value-line=%d type=%s\n",
+                ast->list.items[body_idx]->line,
+                val_t ? type_to_string(val_t) : "(null)");
+      }
       infer_constrain(ctx, self_t, val_t, ast->line, ast->column);
 
       /* Solve all pending constraints BEFORE generalising.
@@ -5259,8 +6591,9 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         ast->list.count >= 3) {
       InferEnv *child = infer_env_create_child(ctx->env);
       if (!child)
-        READER_ERROR(
-            1, 1, "out of memory while creating inline lambda inference scope");
+        READER_ERROR_ID(
+            MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+            "out of memory while creating inline lambda inference scope");
       InferEnv *saved = ctx->env;
       ctx->env = child;
 
@@ -5307,9 +6640,10 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
     /* ---- if ------------------------------------------------------ */
     if (head->type == AST_SYMBOL && strcmp(head->symbol, "perform") == 0) {
-      if (ast->list.count != 3 || ast->list.items[1]->type != AST_SYMBOL)
-        READER_ERROR(ast->line, ast->column,
-                     "perform expects an effect name and one payload");
+      if (ast->list.count != 3 || !ast->list.items[1] ||
+          ast->list.items[1]->type != AST_SYMBOL || !ast->list.items[2])
+        READER_ERROR_ID(MON_DIAG_INVALID_PERFORM_FORM, ast->line, ast->column,
+                        "perform expects an effect name and one payload");
       Type *payload = infer_expr(ctx, ast->list.items[2]);
       const QttEffectDeclaration *declaration =
           qtt_effect_declaration_lookup(ast->list.items[1]->symbol);
@@ -5318,9 +6652,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         if (!infer_operation_scheme_instantiate(ctx,
                                                 declaration->operation_scheme,
                                                 &expected, &operation_result))
-          READER_ERROR(ast->line, ast->column,
-                       "effect '%s' has an invalid portable operation scheme",
-                       declaration->name);
+          READER_ERROR_ID(
+              MON_DIAG_INVALID_EFFECT_OPERATION_SIGNATURE, ast->line,
+              ast->column,
+              "effect '%s' has an invalid portable operation scheme",
+              declaration->name);
         infer_constrain(ctx, payload, expected, ast->list.items[2]->line,
                         ast->list.items[2]->column);
         result = operation_result;
@@ -5329,9 +6665,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         Type *expected = type_from_name(declaration->payload_type);
         Type *operation_result = type_from_name(declaration->result_type);
         if (!expected || !operation_result)
-          READER_ERROR(ast->line, ast->column,
-                       "effect '%s' has a non-resolvable operation signature",
-                       declaration->name);
+          READER_ERROR_ID(
+              MON_DIAG_INVALID_EFFECT_OPERATION_SIGNATURE, ast->line,
+              ast->column,
+              "effect '%s' has a non-resolvable operation signature",
+              declaration->name);
         infer_constrain(ctx, payload, expected, ast->list.items[2]->line,
                         ast->list.items[2]->column);
         result = operation_result;
@@ -5344,9 +6682,12 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     }
 
     if (head->type == AST_SYMBOL && strcmp(head->symbol, "handle") == 0) {
-      if (ast->list.count != 4 || ast->list.items[1]->type != AST_SYMBOL)
-        READER_ERROR(ast->line, ast->column,
-                     "handle expects a profile, computation, and clause");
+      if (ast->list.count != 4 || !ast->list.items[1] ||
+          ast->list.items[1]->type != AST_SYMBOL || !ast->list.items[2] ||
+          !ast->list.items[3])
+        READER_ERROR_ID(MON_DIAG_INVALID_EFFECT_HANDLER_FORM, ast->line,
+                        ast->column,
+                        "handle expects a profile, computation, and clause");
       Type *computation = infer_expr(ctx, ast->list.items[2]);
       Type *clause = infer_expr(ctx, ast->list.items[3]);
       Type *clause_payload = computation;
@@ -5359,10 +6700,12 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         if (!infer_operation_scheme_instantiate(
                 ctx, declaration->operation_scheme, &clause_payload,
                 &declared_result))
-          READER_ERROR(ast->line, ast->column,
-                       "handler '%s' refers to an invalid portable operation "
-                       "scheme",
-                       ast->list.items[1]->symbol);
+          READER_ERROR_ID(
+              MON_DIAG_INVALID_EFFECT_OPERATION_SIGNATURE, ast->line,
+              ast->column,
+              "handler '%s' refers to an invalid portable operation "
+              "scheme",
+              ast->list.items[1]->symbol);
         infer_constrain(ctx, computation, declared_result,
                         ast->list.items[2]->line, ast->list.items[2]->column);
         computation = declared_result;
@@ -5371,10 +6714,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         clause_payload = type_from_name(declaration->payload_type);
         Type *declared_result = type_from_name(declaration->result_type);
         if (!clause_payload || !declared_result)
-          READER_ERROR(ast->line, ast->column,
-                       "handler '%s' refers to a non-resolvable operation "
-                       "signature",
-                       ast->list.items[1]->symbol);
+          READER_ERROR_ID(MON_DIAG_INVALID_EFFECT_OPERATION_SIGNATURE,
+                          ast->line, ast->column,
+                          "handler '%s' refers to a non-resolvable operation "
+                          "signature",
+                          ast->list.items[1]->symbol);
         infer_constrain(ctx, computation, declared_result,
                         ast->list.items[2]->line, ast->list.items[2]->column);
         computation = declared_result;
@@ -5403,11 +6747,72 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                           ast->list.items[1]->column);
         size_t then_idx = infix_subtype_cond ? 4 : 2;
         size_t else_idx = infix_subtype_cond ? 5 : 3;
+        const char *narrowed_name = NULL;
+        Type *narrowed_type =
+            infer_narrowing_predicate_type(ast->list.items[1], &narrowed_name);
+        TypeScheme *original_scheme =
+            narrowed_name ? infer_env_lookup(ctx, narrowed_name) : NULL;
+        Type *original_type =
+            original_scheme && original_scheme->quantified_count == 0
+                ? subst_apply(ctx->subst, original_scheme->type)
+                : NULL;
+        bool can_narrow = narrowed_type && original_type &&
+                          (original_type->kind == TYPE_UNION ||
+                           original_type->kind == TYPE_OPTIONAL ||
+                           original_type->kind == TYPE_ANY) &&
+                          type_is_subtype(narrowed_type, original_type);
+        bool narrow_true_branch = can_narrow && narrowed_type->kind != TYPE_NIL;
+        InferEnv *saved_env = ctx->env;
+        InferEnv *narrowed_env = NULL;
+        TypeScheme *narrowed_scheme = NULL;
+        if (narrow_true_branch) {
+          narrowed_env = infer_env_create_child(saved_env);
+          if (narrowed_env) {
+            narrowed_scheme = scheme_mono(type_clone(narrowed_type));
+            if (narrowed_scheme) {
+              infer_env_insert(narrowed_env, narrowed_name, narrowed_scheme);
+              ctx->env = narrowed_env;
+            } else {
+              infer_env_free(narrowed_env);
+              narrowed_env = NULL;
+            }
+          }
+        }
         Type *then_t = ast->list.count > then_idx
                            ? infer_expr(ctx, ast->list.items[then_idx])
                            : infer_fresh(ctx);
+        ctx->env = saved_env;
+        if (narrowed_env) {
+          infer_env_free(narrowed_env);
+          scheme_free(narrowed_scheme);
+        }
         if (ast->list.count > else_idx) {
+          Type *else_narrowed_type =
+              can_narrow
+                  ? infer_narrowing_false_type(original_type, narrowed_type)
+                  : NULL;
+          InferEnv *else_env = NULL;
+          TypeScheme *else_scheme = NULL;
+          if (else_narrowed_type) {
+            else_env = infer_env_create_child(saved_env);
+            if (else_env) {
+              else_scheme = scheme_mono(type_clone(else_narrowed_type));
+              if (else_scheme) {
+                infer_env_insert(else_env, narrowed_name, else_scheme);
+                ctx->env = else_env;
+              } else {
+                infer_env_free(else_env);
+                else_env = NULL;
+              }
+            }
+          }
           Type *else_t = infer_expr(ctx, ast->list.items[else_idx]);
+          ctx->env = saved_env;
+          if (else_env) {
+            infer_env_free(else_env);
+            scheme_free(else_scheme);
+          }
+          type_free(else_narrowed_type);
 
           /* An unannotated Scheme value may legitimately flow
            * through only one branch of an if (for example False
@@ -5430,10 +6835,16 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
             then_t = type_optional(then_t);
           }
 
-          if (!dynamic_branch)
-            infer_constrain(ctx, then_t, else_t, ast->list.items[3]->line,
-                            ast->list.items[3]->column);
-          result = dynamic_branch ? type_unknown() : then_t;
+          if (dynamic_branch) {
+            result = type_unknown();
+          } else if (type_is_subtype(then_t, else_t)) {
+            result = else_t;
+          } else if (type_is_subtype(else_t, then_t)) {
+            result = then_t;
+          } else {
+            Type *branches[] = {then_t, else_t};
+            result = type_union(branches, 2);
+          }
         } else {
           result = then_t;
         }
@@ -5731,11 +7142,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (head->type == AST_SYMBOL) {
       TypeScheme *sc = infer_env_lookup(ctx, head->symbol);
       if (sc) {
-        // Walk arrow chain to find if last param is List type
-        Type *t = subst_apply(ctx->subst, sc->type);
-        // Instantiate fresh
-        if (sc->quantified_count > 0)
-          t = infer_instantiate(ctx, sc);
+        /* Instantiate quantified schemes before applying this inference
+         * context's substitution.  A stored scheme's type variables belong
+         * to its defining context and may not be valid indices here. */
+        Type *t = infer_type_scheme_in_context(ctx, sc);
+        /* Walk arrow chain to find if last param is List type. */
         // Count arrow params
         int arrow_count = 0;
         Type *walk = t;
@@ -5791,6 +7202,24 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     /* ---- explicit internal indexing ------------------------------ */
     /* Wisp lowers pair[0] to (__index pair 0). Treat this as a
      * primitive HM operation, not as an ordinary function call. */
+    if (head->type == AST_SYMBOL && strcmp(head->symbol, "__index") == 0 &&
+        ast->list.count > 3) {
+      Type *base_type =
+          subst_apply(ctx->subst, infer_expr(ctx, ast->list.items[1]));
+      if (infer_is_tensor_index_type(base_type)) {
+        size_t index_count = ast->list.count - 2;
+        for (size_t i = 0; i < index_count; i++) {
+          AST *index = ast->list.items[i + 2];
+          Type *index_type = infer_expr(ctx, index);
+          infer_constrain(ctx, index_type, type_int(), index->line,
+                          index->column);
+        }
+        result = infer_matrix_index_result(ctx, base_type, ast->list.items + 2,
+                                           index_count, ast, true);
+        break;
+      }
+    }
+
     if (head->type == AST_SYMBOL && strcmp(head->symbol, "__index") == 0 &&
         ast->list.count == 3) {
       Type *base_t =
@@ -5850,13 +7279,17 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       } else if (head->type == AST_SYMBOL) {
         TypeScheme *matrix_scheme = infer_env_lookup(ctx, head->symbol);
         if (matrix_scheme) {
-          Type *candidate = subst_apply(ctx->subst, matrix_scheme->type);
-          if (infer_is_matrix_type(candidate))
+          Type *candidate = infer_type_scheme_in_context(ctx, matrix_scheme);
+          if (infer_is_tensor_index_type(candidate))
             matrix_type = type_clone(candidate);
         }
+      } else {
+        Type *candidate = subst_apply(ctx->subst, infer_expr(ctx, head));
+        if (infer_is_tensor_index_type(candidate))
+          matrix_type = type_clone(candidate);
       }
 
-      if (infer_is_matrix_type(matrix_type)) {
+      if (infer_is_tensor_index_type(matrix_type)) {
         size_t index_count = ast->list.count - 1;
         Type *current = matrix_type;
         for (size_t i = 0; i < index_count; i++) {
@@ -5864,11 +7297,22 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           Type *next = NULL;
           if (index && index->type == AST_RANGE) {
             next = infer_matrix_slice_type(ctx, current, index);
+          } else if (infer_is_intrinsic_mat_type(current)) {
+            Type *index_type = infer_expr(ctx, index);
+            infer_constrain(ctx, index_type, type_int(), index->line,
+                            index->column);
+            next =
+                i + 1 < index_count
+                    ? type_clone(current)
+                    : (current->element_type ? type_clone(current->element_type)
+                                             : infer_fresh(ctx));
           } else {
             Type *index_type = infer_expr(ctx, index);
             infer_constrain(ctx, index_type, type_int(), index->line,
                             index->column);
-            next = infer_matrix_index_result(ctx, current, &index, 1, ast);
+            next = infer_matrix_index_result(
+                ctx, current, &index, 1, ast,
+                infer_ast_was_postfix_index(ast, head));
           }
           type_free(current);
           current = next ? next : type_unknown();
@@ -5900,7 +7344,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (ast->list.count == 2 && head->type == AST_SYMBOL) {
       TypeScheme *head_sc = infer_env_lookup(ctx, head->symbol);
       if (head_sc) {
-        Type *head_t = subst_apply(ctx->subst, head_sc->type);
+        Type *head_t = infer_type_scheme_in_context(ctx, head_sc);
         bool syntax_index = infer_ast_was_postfix_index(ast, head);
         bool typed_index = false;
 
@@ -5983,7 +7427,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
       if (head_sc &&
           infer_ast_numeric_index(ast->list.items[1], &index_value)) {
-        Type *head_t = subst_apply(ctx->subst, head_sc->type);
+        Type *head_t = infer_type_scheme_in_context(ctx, head_sc);
 
         if (head_t && head_t->kind == TYPE_LIST && head_t->list_count == 1 &&
             head_t->list_types && head_t->list_types[0]) {
@@ -6018,8 +7462,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
      * typing, analogous to the existing Set/Map callable protocol. */
     if (head->type == AST_SYMBOL && ast->list.count == 3) {
       TypeScheme *relation_sc = infer_env_lookup(ctx, head->symbol);
-      Type *relation_t =
-          relation_sc ? subst_apply(ctx->subst, relation_sc->type) : NULL;
+      Type *relation_t = infer_type_scheme_in_context(ctx, relation_sc);
       if (relation_t && relation_t->kind == TYPE_APP &&
           relation_t->app_constructor &&
           strcmp(relation_t->app_constructor, "Relation") == 0) {
@@ -6057,13 +7500,13 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           head->inferred_type = fn_t;
           has_quantitative_head = true;
         } else {
+          infer_set_diagnostic(ctx, MON_DIAG_QUANTITATIVE_SCHEME_ARITY_MISMATCH,
+                               head->line, head->column);
           ctx->had_error = true;
           snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                   "%s:%d:%d: quantitative type scheme for '%s' "
-                   "has %zu grades but its type has a different "
-                   "arrow arity",
-                   ctx->filename, head->line, head->column, head->symbol,
-                   scheme_grade_count(head_sc));
+                   "quantitative type scheme for '%s' has %zu grades but its "
+                   "type has a different arrow arity",
+                   head->symbol, scheme_grade_count(head_sc));
         }
       }
     }
@@ -6071,7 +7514,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       /* A dependent pre-pass may conservatively annotate an unresolved
        * call head as `Coll :: f`.  For ordinary named calls HM already
        * has the authoritative local scheme (including recursive
-       * definitions), so instantiate that scheme directly instead of
+       * definition directly instead of
        * round-tripping through the contaminated AST symbol. */
       TypeScheme *head_sc = infer_env_lookup(ctx, head->symbol);
       if (head_sc)
@@ -6106,32 +7549,33 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       if (!lambda_argument_types || !lambda_hints) {
         free(lambda_argument_types);
         free(lambda_hints);
-        READER_ERROR(ast->line, ast->column,
-                     "out of memory specializing matrix lambda arguments");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line, ast->column,
+                        "out of memory inferring lambda application arguments");
       }
       size_t specialized_count =
           argument_count < hint_count ? argument_count : hint_count;
-      bool has_matrix_hint = false;
+      bool has_argument_hint = false;
       for (size_t i = 0; i < specialized_count; i++) {
         AST *argument = ast->list.items[i + 1];
-        Type *argument_type = NULL;
-        if (argument->type == AST_ARRAY) {
-          argument_type = infer_expr(ctx, argument);
-        } else if (argument->type == AST_SYMBOL) {
-          TypeScheme *argument_scheme = infer_env_lookup(ctx, argument->symbol);
-          Type *candidate = argument_scheme
-                                ? subst_apply(ctx->subst, argument_scheme->type)
-                                : NULL;
-          if (infer_is_matrix_type(candidate))
-            argument_type = type_clone(candidate);
-        }
-        if (infer_is_matrix_type(argument_type)) {
-          lambda_argument_types[i] = argument_type;
-          lambda_hints[i] = argument_type;
-          has_matrix_hint = true;
-        }
+        Type *argument_type = infer_expr(ctx, argument);
+        lambda_argument_types[i] = argument_type;
+        lambda_hints[i] = argument_type;
+        if (i == 0 && !infer_wrap_optional_match(
+                          head, subst_apply(ctx->subst, argument_type)))
+          READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line,
+                          ast->column,
+                          "out of memory lowering optional match branch");
+        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && ast->line == 1817)
+          fprintf(stderr,
+                  "[matrix-scope] lambda application argument %zu type=%s "
+                  "kind=%d\n",
+                  i, argument_type ? type_to_string(argument_type) : "(null)",
+                  argument_type ? (int)argument_type->kind : -1);
+        if (argument_type && argument_type->kind != TYPE_UNKNOWN &&
+            argument_type->kind != TYPE_VAR)
+          has_argument_hint = true;
       }
-      if (has_matrix_hint) {
+      if (has_argument_hint) {
         Type **saved_hints = ctx->lambda_argument_hints;
         size_t saved_hint_count = ctx->lambda_argument_hint_count;
         ctx->lambda_argument_hints = lambda_hints;
@@ -6139,12 +7583,30 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         fn_t = infer_normalize_annotation_type(infer_expr(ctx, head));
         ctx->lambda_argument_hints = saved_hints;
         ctx->lambda_argument_hint_count = saved_hint_count;
+        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && ast->line == 1817)
+          fprintf(stderr, "[matrix-scope] hinted lambda type=%s\n",
+                  fn_t ? type_to_string(fn_t) : "(null)");
       }
       free(lambda_hints);
     }
     if (!fn_t)
       fn_t = infer_normalize_annotation_type(infer_expr(ctx, head));
-    Type *ret_t = infer_fresh(ctx);
+    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+        head->type == AST_SYMBOL && strcmp(head->symbol, "expand-level") == 0) {
+      fprintf(stderr, "[level-direct-callee] %s\n",
+              fn_t ? type_to_string(fn_t) : "(null)");
+    }
+    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+        strstr(head->symbol, "swap-rows") != NULL) {
+      fprintf(stderr,
+              "[matrix-scope] infer swap call %s at %d:%d args=%zu fn=%s "
+              "head-type=%s\n",
+              head->symbol, ast->line, ast->column, ast->list.count - 1,
+              fn_t ? type_to_string(fn_t) : "(null)",
+              head->inferred_type ? type_to_string(head->inferred_type)
+                                  : "(null)");
+    }
+    Type *ret_t = NULL;
 
     /* Compile-time refinement check for literal arguments.
      * Walk the parameter type annotations of the called function
@@ -6152,9 +7614,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (head->type == AST_SYMBOL) {
       TypeScheme *head_sc = infer_env_lookup(ctx, head->symbol);
       if (head_sc) {
-        Type *ft = subst_apply(ctx->subst, head_sc->type);
-        if (head_sc->quantified_count > 0)
-          ft = infer_instantiate(ctx, head_sc);
+        Type *ft = infer_type_scheme_in_context(ctx, head_sc);
         /* Walk arrow chain and check each arg */
         for (int i = 1;
              i < (int)ast->list.count && ft && ft->kind == TYPE_ARROW; i++) {
@@ -6171,11 +7631,15 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
                * emitting a compile-time error.               */
               /* For now: emit a warning — full static eval
                * requires interpreter. Mark as needing check. */
-              fprintf(stderr,
-                      "%s:%d:%d: note: argument %d to '%s' "
-                      "must satisfy %s (checked at runtime)\n",
-                      ctx->filename, arg->line, arg->column, i, head->symbol,
-                      tname);
+              char message[768];
+              snprintf(message, sizeof(message),
+                       "argument %d to '%s' must satisfy %s "
+                       "(checked at runtime)",
+                       i, head->symbol, tname);
+              (void)mon_diag_emit(
+                  stderr, ctx->dctx ? &ctx->dctx->diagnostic_policy : NULL,
+                  MON_DIAG_RUNTIME_REFINEMENT_CHECK, ctx->filename,
+                  (uint32_t)arg->line, (uint32_t)arg->column, 0, 0, message);
             }
           }
           ft = ft->arrow_ret;
@@ -6186,17 +7650,152 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     bool nullary_call = ast->list.count == 1 && fn_t &&
                         fn_t->kind == TYPE_ARROW && fn_t->arrow_is_nullary;
     if (nullary_call)
-      ret_t = fn_t->arrow_ret;
+      ret_t = type_clone(fn_t->arrow_ret);
     if (!nullary_call) {
+      Type *known_result = fn_t;
+      bool result_is_known = known_result != NULL;
+      for (size_t i = 1; i < ast->list.count; i++) {
+        if (!known_result || known_result->kind != TYPE_ARROW ||
+            known_result->arrow_is_nullary) {
+          result_is_known = false;
+          break;
+        }
+        known_result = known_result->arrow_ret;
+      }
+      if (result_is_known && known_result)
+        ret_t = type_clone(known_result);
+      if (!ret_t)
+        ret_t = infer_fresh(ctx);
+      if (getenv("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+          strcmp(head->symbol, "split-last") == 0)
+        fprintf(stderr, "[matrix-scope] split-last call at %d:%d fn=%s\n",
+                ast->line, ast->column, fn_t ? type_to_string(fn_t) : "(null)");
+
+      Type *foldable_type = dispatch_argument_type;
+      if (!foldable_type && head->type == AST_SYMBOL &&
+          (strcmp(head->symbol, "sumWith") == 0 ||
+           strcmp(head->symbol, "productWith") == 0) &&
+          ast->list.count == 4)
+        foldable_type = infer_expr(ctx, ast->list.items[3]);
+      foldable_type = subst_apply(ctx->subst, foldable_type);
+      Type *mat_element = infer_intrinsic_mat_element_type(foldable_type);
+      if (mat_element)
+        mat_element = subst_apply(ctx->subst, mat_element);
+      bool mat_reduction_identity =
+          mat_element && head->type == AST_SYMBOL && ast->list.count == 4 &&
+          ((strcmp(head->symbol, "sumWith") == 0 &&
+            ast->list.items[1]->type == AST_NUMBER &&
+            ast->list.items[1]->number == 0.0) ||
+           (strcmp(head->symbol, "productWith") == 0 &&
+            ast->list.items[1]->type == AST_NUMBER &&
+            ast->list.items[1]->number == 1.0));
       Type *expected = ret_t;
       for (int i = (int)ast->list.count - 1; i >= 1; i--) {
-        Type *arg_t =
-            dispatch_argument_index >= 0 && i == dispatch_argument_index + 1
-                ? dispatch_argument_type
-                : infer_normalize_annotation_type(
-                      lambda_argument_types && lambda_argument_types[i - 1]
-                          ? lambda_argument_types[i - 1]
-                          : infer_expr(ctx, ast->list.items[i]));
+        Type *arg_t = NULL;
+        Type *expected_argument = NULL;
+        Type *argument_cursor = fn_t;
+        for (int prior = 1; prior < i && argument_cursor &&
+                            argument_cursor->kind == TYPE_ARROW &&
+                            !argument_cursor->arrow_is_nullary;
+             prior++)
+          argument_cursor = argument_cursor->arrow_ret;
+        if (argument_cursor && argument_cursor->kind == TYPE_ARROW &&
+            !argument_cursor->arrow_is_nullary)
+          expected_argument = argument_cursor->arrow_param;
+        if (mat_reduction_identity && i == 1) {
+          AST *identity = ast->list.items[i];
+          if (identity->inferred_type && identity->inferred_type != mat_element)
+            type_free(identity->inferred_type);
+          identity->inferred_type = type_clone(mat_element);
+          arg_t = type_clone(mat_element);
+        } else {
+          if (dispatch_argument_index >= 0 &&
+              i == dispatch_argument_index + 1) {
+            arg_t = dispatch_argument_type;
+          } else if (lambda_argument_types && lambda_argument_types[i - 1]) {
+            arg_t =
+                infer_normalize_annotation_type(lambda_argument_types[i - 1]);
+          } else {
+            AST *argument = ast->list.items[i];
+            Type *argument_type = NULL;
+            if (infer_is_nat_type(expected_argument) &&
+                infer_nat_literal_value(argument, NULL)) {
+              if (argument->inferred_type)
+                type_free(argument->inferred_type);
+              argument->inferred_type = type_clone(expected_argument);
+              argument_type = type_clone(expected_argument);
+            }
+            if (argument->type == AST_LAMBDA && fn_t &&
+                dispatch_argument_index < 0) {
+              Type *expected_lambda = expected_argument;
+              if (getenv("MONAD_MAT_LAMBDA_DEBUG") &&
+                  head->type == AST_SYMBOL &&
+                  strcmp(head->symbol, "sum-fin") == 0)
+                fprintf(stderr,
+                        "[matrix-scope] sum-fin callback arg=%d fn=%s "
+                        "expected=%s dispatch=%d\n",
+                        i, fn_t ? type_to_string(fn_t) : "(null)",
+                        expected_lambda ? type_to_string(expected_lambda)
+                                        : "(null)",
+                        dispatch_argument_index);
+              if (expected_lambda && expected_lambda->kind == TYPE_ARROW) {
+                size_t hint_count = (size_t)argument->lambda.param_count;
+                Type **lambda_hints =
+                    calloc(hint_count ? hint_count : 1, sizeof(Type *));
+                if (!lambda_hints)
+                  READER_ERROR_ID(
+                      MON_DIAG_FRONTEND_OUT_OF_MEMORY, argument->line,
+                      argument->column,
+                      "out of memory inferring callback parameter types");
+                Type *expected_cursor = expected_lambda;
+                for (size_t hint = 0; hint < hint_count && expected_cursor &&
+                                      expected_cursor->kind == TYPE_ARROW;
+                     hint++) {
+                  lambda_hints[hint] = expected_cursor->arrow_param;
+                  expected_cursor = expected_cursor->arrow_ret;
+                }
+                Type **saved_hints = ctx->lambda_argument_hints;
+                size_t saved_hint_count = ctx->lambda_argument_hint_count;
+                ctx->lambda_argument_hints = lambda_hints;
+                ctx->lambda_argument_hint_count = hint_count;
+                argument_type = infer_expr(ctx, argument);
+                ctx->lambda_argument_hints = saved_hints;
+                ctx->lambda_argument_hint_count = saved_hint_count;
+                free(lambda_hints);
+                if (getenv("MONAD_MAT_LAMBDA_DEBUG") &&
+                    head->type == AST_SYMBOL &&
+                    strcmp(head->symbol, "sum-fin") == 0)
+                  fprintf(stderr, "[matrix-scope] sum-fin callback type=%s\n",
+                          argument_type ? type_to_string(argument_type)
+                                        : "(null)");
+              }
+            }
+            if (!argument_type)
+              argument_type = infer_expr(ctx, argument);
+            arg_t = infer_normalize_annotation_type(argument_type);
+          }
+        }
+        if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+            head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "expand-level") == 0) {
+          fprintf(stderr, "[level-direct-arg] %d %s\n", i,
+                  arg_t ? type_to_string(arg_t) : "(null)");
+        }
+        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "split-last") == 0)
+          fprintf(stderr, "[matrix-scope] split-last arg %d expr=%s type=%s\n",
+                  i,
+                  ast->list.items[i]->type == AST_SYMBOL
+                      ? ast->list.items[i]->symbol
+                      : "(non-symbol)",
+                  arg_t ? type_to_string(arg_t) : "(null)");
+        if (getenv("MONAD_MAT_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "Mat.entry") == 0 && ast->line == 1817) {
+          fprintf(stderr, "[matrix-scope] Mat.entry arg %d type=%s\n", i,
+                  arg_t ? type_to_string(arg_t) : "(null)");
+          ast_print(ast);
+          fprintf(stderr, "\n");
+        }
         expected = type_arrow(arg_t, expected);
       }
       infer_constrain(ctx, fn_t, expected, ast->line, ast->column);
@@ -6213,25 +7812,63 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
         if (!infer_quantitative_take_domain(&quantitative_head, &domain_type,
                                             &domain_grade) ||
             !domain_type || !domain_grade) {
+          infer_set_diagnostic(ctx,
+                               MON_DIAG_INTERNAL_QTT_APPLICATION_ALIGNMENT_LOST,
+                               ast->line, ast->column);
           ctx->had_error = true;
           snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                   "%s:%d:%d: quantitative application evidence "
-                   "lost arrow-domain alignment",
-                   ctx->filename, ast->line, ast->column);
+                   "quantitative application evidence lost arrow-domain "
+                   "alignment");
           break;
         }
       }
       if (!infer_retain_quantitative_application(ctx, ast, &quantitative_head,
                                                  applied)) {
+        infer_set_diagnostic(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, ast->line,
+                             ast->column);
         ctx->had_error = true;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                 "%s:%d:%d: out of memory retaining quantitative "
-                 "application evidence",
-                 ctx->filename, ast->line, ast->column);
+                 "out of memory retaining quantitative application evidence");
       }
       infer_quantitative_type_free(&quantitative_head);
     }
+    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+        strcmp(head->symbol, ".") == 0 && ast->list.count == 3) {
+      fprintf(stderr,
+              "[matrix-scope] dot application fn=%s result=%s hint=%s "
+              "hint-kind=%d\n",
+              fn_t ? type_to_string(fn_t) : "(null)",
+              ret_t ? type_to_string(ret_t) : "(null)",
+              ast->inferred_type ? type_to_string(ast->inferred_type)
+                                 : "(null)",
+              ast->inferred_type ? (int)ast->inferred_type->kind : -1);
+      for (size_t i = 1; i < ast->list.count; i++) {
+        AST *arg = ast->list.items[i];
+        fprintf(stderr, "[matrix-scope] dot arg%zu type=%s\n", i,
+                arg->inferred_type ? type_to_string(arg->inferred_type)
+                                   : "(null)");
+      }
+    }
     result = ret_t;
+    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+        (strcmp(head->symbol, "nat-add") == 0 ||
+         strcmp(head->symbol, "Mat.leading-rank") == 0) &&
+        ast->line >= 2350 && ast->line <= 2354) {
+      fprintf(stderr, "[matrix-scope] call %s at %d:%d fn=%s ret=%s args=",
+              head->symbol, ast->line, ast->column,
+              fn_t ? type_to_string(fn_t) : "(null)",
+              ret_t ? type_to_string(ret_t) : "(null)");
+      for (size_t i = 1; i < ast->list.count; i++)
+        fprintf(stderr, "%s%s", i > 1 ? ", " : "",
+                ast->list.items[i]->inferred_type
+                    ? type_to_string(ast->list.items[i]->inferred_type)
+                    : "(null)");
+      fprintf(stderr, "\n");
+    }
+    if (getenv("MONAD_MAT_INFER_DEBUG") && head->type == AST_SYMBOL &&
+        strstr(head->symbol, "swap-rows") != NULL)
+      fprintf(stderr, "[matrix-scope] infer swap result=%s\n",
+              ret_t ? type_to_string(ret_t) : "(null)");
     break;
   }
 
@@ -6270,6 +7907,19 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     /* Extra safety: reject universe-level leakage and symbol-scope mismatches.
      */
     bool dep_hint_trustworthy = is_ground;
+    /* Outside a matrix literal, radix syntax has always denoted an Int.
+     * The dependent pass's Hex/Bin/Oct hint is retained only by the matrix
+     * slot-type path above; bridging it here breaks ordinary Int contexts. */
+    if (dep_hint_trustworthy && infer_is_radix_literal(ast))
+      dep_hint_trustworthy = false;
+    if (dep_hint_trustworthy && ast->type == AST_LIST && ast->list.count >= 2 &&
+        ast->list.items[0] && ast->list.items[0]->type == AST_SYMBOL &&
+        result && result->kind == TYPE_VAR) {
+      const char *op = ast->list.items[0]->symbol;
+      if (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+          strcmp(op, "*") == 0 || strcmp(op, "/") == 0)
+        dep_hint_trustworthy = false;
+    }
     /* The runtime/unit spelling `()` is an empty list AST.  The
      * dependent fallback historically classified that shape as an
      * unconstrained collection; HM has the authoritative Unit result. */
@@ -6306,7 +7956,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
       if (!head_sc) {
         dep_hint_trustworthy = false;
       } else {
-        Type *head_t = subst_apply(ctx->subst, head_sc->type);
+        Type *head_t = infer_type_scheme_in_context(ctx, head_sc);
         /* A dependent application whose callee is still being
          * inferred can be conservatively represented as `Coll :: f`.
          * Once HM has a local callable binding (notably a recursive
@@ -6354,7 +8004,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     }
 
     if (dep_hint_trustworthy) {
-      if (g_infer_trace_enabled)
+      if (g_infer_trace_enabled &&
+          ctx->diagnostic_format != MON_DIAGNOSTIC_FORMAT_JSON)
         fprintf(stderr,
                 "├─ \033[34mInterop\033[0m HM unifies with prior Dependent "
                 "Type check: %s\n",
@@ -6651,12 +8302,67 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
          * callable. Applying a local substitution directly to the
          * shared principal scheme aliases canonical quantifier IDs
          * with unrelated local variables. */
-        Type *ft = head->inferred_type
+        bool numeric_operator =
+            strcmp(head->symbol, "+") == 0 || strcmp(head->symbol, "-") == 0 ||
+            strcmp(head->symbol, "*") == 0 || strcmp(head->symbol, "/") == 0;
+        Type *numeric_operand_type =
+            numeric_operator && ast->list.count > 1 &&
+                    ast->list.items[1]->inferred_type
+                ? subst_apply(ctx->subst, ast->list.items[1]->inferred_type)
+                : NULL;
+        Type *ft = numeric_operator ? NULL
+                   : head->inferred_type
                        ? subst_apply(ctx->subst, head->inferred_type)
                        : infer_instantiate(ctx, sc);
-        for (int i = 1;
-             i < (int)ast->list.count && ft && ft->kind == TYPE_ARROW; i++) {
-          Type *param_t = subst_apply(ctx->subst, ft->arrow_param);
+        if (getenv("MONAD_MAT_INFER_DEBUG") &&
+            strcmp(head->symbol, "Mat.zip-entries") == 0)
+          fprintf(stderr, "[matrix-scope] zip-entries type=%s\n",
+                  ft ? type_to_string(ft) : "(null)");
+        if (getenv("MONAD_MAT_INFER_DEBUG") &&
+            strcmp(head->symbol, "pivot-order?") == 0) {
+          fprintf(stderr, "[matrix-scope] pivot-order call type=%s\n",
+                  ft ? type_to_string(ft) : "(null)");
+          for (size_t j = 1; j < ast->list.count; j++) {
+            AST *call_arg = ast->list.items[j];
+            fprintf(stderr, "[matrix-scope] pivot-order arg%zu=", j);
+            ast_print(call_arg);
+            fprintf(stderr, " type=%s kind=%d\n",
+                    call_arg->inferred_type
+                        ? type_to_string(call_arg->inferred_type)
+                        : "(null)",
+                    call_arg->inferred_type ? (int)call_arg->inferred_type->kind
+                                            : -1);
+          }
+        }
+        if (getenv("MONAD_MAT_INFER_DEBUG") &&
+            strstr(head->symbol, "swap-rows") != NULL) {
+          fprintf(stderr,
+                  "[matrix-scope] swap-rows call name=%s type=%s args=%zu "
+                  "result=%s\n",
+                  head->symbol, ft ? type_to_string(ft) : "(null)",
+                  ast->list.count - 1,
+                  ast->inferred_type ? type_to_string(ast->inferred_type)
+                                     : "(null)");
+          for (size_t j = 1; j < ast->list.count; j++) {
+            AST *call_arg = ast->list.items[j];
+            fprintf(stderr,
+                    "[matrix-scope] swap-rows arg%zu kind=%d symbol=%s "
+                    "type=%s\n",
+                    j, (int)call_arg->type,
+                    call_arg->type == AST_SYMBOL && call_arg->symbol
+                        ? call_arg->symbol
+                        : "(none)",
+                    call_arg->inferred_type
+                        ? type_to_string(call_arg->inferred_type)
+                        : "(null)");
+          }
+        }
+        for (int i = 1; i < (int)ast->list.count &&
+                        (numeric_operator || (ft && ft->kind == TYPE_ARROW));
+             i++) {
+          Type *param_t = numeric_operator
+                              ? numeric_operand_type
+                              : subst_apply(ctx->subst, ft->arrow_param);
           AST *arg = ast->list.items[i];
           Type *arg_t = arg->inferred_type
                             ? subst_apply(ctx->subst, arg->inferred_type)
@@ -6668,10 +8374,50 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
             if (asc)
               arg_t = infer_instantiate(ctx, asc);
           }
+          if (getenv("MONAD_MAT_INFER_DEBUG") &&
+              strstr(head->symbol, "pivot-correction") != NULL) {
+            TypeScheme *qualified_swap = infer_env_lookup(ctx, "Mat.swap-rows");
+            fprintf(stderr, "[matrix-scope] Mat.swap-rows scheme=%s\n",
+                    qualified_swap && qualified_swap->type
+                        ? type_to_string(qualified_swap->type)
+                        : "(none)");
+            fprintf(stderr, "[matrix-scope] pivot-correction arg%d=", i);
+            ast_print(arg);
+            fprintf(stderr, " type=%s\n",
+                    arg_t ? type_to_string(arg_t) : "(null)");
+            fprintf(stderr,
+                    "[matrix-scope] arg%d kind=%d symbol=%s inferred-kind=%d "
+                    "inferred=%s line=%d column=%d\n",
+                    i, (int)arg->type,
+                    arg->type == AST_SYMBOL && arg->symbol ? arg->symbol
+                                                           : "(none)",
+                    arg->inferred_type ? (int)arg->inferred_type->kind : -1,
+                    arg->inferred_type ? type_to_string(arg->inferred_type)
+                                       : "(null)",
+                    arg->line, arg->column);
+          }
+          if (getenv("MONAD_INFER_DEBUG") && head->type == AST_SYMBOL &&
+              strcmp(head->symbol, "vector-entry") == 0 && i == 2 && arg_t &&
+              (arg_t->kind == TYPE_ARROW || arg_t->kind == TYPE_FN)) {
+            const char *actual = arg_t ? type_to_string(arg_t) : NULL;
+            fprintf(stderr, "[infer-vector-entry-debug] argument=%s type=%s\n",
+                    arg->type == AST_LIST && arg->list.count > 0 &&
+                            arg->list.items[0]->type == AST_SYMBOL
+                        ? arg->list.items[0]->symbol
+                        : "(other)",
+                    actual ? actual : "(null)");
+          }
 
           if (param_t && arg_t && param_t->kind != TYPE_VAR &&
               param_t->kind != TYPE_UNKNOWN && arg_t->kind != TYPE_VAR &&
               arg_t->kind != TYPE_UNKNOWN) {
+            if (getenv("MONAD_MAT_INFER_DEBUG") &&
+                strcmp(head->symbol, "Mat.zip-entries") == 0)
+              fprintf(stderr,
+                      "[matrix-scope] zip-entries arg%d param-kind=%d "
+                      "arg-kind=%d param=%s arg=%s\n",
+                      i, (int)param_t->kind, (int)arg_t->kind,
+                      type_to_string(param_t), type_to_string(arg_t));
             /* Unwrap single-element TYPE_LIST — (Float) is just Float */
             if (param_t->kind == TYPE_LIST && param_t->list_count == 1)
               param_t = param_t->list_types[0];
@@ -6693,9 +8439,10 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
               size_t ordinal = 0;
               if (!finite_type_set_contains_literal(param_t->finite_name, arg,
                                                     &ordinal)) {
-                READER_ERROR(arg->line, arg->column,
-                             "literal is not an inhabitant of finite type '%s'",
-                             param_t->finite_name);
+                READER_ERROR_ID(
+                    MON_DIAG_FINITE_LITERAL_NOT_MEMBER, arg->line, arg->column,
+                    "literal is not an inhabitant of finite type '%s'",
+                    param_t->finite_name);
               }
               arg->inferred_type = type_clone(param_t);
             }
@@ -6705,8 +8452,9 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
               size_t ordinal = 0;
               if (!finite_type_set_contains_symbol(param_t->finite_name,
                                                    arg->symbol, &ordinal)) {
-                READER_ERROR(
-                    arg->line, arg->column,
+                READER_ERROR_ID(
+                    MON_DIAG_FINITE_SINGLETON_NOT_MEMBER, arg->line,
+                    arg->column,
                     "singleton '%s' is not an inhabitant of finite type '%s'",
                     arg->symbol, param_t->finite_name);
               }
@@ -6718,12 +8466,21 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
             bool param_is_fn =
                 (param_t->kind == TYPE_ARROW || param_t->kind == TYPE_FN);
             if (arg_is_fn && !param_is_fn) {
-              READER_ERROR(arg->line, arg->column,
-                           "argument %d to '%s' must be %s, but got a function",
-                           i, head->symbol, type_to_string(param_t));
+              if (getenv("MONAD_MAT_INFER_DEBUG") &&
+                  strstr(head->symbol, "pivot-correction") != NULL)
+                fprintf(stderr,
+                        "[matrix-scope] rejecting pivot callback param-kind=%d "
+                        "param=%s arg-kind=%d arg=%s\n",
+                        (int)param_t->kind, type_to_string(param_t),
+                        (int)arg_t->kind, type_to_string(arg_t));
+              READER_ERROR_ID(
+                  MON_DIAG_INCOMPATIBLE_TYPES, arg->line, arg->column,
+                  "argument %d to '%s' must be %s, but got a function", i,
+                  head->symbol, type_to_string(param_t));
             }
           }
-          ft = ft->arrow_ret;
+          if (!numeric_operator)
+            ft = ft->arrow_ret;
         }
       }
     }
@@ -6743,14 +8500,16 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
   case AST_LAMBDA: {
     InferEnv *child = infer_env_create_child(ctx->env);
     if (!child)
-      READER_ERROR(1, 1,
-                   "out of memory while creating validation inference scope");
+      READER_ERROR_ID(
+          MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+          "out of memory while creating validation inference scope");
     InferEnv *saved = ctx->env;
     ctx->env = child;
     for (int i = 0; i < ast->lambda.param_count; i++) {
       infer_env_insert(child, ast->lambda.params[i].name,
                        scheme_mono(type_unknown()));
     }
+    infer_validate_calls(ctx, ast->lambda.pattern_match);
     for (int i = 0; i < ast->lambda.body_count; i++)
       infer_validate_calls(ctx, ast->lambda.body_exprs[i]);
     ctx->env = saved;
@@ -6761,6 +8520,16 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
     for (size_t i = 0; i < ast->array.element_count; i++)
       infer_validate_calls(ctx, ast->array.elements[i]);
     break;
+  case AST_PMATCH:
+    for (int i = 0; i < ast->pmatch.clause_count; i++) {
+      ASTPMatchClause *clause = &ast->pmatch.clauses[i];
+      infer_validate_calls(ctx, clause->body);
+      for (int j = 0; j < clause->guard_count; j++) {
+        infer_validate_calls(ctx, clause->guard_conds[j]);
+        infer_validate_calls(ctx, clause->guard_bodies[j]);
+      }
+    }
+    break;
   default:
     break;
   }
@@ -6770,15 +8539,18 @@ void infer_report_holes(InferCtx *ctx) {
   if (!ctx->has_holes || ctx->hole_count == 0)
     return;
   int n = ctx->hole_count < INFER_MAX_HOLES ? ctx->hole_count : INFER_MAX_HOLES;
-  fprintf(stderr, "\n");
   for (int i = 0; i < n; i++) {
     InferHole *h = &ctx->hole_positions[i];
     Type *t = subst_apply(ctx->subst, type_var(h->var_id));
     const char *ts = type_to_string(t);
-    fprintf(stderr, "%s:%d:%d: hole has type: %s\n",
-            ctx->filename ? ctx->filename : "<unknown>", h->line, h->col, ts);
+    char message[768];
+    snprintf(message, sizeof(message), "inference hole has type: %s", ts);
+    (void)mon_diag_emit(stderr,
+                        ctx->dctx ? &ctx->dctx->diagnostic_policy : NULL,
+                        MON_DIAG_INFERENCE_HOLE_UNSOLVED,
+                        ctx->filename ? ctx->filename : "<unknown>",
+                        (uint32_t)h->line, (uint32_t)h->col, 0, 0, message);
   }
-  fprintf(stderr, "\n");
 }
 
 Type *infer_toplevel(InferCtx *ctx, AST *ast) {
@@ -6935,6 +8707,10 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
     if (!is_float && ast->inferred_type &&
         ast->inferred_type->kind == TYPE_FLOAT)
       is_float = true;
+    if (!is_float && infer_is_nat_type(ast->inferred_type)) {
+      type = type_clone(ast->inferred_type);
+      break;
+    }
     type = is_float ? type_float() : type_int();
     break;
   }
@@ -6959,6 +8735,12 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
       break;
     }
     TypeScheme *scheme = infer_env_lookup(ctx, ast->symbol);
+    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
+        (strcmp(ast->symbol, "fuel") == 0 || strcmp(ast->symbol, "env") == 0 ||
+         strcmp(ast->symbol, "expand-level") == 0)) {
+      fprintf(stderr, "[level-fused-symbol] %s %s\n", ast->symbol,
+              scheme && scheme->type ? type_to_string(scheme->type) : "(none)");
+    }
     type = scheme ? infer_instantiate(ctx, scheme) : infer_fresh(ctx);
     break;
   }
@@ -6969,8 +8751,8 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
                             ? malloc(count * sizeof(*slot_types))
                             : NULL;
     if (ast->array.is_matrix && count && !slot_types)
-      READER_ERROR(ast->line, ast->column,
-                   "out of memory while inferring matrix literal slots");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast->line, ast->column,
+                      "out of memory while inferring matrix literal slots");
     if (ast->array.is_heap) {
       QttEffectRow *declared = qtt_effect_extend_declared(
           ctx->effect_arena, "Core.Alloc.heap", 0, 0, summary);
@@ -7049,6 +8831,21 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
   }
   case AST_LIST: {
     AST *head = ast->list.items[0];
+    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG")) {
+      for (size_t i = 0; i < ast->list.count; i++) {
+        AST *item = ast->list.items[i];
+        if (item && item->type == AST_SYMBOL &&
+            strcmp(item->symbol, "fuel") == 0 && item->line == 193) {
+          fprintf(stderr,
+                  "[level-list] list=%d:%d count=%zu head-type=%d head=%s\n",
+                  ast->line, ast->column, ast->list.count,
+                  head ? (int)head->type : -1,
+                  head && head->type == AST_SYMBOL ? head->symbol
+                                                   : "(non-symbol)");
+          break;
+        }
+      }
+    }
     if (head->type == AST_SYMBOL && strcmp(head->symbol, "begin") == 0) {
       type = type_int();
       for (size_t i = 1; summary && i < ast->list.count; i++) {
@@ -7064,8 +8861,44 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
       QttEffectRow *else_effect = NULL;
       Type *condition =
           infer_fused_fragment(judgment, ast->list.items[1], &condition_effect);
+      const char *narrowed_name = NULL;
+      Type *narrowed_type =
+          infer_narrowing_predicate_type(ast->list.items[1], &narrowed_name);
+      TypeScheme *original_scheme =
+          narrowed_name ? infer_env_lookup(ctx, narrowed_name) : NULL;
+      Type *original_type =
+          original_scheme && original_scheme->quantified_count == 0
+              ? subst_apply(ctx->subst, original_scheme->type)
+              : NULL;
+      bool can_narrow = narrowed_type && original_type &&
+                        (original_type->kind == TYPE_UNION ||
+                         original_type->kind == TYPE_OPTIONAL ||
+                         original_type->kind == TYPE_ANY) &&
+                        type_is_subtype(narrowed_type, original_type);
+      bool narrow_true_branch = can_narrow && narrowed_type->kind != TYPE_NIL;
+      InferEnv *saved_env = ctx->env;
+      InferEnv *narrowed_env = NULL;
+      TypeScheme *narrowed_scheme = NULL;
+      if (narrow_true_branch) {
+        narrowed_env = infer_env_create_child(saved_env);
+        if (narrowed_env) {
+          narrowed_scheme = scheme_mono(type_clone(narrowed_type));
+          if (narrowed_scheme) {
+            infer_env_insert(narrowed_env, narrowed_name, narrowed_scheme);
+            ctx->env = narrowed_env;
+          } else {
+            infer_env_free(narrowed_env);
+            narrowed_env = NULL;
+          }
+        }
+      }
       Type *then_type =
           infer_fused_fragment(judgment, ast->list.items[2], &then_effect);
+      ctx->env = saved_env;
+      if (narrowed_env) {
+        infer_env_free(narrowed_env);
+        scheme_free(narrowed_scheme);
+      }
       if (condition && condition->kind != TYPE_UNKNOWN &&
           condition->kind != TYPE_VAR)
         infer_constrain(ctx, condition, type_bool(), ast->list.items[1]->line,
@@ -7073,8 +8906,33 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
       summary = infer_source_effect_join(judgment, summary, condition_effect);
       summary = infer_source_effect_join(judgment, summary, then_effect);
       if (ast->list.count == 4) {
+        Type *else_narrowed_type =
+            can_narrow
+                ? infer_narrowing_false_type(original_type, narrowed_type)
+                : NULL;
+        InferEnv *else_env = NULL;
+        TypeScheme *else_scheme = NULL;
+        if (else_narrowed_type) {
+          else_env = infer_env_create_child(saved_env);
+          if (else_env) {
+            else_scheme = scheme_mono(type_clone(else_narrowed_type));
+            if (else_scheme) {
+              infer_env_insert(else_env, narrowed_name, else_scheme);
+              ctx->env = else_env;
+            } else {
+              infer_env_free(else_env);
+              else_env = NULL;
+            }
+          }
+        }
         Type *else_type =
             infer_fused_fragment(judgment, ast->list.items[3], &else_effect);
+        ctx->env = saved_env;
+        if (else_env) {
+          infer_env_free(else_env);
+          scheme_free(else_scheme);
+        }
+        type_free(else_narrowed_type);
         bool dynamic_branch =
             !then_type || !else_type || then_type->kind == TYPE_UNKNOWN ||
             else_type->kind == TYPE_UNKNOWN || then_type->kind == TYPE_VAR ||
@@ -7087,11 +8945,17 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
           else_type = type_optional(else_type);
         else if (else_optional && !then_optional)
           then_type = type_optional(then_type);
-        if (!dynamic_branch)
-          infer_constrain(ctx, then_type, else_type, ast->list.items[3]->line,
-                          ast->list.items[3]->column);
         summary = infer_source_effect_join(judgment, summary, else_effect);
-        type = dynamic_branch ? type_unknown() : then_type;
+        if (dynamic_branch) {
+          type = type_unknown();
+        } else if (type_is_subtype(then_type, else_type)) {
+          type = else_type;
+        } else if (type_is_subtype(else_type, then_type)) {
+          type = then_type;
+        } else {
+          Type *branches[] = {then_type, else_type};
+          type = type_union(branches, 2);
+        }
       } else {
         type = then_type;
       }
@@ -7140,7 +9004,7 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
       } else if (head->type == AST_SYMBOL) {
         TypeScheme *matrix_scheme = infer_env_lookup(ctx, head->symbol);
         if (matrix_scheme) {
-          Type *candidate = subst_apply(ctx->subst, matrix_scheme->type);
+          Type *candidate = infer_type_scheme_in_context(ctx, matrix_scheme);
           if (infer_is_matrix_type(candidate))
             matrix_type = type_clone(candidate);
         }
@@ -7175,7 +9039,9 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
             infer_constrain(ctx, index_type, type_int(), index->line,
                             index->column);
             summary = infer_source_effect_join(judgment, summary, index_effect);
-            next = infer_matrix_index_result(ctx, current, &index, 1, ast);
+            next = infer_matrix_index_result(
+                ctx, current, &index, 1, ast,
+                infer_ast_was_postfix_index(ast, head));
           }
           type_free(current);
           current = next ? next : type_unknown();
@@ -7222,6 +9088,11 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
     if (!function)
       function = callee ? infer_instantiate(ctx, callee) : infer_fresh(ctx);
     head->inferred_type = function;
+    if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+        strcmp(head->symbol, "expand-level") == 0) {
+      fprintf(stderr, "[level-expand-callee] %d:%d %s\n", ast->line,
+              ast->column, type_to_string(function));
+    }
     size_t domains = 0;
     for (Type *cursor = function; cursor && cursor->kind == TYPE_ARROW;
          cursor = cursor->arrow_ret)
@@ -7236,11 +9107,27 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
     for (size_t i = 0; summary && i < supplied; i++) {
       QttEffectRow *argument_effect =
           i == 0 && first_argument_ready ? first_argument_effect : NULL;
-      Type *argument =
-          i == 0 && first_argument_ready
-              ? first_argument
-              : infer_fused_fragment(judgment, ast->list.items[i + 1],
-                                     &argument_effect);
+      AST *argument_ast = ast->list.items[i + 1];
+      Type *argument = NULL;
+      if (i == 0 && first_argument_ready) {
+        argument = first_argument;
+      } else if (!existential_arrow && cursor && cursor->kind == TYPE_ARROW &&
+                 infer_is_nat_type(cursor->arrow_param) &&
+                 infer_nat_literal_value(argument_ast, NULL)) {
+        if (argument_ast->inferred_type)
+          type_free(argument_ast->inferred_type);
+        argument_ast->inferred_type = type_clone(cursor->arrow_param);
+        argument = type_clone(cursor->arrow_param);
+        argument_effect = qtt_effect_empty(ctx->effect_arena);
+      } else {
+        argument =
+            infer_fused_fragment(judgment, argument_ast, &argument_effect);
+      }
+      if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
+          strcmp(head->symbol, "expand-level") == 0) {
+        fprintf(stderr, "[level-expand-arg] %d:%d %zu %s\n", ast->line,
+                ast->column, i, type_to_string(argument));
+      }
       if (existential_arrow) {
         argument_types[i] = argument;
       } else {

@@ -1,0 +1,217 @@
+#+TITLE: Monad Core · Correct-by-Construction Type Checking
+#+SUBTITLE: Cycle 47 · Mathematical judgments, well-scoped terms and verified-erasure roadmap
+#+AUTHOR: Laluxx / Monad Core
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* I. Primary research reference — read as a whole
+
+- Bohdan Liesnikov and Jesper Cockx, “Building a Correct-by-Construction Type
+  Checker for a Dependently Typed Core Language”, APLAS 2024 (23 pages).
+- [[https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf][Complete PDF (original supplied reference)]]
+- [[https://github.com/jespercockx/agda-core/tree/aplas-2024][Companion Agda core sources (APLAS 2024 branch)]]
+- [[https://doi.org/10.4121/6F239149-2526-42A0-8D07-D0E9D6714F7F][Archived research code, TU Delft / 4TU.ResearchData]]
+
+*This is a research-informed ORIGINAL Monad development, not a verbatim
+reproduction of the paper's Agda code.* Reference material is linked directly
+from =Logic/Derivation/CorrectByConstruction.mon= and =Builtin/Reflection.mon=.
+
+The paper builds a correct-by-construction checker in Agda for a subset of
+Agda's internal language. It specifies typing and conversion as indexed
+inductive families, then has checking algorithms produce *derivations*, not
+Boolean judgments. The checker is sound relative to its specified rules.
+The paper explicitly *does not prove typechecker completeness*, *does not
+establish the full metatheory*, and *does not implement termination or
+positivity checking*. It consequently does *not* claim logical soundness for
+arbitrary recursive definitions. Monad must not misstate these results.
+
+* II. Detailed section-by-section reading and Monad engineering implications
+
+** II.1 §2 — well-scoped terms, erased names, proof-indexed membership
+
+The authors represent variable identity through an erased source-level name
+and a proof of scope membership. Erasure can compile the representation to
+a small de Bruijn index. Their abstract Scope interface supports empty,
+singleton, disjoint union, reversal, subset, membership, and =All= over a
+scope. =Rezz= selectively reconstructs erased scope information when
+runtime operations require scope sizes.
+
+Monad should integrate this idea into =SCExpr n= rather than create a second
+competing dependent term family: attach optional named provenance to scoped
+variables, erase it for computation, and retain machine-checkable membership
+and binder-ordering. A missing or inconsistent proof of membership is an
+invalid *scope* representation, not simply an unknown *typing* judgment.
+
+*Compiler obligation:* erasure must follow a verified relevance/quantity
+analysis, not an optimizer heuristic. Preserve original names for diagnostics
+and erased scope identity for proof signatures; ensure both presentations
+lower to the same HIR semantics.
+
+** II.2 §3.1–3.2 — declarative typing and bidirectional derivations
+
+The typed judgment is indexed by its context, term, and type. Variable,
+λ-introduction and application rules produce witnesses of =Γ ⊢ t : A=.
+The checker has a *synthesis* operation and a *checking* operation:
+
+#+begin_example
+  infer : (Γ : Context α) → (t : Term α) →
+          TCM (Σ Type (λ A → Γ ⊢ t : A))
+
+  check : (Γ : Context α) → (t : Term α) → (A : Type) →
+          TCM (Γ ⊢ t : A)
+#+end_example
+
+Here =TCM= expresses possible failure; conversion of types produces
+*equality evidence* when successful. The check does not convert arbitrary
+=Bool= into equality. The Monad Cycle 47 module implements this shape for
+a *small STLC fragment*, with =Maybe= failure, directly GADT-indexed
+judgments, and a separate Python reference derivation replay. It explicitly
+does not implement full dependent typing or new trusted proof authority.
+
+** II.3 §3.3 — evaluation machine and fuel
+
+The authors use an environment/stack machine in the spirit of Krivine, with
+well-scoped environments and substitutions. One-step reduction is typed as a
+structural state transition; multi-step reduction is *fuel bounded*. Their
+discussion identifies a real trade-off: substituting environment terms into
+normal forms can duplicate them, whereas naive fresh let-bindings can
+produce large unreadable results.
+
+*Monad decision:* keep fuel exhaustion distinct from rejection and success.
+For the pure non-reducing STLC fragment Cycle 47 introduces an explicit
+reference work budget (UNKNOWN on exhaustion). Actual definitional equality
+must later use the existing NbE/conversion subsystems with reproducible
+reduction traces. The evaluator and reduction-to-evidence bridge are trusted
+only to the degree their correspondence with the formal rules is established.
+
+** II.4 §4 — universes, Π-types and conversion
+
+In a dependent system the types contain terms and are scoped. Explicit sorts
+facilitate conversion and formation. Application must instantiate the
+codomain with the checked argument. The conversion judgment can be
+*untyped*, simplifying comparison at a cost: dependent η-equality or proof
+irrelevance would need additional typing and subject-reduction arguments.
+
+Monad already specifies =Set ℓ=, Π, Σ, identity and a proof-relevant double-
+binder J. These must not be flattened to STLC in the production pipeline.
+Follow up with typed =Π= formation, universe-level conversion evidence,
+context morphisms and typed eliminations, preserving the TWO binders of J.
+
+The paper checks conversion with explicit fuel and constructs conversion
+witnesses. Returning UNKNOWN on budget exhaustion is mandatory: lack of
+fuel proves neither equality nor inequality. Rigid level parameters must
+not be silently instantiated to zero.
+
+** II.5 §5 — signatures, datatypes, coverage and telescope substitution
+
+Global scopes separate definitions, constructor names and fields. A signature
+records each definition and datatypes carry parameter and field telescopes.
+Constructor applications are checked against dependent field types; case
+elimination includes an explicit motive. Coverage is represented by a
+branches family indexed by the *complete constructor scope*, rather than
+asserted by a Boolean heuristic.
+
+Three declaration well-formedness conditions are explicitly assumed by the
+paper's presentation: reconstructible datatype type, distinct constructors,
+and universe bounds on constructor arguments. Monad must CHECK these and
+store corresponding evidence before a datatype can enter the kernel
+signature. Coverage for indexed GADTs also needs unification/case splitting;
+naive per-constructor enumeration is insufficient for dependent equations.
+
+** II.6 §6–7 — trust models and explicit exclusions
+
+The authors compare MetaCoq, a MLTT type checker with metatheory,
+Lean4Lean, F*, and other verified-core approaches. They make the checker
+sound *relative to the specified typing rules*, without proving general
+subject reduction, termination, positivity, completeness, or full logical
+soundness. They call for more indexed inductives, verified unification,
+η-equivalence, irrelevance, universe polymorphism, and certificates from the
+compiler in future work. These are research obligations, not retroactive
+claims about the published system.
+
+* III. Monad's canonical boundary (compiler normative)
+
+#+begin_example
+  Unicode/Agda-style source          untrusted, rich presentation
+              │
+       hygienic quotation            captures names and provenance
+              │
+       scope validation              scoped STLC / scoped dependent AST
+              │
+       elaboration / TC              metas, tactics, implicit arguments
+              │
+         raw candidate               possibly unsolved or unverified
+              │
+       bidirectional check           Γ ⊢ t : A derivation + conversion
+              │
+       independent replay            structural judgment/rule validation
+              │
+     termination/positivity          certified global constraints
+              │
+       native kernel admission       ONLY place that may seal theorems
+              │
+              HIR                    retains source and proof provenance
+#+end_example
+
+=TC= reflection is not a certificate. Neither =ScopeObservation= nor
+=REFERENCE_DERIVATION= is a sealed proof, and replaying a Python object
+is not mechanical verification of the GADT source. No trusted operation
+may promote a reflected =unknown= or =meta=, a failed conversion, a
+postulate, or external command output into a theorem.
+
+* IV. The Cycle 47 executable reference and its acceptance rules
+
+- =Logic/Derivation/CorrectByConstruction.mon=: scoped STLC, contextual
+  judgments, equational inference/checking, equality-evidence conversion.
+- =tests/cycle47_cbc_reference.py=: independent executable reference and
+  rule-by-rule replay; rejects unsupported/forged input and budget overflow.
+- =tests/test_cycle47_cbc.py=: positive, negative, malformed-input,
+  forged-evidence and fuel tests.
+- =tests/test_cycle47_source_contract.py=: mathematical source contracts,
+  paper links and mutation tests.
+
+The reference accepts only four term forms (=var=, =lam=, =app=,
+=annotate=) and the object-level types =ι= and =⇒=. A supplied source
+context is oldest-to-newest, while variable index =0= selects the newest.
+The JSON boundary is strict: unexpected fields such as =trusted=,
+=axiom= or =certified= are rejected, not ignored. Invalid data produces
+REJECTED; bounded work exhaustion produces UNKNOWN. Only accepted and
+replayed derivations receive *REFERENCE_DERIVATION* status.
+
+The Python model is non-authoritative: a diagnostic implementation, not a native interpreter,
+compiled Monad, or independent proof kernel.
+
+* V. Next work: certified reflection and true dependent judgments
+
+1. Preserve the paper's simple bidirectional witness discipline while
+   replacing STLC with the canonical =SCExpr= dependent syntax.
+2. Build certified lowering from =Builtin.Reflection.Term= with explicit
+   binder provenance, solved metas, global-signature dependencies and
+   well-formed telescopes. Avoid a second, incompatible core language.
+3. Extend conversion evidence to Π/Σ/Id/J with native fuel and a typed
+   neutral/normal form interpretation. Leave proof irrelevance and η laws
+   disabled until their metatheory and kernel rules are specified.
+4. Check termination, positivity, datatype distinctness and universe bounds
+   independently before sealing global definitions.
+5. Introduce an erasure analysis with proof that omitted fields cannot
+   change computation or validity; preserve source ranges through HIR.
+6. Test native compilation with both valid and adversarial examples,
+   including cycle-inducing definitions, escaped indices, forged J motives,
+   free metavariables, incoherent universes and incomplete coverage.
+7. Return a *native proof-evidence result* only after an independently
+   compiled verifier has replayed all rules and verified all dependencies.
+
+* VI. Documenting assumptions instead of disguising them as achievements
+
+The Monad module assumes Agda-like indexed GADTs, equality refinement on
+=refl=, bidirectional clause lowering, typed mathematical operators and
+implicit binding inferred from constructor indices. These are concrete
+compiler requirements. The presence of such source does not establish that
+=monadc= currently compiles them. In particular the checker is not a
+complete compiler, and reference replay is not a proof of theorems.
+
+The *research claim* of this cycle is narrower: the cited paper offers a
+useful construction pattern—declarative inference-rule families and a
+checker that produces their inhabitants—plus a valuable explicit list of
+remaining logical-soundness obligations. We have made that pattern visible
+in Monad source and reproducible reference tests.

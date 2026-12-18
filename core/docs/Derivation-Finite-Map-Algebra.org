@@ -1,0 +1,106 @@
+#+title: Cycle 31 — Canonical Finite-Map Algebra and Semantic Reuse
+#+author: Laluxx
+#+property: header-args :results none
+
+* Thesis
+
+  A library does not acquire mathematical depth merely by acquiring more
+  differently named operations. Its central objects and equations must be
+  shared. Cycle 31 replaces the repeated finite-map search and predicate
+  implementations of Cycles 29 and 30 with =Data.FiniteMap=.
+
+  Data.FiniteMap · bounded finite mathematics (UNTRUSTED)
+  ├─ Fin n → Fin m?  · partial functions and their domains
+  ├─ Fin n → Fin m   · total finite maps (not a termination theorem)
+  ├─ im(f)          · image and first preimage
+  ├─ inj(f) ∧ sur(f) · bijectivity of a finite mapping
+  └─ g ∘ f          · single right-to-left composition convention
+
+  The old Data.Injection and Data.Embedding *APIs remain intact*. Their
+  implementations now delegate bounded operations to this shared layer.
+  A user does not need to update imported method names to adopt this change.
+
+* The finite-map algebra
+
+  Let f : Fin n → Fin m. The code follows these equations:
+
+    im(f)      ≔ { y : Fin m | ∃ x : Fin n, f x = y }
+    injective f ≔ ∀ x y, f x = f y ⇒ x = y
+    surjective f ≔ ∀ y : Fin m, y ∈ im(f)
+    bijective f ≔ injective f ∧ surjective f
+    |im(f)|     ≔ ∑_{y : Fin m} [ y ∈ im(f) ]
+
+  The bounded preimage query is sufficient to implement membership, which
+  implements surjectivity and cardinality. Thus all these predicates use
+  one underlying search. Complexity is O(nm) for image cardinality and
+  O(n²) for the naive pairwise collision test; additional optimization
+  requires representation and effect guarantees, not premature hashes.
+
+  For a partial p : Fin n → Maybe(Fin m), collision-freedom is conditional
+  on both results being defined. Totality is a separate predicate:
+
+    total p ≔ ∀ x : Fin n, p x ≠ nil
+    partial-injective p ≔ ∀ x y,
+      p x = just a ∧ p y = just a ⇒ x = y
+
+  A partial injection is *not* a surjection. An injective finite map has
+  an inverse on im(f), not necessarily all of Fin m. A codomain-wide inverse
+  is returned only after a bijectivity observation.
+
+* Structural embeddings and dependent context morphisms
+
+  Existing Fin constructors and core recursion are reused:
+
+    skip h i       ≔ insert-index h i
+    weaken i       ≔ fin-weaken i
+    shift i        ≔ FS i
+    lift ρ FZ      ≔ FZ
+    lift ρ (FS i)  ≔ FS (ρ i)
+
+  The index map alone never supplies Δ ⊢ ρ : Γ: a *typed dependent context
+  morphism* must also respect each declaration in the telescope. Hence
+  Cycle 28's typed-context checks and the proof-relevant two-binder J
+  preservation problem remain separate obligations.
+
+* Compatibility and proof authority
+
+  + =Data.Injection= exports its seven established functions.
+  + =Data.Embedding= exports its 16 established functions.
+  + =Data.FiniteMap= owns the underlying exhaustive predicates and searches.
+  + No module in this refactor constructs Proof, Checked, Derivation, or
+    converts finite Boolean results into native certificates.
+  + The Monad code has no native compilation evidence in this snapshot.
+  + Agda source from Cycles 29 and 30 remains UNCHECKED; setoid-aware
+    general embeddings and the typed substitution lemma remain OPEN.
+
+* Audit strategy
+
+  The source contracts from 29 and 30 now follow the algorithm *owner* rather
+  than insisting duplicated method bodies appear in the old modules.
+  The new property tests exhaust small maps independently: cardinality,
+  injective/surjective decomposition, uniqueness on the image, pigeonhole,
+  composition and lifted embeddings. Negative mutations ensure imports,
+  bounded lookup, inverse guards and composition orientation cannot silently
+  disappear. These Python observations test mathematics, not native Monad.
+
+* Relationship to Agda and Lean
+
+  Agda's function bundles and Lean 4/mathlib's Function.Embedding/Equiv
+  motivated earlier definitions. The essential import here is structural:
+  a finite-map *algebra* with reusable operations and explicit laws, rather
+  than a collection of surface-level names. General injections, surjections,
+  equivalences, setoids and structured homomorphisms require typed bundled
+  laws once Monad supports trustworthy proof values.
+
+* Reproducibility and packaging
+
+  From the repository root, after Cycle 28 has been applied:
+
+  #+begin_src sh
+  tar -xzf core-cycle31-29-to-31.tar.gz
+  python3 -B core/tests/check_cycle31_refactor.py
+  PYTHONPATH=core/tests python3 -B -m unittest discover -s core/tests -p 'test_cycle31_*.py' -q
+  #+end_src
+
+  This is a Cycle 29–31 overlay based on Cycle 28. The archive intentionally
+  does not re-ship all changes from 15–28. It is NOT a full replacement core.

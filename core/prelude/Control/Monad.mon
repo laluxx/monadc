@@ -49,26 +49,26 @@ class Applicative m => Monad m where
   then value next ->
     bind value (lambda (ignored) next)
 
-  ;; higher-kinded: m :: Type -> Type
-  ;; minimal complete definition: bind and fail, plus inherited pure/applyA
+  | higher-kinded: m :: Type -> Type
+  | minimal complete definition: bind and fail, plus inherited pure/applyA
 
 
 class Monad m => MonadPlus m where
   mzero :: m a
   mplus :: m a -> m a -> m a
 
-  ;; MonadPlus deliberately remains distinct from Alternative. Core's
-  ;; Alternative currently also owns repetition (`some`/`many`), which is not
-  ;; lawful for every monadic choice structure: finite powersets, for example,
-  ;; cannot represent the infinitely many repetition lengths of a non-empty
-  ;; alternative. Choice laws should agree when a type implements both classes,
-  ;; but one class is not an unconditional superclass of the other.
+  | MonadPlus deliberately remains distinct from Alternative. Core's
+  | Alternative currently also owns repetition (`some`/`many`), which is not
+  | lawful for every monadic choice structure: finite powersets, for example,
+  | cannot represent the infinitely many repetition lengths of a non-empty
+  | alternative. Choice laws should agree when a type implements both classes,
+  | but one class is not an unconditional superclass of the other.
 
 
 class MonadTrans t where
   lift :: Monad m => m a -> t m a
 
-  ;; higher-kinded: t :: (Type -> Type) -> Type -> Type
+  | higher-kinded: t :: (Type -> Type) -> Type -> Type
 
 
 class Monad m => MonadReader m where
@@ -79,7 +79,7 @@ class Monad m => MonadReader m where
 
   reader f -> bind ask (lambda (environment) (pure (f environment)))
 
-  ;; minimal complete definition: ask and local
+  | minimal complete definition: ask and local
 
 
 class Monad m => MonadState m where
@@ -97,7 +97,7 @@ class Monad m => MonadState m where
   modify transform ->
     bind get (lambda (current) (put (transform current)))
 
-  ;; minimal complete definition: get and put
+  | minimal complete definition: get and put
 
 
 class Monad m => MonadWriter m where
@@ -120,4 +120,4 @@ class Functor w => Comonad w where
 
   extend f value -> map f (duplicate value)
 
-  ;; minimal complete definition: extract and duplicate
+  | minimal complete definition: extract and duplicate

@@ -80,7 +80,7 @@ class Enum a where
   law representation-idempotence :: a -> Bool
     x -> (fromEnum (toEnum (fromEnum x))) = (fromEnum x)
 
-  ;; minimal complete definition: toEnum and fromEnum
+  | minimal complete definition: toEnum and fromEnum
 
 
 class Bounded a where

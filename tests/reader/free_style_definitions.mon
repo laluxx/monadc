@@ -14,9 +14,9 @@ define maximum-canonical :: [a] -> Maybe a
   [x|xs]   -> maximum-canonical xs
 
 define maximum-aligned :: [a]      -> Maybe a
-                     []       -> Nothing
-                     [x]      -> Just x
-                     [x|xs]   -> maximum-aligned xs
+                          []       -> Nothing
+                          [x]      -> Just x
+                          [x|xs]   -> maximum-aligned xs
 
 maximum-free :: [a] -> Maybe a
   []       -> Nothing

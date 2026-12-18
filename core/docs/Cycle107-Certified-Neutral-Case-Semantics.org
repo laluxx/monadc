@@ -1,0 +1,165 @@
+#+TITLE: Cycle 107 — Certified Neutral Case Semantics and Open-Context Weak-Head Normalization
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+
+* I. The question of neutrality
+
+A weak-head normal form is not necessarily a constructor value. In a
+context containing a variable =p : Pigment=, the case expression
+
+#+begin_example
+  case p of ink x → x
+#+end_example
+
+has no constructor head to select. It is well-typed, with complete
+branches, and it cannot make an ordinary reduction step. Calling it a
+runtime error would be incorrect; calling any failed reduction a neutral
+form would be unsound. A failed operation could equally be caused by an
+unknown signature, missing constructor branch, inconsistent motive,
+exhausted fuel, or an error in the converter.
+
+Cycle 107 distinguishes the *positive derivation of a variable-headed
+neutral spine* from the *independent, kernel-owned proof of the case*.
+No additional constructor registry, evaluator AST or unchecked cast is
+introduced.
+
+* II. Intrinsically scoped neutral grammar
+
+The calculus operates on exactly the original =Term n= (=SCExpr=).
+The supported grammar for neutral heads is:
+
+#+begin_example
+                x : Fin n
+             --------------- NE-Var
+                neutral (V x)
+
+        neutral f
+    ---------------------- NE-App
+      neutral (App f a)
+
+        neutral p
+    ---------------------- NE-First
+      neutral (First p)
+
+        neutral p
+    ---------------------- NE-Second
+      neutral (Second p)
+
+      neutral s
+  ------------------------- NE-Case
+    neutral (Case s P bs)
+#+end_example
+
+This grammar is deliberately conservative: =Global= may unfold when
+ordinary global definition evaluation is added; =Con= already exposes a
+canonical constructor; =Let= and applied =Lam= reduce. They do not
+become neutral merely because a checker fails to compute a step.
+
+A nested case can be neutral if its inner case is neutral, but both
+eliminators still need separate typing evidence. The syntactic grammar
+alone never licenses a typing judgment.
+
+* III. The trusted case boundary
+
+The original admitted =KernelSignature= determines the case's typing.
+For a family =D=, an open scrutinee =s=, and a dependent motive =P=:
+
+#+begin_example
+  K ; Γ ⊢ s : D     K ; Γ,x:D ⊢ P x : U ℓ
+  every branch b_c : BranchType(K,c,P)
+  original constructor inventory complete and exact
+  neutral(s)
+  ----------------------------------------------------
+  K ; Γ ⊢ case s P bs : P(s)  with neutral head
+#+end_example
+
+The implementation calls =public-synth-native=, demands the original
+=KNativeCase= constructor, compares the reconstructed term to the
+caller term, and retains both that proof and =KernelNeutralHead s= in
+=KernelCertifiedNeutralCase=. No success Boolean is enough.
+
+=MixedHeadNormal= continues to carry the authoritative source and
+result =KernelHasType= derivations from the accepted trace. The new
+=MixedNeutralCertifiedCase= is strictly an operational normal-head
+certificate, not a new typing axiom.
+
+* IV. Fail-closed computation boundary
+
+The normalizer only attempts a neutral-case certificate on a small,
+explicit set of step outcomes: =MixedNoHeadStep=,
+=MixedUnsupportedCase= or the same error under a function-head spine.
+Even these are *not* certificates. They authorize a new independent
+positive recheck. Any typing error, malformed elimination, incorrect
+nominal origin, unknown declaration, exhausted check fuel or rejected
+conversion remains an error.
+
+The final term must also satisfy =head-candidate term = Nothing=.
+For an application headed by a case, the original
+=head-has-case term= helper detects the hidden eliminator, so the
+normalizer cannot use the old, non-case shortcut.
+
+No evaluation is attempted under lambda binders, in constructor
+fields, in application arguments or inside ordinary global definitions.
+That is the deliberately weak-head strategy of the existing machine.
+
+* V. Open-context executable-source examples
+
+The test context is =Γ = (p : Pigment)= and the fixed declarations are
+=Shade= and its linked =Pigment=, admitted through the Cycle 87 kernel.
+
+#+begin_example
+  Case p (λ _ → Shade) [ ink ↦ (λ x → x) ]
+#+end_example
+
+This computes zero steps and has a certified neutral head.
+
+The source
+
+#+begin_example
+  Case ((λ x → x) p) (λ _ → Shade) [ ink ↦ (λ x → x) ]
+#+end_example
+
+performs one β step and *then* has a certified neutral head; the fuel
+budget counts that step. A case on =ink dark= instead must perform ι
+and β; it is never admitted as neutral.
+
+The conformance program also checks nested neutral eliminators and an
+application whose function is a neutral case. Negative cases cover
+missing and foreign branches, invalid scrutinee families, wrong
+result types, wrong endpoints and fuel exhaustion. All requests use the
+original atomic =KernelProgram= entrypoint.
+
+* VI. Three separate evidence levels
+
+1. The Monad mathematical source consists of explicitly indexed GADT
+   witnesses and source-level algorithms. This is the primary target.
+2. Python source-contract and finite-model tests establish only
+   structural consistency and independent examples. They do not
+   execute the Monad definitions and are not proofs of their metatheory.
+3. A real =monadc= compile/execution driver is required to close the
+   production acceptance gate. It remains BLOCKED if absent.
+
+Reproducible imports and SHA-256 manifests are prerequisite engineering
+checks and cannot stand in for compiler or theorem-prover execution.
+
+* VII. Remaining proof and implementation obligations
+
+- General neutral canonical forms for all ordinary globals and opaque
+  definitions, with a real unfolding environment and transparency policy.
+- Strong normalization and typed conversion under arbitrary binders.
+- Indexed GADT case splitting, impossibility evidence and induction.
+- A machine-checked progress/preservation argument for the full mixed
+  weak-head evaluator and for recursive definitions.
+- Native compiler parsing, elaboration and execution of the present
+  Monad modules with an independent proof rechecker.
+
+The local result is a soundly *specified* and positive-certificate
+source fragment. It is not equivalent to a 100% Agda case-tree engine.
+
+* VIII. Next vertical slice
+
+Build canonical typed neutral views for projections and identity
+elimination on stuck paths, then connect type-directed neutral
+conversion and eta to the existing =KernelConverts= relation. Keep
+native compilation of the smallest source closure as a simultaneous,
+strictly measured acceptance gate.

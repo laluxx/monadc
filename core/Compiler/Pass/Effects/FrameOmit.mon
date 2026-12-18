@@ -1,0 +1,215 @@
+;;; FrameOmit.mon --- leaf frame removal with immutable incoming registers
+;;;
+;;; No red zone or RSP displacement rewriting. Only an entirely
+;;; register/immediate body is admitted. Parameter forwarding is legal
+;;; when its incoming ABI register is never written by ANY body atom,
+;;; including terminator preparation and every edge bridge.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.EffectSSA
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.Lower
+import Compiler.Pass.Effects.CallABI
+import Compiler.Pass.Effects.DeadHomes
+
+module Compiler.Pass.Effects.FrameOmit where
+
+atoms-preserve-incoming? : GPR → List CallAtom → Bool
+atoms-preserve-incoming? _ [] = True
+atoms-preserve-incoming? _ (ExternalJumpAndLink _ ∷ _) = False
+atoms-preserve-incoming? reg (ExistingInstruction ins ∷ rest) =
+  not (register-member? reg (instruction-writes ins)) and
+  atoms-preserve-incoming? reg rest
+
+fragments-preserve-incoming? : GPR → List (List CallAtom) → Bool
+fragments-preserve-incoming? _ [] = True
+fragments-preserve-incoming? reg (fragment ∷ rest) =
+  atoms-preserve-incoming? reg fragment and fragments-preserve-incoming? reg rest
+
+blocks-preserve-incoming? : GPR → List CallBlock → Bool
+blocks-preserve-incoming? _ [] = True
+blocks-preserve-incoming? reg (block ∷ rest) =
+  fragments-preserve-incoming? reg (call-block-fragments block) and
+  atoms-preserve-incoming? reg (call-block-preparation block) and
+  blocks-preserve-incoming? reg rest
+
+data ForwardedParameter :: Set
+  IncomingHome : ParamId → GPR → ForwardedParameter
+
+forwardable-parameters : Nat → List ParamId → List CallBlock → List ForwardedParameter
+forwardable-parameters _ [] _ = []
+forwardable-parameters ordinal (id ∷ rest) blocks =
+  let tail = forwardable-parameters (S ordinal) rest blocks in
+  incoming-at ordinal
+    | IncomingStack _ = tail
+    | IncomingRegister reg
+      | blocks-preserve-incoming? reg blocks -> IncomingHome id reg ∷ tail
+      | otherwise -> tail
+
+forward-source : List ForwardedParameter → WordSource → WordSource
+forward-source [] src = src
+forward-source (IncomingHome name reg ∷ rest) (FromMemory (ParameterWord id))
+  | nat-equal? name id -> FromGPR reg
+  | otherwise -> forward-source rest (FromMemory (ParameterWord id))
+forward-source _ src = src
+
+forward-instruction : List ForwardedParameter → Instruction → Instruction
+forward-instruction forwarding (Move64 dest src) = Move64 dest (forward-source forwarding src)
+forward-instruction forwarding (Add64 dest src) = Add64 dest (forward-source forwarding src)
+forward-instruction forwarding (Sub64 dest src) = Sub64 dest (forward-source forwarding src)
+forward-instruction forwarding (Multiply64 dest src) = Multiply64 dest (forward-source forwarding src)
+forward-instruction forwarding (And64 dest src) = And64 dest (forward-source forwarding src)
+forward-instruction forwarding (Or64 dest src) = Or64 dest (forward-source forwarding src)
+forward-instruction forwarding (Xor64 dest src) = Xor64 dest (forward-source forwarding src)
+forward-instruction forwarding (Compare64 dest src) = Compare64 dest (forward-source forwarding src)
+forward-instruction forwarding (MultiplyLiteral64 dest src value)
+  | literal-product-supported? dest (forward-source forwarding src) value ->
+      MultiplyLiteral64 dest (forward-source forwarding src) value
+  | otherwise -> MultiplyLiteral64 dest src value
+forward-instruction _ ins = ins
+
+forward-atoms : List ForwardedParameter → List CallAtom → List CallAtom
+forward-atoms _ [] = []
+forward-atoms forwarding (ExistingInstruction ins ∷ rest) =
+  ExistingInstruction (forward-instruction forwarding ins) ∷ forward-atoms forwarding rest
+forward-atoms forwarding (atom ∷ rest) = atom ∷ forward-atoms forwarding rest
+
+forward-fragments : List ForwardedParameter → List (List CallAtom) → List (List CallAtom)
+forward-fragments _ [] = []
+forward-fragments forwarding (fragment ∷ rest) =
+  forward-atoms forwarding fragment ∷ forward-fragments forwarding rest
+
+omit-return-frame : Terminal → List CallAtom → List CallAtom
+omit-return-frame ReturnWord [ExistingInstruction ins, ExistingInstruction ReleaseFrame]
+  | return-load-form? ins -> [ExistingInstruction ins]
+  | otherwise -> [ExistingInstruction ins, ExistingInstruction ReleaseFrame]
+omit-return-frame _ prep = prep
+
+forward-leaf-blocks : List ForwardedParameter → List CallBlock → List CallBlock
+forward-leaf-blocks _ [] = []
+forward-leaf-blocks forwarding (CallBasicBlock id fragments prep end ∷ rest) =
+  CallBasicBlock id (forward-fragments forwarding fragments)
+    (omit-return-frame end (forward-atoms forwarding prep)) end ∷
+  forward-leaf-blocks forwarding rest
+
+;;; Frame-free whitelist; future ISA instructions default to rejection.
+frame-free-source? : WordSource → Bool
+frame-free-source? (FromGPR _) = True
+frame-free-source? (FromSigned32 _) = True
+frame-free-source? _ = False
+
+frame-free-form? : Instruction → Bool
+frame-free-form? (Move64 _ src) = frame-free-source? src
+frame-free-form? (Add64 _ src) = frame-free-source? src
+frame-free-form? (Sub64 _ src) = frame-free-source? src
+frame-free-form? (Multiply64 _ src) = frame-free-source? src
+frame-free-form? (And64 _ src) = frame-free-source? src
+frame-free-form? (Or64 _ src) = frame-free-source? src
+frame-free-form? (Xor64 _ src) = frame-free-source? src
+frame-free-form? (Compare64 _ src) = frame-free-source? src
+frame-free-form? (MultiplyLiteral64 dest src value) =
+  frame-free-source? src and literal-product-supported? dest src value
+frame-free-form? (MoveImmediate64 _ _) = True
+frame-free-form? (Neg64 _) = True
+frame-free-form? (Test64 _ _) = True
+frame-free-form? (SetLowByte _ _) = True
+frame-free-form? (ZeroExtendLowByte64 _ _) = True
+frame-free-form? (Shift64Immediate _ _ count) = nat-less? count 64
+frame-free-form? (Shift64CL _ _) = True
+frame-free-form? SignExtendDividend64 = True
+frame-free-form? (Divide64 _ _) = True
+frame-free-form? _ = False
+
+volatile-only? : List GPR → Bool
+volatile-only? [] = True
+volatile-only? (reg ∷ rest) =
+  not (register=? reg RSP) and not (is-callee-saved? reg) and volatile-only? rest
+
+frame-free-instruction? : Instruction → Bool
+frame-free-instruction? ins =
+  frame-free-form? ins and volatile-only? (instruction-reads ins) and
+  volatile-only? (instruction-writes ins)
+
+frame-free-atoms? : List CallAtom → Bool
+frame-free-atoms? [] = True
+frame-free-atoms? (ExistingInstruction ins ∷ rest) =
+  frame-free-instruction? ins and frame-free-atoms? rest
+frame-free-atoms? _ = False
+
+frame-free-fragments? : List (List CallAtom) → Bool
+frame-free-fragments? [] = True
+frame-free-fragments? (fragment ∷ rest) =
+  frame-free-atoms? fragment and frame-free-fragments? rest
+
+frame-free-prep? : Terminal → List CallAtom → Bool
+frame-free-prep? ReturnWord [ExistingInstruction ins] =
+  return-load-form? ins and frame-free-instruction? ins
+frame-free-prep? ReturnWord _ = False
+frame-free-prep? _ prep = frame-free-atoms? prep
+
+frame-free-blocks? : List CallBlock → Bool
+frame-free-blocks? [] = True
+frame-free-blocks? (CallBasicBlock _ fragments prep end ∷ rest) =
+  frame-free-fragments? fragments and frame-free-prep? end prep and frame-free-blocks? rest
+
+;;; Only the canonical entry captures and epilogue may disappear.
+;;; Replay the exact forwarding relation from the original ABI order,
+;;; then separately inspect all candidate machine forms.
+verify-frame-omission? : EffectNativeProgram → List CallBlock → List CallBlock → Bool
+verify-frame-omission? program old candidate =
+  effect-abi-envelope? program and
+  nat-equal? (effect-callee-count (effect-native-frame program)) 0 and
+  call-blocks=? candidate
+    (forward-leaf-blocks
+      (forwardable-parameters 0
+        (effect-parameters (verified-effects-source (effect-native-source program))) old) old) and
+  frame-free-blocks? candidate
+
+data EffectEmission :: Set
+  EmitEffects : FramePlan → List Instruction → List CallBlock → Nat → Bool → EffectEmission
+
+emission-frame : EffectEmission → FramePlan
+emission-frame (EmitEffects frame _ _ _ _) = frame
+
+emission-prologue : EffectEmission → List Instruction
+emission-prologue (EmitEffects _ prologue _ _ _) = prologue
+
+emission-blocks : EffectEmission → List CallBlock
+emission-blocks (EmitEffects _ _ blocks _ _) = blocks
+
+emission-dead-stores : EffectEmission → Nat
+emission-dead-stores (EmitEffects _ _ _ count _) = count
+
+emission-frame-omitted? : EffectEmission → Bool
+emission-frame-omitted? (EmitEffects _ _ _ _ omitted) = omitted
+
+framed-emission : EffectNativeProgram → List CallBlock → Nat → EffectEmission
+framed-emission program blocks removed =
+  EmitEffects (effect-frame-plan (effect-native-frame program))
+    (effect-native-prologue program) blocks removed False
+
+try-omit-frame : EffectNativeProgram → List CallBlock → Nat → EffectEmission
+try-omit-frame program blocks removed =
+  let params = effect-parameters (verified-effects-source (effect-native-source program)) in
+  let candidate = forward-leaf-blocks (forwardable-parameters 0 params blocks) blocks in
+  verify-frame-omission? program blocks candidate
+    | True = EmitEffects (NativeFrame 0 [] 0) [] candidate removed True
+    | False = framed-emission program blocks removed
+
+plan-effect-emission : EffectNativeProgram → EffectEmission
+plan-effect-emission program
+  | not (effect-abi-envelope? program) ->
+      framed-emission program (effect-native-blocks program) 0
+  | otherwise ->
+      eliminate-dead-homes (effect-value-words (effect-native-frame program))
+        (effect-native-blocks program)
+        | DeadHomesRemoved blocks removed = try-omit-frame program blocks removed

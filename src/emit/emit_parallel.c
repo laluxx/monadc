@@ -34,7 +34,8 @@ void emit_parallel_stats(emit_parallel_stats_t *out) {
     return;
   out->regions = atomic_load_explicit(&region_count, memory_order_relaxed);
   out->tasks = atomic_load_explicit(&task_count, memory_order_relaxed);
-  out->serial_regions = atomic_load_explicit(&serial_count, memory_order_relaxed);
+  out->serial_regions =
+      atomic_load_explicit(&serial_count, memory_order_relaxed);
   (void)stats;
 }
 
@@ -60,16 +61,20 @@ typedef struct {
   size_t lo;
   size_t hi;
   _Atomic int *failed;
+  const struct MonDiagnosticPolicy *diagnostic_policy;
 } emit_parallel_job_t;
 
 static void *emit_parallel_worker(void *arg) {
   emit_parallel_job_t *job = (emit_parallel_job_t *)arg;
+  const struct MonDiagnosticPolicy *previous =
+      emit_set_diagnostic_policy(job->diagnostic_policy);
   for (size_t i = job->lo; i < job->hi; ++i) {
     if (atomic_load_explicit(job->failed, memory_order_relaxed))
       break;
     if (!job->fn(i, job->ctx))
       atomic_store_explicit(job->failed, 1, memory_order_relaxed);
   }
+  (void)emit_set_diagnostic_policy(previous);
   return NULL;
 }
 #endif
@@ -97,6 +102,8 @@ bool emit_parallel_for(size_t count, size_t work_items,
      * partition keeps each worker's stores sequential in memory.
      */
     size_t chunk = (count + workers - 1) / workers;
+    const struct MonDiagnosticPolicy *diagnostic_policy =
+        emit_active_diagnostic_policy();
 
     pthread_t tids[EMIT_PARALLEL_MAX_THREADS];
     emit_parallel_job_t jobs[EMIT_PARALLEL_MAX_THREADS];
@@ -108,7 +115,8 @@ bool emit_parallel_for(size_t count, size_t work_items,
       size_t hi = lo + chunk;
       if (hi > count)
         hi = count;
-      jobs[started] = (emit_parallel_job_t){fn, ctx, count, lo, hi, &failed};
+      jobs[started] = (emit_parallel_job_t){
+          fn, ctx, count, lo, hi, &failed, diagnostic_policy};
       if (pthread_create(&tids[started], NULL, emit_parallel_worker,
                          &jobs[started]) != 0)
         break;

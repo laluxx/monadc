@@ -1,0 +1,30 @@
+:TEST-ID tests.codegen.type.dep.indexed-match-branch-index-mismatch
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY dependent-types
+:TEST-SUBSET indexed-gadts
+:TEST-QUALITY diagnostic-contract-regression
+:TEST-CONTEXT monadc.context.type-theory.indexed-gadt-refinement
+:TEST-PURPOSE Reject an explicit indexed match branch whose constructor field has a different index from the declared result.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC Couldn't match expected type
+:TEST-MENU errors/codegen/adt-pattern-coverage/atom.type.dep.indexed-match-branch-index-mismatch
+:TEST-MENU-PATH codegen/errors/adt-pattern-coverage/atom.type.dep.indexed-match-branch-index-mismatch
+:TEST-ATOM-LEAF atom.type.dep.indexed-match-branch-index-mismatch
+:TEST-CLI-TARGET codegen errors adt-pattern-coverage
+
+(module Main)
+
+data NatI :: Type
+  ZI : NatI
+  SI : NatI -> NatI
+
+data FinI :: NatI -> Type
+  FZI : FinI (SI n)
+  FSI : FinI n -> FinI (SI n)
+
+(define invalidTailI
+  (lambda ([index : FinI (SI (SI ZI))] -> FinI (SI (SI ZI)))
+    (match index with
+      FZI -> FZI
+      [FSI i] -> i)))

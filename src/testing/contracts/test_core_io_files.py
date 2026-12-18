@@ -370,7 +370,7 @@ show (left? (path-kind {missing_path}))
                 [str(executable)], cwd=work, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(ran.returncode, 0, ran.stdout)
-            self.assertEqual(ran.stdout, "1\n0\n0\n1\n1\n1\nTrue\n")
+            self.assertEqual(ran.stdout, "true\nfalse\nfalse\ntrue\ntrue\ntrue\nTrue\n")
 
     def test_metadata_reports_kind_size_permissions_links_and_timestamp(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -778,9 +778,8 @@ show (fromRight (set-file-permissions {target} 384) (0 - 1))
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(ran.returncode, 0, ran.stdout)
             # Scalar payload bits survive, but the imported polymorphic
-            # eliminator currently loses Bool's nominal identity and shows
-            # its optimized representation as 0/1.
-            self.assertEqual(ran.stdout, "0\n6\n1\n0\n0\n0\n0\n")
+            # Boolean outputs use Monad's textual Bool representation.
+            self.assertEqual(ran.stdout, "false\n6\ntrue\n0\n0\n0\n0\n")
             self.assertEqual(target.read_text(), "abc")
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 

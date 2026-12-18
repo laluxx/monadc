@@ -1,0 +1,398 @@
+#+TITLE: Cycle 126 — J-Certified Singleton Contraction
+#+SUBTITLE: A precise implementation plan for proof-relevant variable solving
+#+DATE: 2026-11-03
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:nil
+#+TODO: TODO(t) NEXT(n) ACTIVE(a) VERIFY(v) BLOCKED(b) | DONE(d)
+#+TAGS: research(r) theory(t) monad(m) compiler(c) proof(p) tests(T) native(n)
+#+PROPERTY: header-args :eval never :exports code
+#+PRIORITIES: A C B
+
+* TODO [#A] Deliver a checked equivalence for one variable-equation pair :theory:monad:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-contract
+:STATUS: Planned; no Cycle 126 implementation or verification claimed
+:END:
+
+Cycle 125 constructs checked /instances/ of dependent equation telescopes.
+Cycle 126 must justify a particular variable-solving step by constructing
+both context maps and genuine dependent inverse proofs. This is the prerequisite
+recorded in [[file:Selfhosting-Roadmap.org][the self-hosting roadmap]], before general dependent coverage.
+
+This file is the implementation contract. All commands below are future gates,
+not reports of work completed. Proposed module names are suggestions; their
+responsibilities and proof obligations are requirements.
+
+** TODO Fix the bounded slice before writing implementation
+- [ ] Support an adjacent newest variable and its identity-proof binder.
+- [ ] Require the proposed solution term to live entirely in the preceding context.
+- [ ] Construct actual original-kernel terms, substitutions and typing evidence.
+- [ ] Prove contraction using identity elimination J, without K or UIP.
+- [ ] Transport at least one later dependent goal that mentions both removed binders.
+- [ ] Integrate the checked result through the original program-goal and typed-work path.
+- [ ] Preserve Cycle 125's instance checker and its existing meaning.
+
+** TODO State the limits in the implementation specification
+- [ ] Do not claim arbitrary dependent unification, a complete MGU procedure or coverage completeness.
+- [ ] Do not implement general variable permutation or arbitrary telescope suffix contraction here.
+- [ ] Do not infer impossibility from an unsupported equation or exhausted checking budget.
+- [ ] Do not add a trusted conversion rule or a second kernel syntax.
+- [ ] Do not equate a selected proof instance with an equivalence of contexts.
+- [ ] Keep source readiness, native execution and self-hosting as distinct milestones.
+
+* NEXT [#A] Ground the design in research and current source :research:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-research
+:END:
+
+** TODO Read the exact variable-solving argument
+Primary reference: Jesper Cockx, Dominique Devriese and Frank Piessens,
+/Unifiers as Equivalences: Proof-Relevant Unification of Dependently Typed Data/,
+ICFP 2016.
+
+- [[https://jesper.sikanda.be/files/unifiers-as-equivalences.pdf][Author-hosted paper PDF]]
+- [[https://doi.org/10.1145/2951913.2951917][DOI and publication record]]
+
+- [ ] Read §4.4, especially solution rule (19) and deletion rule (20), printed page 277.
+- [ ] Record the exact direction of each map before translating the notation.
+- [ ] Implement the variable-plus-equation contraction justified by J.
+- [ ] Keep deletion of a fixed reflexive equation outside the supported fragment.
+
+The distinction matters: solving a variable together with its equality witness
+has a J-based inverse argument. Deleting an arbitrary loop witness requires
+additional justification; the paper's deletion rule invokes K. Cycle 126 must
+preserve that boundary rather than silently erase proof information.
+
+** TODO Use supporting literature to audit assumptions
+- [ ] Consult Cockx and Devriese, /Proof-relevant unification: Dependent pattern matching with only the axioms of your type theory/, JFP 2018:
+  [[https://www.cambridge.org/core/journals/journal-of-functional-programming/article/proofrelevant-unification-dependent-pattern-matching-with-only-the-axioms-of-your-type-theory/E54D56DC3F5D5361CCDECA824030C38E][Cambridge publication]].
+- [ ] Check the treatment of proof-relevant solutions and explicit assumptions before extending the supported fragment.
+- [ ] Consult Cockx, Devriese and Piessens, /Eliminating dependent pattern matching without K/, JFP 2016:
+  [[https://doi.org/10.1017/S0956796816000174][DOI]].
+- [ ] Use [[https://jesper.sikanda.be/files/thesis-final-digital.pdf][Cockx's thesis]] as a reference index for dependent pattern matching and proof-relevant unification.
+- [ ] Check the executable proof against [[https://agda.readthedocs.io/en/latest/language/without-k.html][Agda's without-K documentation]].
+- [ ] Check universe calculations against [[https://agda.readthedocs.io/en/latest/language/universe-levels.html][Agda's universe-level documentation]].
+
+These references guide the obligations; citing them does not establish that
+the Monad implementation satisfies their theorems.
+
+** TODO Compare the representation with the actual Agda Core source
+Pinned comparison target:
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][jespercockx/agda-core at 0c2d2cf]].
+
+- [ ] Inspect =Syntax/Substitute.agda= for binder lifting and substitution conventions.
+- [ ] Inspect =Rules/Typing.agda= for the original typing judgment boundaries.
+- [ ] Inspect =Syntax/Signature.agda= before making signature-relative claims.
+- [ ] Document the correspondence; do not describe Cycle 126 as an upstream feature without source evidence.
+
+** TODO Read the local implementation boundaries
+- [ ] Read [[file:Cycle125-Native-Dependent-Index-Solutions.org][Cycle 125's specification and limitations]].
+- [ ] Read [[file:../Syntax/Agda/Core/Syntax/IndexRefinements.mon][IndexRefinements.mon]].
+- [ ] Read [[file:../Syntax/Agda/Core/Rules/KernelIndexSolutions.mon][KernelIndexSolutions.mon]].
+- [ ] Read [[file:../Syntax/Agda/Core/Checkers/KernelIndexedUnification.mon][KernelIndexedUnification.mon]].
+- [ ] Read [[file:../Syntax/Agda/Core/Rules/ContextEquivalences.mon][ContextEquivalences.mon]] before choosing the new evidence interface.
+- [ ] Read the [[file:../../mark/docs/language.mark][Mark language manual]] and [[file:../../mark/docs/core.mark][Core library summary]].
+
+The existing =CertifiedContextEquivalence= asks for pointwise /conversion/
+inverse laws. A J-derived propositional inverse is a different obligation.
+Do not weaken that existing interface or manufacture conversion evidence to fit it.
+
+* TODO [#A] Write the mathematical contract before the checker :theory:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-mathematics
+:DEPENDS_ON: cycle126-research
+:END:
+
+** TODO Specify the source and contracted contexts precisely
+Assume the original signature K and a checked context Γ, with:
+
+#+begin_example
+K ; Γ ⊢ A : U ℓ
+K ; Γ ⊢ t : A
+S ≔ Γ , x : A , p : Id (A ↑) x (t ↑)
+#+end_example
+
+Here ↑ is the actual weakening into the extended context. The solution t has
+no access to x or p. State all de Bruijn indices in the implementation notes.
+
+- [ ] Check formation of Γ, A, t and the complete source S before contraction.
+- [ ] State universe levels without assuming that every type inhabits U₀.
+- [ ] Distinguish an equation over a fresh variable from an arbitrary fixed loop.
+- [ ] Choose one equation orientation first; add the opposite only with checked symmetry evidence.
+
+** TODO Define both original substitutions and check their direction
+Using substitutions as source variables mapped to target terms:
+
+#+begin_example
+σ : S → Γ       x ↦ t, p ↦ refl A t
+τ : Γ → S       each Γ-variable weakened through x and p
+#+end_example
+
+- [ ] Build σ with the original substitution constructors and original =Refl= syntax.
+- [ ] Build τ through two genuine weakenings, including dependent domains.
+- [ ] Check both as =KernelTypedMap= values in the same admitted signature.
+- [ ] Verify the order of =compose= against the implementation, not the diagram alone.
+- [ ] For the current convention, check =compose σ τ : S → S= and =compose τ σ : Γ → Γ=.
+
+Implementation anchors:
+[[file:../Syntax/Agda/Core/Syntax/Context.mon][Context.mon]],
+[[file:../Syntax/Agda/Core/Syntax/Substitute.mon][Substitute.mon]],
+[[file:../Syntax/Agda/Core/Rules/KernelTypedSubstitutions.mon][KernelTypedSubstitutions.mon]],
+[[file:../Syntax/Agda/Core/Checkers/KernelTypedSubstitutionChecking.mon][KernelTypedSubstitutionChecking.mon]].
+
+** TODO Prove the two inverse laws at the right strength
+- [ ] Establish the Γ-side composite as the identity, using native checking for the concrete map.
+- [ ] Establish the S-side composite by a dependent propositional homotopy derived from J.
+- [ ] Make the homotopy's endpoints and direction explicit in its type.
+- [ ] Transport the proof coordinate along the path of the value coordinate.
+- [ ] Reject a flat list of same-fibre equalities when the fibres actually depend on earlier coordinates.
+- [ ] Keep the source-side propositional law distinct from =KernelConverts=.
+
+A suitable construction packages the varying coordinates as the singleton
+fibre Σ (x : A). Id A x t. Use identity elimination to connect its canonical
+point (t, refl) with an arbitrary point (x, p), with the chosen orientation.
+The concrete encoding must use the existing Σ, identity and J terms.
+
+** TODO Specify a checkable evidence record
+Proposed module: =Rules/KernelSingletonContraction.mon=.
+
+- [ ] Index the receipt by the original signature, contexts, A, t and both actual maps.
+- [ ] Include both =KernelTypedMap= derivations.
+- [ ] Include the actual J-generated proof term and its native typing derivation.
+- [ ] Include the checked endpoint types and any transport term required by the chosen encoding.
+- [ ] Record concrete inverse-law witnesses rather than a Boolean or an asserted theorem name.
+- [ ] Keep all receipt construction behind a checker that validates every field.
+- [ ] Add no constructor to the authoritative kernel typing or conversion rules.
+
+* TODO [#A] Add failing behavioral tests before implementation :tests:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-red-tests
+:DEPENDS_ON: cycle126-mathematics
+:END:
+
+Proposed tests: =core/tests/test_cycle126_singleton_contraction.py=,
+=core/tests/test_cycle126_contraction_model.py= and
+=core/tests/test_cycle126_agda.py=. Source-contract assertions supplement,
+but cannot replace, observable checking and proof tests.
+
+** TODO Cover positive contractions
+- [ ] Generic retained parameters A : U₀ and t : A.
+- [ ] A solution t that is an earlier retained variable rather than a closed constant.
+- [ ] A type A depending on an earlier context entry.
+- [ ] A nontrivial supported Π or Σ term as the solution.
+- [ ] The exact two-binder projection and canonical insertion maps.
+- [ ] Both inverse laws, including transport of the proof coordinate.
+- [ ] A later dependent goal whose type mentions x and p.
+- [ ] A checked raw-program goal producing typed-work evidence.
+
+** TODO Cover adversarial and unsupported inputs
+- [ ] Wrong equality endpoint, wrong result fibre and wrong proof orientation.
+- [ ] Incorrect universe annotation or malformed original context.
+- [ ] A solution mentioning x, p or an out-of-scope variable.
+- [ ] A map with the right length but an incorrectly weakened dependent domain.
+- [ ] A supplied proof from the wrong signature or constructor family.
+- [ ] A fixed loop p : Id A t t presented as an erasable singleton.
+- [ ] Nonadjacent binders or a requested permutation outside this cycle's fragment.
+- [ ] A proposed propositional path passed off as judgmental conversion.
+- [ ] Zero budget and exhausted checking remain explicit failures or blocked results.
+- [ ] A valid first goal followed by an invalid contraction rejects the whole work item.
+
+* TODO [#A] Construct and check the Monad terms :monad:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-checker
+:DEPENDS_ON: cycle126-red-tests
+:END:
+
+Proposed module: =Checkers/KernelSingletonContraction.mon=.
+
+** TODO Reuse the native representation and checker
+- [ ] Use the existing =Term= alias and =Context= constructors.
+- [ ] Reuse native sort checking, term checking and typed-map checking.
+- [ ] Validate original source obligations before trying the proposed contraction.
+- [ ] Build the canonical insertion and projection explicitly.
+- [ ] Reject unsupported shapes with a structured reason.
+- [ ] Carry position and native-checking error information where useful.
+
+Read [[file:../Syntax/Agda/Core/Syntax/Term.mon][Term.mon]],
+[[file:../Syntax/Agda/Core/Checkers/KernelBidirectional.mon][KernelBidirectional.mon]] and
+[[file:../Syntax/Agda/Core/Rules/KernelCaseTyping.mon][the authoritative kernel judgments]].
+
+** TODO Construct the J motive and its checked witness
+- [ ] Write the mathematical motive beside its Monad implementation.
+- [ ] Lift through both J motive binders with the existing substitution operations.
+- [ ] Construct the reflexive branch in the exact expected fibre.
+- [ ] Check the complete =ElimJ= term at the explicit inverse-law type.
+- [ ] Check every generated term in the original admitted signature.
+- [ ] Reuse existing substitution and replay machinery rather than duplicating it.
+
+Read [[file:../Syntax/Agda/Core/Rules/KernelSigmaJJudgments.mon][KernelSigmaJJudgments.mon]],
+[[file:../Syntax/Agda/Core/Checkers/KernelSigmaJSubstitution.mon][KernelSigmaJSubstitution.mon]] and
+[[file:../Syntax/Agda/Core/Checkers/KernelSigmaJReplay.mon][KernelSigmaJReplay.mon]].
+
+** TODO Transport a dependent continuation concretely
+- [ ] Choose a supported later goal C whose syntax depends on x and p.
+- [ ] Check C in S and its reindexed form in Γ.
+- [ ] Build the transport term using the checked homotopy and original identity elimination.
+- [ ] Check the transported term at its exact target type.
+- [ ] Add a wrong-fibre continuation that fails for a meaningful reason.
+- [ ] Claim only the transport instances actually checked; do not assert a universal preservation theorem without proof.
+
+** TODO Make the source readable as a mathematical development
+- [ ] Use Unicode consistently where supported by the surrounding dialect.
+- [ ] Give maps, motives and laws descriptive names and short type signatures.
+- [ ] Separate top-level declarations with two blank lines.
+- [ ] Keep explanatory comments about binders and fibres next to the construction they explain.
+- [ ] Avoid placeholder witnesses, opaque success flags and runtime escape hatches.
+
+* TODO [#A] Integrate the receipt into the compiler's original goal path :compiler:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-integration
+:DEPENDS_ON: cycle126-checker
+:END:
+
+** TODO Add an explicit contraction goal and evidence case
+Proposed names: =GoalSingletonContraction= and =HasSingletonContraction=.
+These names are planned, not existing APIs.
+
+- [ ] Extend [[file:../Syntax/Agda/Core/Rules/KernelProgramGoals.mon][KernelProgramGoals.mon]] with the bounded request.
+- [ ] Dispatch through [[file:../Syntax/Agda/Core/Checkers/KernelProgramChecking.mon][KernelProgramChecking.mon]].
+- [ ] Carry the checked receipt through [[file:../Syntax/Agda/Core/Rules/KernelProgramEvidence.mon][KernelProgramEvidence.mon]].
+- [ ] Verify compatibility with [[file:../Syntax/Agda/Core/Checkers/KernelTypedHandoff.mon][KernelTypedHandoff.mon]].
+- [ ] Replay from original admitted declarations and goals, without trusting cached conclusions.
+- [ ] Keep =HasIndexSolution= as instance evidence; never upgrade it implicitly.
+
+** TODO Add executable Monad canaries
+Proposed module: =Checkers/KernelSingletonContractionCanaries.mon=.
+
+- [ ] Include positive generic and dependent-goal assertions.
+- [ ] Include negative scope, fibre, fixed-loop and budget assertions.
+- [ ] Exercise the public raw-program inspection path, not only private helper calls.
+- [ ] Assert actual work rejection for a late invalid goal.
+- [ ] Ensure the native test frontend discovers every intended assertion.
+
+* TODO [#A] Mechanically check the central theorem and independent model :proof:tests:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-proofs
+:DEPENDS_ON: cycle126-mathematics
+:END:
+
+** TODO Add a safe, without-K Agda proof
+Proposed file: =core/proofs/Cycle126/SingletonContraction.agda=.
+
+- [ ] Use =--safe --without-K= and universe-polymorphic definitions.
+- [ ] Define the singleton fibre and canonical point.
+- [ ] Prove its contraction by J with the same orientation as the Monad construction.
+- [ ] Prove the dependent pair law, including its proof coordinate.
+- [ ] Exhibit dependent continuation transport.
+- [ ] Avoid postulates, termination escapes, UIP and K.
+- [ ] Explain the correspondence to the generated Monad witness and its remaining verification limits.
+- [ ] Register the submission in [[file:../../src/testing/contracts/test_agda_proof_submissions.py][the existing Agda proof gate]].
+
+Use [[file:../proofs/Cycle125/DependentInstances.agda][Cycle 125's proof]] for local conventions;
+its instance laws are not already the required equivalence theorem.
+
+** TODO Extend the independent semantic test model
+- [ ] Check both substitutions against dependent source and target contexts.
+- [ ] Check both inverse laws at the dependent types they inhabit.
+- [ ] Exercise later proof-dependent fibres and adversarial wrong transports.
+- [ ] Record deterministic seeds and finite-model bounds.
+- [ ] Keep model evaluation independent of the implementation's substitution code.
+- [ ] State plainly that finite trials do not prove general soundness.
+- [ ] Treat the Agda theorem, model checks and Monad native replay as separate evidence.
+
+* TODO [#A] Run acceptance gates and report the actual execution boundary :native:tests:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-gates
+:DEPENDS_ON: cycle126-integration cycle126-proofs
+:END:
+
+** TODO Run focused checks after creating the implementation
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle126*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle125*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+#+end_src
+
+- [ ] Keep Cycle 125's selected-instance and proof-dependent telescope regressions passing.
+- [ ] Run the existing substitution and Σ/J regression suites affected by the implementation.
+- [ ] Record test counts and exact commands in generated artifacts under =build/test/cycle126/=.
+- [ ] Do not replace native behavior tests with source-text pattern checks.
+
+** TODO Verify the complete local dependency closure
+After the canary module exists, generate and then check its closure:
+
+#+begin_src sh
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelSingletonContractionCanaries \
+  --manifest build/test/cycle126/contraction-closure.json --write
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelSingletonContractionCanaries \
+  --manifest build/test/cycle126/contraction-closure.json --check
+python3 -B core/tools/cycle114_foundation.py --kernel-check
+#+end_src
+
+- [ ] Confirm actual tool options before running unfamiliar commands.
+- [ ] Require an acyclic closure with no unresolved local imports for the new entry.
+- [ ] Record pre-existing whole-tree import failures separately from new closure failures.
+- [ ] Never invent missing provenance artifacts to make an audit appear green.
+
+** TODO Attempt the normal native core gate
+#+begin_src sh
+MONAD_CORE_TEST_FILTER=KernelSingletonContractionCanaries ./make --no-color core
+#+end_src
+
+- [ ] Record the exact original-tree result before any isolated diagnostic.
+- [ ] Confirm how many assertions were discovered and how many actually executed.
+- [ ] Require real native execution before labeling the slice native-verified.
+- [ ] If blocked, retain the first relevant diagnostic, command and source location.
+- [ ] If using an isolated diagnostic copy, preserve the entire dependency closure byte-for-byte.
+- [ ] Never present that isolated result as a successful full-tree build.
+
+Cycle 125 observed unrelated inventory failures in the normal gate. Its isolated
+diagnostic then stopped at =core/Builtin/Sigma.mon:26:69= with =MON-00092=;
+zero new assertions executed. Recheck the current tree rather than assuming
+that diagnostic is still the first blocker.
+
+** TODO Verify Mark documentation after implementation
+#+begin_src sh
+./make verify-docs
+#+end_src
+
+- [ ] Verify Mark source citations and local links after changing documented behavior.
+- [ ] Preserve concurrent and unrelated compiler changes.
+- [ ] Broaden testing only when the touched surface or observed failures justify it.
+
+* TODO [#B] Publish the cycle with honest maturity evidence :compiler:
+:PROPERTIES:
+:CUSTOM_ID: cycle126-handoff
+:DEPENDS_ON: cycle126-gates
+:END:
+
+** TODO Write the implementation specification and handoff
+Proposed specification: =core/docs/Cycle126-J-Certified-Singleton-Contraction.org=.
+
+- [ ] Present the theorem, contexts, maps, J motive and checked inverse laws first.
+- [ ] Link the exact source, canaries, Agda theorem and reproducible commands.
+- [ ] State supported shapes, unsupported shapes and the fixed-loop boundary.
+- [ ] State whether later dependent transport was actually implemented and checked.
+- [ ] Report source lines only as a size measure, never as a correctness argument.
+- [ ] Update the roadmap only to the readiness level established by evidence.
+- [ ] Update the relevant Mark records with verified source and test links.
+- [ ] Print the requested full subsystem comparison dashboard when the cycle is completed.
+- [ ] Keep percentages unchanged unless concrete evidence supports a revised estimate.
+- [ ] Keep production integration and end-to-end self-hosting at their demonstrated levels.
+
+** TODO Require these exit conditions before calling the slice complete
+- [ ] Original source context, both maps and the J witness are checked natively by the Monad algorithms.
+- [ ] The source-side inverse is represented by a real dependent propositional proof.
+- [ ] A continuation depending on both contracted binders has checked transport evidence.
+- [ ] The public program-goal path accepts valid evidence and atomically rejects invalid work.
+- [ ] The safe without-K theorem and independent model checks pass.
+- [ ] The new closure is complete and prior focused regressions pass.
+- [ ] Actual native execution status is explicit, including any external blocker.
+- [ ] No trusted rule, UIP assumption or duplicate kernel representation was added.
+
+** TODO Name exactly one next prerequisite after evaluating the results
+- [ ] If native execution remains blocked, identify the concrete compiler failure as the integration gate.
+- [ ] Otherwise choose the next proved unification rule or dependent coverage consumer from the remaining obligations.
+- [ ] Do not let a successful singleton contraction stand in for general coverage correctness.

@@ -1,0 +1,16 @@
+:TEST-ID tests.reader.not-equal-alias
+:TEST-CONTEXT doc.compiler.wisp.inequality-guards
+:TEST-PURPOSE Parenthesized infix inequality uses the same comparison spelling as Wisp guards.
+:TEST-ATOM The /= token is one comparison operator; ordinary division and quoted text retain their meaning.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 VHJ1ZQpGYWxzZQo0CmEgLz0gYgo=
+:TEST-TIER regression
+:TEST-MENU reader
+
+(module Main)
+
+
+(show (1 /= 2))
+(show (2 /= 2))
+(show (/ 8 2))
+(show "a /= b")

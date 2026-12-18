@@ -1,4 +1,5 @@
 #include "macro.h"
+#include "compiler_diagnostic.h"
 #include "reader.h"
 #include <stdbool.h>
 #include <stdio.h>
@@ -16,16 +17,20 @@ static char *xstrdup(const char *s) {
   return r;
 }
 
-/* Global gensym counter — never resets so every expansion site gets
- * a globally unique suffix even across multiple calls to macro_expand_all. */
+/* Thread-local gensym counter — never resets, even across macro_clear(), so
+ * each expansion site on this compiler thread gets a distinct suffix. */
 static MONAD_THREAD_LOCAL unsigned long g_macro_gensym = 0;
 
 static bool macro_debug(void) {
+  if (reader_diagnostic_json_enabled())
+    return false;
   const char *value = getenv("MONAD_MACRO_DEBUG");
   return value && value[0] && strcmp(value, "0") != 0;
 }
 
 static bool macro_trace_enabled(void) {
+  if (reader_diagnostic_json_enabled())
+    return false;
   const char *value = getenv("MONAD_MACRO_TRACE");
   return value && value[0] && strcmp(value, "0") != 0;
 }
@@ -274,8 +279,8 @@ static char *macro_owner_key(const char *path) {
 void macro_scope_push(const char *owner_file) {
   MacroScope *scope = calloc(1, sizeof(*scope));
   if (!scope) {
-    fprintf(stderr, "error: out of memory creating macro scope\n");
-    exit(1);
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory creating macro scope");
   }
   scope->owner_file = macro_owner_key(owner_file);
   scope->previous = g_macro_scope;
@@ -300,8 +305,8 @@ void macro_scope_allow(const char *owner_file) {
         realloc(g_macro_scope->allowed_files, capacity * sizeof(*files));
     if (!files) {
       free(key);
-      fprintf(stderr, "error: out of memory growing macro scope\n");
-      exit(1);
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory growing macro scope");
     }
     g_macro_scope->allowed_files = files;
     g_macro_scope->allowed_capacity = capacity;
@@ -390,6 +395,7 @@ static void registry_add(const char *name, AST *lambda, bool exported) {
     params[i].type_name = xstrdup(lambda->lambda.params[i].type_name);
     params[i].is_rest = lambda->lambda.params[i].is_rest;
     params[i].is_anon = lambda->lambda.params[i].is_anon;
+    params[i].is_implicit = lambda->lambda.params[i].is_implicit;
   }
 
   unsigned int h = macro_hash(name);
@@ -405,8 +411,8 @@ static void registry_add(const char *name, AST *lambda, bool exported) {
     e->def.lexical_imports =
         calloc(e->def.lexical_import_count, sizeof(*e->def.lexical_imports));
     if (!e->def.lexical_imports) {
-      fprintf(stderr, "error: out of memory capturing transformer imports\n");
-      exit(1);
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory capturing transformer imports");
     }
     for (size_t i = 0; i < e->def.lexical_import_count; i++)
       e->def.lexical_imports[i] = xstrdup(g_macro_scope->allowed_files[i]);
@@ -443,12 +449,10 @@ static MacroDef *registry_lookup(const char *name) {
     if (!e->def.exported)
       continue;
     if (imported && strcmp(imported->owner_file, e->def.owner_file) != 0) {
-      fprintf(stderr,
-              "%s:1:1: error: ambiguous Syntax transformer '%s' imported from "
-              "%s and %s\n",
-              g_macro_scope->owner_file, name, imported->owner_file,
-              e->def.owner_file);
-      exit(1);
+      reader_error_at_id(
+          MON_DIAG_AMBIGUOUS_SYNTAX_TRANSFORMER, 1, 1, 1,
+          "ambiguous Syntax transformer '%s' imported from %s and %s", name,
+          imported->owner_file, e->def.owner_file);
     }
     imported = &e->def;
   }
@@ -594,10 +598,10 @@ static MONAD_THREAD_LOCAL size_t g_syntax_eval_depth = 0;
 #define SYNTAX_EVAL_DEPTH_LIMIT 512u
 
 static void syntax_eval_error(const AST *node, const char *message) {
-  fprintf(stderr, "%s:%d:%d: error: %s\n",
-          current_filename ? current_filename : "<input>",
-          node ? node->line : 0, node ? node->column : 0, message);
-  exit(1);
+  int line = node ? node->line : 0;
+  int column = node ? node->column : 0;
+  reader_error_at_id(MON_DIAG_SYNTAX_TRANSFORMER_EVALUATION_FAILED, line,
+                     column, column, "%s", message);
 }
 
 static int syntax_boolean(AST *node, bool *value) {
@@ -638,7 +642,9 @@ static AST *syntax_eval_transformer_call(MacroDef *def, AST *call) {
   int argc = (int)call->list.count - 1;
   AST **args = calloc((size_t)(argc ? argc : 1), sizeof(*args));
   if (!args)
-    syntax_eval_error(call, "out of memory evaluating Syntax helper arguments");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, call ? call->line : 1,
+                    call ? call->column : 1,
+                    "out of memory evaluating Syntax helper arguments");
   for (int i = 0; i < argc; i++)
     args[i] = syntax_eval(call->list.items[i + 1]);
   BindTable bindings;
@@ -848,13 +854,12 @@ static AST *syntax_eval_impl(AST *node) {
   if (node->list.count == 3 && node->list.items[1] &&
       node->list.items[1]->type == AST_SYMBOL) {
     const char *infix = node->list.items[1]->symbol;
-    bool supported =
-        strcmp(infix, "+") == 0 || strcmp(infix, "-") == 0 ||
-        strcmp(infix, "*") == 0 || strcmp(infix, "/") == 0 ||
-        strcmp(infix, "<") == 0 || strcmp(infix, "<=") == 0 ||
-        strcmp(infix, ">") == 0 || strcmp(infix, ">=") == 0 ||
-        strcmp(infix, "==") == 0 || strcmp(infix, "=") == 0 ||
-        strcmp(infix, "!=") == 0;
+    bool supported = strcmp(infix, "+") == 0 || strcmp(infix, "-") == 0 ||
+                     strcmp(infix, "*") == 0 || strcmp(infix, "/") == 0 ||
+                     strcmp(infix, "<") == 0 || strcmp(infix, "<=") == 0 ||
+                     strcmp(infix, ">") == 0 || strcmp(infix, ">=") == 0 ||
+                     strcmp(infix, "==") == 0 || strcmp(infix, "=") == 0 ||
+                     strcmp(infix, "!=") == 0;
     if (supported) {
       AST *prefix = ast_new_list();
       ast_list_append(prefix, ast_new_symbol(infix));
@@ -955,7 +960,8 @@ static AST *syntax_eval_impl(AST *node) {
       free(lambda_body);
       ast_free(parameters);
       ast_free(body);
-      syntax_eval_error(node, "out of memory constructing Syntax lambda");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, node->line, node->column,
+                      "out of memory constructing Syntax lambda");
     }
     for (size_t i = 0; i < parameters->list.count; i++) {
       AST *parameter = parameters->list.items[i];
@@ -1237,12 +1243,9 @@ static AST *syntax_eval_impl(AST *node) {
       syntax_eval_error(node,
                         "syntax-error expects Syntax and a String literal");
     }
-    fprintf(stderr, "%s:%d:%d: error: %s\n",
-            current_filename ? current_filename : "<input>", target->line,
-            target->column, message->string);
-    ast_free(target);
-    ast_free(message);
-    exit(1);
+    reader_error_at_id(MON_DIAG_SYNTAX_TRANSFORMER_ERROR, target->line,
+                       target->column, target->end_column, "%s",
+                       message->string);
   }
 
   if (name && node->list.count == 2 &&
@@ -1612,6 +1615,7 @@ static AST *subst(AST *node, BindTable *bt, RenameTable *rt,
       np->type_name = op->type_name ? xstrdup(op->type_name) : NULL;
       np->is_rest = op->is_rest;
       np->is_anon = op->is_anon;
+      np->is_implicit = op->is_implicit;
     }
 
     lam->lambda.return_type =
@@ -1691,6 +1695,13 @@ static AST *subst(AST *node, BindTable *bt, RenameTable *rt,
     r->refinement.base_type = xstrdup(node->refinement.base_type);
     r->refinement.docstring = xstrdup(node->refinement.docstring);
     r->refinement.alias_name = xstrdup(node->refinement.alias_name);
+    r->refinement.type_parameters =
+        calloc(node->refinement.type_parameter_count,
+               sizeof(*r->refinement.type_parameters));
+    r->refinement.type_parameter_count = node->refinement.type_parameter_count;
+    for (size_t i = 0; i < node->refinement.type_parameter_count; i++)
+      r->refinement.type_parameters[i] =
+          xstrdup(node->refinement.type_parameters[i]);
     r->refinement.predicate =
         subst(node->refinement.predicate, bt, rt, macro_name);
     return r;
@@ -1722,13 +1733,21 @@ static bool bind_args(MacroDef *def, AST **args, int argc, BindTable *bt) {
   }
 
   if (argc < fixed) {
-    fprintf(stderr, "[macro] '%s': expected at least %d arg(s), got %d\n",
-            def->name, fixed, argc);
+    char message[512];
+    snprintf(message, sizeof(message),
+             "syntax transformer '%s' expected at least %d arguments, got %d",
+             def->name, fixed, argc);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_MACRO_ARGUMENT_ARITY_MISMATCH,
+                        NULL, 0, 0, 0, 0, message);
     return false;
   }
   if (rest_at < 0 && argc != fixed) {
-    fprintf(stderr, "[macro] '%s': expected exactly %d arg(s), got %d\n",
-            def->name, fixed, argc);
+    char message[512];
+    snprintf(message, sizeof(message),
+             "syntax transformer '%s' expected exactly %d arguments, got %d",
+             def->name, fixed, argc);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_MACRO_ARGUMENT_ARITY_MISMATCH,
+                        NULL, 0, 0, 0, 0, message);
     if (macro_debug()) {
       for (int i = 0; i < argc; i++) {
         char *json = ast_to_json(args[i]);
@@ -1991,7 +2010,8 @@ ASTList macro_expand_all(AST **exprs, size_t count) {
   size_t kept_count = 0;
   if (!kept) {
     free(exprs);
-    READER_ERROR(1, 1, "out of memory while preparing macro expansion");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while preparing macro expansion");
   }
 
   for (size_t i = 0; i < count; i++) {
@@ -2034,10 +2054,10 @@ ASTList macro_expand_all(AST **exprs, size_t count) {
   }
 
   if (rounds >= 64) {
-    fprintf(stderr,
-            "[macro] error: macro expansion did not reach fixpoint after "
-            "64 rounds — recursive macro detected, aborting\n");
-    exit(1);
+    reader_error_at_id(
+        MON_DIAG_MACRO_EXPANSION_DID_NOT_CONVERGE, 1, 1, 1,
+        "macro expansion did not reach fixpoint after 64 rounds; "
+        "recursive macro detected");
   }
 
   ASTList result;

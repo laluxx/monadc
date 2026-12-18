@@ -24,5 +24,5 @@ class Category cat where
   pipeCategory f g ->
     composeCategory g f
 
-  ;; higher-kinded: cat :: Type -> Type -> Type
-  ;; minimal complete definition: idCategory and composeCategory
+  | higher-kinded: cat :: Type -> Type -> Type
+  | minimal complete definition: idCategory and composeCategory

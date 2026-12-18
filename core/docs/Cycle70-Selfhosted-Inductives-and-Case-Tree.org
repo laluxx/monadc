@@ -1,0 +1,120 @@
+#+title: Cycle 70 — Self-Hosted Constructor, Record and Case Evaluation
+#+author: Laluxx
+#+startup: showall
+
+* Purpose
+
+Cycle 70 is an INTEGRATION increment on the exact released Cycle 69 tree.
+No replacement AST has been introduced: the existing =SCExpr n= is extended
+with constructor application, record literals, nominal projections, and
+case elimination carrying a one-binder motive. All 4 forms are traversed by
+the same renaming/substitution functions as Π, Σ and the two-binder J.
+
+The language is Monad. We want Agda-like first-class syntax, including typed
+parameterized modules, erased instances, GADTs and compiler-generated
+constructors. The source remains Monad-owned: surface syntax can change
+without changing the meaning of the mathematical objects.
+
+* Upstream research — verify against these implementations each cycle
+
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Term.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Signature.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Reduce.agda
+- https://agda.readthedocs.io/en/latest/language/coverage-checking.html
+- https://agda.readthedocs.io/en/latest/language/data-types.html
+
+Agda Core's term syntax and signature own stable names; its reducer executes
+constructor cases through an explicit elimination stack. Agda's coverage
+checker distinguishes simple constructor enumeration from indexed-pattern
+unification. This cycle implements a conservative COMPLETE enumeration for
+the first case, and does not invent proofs for the second.
+
+* New mathematical operations
+
+** Canonical syntax
+
+- =SCConstructor c arguments= introduces a nominal constructor value.
+- =SCRecordValue record fields= preserves original field identities.
+- =SCProjection field value= selects a nominal field.
+- =SCCase scrutinee motive arms= binds ONE variable in the motive; every
+  arm is a curried term with field binders in its lambda spine.
+
+The family type former remains the EXISTING =Global= application spine.
+No =Term2=, =CaseExpr= or second substitution calculus exists.
+
+** Source-level case and record algorithms
+
+- =CaseTrees.exact-coverage= detects absent, extra and repeated arms against
+  the checked inventory supplied by the caller. The empty inventory accepts
+  the empty set of arms, but this is NOT an absurd-elimination derivation.
+- =InductiveCoverage.check-case-coverage= requires all constructors even for
+  indexed families: excluding index-incompatible cases needs unification
+  evidence that is not yet implemented.
+- =ConstructorElaboration.check-constructor-arguments= validates each field
+  argument at the substituted dependent type.
+- =RecordElaboration.check-fields= instantiates each field's dependent type
+  with the preceding value, without confusing field ID with field ordinal.
+- =DeclarationBatch.stage-all= stages source-level names atomically. It is
+  NOT a new trusted signature or proof-authority mechanism.
+
+** Evaluation
+
+=Reduce.ConstructorCase.iota= selects branches and record fields by nominal
+identity. The existing =Reduce.Stack= and =Reduce.Machine= carry and execute
+these eliminations; strong normalization traverses all new subexpressions.
+Reduction on a raw term is a computational observation, not a typing proof.
+
+* IMPORTANT — admitted versus pending properties
+
+Implemented as Monad SOURCE and checked structurally/reference-only:
+
+- Four canonical constructors and all scope transformations.
+- Total finite case lookup, exact coverage and deterministic compilation.
+- Dependent constructor/record argument diagnostics.
+- Case/projection machine frames and normalizer traversal.
+- Structural equality and total occurrence traversal.
+
+Not yet implemented or verified:
+
+- Certified inductive *family* admission into =CheckedSignature Σ=.
+- Proof-relevant indexed constructor typing and return-index unification.
+- Typed case branches under dependent substitution and equality transport.
+- Mechanically certified strict positivity, termination and coverage.
+- Conversion evidence for ι and projections under dependent motives.
+- Executing/compiling these new Monad sources with production =monadc=.
+
+Importantly: =TypeCheck=, =GlobalTypeCheck= and =Derivations= reject the new
+forms when the family has not been certified. Merely constructing a
+=Case= or =Con= term must NOT produce =HasType=, =Converts= or theorem evidence.
+
+* Cycle 71 hand-off: make admission proof relevant
+
+The next cycle MUST consume these exact representations, not add another AST.
+
+1. Extend the SAME =Signature= and =CheckedSignature= to admit data and
+   record declarations with evidence of well-formed universes, constructor
+   targets, strictly positive occurrences, and unique nominal origins.
+2. Turn constructor diagnostics into explicit =HasType= derivations indexed
+   by the newly admitted family. Preserve parameter/field modalities.
+3. Implement exact return-index unification and motive specialization for
+   indexed cases, *proving* impossible branches instead of assuming them.
+4. Add conversion evidence for checked ι/projection reductions and construct
+   dependent case/record typing derivations in the self-hosted checker.
+5. Wire these into first-class module application, instance arguments,
+   open/import views and generated syntax from Cycles 53–59 and 69.
+6. Run real =monadc= compilation and real Agda checking as separate,
+   fail-closed release gates. No accepted compilation means no self-hosting.
+
+* Reproducibility and the Cycle 69 bundle
+
+This strict Cycle 70 delta contains the original released Cycle 69 TAR.GZ as
+=core/releases/core-cycle69-first-class-agda-mutaform-syntax-delta.tar.gz=.
+This is explicitly a NEW embedded release asset, not a replay of Cycle 69
+changed files. The embedded archive's SHA-256 is:
+
+  76a17c363e74f970ddfa2254bb04977bf7b9059da6da251e55357817ff9c977d
+
+For a repository at Cycle 68, FIRST extract the embedded Cycle 69 archive,
+THEN apply the Cycle 70 delta. For a repository already at Cycle 69, extract
+only Cycle 70. Never treat the nested archive as a source file to compile.

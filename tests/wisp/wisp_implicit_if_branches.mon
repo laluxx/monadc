@@ -1,0 +1,33 @@
+:TEST-ID tests.wisp.implicit-if-branches
+:TEST-CONTEXT monadc.context.style.multiline-conditionals
+:TEST-PURPOSE Parenthesized layout conditions with two direct branch expressions preserve both results.
+:TEST-ATOM A two-expression body lowers to a two-branch conditional without changing one-arm statement conditionals.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+:TEST-MENU-PATH wisp/implicit-if-branches
+:TEST-CLI-TARGET wisp implicit-if-branches
+
+module Wisp.ImplicitIfBranches []
+
+
+define choose-layout-branch :: Bool -> Int
+  condition ->
+    if (eq? condition True)
+      11
+      29
+
+
+define one-arm-layout-if :: Bool -state.writee-> Int
+  condition ->
+    def result 0
+    if (eq? condition True)
+      set! result 11
+    result
+
+
+tests
+  assert-eq (choose-layout-branch True) 11 "true selects the first layout branch"
+  assert-eq (choose-layout-branch False) 29 "false selects the second layout branch"
+  assert-eq (one-arm-layout-if True) 11 "one-arm if still executes its body"
+  assert-eq (one-arm-layout-if False) 0 "one-arm if still uses its unit false branch"

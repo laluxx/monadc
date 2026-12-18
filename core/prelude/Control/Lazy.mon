@@ -131,6 +131,10 @@ instance Evaluation Lazy
 tests
   :call-by-need-surface:
   assert-eq (force (delay (1 + 2))) 3 "Lazy delay/force preserves the pure value"
+  assert-eq
+    (force (applyA (pure (lambda (x) (+ x 1))) (pure 41)))
+    42
+    "Lazy applicative applies its delayed function to its delayed value"
   assert-eq (force (map (lambda (x) (x * 2)) (delay 4))) 8 "Lazy Functor maps under suspension"
   assert-eq (force (liftA2 (lambda (x y) (x + y)) (delay 3) (delay 5))) 8 "Lazy Applicative combines suspended values"
   assert-eq (demand-total (total-defer (lambda (_) 11))) 11 "TotalDemand discharges a total Lazy demand"

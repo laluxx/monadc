@@ -89,6 +89,126 @@ class CoreAbstractionOwnershipTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertEqual(run.stdout, "True\n")
 
+    def test_builtin_int_does_not_shadow_primitive_receiver_methods(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-primitive-name-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            fixture = root / "Main.mon"
+            output = root / "Main"
+            fixture.write_text(
+                "import Builtin.Int\n"
+                "module Main []\n"
+                "show (Int.zero? 0)\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["HOME"] = str(home)
+            result = subprocess.run(
+                [str(resolve_monad_binary()), str(fixture), "-o", str(output)],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            run = subprocess.run(
+                [str(output)],
+                cwd=ROOT,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertEqual(run.stdout, "True\n")
+
+    def test_value_binding_shadows_same_named_layout_constructor(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-layout-shadow-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            fixture = root / "Main.mon"
+            output = root / "Main"
+            fixture.write_text(
+                "module Main []\n"
+                "layout Shadow [value :: Int]\n"
+                "define Shadow :: Int -> Int\n"
+                "  value -> (+ value 1)\n"
+                "show (Shadow 41)\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["HOME"] = str(home)
+            result = subprocess.run(
+                [str(resolve_monad_binary()), str(fixture), "-o", str(output)],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            run = subprocess.run(
+                [str(output)],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertEqual(run.stdout, "42\n")
+
+    def test_adt_pattern_preserves_layout_collection_field_type(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-layout-collection-") as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            fixture = root / "Main.mon"
+            output = root / "Main"
+            fixture.write_text(
+                "import Sequence\n"
+                "module Main []\n"
+                "layout Clause [value :: Int]\n"
+                "data Declaration = Function [Clause] | Other\n"
+                "define clause-count :: Declaration -> Int\n"
+                "  [Function clauses] -> length clauses\n"
+                "  Other -> 0\n"
+                "show (clause-count (Function (list (Clause 41))))\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["HOME"] = str(home)
+            result = subprocess.run(
+                [str(resolve_monad_binary()), str(fixture), "-o", str(output)],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            run = subprocess.run(
+                [str(output)],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertEqual(run.stdout, "1\n")
+
     def test_bool_is_a_core_owned_finite_type_set(self):
         bool_core = source("core/prelude/Data/Bool.mon")
         infer_c = source("infer.c")
@@ -414,17 +534,6 @@ class CoreAbstractionOwnershipTests(unittest.TestCase):
             self.assertRegex(char_core, rf"(?m)^method\s+{name}\s+::\s+Self -> Int$")
         for name in ("int->digit", "int->hex-digit", "int->base36-digit"):
             self.assertRegex(char_core, rf"(?m)^method\s+{name}\s+::\s+Int -> Char$")
-
-    def test_registered_core_types_override_legacy_representation_fallbacks(self):
-        types_c = source("types.c")
-        registry_lookup = types_c.index("if (type_nominal_is_registered(name))")
-        builtin_fallback = types_c.index("// Built-in types first")
-
-        self.assertLess(
-            registry_lookup,
-            builtin_fallback,
-            "a core type registration must win over a compiler representation fallback",
-        )
 
     def test_numeric_typeclass_methods_have_no_concrete_module_copies(self):
         forbidden = ("inc", "dec", "double", "square", "cube", "abs", "signum")

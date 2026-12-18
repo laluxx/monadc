@@ -1,0 +1,107 @@
+#+title: Derivation subsystem — Proof-assistant quality audit
+#+subtitle: Cycle 09 · research-based engineering acceptance, not a compatibility claim
+
+* Design position
+
+Monad's derivation subsystem should follow the de Bruijn criterion: proof
+construction, parsing, tactics, and search may be elaborate, while trusted
+acceptance of a proof must remain small, explicit, and independently checked.
+No rendered mathematical diagram can become an ambient kernel axiom by being
+named =schema=. The existing source defines a *specific object-language*
+typing relation, not a full implementation of dependent type theory.
+
+* Research-derived comparison
+
+| System | Established mechanism | Relevant Monad contract |
+|--------+-----------------------+-------------------------|
+| Lean 4 | Extensible elaboration and tactics produce terms checked by a small kernel | Refinement and search produce checkable terms; never extend the kernel implicitly |
+| Rocq/Coq | Dependent core calculus and proof terms checked after tactic construction | Open holes and arbitrary rule declarations are not proofs |
+| Agda | Reflection with explicit termination and positivity checks | GADT families must satisfy native positivity and recursive termination checks |
+| Isabelle/Pure | LCF-style inference and inspectable proof terms | Printed trees are projections; the independent checker is authoritative |
+
+Authoritative references:
+- https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/
+- https://lean-lang.org/doc/reference/latest/Tactic-Proofs/
+- https://leanprover-community.github.io/lean4-metaprogramming-book/main/04_metam.html
+- https://docs.rocq-prover.org/V8.16.1/refman/language/core/index.html
+- https://docs.rocq-prover.org/V8.16%2Brc1/refman/proofs/writing-proofs/proof-mode.html
+- https://agda.readthedocs.io/en/latest/language/reflection.html
+- https://agda.readthedocs.io/en/latest/language/termination-checking.html
+- https://agda.readthedocs.io/en/latest/language/positivity-checking.html
+- https://isabelle.in.tum.de/website-Isabelle2026-RC0/dist/library/Doc/Implementation/Logic.html
+
+* Trust layers, in ascending authority
+
+1. =RuleDiagram= and =SProofPlan=: untrusted and source-located data.
+2. =Refinement Π Γ e A=: unfinished or closed, with indexed holes.
+3. =RulePlan Π Γ e A=: constructor-generated derivation from exact premises.
+4. =Derives Γ e A=: intrinsically typed object-language evidence.
+5. =check-derivation=: independent object-language rechecking of quotations.
+6. Ambient =Proof=: sealed by Monad's compiler, never synthesized or
+   exposed by these libraries without future *kernel-verified* integration.
+
+The first five are not equivalent to a sound ambient dependent-type kernel.
+Reference tests operate on independent semantic models and source contracts.
+
+* Known gaps ranked by importance
+
+** Critical — native evidence
+
+- Parse and typecheck all dependent indices and higher-order =SchemaFamily=
+  continuations in the production Monad compiler.
+- Verify constructor strict positivity, type-level termination, and that
+  an indexed proof family cannot be inhabited using an unsound cast or
+  unchecked equality coercion.
+- Verify the reflection/conversion boundary of ambient =Proof=; do not
+  assume an independently checked object-language =Derivation= is an
+  ambient theorem merely because its pretty printer resembles one.
+
+** High — elaboration
+
+- Implement and test hygienic, span-preserving =reader-block schema_=.
+- Lower scoped symbolic metavariables into exact dependent indices without
+  unchecked casts, name capture, or over-broad definitional equality.
+- Add explicit metavariable goals, unification constraints, postponement and
+  deterministic replay; current search handles a small closed calculus.
+- Separate search failures (=Unknown=/=OutOfFuel=/=Impossible=) from logical
+  counterexamples, especially when application domains are enumerated.
+
+** High — interactive refinement
+
+- Introduce stable goal identities and a typed zipper for focusing a goal.
+- Compose tactics as first-class values with explicit backtracking and
+  local proof-state effects; no hidden global mutation.
+- Ensure every interactive tactic returns a candidate term or incomplete
+  goals, never an ambient sealed =Proof= without full checking.
+
+** Medium — maturity
+
+- Differential native-vs-reference tests for successful and malformed
+  diagrams, evidence mutation, and de Bruijn shadowing.
+- Bounded stress, termination measurements, deterministic search ordering,
+  and memoization keyed by complete normalized judgments.
+- Document a formal calculus, substitution theorem, progress/preservation,
+  and mechanize proofs in a trusted assistant (Lean/Rocq/Agda or a verified
+  Monad kernel) before claiming meta-theoretic verification.
+
+* Cycle 09 acceptance
+
+- =Logic.Derivation.Refinement= defines typed holes, rule-directed
+  decomposition, bounded automatic filling, structural closure, and
+  rechecked certification.
+- The contract is tested by a separately implemented portable model, plus
+  negative checks for incomplete states, incorrect types, invalid premises,
+  bad application domains, shadowed variables, and invalid certificates.
+- All existing derivation sources remain unchanged apart from extending the
+  global style regression to include the new module.
+- Native compilation and kernel audit remain *blocked*, not passed.
+
+* Stopping criterion
+
+A proof-assistant-quality milestone requires at least one full, native,
+end-to-end theorem: user-authored Unicode rule -> hygienic parsed AST ->
+indexed elaborated term -> typed refinement -> independent kernel acceptance
+-> inspectable tree, with rejected forged inputs and repeatable tests.
+
+Until then, describe this as a mathematically disciplined experimental proof
+assistant *subsystem*, not as parity with Lean, Rocq, or Agda.

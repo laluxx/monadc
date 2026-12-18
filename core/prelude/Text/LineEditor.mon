@@ -41,31 +41,31 @@ module Text.LineEditor
    apply-key-text apply-key-cursor]
 
 
-define key-ctrl-a 1
-define key-ctrl-b 2
-define key-ctrl-d 4
-define key-ctrl-e 5
-define key-ctrl-f 6
-define key-ctrl-k 11
-define key-ctrl-r 18
-define key-ctrl-t 20
-define key-ctrl-u 21
-define key-ctrl-y 25
-define key-backspace 127
-define key-ctrl-h 8
-define key-ctrl-backspace 23
-define key-meta-d 1000
-define key-meta-b 1005
-define key-meta-f 1006
-define key-escape 27
-define key-arrow-left 1001
-define key-arrow-right 1002
-define key-home 1003
-define key-end 1004
-define key-delete 1007
-define key-arrow-up 1008
-define key-arrow-down 1009
-define key-function 1010
+define key-ctrl-a :: Int 1
+define key-ctrl-b :: Int 2
+define key-ctrl-d :: Int 4
+define key-ctrl-e :: Int 5
+define key-ctrl-f :: Int 6
+define key-ctrl-k :: Int 11
+define key-ctrl-r :: Int 18
+define key-ctrl-t :: Int 20
+define key-ctrl-u :: Int 21
+define key-ctrl-y :: Int 25
+define key-backspace :: Int 127
+define key-ctrl-h :: Int 8
+define key-ctrl-backspace :: Int 23
+define key-meta-d :: Int 1000
+define key-meta-b :: Int 1005
+define key-meta-f :: Int 1006
+define key-escape :: Int 27
+define key-arrow-left :: Int 1001
+define key-arrow-right :: Int 1002
+define key-home :: Int 1003
+define key-end :: Int 1004
+define key-delete :: Int 1007
+define key-arrow-up :: Int 1008
+define key-arrow-down :: Int 1009
+define key-function :: Int 1010
 
 
 define normalize-cursor :: Int -> [Int] -> Int
@@ -150,15 +150,13 @@ define move-end :: Int -> [Int] -> Int
 define move-forward :: Int -> [Int] -> Int
   cursor text ->
     def position (normalize-cursor cursor text)
-    if (< position (length text)) then (+ position 1)
-    else position
+    (if (< position (length text)) (+ position 1) position)
 
 
 define move-backward :: Int -> [Int] -> Int
   cursor text ->
     def position (normalize-cursor cursor text)
-    if (> position 0) then (- position 1)
-    else position
+    (if (> position 0) (- position 1) position)
 
 
 define insert-char :: Int -> Int -> [Int] -> [Int]

@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e8">
+    <meta name="description" content="Monad compiler releases, source archives, and build instructions.">
+    <title>Downloads · Monad</title>
+    <script src="settings.js?v=source-pane-wide-1"></script>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="site.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="portal.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="downloads.css">
+    <script src="themes.js" defer></script>
+    <script src="keyboard-overlay.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="palette-ui.js" defer></script>
+    <script src="recent-files.js" defer></script>
+    <script src="performance-trace.js" defer></script>
+
+    <script src="page-chrome.js" defer></script>
+    <script src="site.js?v=site-preferences-30-1" defer></script>
+      <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+    <script src="wiki-core.js" defer></script>
+    <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+  <link rel="stylesheet" href="emacs-help.css">
+  <script src="emacs-help.js" defer></script>
+        <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+  <body class="portal-page" data-page="downloads">
+    <a class="skip-link" href="#releases">Skip to downloads</a>
+    <main id="top">
+      <div class="portal-content">
+        <header class="downloads-hero">
+          <div class="downloads-hero-copy">
+            <p class="eyebrow">DISTRIBUTION / MONAD TOOLCHAIN</p>
+            <h1>Get Monad.<br><em>Build from here.</em></h1>
+            <p class="section-intro">
+              Releases, source snapshots, and a clear route from checkout to
+              compiler. Every downloadable build is linked to its published
+              release notes.
+            </p>
+            <div class="downloads-hero-actions">
+              <a class="button button-primary" href="#releases">Browse releases <span aria-hidden="true">↓</span></a>
+              <a class="text-action" href="https://github.com/laluxx/monadc/releases">GitHub releases <span aria-hidden="true">↗</span></a>
+            </div>
+          </div>
+          <aside class="downloads-emblem" aria-label="Monad compiler distribution">
+            <span class="distribution-icon distribution-icon--package" aria-hidden="true"></span>
+            <span class="downloads-emblem-caption">C / LLVM<br>FUNCTIONAL SYSTEMS</span>
+          </aside>
+        </header>
+
+        <section class="downloads-section" id="releases" aria-labelledby="releases-title">
+          <div id="downloads-react-root">
+            <div class="downloads-section-heading">
+              <div>
+                <p class="eyebrow">PUBLISHED / GITHUB RELEASES</p>
+                <h2 id="releases-title">Release builds</h2>
+              </div>
+              <span class="downloads-release-count">Checking releases</span>
+            </div>
+            <p class="downloads-section-intro">
+              Release notes and attached files are read from the project’s public
+              GitHub release feed. No installers or binaries are invented when a
+              release has not published them.
+            </p>
+            <p class="downloads-release-status" role="status" aria-live="polite">
+              Checking published releases…
+            </p>
+            <div class="downloads-release-list" aria-busy="true"></div>
+          </div>
+          <noscript>
+            <p class="downloads-noscript">
+              Release details need JavaScript. <a href="https://github.com/laluxx/monadc/releases">View the official GitHub releases</a>, or use the source build instructions below.
+            </p>
+          </noscript>
+        </section>
+
+        <section class="downloads-source" id="source-build" aria-labelledby="source-build-title">
+          <div class="downloads-source-heading">
+            <span class="distribution-icon distribution-icon--compiler" aria-hidden="true"></span>
+            <div>
+              <p class="eyebrow">SOURCE / COMPILE</p>
+              <h2 id="source-build-title">Build the current checkout</h2>
+            </div>
+          </div>
+          <div class="downloads-source-grid">
+            <div class="downloads-source-copy">
+              <p>
+                The repository’s Python frontend builds the compiler into
+                <code>build/bin/monad</code>. Build dependencies include LLVM,
+                libclang, readline, GMP, and pthreads.
+              </p>
+              <a class="downloads-doc-link" href="../README.md">Read the build guide <span aria-hidden="true">↗</span></a>
+              <a class="downloads-doc-link" href="settings.html#installation">Inspect detected Monad paths <span aria-hidden="true">↗</span></a>
+            </div>
+            <div class="downloads-build-command" id="downloads-copy-root">
+              <div class="downloads-command-heading">
+                <span>FROM THE REPOSITORY ROOT</span>
+                <button class="downloads-copy-command" type="button">Copy commands</button>
+              </div>
+              <pre><code>./make deps
+./make all</code></pre>
+              <p class="downloads-copy-status" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+          <div class="downloads-source-archives">
+            <div>
+              <p class="eyebrow">CURRENT SOURCE SNAPSHOT</p>
+              <p>Not a tagged release. This archive follows the repository’s default branch.</p>
+            </div>
+            <div class="downloads-archive-links">
+              <a href="https://github.com/laluxx/monadc/archive/refs/heads/main.zip">Download ZIP <span aria-hidden="true">↓</span></a>
+              <a href="https://github.com/laluxx/monadc/archive/refs/heads/main.tar.gz">Download tar.gz <span aria-hidden="true">↓</span></a>
+            </div>
+          </div>
+        </section>
+
+        <footer class="portal-footer">
+          <span>MONAD · DISTRIBUTION</span>
+          <span><a href="https://github.com/laluxx/monadc">Project source ↗</a> · <a href="vendor/nytrix-assets/LICENSE">Nytrix interface icons · MIT</a></span>
+        </footer>
+      </div>
+    </main>
+  </body>
+</html>

@@ -46,6 +46,7 @@
 #endif
 
 #include "lsp.h"
+#include "../compiler_diagnostic.h"
 #include "../reader_lex.h"
 
 #include <assert.h>
@@ -97,30 +98,30 @@ static struct tm *lsp_gmtime(time_t *now, struct tm *out) {
 //  production server would want to propagate errors, but for a compiler
 //  tool that restarts quickly this is the right trade-off.
 //
+static __attribute__((noreturn)) void lsp_die_oom(void) {
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0,
+                      0, 0, "out of memory in the language server");
+  abort();
+}
+
 static void *lsp_xmalloc(size_t n) {
   void *p = malloc(n);
-  if (!p) {
-    fprintf(stderr, "lsp: out of memory\n");
-    abort();
-  }
+  if (!p)
+    lsp_die_oom();
   return p;
 }
 
 static void *lsp_xcalloc(size_t n, size_t sz) {
   void *p = calloc(n, sz);
-  if (!p) {
-    fprintf(stderr, "lsp: out of memory\n");
-    abort();
-  }
+  if (!p)
+    lsp_die_oom();
   return p;
 }
 
 static void *lsp_xrealloc(void *ptr, size_t n) {
   void *p = realloc(ptr, n);
-  if (!p) {
-    fprintf(stderr, "lsp: out of memory\n");
-    abort();
-  }
+  if (!p)
+    lsp_die_oom();
   return p;
 }
 
@@ -1009,9 +1010,7 @@ LspPosition lsp_document_position(const LspDocument *doc, uint32_t offset) {
 }
 
 /* Determine whether a byte is a valid identifier character for Monad. */
-static bool is_ident_char(char c) {
-  return is_symbol_char((unsigned char)c);
-}
+static bool is_ident_char(char c) { return is_symbol_char((unsigned char)c); }
 
 LspRange lsp_document_word_range(const LspDocument *doc, LspPosition pos) {
   LspRange r = {pos, pos};
@@ -1175,7 +1174,7 @@ void lsp_document_analyze(LspDocument *doc) {
     LspSymbol *symbol = doc->symbols[i];
     LspIndexEntry *entry = lsp_index_entry_create();
     if (!entry)
-      abort();
+      lsp_die_oom();
     entry->name = lsp_xstrdup(symbol->name);
     entry->short_name = lsp_xstrdup(symbol->name);
     const char *basename = doc->path ? strrchr(doc->path, '/') : NULL;
@@ -1295,19 +1294,20 @@ LspIndexEntry *lsp_index_lookup(LspIndex *idx, const char *name) {
   return NULL;
 }
 
-static LspIndexEntry *document_index_lookup(LspDocument *doc, const char *name) {
+static LspIndexEntry *document_index_lookup(LspDocument *doc,
+                                            const char *name) {
   if (!doc || !doc->workspace || !name)
     return NULL;
   LspIndex *index = doc->workspace->index;
   /* A method's unqualified spelling is visible in its defining module.
-   * Do not pick an unrelated module's same-spelled method by insertion order. */
+   * Do not pick an unrelated module's same-spelled method by insertion order.
+   */
   for (size_t i = 0; i < index->sorted_count; ++i) {
     LspIndexEntry *entry = index->sorted[i];
     if (strcmp(entry->uri, doc->uri) != 0)
       continue;
     const char *dot = strrchr(entry->name, '.');
-    if (strcmp(entry->name, name) == 0 ||
-        (dot && strcmp(dot + 1, name) == 0))
+    if (strcmp(entry->name, name) == 0 || (dot && strcmp(dot + 1, name) == 0))
       return entry;
   }
   return lsp_index_lookup(index, name);
@@ -1588,7 +1588,6 @@ void lsp_analysis_result_free(LspAnalysisResult *r) {
   for (size_t i = 0; i < r->fold_count; i++)
     free(r->folds[i].collapsed_text);
   free(r->folds);
-  free(r->error_message);
   free(r);
 }
 
@@ -2220,10 +2219,10 @@ LspAction **lsp_code_actions(LspDocument *doc, LspRange range,
   size_t effective_diag_count = diags ? diag_count : doc->diag_count;
   for (size_t i = 0; i < effective_diag_count; i++) {
     LspDiagnostic *d = diags ? diags[i] : &doc->diagnostics[i];
-    if (d && d->code) {
+    if (d && diagnostic_code(&d->diagnostic)) {
       for (size_t j = 0; j < doc->diag_count; j++) {
         LspDiagnostic *stored = &doc->diagnostics[j];
-        if (stored->code && strcmp(stored->code, d->code) == 0 &&
+        if (stored->diagnostic.id == d->diagnostic.id &&
             stored->range.start.line == d->range.start.line &&
             stored->range.start.character == d->range.start.character) {
           d = stored;
@@ -2231,7 +2230,7 @@ LspAction **lsp_code_actions(LspDocument *doc, LspRange range,
         }
       }
     }
-    if (!d || !d->message)
+    if (!d || !d->diagnostic.message)
       continue;
 
     if (d->fix_replacement) {
@@ -2244,10 +2243,11 @@ LspAction **lsp_code_actions(LspDocument *doc, LspRange range,
     }
 
     /* Unbound variable → offer import */
-    if (strstr(d->message, "unbound") || strstr(d->message, "not in scope")) {
+    if (strstr(d->diagnostic.message, "unbound") ||
+        strstr(d->diagnostic.message, "not in scope")) {
       char title[256];
       snprintf(title, sizeof(title), "Add import for '%s'",
-               d->code ? d->code : "?");
+               diagnostic_code(&d->diagnostic));
       /* A real implementation would search the index for modules
          that export the missing symbol.  We emit a placeholder.  */
       LspRange import_range = {{0, 0}, {0, 0}};
@@ -2615,14 +2615,32 @@ char *lsp_json_diagnostic(LspDiagnostic *d) {
   StrBuf b;
   sb_init(&b);
   char *range = lsp_json_range(d->range);
-  char *msg = lsp_json_string(d->message);
-  char *src = lsp_json_string(d->source);
-  char *code = lsp_json_string(d->code);
+  char *msg = lsp_json_string(d->diagnostic.message);
+  char *src = lsp_json_string(d->diagnostic.source);
+  char *code = lsp_json_string(diagnostic_code(&d->diagnostic));
+  int severity;
+  switch (d->diagnostic.severity) {
+  case DIAGNOSTIC_ERROR:
+    severity = 1;
+    break;
+  case DIAGNOSTIC_WARNING:
+    severity = 2;
+    break;
+  case DIAGNOSTIC_INFORMATION:
+    severity = 3;
+    break;
+  case DIAGNOSTIC_HINT:
+    severity = 4;
+    break;
+  default:
+    severity = 1;
+    break;
+  }
 
   sb_appendf(
       &b,
       "{\"range\":%s,\"severity\":%d,\"message\":%s,\"source\":%s,\"code\":%s",
-      range, (int)d->severity, msg, src, code);
+      range, severity, msg, src, code);
   free(range);
   free(msg);
   free(src);
@@ -3223,8 +3241,7 @@ static char *handle_exit(LspServer *server, const char *params) {
 static char *handle_monad_inspect(LspServer *server, const char *params) {
   char *text_document = json_get_object(params, "textDocument");
   char *uri = json_get_string(text_document, "uri");
-  LspDocument *doc =
-      uri ? lsp_workspace_get_doc(server->workspace, uri) : NULL;
+  LspDocument *doc = uri ? lsp_workspace_get_doc(server->workspace, uri) : NULL;
   free(text_document);
   free(uri);
   if (!doc)
@@ -3233,8 +3250,8 @@ static char *handle_monad_inspect(LspServer *server, const char *params) {
   char *uri_json = lsp_json_string(doc->uri);
   StrBuf result;
   sb_init(&result);
-  sb_appendf(&result, "{\"uri\":%s,\"version\":%d,\"analysis\":%s}",
-             uri_json, doc->version, analysis);
+  sb_appendf(&result, "{\"uri\":%s,\"version\":%d,\"analysis\":%s}", uri_json,
+             doc->version, analysis);
   free(analysis);
   free(uri_json);
   return sb_take(&result);
@@ -3958,7 +3975,7 @@ static void dispatch(LspServer *server, LspMessage *msg) {
   if (msg->kind == LSP_MSG_REQUEST && !result &&
       strcmp(msg->method, "monad/inspect") == 0) {
     char *error = lsp_make_error(msg->id, LSP_ERR_INVALID_PARAMS,
-                                "monad/inspect requires an open textDocument");
+                                 "monad/inspect requires an open textDocument");
     lsp_transport_write(server->transport, error);
     lsp_transport_flush(server->transport);
     free(error);
@@ -4248,10 +4265,7 @@ const char **lsp_snippet_bodies(size_t *count) {
 void lsp_diagnostic_free(LspDiagnostic *d) {
   if (!d)
     return;
-  free(d->code);
-  free(d->source);
-  free(d->message);
-  free(d->message_detail);
+  diagnostic_dispose(&d->diagnostic);
   free(d->fix_title);
   free(d->fix_replacement);
   for (size_t i = 0; i < d->related_count; i++) {

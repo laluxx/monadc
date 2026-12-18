@@ -1,0 +1,224 @@
+#+TITLE: Monad Cycle 105 — Kernel-Certified Constructor Cases in the Bootstrap Machine
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-03
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+The Cycle 103 bootstrap machine computes the primitive head rules beta,
+zeta, first and second projections, and J on reflexivity. Cycle 104
+rechecks their typing judgments against the admitted kernel. However,
+constructor-headed cases intentionally remain outside the untyped
+bootstrap head strategy. Treating a case like another syntactic head
+redex would silently reintroduce the very unsoundness avoided by the
+preceding cycles: nominal constructor tags alone do not justify a
+branch, especially with dependent constructor fields and motives.
+
+Cycle 105 integrates the *existing* certified ι eliminator into the
+bootstrap execution path. It introduces no new datatype membership,
+source grammar, equality reflection, reduction axiom, or typechecker.
+The extension is an operational composition, not a new proposition
+that reduction is sound. The terminal object is a real
+=KernelConverts= derivation linking the original program to its normal
+result, together with exact source and target =KernelHasType= proofs.
+
+* I. The single authority invariant
+
+Fix a global signature =Σ=, an independently admitted immutable
+=KernelSignature K= and a local context =Γ=. Terms are always the
+canonical intrinsically scoped =Term n= (i.e. =SCExpr=). There is exactly
+one type judgment and one conversion judgment with constructor-family
+authority:
+
+  K ; Γ ⊢ t : A                   KernelHasType
+  K ; Γ ⊢ t ≡ u                  KernelConverts
+
+The operational machine =BootstrapHeadMachine= has neither of those
+authorities. It must not be modified to guess case redexes from a
+constructor name. For each constructor-headed case,
+=KernelNativeIotaReplay= reconstructs the scrutinee, motive, full branch
+inventory, original constructor member and the reduct's typing.
+
+* II. Elementary mixed reductions
+
+The new indexed judgment
+
+  K ; Γ ⊢ t —mixed→ u : A
+
+has three rule schemas.
+
+** II.1. An existing typed primitive head step
+
+  BootstrapPreserves K Γ t u A
+  ---------------------------------- mixed-ordinary
+       K ; Γ ⊢ t —mixed→ u : A
+
+The proof is reconstructed from =head-candidate= and
+=replay-bootstrap-one=. The two independently computed endpoints
+are compared using =same-scoped=. This applies to beta, zeta, both
+Sigma projections, J on reflexivity and function-head congruence.
+No conversion is created from an untyped operational label.
+
+** II.2. Admitted constructor ι-reduction
+
+  C : KernelNativeCase K Γ
+  scrutinee(C) = Con c as
+  branch-for c (branches(C)) = Just body
+  K ; Γ ⊢ body as : motive(C) (Con c as)
+  ------------------------------------------------------ mixed-iota
+       K ; Γ ⊢ case(C) —mixed→ body as : motive(C) (Con c as)
+
+The actual implementation consumes a =NativeIotaCertificate= already
+constructed by =reconstruct-native-iota=. The certificate contains the
+original native case, source typing, target typing and =KCIotaNative=.
+The reduction is available to either original closed or linked families
+through their existing certified origins. A constructor tag by itself
+cannot construct =NativeIotaCertificate=.
+
+** II.3. Reduction in a function-head application context
+
+  K ; Γ ⊢ f —mixed→ g : T
+  K ; Γ ⊢ f x : A
+  K ; Γ ⊢ g x : A
+  ---------------------------------- mixed-function
+      K ; Γ ⊢ f x —mixed→ g x : A
+
+The function is synthesized before recursive replay. After replay, its
+inferred type is checked against the original type. Both whole
+applications are checked at the same expected type. The argument is
+not evaluated: the strategy remains weak-head and deterministic.
+
+* III. The preservation square
+
+Every =KernelMixedStep K Γ t u A= eliminates to three judgments:
+
+  mixed-step-source      : K ; Γ ⊢ t : A
+  mixed-step-target      : K ; Γ ⊢ u : A
+  mixed-step-conversion  : K ; Γ ⊢ t ≡ u
+
+For primitive steps these are projections from =BootstrapPreserves=.
+For constructor cases they are projections from the original
+=NativeIotaCertificate=. For function-head congruence the conversion
+is =KCApplication= with a reflexive argument conversion; both complete
+application typings are mandatory.
+
+Thus an operational step alone is never trusted to establish a type.
+
+* IV. Composition across branch applications
+
+Define the finite, proof-relevant trace:
+
+  Done  : (K ; Γ ⊢ t : A) → Trace K Γ t t A
+  Take  : Step K Γ t u A → Trace K Γ u v A → Trace K Γ t v A
+
+Its conversion projection is:
+
+  convert(Done p)   = KCOrdinary ConvRefl
+  convert(Take s r) = KCTransitive (convert s) (convert r)
+
+Its result typing is the target typing of the last step. Intermediate
+redexes and their types are not supplied as externally trusted claims.
+There is one type index A throughout the complete trace.
+
+The source-level examples are:
+
+  Pigment :   case (ink dark) of ink x ↦ x
+              →ι (λ x → x) dark →β dark
+
+  Palette :   case (extend dark ink firstPalette) of ...
+              →ι ((λ s → λ p → λ q → empty) dark ink firstPalette)
+              →β (λ p → λ q → empty) ink firstPalette
+              →β (λ q → empty) firstPalette
+              →β empty
+
+These use the original linked-family declarations of Cycle 87, not
+synthetic global axioms or external Python substitutes.
+
+* V. Normality is an explicit restricted witness
+
+Fuel exhaustion cannot be mistaken for success. More subtly, absence
+of a step in =BootstrapHeadMachine= does *not* mean that a case
+expression is normal. A case headed by an unsupported scrutinee is
+not silently accepted. The new =KernelMixedNeutral= witness requires:
+
+  head-candidate t = Nothing
+  head-has-case t = False
+
+The second premise recursively checks the function head of an
+application. Consequently, =Case= hidden under application cannot be
+mistaken for a terminal neutral term. Only the checker constructs the
+normality certificate after a failed mixed-head candidate and both
+additional decidable tests.
+
+This conservative restriction intentionally excludes general neutral
+case evaluation; it is not a statement about irreducibility in the
+full dependent calculus. A future cycle can admit neutral cases after
+constructing a stronger certified neutrality predicate.
+
+* VI. Two independent resource budgets
+
+A mixed computation receives =steps= and =checkFuel=. The first bounds
+successful operational transitions; the second bounds typing and
+reconstruction in a *single* transition. A valid one-step computation
+may need considerably more than one unit of typing fuel. Both failures
+are errors; no accepted prefix escapes when a later check fails.
+
+=check-exact-mixed-normalization= reconstructs the full typed trace and
+then compares the final term to the untrusted requested endpoint.
+=GoalMixedHeadNormalization= exposes this operation to the existing
+atomic =KernelProgram= checker and =KernelProgramEvidence= translates it
+to the existing =HasTypedConversion= judgment. A batch is rejected as a
+whole if a later goal fails.
+
+* VII. Conformance, compilation and trust accounting
+
+The Monad-native canary suite comprises 14 cases:
+
+- successful Pigment case (ιβ), Palette case (ιβββ), and pure β;
+- explicit wrong result and wrong common type claims;
+- step exhaustion before the complete head-normal form;
+- missing branches and foreign-family constructor cases;
+- atomic acceptance and a valid-first, invalid-last program batch.
+
+The deterministic native manifest contains the full topological source
+closure and SHA-256 hashes for its files. The native driver protocol
+must actually compile every source module and evaluate all canaries.
+Without a production =monadc= driver the run reports BLOCKED; a Python
+model or source-contract check must never return a native-pass receipt.
+
+The independent test model exercises additional malformed heads and
+5,200 randomized constructor-spine examples. That model is evidence
+about the intended operational semantics, *not* evidence that the
+Monad definitions compile or satisfy a universal preservation theorem.
+
+* VIII. Remaining mathematical obligations
+
+1. Native compilation of the 150-module closure; compiler diagnostics
+   must determine subsequent source and elaborator changes.
+2. Independent proof replay of the *compiled* step certificates.
+3. Full neutral inductive case evaluation, including reducible case
+   scrutinees and reductions under motive-relevant contexts.
+4. Recursive and indexed induction with checked positivity,
+   termination, coverage and dependent equation refinement.
+5. General normalization and decidable conversion for supported
+   terminating programs, with a formal logical-relations argument.
+6. Stronger universes, quantities, erased instances and first-class
+   module integration on the complete native bootstrap path.
+
+None of the above is solved merely by having a typed finite trace.
+No Agda-parity subsystem should receive 100% on the strength of source
+contracts alone. A real native executable and mechanized metatheory
+remain distinct completion requirements.
+
+* IX. Reproduction
+
+From a Cycle 104 root, extract the strict =core/= delta. Then run:
+
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle105*.py' -v
+  python3 -B core/tools/cycle105_mixed_bootstrap.py --check
+  python3 -B core/tools/cycle81_core_audit.py --strict
+  bash core/tests/run_cycle105_monadc.sh
+
+The final command returns BLOCKED (exit 2) in an environment without
+native =monadc= or a configured compile-and-run driver. This is the
+correct, nonmisleading release status.

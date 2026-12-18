@@ -27,7 +27,7 @@ module Text.Read
 
 
 define complete-read-entry? :: (a, String) -> Bool
-  entry -> string-empty? (entry 1)
+  entry -> string-empty? (snd entry)
 
 
 define string-empty? :: String -> Bool
@@ -53,7 +53,7 @@ class Read a where
   read text ->
     require-complete-read (first-complete-read (readsPrec 0 text))
 
-  ;; minimal complete definition: readsPrec
+  | minimal complete definition: readsPrec
 
 
 define read? :: Read a => String -> a?

@@ -1,0 +1,1330 @@
+#+TITLE: Monad Core Work Queue
+#+AUTHOR: human+ChatGPT
+#+DATE: 2026-10-21
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:nil
+#+TODO: DOING(g) NEXT(n) TODO(t) BLOCKED(b) RESEARCH(r) | DONE(d) SUPERSEDED(s)
+#+TAGS: core(k) types(y) qtt(q) effects(e) runtime(r) io(i) filesystem(f) parser(p) json(j) ffi(a) vulkan(v) unicode(u) tests(t) compiler(c) research(h) docs(d) performance(o) security(s)
+
+* Cycle 48 · Typed layered modal theory and contextual evaluation
+
+** BLOCKED Native quotation, open splicing, and typed eval :core:types:compiler:research:tests:
+
+- [X] Add mathematically typed modal =□[Γ ⊢ A]= and total object-level =eval=.
+- [X] Add two levels, intensional inspection, closed/open evaluation, and typed substitution.
+- [X] Include Agda counterpart and independent executable reference/negative tests.
+- [X] Research Hu–Pientka layered modal theory and record TC/kernel boundary.
+- [X] Bundle the complete Cycle 47 delta alongside Cycle 48 for recovery.
+- [ ] Typecheck the Agda source with a real Agda compiler.
+- [ ] Implement and run native =monadc= positive/negative acceptance programs.
+- [ ] Prove substitution and evaluation naturality universally; then extend to Π/Σ/Id/J.
+
+See [[file:docs/Monad-Layered-Modal-Type-Theory.org][the Cycle 48 modal research contract]].
+The distributed archive is a strict *Cycles 47+48* overlay against Cycle 46;
+there is no need to download Cycle 47 separately. A green reference test is
+not a trusted kernel certificate. The modal scope is expected to converge by
+Cycle 52 rather than expand indefinitely.
+
+* Cycle 42 · Dependent equations, coverage and mathematical presentation
+
+** BLOCKED Native dependent pattern compilation :core:types:parser:unicode:compiler:tests:
+
+- [X] Specify constructor-refining multiclause equations and dot/absurd patterns.
+- [X] Introduce typed candidate =PatternElaboration= with no theorem issuer.
+- [X] Add closed finite reference checks for =Fin= / =Vec Bool= / =Id Nat=.
+- [X] Add negative tests for missing witnesses, forged forced indices and
+      conservative mutual-recursion rejection / unknown outcomes.
+- [X] Repair malformed equation LHSs in =Unification=, =Navigation= and =Session=.
+- [X] Adopt aligned guards and =!= in Core unification/session paths.
+- [X] Document mathematical presentation in the compiler contract.
+- [ ] Implement typed constructor reachability for symbolic dependent indices.
+- [ ] Implement dot-pattern conversion and absurd-pattern proof checks in =monadc=.
+- [ ] Add exhaustive and terminating clause elaboration to language-neutral HIR.
+- [ ] Run native acceptance fixtures and independent kernel rechecking.
+
+Only a Cycle-42 delta is distributed, based on Cycle 41; it extracts to =core/=.
+See [[file:docs/Derivation-Dependent-Equations.org][the cycle specification]].
+
+* Cycle 41 · GADT alignment and executable mathematical language contract
+
+** BLOCKED Native acceptance of full mathematical source contract :core:types:unicode:parser:compiler:tests:
+
+- [X] Align typed GADT constructor separators across the complete Core tree.
+- [X] Preserve continuation layout and distinguish older ADTs from GADTs.
+- [X] Provide a formatter with idempotent =--check= / =--write= behavior.
+- [X] Migrate inherited source contract tests to padding-independent checks.
+- [X] Document all assumed surface semantics in
+      [[file:docs/Monad-Mathematical-Compiler-Implementation.org][the mathematical compiler contract]].
+- [ ] Parse and elaborate nominal/mixfix type declarations and keyword-free equations in =monadc=.
+- [ ] Independently check dependent GADT indices, =Set ℓ= and universe constraints.
+- [ ] Implement typed language quotation with hygienic elaboration and correct HIR lowering.
+- [ ] Run native compilation, negative fixtures and Agda mechanical proof checks.
+
+Distribution: =core-cycle41-delta.tar.gz= relative to the Cycle 40 baseline.
+Only files actually added or modified in Cycle 41 are in the archive; it
+extracts directly into =core/= and contains no earlier cumulative baggage.
+
+* Operating contract
+
+This is the /Core-local execution index/, modeled on the project root
+=TODO.org=. The root queue remains authoritative for compiler-wide work; this
+file tracks changes that are owned by =core/=. Long-lived architecture and
+finding narratives belong in [[file:monad-core-audit.org][monad-core-audit.org]]
+and the appropriate source module, not duplicated here.
+
+** Agent selection algorithm
+
+1. Read [[*Execution queue][Execution queue]] before scanning the backlog.
+2. Continue the first =DOING= item; otherwise select the first =NEXT= item.
+3. Skip =BLOCKED= and =RESEARCH= implementation until their dependencies are met.
+4. Do not autonomously promote an Inbox, Backlog, or Incubator item.
+5. A user-named subsystem overrides queue order without implicitly changing
+   state or weakening acceptance requirements.
+6. Fix production bugs at their owning Core module. Do not work around compiler
+   shortcomings by silently changing valid Monad language syntax.
+
+** Lifecycle and task contract
+
+=DOING= / =NEXT= items require a goal, canonical context, observable checked
+completion conditions, dependencies and acceptance evidence. =BLOCKED= records
+the missing prerequisite; =DONE= requires native behavior evidence, not just
+independent Python or C models. A progress cookie counts all checkboxes owned
+by the heading, including ones already satisfied. Record exact test commands
+and distinguish observed results from requirements still to be run.
+
+** Patch / handoff contract
+
+- Deliver one =core-cycleNN-incremental.tar.gz= per cycle with *only new and
+  modified files*, stored under their original =core/= paths. A cumulative
+  overlay explicitly requested by the user may include earlier incremental
+  changes, still only files added or modified relative to the named baseline. Do not pack
+  unchanged Core, checked-in compiler caches, binaries, preexisting =.mo=
+  products, or a full archive by default.
+- Changes must apply to the specified baseline without deleting user edits.
+  Prefer a minimal coherent vertical slice, with executable regressions.
+- Make the test runner fail closed when =build/bin/monad= or =./make= is absent.
+- Every cycle report states exact changed files, scope and contracts, what
+  actually passed, what is unverified, known remaining risks, and approximately
+  how many further cycles the current slice needs.
+- Commit, push, CI, Linux/Windows portability, and native tests are *not*
+  inferred from local Python tests. Do not claim them without observing them.
+
+** Source of truth and scope
+
+- Earlier baseline: =core.tar(20261021-095846).gz= as supplied on 2026-10-21.
+- Cycles 15--17 cumulative delivery baseline: =core.tar(20261030-202732).gz=.
+  This archive was explicitly supplied on 2026-10-30 and remains the
+  byte-level comparison base for the cumulative patch.
+- The archive contains =core/monad-core-audit.org=, existing Cycle 01--07
+  source/reference contracts, and native Cycle 06/07 runners; retain these.
+- The old audit documents an earlier 2026-10-16 snapshot. Several P0 items
+  were already repaired by Cycle 01 and are *not* newly open bugs. Check live
+  source before promoting a historical finding.
+- This is a Core-only archive. The Monad compiler, =./make= runner, and host
+  native fixtures are *not* supplied. Native validation is therefore pending.
+
+* Cycle 34 finite structural injection completeness
+
+** BLOCKED Mechanize and compile the complete finite injection algebra :core:types:research:tests:
+
+- [X] Add structural transpositions and proof-preserving binder lifting.
+- [X] Reuse =Injection= interpretation in =Embedding= wrappers.
+- [X] Constructively reify every finite injection in an independent model.
+- [X] Exhaustively enumerate all finite injections through codomain size 6.
+- [X] Preserve Cycles 29--33 public APIs and safety gates.
+- [ ] Execute Agda's safe typechecker on the Cycle 34 submission.
+- [ ] Mechanize swap involutivity and the full finite completeness theorem.
+- [ ] Implement native Monad finite reification with checked termination.
+- [ ] Run native GADT index refinement and effect/totality acceptance fixtures.
+- [ ] Prove the dependent telescope-preservation rule separately.
+
+* Cycle 33 ownership correction
+
+** BLOCKED Native verification of GADT-owned mathematical modules :core:types:compiler:tests:
+
+- [X] =Injection= is a proper GADT with sound structural constructors.
+- [X] =Embedding= reuses Injection rather than storing a Bool witness.
+- [X] =FiniteMap= and =DecidableSetoid= define module-owned types.
+- [X] Preserve prior observation names as compatibility methods.
+- [ ] Execute the native compiler's constructor typechecking and tests.
+- [ ] Integrate general checked injectivity and totality proofs with kernel.
+
+* Execution queue
+
+** BLOCKED Cycle 29: total injection proof/kernel integration :core:types:research:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle29-injections
+:CONTEXT: prelude/Data/Injection.mon :: Logic/Derivation/Injections.mon :: proofs/Cycle29/Injections.agda :: docs/Derivation-Injections.org
+:DEPENDS: Agda safe typecheck, Monad totality/effect checker, native proof kernel
+:END:
+
+- [X] Define finite partial injection and total injection as separate checks.
+- [X] Construct a partial inverse only on the image; never infer surjectivity.
+- [X] Submit an Agda development with proof-relevant injectivity and totality witnesses.
+- [X] Test empty domains, pigeonhole cases, collisions and undefined values.
+- [X] Preserve Unicode navigation/leading-=and= style, without gratuitous mixfix syntax.
+- [ ] Run Agda --safe --without-K; repair actual Agda typechecking failures.
+- [ ] Implement and enforce a total, pure fragment in native Monad compiler.
+- [ ] Integrate checked injections with intrinsically typed context embeddings.
+- [ ] Prove finite cardinality monotonicity and general typed preservation.
+
+
+** BLOCKED Cycle 28: typed dependent telescope morphisms [7/14] :core:types:unicode:research:agda:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle28-typed-contexts
+:CONTEXT: Logic/Derivation/TypedContextMorphisms.mon :: proofs/Cycle28/TypedContexts.agda :: docs/Derivation-Typed-Context-Morphisms.org :: tests/typed_telescope_reference.py
+:DEPENDS: mechanical Agda checking, full dependent typing rules, native kernel, representation bridge
+:END:
+
+Spine checking is oldest-to-newest; a later image may never justify an
+earlier fibre. The Agda proof candidate currently addresses only a simple
+intrinsically typed λ→×𝟙 fragment, not dependent Π/Σ/Id/J preservation.
+
+- [X] Define ordered context-morphism inference rules and index orientation.
+- [X] Recheck each dependent source fibre under the preceding prefix.
+- [X] Verify every image independently with NbE and syntactic conversion.
+- [X] Add candidate lift, double lift and composition checks.
+- [X] Submit small intrinsically typed Agda terms, renamings and substitutions.
+- [X] Submit parametric identity-law proofs without holes or postulates.
+- [X] Keep fail-closed source, mutation, budget and disagreement tests.
+- [ ] Install Agda; typecheck and independently review Cycles 26–28.
+- [ ] Prove typed substitution composition in intrinsic λ→×𝟙.
+- [ ] Mechanize universe formation and well-formed dependent telescopes.
+- [ ] Prove general Π/Σ/Id/J substitution under typed context morphisms.
+- [ ] Establish typed J double-lifting and conversion preservation.
+- [ ] Prove subject reduction, normalization/canonicity within the declared theory.
+- [ ] Integrate and certify native Monad independent-kernel verification.
+
+** BLOCKED Cycle 27: substitution fusion and interchange [7/13] :core:types:unicode:research:agda:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle27-fusion
+:CONTEXT: proofs/Cycle27/Fusion.agda :: Logic/Derivation/SubstitutionFusion.mon :: docs/Derivation-Substitution-Fusion.org :: tests/run_derivation_cycle27_native.sh
+:DEPENDS: Agda safe typecheck, native compiler, checked raw-to-SCExpr representation bridge
+:END:
+
+Cycle 27 submits parametric *raw syntax* induction for pre-sub, post-ren,
+post-sub and double-lift naturality of proof-relevant =J=, rather than
+assuming the substitution lemma or adding unchecked proof constructors.
+
+- [X] Preserve all 16 scoped syntax constructors and =J='s two motive binders.
+- [X] Supply renaming/substitution interchange, in both directions.
+- [X] Supply substitution composition proof candidate using pre-sub to avoid circularity.
+- [X] Propose parametric double-lift composition of substitutions.
+- [X] Add finite adversarial corpus and fail-closed disagreement/unknown behavior.
+- [X] Add source mutation gates rejecting holes, postulates and forged theorem admission.
+- [X] Maintain Unicode-rich paper, two-space navigation, and the existing overlay format.
+- [ ] Run =agda --safe --without-K= on Cycle 26 and 27; fix all actual typechecking errors.
+- [ ] Prove faithful mapping between formal Agda =Term= and Monad =SCExpr=.
+- [ ] Develop well-formed dependent telescopes and typed substitution composition.
+- [ ] Prove substitution preservation by induction over typing derivations, including J.
+- [ ] Prove conversion stability and β/Σ/J subject reduction.
+- [ ] Compile production Monad and certify its small-kernel proof authority boundary.
+
+** BLOCKED Cycle 26: scoped structural induction proof submission [6/12] :core:types:unicode:research:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle26-structural-induction
+:CONTEXT: proofs/Cycle26/Structural.agda :: Logic/Derivation/StructuralInduction.mon :: docs/Derivation-Structural-Induction.org :: tests/run_derivation_cycle26_native.sh
+:DEPENDS: Agda toolchain validation, production compiler, proof-relevant typed substitution metatheory
+:END:
+
+Scope-indexed *raw* renaming and substitution equations are the small,
+verifiable first step. They are not intrinsically typed judgments, cannot
+issue Monad proof evidence, and do not imply normalization or soundness.
+
+- [X] Write all 16 raw constructors with Fin-indexed variables.
+- [X] Define binder-sensitive renaming and simultaneous substitution.
+- [X] Write candidate general structural proofs for ρ-id, ρ-comp, σ-id.
+- [X] Include two-binder J motive and double-lift composition obligation.
+- [X] Add finite exhaustive instances and source-mutation guards.
+- [X] Keep Agda/native verification gates fail-closed when unavailable.
+- [ ] Run Agda in safe mode and fix all concrete type/termination errors.
+- [ ] Independently review proof terms and exact object-language signature.
+- [ ] Mechanize composition of substitutions and renaming/substitution interchange.
+- [ ] Build and formally establish a bridge to Monad SCExpr and telescopes.
+- [ ] Mechanize dependent typing preservation under substitution, including J.
+- [ ] Compile and certify a native Monad kernel without public proof issuance.
+
+
+** BLOCKED Cycle 25: open dependent substitution preservation [7/14] :core:types:unicode:research:metatheory:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle25-preservation
+:CONTEXT: Logic/Derivation/Preservation.mon :: docs/Derivation-Preservation.org :: tests/typed_preservation_reference.py :: tests/run_derivation_cycle25_native.sh
+:DEPENDS: production compiler, universal typing-preservation proof, independently verified kernel
+:END:
+
+The source remains research only. Never turn an observed agreement into
+=Proof=, =Checked=, an admitted axiom, or a sealed theorem value. Preserve
+Unicode navigation trees with a two-space left margin and leading =and=
+continuations in long boolean predicates.
+
+- [X] State Γ ⊢ t : A and Δ ⊢ σ : Γ as obligations, not axioms.
+- [X] Provide two distinct reference paths for open dependent transport.
+- [X] Implement tuple-based substitution in the second checker boundary.
+- [X] Exercise a neutral, proof-dependent J motive with two binders.
+- [X] Check composition across intermediate dependent telescopes.
+- [X] Reject bad fibres, context formation and forged reference authority.
+- [X] Preserve an exit-2 native trust boundary and cumulative packaging.
+- [ ] Mechanize substitution preservation by induction on typing derivations.
+- [ ] Mechanize dependent lift and double lift for J, including typing.
+- [ ] Prove contextual subject reduction and conversion soundness.
+- [ ] Native compile and independently certify the exact Monad proof terms.
+- [ ] Establish normalization/totality and predicative universe consistency.
+
+** BLOCKED Cycle 24: structural-law evidence and typed root reduction [7/14] :core:types:unicode:research:metatheory:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle24-metatheory
+:CONTEXT: Logic/Derivation/Metatheory.mon :: docs/Derivation-Metatheory.org :: tests/structural_laws_reference.py :: tests/typed_reduction_reference.py :: tests/run_derivation_cycle24_native.sh
+:DEPENDS: native compiler, parametric structural induction in a proof assistant, well-typed compatible reduction, independently checked kernel
+:END:
+
+Keep Unicode-rich, two-space navigation trees and leading =and= on
+continuation lines. Do not use finite Python evidence or forgeable
+=CMFiniteAgreement= as theorem authority. Report UNKNOWN on exhaustion.
+
+- [X] Name all five structural law questions without constructing Proof.
+- [X] Traverse all sixteen constructors, with two binder lifts for J's motive.
+- [X] Record/replay finite evidence trees, rejecting forged or missing premises.
+- [X] Recheck typed Π-β, Σ-β₁/₂, ζ and J-β root reduction examples.
+- [X] Recheck dependent transport composition and counterfeit substitutions.
+- [X] Add adversarial source mutations and fail-closed native chaining.
+- [X] Write explicit Unicode inference rules and trust boundary document.
+- [ ] Mechanize general structural induction in Agda/Lean/native Monad.
+- [ ] Prove well-typed context morphisms, substitution and weakening.
+- [ ] Prove subject reduction under compatible contextual closure of reductions.
+- [ ] Prove adequacy of NbE and normalization for the exact calculus.
+- [ ] Independently review the representation and universe/equality policies.
+- [ ] Compile and execute on actual monadc, including the real J judgment.
+- [ ] Obtain native root compiler/HIR and CI acceptance evidence.
+
+
+** BLOCKED Cycle 23: context morphisms and dependent substitution metatheory [6/13] :core:types:unicode:research:tests:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle23-context-morphisms
+:CONTEXT: Logic/Derivation/ContextMorphisms.mon :: docs/Derivation-Context-Morphisms.org :: tests/context_morphisms_reference.py :: tests/run_derivation_cycle23_native.sh
+:DEPENDS: native compiler, mechanized inductive metatheory, trusted checker integration
+:END:
+
+Refine structural morphism algebra before adding more logical primitives.
+Keep tree navigation lines aligned at two spaces and continuation =and=
+operators on new lines; never use layout reflow to change logical grouping.
+
+- [X] Define Fin-indexed renamings and simultaneous raw substitutions.
+- [X] Define identities, composition, binder lifts and all constructor actions.
+- [X] Respect two binders in the J motive under substitution and renaming.
+- [X] Test identity/composition via bounded exhaustive and differential cases.
+- [X] Validate dependent telescope morphisms and reject counterfeit fibres.
+- [X] Normalize Derivation navigation / preferred Unification predicate style.
+- [ ] Compile and execute source with production monadc and lexer/layout tests.
+- [ ] Mechanize structural laws by induction on syntax (Agda/Lean/Monad).
+- [ ] Prove weakening and dependent substitution preservation of typing.
+- [ ] Establish subject reduction for β, ζ, Σ and J computation.
+- [ ] Prove normalization/canonicity for the exact predicative fragment.
+- [ ] Connect typed morphisms to the native independent kernel firewall.
+- [ ] Re-run root compiler and HIR tests, obtain CI evidence.
+
+
+** BLOCKED Cycle 22: two algorithmically independent checker references [7/12] :core:types:unicode:research:tests:compiler:security:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle22-independent-kernel
+:CONTEXT: Logic/Derivation/IndependentKernel.mon :: docs/Derivation-Independent-Kernel.org :: tests/independent_kernel_reference.py :: tests/dual_kernel_reference.py :: tests/run_derivation_cycle22_native.sh
+:DEPENDS: production monadc checkout, a native private kernel, a checked artifact decoder, and mechanized metatheory
+:END:
+
+Maintain a separated second reference checker with explicit substitution,
+syntactic weak-head + full normalization and its own canonical artifact decoder;
+compare against the closure-based NbE reference. Agreement gives only
+=AGREED_REFERENCE_CHECKED=, never theorem authority. Disagreement and unknown
+fail closed. Native implementation and proof soundness remain open.
+
+- [X] Design independent syntax and closed canonical wire decode.
+- [X] Implement capture-free simultaneous substitution and two-binder J.
+- [X] Implement independent formation, inference and conversion.
+- [X] Differential comparisons on Π/Σ/Id/J and noncumulative universes.
+- [X] Add adversarial mutations, budget tests and oracle-sabotage tests.
+- [X] Write Unicode-rich reduction / substitution / proof-obligations paper.
+- [X] Provide conservative CLI and native gate returning BLOCKED.
+- [ ] Check a real executable native Monad dependent kernel on this corpus.
+- [ ] Prove substitution, subject reduction, strong normalization and conversion correctness.
+- [ ] Audit term, universe, environment and axiom assumptions at the native kernel boundary.
+- [ ] Introduce sealed theorem values only after complete independent admission.
+- [ ] Obtain compiler and CI evidence for the complete source/theory fragment.
+
+** BLOCKED Cycle 21: independently recheck closed canonical proof artifacts [7/12] :core:types:research:tests:compiler:security:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle21-proof-artifacts
+:CONTEXT: Logic/Derivation/KernelArtifact.mon :: docs/Derivation-Proof-Artifacts.org :: tests/kernel_artifact_reference.py :: tests/run_derivation_cycle21_native.sh
+:DEPENDS: native Monad compiler and an independently implemented small trusted theorem checker
+:END:
+
+The current increment provides a strict, replayable, closed-judgment protocol
+and an *untrusted* Python reference rechecker. No public Checked/Proof constructor
+is introduced. A SHA-256 byte identity is not logical authority. Reject malformed,
+noncanonical, unclosed, forged or unsupported candidates and fail with UNKNOWN
+under resource exhaustion rather than inventing a theorem.
+
+- [X] Specify predicative λΠΣ𝒰Id closed theorem interchange semantics.
+- [X] Canonical byte-level JSON format with exact version, fields and grammar.
+- [X] Reject unknown constructors, assumptions and unauthorized proof fields.
+- [X] Recheck goal formation before the candidate proof object.
+- [X] Add closed dependent fixture, hostile corpus and CLI review helper.
+- [X] Add source-contract mutation tests and fail-closed native gate.
+- [X] Implement a SECOND independent Python checker without shared parser, NbE, or typing implementation (Cycle 22); still NOT native certification.
+- [ ] Implement native parser and bridge from actual compiler elaboration/HIR.
+- [ ] Seal native Checked Γ t A constructors behind a kernel module.
+- [ ] Add environment checking, definitions, positivity and termination.
+- [ ] Mechanize core metatheory for this chosen universe/equality fragment.
+- [ ] Run native end-to-end and differential corpus against two kernels.
+
+
+** BLOCKED Cycle 20: native scoped λΠΣ𝒰Id checker and elaborator bridge [7/12] :core:types:unicode:research:tests:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle20-scoped-kernel
+:CONTEXT: Logic/Derivation/ScopedKernel.mon :: docs/Derivation-Scoped-Kernel.org :: tests/scoped_kernel_reference.py :: tests/scoped_lowering_reference.py :: tests/run_derivation_cycle20_native.sh
+:DEPENDS: native monadc + checked HIR elaboration and an independently rechecked theorem kernel
+:END:
+
+The research slice adds arity-indexed =SCExpr n=, a complete independent
+λΠΣ𝒰Id reference checker using closure-based NbE, capture-free simultaneous
+substitution including two binders of J, and a diagnostic lowering model
+from the Cycle 19 named syntax. This remains BLOCKED for production theorem
+certification until native compiler/runtime integration has concrete evidence.
+
+- [X] Encode binder scope via Fin n, not strings or unchecked integers.
+- [X] Include two binder scopes inside the J motive and indexed telescopes.
+- [X] Provide working budgeted neutral-level NbE and a reference checker.
+- [X] Reject malformed raw contexts, ill-scoped variables, bad J bases.
+- [X] Test capture/renaming and differential lowering from C19 examples.
+- [X] Add negative source mutations and native fail-closed gate.
+- [X] Write Unicode-rich formal research note with Agda/Lean references.
+- [ ] Compile source modules and acceptance fixture with actual monadc.
+- [ ] Reject Fin Z example with a real native indexed-type diagnostic.
+- [ ] Implement independent native conversion and a small checked term kernel.
+- [ ] Prove/pin metatheory and run adversarial soundness/fuzz corpus.
+- [ ] Verify the compiler backend/HIR accepts closed checked terms end-to-end.
+
+
+** BLOCKED Cycle 19: dependent λΠΣ𝒰Id theory and reference kernel [6/11] :core:types:unicode:research:tests:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle19-dependent-foundations
+:CONTEXT: Logic/Derivation/DependentCore.mon :: docs/Derivation-Dependent-Core.org :: tests/dependent_core_reference.py :: tests/universe_levels_reference.py :: tests/run_derivation_cycle19_native.sh
+:DEPENDS: native monadc + independently checked universe/typing/conversion kernel, compiler positivity and totality constraints
+:END:
+
+Goal: introduce a mathematically explicit predicative dependent calculus,
+with exact Unicode inference rules, a practical executable reference checker,
+and a sharp distinction between raw syntax and trusted theorem evidence.
+
+- [X] Specify noncumulative =𝒰ᵢ : 𝒰ᵢ₊₁= with =0/suc/max= level algebra.
+- [X] Add raw =DCExpr= syntax for dependent Π/Σ, 𝟙, let, annotations,
+      intensional =Id=, =refl= and full motive-bearing =J=.
+- [X] Implement independent reference synthesis/checking, α-aware conversion,
+      capture-avoiding substitution, β/Σ/ζ/J reductions and explicit fuel Unknown.
+- [X] Test Type-in-Type and unchecked constructors fail, plus dependent
+      pair/projection, universe equations and J's path-dependent motive.
+- [X] Write an original Unicode-rich research paper with primary Agda and
+      Lean references, metatheory obligations and the trusted-core boundary.
+- [X] Add mutation-tested source preflight, native-blocking gate, and a
+      cumulative overlay retaining all changes since Cycle 15.
+- [ ] Native compilation of =DependentCore.mon= and its positive fixture.
+- [ ] Native rejection of malformed constructor arguments for the right diagnostic.
+- [ ] Native *semantic* checker of explicit DCExpr judgments, including
+      universe closure, binding validity, conversion and J.
+- [ ] Independent preservation/normalization evidence, plus adversarial
+      native rejection of ill-typed candidates (not merely raw AST errors).
+- [ ] Integrate the independent verified core into the compiler elaborator,
+      while keeping HIR, effects, C and runtime code outside proof authority.
+
+Offline evidence: Python reference tests and tamper checks pass; no Monad
+compiler was included in the supplied snapshot. Cycle 19 is not DONE as a
+native theorem-proving kernel. The next implementation increment must target
+native semantic checking rather than adding further axioms or constructors.
+See [[file:docs/Derivation-Dependent-Core.org][Cycle 19 research note]].
+
+** BLOCKED Cycle 18: constructive natural deduction and dependent foundations [5/9] :core:types:unicode:research:tests:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle18-foundations
+:CONTEXT: Logic/Derivation/NaturalDeduction.mon :: docs/Derivation-Foundations.org :: tests/nd_reference.py :: tests/run_derivation_cycle18_native.sh
+:DEPENDS: native monadc indexed GADT support, positivity/totality rules, Unicode reader and trusted kernel
+:END:
+
+Goal: research-grade constructive foundations, Unicode mathematics and an
+explicit theorem-prover kernel roadmap, *without* adding unchecked axioms.
+
+- [X] Introduce =NDFormula= and context-indexed =NDProof= for ⊤, ⊥, ∧, ∨, ⇒.
+- [X] Derive weakening, capture-free simultaneous substitution and cut.
+- [X] Provide original Unicode inference diagrams, typed telescope and
+      dependent Π/Σ/Id/universe formation proposals with cited Agda/Lean sources.
+- [X] Test independent Kripke semantics and reject excluded middle in a
+      genuinely nonclassical two-world countermodel.
+- [X] Add tamper-detecting source preflight, two native fixtures, strict native
+      gate and cumulative patch from the October 30 baseline.
+- [ ] Compile =NaturalDeduction.mon= and its acceptance fixture in monadc.
+- [ ] Reject the closed arbitrary-atom fixture with an *indexed* diagnostic.
+- [ ] Machine-check weakening/substitution/cut properties in a trusted theory.
+- [ ] Specify and integrate a dependent kernel with universes and identity J
+      before claiming Π/Σ/Id native support or ambient proof authority.
+
+Offline evidence: Python reference and source checks pass; no native kernel
+compiler is available in the uploaded Core archive. The new theorem-prover
+foundation is design + source/reference implementation, not a certified
+complete proof assistant. See [[file:docs/Derivation-Foundations.org][the Cycle 18 research paper]].
+
+
+** BLOCKED Cycle 17: arrow-free nullary laws across Derivation [4/6] :core:types:tests:docs:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle17-derivation-nullary-laws
+:CONTEXT: Logic/Derivation*.mon :: Logic/Derivation/{Indexed,Judgment,Admissibility,Notation,Schema,Substitution}.mon :: tests/check_derivation_laws.py :: tests/test_cycle17_derivation_law_surface.py :: docs/Derivation-Nullary-Laws.org
+:DEPENDS: full Monad compiler checkout with dependent typechecking, law execution, and make harness
+:END:
+
+Goal: converge the entire Derivation proof slice on the current Monad
+nullary-law convention. Repair declaration syntax only; preserve every
+existing mathematical proposition and all trusted evidence constructors.
+
+- [X] Convert 26 old =law name :: Bool= / =-> expression= declarations
+      to direct, arrow-free nullary equations in seven source files.
+- [X] Retain guards, branch arrows, function equations, old tests and
+      all original law expressions; introduce no new axiom or unchecked proof.
+- [X] Add a source-only style gate with negative mutation and regression
+      checks, integrated before the production native gate.
+- [X] Record the syntax contract, exact files, verification boundaries and
+      reproducible root-relative extraction instructions.
+- [ ] Parse, elaborate and execute every changed law with production monadc.
+- [ ] Run the entire Derivation native gate and the whole-Core suite, then
+      record exact evidence before marking this cycle DONE.
+
+Offline evidence (2026-10-30): arrow-free source preflight PASS; eight
+Cycle 17 Python regression tests PASS; historical Cycle 14 paper-style
+readiness checks PASS (11 tests). Native law execution is still BLOCKED
+without the full compiler. Details in
+[[file:docs/Derivation-Nullary-Laws.org][the Cycle 17 contract]].
+
+** BLOCKED Cycle 16: source-closure preflight and admissibility paper [4/6] :core:tests:docs:compiler:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle16-snapshot-integrity
+:CONTEXT: tests/check_core_snapshot.py :: tests/test_cycle16_snapshot_integrity.py :: tests/run_derivation_cycle14_native.sh :: docs/Derivation-Admissibility.org :: docs/Derivation-Source-Integrity.org
+:DEPENDS: full Monad compiler checkout with its native executable and make harness
+:END:
+
+Goal: restore the lost admissibility paper, check that the shipped proof
+source graph is self-contained, and prohibit native release claims from
+incomplete source archives. Do not rewrite old tests merely to force green.
+
+- [X] Restore the missing admissibility paper, including the exact trust
+      boundary and source-to-reader/compiler limitations.
+- [X] Add deterministic missing-file/import/name/cycle checks for the
+      existing proof-module dependency graph.
+- [X] Run source preflight before the strict Cycle 14 native gate; preserve
+      exit code 2 for missing native prerequisites.
+- [X] Add nine isolated corruption/negative tests and update the Core
+      source-map and handoff documentation.
+- [ ] Reconcile all old Python source-style expectation mismatches with
+      the current authored source after careful semantic review.
+- [ ] Run the actual production compiler, embedded laws, counterfeit
+      rejection and whole-Core native gates; record complete native evidence.
+
+Offline evidence (2026-10-30): source preflight PASS; nine integrity
+model/tests PASS. Restoring the paper allows five previously import-blocked
+Python test modules to execute successfully. The Derivation native runner
+reports BLOCKED (exit 2) without the external compiler/harness. Historic
+style/fingerprint source checks remain failing and are not accepted as
+native failures or rewritten into vacuous tests. See
+[[file:docs/Derivation-Source-Integrity.org][the acceptance contract]].
+
+** BLOCKED Cycle 15: restore exact structural navigation of indexed proof goals [4/6] :core:types:tests:docs:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle15-navigation-recovery
+:CONTEXT: Logic/Derivation/Navigation.mon :: Logic/Derivation/Session.mon :: tests/test_cycle15_navigation_reference.py :: docs/Derivation-Navigation.org
+:DEPENDS: full Monad checkout with a working dependent type checker and test harness
+:END:
+
+Goal: recover the missing Navigation module, restore the exact source graph
+needed by Session/Elaboration, and keep all new operations outside the
+trusted proof constructor/kernel boundary.
+
+- [X] Implement all six snapshot-local GoalPath constructors referenced by Session.
+- [X] Enumerate only open indexed leaves in deterministic left-to-right order.
+- [X] Make selection read-only; ensure stale paths, zero fuel and failed search
+      cannot create a proof, change unrelated siblings, or forge a judgment.
+- [X] Add source-boundary checks, an independent randomized finite-tree oracle,
+      and an explicit navigation contract without claiming native acceptance.
+- [ ] Run native check/test for Navigation and Session with the actual compiler.
+- [ ] Run full derivation native acceptance and whole-Core gates; record exact
+      results before promoting this cycle to DONE.
+
+Portable evidence (2026-10-30):
+=python3 -B -m unittest discover -s core/tests -p 'test_cycle15_navigation_reference.py' -v=
+passes 15 source/reference tests. There is no bundled production monadc
+compiler: native check, type preservation, executable laws, and full-Core
+acceptance remain BLOCKED. This cycle does not change the trusted derivation
+kernels or declare the dependent GADT layer production-ready.
+
+** BLOCKED Derivation: production indexed elaborator and Unicode schema reader [0/6] :core:types:parser:compiler:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-derivation-native-integration
+:CONTEXT: Logic/Derivation/*.mon :: Syntax/Reader.mon :: tests/run_derivation_cycle14_native.sh :: docs/Derivation-Implementation-Readiness.org
+:DEPENDS: production monadc reader/typechecker and build/bin/monad; ./make test-core
+:END:
+
+Semantic design FREEZE: stop inventing more proof-calculus modules and wire
+up the existing ones. Portable reference tests are *not* native acceptance.
+
+- [ ] Native GADT/type-index compilation, positivity and dependent matching.
+- [ ] Native scope-indexed substitution under lambda + rejected bad indices.
+- [ ] Module-owned =reader-block schema_= with hygienic, spanned Unicode bars.
+- [ ] Positive schema instance checks; counterfeit rule rejected for admissibility.
+- [ ] First-class derivation tree =show= matches its Unicode presentation.
+- [ ] Whole-Core native tests and the strict Cycle 14 gate pass (exit 0).
+
+Refer to [[file:docs/Derivation-Implementation-Readiness.org][implementation handoff]].
+
+
+** BLOCKED Cycle 08: certify linear-time file byte readers [4/6] :core:io:performance:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-cycle08-linear-file-readers
+:CONTEXT: IO/File.mon :: IO.mon :: tests/test_cycle08_file_read.py :: tests/run_cycle08_native.sh
+:DEPENDS: actual Monad compiler checkout providing build/bin/monad and ./make test-core
+:END:
+
+Goal: prevent quadratic list-spine growth when reading file contents or a
+bounded prefix, while preserving byte order, EOF/error meaning, and owned vs
+borrowed descriptor lifecycle. Extend the borrowed-handle surface with an
+explicit bounded prefix operation so callers can resume reading afterward.
+
+Completion contract:
+- [X] Both full-file and prefix loops prepend each byte and reverse once on
+      successful completion, without changing the byte syscall primitive.
+- [X] =read-handle-prefix= consumes at most LIMIT bytes and borrows, rather than
+      closes, its descriptor; the existing path helper still closes on all paths.
+- [X] Independently model empty/binary/long sources, early stop, resumed reads,
+      injected read failure and combined primary/cleanup failures; source
+      contracts protect the P0 same-file copy gate.
+- [X] Add native Monad assertions and a fail-closed source/whole-Core runner,
+      with reproducible commands and accurate evidence.
+- [ ] Execute =tests/run_cycle08_native.sh= inside an actual full Monad checkout,
+      resolving real compiler errors at their origin without weakening tests.
+- [ ] Execute real temp-file, pipe, read-error injection, and resource-lifetime
+      integration cases as applicable; record the compiled results and only then
+      move to =DONE=.
+
+Guardrails: do not replace structured =IOEndOfInput= / =IOStatus= errors with
+sentinels; no more than one reverse per successful list; no premature close
+of borrowed handles; preserve =IOCombinedFailure= precedence; do not change
+the existing same-inode rejection or make up unverified =read-array= primitives.
+
+Evidence (2026-10-21, archive-only):
+=python3 -B -m unittest discover -s core/tests -p 'test_cycle*.py' -q=
+ran 50 tests: *OK (skipped=1)*. The skipped optional JSONL native probe is
+not an executed acceptance test. =build/bin/monad= and =./make= are absent
+here, so *NO Monad compiler or full-Core runtime tests were run*. This cycle
+fixes list accumulation complexity, not the one-syscall-per-byte I/O ceiling.
+
+** BLOCKED Cycle 09: certify native Core evidence with one strict gate [7/8] :core:compiler:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-native-evidence-gates
+:CONTEXT: tests/native_gate.py :: tests/run_cycle09_native.sh :: tests/test_cycle09_native_gate.py :: tests/NATIVE_ACCEPTANCE.org
+:DEPENDS: full Monad compiler checkout, fresh Float compiler IR, current-source JSONL probe
+:END:
+
+Goal: retain precise, reproducible native acceptance evidence for the IO,
+Float equality/order, and JSON compiler contracts. Missing prerequisites or
+artifacts must be =BLOCKED=, actual failures =FAIL=, and a =PASS= requires all
+independent evidence sources. No Python reference or test double counts as
+native execution.
+
+Completion contract:
+- [X] Define one root-inferred entry point, required binary/layout checks,
+      executable path validation, timeouts and explicit exit-status policy.
+- [X] Run all six native source checks, four native embedded-test commands,
+      whole-Core make gate, and reference tests with named result statuses.
+- [X] Require a configured JSONL probe and validate its *entire* deterministic
+      reference corpus; preserve the distinction from source/reference tests.
+- [X] Require newly emitted ordered Float IR and reject unsafe fast-math flags;
+      preexisting IR is not native proof.
+- [X] Save atomic machine-readable evidence with tool/source hashes, command
+      exit codes, output excerpts, optional Git revision, and per-gate statuses.
+- [X] Run the gate against the real installed Monad compiler and fix any
+      genuine compilation/embedded-test failures without weakening assertions.
+- [ ] Build a current-source native JSONL probe and prove its provenance and
+      full differential corpus against the compiled implementation.
+- [X] Observe the complete =./make test-core= and freshly emitted Float IR
+      checks pass in a full compiler checkout and retain the JSON report.
+
+Guardrails: reject stale IR, do not treat a user-provided probe binary hash as
+proof of source lineage, and do not allow source-only tests to promote the
+native gate to =PASS=. Real syscall/file ownership acceptance for Cycle 08 is
+separate and remains blocked even after this gate is green.
+
+Offline evidence (2026-10-21):
+=python3 -B -m unittest -v core.tests.test_cycle09_native_gate= exercises
+simulated compiler, make and probe processes, including missing binaries,
+failed checks/tests, stale and unsafe Float IR, malformed/wrong JSON probe,
+and changed-source hashes. These are *runner* tests only. The real compiler,
+make harness and JSONL probe are not included in this archive. See
+[[file:tests/NATIVE_ACCEPTANCE.org][acceptance instructions]].
+
+Full-checkout audit (2026-10-21):
+=python3 -B -m unittest -v core.tests.test_cycle09_native_gate= passed all 14
+=python3 -B -m unittest discover -s core/tests -p 'test_cycle*.py' -q=
+passes 54 tests with one optional native-probe test skipped. The first native
+gate run returned =FAIL= with 9 PASS, 3 FAIL, and 7 BLOCKED: checks exposed
+Nat/Int mismatches in =System/Posix/Term.mon= and =Text/Parser.mon=, while the
+runner did not request fresh IR. Fixes now explicitly type POSIX constants
+and masks, correct Parser's Int signatures/limits, and invoke fresh IR
+emission. Related Unicode, Math, LineEditor, Readline, ANSI, Mat4 and Vulkan
+Core failures were fixed at their source definitions. The subsequent
+=./make test-core= run passed all 66 modules and 1,241 assertions.
+A later =python3 -B core/tests/native_gate.py= run returned =BLOCKED= with
+19 PASS and 2 BLOCKED: all six source checks, four embedded Monad tests,
+whole-Core suite, both fresh ordered Float IR checks and the Python reference
+passed; no current-source JSONL probe was configured. The gate now runs compiler
+and make subprocesses under an isolated temporary =HOME= with =MONAD_CORE=
+pointing at this checkout, avoiding stale user-cache objects after module
+relocation. The repeated gate passed 19 checks and remained blocked only by the
+missing native probe. Cycle tests pass 54 with one optional native-probe test
+skipped. Build and run a real
+source-derived JSONL probe, then rerun the gate before marking this cycle
+complete. Machine report:
+=core/build/cycle09-native-evidence.json=.
+
+** BLOCKED Cycle 10: certify structured canonical/piped console input [6/8] :core:io:effects:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-console-line-input
+:CONTEXT: IO/Console.mon :: IO/Readline.mon :: IO.mon :: tests/test_cycle10_console_line.py :: tests/CONSOLE_LINE_INPUT.org
+:DEPENDS: compiled Monad source and native pipe/PTY fixtures in the full compiler checkout
+:END:
+
+Goal: supply an effect-annotated, prompt-aware byte-line acquisition path for
+canonical terminals and redirected stdin, with explicit =Either IOError=
+results; preserve the original editable readline functions and their signatures
+rather than hiding their mutable status inside a newly claimed error boundary.
+
+Completion contract:
+- [X] Trace read-byte-result, exact text writes, canonical TTY vs redirected
+      streams, the editor's termios lifecycle, and the byte-vs-Unicode boundary.
+- [X] Add an O(n) list-building borrowed-FD reader with EOF vs blank line,
+      CRLF/LF framing and unmodified final non-newline suffix semantics.
+- [X] Add exact prompt write ordering and independent input/output descriptors;
+      output failures prevent input consumption, read errors discard partial
+      results and both descriptors remain borrowed.
+- [X] Export compatible checked entry points from IO.Readline without changing
+      its original editor. The new path never mutates termios or global status.
+- [X] Add eight embedded Monad assertions, source contracts, injected fault
+      models, and host pipe/PTY reference tests; record implementation limits.
+- [X] Provide fail-closed native compiler/whole-Core runner and documentary
+      acceptance matrix in =tests/CONSOLE_LINE_INPUT.org=.
+- [ ] Run =tests/run_cycle10_native.sh= on the actual compiler and address any
+      compiler or test failures without loosening language assertions.
+- [ ] Execute compiled Monad redirected-input/PTY integration, including
+      exact output bytes, injected I/O faults and borrowed descriptor lifetime.
+
+Guardrails: the result is raw octets, *not* a decoded String. Only a CR directly
+before LF is removed. =IOEndOfInput= without bytes differs from =Right []=.
+No silent encoding substitutions; no invented errno. The existing legacy
+interactive editor remains unchecked and requires a separate vertical slice.
+
+Offline evidence (2026-10-21):
+=python3 -B -m unittest -v core.tests.test_cycle10_console_line= passed 15/15.
+=python3 -B -m unittest discover -s core/tests -p 'test_cycle*.py' -q=
+ran 79 tests, *OK (skipped=1)*; the optional skip is a native JSON probe,
+not evidence of passing compiled JSON execution. The host reference uses real
+Linux pipes/PTYs but does *not* invoke Monad.
+
+Observed in the full compiler checkout:
+=bash core/tests/run_cycle10_native.sh= passed: Core checks, Console and
+Readline embedded assertions, all 15 focused contracts, and
+=./make test-core= (67 modules, 1,278 assertions). The native suite proves the
+Core source and embedded pure assertions compile; compiled OS pipe/PTY
+integration and injected native syscall failures remain unverified.
+
+** BLOCKED Cycle 11: checked rich terminal editor [8/8] :core:io:effects:runtime:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-checked-readline-editor
+:CONTEXT: IO/Readline.mon :: IO.mon :: System/Posix/Term.mon :: prelude/Text/LineEditor.mon :: tests/CHECKED_READLINE.org
+:END:
+
+Goal: retain cursor editing, history, kill/yank and reverse search while
+making interactive byte/escape acquisition, redraw output and terminal mode
+restoration explicit =Either IOError= workflows. Preserve old caller-visible
+API signatures and Cycle 10 canonical/piped read behavior. Avoid claiming
+native tty safety until compiled acceptance passes.
+
+Completion contract:
+- [X] Add separate checked fd/stdin entry points and read-key decoder with
+      structured EOF/errors (not =-1= keys or shared status). Preserve existing
+      legacy exports and canonical =read-line-*-result= entry points.
+- [X] Make compiled cbreak setup and restoration preserve the real Termios
+      snapshot and report restoration errors. Native verification located the
+      failure at the layout-pointer boundary: =&= of a local multi-field
+      layout parameter passed its pointer slot to =sys-ioctl=. Core mode
+      selection now passes the raw transformed layout value to =tty-set-attr=.
+- [X] Propagate short/zero/failed redraw output, newlines and input errors;
+      bounded CSI/SS3 parsing cannot leak an overlong escape tail into the
+      edited line. Add =IOInputSequenceTooLong= instead of inventing errno.
+- [X] Use per-session edit state, draft-preserving Up/Down navigation, local
+      kill/yank, Ctrl-R reverse search with Ctrl-G cancellation, and guarded
+      Ctrl-D/Enter semantics; preserve pure =Text.LineEditor= transitions.
+- [X] Add native source-embedded assertions and source/fault/reference tests
+      with a Linux host PTY, error injection and randomized transitions; retain
+      an explicit record that host reference runs do *not* execute Monad.
+- [X] Document limitations and supply strict native compile/test/full-Core
+      runner plus a black-box compiled-program PTY gate; absence of required
+      compiled probe must report =BLOCKED= rather than pretend PASS.
+- [X] Run =core/tests/run_cycle11_native.sh= with an actual compiler; the
+      Cycle 11 checks, embedded assertions and focused contracts pass. The
+      whole-Core stage is blocked by the out-of-scope =Mat.mon= test-drawer
+      error recorded below.
+- [X] Fix the compiled PTY failure, pass every key sequence, and verify exact
+      termios restoration with the current-source probe. History transitions
+      are covered by Monad embedded assertions and the focused state contracts.
+
+Guardrails: retain =ISIG= caveat: asynchronous process termination (including
+Ctrl-C) can bypass in-function restoration. The byte-oriented renderer does
+not implement UTF-8 grapheme/cell width, line wrapping, or ESC timeouts;
+standalone ESC in cbreak mode waits for another input byte. Global history
+remains shared and isn't safe for independent concurrent editor sessions.
+Avoid silent loss of valid binary input or declaring a native terminal safety
+property from Python test doubles.
+
+Offline evidence (2026-10-21):
+=python3 -B -m unittest -v core.tests.test_cycle11_checked_editor= passed
+24/24 (source contracts, input and output failure injection, bounded key
+parser, history/search state, host Linux PTY snapshot/restore and 400 random
+editing sequences). Combined
+=python3 -B -m unittest discover -s core/tests -p 'test_cycle*.py' -q=
+ran 93 tests: *OK (skipped=1)*. The PTY driver was smoke-checked against an
+explicitly marked synthetic process, not a compiled Monad probe. No native
+editor PTY run was included in the archive.
+
+Initial full-checkout run (2026-10-21):
+=bash core/tests/run_cycle11_native.sh= passed Core dependency checks,
+Readline and LineEditor embedded assertions, 24/24 focused contracts, and
+=./make test-core= (67 modules, 1,278 assertions), then exited 1 on the first
+compiled PTY case. The current-source probe is
+=core/tests/cycle11_checked_readline_probe.mon=. It reported EOF without the
+expected cbreak transition. A direct cbreak probe observed =c_lflag= change
+from =0x8a3b= to =0x2ae59551=. This failure was later localized and fixed.
+The source archive's initial type errors and effect-result path mismatches
+were corrected in =core/IO/Readline.mon=; no tests were weakened.
+
+Full-checkout follow-up (2026-10-26):
+=./make all= rebuilt the compiler. Focused embedded tests passed for
+=System.Posix.Term=, =Text.LineEditor= and =IO.Readline=; the focused Python
+contract suite passed 23/23. A fresh current-source editor probe passed all
+five Linux PTY cases (insertion, control-beginning, kill/yank, delete-forward,
+Ctrl-D on an empty line), including exact termios snapshot restoration.
+Codegen now loads the native pointer from a local multi-field layout slot for
+=&value=, while scalar handle slots retain output-parameter addressing.
+=System.Posix.Term= selects raw/cbreak transformations before the syscall
+instead of routing a layout value through an erased closure result. The probe
+writes returned octets directly; it does not reinterpret the raw byte list as
+Unicode scalars. The checked-in runner reaches =./make test-core= after all
+Cycle 11 checks pass, but whole-Core discovery stops at
+=core/Mat.mon:5515= because =:empty-numerical-observations= opens before
+=:semantic-boundary-regressions= closes. Mat.mon remains untouched as
+explicitly requested. Rebuilding the probe with the final compiler and running
+=python3 -B core/tests/cycle11_native_pty.py build/bin/cycle11_checked_readline_probe_final=
+passes all five Linux PTY cases and exact termios restoration; the full-Core
+runner therefore remains blocked, not passed.
+
+** DOING Complete current Core specification/compiler integration [2/6] :core:compiler:parser:tests:
+:PROPERTIES:
+:CUSTOM_ID: work-core-current-spec-compiler-integration
+:CONTEXT: Mat.mon :: prelude/Data/Tuple.mon :: ../src/reader.c :: ../src/wisp.c :: ../src/reader_syntax.c :: ../src/testing/contracts/test_tuple_commas.py :: ../src/testing/contracts/test_repl.py
+:END:
+
+One execution tree for the current authored-Core and REPL requests; do not
+split these into duplicate top-level queue items. Keep the user's mathematical
+specifications intact. The compiler-wide matrix contract remains in
+[[file:../TODO.org::#todo-matrix-language-completion][the root TODO tree]].
+
+- [X] Compile =core/prelude/Data/Tuple.mon= without editing its specification,
+      run its shipped module tests, and retain a host regression contract.
+      Observed: =build/bin/monad check core/prelude/Data/Tuple.mon= and
+      =build/bin/monad test core/prelude/Data/Tuple.mon= pass; the latter
+      reports =core/prelude/Data/Tuple tests passed=.
+- [X] The =ArrowLoop= class documentation in =Control/Arrow.mon= uses the
+      requested vertical-bar comment form.
+- [ ] Audit all Core class comment blocks and prove that =|= comments work
+      inside class bodies without being misread as reader-syntax rules. The
+      focused regression exists at
+      =test_pipe_comments_with_arrows_inside_class_are_ignored=, but its
+      current run stops first on the =Producer.mon:514= =MON-00495= failure.
+      Make the focused test pass after resolving that compiler dependency.
+- [ ] Compile and execute =core/Mat.mon= without editing it; do not change
+      =Set.mon= or other user-authored specifications to hide compiler bugs.
+      If changing either specification seems necessary, stop and consult the
+      user first. Latest direct check stops in
+      =core/prelude/Data/Sequence/Producer.mon:514= with =MON-00495= while
+      inferring =__anon_val_38=; resolve the dependency/compiler cause first.
+- [ ] Resolve the reported REPL cases: typed function declarations, expression
+      patterns and clause arrows, calls to newly defined functions, and the
+      reported JIT crash. Exercise them in the actual REPL; preserve failing
+      cases as consumer-visible regressions.
+- [ ] Run the fresh installed-CLI smoke and the integrated =./make test-core=
+      and =./make test= gates. The latest recorded =test-core= attempt stopped
+      before module execution on =invalid test drawer marker: :open-state=;
+      record it as a blocker until the runner issue is fixed and the gates pass.
+
+* Backlog
+
+** TODO Remove the per-byte syscall cost from file reading :core:io:performance:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-buffered-file-read
+:CONTEXT: IO.mon :: IO/File.mon :: System/Posix/FileDescriptor.mon
+:END:
+
+The Cycle 08 list change is O(n) in spine construction, but still calls one
+read syscall per byte. Design a *real* fixed-size byte buffer backed by the
+existing runtime or a validated Linux x86-64 backend, with correct lifetime,
+partial reads, EOF, EINTR/EAGAIN behavior, and a no-copy or bounded-copy
+conversion path. Add 4 KiB/64 KiB/multi-MiB benchmarks and pipe cases. Do not
+instantiate a new unsafe primitive without compiler/runtime provenance.
+
+** TODO Make file-copy replacement atomic when that is the API contract :core:io:filesystem:security:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-atomic-copy
+:CONTEXT: IO/File.mon :: System/Posix/FileDescriptor.mon
+:END:
+
+Cycle 01 protects same-file/hardlink/symlink aliases by comparing *opened*
+descriptors before truncation; it does not guarantee atomic replacement or
+preserve destination content after a later partial-write failure. Specify
+copy-vs-replace behavior, temporary sibling staging, fsync/rename durability,
+mode preservation, cross-device behavior, and failure cleanup before changing
+=copy-file=. Regression coverage must include injected write failures and
+hardlinks, not only path equality.
+
+** SUPERSEDED Give Core IO a structured prompted-line result :core:io:effects:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-prompted-line
+:REPLACED_BY: work-core-console-line-input :: work-core-checked-readline-editor
+:END:
+
+The original request was split into Cycle 10's canonical/piped checked byte
+reader and Cycle 11's checked rich editor restoration/error work. This entry
+remains a backlink, not a duplicate executable task.
+
+** TODO Enforce total HTTP request deadlines :core:io:security:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-http-deadline
+:CONTEXT: Web/Server.mon :: Network/Socket.mon
+:END:
+
+The request's advertised two-second deadline must be a monotonic *total*
+deadline rather than repeated per-recv inactivity timeouts. Test slow-drip
+header and body clients, EOF, and worker capacity recovery.
+
+** TODO Supervise every HTTP worker :core:io:security:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-http-supervision
+:CONTEXT: Web/Server.mon :: System/Posix/Process.mon
+:END:
+
+Track, reap, and if policy permits restart every forked worker. Specify
+partial-fork failure, shutdown/reaping, parent-death signal, and socket
+ownership across fork. Do not treat one =wait-any-child= as full supervision.
+
+** TODO Reject failed mmap before publishing socket buffers :core:io:ffi:security:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-socket-mmap
+:CONTEXT: Network/Socket.mon :: System/Posix/Network.mon
+:END:
+
+Check Linux =MAP_FAILED= at the raw pointer boundary, not after constructing
+a usable SocketBuffer. Keep allocation ownership explicit; validate compiler
+pointer/integer lowering with failed mmap and sanitizer cases.
+
+** TODO Formalize safe HTML attributes and URL policies :core:security:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-html-policy
+:CONTEXT: Web/HTML.mon
+:END:
+
+HTML escaping is necessary but not sufficient for active attributes, URL
+schemes or opt-in raw HTML. Define trusted policy constructors/validators and
+test user-controlled names, =on*= attributes, and =javascript:= values.
+
+** TODO Prove QTT/owned descriptor lifetimes at the language boundary :core:qtt:types:io:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-linear-resources
+:CONTEXT: IO/File.mon :: IO/Pipe.mon :: Network/Socket.mon :: Effect.mon
+:END:
+
+Do not claim static exactly-once ownership until types and compiler reject
+aliased close, duplicate use and escaping borrows. Keep higher-order callback
+effect rows observable when expressible.
+
+** TODO Finish JSON native correctness and differential evidence :core:json:compiler:tests:
+:PROPERTIES:
+:CUSTOM_ID: backlog-core-json-native
+:CONTEXT: Data/Json.mon :: tests/test_cycle05_json_probe.py :: tests/run_cycle07_native.sh
+:END:
+
+Cycles 02--07 introduced lexical resource budgets, exact number lexemes,
+linear array/object accumulation, safer observation, and frame dispatch
+changes. The Python corpus and contracts are not proof the native compiler
+accepts all current source or produces correct JSON. Compile and run against
+the original corpus and test actual hostile UTF-8, malformed syntax, duplicate
+keys and upper/lower budget boundaries before treating the decoder as hardened.
+
+* Research and design
+
+** RESEARCH Define chunk-buffer primitive ownership and representation :core:io:runtime:research:
+:PROPERTIES:
+:CUSTOM_ID: research-core-buffer-abi
+:CONTEXT: IO.mon :: System/Posix/FileDescriptor.mon :: compiler runtime not in this archive
+:END:
+
+Determine whether a byte-vector read primitive already exists in the native
+runtime, what object/stack memory it can safely write, how errors/retries
+surface, and whether it can be implemented without changing compiler ABI.
+
+** RESEARCH Full Unicode 17 segmentation conformance :core:unicode:research:
+:PROPERTIES:
+:CUSTOM_ID: research-core-unicode-tables
+:CONTEXT: Text/Unicode.mon
+:END:
+
+The current segmentation/width algorithms explicitly cover a subset. Require
+generated upstream property tables and conformance suites before advertising
+full Unicode 17 grapheme or display-width coverage.
+
+* Inbox
+
+New unscoped Core ideas enter here. Record exact requester wording or small
+reproducer, then deduplicate against Backlog/Execution queue before promotion.
+
+* Archive
+
+** DONE Cycle 01: safety and Float ordering source patches :core:filesystem:vulkan:types:
+:PROPERTIES:
+:CUSTOM_ID: archive-core-cycle01
+:CONTEXT: tests/test_cycle01_source_contracts.py :: IO/File.mon :: Graphics/Vulkan.mon :: prelude/Data/Eq.mon :: prelude/Data/Ord.mon
+:END:
+
+Historical source patches remain in the supplied baseline. Do not interpret
+this heading as current native acceptance proof; Cycle 06/07 native gates and
+the root compiler test suite still have their own obligations.
+
+** DONE Cycles 02--07: staged JSON source/reference contracts :core:json:tests:
+:PROPERTIES:
+:CUSTOM_ID: archive-core-cycles02-07
+:CONTEXT: Data/Json.mon :: tests/test_cycle02_json_budget.py :: tests/test_cycle03_json_construction.py :: tests/test_cycle04_json_acceptance.py :: tests/test_cycle05_json_probe.py :: tests/test_cycle06_compiler_gates.py :: tests/test_cycle07_json_frame_dispatch.py
+:END:
+
+The incremental files and independent Python tests are present in the
+2026-10-21 baseline. Native validation remains separately tracked above; this
+archive entry closes only source/reference construction milestones.
+
+* Cycle 30 — constructive embedding hierarchy and library coverage
+
+** DONE Add finite embedding operations and independent reference tests :core:finite:embeddings:
+:PROPERTIES:
+:CUSTOM_ID: cycle30-finite-embeddings
+:END:
+
+Developed identity, weakening, shift, skip, sum inclusions, binder lifting,
+image cardinality, surjectivity, bijectivity and range-restricted inverse.
+Finite tests exercise the maps; native compiler acceptance remains open.
+
+** DONE Write Agda constructive hierarchy submission and audited roadmap :core:agda:research:
+:PROPERTIES:
+:CUSTOM_ID: cycle30-agda-embeddings
+:END:
+
+The new =proofs/Cycle30/Embeddings.agda= is an UNCHECKED submission for
+constructive bijections, equivalences, image injections and skip-index
+proofs. It must be mechanically typechecked before being called a theorem.
+
+** TODO Mechanically typecheck Cycle 26–30 Agda submissions :core:agda:metatheory:
+:PROPERTIES:
+:CUSTOM_ID: cycle30-agda-mechanical-check
+:END:
+
+Run safe Agda, fix compiler-reported issues, and log toolchain versions.
+No source scanner or finite oracle can replace mechanized typechecking.
+
+** TODO Prove finite cardinality and full typed dependent context embeddings :core:proofs:contexts:
+:PROPERTIES:
+:CUSTOM_ID: cycle30-cardinal-context-preservation
+:END:
+
+Formalize pigeonhole universally and prove the telescope-preserving
+renaming/substitution laws, including the two-binder J motive. Keep raw
+index injectivity distinct from typed dependent context morphisms.
+
+** RESEARCH Expand Agda/Lean-style standard-library coverage by dependency order :core:library:research:
+:PROPERTIES:
+:CUSTOM_ID: cycle30-stdlib-coverage
+:END:
+
+See =docs/Derivation-Embedding-Hierarchy.org= for a coverage matrix and
+research backlog covering setoid equivalences, decidability, universes,
+finite sets, categories, algebraic hierarchies, orders, quotients, and
+native proof admission. Do not claim wholesale stdlib feature parity.
+
+
+* Cycle 31 — finite-map semantic reuse and integration
+
+** DONE Consolidate repeated finite-map algorithms in Data.FiniteMap :core:finite:refactor:
+:PROPERTIES:
+:CUSTOM_ID: cycle31-finite-map-refactor
+:END:
+
+Move exhaustive bounded preimage search, image, injectivity, surjectivity,
+bijectivity, image cardinality and composition into a single base module.
+Keep the Cycle 29/30 facade APIs stable and their styles mathematical.
+
+** DONE Adapt source contracts and add algebraic regression evidence :core:finite:tests:
+:PROPERTIES:
+:CUSTOM_ID: cycle31-finite-map-tests
+:END:
+
+Cycles 29–31 now check the shared algorithm owner. Exhaustive and randomized
+Python reference tests cover the finite laws, not native Monad semantics.
+
+** TODO Typecheck Data.FiniteMap + facade wrappers using native Monad :core:compiler:finite:
+:PROPERTIES:
+:CUSTOM_ID: cycle31-native-compile
+:END:
+
+The compiler/harness is absent from this source-only archive. Check the new
+module's method signatures, exports, import order and effect/termination
+assumptions in the full checkout; then execute native finite-map laws.
+
+** TODO Bundle general embeddings with typed equality/termination evidence :core:proofs:finite:
+:PROPERTIES:
+:CUSTOM_ID: cycle31-total-embedding-kernel
+:END:
+
+Do not promote Boolean finite observations to theorem objects. Complete
+constructive typing and preservation for dependent telescopes and J, and
+mechanically typecheck the existing Agda submissions before claiming proof.
+
+* Cycle 32 — setoid foundation and quotient-preserving maps
+
+** DONE Reuse the finite-map owner for relation-parametric operations :core:setoid:refactor:
+:PROPERTIES:
+:CUSTOM_ID: cycle32-related-finite-map
+:END:
+
+=Data.FiniteMap= now owns relation-parametric preimages, preservation,
+reflection and codomain class coverage. Cycle 29–31 public APIs remain stable.
+
+** DONE Add finite setoid predicates and reference quotient observations :core:setoid:tests:
+:PROPERTIES:
+:CUSTOM_ID: cycle32-quotient-observations
+:END:
+
+Finite relation law validation, kernel/refinement checks, and the finite
+first isomorphism class-count equality are checked by independent tests.
+No quotient TYPE or trusted proof constructor has been introduced.
+
+** TODO Mechanically typecheck Cycle 32 Agda and native Monad modules :core:agda:compiler:
+:PROPERTIES:
+:CUSTOM_ID: cycle32-mechanical-acceptance
+:END:
+
+The Agda file is a candidate, NOT a certified theorem. Native compilation,
+proof kernel integration and source-surface syntax acceptance remain BLOCKED.
+
+** TODO Implement proof-valued quotient universality and algebraic congruences :core:theory:setoid:
+:PROPERTIES:
+:CUSTOM_ID: cycle32-quotient-universal-property
+:END:
+
+Start with respectful maps, then ring/monoid quotients and order-preserving
+setoid morphisms; retain the strict proof authority boundary.
+
+* Cycle 35 · Native structural finite injection reification
+
+** BLOCKED Native compiler and Agda certification :core:types:research:tests:
+
+- [X] Reify finite maps into only structurally sound Injection GADT constructors.
+- [X] Reuse Data.FiniteMap bounded collision detection and image search.
+- [X] Preserve Data.Embedding ownership and compatibility API.
+- [X] Add independent witness-enumeration checks against Cycle 34's direct reifier.
+- [X] Keep candidate, rejection, and resource-limited unknown distinct in test model.
+- [X] Preserve Unicode derivations, leading-and style, no gratuitous mixfix names.
+- [ ] Compile the new Monad GADT methods in the production compiler.
+- [ ] Check the Agda Cycle 35 file with --safe --without-K.
+- [ ] Prove the finite completeness and transposition involution theorems in Agda.
+- [ ] Replace exhaustive factorial search with direct constructive reification.
+- [ ] Add bounded native Unknown result and termination/effect checks for raw closures.
+- [ ] Separate dependent telescope preservation from raw index embedding.
+
+* Cycle 36 · Canonical head-and-tail injection normal forms
+
+** DONE Replace factorial candidate search with direct structural reification :core:injection:refactor:
+
+The public synthesis path now constructs =ConsFinInjection= recursively.
+The earlier =Swap/Lift= constructors remain valid and supported; public
+names in =Data.Embedding= still delegate to =Data.Injection=.
+
+** DONE Test all small finite maps and injectivity preservation :core:research:tests:
+
+The independent Python models cover permutations, sparse images,
+empty domains, collisions, resource budgets, and canonical Cons shape.
+
+** TODO Mechanically check the safe Agda Cons proofs :core:agda:mechanization:
+
+Cycle 36's proof file is submitted, NOT typechecked. Prove general head
+erasure/completeness and standardize normal-form uniqueness extensionally.
+
+** TODO Compile native Monad multiclause GADT reductions :core:compiler:types:
+
+Accept pattern refinements, clause coverage, typed =Fin= erasure,
+termination and effect bounds. A Boolean cannot become a theorem.
+
+** TODO Introduce immutable finite image vectors for certified synthesis :core:types:totality:
+
+A raw function may diverge or return inconsistent observations. A
+kernel-certified public API must accept a stable =Vec n (Fin m)= or a
+proven total/pure source with decidable equality and proof witnesses.
+
+* Cycle 37 · Reification as dependent structural recursion
+
+** DONE Replace impossible-default deletion by optional Fin puncturing :core:fin:vector:quality:
+
+The owner of =Fin= defines =remove-index?=. Vector puncturing reports
+collision as =nil= and never invents =FZ= at the missing index.
+
+** DONE Build canonical Cons trees from immutable finite image vectors :core:injection:normalization:
+
+The new image-vector API preserves domain lengths, and the compatibility
+closure API samples each index exactly once before reification.
+
+** DONE Improve indexed =Vec= lookup coverage :core:vec:typing:
+
+The =[]/Fin Z= runtime error branch is removed; its absence is justified
+by the empty indexed type and must be checked by the native compiler.
+
+** TODO Accept Cycle 37 Agda proofs with mechanical checking :core:agda:metatheory:
+
+Check =Cycle37.Puncture= with =agda --safe --without-K= and preserve
+pointwise proof statements without proof irrelevance or postulates.
+
+** TODO Prove universal completeness of vector/Cons reification :core:injection:theorem:
+
+Formalize puncture preservation of distinctness, recursion termination,
+constructive completeness, and denotational uniqueness. This is not
+established by reference tests alone.
+
+** TODO Compile top-level dependent multiclause Monad source :core:compiler:types:
+
+Acceptance requires real coverage and impossible-pattern checking,
+termination, and effect/totality boundaries. Syntax conventions are
+explicitly a specification until accepted by the production compiler.
+
+* TODO Cycle 38 · Make the compiler conform to the mathematical language
+
+- [ ] Implement =data Embedding 4 _↝_ :: Set → Set → Set= with one canonical type identity.
+- [ ] Parse and elaborate ordinary top-level signature + multiclause equation groups.
+- [ ] Infer domain associations/ownership without requiring =method= or =define=.
+- [ ] Enforce GADT indices and coverage, termination, positivity and conversion.
+- [ ] Register =language= extensions: typed quotation/antiquotation, hygiene, staging and semantic handlers.
+- [ ] Keep generated/executed language code independent from trusted theorem admission.
+- [ ] Support Unicode math without silently coercing visually different operators.
+- [ ] Preserve notation, source spans and proof-tree projections through HIR and the editor.
+- [ ] Implement native acceptance suite; failing native grammar is a compiler backlog item,
+      NEVER justification for compromising the mathematical Core source.
+- [ ] Mechanically check the related Agda proof candidates; source formatting is not proof.
+
+* TODO Cycle 39 · Implement the mathematical source language end to end :core:compiler:type-theory:
+
+- [ ] Accept =Set ℓ=, =Set ℓ : Set (lsuc ℓ)= and explicit universe constraints.
+- [ ] Implement Unicode signature/equation grouping, scoped lexical ownership,
+      multiclause typed patterns, coverage, reduction, and dependent indices.
+- [ ] Compile =Logic.Derivation.Equivalence= with checked proof-relevant laws:
+      no Bool-to-proof coercion or unchecked equality reflection.
+- [ ] Preserve all source notation and lexical spans through unified HIR,
+      independent kernel rechecking, diagnostics, AST rendering and editor.
+- [ ] Check the existing Agda files mechanically; reject holes and postulates
+      in trusted modules. No regression to compulsory method/define syntax.
+- [ ] Include the complete type-theory module family in native acceptance;
+      treat unsupported syntax as compiler work rather than source defects.
+- [ ] Verify positivity, termination/productivity, universe consistency,
+      elaborated judgement correctness and proof-relevant J motives.
+
+* Cycle 40 · Universe-level conversion and kernel integration
+
+** DONE Research specification of predicative Set ℓ / lsuc / _⊔_ and rigid max-plus conversion
+** DONE Reuse DCLevel, introduce distinct flexible DCMeta and explicit bounded expansion
+** DONE Source-level Agda-style equations for canonical normal forms and level constraints
+** DONE Independent symbolic rigid-inequality Python reference + adversarial tests
+** DONE Proposed Agda algebra laws without proof holes (unchecked submission)
+** TODO Mechanically typecheck Cycle40/UniverseMax.agda with Agda --safe --without-K
+** TODO Implement Unicode reader, elaboration metavariables, occurs check, canonical NFC identifiers
+** TODO Compile LevelConstraints.mon with native monadc and prove native/symbolic agreement
+** TODO Implement independent kernel-side universe conversion and check all closed constraints
+** TODO Mechanize soundness/completeness of normal forms and level preservation across Π/Σ/J
+** TODO Reject ambiguous or unsolved universes during proof admission; source spans in diagnostics
+** TODO Integrate LevelConstraints with HIR tree printer and scoped dependent terms
+
+* TODO Cycle 46 — Reflection compiler/Kernel integration [0/5]
+- [ ] Register opaque Name, Meta, reflected GADT constructors and TC primitives natively
+- [ ] Implement hygiene-preserving quotation and elaboration transactions
+- [ ] Implement dependent telescope and reflected clause type checking in monadc
+- [ ] Enforce external command capability policy; never trust solver output
+- [ ] Complete native acceptance suite and independent proof rechecking
+  See docs/Monad-Agda-Reflection-Contract.org; Python tests are not certificates.
+
+* Cycle 49 · Modal fusion and executable substitution
+
+** DONE Add typed identity, composition, renaming transport to ModalFusion
+** DONE Write an independent bounded operational evaluator for closed terms
+** DONE Exercise finite extensional semantic fusion and adversarial cases
+** DONE Specify an explicit `Unknown` boundary for work exhaustion
+** DONE Write Agda induction/computation proof candidates and source contract
+** TODO Mechanically typecheck Cycle49/Fusion.agda with Agda --safe --without-K
+** TODO Mechanize substitution composition for all object constructors
+** TODO Prove the fundamental semantic fusion lemma by type-indexed logical relations
+** TODO Implement compiler-native checked quotation, HIR erasure, and evaluation
+** TODO Run native acceptance/rejection harness; do not accept Python evidence as proof
+** TODO Connect dependent modal contexts and Π/Σ/Id/J in Cycle 50
+
+* Cycle 50 · Dependent layered modal type theory / typed eval
+
+** DONE Define compiler-owned sealed DMTyping and DNormalizes interfaces
+** DONE Retain a nominal Unicode contextual □[_⊢_∶_] type indexed by Γ,t,A
+** DONE Define dependent environments, transported types and two-binder J
+** DONE Implement two-checker reference quotation, splice and closed eval
+** DONE Test Pi/Sigma/Id/J, universe levels, substitution and adversarial errors
+** DONE Write Agda dependent semantic interpretation and reindexing lemmas
+** TODO Mechanically accept Cycle50/DependentModal.agda with Agda --safe --without-K
+** TODO Implement native sealed DMTyping and DNormalizes checking in monadc
+** TODO Prove checked dependent substitution and modal fusion universally
+** TODO Implement dependent eval-value interpreter and justify semantic decoding
+** TODO Integrate universe constraint solver and source-preserving HIR lowering
+** TODO Cycle 51: hygienic transactional elaboration; cross-stage TC boundary
+** TODO Cycle 52: native compile/run/recheck; stop expanding this modal track
+
+* Cycle 51 — transactional dependent elaboration and hygiene
+
+- [X] Reference atomic declaration staging, independent rechecking and rollback.
+- [X] Separate Agda-style catchTC, runSpeculative and commitTC contracts.
+- [X] Model opaque scope identities, stale-mark invalidation and fresh-name monotonicity.
+- [X] Integrate Cycle 40 universe comparison in transaction acceptance.
+- [X] Add native-facing typed TC API, research contract and adversarial tests.
+- [ ] Typecheck the Cycle 51 Agda proof submission in Agda.
+- [ ] Implement transactionTC and scope-mark lifecycle in monadc with real HIR state.
+- [ ] Verify positivity, termination, mutual blocks and total definition publication.
+- [ ] Native Cycle 51 positive and negative acceptance against independent kernel.
+- [ ] Cycle 52: stop expanding the modal layer; implement full native vertical slice.
+
+* Cycle 52 · Native convergence handoff / end of modal expansion
+
+** DONE Deliver compiler-facing ModalConvergence.mon with sealed typing/HIR/reduction contracts
+** DONE Integrate typed quotation, dependent eval, atomic publication and independent closed artifact replay in an executable reference vertical slice
+** DONE Add canonical bounded input and adversarial reference acceptance tests
+** DONE Add fail-closed native compilation/HIR/kernel acceptance gate
+** DONE Record native Unicode/HIR/kernel requirements and explicit stopping rule
+** TODO Run monadc native acceptance with real MONAD_NATIVE_MODAL_GATE
+** TODO Implement native elaboration / typed HIR and independently checked KernelAdmission
+** TODO Validate scope/provenance rollback, erasure, positivity, termination, coverage and predicative universes natively
+** TODO Check prior Agda modal proofs mechanically and discharge full dependent semantic-preservation obligations
+** TODO Declare the modal subsystem native-complete ONLY once native positive and negative acceptance succeeds
+
+Stop after Cycle 52 for new modal theory. Next work is compiler integration and
+mechanized theorems, not additional speculative constructors.

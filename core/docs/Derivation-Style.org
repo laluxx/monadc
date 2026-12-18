@@ -1,0 +1,195 @@
+#+title: Derivation · A Paper-Quality Source Discipline
+#+author: Laluxx
+#+language: en
+
+* Abstract
+
+A Monad module is an executable mathematical argument. Its types identify
+claims; constructor equations introduce evidence; guards make assumptions
+visible at precisely the point of use; and =Show= exposes the derivation
+without borrowing authority from its typography.
+
+This chapter records the source discipline of =Logic.Derivation= and its
+proof-search modules. It is not a proposal to change their trusted semantics.
+The goal is to make the implementation comparable in clarity to =Mat.mon=.
+
+* Equation style
+
+An argument already named by the type is *not* rebound merely to make a
+redundant match. Match its constructor by a receiver-relative guard:
+
+#+begin_src monad
+method check-diagram :: RuleDiagram -> NotationError?
+  diagram
+    | Diagram _ rule binders premises _ _ conclusion
+    | not (valid-source-layout? diagram) -> InvalidSource
+    | not (valid-diagram-geometry? diagram) -> InvalidBar
+    | not (distinct-binders? binders and resolved-binders? [] binders) -> InvalidTelescope
+    | not (well-formed-premises? binders premises) -> InvalidJudgment
+    | not (well-formed-judgment? binders conclusion) -> InvalidJudgment
+    | schema-equal? rule PlusRule and
+        known-plus? binders premises conclusion -> nil
+    | schema-equal? rule LambdaRule and
+        known-lambda? binders premises conclusion -> nil
+    _ -> UnadmittedRule
+#+end_src
+
+Evaluation order here is a semantic contract. The first failed validation
+condition determines the error. A well-formed but unadmitted diagram is not a
+new type-theoretic axiom.
+
+When a function consumes a *single, unnamed* algebraic argument, direct
+constructor equations are even clearer:
+
+#+begin_src monad
+method quote-evidence :: (gamma : Scope) -> (expression : JudgedExpr gamma) ->
+                         (ty : Ty) -> Derives gamma expression ty -> Derivation
+  (DVariable a position) -> Variable (quote-variable-name gamma a position) a
+  (DInteger n) -> IntegerLiteral n
+  (DPlus left right l r) ->
+    Plus (quote-evidence gamma left TInt l)
+         (quote-evidence gamma right TInt r)
+  ...
+#+end_src
+
+The ellipsis above is expository only, not part of an executable source file.
+
+** Match the evidence, not an observation of it
+
+The result of =decide-scope=, =decide-expr=, or =decide-type= is a *constructive
+identity witness*. Pattern matching on that witness is how the dependent
+indices are refined; a Boolean test cannot replace the match.
+
+#+begin_src monad
+  decide-scope other gamma
+    | ScopeRefl ->
+      decide-expr gamma candidate expression
+        | ExprRefl ->
+          decide-type actual ty
+            | ReflTy -> FirstPremise
+            _ -> discover-later other candidate actual rest gamma expression ty
+        _ -> discover-later other candidate actual rest gamma expression ty
+    _ -> discover-later other candidate actual rest gamma expression ty
+#+end_src
+
+The recursive alternative is centralized in =discover-later=, which
+constructs =LaterPremise= only from genuine evidence found in the tail.
+This is a readability improvement *and* a soundness-preserving decomposition.
+
+* First-class proof search and admissibility
+
+Let Π be a telescope of premises, Γ a typing context, e an expression, and A
+a type. An open plan =RulePlan Π Γ e A= can mention only exact entries of Π
+or apply the existing typed constructors.
+
+                        (Γ ⊢ e : A) ∈ Π
+             ──────────────────────────────────  Premise
+                      Π ; Γ ⊢ e : A
+
+                Π ; Γ ⊢ l : Int     Π ; Γ ⊢ r : Int
+             ────────────────────────────────────────  Plus
+                        Π ; Γ ⊢ l + r : Int
+
+The horizontal bars *describe* derivations. They do not grant new authority.
+=discover-plan= returns either a typed =PlanFound=, =PlanImpossible= for the
+structural fragment, or =PlanOutOfFuel= for an inconclusive bounded search.
+Search results are checked by the independent certificate interpreter.
+
+The essential guarantees are structural:
+
+- =SameScope= is inhabited only by =ScopeRefl=.
+- =SameExpr= is inhabited only by =ExprRefl=.
+- =SameTy= is inhabited only by =ReflTy=.
+- =PremiseMember= can identify only an exact indexed telescope entry.
+- =RulePlan= can introduce only already-supported inference constructors.
+- No helper creates an ambient sealed =Proof= from an untrusted rule diagram.
+
+* Source rules for future modules
+
+1. Use named typed indices once. An unnamed argument may be matched directly
+   by constructor equations.
+2. Prefer an ordered guard table to =case= dispatch around an already known
+   receiver. Order error guards from most diagnostic to most general.
+3. Prefer receiver-relative matches for the result of a witness-producing
+   computation. Never erase a constructive equality to =Bool= and later
+   fabricate its proof.
+4. Factor a genuinely repeated dependent fallback into a small helper when
+   the helper's result type states exactly what is preserved.
+5. Keep readable navigation headings, short precise explanations of why the
+   code is safe, =Org= inline marking, and centered Unicode inference rules.
+6. Isolate the trusted checker from untrusted search. Explicitly distinguish
+   absence, ambiguity, proof failure and resource exhaustion.
+7. Preserve proof-tree rendering as a pure projection of structured data.
+   Typography is not evidence.
+8. Never claim native compiler conformance on the strength of reference
+   tests alone; this snapshot does not include a production =monadc= binary.
+
+* Conformance obligations
+
+The portable reference suite tests constructor routing, scope comparison,
+shadowing, premise reuse, invalid premises, bounded failure, and Unicode
+output. The accompanying style test prohibits executable =case ... of=
+wrappers in the derivation subsystem and verifies the required guarded
+source equations. It does *not* parse or typecheck Monad through the native
+compiler. The production compiler must still validate the dependent pattern
+refinements and the module-owned Unicode block reader.
+
+* Nullary laws are direct propositions
+
+A =law= without arguments is a declaration of a proposition and its checked
+body, not an anonymous function. Unlike a unary or higher-arity method, it
+has no receiver to bind; therefore it must not start with =->=. This is a
+source-level invariant for every Monad module in this subsystem.
+
+#+begin_src monad
+class SchemaLaws where
+  law requested-root-checked :: Bool
+    solve-schema example-schema-request
+      | SchemaSolved _ _ _ _ -> True
+      _ -> False
+
+  law wrong-root-rejected :: Bool
+    solve-schema (AskSchema Empty (Constant 3) TInt PlusRule 8)
+      | SchemaRejected PlusRule WrongRoot -> True
+      _ -> False
+#+end_src
+
+The expression sits directly below the type signature, with exactly four
+spaces of indentation under a two-space-indented =law= declaration. The
+pattern guards belong to the returned value. This standard is tested
+across the entire derivation source tree, not only the example module.
+
+* Proof-state navigation is not proof construction
+
+=Logic.Derivation.Navigation= introduces first-class structural paths to
+open holes. Its =select-goal= is read-only and returns nil on stale routes.
+Its =solve-at= is an intentionally untrusted tactic: it can replace exactly
+one addressed hole only with an indexed plan found by =discover-plan=.
+It cannot mint ambient =Proof= or bypass independent closure and checking.
+
+Paths are stable only relative to a given refinement-tree snapshot; editing
+an ancestor may change all paths below it. Do not confuse them with global
+metavariable IDs, proof certificates, or editor selections retained across
+proof-state versions.
+
+* Scoped metavariables and independent elaboration
+
+A metavariable assignment is not evidence of an object-language equality.
+The metavariable's declaration scope must be part of the model, and its
+assignments must pass a transitive occurs check and a rigid-level escape
+check. A search process may speculate, but failure must not expose a
+partially committed assignment as successful state.
+
+=Logic.Derivation.Unification= retains all original type equations so a
+separate structural replay can validate the result. =Elaboration= exports
+nothing until the unifier passes this replay and the existing derivation
+certificate checker separately succeeds.
+
+Nullary laws have expression bodies without the redundant anonymous =->=;
+constructor equations and evidence-producing receiver guards remain the
+canonical implementation style. No textual notation, guessed Boolean,
+or unconstrained type assignment becomes a sealed =Proof=.
+
+This is a first-order fragment over rigid type parameters and arrows. It
+must not be described as dependent unification or a native compiler
+implementation until the actual Monad elaborator and kernel have been tested.

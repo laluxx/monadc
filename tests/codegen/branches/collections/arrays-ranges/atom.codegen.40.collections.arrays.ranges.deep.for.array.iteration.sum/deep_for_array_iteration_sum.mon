@@ -1,4 +1,5 @@
 :TEST-ID tests.codegen.deep.deep_for_array_iteration_sum
+:TEST-CONTEXT doc.compiler.pipeline
 :TEST-TIER regression
 :TEST-SECTION codegen
 :TEST-CATEGORY 40-collections

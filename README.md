@@ -20,6 +20,7 @@ The canonical developer front door is `./make`:
 ./make deps
 ./make all
 ./make test
+./make bootstrap
 ```
 
 The compiler produced by the Python build frontend lives at:
@@ -27,6 +28,29 @@ The compiler produced by the Python build frontend lives at:
 ```text
 build/bin/monad
 ```
+
+`./make bootstrap --until stage1` builds a runnable compiler written in
+Monad, then uses it to compile native programs returning 42 and 23 and to
+reject unsupported source. The experimental driver is
+`core/Compiler/Driver/Cli.mon`; its existing text frontend lowers to RuntimeHIR,
+and its Monad assembly backend targets Linux x86-64. It invokes `cc` only to
+assemble and link, without calling the C Monad compiler on input programs.
+The stage-one executable accepts `SOURCE.mon -o EXECUTABLE` and `--version`.
+
+`./make bootstrap` requests the full stage-0 → stage-1 → stage-2 chain.
+Stage zero is C; stage one is the Monad compiler built by C; stage two must
+be built by stage one from the same compiler source and pass the executable
+checks. **Stage one currently passes; stage two rejects the compiler's own
+source.** The restricted grammar still lacks the recursive data, lists,
+strings, pattern matching, imports, and effects used by its implementation.
+This is an executable first compiler stage, not full self-hosting or the
+kernel-admitted compiler route. Missing files are not the only remaining work.
+
+Logs, source hashes, exact commands, stage binaries, generated assembly,
+canary executables, and machine-readable results live under `build/bootstrap/`.
+`--until stage0` stops after building C and running the native frontend
+assertions. Failed stages return a nonzero status; partial stages do not
+establish a self-rebuild.
 
 Inspect the available workflows with:
 
@@ -40,11 +64,49 @@ On supported Linux distributions and macOS, `./make deps --install` can install
 common host build tools. Project libraries may still require the platform's LLVM,
 libclang, readline, GMP, and pthread development packages.
 
+## Documentation
+
+Run the local Monad guide, Mark-authored Monad manual, and repository source
+reader/editor with:
+
+```sh
+python3 documentation/serve.py --port 8000
+```
+
+Open <http://127.0.0.1:8000/>. Focused pages cover Core type search, commit
+history and diffs, curated changelog, the local compiler blog and RSS feed,
+Downloads, keyboard shortcuts, and source-checked Mark documentation. The
+Downloads page reads actual GitHub releases and provides source-build steps
+when no release artifacts are published. Settings reports discovered Monad
+executable paths without scanning the filesystem or running binaries. The
+Source Desk browses and edits local project files; HTML pages open as rendered
+previews with source editing available explicitly. See
+[`documentation/README.md`](documentation/README.md) for routes, search
+coverage, keyboard controls, themes, save behavior, and Mark authoring.
+
+The `Ctrl+K` keyboard overlay uses the checked-in ArrayBox Git submodule. After
+a normal clone, initialize it with `git submodule update --init`; alternatively,
+clone with `--recurse-submodules`.
+
+The web/API contracts run in `./make test`; the loopback delivery benchmark is
+`./make benchmark web --repeat 5 --warmup 1`. The site includes page-specific
+key help, a local `/trace` PerformanceObserver panel, Pretext-backed text
+layout, Core Monad syntax highlighting, and source-definition navigation.
+
+## REPL
+
+`monad repl` starts the Readline interactive REPL on a terminal. It provides
+electric pairs, Wisp multiline continuation, Emacs-style editing and history,
+tab completion, and `Ctrl+C` cancellation for active evaluation. Piped input
+uses the plain accumulation loop for complete forms. Use
+`monad repl --attach PID` to attach to a live Monad REPL control session.
+
 ## Repository Layout
 
 ```text
 src/                         host implementation source
 ├── *.c, *.h                 compiler/runtime/frontend/backend
+├── emit/                    verified HIR modules and native emission
 ├── qtt/                     quantitative/dependent compiler pipeline
 ├── effects/                 effect-system implementation
 ├── concurrency/             concurrency runtime/compiler support
@@ -53,7 +115,6 @@ src/                         host implementation source
 │   ├── lsp.c/.h             language server
 │   ├── repl.c/.h            REPL
 │   ├── lsp_repl.c/.h        LSP/REPL bridge
-│   ├── context/             context tooling
 │   └── console.py           shared terminal presentation
 └── testing/                 host-side test infrastructure/contracts
 
@@ -61,8 +122,8 @@ core/                        shipped Monad core/prelude library
 tests/                       authored Monad tests — .mon files only
 how_to/                      focused executable examples
 examples/                    larger language demonstrations
-context/                     design/project knowledge, optional for building
-glyph/                       Glyph design material, optional for building
+mark/                        exported sibling project (../mark): Mark-authored Monad manual
+src/HIR/                     typed hierarchical graph IR, optional standalone build
 etc/                         research/assets, optional for building
 build/                       all generated build/test/editor state
 ```
@@ -86,6 +147,12 @@ an adjacent `.s` file. The native Emit subsystem is compiled into Monad, but
 the source-language frontend does not yet lower Monad programs into this IR.
 Ordinary `.mon` compilation remains on the LLVM path. This command does not
 bypass QTT, source checking, or frontend lowering.
+
+`src/emit/hir.h` also exposes verified multi-function HIR modules, canonical
+MHIR transport, policy-sensitive artifact-cache keys, module optimization,
+and x86-64 relocatable-object emission. This API is separate from the CLI's
+single-function MDIR assembly command; source-to-HIR lowering remains
+unimplemented.
 
 ## Quantitative Source Analysis
 
@@ -123,8 +190,16 @@ root `Makefile`; invoke it directly for all workflows:
 ./make ubsan
 ./make test
 ./make core
+./make clean core
+./make core tar
+./make how_to
 ./make test-embedding
 ```
+
+`./make clean core` removes generated core interfaces, state, bytecode, and
+extensionless native executable outputs while preserving authored files and
+test scripts. `./make core tar [tar options]` runs that scoped cleanup before
+delegating to the standard full-workspace `tar` handoff command.
 
 ### CMake build
 
@@ -205,11 +280,66 @@ logs or environments that require a plain-ASCII stream.
 that tree is a `.mon` fixture. Expectations live in fixture metadata rather than
 parallel `.stdout`, `.json`, or ad-hoc Python sidecars.
 
+### Host C compiler differential fuzzing
+
+`./make fuzz-csmith` runs a reproducible differential campaign over Csmith-
+generated C (or C++ when that Csmith mode is selected). By default it compiles every program with the compiler selected by
+`$CC` (or `cc`) and compares execution against `clang`, at `-O2`. This exercises
+the host C compiler toolchain used to build Monad; it does **not** send C code
+to Monad's `.mon` frontend. See the [Csmith project documentation](https://github.com/csmith-project/csmith/blob/master/README.md)
+for the generator and its differential-testing model.
+This optional command requires Csmith, its `csmith.h` runtime header, and two
+compatible C compilers; other `./make` workflows do not depend on Csmith.
+
+```sh
+./make fuzz-csmith --cases 1000 --seed 500 --jobs 4 --timeout 30
+./make fuzz-csmith --compiler clang --reference gcc --cases 200
+./make fuzz-csmith --csmith-arg=--no-pointers --json build/test/csmith/report.json
+./make -v fuzz-csmith --cases 1 --seed 41
+./make fuzz-csmith --csmith-help all
+./make fuzz-csmith --cache-dir build/test/csmith/cache --baseline build/test/csmith/older.json
+```
+
+Seeds increment from `--seed`; non-passing cases retain generated C, compiler
+and runtime logs, and command metadata under `build/test/csmith/`. A one-sided
+compile failure is a compiler-acceptance mismatch; completed runs with
+different stdout or exit status are output mismatches. A one-sided runtime
+timeout is reported separately as a possible performance/non-termination
+divergence because the output oracle did not complete. If both compilers fail
+or both executions time out, the case is inconclusive; Csmith programs can
+contain infinite loops. `--keep` retains passing cases too. Use
+`./make help fuzz-csmith` for all compiler, generator, parallelism,
+timeout, artifact, and report options. Every Csmith generation option supported
+by the installed executable is available through repeatable
+`--csmith-arg=ARG`; `--csmith-help all` prints
+Csmith's complete installed basic and advanced option reference. The campaign
+owns each seed and output path, and isolates Csmith split-file output in each
+seed workspace. `--nomain` runs compile-only comparisons; `--lang-cpp` with
+optional `--cpp11` selects GNU++17 parsing and warns that generated C++
+extensions can be compiler-specific.
+Options that permit undefined behavior are passed through but reported as
+unsafe for differential-oracle conclusions. Standalone Csmith delta/reduce
+commands require an input and a reduction predicate; the seeded campaign
+rejects those utility modes rather than misreporting them as generated cases.
+
+By default reports roll under `build/test/csmith/cache/latest.json` and
+`previous.json`. Each new run compares overlapping seeds only when the complete
+generated source set has the same SHA-256. Reports distinguish output fixes and
+regressions, timeout resolutions and performance regressions, resolved
+inconclusive cases, coverage loss, changed source, and runner errors. A
+configuration fingerprint prevents causal claims when Csmith, compiler flags,
+timeout, host, outcome rules, or other settings changed; compiler version
+changes remain visible so compiler upgrades can be compared. Disable persistence
+with `--no-cache`, or select an explicit baseline with `--baseline PATH`.
+Existing Monad-source fuzzing remains available through `./make fuzz-synthesis`.
+
 ### Layout and machine-code branch coverage
 
-`tests/README.org` is the canonical map of the authored-test taxonomy
-(`codegen/branches` atom dirs, `reader/*` corpora, per-family directories,
-tiers, and the `tests/inbox/` staging protocol for unregistered fixtures).
+The [Mark test-authoring guide](documentation/reader.html?manual=mark/testing.html)
+describes fixture metadata, tiers, runner commands, and test organization. The
+manual lives in the exported sibling checkout `../mark`; the local reader serves
+it from there (`../mark/build/html` is generated by `make -C ../mark docs`, and
+the mark program reads this repository's `core/` for its module census).
 
 Machine-code branch coverage of the compiler itself lives in
 `tests/machine-code-branch-coverage/` (gcov branch-arc + MC/DC-style
@@ -487,11 +617,20 @@ Declaration syntax such as `module Mat4` preserves the bare module name even
 when a constructor has the same name. A `Mat4.mon` module can therefore declare
 the `Mat4` type and its top-level `method` operations without rewriting the
 source into parenthesized REPL forms.
+Result-pattern lowering can synthesize multiline `match` forms after the
+initial Wisp protection pass; those forms stay atomic through tokenization and
+are restored before reader parsing, preserving nested parenthesized branches.
+Simple, non-parameterized type aliases are transparent in type checking.
+Aliases declared with a builtin spelling resolve to a user-defined target
+without replacing an existing builtin scalar representation; imports preserve
+that alias behavior.
 
 Monad currently explores:
 
 - S-expression and Wisp syntaxes for the same AST;
 - functions, lambdas, pattern matching, ADTs, and type classes;
+- variadic source lambdas with rest parameters, including immediate invocation, and
+  tail-position-safe `let`/`let*` initializers;
 - Hindley-Milner inference and monomorphized code generation;
 - dependent, refinement, and quantitative type-system work;
 - effects and concurrency;
@@ -501,6 +640,9 @@ Monad currently explores:
 - REPL/JIT workflows;
 - compiler-checked test blocks and first-class verification metadata.
 
-For the full design corpus, start at `context/info/index.org`; it is included in the default
-`./make tar` LLM handoff together with the rest of the authored workspace.
+Start with the [Mark-authored Monad manual](documentation/reader.html?manual=mark/index.html).
+Its records link claims to current source locations and form the documentation
+served by the local web reader. The manual's source of truth is the exported
+sibling checkout `../mark` (`../mark/docs/*.mark`); regenerate its output there
+with `make -C ../mark docs`.
 

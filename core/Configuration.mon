@@ -132,30 +132,73 @@ define require :: ConfigPath -> String -> Bool -> [ConfigDiagnostic]
   path message False -> list (diagnostic path Error message)
 
 
+define configuration-line-name :: Syntax -> Syntax
+  line -> (if (= (syntax-list-length line) 5)
+              (syntax-list-ref line 2)
+              (if (syntax-list? (syntax-list-ref line 1))
+                  (syntax-list-ref (syntax-list-ref line 1) 2)
+                  (syntax-list-ref line 1)))
+
+
 define configuration-line-key :: Syntax -> Syntax
-  line -> (syntax-list-ref (configuration-checked-line line) 2)
+  line -> (configuration-line-name (configuration-checked-line line))
 
 
 define configuration-line-value :: Syntax -> Syntax
-  line -> (syntax-list-ref (configuration-checked-line line) 4)
+  line -> (syntax-list-ref (configuration-checked-line line)
+                           (if (= (syntax-list-length line) 5) 4 2))
+
+
+define configuration-assignment-name-valid? :: Syntax -> Syntax
+  line -> (if (syntax-list? (syntax-list-ref line 1))
+              (if (= (syntax-list-length (syntax-list-ref line 1)) 3)
+                  (if (syntax-symbol? (syntax-list-ref (syntax-list-ref line 1) 0))
+                      (if (= (syntax-symbol-text (syntax-list-ref (syntax-list-ref line 1) 0)) "reader-line")
+                          (syntax-symbol? (syntax-list-ref (syntax-list-ref line 1) 2))
+                          False)
+                      False)
+                  False)
+              (syntax-symbol? (syntax-list-ref line 1)))
 
 
 define configuration-line-marker-valid? :: Syntax -> Syntax
-  line -> (= (syntax-symbol-text (syntax-list-ref line 3)) "=")
+  line -> (if (= (syntax-list-length line) 5)
+              (if (syntax-symbol? (syntax-list-ref line 3))
+                  (= (syntax-symbol-text (syntax-list-ref line 3)) "=")
+                  False)
+              (if (syntax-symbol? (syntax-list-ref line 0))
+                  (= (syntax-symbol-text (syntax-list-ref line 0)) "=")
+                  False))
 
 
 define configuration-checked-line :: Syntax -> Syntax
-  line -> (if (= (syntax-list-length line) 5)
-              (if (configuration-line-marker-valid? line)
-                  line
-                  (syntax-error (syntax-list-ref line 3) "configuration entry must use '=' between its name and value"))
+  line -> (if (syntax-list? line)
+              (if (= (syntax-list-length line) 5)
+                  (if (configuration-line-marker-valid? line)
+                      (if (syntax-symbol? (syntax-list-ref line 2))
+                          line
+                          (syntax-error line "configuration entry must have the form NAME = VALUE"))
+                      (syntax-error line "configuration entry must use '=' between its name and value"))
+                  (if (= (syntax-list-length line) 3)
+                      (if (configuration-line-marker-valid? line)
+                          (if (configuration-assignment-name-valid? line)
+                              line
+                              (syntax-error line "configuration entry must have the form NAME = VALUE"))
+                          (syntax-error line "configuration entry must have the form NAME = VALUE"))
+                      (syntax-error line "configuration entry must have the form NAME = VALUE")))
               (syntax-error line "configuration entry must have the form NAME = VALUE"))
 
 
 define configuration-ignorable-line? :: Syntax -> Syntax
-  line -> (if (= (syntax-symbol-text (syntax-list-ref line 0)) "reader-blank")
-              True
-              (= (syntax-symbol-text (syntax-list-ref line 0)) "reader-comment"))
+  line -> (if (syntax-list? line)
+              (if (> (syntax-list-length line) 0)
+                  (if (= (syntax-kind (syntax-list-ref line 0)) "symbol")
+                      (if (= (syntax-symbol-text (syntax-list-ref line 0)) "reader-blank")
+                          True
+                          (= (syntax-symbol-text (syntax-list-ref line 0)) "reader-comment"))
+                      False)
+                  False)
+              False)
 
 
 define configuration-fields :: Syntax -> Syntax

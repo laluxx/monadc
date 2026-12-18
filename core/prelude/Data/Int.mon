@@ -14,6 +14,7 @@
 ;;; Code:
 
 import Data.Bool
+import Data.Eq
 
 module Data.Int
   [◯

@@ -1,0 +1,30 @@
+/* Reader scope repairs legacy pages that set literal --ui-* variables at root.
+   Rebind every semantic role to the one global theme palette on this page. */
+body.manual-react-page {
+ --ui-paper:var(--paper);--ui-raised:var(--paper-raised);--ui-input:var(--input-surface);
+ --ui-ink:var(--ink);--ui-subtle:var(--text-secondary);--ui-muted:var(--muted);
+ --ui-accent:var(--pine);--ui-strong:var(--pine-deep);--ui-key:var(--clay);
+ --ui-line:var(--line);--ui-wash:var(--surface-soft);--ui-hover:var(--surface-hover);
+}
+/* Cycle 35 · accessible local reference links and syntax dimensions. */
+.manual-agda-app .manual-paper__document a.manual-crossref{
+ color:var(--ui-strong);text-decoration:underline;text-decoration-color:color-mix(in srgb,var(--ui-accent) 36%,transparent);
+ text-decoration-thickness:1px;text-underline-offset:3px;white-space:normal;
+}
+.manual-agda-app .manual-paper__document a.manual-crossref::after{
+ content:"";display:inline-block;vertical-align:middle;margin:0 0 0 3px;width:.56em;height:.56em;
+ background:currentColor;opacity:.75;-webkit-mask:url('/documentation/vendor/nytrix-assets/assets/website/svg/link.svg') center/contain no-repeat;
+ mask:url('/documentation/vendor/nytrix-assets/assets/website/svg/link.svg') center/contain no-repeat;
+}
+.manual-agda-app .manual-paper__document a.manual-crossref:hover{color:var(--ui-accent);text-decoration-color:currentColor}
+.manual-agda-app .manual-paper__document :is(.manual-token--type,.highlight .nc,.highlight .kt){color:var(--syntax-type-name,var(--ui-strong));font-weight:675}
+.manual-agda-app .manual-paper__document :is(.manual-token--operator,.highlight .o,.highlight .ow){color:var(--syntax-operator,var(--ui-accent));font-weight:700}
+.manual-agda-app .manual-paper__document .manual-token--bool{color:var(--syntax-declaration,var(--ui-strong));font-weight:700}
+.manual-agda-app .manual-paper__document :is(.highlight .nf,.highlight .fm,.highlight .nb){color:var(--syntax-declaration,var(--ui-strong))}
+.manual-agda-app .manual-paper__document :is(.highlight .c,.highlight .c1,.highlight .cm){font-style:italic;opacity:.9}
+.manual-agda-app .manual-paper__document a:focus-visible:not(.manual-heading-link){background:var(--ui-hover);outline-offset:2px}
+.manual-agda-app .manual-paper__document :is(.admonition,.note,.hint,.warning) :is(p,li){color:var(--ui-ink)}
+.manual-agda-app .manual-paper__document .manual-original-credit{background:var(--ui-wash);border:1px solid var(--ui-line);border-left:3px solid var(--ui-accent);padding:17px 20px;border-radius:3px;font:450 11px/1.7 var(--ui-text);color:var(--ui-subtle)}
+.manual-agda-app .manual-paper__document :target{scroll-margin-top:45px}
+.manual-agda-app .manual-paper__document :target:not(h1):not(h2):not(h3):not(h4){box-shadow:inset 3px 0 var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 7%,transparent)}
+@media (prefers-reduced-motion:reduce){.manual-agda-app .manual-paper__document *{scroll-behavior:auto}}

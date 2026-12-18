@@ -1,0 +1,125 @@
+#+TITLE: Monad Emit Cycle 05 — Exhaustive Tagged HIR Matches and Regions
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+FILETAGS: :monad:hir:backend:patterns:contracts:
+
+* Scope / architectural contract
+
+Cycle 05 builds on Cycle 04 semantic HIR, not on duplicate native encoders.
+Extend the *verified semantic graph* with typed sum constructors, exhaustive
+matches and lexical named regions, lower them into the existing SSA CFG,
+then test interpreter and *genuine linked native objects*. The legacy =ir_*= ABI
+and MDIR/MHIR serialization continue unchanged.
+
+** New typed constructors
+
+- =HIR_SEM_OPTION_I64=: =Some Int | nil=.
+- =HIR_SEM_RESULT_I64=: =Ok Int | Err Int=.
+- Builders =hir_sem_some=, =hir_sem_none=, =hir_sem_ok= and =hir_sem_err=.
+- =hir_sem_match_option(tree, scrutinee, some_binder, some_arm, none_arm)=.
+- =hir_sem_match_result(tree, scrutinee, ok_binder, ok_arm, err_binder, err_arm)=.
+- =hir_sem_region(tree, name, body)=: a lexical, typed expression boundary.
+- Match constructors require both arms with identical static result types:
+  there is no implicit fallthrough, missing case or silent default.
+- Arm-local binders shadow outer names and *do not escape their arm*.
+- Neither binder nor region manufactures purity or QTT proof authority.
+
+** Lowering model
+
+Tagged values are (tag SSA value, payload SSA value), not a lossy bit pack.
+The tag is 1 for =Some=/=Ok= and 0 for =nil=/=Err=. Even the payload of
+=INT64_MIN=/=INT64_MAX= retains its full range. A =nil= payload is a synthetic
+zero and is never user-visible. Exhaustive pattern matching branches once on
+the tag and merges the result using typed SSA PHIs; when its result is another
+Option/Result, it merges *both* payload and tag SSA registers. This permits
+patterns nested inside guards and guards returning tagged values.
+
+The HIR verifier checks name/type binding and finite expansion before
+lowering. The lowering function uses a private temporary destination and
+commits only after IR verification. The semantic effect mask is a conservative
+union of potential traps across all arms; at runtime, untaken
+branches are lazy (e.g. division by zero in the Some branch of nil).
+
+#+begin_example
+◇ result-case
+└─ equation (x, y)
+   └─ match (guard ...)
+      ├─ Ok value
+      │  └─ (value + 1)
+      └─ Err error
+         └─ (error * 2)
+#+end_example
+
+* Automated contracts / evidence
+
+Run from =emit/=:
+
+#+begin_src sh
+make check
+make hir-contracts
+make hir-patterns-acceptance
+#+end_src
+
+- =tests/test_emit_hir_patterns.c=: five distinct HIR families, including a
+  match returning a tagged Result (both tag and payload PHIs), malformed
+  pattern/scope/type cases, builder-capacity failure cleanup, effect inference,
+  interpreter differential equivalence before and after O2.
+- =tests/hir_patterns_native_caller.c=: Linux x86-64 SysV C caller linking
+  five generated ELF objects at each optimization level.
+- =contrats/test_hir_patterns.py=: three standalone Python =unittest=
+  contracts enforcing negative, differential and native observable behavior.
+- Matrix: five families * 57 x-values * 23 y-values * 2 optimization levels
+  = 13,110 HIR interpreter executions. Each native object set invokes Option
+  twice over 57 x-values, Result and nested tagged joins over 57*23 inputs,
+  and the extreme-payload function once: 5,474 linked calls total at O0/O2.
+- =make check=, GCC =make check= and Clang =make check= with pedantic errors:
+  passed.
+- All 10 Python contracts, old and new: passed.
+- Isolated new-pattern suite under Clang ASan/UBSan + leak detection: passed.
+- Parent CMake/Ninja build, install and installed =monad --help= smoke passed.
+- The focused analyzer is clean in =hir_semantic.c=; the full selected-source
+  sweep still reports unrelated
+  warnings in =opt_pipeline.c= and other =x64_encode.c= paths (details:
+  =AUDIT.org=).
+- Full =make sanitize= is not claimed; the documented inherited JIT bounds
+  failure at =tests/test_emit_bounds.c:110= remains the blocker.
+
+* Explicit remaining limitations
+
+- The public native function ABI still takes and returns scalar i64 values;
+  an Option/Result can be built, nested, rebound and deconstructed *within*
+  a HIR equation, but there is no user-facing aggregate argument/return ABI.
+- Pattern matching currently covers Option Int and Result Int Int only; no
+  arbitrary ADT algebra, nested destructuring syntax, record patterns, type
+  parametrization, patterns with existential proofs, or general guard tables.
+- Regions are named, typed lexical boundaries. They are not allocation
+  regions, exception handlers, mutable resource borrowing, ownership proofs,
+  or QTT-owned lifetime scopes. Those require a separate effect/resource model.
+- Compiler parser and frontend source syntax remain separate from this C API.
+- Existing low-level optimization passes and target encoders are reused;
+  AArch64, LLVM, WASM and eBPF are not added by this cycle.
+
+* Why this is the efficient import
+
+Adding more copied optimizer passes before there is one verified HIR semantic
+boundary would duplicate work across targets and multiply failure modes. The
+single tagged-SSA representation lets *all* existing scalar passes, native
+x86-64 encoding, module-level optimization and interpreter share semantics.
+Keep source files physically flat until the Makefile dependency graph is ready
+for a directory migration. Prefer small ownership-aware helpers and typed
+SSA joins to importing entire upstream source subtrees.
+
+* Next recommended slices (target ~20 cycles)
+
+- Cycle 06: context-owned passes/options/inliner, no mutable process-global
+  optimizer state, interleaved compilation and transparent TV regressions.
+- Cycles 07--09: portable machine verifier first, then AArch64 integer/ABI
+  machine+ELF and FP/vector legalizations with QEMU/native execution.
+- Cycles 10--11: optional LLVM-C backend and differential target corpus.
+- Cycles 12--13: hermetic multi-module transport, artifact DAG, IPA/PGO.
+- Cycles 14--16: optimizer legality and true transformations (not hints).
+- Cycles 17--18: WASM/eBPF restricted targets with real verifier/runtime.
+- Cycles 19--20: linker/JIT/concurrency hardening, fuzz & benchmark parity.
+
+Each cycle's exit condition is *observable behavior* plus preserved GCC/Clang
+baselines, not number of source lines, API symbols or unrun target stubs.

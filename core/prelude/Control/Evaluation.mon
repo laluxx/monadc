@@ -151,18 +151,18 @@ class Applicative e => Evaluation e where
   defer  :: (() -> a) -> e a
   demand :: e a -> a
 
-  ;; Minimal complete definition: defer and demand.
-  ;;
-  ;; The equations in Commentary are meta-theoretic laws. They are deliberately
-  ;; not executable laws yet: evaluating both sides could duplicate quantity-1
-  ;; captures. A later proof language may quantify over unrestricted values.
+  | Minimal complete definition: defer and demand.
+  |
+  | The equations in Commentary are meta-theoretic laws. They are deliberately
+  | not executable laws yet: evaluating both sides could duplicate quantity-1
+  | captures. A later proof language may quantify over unrestricted values.
 
 
 data TotalDemand e a
   = TotalDemandValue (e a)
 
 
-;; Normatively THUNK has an empty effect row, including no diverge
+| Normatively THUNK has an empty effect row, including no diverge
 define total-defer :: Evaluation e => (() -> a) -> TotalDemand e a
   thunk -> TotalDemandValue (defer thunk)
 

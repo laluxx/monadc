@@ -1,0 +1,192 @@
+#+TITLE: Monad Cycle 52 — Native Convergence of Dependent Layered Modality
+#+AUTHOR: Monad Core / Laluxx
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Purpose, status, and stopping condition
+
+This is the FINAL *research-expansion cycle* of the Cycle 48–52 modal track.
+Cycle 52 supplies a bounded executable *reference vertical slice*, a closed
+artifact protocol, and an exact set of native compiler acceptance obligations.
+It does NOT claim that monadc currently implements those obligations.
+
+The native gate MUST fail closed when the production compiler/adapter is
+unavailable; a successful Python reference result is NEVER native proof
+certification. Future work is an implementation-and-validation phase; new
+modal constructors should not be introduced merely to evade an unsatisfied
+theorem, parser limitation, or compiler acceptance test.
+
+Research grounding:
+- Hu & Pientka, DeLaM: https://arxiv.org/abs/2404.17065
+- Liesnikov & Cockx, correct-by-construction type checker:
+  https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf
+- Agda.Builtin.Reflection:
+  https://agda.github.io/agda-stdlib/v2.2/Agda.Builtin.Reflection.html
+- Lean 4 language/kernel reference: https://lean-lang.org/doc/reference/latest/
+
+* Mathematical judgments: source, contextual code, evaluation
+
+=Γ ⊢ t : A= is an object-language typing judgment. Dependent contextual
+quotation uses =□[ Γ ⊢ t ∶ A ]=. It must preserve the type *and* both
+bound variables of the proof-relevant =J= motive.
+
+#+begin_example
+    Γ ⊢ t : A               Γ ⊢ σ : Δ
+    ─────────────────      ───────────────────────────
+    Γ ⊢ box t : □[Γ⊢A]       Γ ⊢ t[σ] : A[σ]
+
+    Γ ⊢ t : A       ⊢ ρ : Γ
+    ─────────────────────────
+       ⊢ t[ρ] : A[ρ]
+#+end_example
+
+The type of evaluation is dependent on the environment:
+
+#+begin_src monad
+primitive eval-native : □[ Γ ⊢ t ∶ A ] → (ρ : DEnv Γ) →
+                        DMEvaluation (close-termᴰ t ρ) (close-typeᴰ A ρ)
+#+end_src
+
+The result includes a verified reduction obligation. There is no unrestricted
+=eval : Term → A=, no =runTC : TC A → A=, no =Bool → NativeTyping=,
+and no conversion from an external command or HIR to a proof.
+
+* A concrete reference-only execution pipeline
+
+=tests/cycle52_convergence_reference.py= accepts a versioned canonical
+UTF-8 JSON request; it does not claim to parse Monad source or lower HIR.
+It exercises existing, distinct implementations:
+
+1. Decode and enforce a closed, strict grammar with finite budgets.
+2. Validate the contextual judgment using Cycle 50's dual dependent reviewers.
+3. Run Cycle 51's hygienic =TC= quotation and expected-type unquotation in
+   a transaction; no unchecked mark survives rollback.
+4. For =eval=, close the typed environment and normalize using two different
+   computational strategies; instantiate *both* the term and its type.
+5. For =publish=, stage all closed definitions in one atomic transaction;
+   check each declared body against its declared type.
+6. Serialize each closed judgment in Cycle 21's canonical wire format, then
+   demand two independent closed-artifact reference reviewers agree.
+7. Return a REFERENCE-only observation; never mint a native theorem object.
+
+This is executable reference behavior, not the missing parser/HIR/backend.
+The reference test suite includes explicit rejection of authority fields,
+noncanonical serialization, escaped indices, wrong environments, missing
+proofs, ill-formed universes, duplicate definitions, rollback leaks, and
+reviewer disagreement. Budget exhaustion yields UNKNOWN, not success.
+
+** Canonical wire grammar
+
+An evaluation request has *exactly* these keys:
+
+#+begin_src json
+{"context":[],"environment":[],"format":"monad.modal-convergence/1","operation":"eval","term":["star"],"type":["unit"]}
+#+end_src
+
+A publication request has *exactly* these keys:
+
+#+begin_src json
+{"declarations":[{"name":"unit","term":["star"],"type":["unit"]}],"format":"monad.modal-convergence/1","operation":"publish"}
+#+end_src
+
+The format uses Cycle 21's 16 constructor tags. Decoding has strict size,
+depth and node limits. Duplicate JSON fields, extra admission/authority
+fields, Boolean indices, noncanonical whitespace and unsupported versions
+are rejected. =sha256= identifies bytes; it NEVER certifies the judgment.
+
+Every successful reference evaluation emits a *closed* canonical proof
+candidate, which must pass the independent reference reviewers before
+being reported as REFERENCE_EVALUATED.
+
+** CLI status protocol
+
+#+begin_src sh
+PYTHONPATH=core/tests python3 -B core/tests/run_cycle52_pipeline.py \
+  core/tests/fixtures/cycle52/eval-unit.json
+#+end_src
+
+Exit 0 = reference success ONLY; exit 1 = rejection/disagreement;
+exit 2 = unknown/blocked. All CLI responses contain
+="native_kernel_certified": false=; they cannot confer proof authority.
+
+* Production compiler/HIR acceptance contract (MANDATORY)
+
+The actual native flow must be:
+
+#+begin_example
+Unicode Monad source
+  → reader / Agda-style dependent pattern equations
+  → elaborator + universe/instance/termination constraints
+  → typed HIR (canonical binder identities, erased arguments, source spans)
+  → kernel rechecking in an independent immutable environment
+  → checked native evaluation or atomic publication
+  → optional runtime lowering (no erased proof evaluation)
+#+end_example
+
+The native artifact MUST be rechecked against the expected proposition and
+versioned assumptions. HIR producer and elaborator are not trusted. Only the
+native kernel may issue =NativeTyping=, =NativeReduction= or a global theorem;
+TC, IO, FFI, speculative rollback, and quotation cannot obtain those tokens.
+
+Hard requirements:
+- =Set ℓ : Set (lsuc ℓ)= and rigid versus unresolved universe levels.
+- dependent Π/Σ/Id/J formation, introduction, elimination and computation;
+  J's motive genuinely depends on endpoint AND path proof.
+- structural weakening, context morphisms and capture-avoiding substitution.
+- source-level Unicode, top-level multiclause equations, inferred ownership;
+  do not make the source regress to compulsory =method=, ASCII or =Type=.
+- genuine hygiene identities: rollback invalidates handles, not just names;
+  binder names are presentation, not authority.
+- the native kernel checks definitional equality, universe constraints,
+  positivity, termination/productivity, coverage and axiom policy before
+  atomic declaration publication.
+- a normal form returned by =eval= must be justified by kernel-accepted
+  reduction and typed at the **instantiated** type A[ρ].
+- no untrusted / unsolved TC constraint may be coerced into a proof.
+- total and effect-free reflection evaluation remains distinct from ordinary
+  IO and permitted compile-time TC computations.
+- erasure cannot discard dependencies needed by type checking or violate
+  proof irrelevance; preserve type-level provenance through HIR.
+
+** The native acceptance driver
+
+=core/tests/run_cycle52_native.sh= checks the bounded reference tests first.
+It then requires BOTH a genuine =monadc= on PATH and an executable
+=MONAD_NATIVE_MODAL_GATE= adapter. The adapter is a user-supplied integration
+harness for the real compiler, HIR and native kernel. It receives three
+positional paths: =core/=, positive JSON fixture, negative JSON fixture.
+It MUST demonstrate, using native compiler outputs and independent kernel
+rechecking, positive evaluation and declaration publication, and rejection of
+malformed or false proofs. It must not merely call the Python reference code
+or echo an expected status. A stand-in or script that prints success is NOT
+valid implementation evidence. The gate must fail closed without this work.
+
+Native acceptance tests MUST include at least:
+- closed Unit/Π/Σ/Id/J programs; dependent open context and closing ρ;
+- correctly typed reduction proof and resulting A[ρ];
+- proof-relevant two-binder J motive, binder hygiene and staged mutation;
+- escaped indices, inconsistent universes, axiom attempts, nonterminating
+  definitions, nonpositive inductives, malformed GADT branches, forged
+  admission fields, unsafe IO, unquoteTC trust shortcuts;
+- catchTC ordinary failure versus blockTC unknown, speculative rollback,
+  meta-commit semantics, complete declaration-group atomic publication;
+- deterministic typed HIR roundtrips and native/reference differentials;
+- bounded runtime, reproducibility, diagnostics, and source span preservation.
+
+* Open theorems and mechanics — DO NOT claim completion
+
+- [ ] Check Agda submissions from Cycles 48–51 with a real Agda installation.
+- [ ] Prove (not sample) dependent substitution preservation, fusion and
+      type-directed semantic preservation for the whole λΠΣ𝒰IdJ fragment.
+- [ ] Establish native normalization / conversion correctness and termination.
+- [ ] Connect actual Unicode syntax and GADT languages to one typed HIR.
+- [ ] Implement the independent proof kernel in the production compiler.
+- [ ] Run the native Cycle 52 gate with real compiler/kernel artifacts.
+
+* When to stop
+
+STOP expanding this modal subsystem at Cycle 52. The bounded reference
+vertical slice and normative compiler contract are complete as research
+artifacts. The next work MUST be production integration and mechanized proof
+checking, not more speculative modal constructors. Report native completion
+only after positive/negative tests and the independent kernel gate pass.

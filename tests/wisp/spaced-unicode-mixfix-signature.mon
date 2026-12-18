@@ -1,0 +1,20 @@
+:TEST-ID tests.wisp.spaced-unicode-mixfix-signature
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Spaced binary mixfix signatures and equations lower to one callable definition.
+:TEST-ATOM The signature spelling "_ ∧ _" must normalize consistently with equations "left ∧ right".
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+import Data.Bool
+
+module Main [_∧_ tests]
+
+_ ∧ _ : Bool → Bool → Bool
+  True ∧ right = right
+  False ∧ _ = False
+
+tests
+  assert-eq (_∧_ True True) True "true conjunction"
+  assert-eq (_∧_ True False) False "false right operand"
+  assert-eq (_∧_ False True) False "false left operand"

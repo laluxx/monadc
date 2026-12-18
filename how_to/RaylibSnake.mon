@@ -158,8 +158,7 @@ define read-input :: IO ()
 ;;; Simulation
 
 define eat-food :: IO ()
-  |   (snake-x[0] = food-x)
-  and (snake-y[0] = food-y) ->
+  | (snake-x[0] = food-x) and (snake-y[0] = food-y) ->
     snake-length            ++
     score                   ++
     place-food 0

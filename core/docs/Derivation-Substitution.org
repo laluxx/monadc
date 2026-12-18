@@ -1,0 +1,125 @@
+#+TITLE: Derivation — Scope-Indexed Substitution
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:nil
+#+STARTUP: overview
+
+* Abstract
+
+=Logic.Derivation.Substitution= is an executable-paper reference calculus for
+capture-avoiding, simultaneous substitution of intrinsically typed terms and
+judgment-indexed derivations. It extends the existing =Indexed.mon= and
+=Judgment.mon= calculi with a law-governed environment, without introducing a
+kernel primitive, trusting unification, or extending the ambient =Proof= type.
+
+The central type is =Substitution Γ Δ=. An inhabitant supplies precisely one
+well-typed expression in Δ for each binder of Γ. Binding identity is structural
+and type-indexed, never a string lookup. The implementation uses finite
+constructor environments, not uninspectable arbitrary polymorphic functions.
+
+* Typed substitution and its proof
+
+The following judgments use =Γ ⊢ σ : Δ= as a notation for an environment
+mapping variables from Γ into expressions valid under Δ:
+
+#+begin_example
+                 Γ ⊢ σ : Δ        Γ ⊢ e : A
+               ────────────────────────────  Substitution
+                          Δ ⊢ e[σ] : A
+
+                  Γ ⊢ σ : Δ
+              ─────────────────────────  Lift
+                Γ ▷ B ⊢ σ↑ : Δ ▷ B
+#+end_example
+
+The lifting equation is essential:
+
+#+begin_src monad
+method lift-images :: Substitution gamma delta ->
+                      Substitution (Push a gamma) (Push a delta)
+  images ->
+    ExtendImages (rename-images (SkipEmbed IdEmbed) images) (Local Here)
+#+end_src
+
+The *old* images are weakened by one target binder. The *new* source binder
+is mapped to its own target =Here=. Variables of the same type still remain
+distinct by membership witnesses. Under abstraction:
+
+#+begin_src monad
+method substitute-term :: Substitution gamma delta -> Typed gamma a -> Typed delta a
+  images (Abstraction domain body) ->
+    Abstraction domain (substitute-term (lift-images images) body)
+#+end_src
+
+This equation is the key to capture avoidance; it is independent of source
+names and independent of the names chosen by a renderer.
+
+* Composition, identities and β
+
+#+begin_example
+        e[id]   ≡ e
+        e[σ][τ] ≡ e[σ ; τ]
+        (λx. e) a ↦ e[Here := a]
+#+end_example
+
+=identity-sub= is defined by context induction; =compose-images= by
+substitution into each source image. The β contraction =contract-head= does
+exactly one head reduction, and does not pretend to normalize open lambda
+terms or decide general definitional equality.
+
+* Relation to indexed judgments
+
+=erase-typed= maps each typed term to its corresponding well-scoped
+=JudgedExpr=. =derive-typed= reconstructs a derivation for that erasure by
+induction over the five typing constructors. The stronger transformer has
+the index:
+
+#+begin_src monad
+method substitute-derivation :: (gamma : Scope) -> (delta : Scope) ->
+  (expression : JudgedExpr gamma) -> (a : Ty) ->
+  (images : Substitution gamma delta) -> Derives gamma expression a ->
+  Derives delta (substitute-expression images expression) a
+#+end_src
+
+There is no assertion that a Bool result is a proof. The output is a
+constructive =Derives= value, whose term index is the exact result of
+=substitute-expression=, not a merely type-compatible replacement. Final
+quotation still passes through =Logic.Derivation.Judgment.checked-evidence=.
+
+* Conformance evidence and risks
+
+Portable, independent Python semantics test the five-rule object calculus,
+context membership, simultaneous substitution, lifting, composition, capture,
+β, typing preservation, scope errors and randomized nested-binder cases.
+This is an *independent model*, not compilation or execution of Monad source.
+
+Outstanding proof-assistant-quality gates:
+
+- Native =monadc= acceptance of every indexed constructor and dependent
+  equality used in =derive-typed= and =substitute-derivation=.
+- Independent checking of normal-form conversion and full dependent Π/Σ
+  substitution, including dependencies between context entries.
+- Proofs of substitution identity/composition and β preservation in the
+  trusted kernel, rather than only finite reference-model tests.
+- No unchecked bridge from =Derives= or the first-order unifier to the
+  ambient sealed =Proof= type.
+
+This cycle does not claim dependent substitution for arbitrary =Ty=
+metavariables or for terms whose *types depend on terms*. The current
+=Typed Γ A= language has fixed simple types (integer and function type),
+so its indexed substitution calculus is a necessary precursor, not a
+replacement for dependent type theory.
+
+* Research connections
+
+- PLFA, /DeBruijn: Intrinsically-typed de Bruijn representation/:
+  https://plfa.github.io/DeBruijn/
+- Lean 4, =Lean.Expr.instantiate=: binder-depth-sensitive instantiation:
+  https://lean-lang.org/doc/api/Lean/Expr.html
+- Lean 4, =Lean.MetavarContext=: metavariable assignment and local context:
+  https://lean-lang.org/doc/api/Lean/MetavarContext.html
+
+The fundamental idea is standard proof-assistant engineering: renaming
+extends under binders, substitution lifts renamings, and kernel evidence is
+checked independently of any proof search procedure. Monad's distinctive
+contribution is to make those concepts read as an executable mathematical
+paper, in the same source language as its ordinary programs.

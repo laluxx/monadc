@@ -1,0 +1,21 @@
+:TEST-ID tests.core.algebra.ordered-field-import
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Ordered and root capabilities are imported independently of matrix theory.
+:TEST-ATOM Generic clients state the exact ordered-field or root premise needed by their operations.
+:TEST-EXPECT compile
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/algebra/ordered-field-import
+
+import Algebra.OrderedField
+import Algebra.Scalar
+
+module Main
+
+
+define ordered-square :: OrderedField a => a -> a
+  value -> times value value
+
+
+define rooted-square :: EuclideanField a => a -> a
+  value -> principal-root (times value value)

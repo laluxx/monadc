@@ -114,7 +114,7 @@ define current-sample :: Float -> Sample
 
 ;;; Per-point math
 
-define compute-sample :: Angles -> Float -> Float -state.writee-> Sample
+define compute-sample :: Angles -> Float -> Float -io-> Sample
   angles theta phi ->
     def costheta (cos-radians theta)
     def sintheta (sin-radians theta)
@@ -139,9 +139,9 @@ define compute-sample :: Angles -> Float -> Float -state.writee-> Sample
     def light-c angles.sin-a * sintheta
     def light-d angles.cos-b * ((angles.cos-a * sintheta) - (costheta * angles.sin-a * sinphi))
     def luminance light-a - light-b - light-c + light-d
-    sample-scratch.xp    <- xp
-    sample-scratch.yp    <- yp
-    sample-scratch.depth <- ooz
+    (set! sample-scratch.xp xp)
+    (set! sample-scratch.yp yp)
+    (set! sample-scratch.depth ooz)
     def luminance-status (set! sample-scratch.luminance luminance)
     current-sample luminance-status
 
@@ -166,9 +166,9 @@ define shade-for :: Float -> Char
 
 
 define clamp-shade-index :: Int -> Int
-  index | < 0       -> 0
-        | > 11      -> 11
-        | otherwise -> index
+  index | index < 0  -> 0
+        | index > 11 -> 11
+        | otherwise  -> index
 
 
 ;;; The z-buffer and frame-buffer
@@ -195,38 +195,39 @@ define depth-buffer :: [14kb Float]
 define char-buffer  :: [2kb]
 
 
-define clear-buffers :: Int -state.writee-> Int
-  index | >= (screen-width * screen-height) -> 0
+define clear-buffers :: Int -io-> Int
+  index | index >= (screen-width * screen-height) -> 0
         | otherwise ->
     def output-index (index + (index / screen-width))
-    depth-buffer[index] <- (0.0 - 1000000.0)
-    char-buffer[output-index] <- 32
+    (set! depth-buffer[index] (0.0 - 1000000.0))
+    (set! char-buffer[output-index] 32)
     def newline-status (clear-row-end index output-index)
     clear-buffers (index + 1)
 
 
-define write-row-end :: Int -state.writee-> Int
+define write-row-end :: Int -io-> Int
   output-index ->
-    char-buffer[output-index] <- 10
+    (set! char-buffer[output-index] 10)
 
 
-define clear-row-end :: Int -> Int -state.writee-> Int
+define clear-row-end :: Int -> Int -io-> Int
   index output-index | (index % screen-width) = (screen-width - 1) -> write-row-end (output-index + 1)
                      | otherwise -> 0
 
 
-define update-buffers :: Sample -state.writee-> ()
-  sample | not visible? -> ()
-         | not nearer?  -> ()
-         | otherwise ->
-    def index (pixel-index sample)
-    def output-index ((sample.yp * frame-row-width) + sample.xp)
-    depth-buffer[index]       <- sample.depth
-    char-buffer[output-index] <- sample.luminance
-                                   |> * 8.0
-                                   |> Int
-                                   |> clamp-shade-index
-                                   |> shade-byte
+define update-buffers :: Sample -io-> ()
+  sample ->
+    if visible? sample then
+      if nearer? sample then
+        def index (pixel-index sample)
+        def output-index ((sample.yp * frame-row-width) + sample.xp)
+        (set! depth-buffer[index] sample.depth)
+        def scaled (sample.luminance * 8.0)
+        def shade (shade-byte (clamp-shade-index (Int scaled)))
+        (set! char-buffer[output-index] shade)
+        ()
+      else ()
+    else ()
 
 
 define nearer? :: Sample -> Bool
@@ -252,8 +253,8 @@ define shade-byte :: Int -> Int
 
 ;;; Scanning the torus
 
-define scan-phi :: Angles -> Float -> Int -state.writee-> Int
-  _ _ j | >= phi-steps -> 0
+define scan-phi :: Angles -> Float -> Int -io-> Int
+  _ _ j | j >= phi-steps -> 0
   angles theta j ->
     def phi ((Float j) * (τ / (Float phi-steps)))
     def sample (compute-sample angles theta phi)
@@ -261,15 +262,15 @@ define scan-phi :: Angles -> Float -> Int -state.writee-> Int
     scan-phi angles theta (j + 1)
 
 
-define scan-theta :: Angles -> Int -state.writee-> Int
-  _ i | >= theta-steps -> 0
+define scan-theta :: Angles -> Int -io-> Int
+  _ i | i >= theta-steps -> 0
   angles i ->
     def theta ((Float i) * (τ / (Float theta-steps)))
     def status (scan-phi angles theta 0)
     scan-theta angles (i + 1)
 
 
-define prepare-frame :: Float -> Float -state.writee-> Int
+define prepare-frame :: Float -> Float -io-> Int
   a b ->
     def angles (Angles (cos-radians a) (sin-radians a) (cos-radians b) (sin-radians b))
     def cleared (clear-buffers 0)
@@ -297,10 +298,21 @@ define spin-frames :: Float -> Float -> Int -io-> Int
 
 ;;; Executable entry point
 
-define start-animation :: -io-> ()
-  def started (begin-terminal-animation stdout)
-  def status (spin-frames 0.0 0.0 120)
-  def ended (end-terminal-animation stdout)
+define start-animation :: () -io-> ()
+  _ ->
+    def started (begin-terminal-animation stdout)
+    def status (spin-frames 0.0 0.0 120)
+    def ended (end-terminal-animation stdout)
+    ()
+
+
+define main :: Int -io-> Int
+  _ ->
+    def status (start-animation ())
+    0
+
+
+main 0
 
 
 tests

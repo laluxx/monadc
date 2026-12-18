@@ -1,0 +1,18 @@
+:TEST-ID tests.core.generic-list-layout-elements
+:TEST-CONTEXT doc.compiler.pipeline
+:TEST-PURPOSE A generic list traversal preserves the boxed element ABI for nominal values.
+:TEST-ATOM Reversing UnicodeScalar elements must not pass raw ADT pointers back into a generic list.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 ZWx1ZG9tCuKGks67Cg==
+:TEST-TIER regression
+:TEST-MENU core
+
+import Builtin.String
+import Builtin.List
+import Test.GenericLayoutList
+
+module Main
+
+
+show (primStringFromList (reverse-layout-list (primStringToList "module")))
+show (primStringFromList (reverse-layout-list (primStringToList "λ→")))

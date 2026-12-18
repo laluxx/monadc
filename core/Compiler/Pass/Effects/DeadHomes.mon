@@ -1,0 +1,273 @@
+;;; DeadHomes.mon --- physical value-home liveness at the emission boundary
+;;; Only private value words are candidates. Parameter, save, phi staging,
+;;; snapshot and outgoing regions are never candidates. A foreign call
+;;; is a full observation barrier; its entire fragment stays intact.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Names
+import Compiler.IR.CallPlan
+import Compiler.Support.NatSet
+import Compiler.Target.X64.ISA
+
+module Compiler.Pass.Effects.DeadHomes where
+
+home-universe : Nat → List Nat
+home-universe Z = []
+home-universe (S n) = insertⁿ n (home-universe n)
+
+home-read : List Nat → WordSource → List Nat
+home-read universe (FromMemory (LocalWord slot))
+  | _∈?_ slot universe -> [slot]
+  | otherwise -> []
+home-read _ _ = []
+
+home-reads : List Nat → Instruction → List Nat
+home-reads universe (Move64 _ src) = home-read universe src
+home-reads universe (Add64 _ src) = home-read universe src
+home-reads universe (Sub64 _ src) = home-read universe src
+home-reads universe (Multiply64 _ src) = home-read universe src
+home-reads universe (And64 _ src) = home-read universe src
+home-reads universe (Or64 _ src) = home-read universe src
+home-reads universe (Xor64 _ src) = home-read universe src
+home-reads universe (Compare64 _ src) = home-read universe src
+home-reads universe (MultiplyLiteral64 _ src _) = home-read universe src
+home-reads _ (Move64ToMemory _ _) = []
+home-reads _ (MoveImmediate64 _ _) = []
+home-reads _ (Neg64 _) = []
+home-reads _ (Test64 _ _) = []
+home-reads _ (SetLowByte _ _) = []
+home-reads _ (ZeroExtendLowByte64 _ _) = []
+home-reads _ ReleaseFrame = []
+home-reads _ (Shift64Immediate _ _ _) = []
+home-reads _ (Shift64CL _ _) = []
+home-reads _ SignExtendDividend64 = []
+home-reads _ (Divide64 _ _) = []
+| Unknown future forms are conservatively treated as observing all homes.
+home-reads universe _ = universe
+
+home-write : List Nat → CallAtom → Maybe Nat
+home-write universe (ExistingInstruction (Move64ToMemory (LocalWord slot) _))
+  | _∈?_ slot universe -> Just slot
+  | otherwise -> Nothing
+home-write _ _ = Nothing
+
+home-transfer : List Nat → CallAtom → List Nat → List Nat
+home-transfer universe (ExternalJumpAndLink _) live = _∪_ universe live
+home-transfer universe (ExistingInstruction ins) live =
+  home-write universe (ExistingInstruction ins)
+    | Just slot = _∪_ (home-reads universe ins) (_∖_ live [slot])
+    | Nothing = _∪_ (home-reads universe ins) live
+
+home-transfer-atoms : List Nat → List CallAtom → List Nat → List Nat
+home-transfer-atoms _ [] live = live
+home-transfer-atoms universe (atom ∷ rest) live =
+  home-transfer universe atom (home-transfer-atoms universe rest live)
+
+home-transfer-fragments : List Nat → List (List CallAtom) → List Nat → List Nat
+home-transfer-fragments _ [] live = live
+home-transfer-fragments universe (fragment ∷ rest) live =
+  home-transfer-atoms universe fragment (home-transfer-fragments universe rest live)
+
+data HomeLive :: Set
+  HomeLiveAt : BlockId → List Nat → HomeLive
+
+initial-home-rows : List CallBlock → List HomeLive
+initial-home-rows [] = []
+initial-home-rows (block ∷ rest) =
+  HomeLiveAt (call-block-name block) [] ∷ initial-home-rows rest
+
+home-live-at : List Nat → BlockId → List HomeLive → List Nat
+home-live-at universe _ [] = universe
+home-live-at universe id (HomeLiveAt name live ∷ rest)
+  | nat-equal? id name -> live
+  | otherwise -> home-live-at universe id rest
+
+home-successors-live : List Nat → List BlockId → List HomeLive → List Nat
+home-successors-live _ [] _ = []
+home-successors-live universe (id ∷ rest) rows =
+  _∪_ (home-live-at universe id rows) (home-successors-live universe rest rows)
+
+home-block-out : List Nat → List HomeLive → CallBlock → List Nat
+home-block-out universe rows block =
+  home-successors-live universe (terminal-successors (call-block-terminal block)) rows
+
+home-block-in : List Nat → List HomeLive → CallBlock → List Nat
+home-block-in universe rows block =
+  home-transfer-fragments universe (call-block-fragments block)
+    (home-transfer-atoms universe (call-block-preparation block)
+      (home-block-out universe rows block))
+
+next-home-rows : List Nat → List CallBlock → List HomeLive → List HomeLive
+next-home-rows _ [] _ = []
+next-home-rows universe (block ∷ rest) rows =
+  HomeLiveAt (call-block-name block) (home-block-in universe rows block) ∷
+    next-home-rows universe rest rows
+
+home-rows=? : List HomeLive → List HomeLive → Bool
+home-rows=? [] [] = True
+home-rows=? (HomeLiveAt id live ∷ rest) (HomeLiveAt other next ∷ more) =
+  nat-equal? id other and set=? live next and home-rows=? rest more
+home-rows=? _ _ = False
+
+solve-home-rows : Nat → List Nat → List CallBlock → List HomeLive → Maybe (List HomeLive)
+solve-home-rows Z _ _ _ = Nothing
+solve-home-rows (S fuel) universe blocks rows =
+  let next = next-home-rows universe blocks rows in
+  home-rows=? rows next
+    | True = Just rows
+    | False = solve-home-rows fuel universe blocks next
+
+;;; The separate checker requires a post-fixed observation bound, not a
+;;; claim of minimality. Extra live slots just suppress opportunities.
+home-rows-safe? : List Nat → List CallBlock → List HomeLive → Bool
+home-rows-safe? _ [] _ = True
+home-rows-safe? universe (block ∷ rest) rows =
+  _⊆?_ (home-block-in universe rows block)
+    (home-live-at universe (call-block-name block) rows) and
+  home-rows-safe? universe rest rows
+
+fragment-has-call? : List CallAtom → Bool
+fragment-has-call? [] = False
+fragment-has-call? (ExternalJumpAndLink _ ∷ _) = True
+fragment-has-call? (_ ∷ rest) = fragment-has-call? rest
+
+dead-home-store? : List Nat → CallAtom → List Nat → Bool
+dead-home-store? universe atom live =
+  home-write universe atom
+    | Nothing = False
+    | Just slot = not (_∈?_ slot live)
+
+data HomePruning :: Set
+  PrunedAtoms : List CallAtom → List Nat → Nat → HomePruning
+
+prune-home-atoms : List Nat → List CallAtom → List Nat → HomePruning
+prune-home-atoms _ [] live = PrunedAtoms [] live 0
+prune-home-atoms universe (atom ∷ rest) live =
+  prune-home-atoms universe rest live
+    | PrunedAtoms kept before count
+      | dead-home-store? universe atom before ->
+          PrunedAtoms kept before (S count)
+      | otherwise ->
+          PrunedAtoms (atom ∷ kept) (home-transfer universe atom before) count
+
+prune-home-fragment : List Nat → List CallAtom → List Nat → HomePruning
+prune-home-fragment universe atoms live
+  | fragment-has-call? atoms ->
+      PrunedAtoms atoms (home-transfer-atoms universe atoms live) 0
+  | otherwise -> prune-home-atoms universe atoms live
+
+data FragmentPruning :: Set
+  PrunedFragments : List (List CallAtom) → List Nat → Nat → FragmentPruning
+
+prune-home-fragments : List Nat → List (List CallAtom) → List Nat → FragmentPruning
+prune-home-fragments _ [] live = PrunedFragments [] live 0
+prune-home-fragments universe (fragment ∷ rest) live =
+  prune-home-fragments universe rest live
+    | PrunedFragments kept before count =
+        prune-home-fragment universe fragment before
+          | PrunedAtoms atoms entry removed =
+              PrunedFragments (atoms ∷ kept) entry (nat-add count removed)
+
+data DeadHomeResult :: Set
+  DeadHomesRemoved : List CallBlock → Nat → DeadHomeResult
+
+prune-home-blocks : List Nat → List CallBlock → List HomeLive → DeadHomeResult
+prune-home-blocks _ [] _ = DeadHomesRemoved [] 0
+prune-home-blocks universe (CallBasicBlock id fragments prep end ∷ rest) rows =
+  prune-home-fragments universe fragments
+    (home-transfer-atoms universe prep
+      (home-successors-live universe (terminal-successors end) rows))
+    | PrunedFragments kept _ removed =
+        prune-home-blocks universe rest rows
+          | DeadHomesRemoved blocks count =
+              DeadHomesRemoved (CallBasicBlock id kept prep end ∷ blocks)
+                (nat-add removed count)
+
+;;; Check an ordered subsequence against ORIGINAL suffix observations.
+;;; This independent subsequence scan rejects invented, reordered, or live
+;;; instructions, and retains exact fragment boundaries.
+check-home-atoms? : List Nat → List CallAtom → List CallAtom → List Nat → Bool
+check-home-atoms? _ [] [] _ = True
+check-home-atoms? _ [] (_ ∷ _) _ = False
+check-home-atoms? universe (atom ∷ rest) [] live =
+  dead-home-store? universe atom (home-transfer-atoms universe rest live) and
+  check-home-atoms? universe rest [] live
+check-home-atoms? universe (atom ∷ rest) (kept ∷ more) live
+  | call-atom=? atom kept -> check-home-atoms? universe rest more live
+  | otherwise ->
+      dead-home-store? universe atom (home-transfer-atoms universe rest live) and
+      check-home-atoms? universe rest (kept ∷ more) live
+
+check-home-fragment? : List Nat → List CallAtom → List CallAtom → List Nat → Bool
+check-home-fragment? universe old new live
+  | fragment-has-call? old -> call-atoms=? old new
+  | otherwise -> check-home-atoms? universe old new live
+
+check-home-fragment-chain : List Nat → List (List CallAtom) → List (List CallAtom) →
+                            List Nat → Maybe (List Nat)
+check-home-fragment-chain _ [] [] live = Just live
+check-home-fragment-chain universe (old ∷ rest) (new ∷ more) live =
+  check-home-fragment-chain universe rest more live
+    | Nothing = Nothing
+    | Just after
+      | check-home-fragment? universe old new after ->
+          Just (home-transfer-atoms universe old after)
+      | otherwise -> Nothing
+check-home-fragment-chain _ _ _ _ = Nothing
+
+check-home-fragments? : List Nat → List (List CallAtom) → List (List CallAtom) → List Nat → Bool
+check-home-fragments? universe old new live =
+  check-home-fragment-chain universe old new live
+    | Nothing = False
+    | Just _ = True
+
+check-home-blocks? : List Nat → List HomeLive → List CallBlock → List CallBlock → Bool
+check-home-blocks? _ _ [] [] = True
+check-home-blocks? universe rows
+  (CallBasicBlock id old prep end ∷ rest)
+  (CallBasicBlock name new ready terminal ∷ more) =
+    nat-equal? id name and terminal=? end terminal and call-atoms=? prep ready and
+    check-home-fragments? universe old new
+      (home-transfer-atoms universe prep
+        (home-successors-live universe (terminal-successors end) rows)) and
+    check-home-blocks? universe rows rest more
+check-home-blocks? _ _ _ _ = False
+
+verify-home-pruning? : List Nat → List HomeLive → List CallBlock → List CallBlock → Bool
+verify-home-pruning? universe rows old new =
+  home-rows-safe? universe old rows and check-home-blocks? universe rows old new
+
+home-fragment-cost : List (List CallAtom) → Nat
+home-fragment-cost [] = 0
+home-fragment-cost (fragment ∷ rest) =
+  S (nat-add (length fragment) (home-fragment-cost rest))
+
+home-analysis-cost : List CallBlock → Nat
+home-analysis-cost [] = 0
+home-analysis-cost (block ∷ rest) =
+  nat-add (home-fragment-cost (call-block-fragments block))
+    (nat-add (length (call-block-preparation block)) (home-analysis-cost rest))
+
+eliminate-dead-homes : Nat → List CallBlock → DeadHomeResult
+eliminate-dead-homes Z blocks = DeadHomesRemoved blocks 0
+eliminate-dead-homes words blocks
+  | nat-less? 4096 words -> DeadHomesRemoved blocks 0
+  | nat-less? 256 (length blocks) -> DeadHomesRemoved blocks 0
+  | nat-less? 32768 (home-analysis-cost blocks) -> DeadHomesRemoved blocks 0
+  | otherwise ->
+      first-repeated (call-block-names blocks)
+        | Just _ = DeadHomesRemoved blocks 0
+        | Nothing =
+            let universe = home-universe words in
+            solve-home-rows 128 universe blocks (initial-home-rows blocks)
+              | Nothing = DeadHomesRemoved blocks 0
+              | Just rows =
+                  prune-home-blocks universe blocks rows
+                    | DeadHomesRemoved kept count
+                      | verify-home-pruning? universe rows blocks kept ->
+                          DeadHomesRemoved kept count
+                      | otherwise -> DeadHomesRemoved blocks 0

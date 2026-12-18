@@ -1,0 +1,112 @@
+#+TITLE: Monad Emit — Cycle 06 — Lisp Is the HIR Tree; Context Isolation
+#+DATE: 2026-10-23
+#+OPTIONS: toc:2 num:t
+
+* Intent
+
+Monad is a Lisp and a mathematical language. Lisp parentheses describe the
+actual semantic tree. They are not a competing surface-language AST. A single
+verified HIR semantic representation has two *projections*:
+
+- Structural S-expressions, readable and writable via =hir_sexp.h=.
+- The existing human-friendly UTF-8 mathematical tree, via =hir_sem_print=.
+
+The two spellings are generated from /one/ typed semantic HIR graph, with
+exactly one verifier and lowering pipeline. This cycle does *not* implement a
+Lisp macro evaluator, hygienic expansion, full Core parser, arbitrary ADTs, or
+QTT proof terms. This distinction prevents divergence between frontends.
+
+* Structural syntax and examples
+
+#+begin_src lisp
+(equation difference? (params (x Int) (y Int))
+  (def delta (sub (ref x Int) (ref y Int))
+    (guard (ge (ref delta Int) (int 0))
+      (ref delta Int)
+      (sub (int 0) (ref delta Int)))))
+#+end_src
+
+#+begin_example
+◇ difference?
+└─ equation (x, y)
+   └─ def delta : Int = (x - y)
+      └─ guard (delta >= 0)
+         ├─ then → delta
+         └─ otherwise → (0 - delta)
+#+end_example
+
+Structural forms are intentionally explicit. Later syntax elaboration may
+infer reference types and accept more concise authoring forms. The canonical
+machine-readable textual projection remains typed and unambiguous.
+
+Support includes =int=, =ref=, nine scalar binary forms, =def=, =guard=,
+=some=, =none=, =ok=, =err=, =match-option=, =match-result= and =region=.
+Parameter types are =Int= and =Bool= in the native scalar ABI; internal
+binders additionally permit =OptionInt= and =ResultIntInt=.
+
+* Guarantees and caveats
+
+- Parser constructs through existing typed HIR builders and calls
+  =hir_sem_verify= before publishing an owned tree.
+- A failure leaves the caller's zero-initialized destination untouched.
+- Structural depth, total expansion, node count, symbol length and input
+  byte count have explicit limits; signed i64 overflow is rejected.
+- Canonical writer first verifies, then prints deterministic normalized
+  whitespace. Sharing in an existing HIR DAG is expanded to bounded tree
+  notation, but semantic binding identity, ordering and inferred effects
+  remain unchanged.
+- The Lisp reader is a structural HIR transport, not a sandboxed evaluator;
+  arbitrary code and macros are never executed by parsing.
+- S-expressions and mathematical projection share the same semantic nodes
+  and thus the same SSA lowering. MHIR v1 wire and the =ir_*= machine ABI
+  remain unchanged.
+
+* Compilation context changes
+
+- Pass policy, early-stop, oracle callback, trial count and inliner registry
+  can be held by =ir_opt_context_t= and used through =ir_optimize_in_context=.
+- =hir_module_optimize_context= accepts the context and snapshots registered
+  callees for the entire failure-atomic module optimization transaction.
+- Legacy setters operate through a per-thread default context and keep
+  existing source compatibility.
+- Active policy is thread-local, and explicit invocations restore previous
+  fast-math state. Runtime profile counters/selected profiles are thread-local.
+- =ir_eval_thread_cleanup= releases the interpreter's reusable per-thread
+  value arrays/label-cache allocations and globals at worker shutdown. Its
+  first ASan/LSan run found inherited TLS cache allocations; the new cleanup
+  API provides an explicit resource lifetime boundary.
+- The PGO profile still needs explicit =native_profile_clear= on any thread
+  that loaded one; the public profile APIs have not been changed.
+- Context ownership of *every* later target emitter, JIT allocator and
+  global cache is not yet established. This cycle verifies only its claimed
+  optimizer and PGO scope, not blanket compiler reentrancy.
+
+* Acceptance, independent Python contracts
+
+#+begin_src sh
+make check
+make hir-contracts
+make hir-native-acceptance
+make hir-patterns-acceptance
+#+end_src
+
+=contrats/test_hir_lisp.py= checks five semantic equations under O0 and O2,
+5 x 25 x 19 x 2 = 4,750 evaluated input pairs, canonical byte-identical
+writer/reader round-trips that preserve inferred effects and evaluated
+results, and 16 malformed cases rejected without publishing partial trees.
+=contrats/test_hir_context.py= checks repeated four-thread pass-policy
+isolation and 96 optimizer runs per invocation, per-thread profile counters,
+fast-math restoration and rollback after an injected failing oracle.
+
+* Most efficient next import: Cycle 07
+
+Port the AArch64 scalar ABI/relocation path as a verified vertical slice,
+*not* a large file dump. Work from upstream instruction selection, machine
+operand classes, stack-frame ABI and ELF relocation routines. Adapt their
+interfaces to existing Monad =hir_func_t= and HIR module contexts. A native
+or QEMU-linked execution contract should verify calls, loops, PHIs, branches,
+stack arguments, and values crossing the ABI. Retain the same Python corpus.
+
+Reformat only touched source, using =///= responsibility labels and =////=
+sections. Do not move files out of the flat build until source selection is
+explicit rather than Make's wildcard. Correctness > line-count parity.

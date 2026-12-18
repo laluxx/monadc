@@ -1,5 +1,6 @@
 #ifndef CLI_H
 #define CLI_H
+#include "compiler_diagnostic.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -56,6 +57,8 @@ typedef struct {
   bool format_ascii;
   bool format_doc_glyph;
   bool allow_implicit_effects;
+  bool diagnostic_failed;
+  MonDiagnosticPolicy diagnostic_policy;
   bool debug_no_mouse;
   bool debug_truecolor;
   int debug_target_fps;
@@ -80,19 +83,21 @@ CompilerFlags parse_flags(int argc, char **argv);
 char *get_base_executable_name(const char *path);
 char *get_default_executable_path(const char *path);
 
-void cmd_new(const char *package_name);
+void cmd_new(const char *package_name, const CompilerFlags *flags);
 bool monad_build_package(const char *source_path, const char *output_name,
                          const CompilerFlags *flags);
 void cmd_build(const CompilerFlags *flags);
 void cmd_run(const CompilerFlags *flags);
 int cmd_run_executable(const char *path);
-void cmd_clean(void);
-void cmd_install(void);
+int cmd_run_executable_with_policy(const char *path,
+                                   const MonDiagnosticPolicy *policy);
+void cmd_clean(const CompilerFlags *flags);
+void cmd_install(const CompilerFlags *flags);
 void cmd_test(const CompilerFlags *flags);
 void cmd_batch(const CompilerFlags *flags);
-void cmd_check(const char *input_file);
+void cmd_check(const CompilerFlags *flags);
 void cmd_lsp(void);
-void cmd_eval(const char *code);
-int cmd_header(const char *path);
+void cmd_eval(CompilerFlags *flags);
+int cmd_header(const char *path, CompilerFlags *flags);
 void cmd_debug(const CompilerFlags *flags);
 #endif

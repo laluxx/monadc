@@ -1,0 +1,327 @@
+#+TITLE: Monad 𝓓₂₁ — Proof Objects, Canonical Transport, and the Kernel Firewall
+#+SUBTITLE: A versioned closed-judgment protocol for the constructive λΠΣ𝒰Id calculus
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-30
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Abstract
+
+This cycle moves beyond the design of an internal scoped syntax toward an
+independently /recheckable closed proof object/. Its primary contribution is
+an adversarial, versioned interchange contract for complete candidate terms
+and a strict, executable reference checker. An *object is not a certificate*
+merely because it is parseable, canonical, hashed, or accepted by a Python
+model. Full native kernel checking is still absent.
+
+A typed proof assistant must keep three processes distinct:
+
+  (1) elaborate human syntax into an explicit core object;
+  (2) transport the object without relying on elaboration's claims;
+  (3) *independently reconstruct* the judgment Γ ⊢ t : A.
+
+Monad's proposed kernel has the shape
+
+        𝓔 ⊢ parse(b) ⇓ ⟨t,A⟩    · ⊢ A : 𝒰ₗ    · ⊢ t : A
+       ─────────────────────────────────────────────────  K-RECHECK
+                      𝓔 ⊢ b ⇓ accepted
+
+where =𝓔= is an independently checked environment. In Cycle 21, =𝓔= is
+restricted to the empty environment, Γ = ·; no imported axioms, opaque
+constants, definitions, trust annotations, or ambient namespaces are admitted.
+The displayed rule is a *specification*, not evidence that an authoritative
+Monad kernel has implemented it. The executable reference returns
+=REFERENCE_CHECKED=, never =CERTIFIED=.
+
+* I. Fundamental distinction: bytes ↛ theorem
+
+#+begin_example
+
+   Human notation                   Elaborator / tactic engine
+     Γ ⊢ ?m : A   ────────────────────▶   explicit, untrusted t
+                                                │
+                                                ▼
+                                    Canonical closed artifact b
+                                                │
+                              ┌─────────────────┴──────────────────┐
+                              ▼                                    ▼
+                    Reference checker                      Trusted kernel
+                     (Cycle 21 Python)                    (NOT IMPLEMENTED)
+                              │                                    │
+                      REFERENCE_CHECKED                     Γ ⊢ t : A
+                      REJECTED / UNKNOWN                    kernel seal
+                              │                                    │
+                         no authority                      future theorem env
+
+#+end_example
+
+The following implications are explicitly *invalid*:
+
+ - =well-scoped(t) ⇒ well-typed(t)=;
+ - =hash(b) known ⇒ ∃p . p : A=;
+ - =elaborator reports success ⇒ kernel accepts=;
+ - =Python test suite passes ⇒ formal metatheorem proven=;
+ - =native compiler parses module ⇒ kernel certificate exists=;
+ - =bounded reference checker says UNKNOWN ⇒ A is false=.
+
+A digest, documentation claim, artifact filename, the Boolean value =true=,
+and an externally issued signature are all metadata, not derivations.
+
+* II. A small constructive kernel profile
+
+The closed object grammar from Cycles 19–20 is preserved. It intentionally
+contains neither unrestricted recursion nor ad hoc rewrite axioms.
+
+#+begin_example
+  ℓ ::= 0 | 1 | ⋯                predicative, noncumulative universe indices
+  Γ ::= · | Γ ▷ A               telescope with checked prefix types
+  t ::= #i | 𝒰ℓ | Π(A,B) | λ(A,t) | t u | Σ(A,B) | ⟨a,b : Σ⟩
+      | π₁ t | π₂ t | 𝟙 | ⋆ | Id A a b | refl A a
+      | J(A,a, λ y p ⇒ C(y,p), d, b, q)
+      | let A := v in t | (t : A)
+
+  Γ ⊢ A : 𝒰ᵢ            Γ ▷ A ⊢ B : 𝒰ⱼ
+  ───────────────────────────────────────────── Π-FORM
+           Γ ⊢ Π(A,B) : 𝒰max(i,j)
+
+  Γ ⊢ t : Π(A,B)       Γ ⊢ u : A
+  ───────────────────────────────────────────── Π-ELIM
+              Γ ⊢ t u : B[u/#0]
+
+  Γ ⊢ a : A             Γ ⊢ b : B[a/#0]
+  ───────────────────────────────────────────── Σ-INTRO
+       Γ ⊢ ⟨a,b⟩ : Σ(A,B)
+
+  Γ ⊢ A : 𝒰ᵢ     Γ ⊢ a : A     Γ ⊢ b : A
+  ───────────────────────────────────────────── Id-FORM
+             Γ ⊢ Id A a b : 𝒰ᵢ
+
+  Γ,y:A,p:Id A a y ⊢ C(y,p) : 𝒰ₖ
+  Γ ⊢ d : C(a,refl A a)       Γ ⊢ b : A
+  Γ ⊢ q : Id A a b
+  ───────────────────────────────────────────── J-ELIM
+             Γ ⊢ J(A,a,C,d,b,q) : C(b,q)
+
+  J(A,a,C,d,a,refl A a)  ↦βᴶ d
+  fst ⟨a,b⟩ ↦βΣ a; snd ⟨a,b⟩ ↦βΣ b
+
+#+end_example
+
+The J motive binds =y= then =p=. In de Bruijn indices =#0=p= and =#1=y=.
+This is NOT axiom K, UIP, equality reflection, or proof irrelevance. There is
+no unannotated theorem-cast constructor. Positivity, termination, inductive
+recursors, universe polymorphism, η and delta are deliberately outside this
+version's trusted grammar. As with Agda and Lean 4, these decisions affect
+metatheory, definitional equality and consistency; they cannot be inferred
+from similarity of surface notation.
+
+* III. Canonical closed-artifact format (version 1)
+
+A single UTF-8 JSON document, with no trailing newline, whitespace variation,
+unknown fields, duplicated names, encoded NaN/Infinity, or noncanonical
+re-encoding. All keys are sorted; separators are exactly comma/colon and
+strings use the standard ASCII-escaped JSON representation. The concrete
+profile is canonicalized with Python =json.dumps(sort_keys=True,
+separators=(',', ':'), ensure_ascii=True, allow_nan=False)=. There are no
+external links, fetches, includes, macros or object references in the format.
+
+#+begin_src json
+{"context":[],"format":"monad.closed-judgment/1","term":["star"],"type":["unit"]}
+#+end_src
+
+The *complete* set of keys is exactly
+={"context", "format", "term", "type"}=. The only legal =context= is =[]=,
+the empty Γ; only closed declarations enter the request. Rechecking an open
+judgment would require an independently verified context and a scoped
+assumption policy, which this cycle does not implement.
+
+Every AST node is a tagged array, not a free-form dictionary. The complete
+constructor signatures are:
+
+| Tag | Arguments | Γ scope / purpose |
+|-----+-----------+-------------------|
+| =var= | i | Fin |Γ|; index 0 newest |
+| =sort= | ℓ | numeric universe, no Type-in-Type |
+| =pi= | A, B | B scoped under Γ ▷ A |
+| =lam= | A, t | t scoped under Γ ▷ A |
+| =app= | f, u | ordinary application |
+| =sigma= | A, B | B scoped under Γ ▷ A |
+| =pair= | a, b, Σ | checked dependent-pair annotation |
+| =fst=, =snd= | p | dependent projections |
+| =unit=, =star= | none | 𝟙 and ⋆ |
+| =id= | A, a, b | identity type |
+| =refl= | A, a | reflexivity constructor |
+| =j= | A, a, C, d, b, q | C extends Γ by TWO binders |
+| =let= | A, v, body | body scoped under Γ ▷ A |
+| =ann= | t, A | annotation checked, never trusted |
+
+Example: the polymorphic identity term is a fully explicit closed proof
+object, not a string containing Unicode source:
+
+#+begin_src json
+{"context":[],"format":"monad.closed-judgment/1","term":["lam",["sort",0],["lam",["var",0],["var",0]]],"type":["pi",["sort",0],["pi",["var",0],["var",1]]]}
+#+end_src
+
+A node =['admit']=, =['sorry']=, =['fix']=, =['axiom']=, =['cast']=,
+=proof=true=, =trusted=true=, or a nonempty =context= fails before typing.
+
+* IV. A fail-closed processing pipeline
+
+#+begin_example
+  bytes b
+    │    size ≤ 65 536 UTF-8 bytes; no duplicate keys / NaN
+    ▼
+  strict JSON decode and canonical-byte equality
+    │    exact envelope keys and format version
+    ▼
+  constructor-and-arity decode
+    │    depth ≤ 48, total nodes ≤ 512, sort level ≤ 32
+    ▼
+  Γ = ·  and  scoped(t,0) ∧ scoped(A,0)
+    │    note: scope is necessary but insufficient
+    ▼
+  synth(·, A) = 𝒰ᵢ               [check theorem *type* first]
+    │
+    ▼
+  check(·, t, A)                 [full independent-from-elaborator recheck]
+    │
+    ├─ failure: REJECTED
+    ├─ fuel / recursion exhaustion: UNKNOWN
+    └─ success: REFERENCE_CHECKED
+
+#+end_example
+
+=REFERENCE_CHECKED= is a reference-model result; it grants no permission to
+insert a theorem into a native environment. More restrictive resource bounds
+can exclude legitimate large proofs; they cannot make malformed proof terms
+valid. A rejection means /rejected under this exact versioned profile/, not
+that its asserted proposition is false in any logic.
+
+The digest is =SHA-256(b)= and identifies exact transport bytes. It does not
+have any cryptographic proof-of-correctness property and is never consulted
+when reconstructing typing judgments.
+
+Even the current bounded reference remains vulnerable to future complexity
+bugs, host-language behavior and metatheoretic errors. The bounded front end
+is a security-oriented research harness; it is not proven total. Exhaustion
+must produce =UNKNOWN=, NEVER acceptance or an invented negative proof.
+
+* V. Independently checked admission and sealed theorem values
+
+The future trusted kernel may expose an abstract type, with constructors
+hidden in a private module and only returned after native rechecking:
+
+#+begin_example
+  Kernel.check-closed : Bytes → Result KernelError (Checked · t A)
+  Kernel.insert       : Checked · t A → Environment → Environment
+
+  NOT exposed:
+     Checked.mk : Bool → Checked Γ t A
+     Checked.from-elaborator : ElaboratorResult → Checked Γ t A
+     unsafe-coerce : SCExpr n → Checked Γ t A
+#+end_example
+
+This is a proposed *design*, not currently implemented Monad syntax. The
+native checker must not trust the Python implementation, compiler optimizer,
+editor, search, macro system, REPL, generated intermediate representation,
+external SAT/SMT solvers, imported caches, or proof-server messages.
+
+The formal boundary has two obligations:
+
+  **Rechecking correctness.** For every admitted b with parse(b) = ⟨t,A⟩,
+  the independent kernel has itself reconstructed · ⊢ A : 𝒰ᵢ and · ⊢ t : A.
+
+  **Meta-theoretic soundness.** For every object that the kernel correctly
+  judges to have type A, the calculus and its definitional equality have an
+  appropriate sound interpretation. A checker written by hand is not a
+  substitute for proving consistency, substitution, subject reduction and
+  normalization (or for specifying an alternative conversion algorithm).
+
+Until both are addressed, the proper word is /prototype/. Source modules
+=ScopedKernel.mon= and =KernelArtifact.mon= describe a candidate language,
+not a proof-producing API. Native compilation of either module cannot, by
+itself, discharge the checker obligation.
+
+* VI. Differential testing, negative tests, and supply-chain constraints
+
+Independent of the elaborator does not mean independent of the Cycle 20
+Python evaluator. That evaluator is currently reused for formal checking.
+The next step must implement a second checker with no shared type-checking
+or normalization code and compare it on all accepted objects.
+
+Required adversarial families:
+
+- ill-scoped =#i=; deceptive Boolean/float indices; malicious J motive scope;
+- dependent Σ pair whose second component inhabits the wrong fibre;
+- false `Type : Type`, cumulativity assumptions, and malformed annotations;
+- JSON duplicate keys, overlong/unbounded syntax, invalid UTF-8, noncanonical
+  whitespace and unknown proof constructors;
+- proof-result spoofing and replay of a digest for mismatched goal/type;
+- neutral / proof-relevant identity elimination; substitution under two J
+  binders; α-equivalent lowering; reduction under open contexts;
+- large terms, nested Π/Σ, normalization growth and exhaustion reporting;
+- cache poisoning, environment hash changes, version mismatches, and future
+  imported declarations with incorrect positivity or termination metadata.
+
+This cycle exercises the first four families via a deterministic test suite.
+It does NOT implement a native declaration cache, signed artifact storage,
+inductives, general recursion, arithmetic reflection, quotient types, or
+interactive tactic elaboration.
+
+* VII. Evidence ledger and staged research obligations
+
+| Obligation | Cycle 21 status | Native status |
+|------------+-----------------+---------------|
+| Versioned, canonical candidate format | Executable Python reference | Missing |
+| Scope rejection and empty Γ | Tested Python reference | Missing |
+| Kernel type formation recheck | Tested Python reference | Missing |
+| Term checking Π/Σ/Id/J | Reuses Cycle 20 checker | Missing |
+| Fail-closed untrusted authority input | Negative test corpus | Missing |
+| Resource exhaustion never accepted | Reference model policy | Missing |
+| Typed private checker return value | Design only | Missing |
+| Second fully independent checker | TODO | Missing |
+| Substitution, normalization, consistency proof | Formal obligations | Missing |
+| Import, positivity, termination | Out of scope | Missing |
+
+Next cycle priorities: (1) second independent checking algorithm with explicit
+conversion and contextual reasoning; (2) native verified input parsing;
+(3) elaborator-to-artifact lowering over the actual compiler/HIR; (4) proof
+kernel private constructors and independent environment verification;
+(5) mechanically verified metatheory for the restricted calculus.
+
+* VIII. Research provenance — ideas, not copied implementation
+
+- Agda: constructive dependent type theory and core elaboration / checking;
+  https://agda.readthedocs.io/en/latest/
+- PLFA de Bruijn syntax and intrinsic variable/binder handling:
+  https://plfa.github.io/DeBruijn/
+- Lean 4 reference manual, *Elaboration and Compilation*: elaboration is
+  untrusted relative to the small kernel; the kernel independently checks
+  the elaborated core before allowing declarations into the environment:
+  https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/
+- Lean 4 reference manual, *Validating a Lean Proof*: independent replay of
+  stored artifacts emphasizes what checking a cached object actually means:
+  https://lean-lang.org/doc/reference/latest/ValidatingProofs/
+- Lean 4 distinguishes proposition proof irrelevance from a uniform
+  predicative Type hierarchy. This Monad fragment does NOT inherit Lean's
+  =Prop= or global proof irrelevance:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/
+
+The mathematical notation uses actual Unicode symbols: Γ Δ Θ · ▷ ⊢ ∋ ∈
+Π Σ λ 𝒰 ℓ ≡ ≠ ↦ ↛ → ⇒ ⟦ ⟧ ⟨ ⟩ ⊥ 𝟙 ∀ ∃ ∧ ∨ ↑ ↓ α β ι.
+The wire grammar uses ASCII tags intentionally: confusable Unicode tokens
+must not be accepted as unverified alternative constructors. A separate
+Unicode-aware reader may display these glyphs after canonical admission.
+
+* IX. Reproducible acceptance from the repository root
+
+#+begin_src sh
+python3 -B core/tests/check_cycle21_artifacts.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle21_artifact_reference.py' -q
+python3 -B -m unittest discover -s core/tests -p 'test_cycle21_source_contract.py' -q
+bash core/tests/run_derivation_cycle21_native.sh
+#+end_src
+
+The first three commands may pass with only =core/=; the native gate must
+report =BLOCKED= (exit 2) until a real independent kernel and compiler are
+available. No tests here certify the mathematical consistency of λΠΣ𝒰Id.

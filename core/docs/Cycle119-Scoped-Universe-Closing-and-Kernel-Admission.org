@@ -1,0 +1,245 @@
+#+TITLE: Cycle 119 — Scoped Universe Closing, Contextual Support and Kernel Typing Admission
+#+STARTUP: overview
+
+* Result and acceptance boundary
+
+SOURCE_READY for a concrete solver-to-kernel typing bridge. The supplied
+polynomial/Horn engine is reused without another solver or level grammar.
+The boundary reconstructs scoped contexts, terms and expected types using
+proof-indexed closing, then demands actual native context/typing derivations.
+GoalScopedUniverseTyping and compiler evidence use the same original kernel.
+
+This publishes checked local worklist goals, not new global declarations.
+KernelSignature is unchanged; interleaved global declaration admission is the
+next bounded slice. No new trusted typing/conversion rule or cumulativity is
+added. Native execution remains blocked by the repository source inventory;
+no new assertion has executed and no end-to-end self-hosting is established.
+
+* Research correspondence
+
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L201-L210][Pinned Agda Core TyPi/TyType]] supplies the original formation and successor
+obligations. Monad's explicit universe engine and contextual level metas are
+extensions, not direct ports of a solver provided by that repository.
+
+[[https://agda.readthedocs.io/en/latest/language/universe-levels.html][Agda universe levels]] provide zero, successor and maximum with their algebraic
+identities. The supplied engine implements a conservative max-plus/Horn
+fragment and independently replays its original symbolic constraints.
+[[https://agda.readthedocs.io/en/latest/language/cumulativity.html][Agda's optional cumulativity]] is separate from level arithmetic; Monad's current
+kernel remains noncumulative. A proved closed inequality never becomes a
+universe conversion or a term typing derivation.
+
+[[https://www.cs.cmu.edu/~fp/papers/tocl07.pdf][Nanevski, Pfenning and Pientka, Contextual Modal Type Theory, section 7]] motivates
+retaining the permitted parameter dependencies of each meta-variable. Here
+that principle is applied only to named rigid universe parameters. This slice
+does not implement the paper's full dependent contextual calculus, higher-order
+unification or a global authenticated meta store. The immutable raw meta context
+is an explicit index of the current admission request and its certificate.
+
+* I. Explicit rigid arguments and contextual meta scopes
+
+A RigidUniverseArgument supplies an original rigid parameter name and a closed
+DCLevel instance. Every argument is validated, including unused arguments;
+names must be valid and unique and values must contain neither parameters nor
+flexible holes. A ScopedUniverseMeta carries its original flexible ID and the
+rigid names it may depend on. Declaration IDs are unique and each permitted
+name belongs to the current rigid argument scope.
+
+The critical condition is checked SYMBOLICALLY, before numeric instantiation:
+
+#+begin_example
+ support(σ(?α)) ⊆ permitted(?α)
+#+end_example
+
+For example, if ?α may depend on u but not v, σ(?α)=v is rejected even when the
+explicit arguments happen to give u=0 and v=0. Evaluating first would erase the
+evidence of escape. A canary and an independent negative experiment retain this
+counterexample.
+
+This API consumes original scoped Term n and Context n values. It is not a wire
+decoder or a named-DCExpr-to-SCExpr lowering pass. Ordinary term indices are
+preserved; future artifact decoding must separately establish their scope.
+Rigid parameters remain rigid during symbolic solver replay. Supplying explicit
+closed arguments afterwards forms one checked instance; it does not make rigid
+parameters unification variables or add first-class universe abstraction.
+
+* II. Current-input solving and complete proposal replay
+
+The active meta inventory includes every annotation in the original context,
+term and demanded type, plus the original sourced constraint list. Undeclared
+metas reject. The complete declared meta context participates, including unused
+declarations. Strict policy rejects declarations absent from the ledger;
+explicit defaulting reuses case-default/default-one and retains generated lower
+bounds in the prepared ledger.
+
+Fresh solving calls the supplied solve-universes. A successful environment is
+NOT yet typing authority. The proposal entry reconstructs the current ledger
+from current policy/input and calls recheck-candidate, which checks the full
+assignment domain, duplicates, canonical rigid images and every original
+symbolic obligation.
+
+Only AFTER that whole-proposal replay does the bridge call canonical-environment.
+Sorting earlier would be unsafe: insert-binding can collapse duplicate IDs.
+The validated environment is then sorted for deterministic closing receipts,
+checked against contextual scopes and independently replayed at closed levels.
+No cached closed term, stale source snapshot or accepted status flag is consumed.
+
+Fresh search remains the supplied conservative acyclic Horn fragment. It may
+block on satisfiable cyclic bounds; blockage is not an impossibility theorem.
+The explicit proposal entry may replay a genuinely satisfying rigid witness
+outside fresh search's fragment. Flexible/cyclic RHS assignments themselves
+remain rejected: the proposed images must already be rigid.
+
+* III. Indexed closing over the complete original scoped grammar
+
+UniverseLevelClosing records zero, successor, maximum, original rigid lookup
+and original flexible lookup. Each returned ClosedUniverseLevel contains both
+its action derivation and actual LevelValue. Rigid argument lookup retains the
+specified primitive name-comparison receipt; it is not arbitrary equality
+reflection. Flexible images expand through reify polynomial with an EMPTY
+flexible environment, preventing hidden unresolved flexible dependencies.
+
+UniverseTermClosing has constructors for all 21 SCExpr forms. Companion indexed
+relations close term lists, original nominal field/arm lists and contexts.
+The constructors preserve:
+
+- Every ordinary Fin index and global/constructor/record/field origin.
+- Pi, lambda, Sigma and let binders in their original scopes.
+- J's motive at Term (S (S n)).
+- A case motive under one binder and curried branches in the ambient context.
+- Every annotation in pair types, identities, J, records, constructors and cases.
+
+A context is closed in original prefix order. The output remains Context n;
+there is no flattened telescope or parallel kernel AST. This is a level action,
+not a term-variable substitution, so no extra weakening or capture is introduced.
+A raw shape-only canary checks nominal syntax and J indices but claims no typing
+for its deliberately unadmitted constructor/record identifiers.
+
+* IV. Closed constraint evidence is independent of solver observations
+
+Each original sourced inequality/equality is closed again, with its origin and
+source endpoints retained as indices. Equality uses existing LevelEquality;
+order uses ClosedLevelBelow, containing two LevelValue derivations and an
+inductive NaturalBelow proof. RecordNatBelow now aliases this shared numeric
+relation, preserving the previous record API instead of adding another order.
+
+ClosedUniverseConstraints certifies both the ORIGINAL input list and the prepared
+list including defaults. Neither is replaced by an unchecked polynomial
+readback. The scope classifier's computation receipt is retained separately;
+it grants no native typing authority.
+
+CheckedScopedUniverseTyping additionally retains:
+
+#+begin_example
+ UniverseContextClosing rigids σ Γ Γ′
+ UniverseTermClosing    rigids σ t t′
+ UniverseTermClosing    rigids σ A A′
+ KernelValidContext K Γ′
+ KernelHasType      K Γ′ t′ A′
+#+end_example
+
+The native checker reconstructs the last two premises. In particular, a solved
+level environment cannot turn Trivial into a type, prove Set : Set, or lift
+Unit : U 0 to Unit : U 1 through an order side condition.
+
+* V. Exact compiler worklist admission
+
+GoalScopedUniverseTyping carries raw source context/terms, rigid arguments,
+contextual metas, policy, original constraints and exact requested outputs.
+The goal's current context is the intended closed context. Replay compares the
+computed context, term and type structurally against all three requested
+endpoints before returning evidence.
+
+Structurally changed claims reject even when their levels happen to evaluate to
+the same number. KernelProgramEvidence projects HasExpression with the actual
+closed typing derivation. The certificate is indexed by the immutable kernel,
+original source context, meta context, policy, input ledger and exact outputs.
+No global declaration, encoded receipt or abstract source typing theorem is
+inferred from that projection.
+
+* VI. Actual mechanized finite-scope theorem
+
+[[file:../proofs/Cycle119/ScopedLevelAction.agda][ScopedLevelAction.agda]] is checked by installed Agda with --safe --without-K.
+It uses finite rigid/flexible namespaces and proves generic substitution
+semantics, pointwise valuation congruence, numeral readback and closed action:
+
+#+begin_example
+ ⟦ close ρ τ ℓ ⟧ = ⟦ ℓ ⟧ ρ (i ↦ ⟦ τ i ⟧ ρ)
+#+end_example
+
+Meta images have zero flexible variables in this model. The proof needs no
+functional extensionality or unsafe assumption. It is registered in the ordinary
+Agda proof-submission gate and checked there too.
+
+This is a theorem of the independent finite-scope level model, not a proof that
+Monad source compiles, the named scope classifier refines that model, the solver
+is complete or the complete kernel is sound. No global metatheory percentage is
+increased on the strength of a local model theorem.
+
+* Verification and actual gates
+
+Observed results on the current tree:
+
+- New Cycle 119 suite: 36/36 pass, including the actual safe Agda model check.
+  The registered Agda proof submission gate also passes.
+- Selected older suites: 363/365 pass. The two errors are the missing historical
+  Universe-Constraint-Engine-Intake.json provenance and missing cycle81_core_audit
+  import. Neither is treated as a pass or repaired with fabricated provenance.
+- Current canary dependency manifest: 161 acyclic modules; byte hashes validate.
+- Actual filtered ./make core: detects twenty assertions, then stops before
+  compilation because Compiler/SSA/{Canaries,Dataflow,Graph,Rename,Verify}.mon
+  lack registered execution/source-contract roles. Zero new assertions executed.
+- Full-core import audit still lacks Syntax.Agda.ScopeGraph. Global context
+  validation reports 1,692 source/category errors; none names the new records.
+
+No test model or source manifest is counted as executed Monad.
+
+- The independent proposal model uses existing rigid algebra and whole-expression
+  closure-based NbE typing, not the Monad proof constructors or Horn algorithm.
+- 1,000 constraint witnesses come from finite exhaustive integer search. Each
+  witness reaches independently checked closed typing; a weakened witness fails.
+- 1,000 generated level actions commute with capture-avoiding term substitution,
+  including J's two binders. Named nominal shape tests cover the additional forms.
+- Twenty authored assertions include compiler evidence, strict/default policy,
+  context closing, predicativity, scope escape, stale/extra proposals and exact
+  context/type forgery. No assertion has executed natively.
+
+Generated manifests and logs live under build/test/cycle119/. A fresh temporary
+manifest is checked, then a corrupted module hash must reject. It does not depend
+on ignored JSON under core surviving cleanup. Legacy Cycles 107–111 are replayed
+on an unmodified source snapshot under build with generated manifests there;
+those results are source contracts, not production compiler execution.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle119*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[2345678]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle84*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle40_universe_constraints.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle7[56]*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelScopedUniverseCanaries \
+  --manifest build/test/cycle119/scoped-universe-closure.json --write
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelScopedUniverseCanaries \
+  --manifest build/test/cycle119/scoped-universe-closure.json --check
+MONAD_CORE_TEST_FILTER=KernelScopedUniverseCanaries ./make --no-color core
+#+end_src
+
+The kernel remains closed and noncumulative. General universe polymorphism,
+contextual term metas, SCC-complete universe solving, higher-order unification,
+first-class LevelUniv/Setω, native compiler acceptance and authenticated artifact
+replay are not completed by this slice. All coarse subsystem estimates hold.
+
+* Next bounded cycle
+
+Cycle 120: interleaved signature extension and definition transparency. The
+highest-value continuation is admitting checked ordinary definitions after
+kernel-owned data/records, so solved scoped terms can become usable globals
+rather than only checked local goals. Keep the original KernelSignature and
+prefix membership; do not build an independent global registry.
+
+Exit gates: a data/record declaration followed by a dependent function using
+that original type; proof-producing global lookup and permitted transparent
+unfolding; stale-prefix, duplicate-origin, forward-reference and opaque-unfolding
+negatives; focused source/model tests and the actual filtered ./make core gate.
+Native failures remain explicit until the source compiler closure executes.

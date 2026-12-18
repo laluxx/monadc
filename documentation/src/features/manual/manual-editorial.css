@@ -1,0 +1,66 @@
+/* Cycle 33 — the manual is a native member of Monad's shared theme system.
+   All surfaces inherit the semantically named tokens authored in themes.js.
+   There is no fixed pale layer inside night mode, including search, code and sheets. */
+body.manual-react-page{background:var(--ui-paper);color:var(--ui-ink)}
+#manual-react-root, .manual-react-app,.manual-agda-app,.manual-agda-app .manual-reading-workspace{background:var(--ui-paper);color:var(--ui-ink)}
+.manual-agda-app .reading-workspace__left,.manual-agda-app .reading-workspace__right{background:var(--ui-raised)}
+.manual-agda-app .manual-paper{background:var(--ui-paper);color:var(--ui-ink)}
+.manual-agda-app .manual-paper__inner{width:min(100%,1000px);padding:clamp(19px,2.6vh,30px) clamp(26px,4.4vw,66px) 95px}
+.manual-agda-app .manual-paper__utility{margin-bottom:clamp(24px,3.4vh,42px)}
+.manual-agda-app .manual-paper__heading{margin-bottom:clamp(33px,4.5vh,58px)}
+.manual-agda-app .manual-paper__heading h1{font-family:var(--ui-serif);font-weight:540;letter-spacing:-.052em;line-height:1.08;color:var(--ui-ink)}
+.manual-agda-app .manual-paper__eyebrow{color:var(--ui-accent)}
+.manual-agda-app .manual-paper__subtitle{color:var(--ui-subtle)}
+.manual-agda-app .manual-paper__document{font-family:var(--reading-font,var(--ui-serif));color:var(--ui-ink);font-size:var(--manual-font-size,18px);font-weight:435;line-height:1.83;font-kerning:normal;text-wrap:pretty}
+.manual-agda-app .manual-paper--sans .manual-paper__document{font-family:var(--ui-text)}
+.manual-agda-app .manual-paper__document p{max-width:76ch;line-height:inherit}
+.manual-agda-app .manual-paper__document :is(h2,h3,h4){color:var(--ui-ink);letter-spacing:-.034em;line-height:1.22;scroll-margin-top:56px}
+.manual-agda-app .manual-paper__document h2{font-size:clamp(1.42em,2.5vw,1.83em);font-weight:575}
+.manual-agda-app .manual-paper__document h3{font-size:1.28em;font-weight:620}
+.manual-agda-app .manual-paper__document a{color:var(--ui-accent);text-decoration-color:color-mix(in srgb,var(--ui-accent) 45%,transparent);text-underline-offset:3px;text-decoration-thickness:1px;transition:color .15s,text-decoration-color .15s}
+.manual-agda-app .manual-paper__document a:hover{color:var(--ui-strong);text-decoration-color:var(--ui-strong)}
+.manual-agda-app .manual-paper__document :is(pre,code,kbd,samp){font-family:var(--ui-code)}
+.manual-agda-app .manual-paper__document :not(pre)>code{color:var(--ui-key);background:color-mix(in srgb,var(--ui-key) 10%,var(--ui-paper));border:1px solid color-mix(in srgb,var(--ui-key) 14%,transparent);padding:.12em .34em;border-radius:4px;font-size:.81em}
+.manual-agda-app .manual-paper__document pre.manual-codeblock{background:var(--ui-wash);color:var(--ui-ink);border:1px solid var(--ui-line);border-left:2px solid color-mix(in srgb,var(--ui-accent) 65%,transparent);border-radius:7px;box-shadow:none;font-size:clamp(11.5px,.89vw,13.25px)}
+.manual-agda-app .manual-paper__document .highlight{border:1px solid var(--ui-line);background:var(--ui-wash);box-shadow:none;border-radius:7px}
+.manual-agda-app .manual-paper__document .highlight pre.manual-codeblock{border:none;border-left:2px solid var(--ui-accent);border-radius:0;background:transparent}
+.manual-agda-app .manual-paper__document .manual-code-label{color:var(--ui-muted)}
+.manual-agda-app .manual-paper__document .manual-copy{color:var(--ui-subtle)}
+.manual-agda-app .manual-paper__document .manual-copy:hover{color:var(--ui-strong);background:var(--ui-hover)}
+.manual-agda-app .manual-paper__document .admonition{background:var(--ui-wash);border-color:var(--ui-accent);color:var(--ui-ink)}
+.manual-agda-app .manual-paper__document .admonition.warning{background:var(--caution-surface);border-color:var(--caution-border)}
+.manual-agda-app .manual-paper__document table{color:var(--ui-ink);border-color:var(--ui-line)}
+.manual-agda-app .manual-paper__document :is(th,td){border-color:var(--ui-line)}
+.manual-agda-app .manual-paper__document th{color:var(--ui-strong);background:var(--ui-wash)}
+.manual-agda-app .manual-paper__document tbody tr:hover{background:color-mix(in srgb,var(--ui-accent) 5%,transparent)}
+.manual-agda-app .manual-paper__document blockquote{color:var(--ui-subtle);border-left:3px solid var(--ui-accent);background:var(--ui-wash)}
+.manual-agda-app .manual-library__group-header,.manual-agda-app .manual-library__page,.manual-agda-app .manual-outline__item{color:var(--ui-subtle)}
+.manual-agda-app .manual-library__group-header:hover,.manual-agda-app .manual-library__page:hover,.manual-agda-app .manual-outline__item:hover{background:var(--ui-hover);color:var(--ui-ink)}
+.manual-agda-app .manual-library__page.is-active,.manual-agda-app .manual-outline__item.is-current{color:var(--ui-strong);background:color-mix(in srgb,var(--ui-accent) 13%,var(--ui-raised))}
+.manual-agda-app .manual-library__symbol{background:var(--ui-strong);color:var(--ui-paper)}
+.manual-agda-app .manual-library>.reading-search-field{background:var(--ui-input);border-color:var(--ui-line)}
+.manual-agda-app .manual-outline__tip{color:var(--ui-muted)}
+.manual-agda-app .manual-paper__progress span{background:var(--ui-accent)}
+.manual-agda-app :is(.reading-overlay,.reading-sheet,.manual-shelf,.manual-search,.manual-preferences){color:var(--ui-ink)}
+.manual-agda-app .reading-sheet{background:var(--ui-raised);border-color:var(--ui-line)}
+.manual-agda-app .reading-search-field{background:var(--ui-input)}
+.manual-agda-app .manual-paper__actions .reading-icon-button[aria-pressed="true"]{background:var(--ui-hover);color:var(--ui-strong)}
+.manual-agda-app .manual-paper__document .figure img{background:var(--ui-raised)}
+.manual-agda-app :is(button,a):focus-visible{outline:2px solid var(--ui-key);outline-offset:3px}
+.manual-agda-app .nytrix{opacity:.91}
+.manual-theme-picker{border:0!important;padding:0!important;margin:0 0 20px!important;display:block!important}
+.manual-theme-picker legend{display:flex;gap:9px;align-items:center;width:100%;color:var(--ui-ink);font:680 12px/1.4 var(--ui-text);margin-bottom:12px}
+.manual-theme-picker legend .nytrix{width:16px;height:16px;color:var(--ui-accent)}
+.manual-theme-picker legend span{margin-left:auto;color:var(--ui-muted);font-weight:450;font-size:10px}
+.manual-theme-picker__options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px}
+.manual-theme-picker__choice{display:flex;align-items:center;gap:8px;text-align:left;min-width:0;min-height:65px;padding:9px;border:1px solid var(--ui-line);border-radius:9px;background:var(--ui-paper);color:var(--ui-ink);cursor:pointer}
+.manual-theme-picker__choice[aria-pressed=true]{border-color:var(--ui-accent);background:var(--ui-wash)}
+.manual-theme-picker__choice .nytrix--check{width:14px;height:14px;color:var(--ui-accent)}
+.manual-theme-picker__choice>span:nth-child(2){flex:1;min-width:0}
+.manual-theme-picker__choice strong,.manual-theme-picker__choice small{display:block;line-height:1.5}
+.manual-theme-picker__choice strong{font:650 11px/1.5 var(--ui-text)}
+.manual-theme-picker__choice small{font:420 9px/1.3 var(--ui-text);color:var(--ui-muted);margin-top:3px}
+.manual-theme-picker__swatch{display:grid;place-items:center;flex:none;width:35px;height:40px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:6px}
+.manual-theme-picker__swatch .nytrix{height:17px;width:17px}
+.manual-theme-picker>p{font-size:11px;line-height:1.65;color:var(--ui-muted);margin:11px 0}
+@container reading-host (max-width:760px){.manual-agda-app .manual-paper__inner{padding:20px 22px 65px}.manual-theme-picker__options{grid-template-columns:1fr}}

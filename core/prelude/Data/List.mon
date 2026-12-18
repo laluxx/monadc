@@ -50,7 +50,7 @@ method span :: [a] -> (a -> Bool) -> ([a], [a])
   values predicate -> span-into values predicate []
 
 
-method split-at :: Int -> [a] -> ([a], [a])
+method split-at :: Int -> [a] -> ([a], [b])
   amount values -> (take amount values, drop amount values)
 
 

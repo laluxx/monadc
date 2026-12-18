@@ -1,0 +1,324 @@
+;;; Relaxation.mon --- Native Cycle 39 branch-width and layout canaries
+;;;
+;;; Test the actual shared Monad geometry planner, fixup writer, raw
+;;; branch readback, and final CALL relocation provenance. Synthetic
+;;; bodies consist of real architectural NOPs and explicit terminals.
+;;; These are host-evaluated laws, separate from the GNU/hardware oracle.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.RelativeEncoding
+import Compiler.Target.X64.Layout
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Target.X64.Calls.Verify
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Verify
+
+module Compiler.Test.X64.Relaxation where
+
+;;; I. Real planner/readback from known bodies.
+
+relax-fixture : ByteVector → BlockId → List LayoutBody → Either LayoutError LaidOutText
+relax-fixture header entry bodies =
+  layout-encoded-function header entry bodies
+    | Left err = Left err
+    | Right (UnresolvedCode bytes labels holes extents) =
+        find-label entry labels
+          | Nothing = Left (EntryOutsideBody entry)
+          | Just begin =
+              resolve-patches labels holes bytes
+                | Left err = Left err
+                | Right final = Right (TextOf final labels holes extents begin)
+
+fixture-accepted? : ByteVector → BlockId → List LayoutBody → LaidOutText → Bool
+fixture-accepted? header entry bodies laid =
+  verify-layout-inventory header entry bodies laid (text-bytes laid)
+    | Left _ = False
+    | Right _ = True
+
+widths-match? : List Nat → List BranchPatch → Bool
+widths-match? [] [] = True
+widths-match? (n ∷ rest) (patch ∷ tail) =
+  nat-equal? n (patch-width patch) and widths-match? rest tail
+widths-match? _ _ = False
+
+fixture-widths? : ByteVector → BlockId → List LayoutBody → List Nat → Bool
+fixture-widths? header entry bodies widths =
+  relax-fixture header entry bodies
+    | Left _ = False
+    | Right laid =
+        fixture-accepted? header entry bodies laid and widths-match? widths (text-patches laid)
+
+forward-fixture : Nat → List LayoutBody
+forward-fixture count =
+  [layout-body 91 [] (JumpBlock 5),
+   layout-body 12 (nop-padding count) ReturnWord,
+   layout-body 5 [] ReturnWord]
+
+backward-fixture : Nat → List LayoutBody
+backward-fixture count =
+  [layout-body 91 (nop-padding count) ReturnWord,
+   layout-body 5 [] (JumpBlock 91)]
+
+forward-boundary-law : Bool
+forward-boundary-law =
+  fixture-widths? [] 91 (forward-fixture 126) [1, 1] and
+  fixture-widths? [] 91 (forward-fixture 127) [1, 4]
+
+backward-boundary-law : Bool
+backward-boundary-law =
+  fixture-widths? [] 91 (backward-fixture 125) [1, 1] and
+  fixture-widths? [] 91 (backward-fixture 126) [1, 4]
+
+forward-127-readback-law : Bool
+forward-127-readback-law =
+  relax-fixture [] 91 (forward-fixture 126)
+    | Left _ = False
+    | Right laid =
+        exact-window? (text-bytes laid) 0 [235, 0, 235, 127] and
+        text-entry-address laid == 2
+
+backward-128-readback-law : Bool
+backward-128-readback-law =
+  relax-fixture [] 91 (backward-fixture 125)
+    | Left _ = False
+    | Right laid =
+        exact-window? (text-bytes laid) 128 [235, 128] and
+        text-entry-address laid == 2
+
+mixed-fixture : BlockId → BlockId → List LayoutBody
+mixed-fixture yes no =
+  [layout-body 91 [] (BranchNonzero yes no),
+   layout-body 12 (nop-padding 130) ReturnWord,
+   layout-body 5 [] ReturnWord]
+
+mixed-condition-law : Bool
+mixed-condition-law =
+  fixture-widths? [] 91 (mixed-fixture 5 12) [1, 4, 1] and
+  fixture-widths? [] 91 (mixed-fixture 12 5) [1, 1, 4]
+
+mixed-condition-opcode-law : Bool
+mixed-condition-opcode-law =
+  relax-fixture [] 91 (mixed-fixture 5 12)
+    | Left _ = False
+    | Right laid =
+        exact-window? (text-bytes laid) 2 [15, 133] and
+        exact-window? (text-bytes laid) 8 [235, 0]
+
+;;; II. Alignment, non-monotone displacement hazards, and exact padding.
+
+aligned-header : ByteVector
+aligned-header = nop-padding 8
+
+aligned-bodies : List LayoutBody
+aligned-bodies = [layout-body 71 [] (JumpBlock 71)]
+
+aligned-loop-law : Bool
+aligned-loop-law =
+  relax-fixture aligned-header 71 aligned-bodies
+    | Left _ = False
+    | Right laid =
+        text-entry-address laid == 16 and
+        exact-window? (text-bytes laid) 8 [235, 6, 102, 15, 31, 68, 0, 0, 235, 254] and
+        fixture-accepted? aligned-header 71 aligned-bodies laid
+
+layout-statistics-law : Bool
+layout-statistics-law =
+  relax-fixture aligned-header 71 aligned-bodies
+    | Left _ = False
+    | Right laid =
+        layout-stats laid
+          | LayoutStatistics size shorts nears padding =
+              size == 18 and shorts == 2 and nears == 0 and padding == 6
+
+alignment-cap-law : Bool
+alignment-cap-law =
+  loop-padding-count [1] 1 8 == 0 and
+  loop-padding-count [1] 1 9 == 7 and
+  loop-padding-count [1] 1 10 == 6 and
+  loop-padding-count [1] 1 16 == 0 and
+  loop-padding-count [1] 2 15 == 0
+
+| Carefully selected counterexample: narrowing field #1 fits in isolation,
+| but the fourth block moves because capped alignment changes. An existing
+| rel8 field would now have displacement -129 instead of -125.
+hazard-bodies : List LayoutBody
+hazard-bodies =
+  [layout-body 0 (nop-padding 33) (BranchNonzero 2 0),
+   layout-body 1 (nop-padding 50) (JumpBlock 0),
+   layout-body 2 (nop-padding 65) (BranchNonzero 2 1),
+   layout-body 3 (nop-padding 14) (JumpBlock 0)]
+
+hazard-widths : List RelativeSize
+hazard-widths =
+  [Relative32, Relative32, Relative8, Relative8, Relative32, Relative8, Relative32]
+
+hazard-before : Either LayoutError LayoutGeometry
+hazard-before =
+  measure-layout 14 3 (layout-loop-targets hazard-bodies) hazard-bodies hazard-widths
+
+hazard-trial : Either LayoutError LayoutGeometry
+hazard-trial =
+  measure-layout 14 3 (layout-loop-targets hazard-bodies) hazard-bodies (narrow-at 1 hazard-widths)
+
+whole-layout-recheck-law : Bool
+whole-layout-recheck-law =
+  hazard-before
+    | Left _ = False
+    | Right current =
+        hazard-trial
+          | Left _ = False
+          | Right trial =
+              geometry-valid? current and not (geometry-valid? trial) and
+              geometry-end current == 208 and geometry-end trial == 204 and
+              hazard-retained? current
+
+hazard-retained? : LayoutGeometry → Bool
+hazard-retained? current =
+  try-narrow 14 3 (layout-loop-targets hazard-bodies) hazard-bodies 1
+    (Relaxed hazard-widths current)
+      | Relaxed widths geometry =
+          short-count widths == short-count hazard-widths and geometry-end geometry == 208
+
+;;; III. Reject malformed or forged ownership/readback.
+
+overlap-width-law : Bool
+overlap-width-law =
+  not (patch-intervals-overlap? (PatchPC8 7 1) (PatchPC32 8 2)) and
+  patch-intervals-overlap? (PatchPC8 8 1) (PatchPC32 8 2) and
+  patch-intervals-overlap? (PatchPC32 5 1) (PatchPC8 8 2) and
+  not (patch-intervals-overlap? (PatchPC32 5 1) (PatchPC8 9 2))
+
+relocation-width-law : Bool
+relocation-width-law =
+  call-patch-ref-disjoint? [PatchPC8 5 1] [ReferenceAt 6 "external" PLTRelative32 (negsuc 3)] and
+  not (call-patch-ref-disjoint? [PatchPC32 5 1] [ReferenceAt 6 "external" PLTRelative32 (negsuc 3)])
+
+wrong-width-law : Bool
+wrong-width-law =
+  relax-fixture [] 91 (forward-fixture 126)
+    | Left _ = False
+    | Right (TextOf bytes labels (_ ∷ rest) extents entry) =
+        not (fixture-accepted? [] 91 (forward-fixture 126)
+          (TextOf bytes labels (PatchPC32 1 91 ∷ rest) extents entry))
+    | Right _ = False
+
+forged-nop-gap-law : Bool
+forged-nop-gap-law =
+  relax-fixture aligned-header 71 aligned-bodies
+    | Left _ = False
+    | Right (TextOf bytes labels patches extents entry) =
+        patch-range 10 [144] bytes
+          | Left _ = False
+          | Right damaged =
+              not (fixture-accepted? aligned-header 71 aligned-bodies
+                (TextOf damaged labels patches extents entry))
+
+forged-label-boundary-law : Bool
+forged-label-boundary-law =
+  relax-fixture aligned-header 71 aligned-bodies
+    | Left _ = False
+    | Right (TextOf bytes _ patches extents _) =
+        not (fixture-accepted? aligned-header 71 aligned-bodies
+          (TextOf bytes [LabelAt 71 15] patches extents 15))
+
+trailing-bytes-law : Bool
+trailing-bytes-law =
+  relax-fixture [] 91 (forward-fixture 126)
+    | Left _ = False
+    | Right (TextOf bytes labels patches extents entry) =
+        not (fixture-accepted? [] 91 (forward-fixture 126)
+          (TextOf (bytes ++ [144]) labels patches extents entry))
+
+reordered-patch-law : Bool
+reordered-patch-law =
+  relax-fixture [] 91 (forward-fixture 126)
+    | Left _ = False
+    | Right (TextOf bytes labels (first ∷ second ∷ rest) extents entry) =
+        not (fixture-accepted? [] 91 (forward-fixture 126)
+          (TextOf bytes labels (second ∷ first ∷ rest) extents entry))
+    | Right _ = False
+
+duplicate-identity-law : Bool
+duplicate-identity-law =
+  layout-encoded-function [] 71
+    [layout-body 71 [] ReturnWord, layout-body 71 [] ReturnWord]
+      | Left (DuplicateBlockLabel 71) = True
+      | _ = False
+
+undefined-target-law : Bool
+undefined-target-law =
+  layout-encoded-function [] 71 [layout-body 71 [] (JumpBlock 72)]
+    | Left (MissingBlockLabel 72) = True
+    | _ = False
+
+;;; IV. Real calls rebase their four-byte external references after layout.
+
+relax-call-frame : FramePlan
+relax-call-frame = NativeFrame 0 [] 0
+
+relax-call-prologue : List Instruction
+relax-call-prologue = [PushFramePointer, SetFramePointer, ReserveFrame 0]
+
+relax-call-blocks : List CallBlock
+relax-call-blocks =
+  [CallBasicBlock 29 [] [] (RaiseTrap 1),
+   CallBasicBlock 7 [[ExternalJumpAndLink "helper"]] [] (JumpBlock 9),
+   CallBasicBlock 9 [] [ExistingInstruction ReleaseFrame] ReturnWord]
+
+relax-call-layout : Either CallError LaidOutCalls
+relax-call-layout =
+  call-layout-function relax-call-frame relax-call-prologue 7 relax-call-blocks
+
+exact-call-reference? : List ExternalRelocation → Bool
+exact-call-reference? [ReferenceAt 13 name PLTRelative32 (negsuc 3)] =
+  primStringEquality name "helper"
+exact-call-reference? _ = False
+
+call-short-relocation-law : Bool
+call-short-relocation-law =
+  relax-call-layout
+    | Left _ = False
+    | Right laid =
+        call-text-entry laid == 12 and
+        exact-window? (call-text-bytes laid) 8 [235, 2, 15, 11, 232, 0, 0, 0, 0, 235, 0, 201, 195] and
+        exact-call-reference? (call-text-relocations laid) and
+        call-layout-invariants? laid and
+        check-function-relocation-provenance relax-call-frame relax-call-prologue relax-call-blocks laid
+
+call-branch-readback-law : Bool
+call-branch-readback-law =
+  relax-call-layout
+    | Left _ = False
+    | Right laid =
+        verify-call-function-layout relax-call-frame relax-call-prologue 7 relax-call-blocks laid
+          | Left _ = False
+          | Right _ = True
+
+forged-call-reference-law : Bool
+forged-call-reference-law =
+  relax-call-layout
+    | Left _ = False
+    | Right (CallText bytes labels branches extents _ entry) =
+        not (check-function-relocation-provenance relax-call-frame relax-call-prologue relax-call-blocks
+          (CallText bytes labels branches extents [ReferenceAt 14 "helper" PLTRelative32 (negsuc 3)] entry))
+
+relaxation-cycle39-law : Bool
+relaxation-cycle39-law =
+  forward-boundary-law and backward-boundary-law and forward-127-readback-law and
+  backward-128-readback-law and mixed-condition-law and mixed-condition-opcode-law and
+  aligned-loop-law and layout-statistics-law and alignment-cap-law and whole-layout-recheck-law and overlap-width-law and
+  relocation-width-law and wrong-width-law and forged-nop-gap-law and forged-label-boundary-law and
+  trailing-bytes-law and reordered-patch-law and duplicate-identity-law and undefined-target-law and call-short-relocation-law and
+  call-branch-readback-law and forged-call-reference-law

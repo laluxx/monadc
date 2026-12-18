@@ -1,0 +1,179 @@
+;;; CallABI.mon --- Source-facing ABI preservation certificate for Cycle 41
+;;;
+;;; The used nonvolatile bank determines exact save words. A direct ELF
+;;; layout caller must not be able to omit an epilogue, clobber RSP/RBP,
+;;; or overwrite the save region. This checks an ABI envelope; the
+;;; source-to-native audit separately matches the complete SSA trace.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Either
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.IR.Names
+import Compiler.IR.EffectSSA
+import Compiler.IR.CallPlan
+import Compiler.Support.NatSet
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Lower
+import Compiler.Analysis.Liveness.Effects
+
+module Compiler.Pass.Effects.CallABI where
+
+;;; I. Independent program-point liveness check on the verified CFG.
+
+call-survivor-home? : EffectFrame → ValueId → Bool
+call-survivor-home? frame value =
+  value-location frame value
+    | Left _ = False
+    | Right (EffectValueAt _ _) = True
+    | Right (EffectLiteral _ _) = True
+    | Right (EffectResident _ reg) =
+        register-member? reg (effect-callee-registers frame)
+
+all-call-survivors? : EffectFrame → List ValueId → Bool
+all-call-survivors? _ [] = True
+all-call-survivors? frame (value ∷ rest) =
+  call-survivor-home? frame value and all-call-survivors? frame rest
+
+check-call-live-home : EffectFrame → CallLiveness → Bool
+check-call-live-home frame (CallAlive _ result before after) =
+  all-call-survivors? frame (live-across-values before after result)
+
+check-call-live-homes : EffectFrame → List CallLiveness → Bool
+check-call-live-homes _ [] = True
+check-call-live-homes frame (site ∷ rest) =
+  check-call-live-home frame site and check-call-live-homes frame rest
+
+check-verified-call-homes? : EffectFrame → VerifiedEffectLiveness → Bool
+check-verified-call-homes? frame live =
+  check-call-live-homes frame (verified-call-sites live)
+
+;;; II. No frame mutation or unauthorized preserved-register write in
+;;; ordinary fragments, and no use of incoming save words as SSA homes.
+
+abi-body-register? : EffectFrame → GPR → Bool
+abi-body-register? frame reg
+  | register=? reg RSP or register=? reg RBP -> False
+  | is-callee-saved? reg -> register-member? reg (effect-callee-registers frame)
+  | otherwise -> True
+
+abi-body-registers? : EffectFrame → List GPR → Bool
+abi-body-registers? _ [] = True
+abi-body-registers? frame (reg ∷ rest) =
+  abi-body-register? frame reg and abi-body-registers? frame rest
+
+abi-source-safe? : EffectFrame → WordSource → Bool
+abi-source-safe? frame (FromMemory (LocalWord slot)) =
+  not (callee-slot? frame slot)
+abi-source-safe? _ _ = True
+
+abi-body-memory? : EffectFrame → Instruction → Bool
+abi-body-memory? frame (Move64ToMemory (LocalWord slot) _) =
+  not (callee-slot? frame slot)
+abi-body-memory? _ (Move64ToMemory _ _) = False
+abi-body-memory? frame (Move64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (Add64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (Sub64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (Multiply64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (MultiplyLiteral64 _ src _) = abi-source-safe? frame src
+abi-body-memory? frame (And64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (Or64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (Xor64 _ src) = abi-source-safe? frame src
+abi-body-memory? frame (Compare64 _ src) = abi-source-safe? frame src
+abi-body-memory? _ _ = True
+
+abi-body-instruction? : EffectFrame → Instruction → Bool
+abi-body-instruction? _ PushFramePointer = False
+abi-body-instruction? _ SetFramePointer = False
+abi-body-instruction? _ (ReserveFrame _) = False
+abi-body-instruction? _ ReleaseFrame = False
+abi-body-instruction? frame instruction =
+  is-encodable-operation? instruction and
+  abi-body-registers? frame (instruction-writes instruction) and
+  abi-body-registers? frame (instruction-reads instruction) and
+  abi-body-memory? frame instruction
+
+abi-body-atoms? : EffectFrame → List CallAtom → Bool
+abi-body-atoms? _ [] = True
+abi-body-atoms? frame (ExistingInstruction instruction ∷ rest) =
+  abi-body-instruction? frame instruction and abi-body-atoms? frame rest
+abi-body-atoms? frame (ExternalJumpAndLink _ ∷ rest) =
+  abi-body-atoms? frame rest
+
+abi-body-fragments? : EffectFrame → List (List CallAtom) → Bool
+abi-body-fragments? _ [] = True
+abi-body-fragments? frame (head ∷ rest) =
+  abi-body-atoms? frame head and abi-body-fragments? frame rest
+
+;;; III. Return captures the value before restoring the caller's registers.
+
+return-load? : EffectFrame → Instruction → Bool
+return-load? frame instruction =
+  abi-body-instruction? frame instruction and return-load-form? instruction
+
+return-load-form? : Instruction → Bool
+return-load-form? (Move64 reg _) = register=? reg RAX
+return-load-form? (MoveImmediate64 reg _) = register=? reg RAX
+return-load-form? _ = False
+
+abi-return-ready? : EffectFrame → List CallAtom → Bool
+abi-return-ready? frame (ExistingInstruction result ∷ rest) =
+  return-load? frame result and
+  call-atoms=? rest (machine-atoms (effect-return-epilogue frame))
+abi-return-ready? _ _ = False
+
+abi-nonreturn-ready? : EffectFrame → List CallAtom → Bool
+abi-nonreturn-ready? _ [] = True
+abi-nonreturn-ready? frame (ExistingInstruction instruction ∷ rest) =
+  abi-body-instruction? frame instruction and abi-nonreturn-ready? frame rest
+abi-nonreturn-ready? _ _ = False
+
+abi-block-ready? : EffectFrame → CallBlock → Bool
+abi-block-ready? frame block =
+  call-block-terminal block
+    | ReturnWord = abi-return-ready? frame (call-block-preparation block)
+    | _ = abi-nonreturn-ready? frame (call-block-preparation block)
+
+abi-blocks-safe? : EffectFrame → List CallBlock → Bool
+abi-blocks-safe? _ [] = True
+abi-blocks-safe? frame (block ∷ rest) =
+  abi-body-fragments? frame (call-block-fragments block) and
+  abi-block-ready? frame block and abi-blocks-safe? frame rest
+
+;;; IV. Validate the prologue, every block, and exact call alignment.
+;;;
+;;; The frame owns all reserved words; regular instructions cannot adjust
+;;; RSP. A trap is non-returning, hence has no epilogue requirement. This
+;;; does not provide asynchronous unwind metadata or exception support.
+
+effect-abi-envelope? : EffectNativeProgram → Bool
+effect-abi-envelope? program =
+  let frame = effect-native-frame program in
+  let graph = verified-effects-source (effect-native-source program) in
+  make-effect-prologue frame (effect-parameters graph)
+    | Left _ = False
+    | Right expected =
+        frame-regions-disjoint? frame and frame-abi-alignment? frame and
+        instructions=? expected (effect-native-prologue program) and
+        abi-blocks-safe? frame (effect-native-blocks program)
+
+;;; V. Statistics for useful preserved allocations versus frame overhead.
+
+data CallHomeStatistics :: Set
+  CallHomes : Nat → Nat → Nat → Nat → CallHomeStatistics
+
+| Resident logical values, preserved logical values, unique saved regs,
+| byte cost of the dedicated save region (excludes alignment padding).
+call-home-statistics : EffectFrame → CallHomeStatistics
+call-home-statistics frame =
+  CallHomes (resident-home-count (effect-frame-homes frame))
+    (callee-resident-home-count (effect-frame-homes frame))
+    (effect-callee-count frame)
+    (nat-mul 8 (effect-callee-count frame))

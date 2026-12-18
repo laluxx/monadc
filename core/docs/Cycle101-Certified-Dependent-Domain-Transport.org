@@ -1,0 +1,223 @@
+#+TITLE: Monad — Cycle 101: Certified Dependent Domain Bridges and Atomic Replay
+#+AUTHOR: Laluxx
+#+VERSION: 0.1.0
+#+KEYWORDS: Agda.Core Monad dependent context conversion Pi Sigma self-hosting
+
+* I. Abstract
+
+Cycle 100 established typed comparison of dependent pairs whose first
+components are definitionally convertible. Its new fibre bridge is a
+*value-level* transport under a fixed family. Cycle 101 addresses the next,
+structurally different problem: how a candidate replacement of a Pi/Sigma
+*binder domain* is checked while its codomain is genuinely dependent.
+
+This release is additive. It introduces no replacement of SCExpr, no new
+kernel-signature representation, and no alternative reduction machine. The
+public entrypoint starts from raw ordinary-signature declarations and
+untrusted binder goals. All successes retain exact KernelHasType and
+KernelDefinitionalEquality evidence in the original kernel.
+
+The distinction between a proof of compatibility and a proof of full
+judgmental type equality is central. The former is constructed in this cycle.
+The latter is intentionally *not* fabricated: a general Pi/Sigma congruence
+constructor does not yet exist in the underlying KernelConverts judgment.
+
+* II. Problem statement
+
+For a fixed gamma, the ordinary fixed-domain rule is straightforward:
+
+               K; Γ,A ⊢ B ≡ C : U k
+          --------------------------------
+             K; Γ ⊢ Π A B ≡ Π A C
+
+For a changed domain, the two codomains do not live in the same context:
+
+           K; Γ ⊢ A : U ℓ        K; Γ ⊢ D : U ℓ
+           K; Γ,A ⊢ B : U k      K; Γ,D ⊢ C : U k
+
+The term B belongs to Γ,A, and C belongs to Γ,D. No syntactic renaming
+identifies those contexts, even if A and D are definitionally convertible.
+In particular a mere proof of Id (U ℓ) A D does not establish a judgmental
+conversion of those domains. Equality reflection is not used.
+
+The first useful computational obligation is therefore a verified *bridge*
+which constructs the following checked premises:
+
+             (1) K; Γ ⊢ A ≡ D : U ℓ
+             (2) K; Γ,A ⊢ B : U k
+             (3) K; Γ,A ⊢ C : U k
+             (4) K; Γ,A ⊢ B ≡ C : U k
+             (5) K; Γ,D ⊢ C : U k
+
+Premise (3) is a new, independently checked reclassification in the source
+context. Premise (5) confirms the proposed codomain is well-formed in its
+actual target context. Without both, a checker could accidentally accept
+an unrelated expression only because its printed spelling matches.
+
+* III. Domain bridge as an indexed judgment
+
+The data family KernelDomainBridge is indexed by the original signature,
+context, and the *actual* two domain expressions. Its constructor stores a
+CheckedKernelDefinition kernel Γ A D (U ℓ). Such a certificate contains
+both endpoint typings and a typed definitional-equality derivation.
+
+The checked equality is not inferred from a Boolean or a label. It is built
+by the Cycle 98–100 checker from native typing and bounded head-computation
+certificates. Its projection is the original KernelConverts judgment.
+
+The projections domain-left, domain-right, domain-converts and
+domain-symmetric never reconstruct new term syntax. They eliminate the
+existing certificate into previously proven judgments.
+
+* IV. Codomain bridge is checked twice
+
+KernelCodomainBridge stores:
+
+  - the entire KernelDomainBridge, not a display name for A/D;
+  - an independently native-typed target C in Γ,D;
+  - a checked comparison B ≡ C at U k in Γ,A.
+
+This yields three trustworthy projections: the original typing of B in
+Γ,A, the new typing of C in Γ,A, and the target typing of C in Γ,D.
+The source/target contexts are structurally distinct indices. There is
+no operation that reinterprets a proof under Γ,A as a proof under Γ,D.
+
+The checker proceeds in order:
+
+  1. synthesize a universe for A;
+  2. compare A and D under Γ at that exact universe;
+  3. check that Γ,A is a valid dependent context;
+  4. synthesize a universe for B in Γ,A;
+  5. compare B and C in Γ,A at that exact universe;
+  6. independently check Γ,D for context validity;
+  7. check C in Γ,D at the very same universe;
+  8. publish the certificate only after all seven obligations succeed.
+
+The levels are not silently equated: the target codomain must pass the
+explicit expected U k check. Exhausted comparison/head budgets reject.
+
+* V. Pi and Sigma agreement are proof-carrying *formations*
+
+The certificate supports two introduction targets:
+
+         K; Γ ⊢ Π A B : U (max ℓ k)
+         K; Γ ⊢ Π D C : U (max ℓ k)
+
+and similarly:
+
+         K; Γ ⊢ Σ A B : U (max ℓ k)
+         K; Γ ⊢ Σ D C : U (max ℓ k).
+
+These are reconstructed by KPiFormation and KSigmaFormation, with exact
+premises extracted from the bridge. Consequently the returned certificates
+have computational content and can later be passed to a verified general
+conversion constructor, once that constructor exists and is proved sound.
+
+No constructor presently yields:
+
+         KernelConverts K Γ (Π A B) (Π D C)
+
+from the bridge alone. Claiming that result now would cross the trust
+boundary, especially while cross-context substitution preservation is not
+mechanically established. In particular the proofs are *not* instances of
+univalence, type equality reflection or UIP.
+
+* VI. End-to-end source replay
+
+KernelBinderProgram consumes:
+
+    raw ordinary signature;
+    ordered kernel declarations;
+    original intrinsically scoped dependent context;
+    ordered list of raw GoalPiDomains or GoalSigmaDomains.
+
+It constructs CheckedBinderBatch only after:
+
+    certify global signature;
+    admit-kernel-batch original declarations;
+    check-native-context against the admitted kernel;
+    check-binder-batch-from against that SAME kernel.
+
+The final constructor BinderProgramCommitted retains exact keys, kernel,
+valid context and an indexed proof for every input goal. The list-checker
+returns the index of the first rejected goal. Errors carry no partial
+success witness. Thus no valid leading goal is published if any later goal
+fails. No serialized certificate is trusted without re-execution.
+
+This is a new *additive* compiler-facing API; it does not claim the existing
+production monadc frontend invokes it. That integration requires native
+compiler changes outside the available snapshot.
+
+* VII. Dependence-sensitive examples
+
+Let Shade be an admitted closed family and define two syntactically distinct
+candidate domains:
+
+    D := Shade
+    A := (λ (X : U 0) → X) Shade.
+
+The comparison A ≡ D uses ordinary beta computation at type U 0.
+
+The dependent codomain is:
+
+    B(x) := Id Shade x x.
+
+The two Pi/Σ witnesses are requested from these exact original expressions.
+A successful dependent example requires the checker to recognize that x
+has a type convertible to Shade in Γ,A, then check B in Γ,D as well.
+The constant-family variants use B(x) := Shade.
+
+The negative cases include a distinct nominal family, a changed universe,
+invalid context formation, zero comparison fuel, zero head budget and a
+late failing goal after an earlier candidate success.
+
+The Monad examples are *executable-source candidates*; they are not claimed
+to have run successfully under production monadc.
+
+* VIII. Test boundaries and reproducibility
+
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle101*.py' -v
+  bash core/tests/run_cycle101_monadc.sh
+
+The Python suite checks the new source contracts and an independent finite
+model for beta normalization, typed universe comparison, dependent identity
+families, and adversarial rejection. Model trials are not executable Monad
+proofs. The native script returns exit status 2 and BLOCKED unless a
+production compiler driver is explicitly supplied by the user.
+
+There is no claim that a successful source-contract test establishes type
+soundness of the full original language, real compiler acceptance, or
+correctness of code generation. The inherited source includes experimental
+features beyond the fragment this checker accepts.
+
+* IX. Why this is a useful stopping boundary
+
+This release isolates the exact obligation which must be discharged before
+full changed-domain Pi/Sigma conversion is admitted. It makes no attempt
+to paper over the missing theorem. The next substantial vertical slice
+should generalize these bridges along dependent telescopes, with every
+successive binder reclassified under BOTH current contexts and the complete
+context relation preserved as an indexed inductive proof.
+
+After such a relation is established, a separate kernel patch can introduce
+proper conversion constructors and prove all their typing and substitution
+premises. Native acceptance and kernel integration remain mandatory before
+increasing the production self-hosting assessment.
+
+* X. Baseline caveat
+
+The user supplied a Cycle 100 descriptive release report but only a real
+Cycle 98 source archive. Consequently this package contains *only newly
+named files* and deliberately does not replace files modified in Cycles 99
+or 100. The author's Cycle 100 tree must be used to verify final native
+compatibility; source-level compatibility was inspected against Cycle 98.
+
+
+* Subsequent source boundary
+
+[[file:Cycle111-Converted-Domain-Pi-Congruence.org][Cycle 111]] consumes the formation agreements above with checked
+bidirectional identity maps and codomain formation replay. It introduces
+the upstream-aligned Pi congruence rule in the original KernelConverts
+judgment. The historical absence of that rule is superseded; general
+substitution soundness, Sigma conversion and native execution are still
+separate obligations.

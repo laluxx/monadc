@@ -1,0 +1,149 @@
+#+TITLE: Monad Derivation — Implementation Readiness and Semantic Freeze
+#+AUTHOR: Laluxx · Monad
+#+OPTIONS: toc:3 num:nil
+
+* Decision
+
+*STOP expanding the proof-language design and implement the existing design
+in the production Monad compiler now.* This is a semantic freeze, not a
+claim that the language is finished or that the existing source compiles.
+
+The subsystem has a five-rule indexed object calculus, independent
+certificate checking, admissible rule plans, first-class proof search,
+Unicode source diagrams as data, proof-state refinement, persistent goal
+identities, first-order type unification and capture-free substitution.
+None of those facts demonstrates that the production compiler accepts its
+indexed GADTs, dependent pattern refinements, or Unicode diagram grammar.
+
+No new object-language axiom, universe, Π/Σ construct, trusted cast or
+ambient =Proof= introduction is authorized by this freeze.
+
+* The trusted judgment
+
+The object calculus presently establishes =Γ ⊢ e : A= with exactly five
+constructors: variable, integer, addition, lambda and application.
+
+                       Γ, x : A ⊢ e ⇐ B
+                   ─────────────────────────  Lambda
+                      Γ ⊢ λx.e ⇐ A → B
+
+            Γ ⊢ e₁ ⇐ Int       Γ ⊢ e₂ ⇐ Int
+          ──────────────────────────────────  Plus
+                   Γ ⊢ e₁ + e₂ ⇐ Int
+
+Only the indexed constructors justify these conclusions. =RuleDiagram=,
+=SchemaFamily=, =RulePlan=, =Refinement=, =Session=, =Unifier= and the
+Unicode renderer do not independently enlarge the trusted rules.
+
+A sealed ambient =Proof= is a distinct kernel-facing construct. A
+=Derives Γ e A= of the small object language must not automatically be
+promoted to a proof of an arbitrary ambient proposition.
+
+* Production integration order
+
+** P0 · Indexed core and kernel-facing elaboration
+
+1. Bring =Indexed.mon= and =Judgment.mon= through native parse, elaborate,
+   positivity, termination and dependent pattern-refinement checks.
+2. Establish that =SameTy= reflexivity, variable-membership witnesses and
+   =Derives Γ e A= indices are preserved by compiled representations.
+3. Ensure inaccessible/inconsistent GADT branches cannot be constructed
+   through pattern matching, =nil=, casts or generic constructor escape.
+4. Compile and check =Substitution.mon=, specifically the lifted binder
+   environment and the expression-indexed substitution lemma.
+5. Test the same terms through the independent ordinary derivation checker.
+
+A portable Python reference model is useful, but it is not an acceptance
+criterion for a production typechecker. The first successful compilation
+must produce actual diagnostics for incorrect indices, mismatched contexts,
+and incorrect rule premises.
+
+** P0 · Module-owned reader grammar
+
+1. Register =reader-block schema_= through the *production* phase registry.
+2. Parse lines as span-preserving syntax, keeping whitespace, Unicode
+   scalar columns, premise order, bar and conclusion source locations.
+3. Give the rule owner explicit import/phase ownership; reject ambiguous
+   imported grammars. Resolve binders hygienically, including Γ ▷ A.
+4. Lower diagrams to the *already defined* =RuleDiagram= and admissibility
+   structures; do not add raw inference bars to the kernel.
+5. First compile the positive =derivation_cycle14_unicode_schema.mon=.
+   Then reject =derivation_cycle14_reject_axiom.mon= specifically for an
+   inadmissible rule, not because the reader failed to recognize syntax.
+
+** P1 · Search, refinement and diagnostics
+
+Compile =Admissibility=, =ConcreteSearch=, =Refinement=, =Session= and
+=Unification=. Preserve distinction among =Found=, =Unknown/OutOfFuel=,
+=Rejected= and =Invalid=. Ensure user-facing tree rendering is a projection
+of checked data, and stage metavariable substitution before kernel check.
+
+** P1 · Stable interactive tool integration
+
+Expose lexical goal IDs, paths and contexts for the editor, but keep these
+as *editor metadata*, not part of the trusted equality relation. Do not
+permit unification equations or rendered trees to impersonate GADT terms.
+
+** P2 · General dependent Π/Σ and proof automation
+
+Only after P0 and P1 native gates pass, extend the object calculus with
+true dependent contexts and dependent substitution, including weakening,
+substitution in types, definitional equality, universes, normalization,
+termination, positivity and explicit search constraints. Do not infer
+those facilities from the present five-rule object calculus.
+
+* Acceptance and release contract
+
+=core/tests/run_derivation_cycle14_native.sh= is the sole integrated release
+criterion for this freeze. It exits:
+
+- =0= only if *all* native compilation, positive execution, syntax,
+  inadmissible-rule rejection and whole-Core tests pass.
+- =1= for an observed native failure.
+- =2= when compiler/build prerequisites are unavailable.
+
+The current provided Core archive has neither =build/bin/monad= nor =./make=.
+Consequently the gate reports BLOCKED; earlier portable Python tests do not
+change that result. The source form of =schema= is a *required production
+acceptance fixture*, not a claim that it already compiles.
+
+A release cannot be called implemented before the production reader accepts
+its syntax and the dependent elaborator checks its constructors. No docs
+or standalone reference checker can waive this requirement.
+
+* Comparative research (architecture, not feature parity)
+
+Lean 4 explicitly separates parser, macro expansion, elaborator, kernel and
+compilation. The kernel checks the elaborated core term and does not trust
+tactic success; unification is outside its trusted kernel.
+
+- https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/
+
+Rocq uses a small typechecking kernel for proof terms constructed by
+elaboration and tactics. User-authored tactics do not themselves count
+as theorems.
+
+- https://rocq-prover.org/doc/master/refman/language/core/index.html
+
+Agda's acceptance of recursive definitions involves termination and
+positivity checks; an appealing GADT or inductive encoding does not waive
+these obligations.
+
+- https://agda.readthedocs.io/en/latest/language/termination-checking.html
+- https://agda.readthedocs.io/en/latest/language/positivity-checking.html
+
+None of this implies Monad has reached the proof-assistant maturity of Lean,
+Rocq, Agda or Isabelle. It gives a disciplined implementation sequence.
+
+* Quality policy for the next implementation cycle
+
+Types express judgments; methods are direct equations; constructors encode
+evidence; guards expose assumptions; nullary laws have no leading arrow.
+Use Org =highlighting= in commentary, centered Unicode inference bars and
+semantic names rather than host implementation jargon. Avoid redundant
+=case … of= and repeated fallbacks. Preserve original source spans through
+errors and distinguish failed search from actual refutation.
+
+The highest quality improvement from this point onward is *less* unverified
+source: fewer compiler-unsupported abstractions, more native conformance and
+real executions. The architecture is frozen until the native gate passes.

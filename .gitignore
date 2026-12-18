@@ -1,5 +1,6 @@
 # Build products and generated compiler state
 /build/
+/build-*/
 /.monad/
 /dist/
 /compile_commands.json
@@ -26,9 +27,31 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/.omp/
 .DS_Store
 *~
 .#*
+
+# Local editor/index caches and scratch installs
+/.cache/
+/local/
+
+# Nested generated build trees
+/src/emit/build/
+node_modules/
+
+# QEMU/core crash dumps
+*.core
+
+# Local scratch/output programs
+/Main
+/monad
+/.dryc/
+/vgcore.*
+/*.tar.gz
+
+# Misc generated test dumps
+/etc/screenshots/
 
 # Monad-generated core interfaces
 /core/**/*.json
@@ -37,3 +60,5 @@ __pycache__/
 /Main
 /monad
 /.dryc/
+/vgcore.*
+/core-cycle*.tar.gz

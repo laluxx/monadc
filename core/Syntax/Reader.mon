@@ -1,8 +1,8 @@
 ;;; Reader.mon --- First-class source syntax and reader descriptions
 
 :author   Laluxx
-:version  0.3.0
-:keywords syntax token source span reader parser DSL hygiene
+:version  0.4.0
+:keywords syntax token source span reader parser raw DSL hygiene
 
 ;;; Commentary:
 
@@ -42,9 +42,17 @@
  expression may appear, including as the indented value of a typed =define=.
  Its baseline is the claiming line and the region ends at the corresponding
  dedent. Every body line records indentation relative to that baseline;
- indentation; executable lines retain their ordinary parsed Syntax, and
- comments retain their original text. The compiler groups source structure
- but assigns no object-language meaning to it.
+ executable lines retain their ordinary parsed Syntax, and comments retain
+ their original text. The compiler groups source structure but assigns no
+ object-language meaning to it.
+
+ =reader-raw-block PATTERN TARGET= uses the same ownership and indentation
+ rules but emits a =reader-source-block= containing =reader-source-line=
+ forms. Each raw line carries relative indentation, its original source line
+ number, and the exact line text after the indentation prefix. The general
+ lexer does not parse those line contents; the owning Monad transformer must
+ tokenize and interpret them. This is the source-preserving boundary for an
+ embedded language whose tokens are not valid ordinary Monad expressions.
  =syntax-source-file=, =syntax-source-line=,
  =syntax-source-column=, and =syntax-source-end-column= preserve the
  connection to source. =syntax-error= raises a user diagnostic at a selected
@@ -86,9 +94,13 @@
 ;;; Code:
 
 import Data.Bool
+import Data.String
+import Builtin.List
 
 module Syntax.Reader
   [SourceSpan source-span source-span-valid?
+   source-span-file source-span-start-line source-span-start-column
+   source-span-end-line source-span-end-column
    TokenKind IdentifierToken OperatorToken LiteralToken DelimiterToken
    Token token token-valid?
    Associativity LeftAssociative RightAssociative
@@ -157,13 +169,33 @@ define source-span-valid? :: SourceSpan -> Bool
           span.start-line span.start-column span.end-line span.end-column))
 
 
+define source-span-file :: SourceSpan -> String
+  span -> span.file
+
+
+define source-span-start-line :: SourceSpan -> Int
+  span -> span.start-line
+
+
+define source-span-start-column :: SourceSpan -> Int
+  span -> span.start-column
+
+
+define source-span-end-line :: SourceSpan -> Int
+  span -> span.end-line
+
+
+define source-span-end-column :: SourceSpan -> Int
+  span -> span.end-column
+
+
 define token :: TokenKind -> String -> SourceSpan -> Token
   kind lexeme span -> Token kind lexeme span
 
 
 define token-valid? :: Token -> Bool
   value ->
-    and? (> (length value.lexeme) 0) (source-span-valid? value.span)
+    and? (> (byte-length value.lexeme) 0) (source-span-valid? value.span)
 
 
 define mixfix-rule :: String -> String -> Int -> Associativity -> ReaderRule
@@ -173,7 +205,7 @@ define mixfix-rule :: String -> String -> Int -> Associativity -> ReaderRule
 define reader-rule-valid? :: ReaderRule -> Bool
   rule ->
     and?
-      (and? (> (length rule.pattern) 0) (> (length rule.target) 0))
+      (and? (> (byte-length rule.pattern) 0) (> (byte-length rule.target) 0))
       (>= rule.binding-power 0)
 
 
@@ -183,7 +215,7 @@ define reader-description :: String -> String -> String -> ReaderDescription
 
 define reader-description-valid? :: ReaderDescription -> Bool
   description ->
-    and? (> (length description.name) 0) (> (length description.result-type) 0)
+    and? (> (byte-length description.name) 0) (> (byte-length description.result-type) 0)
 
 
 tests

@@ -1,0 +1,97 @@
+#+TITLE: Monad Core
+#+STARTUP: overview
+
+* Purpose
+
+=core/= contains Monad's shipped language library, Agda-compatible dependent
+kernel work, mathematical derivation libraries, source-level regression
+fixtures, and independent proof models. Monad source is the implementation
+candidate; Python/C++ references are comparison tools, not trusted checkers.
+
+* Source map
+
+- =Syntax/Agda/Core/= — scoped terms, signatures, typing/conversion evidence,
+  declaration admission, inductives, evaluation and compiler handoff.
+- =Syntax/Agda/= — Agda-compatible parsing, module theory, elaboration and
+  signature boundaries.
+- =Logic/Derivation/= — authored mathematical systems and source-level
+  derivations; not compiler-certified merely because they parse.
+- =prelude/= and =Builtin/= — shipped library and builtin interfaces.
+- =proofs/= — standalone Agda proof sources. Each proof is model-specific;
+  only the registered local Agda gate establishes that it typechecks.
+- =tests/= and =docs/= — behavioral contracts, independent references,
+  design constraints and acceptance evidence.
+
+* Agda Core implementation boundary
+
+The kernel uses the canonical scoped Monad term representation and proof-indexed
+judgments. Raw signatures, source names, evaluator observations, serialized
+proof claims, and independent reference results do not create typing or
+conversion authority. Successful operations must return evidence built from
+checked premises. Unsupported syntax and exhausted fuel must fail closed.
+
+The current implementation is experimental. Dependent inductive admission,
+indexed elimination, conversion, levels, termination, reflection, and compiler
+integration remain incomplete. Monad formatting and source contracts do not
+prove native typechecking or metatheoretic soundness.
+
+* Maturity dashboard
+
+Approximate engineering estimates relative to a modern Agda system; not
+measured coverage, verified parity, or test pass rates. Update only after
+reviewing the corresponding implementation and evidence. Native execution,
+proof checking, and compiler integration are reported separately.
+
+The baseline column uses the user's supplied Cycle 111 estimates. Current source work adds original-kernel RAW replay for the existing bounded
+J-certified singleton contraction: six supplied artifacts are compared to
+canonical terms and admitted only after the native contraction checker
+reconstructs maps, dependent Σ-path and continuation. The local canary
+source closure now resolves 185 modules (including the missing Data.Tuple
+prelude). No native Monad assertions or Agda/Lean proof compilers actually
+executed here. Full-core import audit still misses Syntax.Agda.ScopeGraph;
+production integration and general coverage remain unfinished. Estimates
+hold, because source readiness is not demonstrated native correctness.
+See [[file:docs/Cycle127-Native-Singleton-Replay-and-Closure.org][the current source slice]] for research, source and observed gates.
+
+| Subsystem | Cycle 111 baseline | Cycle 127 |
+|-----------+--------------------+-----------|
+| Well-scoped terms, contexts and binders | 62% | 62% |
+| Renaming and dependent substitution | 74% | 75% |
+| Universes and level constraints | 29% | 29% |
+| Π, Σ, identity and J typing | 61% | 62% |
+| Global signatures and declaration admission | 47% | 47% |
+| Definitional equality and conversion evidence | 78% | 79% |
+| Environment/stack evaluation | 52% | 52% |
+| First-class ADTs and inductive signatures | 54% | 54% |
+| Indexed GADTs and dependent constructors | 32% | 32% |
+| Records, fields and projections | 28% | 28% |
+| Case trees and coverage checking | 73% | 73% |
+| Strict positivity and termination | 16% | 16% |
+| First-class parameterized modules | 33% | 33% |
+| Instance resolution and erased quantities | 16% | 16% |
+| Reflection and metaprogramming | 12% | 12% |
+| Unicode parsing and elaboration | 30% | 30% |
+| Typed HIR and independent native checker | 66% | 66% |
+| Mechanically verified metatheory | 2% | 2% |
+| Production monadc integration | 0% | 0% |
+| End-to-end self-hosting | 0% | 0% |
+
+* Verification
+
+From the repository root:
+
+#+begin_src sh
+./make core
+python3 src/testing/contracts/test_agda_proof_submissions.py
+#+end_src
+
+Use =./make help core= for runner options. Report module compilation,
+assertions, Agda proof checking, and production compiler integration as
+separate results. A blocked or unexecuted gate is not a pass.
+
+* Maintenance rule
+
+Keep this file as the concise current overview and dashboard. Put enduring
+mathematical rules, trust boundaries, and reproducible contracts in topic-named
+design documents. Do not add dated progress diaries, release overlays, or
+cycle-numbered plans here.

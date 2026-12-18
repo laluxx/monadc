@@ -47,7 +47,7 @@ class Eq a where
   law complement :: a -> a -> Bool
     x y -> iff? (not-eq? x y) (not? (eq? x y))
 
-  ;; minimal complete definition: eq?
+  | minimal complete definition: eq?
 
 
 instance Eq Int

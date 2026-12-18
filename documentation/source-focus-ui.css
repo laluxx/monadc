@@ -1,0 +1,267 @@
+/* Cycle 30 · Source focus — a single command rail and unobstructed manuscript.
+ * Scoped to the embedded Local Source pane. The editor and its functionality
+ * continue to belong to the existing Source Desk implementation.
+ */
+body.is-embedded.has-source-focus {
+  --sf-line: color-mix(in srgb,var(--ink) 15%,transparent);
+  --sf-muted: var(--muted,var(--text-soft));
+  --sf-accent: var(--pine-deep,var(--ui-accent));
+  --sf-wash: color-mix(in srgb,var(--pine) 6%,var(--paper-raised));
+}
+body.is-embedded.has-source-focus .editor-panel { position:relative; isolation:isolate; }
+body.is-embedded.has-source-focus .editor-toolbar.source-focus-toolbar {
+  position:relative; z-index:20; display:block; height:48px; min-height:48px;
+  flex:0 0 48px; margin:0; padding:0 14px; border:0;
+  border-bottom:1px solid var(--sf-line); overflow:visible;
+  background:var(--paper-raised); box-shadow:none;
+}
+body.is-embedded.has-source-focus .source-focus-bar {
+  height:47px;display:flex;justify-content:space-between;align-items:center;gap:10px;min-width:0;
+}
+body.is-embedded.has-source-focus .source-focus-primary,
+body.is-embedded.has-source-focus .source-focus-secondary {
+  min-width:0;display:flex;align-items:center;gap:3px;
+  padding:0;border:0;background:transparent;border-radius:0;
+}
+body.is-embedded.has-source-focus .source-focus-secondary { margin-left:auto;flex:0 0 auto; }
+body.is-embedded.has-source-focus .source-focus-toolbar :is(button,.workspace-action,a.workspace-action) {
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  min-height:34px;padding:0 10px;border:1px solid transparent;border-radius:7px;
+  background:transparent;color:var(--text-secondary);text-decoration:none;
+  font:600 11px/1.3 var(--sans,system-ui);white-space:nowrap;
+  box-shadow:none;transform:none;cursor:pointer;
+  transition:background 140ms ease,color 140ms ease;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar :is(button,a.workspace-action):hover:not(:disabled) {
+  border-color:transparent;background:var(--sf-wash);color:var(--sf-accent);transform:none;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar :is(button,a,select):focus-visible,
+body.is-embedded.has-source-focus #source-comment-headings :is(button,input):focus-visible {
+  outline:2px solid var(--sf-accent);outline-offset:2px;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar :is(button,a)[hidden] {display:none!important}
+body.is-embedded.has-source-focus .source-focus-toolbar :is(button,a):disabled,
+body.is-embedded.has-source-focus .source-focus-toolbar a[aria-disabled="true"]{opacity:.36;cursor:not-allowed}
+body.is-embedded.has-source-focus .source-focus-toolbar .nytrix {
+  width:15px;height:15px;flex:0 0 15px;opacity:.85;color:var(--sf-accent);
+}
+body.is-embedded.has-source-focus .source-focus-primary #mode-toggle{
+  background:color-mix(in srgb,var(--pine) 9%,var(--paper-raised));
+  color:var(--sf-accent);font-weight:750;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar :is(.source-focus-command,.source-focus-moved).is-active {
+  background:var(--sf-wash);color:var(--sf-accent);
+}
+body.is-embedded.has-source-focus .source-focus-toolbar #source-focus-outline-toggle {font-weight:700;color:var(--sf-accent)}
+body.is-embedded.has-source-focus .source-focus-outline-count {
+  font:550 10px/1 var(--mono);color:var(--sf-muted);font-variant-numeric:tabular-nums;
+}
+body.is-embedded.has-source-focus .source-focus-outline-count:empty {display:none}
+body.is-embedded.has-source-focus .source-focus-toolbar #source-buffers-toggle {gap:5px}
+body.is-embedded.has-source-focus .source-focus-toolbar .unicode-open-button kbd {display:none}
+body.is-embedded.has-source-focus .source-focus-toolbar .definition-picker {max-width:180px}
+body.is-embedded.has-source-focus .source-focus-toolbar .definition-picker .workspace-action {
+  max-width:180px;overflow:hidden;text-overflow:ellipsis;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar .source-focus-icon-command {
+  width:34px;min-width:34px;padding:0;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar .source-focus-icon-command .source-focus-command-label,
+body.is-embedded.has-source-focus .source-focus-toolbar #copy-link:not([hidden]) { /* link is an icon with accessible original text */ }
+body.is-embedded.has-source-focus .source-focus-toolbar .source-focus-icon-command .source-focus-command-label {display:none}
+body.is-embedded.has-source-focus .source-focus-toolbar #copy-link {font-size:0;width:34px;min-width:34px;padding:0}
+body.is-embedded.has-source-focus .source-focus-toolbar #copy-link .nytrix {font-size:12px}
+body.is-embedded.has-source-focus .source-focus-toolbar #cursor-position {
+  display:inline-block!important;white-space:nowrap;margin:0 5px;
+  font:500 10px var(--mono);color:var(--sf-muted);
+}
+body.is-embedded.has-source-focus .source-focus-toolbar .buffer-change-count {
+  border:0;margin:0;padding:0 7px;min-height:0;background:transparent;font-size:10px;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar .editor-file-state {
+  display:flex;align-items:center;gap:7px;margin:0 4px 0 0;
+  padding:0 4px 0 7px;border:0;border-radius:0;background:transparent;
+  color:var(--sf-muted);font-size:10px;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar .file-state-dot {width:6px;height:6px;flex:0 0 6px}
+body.is-embedded.has-source-focus .source-focus-toolbar #save-file {
+  min-height:31px;padding:0 9px;background:var(--sf-accent);color:var(--paper-raised);
+  border-radius:6px;font:700 11px var(--sans,system-ui);
+}
+body.is-embedded.has-source-focus .source-focus-toolbar #save-file .nytrix {color:inherit;width:13px;height:13px;flex-basis:13px}
+body.is-embedded.has-source-focus .source-focus-toolbar #save-file:disabled {
+  background:transparent;color:var(--sf-muted);opacity:.42;
+}
+body.is-embedded.has-source-focus .source-focus-toolbar #save-file kbd {display:none}
+body.is-embedded.has-source-focus .source-focus-toolbar #save-file:hover:not(:disabled) {background:var(--pine);color:white}
+body.is-embedded.has-source-focus .source-focus-menu {
+  position:absolute;z-index:35;top:calc(100% + 6px);right:12px;
+  width:min(336px,calc(100vw - 30px));max-height:min(73vh,580px);overflow:auto;
+  padding:13px;border:1px solid var(--sf-line);border-radius:11px;
+  background:var(--paper-raised);color:var(--ink);
+  box-shadow:0 17px 55px color-mix(in srgb,#041510 24%,transparent);
+}
+body.is-embedded.has-source-focus .source-focus-menu[hidden] {display:none!important}
+body.is-embedded.has-source-focus .source-focus-menu-label {
+  margin:5px 10px 8px;font:700 9px/1.35 var(--mono);color:var(--sf-muted);letter-spacing:.13em;
+}
+body.is-embedded.has-source-focus .source-focus-menu-group {display:flex;flex-direction:column;align-items:stretch;gap:1px;margin:0 0 12px}
+body.is-embedded.has-source-focus .source-focus-menu-group > :is(button,a.workspace-action) {
+  display:flex;justify-content:flex-start;min-height:36px;width:100%;padding:0 10px;
+  font-size:12px;font-weight:550;text-align:left;
+}
+body.is-embedded.has-source-focus .source-focus-menu-group > :is(button,a.workspace-action) .nytrix {margin-right:3px}
+body.is-embedded.has-source-focus .source-focus-menu-group .editor-font-control {
+  display:flex;width:100%;padding:8px 10px;justify-content:space-between;font-size:11px;gap:9px;
+}
+body.is-embedded.has-source-focus .source-focus-menu-group #editor-font {
+  min-height:31px;max-width:185px;min-width:0;border:1px solid var(--sf-line);
+  padding:0 8px;border-radius:6px;color:var(--ink);background:var(--paper-raised);
+}
+body.is-embedded.has-source-focus .source-focus-menu #current-path {
+  display:block;min-width:0;overflow-wrap:anywhere;white-space:normal;
+  margin:4px 10px;color:var(--sf-muted);font:10px/1.6 var(--mono);
+}
+/* Details remain a native disclosure, only now floating over the paper. */
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata {
+  position:absolute;z-index:24;top:53px;right:55px;width:min(340px,calc(100% - 30px));
+  max-height:min(68vh,550px);overflow:auto;margin:0;
+  padding:15px 18px;border:1px solid var(--sf-line);border-radius:11px;
+  background:var(--paper-raised);box-shadow:0 16px 48px color-mix(in srgb,#041510 22%,transparent);
+}
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata:not([open]),
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata[hidden] {display:none!important}
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata summary {
+  display:list-item;margin-bottom:12px;font:700 12px var(--sans,system-ui);color:var(--sf-accent);
+}
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata dl {display:grid;grid-template-columns:1fr;gap:9px;margin:0}
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata dl div {display:grid;grid-template-columns:90px minmax(0,1fr);align-items:baseline;gap:10px}
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata dt {font-size:10px}
+body.is-embedded.has-source-focus .source-metadata.source-focus-metadata dd {font-size:10px;text-align:right}
+/* The entire chapter index is a summonable book outline, NEVER a permanent
+ * horizontal stack of tiles between the toolbar and the source itself. */
+body.is-embedded.has-source-focus #source-comment-headings {
+  position:absolute;z-index:15;top:54px;right:10px;bottom:10px;
+  display:none;flex-direction:column;overflow:hidden;
+  width:min(363px,calc(100% - 20px));max-height:calc(100% - 64px);
+  margin:0;padding:0;border:1px solid var(--sf-line);border-radius:11px;
+  background:var(--paper-raised);color:var(--ink);
+  box-shadow:0 20px 55px color-mix(in srgb,#041510 23%,transparent);
+}
+body.is-embedded.has-source-focus .source-focus-outline-open #source-comment-headings:not([hidden]) {display:flex}
+body.is-embedded.has-source-focus #source-comment-headings .source-comment-headings-bar {
+  flex:0 0 auto;display:grid;grid-template-columns:1fr 33px;align-items:start;column-gap:8px;
+  border-bottom:1px solid var(--sf-line);padding:17px 14px 12px;
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-comment-headings-bar > strong {
+  align-self:center;font:650 18px/1.25 var(--serif,Georgia,serif);letter-spacing:-.02em;
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-comment-headings-note {display:none}
+body.is-embedded.has-source-focus #source-comment-headings #source-focus-outline-dismiss {
+  grid-area:1 / 2;width:33px;min-height:31px;border:0;background:transparent;color:var(--sf-muted);cursor:pointer;
+  border-radius:6px;
+}
+body.is-embedded.has-source-focus #source-comment-headings #source-focus-outline-dismiss .source-focus-command-label {display:none}
+body.is-embedded.has-source-focus #source-comment-headings #source-focus-outline-dismiss .nytrix {transform:rotate(90deg)}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-controls {
+  grid-column:1 / -1;display:grid;grid-template-columns:1fr 1fr 1fr;
+  gap:4px;margin-top:12px;
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-filter {
+  width:100%;min-width:0;grid-column:1 / -1;height:37px;min-height:37px;
+  padding:0 11px;border:1px solid var(--sf-line);border-radius:7px;
+  background:var(--sf-wash);color:var(--ink);font:11px var(--mono);
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-control {
+  display:flex;align-items:center;justify-content:center;gap:6px;
+  min-width:0;min-height:32px;border:0;border-radius:6px;padding:0 5px;
+  background:transparent;color:var(--text-secondary);
+  font:600 10px var(--sans,system-ui);cursor:pointer;
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-control:hover:not(:disabled) {background:var(--sf-wash);color:var(--sf-accent)}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-control .nytrix {height:13px;width:13px;flex:0 0 13px}
+body.is-embedded.has-source-focus #source-comment-headings .source-comment-headings-list {
+  display:flex;flex-direction:column;gap:0;flex:1;min-height:0;overflow-y:auto;padding:7px;
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-entry {
+  width:100%;min-height:41px;display:flex;gap:12px;align-items:baseline;
+  padding:10px;border:0;border-radius:6px;background:transparent;
+  font:11px/1.45 var(--mono);color:var(--text-secondary);text-align:left;
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-entry:hover,
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-entry:focus-visible {
+  background:var(--sf-wash);color:var(--sf-accent);
+}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-number {font-size:10px;min-width:20px;color:var(--clay)}
+body.is-embedded.has-source-focus #source-comment-headings .source-outline-title {overflow-wrap:anywhere}
+/* Spacious manuscript: no duplicate bands, no cards around each chapter. */
+body.is-embedded.has-source-focus #source.source-structured-active {
+  min-height:0;height:auto;flex:1;overflow-y:auto;overscroll-behavior:contain;
+  scrollbar-width:thin;
+}
+body.is-embedded.has-source-focus .source-structured-view {
+  min-height:100%;padding:clamp(20px,3vw,43px) clamp(22px,6vw,86px) 110px;
+  background:var(--paper-raised);
+}
+body.is-embedded.has-source-focus .source-structured-intro {display:none} /* Source-preservation help lives in the outline controls. */
+body.is-embedded.has-source-focus .source-structured-chapters {max-width:1000px;margin:0 auto;gap:0}
+body.is-embedded.has-source-focus .source-structured-chapter {border-top:1px solid var(--sf-line)}
+body.is-embedded.has-source-focus .source-structured-heading {
+  padding:18px 0;grid-template-columns:34px minmax(0,1fr) 70px 18px;gap:14px;
+}
+body.is-embedded.has-source-focus .source-chapter-title {font-size:clamp(24px,2.4vw,36px);line-height:1.24}
+body.is-embedded.has-source-focus .source-chapter-range {font-size:10px}
+body.is-embedded.has-source-focus .source-chapter-disclosure.nytrix {width:16px;height:16px;flex:0 0 16px;transition:transform .17s ease}
+body.is-embedded.has-source-focus .source-structured-heading[aria-expanded="false"] .source-chapter-disclosure {transform:rotate(-90deg)}
+body.is-embedded.has-source-focus .source-structured-body {padding:0 0 32px 34px;gap:10px}
+body.is-embedded.has-source-focus .source-structured-prose {max-width:79ch;font-size:clamp(17px,1.48vw,20px);line-height:1.82}
+body.is-embedded.has-source-focus .source-structured-prose p {margin:.12em 0 1.25em}
+body.is-embedded.has-source-focus .source-structured-code {
+  border:0;border-left:2px solid color-mix(in srgb,var(--pine) 35%,transparent);
+  background:var(--sf-wash);padding:20px clamp(14px,2.2vw,27px);font-size:clamp(13px,1.1vw,16px);
+}
+body.is-embedded.has-source-focus .source-structured-equation {padding:12px 0;margin:0 0 12px}
+body.is-embedded.has-source-focus .source-symbol-button {border:0;border-bottom:1px solid var(--sf-line);background:transparent;padding:8px 4px}
+body.is-embedded.has-source-focus .source-symbol-button:hover {background:var(--sf-wash)}
+body.is-embedded.has-source-focus .source-symbols {gap:5px 12px}
+body.is-embedded.has-source-focus .source-symbols-label {font-size:9px}
+body.is-embedded.has-source-focus .code-surface {min-height:0;flex:1}
+body.is-embedded.has-source-focus .source-text-wrap {min-height:0}
+@media (max-width: 850px) {
+  body.is-embedded.has-source-focus .source-focus-command-label {display:none}
+  body.is-embedded.has-source-focus .source-focus-toolbar :is(#mode-toggle,#source-buffers-toggle,.unicode-open-button) {
+    padding:0 8px;
+  }
+  body.is-embedded.has-source-focus .source-focus-toolbar .editor-file-state {font-size:0}
+  body.is-embedded.has-source-focus .source-focus-toolbar #cursor-position {display:none!important}
+  body.is-embedded.has-source-focus .source-focus-toolbar .source-focus-outline-count {font-size:10px}
+  body.is-embedded.has-source-focus .source-focus-toolbar .definition-picker {max-width:100px}
+}
+@media (max-width:560px) {
+  body.is-embedded.has-source-focus .editor-toolbar.source-focus-toolbar {padding:0 7px}
+  body.is-embedded.has-source-focus .source-focus-bar {gap:0}
+  body.is-embedded.has-source-focus .source-focus-primary,
+  body.is-embedded.has-source-focus .source-focus-secondary {gap:0}
+  body.is-embedded.has-source-focus .source-focus-toolbar :is(button,a.workspace-action) {padding:0 7px}
+  body.is-embedded.has-source-focus .source-focus-toolbar :is(#source-buffers-toggle,.unicode-open-button,#mode-toggle) {
+    font-size:0;width:33px;min-width:33px;padding:0;
+  }
+  body.is-embedded.has-source-focus .source-focus-toolbar #source-buffers-count {font-size:10px}
+  body.is-embedded.has-source-focus .source-focus-toolbar .definition-picker {display:none}
+  body.is-embedded.has-source-focus .source-focus-toolbar #save-file {padding:0 6px}
+  body.is-embedded.has-source-focus .source-focus-toolbar #save-file .nytrix {display:none}
+  body.is-embedded.has-source-focus .source-focus-toolbar #save-file #save-label {font-size:10px}
+  body.is-embedded.has-source-focus .source-focus-toolbar #cursor-position {
+  display:inline-block!important;white-space:nowrap;margin:0 5px;
+  font:500 10px var(--mono);color:var(--sf-muted);
+}
+body.is-embedded.has-source-focus .source-focus-toolbar .buffer-change-count {display:none!important}
+  body.is-embedded.has-source-focus #source-comment-headings {right:4px;bottom:4px;top:51px;width:calc(100% - 8px);max-height:calc(100% - 56px)}
+  body.is-embedded.has-source-focus .source-structured-view {padding:18px 18px 70px}
+  body.is-embedded.has-source-focus .source-structured-heading {grid-template-columns:26px minmax(0,1fr) 16px;gap:8px}
+  body.is-embedded.has-source-focus .source-chapter-range {display:none}
+  body.is-embedded.has-source-focus .source-structured-body {padding-left:0}
+}
+@media(prefers-reduced-motion:reduce){
+  body.is-embedded.has-source-focus *{scroll-behavior:auto!important;transition:none!important}
+}

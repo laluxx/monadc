@@ -1,0 +1,86 @@
+#+TITLE: Monad Derivation · Cycle 17 · Nullary Laws as Executable Propositions
+#+AUTHOR: Laluxx · Monad
+#+DATE: 2026-10-30
+#+OPTIONS: toc:2 num:nil
+
+* Abstract
+
+A law with type =Bool= denotes a proposition to be evaluated, not a
+function whose body requires an equation arrow. In Monad's current
+executable-paper syntax, the nullary declaration and its definition occupy
+consecutive lines, with the body indented directly underneath:
+
+#+begin_src monad
+class DerivationLaws where
+  law requested-root-checked :: Bool
+    solve-schema example-schema-request
+      | SchemaSolved _ _ _ _ -> True
+      _ -> False
+#+end_src
+
+There is no =->= between the type and the expression. An arrow remains valid
+in a /function equation/ or in a /pattern branch/; changing those would be
+an unrelated change to the language. This convention follows Monad's
+choice to give direct equations and guarded matches complementary roles.
+
+* Incremental repair
+
+Cycle 17 converts 26 existing declarations in the Derivation root and six
+companion modules (seven source files in total). The body expressions, proof constructors,
+search algorithms, types, module exports, and trust boundary are unchanged.
+No auxiliary proof is admitted and no law is replaced by a hardcoded =True=.
+
+The seven source paths are:
+
+- =Logic/Derivation.mon=
+- =Logic/Derivation/Indexed.mon=
+- =Logic/Derivation/Judgment.mon=
+- =Logic/Derivation/Admissibility.mon=
+- =Logic/Derivation/Notation.mon=
+- =Logic/Derivation/Schema.mon=
+- =Logic/Derivation/Substitution.mon=
+
+=tests/check_derivation_laws.py= reads the /Code/ region of the existing
+Derivation modules and rejects the obsolete =law … :: Bool= followed by
+=->= on the immediately following line. It is deliberately small: it does
+not parse guards, pretend to elaborate dependent GADTs, or demand that
+every program elsewhere in Core use this proof-specific format.
+
+* Acceptance ladder
+
+** Source contract
+
+From the repository root:
+
+#+begin_src sh
+python3 -B core/tests/check_core_snapshot.py
+python3 -B core/tests/check_derivation_laws.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle17_derivation_law_surface.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_derivation_cycle14_readiness.py' -v
+#+end_src
+
+The last two tests verify that the source style remains consistent and that
+an intentionally reintroduced arrow is caught with an attributable source
+position. Existing formulas, method arrows and pattern guards are preserved.
+
+** Compiler-level contract — still pending
+
+#+begin_src sh
+bash core/tests/run_derivation_cycle14_native.sh
+#+end_src
+
+The native runner now executes source-closure and law-surface checks first,
+then checks every proof module, executes the positive and negative fixtures,
+executes every embedded =law= via =monad test=, and invokes =make test-core=.
+The runner exits 2 if the compiler or build harness is missing. Source
+success cannot be promoted to executable correctness or kernel soundness.
+
+* Remaining technical work
+
+The critical frontier remains the production reader and typechecker:
+GADT-indexed pattern matching and non-uniform recursion, branch refinement,
+source-location-preserving schema syntax, independent certificate checking,
+rejection of forged rules, and native module-law execution. Address actual
+compiler diagnostics in the owning compiler repository rather than rewriting
+Core to bypass them. A fully green source preflight is only the prerequisite
+for that work, not its completion.

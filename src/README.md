@@ -5,6 +5,7 @@
 The repository is moving toward this shape:
 
 - `src/compiler/` — compiler implementation and native frontend/backend code.
+- `src/emit/` — verified HIR modules, optimization, and native object emission.
 - `src/runtime/` — native runtime implementation.
 - `src/embed/` — public embedding implementation and host ABI.
 - `src/testing/` — test runner, host contracts, fixtures, and property data.

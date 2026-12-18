@@ -13,6 +13,8 @@
  */
 
 #include "repl.h"
+#include "../HIR/src/hir_sha256.h"
+#include "../compiler_diagnostic.h"
 #include "codegen.h"
 #include "compat.h"
 #include "dep.h"
@@ -28,6 +30,7 @@
 #include "types.h"
 #include "wisp.h"
 #if !defined(_WIN32)
+#include "../mimg/cache.h"
 #include "mimg/control.h"
 #endif
 
@@ -136,6 +139,7 @@ static bool g_in_eval = false;
 static const char *g_active_source_name = "<input>";
 static volatile sig_atomic_t g_input_escape_armed = 0;
 static volatile sig_atomic_t g_interrupted = 0;
+static volatile sig_atomic_t g_repl_json_diagnostics = 0;
 
 static void repl_sigint_handler(int sig) {
   (void)sig;
@@ -157,9 +161,44 @@ static void repl_signal_handler(int sig) {
 #endif
   if (g_in_eval) {
     g_in_eval = false; /* prevent re-entrancy */
-    /* Use write() — async-signal-safe, unlike fprintf */
-    const char msg[] = "\nError: runtime crash (SIGSEGV) in JIT code\n";
-    write(STDERR_FILENO, msg, sizeof(msg) - 1);
+                       /* Use write() — async-signal-safe, unlike fprintf */
+    if (g_repl_json_diagnostics) {
+#if !defined(_WIN32)
+      if (sig == SIGBUS) {
+        static const char bus_json[] =
+            "{\"schema_version\":1,\"code\":\"MON-00262\","
+            "\"name\":\"runtime-crash\",\"severity\":\"error\","
+            "\"original_severity\":\"error\",\"warning_flag\":null,"
+            "\"message\":\"runtime crash (SIGBUS) in JIT code\","
+            "\"notes\":[],\"primary_span\":{\"file\":null,\"line\":0,"
+            "\"column\":0,\"end_line\":0,\"end_column\":0}}\n";
+        write(STDERR_FILENO, bus_json, sizeof(bus_json) - 1);
+      } else
+#endif
+      {
+        static const char segv_json[] =
+            "{\"schema_version\":1,\"code\":\"MON-00262\","
+            "\"name\":\"runtime-crash\",\"severity\":\"error\","
+            "\"original_severity\":\"error\",\"warning_flag\":null,"
+            "\"message\":\"runtime crash (SIGSEGV) in JIT code\","
+            "\"notes\":[],\"primary_span\":{\"file\":null,\"line\":0,"
+            "\"column\":0,\"end_line\":0,\"end_column\":0}}\n";
+        write(STDERR_FILENO, segv_json, sizeof(segv_json) - 1);
+      }
+    } else {
+#if !defined(_WIN32)
+      if (sig == SIGBUS) {
+        static const char bus_msg[] =
+            "\nerror[MON-00262]: runtime crash (SIGBUS) in JIT code\n";
+        write(STDERR_FILENO, bus_msg, sizeof(bus_msg) - 1);
+      } else
+#endif
+      {
+        static const char segv_msg[] =
+            "\nerror[MON-00262]: runtime crash (SIGSEGV) in JIT code\n";
+        write(STDERR_FILENO, segv_msg, sizeof(segv_msg) - 1);
+      }
+    }
     repl_longjmp(g_repl_escape, 99);
   }
   /* Not in eval: restore default and re-raise for core dump */
@@ -170,8 +209,11 @@ static void repl_signal_handler(int sig) {
 static jmp_buf *g_assert_jmp_ptr = NULL;
 
 void __monad_assert_fail(const char *label) {
-  fprintf(stderr, "%s:0:0: \x1b[31;1merror:\x1b[0m Assertion failed: %s\n",
-          g_active_source_name, label);
+  char message[1024];
+  snprintf(message, sizeof(message), "assertion failed: %s",
+           label ? label : "assertion");
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_RUNTIME_ASSERTION_FAILED,
+                      g_active_source_name, 0, 0, 0, 0, message);
   if (g_assert_jmp_ptr)
     longjmp(*g_assert_jmp_ptr, 1);
   abort();
@@ -188,33 +230,132 @@ static void repl_clear_diagnostic(REPLContext *ctx) {
 
 static void repl_capture_diagnostic(REPLContext *ctx,
                                     monad_compiler_phase_t phase,
-                                    const char *file, unsigned line,
-                                    unsigned column, const char *message,
-                                    const char *hint) {
+                                    MonDiagnosticId id, const char *file,
+                                    unsigned line, unsigned column,
+                                    unsigned end_column, const char *message,
+                                    const char *source_text, const char *help,
+                                    bool already_emitted) {
+  char fallback_message[128];
+  if (id == MON_DIAG_NONE) {
+    id = MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING;
+  } else {
+    const MonDiagnosticDescriptor *descriptor = mon_diag_lookup(id);
+    if (!descriptor) {
+      snprintf(fallback_message, sizeof(fallback_message),
+               "emission referenced unregistered diagnostic ID %u",
+               (unsigned)id);
+      message = fallback_message;
+      id = MON_DIAG_INTERNAL_UNREGISTERED_DIAGNOSTIC_ID;
+    } else if (descriptor->status == MON_DIAG_RETIRED) {
+      snprintf(fallback_message, sizeof(fallback_message),
+               "emission referenced retired diagnostic ID %u", (unsigned)id);
+      message = fallback_message;
+      id = MON_DIAG_INTERNAL_RETIRED_DIAGNOSTIC_EMITTED;
+    }
+  }
+  const char *code = mon_diag_code(id);
   repl_clear_diagnostic(ctx);
   ctx->diagnostic_source = strdup(file ? file : "<input>");
   ctx->diagnostic_message = strdup(message ? message : "unknown error");
-  const char *extra = hint ? hint : "";
-  size_t size = strlen(ctx->diagnostic_source) +
-                strlen(ctx->diagnostic_message) + strlen(extra) + 128;
-  ctx->diagnostic_output = malloc(size);
-  if (ctx->diagnostic_output)
-    snprintf(ctx->diagnostic_output, size, "%s:%u:%u: error: %s\n%s%s\n",
-             ctx->diagnostic_source, line, column, ctx->diagnostic_message,
-             *extra ? "hint: " : "", extra);
-  ctx->diagnostic = (monad_compiler_diagnostic_t){
-      .struct_size = sizeof(ctx->diagnostic),
-      .severity = MONAD_COMPILER_DIAGNOSTIC_ERROR,
-      .phase = phase,
-      .code = phase == MONAD_COMPILER_PHASE_PARSE ? "reader-error"
-                                                  : "runtime-error",
-      .source_name = ctx->diagnostic_source,
-      .line = line,
-      .column = column,
-      .message = ctx->diagnostic_message};
+  const MonDiagnosticDescriptor *descriptor = mon_diag_lookup(id);
+  const char *captured_message =
+      ctx->diagnostic_message ? ctx->diagnostic_message : descriptor->summary;
+  MonDiagnosticSeverity effective_severity =
+      mon_diag_effective_severity(&ctx->cg.diagnostic_policy, id);
+  monad_compiler_diagnostic_severity_t severity =
+      effective_severity == MON_DIAG_WARNING ? MONAD_COMPILER_DIAGNOSTIC_WARNING
+      : effective_severity == MON_DIAG_FATAL ? MONAD_COMPILER_DIAGNOSTIC_FATAL
+      : effective_severity == MON_DIAG_INTERNAL
+          ? MONAD_COMPILER_DIAGNOSTIC_INTERNAL
+      : effective_severity == MON_DIAG_INFORMATION
+          ? MONAD_COMPILER_DIAGNOSTIC_INFORMATION
+      : effective_severity == MON_DIAG_HINT ? MONAD_COMPILER_DIAGNOSTIC_HINT
+      : effective_severity == MON_DIAG_NOTE ? MONAD_COMPILER_DIAGNOSTIC_NOTE
+                                            : MONAD_COMPILER_DIAGNOSTIC_ERROR;
+  ctx->diagnostic =
+      (monad_compiler_diagnostic_t){.struct_size = sizeof(ctx->diagnostic),
+                                    .severity = severity,
+                                    .phase = phase,
+                                    .code = code,
+                                    .source_name = ctx->diagnostic_source,
+                                    .line = line,
+                                    .column = column,
+                                    .message = ctx->diagnostic_message};
+  bool formatted = mon_diag_format_source_with_help(
+      &ctx->cg.diagnostic_policy, id, ctx->diagnostic_source, line, column,
+      line, end_column, captured_message, source_text, help,
+      &ctx->diagnostic_output, NULL);
+  if (!formatted && !already_emitted) {
+    (void)mon_diag_emit_source_with_help(
+        stderr, &ctx->cg.diagnostic_policy, id, ctx->diagnostic_source, line,
+        column, line, end_column, captured_message, source_text, help);
+  }
   snprintf(ctx->last_diagnostic, sizeof(ctx->last_diagnostic), "%s",
-           ctx->diagnostic_output ? ctx->diagnostic_output
-                                  : ctx->diagnostic_message);
+           ctx->diagnostic_output ? ctx->diagnostic_output : "");
+  if (!ctx->diagnostic_output &&
+      !(descriptor->default_severity == MON_DIAG_WARNING &&
+        !mon_diag_warning_enabled(&ctx->cg.diagnostic_policy, id)))
+    snprintf(ctx->last_diagnostic, sizeof(ctx->last_diagnostic), "%s[%s]: %s",
+             mon_diag_severity_name(effective_severity), code,
+             captured_message);
+}
+
+static bool repl_source_span_bytes(const char *source, unsigned line,
+                                   unsigned column, unsigned end_column,
+                                   size_t *byte_start, size_t *byte_end) {
+  if (!source || !line || !column || !byte_start || !byte_end)
+    return false;
+  const char *line_start = source;
+  unsigned source_line = 1;
+  while (source_line < line && *line_start) {
+    if (*line_start == '\n')
+      source_line++;
+    line_start++;
+  }
+  if (source_line != line)
+    return false;
+  const char *line_end = strchr(line_start, '\n');
+  size_t line_length =
+      line_end ? (size_t)(line_end - line_start) : strlen(line_start);
+  size_t start_column = (size_t)column - 1;
+  if (start_column > line_length)
+    start_column = line_length;
+  size_t finish_column = end_column > 0 ? (size_t)end_column - 1 : start_column;
+  if (finish_column < start_column)
+    finish_column = start_column;
+  if (finish_column > line_length)
+    finish_column = line_length;
+  size_t line_offset = (size_t)(line_start - source);
+  *byte_start = line_offset + start_column;
+  *byte_end = line_offset + finish_column;
+  return true;
+}
+
+static void repl_capture_codegen_diagnostic(REPLContext *ctx) {
+  if (!ctx || ctx->cg.last_diagnostic_id == MON_DIAG_NONE) {
+    if (ctx)
+      snprintf(ctx->last_diagnostic, sizeof(ctx->last_diagnostic), "%s",
+               ctx->cg.error_msg[0] ? ctx->cg.error_msg
+                                    : "code generation failed");
+    return;
+  }
+  unsigned line = ctx->cg.last_diagnostic_line > 0
+                      ? (unsigned)ctx->cg.last_diagnostic_line
+                      : 0;
+  unsigned column = ctx->cg.last_diagnostic_column > 0
+                        ? (unsigned)ctx->cg.last_diagnostic_column
+                        : 0;
+  unsigned end_column = ctx->cg.last_diagnostic_end_column > 0
+                            ? (unsigned)ctx->cg.last_diagnostic_end_column
+                            : 0;
+  const char *source_text = original_source ? original_source : current_source;
+  repl_capture_diagnostic(ctx, MONAD_COMPILER_PHASE_CODEGEN,
+                          ctx->cg.last_diagnostic_id, parser_get_filename(),
+                          line, column, end_column, ctx->cg.error_msg,
+                          source_text, NULL, true);
+  (void)repl_source_span_bytes(source_text, line, column, end_column,
+                               &ctx->diagnostic.byte_start,
+                               &ctx->diagnostic.byte_end);
 }
 
 typedef struct {
@@ -224,11 +365,8 @@ typedef struct {
 static void repl_reader_diagnostic(void *opaque, const ReaderDiagnostic *d) {
   ReplReaderSink *sink = opaque;
   REPLContext *ctx = sink->context;
-  repl_capture_diagnostic(ctx, MONAD_COMPILER_PHASE_PARSE, d->filename,
-                          d->line > 0 ? (unsigned)d->line : 0,
-                          d->column > 0 ? (unsigned)d->column : 0, d->message,
-                          d->hint);
-  const char *begin = sink->source;
+  const char *source = sink->source ? sink->source : "";
+  const char *begin = source;
   for (int line = 1; line < d->line && *begin; ++line) {
     const char *next = strchr(begin, '\n');
     begin = next ? next + 1 : begin + strlen(begin);
@@ -238,24 +376,22 @@ static void repl_reader_diagnostic(void *opaque, const ReaderDiagnostic *d) {
   size_t column = d->column > 0 ? (size_t)d->column - 1 : 0;
   if (column > length)
     column = length;
-  ctx->diagnostic.byte_start = (size_t)(begin - sink->source) + column;
-  ctx->diagnostic.byte_end = ctx->diagnostic.byte_start;
-  if (ctx->diagnostic_output) {
-    size_t old = strlen(ctx->diagnostic_output);
-    char *output = realloc(ctx->diagnostic_output, old + length + column + 8);
-    if (output) {
-      ctx->diagnostic_output = output;
-      memcpy(output + old, begin, length);
-      size_t at = old + length;
-      output[at++] = '\n';
-      /* Lexer columns count bytes; render one caret-padding position
-       * per Unicode scalar, preserving literal tabs. */
-      for (size_t i = 0; i < column; ++i)
-        if (((unsigned char)begin[i] & 0xc0) != 0x80)
-          output[at++] = begin[i] == '\t' ? '\t' : ' ';
-      memcpy(output + at, "^\n", 3);
-    }
-  }
+  size_t end_column = d->end_column > 0 ? (size_t)d->end_column - 1 : column;
+  if (end_column < column)
+    end_column = column;
+  if (end_column > length)
+    end_column = length;
+  size_t line_offset = (size_t)(begin - source);
+  repl_capture_diagnostic(ctx, MONAD_COMPILER_PHASE_PARSE,
+                          d->id != MON_DIAG_NONE
+                              ? d->id
+                              : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING,
+                          d->filename, d->line > 0 ? (unsigned)d->line : 0,
+                          d->column > 0 ? (unsigned)d->column : 0,
+                          d->end_column > 0 ? (unsigned)d->end_column : 0,
+                          d->message, source, d->hint, false);
+  ctx->diagnostic.byte_start = line_offset + column;
+  ctx->diagnostic.byte_end = line_offset + end_column;
 }
 
 typedef struct RuntimeCallbackGuard {
@@ -290,13 +426,16 @@ void __monad_runtime_error(const char *file, long line, long col,
                            const char *msg) {
   if (runtime_callback_guard) {
     RuntimeCallbackGuard *guard = runtime_callback_guard;
-    repl_capture_diagnostic(guard->context, MONAD_COMPILER_PHASE_RUNTIME, file,
-                            line > 0 ? (unsigned)line : 0,
-                            col > 0 ? (unsigned)col : 0, msg, NULL);
+    repl_capture_diagnostic(
+        guard->context, MONAD_COMPILER_PHASE_RUNTIME, MON_DIAG_RUNTIME_FAILURE,
+        file, line > 0 ? (unsigned)line : 0, col > 0 ? (unsigned)col : 0, 0,
+        msg, NULL, NULL, false);
     longjmp(guard->escape, 1);
   }
-  fprintf(stderr, "%s:%ld:%ld: \x1b[31;1merror:\x1b[0m %s\n",
-          file ? file : g_active_source_name, line, col, msg);
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_RUNTIME_FAILURE,
+                      file ? file : g_active_source_name,
+                      line > 0 ? (uint32_t)line : 0,
+                      col > 0 ? (uint32_t)col : 0, 0, 0, msg);
   if (g_assert_jmp_ptr)
     longjmp(*g_assert_jmp_ptr, 1);
   if (g_in_eval) {
@@ -337,6 +476,12 @@ typedef struct {
 static OrcDefinedSym g_orc_defined[MAX_ORC_DEFINED];
 static int g_orc_defined_count = 0;
 
+struct ReplClosureEnvSlot {
+  uint8_t key[32];
+  void *value;
+  struct ReplClosureEnvSlot *next;
+};
+
 static void repl_capture_backend_error(void *opaque, LLVMErrorRef err) {
   REPLContext *ctx = opaque;
   if (!ctx || !err)
@@ -348,37 +493,6 @@ static void repl_capture_backend_error(void *opaque, LLVMErrorRef err) {
   LLVMDisposeErrorMessage(message);
 }
 
-static void repl_report_backend_failure(const char *message) {
-  const char *text = message ? message : "unknown compiler backend failure";
-  const char *missing = strstr(text, "Symbols not found:");
-
-  fprintf(stderr, "\nMonad diagnostic\n");
-  fprintf(stderr, "  phase: compiled image execution\n");
-  fprintf(stderr, "  severity: error\n");
-  if (missing) {
-    const char *open = strchr(missing, '[');
-    const char *close = open ? strchr(open, ']') : NULL;
-    if (open && close && close > open + 1) {
-      fprintf(stderr, "  cause: missing host binding: ");
-      for (const char *p = open + 1; p < close; ++p) {
-        if (!isspace((unsigned char)*p))
-          fputc(*p, stderr);
-      }
-      fputc('\n', stderr);
-    } else {
-      fprintf(stderr, "  cause: a required host binding is unavailable\n");
-    }
-  } else if (strstr(text, "materialize")) {
-    fprintf(stderr, "  cause: the compiled form could not be materialized\n");
-  } else if (strstr(text, "lookup")) {
-    fprintf(stderr, "  cause: the compiled form could not be resolved\n");
-  } else {
-    fprintf(stderr, "  cause: the compiler backend rejected the form\n");
-  }
-  fprintf(stderr, "  detail: %s\n", text);
-  fprintf(stderr, "  hint: check the form's imports and the host bindings\n");
-}
-
 static void repl_report_llvm_error(REPLContext *ctx, const char *prefix,
                                    LLVMErrorRef err) {
   if (!err)
@@ -387,13 +501,32 @@ static void repl_report_llvm_error(REPLContext *ctx, const char *prefix,
   const char *reported = msg;
   if (ctx && ctx->backend_error_pending && ctx->backend_error[0])
     reported = ctx->backend_error;
-  repl_set_last_diagnostic(ctx, reported);
-  repl_report_backend_failure(reported);
+  MonDiagnosticId id = MON_DIAG_INTERNAL_REPL_BACKEND_FAILURE;
+  if (reported && strstr(reported, "Symbols not found:"))
+    id = MON_DIAG_REPL_HOST_BINDING_UNAVAILABLE;
+  else if (reported && strstr(reported, "materialize"))
+    id = MON_DIAG_REPL_JIT_MATERIALIZATION_FAILED;
+  else if (reported && strstr(reported, "lookup"))
+    id = MON_DIAG_REPL_SYMBOL_RESOLUTION_FAILED;
+  char diagnostic[2048];
+  snprintf(diagnostic, sizeof(diagnostic), "%.160s: %.1800s",
+           prefix ? prefix : "REPL LLVM JIT failure",
+           reported ? reported : "unknown LLVM error");
+  repl_set_last_diagnostic(ctx, diagnostic);
+  MonDiagnosticPolicy default_policy;
+  const MonDiagnosticPolicy *policy = ctx ? &ctx->cg.diagnostic_policy : NULL;
+  if (!policy) {
+    mon_diag_policy_init(&default_policy);
+    policy = &default_policy;
+  }
+  if (mon_diag_emit(stderr, policy, id, parser_get_filename(), 0, 0, 0, 0,
+                    diagnostic) &&
+      ctx && ctx->cg.diagnostic_failed)
+    *ctx->cg.diagnostic_failed = true;
   if (ctx) {
     ctx->backend_error[0] = '\0';
     ctx->backend_error_pending = false;
   }
-  (void)prefix;
   LLVMDisposeErrorMessage(msg);
 }
 
@@ -444,6 +577,98 @@ static bool repl_orc_define_absolute(REPLContext *ctx, const char *name,
 
   orc_note_defined_symbol(name);
   return true;
+}
+
+static void repl_closure_env_symbol_name(const uint8_t key[32], char *name,
+                                         size_t capacity) {
+  static const char hex[] = "0123456789abcdef";
+  const char prefix[] = "__monad_closure_env_";
+  size_t prefix_size = sizeof(prefix) - 1;
+  if (!name || capacity < prefix_size + sizeof(uint8_t) * 64 + 1)
+    return;
+  memcpy(name, prefix, prefix_size);
+  for (size_t i = 0; i < 32; ++i) {
+    name[prefix_size + i * 2] = hex[key[i] >> 4];
+    name[prefix_size + i * 2 + 1] = hex[key[i] & 0x0f];
+  }
+  name[prefix_size + 64] = '\0';
+}
+
+static bool repl_register_closure_env_slot(REPLContext *ctx, const char *name,
+                                           const char *symbol,
+                                           void *closure_env,
+                                           uint8_t out_key[32],
+                                           bool *out_key_valid) {
+  if (!ctx || !name || !symbol || !out_key || !out_key_valid)
+    return false;
+  memset(out_key, 0, 32);
+  *out_key_valid = false;
+  if (!closure_env)
+    return true;
+
+  HIRSha256 hash;
+  uint8_t key[32];
+  static const char domain[] = "monad-host-closure-env-v1";
+  hir_graph_sha256_init(&hash);
+  hir_graph_sha256_update(&hash, domain, sizeof(domain));
+  hir_graph_sha256_update(&hash, name, strlen(name) + 1);
+  hir_graph_sha256_update(&hash, symbol, strlen(symbol) + 1);
+  hir_graph_sha256_final(&hash, key);
+
+  ReplClosureEnvSlot *slot = ctx->closure_env_slots;
+  while (slot && memcmp(slot->key, key, sizeof(key)) != 0)
+    slot = slot->next;
+  if (slot) {
+    slot->value = closure_env;
+    memcpy(out_key, key, sizeof(key));
+    *out_key_valid = true;
+    return true;
+  }
+
+  slot = calloc(1, sizeof(*slot));
+  if (!slot)
+    return false;
+  memcpy(slot->key, key, sizeof(key));
+  slot->value = closure_env;
+  char slot_name[96];
+  repl_closure_env_symbol_name(key, slot_name, sizeof(slot_name));
+  if (!slot_name[0]) {
+    free(slot);
+    return false;
+  }
+
+  LLVMOrcSymbolStringPoolEntryRef interned =
+      LLVMOrcLLJITMangleAndIntern(ctx->jit, slot_name);
+  LLVMOrcCSymbolMapPair pair;
+  memset(&pair, 0, sizeof(pair));
+  pair.Name = interned;
+  pair.Sym.Address = (LLVMOrcExecutorAddress)(uintptr_t)&slot->value;
+  pair.Sym.Flags.GenericFlags = LLVMJITSymbolGenericFlagsExported;
+  LLVMOrcMaterializationUnitRef mu = LLVMOrcAbsoluteSymbols(&pair, 1);
+  LLVMErrorRef err = LLVMOrcJITDylibDefine(ctx->jd, mu);
+  if (err) {
+    repl_report_llvm_error(
+        ctx, "REPL: closure environment symbol registration failed", err);
+    free(slot);
+    return false;
+  }
+
+  slot->next = ctx->closure_env_slots;
+  ctx->closure_env_slots = slot;
+  memcpy(out_key, key, sizeof(key));
+  *out_key_valid = true;
+  return true;
+}
+
+static void repl_free_closure_env_slots(REPLContext *ctx) {
+  ReplClosureEnvSlot *slot = ctx ? ctx->closure_env_slots : NULL;
+  while (slot) {
+    ReplClosureEnvSlot *next = slot->next;
+    free(slot);
+    slot = next;
+  }
+  if (ctx)
+    ctx->closure_env_slots = NULL;
 }
 
 // Host-side table mapping variable name -> malloc'd layout heap pointer
@@ -842,7 +1067,9 @@ static bool repl_ensure_host_global(REPLContext *ctx, EnvEntry *e) {
   }
 
   if (g_repl_host_global_count >= MAX_REPL_HOST_GLOBALS) {
-    fprintf(stderr, "REPL: too many persisted value bindings\n");
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_REPL_HOST_GLOBAL_LIMIT_REACHED, NULL, 0, 0, 0,
+                        0, "too many persisted value bindings");
     return false;
   }
 
@@ -851,8 +1078,9 @@ static bool repl_ensure_host_global(REPLContext *ctx, EnvEntry *e) {
     size = sizeof(void *);
   void *addr = calloc(1, size);
   if (!addr) {
-    fprintf(stderr, "REPL: could not allocate persisted value storage for %s\n",
-            name);
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0, 0, 0,
+                        "could not allocate persisted value storage");
     return false;
   }
 
@@ -1021,7 +1249,13 @@ bool repl_publish_external_function_with_context(
     function = LLVMAddFunction(ctx->cg.module, symbol, function_type);
   LLVMSetLinkage(function, LLVMExternalLinkage);
 
+  uint8_t closure_env_key[32];
+  bool closure_env_key_valid = false;
   bool ok = repl_orc_define_absolute(ctx, symbol, address, true);
+  if (ok)
+    ok =
+        repl_register_closure_env_slot(ctx, name, symbol, closure_env,
+                                       closure_env_key, &closure_env_key_valid);
   if (ok) {
     env_insert_func(ctx->cg.env, name, params, param_count,
                     type_clone(return_type), function, NULL, NULL);
@@ -1029,6 +1263,9 @@ bool repl_publish_external_function_with_context(
     if (entry) {
       entry->is_closure_abi = closure_abi;
       entry->closure_env = closure_env;
+      memcpy(entry->closure_env_key, closure_env_key,
+             sizeof(entry->closure_env_key));
+      entry->closure_env_key_valid = closure_env_key_valid;
       if (fn_signature) {
         int minimum = 0;
         bool variadic = false;
@@ -1052,7 +1289,8 @@ bool repl_publish_external_function_with_context(
         env_set_scheme(ctx->cg.env, name, fallback);
         scheme_free(fallback);
       }
-    }
+    } else
+      ok = false;
   } else {
     for (int i = 0; i < param_count; ++i)
       free(params[i].name);
@@ -1352,6 +1590,40 @@ static void repl_define_value_getter(REPLContext *ctx, EnvEntry *e) {
 static bool repl_binding_native_value(REPLContext *ctx, EnvEntry *entry,
                                       RuntimeValue **value);
 
+static bool repl_binding_global_address(REPLContext *ctx, EnvEntry *entry,
+                                        const void **address, size_t *size) {
+  if (!ctx || !entry || !entry->type || !address || !size)
+    return false;
+  const char *global_name = entry->llvm_name;
+  if ((!global_name || !*global_name) && entry->value &&
+      LLVMIsAGlobalVariable(entry->value))
+    global_name = LLVMGetValueName(entry->value);
+  if (!global_name || !*global_name)
+    return false;
+
+  for (int i = 0; i < g_repl_host_global_count; ++i) {
+    ReplHostGlobal *storage = &g_repl_host_globals[i];
+    if (storage->addr && strcmp(storage->name, global_name) == 0) {
+      *address = storage->addr;
+      *size = storage->size;
+      return true;
+    }
+  }
+
+  LLVMOrcJITTargetAddress jit_address = 0;
+  LLVMErrorRef lookup_error =
+      LLVMOrcLLJITLookup(ctx->jit, &jit_address, global_name);
+  if (lookup_error) {
+    LLVMConsumeError(lookup_error);
+    return false;
+  }
+  if (!jit_address)
+    return false;
+  *address = (const void *)(uintptr_t)jit_address;
+  *size = repl_host_global_size(entry->type);
+  return true;
+}
+
 bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
                                 RuntimeValue **value) {
   if (!ctx || !name || !*name || !value)
@@ -1395,23 +1667,11 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   if (entry->kind != ENV_VAR || !entry->type)
     return false;
 
-  /* EnvEntry values belong to the LLVM module that created the binding and
-   * may be retired after a later REPL submission.  llvm_name is the stable
-   * snapshot specifically kept for this persistent-host-global lookup. */
-  const char *global_name = entry->llvm_name;
-  if ((!global_name || !*global_name) && entry->value &&
-      LLVMIsAGlobalVariable(entry->value))
-    global_name = LLVMGetValueName(entry->value);
-  if (!global_name || !*global_name)
-    return false;
-  ReplHostGlobal *storage = NULL;
-  for (int i = 0; i < g_repl_host_global_count; ++i) {
-    if (strcmp(g_repl_host_globals[i].name, global_name) == 0) {
-      storage = &g_repl_host_globals[i];
-      break;
-    }
-  }
-  if (!storage || !storage->addr)
+  /* Resolve the stable linker name instead of dereferencing EnvEntry LLVM
+   * values, which may belong to a retired submission module. */
+  const void *storage_address = NULL;
+  size_t storage_size = 0;
+  if (!repl_binding_global_address(ctx, entry, &storage_address, &storage_size))
     return false;
   /* Top-level REPL values are represented by the same boxed runtime
    * pointers used by generated code.  Keep this conversion deliberately
@@ -1425,16 +1685,16 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   case TYPE_I64:
   case TYPE_U64: {
     int64_t number = 0;
-    memcpy(&number, storage->addr,
-           storage->size < sizeof(number) ? storage->size : sizeof(number));
+    memcpy(&number, storage_address,
+           storage_size < sizeof(number) ? storage_size : sizeof(number));
     *value = rt_value_int(number);
     return true;
   }
   case TYPE_FLOAT:
   case TYPE_F32: {
     double number = 0.0;
-    memcpy(&number, storage->addr,
-           storage->size < sizeof(number) ? storage->size : sizeof(number));
+    memcpy(&number, storage_address,
+           storage_size < sizeof(number) ? storage_size : sizeof(number));
     *value = rt_value_float(number);
     return true;
   }
@@ -1442,25 +1702,25 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   case TYPE_BYTE:
   case TYPE_U8: {
     unsigned char character = 0;
-    memcpy(&character, storage->addr, sizeof(character));
+    memcpy(&character, storage_address, sizeof(character));
     *value = rt_value_char((char)character);
     return true;
   }
   case TYPE_BOOL: {
     unsigned char truth = 0;
-    memcpy(&truth, storage->addr, sizeof(truth));
+    memcpy(&truth, storage_address, sizeof(truth));
     *value = rt_value_int(truth ? 1 : 0);
     return true;
   }
   case TYPE_STRING: {
     const char *text = NULL;
-    memcpy(&text, storage->addr, sizeof(text));
+    memcpy(&text, storage_address, sizeof(text));
     *value = rt_value_string(text ? text : "");
     return true;
   }
   case TYPE_SYMBOL: {
     RuntimeValue *boxed = NULL;
-    memcpy(&boxed, storage->addr, sizeof(boxed));
+    memcpy(&boxed, storage_address, sizeof(boxed));
     if (!boxed)
       return false;
     *value = boxed;
@@ -1475,7 +1735,7 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   case TYPE_UNKNOWN:
   case TYPE_VAR: {
     RuntimeValue *boxed = NULL;
-    memcpy(&boxed, storage->addr, sizeof(boxed));
+    memcpy(&boxed, storage_address, sizeof(boxed));
     if (!boxed)
       return false;
     *value = boxed;
@@ -1483,7 +1743,7 @@ bool repl_binding_runtime_value(REPLContext *ctx, const char *name,
   }
   case TYPE_LIST: {
     RuntimeValue *boxed = NULL;
-    memcpy(&boxed, storage->addr, sizeof(boxed));
+    memcpy(&boxed, storage_address, sizeof(boxed));
     /* Quoted/list expressions already produce RuntimeValue*.  The
      * primitive list constructor historically leaves a raw RuntimeList*
      * in the erased pointer slot, so accept both representations at this
@@ -1647,21 +1907,9 @@ bool repl_binding_runtime_scalar(REPLContext *ctx, const char *name,
   EnvEntry *entry = env_lookup(ctx->cg.env, name);
   if (!entry || entry->kind != ENV_VAR || !entry->type)
     return false;
-  const char *global_name = entry->llvm_name;
-  if ((!global_name || !*global_name) && entry->value &&
-      LLVMIsAGlobalVariable(entry->value))
-    global_name = LLVMGetValueName(entry->value);
-  if (!global_name || !*global_name)
-    return false;
-
-  ReplHostGlobal *storage = NULL;
-  for (int i = 0; i < g_repl_host_global_count; ++i) {
-    if (strcmp(g_repl_host_globals[i].name, global_name) == 0) {
-      storage = &g_repl_host_globals[i];
-      break;
-    }
-  }
-  if (!storage || !storage->addr)
+  const void *storage_address = NULL;
+  size_t storage_size = 0;
+  if (!repl_binding_global_address(ctx, entry, &storage_address, &storage_size))
     return false;
 
   switch (entry->type->kind) {
@@ -1693,8 +1941,8 @@ bool repl_binding_runtime_scalar(REPLContext *ctx, const char *name,
   default:
     return false;
   }
-  *address = storage->addr;
-  *size = storage->size;
+  *address = storage_address;
+  *size = storage_size;
   return true;
 }
 
@@ -1809,6 +2057,7 @@ static void open_wrapper(REPLContext *ctx) {
       LLVMAppendBasicBlockInContext(ctx->cg.context, wfn, "entry");
   LLVMPositionBuilderAtEnd(ctx->cg.builder, bb);
   ctx->cg.init_fn = wfn;
+  ctx->cg.top_level_fn = wfn;
 }
 
 /// Auto-print
@@ -2260,7 +2509,12 @@ static int repl_reload_external_define(REPLContext *ctx, AST *form) {
                  repl_source_put_char(&sb, ')');
   if (!emitted) {
     free(sb.data);
-    fprintf(stderr, "[live reload] cannot serialize value %s\n", name);
+    char message[512];
+    snprintf(message, sizeof(message), "cannot serialize reloaded value '%s'",
+             name);
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_REPL_LIVE_RELOAD_BASELINE_FAILED, NULL, 0, 0,
+                        0, 0, message);
     return -1;
   }
 
@@ -2273,8 +2527,12 @@ static bool repl_reload_source(REPLContext *ctx, const char *path,
                                bool baseline) {
   FILE *file = fopen(path, "rb");
   if (!file) {
-    fprintf(stderr, "[live reload] cannot open %s: %s\n", path,
-            strerror(errno));
+    char message[1024];
+    snprintf(message, sizeof(message), "cannot open source for live reload: %s",
+             strerror(errno));
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_SOURCE_FILE_OPEN_FAILED, path, 0, 0, 0, 0,
+                        message);
     return false;
   }
   fseek(file, 0, SEEK_END);
@@ -2285,6 +2543,9 @@ static bool repl_reload_source(REPLContext *ctx, const char *path,
   fclose(file);
   if (!ok) {
     free(source);
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_SOURCE_FILE_OPEN_FAILED, path, 0, 0, 0, 0,
+                        "could not read source for live reload");
     return false;
   }
   source[size] = '\0';
@@ -2293,17 +2554,14 @@ static bool repl_reload_source(REPLContext *ctx, const char *path,
   size_t form_count = 0;
   ok = repl_reload_collect(source, path, &forms, &form_count);
   free(source);
-  if (!ok) {
-    fprintf(stderr, "[live reload] cannot parse %s\n", path);
+  if (!ok)
     return false;
-  }
   if (baseline) {
     repl_reload_state_clear(ctx);
     free(ctx->reload_source_path);
     ctx->reload_source_path = strdup(path);
     for (size_t i = 0; i < form_count; ++i) {
       if (forms[i].bootstrap && !repl_eval_line(ctx, forms[i].text)) {
-        fprintf(stderr, "[live reload] cannot initialize %s\n", forms[i].key);
         repl_reload_forms_free(forms, form_count);
         return false;
       }
@@ -2794,6 +3052,11 @@ static void emit_auto_print(REPLContext *ctx, LLVMValueRef val, Type *t,
   }
 
   case TYPE_ARR: {
+    if (t->arr_is_matrix) {
+      /* Matrix values use the boxed nested-list ABI, not arr.fat storage. */
+      EMIT_RV_PRINT(val);
+      break;
+    }
     /* Fat pointer path — val is arr.fat* */
     if (t->arr_is_fat) {
       LLVMValueRef sz = arr_fat_size(&ctx->cg, val);
@@ -3261,38 +3524,44 @@ static void emit_proc_print(REPLContext *ctx, EnvEntry *e) {
 
 /// JIT compile and run
 
+static bool repl_jit_cache_path(REPLContext *ctx, LLVMModuleRef mod, char *path,
+                                size_t capacity);
+static LLVMMemoryBufferRef repl_jit_cache_load(const char *path,
+                                               const uint8_t fingerprint[32]);
+static void repl_jit_cache_arm(REPLContext *ctx, const char *path);
+static LLVMErrorRef repl_jit_cache_capture_object(void *opaque,
+                                                  LLVMMemoryBufferRef *object);
+
 static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
   LLVMBuildRetVoid(ctx->cg.builder);
 
-  if (getenv("REPL_DUMP_IR")) {
+  if (getenv("REPL_DUMP_IR") &&
+      ctx->cg.diagnostic_policy.format != MON_DIAGNOSTIC_FORMAT_JSON) {
     char *ir = LLVMPrintModuleToString(ctx->cg.module);
     fprintf(stderr, "=== IR ===\n%s=== END IR ===\n", ir);
     LLVMDisposeMessage(ir);
   }
 
   LLVMValueRef wfn = LLVMGetNamedFunction(ctx->cg.module, g_wrapper_name);
-  if (LLVMVerifyFunction(wfn, LLVMPrintMessageAction) != 0) {
-    repl_set_last_diagnostic(ctx, "LLVM function verification failed");
-    fprintf(stderr, "Error: IR verification failed\n");
+  if (LLVMVerifyFunction(wfn, LLVMReturnStatusAction) != 0) {
+    const char *diagnostic = "generated REPL function failed LLVM verification";
+    repl_set_last_diagnostic(ctx, diagnostic);
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  MON_DIAG_INTERNAL_INVALID_LLVM_IR, parser_get_filename(), 0,
+                  0, 0, 0, diagnostic);
     return false;
   }
 
   char *err = NULL;
-  if (LLVMVerifyModule(ctx->cg.module, LLVMPrintMessageAction, &err) != 0) {
+  if (LLVMVerifyModule(ctx->cg.module, LLVMReturnStatusAction, &err) != 0) {
     char diagnostic[4096];
-    snprintf(diagnostic, sizeof(diagnostic), "module verification: %s",
+    snprintf(diagnostic, sizeof(diagnostic),
+             "generated REPL module failed LLVM verification: %s",
              err ? err : "unknown LLVM module verification failure");
     repl_set_last_diagnostic(ctx, diagnostic);
-    fprintf(stderr, "Error: module verification: %s\n", err ? err : "");
-    for (LLVMValueRef function = LLVMGetFirstFunction(ctx->cg.module); function;
-         function = LLVMGetNextFunction(function)) {
-      if (!LLVMIsDeclaration(function) &&
-          LLVMVerifyFunction(function, LLVMReturnStatusAction) != 0) {
-        size_t name_length = 0;
-        const char *name = LLVMGetValueName2(function, &name_length);
-        fprintf(stderr, "Invalid function: %.*s\n", (int)name_length, name);
-      }
-    }
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  MON_DIAG_INTERNAL_INVALID_LLVM_IR, parser_get_filename(), 0,
+                  0, 0, 0, diagnostic);
     LLVMDisposeMessage(err);
     return false;
   }
@@ -3301,20 +3570,7 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
 
   LLVMModuleRef mod = ctx->cg.module;
   ctx->cg.module = NULL;
-
-  LLVMTargetMachineRef tm =
-      repl_orc_create_target_machine(LLVMCodeGenLevelNone);
-  repl_orc_configure_module(ctx, mod, tm);
-  if (!repl_orc_run_pass_pipeline(ctx, mod, tm)) {
-    if (tm)
-      LLVMDisposeTargetMachine(tm);
-    LLVMDisposeModule(mod);
-    return false;
-  }
-  if (tm) {
-    LLVMDisposeTargetMachine(tm);
-    tm = NULL;
-  }
+  repl_orc_configure_module(ctx, mod, NULL);
 
   /* A Glemax startup batch can contain the whole compatibility image in a
    * single ORC module.  The old 512-name cap silently dropped later
@@ -3345,9 +3601,56 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
    * cross-module data lookups in this REPL shape; value definitions expose
    * exported getter functions instead, and those are covered above. */
 
-  LLVMOrcThreadSafeModuleRef tsm =
-      LLVMOrcCreateNewThreadSafeModule(mod, ctx->tsc);
-  LLVMErrorRef add_err = LLVMOrcLLJITAddLLVMIRModule(ctx->jit, ctx->jd, tsm);
+  char cache_path[4096] = "";
+  bool cache_available =
+      commit_values &&
+      repl_jit_cache_path(ctx, mod, cache_path, sizeof(cache_path));
+  LLVMMemoryBufferRef cached_object =
+      cache_available
+          ? repl_jit_cache_load(cache_path, ctx->jit_cache_object_fingerprint)
+          : NULL;
+  bool cache_hit = cached_object != NULL;
+  LLVMErrorRef add_err = NULL;
+  if (cache_hit) {
+    add_err = LLVMOrcLLJITAddObjectFile(ctx->jit, ctx->jd, cached_object);
+    if (add_err) {
+      LLVMConsumeError(add_err);
+      add_err = NULL;
+      remove(cache_path);
+      cache_hit = false;
+      if (getenv("MONAD_JIT_CACHE_TRACE"))
+        fprintf(stderr, "[monad-jit-cache] repair %s\n", cache_path);
+    } else {
+      LLVMDisposeModule(mod);
+      mod = NULL;
+      if (getenv("MONAD_JIT_CACHE_TRACE"))
+        fprintf(stderr, "[monad-jit-cache] hit %s source=%s\n", cache_path,
+                g_active_source_name ? g_active_source_name : "<input>");
+    }
+  }
+
+  if (!cache_hit) {
+    LLVMTargetMachineRef tm =
+        repl_orc_create_target_machine(LLVMCodeGenLevelNone);
+    repl_orc_configure_module(ctx, mod, tm);
+    if (!repl_orc_run_pass_pipeline(ctx, mod, tm)) {
+      if (tm)
+        LLVMDisposeTargetMachine(tm);
+      LLVMDisposeModule(mod);
+      return false;
+    }
+    if (tm)
+      LLVMDisposeTargetMachine(tm);
+
+    LLVMOrcThreadSafeModuleRef tsm =
+        LLVMOrcCreateNewThreadSafeModule(mod, ctx->tsc);
+    repl_jit_cache_arm(ctx, cache_available ? cache_path : "");
+    add_err = LLVMOrcLLJITAddLLVMIRModule(ctx->jit, ctx->jd, tsm);
+    if (add_err) {
+      ctx->jit_cache_pending_path[0] = '\0';
+      ctx->jit_cache_pending_fingerprint_valid = false;
+    }
+  }
   if (add_err) {
     repl_report_llvm_error(ctx, "Error: ORC could not add REPL module",
                            add_err);
@@ -3357,6 +3660,8 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
   LLVMOrcExecutorAddress wrapper_addr = 0;
   LLVMErrorRef lookup_err =
       LLVMOrcLLJITLookup(ctx->jit, &wrapper_addr, g_wrapper_name);
+  ctx->jit_cache_pending_path[0] = '\0';
+  ctx->jit_cache_pending_fingerprint_valid = false;
   if (lookup_err) {
     repl_report_llvm_error(ctx, "Error: ORC lookup failed", lookup_err);
     return false;
@@ -3365,7 +3670,9 @@ static bool close_and_run_impl(REPLContext *ctx, bool commit_values) {
   void (*fn)(void) = (void (*)(void))(uintptr_t)wrapper_addr;
 
   if (!fn) {
-    fprintf(stderr, "Error: JIT could not find %s\n", g_wrapper_name);
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_REPL_WRAPPER_NOT_FOUND, NULL, 0, 0, 0, 0,
+                        "JIT could not find the generated evaluation wrapper");
     return false;
   }
 
@@ -3423,6 +3730,10 @@ static bool repl_binding_native_value(REPLContext *ctx, EnvEntry *entry,
            g_wrapper_seq++);
   fresh_module(ctx, "__repl_native_reflection");
   open_wrapper(ctx);
+  ctx->cg.last_diagnostic_id = MON_DIAG_NONE;
+  ctx->cg.last_diagnostic_line = 0;
+  ctx->cg.last_diagnostic_column = 0;
+  ctx->cg.last_diagnostic_end_column = 0;
   bool previous_error_jmp = ctx->cg.error_jmp_set;
   ctx->cg.error_jmp_set = true;
   bool ok = false;
@@ -3442,7 +3753,7 @@ static bool repl_binding_native_value(REPLContext *ctx, EnvEntry *entry,
       ok = close_and_run_impl(ctx, false) && *value != NULL;
     }
   } else {
-    repl_set_last_diagnostic(ctx, ctx->cg.error_msg);
+    repl_capture_codegen_diagnostic(ctx);
   }
   ctx->cg.error_jmp_set = previous_error_jmp;
   if (!ok)
@@ -3462,6 +3773,7 @@ static bool repl_binding_native_value(REPLContext *ctx, EnvEntry *entry,
 static bool file_exists_r(const char *p) { return access(p, F_OK) == 0; }
 
 #define MONAD_REPL_CACHE_ABI "monad-repl-image-v1"
+#define MONAD_REPL_JIT_CACHE_ABI "monad-repl-jit-object-mimg-v1"
 
 static uint64_t repl_cache_hash_bytes(uint64_t hash, const void *data,
                                       size_t size) {
@@ -3488,6 +3800,67 @@ static bool repl_cache_hash_file(uint64_t *hash, const char *path) {
   bool ok = !ferror(file);
   fclose(file);
   return ok;
+}
+
+static void repl_jit_hash_bytes(HIRSha256 *hash, const void *data,
+                                size_t size) {
+  hir_graph_sha256_update(hash, data, size);
+}
+
+static void repl_jit_hash_string(HIRSha256 *hash, const char *value) {
+  const char *text = value ? value : "";
+  repl_jit_hash_bytes(hash, text, strlen(text) + 1);
+}
+
+static bool repl_jit_hash_file(HIRSha256 *hash, const char *path) {
+  FILE *file = fopen(path, "rb");
+  if (!file)
+    return false;
+  unsigned char buffer[64 * 1024];
+  size_t count;
+  while ((count = fread(buffer, 1, sizeof(buffer), file)) > 0)
+    repl_jit_hash_bytes(hash, buffer, count);
+  bool ok = !ferror(file);
+  fclose(file);
+  return ok;
+}
+
+static void repl_cache_compiler_path(char *path, size_t capacity);
+
+static bool repl_jit_cache_build_fingerprint(LLVMOrcLLJITRef jit,
+                                             uint8_t fingerprint[32]) {
+#if defined(__linux__)
+  HIRSha256 hash;
+  hir_graph_sha256_init(&hash);
+  repl_jit_hash_string(&hash, "monad-repl-jit-build-v2");
+  repl_jit_hash_string(&hash, LLVM_VERSION_STRING);
+
+  char *triple = LLVMGetDefaultTargetTriple();
+  char *cpu = LLVMGetHostCPUName();
+  char *features = LLVMGetHostCPUFeatures();
+  repl_jit_hash_string(&hash, triple);
+  repl_jit_hash_string(&hash, cpu);
+  repl_jit_hash_string(&hash, features);
+  const char *layout = jit ? LLVMOrcLLJITGetDataLayoutStr(jit) : NULL;
+  repl_jit_hash_string(&hash, layout);
+  if (triple)
+    LLVMDisposeMessage(triple);
+  if (cpu)
+    LLVMDisposeMessage(cpu);
+  if (features)
+    LLVMDisposeMessage(features);
+
+  char compiler_path[1024];
+  repl_cache_compiler_path(compiler_path, sizeof(compiler_path));
+  if (!compiler_path[0] || !repl_jit_hash_file(&hash, compiler_path))
+    return false;
+  hir_graph_sha256_final(&hash, fingerprint);
+  return true;
+#else
+  (void)jit;
+  (void)fingerprint;
+  return false;
+#endif
 }
 
 static void repl_cache_compiler_path(char *path, size_t capacity) {
@@ -3585,7 +3958,9 @@ static bool repl_cache_publish(const char *source, const char *destination) {
   return ok;
 }
 
-static bool repl_cache_trace_enabled(void) {
+static bool repl_cache_trace_enabled(const MonDiagnosticPolicy *policy) {
+  if (policy && policy->format == MON_DIAGNOSTIC_FORMAT_JSON)
+    return false;
   const char *value = getenv("MONAD_CACHE_TRACE");
   return value && value[0] && strcmp(value, "0") != 0;
 }
@@ -3617,13 +3992,18 @@ static bool repl_cache_prepare_dir(char *dir, size_t capacity) {
                   strcmp(enabled, "false") == 0))
     return false;
 
+  const char *cache_override = getenv("MONAD_REPL_CACHE_DIR");
   const char *xdg_cache = getenv("XDG_CACHE_HOME");
   const char *home = getenv("HOME");
-  if ((!xdg_cache || !xdg_cache[0]) && (!home || !home[0]))
+  if ((!cache_override || !cache_override[0]) &&
+      (!xdg_cache || !xdg_cache[0]) && (!home || !home[0]))
     return false;
 
   char path[4096];
-  if (xdg_cache && xdg_cache[0]) {
+  if (cache_override && cache_override[0]) {
+    snprintf(path, sizeof(path), "%s", cache_override);
+    monad_mkdir(path);
+  } else if (xdg_cache && xdg_cache[0]) {
     snprintf(path, sizeof(path), "%s", xdg_cache);
     monad_mkdir(path);
   } else {
@@ -3641,10 +4021,171 @@ static bool repl_cache_prepare_dir(char *dir, size_t capacity) {
       (int)sizeof(path))
     return false;
   monad_mkdir(path);
-  if (snprintf(dir, capacity, "%s/monad/repl/v1", cache_root) >= (int)capacity)
+  if (snprintf(dir, capacity, "%s/monad/repl/v3", cache_root) >= (int)capacity)
     return false;
   monad_mkdir(dir);
   return access(dir, W_OK) == 0;
+}
+
+static bool repl_jit_cache_path(REPLContext *ctx, LLVMModuleRef mod, char *path,
+                                size_t capacity) {
+#if defined(__linux__)
+  if (ctx)
+    ctx->jit_cache_object_fingerprint_valid = false;
+  if (!ctx || !mod || !path || !capacity || !getenv("MONAD_REPL_CACHE_DIR") ||
+      !getenv("MONAD_REPL_CACHE_DIR")[0] ||
+      !ctx->jit_cache_build_fingerprint_valid ||
+      !ctx->jit_cache_source_fingerprint_valid)
+    return false;
+
+  char cache_dir[1024];
+  if (!repl_cache_prepare_dir(cache_dir, sizeof(cache_dir)))
+    return false;
+
+  char *ir = LLVMPrintModuleToString(mod);
+  if (!ir)
+    return false;
+  HIRSha256 hash;
+  uint8_t digest[32];
+  hir_graph_sha256_init(&hash);
+  repl_jit_hash_string(&hash, MONAD_REPL_JIT_CACHE_ABI);
+  repl_jit_hash_bytes(&hash, ctx->jit_cache_build_fingerprint,
+                      sizeof(ctx->jit_cache_build_fingerprint));
+  repl_jit_hash_bytes(&hash, ctx->jit_cache_source_fingerprint,
+                      sizeof(ctx->jit_cache_source_fingerprint));
+  repl_jit_hash_bytes(&hash, ir, strlen(ir));
+  LLVMDisposeMessage(ir);
+
+  const char *layout = ctx->jit ? LLVMOrcLLJITGetDataLayoutStr(ctx->jit) : NULL;
+  char *triple = LLVMGetDefaultTargetTriple();
+  char *cpu = LLVMGetHostCPUName();
+  char *features = LLVMGetHostCPUFeatures();
+  repl_jit_hash_string(&hash, layout);
+  repl_jit_hash_string(&hash, triple);
+  repl_jit_hash_string(&hash, cpu);
+  repl_jit_hash_string(&hash, features);
+  if (triple)
+    LLVMDisposeMessage(triple);
+  if (cpu)
+    LLVMDisposeMessage(cpu);
+  if (features)
+    LLVMDisposeMessage(features);
+
+  hir_graph_sha256_final(&hash, digest);
+  static const char hex[] = "0123456789abcdef";
+  char key[65];
+  for (size_t i = 0; i < sizeof(digest); ++i) {
+    key[i * 2] = hex[digest[i] >> 4];
+    key[i * 2 + 1] = hex[digest[i] & 15];
+  }
+  key[sizeof(key) - 1] = '\0';
+  memcpy(ctx->jit_cache_object_fingerprint, digest, sizeof(digest));
+  ctx->jit_cache_object_fingerprint_valid = true;
+  int written = snprintf(path, capacity, "%s/jit-%s.mimg", cache_dir, key);
+  return written > 0 && (size_t)written < capacity;
+#else
+  (void)ctx;
+  (void)mod;
+  (void)path;
+  (void)capacity;
+  return false;
+#endif
+}
+
+static LLVMMemoryBufferRef repl_jit_cache_load(const char *path,
+                                               const uint8_t fingerprint[32]) {
+#if defined(__linux__)
+  if (!path || !*path || !fingerprint)
+    return NULL;
+  unsigned char *bytes = NULL;
+  size_t size = 0;
+  MonadImageError image_error = {0};
+  if (!monad_mimg_read_jit_object(path, fingerprint, &bytes, &size,
+                                  &image_error)) {
+    if (file_exists_r(path)) {
+      remove(path);
+      if (getenv("MONAD_JIT_CACHE_TRACE"))
+        fprintf(stderr, "[monad-jit-cache] repair %s\n", path);
+    }
+    return NULL;
+  }
+  LLVMMemoryBufferRef object = LLVMCreateMemoryBufferWithMemoryRangeCopy(
+      (const char *)bytes, size, path);
+  free(bytes);
+  return object;
+#else
+  (void)path;
+  (void)fingerprint;
+  return NULL;
+#endif
+}
+
+static void repl_jit_cache_arm(REPLContext *ctx, const char *path) {
+  if (!ctx)
+    return;
+  if (!path || !*path) {
+    ctx->jit_cache_pending_path[0] = '\0';
+    ctx->jit_cache_pending_fingerprint_valid = false;
+    return;
+  }
+  snprintf(ctx->jit_cache_pending_path, sizeof(ctx->jit_cache_pending_path),
+           "%s", path);
+  if (ctx->jit_cache_object_fingerprint_valid) {
+    memcpy(ctx->jit_cache_pending_fingerprint,
+           ctx->jit_cache_object_fingerprint,
+           sizeof(ctx->jit_cache_pending_fingerprint));
+    ctx->jit_cache_pending_fingerprint_valid = true;
+  } else {
+    ctx->jit_cache_pending_fingerprint_valid = false;
+  }
+}
+
+static LLVMErrorRef repl_jit_cache_capture_object(void *opaque,
+                                                  LLVMMemoryBufferRef *object) {
+#if defined(__linux__)
+  REPLContext *ctx = opaque;
+  if (!ctx || !object || !*object || !ctx->jit_cache_pending_path[0] ||
+      !ctx->jit_cache_pending_fingerprint_valid)
+    return NULL;
+
+  const char *path = ctx->jit_cache_pending_path;
+  const char *bytes = LLVMGetBufferStart(*object);
+  size_t size = LLVMGetBufferSize(*object);
+  MonadImageError image_error = {0};
+  bool ok = monad_mimg_write_jit_object(
+      path, ctx->jit_cache_pending_fingerprint, bytes, size, &image_error);
+  if (ok && getenv("MONAD_JIT_CACHE_TRACE"))
+    fprintf(stderr, "[monad-jit-cache] store %s source=%s\n", path,
+            g_active_source_name ? g_active_source_name : "<input>");
+#else
+  (void)opaque;
+  (void)object;
+#endif
+  return NULL;
+}
+
+static void repl_jit_cache_note_source(REPLContext *ctx, const char *name,
+                                       const char *source) {
+  if (!ctx)
+    return;
+  if (!ctx->jit_cache_source_fingerprint_valid) {
+    HIRSha256 initial;
+    hir_graph_sha256_init(&initial);
+    repl_jit_hash_string(&initial, "monad-repl-source-history-v2");
+    hir_graph_sha256_final(&initial, ctx->jit_cache_source_fingerprint);
+    ctx->jit_cache_source_fingerprint_valid = true;
+  }
+  HIRSha256 hash;
+  uint8_t next[32];
+  hir_graph_sha256_init(&hash);
+  repl_jit_hash_string(&hash, "monad-repl-source-step-v2");
+  repl_jit_hash_bytes(&hash, ctx->jit_cache_source_fingerprint,
+                      sizeof(ctx->jit_cache_source_fingerprint));
+  repl_jit_hash_string(&hash, name ? name : "<input>");
+  if (source)
+    repl_jit_hash_bytes(&hash, source, strlen(source) + 1);
+  hir_graph_sha256_final(&hash, next);
+  memcpy(ctx->jit_cache_source_fingerprint, next, sizeof(next));
 }
 
 static void repl_cache_module_stem(const char *module_name, char *stem,
@@ -3990,16 +4531,48 @@ static void harvest_source_for_module(Env *env, const char *mod_name,
 
 static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
   if (ast->list.count < 2 || ast->list.items[1]->type != AST_SYMBOL) {
-    fprintf(stderr, "Error: import requires a module name symbol\n");
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  MON_DIAG_INVALID_IMPORT_DECLARATION, g_active_source_name,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->column > 0 ? (uint32_t)ast->column : 0,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->end_column > 0 ? (uint32_t)ast->end_column : 0,
+                  "import requires a module name symbol");
     return false;
   }
-  ImportDecl *imp = parse_import_decl(ast);
+  ModuleParseDiagnostic parse_diagnostic;
+  ImportDecl *imp = parse_import_decl(ast, &parse_diagnostic);
   if (!imp) {
-    fprintf(stderr, "Error: invalid import\n");
+    const AST *location =
+        parse_diagnostic.location ? parse_diagnostic.location : ast;
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  parse_diagnostic.id ? parse_diagnostic.id
+                                      : MON_DIAG_INVALID_IMPORT_DECLARATION,
+                  g_active_source_name,
+                  location->line > 0 ? (uint32_t)location->line : 0,
+                  location->column > 0 ? (uint32_t)location->column : 0,
+                  location->line > 0 ? (uint32_t)location->line : 0,
+                  location->end_column > 0 ? (uint32_t)location->end_column : 0,
+                  parse_diagnostic.message ? parse_diagnostic.message
+                                           : "invalid import declaration");
     return false;
   }
 
   const char *mod_name = imp->module_name;
+
+  if (repl_core_loading_disabled()) {
+    char message[512];
+    snprintf(message, sizeof(message),
+             "Monad import '%s' skipped because core loading is disabled",
+             mod_name);
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  MON_DIAG_MISSING_IMPORT_MODULE, g_active_source_name,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->column > 0 ? (uint32_t)ast->column : 0,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->end_column > 0 ? (uint32_t)ast->end_column : 0, message);
+    return false;
+  }
 
   if (module_already_loaded(ctx, mod_name)) {
     module_context_add_import(ctx->cg.module_ctx, imp);
@@ -4010,8 +4583,15 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
 
   ReplCacheLease cache_lease;
   if (!repl_cache_lease_acquire(mod_name, &cache_lease)) {
-    fprintf(stderr, "Error: timed out acquiring cache lease for '%s'\n",
-            mod_name);
+    char message[512];
+    snprintf(message, sizeof(message),
+             "timed out acquiring the module cache lease for '%s'", mod_name);
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  MON_DIAG_REPL_CACHE_LEASE_TIMEOUT, g_active_source_name,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->column > 0 ? (uint32_t)ast->column : 0,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->end_column > 0 ? (uint32_t)ast->end_column : 0, message);
     return false;
   }
 
@@ -4020,7 +4600,6 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
   /* ------------------------------------------------------------------ */
   if (!repl_compile_module(&ctx->cg, imp)) {
     repl_cache_lease_release(&cache_lease);
-    fprintf(stderr, "Error: failed to compile module '%s'\n", mod_name);
     return false;
   }
 
@@ -4100,14 +4679,14 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
 
     bool cache_hit = cache_available && file_exists_r(cache_path);
     if (cache_hit && !repl_cache_artifact_sane(cache_path)) {
-      if (repl_cache_trace_enabled())
+      if (repl_cache_trace_enabled(&ctx->cg.diagnostic_policy))
         fprintf(stderr, "[monad-cache] repair %s\n", mod_name);
       remove(cache_path);
       cache_hit = false;
     }
 
     if (cache_hit) {
-      if (repl_cache_trace_enabled())
+      if (repl_cache_trace_enabled(&ctx->cg.diagnostic_policy))
         fprintf(stderr, "[monad-cache] hit %s %016llx\n", mod_name,
                 (unsigned long long)cache_hash);
       snprintf(so_path, sizeof(so_path), "%s", cache_path);
@@ -4129,7 +4708,16 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
 
     if (!cache_hit && system(cmd) != 0) {
       repl_cache_lease_release(&cache_lease);
-      fprintf(stderr, "Error: failed to link .so for '%s'\n", mod_name);
+      char message[512];
+      snprintf(message, sizeof(message),
+               "failed to link the REPL shared library for module '%s'",
+               mod_name);
+      mon_diag_emit(
+          stderr, &ctx->cg.diagnostic_policy, MON_DIAG_REPL_MODULE_LINK_FAILED,
+          g_active_source_name, ast->line > 0 ? (uint32_t)ast->line : 0,
+          ast->column > 0 ? (uint32_t)ast->column : 0,
+          ast->line > 0 ? (uint32_t)ast->line : 0,
+          ast->end_column > 0 ? (uint32_t)ast->end_column : 0, message);
       return false;
     }
 
@@ -4142,7 +4730,7 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
       } else {
         snprintf(so_path, sizeof(so_path), "%s", cache_path);
       }
-      if (repl_cache_trace_enabled())
+      if (repl_cache_trace_enabled(&ctx->cg.diagnostic_policy))
         fprintf(stderr, "[monad-cache] store %s %016llx\n", mod_name,
                 (unsigned long long)cache_hash);
     }
@@ -4158,7 +4746,17 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
   }
   void *handle = dlopen(so_path, RTLD_NOW | RTLD_GLOBAL);
   if (!handle) {
-    fprintf(stderr, "Error: dlopen %s: %s\n", so_path, dlerror());
+    char message[1024];
+    const char *loader_error = dlerror();
+    snprintf(message, sizeof(message),
+             "cannot load REPL module '%.300s': %.600s", so_path,
+             loader_error ? loader_error : "dynamic loader failed");
+    mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                  MON_DIAG_REPL_MODULE_LOAD_FAILED, g_active_source_name,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->column > 0 ? (uint32_t)ast->column : 0,
+                  ast->line > 0 ? (uint32_t)ast->line : 0,
+                  ast->end_column > 0 ? (uint32_t)ast->end_column : 0, message);
     return false;
   }
 
@@ -4374,16 +4972,23 @@ static bool repl_remember_source_directory(const char *path) {
 static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
   char *module_name = repl_source_module_name(source);
   if (!module_name) {
-    fprintf(stderr, "REPL source-unit input requires a module declaration\n");
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_INVALID_MODULE_DECLARATION, NULL, 0, 0, 0, 0,
+                        "REPL source-unit input requires a module declaration");
     return false;
   }
 #if defined(_WIN32)
-  fprintf(stderr, "REPL source-unit paste is not available on Windows yet\n");
+  (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                      MON_DIAG_UNSUPPORTED_COMMAND_PLATFORM, NULL, 0, 0, 0, 0,
+                      "REPL source-unit paste is not available on Windows");
   free(module_name);
   return false;
 #else
   char directory[] = "/tmp/monad-repl-source-XXXXXX";
   if (!mkdtemp(directory)) {
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_REPL_SOURCE_UNIT_CREATE_FAILED, NULL, 0, 0, 0,
+                        0, strerror(errno));
     free(module_name);
     return false;
   }
@@ -4391,6 +4996,9 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
   char *relative = malloc(relative_size);
   char *path = malloc(strlen(directory) + relative_size + 2);
   if (!relative || !path) {
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0, 0, 0,
+                        "could not allocate temporary source-unit paths");
     free(relative);
     free(path);
     free(module_name);
@@ -4413,23 +5021,35 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
   }
   if (file)
     fclose(file);
+  if (!ok) {
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_REPL_SOURCE_UNIT_CREATE_FAILED, path, 0, 0, 0,
+                        0, "could not write temporary source-unit file");
+  }
 
   const char *old_path = getenv("MONAD_MODULE_PATH");
   char *saved_path = old_path ? strdup(old_path) : NULL;
   size_t search_size =
       strlen(directory) + (old_path ? strlen(old_path) : 0) + 2;
   char *search = malloc(search_size);
-  if (!search)
+  if (!search) {
     ok = false;
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0, 0, 0,
+                        "could not allocate temporary module search path");
+  }
   if (ok) {
     snprintf(search, search_size, old_path && *old_path ? "%s:%s" : "%s",
              directory, old_path);
     setenv("MONAD_MODULE_PATH", search, 1);
     size_t import_size = strlen(module_name) + 9;
     char *import_source = malloc(import_size);
-    if (!import_source)
+    if (!import_source) {
       ok = false;
-    else {
+      (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                          MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0, 0, 0,
+                          "could not allocate source-unit import");
+    } else {
       snprintf(import_source, import_size, "import %s", module_name);
       ASTList imports = wisp_parse_all(import_source, "<repl-source-unit>");
       ok = imports.count == 1 && handle_import(ctx, imports.exprs[0], false);
@@ -4464,15 +5084,32 @@ static double repl_boot_monotonic_seconds(void) {
   return (double)now.tv_sec + (double)now.tv_nsec / 1000000000.0;
 }
 
-static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler) {
+static bool repl_disable_core;
+
+bool repl_core_loading_disabled(void) { return repl_disable_core; }
+
+static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler,
+                               const MonDiagnosticPolicy *diagnostic_policy,
+                               bool disable_core) {
   if (!ctx)
     return;
-  bool profile_boot = getenv("MONAD_PROFILE_REPL_BOOT") != NULL;
+  repl_disable_core = disable_core;
+  bool profile_boot = getenv("MONAD_PROFILE_REPL_BOOT") != NULL &&
+                      (!diagnostic_policy ||
+                       diagnostic_policy->format != MON_DIAGNOSTIC_FORMAT_JSON);
   double boot_start = profile_boot ? repl_boot_monotonic_seconds() : 0.0;
   memset(ctx, 0, sizeof(*ctx));
+  if (diagnostic_policy)
+    ctx->cg.diagnostic_policy = *diagnostic_policy;
+  else
+    mon_diag_policy_init(&ctx->cg.diagnostic_policy);
+  g_repl_json_diagnostics =
+      ctx->cg.diagnostic_policy.format == MON_DIAGNOSTIC_FORMAT_JSON;
   ctx->types_state = types_persistent_state_create();
   if (!ctx->types_state || !types_persistent_state_enter(ctx->types_state)) {
-    fprintf(stderr, "REPL: failed to create persistent type environment\n");
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_INTERNAL_REPL_BACKEND_FAILURE, NULL, 0, 0, 0,
+                        0, "failed to create persistent type environment");
     _Exit(1);
   }
   LLVMInitializeNativeTarget();
@@ -4517,11 +5154,13 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler) {
   ctx->cg.module = NULL;
   ctx->cg.builder = NULL;
   ctx->cg.env = env_create();
+  env_set_diagnostic_format(ctx->cg.env, ctx->cg.diagnostic_policy.format);
   ctx->cg.env->dep_ctx = dep_ctx_create("<repl>");
   dep_register_builtins(ctx->cg.env->dep_ctx);
   env_init_infer(ctx->cg.env);
   ctx->cg.module_ctx = module_context_create();
   ctx->cg.init_fn = NULL;
+  ctx->cg.top_level_fn = NULL;
   ctx->cg.test_mode = false;
   ctx->cg.fmt_str = ctx->cg.fmt_char = ctx->cg.fmt_int = ctx->cg.fmt_float =
       ctx->cg.fmt_hex = ctx->cg.fmt_bin = ctx->cg.fmt_oct = NULL;
@@ -4535,6 +5174,15 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler) {
   if (jit_err) {
     repl_report_llvm_error(ctx, "REPL: ORC LLJIT creation failed", jit_err);
     _Exit(1);
+  }
+  const char *jit_cache_root = getenv("MONAD_REPL_CACHE_DIR");
+  if (jit_cache_root && jit_cache_root[0]) {
+    ctx->jit_cache_build_fingerprint_valid = repl_jit_cache_build_fingerprint(
+        ctx->jit, ctx->jit_cache_build_fingerprint);
+    if (ctx->jit_cache_build_fingerprint_valid)
+      LLVMOrcObjectTransformLayerSetTransform(
+          LLVMOrcLLJITGetObjTransformLayer(ctx->jit),
+          repl_jit_cache_capture_object, ctx);
   }
   LLVMOrcExecutionSessionSetErrorReporter(
       LLVMOrcLLJITGetExecutionSession(ctx->jit), repl_capture_backend_error,
@@ -4556,6 +5204,14 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler) {
   }
 
   ctx->cg.ffi = ffi_context_create();
+  if (!ctx->cg.ffi) {
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0, 0, 0,
+                        "out of memory creating the REPL FFI context");
+    _Exit(1);
+  }
+  ctx->cg.ffi->diagnostic_policy = ctx->cg.diagnostic_policy;
+  ctx->cg.ffi->diagnostic_failed = ctx->cg.diagnostic_failed;
   register_builtins(&ctx->cg);
   arena_init(&g_eval_arena, 4 * 1024 * 1024);
   ctx->expr_count = 0;
@@ -4627,32 +5283,55 @@ static void repl_init_internal(REPLContext *ctx, bool install_sigint_handler) {
     boot_start = now;
   }
 
-  /* Import the core-owned prelude definitions used directly at the prompt,
-   * without user-facing import chatter.  Their exported environment entries
-   * provide Wisp arities, so applications such as `id 3` and `take xs 3`
-   * parse as one form without compiler-owned knowledge of those functions. */
-  const char *implicit_prelude_modules[] = {"Function", "Sequence", "Data.Eq",
-                                            "Data.Set", NULL};
-  for (size_t i = 0; implicit_prelude_modules[i]; i++) {
-    double import_start = profile_boot ? repl_boot_monotonic_seconds() : 0.0;
-    AST *imp = ast_new_list();
-    ast_list_append(imp, ast_new_symbol("import"));
-    ast_list_append(imp, ast_new_symbol(implicit_prelude_modules[i]));
-    bool imported = handle_import(ctx, imp, false);
-    if (!imported)
-      fprintf(stderr, "REPL: failed to load the core %s prelude\n",
-              implicit_prelude_modules[i]);
-    ast_free(imp);
-    if (profile_boot)
-      fprintf(stderr, "[monad-repl-boot] import=%s result=%s elapsed=%.3fms\n",
-              implicit_prelude_modules[i], imported ? "ok" : "failed",
-              (repl_boot_monotonic_seconds() - import_start) * 1000.0);
+  /* Embedded editor hosts can disable core loading while the Monad core is
+   * unavailable. The host still gets a live evaluator and native bindings,
+   * but no implicit prelude import is allowed to take startup down. */
+  if (!repl_core_loading_disabled()) {
+    /* Import the core-owned prelude definitions used directly at the prompt,
+     * without user-facing import chatter. Their exported environment entries
+     * provide Wisp arities, so applications such as `id 3` and `take xs 3`
+     * parse as one form without compiler-owned knowledge of those functions. */
+    const char *implicit_prelude_modules[] = {"Function", "Sequence", "Data.Eq",
+                                              "Data.Set", "Data.Nat", NULL};
+    for (size_t i = 0; implicit_prelude_modules[i]; i++) {
+      double import_start = profile_boot ? repl_boot_monotonic_seconds() : 0.0;
+      AST *imp = ast_new_list();
+      ast_list_append(imp, ast_new_symbol("import"));
+      ast_list_append(imp, ast_new_symbol(implicit_prelude_modules[i]));
+      bool imported = handle_import(ctx, imp, false);
+      if (!imported) {
+        ctx->core_init_failed = true;
+        (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                            MON_DIAG_REPL_CORE_PRELUDE_LOAD_FAILED, NULL, 0, 0,
+                            0, 0,
+                            "failed to load a required core REPL prelude");
+      }
+      ast_free(imp);
+      if (profile_boot)
+        fprintf(stderr,
+                "[monad-repl-boot] import=%s result=%s elapsed=%.3fms\n",
+                implicit_prelude_modules[i], imported ? "ok" : "failed",
+                (repl_boot_monotonic_seconds() - import_start) * 1000.0);
+      if (!imported)
+        break;
+    }
   }
 }
 
-void repl_init(REPLContext *ctx) { repl_init_internal(ctx, true); }
+void repl_init(REPLContext *ctx) { repl_init_internal(ctx, true, NULL, false); }
 
-void repl_init_embedded(REPLContext *ctx) { repl_init_internal(ctx, false); }
+void repl_init_with_policy(REPLContext *ctx,
+                           const MonDiagnosticPolicy *diagnostic_policy) {
+  repl_init_internal(ctx, true, diagnostic_policy, false);
+}
+
+void repl_init_embedded(REPLContext *ctx) {
+  repl_init_internal(ctx, false, NULL, false);
+}
+
+void repl_init_embedded_without_core(REPLContext *ctx) {
+  repl_init_internal(ctx, false, NULL, true);
+}
 
 void repl_dispose(REPLContext *ctx) {
   repl_clear_diagnostic(ctx);
@@ -4669,6 +5348,7 @@ void repl_dispose(REPLContext *ctx) {
       repl_report_llvm_error(ctx, "REPL: ORC LLJIT disposal failed", err);
     ctx->jit = NULL;
   }
+  repl_free_closure_env_slots(ctx);
   if (ctx->tsc) {
     LLVMOrcDisposeThreadSafeContext(ctx->tsc);
     ctx->tsc = NULL;
@@ -4817,13 +5497,23 @@ static bool repl_infer(REPLContext *ctx, AST *ast) {
   InferEnv *ienv = env_get_infer(ctx->cg.env);
   InferCtx *ictx =
       infer_ctx_create(ienv, ctx->cg.env->dep_ctx, parser_get_filename());
+  infer_ctx_set_diagnostic_format(ictx, ctx->cg.diagnostic_policy.format);
   (void)infer_toplevel(ictx, ast);
   if (ictx->had_error) {
-    repl_capture_diagnostic(ctx, MONAD_COMPILER_PHASE_TYPE,
-                            parser_get_filename(), ast ? ast->line : 0,
-                            ast ? ast->column : 0, ictx->error_msg,
-                            "location identifies the rejected top-level form");
-    fprintf(stderr, "%s\n", ictx->error_msg);
+    repl_capture_diagnostic(
+        ctx, MONAD_COMPILER_PHASE_TYPE,
+        ictx->diagnostic_id != MON_DIAG_NONE
+            ? ictx->diagnostic_id
+            : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING,
+        parser_get_filename(),
+        ictx->diagnostic_line > 0 ? ictx->diagnostic_line
+                                  : (ast ? ast->line : 0),
+        ictx->diagnostic_column > 0 ? ictx->diagnostic_column
+                                    : (ast ? ast->column : 0),
+        0, ictx->error_msg, NULL,
+        "location identifies the rejected top-level form", false);
+    if (ctx->diagnostic_output)
+      fputs(ctx->diagnostic_output, stderr);
     infer_ctx_free(ictx);
     return false;
   }
@@ -4840,7 +5530,9 @@ static bool repl_print_expression_type(REPLContext *ctx,
   while (*source && isspace((unsigned char)*source))
     source++;
   if (!*source) {
-    fprintf(stderr, "type query requires an expression\n");
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_INVALID_COMMAND_INVOCATION, NULL, 0, 0, 0, 0,
+                        "type query requires an expression");
     return false;
   }
   ASTList forms = {0};
@@ -4853,7 +5545,9 @@ static bool repl_print_expression_type(REPLContext *ctx,
   forms = wisp_parse_all(source, "<type-query>");
   g_reader_escape_set = false;
   if (forms.count != 1) {
-    fprintf(stderr, "type query expected one complete expression\n");
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_INVALID_COMMAND_INVOCATION, NULL, 0, 0, 0, 0,
+                        "type query expected one complete expression");
     for (size_t i = 0; i < forms.count; ++i)
       ast_free(forms.exprs[i]);
     free(forms.exprs);
@@ -4879,12 +5573,26 @@ static bool repl_print_expression_type(REPLContext *ctx,
   }
   InferCtx *infer = infer_ctx_create(env_get_infer(ctx->cg.env),
                                      ctx->cg.env->dep_ctx, "<type-query>");
+  infer_ctx_set_diagnostic_format(infer, ctx->cg.diagnostic_policy.format);
   Type *type = infer_toplevel(infer, ast);
   bool ok = type && !infer->had_error;
   if (ok)
     printf("%s :: %s\n", source, type_to_string(type));
-  else
-    fprintf(stderr, "%s\n", infer->error_msg);
+  else {
+    repl_capture_diagnostic(ctx, MONAD_COMPILER_PHASE_TYPE,
+                            infer->diagnostic_id != MON_DIAG_NONE
+                                ? infer->diagnostic_id
+                                : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING,
+                            "<type-query>",
+                            infer->diagnostic_line > 0 ? infer->diagnostic_line
+                                                       : (ast ? ast->line : 0),
+                            infer->diagnostic_column > 0
+                                ? infer->diagnostic_column
+                                : (ast ? ast->column : 0),
+                            0, infer->error_msg, NULL, NULL, false);
+    if (ctx->diagnostic_output)
+      fputs(ctx->diagnostic_output, stderr);
+  }
   infer_ctx_free(infer);
   ast_free(ast);
   return ok;
@@ -4897,8 +5605,12 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   if (ctx) {
     ctx->last_diagnostic[0] = '\0';
     repl_clear_diagnostic(ctx);
+    ctx->cg.last_diagnostic_id = MON_DIAG_NONE;
+    ctx->cg.last_diagnostic_line = 0;
+    ctx->cg.last_diagnostic_column = 0;
+    ctx->cg.last_diagnostic_end_column = 0;
   }
-  const char *definition_source_name =
+  const char *volatile definition_source_name =
       (source_name && *source_name) ? source_name : "<input>";
   g_active_source_name = definition_source_name;
   const char *p = line;
@@ -4906,6 +5618,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
     p++;
   if (!*p)
     return true;
+  repl_jit_cache_note_source(ctx, source_name, line);
 
   /* Colon forms dispatch only when their keyword is registered as a REPL
    * command.  Every other colon form remains an ordinary keyword value. */
@@ -4940,7 +5653,12 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
         name++;
       EnvEntry *e = env_lookup(ctx->cg.env, name);
       if (!e || !e->repl_ir) {
-        fprintf(stderr, "No REPL IR recorded for '%s'\n", name);
+        char message[512];
+        snprintf(message, sizeof(message), "no REPL IR recorded for '%s'",
+                 name);
+        (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                            MON_DIAG_REPL_IR_UNAVAILABLE, NULL, 0, 0, 0, 0,
+                            message);
         return false;
       }
       fputs(e->repl_ir, stdout);
@@ -4984,7 +5702,12 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
 
       FILE *f = fopen(fpath, "r");
       if (!f) {
-        fprintf(stderr, "Error: cannot open file: %s\n", fpath);
+        char message[768];
+        snprintf(message, sizeof(message), "cannot open REPL source file '%s'",
+                 fpath);
+        mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                      MON_DIAG_SOURCE_FILE_OPEN_FAILED, fpath, 0, 0, 0, 0,
+                      message);
         return false;
       }
 
@@ -4994,7 +5717,9 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       char *volatile src = malloc(fsz + 1);
       if (!src) {
         fclose(f);
-        fprintf(stderr, "Error: out of memory\n");
+        mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                      MON_DIAG_REPL_SOURCE_LOAD_OUT_OF_MEMORY, fpath, 0, 0, 0,
+                      0, "out of memory while loading REPL source file");
         return false;
       }
       fread(src, 1, (size_t)fsz, f);
@@ -5034,7 +5759,10 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
         AST *imp_ast = NULL;
         REPL_PARSE(imp_ast, import_expr);
         if (!imp_ast) {
-          fprintf(stderr, "Error: failed to build import for module\n");
+          mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_INTERNAL_REPL_IMPORT_CONSTRUCTION_FAILED,
+                        fpath, 0, 0, 0, 0,
+                        "failed to parse the REPL-generated module import");
           return false;
         }
         bool ok = handle_import(ctx, imp_ast, true);
@@ -5045,7 +5773,12 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       /* ---- re-open for the actual load loop ---- */
       FILE *f2 = fopen(fpath, "r");
       if (!f2) {
-        fprintf(stderr, "Error: cannot open file: %s\n", fpath);
+        char message[768];
+        snprintf(message, sizeof(message),
+                 "cannot reopen REPL source file '%s'", fpath);
+        mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                      MON_DIAG_SOURCE_FILE_OPEN_FAILED, fpath, 0, 0, 0, 0,
+                      message);
         return false;
       }
       fseek(f2, 0, SEEK_END);
@@ -5054,7 +5787,9 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       src = malloc(fsz + 1);
       if (!src) {
         fclose(f2);
-        fprintf(stderr, "Error: out of memory\n");
+        mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                      MON_DIAG_REPL_SOURCE_LOAD_OUT_OF_MEMORY, fpath, 0, 0, 0,
+                      0, "out of memory while loading REPL source file");
         return false;
       }
       fread(src, 1, fsz, f2);
@@ -5197,6 +5932,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
         ctx->cg.error_jmp_set = true;
         if (setjmp(ctx->cg.error_jmp) != 0) {
           ctx->cg.error_jmp_set = false;
+          repl_capture_codegen_diagnostic(ctx);
           ast_free(form);
           free(harvested_doc);
           recover_module(ctx);
@@ -5474,8 +6210,10 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       return true;
     }
 
-    fprintf(stderr, "Unknown command: %c%s\n", *p, cmd);
-    fprintf(stderr, "Try :help for a list of commands.\n");
+    char message[256];
+    snprintf(message, sizeof(message), "unknown REPL command '%c%s'", *p, cmd);
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_UNKNOWN_COMMAND, NULL, 0, 0, 0, 0, message);
     return false;
   }
 
@@ -5500,7 +6238,6 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   reader_diagnostic_context_push(&reader_context, repl_reader_diagnostic,
                                  &reader_sink);
   if (setjmp(reader_context.escape)) {
-    reader_diagnostic_context_pop(&reader_context);
     g_reader_escape_set = false;
     if (ctx->diagnostic_output)
       fputs(ctx->diagnostic_output, stderr);
@@ -5511,10 +6248,13 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   WispInputStatus input_status = wisp_classify_input(line, false);
   if (input_status == WISP_INPUT_INVALID) {
     parser_set_context(g_active_source_name, line);
-    READER_ERROR(1, 1, "unexpected or mismatched closing delimiter");
+    READER_ERROR_ID(MON_DIAG_UNEXPECTED_CLOSING_DELIMITER, 1, 1,
+                    "unexpected or mismatched closing delimiter");
   }
   forms = wisp_parse_all(line, g_active_source_name);
-  reader_diagnostic_context_pop(&reader_context);
+  if (!reader_diagnostic_context_pop(&reader_context))
+    reader_diagnostic_abort_invariant(
+        "could not restore reader context after REPL parsing");
   if (forms.count == 0 && *chk == ':') {
     free(forms.exprs);
     forms.exprs = malloc(sizeof(*forms.exprs));
@@ -5542,10 +6282,15 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
     return repl_eval_source_unit(ctx, line);
   }
   if (forms.count != 1) {
-    fprintf(stderr, "%s:1:1: error: REPL expected one complete form, got %zu\n",
-            g_active_source_name, forms.count);
-    fprintf(stderr, "  - Hint: terminate multiline Wisp forms with a blank "
-                    "line, or send one top-level form at a time.\n");
+    char message[384];
+    snprintf(message, sizeof(message),
+             "REPL expected one complete form, got %zu; terminate multiline "
+             "Wisp forms with a blank line or send one top-level form at a "
+             "time",
+             forms.count);
+    (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
+                        MON_DIAG_REPL_SINGLE_FORM_REQUIRED,
+                        g_active_source_name, 1, 1, 1, 2, message);
     for (size_t i = 0; i < forms.count; i++) {
       ast_free(forms.exprs[i]);
     }
@@ -5702,7 +6447,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
   ctx->cg.error_jmp_set = true;
   if (setjmp(ctx->cg.error_jmp) != 0) {
     ctx->cg.error_jmp_set = false;
-    repl_set_last_diagnostic(ctx, ctx->cg.error_msg);
+    repl_capture_codegen_diagnostic(ctx);
     if (ast) {
       ast_free(ast);
       ast = NULL;
@@ -7010,7 +7755,8 @@ static int attach_reload_if_changed(MonadControlClient *client,
   bool restore_running = !status->paused;
   MonadControlError error = {0};
   if (restore_running && !monad_control_pause(client, status, &error)) {
-    fprintf(stderr, "live reload pause failed: %s\n", error.message);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_REPL_CONTROL_REQUEST_FAILED,
+                        source_path, 0, 0, 0, 0, error.message);
     return -1;
   }
 
@@ -7027,42 +7773,64 @@ static int attach_reload_if_changed(MonadControlClient *client,
       putchar('\n');
   }
   if (!ok)
-    fprintf(stderr, "live reload failed: %s\n", error.message);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_REPL_CONTROL_REQUEST_FAILED,
+                        source_path, 0, 0, 0, 0, error.message);
   else if (!succeeded)
-    fprintf(stderr, "live reload evaluation failed\n");
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_REPL_LIVE_EVALUATION_FAILED,
+                        source_path, 0, 0, 0, 0,
+                        "live reload evaluation failed");
   /* Consume this save even when the new source is invalid.  A broken save
    * should produce one useful diagnostic, not a reload storm; the next
    * save gets a fresh attempt. */
   *last_mtime = current;
 
   if (restore_running && !monad_control_resume(client, status, &error)) {
-    fprintf(stderr, "live reload resume failed: %s\n", error.message);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_REPL_CONTROL_RECONNECT_FAILED,
+                        source_path, 0, 0, 0, 0, error.message);
     return -1;
   }
   return ok && succeeded ? 1 : -1;
 }
 #endif
 
-int repl_attach(uint64_t pid) {
+static bool
+repl_emit_connect_diagnostic(const MonDiagnosticPolicy *diagnostic_policy,
+                             MonDiagnosticId id, const char *message);
+
+int repl_attach(uint64_t pid, const MonDiagnosticPolicy *diagnostic_policy) {
 #if defined(_WIN32)
   (void)pid;
-  fprintf(stderr, "repl attachment is not available on Windows yet\n");
+  repl_emit_connect_diagnostic(
+      diagnostic_policy, MON_DIAG_UNSUPPORTED_COMMAND_PLATFORM,
+      "REPL process attachment is not available on Windows");
   return 1;
 #else
   char directory[512];
   if (!repl_control_directory(directory, sizeof(directory))) {
-    fprintf(stderr, "control runtime directory is too long\n");
+    repl_emit_connect_diagnostic(
+        diagnostic_policy, MON_DIAG_REPL_CONTROL_DIRECTORY_TOO_LONG,
+        "the process-control runtime directory exceeds its supported length");
     return 1;
   }
   MonadControlError error = {0};
   MonadControlClient *client = NULL;
   MonadControlStatus status;
+  bool diagnostic_failed = false;
   if (!monad_control_attach(directory, pid, &client, &error)) {
-    fprintf(stderr, "attach failed: %s\n", error.message);
+    char message[768];
+    snprintf(message, sizeof(message), "cannot attach to process %llu: %s",
+             (unsigned long long)pid, error.message);
+    repl_emit_connect_diagnostic(diagnostic_policy,
+                                 MON_DIAG_REPL_PROCESS_ATTACH_FAILED, message);
     return 1;
   }
   if (!monad_control_pause(client, &status, &error)) {
-    fprintf(stderr, "attach pause failed: %s\n", error.message);
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot pause attached process before inspection: %s",
+             error.message);
+    repl_emit_connect_diagnostic(diagnostic_policy,
+                                 MON_DIAG_REPL_CONTROL_REQUEST_FAILED, message);
     monad_control_detach(client);
     return 1;
   }
@@ -7077,8 +7845,13 @@ int repl_attach(uint64_t pid) {
     if (!monad_control_evaluate(client, request, output, sizeof(output),
                                 &output_length, &succeeded, &error) ||
         !succeeded) {
-      fprintf(stderr, "live reload baseline failed: %s\n",
-              error.message[0] ? error.message : "evaluation failed");
+      char message[768];
+      snprintf(message, sizeof(message), "live reload baseline failed: %s",
+               error.message[0] ? error.message : "evaluation failed");
+      if (repl_emit_connect_diagnostic(
+              diagnostic_policy, MON_DIAG_REPL_LIVE_RELOAD_BASELINE_FAILED,
+              message))
+        diagnostic_failed = true;
     }
     source_mtime = attach_source_mtime_ns(source_path);
   }
@@ -7166,7 +7939,11 @@ int repl_attach(uint64_t pid) {
         strcmp(line, ":resume") == 0 || strcmp(line, "resume") == 0;
     bool restore_running = !explicit_control && !status.paused;
     if (restore_running && !monad_control_pause(client, &status, &error)) {
-      fprintf(stderr, "live evaluation pause failed: %s\n", error.message);
+      char message[768];
+      snprintf(message, sizeof(message),
+               "cannot pause target before live evaluation: %s", error.message);
+      repl_emit_connect_diagnostic(
+          diagnostic_policy, MON_DIAG_REPL_CONTROL_REQUEST_FAILED, message);
       if (interactive)
         free(line);
       break;
@@ -7241,14 +8018,23 @@ int repl_attach(uint64_t pid) {
             putchar('\n');
         }
         fflush(stdout);
-        if (!succeeded)
-          fprintf(stderr, "evaluation failed\n");
+        if (!succeeded) {
+          if (repl_emit_connect_diagnostic(
+                  diagnostic_policy, MON_DIAG_REPL_LIVE_EVALUATION_FAILED,
+                  "the connected process rejected the live evaluation"))
+            diagnostic_failed = true;
+        }
         if (succeeded)
           attach_refresh_completions(client);
         ok = repl_attach_restore_running(client, restore_running, &status,
                                          &error);
         if (!ok) {
-          fprintf(stderr, "live evaluation resume failed: %s\n", error.message);
+          char message[768];
+          snprintf(message, sizeof(message),
+                   "cannot resume target after live evaluation: %s",
+                   error.message);
+          repl_emit_connect_diagnostic(
+              diagnostic_policy, MON_DIAG_REPL_CONTROL_REQUEST_FAILED, message);
           if (interactive)
             free(line);
           monad_control_detach(client);
@@ -7261,8 +8047,11 @@ int repl_attach(uint64_t pid) {
       if (error.code == MONAD_CONTROL_BUSY) {
         (void)repl_attach_restore_running(client, restore_running, &status,
                                           &error);
-        fprintf(stderr, "this target does not yet publish a live evaluator; "
-                        "control commands remain available\n");
+        if (repl_emit_connect_diagnostic(
+                diagnostic_policy, MON_DIAG_REPL_LIVE_EVALUATOR_UNAVAILABLE,
+                "this target does not yet publish a live evaluator; control "
+                "commands remain available"))
+          diagnostic_failed = true;
         if (interactive)
           free(line);
         continue;
@@ -7270,13 +8059,21 @@ int repl_attach(uint64_t pid) {
       if (error.code == MONAD_CONTROL_PROTOCOL) {
         (void)repl_attach_restore_running(client, restore_running, &status,
                                           &error);
-        fprintf(stderr, "target uses an older control protocol; rebuild and "
-                        "restart it to enable live evaluation\n");
+        if (repl_emit_connect_diagnostic(
+                diagnostic_policy, MON_DIAG_REPL_CONTROL_PROTOCOL_OUTDATED,
+                "target uses an older control protocol; rebuild and restart "
+                "it to enable live evaluation"))
+          diagnostic_failed = true;
         monad_control_detach(client);
         client = NULL;
         if (!monad_control_attach(directory, pid, &client, &error) ||
             !monad_control_pause(client, &status, &error)) {
-          fprintf(stderr, "control reconnect failed: %s\n", error.message);
+          char message[768];
+          snprintf(message, sizeof(message), "control reconnect failed: %s",
+                   error.message);
+          repl_emit_connect_diagnostic(diagnostic_policy,
+                                       MON_DIAG_REPL_CONTROL_RECONNECT_FAILED,
+                                       message);
           if (interactive)
             free(line);
           if (interactive) {
@@ -7300,7 +8097,11 @@ int repl_attach(uint64_t pid) {
     if (!ok) {
       (void)repl_attach_restore_running(client, restore_running, &status,
                                         &error);
-      fprintf(stderr, "control request failed: %s\n", error.message);
+      char message[768];
+      snprintf(message, sizeof(message), "process-control request failed: %s",
+               error.message);
+      repl_emit_connect_diagnostic(
+          diagnostic_policy, MON_DIAG_REPL_CONTROL_REQUEST_FAILED, message);
       if (interactive)
         free(line);
       if (interactive) {
@@ -7327,11 +8128,14 @@ int repl_attach(uint64_t pid) {
     attach_readline_source_mtime = NULL;
   }
   if (target_exited) {
-    fprintf(stderr, "warning: target process exited; detached\n");
+    if (repl_emit_connect_diagnostic(diagnostic_policy,
+                                     MON_DIAG_REPL_TARGET_EXITED,
+                                     "target process exited; detached"))
+      diagnostic_failed = true;
     fflush(stderr);
   }
   monad_control_detach(client);
-  return 0;
+  return diagnostic_failed ? 1 : 0;
 #endif
 }
 
@@ -7345,29 +8149,54 @@ static void repl_normalize_process_name(const char *source, char *normalized,
   normalized[used] = 0;
 }
 
-int repl_connect(const char *target) {
+static bool
+repl_emit_connect_diagnostic(const MonDiagnosticPolicy *diagnostic_policy,
+                             MonDiagnosticId id, const char *message) {
+  MonDiagnosticPolicy default_policy;
+  if (!diagnostic_policy) {
+    mon_diag_policy_init(&default_policy);
+    diagnostic_policy = &default_policy;
+  }
+  return mon_diag_emit(stderr, diagnostic_policy, id, NULL, 0, 0, 0, 0,
+                       message);
+}
+
+int repl_connect(const char *target,
+                 const MonDiagnosticPolicy *diagnostic_policy) {
   if (!target || !*target) {
-    fprintf(stderr, "connect requires a PID or process name\n");
+    repl_emit_connect_diagnostic(diagnostic_policy,
+                                 MON_DIAG_MISSING_OPTION_ARGUMENT,
+                                 "connect requires a PID or process name");
     return 1;
   }
   char *end = NULL;
   errno = 0;
   unsigned long long numeric = strtoull(target, &end, 10);
   if (!errno && end && !*end && numeric > 0)
-    return repl_attach((uint64_t)numeric);
+    return repl_attach((uint64_t)numeric, diagnostic_policy);
 
 #if defined(_WIN32) || !defined(__linux__)
-  fprintf(stderr, "process-name connection is currently supported on Linux\n");
+  repl_emit_connect_diagnostic(
+      diagnostic_policy, MON_DIAG_UNSUPPORTED_COMMAND_PLATFORM,
+      "process-name connection is currently supported on Linux");
   return 1;
 #else
   char directory[512];
   if (!repl_control_directory(directory, sizeof(directory))) {
-    fprintf(stderr, "control runtime directory is too long\n");
+    repl_emit_connect_diagnostic(
+        diagnostic_policy, MON_DIAG_REPL_CONTROL_DIRECTORY_TOO_LONG,
+        "the process-control runtime directory exceeds its supported length");
     return 1;
   }
   DIR *records = opendir(directory);
   if (!records) {
-    fprintf(stderr, "no live Monad processes named '%s'\n", target);
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot read process-control runtime directory '%s': %s",
+             directory, strerror(errno));
+    repl_emit_connect_diagnostic(diagnostic_policy,
+                                 MON_DIAG_REPL_CONTROL_DIRECTORY_OPEN_FAILED,
+                                 message);
     return 1;
   }
   uint64_t matches[32];
@@ -7420,64 +8249,100 @@ int repl_connect(const char *target) {
   }
   closedir(records);
   if (match_count == 0) {
-    fprintf(stderr, "no live Monad processes named '%s'\n", target);
+    char message[512];
+    snprintf(message, sizeof(message),
+             "no live Monad process matches the requested name '%s'", target);
+    repl_emit_connect_diagnostic(diagnostic_policy,
+                                 MON_DIAG_REPL_PROCESS_NAME_NOT_FOUND, message);
     return 1;
   }
   if (match_count > 1) {
-    fprintf(stderr,
-            "process name '%s' is ambiguous; use one of these PIDs:", target);
-    for (size_t i = 0; i < match_count; ++i)
-      fprintf(stderr, " %llu", (unsigned long long)matches[i]);
-    fprintf(stderr, "\n");
+    char message[1024];
+    int written =
+        snprintf(message, sizeof(message),
+                 "process name '%s' is ambiguous; matching PIDs:", target);
+    size_t used = written < 0                          ? 0
+                  : (size_t)written >= sizeof(message) ? sizeof(message) - 1
+                                                       : (size_t)written;
+    for (size_t i = 0; i < match_count && used < sizeof(message) - 1; ++i) {
+      written = snprintf(message + used, sizeof(message) - used, " %llu",
+                         (unsigned long long)matches[i]);
+      if (written < 0 || (size_t)written >= sizeof(message) - used)
+        break;
+      used += (size_t)written;
+    }
+    repl_emit_connect_diagnostic(diagnostic_policy,
+                                 MON_DIAG_REPL_PROCESS_NAME_AMBIGUOUS, message);
     return 1;
   }
-  return repl_attach(matches[0]);
+  return repl_attach(matches[0], diagnostic_policy);
 #endif
 }
 
-void repl_run(void) {
-  REPLContext ctx;
-  repl_init(&ctx);
-  g_repl_ctx = &ctx;
-  repl_seed_wisp_arities(&ctx);
-
+typedef struct {
+  REPLContext *ctx;
+  const MonDiagnosticPolicy *diagnostic_policy;
+  bool initialized;
 #if !defined(_WIN32)
-  MonadControlServer *control = NULL;
-  char control_directory[512];
-  MonadControlError control_error = {0};
-  if (repl_control_directory(control_directory, sizeof(control_directory))) {
-    MonadControlConfig control_config;
-    monad_control_config_init(&control_config);
-    control_config.runtime_directory = control_directory;
-    control_config.bindings_provider = repl_control_bindings;
-    control_config.threads_provider = repl_control_threads;
-    control_config.evaluate_provider = repl_control_evaluate;
-    control_config.inspection_context = &ctx;
-    if (!monad_control_server_start(&control_config, &control, &control_error))
-      fprintf(stderr, "REPL control endpoint disabled: %s\n",
-              control_error.message);
-    else
-      g_repl_control = control;
-  }
+  MonadControlServer *control;
 #endif
+} ReplRunState;
 
+static void repl_run_initialize(void *opaque) {
+  ReplRunState *state = opaque;
+  if (!state || !state->ctx)
+    return;
+  if (!state->initialized) {
+    repl_init_internal(state->ctx, true, state->diagnostic_policy, false);
+    state->initialized = true;
+    repl_seed_wisp_arities(state->ctx);
+#if !defined(_WIN32)
+    char control_directory[512];
+    MonadControlError control_error = {0};
+    if (repl_control_directory(control_directory, sizeof(control_directory))) {
+      MonadControlConfig control_config;
+      monad_control_config_init(&control_config);
+      control_config.runtime_directory = control_directory;
+      control_config.bindings_provider = repl_control_bindings;
+      control_config.threads_provider = repl_control_threads;
+      control_config.evaluate_provider = repl_control_evaluate;
+      control_config.inspection_context = state->ctx;
+      if (!monad_control_server_start(&control_config, &state->control,
+                                      &control_error))
+        repl_emit_connect_diagnostic(state->diagnostic_policy,
+                                     MON_DIAG_REPL_LIVE_EVALUATOR_UNAVAILABLE,
+                                     control_error.message);
+      else
+        g_repl_control = state->control;
+    }
+#endif
+  }
+  g_repl_ctx = state->ctx;
+}
+
+int repl_run(const MonDiagnosticPolicy *diagnostic_policy) {
+  REPLContext ctx;
+  ReplRunState run_state = {.ctx = &ctx,
+                            .diagnostic_policy = diagnostic_policy};
   /* Emacs runs the process with INSIDE_EMACS set, or with TERM=dumb.
    * In both cases readline is useless (no terminal, no electric pairs)
    * and — crucially — it reads one line at a time via the pty, which
    * breaks multiline input.  Use the plain accumulation loop instead. */
   bool stdin_is_terminal = isatty(STDIN_FILENO);
-  bool use_readline = stdin_is_terminal && !getenv("INSIDE_EMACS") &&
-                      !(getenv("TERM") && strcmp(getenv("TERM"), "dumb") == 0);
+  bool readline_capable =
+      stdin_is_terminal && !getenv("INSIDE_EMACS") &&
+      !(getenv("TERM") && strcmp(getenv("TERM"), "dumb") == 0);
+  bool show_prompt = !(getenv("MONAD_NO_PROMPT") &&
+                       strcmp(getenv("MONAD_NO_PROMPT"), "0") != 0);
+  bool use_readline = readline_capable;
+
   /* Source-unit burst detection polls the descriptor after each physical
    * line.  Disable stdio read-ahead for pipes so bytes already buffered by
    * fgets cannot become invisible to that readiness check. */
   if (!stdin_is_terminal)
     setvbuf(stdin, NULL, _IONBF, 0);
 
-  /* MONAD_NO_PROMPT=1 suppresses the prompt entirely — useful when Emacs
-   * or another tool drives the process and handles its own prompt display. */
-  bool show_prompt = !(getenv("MONAD_NO_PROMPT") &&
-                       strcmp(getenv("MONAD_NO_PROMPT"), "0") != 0);
+  repl_run_initialize(&run_state);
 
   if (use_readline) {
     /* Force inputrc/keymap initialization before installing application
@@ -7507,8 +8372,8 @@ void repl_run(void) {
   char *line;
   while (1) {
 #if !defined(_WIN32)
-    if (control)
-      monad_control_checkpoint(control);
+    if (run_state.control)
+      monad_control_checkpoint(run_state.control);
 #endif
     bool readline_submission = false;
     if (use_readline) {
@@ -7539,7 +8404,7 @@ void repl_run(void) {
 
       char buf[4096];
 #if !defined(_WIN32)
-      if (control) {
+      if (run_state.control) {
         for (;;) {
           struct pollfd input = {STDIN_FILENO, POLLIN | POLLHUP, 0};
           int ready = poll(&input, 1, 100);
@@ -7547,7 +8412,7 @@ void repl_run(void) {
             continue;
           if (ready != 0)
             break;
-          monad_control_checkpoint(control);
+          monad_control_checkpoint(run_state.control);
         }
       }
 #endif
@@ -7664,7 +8529,8 @@ void repl_run(void) {
 #if !defined(_WIN32)
   rl_event_hook = NULL;
   g_repl_control = NULL;
-  monad_control_server_stop(control);
+  monad_control_server_stop(run_state.control);
 #endif
   repl_dispose(&ctx);
+  return 0;
 }

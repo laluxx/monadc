@@ -1,0 +1,12 @@
+:TEST-ID tests.type-system.union-rejects-unrelated-member
+:TEST-CONTEXT monadc.context.types.inclusive-unions
+:TEST-PURPOSE A function typed with a union rejects values outside every member.
+:TEST-ATOM An Int | Bool parameter rejects a String argument at compile time.
+:TEST-EXPECT fail:compile
+:TEST-TIER regression
+module Main
+
+define accept-union :: (Int | Bool) -> Int
+  _ -> 0
+
+show (accept-union "not a union member")

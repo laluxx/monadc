@@ -1,0 +1,343 @@
+#+TITLE: Monad 𝓓₂₂ — Independent Checking and Computational Equality
+#+SUBTITLE: Two implementations, one judgment, no unearned theorem authority
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Abstract
+
+Monad's dependent proof-language research is now past the point where
+additional constructors alone improve assurance. A theorem checker ought to
+reconstruct a typing derivation from explicit syntax, not believe the
+elaborator. A *second* checker ought to be independently implemented rather
+than import the first checker's normalization, parser or inference code.
+
+This cycle supplies a second executable *reference* model for the closed,
+constructive λΠΣ𝒰Id fragment specified in Cycles 19–21. Its evaluation engine
+uses syntactic substitution and reduction to normal forms; the first checker
+uses semantic closures, neutral values and normalization by evaluation (NbE).
+Both independently parse canonical bytes and synthesize types.
+
+The precise achievement is differential evidence for a restricted calculus,
+NOT a native Monad kernel, a metatheoretic proof, or a security guarantee.
+Any =DISAGREEMENT= or =UNKNOWN= is a non-admission result. Agreement must
+remain =AGREED_REFERENCE_CHECKED=, NEVER =CERTIFIED=.
+
+* I. Mathematical purpose and trust argument
+
+The intended judgment is
+
+                Γ ⊢ t : A                  (typing)
+                Γ ⊢ A : 𝒰ᵢ                 (formation)
+                Γ ⊢ t ≡ u : A             (definitional equality)
+
+but Cycle 22 transports only a *closed* candidate =⟨·, t, A⟩=. The wire
+format is =monad.closed-judgment/1=. No imported global environment 𝓔,
+axioms, opaque constants, mutually recursive declarations or tactics are
+trusted by these models. The checker re-derives the conclusion rather than
+trusting metadata attached to a syntax tree.
+
+The two oracles are intentionally *algorithmically dissimilar*:
+
+#+begin_example
+ Human notation                         explicit syntax
+ Γ ⊢ ?goal : A ──────── elaboration ────────────▶ ⟨t,A⟩
+                                                    │
+                                            canonical bytes
+                                                    │
+                            ┌───────────────────────┴───────────────────┐
+                            ▼                                           ▼
+                    Model α (Cycles 20–21)                      Model β (Cycle 22)
+                    de Bruijn indices                           tuple-based syntax
+                    closures and neutral levels                 explicit substitution
+                    normalization by evaluation                 weak-head + full NF
+                    scoped_kernel_reference.py                  independent_kernel_reference.py
+                    independent JSON decoder α                  independent JSON decoder β
+                            │                                           │
+                            └───────────────────────┬───────────────────┘
+                                                    ▼
+                                agreement / disagreement / unknown
+                                                    │
+                                          NO theorem seal
+                                          NO kernel authority
+#+end_example
+
+Despite separate code and evaluators, both run under the same Python
+interpreter and are based on the same paper theory. *Common-mode design
+errors remain possible*. Differential agreement is not a soundness proof.
+
+A future verifier should be implemented in Monad or a memory-safe language,
+using a separately audited parser, total normalizer with a stated reduction
+policy, explicit universe constraints and a private admission capability.
+Even a native implementation does not become trusted just by compiling.
+
+* II. Source calculus and universes
+
+In the current deliberately small calculus, =#0= is the latest de Bruijn
+variable; binders extend Γ on the right. Levels are integer constants and
+*noncumulative*. In particular 𝒰ᵢ : 𝒰ᵢ₊₁ but there is no rule silently
+promoting =𝒰ᵢ= to =𝒰ᵢ₊₂=. The transport profile bounds input indices and
+universe levels as a resource defense, not a mathematical level theorem.
+
+#+begin_example
+ ℓ ::= 0 | succ ℓ
+ Γ ::= · | Γ ▷ A
+ t ::= #i | 𝒰ℓ | Π(A,B) | λ(A,t) | t u | Σ(A,B)
+     | ⟨a,b : Σ⟩ | π₁(t) | π₂(t) | 𝟙 | ⋆
+     | Id A a b | refl A a | J(A,a,C,d,b,q)
+     | let A := v in t | (t : A)
+
+      Γ ⊢ A : 𝒰ᵢ          Γ ▷ A ⊢ B : 𝒰ⱼ
+ Π-F  ───────────────────────────────────────────
+             Γ ⊢ Π(A,B) : 𝒰max(i,j)
+
+      Γ ⊢ A : 𝒰ᵢ          Γ ▷ A ⊢ B : 𝒰ⱼ
+ Σ-F  ───────────────────────────────────────────
+             Γ ⊢ Σ(A,B) : 𝒰max(i,j)
+
+             Γ ▷ A ⊢ t : B
+ Π-I  ────────────────────────────
+           Γ ⊢ λ(A,t) : Π(A,B)
+
+       Γ ⊢ f : Π(A,B)     Γ ⊢ a : A
+ Π-E   ───────────────────────────────────
+               Γ ⊢ f a : B[a/#0]
+
+       Γ ⊢ A : 𝒰ᵢ    Γ ⊢ a : A    Γ ⊢ b : A
+ Id-F  ──────────────────────────────────────
+                  Γ ⊢ Id A a b : 𝒰ᵢ
+
+       Γ ⊢ A : 𝒰ᵢ            Γ ⊢ a : A
+ Id-I  ───────────────────────────────────
+                  Γ ⊢ refl A a : Id A a a
+
+       Γ,y:A,p:Id A a y ⊢ C(y,p) : 𝒰ⱼ
+       Γ ⊢ d : C(a,refl A a)
+       Γ ⊢ b : A           Γ ⊢ q : Id A a b
+ J-E   ──────────────────────────────────────
+                  Γ ⊢ J(A,a,C,d,b,q) : C(b,q)
+#+end_example
+
+As in intensional Martin-Löf type theory, =J= has a *proof-dependent motive*.
+When the two binders are introduced in order =y= then =p=, the body sees
+=#1 = y= and =#0 = p=. A one-binder or reversed substitution is wrong.
+Neither equality reflection nor K/UIP follows from the syntax.
+
+There is no built-in Prop, quotient, propositional proof irrelevance,
+function η, cumulativity, inductive families, universe polymorphism, or
+unchecked general recursion. Such features cannot be copied from Lean 4 or
+Agda by adopting their symbols: each requires new rules, implementation and
+metatheory. The fragment should remain small until its core is checked.
+
+* III. Explicit substitution calculus
+
+Define =↑ᵏ_c(t)= as shifting free indices of =t= by =k= above cutoff =c=.
+Under a binder the cutoff becomes =c+1=; under the motive of J it becomes
+=c+2=. A variable is transformed according to
+
+#+begin_example
+              ⎧ #i       i < c
+ ↑ᵏ_c(#i)  =  ⎨
+              ⎩ #(i+k)  i ≥ c
+
+ ↑ᵏ_c(λ(A,t)) = λ(↑ᵏ_c(A), ↑ᵏ_(c+1)(t))
+ ↑ᵏ_c(J(A,a,C,d,b,p))
+             = J(↑ᵏ_c(A), ↑ᵏ_c(a), ↑ᵏ_(c+2)(C),
+                 ↑ᵏ_c(d), ↑ᵏ_c(b), ↑ᵏ_c(p))
+#+end_example
+
+Simultaneous replacement =t[ρ]= for ρ = (r₀,…,rₖ₋₁) obeys:
+
+#+begin_example
+ #i[ρ] = rᵢ                  i < k
+ #i[ρ] = #(i−k)              i ≥ k
+
+ under d new binders:
+   bound i < d       ↦ #i
+   d ≤ i < d+k       ↦ ↑ᵈ(r_(i−d))
+   i ≥ d+k           ↦ #(i−k)
+#+end_example
+
+=ρ= is simultaneous, *not* an unsafe series of naive substitutions.
+J computes its motive using ρ = (q,b), in that order (proof first), while
+its base case uses ρ = (refl A a, a). This is why a two-binder test is more
+valuable than merely checking a trivial constant motive.
+
+Research obligations still outstanding:
+
+  1. Weakening: Γ ⊢ t:A implies Γ▷B ⊢ ↑¹(t):↑¹(A) with the right telescope
+     substitution and boundary conditions.
+  2. Substitution: Γ▷A ⊢ t:B and Γ ⊢ u:A imply Γ ⊢ t[u/#0]:B[u/#0].
+  3. Simultaneous substitution composition: t[σ][τ] = t[σ∘τ], modulo
+     well-typed context morphisms and correct de Bruijn lifting.
+  4. Scope and typing preservation for the two-binder motive of J.
+
+The tests exhibit examples; they do NOT constitute inductive proofs of
+these lemmas. Formalize them in a proof assistant before reducing the
+trusted theorem checker to this implementation.
+
+* IV. Independent conversion strategy
+
+Model α interprets terms into semantic closures and neutrals and quotes
+back (NbE). Model β recursively performs weak-head reductions and then
+normalizes remaining subexpressions with *syntactic* substitution. This
+creates separate failure modes for substitution, binding, sharing and
+neutral quotation.
+
+Supported computational conversion is generated by:
+
+#+begin_example
+ (λ(A,t)) u                       ↦β   t[u/#0]
+ π₁⟨a,b : Σ(A,B)⟩                  ↦βΣ  a
+ π₂⟨a,b : Σ(A,B)⟩                  ↦βΣ  b
+ let A := v in t                  ↦ζ   t[v/#0]
+ (t : A)                          ↦ann t
+ J(A,a,C,d,a,refl A a)            ↦βᴶ  d
+
+ Γ ⊢ t ≡ u : A     when   NF(t) = NF(u)
+#+end_example
+
+The raw J reduction is guarded against invalid reflexivity endpoints, even
+if evaluation is called outside type synthesis. In the typing checker, the
+path must additionally inhabit =Id A a b=, and the base must inhabit the
+instantiated motive. The reduction guard is *defense in depth*, not a
+replacement for the typing derivation.
+
+These are *untyped normal-form comparison routines used under a typed
+algorithm*. Their use on arbitrary raw terms is neither a decision
+procedure for judgmental equality nor a consistency argument. The intended
+proof of correctness must proceed by subject reduction, progress of the
+restricted reduction, strong normalization and type-directed conversion.
+
+Strong normalization is not proved by imposing an operation counter. A
+bounded checker can halt =UNKNOWN= before reaching a normal form, including
+for legitimate candidates. It must never identify exhaustion with falsehood
+or with verified equality. No η is silently added, because even apparently
+minor η extensions modify the conversion specification.
+
+* V. Differential protocol and conservative decision algebra
+
+The dual harness compares exact results from TWO independently run reference
+reviewers. It is not an election among checkers.
+
+| α | β | Published result |
+|---+---+------------------|
+| checked | checked | =AGREED_REFERENCE_CHECKED= |
+| rejected | rejected | =AGREED_REJECTED= |
+| checked | rejected | =DISAGREEMENT= |
+| rejected | checked | =DISAGREEMENT= |
+| unknown | any | =UNKNOWN= |
+| any | unknown | =UNKNOWN= |
+
+In all four cases no privileged value can be constructed. =DISAGREEMENT=
+blocks the pipeline and must preserve the exact artifact as a regression
+case. An agreed rejection asserts only that the candidate fails this narrow
+wire/theory profile, *not* that its claimed mathematical proposition is false.
+
+Formally, a future trust capability must obey
+
+#+begin_example
+   accepted_by(α,b) ∧ accepted_by(β,b)   ↛   kernel_certified(b)
+
+   Γ ⊢ t : A   ⇒   transport_sound(encode(t,A))      [UNPROVEN]
+   checked_α(b) ⇔ checked_β(b)                        [TESTED, NOT PROVEN]
+   accepted_kernel(b) ⇒ ∃t,A . decode(b)=(t,A) ∧ · ⊢ t:A
+                                                     [FUTURE SOUNDNESS GOAL]
+#+end_example
+
+Checksums identify byte sequences, never proofs. No tool should expose a
+=Trusted=, =Admit=, =Certified=, =Proof= or unchecked theorem-environment
+constructor based on either reference model's status.
+
+* VI. Executable evidence and adversarial methodology
+
+Two independently implemented JSON decoders reject forbidden tags, unknown
+members, duplicate object keys, noncanonical encoding, nonempty contexts,
+escaped variables, unbounded node counts, excessive depth, malformed
+universe levels and forged authority fields. Canonical bytes are compared
+exactly; a digest is informational only.
+
+The regression suite contains: concrete Π/Σ/Id/J judgments, β/ζ/Σ
+normalization, dependent two-binder motives, open-context prefix lookup,
+universe noncumulativity, random well-typed wrapper generation, malformed
+transport mutations, explicit work-budget exhaustion and monkeypatch
+experiments proving that failures in the first implementation need not
+propagate into the second.
+
+#+begin_src sh
+python3 -B core/tests/check_cycle22_independence.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle22_independent_kernel.py' -v
+python3 -B core/tests/review_kernel_artifact_dual.py \
+  core/tests/fixtures/cycle21-identity.json
+bash core/tests/run_derivation_cycle22_native.sh
+#+end_src
+
+The native script must exit with =BLOCKED= (status 2) when the compiler or
+native admission implementation is missing. Passing the Python suite and
+both checkers does not authorize success for the native gate.
+
+* VII. Open metatheory and engineering requirements
+
+** Theory still to prove
+
+- Formation, substitution, weakening, subject reduction and preservation
+  for β/ζ/Σ/J, with explicit context morphisms.
+- Confluence and strong normalization of the precisely specified fragment;
+  conversion completeness and stability under substitutions and weakening.
+- The universe consistency argument, including normalization of all sorts
+  and explicit exclusion of =𝒰ᵢ : 𝒰ᵢ=.
+- Canonical forms for 𝟙, Π, Σ, Id, and behavior of neutral equality proofs.
+- Algorithmic soundness of *both* implementations with respect to one
+  independently specified declarative relation; testing agreement alone
+  is insufficient.
+
+** Native and security work still to do
+
+- A real Monad checker using private term constructors and no unchecked
+  result-to-theorem conversion; native parser, bounded decoder, independent
+  test corpus, and formal handling of all error states.
+- Validation of proof-level universe constraints and dependency on a
+  checked definition environment, with transparent versus opaque δ policy.
+- An independent exported-artifact checker in another implementation
+  language, plus mutation/fuzz/property campaigns and multi-version
+  protocol compatibility discipline.
+- An assurance argument for the compiler and runtime paths used by the
+  trusted checker; pure Python reference tests are not that argument.
+
+* VIII. Research lineage and exact limits of comparison
+
+- Lean 4, *Elaboration and Compilation*, §2.3 The Kernel:
+  https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/
+  Independent kernel implementations and elaborator/kernel separation.
+  Lean's actual calculus includes far more than this Monad research fragment;
+  especially impredicative Prop and verified inductive recursors are NOT
+  introduced here by analogy.
+- Lean 4, *The Type System*:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/
+  Reduction and definitional equality form part of the trusted checker.
+- Andreas Abel, Joakim Öhman, Andrea Vezzosi (POPL 2018),
+  *Decidability of conversion for type theory in type theory*:
+  https://doi.org/10.1145/3158111
+  A verified conversion algorithm is a theorem about the algorithm, not a
+  consequence of unit tests or an implementation's terminological labels.
+- PLFA, *De Bruijn indices*:
+  https://plfa.github.io/DeBruijn/
+  Scope and substitution discipline, with explicit binder shifting.
+
+** End of cycle
+
+The deliberate stopping condition is to *integrate and certify* the existing
+fragment before adding HITs, univalence, quotients, inductive recursion,
+unrestricted effects or more universe axioms. The next credible advance is
+not a larger theory signature; it is a native closed-artifact type checker
+that survives independent comparison and exposes no uncontrolled admission
+constructor.
+
+* Appendix: scope of the logical fragment
+
+The broader NaturalDeduction layer studies ⊥ and disjunction, but this
+closed λΠΣ𝒰Id transport profile has no dedicated empty-type constructor.
+Consequently neither ex falso nor a corresponding closed consistency check
+for ⊥ is implemented at the artifact layer; adding it must require a new
+versioned theory/transport contract and independent rule implementations.

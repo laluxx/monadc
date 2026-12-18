@@ -1,0 +1,131 @@
+#+TITLE: Cycle 60 — Native Standalone Kernel, Independent HIR Rechecking, and the Production Boundary
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:2
+
+* I. Integration milestone
+
+The Cycle 59 release contains no production =monadc= compiler sources, HIR
+headers, trusted kernel entrypoints, or installer. This was checked against
+its exact released archive, not assumed. =monadc= and =agda= were also absent
+from this environment. Consequently *production compiler admission remains
+blocked*. Pretending the Python reference checker is production code would
+invalidate the entire trust argument.
+
+Cycle 60 therefore makes the strongest independent native advance possible
+from the supplied materials: a separately compiled C++17 executable with its
+own JSON parser, term constructors, scoped substitution, weak-head/beta-zeta-
+projection/J normalization, dependent typechecking and module application
+checking. It neither imports the Python checker nor produces trusted theorem
+certificates. The Python bridge only serializes the existing Cycle 59 HIR
+submission and registry to the native executable.
+
+* II. Research grounding
+
+- Agda Core: https://github.com/jespercockx/agda-core
+- Well-scoped substitution: https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Substitute.agda
+- Formal typing: https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- Checker: https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/TypeCheck.agda
+- Cockx / Liesnikov: https://jesper.cx/files/building-a-cbc-type-checker.pdf
+
+The APLAS 2024 paper explicitly does *not* establish termination or
+positivity. Its correct-by-construction approach involves typing derivations;
+this standalone implementation dynamically rechecks terms and carries no
+machine-checked derivation witness. The two are not equivalent.
+
+* III. Implemented independent kernel surface
+
+  - An independent C++17 JSON parser with duplicate-key rejection, bounded
+    object/depth sizes, integer-only indices, strict tagged term grammar.
+  - Predicative noncumulative universes: =Setᵢ : Set(i+1)=.
+  - =Π=, =λ=, application, =Σ=, dependent pair and projections.
+  - =Id=, =refl=, =J= with a motive under *two* binders.
+  - =let=, type annotations, dependent conversion and checked contexts.
+  - Capture-avoiding de Bruijn shifting and simultaneous substitution.
+  - Revalidation of a supplied frozen module telescope and exported bodies.
+  - Checking of submitted declaration identity, type, binders and body.
+  - Checking of contextual dependent substitutions into module applications.
+  - Fail-closed whole-submission verdict; NO persistent publication.
+  - A C++ executable independent of Python with native adversarial tests.
+
+* IV. Important boundaries
+
+1. The JSON registry is applicant-controlled, and cannot authenticate the
+   compiler-owned global signature. The executable checks its mathematical
+   consistency, not the authorization of an origin.
+2. Native source-to-HIR correspondence still uses the reference frontend.
+   The C++ checker does not parse Monad source.
+3. =monadc= does not compile this module yet; no native HIR ABI was supplied.
+4. No inductive recursion, positivity checker, termination checker, proof
+   erasure, guarded recursion, rewrite rules or higher inductives are trusted.
+5. The implementation is tested, not mechanically proved correct. Its
+   numerical fuel budgets reject exhausting terms rather than accepting them.
+6. The checker has no publication API; =publication: NONE= is intentional.
+7. Source digests are treated as observations. Hashes and schema versions
+   are NOT cryptographic certificates of provenance.
+8. The standalone checker is *not* Agda Core; it is an original small
+   reference-independent implementation of the overlapping calculus.
+
+* V. Reproducible execution
+
+#+begin_src sh
+bash core/Syntax/Agda/native/build.sh /tmp/monad-agda-independent-kernel
+PYTHONPATH=core/tests python3 -B core/tests/cycle60_native_hir_bridge.py \
+  core/tests/fixtures/Cycle59-Good.agda /tmp/cycle60-good.json
+/tmp/monad-agda-independent-kernel /tmp/cycle60-good.json
+python3 -B -m unittest discover -s core/tests -p 'test_cycle60*.py' -v
+bash core/tests/run_cycle60_native.sh
+#+end_src
+
+The native standalone test runner returns a pass for executable review, but
+=run_cycle60_native.sh= deliberately exits =2= for production acceptance.
+
+* VI. Required compiler-side API before claiming production success
+
+Compiler owner must provide at least:
+
+- Current repository or buildable compiler with exact target command-line.
+- Production =TypedHIR= constructors, source location / binder ABI,
+  represented universes, relevance, erasure and termination annotations.
+- Kernel-owned global signature access with immutable revision / visibility.
+- Independent kernel checking entrypoint and data type for checked judgments.
+- Transactional commit API that cannot be invoked with frontend booleans.
+- Executable compilation fixtures for nested modules and Σ/Id eliminators.
+- Termination/positivity checker integration points and the actual Agda tool.
+
+* VII. Next-cycle plan: actual dependencies, not more reference-only expansion
+
+** Cycle 61 — Production HIR interface + authoritative signature
+
+Take the supplied real compiler source; adapt Cycle 59's proposal representation
+into actual native HIR, with versioned binder/origin and substitution fields.
+Reject unknown flags, relevance and universe metadata. Disallow new
+publications until the kernel independently validates *compiler-owned* origins.
+
+** Cycle 62 — Kernel-owned module checking + atomic commit
+
+Make checked substitution, module-instantiation and public view rechecking
+operate on kernel-owned signatures. Add staged/committed stores and atomic
+rollback tests; test malformed last entries and simultaneous declarations.
+
+** Cycle 63 — Termination, positivity and coverage
+
+Admit inductive/recursive source only after trusted checks; reject negative
+occurrences and nonterminating unguarded recursion. Use size-change graphs
+and strict positivity, integrated with definitional equality.
+
+** Cycle 64 — Mechanics and subject-reduction proof
+
+Typecheck the Agda proof candidates with a pinned Agda toolchain. Prove
+weaken/renaming/substitution/subject reduction for the formal calculus,
+identifying any unproved extensions before production admission.
+
+** Cycles 65–72 — Integration hardening
+
+Complete source coverage, elaboration and implicit parameters, full
+module-system scope equivalence, optimizing runtime with proof erasure,
+reproducible builds, adversarial fuzzing, performance measurements, and
+production compiler/regression gates. Each cycle consumes the previous
+cycle's *actual* native ABI and proof obligations.
+
+Do not promote =NATIVE_STANDALONE_RECHECKED_NOT_MONADC= into a production
+success value under any circumstances.

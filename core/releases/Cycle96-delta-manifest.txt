@@ -1,0 +1,22 @@
+MONAD CORE — CYCLE 96 STRICT INCREMENTAL DELTA
+Base: reconstructed Cycle 95 (uploaded original + Cycles 81–95).
+Archive roots: core/
+Payload: only added/modified files; zero deletions and no unchanged inherited files.
+Native monadc: BLOCKED; new Monad code not compiled or mechanically proof-checked.
+Fragment target: explicit annotated Σ head redexes (fst/snd), two cases out of two in source; not full Agda compatibility.
+Validation: Cycle 96 source-contract and independent finite model: 17/17; focused Cycles 65–68 and 70–96: 612/612 (source-contract and independent-model checks; not native execution).
+Changed/added: 9 (5 new, 4 modified)
+Reconstructed Core file count: 832
+TAR SHA-256: 8beb1ce09d9ff4ef5929685308c81d21736bb6f45718ccebcdde117a9379a93b
+ZIP SHA-256: 377561e91380ca9cfb591f6b1cfbc9d6356c13727831e1978be197122473baf2
+
+FILES — SHA-256, SIZE (bytes), PATH
+eaf86c8f1fcf7c472e3c00c4ffd993c6a477e200eddb440899c5813f4cae05c2      8420  core/Syntax/Agda/Core/Checkers/KernelSigmaFiberReplay.mon  [ADDED]
+6aa59acd5d69511da2b791b16919ada1830b8f36c3dead63c7a500629ea84723      6006  core/Syntax/Agda/Core/Checkers/KernelSigmaHeadNaturality.mon  [ADDED]
+aceea3ee0c4d40fbc474b7f0280b924c91572234565cb5bc1457389a02c5c80d      7627  core/Syntax/Agda/Core/Checkers/KernelSigmaJExamples.mon  [MODIFIED]
+33121629fe0fd58bc7232698eb30e29a403166acb55cc61143026affc690e31e      7927  core/Syntax/Agda/Core/Checkers/KernelSigmaJReplay.mon  [MODIFIED]
+6141a1d042634453549118f52d6eec33b51d2ebba94a2b2f6c5275f0ac152137     20286  core/Syntax/Agda/Core/Rules/KernelCaseTyping.mon  [MODIFIED]
+2cd22130e842d599880556661c3ca044e65ea8d8433229067d686f68ee892b83      5268  core/Syntax/Agda/Core/Rules/KernelSigmaJJudgments.mon  [MODIFIED]
+50587a2a601efc910d0575b1574c8e601a764374a39eee8d15e54d93d3ce7b17     10630  core/docs/Cycle96-Dependent-Sigma-Fibre-Conversion-and-Head-Completeness.org  [ADDED]
+e36a7dd1749ed776a806340192ebba8ad165c94ce71b46033810bede46b81447       432  core/tests/run_cycle96_monadc.sh  [ADDED]
+a0e210c3274619a24c91781e52ec31b8a9c8544cea6b0517fd3b4f2304f6dc5a     10067  core/tests/test_cycle96_sigma_fibre_completion.py  [ADDED]

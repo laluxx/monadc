@@ -2,6 +2,7 @@
     global:
         monad_abi_signature_equal;
         monad_abi_signature_init;
+
         monad_binding_filter_init;
         monad_binding_snapshot_at;
         monad_binding_snapshot_count;

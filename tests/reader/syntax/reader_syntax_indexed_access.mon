@@ -1,0 +1,21 @@
+:TEST-ID tests.reader.syntax.indexed-access
+:TEST-CONTEXT dec.reader.extension-boundary
+:TEST-PURPOSE Reader-syntax expansion for two-dimensional indexed access.
+:TEST-ATOM An indexed-access template forwards the receiver and both indices to its target function.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MTIzCg==
+:TEST-TIER regression
+;;; reader_syntax_indexed_access.mon --- Two-dimensional indexed reader syntax
+
+reader-syntax Int
+  |A[i,j]| entry
+
+module Main
+
+define entry :: Int -> Int -> Int -> Int
+  matrix row column -> matrix + row * 10 + column
+
+define answer :: Int
+  |100[2,3]|
+
+show answer

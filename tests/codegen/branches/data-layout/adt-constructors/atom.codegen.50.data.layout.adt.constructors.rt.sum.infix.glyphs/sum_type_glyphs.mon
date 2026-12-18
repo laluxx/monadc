@@ -1,0 +1,40 @@
+:TEST-ID tests.codegen.sum-infix-glyph-aliases
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.50.data.layout.adt.constructors.rt.sum.infix.glyphs
+:TEST-QUALITY branch-regression
+:TEST-SUBSET adt-constructors
+:TEST-CATEGORY 50-data-layout
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.types.typekind-enum, monadc.context.wisp.sugar-transforms
+:TEST-PURPOSE Generic infix sum types and Left/Right glyph aliases behave as Either.
+:TEST-ATOM `factor-left` and `distribute-right` use `a | b` types and `←`/`→` constructors.
+:TEST-EXPECT compile, run
+:TEST-MENU-PATH codegen/branches/data-layout/adt-constructors/atom.codegen.50.data.layout.adt.constructors.rt.sum.infix.glyphs
+:TEST-CLI-TARGET codegen branches data-layout adt-constructors
+import Data.Either
+import Data.Tuple
+
+module Main
+
+tests
+  assert-eq (fst (factor-left (← (3, 17)))) 3
+    "infix sum factor-left preserves the shared coordinate"
+  assert-eq (fromLeft (snd (factor-left (← (3, 17)))) 0) 17
+    "left glyph constructs and matches the left sum branch"
+  assert-eq (fst (factor-left (→ (3, "buffer")))) 3
+    "infix sum factor-left preserves the right shared coordinate"
+  assert-eq (fromRight (snd (factor-left (→ (3, "buffer")))) "") "buffer"
+    "right glyph constructs and matches the right sum branch"
+  assert-eq (fst (fromLeft (distribute-right ((← 7), 13)) (0, 0))) 7
+    "distribute-right preserves the left payload through glyph patterns"
+  assert-eq (snd (fromLeft (distribute-right ((← 7), 13)) (0, 0))) 13
+    "distribute-right pairs the left payload with the shared value"
+  assert-eq (fst (fromRight (distribute-right ((→ "buffer"), 19)) ("", 0))) "buffer"
+    "distribute-right preserves the right payload through glyph patterns"
+  assert-eq (snd (fromRight (distribute-right ((→ "buffer"), 19)) ("", 0))) 19
+    "distribute-right pairs the right payload with the shared value"
+  assert-eq (arrow-identity 23) 23
+    "the infix Unicode function arrow remains a function arrow"
+
+define arrow-identity :: Int → Int
+  value -> value

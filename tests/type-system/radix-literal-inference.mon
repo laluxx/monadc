@@ -1,0 +1,19 @@
+:TEST-ID tests.type-system.radix-literal-inference
+:TEST-CONTEXT monadc.context.types.typekind-enum
+:TEST-PURPOSE Radix literals outside matrix literals retain ordinary Int inference.
+:TEST-ATOM Non-matrix hexadecimal, binary, and octal literals unify with Int without dependent Hex/Bin/Oct leakage.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+
+(module Main)
+
+define scalar-hex 0x20
+define scalar-bin 0b1010
+define scalar-oct 0o17
+
+define expects-int :: Int -> Int
+  value -> value
+
+(assert-eq (expects-int scalar-hex) 32 "hexadecimal scalar remains Int")
+(assert-eq (expects-int scalar-bin) 10 "binary scalar remains Int")
+(assert-eq (expects-int scalar-oct) 15 "octal scalar remains Int")

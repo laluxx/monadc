@@ -1,0 +1,20 @@
+:TEST-ID tests.type-system.class-certificate-required
+:TEST-CONTEXT monadc.context.typeclass
+:TEST-PURPOSE A class constraint remains an obligation when no methods are used.
+:TEST-ATOM An uncertified carrier cannot call a constrained identity.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC instance
+:TEST-TIER regression
+
+module Main
+
+class Certified a where
+  law identity-law :: a -> Bool
+    value -> True
+
+
+define certified-identity :: Certified a => a -> a
+  value -> value
+
+
+show (certified-identity 0.5)

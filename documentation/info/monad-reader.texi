@@ -1,0 +1,162 @@
+\input texinfo
+@setfilename monad-reader.info
+@settitle Monad Web Info Reader
+@documentencoding UTF-8
+@dircategory Development
+@direntry
+* Monad Web Info: (monad-reader). Browser-based GNU Info reading in the Monad documentation workspace.
+@end direntry
+
+@copying
+This guide documents the local Monad Web Info reader interface.  It is not
+Monad's language reference, compiler specification, or a substitute for the
+Mark-authored manual in @file{mark/docs/}.
+@end copying
+
+@node Top
+@top Monad Web Info Reader
+
+Welcome to the browser-based GNU Info reader in the Monad documentation
+workspace.  This small installed Info manual explains how to use the reader,
+not how the Monad programming language works.
+
+The authoritative Monad language manual is written in Mark.  Open it by
+choosing @emph{Monad manual} in the browser's navigation bar.
+
+@menu
+* Reading Nodes::         Understand Info's node graph.
+* Keyboard::              Emacs-style navigation in the web reader.
+* Search::                Look up text, nodes, manuals and indices.
+* Workspace::             Connect Info reading with Monad source tools.
+* Limitations::           Know which GNU Info features are available.
+* Reader Index::          Reader concepts at a glance.
+@end menu
+
+@node Reading Nodes
+@chapter Reading Nodes
+
+Each Info document consists of named nodes.  Every node may provide three
+pointers: @emph{Next}, @emph{Prev}, and @emph{Up}.  Menu entries lead to
+subnodes; cross-references can lead to other manuals.  The reader preserves
+these references from actual GNU Info files instead of inferring a tree from
+HTML headings.
+
+Choose an installed manual in the left library pane.  Its nodes appear in
+file order on the right.  Click a reference in the content area to visit its
+target.  The title bar displays your current file and node.
+
+@cindex nodes
+@cindex cross-references
+@cindex navigation pointers
+@cindex parent node
+@xref{Keyboard}, for the keys that follow these pointers.
+
+@node Keyboard
+@chapter Keyboard
+
+The browser reader implements an intentionally selected, document-oriented
+subset of Emacs Info commands.  A keyboard command applies when focus is not
+inside a form field or a command popup.
+
+@table @kbd
+@item n
+Follow the Next pointer.
+@item p
+Follow the Prev pointer.
+@item u
+Follow the Up pointer.
+@item t
+Visit the Top node in the current manual.
+@item d
+Visit the directory of installed manuals.
+@item l
+Return to an earlier node in Info history.
+@item r
+Move forward in Info history.
+@item g
+Prompt for a node name; @samp{(manual)Node} selects another manual.
+@item m
+Choose an entry in the node's Menu.
+@item f
+Follow a cross-reference from the node's body.
+@item i
+Search index nodes in the current manual.
+@item s
+Search text in the current manual.
+@item @key{SPC}
+Scroll down in the open node.
+@item @key{DEL}
+Scroll up in the open node.
+@item @key{TAB}
+Move focus to the next link (from the reading surface).
+@item @key{?}
+Show the implemented Info commands.
+@item @kbd{M-x}
+Open the command palette by typing Alt+X.
+@end table
+
+@cindex keyboard shortcuts
+@cindex history
+The interface also supports click and touch navigation.  The browser's own
+Back and Forward buttons operate on deep links; @kbd{l} and @kbd{r} use the
+reader's separate visited-node history.
+
+@node Search
+@chapter Search and Completion
+
+@kbd{g} offers node-name completion.  You can type @samp{(manual)Top} to
+navigate across installed manuals.  @kbd{m} lists Menu entries and @kbd{f}
+selects cross-references.  @kbd{i} searches index nodes; @kbd{s} searches
+the full text of the current manual.  Results open the original Info node,
+not an HTML copy.
+
+The local HTTP API provides @code{/__api/info/manuals},
+@code{/__api/info/node}, and @code{/__api/info/search}.  Search and navigation
+remain local to the running documentation server.
+
+@cindex search
+@cindex completion
+@cindex index entries
+
+@node Workspace
+@chapter Monad Workspace
+
+The GNU Info reader shares Monad's reader themes and connects to:
+
+@itemize @bullet
+@item The Mark-authored language documentation at @file{documentation/reader.html}.
+@item The project source explorer and editor at @file{documentation/editor.html}.
+@item The complete keyboard reference at @file{documentation/shortcuts.html}.
+@end itemize
+
+The browser interface offers links to those destinations and the command
+palette includes named actions.  These are separate workspace documents:
+Info navigation does not modify the compiler's source files.
+
+@cindex Source Desk
+@cindex Monad manual
+
+@node Limitations
+@chapter Limitations and File Support
+
+GNU Info files are read from an allowlisted set of local directories.
+Compressed @file{.gz}, @file{.xz}, and @file{.bz2} manuals are decoded with
+Python's standard library; @file{.zst} needs a local @command{zstd} utility.
+Indirect split manuals may provide individual numbered subfiles.
+
+The browser does not execute Emacs Lisp, use active Info nodes, or evaluate
+contents embedded in a manual.  Malformed or missing nodes produce explicit
+errors.  GNU Info files remain plain text and links are constructed as DOM
+nodes rather than rendered as untrusted HTML.  Some GNU Info constructs,
+such as complex image directives and uncommon historical quoting conventions,
+are not represented by this first interface.
+
+@cindex compressed files
+@cindex security
+@cindex split manuals
+
+@node Reader Index
+@unnumbered Reader Index
+@printindex cp
+
+@bye

@@ -5,17 +5,36 @@
 #include "infer.h"
 #include "types.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static void tc_codegen_error(CodegenContext *ctx, const char *fmt, ...) {
+static bool tc_debug_enabled(const CodegenContext *ctx,
+                             const char *environment_variable) {
+  if (ctx && ctx->diagnostic_policy.format == MON_DIAGNOSTIC_FORMAT_JSON)
+    return false;
+  const char *value = getenv(environment_variable);
+  return value && value[0] && strcmp(value, "0") != 0;
+}
+
+static void tc_codegen_error(CodegenContext *ctx, MonDiagnosticId id,
+                             const AST *ast, const char *fmt, ...) {
   va_list args;
   va_start(args, fmt);
   vsnprintf(ctx->error_msg, sizeof(ctx->error_msg), fmt, args);
   va_end(args);
-  fprintf(stderr, "%s\n", ctx->error_msg);
+
+  uint32_t line = ast && ast->line > 0 ? (uint32_t)ast->line : 0;
+  uint32_t column = ast && ast->column > 0 ? (uint32_t)ast->column : 0;
+  uint32_t end_column =
+      ast && ast->end_column > 0 ? (uint32_t)ast->end_column : 0;
+  if (mon_diag_emit(stderr, &ctx->diagnostic_policy, id, parser_get_filename(),
+                    line, column, line, end_column, ctx->error_msg) &&
+      ctx->diagnostic_failed)
+    *ctx->diagnostic_failed = true;
+
   if (ctx->error_jmp_set) {
     ctx->error_jmp_set = false;
     longjmp(ctx->error_jmp, 1);
@@ -56,10 +75,13 @@ void tc_registry_free(TypeClassRegistry *reg) {
     }
     free(c->superclass_names);
     free(c->superclass_type_vars);
-    for (int j = 0; j < c->assoc_count; j++)
+    for (int j = 0; j < c->assoc_count; j++) {
       free(c->assoc_types[j]);
+      free(c->assoc_kinds ? c->assoc_kinds[j] : NULL);
+    }
     if (c->assoc_types)
       free(c->assoc_types);
+    free(c->assoc_kinds);
     for (int j = 0; j < c->method_count; j++) {
       free(c->methods[j].name);
       free(c->methods[j].type_str);
@@ -149,9 +171,15 @@ static void tc_copy_class_into(TypeClassRegistry *dst, const TCClass *src) {
   c->assoc_count = src->assoc_count;
   c->assoc_types =
       malloc(sizeof(char *) * (src->assoc_count ? src->assoc_count : 1));
+  c->assoc_kinds =
+      malloc(sizeof(char *) * (src->assoc_count ? src->assoc_count : 1));
   for (int i = 0; i < src->assoc_count; i++)
     c->assoc_types[i] =
         src->assoc_types[i] ? strdup(src->assoc_types[i]) : NULL;
+  for (int i = 0; i < src->assoc_count; i++)
+    c->assoc_kinds[i] = src->assoc_kinds && src->assoc_kinds[i]
+                            ? strdup(src->assoc_kinds[i])
+                            : NULL;
 
   c->method_count = src->method_count;
   c->methods =
@@ -300,12 +328,180 @@ TCClass *tc_find_class(TypeClassRegistry *reg, const char *class_name) {
   return NULL;
 }
 
+static const char *tc_type_name_head(const char *type_name, size_t *head_length,
+                                     const char **after_head) {
+  if (!type_name)
+    return NULL;
+  const char *start = type_name;
+  while (isspace((unsigned char)*start))
+    start++;
+  const char *end = start + strlen(start);
+  while (start < end && *start == '(') {
+    int depth = 0;
+    bool wraps_all = true;
+    for (const char *at = start; at < end; at++) {
+      if (*at == '(')
+        depth++;
+      else if (*at == ')')
+        depth--;
+      if (depth == 0 && at + 1 < end) {
+        wraps_all = false;
+        break;
+      }
+    }
+    if (!wraps_all || depth != 0)
+      break;
+    start++;
+    end--;
+    while (start < end && isspace((unsigned char)*start))
+      start++;
+    while (end > start && isspace((unsigned char)end[-1]))
+      end--;
+  }
+  if (start < end && *start == '{' && end[-1] == '}') {
+    if (head_length)
+      *head_length = 3;
+    if (after_head)
+      *after_head = start + 1;
+    return "Set";
+  }
+  const char *head_end = start;
+  while (head_end < end &&
+         (isalnum((unsigned char)*head_end) || *head_end == '_' ||
+          *head_end == '?' || *head_end == '!'))
+    head_end++;
+  if (head_end == start)
+    return NULL;
+  if (head_length)
+    *head_length = (size_t)(head_end - start);
+  if (after_head)
+    *after_head = head_end;
+  return start;
+}
+
+static bool tc_instance_head_is_generic(const char *type_name) {
+  const char *after_head = NULL;
+  if (!tc_type_name_head(type_name, NULL, &after_head))
+    return false;
+  for (const char *at = after_head; *at;) {
+    if (!isalpha((unsigned char)*at)) {
+      at++;
+      continue;
+    }
+    const char *token = at++;
+    while (isalnum((unsigned char)*at) || *at == '_')
+      at++;
+    size_t length = (size_t)(at - token);
+    if ((*token >= 'a' && *token <= 'z') ||
+        (length == 1 && *token >= 'A' && *token <= 'Z'))
+      return true;
+  }
+  return false;
+}
+
+static bool tc_type_names_have_same_head(const char *left, const char *right) {
+  size_t left_length = 0;
+  size_t right_length = 0;
+  const char *left_head = tc_type_name_head(left, &left_length, NULL);
+  const char *right_head = tc_type_name_head(right, &right_length, NULL);
+  return left_head && right_head && left_length == right_length &&
+         strncmp(left_head, right_head, left_length) == 0;
+}
+
+static bool tc_tuple_type_pattern_matches(const char *actual,
+                                          const char *pattern) {
+  if (!actual || !pattern || actual[0] != '(' || pattern[0] != '(')
+    return false;
+
+  const char *actual_end = actual + strlen(actual);
+  const char *pattern_end = pattern + strlen(pattern);
+  while (actual_end > actual && isspace((unsigned char)actual_end[-1]))
+    actual_end--;
+  while (pattern_end > pattern && isspace((unsigned char)pattern_end[-1]))
+    pattern_end--;
+  if (actual_end <= actual + 1 || actual_end[-1] != ')' ||
+      pattern_end <= pattern + 1 || pattern_end[-1] != ')')
+    return false;
+
+  const char *actual_part = actual + 1;
+  const char *pattern_part = pattern + 1;
+  const char *actual_limit = actual_end - 1;
+  const char *pattern_limit = pattern_end - 1;
+  while (actual_part < actual_limit || pattern_part < pattern_limit) {
+    const char *actual_comma = actual_part;
+    const char *pattern_comma = pattern_part;
+    int actual_depth = 0;
+    int pattern_depth = 0;
+    while (actual_comma < actual_limit) {
+      if (*actual_comma == '(')
+        actual_depth++;
+      else if (*actual_comma == ')')
+        actual_depth--;
+      else if (*actual_comma == ',' && actual_depth == 0)
+        break;
+      actual_comma++;
+    }
+    while (pattern_comma < pattern_limit) {
+      if (*pattern_comma == '(')
+        pattern_depth++;
+      else if (*pattern_comma == ')')
+        pattern_depth--;
+      else if (*pattern_comma == ',' && pattern_depth == 0)
+        break;
+      pattern_comma++;
+    }
+
+    const char *actual_start = actual_part;
+    const char *actual_stop = actual_comma;
+    const char *pattern_start = pattern_part;
+    const char *pattern_stop = pattern_comma;
+    while (actual_start < actual_stop && isspace((unsigned char)*actual_start))
+      actual_start++;
+    while (actual_stop > actual_start &&
+           isspace((unsigned char)actual_stop[-1]))
+      actual_stop--;
+    while (pattern_start < pattern_stop &&
+           isspace((unsigned char)*pattern_start))
+      pattern_start++;
+    while (pattern_stop > pattern_start &&
+           isspace((unsigned char)pattern_stop[-1]))
+      pattern_stop--;
+
+    if (actual_start == actual_stop || pattern_start == pattern_stop)
+      return false;
+    bool pattern_variable = isalpha((unsigned char)*pattern_start) &&
+                            islower((unsigned char)*pattern_start);
+    for (const char *at = pattern_start; pattern_variable && at < pattern_stop;
+         at++)
+      if (!isalnum((unsigned char)*at) && *at != '_')
+        pattern_variable = false;
+    if (!pattern_variable) {
+      size_t actual_length = (size_t)(actual_stop - actual_start);
+      size_t pattern_length = (size_t)(pattern_stop - pattern_start);
+      if (actual_length != pattern_length ||
+          strncmp(actual_start, pattern_start, actual_length) != 0)
+        return false;
+    }
+
+    bool actual_done = actual_comma == actual_limit;
+    bool pattern_done = pattern_comma == pattern_limit;
+    if (actual_done != pattern_done)
+      return false;
+    if (actual_done)
+      return true;
+    actual_part = actual_comma + 1;
+    pattern_part = pattern_comma + 1;
+  }
+  return actual_part == actual_limit && pattern_part == pattern_limit;
+}
+
 TCInstance *tc_find_instance(TypeClassRegistry *reg, const char *class_name,
                              const char *type_name) {
   if (!reg || !class_name || !type_name)
     return NULL;
 
   TCInstance *subtype_match = NULL;
+  TCInstance *generic_head_match = NULL;
   for (int i = 0; i < reg->instance_count; i++) {
     TCInstance *inst = &reg->instances[i];
     if (strcmp(inst->class_name, class_name) == 0 &&
@@ -314,8 +510,16 @@ TCInstance *tc_find_instance(TypeClassRegistry *reg, const char *class_name,
     if (!subtype_match && strcmp(inst->class_name, class_name) == 0 &&
         type_name_is_subtype(type_name, inst->type_name))
       subtype_match = inst;
+    if (!subtype_match && inst->is_template &&
+        strcmp(inst->class_name, class_name) == 0 &&
+        tc_tuple_type_pattern_matches(type_name, inst->type_name))
+      subtype_match = inst;
+    if (!generic_head_match && strcmp(inst->class_name, class_name) == 0 &&
+        tc_instance_head_is_generic(inst->type_name) &&
+        tc_type_names_have_same_head(type_name, inst->type_name))
+      generic_head_match = inst;
   }
-  return subtype_match;
+  return subtype_match ? subtype_match : generic_head_match;
 }
 
 static bool tc_has_matching_template(TypeClassRegistry *reg,
@@ -473,6 +677,164 @@ static bool tc_replace_type_identifier(char *expression, size_t capacity,
   return true;
 }
 
+static bool tc_parse_associated_equation_name(const char *equation,
+                                              char **family,
+                                              char **parameters) {
+  if (!equation || !family || !parameters)
+    return false;
+  while (isspace((unsigned char)*equation))
+    equation++;
+  const char *family_end = equation;
+  while (*family_end && !isspace((unsigned char)*family_end))
+    family_end++;
+  if (family_end == equation)
+    return false;
+  const char *parameter_start = family_end;
+  while (isspace((unsigned char)*parameter_start))
+    parameter_start++;
+  const char *parameter_end = equation + strlen(equation);
+  while (parameter_end > parameter_start &&
+         isspace((unsigned char)parameter_end[-1]))
+    parameter_end--;
+  *family = strndup(equation, (size_t)(family_end - equation));
+  *parameters =
+      parameter_start < parameter_end
+          ? strndup(parameter_start, (size_t)(parameter_end - parameter_start))
+          : strdup("");
+  if (!*family || !*parameters) {
+    free(*family);
+    free(*parameters);
+    *family = NULL;
+    *parameters = NULL;
+    return false;
+  }
+  return true;
+}
+
+static const char *tc_find_associated_equation_value(char **assoc_names,
+                                                     char **assoc_values,
+                                                     int assoc_count,
+                                                     const char *family) {
+  for (int i = 0; i < assoc_count; i++) {
+    char *candidate_family = NULL;
+    char *parameters = NULL;
+    bool parsed = tc_parse_associated_equation_name(
+        assoc_names[i], &candidate_family, &parameters);
+    bool matches = parsed && strcmp(candidate_family, family) == 0;
+    free(candidate_family);
+    free(parameters);
+    if (matches)
+      return assoc_values[i];
+  }
+  return NULL;
+}
+
+static bool tc_replace_associated_family_application(
+    char *signature, size_t capacity, const char *family,
+    const char *parameters, const char *replacement, bool *changed) {
+  if (!signature || !family || !parameters || !*parameters || !replacement)
+    return false;
+
+  char *parameter = strdup(parameters);
+  if (!parameter)
+    return false;
+  char *separator = strpbrk(parameter, " \t");
+  if (separator) {
+    *separator++ = '\0';
+    while (isspace((unsigned char)*separator))
+      separator++;
+    if (*separator) {
+      free(parameter);
+      return false;
+    }
+  }
+  bool wildcard = strcmp(parameter, "_") == 0;
+  char *search = signature;
+  size_t family_length = strlen(family);
+  while ((search = strstr(search, family)) != NULL) {
+    char before = search == signature ? '\0' : search[-1];
+    char after = search[family_length];
+    if ((before && tc_type_identifier_char(before)) ||
+        (after && tc_type_identifier_char(after))) {
+      search++;
+      continue;
+    }
+    char *argument_start = search + family_length;
+    while (*argument_start == ' ' || *argument_start == '\t')
+      argument_start++;
+    if (!*argument_start || *argument_start == ')' || *argument_start == ']' ||
+        *argument_start == ',') {
+      search += family_length;
+      continue;
+    }
+    char *argument_end = argument_start;
+    if (*argument_start == '(' || *argument_start == '[') {
+      char open = *argument_start;
+      char close = open == '(' ? ')' : ']';
+      int depth = 0;
+      do {
+        if (*argument_end == open)
+          depth++;
+        else if (*argument_end == close)
+          depth--;
+        if (!*argument_end)
+          break;
+        argument_end++;
+      } while (depth > 0);
+      if (depth != 0) {
+        free(parameter);
+        return false;
+      }
+    } else {
+      while (*argument_end && !isspace((unsigned char)*argument_end) &&
+             *argument_end != ')' && *argument_end != ']' &&
+             *argument_end != ',' && *argument_end != '-' &&
+             *argument_end != '>')
+        argument_end++;
+    }
+    if (argument_end == argument_start) {
+      search += family_length;
+      continue;
+    }
+
+    char *value = strdup(replacement);
+    char *argument =
+        strndup(argument_start, (size_t)(argument_end - argument_start));
+    if (!value || !argument) {
+      free(value);
+      free(argument);
+      free(parameter);
+      return false;
+    }
+    if (!wildcard &&
+        !tc_replace_type_identifier(value, 512, parameter, argument)) {
+      free(value);
+      free(argument);
+      free(parameter);
+      return false;
+    }
+
+    size_t prefix_length = (size_t)(search - signature);
+    size_t value_length = strlen(value);
+    size_t suffix_length = strlen(argument_end);
+    if (prefix_length + value_length + suffix_length + 1 > capacity) {
+      free(value);
+      free(argument);
+      free(parameter);
+      return false;
+    }
+    memmove(search + value_length, argument_end, suffix_length + 1);
+    memcpy(search, value, value_length);
+    search += value_length;
+    if (changed)
+      *changed = true;
+    free(value);
+    free(argument);
+  }
+  free(parameter);
+  return true;
+}
+
 static char *tc_normalize_parenthesized_atom(const char *expression) {
   if (!expression)
     return NULL;
@@ -506,11 +868,23 @@ static char *tc_specialize_instance_equations(
   strcpy(specialized, expression);
   for (int pass = 0; pass <= assoc_count; pass++) {
     bool changed = false;
-    for (int i = 0; i < assoc_count; i++)
-      if (!tc_replace_type_application(specialized, sizeof(specialized),
-                                       assoc_names[i], class_type_var,
-                                       assoc_values[i], &changed))
+    for (int i = 0; i < assoc_count; i++) {
+      char *family = NULL;
+      char *parameters = NULL;
+      if (!tc_parse_associated_equation_name(assoc_names[i], &family,
+                                             &parameters))
         return NULL;
+      bool valid = *parameters ? tc_replace_associated_family_application(
+                                     specialized, sizeof(specialized), family,
+                                     parameters, assoc_values[i], &changed)
+                               : tc_replace_type_application(
+                                     specialized, sizeof(specialized), family,
+                                     class_type_var, assoc_values[i], &changed);
+      free(family);
+      free(parameters);
+      if (!valid)
+        return NULL;
+    }
     if (!changed)
       break;
   }
@@ -552,24 +926,22 @@ void tc_register_class(TypeClassRegistry *reg, AST *ast, CodegenContext *ctx) {
     const char *super_name = ast->class_decl.superclass_names[si];
     const char *super_var = ast->class_decl.superclass_type_vars[si];
     if (!tc_find_class(reg, super_name)) {
-      tc_codegen_error(ctx,
-                       "%s:%d:%d: error: unknown superclass '%s' for class "
-                       "'%s'",
-                       parser_get_filename(), ast->line, ast->column,
-                       super_name, ast->class_decl.name);
+      tc_codegen_error(ctx, MON_DIAG_UNKNOWN_TYPECLASS_SUPERCLASS, ast,
+                       "unknown superclass '%s' for class '%s'", super_name,
+                       ast->class_decl.name);
     }
     bool supported = strcmp(super_var, ast->class_decl.type_var) == 0;
     for (int ai = 0; ai < ast->class_decl.assoc_count; ai++)
       supported |= tc_is_associated_application(
           super_var, ast->class_decl.assoc_types[ai], ast->class_decl.type_var);
     if (!supported) {
-      tc_codegen_error(ctx,
-                       "%s:%d:%d: error: unsupported superclass constraint '%s "
-                       "%s' for class '%s %s'; expected the head type variable "
-                       "or an owned associated type applied to it",
-                       parser_get_filename(), ast->line, ast->column,
-                       super_name, super_var, ast->class_decl.name,
-                       ast->class_decl.type_var);
+      tc_codegen_error(
+          ctx, MON_DIAG_UNSUPPORTED_SUPERCLASS_CONSTRAINT, ast,
+          "unsupported superclass constraint '%s %s' for class '%s %s'; "
+          "expected the head type variable or an owned associated type "
+          "applied to it",
+          super_name, super_var, ast->class_decl.name,
+          ast->class_decl.type_var);
     }
   }
 
@@ -586,9 +958,12 @@ void tc_register_class(TypeClassRegistry *reg, AST *ast, CodegenContext *ctx) {
     }
     free(replacement->superclass_names);
     free(replacement->superclass_type_vars);
-    for (int i = 0; i < replacement->assoc_count; i++)
+    for (int i = 0; i < replacement->assoc_count; i++) {
       free(replacement->assoc_types[i]);
+      free(replacement->assoc_kinds ? replacement->assoc_kinds[i] : NULL);
+    }
     free(replacement->assoc_types);
+    free(replacement->assoc_kinds);
     for (int i = 0; i < replacement->method_count; i++) {
       free(replacement->methods[i].name);
       free(replacement->methods[i].type_str);
@@ -635,8 +1010,14 @@ void tc_register_class(TypeClassRegistry *reg, AST *ast, CodegenContext *ctx) {
   c->assoc_count = ast->class_decl.assoc_count;
   c->assoc_types =
       malloc(sizeof(char *) * (c->assoc_count ? c->assoc_count : 1));
+  c->assoc_kinds =
+      malloc(sizeof(char *) * (c->assoc_count ? c->assoc_count : 1));
   for (int i = 0; i < c->assoc_count; i++) {
     c->assoc_types[i] = strdup(ast->class_decl.assoc_types[i]);
+    c->assoc_kinds[i] =
+        ast->class_decl.assoc_kinds && ast->class_decl.assoc_kinds[i]
+            ? strdup(ast->class_decl.assoc_kinds[i])
+            : NULL;
   }
 
   /* Copy method signatures */
@@ -671,7 +1052,7 @@ void tc_register_class(TypeClassRegistry *reg, AST *ast, CodegenContext *ctx) {
     c->law_bodies[i] = ast_clone(ast->class_decl.law_bodies[i]);
   }
 
-  if (getenv("MONAD_TYPECLASS_DEBUG")) {
+  if (tc_debug_enabled(ctx, "MONAD_TYPECLASS_DEBUG")) {
     printf("Class: %s %s (%d methods, %d defaults, %d laws)\n", c->name,
            c->type_var, c->method_count, c->default_count, c->law_count);
     for (int i = 0; i < c->superclass_count; i++)
@@ -685,6 +1066,41 @@ void tc_register_class(TypeClassRegistry *reg, AST *ast, CodegenContext *ctx) {
     for (int i = 0; i < c->law_count; i++)
       printf("  law: %s :: %s\n", c->law_names[i], c->law_types[i]);
   }
+}
+
+static bool my_type_outer_parentheses_bind_name(const char *sig) {
+  if (!sig || sig[0] != '(')
+    return false;
+  size_t len = strlen(sig);
+  if (len < 4 || sig[len - 1] != ')')
+    return false;
+
+  int depth = 1;
+  const char *colon = NULL;
+  for (const char *at = sig + 1; at < sig + len - 1; at++) {
+    if (*at == '(' || *at == '[' || *at == '{')
+      depth++;
+    else if (*at == ')' || *at == ']' || *at == '}')
+      depth--;
+    else if (*at == ':' && depth == 1) {
+      colon = at;
+      break;
+    }
+  }
+  if (!colon || colon == sig + 1 || colon[1] == ':')
+    return false;
+
+  const char *start = sig + 1;
+  while (start < colon && isspace((unsigned char)*start))
+    start++;
+  if (start == colon || (!islower((unsigned char)*start) && *start != '_'))
+    return false;
+  for (const char *at = start; at < colon; at++)
+    if (!(isalnum((unsigned char)*at) || *at == '_' || *at == '-' ||
+          *at == '?' || *at == '!' || isspace((unsigned char)*at)))
+      return false;
+
+  return true;
 }
 
 static Type *my_type_parse_fn_arrow(const char *sig) {
@@ -717,7 +1133,8 @@ static Type *my_type_parse_fn_arrow(const char *sig) {
     for (int i = strlen(lhs_start) - 1; i >= 0 && lhs_start[i] == ' '; i--)
       lhs_start[i] = '\0';
 
-    if (lhs_start[0] == '(' && lhs_start[strlen(lhs_start) - 1] == ')') {
+    if (lhs_start[0] == '(' && lhs_start[strlen(lhs_start) - 1] == ')' &&
+        !my_type_outer_parentheses_bind_name(lhs_start)) {
       lhs_start[strlen(lhs_start) - 1] = '\0';
       lhs_start++;
     }
@@ -750,7 +1167,8 @@ static Type *my_type_parse_fn_arrow(const char *sig) {
     return type_optional(my_type_parse_fn_arrow(start));
   }
 
-  if (start[0] == '(' && start[strlen(start) - 1] == ')') {
+  if (start[0] == '(' && start[strlen(start) - 1] == ')' &&
+      !my_type_outer_parentheses_bind_name(start)) {
     start[strlen(start) - 1] = '\0';
     start++;
     return my_type_parse_fn_arrow(start);
@@ -977,7 +1395,9 @@ int tc_method_class_argument_index(TypeClassRegistry *reg,
       depth++;
     else if (*cursor == ')' || *cursor == ']')
       depth--;
-    if ((!*cursor || (depth == 0 && cursor[0] == '-' && cursor[1] == '>'))) {
+    if (!*cursor)
+      break;
+    if (depth == 0 && cursor[0] == '-' && cursor[1] == '>') {
       size_t length = (size_t)(cursor - start);
       char *argument = strndup(start, length);
       if (!argument)
@@ -987,8 +1407,6 @@ int tc_method_class_argument_index(TypeClassRegistry *reg,
       free(argument);
       if (mentions_class)
         return argument_index;
-      if (!*cursor)
-        break;
       argument_index++;
       cursor++;
       start = cursor + 1;
@@ -1017,17 +1435,53 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
 
   TCClass *c = tc_find_class(reg, class_name);
   if (!c) {
-    fprintf(stderr, "instance: unknown class '%s'\n", class_name);
-    return;
+    tc_codegen_error(ctx, MON_DIAG_UNKNOWN_TYPECLASS_INSTANCE, ast,
+                     "instance declaration names unknown class '%s'",
+                     class_name);
   }
+
+  Type *instance_head = type_from_name(type_name);
+  size_t head_var_capacity = strlen(type_name) + 1;
+  if (head_var_capacity > INT_MAX)
+    tc_codegen_error(ctx, MON_DIAG_TYPECLASS_ALLOCATION_FAILED, ast,
+                     "instance type head is too large to inspect");
+  int *head_vars = calloc(head_var_capacity, sizeof(*head_vars));
+  if (!head_vars) {
+    type_free(instance_head);
+    tc_codegen_error(ctx, MON_DIAG_TYPECLASS_ALLOCATION_FAILED, ast,
+                     "could not inspect instance type variables");
+  }
+  Substitution *empty_substitution = subst_create();
+  if (!empty_substitution) {
+    free(head_vars);
+    type_free(instance_head);
+    tc_codegen_error(ctx, MON_DIAG_TYPECLASS_ALLOCATION_FAILED, ast,
+                     "could not allocate instance type-variable analysis");
+  }
+  int head_var_count = 0;
+  infer_free_vars_type(empty_substitution, instance_head, head_vars,
+                       &head_var_count, (int)head_var_capacity);
+  subst_free(empty_substitution);
+  free(head_vars);
+  type_free(instance_head);
+  bool generic_head = head_var_count > 0;
 
   /* A batch transaction may preload the same concrete instance from Core
    * before compiling the user's module.  Re-emitting its ABI symbols would
    * produce duplicate linker definitions (and cannot replace the already
    * linked dictionary safely).  Keep the first coherent instance. */
-  TCInstance *predeclared = tc_find_instance(reg, class_name, type_name);
+  TCInstance *predeclared = NULL;
+  for (int i = 0; i < reg->instance_count; i++) {
+    TCInstance *candidate = &reg->instances[i];
+    if (!candidate->is_template &&
+        strcmp(candidate->class_name, class_name) == 0 &&
+        strcmp(candidate->type_name, type_name) == 0) {
+      predeclared = candidate;
+      break;
+    }
+  }
   if (predeclared && !predeclared->is_predeclared) {
-    if (getenv("MONAD_DEBUG_TYPECLASS"))
+    if (tc_debug_enabled(ctx, "MONAD_DEBUG_TYPECLASS"))
       fprintf(stderr, "instance %s %s: already registered, reusing it\n",
               class_name, type_name);
     return;
@@ -1038,22 +1492,34 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
    * consumers cannot disagree about which duplicate equation to use. */
   for (int ai = 0; ai < ast->instance_decl.assoc_count; ai++) {
     const char *name = ast->instance_decl.assoc_names[ai];
+    char *family = NULL;
+    char *parameters = NULL;
+    if (!tc_parse_associated_equation_name(name, &family, &parameters))
+      tc_codegen_error(ctx, MON_DIAG_TYPECLASS_ALLOCATION_FAILED, ast,
+                       "could not parse associated type equation '%s'", name);
     bool owned = false;
     for (int ci = 0; ci < c->assoc_count; ci++)
-      owned |= strcmp(name, c->assoc_types[ci]) == 0;
+      owned |= strcmp(family, c->assoc_types[ci]) == 0;
     if (!owned)
-      tc_codegen_error(
-          ctx,
-          "%s:%d:%d: error: unknown associated type '%s' in instance '%s %s'",
-          parser_get_filename(), ast->line, ast->column, name, class_name,
-          type_name);
-    for (int previous = 0; previous < ai; previous++)
-      if (strcmp(name, ast->instance_decl.assoc_names[previous]) == 0)
-        tc_codegen_error(ctx,
-                         "%s:%d:%d: error: duplicate associated type '%s' in "
-                         "instance '%s %s'",
-                         parser_get_filename(), ast->line, ast->column, name,
-                         class_name, type_name);
+      tc_codegen_error(ctx, MON_DIAG_UNKNOWN_ASSOCIATED_TYPE, ast,
+                       "unknown associated type '%s' in instance '%s %s'",
+                       family, class_name, type_name);
+    for (int previous = 0; previous < ai; previous++) {
+      char *previous_family = NULL;
+      char *previous_parameters = NULL;
+      bool previous_parsed = tc_parse_associated_equation_name(
+          ast->instance_decl.assoc_names[previous], &previous_family,
+          &previous_parameters);
+      bool duplicate = previous_parsed && strcmp(family, previous_family) == 0;
+      free(previous_family);
+      free(previous_parameters);
+      if (duplicate)
+        tc_codegen_error(ctx, MON_DIAG_DUPLICATE_ASSOCIATED_TYPE_EQUATION, ast,
+                         "duplicate associated type '%s' in instance '%s %s'",
+                         family, class_name, type_name);
+    }
+    free(family);
+    free(parameters);
   }
 
   for (int si = 0; si < c->superclass_count; si++) {
@@ -1070,36 +1536,32 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
                                           c->type_var))
           continue;
         associated = c->assoc_types[ai];
-        super_type = NULL;
-        for (int bi = 0; bi < ast->instance_decl.assoc_count; bi++) {
-          if (strcmp(ast->instance_decl.assoc_names[bi], associated) == 0)
-            super_type = ast->instance_decl.assoc_values[bi];
-        }
+        super_type = tc_find_associated_equation_value(
+            ast->instance_decl.assoc_names, ast->instance_decl.assoc_values,
+            ast->instance_decl.assoc_count, associated);
         if (!super_type)
-          tc_codegen_error(ctx,
-                           "%s:%d:%d: error: associated type '%s' requires an "
-                           "equation in instance '%s %s'",
-                           parser_get_filename(), ast->line, ast->column,
+          tc_codegen_error(ctx, MON_DIAG_MISSING_ASSOCIATED_TYPE_EQUATION, ast,
+                           "associated type '%s' requires an equation in "
+                           "instance '%s %s'",
                            associated, class_name, type_name);
         specialized_super_type = tc_specialize_instance_equations(
             c->type_var, type_name, ast->instance_decl.assoc_names,
             ast->instance_decl.assoc_values, ast->instance_decl.assoc_count,
             super_type);
         if (!specialized_super_type)
-          tc_codegen_error(ctx,
-                           "%s:%d:%d: error: cannot reduce associated "
-                           "superclass type '%s' in instance '%s %s'",
-                           parser_get_filename(), ast->line, ast->column,
-                           super_type, class_name, type_name);
+          tc_codegen_error(
+              ctx, MON_DIAG_UNREDUCIBLE_ASSOCIATED_SUPERCLASS_TYPE, ast,
+              "cannot reduce associated superclass type '%s' in instance "
+              "'%s %s'",
+              super_type, class_name, type_name);
         char *normalized_super_type =
             tc_normalize_parenthesized_atom(specialized_super_type);
         free(specialized_super_type);
         if (!normalized_super_type)
-          tc_codegen_error(ctx,
-                           "%s:%d:%d: error: out of memory reducing "
-                           "associated superclass type in '%s %s'",
-                           parser_get_filename(), ast->line, ast->column,
-                           class_name, type_name);
+          tc_codegen_error(
+              ctx, MON_DIAG_TYPECLASS_ALLOCATION_FAILED, ast,
+              "out of memory reducing associated superclass type in '%s %s'",
+              class_name, type_name);
         specialized_super_type = normalized_super_type;
         super_type = specialized_super_type;
         break;
@@ -1131,10 +1593,9 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     if (!supplied_by_context &&
         !tc_find_instance(reg, super_name, super_type) &&
         !tc_has_matching_template(reg, super_name, super_type)) {
-      tc_codegen_error(ctx,
-                       "%s:%d:%d: error: superclass constraint requires "
-                       "instance '%s %s' before '%s %s'%s%s",
-                       parser_get_filename(), ast->line, ast->column,
+      tc_codegen_error(ctx, MON_DIAG_MISSING_SUPERCLASS_INSTANCE, ast,
+                       "superclass constraint requires instance '%s %s' "
+                       "before '%s %s'%s%s",
                        super_name, super_type, class_name, type_name,
                        associated ? "; associated type " : "",
                        associated ? associated : "");
@@ -1189,20 +1650,17 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     inst->method_symbols[mi] = NULL;
   }
 
-  /* A constrained instance is a dictionary template, not a concrete
-   * dictionary.  Its methods mention evidence-bound type variables (for
-   * example `Evaluation e => Applicative (TotalDemand e)`), so emitting the
-   * body now would turn calls through that evidence into unresolved bare
-   * symbols such as `applyA`.  Retain the complete declaration for the
-   * concrete-instantiation path instead.  In particular, do not manufacture
-   * a null dictionary or a semantically fake method body merely to satisfy
-   * the native linker. */
-  inst->is_template = ast->instance_decl.constraint_count > 0;
+  /* Constrained instances are dictionary templates and cannot be emitted
+   * without their evidence. A constraint-free polymorphic head also retains
+   * its source for concrete specialization, but keeps a generic implementation
+   * as the fallback when an instance argument is still unresolved. */
+  inst->is_template = ast->instance_decl.constraint_count > 0 || generic_head;
   inst->source_ast = inst->is_template ? ast_clone(ast) : NULL;
-  if (inst->is_template) {
-    if (getenv("MONAD_DEBUG_TYPECLASS"))
-      fprintf(stderr, "Instance template: %s %s (%d constraints)\n", class_name,
-              type_name, ast->instance_decl.constraint_count);
+  if (ast->instance_decl.constraint_count > 0) {
+    if (tc_debug_enabled(ctx, "MONAD_DEBUG_TYPECLASS"))
+      fprintf(stderr, "Instance template: %s %s (%d constraints, %s head)\n",
+              class_name, type_name, ast->instance_decl.constraint_count,
+              generic_head ? "polymorphic" : "concrete");
     return;
   }
 
@@ -1234,7 +1692,7 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     }
 
     if (!body_lam) {
-      if (getenv("MONAD_DEBUG_TYPECLASS"))
+      if (tc_debug_enabled(ctx, "MONAD_DEBUG_TYPECLASS"))
         fprintf(stderr,
                 "instance %s %s: no implementation for method '%s' "
                 "and no default\n",
@@ -1260,14 +1718,14 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     char *specialized =
         tc_specialize_type_expression(reg, class_name, type_name, sig_buf);
     if (!specialized)
-      tc_codegen_error(ctx,
-                       "%s:%d:%d: error: cannot specialize method signature in "
-                       "instance '%s %s'",
-                       parser_get_filename(), ast->line, ast->column,
+      tc_codegen_error(ctx, MON_DIAG_METHOD_SIGNATURE_SPECIALIZATION_FAILED,
+                       ast,
+                       "cannot specialize method signature in instance "
+                       "'%s %s'",
                        class_name, type_name);
     strcpy(sig_buf, specialized);
     free(specialized);
-    if (getenv("MONAD_DEBUG_TYPECLASS"))
+    if (tc_debug_enabled(ctx, "MONAD_DEBUG_TYPECLASS"))
       fprintf(stderr, "specialized %s %s.%s :: %s\n", class_name, type_name,
               mname, sig_buf);
 
@@ -1283,6 +1741,12 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     } else {
       arrow_sig = sig_buf;
     }
+    const char *context_arrow = strstr(arrow_sig, "=>");
+    if (context_arrow) {
+      arrow_sig = context_arrow + 2;
+      while (*arrow_sig == ' ' || *arrow_sig == '\t')
+        arrow_sig++;
+    }
     Type *method_sig = my_type_parse_fn_arrow(arrow_sig);
     Type *t_iter = method_sig;
 
@@ -1295,7 +1759,9 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
         if (t_iter->arrow_param && t_iter->arrow_param->kind != TYPE_UNKNOWN) {
           const char *param_type = type_to_string(t_iter->arrow_param);
           free(typed_lam->lambda.params[pi].type_name);
-          if (t_iter->arrow_param->kind == TYPE_ARROW) {
+          if (t_iter->arrow_param->kind == TYPE_ARROW ||
+              (t_iter->arrow_param->kind == TYPE_LIST &&
+               t_iter->arrow_param->list_count > 1)) {
             char grouped[512];
             snprintf(grouped, sizeof(grouped), "(%s)", param_type);
             typed_lam->lambda.params[pi].type_name = strdup(grouped);
@@ -1346,7 +1812,7 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     inst->method_funcs[mi] = fn;
     inst->method_symbols[mi] = strdup(fn_name);
 
-    if (getenv("MONAD_TYPECLASS_DEBUG"))
+    if (tc_debug_enabled(ctx, "MONAD_TYPECLASS_DEBUG"))
       printf("  compiled method: %s -> %s\n", mname, fn_name);
   }
 
@@ -1357,9 +1823,9 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
   //
   LLVMTypeRef dict_t = tc_dict_type(reg, class_name, ctx);
   if (!dict_t) {
-    fprintf(stderr, "instance: could not create dict type for '%s'\n",
-            class_name);
-    return;
+    tc_codegen_error(ctx, MON_DIAG_TYPECLASS_ALLOCATION_FAILED, ast,
+                     "out of memory constructing the '%s' instance dictionary",
+                     class_name);
   }
 
   char dict_gname[256];
@@ -1377,7 +1843,7 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
   LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
   for (int mi = 0; mi < c->method_count; mi++) {
     if (!inst->method_funcs[mi]) {
-      if (getenv("MONAD_DEBUG_TYPECLASS"))
+      if (tc_debug_enabled(ctx, "MONAD_DEBUG_TYPECLASS"))
         fprintf(stderr,
                 "instance %s %s: method '%s' has no LLVM function, skipping "
                 "dict slot\n",
@@ -1446,7 +1912,7 @@ void tc_register_instance(TypeClassRegistry *reg, AST *ast,
     }
   }
 
-  if (getenv("MONAD_TYPECLASS_DEBUG"))
+  if (tc_debug_enabled(ctx, "MONAD_TYPECLASS_DEBUG"))
     printf("Instance: %s %s -> dict %s\n", class_name, type_name, dict_gname);
 }
 

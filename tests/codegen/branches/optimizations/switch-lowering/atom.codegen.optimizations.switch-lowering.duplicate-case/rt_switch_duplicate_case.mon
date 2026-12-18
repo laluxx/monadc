@@ -1,0 +1,24 @@
+:TEST-ID tests.codegen.optimizations.switch-lowering.duplicate-case
+:TEST-CONTEXT monadc.context.codegen.file-metadata
+:TEST-PURPOSE Duplicate integer cases retain ordered-if semantics and lower to a valid LLVM switch.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-COMPILE-FLAGS -O
+:TEST-EXPECT-IR-CONTAINS switch i64
+:TEST-EXPECT-STDOUT-B64 MTAKMzAKOTkK
+
+(module Main)
+
+(define choose
+  (lambda ([x : Int])
+    (if (= x 1)
+        10
+        (if (= x 1)
+            20
+            (if (= x 2)
+                30
+                99)))))
+
+(show (choose 1))
+(show (choose 2))
+(show (choose 3))

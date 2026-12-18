@@ -27,6 +27,6 @@
 :TEST-EXPECT-STDOUT-B64 MjIK
 
 (module Main)
-(define x 20)
+(define x (Int 20))
 (define (f [y : Int] -> Int) (+ x y))
 (show (f 2))

@@ -1,0 +1,212 @@
+#+TITLE: Cycle 101 — An Executable Bootstrap Obligation, Not Another Kernel
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-02
+#+OPTIONS: toc:3 num:t
+
+* I. The question after Cycle 100
+
+The Monad-written dependent kernel can express derivation-relevant,
+inductively indexed typing, conversion and declaration admission. The
+question of self-hosting is now different from the question of expressing
+these algorithms in Monad. For the first actual stage of bootstrap we must
+be able to:
+
+  1. Identify a *finite, acyclic* import closure containing an executable
+     Monad-owned checker entrypoint.
+  2. Compile that entire closure with the native compiler, not just pass
+     a parser test or execute a Python mimic of kernel semantics.
+  3. Execute a finite corpus of raw signatures and dependent programs.
+  4. Ensure that bad programs are rejected for the requested reason,
+     rather than due to an unrelated parser failure, missing library or
+     exhausted compiler runtime budget.
+  5. Retain the original proof objects through the compiler's typed
+     worklist and recheck the same raw input without trusting a status bit.
+
+These requirements form the *native bootstrap acceptance criterion*. The
+Cycle 101 implementation supplies a deterministic set of source modules,
+Monad-written acceptance code and executable runner contracts, but does NOT
+claim that native acceptance has been achieved: =monadc= is absent from the
+supplied Core archive.
+
+* II. Mathematical authority is separate from acceptance observations
+
+Let =Σ= be a raw ordinary signature, =Γ= a raw context, and =P= a raw
+=KernelProgram= containing inductive declarations and typed goals.
+
+A verified program has the shape
+
+\[
+  \mathrm{replay}(f,\Sigma,\Gamma,P)=\mathrm{Right}(V)
+\]
+
+where =V : VerifiedKernelProgram Σ Γ= is constructed by the original
+=certify=, =KernelAdmission=, =KernelProgramChecking= and associated
+proof-relevant rules. The host is not permitted to deserialize =V= or
+manufacture it from a Boolean.
+
+The typed handoff is separately defined by
+
+\[
+  \mathrm{work}(f,\Sigma,\Gamma,P)=\mathrm{Right}(W)
+\]
+
+where =W : CheckedKernelWork Σ Γ=. There is no duplicated AST, signature or
+conversion relation. Both methods reconstruct the original source
+admission. Their success carries the original =KernelHasType= and
+=KernelConverts= evidence; the observation =GoodCase= carries neither and
+must never be mistaken for such a proof.
+
+The conformance obligation is deliberately finite:
+
+\[
+  \forall i\in\{1,\ldots,24\},\quad
+  \mathrm{observed}(P_i)=\mathrm{expected}(P_i).
+\]
+
+A passing positive additionally requires that the number of checked goals
+and compiler-work judgments equals the length of the *untrusted* input's
+goal list. A passing negative additionally requires both replay and work
+handoff to reject at the expected phase.
+
+The negative test does not become valid because some compiler component
+crashed. Rejection caused by an earlier phase than expected is recorded as
+an observed failure, not a successful bad-program test.
+
+This is an executable acceptance criterion, NOT a metatheorem. A fully
+proved substitution theorem, reduction preservation, or completeness result
+remains a distinct mathematical obligation.
+
+* III. The discovered import cycle and its repair
+
+A new dependency-closure audit revealed a genuine strongly connected
+component in the Cycle 100 bootstrap graph. One representative cycle was:
+
+#+begin_example
+ConstructorElaboration
+  -> GlobalTypeCheck -> TypeCheck -> Reduce -> ConstructorCase
+  -> CertifiedIota -> IndexedIntroductions -> ConstructorElaboration
+#+end_example
+
+The accidental reverse edge was the import of =Reduce.CertifiedIota= by
+=Reduce.ConstructorCase=, solely for two *certificate projections*:
+
+#+begin_src monad
+checked-iota-target : SomeIota Σ Γ cs P → Term n
+checked-iota-target = target-of
+
+checked-iota-source : SomeIota Σ Γ cs P → Term n
+checked-iota-source = source-of
+#+end_src
+
+Those functions now live beside the original =SomeIota= definition in
+=Reduce.CertifiedIota=. This is an ownership repair: the untyped runtime
+reducer must not import its proof-producing checker merely to export an
+observation. It leaves all operational reduction equations unchanged.
+
+The historical Cycle 75 source-contract check has been adjusted to inspect
+the functions at their correct owning module. No consumer in the supplied
+Core called the old names from =ConstructorCase=; a downstream unbundled
+consumer of that path would need to update its import.
+
+* IV. Actual transitive bootstrap closure
+
+=core/tools/cycle101_bootstrap_closure.py= performs a deterministic DFS of
+real Monad =import= declarations. It recognizes both canonical
+=module X where= and older =module X [exports]= forms, excludes standalone
+=test/= programs from module-identity collision checks, and fails on:
+
+  - missing imported module implementations;
+  - duplicated module identities in the Core module tree;
+  - any cycle reachable from the entrypoint;
+  - stale file digests or a changed source graph.
+
+The generated =core/bootstrap/cycle101-closure.json= pins every reachable
+module name, relative file path, SHA-256 and its imports in dependency order.
+It is a reproducible source snapshot, not a cache of accepted typing proofs.
+The release-supplied closure contains 151 Monad modules. It does not include
+unreachable unrelated source files in the native request.
+
+#+begin_src sh
+python3 -B core/tools/cycle101_bootstrap_closure.py --check
+python3 -B core/tools/cycle101_bootstrap_closure.py --list
+#+end_src
+
+An import being present does not establish syntactic acceptance. The closure
+may contain constructs the current compiler does not yet implement, such as
+indexed GADT matching or erased module parameters. A compiler acceptance
+error at the first such module is a **real compiler work item**, not a reason
+to silently change the kernel theorem into an unchecked assertion.
+
+* V. First Monad-owned native conformance corpus
+
+=Checkers/KernelBootstrapConformance.mon= implements the phase-sensitive
+acceptance algorithm. =Checkers/KernelBootstrapCanaries.mon= imports
+existing raw programs from Cycles 83, 87, 89, 95, 98 and 100.
+
+| Class                        | Cases | Expected observation                    |
+|------------------------------+-------+-----------------------------------------|
+| Valid closed/linked programs |    10 | Both replay and checked work accepted   |
+| Malformed declarations       |     4 | Both reject in declaration admission    |
+| Malformed typed computations |    10 | Both reject while checking goals        |
+| Total                        |    24 | All results agree with their class      |
+
+The expected observations include forged constructor origins, wrong ι
+endpoints, missing arms, negative datatype fields, wrong dependent pair
+components and atomic late rejection. The actual Monad result is
+=bootstrap-result=, a pure =BootstrapSummary= computed by running every
+case. The =bootstrap-accepted?= Boolean is only an observation: it confers no
+kernel authority.
+
+* VI. Native driver protocol and release gates
+
+=core/tests/run_cycle101_monadc.sh= first checks the content-addressed
+module closure, then requires an executable
+=MONAD_CYCLE101_NATIVE_DRIVER=. The driver receives the topologically
+ordered =.mon= files as command-line arguments and MUST:
+
+  1. compile all supplied modules using the real Monad toolchain;
+  2. execute =KernelBootstrapCanaries.bootstrap-result=;
+  3. expose each actual result (case ID, observed success/rejection phase);
+  4. emit an exact line =MONAD_C101_NATIVE_PASS 24= only when the compiled
+     result is =BootstrapSucceeded 24=, with no case mismatches;
+  5. return nonzero on compiler errors, runtime errors or failed cases.
+
+A text line emitted by a simulated driver is NOT proof of native execution;
+all claimed evidence must be accompanied by the compiler/version, executed
+command and binary artifact provenance. Cycle 101 does not ship a synthetic
+native PASS driver. Missing driver results in exit status 2 and =BLOCKED=.
+
+At this moment, the documented pass evidence is limited to source-contract,
+import-graph and independent finite-model tests. The actual native compiler
+and full backend are outside the provided =core/= archive.
+
+* VII. Why this is a meaningful vertical slice
+
+The new source is *executable Monad*: it calls the original proof-producing
+checker, replays raw signatures, obtains certified compiler work and checks
+its cardinality. It is not a diagram, an axiomatized relation, or a second
+reference interpreter. The support tool identifies the true compile-time
+source dependency set. The evaluator/import cycle was fixed at its owning
+modules. These form the first measurable integration unit for stage 0.
+
+This cycle intentionally does not increase production self-hosting maturity
+until a native binary executes this suite. It does reduce uncertainty about
+what must be compiled and exposes an actual architectural impediment that
+was invisible to earlier "no missing imports" checks.
+
+* VIII. The next closed slice
+
+The next cycle should run this closure against the production compiler,
+fixing the *first actual syntax/elaboration/backend error* in its owning
+module or compiler implementation. Where the real compiler is unavailable,
+we should stop adding pretend-success test layers and instead collect the
+exact required syntax/features and the compiler driver contract.
+
+Stage 1: compiled Monad kernel evaluates the 24 conformance cases.
+Stage 2: production =monadc= uses the resulting =KernelTypedWork= in its
+own compilation process, not only as an external demo.
+Stage 3: a reproducible compiler rebuild verifies deterministic artifacts
+and behavioral agreement. IO can remain host-provided during Stage 1.
+
+No self-hosting score can increase from zero merely because Stage 1 has
+been specified in mathematical source.

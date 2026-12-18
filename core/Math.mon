@@ -31,22 +31,24 @@ define [phi       φ :: Float] 1.6180339887498949
 
 
 define factorial :: Int -> Int
-  n | <= 1      -> 1
-    | otherwise -> n * factorial (n - 1)
+  n -> if (n <= (Int 1)) then (Int 1)
+       else n * factorial (n - (Int 1))
 
 
 | Fibonacci is linear rather than the naive exponential recurrence: the
 | accumulator pair carries (F i, F (i+1)) so each index costs one step.
 | Internal helper; FIB guarantees a non-negative entry index.
 define fib-into :: Int -> Int -> Int -> Int
-  0 a _    -> a
-  n a b | > 0 -> fib-into (n - 1) b (a + b)
+  n a b ->
+    if (n <= (Int 0)) then a
+    else fib-into (n - (Int 1)) b (a + b)
 
 
 define fib :: Int -> Int
-  n | <= 0 -> 0
-    | <= 1 -> 1
-    | otherwise -> fib-into n 0 1
+  n ->
+    if (n <= (Int 0)) then (Int 0)
+    else if (n <= (Int 1)) then (Int 1)
+    else fib-into n (Int 0) (Int 1)
 
 
 define prime-check? :: Int -> Int -> Bool

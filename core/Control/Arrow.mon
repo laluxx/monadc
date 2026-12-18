@@ -85,35 +85,33 @@ class Category arr => Arrow arr where
   fanout left right ->
     composeCategory (split left right) (arr arrow-duplicate)
 
-  ;; higher-kinded: arr :: Type -> Type -> Type
-  ;; minimal complete definition: arr and first
-  ;;
-  ;; law: second f = arr swap >>> first f >>> arr swap
-  ;; law: split f g = first f >>> second g
-  ;; law: fanout f g = arr duplicate >>> split f g
+  | higher-kinded: arr :: Type -> Type -> Type
+  | minimal complete definition: arr and first
+  | law: second f = arr swap >>> first f >>> arr swap
+  | law: split f g = first f >>> second g
+  | law: fanout f g = arr duplicate >>> split f g
 
 
 class Arrow arr => ArrowZero arr where
   zeroArrow :: arr a b
 
-  ;; higher-kinded: arr :: Type -> Type -> Type
-  ;;
-  ;; zeroArrow supplies the arrow-level failure that ArrowPlus combines with.
-  ;; It carries no law of its own beyond existing as a value of every arrow
-  ;; type; ArrowPlus states the laws that relate it to altArrow.
+  | higher-kinded: arr :: Type -> Type -> Type
+  | zeroArrow supplies the arrow-level failure that ArrowPlus combines with.
+  | It carries no law of its own beyond existing as a value of every arrow
+  | type; ArrowPlus states the laws that relate it to altArrow.
 
 
 class ArrowZero arr => ArrowPlus arr where
   altArrow :: arr a b -> arr a b -> arr a b
 
-  ;; higher-kinded: arr :: Type -> Type -> Type
-  ;; law: altArrow zeroArrow f = f
-  ;; law: altArrow f zeroArrow = f
-  ;; law: altArrow (altArrow f g) h = altArrow f (altArrow g h)
-  ;;
-  ;; zeroArrow/altArrow make arr a b a monoid, exactly as Alternative's
-  ;; empty/alt make f a one. A parser or stream arrow uses this pair for
-  ;; "run the first alternative, falling back to the second on failure."
+  | higher-kinded: arr :: Type -> Type -> Type
+  | law: altArrow zeroArrow f = f
+  | law: altArrow f zeroArrow = f
+  | law: altArrow (altArrow f g) h = altArrow f (altArrow g h)
+  |
+  | zeroArrow/altArrow make arr a b a monoid, exactly as Alternative's
+  | empty/alt make f a one. A parser or stream arrow uses this pair for
+  | "run the first alternative, falling back to the second on failure."
 
 
 define either-mirror :: Either a b -> Either b a
@@ -143,46 +141,46 @@ class Arrow arr => ArrowChoice arr where
   fanin leftLeg rightLeg ->
     composeCategory (arr either-merge) (splitSum leftLeg rightLeg)
 
-  ;; higher-kinded: arr :: Type -> Type -> Type
-  ;; minimal complete definition: left
-  ;;
-  ;; law: right f = arr either-mirror >>> left f >>> arr either-mirror
-  ;; law: splitSum f g = left f >>> right g
-  ;; law: fanin f g = splitSum f g >>> arr either-merge
-  ;;
-  ;; left must only act on the Left branch and pass a Right value through
-  ;; untouched (and dually for right once derived), the same "leave the other
-  ;; side alone" discipline first/second already carry for products.
+  | higher-kinded: arr :: Type -> Type -> Type
+  | minimal complete definition: left
+  |
+  | law: right f = arr either-mirror >>> left f >>> arr either-mirror
+  | law: splitSum f g = left f >>> right g
+  | law: fanin f g = splitSum f g >>> arr either-merge
+  |
+  | left must only act on the Left branch and pass a Right value through
+  | untouched (and dually for right once derived), the same "leave the other
+  | side alone" discipline first/second already carry for products.
 
 
 class Arrow arr => ArrowApply arr where
   applyArrow :: arr (arr a b, a) b
 
-  ;; higher-kinded: arr :: Type -> Type -> Type
-  ;; law: applyArrow after arr (lambda (x) (f, x)) behaves as running f on x
-  ;;      for every fixed arrow value f
-  ;;
-  ;; ArrowApply is the point at which Arrow stops being weaker than Monad: an
-  ;; arrow that can implement applyArrow can construct arr a b values from
-  ;; ordinary data and run them immediately, exactly what bind does for a
-  ;; Monad. A Kleisli arrow (the arrow a -> m b built from any Monad m)
-  ;; always has ArrowApply, recovered directly from bind; genuinely
-  ;; first-order arrows, such as most stream processors or wired circuits,
-  ;; typically cannot implement it at all, which is exactly the expressive
-  ;; line ArrowApply is meant to mark.
+  | higher-kinded: arr :: Type -> Type -> Type
+  | law: applyArrow after arr (lambda (x) (f, x)) behaves as running f on x
+  |      for every fixed arrow value f
+  |
+  | ArrowApply is the point at which Arrow stops being weaker than Monad: an
+  | arrow that can implement applyArrow can construct arr a b values from
+  | ordinary data and run them immediately, exactly what bind does for a
+  | Monad. A Kleisli arrow (the arrow a -> m b built from any Monad m)
+  | always has ArrowApply, recovered directly from bind; genuinely
+  | first-order arrows, such as most stream processors or wired circuits,
+  | typically cannot implement it at all, which is exactly the expressive
+  | line ArrowApply is meant to mark.
 
 
 class Arrow arr => ArrowLoop arr where
   loop :: arr (a, c) (b, c) -> arr a b
 
-  ;; higher-kinded: arr :: Type -> Type -> Type
-  ;; law: loop (first f) = f                                  (left tightening)
-  ;; law: loop (composeCategory (arr arrow-swap) (composeCategory f (arr arrow-swap))) = loop f
-  ;;                                                            (sliding)
-  ;; law: first (loop f) = loop (arr assoc >>> first f >>> arr unassoc)
-  ;;                                                            (superposing, informal)
-  ;;
-  ;; loop feeds an arrow's second output back into its second input, giving
-  ;; arr a form of value-level recursion without requiring the host language
-  ;; to hand every arrow instance its own notion of laziness or fixpoint --
-  ;; the arrow-level counterpart of MonadFix's mfix.
+  | higher-kinded: arr :: Type -> Type -> Type
+  | law: loop (first f) = f                                  (left tightening)
+  | law: loop (composeCategory (arr arrow-swap) (composeCategory f (arr arrow-swap))) = loop f
+  |                                                            (sliding)
+  | law: first (loop f) = loop (arr assoc >>> first f >>> arr unassoc)
+  |                                                            (superposing, informal)
+  |
+  | loop feeds an arrow's second output back into its second input, giving
+  | arr a form of value-level recursion without requiring the host language
+  | to hand every arrow instance its own notion of laziness or fixpoint --
+  | the arrow-level counterpart of MonadFix's mfix.

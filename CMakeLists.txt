@@ -52,7 +52,7 @@ execute_process(
 separate_arguments(LLVM_CONFIG_LDFLAGS_LIST UNIX_COMMAND "${LLVM_CONFIG_LDFLAGS}")
 separate_arguments(LLVM_CONFIG_LIBS_LIST UNIX_COMMAND "${LLVM_CONFIG_LIBS}")
 
-set(MONADC_WARNING_FLAGS -Wall -Wextra)
+set(MONADC_WARNING_FLAGS -Wall -Wextra -Werror)
 set(MONADC_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
 # Keep project-private quoted headers out of the angle-bracket search path.
 # Monad has a features.h; using -Isrc would shadow libc <features.h>.
@@ -70,6 +70,7 @@ set(MONADC_RUNTIME_SOURCES
   "${MONADC_SOURCE_DIR}/arena.c"
   "${MONADC_SOURCE_DIR}/runtime.c"
   "${MONADC_SOURCE_DIR}/runtime_errors.c"
+  "${MONADC_SOURCE_DIR}/compiler_diagnostic.c"
   "${MONADC_SOURCE_DIR}/runtime_control.c"
 )
 if(NOT WIN32)
@@ -89,8 +90,12 @@ set(MONADC_COMPILER_SOURCES
   ${MONADC_TOOLING_SOURCES}
   ${MONADC_EMIT_SOURCES}
   "${MONADC_SOURCE_DIR}/embed/frontend_transaction.c"
+  "${MONADC_SOURCE_DIR}/HIR/src/hir_sha256.c"
+  "${MONADC_SOURCE_DIR}/mimg/mimg.c"
+  "${MONADC_SOURCE_DIR}/mimg/cache.c"
 )
 list(REMOVE_ITEM MONADC_COMPILER_SOURCES ${MONADC_RUNTIME_SOURCES})
+list(APPEND MONADC_COMPILER_SOURCES "${MONADC_SOURCE_DIR}/compiler_diagnostic.c")
 list(REMOVE_ITEM MONADC_COMPILER_SOURCES "${MONADC_SOURCE_DIR}/live_main.c")
 if(WIN32)
   list(REMOVE_ITEM MONADC_COMPILER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/src/debugger.c" src/debugger.c)
@@ -138,13 +143,13 @@ target_link_libraries(monad PRIVATE
 
 # Small public embedding surface. The full compiler embedding libraries remain
 # owned by the Makefile, which is the canonical release build.
-add_library(monad_embed_static STATIC src/embed/runtime.c src/embed/foreign.c src/embed/registry.c src/embed/value.c src/embed/object_space.c src/embed/monad.c)
+add_library(monad_embed_static STATIC src/embed/runtime.c src/embed/foreign.c src/embed/registry.c src/embed/value.c src/embed/object_space.c src/embed/monad.c src/embed/diagnostic_status.c src/compiler_diagnostic.c)
 set_target_properties(monad_embed_static PROPERTIES OUTPUT_NAME monad-embed POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(monad_embed_static PRIVATE MONAD_EMBED_BUILD _POSIX_C_SOURCE=200809L)
 target_compile_options(monad_embed_static PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} -fvisibility=hidden)
 target_include_directories(monad_embed_static PRIVATE ${MONADC_INCLUDE_DIRS})
 
-add_library(monad_embed_shared SHARED src/embed/runtime.c src/embed/foreign.c src/embed/registry.c src/embed/value.c src/embed/object_space.c src/embed/monad.c)
+add_library(monad_embed_shared SHARED src/embed/runtime.c src/embed/foreign.c src/embed/registry.c src/embed/value.c src/embed/object_space.c src/embed/monad.c src/embed/diagnostic_status.c src/compiler_diagnostic.c)
 set_target_properties(monad_embed_shared PROPERTIES OUTPUT_NAME monad-embed POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(monad_embed_shared PRIVATE MONAD_EMBED_BUILD _POSIX_C_SOURCE=200809L)
 target_compile_options(monad_embed_shared PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} -fvisibility=hidden)
@@ -160,8 +165,19 @@ target_include_directories(tooling_cst_test PRIVATE src/tooling)
 target_compile_options(tooling_cst_test PRIVATE ${MONADC_WARNING_FLAGS})
 add_test(NAME tooling_cst_roundtrip COMMAND tooling_cst_test)
 
+add_executable(compiler_diagnostic_test
+  src/testing/contracts/fixtures/compiler_diagnostic_test.c
+  src/compiler_diagnostic.c
+)
+target_compile_options(compiler_diagnostic_test PRIVATE ${MONADC_WARNING_FLAGS})
+target_link_libraries(compiler_diagnostic_test PRIVATE Threads::Threads)
+add_test(NAME compiler_diagnostic_registry_and_policy
+  COMMAND compiler_diagnostic_test
+)
+
 add_executable(tooling_rewrite_test
   src/testing/contracts/fixtures/tooling_rewrite_test.c
+  src/compiler_diagnostic.c
   src/tooling/diagnostic.c
   src/tooling/rewrite.c
 )
@@ -184,6 +200,8 @@ set_tests_properties(monad_test_suite_menu PROPERTIES
   ENVIRONMENT "MONAD_BINARY=$<TARGET_FILE:monad>"
 )
 monadc_python_test(windows_portability_contract src.testing.contracts.test_windows_portability)
+monadc_python_test(agda_proof_submissions_contract src.testing.contracts.test_agda_proof_submissions)
+monadc_python_test(compiler_diagnostic_integration_contract src.testing.contracts.test_compiler_diagnostics)
 monadc_python_test(cmake_build_contract src.testing.contracts.test_cmake_build)
 monadc_python_test(unified_test_entrypoint_contract src.testing.contracts.test_unified_test_entrypoint)
 monadc_python_test(checkout_local_paths_contract src.testing.contracts.test_checkout_local_paths)
@@ -191,6 +209,7 @@ monadc_python_test(repl_contract src.testing.contracts.test_repl)
 monadc_python_test(how_to_examples src.testing.contracts.test_how_to_examples)
 monadc_python_test(core_zero_cost_contract src.testing.contracts.test_core_zero_cost)
 monadc_python_test(anonymous_finite_type_contract src.testing.contracts.test_anonymous_finite_types)
+monadc_python_test(bootstrap_native_contract src.testing.contracts.test_bootstrap_native)
 
 install(TARGETS monad monad_runtime monad_embed_static monad_embed_shared
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}

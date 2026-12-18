@@ -1,0 +1,200 @@
+#+title: Cycle 89 — Kernel-Native β/ι Conversion and Typed Spine Preservation
+#+subtitle: Executable Monad judgments, provenance, replay and bootstrap obligations
+#+author: Laluxx
+#+property: header-args :eval never
+
+* I. Why Cycle 89 exists
+
+The previous Core admits certified constructor values, recursively
+checks their dependent fields, eliminates linked closed families, and
+reconstructs typed ι steps. Nevertheless, ordinary β conversion is
+not sufficient for a function whose argument is an inductive term
+admitted only in KernelSignature. This is a real gap in compositional
+conversion, not merely a missing evaluator optimization.
+
+Cycle 89 adds native β, preserves the original inductive signature,
+and composes its steps with the existing linked ι proof. The central
+client is the same atomic KernelProgram admission system used since
+Cycle 83. No alternative term syntax, judgment, declaration registry,
+or compiler typechecker is introduced.
+
+** I.1. Scope of the theorem statement
+
+All terms are members of SCExpr, with intrinsically scoped de Bruijn
+indices. The signature K is an immutable, certified KernelSignature.
+Γ is a context checked by KernelValidContext, and A is one fixed type
+throughout the derivation.
+
+                 K ; Γ ⊢ t₀ : A
+ K ; Γ ⊢ t₀ ⇝ t₁ : A   ...   K ; Γ ⊢ tₖ₋₁ ⇝ tₖ : A
+ ----------------------------------------------------
+                   K ; Γ ⊢ t₀ ≡ tₖ
+
+Our ⇝ is finite, explicit and restricted to root β, a β step in the
+function position of an application, and the existing native root ι.
+
+* II. Trusted β as a checked computation rule
+
+** II.1. β at the head
+
+    K ; Γ ⊢ (λ (x:D).b) a : A
+    K ; Γ ⊢ b[a/x]          : A
+    ---------------------------------------------- βK
+    K ; Γ ⊢ (λ (x:D).b) a ≡ b[a/x]
+
+The target is computed by instantiate n b a, the unique existing
+capture-avoiding substitution function. The source proof is returned
+by public-synth-native. The target proof is freshly constructed by
+check-native-term. Both must share exactly A.
+
+The KCBetaNative constructor encodes these premises in the canonical
+KernelConverts judgment. It is *not* a new equality reflection axiom:
+its two endpoints are definitionally determined by the β rule.
+
+The interesting missing theorem is generic substitution:
+
+  K ; Γ,x:D ⊢ b : B    K ; Γ ⊢ a : D
+  ----------------------------------------
+             K ; Γ ⊢ b[a/x] : B[a/x].
+
+Cycle 89 verifies the instance of this judgment every time it uses β.
+It does not claim a machine-checked proof of the general lemma.
+
+** II.2. Why a new converter is not needed
+
+The ordinary Core reduction machine and Converter remain unchanged.
+KCBetaNative is in the existing KernelConverts GADT, and the successful
+native checker constructs its original KernelHasType premises. As a
+result a compiled proof-object rechecker can distinguish this rule
+by reconstructing the source and target typing derivations, rather
+than trusting a purported evaluator result.
+
+* III. Reduction of left-associated application spines
+
+** III.1. The obstacle
+
+A linked constructor branch has an original dependent telescope. A
+selected branch may therefore compute to
+
+    (((λx. λy. λz. r) a) b) c.
+
+The outer expression is not itself a literal application of a lambda.
+A root-only β evaluator would leave the term stuck, despite the
+immediate leftmost application being reducible.
+
+** III.2. Congruence with exact typing
+
+       K ; Γ ⊢ f ≡ g
+       K ; Γ ⊢ f a : A
+       K ; Γ ⊢ g a : A
+       ----------------------------------- Appβ
+       K ; Γ ⊢ f a ≡ g a
+
+The leftmost spine reduction recursively builds a NativeSpineBetaCertificate
+for f and g. The implementation then independently types both entire
+applications at one exact A. Conversion follows KCApplication with an
+ordinary reflexivity proof for the unchanged argument a.
+
+It does not silently reuse a stale dependent Π codomain after rewriting
+f. The target is checked again, which rejects unsupported conversions.
+
+** III.3. Scope discipline
+
+The reconstruction is recursive only through the *function* of an
+application. No reduction under a binder or through an argument is
+inferred; no subexpression of an unrelated term is reduced. Fuel
+decreases strictly on recursive calls.
+
+* IV. Same authoritative linked ι computation
+
+The native branch-selection calculus from Cycle 88 remains unchanged.
+It reconstructs the checked case against the original family inventory,
+selects the branch with a proof of exact nominal identity, forms the
+application to original checked fields and rechecks the reduct at the
+instantiated motive type.
+
+The new HeadIota proof constructor contains a native ι certificate,
+not the identifier of a case branch. A neutral case has no ι step.
+
+* V. Typed multi-step reduction
+
+A HeadInstruction is exactly ReduceBeta or ReduceIota. This is an
+untrusted operation request; its tag cannot be supplied as a theorem.
+An intrinsically indexed KernelTypedHeadStep allows only a matching
+native certificate, and the stronger HeadTakeBeta/HeadTakeIota
+constructors enforce that the concrete instruction is matched by the
+corresponding proof origin.
+
+      K ; Γ ⊢ t₀ ⇝ t₁ : A
+      K ; Γ ⊢ t₁ ⇝* t₂ : A
+      ------------------------------
+      K ; Γ ⊢ t₀ ⇝* t₂ : A
+
+The successful result contains an explicit KernelHasType proof for
+both ends and a KernelConverts derivation via KCTransitive. The
+untrusted initial type, term and target are rechecked independently.
+
+** V.1. Fail-closed transaction
+
+An error records the zero-based position of the first rejected step.
+The type of the error contains no partially checked transcript. In
+particular, a valid two-step trace cannot be extended with an invalid
+third step and accepted as a successful two-step trace.
+
+* VI. The executable examples
+
+** VI.1. Pigment
+
+    case (ink dark) P {ink shade → shade}
+    ⇝ι (λ shade → shade) dark
+    ⇝β dark.
+
+The intermediate lambda consumes Shade; the original kernel admits
+Shade and Pigment as linked closed families, so HasType alone cannot
+justify this calculation in the general case.
+
+** VI.2. Palette
+
+    case (extend dark (ink dark) p) P arms
+    ⇝ι (((λa.λb.λc.empty) dark) (ink dark)) p
+    ⇝β ((λb.λc.empty) (ink dark)) p
+    ⇝β (λc.empty) p
+    ⇝β empty.
+
+This case requires left-spine congruence and repeated typing of the
+whole application. The proof is indexed at type Palette throughout.
+
+** VI.3. Adversarial inputs
+
+Bad inputs request the wrong rule, an invented reduct, a foreign type,
+an unsaturated constructor, a spurious additional step, an ill-typed
+zero-length trace, or an invalid final atomic goal. No such request
+may produce CheckedHeadTrace, CheckedKernelGoal, or KernelTypedWork.
+
+* VII. Trust and verification boundaries
+
+The test suite checks imports, source invariants, direct provenance,
+atomic goal integration and an independent finite reference model.
+It does NOT execute the new Monad code. A passing Python test is not
+a proof of Monad type safety or a native compiler acceptance result.
+
+A production acceptance test requires:
+
+1. Parsing and compiling every new module using production monadc.
+2. Evaluating the positive and negative source examples.
+3. Independently replaying the resulting typed proof payloads.
+4. Mechanically verifying generic substitution preservation.
+5. Validating termination/fuel and neutral-term behavior under runtime.
+
+The script run_cycle89_monadc.sh is BLOCKED without an explicit native
+driver, rather than silently substituting the Python finite model.
+
+* VIII. Next vertical slice
+
+The next step should close the type-formation and substitution proof
+invariants for more constructors, including Σ projections, J, indexed
+GADT families and recursive eliminators. It should reuse the same
+KernelConverts, KernelHasType, and kernel signature spine.
+
+At the point the production compiler is supplied, native acceptance
+supersedes all source-contract and finite-model maturity claims.

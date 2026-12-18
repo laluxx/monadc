@@ -1,0 +1,174 @@
+#+TITLE: Cycle 115 — Universe Engine Intake and Exact Transaction Replay
+#+STARTUP: overview
+
+* Intake and result
+
+Reviewed all six members of the user-supplied
+=monad-universe-constraint-engine-source-only.tar.gz=. Before making any
+review fixes, every member matched the already applied source byte-for-byte.
+The archive contained only Monad source: no test harness, compiler result,
+mechanized proof, or independently checked artifact was supplied.
+
+Archive SHA-256:
+=af3815cee29b24641e572ed645285ac1a55f9802f7374829cd7e154aedc97909=.
+Original member sizes and hashes were recorded at intake in
+[[file:Universe-Constraint-Engine-Intake.json][the intake provenance record]]. During Cycle 118 the linked JSON was found
+absent from the current checkout, and its regression now fails. The original
+archive was removed after review as authorized; its historical member hashes
+must not be reconstructed from subsequently modified source. The six applied
+source modules remain in place. The archive hash above is retained, but the
+complete original-member provenance is currently unavailable.
+
+Cycle 115 is SOURCE_READY for reviewed source intake and the concrete
+transaction-replay correction below. This is not completion of universe
+inference, scoped kernel admission, native verification, or self-hosting.
+
+* What the supplied slice actually implements
+
+| Module       | Concrete implementation                                                                                                                  |
+|--------------+------------------------------------------------------------------------------------------------------------------------------------------|
+| Polynomial   | Canonical max-plus polynomials separating rigid names from flexible IDs, successor/join, support, interpretation and reification         |
+| Constraints  | Original source ledger, equality in both directions, Horn lower-bound extraction, dependency edges and checked topological layers        |
+| Solver       | Acyclic least lower-bound candidates, residual guards, exact rigid replay and second replay against the original source constraints      |
+| Elaboration  | Universe-meta traversal and substitution across the existing named DCExpr, explicit defaulting and exact reconstructed source comparison |
+| Transactions | Immutable edits, proposal replay, speculative adoption, atomic rollback and nominal generation counters                                  |
+| Canaries     | Eleven solver requests, expected substitutions, source closing, strict/default policies and transaction observations                     |
+
+The solver deliberately blocks cycles and unsupported disjunctions. Failure
+of a particular candidate is not proof of unsatisfiability. The accepted
+assignment is an elaborator proposal; it does not construct KernelHasType.
+
+The source closing pass uses the repository's existing *named DCExpr*
+frontend representation, not the canonical scoped SCExpr kernel interface.
+The archive introduces no new duplicate expression grammar, but the checked
+bridge from these candidates to scoped kernel terms is still absent.
+Likewise flexible IDs have no declaration-specific scope environment here.
+Those are explicit Cycle 119 obligations, not features inferred from an
+acyclic graph or the absence of flexible IDs after substitution.
+
+* Research correspondence and its limits
+
+[[https://agda.readthedocs.io/en/latest/language/universe-levels.html#intrinsic-level-properties][Agda's level algebra]] supplies the reference equations for zero, successor
+and maximum. The proposed polynomial normal form follows these equations.
+[[https://agda.readthedocs.io/en/latest/language/cumulativity.html#constraint-solving][Agda's documented constraint-solving heuristic]] motivates taking the supremum
+of lower bounds in a restricted situation. The supplied solver uses its own
+more explicitly stratified fragment and replays residual guards. It is not
+an implementation of every Agda constraint-solving rule or cumulativity.
+
+These are Monad extensions around the Agda Core reimplementation target.
+The source files provide executable equations, not a machine-checked
+normalization theorem or a proof of solver completeness.
+
+* Review finding: revisions do not identify a branch
+
+Before the fix, =accept-proposal= required equal revisions and called
+=recheck-elaboration= on the proposal. That helper correctly checks the
+proposal's own constraints and reconstructed source, but has no current
+policy or current constraint ledger parameter. A foreign proposal could
+therefore be replayed against its own weaker obligations.
+
+Concrete counterexample:
+
+#+begin_example
+L₀ = (revision 1, strict, {0 ≤ ?α}, {source : Set ?α})
+P₀ = propose L₀                     -- ?α ↦ 0
+
+L₁ = (revision 1, strict, {0 ≤ ?α, ℓ ≤ ?α}, same source)
+
+old accept L₁ P₀:
+  revisions agree;
+  P₀'s own ledger and source replay;
+  the current obligation ℓ ≤ ?α is never checked.
+#+end_example
+
+Similarly, a proposal with an empty constraint ledger could bypass a current
+rigid contradiction when source is empty, or carry generated defaults into
+a strict-policy branch at the same revision. This is an elaborator-cache
+validation bug, not an observed kernel soundness exploit: the source cache
+does not itself authorize typing judgments.
+
+* Corrected boundary
+
+For current ledger =L = (r, π, C, s)= and proposal =P = (r′, σ, Cₚ, u)=:
+
+#+begin_example
+ r′ = r
+ prepare-ledger π C s = Right (C′, [])
+ Cₚ = C′                              -- exact sourced syntax and order
+ replay-all C′ σ = accepted
+ close-source σ s = u                  -- exact IDs, roles and syntax
+ ──────────────────────────────────────────────────────────────────
+                    accept-proposal L P
+#+end_example
+
+=accept-proposal= now recomputes the expected ledger from the *current*
+policy, constraints and source. Missing source metas under strict policy
+reject with the existing validation error. A differing prepared ledger
+rejects with =ConstraintLedgerChanged=. Only then does the existing replay
+check every original formula, both equality directions, the exact assignment
+domain and reconstructed closed source.
+
+Policy equivalence is checked through its effect on the prepared ledger;
+policies producing the same obligations need no artificial identity token.
+Generation equality remains an early necessary condition. The cheap
+=current-proposal?= predicate is explicitly documented as insufficient for
+acceptance. Both ordinary transactions and speculative adoption use the
+corrected boundary. No new trusted kernel rule is introduced.
+
+* Regression evidence
+
+The failing source contracts were added before the correction: six tests
+initially reported two failures for the absent guards and adversarial suite.
+After implementation:
+
+- Eighteen new Python tests pass: six source/intake contracts and twelve
+  independent transaction/arithmetic model tests.
+- The models reproduce the old equal-revision, defaulting and omitted-ledger
+  failures, then check the strengthened specification. One thousand generated
+  acyclic lower-bound chains are checked by the pre-existing independent
+  universe reference and numeric valuations. This does not execute Monad.
+- Seven native assertions are authored, including six new adversarial/current
+  proposal cases and the full supplied observational suite. None executed.
+- All twenty-one existing Cycle 40 universe tests pass.
+- The combined Cycle 112–115 source/model run passes sixty-three tests.
+- The actual universe canary import closure has nineteen modules and is
+  acyclic with no missing local imports. This is an import check, not name
+  resolution, typechecking or proof checking. Full core still has fifteen
+  missing module identities.
+- The real filtered =./make core= selects all six supplied modules and seven
+  assertions. All six modules fail before assertions in the existing
+  =Logic/Derivation/LevelConstraints.mon= with =MON-00504=: constructor
+  =ParameterOffset= requires two arguments but receives four. Zero assertions
+  execute. The host compiler was not changed to conceal this failure.
+
+Reproduce from the repository root:
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle115*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle40*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[2345]*.py' -v
+MONAD_CORE_TEST_FILTER=Logic/Derivation/Universe ./make --jobs 2 core
+#+end_src
+
+Logs belong under =build/test/cycle115/=. Source-only status must remain
+visible even though the import closure and independent tests pass.
+
+* Roadmap placement and what should be done next
+
+The supplied engine and its replay hardening become Cycle 115. This replaces
+no completed work: the previous missing-kernel-source task moves to Cycle 116,
+application/Sigma transport to 117, and records to 118. Cycle 119 consolidates
+the existing planned universe algebra/meta work around this supplied engine:
+scoped metavariable admission, checked level evidence and the original scoped
+kernel boundary remain mandatory. Neither planned universe milestone is
+declared complete merely because the source engine is present.
+
+What should be done next: Cycle 116 restores genuine missing preservation,
+substitution and bootstrap interfaces. Its gates retain checked endpoint
+typings, typed context maps and original signature provenance; require an
+acyclic compiler/canary closure without missing local imports; exercise actual
+positive/adversarial requests; and report another real native attempt separately.
+
+The complete twenty-row dashboard remains in [[file:../README.org][core/README.org]]. Coarse kernel
+maturity estimates hold pending the scoped admission bridge; native integration,
+mechanized metatheory and self-hosting estimates do not advance from this intake.

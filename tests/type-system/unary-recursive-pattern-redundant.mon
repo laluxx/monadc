@@ -1,0 +1,18 @@
+:TEST-ID tests.type-system.unary-recursive-pattern-redundant
+:TEST-CONTEXT monadc.context.dep.category-contract
+:TEST-PURPOSE Reject a nested recursive constructor branch already covered by a broader successor branch.
+:TEST-ATOM A successor wildcard subsumes a successor of zero.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC redundant pattern clause
+:TEST-TIER regression
+module Main
+
+data Count :: Type
+  Zero : Count
+  Next : Count -> Count
+
+
+define redundant :: Count -> Bool
+  Zero -> True
+  [Next _] -> False
+  [Next Zero] -> True

@@ -19,6 +19,6 @@
 :TEST-EXPECT-STDOUT-B64 MTUK
 
 (module Main)
-(define base 10)
+(define base (Int 10))
 (define (plus-base [x : Int] -> Int) (+ base x))
 (show (plus-base 5))

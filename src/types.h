@@ -59,6 +59,10 @@ typedef enum {
   TYPE_ESCAPE,        // Escape literal    -- terminal/control escape sequence
   TYPE_UNIT,          // () / Unit         -- one-value unit return type
   TYPE_FINITE_SET,    // {v1, v2, ...}     -- finite union of singleton types
+  TYPE_UNION,         // canonical inclusive union of value types
+  TYPE_ANY,           // top type: accepts every value
+  TYPE_NEVER,         // bottom type: has no values
+  TYPE_INTERSECTION,  // canonical structural intersection of value types
 } TypeKind;
 
 /// A single function parameter descriptor
@@ -124,6 +128,7 @@ typedef struct Type {
   int64_t arr_max_size; // maximum runtime length; -1 = unbounded
   bool arr_is_fat;      // true = runtime fat pointer {data, size}
   bool arr_is_heap;     // true = heap-growable    {data, size, cap}
+  bool arr_is_matrix;   // matrix axes use one-based callable indexing
 
   // TYPE_MAP — runtime representation is erased, semantic type is Map k v
   struct Type *map_key_type;
@@ -176,6 +181,9 @@ extern MONAD_THREAD_LOCAL RefinementEntry *g_refinements;
 typedef struct TypeAlias {
   char *alias_name;
   char *target_name;
+  char **parameters;
+  size_t parameter_count;
+  bool transparent;
   struct TypeAlias *next;
 } TypeAlias;
 
@@ -266,10 +274,16 @@ Type *type_arr(Type *element_type, int64_t size);
 Type *type_arr_fat(Type *element_type); // runtime fat pointer  {data, size}
 Type *
 type_arr_heap(Type *element_type); // heap growable array  {data, size, cap}
+bool type_array_extent(const Type *type, size_t axis, int64_t *extent);
 Type *type_path(void);
 Type *type_escape(void);
 Type *type_unit(void);
 Type *type_fn(FnParam *params, int param_count, Type *return_type);
+/* Canonical, name-sorted telescope. Field names are semantic, not positional.
+ */
+Type *type_bindings(const FnParam *fields, int count);
+bool type_is_bindings(const Type *type);
+Type *type_binding_field(const Type *type, const char *name);
 Type *type_fn_builtin(int min_args, int opt_args, bool variadic);
 Type *type_layout(const char *name, LayoutField *fields, int field_count,
                   int total_size, bool packed, int align);
@@ -277,6 +291,8 @@ Type *type_layout_ref(const char *name);
 Type *type_ptr(Type *pointee);
 Type *type_optional(Type *inner);
 Type *type_nil(void);
+Type *type_union(Type **members, int count);
+Type *type_intersection(Type **members, int count);
 Type *type_app(const char *constructor, Type *arg);
 
 /// Constructors — HM types
@@ -294,6 +310,9 @@ const char *type_to_string(Type *t);
 bool types_equal(const Type *a, const Type *b); // structural equality
 bool type_is_subtype(Type *sub, Type *sup);
 bool type_name_is_subtype(const char *sub_name, const char *sup_name);
+bool type_family_member_register(const char *base_name,
+                                 const char *member_name);
+const char *type_family_member_at(const char *base_name, size_t index);
 
 /// Utilities
 
@@ -311,12 +330,26 @@ int refinement_check_literal(const char *type_name, double val,
                              const char **out_pred_src);
 void refinement_free_all(void);
 void type_alias_register(const char *alias_name, const char *target_name);
+void type_alias_register_parameterized(const char *alias_name,
+                                       const char *const *parameters,
+                                       size_t parameter_count,
+                                       const char *target_name);
+char *type_alias_expand_application(const char *type_expression);
+bool type_alias_is_registered(const char *type_name);
+bool type_alias_is_parameterized(const char *type_name);
+void type_alias_mark_transparent(const char *alias_name);
+bool type_alias_is_transparent(const char *alias_name);
+bool type_alias_target_head_matches(const char *alias_name,
+                                    const char *target_name);
 bool integer_policy_name_parse(const char *name, char *base_name,
                                size_t base_name_size, int *overflow_policy);
 void type_alias_free_all(void);
 /* Register a source-owned algebraic type name before function signatures are
  * elaborated. The runtime layout is supplied later by code generation. */
 bool type_nominal_register(const char *name);
+/* Record declaration ownership, distinguishing mathematical data Int from
+ * publication of the machine Int namespace. */
+bool type_nominal_declare(const char *name);
 bool type_nominal_is_registered(const char *name);
 typedef struct TypesPersistentState TypesPersistentState;
 TypesPersistentState *types_persistent_state_create(void);

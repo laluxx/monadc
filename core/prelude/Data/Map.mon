@@ -45,8 +45,8 @@ method merge :: Map k v -> Map k v -> Map k v
   left right -> __rt_map_merge left right
 
 
-;; Compatibility vocabulary is implemented in core and delegates to the
-;; canonical methods. It has no privileged compiler meaning.
+| Compatibility vocabulary is implemented in core and delegates to the
+| canonical methods. It has no privileged compiler meaning.
 method assoc :: Map k v -> k -> v -> Map k v
   table key value -> insert table key value
 
@@ -63,16 +63,16 @@ method dissoc! :: Map k v -> k -> Map k v
   table key -> __rt_map_dissoc! table key
 
 
-;; Compatibility vocabulary remains ordinary core methods. contains? uses the
-;; language's collection abstraction rather than specializing the global name
-;; to Map: Sets, Strings, Sequences, and Maps all share this operation.
+| Compatibility vocabulary remains ordinary core methods. contains? uses the
+| language's collection abstraction rather than specializing the global name
+| to Map: Sets, Strings, Sequences, and Maps all share this operation.
 method contains? :: [a] -> a -> Bool
   values value -> __rt_contains? values value
 
 
-;; find is deliberately partial. lookup? is the ordinary zero-or-one
-;; observation and follows Core's T?/nil convention rather than introducing
-;; Maybe merely to represent absence.
+| find is deliberately partial. lookup? is the ordinary zero-or-one
+| observation and follows Core's T?/nil convention rather than introducing
+| Maybe merely to represent absence.
 method find :: Map k v -> k -> v
   table key -> __rt_map_find table key
 

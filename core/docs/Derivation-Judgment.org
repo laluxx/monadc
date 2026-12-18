@@ -1,0 +1,125 @@
+#+TITLE: Exact Judgment Indices · First-class Derivations and Search
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args:monad :results output
+
+* The three objects of a judgment
+
+The elaboration relation is =Γ ⊢ e : A=. There are three separate
+representations in the Derivation subsystem:
+
+- =Logic.Derivation.Term= is inspectable, named object-language syntax.
+- =Logic.Derivation.Indexed.Typed Γ A= carries a scoped term IN THE VALUE.
+- =Logic.Derivation.Judgment.Derives Γ e A= carries the exact scoped =e=
+  AS AN EXPLICIT TYPE INDEX, together with the context and result type.
+
+This cycle implements the third as a new source-level GADT, not as a claim
+about executable native Monad compilation. =Derives Γ e A= is indexed by
+object-language syntax, not by an arbitrary ambient Monad expression.
+
+* The constructor calculus
+
+Every constructor is one of the already admitted five rules. Its type
+is the judgment; its inputs are premises. The rule descriptions use
+centered Unicode proof bars, while the implementation uses ordinary
+GADT constructors. No new primitive axiom is introduced.
+
+#+begin_example
+                Γ ▷ A ⊢ position : A
+       ───────────────────────────────────────  Var
+               Γ ⊢ At A position : A
+
+                         n ∈ ℤ
+       ───────────────────────────────────────  Integer
+                Γ ⊢ Constant n : Int
+
+             Γ ⊢ e₁ : Int      Γ ⊢ e₂ : Int
+       ───────────────────────────────────────  Plus
+                   Γ ⊢ Sum e₁ e₂ : Int
+
+                  Γ ▷ A ⊢ body : B
+       ───────────────────────────────────────  Lambda
+               Γ ⊢ Binder A body : A → B
+
+            Γ ⊢ function : A → B    Γ ⊢ x : A
+       ───────────────────────────────────────  Application
+                 Γ ⊢ Call function x : B
+#+end_example
+
+* Structural type equality
+
+A type-code equality cannot be inferred from a Boolean comparison.
+
+#+begin_src monad
+  data SameTy :: Ty -> Ty -> Type
+    ReflTy : SameTy ty ty
+#+end_src
+
+=decide-type= compares the two type-code constructors and returns a
+=SameTy A B?= witness. Only its =ReflTy= branch allows reindexing a
+synthesized derivation as a checked derivation.
+
+This is an instance of propositional equality reflection restricted to
+our small object-language =Ty=. It is NOT an implementation of a
+general equality decision procedure for Monad's universe of types.
+
+* Judgment-indexed proof search
+
+=Resolution Γ e= expresses either an existential =A= plus
+=Derives Γ e A=, or a failure. =CheckedJudgment Γ e A= expresses an
+inhabited judgment or explicit failure. Fuel is a totality/resource
+condition on the search procedure; =OutOfFuel= means unknown.
+
+A first-class request packages =Γ=, =e=, =A= and fuel together, without
+pretending that an arbitrary request already has a derivation. Each
+success contains evidence that can only be constructed from the typing
+rules and must additionally pass the independent certificate checker.
+
+* Full quotation and an independent gate
+
+=quote-expression= maps scoped syntax into Cycle 01's =Term=.
+=quote-evidence= reconstructs a Cycle 01 =Derivation= from the indexed
+proof. The Cycle 01 checker separately verifies the exact term and
+conclusion type; its implementation does not rely on the claimed indices.
+
+The printed tree uses the original pure Monad =render-derivation= method,
+so the presentation is not an independent trusted authority.
+
+#+begin_example
+Derivation
+└── Lambda
+    └── Plus
+        ├── Variable
+        │   └── v0 : Int
+        └── IntegerLiteral
+            └── 3 : Int
+#+end_example
+
+* Reader schema boundary
+
+The mathematical notation below is the INTENDED module-owned reader
+contract, not yet a production-implemented grammar:
+
+#+begin_example
+Γ ⊢ e ⇒ A          synthesis request, produces Resolution Γ e
+Γ ⊢ e ⇐ A          checking request, produces CheckedJudgment Γ e A
+Γ ⊢ e : A          exact object-language typing judgment
+#+end_example
+
+The reader must disambiguate this from the ambient =e : T= which
+constructs Monad's existing sealed =Proof=, and must never turn a
+user-supplied inference schema into an arbitrary new kernel axiom.
+
+* Native and semantic acceptance gates
+
+1. Parse the new module without rewriting its dependent indices to
+   unchecked runtime casts.
+2. Typecheck all GADT constructor result types and indexed matches.
+3. Reconstruct and independently check the five admissible rules.
+4. For duplicated context types, preserve the *position* of each binder.
+5. Reject ill-typed addition and application with a diagnostic, not IR.
+6. Represent =OutOfFuel= as an inconclusive search result.
+7. Do not mint the ambient =Proof= from a =Derives= value by assertion.
+
+The supplied snapshot contains no native monadc. Python tests are
+independent semantic references and source contract checks, NOT evidence
+that these new dependent source constructs have compiled.

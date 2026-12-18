@@ -97,6 +97,8 @@ module Text.Parser
    failure-offset failure-code failure-expectations failure-expects?
    parser-pure parser-fail parser-fail-named parser-satisfy
    parser-map parser-bind parser-or parser-attempt parser-cut
+   parser-map-reply parser-bind-reply parser-or-reply parser-merge-failure
+   parser-propagate-consumption
    parser-many-up-to parser-some-up-to
    parser-sep-by-up-to parser-sep-by1-up-to parser-between
    parser-decimal-lexeme-up-to
@@ -167,8 +169,7 @@ define parser-budget-allows? :: Int -> Int -> Bool
 
 
 define parser-budget-first-prohibited :: Int -> Int
-  limit | < 0       -> 0
-        | otherwise -> limit
+  limit -> if (limit < (Int 0)) then (Int 0) else limit
 
 
 define parser-budget-min :: Int -> Int -> Int
@@ -667,9 +668,9 @@ define source-line-length :: [Int] -> Int
   [byte|rest] -> 1 + source-line-length rest
 
 
-define source-bytes->string :: [Int] -> String
+define source-bytes-to-string :: [Int] -> String
   [] -> ""
-  [byte|rest] -> ((char->text (chr byte)) ++ (source-bytes->string rest))
+  [byte|rest] -> ((char->text (chr byte)) ++ (source-bytes-to-string rest))
 
 
 define parser-spaces :: Int -> String
@@ -705,7 +706,7 @@ define render-parser-failure :: String -> [Int] -> ParserFailure -> String
     def column (source-column-number offset source)
     def start (source-line-start offset source)
     def tail (parser-drop start source)
-    def excerpt (source-bytes->string (take (source-line-length tail) tail))
+    def excerpt (source-bytes-to-string (take (source-line-length tail) tail))
     ((render-parser-location source-name line column) ++ (render-parser-message failure) ++ (render-parser-excerpt line excerpt) ++ (render-parser-caret column))
 
 
@@ -831,28 +832,28 @@ define decimal-success :: String -> Int -> ParseReply String
 
 define decimal-scan :: DecimalPhase -> Int -> Int -> Int -> Int -> String -> Int -> [Int] -> ParseReply String
   [DecimalIntegerStart] start coefficient exponent code text offset [] -> decimal-failure start offset code
-  [DecimalIntegerStart] start coefficient exponent code text offset [byte|rest] -> if coefficient <= 0 then decimal-failure start offset code else if byte = 0x30 then (decimal-scan DecimalZero start (coefficient - 1) exponent code (decimal-append text byte) (offset + 1) rest) else if and? (>= byte 0x31) (<= byte 0x39) then (decimal-scan DecimalInteger start (coefficient - 1) exponent code (decimal-append text byte) (offset + 1) rest) else decimal-failure start offset code
+  [DecimalIntegerStart] start coefficient exponent code text offset [octet|rest] -> if coefficient <= 0 then decimal-failure start offset code else if octet = 0x30 then (decimal-scan DecimalZero start (coefficient - 1) exponent code (decimal-append text octet) (offset + 1) rest) else if and? (>= octet 0x31) (<= octet 0x39) then (decimal-scan DecimalInteger start (coefficient - 1) exponent code (decimal-append text octet) (offset + 1) rest) else decimal-failure start offset code
 
   [DecimalZero] start coefficient exponent code text offset [] -> decimal-success text offset
-  [DecimalZero] start coefficient exponent code text offset [byte|rest] -> if byte-digit? byte then decimal-failure start offset code else if byte = 0x2e then (decimal-scan DecimalFractionStart start coefficient exponent code (decimal-append text byte) (offset + 1) rest) else if or? (= byte 0x65) (= byte 0x45) then (decimal-scan DecimalExponentSign start coefficient exponent code (decimal-append text byte) (offset + 1) rest) else decimal-success text offset
+  [DecimalZero] start coefficient exponent code text offset [octet|rest] -> if byte-digit? octet then decimal-failure start offset code else if octet = 0x2e then (decimal-scan DecimalFractionStart start coefficient exponent code (decimal-append text octet) (offset + 1) rest) else if or? (= octet 0x65) (= octet 0x45) then (decimal-scan DecimalExponentSign start coefficient exponent code (decimal-append text octet) (offset + 1) rest) else decimal-success text offset
 
   [DecimalInteger] start coefficient exponent code text offset [] -> decimal-success text offset
-  [DecimalInteger] start coefficient exponent code text offset [byte|rest] -> if and? (byte-digit? byte) (<= coefficient 0) then decimal-failure start offset code else if byte-digit? byte then (decimal-scan DecimalInteger start (coefficient - 1) exponent code (decimal-append text byte) (offset + 1) rest) else if byte = 0x2e then (decimal-scan DecimalFractionStart start coefficient exponent code (decimal-append text byte) (offset + 1) rest) else if or? (= byte 0x65) (= byte 0x45) then (decimal-scan DecimalExponentSign start coefficient exponent code (decimal-append text byte) (offset + 1) rest) else decimal-success text offset
+  [DecimalInteger] start coefficient exponent code text offset [octet|rest] -> if and? (byte-digit? octet) (<= coefficient 0) then decimal-failure start offset code else if byte-digit? octet then (decimal-scan DecimalInteger start (coefficient - 1) exponent code (decimal-append text octet) (offset + 1) rest) else if octet = 0x2e then (decimal-scan DecimalFractionStart start coefficient exponent code (decimal-append text octet) (offset + 1) rest) else if or? (= octet 0x65) (= octet 0x45) then (decimal-scan DecimalExponentSign start coefficient exponent code (decimal-append text octet) (offset + 1) rest) else decimal-success text offset
 
   [DecimalFractionStart] start coefficient exponent code text offset [] -> decimal-failure start offset code
-  [DecimalFractionStart] start coefficient exponent code text offset [byte|rest] -> if and? (byte-digit? byte) (<= coefficient 0) then decimal-failure start offset code else if byte-digit? byte then (decimal-scan DecimalFraction start (coefficient - 1) exponent code (decimal-append text byte) (offset + 1) rest) else decimal-failure start offset code
+  [DecimalFractionStart] start coefficient exponent code text offset [octet|rest] -> if and? (byte-digit? octet) (<= coefficient 0) then decimal-failure start offset code else if byte-digit? octet then (decimal-scan DecimalFraction start (coefficient - 1) exponent code (decimal-append text octet) (offset + 1) rest) else decimal-failure start offset code
 
   [DecimalFraction] start coefficient exponent code text offset [] -> decimal-success text offset
-  [DecimalFraction] start coefficient exponent code text offset [byte|rest] -> if and? (byte-digit? byte) (<= coefficient 0) then decimal-failure start offset code else if byte-digit? byte then (decimal-scan DecimalFraction start (coefficient - 1) exponent code (decimal-append text byte) (offset + 1) rest) else if or? (= byte 0x65) (= byte 0x45) then (decimal-scan DecimalExponentSign start coefficient exponent code (decimal-append text byte) (offset + 1) rest) else decimal-success text offset
+  [DecimalFraction] start coefficient exponent code text offset [octet|rest] -> if and? (byte-digit? octet) (<= coefficient 0) then decimal-failure start offset code else if byte-digit? octet then (decimal-scan DecimalFraction start (coefficient - 1) exponent code (decimal-append text octet) (offset + 1) rest) else if or? (= octet 0x65) (= octet 0x45) then (decimal-scan DecimalExponentSign start coefficient exponent code (decimal-append text octet) (offset + 1) rest) else decimal-success text offset
 
-  [DecimalExponentSign] start coefficient exponent code text offset [byte|rest] -> if or? (= byte 0x2b) (= byte 0x2d) then (decimal-scan DecimalExponentStart start coefficient exponent code (decimal-append text byte) (offset + 1) rest) else (decimal-scan DecimalExponentStart start coefficient exponent code text offset (prepend byte rest))
+  [DecimalExponentSign] start coefficient exponent code text offset [octet|rest] -> if or? (= octet 0x2b) (= octet 0x2d) then (decimal-scan DecimalExponentStart start coefficient exponent code (decimal-append text octet) (offset + 1) rest) else (decimal-scan DecimalExponentStart start coefficient exponent code text offset (prepend octet rest))
   [DecimalExponentSign] start coefficient exponent code text offset [] -> decimal-failure start offset code
 
   [DecimalExponentStart] start coefficient exponent code text offset [] -> decimal-failure start offset code
-  [DecimalExponentStart] start coefficient exponent code text offset [byte|rest] -> if exponent <= 0 then decimal-failure start offset code else if byte-digit? byte then (decimal-scan DecimalExponent start coefficient (exponent - 1) code (decimal-append text byte) (offset + 1) rest) else decimal-failure start offset code
+  [DecimalExponentStart] start coefficient exponent code text offset [octet|rest] -> if exponent <= 0 then decimal-failure start offset code else if byte-digit? octet then (decimal-scan DecimalExponent start coefficient (exponent - 1) code (decimal-append text octet) (offset + 1) rest) else decimal-failure start offset code
 
   [DecimalExponent] start coefficient exponent code text offset [] -> decimal-success text offset
-  [DecimalExponent] start coefficient exponent code text offset [byte|rest] -> if and? (byte-digit? byte) (<= exponent 0) then decimal-failure start offset code else if byte-digit? byte then (decimal-scan DecimalExponent start coefficient (exponent - 1) code (decimal-append text byte) (offset + 1) rest) else decimal-success text offset
+  [DecimalExponent] start coefficient exponent code text offset [octet|rest] -> if and? (byte-digit? octet) (<= exponent 0) then decimal-failure start offset code else if byte-digit? octet then (decimal-scan DecimalExponent start coefficient (exponent - 1) code (decimal-append text octet) (offset + 1) rest) else decimal-success text offset
 
 
 define parser-decimal-lexeme-up-to :: Int -> Int -> Int -> Int -> [Int] -> ParseReply String
@@ -883,40 +884,48 @@ define token-byte :: Int -> Int -> [Int] -> ParseResult
 
 
 tests
+  :resource-policy:
+  assert-eq (parser-budget-first-prohibited (0 - 3)) 0 "Parser negative budget first prohibited"
+  assert-eq (parser-budget-first-prohibited 0) 0 "Parser zero budget first prohibited"
+  assert-eq (parser-budget-first-prohibited 5) 5 "Parser positive budget first prohibited"
+  assert-eq (parser-budget-allows? 5 5) True "Parser budget includes exact limit"
+  assert-eq (parser-budget-allows? 5 6) False "Parser budget rejects first excess"
+  :resource-policy:
+
   :xs:
   assert-eq (parser-empty? []) True "Parser empty xs"
-  assert-eq (parser-empty? (list 0x61)) False "Parser nonempty xs"
+  assert-eq (parser-empty? (list 97)) False "Parser nonempty xs"
   :xs:
 
   :byte:
-  assert-eq (parse-ok? (byte 0x61 0 (list 0x61 0x62))) True "Parser byte success"
-  assert-eq (parse-value 0 (byte 0x61 0 (list 0x61 0x62))) 0x61 "Parser byte value"
-  assert-eq (parse-offset (byte 0x61 0 (list 0x61 0x62))) 1 "Parser byte advances offset"
-  assert-eq (parse-failed? (byte 0x62 0 (list 0x61))) True "Parser byte mismatch"
-  assert-eq (parse-error-code (byte 0x62 0 (list 0x61))) 2 "Parser byte mismatch code"
+  assert-eq (parse-ok? (byte 97 0 (list 97 98))) True "Parser byte success"
+  assert-eq (parse-value 0 (byte 97 0 (list 97 98))) 97 "Parser byte value"
+  assert-eq (parse-offset (byte 97 0 (list 97 98))) 1 "Parser byte advances offset"
+  assert-eq (parse-failed? (byte 98 0 (list 97))) True "Parser byte mismatch"
+  assert-eq (parse-error-code (byte 98 0 (list 97))) 2 "Parser byte mismatch code"
   :byte:
 
   :choice:
-  assert-eq (parse-ok? (choice (byte 0x62 0 (list 0x61)) (byte 0x61 0 (list 0x61)))) True "Parser choice second"
-  assert-eq (parse-value 0 (choice (byte 0x62 0 (list 0x61)) (byte 0x61 0 (list 0x61)))) 0x61 "Parser choice value"
+  assert-eq (parse-ok? (choice (byte 98 0 (list 97)) (byte 97 0 (list 97)))) True "Parser choice second"
+  assert-eq (parse-value 0 (choice (byte 98 0 (list 97)) (byte 97 0 (list 97)))) 97 "Parser choice value"
   :choice:
 
   :space:
-  assert-eq (skip-space-offset 0 (list 0x20 0x09 0x61)) 2 "Parser skip-space offset"
-  assert-eq (parse-ok? (token-byte 0x61 0 (list 0x20 0x61))) True "Parser token-byte skips"
-  assert-eq (parse-offset (token-byte 0x61 0 (list 0x20 0x61))) 2 "Parser token-byte offset"
+  assert-eq (skip-space-offset 0 (list 32 9 97)) 2 "Parser skip-space offset"
+  assert-eq (parse-ok? (token-byte 97 0 (list 32 97))) True "Parser token-byte skips"
+  assert-eq (parse-offset (token-byte 97 0 (list 32 97))) 2 "Parser token-byte offset"
   :space:
 
   :digits:
-  assert-eq (digit? (chr 0x30)) True "Parser digit zero"
-  assert-eq (digit? (chr 0x39)) True "Parser digit nine"
-  assert-eq (digit? (chr 0x3a)) False "Parser digit rejects colon"
-  assert-eq (digit->int (chr 0x37)) 7 "Parser digit value"
+  assert-eq (digit? (chr 48)) True "Parser digit zero"
+  assert-eq (digit? (chr 57)) True "Parser digit nine"
+  assert-eq (digit? (chr 58)) False "Parser digit rejects colon"
+  assert-eq (digit->int (chr 55)) 7 "Parser digit value"
   :digits:
 
   :signed-int:
-  assert-eq (parse-value 0 (signed-int 0 (list 0x34 0x32))) 42 "Parser signed-int positive"
-  assert-eq (parse-value 0 (signed-int 0 (list 0x2d 0x31 0x37))) (0 - 17) "Parser signed-int negative"
-  assert-eq (parse-offset (signed-int 0 (list 0x31 0x32 0x78))) 2 "Parser signed-int stops before non-digit"
-  assert-eq (parse-failed? (signed-int 0 (list 0x2d))) True "Parser signed-int rejects bare minus"
+  assert-eq (parse-value 0 (signed-int 0 (list 52 50))) 42 "Parser signed-int positive"
+  assert-eq (parse-value 0 (signed-int 0 (list 45 49 55))) (0 - 17) "Parser signed-int negative"
+  assert-eq (parse-offset (signed-int 0 (list 49 50 120))) 2 "Parser signed-int stops before non-digit"
+  assert-eq (parse-failed? (signed-int 0 (list 45))) True "Parser signed-int rejects bare minus"
   :signed-int:

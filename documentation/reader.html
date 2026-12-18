@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+ <meta name="theme-color" content="#f3f0e8">
+ <meta name="description" content="The local Monad language manual: a spacious reader with search, chapters and source links.">
+ <title>Monad manual · Documentation</title>
+ <link rel="icon" href="favicon.svg" type="image/svg+xml">
+ <script src="settings.js"></script>
+ <script src="themes.js"></script>
+ <link rel="stylesheet" href="site.css">
+ <link rel="stylesheet" href="portal.css">
+ <link rel="stylesheet" href="src/components/reading/reading-workspace.css">
+ <link rel="stylesheet" href="src/features/manual/manual-react.css">
+ <link rel="stylesheet" href="src/features/manual/manual-agda.css">
+ <link rel="stylesheet" href="src/features/manual/manual-editorial.css">
+ <link rel="stylesheet" href="src/features/manual/manual-rich.css">
+ <link rel="stylesheet" href="src/features/manual/manual-crossrefs.css">
+ <link rel="stylesheet" href="src/features/manual/manual-parity.css">
+ <link rel="stylesheet" href="vendor/katex/katex.min.css">
+ <script src="vendor/katex/katex.min.js" defer></script>
+ <link rel="stylesheet" href="src/features/workspace/pane-workspace.css">
+ <link rel="stylesheet" href="ui-foundation.css">
+ <script src="ui-foundation.js" defer></script>
+ <link rel="stylesheet" href="src/styles/monad-shell.css">
+ <link rel="stylesheet" href="assets/react-shell.css?v=37">
+ <script type="module" src="assets/react-shell.js?v=37"></script>
+ <!-- This precompiled typed module also works with the currently checked-in
+      Cycle 28 shell. After npm run build, the main React entry owns the reader
+      and the guarded standalone module does nothing. -->
+ <script type="module" src="assets/manual-react.js?v=35"></script>
+</head>
+<body class="manual-react-page" data-page="documentation">
+ <a class="skip-link" href="#manual-reader-main">Skip to manual text</a>
+ <header class="portal-header monad-shell-header" aria-label="Monad navigation"></header>
+ <div id="manual-react-root" role="application" aria-label="Monad documentation manual">
+  <div style="max-width:720px;margin:14vh auto;padding:25px;font:16px/1.7 system-ui,sans-serif">
+   <h1 style="font:45px Georgia,serif">Monad documentation</h1>
+   <p>The local manual opens through the TypeScript reader. If it is not available,
+   build the React workspace with <code>npm install &amp;&amp; npm run build</code> inside <code>documentation/</code>.</p>
+  </div>
+ </div>
+</body>
+</html>

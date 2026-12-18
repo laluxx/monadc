@@ -1,0 +1,352 @@
+/* Monad landing — typography and linked controls, not nested panels.
+ * The original Sigma hero is intentionally untouched. All selectors below
+ * are scoped to the five semantic sections following it. No card borders,
+ * shadows or color-filled rectangles are used in the landing experience.
+ */
+.portal-page--dashboard {
+  --landing-green: color-mix(in srgb, var(--pine) 78%, var(--text-primary) 22%);
+  --landing-amber: color-mix(in srgb, var(--clay) 81%, var(--text-primary) 19%);
+  --landing-blue: color-mix(in srgb, #8ea9d6 78%, var(--text-primary) 22%);
+  --landing-plum: color-mix(in srgb, #b09ed5 79%, var(--text-primary) 21%);
+  --landing-teal: color-mix(in srgb, #7bbcb1 81%, var(--text-primary) 19%);
+  --landing-ink: var(--text-primary, var(--ink));
+  --landing-muted: var(--text-secondary, var(--muted));
+}
+
+.portal-page--dashboard .portal-content {
+  display: block;
+}
+
+.portal-page--dashboard .portal-content > .landing-section {
+  margin: clamp(62px, 7.5vw, 104px) 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  position: relative;
+  isolation: isolate;
+}
+
+.landing-section .eyebrow,
+.landing-section .landing-index {
+  margin: 0 0 10px;
+  color: var(--landing-amber);
+  font-size: clamp(9px, .9vw, 11px);
+  font-weight: 700;
+  letter-spacing: .21em;
+  line-height: 1.5;
+}
+.landing-index > span:first-child {
+  color: var(--landing-green);
+  font-size: 1.3em;
+  margin-right: .45em;
+  letter-spacing: 0;
+}
+
+.landing-heading { margin-bottom: clamp(24px, 3vw, 44px); }
+.landing-heading h2,
+.landing-live-intro h2 {
+  margin: 0;
+  max-width: 15ch;
+  color: var(--landing-ink);
+  font-family: var(--display, Georgia, serif);
+  font-size: clamp(42px, 5.5vw, 79px);
+  font-weight: 400;
+  letter-spacing: -.066em;
+  line-height: 1.02;
+  text-wrap: balance;
+}
+.landing-heading h2 em,
+.landing-live-intro h2 em {
+  color: var(--landing-green);
+  font-weight: 400;
+}
+.landing-lede,
+.landing-live-intro > p:last-child {
+  margin: 12px 0 0;
+  max-width: 64ch;
+  color: var(--landing-muted);
+  font-size: clamp(15px, 1.5vw, 19px);
+  line-height: 1.65;
+  text-wrap: pretty;
+}
+.landing-heading--split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(245px, .78fr);
+  column-gap: clamp(24px, 6vw, 100px);
+  align-items: end;
+}
+.landing-heading--split .landing-index { grid-column: 1/-1; }
+.landing-heading--split .landing-lede { margin: 0 0 6px; }
+
+/* Launcher: six large, working destinations, typographic not card-like. */
+.landing-paths {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(24px, 3.2vw, 44px) clamp(26px, 4.6vw, 70px);
+  margin: clamp(30px, 4vw, 58px) 0;
+}
+.landing-path {
+  --landing-accent: var(--landing-green);
+  position: relative;
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 20px;
+  column-gap: clamp(12px, 1.7vw, 25px);
+  align-items: start;
+  min-height: 105px;
+  padding: 4px 0;
+  text-decoration: none;
+  color: var(--landing-ink);
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+.landing-path--source { --landing-accent: var(--landing-amber); }
+.landing-path--core { --landing-accent: var(--landing-blue); }
+.landing-path--org { --landing-accent: var(--landing-plum); }
+.landing-path--wiki { --landing-accent: var(--landing-teal); }
+.landing-path--keys { --landing-accent: var(--landing-amber); }
+.landing-path-icon { color: var(--landing-accent); display: inline-flex; margin-top: 6px; }
+.landing-path-icon .monad-icon { width: clamp(26px, 2.7vw, 38px); height: clamp(26px, 2.7vw, 38px); stroke-width: 1.25; }
+.landing-path-copy { display: grid; gap: 4px; }
+.landing-path-eyebrow {
+  color: var(--landing-accent);
+  font: 650 10px/1.4 var(--mono, monospace);
+  letter-spacing: .16em;
+}
+.landing-path strong {
+  color: var(--landing-ink);
+  font-family: var(--display, Georgia, serif);
+  font-size: clamp(26px, 2.75vw, 40px);
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -.042em;
+}
+.landing-path strong i { color: var(--landing-accent); font-style: italic; }
+.landing-path small {
+  max-width: 36ch;
+  color: var(--landing-muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.landing-path-arrow {
+  color: var(--landing-accent);
+  font-family: var(--mono, monospace);
+  font-size: 21px;
+  transition: transform .2s ease;
+}
+.landing-path:hover strong,
+.landing-path:focus-visible strong { text-decoration: underline; text-decoration-color: var(--landing-accent); text-underline-offset: .16em; text-decoration-thickness: 1px; }
+.landing-path:hover .landing-path-arrow,
+.landing-path:focus-visible .landing-path-arrow { transform: translate(4px, -4px); }
+
+/* A dense reference strip with meaningful icons and destinations. */
+.portal-page--dashboard .dashboard-constellation,
+.portal-page--dashboard .dashboard-inline-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px clamp(18px, 2vw, 32px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  list-style: none;
+  background: none;
+}
+.portal-page--dashboard .dashboard-constellation { margin-bottom: 19px; }
+.portal-page--dashboard .constellation-chip,
+.portal-page--dashboard .dashboard-inline-links :is(a,button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--landing-muted);
+  font: 500 11px/1.65 var(--mono, monospace);
+  letter-spacing: .035em;
+  text-decoration: none;
+  text-transform: none;
+  cursor: pointer;
+}
+.portal-page--dashboard .dashboard-constellation :is(a,button):hover,
+.portal-page--dashboard .dashboard-inline-links :is(a,button):hover { color: var(--landing-green); text-decoration: underline; text-underline-offset: .3em; }
+.portal-page--dashboard .dashboard-constellation .monad-icon,
+.portal-page--dashboard .dashboard-inline-links .monad-icon { width: 16px; height: 16px; }
+.constellation-chip--code .monad-icon { color: var(--landing-amber); }
+.constellation-chip--read .monad-icon { color: var(--landing-green); }
+.constellation-chip--search .monad-icon { color: var(--landing-blue); }
+.constellation-chip--command .monad-icon { color: var(--landing-plum); }
+.constellation-chip--repl .monad-icon { color: var(--landing-teal); }
+.constellation-chip--org .monad-icon { color: var(--landing-amber); }
+
+/* Live telemetry is inline and legible, never four rectangles. */
+.portal-page--dashboard .landing-live { margin-top: clamp(39px, 5vw, 75px); }
+.landing-live-intro { display: grid; grid-template-columns: 1fr auto; gap: 0 40px; align-items: end; }
+.landing-live-intro .landing-index { grid-column: 1/-1; }
+.landing-live-intro h2 { font-size: clamp(32px, 4vw, 54px); }
+.landing-live-intro > p:last-child { max-width: 37ch; font-size: 14px; }
+.portal-page--dashboard .dashboard-status-section { display: flex; flex-wrap: wrap; align-items: start; gap: 12px 20px; margin: 20px 0 0; padding: 0; border: 0; }
+.portal-page--dashboard .dashboard-status-react-root,
+.portal-page--dashboard .dashboard-copy-host { display: contents; }
+.portal-page--dashboard .dashboard-status-grid { display: flex; flex: 1 1 680px; flex-wrap: wrap; gap: 13px 24px; padding: 0; margin: 0; border: 0; background: none; list-style: none; }
+.portal-page--dashboard .dashboard-status-card {
+  display: flex;
+  flex: 1 1 185px;
+  align-items: flex-start;
+  gap: 9px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.portal-page--dashboard .landing-status-icon { display: inline-flex; color: var(--landing-amber); padding-top: 3px; }
+.portal-page--dashboard .landing-status-icon svg { width: 18px; height: 18px; stroke-width: 1.4; }
+.portal-page--dashboard .landing-status-text { display: grid; gap: 2px; }
+.portal-page--dashboard .dashboard-status-card .landing-status-text strong { color: var(--landing-ink); font: 600 12px/1.45 var(--mono, monospace); }
+.portal-page--dashboard .dashboard-status-card [data-dashboard-state] { color: var(--landing-muted); font: 600 10px/1.6 var(--mono, monospace); letter-spacing: .07em; text-transform: uppercase; }
+.portal-page--dashboard .dashboard-status-card [data-dashboard-detail] { display: block; color: var(--landing-muted); font: 11px/1.5 var(--mono, monospace); max-width: 28ch; }
+.portal-page--dashboard .dashboard-status-card[data-state="available"] [data-dashboard-state] { color: var(--landing-green); }
+.portal-page--dashboard .dashboard-status-card[data-state="unavailable"] [data-dashboard-state],
+.portal-page--dashboard .dashboard-status-card[data-state="error"] [data-dashboard-state] { color: var(--landing-amber); }
+.portal-page--dashboard .landing-refresh {
+  border: 0; background: none; color: var(--landing-green); padding: 2px 0; display: inline-flex; gap: 7px; align-items: center;
+  font: 600 11px/1.5 var(--mono, monospace); cursor: pointer;
+}
+.landing-refresh .monad-icon { width: 15px; height: 15px; }
+.landing-refresh:hover { text-decoration: underline; text-underline-offset: 4px; }
+
+/* Three working REPL modes: visibly interactive, no simulated execution. */
+.landing-repl-stream { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(20px, 3vw, 55px); margin-top: 34px; }
+.landing-repl-stream button {
+  display: grid; grid-template-columns: auto 1fr auto; align-items: baseline;
+  gap: 6px 11px; padding: 0; margin: 0; border: 0; background: none; color: var(--landing-ink); text-align: left; cursor: pointer;
+}
+.landing-repl-glyph { grid-row: 1/3; font: italic 400 clamp(38px, 4vw, 65px)/.9 var(--display, Georgia,serif); color: var(--landing-green); padding-right: 8px; }
+.landing-repl-stream button:nth-child(2) .landing-repl-glyph { color: var(--landing-blue); }
+.landing-repl-stream button:nth-child(3) .landing-repl-glyph { color: var(--landing-amber); }
+.landing-repl-stream button strong { font: 400 clamp(20px, 2.3vw, 31px)/1.1 var(--display, Georgia,serif); }
+.landing-repl-stream button small { grid-column: 2/-1; color: var(--landing-muted); font: 11px/1.5 var(--mono,monospace); }
+.landing-repl-stream button > span:last-child { color: var(--landing-green); transition: transform .2s; }
+.landing-repl-stream button:hover strong { text-decoration: underline; text-underline-offset: .17em; text-decoration-thickness: 1px; }
+.landing-repl-stream button:hover > span:last-child { transform: translate(3px,-3px); }
+.landing-contract-note,
+.landing-reference,
+.portal-page--dashboard .syntax-ribbon {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 24px 0 0;
+  color: var(--landing-muted);
+  font: 11px/1.65 var(--mono, monospace);
+}
+.landing-contract-note > .monad-icon,
+.landing-reference > .monad-icon,
+.portal-page--dashboard .syntax-ribbon > .monad-icon { width: 15px; height: 15px; color: var(--landing-amber); }
+.landing-contract-note a,
+.landing-reference a,
+.landing-reference--link { color: var(--landing-green); }
+
+/* The build process reads like a terminal reference, not three tiles. */
+.portal-page--dashboard .build-kickers { display: flex; flex-wrap: wrap; gap: 12px 26px; margin: 15px 0 27px; color: var(--landing-muted); font: 11px/1.5 var(--mono,monospace); }
+.portal-page--dashboard .build-kickers span { display: inline-flex; align-items: center; gap: 8px; }
+.portal-page--dashboard .build-kickers svg { width: 15px; height: 15px; color: var(--landing-amber); }
+.landing-command-stream { margin: 0; padding: 0; list-style: none; display: grid; gap: clamp(19px, 2.7vw, 37px); }
+.landing-command-stream li { display: grid; grid-template-columns: 110px minmax(0, 1fr) auto; align-items: baseline; gap: 7px 24px; }
+.landing-command-number { font: 700 10px/1.5 var(--mono,monospace); letter-spacing: .18em; color: var(--landing-amber); }
+.landing-command-stream code { white-space: normal; overflow-wrap: anywhere; color: var(--landing-ink); background: transparent; border: 0; font: 400 clamp(15px, 1.75vw, 22px)/1.4 var(--mono,monospace); }
+.landing-prompt { color: var(--landing-green); padding-right: 8px; }
+.portal-page--dashboard .landing-command-stream .dashboard-copy { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; color: var(--landing-green); font: 600 11px/1.5 var(--mono,monospace); cursor: pointer; padding: 2px 0; }
+.landing-command-stream .dashboard-copy .monad-icon { width: 15px; height: 15px; }
+.portal-page--dashboard .landing-command-stream .dashboard-copy::before { display: none; }
+.landing-command-stream li > p { grid-column: 2/4; margin: 0; font-size: 13px; color: var(--landing-muted); }
+.landing-command-stream li > p code { font-size: 12px; color: var(--landing-green); }
+.portal-page--dashboard .landing-reference { margin-top: 32px; }
+.landing-reference--link { text-decoration: none; }
+.landing-reference--link:hover { text-decoration: underline; }
+
+/* Syntax: two airy examples with deliberate colored operators. */
+.portal-page--dashboard .syntax-ribbon { margin: 8px 0 40px; }
+.landing-syntax-stream { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(28px, 5vw, 80px); }
+.landing-syntax-branch { --syntax-accent: var(--landing-blue); min-width: 0; display: grid; align-content: start; gap: 18px; }
+.landing-syntax-branch--wisp { --syntax-accent: var(--landing-amber); }
+.landing-syntax-branch header { display: grid; grid-template-columns: auto 1fr; align-items: baseline; gap: 3px 18px; }
+.landing-syntax-glyph { grid-row: span 2; color: var(--syntax-accent); font: 400 clamp(49px,5.5vw,77px)/.9 var(--display,Georgia,serif); letter-spacing: -.12em; }
+.landing-syntax-branch .eyebrow { color: var(--syntax-accent); margin: 0; font-size: 9px; }
+.landing-syntax-branch h3 { margin: 0; font: 400 clamp(29px,3.5vw,48px)/1.15 var(--display,Georgia,serif); letter-spacing: -.046em; }
+.landing-syntax-branch h3 a { color: var(--landing-ink); text-decoration: none; }
+.landing-syntax-branch h3 a:hover { color: var(--syntax-accent); text-decoration: underline; text-underline-offset: .16em; }
+.landing-syntax-branch h3 a span { color: var(--syntax-accent); font: .55em var(--mono,monospace); }
+.landing-syntax-code { margin: 0; padding: 0; overflow: auto; color: var(--landing-ink); background: none; border: 0; font: 400 clamp(15px,1.45vw,19px)/1.75 var(--mono,monospace); tab-size: 2; }
+.landing-syntax-code .syntax-keyword { color: var(--syntax-accent); }
+.landing-syntax-branch > p { margin: 0; max-width: 45ch; color: var(--landing-muted); font-size: 13px; line-height: 1.65; }
+.landing-syntax-actions { display: flex; flex-wrap: wrap; gap: 12px 22px; }
+.landing-syntax-actions :is(a,button) { padding: 0; border: 0; background: none; color: var(--syntax-accent); font: 600 11px/1.5 var(--mono,monospace); text-decoration: none; cursor: pointer; }
+.landing-syntax-actions :is(a,button):hover { text-decoration: underline; text-underline-offset: 4px; }
+
+/* Deep links read as the index at the back of a well-designed book. */
+.portal-page--dashboard .surface-lede { margin: 12px 0 30px; max-width: 65ch; color: var(--landing-muted); line-height: 1.6; }
+.landing-deep-links { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: clamp(22px,3.5vw,47px) clamp(19px,3vw,48px); }
+.landing-deep-links a { display: grid; grid-template-columns: 27px 1fr auto; align-items: start; column-gap: 13px; row-gap: 2px; text-decoration: none; color: var(--landing-ink); }
+.landing-deep-links a > .monad-icon { grid-row: 1/3; width: 22px; height: 22px; stroke-width: 1.4; color: var(--landing-green); }
+.landing-deep-links a:nth-child(2n) > .monad-icon { color: var(--landing-amber); }
+.landing-deep-links a:nth-child(3n) > .monad-icon { color: var(--landing-blue); }
+.landing-deep-links strong { font: 400 clamp(18px,1.8vw,27px)/1.2 var(--display,Georgia,serif); letter-spacing: -.04em; }
+.landing-deep-links small { grid-column: 2; color: var(--landing-muted); font: 11px/1.45 var(--mono,monospace); }
+.landing-deep-links a > span:last-child { grid-column: 3; grid-row: 1; color: var(--landing-green); transition: transform .2s; }
+.landing-deep-links a:hover strong { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .18em; }
+.landing-deep-links a:hover > span:last-child { transform: translate(4px,-4px); }
+.landing-closing { margin: clamp(36px,6vw,78px) 0 0; color: var(--landing-muted); font-size: 13px; }
+.landing-closing kbd { color: var(--landing-green); }
+.landing-closing button { border: 0; background: none; color: var(--landing-green); font: inherit; cursor: pointer; padding: 0; text-decoration: underline; text-underline-offset: .3em; }
+
+.portal-page--dashboard .landing-section :is(a,button):focus-visible {
+  outline: 2px solid var(--landing-green);
+  outline-offset: 5px;
+}
+.portal-page--dashboard .landing-section :is(button,a):disabled { opacity: .5; cursor: not-allowed; }
+
+@media (max-width: 1000px) {
+  .landing-heading--split { grid-template-columns: 1fr; gap: 14px; }
+  .landing-heading--split .landing-lede { max-width: 64ch; }
+  .landing-live-intro { grid-template-columns: 1fr; }
+  .landing-live-intro > p:last-child { margin-top: 13px; }
+  .landing-repl-stream { gap: 24px; }
+}
+@media (max-width: 720px) {
+  .portal-page--dashboard .portal-content > .landing-section { margin-top: clamp(60px, 11vw, 92px); }
+  .landing-paths,.landing-syntax-stream { grid-template-columns: 1fr; gap: 20px; }
+  .landing-path { min-height: 90px; }
+  .landing-repl-stream { grid-template-columns: 1fr; gap: 25px; }
+  .landing-command-stream li { grid-template-columns: 1fr auto; gap: 6px 12px; }
+  .landing-command-number { grid-column: 1/-1; }
+  .landing-command-stream li > p { grid-column: 1/-1; }
+  .landing-deep-links { grid-template-columns: 1fr 1fr; }
+  .landing-syntax-branch { gap: 15px; }
+}
+@media (max-width: 450px) {
+  .landing-deep-links { grid-template-columns: 1fr; gap: 20px; }
+  .landing-path { grid-template-columns: 30px 1fr 16px; gap: 11px; }
+  .landing-path-icon svg { width: 28px; height: 28px; }
+  .portal-page--dashboard .dashboard-status-card { flex-basis: 130px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .landing-path-arrow,.landing-repl-stream button > span:last-child,.landing-deep-links a > span:last-child { transition: none; }
+}
+
+/* Status destinations remain actual hyperlinks instead of inert indicator labels. */
+.portal-page--dashboard .landing-status-link {
+  color: var(--landing-ink);
+  font: 600 12px/1.45 var(--mono,monospace);
+  text-decoration: none;
+}
+.portal-page--dashboard .landing-status-link:hover { color: var(--landing-green); text-decoration: underline; text-underline-offset: 4px; }
+.landing-key-hints { display: inline-flex; flex-wrap: wrap; gap: 5px 10px; margin-inline: 8px; }
+.landing-key-hints kbd { font-size: .9em; }
+.landing-action-status { display: block; color: var(--landing-amber); font: 11px/1.5 var(--mono,monospace); margin-top: 6px; }
+
+.landing-action-status[hidden] { display: none; }

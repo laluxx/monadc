@@ -1,0 +1,144 @@
+#+TITLE: Monad Emit — Efficient Backend Import Plan (Cycles 03--20)
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+FILETAGS: :monad:hir:emit:roadmap:parity:
+
+* Strategy: integrate, do not duplicate
+
+The older Emit fork already has SSA/CFG, dozens of scalar/loop/vector passes,
+Machine IR, x86 object writers, MDIR, some JIT infrastructure, a translation
+validator and tests. More than raw source count, value comes from missing
+capabilities *actually wired into HIR* and visible through behavioral tests.
+
+Categories: ADAPT = reuse design/mature code and conform it to HIR, PORT =
+bring missing algorithms across carefully, REWORK = existing code is present
+but requires correctness or ownership strengthening, DEFER = requires a more
+fundamental backend boundary first. Upstream snapshot: submitted 2026-10-23
+=backend.tar.gz= (~145k lines); existing Monad Emit snapshot Cycle 03.
+
+| Priority | Subsystem | Best approach | Why now / exit condition |
+|----------+-----------+---------------+--------------------------|
+| P0 | HIR typed equations, guard tree | ADAPT (Cycle 04 started) | Verified semantic input, SSA lowering, native observability |
+| P0 | HIR patterns, regions, effect ownership | ADAPT | Typed exhaustive matches, nested guards, QTT-validated effect boundary |
+| P0 | Per-compilation optimizer contexts | REWORK | No global mutable inliner/options, concurrent interleaving deterministic |
+| P0 | Independent HIR -> SSA TV corpus | REWORK | Fail-closed proof/interpretation policy and crash-safe differential cases |
+| P1 | AArch64 ELF and SysV/AAPCS64 ABI | PORT | Executable scalar C calls, relocation and stack/FP compliance |
+| P1 | AArch64 vectors and Mach-O | PORT | SIMD correctness, Apple ABI, end-to-end supported features |
+| P1 | LLVM-C alternative object backend | PORT | Optional dependency, LLVM/HIR result equivalence under same tests |
+| P1 | Cross-module wire/cache/bundles | ADAPT | Artifact DAG, hermetic symbol manifest, target/policy invalidation |
+| P1 | IPA summaries, PGO, tier promotion | ADAPT | Reproducible profile merge and call graph effects, native test fixtures |
+| P2 | Loop vectorizer, legality, SLP | REWORK | Conditional backedge fix, FP/overflow legality, scalar equivalence |
+| P2 | Typed e-graph, memory SSA, SCEV | REWORK | Verifier/TV per rewrite, compile-time and profitability budgets |
+| P2 | True affine tiling | PORT | Actual loop-nest transformation, dependence/alias correctness |
+| P2 | WebAssembly native-format module | PORT | Valid wasm binary, WASM runtime proof not assembly-text claims |
+| P2 | eBPF portable verifier-target | PORT | Verifier-accepted ELF, restricted ISA, capability rejection |
+| P3 | AVR/MIPS/PPC/i386 variants | DEFER | Only count completed backends with executable toolchain evidence |
+| P3 | Linker/JIT and runtime scheduling | REWORK | W^X, symbol rebinding, PIC, GOT, imported symbols, lazy tiering |
+| P0 every cycle | Contract runner, differential fuzz, audits | REWORK | Python =contrats/= + native target oracle and ASan evidence |
+
+* Proposed cycle ledger — twenty total through Cycle 20
+
+These are *priorities*, not feature-completion claims; a failed verification
+may consume additional cycles and force rescoping. Optimize for shared
+contracts so each new target inherits the complete common corpus.
+
+| Cycle | Primary accepted vertical slice | Gate |
+|-------+---------------------------------+------|
+| 03 DONE | HIR modules, wire, artifact cache, native object | linked 42 |
+| 04 DONE | Typed semantic guards/def and SSA + Python contracts | native pre/O2 branch corpus |
+| 05 DONE | Option/Result tagged SSA, exhaustive patterns, lexical regions | 10,488 O0/O2 evaluator checks + linked native |
+| 06 DONE | HIR Lisp round-trips; pass/inliner contexts; thread-local PGO | 4 threads, 4,750 O0/O2 checks |
+| 07 DONE (SCALAR) | AArch64 integer stack homes, frames, calls, ELF relocations | readelf+objdump+QEMU O0/O2 (hardware unverified) |
+| 08 DONE | Edge PHIs, guarded HIR, checked div/mod, typed C AST -> shared HIR | QEMU O0/O2, cross-target contracts (hardware unverified) |
+| 09 SKIPPED | No implementation applied, at user request | no Cycle 09 acceptance claim |
+| 10 DONE | Persistent typed signatures/MHTY, scalar ABI plans, bitvector oracle | canonical wire, Python differential, linked x86-64 |
+| 11 | Per-value type IDs, typed legalization and narrow ABI rules | randomized x86/AArch64 semantic differential |
+| 12 | Optional LLVM C API bridge and verified HIR export | LLVM/native/IR agreement |
+| 13 | Typed module dependency DAG, cache and interprocedural summaries | deterministic invalidation and cross-module calls |
+| 14 | HIR memory/provenance model, volatility and atomics policy | bounded memory/concurrency contracts |
+| 15 | Loop/SIMD legality, SCEV and vector ISA legalization | scalar/native equivalence |
+| 16 | E-graph correctness and dependence-proof-backed affine tiling | rewrite differential + materialized tiles/benchmarks |
+| 17 | WebAssembly MVP/typed extensions with imports | real wasm runtime execution |
+| 18 | eBPF and restricted portable emitters | toolchain/verifier accepted output |
+| 19 | Linker, W^X JIT, relocation and ABI conformance | linked PIC/PIE, sanitizer run |
+| 20 | Differential fuzzing, C compiler bootstrap pilot and remaining parity triage | evidence-driven feature-maturity report |
+
+* Cycle 06 strategy refinement: maximizing utility per remaining cycle
+
+1. Reuse the *existing* Monad scalar optimizer, machine IR and native code
+   pipeline as a common lowering target, rather than duplicating target code.
+2. Preserve the high-level semantic tag/payload pair until verification;
+   machine lowering can use existing scalar SSA operations and PHI joins.
+3. Port target backends once an ABI and relocation test corpus is reusable
+   in Python contracts. Prefer AArch64 scalar ABI over copying all architecture
+   opcode tables at once.
+4. Avoid reformatting unrelated files. Reformat touched C with =///=
+   responsibility headings / =////= section boundaries; retain strict
+   =-Wpedantic -Werror= and ABI compatibility.
+5. Move source into directories only in a separately tested build-graph cycle;
+   flat wildcard Makefile compilation currently expects root C files.
+6. Do not claim general ADTs or effect proofs from two tagged algebraic shapes.
+   Expand semantic AST types alongside verification and ABI tests.
+
+* What to avoid
+
+- Don't replace trusted SSA wire numbers with new AST enum values. The HIR
+  semantic graph lives ABOVE executable instruction IR; promote only when
+  verifier semantics and transport are versioned explicitly.
+- Don't mix upstream source headers with Monad Core/QTT naming or effects.
+- Don't report target as supported because one opcode encoder exists.
+- Don't copy upstream "polyhedral" metadata hints as real transformations.
+- Don't port identical optimization passes merely because upstream's copy is
+  larger. Inspect semantic differences, target coverage and regression tests.
+- Check license/copyright provenance before distributing copied source.
+
+* Styles, layouts and future directories
+
+The baseline root C files remain authoritative for the current standalone
+Makefile (which uses =*.c=). Avoid a premature directory migration that
+silently drops compilation units. A *future* reorganized tree can separate:
+
+#+begin_example
+hir/semantic/    typed regions, equation guards, types, lowering, tree projection
+hir/ssa/         executable IR, CFG, canonicalization, passes, verifier
+backend/machine/ legalization, register allocation, instruction selection
+backend/targets/ x86-64, AArch64, LLVM, WASM, eBPF
+backend/object/  relocations, ELF/COFF/Mach-O, linking
+backend/runtime/ tiering, JIT, code memory, external symbols
+wire/            MHIR/MDIR transport, artifact DAG, cache keys
+contrats/        stdlib Python behavior contracts and native golden fixture
+#+end_example
+
+Adopt directories only with a compatibility umbrella, deterministic build
+graph and tests. Prefer descriptive names and semantic =///=/=////= headings;
+format touched/new C consistently; document *why* every new pass is legal.
+
+* Cycle 07 evidence and Cycle 08 completion
+
+Delivered a directly encoded AArch64 ELF/AAPCS64 scalar subset and Python
+ELF/relocation/cross-link contracts. Cycle 07 O0/O2 code and Cycle 08's
+edge-PHI, guarded and checked-divmod corpus execute under QEMU. This is
+emulator evidence, not physical AArch64 hardware validation.
+
+Cycle 08 stages PHI values per incoming CFG edge, tests a loop-carried swap,
+and traps signed division/modulo on zero and INT64_MIN/-1. The next useful unit
+is target-independent Machine IR legality and ABI validation, not bulk
+instruction-table copying. Stack-passed args and FP ABI remain unsupported;
+defer SIMD and Apple Mach-O.
+
+* Cycle 08 design amendment — one HIR for Monad and the C compiler
+
+The 20-cycle backend consolidation plan must support an eventual in-tree C
+compiler without forking the IR. See =C_FRONTEND.org= for formal semantic
+obligations and complete C frontend prerequisites. Cycle 08 establishes the
+actual adapter and LP64/LLP64 models; it does *not* claim the C parser exists.
+A general self-hosted C toolchain probably extends beyond Cycle 20 unless
+future slices absorb substantial frontend work: don't substitute target count
+for correct C language/memory semantics or prematurely drop Clang as a known
+working bootstrap. Prioritize verified shared boundaries and explicit data
+models over blindly ported opcode breadth.
+
+| 08 DONE | AArch64 edge-specific PHI writes, checked div/mod; typed C AST->same HIR, target C data model | x86 46,060 runtime differentials; AArch64 O0/O2 QEMU execution |
+| 09 SKIPPED | No Cycle 09 archive or implementation applied, per user request | no acceptance claim |
+| 10 DONE | MHTY typed signatures, scalar ABI plans and exact bitvector reference semantics | Python oracle, canonical transport, O0/O2 linked native calls |
+| 11 NEXT | Per-value typed SSA, operation legalization and real narrow ABI extension | defined-input x86/AArch64 equivalence |

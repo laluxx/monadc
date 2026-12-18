@@ -30,13 +30,14 @@ import Data.Bool
 module Control.Incremental
   [IncrementalCell
    incremental-cell incremental-result incremental-same-revision?
-   incremental-refresh incremental-map incremental-zip-with]
+   incremental-refresh incremental-map incremental-zip-with
+   incremental-input-revision incremental-zip-revision incremental-zip-lazy]
 
 
 layout IncrementalCell
   [revision      :: String]
   [result        :: Lazy a]
-  ;; Private tags: 0 input, 1 map, 2 zip.
+  | Private tags: 0 input, 1 map, 2 zip.
   [kind          :: Int]
   [operation     :: Int]
   [left-revision :: String]
@@ -97,7 +98,7 @@ define incremental-zip-lazy :: (a -> b -> c) -> Lazy a -> Lazy b -> Lazy c
 define incremental-refresh :: Int -> (() -> a) -> IncrementalCell a -> IncrementalCell a
   :doc "Reuse OLD when REVISION is unchanged; otherwise create a new lazy input node."
   revision compute old
-    | and? (= old.kind 0) (= old.operation revision) -> old
+    | (and? (= old.kind 0) (= old.operation revision)) -> old
     | otherwise ->
         IncrementalCell
           (incremental-input-revision revision)
@@ -108,39 +109,39 @@ define incremental-refresh :: Int -> (() -> a) -> IncrementalCell a -> Increment
           ""
 
 
-define incremental-map ::
-  Int -> (a -> b) -> IncrementalCell a -> IncrementalCell b -> IncrementalCell b
-  :doc "Map a stable operation KEY over SOURCE, reusing PREVIOUS when its dependency fingerprint matches."
-  key f source previous
-    | and? (= previous.kind 1)
-        (and? (= previous.operation key)
-          (= previous.left-revision source.revision)) -> previous
-    | otherwise ->
-        IncrementalCell
-          (incremental-map-revision key source.revision)
-          (incremental-map-lazy f source.result)
-          1
-          key
-          source.revision
-          ""
+| Map a stable operation key over SOURCE, reusing PREVIOUS when its dependency
+| fingerprint matches.
+define incremental-map :: Int -> (a -> b) -> IncrementalCell a -> IncrementalCell b -> IncrementalCell b
+  key f source previous ->
+    (if (and? (= previous.kind 1)
+          (and? (= previous.operation key)
+            (= previous.left-revision source.revision)))
+      previous
+      (IncrementalCell
+        (incremental-map-revision key source.revision)
+        (incremental-map-lazy f source.result)
+        1
+        key
+        source.revision
+        ""))
 
 
-define incremental-zip-with ::
-  Int -> (a -> b -> c) -> IncrementalCell a -> IncrementalCell b -> IncrementalCell c -> IncrementalCell c
-  :doc "Combine LEFT and RIGHT under stable operation KEY, reusing PREVIOUS only when both dependency fingerprints match."
-  key f left right previous
-    | and? (= previous.kind 2)
-        (and? (= previous.operation key)
-          (and? (= previous.left-revision left.revision)
-            (= previous.right-revision right.revision))) -> previous
-    | otherwise ->
-        IncrementalCell
-          (incremental-zip-revision key left.revision right.revision)
-          (incremental-zip-lazy f left.result right.result)
-          2
-          key
-          left.revision
-          right.revision
+| Combine LEFT and RIGHT under stable operation KEY, reusing PREVIOUS only
+| when both dependency fingerprints match.
+define incremental-zip-with :: Int -> (a -> b -> c) -> IncrementalCell a -> IncrementalCell b -> IncrementalCell c -> IncrementalCell c
+  key f left right previous ->
+    (if (and? (= previous.kind 2)
+          (and? (= previous.operation key)
+            (and? (= previous.left-revision left.revision)
+              (= previous.right-revision right.revision))))
+      previous
+      (IncrementalCell
+        (incremental-zip-revision key left.revision right.revision)
+        (incremental-zip-lazy f left.result right.result)
+        2
+        key
+        left.revision
+        right.revision))
 
 
 tests

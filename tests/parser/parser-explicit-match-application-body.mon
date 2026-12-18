@@ -1,0 +1,24 @@
+:TEST-ID tests.parser.explicit-match-application-body
+:TEST-CONTEXT monadc.context.core-libs.text-parser
+:TEST-PURPOSE An explicit match treats a grouped call argument in its branch body as an expression, not another pattern.
+:TEST-EXPECT compile, run, both match branches preserve their values
+:TEST-TIER regression
+
+import Data.Maybe
+
+module Parser.ExplicitMatchApplicationBody []
+
+increment : Int → Int
+increment value = value + 1
+
+wrap : Maybe Int → Maybe Int
+wrap value =
+  (match value with
+    | (Just payload) -> Just (increment payload)
+    | Nothing -> Nothing)
+
+tests
+  assert-eq (wrap (Just 41)) (Just 42)
+    "explicit match keeps grouped call arguments in branch bodies"
+  assert-eq (wrap Nothing) Nothing
+    "explicit match preserves the nullary Nothing branch"

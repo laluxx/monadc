@@ -1,0 +1,169 @@
+#+TITLE: Cycle 127 — Exact J Replay and Complete Local Bootstrap Closure
+#+SUBTITLE: Native-admission candidate, raw witness reconstruction, no K
+#+DATE: 2026-11-03
+#+STARTUP: overview
+
+* Scope and mathematical invariant
+
+This is the second implementation in the bounded Cycle 126–135
+proof-relevant variable-solving → dependent coverage thread.
+
+For an original kernel K and checked Γ, A, t:
+
+#+begin_example
+  K ; Γ ⊢ A : U ℓ                     K ; Γ ⊢ t : A
+  S = Γ, x:A, p:Id_A(x,t)
+
+  σ : S → Γ       p ↦ refl(t), x ↦ t, Γ ↦ identity
+  τ : Γ → S       retained Γ variables weakened twice
+
+  τ;σ ≡ id_Γ      structural, checked original substitution
+  σ;τ ≈ id_S      propositional homotopy by J over
+                  Σ(x:A).Id_A(x,t), NOT a conversion
+#+end_example
+
+Cycle 126 constructed and checked the canonical image, type, maps, J and
+continuation =C : Term (n+2)=. This cycle adds a *second input surface*:
+untrusted raw artifacts proposed by the caller are reconstructed and
+compared to those canonical artifacts; the trusted checker starts from
+original K, Γ, A and t and checks the complete contraction again.
+
+The six independently bound source artifacts are:
+
+1. original source telescope Γ,x:A,p:Id(x,t);
+2. collapse substitution S→Γ;
+3. expand substitution Γ→S;
+4. complete dependent equality type (both Σ endpoints);
+5. concrete J term with original motive and reflexive branch;
+6. dependent continuation transport under the original proof family.
+
+The typed replay receipt's equality witnesses compare the ORIGINAL
+=SCExpr= and =CMSubstitution= grammars. The receipt also owns the native
+=KernelSingletonContraction= including original maps, J typing and
+transport typing. A proposed input can never supply a trusted typing or
+conversion judgment. The source inverse is emphatically NOT refl on
+an arbitrary proof =p : Id t t=; no K/UIP, no proof irrelevance.
+
+* Source changes
+
+- =prelude/Data/Tuple.mon=: implements the missing existing ordinary
+  non-dependent binary-product interface using the language's OWN native
+  pair syntax. It does not declare a second tuple or a Sigma type.
+  Required by original =Data.Fin=, =Sequence.Producer= and
+  =Logic.Derivation.ContextMorphisms= import closure.
+- =Rules/KernelSingletonReplay.mon=: proof-indexed receipt binding all
+  six submitted artifacts to the immutable kernel and existing checked
+  contraction. No new trusted inference rules.
+- =Checkers/KernelSingletonReplay.mon=: original source and map equality,
+  J/motive/fibre and continuation equality, then native recheck of the
+  canonical contraction; typed errors for each failed phase.
+- =Rules/KernelProgramGoals.mon=: explicit =GoalSingletonReplay= raw
+  request and =GoalHasSingletonReplay= checked goal.
+- =Checkers/KernelProgramChecking.mon=: replay dispatch and phase-specific
+  failure; a budget failure never means impossible coverage.
+- =Rules/KernelProgramEvidence.mon=: proof-containing
+  =HasSingletonReplay= remains available to typed compiler handoff.
+- =Checkers/KernelSingletonReplayCanaries.mon=: 35 authored native Monad
+  assertions, including good cases, wrong law/motive/transport, wrong
+  source, bad base and atomic late failure in =inspect-kernel-work=.
+
+The original =GoalIndexSolution= and =GoalSingletonContraction= remain
+present and unchanged in meaning; prior checker still owns its exact
+J witness and native dependent continuation construction.
+
+* Research this cycle
+
+- Agda 2.6.4.3 reference, =--without-K=: allows the variable-solving
+  J rule but forbids unrestricted deletion of a fixed =x = x= witness.
+  https://agda.readthedocs.io/en/v2.6.4.3/language/without-k.html
+- Cockx–Devriese–Piessens, /Unifiers as Equivalences: Proof-Relevant
+  Unification of Dependently Typed Data/, ICFP 2016, variable solution
+  versus proof-deleting rule §4.4:
+  https://jesper.sikanda.be/files/unifiers-as-equivalences.pdf
+- Cockx–Devriese, /Eliminating Dependent Pattern Matching without K/,
+  JFP 2016, dependent telescopic equalities and permissible unification:
+  https://doi.org/10.1017/S0956796816000174
+- Jesper Cockx's Agda Core, source of truth for original scoped term and
+  substitution grammar, pinned =0c2d2cf3=, especially
+  =Syntax/Substitute.agda=, =Rules/Typing.agda=:
+  https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core
+- Lean 4: =Eq.rec= is the basis of dependent equality transport;
+  its =Eq : Prop= has proof irrelevance and must NOT be imported as an
+  Agda without-K admissibility rule:
+  https://docs.lean-lang.org/theorem_proving_in_lean4/Inductive-Types/
+  https://github.com/leanprover/lean4/blob/master/src/Init/Prelude.lean
+
+No comparison with Lean's proof irrelevance is used to justify native
+Monad proof deletion. Both reference proof files are semantic models,
+not proof objects that can be loaded directly as Monad kernel evidence.
+
+* Reproducible verification, exact observed outcomes
+
+All commands below are relative to the parent directory containing
+=core/=. No dependency was removed or forged to make the closure pass.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle127*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle126*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle12[0-5]*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelSingletonReplayCanaries \
+  --manifest core/build/test/cycle127/replay-canaries-closure.json --check
+python3 -B core/tools/cycle114_foundation.py --kernel-check
+MONAD_CORE_TEST_FILTER=KernelSingletonReplayCanaries ./make --no-color core
+agda -i core/proofs core/proofs/Cycle127/SingletonReplay.agda
+lean core/proofs/Cycle127/SingletonReplay.lean
+#+end_src
+
+Observed Cycle 127 standalone: 51 collected, 47 passed, 4 skipped
+(Agda, Lean unavailable), 0 failures/errors. Of these, 27 are independent
+reference-model tests, 15 source-contract checks, 5 closure integrity tests
+and 4 optional proof compiler invocations. The model includes 1,000
+nontrivial checked claims, 1,500 corrupted raw claims and 3,000 exhaustive
+source-homotopy points, plus other adversarial checks. They do NOT
+interpret Monad source and do NOT confer kernel authority.
+
+Cycle 126: 26 collected, 25 pass, 1 skip, 0 failures/errors.
+Cycle 120–125: 194 collected, 178 pass, 11 skip, 5 environment ERRORS,
+0 assertion failures. The five errors depend on the parent repository's
+absent =src/testing/contracts/test_agda_proof_submissions.py=; it is not
+part of the supplied Core archive. The formerly unresolved =Data.Tuple=
+bootstrap closure is now repaired.
+
+The original import-closure script completes for the new canaries with
+185 real Monad modules, acyclic and with digest checks. Cycle 126's original
+canaries now close over 185 modules, because the shared program checker
+imports the new replay implementation. This proves LOCAL SOURCE CLOSURE, not
+successful native parsing, elaboration, typechecking, proof checking or
+running assertions. The full-core foundation audit remains blocked on
+unresolved =Syntax.Agda.ScopeGraph= (outside this closure). No =monadc=,
+root =./make=, Agda or Lean executable is available in this container.
+Therefore ZERO of the new 35 Monad assertions executed here, and all
+new kernel-native J and transport outcomes remain UNVERIFIED.
+
+In particular the prior =Builtin/Sigma.mon:26:69 MON-00092= is only a
+Cycle 125 observation; it was NOT freshly reproduced in Cycle 127.
+
+* Exit status and next bounded gate
+
+SOURCE_CLOSURE_READY / RAW_REPLAY_SOURCE_READY / MODEL_VERIFIED
+NOT_NATIVE_VERIFIED / NOT_AGDA_CHECKED / NOT_SELF_HOSTED.
+
+No old kernels or canonical syntax were changed. No blanket dependent
+coverage, general MGU, arbitrary suffix contraction, or proof deletion
+is claimed. The source currently supports exactly one adjacent fresh
+variable and its equality proof, one original-context continuation and
+canonical replay of all submitted ingredients.
+
+Next: *Cycle 128 — J-derived symmetric variable solving*. Implement a
+second equation orientation =Id_A(t,x)= by constructing symmetry using
+J inside the SAME canonical type theory, not by declaring it convertible.
+Lift the checked context maps and dependent continuation appropriately,
+replay every raw claim and add no-confusion adversaries. Carry forward the
+native/bootstrap and Agda proof gates as pending acceptance criteria.
+
+The remaining Cycle 129–135 thread stays in
+[[file:Selfhosting-Roadmap.org][Selfhosting-Roadmap.org]]: dependent
+suffix → composable homotopies → scoped binder exchange → constructor
+conflict → indexed injectivity → coverage receipt → typed nested case tree.
+Production =monadc= integration and end-to-end self-hosting remain zero.

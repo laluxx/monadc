@@ -1,4 +1,4 @@
-"""Phase-1 contracts: context/typeclass.org::associated-strategy cycles 1-3."""
+"""Phase-1 contracts for associated type-class strategy resolution."""
 import unittest
 
 from src.testing.contracts import test_typeclass_superclasses as superclass_tests

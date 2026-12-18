@@ -1,0 +1,140 @@
+#+TITLE: Cycle 74 — Dependent Indexed GADT Formation and Typed Transport
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* I. Research basis
+
+The implementation follows the distinction between *parameters* and
+*indices* in Agda's inductive families. Parameters are bound once and fixed
+throughout a datatype application; indices can vary among constructors.
+They must be checked in a dependent telescope, not a flat list of terms.
+
+Relevant material consulted for this cycle:
+
+- Jesper Cockx, Agda Core: the dream and the reality:
+  https://jesper.sikanda.be/posts/agda-core.html
+- Cockx, Devriese and Piessens, Unifiers as Equivalences:
+  https://jesper.cx/files/unifiers-as-equivalences.pdf
+- Agda's current unification implementation and high-dimensional notes:
+  https://agda.github.io/agda/src/Agda.TypeChecking.Rules.LHS.Unify.html
+- The indexed pattern coverage language specification:
+  https://agda.readthedocs.io/en/latest/language/coverage-checking.html
+- The Agda Core repository (scoped syntax, contexts, substitutions, typing):
+  https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+
+The source is adapted to Monad's canonical =SCExpr n= and
+=CMSubstitution=, and is NOT a transliteration that creates a competing
+language of type expressions.
+
+* II. New implementation architecture
+
+** First-class indexed declarations
+
+=Syntax/IndexedFamilies.mon= introduces indexed families as typed mathematical
+values. =IndexedBind= is a dependent *parameter* binder; =IndexedBody= owns
+the separately typed *index* telescope and original constructor inventory.
+Applications substitute checked parameters, preserving family IDs.
+
+** Dependent index formation
+
+=Rules/IndexTyping.mon= implements =FormedIndices= and =CheckedIndices=.
+The latter represents sequential index application:
+
+  Γ ⊢ i₁ : A₁
+  Γ ⊢ i₂ : A₂[i₁]
+  ...
+  Γ ⊢ iₙ : Aₙ[i₁,...,iₙ₋₁]
+
+These are =HasType= premises, not successful =Bool= flags. Too few and too
+many indices are distinct failures.
+
+** Constructor introduction obligations
+
+=Rules/IndexedConstructorFormation.mon= handles field types under the exact
+extended dependent context. Ordinary fields must have a sort derivation and
+exclude the new family. Direct recursive fields require a positive family
+spine and checked index arguments. Other recursions remain rejected.
+
+At a constructor return, the family head must match its original nominal
+identity and each index is checked in the field context. No freely chosen
+result indices or literal constructor-name aliases are trusted.
+
+** Proof-relevant unification and transport
+
+=Rules/IndexUnification.mon= implements structural non-occurrence for finite
+variables, with explicit binder shifting for =Pi=, =Sigma=, =Lam=, =Let=,
+=Case= and the two binders of =J=. A flexible equation yields a *typed
+solution candidate*, not a typed substitution equivalence. The actual
+transport term uses =ElimJ= with the motive weakened across the proof binder.
+Successful transport checking returns =HasType= evidence.
+
+** Staged admission and the Cycle 73 world
+
+=Checkers/IndexedAdmission.mon= stores checked universe, telescope, return,
+positivity, signature-freshness and uniqueness evidence, as a typed extension
+anchored to Cycle 73's immutable =InductiveWorld=. This is an introduction
+*formation* candidate. No signature-owned indexed eliminator, constructor
+disjointness, or impossible-case evidence is fabricated.
+
+* III. The trusted boundary (non-negotiable)
+
+1. A raw constructor application does not imply =HasType=.
+2. A source-provided registry cannot substitute for =CheckedSignature=.
+3. An indexed family's syntax generation does not imply kernel admission.
+4. An index equation that cannot be solved is *blocked*, not impossible.
+5. Distinct names imply no trusted constructor clash without the correct
+   signature-indexed disjointness witness.
+6. A typed flexible-variable assignment is not yet a dependent context
+   morphism. An equivalence between the old and new equation telescopes must
+   be proved before introducing a specialized branch into the kernel.
+7. Batch failure never returns a partially published successor signature.
+8. The production compiler must independently check all proof constructors.
+
+* IV. Exact verification status
+
+- Native Monad functions: written; not compiled or executed here.
+- Source contracts: deterministic tests.
+- Independent Python oracle: tiny Nat/Fin dependent telescope and finite
+  nominal-index clash models, not an interpreter for the Monad implementation.
+- Agda proof candidate: independent indexed telescope arity and constructor
+  origin naturality. Not mechanically typechecked in this environment.
+- No claim of indexed GADT =TyCase=, higher-dimensional unification,
+  subject reduction, or trusted theorem certification.
+- Production =monadc=: unavailable. Native gate exits 2.
+
+* V. Native-compiler requirements exposed by the mathematical source
+
+- Read =IndexedBody= and =IndexedBind= as real dependent GADT constructors.
+- Support universe-indexed telescopes, inferred implicit parameters,
+  erased-instance binders and first-class dependent module values.
+- Elaborate =HasType= indexed result constructors and pattern-refine them.
+- Preserve de Bruijn levels and nominal global origins throughout HIR.
+- Infer and typecheck dependent argument substitutions and J motives.
+- Perform structural termination checking of recursive =mon= definitions.
+- Admit the new mathematical source only after kernel rechecking, never from
+  the success of the Python oracle.
+
+* VI. Cycle 75 hand-off (dependency-ordered)
+
+1. Give the indexed family an actual kernel-owned global signature entry,
+   including a typed family formation and each constructor introduction rule.
+2. Develop proof-relevant index equivalences and high-dimensional transport
+   for constructor injectivity. Do not assert UIP or K by unification.
+3. Extend =HasType= with correct constructor introduction and dependent
+   =Case= rules that use the checked family and full motive.
+4. Extend =Converts= and Cycle 68's evaluator with proof-producing ι and
+   projection steps, preserving the dependent result type.
+5. Only then allow the indexed coverage checker to discharge unreachable
+   cases by constructor conflict under authorized family disjointness.
+6. Connect the machinery to first-class =module ... {{@0 ...}} where=
+   instantiation, maintaining exact provenance through =open= and =import=.
+7. Run real =monadc= acceptance plus negative rejection fixtures when the
+   production compiler is available.
+
+* VII. Agda parity methodology
+
+The dashboard in the release notes is a conservative engineering estimate,
+not a measured Agda feature coverage metric. Implemented mathematical Monad
+source is credited as progress, but without native compilation and proof
+checking, the trusted/self-hosted percentages remain at zero verified.
+The next cycle should report concrete gains rather than inflate percentages.

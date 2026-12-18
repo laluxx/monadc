@@ -1,0 +1,187 @@
+#+TITLE: Monad · Cycle 27 — A Scope-Indexed Substitution Algebra
+#+SUBTITLE: Raw λΠΣ𝒰Id · renaming/substitution interchange · fusion · the two-binder J eliminator
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+Cycle 27 studies a small algebra of renamings and simultaneous substitutions
+for the *raw*, intrinsically scope-indexed λΠΣ𝒰Id calculus. It extends the
+16-constructor Agda submission in =Cycle26.Structural=. The central
+contribution is to express three universal laws via structural induction,
+without assumed function extensionality, equality reflection, implicit
+proof irrelevance, or an unchecked proof issuer.
+
+*Status.* The Agda file is an UNCHECKED *proof candidate*, not an accepted proof, until
+=agda --safe --without-K= successfully typechecks it. The independent Python
+reference tests are finite consistency checks, not mechanized certificates.
+No such proof, even if accepted, would yet establish typed dependent
+substitution preservation or the soundness of Monad's native kernel.
+
+* I. Scopes, actions, and orientation
+
+=Term n= has 16 constructors, with variables =Fin n= and de Bruijn index 0
+referring to the newest binder. The motive of the identity eliminator binds
+*two* variables: the endpoint =y= and the equality witness =p=.
+
+#+begin_example
+  ρ : Fin n → Fin m                  renaming       n ↪ m
+  σ : Fin m → Term k                 substitution   m ⇒ k
+  υ : Fin n → Term k                 substitution   n ⇒ k
+
+  Γₙ ──ρ──▶ Γₘ ──σ──▶ Γₖ
+
+  ───────────────────────────────────────────────  pre-sub
+  (ρ⋆t)[σ] ≡ t[σ ∘ ρ]
+
+  σ : Fin n → Term m                 substitution   n ⇒ m
+  ρ : Fin m → Fin k                  renaming       m ↪ k
+
+  ───────────────────────────────────────────────  post-ren
+  ρ⋆(t[σ]) ≡ t[(ρ⋆) ∘ σ]
+
+  σ : Fin n → Term m                 substitution   n ⇒ m
+  τ : Fin m → Term k                 substitution   m ⇒ k
+
+  ───────────────────────────────────────────────  post-sub
+  (t[σ])[τ] ≡ t[(τ⋆) ∘ σ]
+#+end_example
+
+Conventions: maps are written left-to-right above, but application uses
+right-to-left function composition; hence =t[σ][τ]= is =t[τ∘σ]=.
+No equality of functions is required to establish the laws: the induction
+hypotheses are generalized to pointwise agreement on =Fin= indices.
+
+* II. The binder lemma is the real proof obligation
+
+Renaming lifts by =↑ρ(0) = 0= and =↑ρ(suc i) = suc (ρ i)=.
+Substitution lifts by =↑σ(0) = #0= and
+=↑σ(suc i) = rename suc (σ i)=.
+
+The nontrivial interaction is the successor case of =post-ren-lift=:
+
+#+begin_example
+  rename (↑ρ) (↑σ(suc i))
+    ≡ rename (↑ρ) (rename suc (σ i))
+    ≡ rename (suc ∘ ρ) (σ i)            rename composition
+    ≡ rename suc (rename ρ (σ i))      rename composition, reversed
+    ≡ rename suc (υ i)                 pointwise induction hypothesis
+    ≡ ↑υ(suc i)
+#+end_example
+
+For substitution composition the corresponding successor case must pass
+through =pre-sub=, not appeal circularly to =post-sub=:
+
+#+begin_example
+  (↑σ(suc i))[↑τ]
+    ≡ (rename suc (σ i))[↑τ]
+    ≡ (σ i)[(↑τ) ∘ suc]                pre-sub, already proved
+    ≡ rename suc ((σ i)[τ])           definition of ↑τ
+    ≡ rename suc (υ i)                pointwise hypothesis
+    ≡ ↑υ(suc i)
+#+end_example
+
+This sequencing matters: trying to prove =post-sub= by using itself inside
+its binder case would be circular. The Agda development derives
+=pre-sub=, then =post-ren=, then =post-sub=, in that dependency order.
+
+* III. Proof-relevant J and double lifting
+
+The eliminator =j A a C b y p= has
+
+#+begin_example
+  Γ ⊢ A : Raw             Γ ⊢ a : Raw
+  Γ, y:A, p:Id A a y ⊢ C : Raw
+  Γ ⊢ b : Raw             Γ ⊢ y : Raw          Γ ⊢ p : Raw
+  ──────────────────────────────────────────────────────────
+  Γ ⊢ j A a C b y p : Raw
+#+end_example
+
+These are *raw scope signatures*, not formation rules of a typed kernel.
+In particular, in =C= the de Bruijn indices are
+=#0 : p=, =#1 : y=, and =#2= is the nearest variable of the outer Γ.
+
+#+begin_example
+  C[↑↑σ][↑↑τ] ≡ C[↑↑υ]
+  │
+  ├─ newest binder p: maps to #0
+  ├─ endpoint y: maps to #1
+  └─ outer Γ: pointwise lifted image, shifted by 2
+
+  (τ ∘ σ)↑↑(i) ≡ (τ↑↑ ∘ σ↑↑)(i)
+#+end_example
+
+Both index positions must remain distinct even when the chosen *values* are
+definitionally equal; a proof-relevant motive may inspect the path term.
+
+* IV. Mechanized submissions
+
+The file =proofs/Cycle27/Fusion.agda= imports =Cycle26.Structural= and
+submits the following parametric terms:
+
+| Theorem | Induction target | Binder law |
+|---------+------------------+------------|
+| =pre-sub-general= | substitution after renaming | =pre-sub-lift= |
+| =post-ren-general= | renaming after substitution | =post-ren-lift= |
+| =post-sub-general= | substitution after substitution | =post-sub-lift= |
+| =double-lift-comp= | pointwise =↑↑= composition for =J= | =post-sub-lift= twice |
+| =rename-as-sub= | renaming as substitution by variables | earlier =subst-id= |
+
+No postulates, unification holes, primitive equality reflection, rewrite
+extensions, foreign code, unsafe backend hooks or assumed extensionality.
+*Do not infer mechanical acceptance from these text declarations.*
+
+The intended check is:
+
+#+begin_src sh
+agda --safe --without-K -i core/proofs \
+  core/proofs/Cycle26/Structural.agda
+agda --safe --without-K -i core/proofs \
+  core/proofs/Cycle27/Fusion.agda
+#+end_src
+
+* V. Independent executable falsification
+
+=tests/cycle27_fusion_reference.py= tests the four raw structural equations
+against the Cycle 23 context-morphism semantics. A separate tuple-based
+representation traverses the results with an explicit work budget; budget
+exhaustion returns =UNKNOWN=, not success. Adversarial tests cover:
+
+- All sixteen constructors and nonconstant substitutions over small scopes.
+- Nested binders, including a =J= motive mentioning =#0=, =#1=, and =#2=.
+- Two successive lifts of a composed substitution.
+- Invalid source/target chains, wrong scope for the =J= motive, low budget.
+- Public, forgeable observations that cannot be consumed as kernel evidence.
+
+These tests cannot rule out all counterexamples; the Agda kernel check is
+required to establish the universal equations for the formalized =Term=.
+
+* VI. The missing bridge to a typed kernel
+
+The ultimate dependent preservation theorem is still OPEN:
+
+#+begin_example
+  Γ ⊢ t : A                     Δ ⊢ σ : Γ
+  ─────────────────────────────────────────────── Substitution preservation
+             Δ ⊢ t[σ] : A[σ]
+#+end_example
+
+The raw calculus does not enforce typed Γ. The next layer requires a typed
+context/category of substitutions, stability of conversion, preservation of
+identity elimination, and a verified link from =Term= to =SCExpr=.
+Additional work includes subject reduction, universes and constraint
+solving, normalization/canonicity, and an independently audited native kernel.
+None is implied by the success of the finite reference test suite.
+
+* VII. Research context
+
+- PLFA, =Substitution=, σ-algebra, ext/extension and composition:
+  https://plfa.github.io/Substitution/
+- PLFA, =DeBruijn=, renaming/substitution under binders:
+  https://plfa.github.io/DeBruijn/
+- Agda --safe and termination/reference manual:
+  https://agda.readthedocs.io/en/latest/language/safe-agda.html
+
+The proof structure and =J= constructor adaptation here are authored for
+Monad, not reproductions of the PLFA source text.

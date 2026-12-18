@@ -1,0 +1,32 @@
+:TEST-ID tests.type-system.dependent-indexed-unscoped-variable
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION type-system
+:TEST-CONTEXT monadc.context.type-theory.judgment
+:TEST-PURPOSE Indexed constructor refinement rejects an outer-scope value whose only variable witness is bound under Push.
+:TEST-ATOM Local Here inhabits Typed (Push a gamma) a, never Typed Empty TInt.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC Typed
+
+(module Main)
+
+data Ty :: Type
+  TInt : Ty
+
+data Scope :: Type
+  Empty : Scope
+  Push : Ty -> Scope -> Scope
+
+data Member :: Scope -> Ty -> Type
+  Here : Member (Push a gamma) a
+  There : Member gamma a -> Member (Push b gamma) a
+
+data Typed :: Scope -> Ty -> Type
+  Local : Member gamma a -> Typed gamma a
+  Literal : Int -> Typed gamma TInt
+
+define [scoped :: Typed (Push TInt Empty) TInt]
+  Local Here
+
+define [unscoped :: Typed Empty TInt]
+  Local Here

@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e8">
+    <meta name="description" content="Complete keyboard reference for Monad documentation, source desk, Core search, and commit history.">
+    <title>Keyboard shortcuts · Monad</title>
+    <script src="settings.js"></script>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="site.css?v=source-path-links-1">
+    <link rel="stylesheet" href="portal.css">
+    <link rel="stylesheet" href="code-widgets.css?v=paper-read-mode-2">
+    <script src="themes.js" defer></script>
+    <script src="keyboard-overlay.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="palette-ui.js" defer></script>
+    <script src="code-widgets.js?v=paper-read-mode-2" defer></script>
+    <script src="recent-files.js" defer></script>
+    <script src="performance-trace.js" defer></script>
+
+    <script src="page-chrome.js" defer></script>
+    <script src="site.js?v=cycle20-navigation" defer></script>
+      <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+    <script src="wiki-core.js" defer></script>
+    <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+  <link rel="stylesheet" href="emacs-help.css">
+  <script src="emacs-help.js" defer></script>
+        <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+  <body class="portal-page" data-page="shortcuts">
+    <a class="skip-link" href="#top">Skip to keyboard reference</a>
+    <main id="top">
+      <div class="portal-content">
+        <header class="portal-page-heading">
+          <div>
+            <p class="eyebrow">KEYBOARD REFERENCE / ALL INTERFACES</p>
+            <h1>Every shortcut, in one place.</h1>
+            <p class="section-intro">
+              One key map for every interface. Chords use <kbd>+</kbd>;
+              “then” is a released, sequential key. Page navigation pauses in
+              text fields and dialogs. The Source Desk keeps text editing
+              native, with Emacs bindings only in its main editable buffer.
+              Press <kbd>Meta</kbd>+<kbd>K</kbd> anywhere for the live,
+              context-aware inspector.
+            </p>
+          </div>
+        </header>
+        <nav class="key-reference-index" aria-label="Keyboard reference sections">
+          <a href="#global-keys-title">Shared navigation</a>
+          <a href="#g-destinations-title">Destinations</a>
+          <a href="#page-command-title">Palette pages</a>
+          <a href="#core-keys-title">Core search</a>
+          <a href="#settings-keys-title">Settings</a>
+          <a href="#source-keys-title">Source Desk</a>
+          <a href="#documentation-keys-title">Documentation</a>
+          <a href="#history-keys-title">History</a>
+          <a href="#code-widget-keys-title">Code examples</a>
+          <a href="#unicode-keys-title">Glyphs</a>
+          <a href="#image-keys-title">Images</a>
+          <a href="#file-keys-title">File search</a>
+          <a href="#split-keys-title">Split pane</a>
+        </nav>
+        <div class="key-reference">
+          <section aria-labelledby="global-keys-title">
+            <h2 id="global-keys-title">Shared navigation and commands</h2>
+            <dl>
+              <div><dt><kbd>Meta</kbd>+<kbd>K</kbd></dt><dd>Open the full-screen keyboard inspector over every page, dialog, and text field. It brings the current interface’s commands to the top, lets you run or bind them, and links to their JavaScript definitions in Source Desk.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Open the command palette across pages, Documentation, and Source Desk. In the main editable Source Desk buffer only, it remains Emacs kill-to-line-end.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>.</kbd></dt><dd>Open the command palette, including while editing the main Source Desk buffer.</dd></div>
+              <div><dt>Custom command bindings</dt><dd>In the <kbd>Meta</kbd>+<kbd>K</kbd> inspector, choose <strong>Bind</strong> beside a command and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+a letter or <kbd>⌘</kbd>+<kbd>Option</kbd>+a letter, optionally with <kbd>Shift</kbd>. Bindings are browser-local and scoped to the interface where they were assigned; they do not run while typing in a text field. A new assignment replaces an existing custom binding for that same chord and interface. Avoid shortcuts claimed by the browser or operating system.</dd></div>
+              <div><dt><code>/trace</code></dt><dd>Open the current page's local PerformanceObserver sample; it is not field telemetry.</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>Search the current interface: local page content, Core types, commits, Documentation, or Source Desk paths. Typing fields keep slash as text.</dd></div>
+              <div><dt><code>/page</code>, <code>/docs</code>, <code>/file</code>, <code>/recent</code>, <code>/theme</code></dt><dd>Filter full-screen destinations, search local Documentation, browse project paths, open recent files, or choose a theme.</dd></div>
+              <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Scroll the active page or pane. History scrolls its commit list or open patch; Source Desk scrolls its active list or reading surface.</dd></div>
+              <div><dt><kbd>n</kbd> / <kbd>p</kbd></dt><dd>Move to the next or previous section. History moves through commits or open diff hunks; Source Desk moves through files, directory items, or document headings.</dd></div>
+              <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>In Documentation, open the previous or next page in the manual navigation order.</dd></div>
+              <div><dt><kbd>g</kbd></dt><dd>Go to the top of the active page, pane, or patch.</dd></div>
+              <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>In Documentation, move to the top or bottom of the open page.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>W</kbd></dt><dd>Look up the selected word, phrase, or Source Desk identifier at point in the <a class="shortcut-action inline-link" href="wiki.html">self-hosted Wikipedia reader</a>, without leaving the current surface.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>X</kbd>, then <code>wikipedia</code></dt><dd>Open the standalone local encyclopedia from the command palette; in GNU Info use <code>M-x Monad-wikipedia</code> for an in-place lookup.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>X</kbd>, then <code>info</code></dt><dd>Run <code>M-x info</code> from a non-editable workspace surface to open the browser GNU Info reader.</dd></div>
+              <div><dt><kbd>Shift</kbd>+<kbd>G</kbd>, then a destination key</dt><dd>Start the destination chord, release both keys, then press one letter. The second key is case-insensitive; the live prompt shows the available destinations.</dd></div>
+              <div><dt><kbd>?</kbd></dt><dd>Open keyboard help for the current interface. Source Desk help links to this complete reference.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Resolve the innermost action first: leave an inline code scratch edit, collapse secondary cursors, dismiss a definition chooser or native dialog, then close the page menu, diff, or embedded pane.</dd></div>
+              <div><dt><kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Move through palette results, file completions, and focused Source Desk list items; move commit focus when a commit entry is focused.</dd></div>
+              <div><dt><kbd>Enter</kbd></dt><dd>Run the Core query, open the focused palette result or file completion, or activate the focused native control.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="gnu-info-shortcuts-title">
+            <p class="section-intro">Monad windows are now universal across the entire website. C-x 2 splits below, C-x 3 splits right, C-x o switches between the two pages, and C-x 1 keeps the selected pane. Each pane can display a different page with independent navigation and scroll. The same key chords work in GNU Info, Source Desk, the manuals, Org, Wikipedia, and Community. Input fields retain native text editing behavior.</p>
+            <h2 id="gnu-info-shortcuts-title">GNU Info web reader</h2>
+            <p class="section-intro">The separate <a class="shortcut-action inline-link" href="info.html">GNU Info reader</a> reads local Info files and supports Emacs-style node movement, minibuffer commands, and cross-manual references.</p>
+            <dl>
+              <div><dt><kbd>n</kbd> / <kbd>p</kbd> / <kbd>u</kbd></dt><dd>Follow the Next, Prev, and Up pointers of an Info node.</dd></div>
+              <div><dt><kbd>l</kbd> / <kbd>r</kbd></dt><dd>Go backward or forward in reader history.</dd></div>
+              <div><dt><kbd>t</kbd> / <kbd>d</kbd></dt><dd>Open the Top node or the installed manuals directory.</dd></div>
+              <div><dt><kbd>g</kbd> / <kbd>m</kbd> / <kbd>f</kbd></dt><dd>Goto node, choose menu item, follow cross-reference.</dd></div>
+              <div><dt><kbd>s</kbd> / <kbd>i</kbd></dt><dd>Search manual text or the manual's index nodes.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>X</kbd></dt><dd>Execute a named command in the M-x palette.</dd></div>
+              <div><dt><kbd>?</kbd></dt><dd>List the implemented Info commands.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="g-destinations-title">
+            <h2 id="g-destinations-title">G destination chords</h2>
+            <p class="section-intro">Press <kbd>Shift</kbd>+<kbd>g</kbd>, release, then press one letter; or click a destination description. Browser Back returns to this reference.</p>
+            <dl>
+              <div><dt><kbd>G</kbd> then <kbd>H</kbd></dt><dd><a class="shortcut-action inline-link" href="index.html#overview">Open the Guide full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>T</kbd></dt><dd><a class="shortcut-action inline-link" href="core.html#builtins">Open the Core explorer full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>C</kbd></dt><dd><a class="shortcut-action inline-link" href="history.html#project-history">Open commit History full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>W</kbd></dt><dd><a class="shortcut-action inline-link" href="wiki.html">Open the local Wikipedia reader full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>B</kbd></dt><dd><a class="shortcut-action inline-link" href="blog.html#blog">Open the compiler Blog full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>L</kbd></dt><dd><a class="shortcut-action inline-link" href="changelog.html#changelog">Open the Changelog full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>D</kbd></dt><dd><a class="shortcut-action inline-link" href="reader.html">Open Documentation full-screen at the Mark-authored Monad manual.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>I</kbd></dt><dd><a class="shortcut-action inline-link" href="info.html">Open the GNU Info reader with Emacs Info-style navigation.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>E</kbd></dt><dd><a class="shortcut-action inline-link" href="editor.html">Open the Source Desk full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>K</kbd></dt><dd><a class="shortcut-action inline-link" href="shortcuts.html#top">Open this keyboard reference full-screen.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>Q</kbd></dt><dd><a class="shortcut-action inline-link" href="core.html#core-search">Open the Core explorer search.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>M</kbd></dt><dd><a class="shortcut-action inline-link" href="reader.html?manual=mark/language.html#doc.language.surface">Open the Monad language manual in Documentation.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>R</kbd></dt><dd><a class="shortcut-action inline-link" href="downloads.html#releases">Open Downloads and published release assets.</a></dd></div>
+              <div><dt><kbd>G</kbd> then <kbd>S</kbd></dt><dd><a class="shortcut-action inline-link" href="settings.html#display">Open display Settings full-screen.</a></dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="page-command-title">
+            <h2 id="page-command-title">Full-screen page commands</h2>
+            <p class="section-intro">Run a command in the palette or click its action link; use browser Back to return here.</p>
+            <dl>
+              <div><dt><code>/page guide</code></dt><dd><a class="shortcut-action inline-link" href="index.html#overview">Open the Monad overview.</a></dd></div>
+              <div><dt><code>/page core</code></dt><dd><a class="shortcut-action inline-link" href="core.html#builtins">Open the Core explorer and type search.</a></dd></div>
+              <div><dt><code>/page history</code></dt><dd><a class="shortcut-action inline-link" href="history.html#project-history">Open commit history and patch review.</a></dd></div>
+              <div><dt><code>/page changelog</code></dt><dd><a class="shortcut-action inline-link" href="changelog.html#changelog">Open curated project notes.</a></dd></div>
+              <div><dt><code>/page blog</code></dt><dd><a class="shortcut-action inline-link" href="blog.html#blog">Open compiler posts and discussions.</a></dd></div>
+              <div><dt><code>/page source</code></dt><dd><a class="shortcut-action inline-link" href="editor.html">Open the Source Desk as a full page.</a></dd></div>
+              <div><dt><code>/page documentation</code></dt><dd><a class="shortcut-action inline-link" href="reader.html">Open the Documentation reader at the Mark-authored Monad manual.</a></dd></div>
+              <div><dt><code>/page downloads</code></dt><dd><a class="shortcut-action inline-link" href="downloads.html#releases">Browse published releases, source snapshots, and build instructions.</a></dd></div>
+              <div><dt><code>/page settings</code></dt><dd><a class="shortcut-action inline-link" href="settings.html#display">Adjust code line spacing across the site.</a></dd></div>
+              <div><dt><code>/page keyboard</code></dt><dd><a class="shortcut-action inline-link" href="shortcuts.html#top">Open this shortcut reference.</a></dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="settings-keys-title">
+            <h2 id="settings-keys-title">Display settings</h2>
+            <dl>
+              <div><dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Adjust code line spacing by one two-pixel step when the range control is focused.</dd></div>
+              <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>Choose the most compact or most open code spacing.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="core-keys-title">
+            <h2 id="core-keys-title">Core search</h2>
+            <dl>
+              <div><dt><kbd>Enter</kbd></dt><dd>Open the selected declaration, or run the active Core query.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>K</kbd></dt><dd>Open the glyph keyboard; choose a glyph to insert it into the query.</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>Open the command palette scoped to Core names, signatures, source paths, and definitions.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="source-keys-title">
+            <h2 id="source-keys-title">Source Desk navigation and editor</h2>
+            <dl>
+              <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Scroll the active file list or reading surface.</dd></div>
+              <div><dt><kbd>n</kbd> / <kbd>p</kbd></dt><dd>Focus the next or previous file, directory entry, or document heading. Press <kbd>Enter</kbd> to open a focused file.</dd></div>
+              <div><dt><kbd>g</kbd></dt><dd>Return to the top of the active pane.</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>Open project path and glob search outside text fields.</dd></div>
+              <div><dt><kbd>Shift</kbd>+<kbd>G</kbd>, then a letter</dt><dd>Choose any full-screen destination.</dd></div>
+              <div><dt><kbd>←</kbd> <kbd>→</kbd> <kbd>↑</kbd> <kbd>↓</kbd></dt><dd>Move the caret; native selection behavior remains available with <kbd>Shift</kbd>.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>B</kbd></dt><dd>Move forward or backward one character.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>P</kbd></dt><dd>Move down or up one line, keeping the preferred column.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>A</kbd> / <kbd>Ctrl</kbd>+<kbd>E</kbd></dt><dd>Move to the beginning or end of the current line.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></dt><dd>Kill to line end / yank the most recently killed text.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>F</kbd> / <kbd>Alt</kbd>+<kbd>B</kbd></dt><dd>Move forward or backward by a word.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Save the current source buffer with revision checking, even while it is displayed in preview mode.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>S</kbd> / <kbd>Ctrl</kbd>+<kbd>R</kbd></dt><dd>Incremental literal search forward or backward inside the current source buffer.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Ctrl</kbd>+<kbd>F</kbd></dt><dd>Find a local source file without destroying edits in other visited buffers.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>B</kbd></dt><dd>Switch to a named source buffer; fuzzy completion includes modified-state information.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Ctrl</kbd>+<kbd>B</kbd></dt><dd>Open the Source Desk buffer list as a Help-style buffer.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>K</kbd></dt><dd>Kill the current buffer after confirmation if it has unsaved changes.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Left</kbd> / <kbd>Right</kbd></dt><dd>Cycle through recently visited source buffers.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>Ctrl</kbd>+<kbd>Q</kbd></dt><dd>Toggle the source editing/reading view where editing is permitted.</dd></div>
+              <div><dt><kbd>Tab</kbd></dt><dd>Insert two spaces in edit mode.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>.</kbd></dt><dd>Open commands without replacing the Source Desk buffer's <kbd>Ctrl</kbd>+<kbd>K</kbd> kill-line binding. <kbd>Meta</kbd>+<kbd>K</kbd> opens the global keyboard inspector instead.</dd></div>
+              <div><dt><kbd>.</kbd></dt><dd>Toggle reading and editing when the current file is editable; unmodified punctuation inside the buffer remains text.</dd></div>
+              <div><dt><kbd>Y</kbd></dt><dd>Copy a link to the current file and line.</dd></div>
+              <div><dt>Read mode · hover / click a resolved name</dt><dd>Hover highlights a definition target; click opens its source. Ambiguous names open the definition picker. In edit mode, clicks only place or extend the text selection.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Add a secondary cursor on the previous or next line; type, delete, paste, or move through all cursors together.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Collapse multiple cursors to the primary one.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></dt><dd>Undo or redo the most recent source edit.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>Ctrl</kbd>+<kbd>H</kbd></dt><dd>Delete one character forward / backward.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>D</kbd> / <kbd>Alt</kbd>+<kbd>Backspace</kbd></dt><dd>Delete one word forward / backward.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>Space</kbd>, move, <kbd>Ctrl</kbd>+<kbd>W</kbd></dt><dd>Set the mark, extend a region, then kill it; without a mark, <kbd>Ctrl</kbd>+<kbd>W</kbd> kills the previous word.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>W</kbd></dt><dd>Copy the current selection to the kill ring.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>G</kbd></dt><dd>Cancel the current operation, clear the mark, and return to one cursor.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>T</kbd></dt><dd>Transpose the code points on either side of the caret.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>/</kbd></dt><dd>Toggle line comments on the selected lines; uses <code>|</code> in Wisp and <code>;</code> elsewhere.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>V</kbd> / <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd></dt><dd>Scroll the editor viewport down / up by a page.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>&lt;</kbd> / <kbd>&gt;</kbd></dt><dd>Move to the beginning or end of the source document.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd></dt><dd>Reopen the previous or next file in the editor's recent navigation history.</dd></div>
+              <div><dt><kbd>F11</kbd></dt><dd>Toggle full-screen Source Desk.</dd></div>
+              <div><dt><kbd>Alt</kbd>+<kbd>K</kbd></dt><dd>Search Unicode glyphs, mathematical bindings, and Core declarations.</dd></div>
+              <div><dt>Format / Copy image / Font</dt><dd>Use the editor toolbar or command palette. Formatting changes only the unsaved buffer; copied PNG images have a bounded canvas size.</dd></div>
+              <div><dt>Directory</dt><dd>Open the current file's parent folder; use breadcrumbs or Parent directory to navigate upward.</dd></div>
+              <div><dt><kbd>Home</kbd> / <kbd>End</kbd> / <kbd>PageUp</kbd> / <kbd>PageDown</kbd></dt><dd>Use native caret and viewport movement.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="documentation-keys-title">
+            <h2 id="documentation-keys-title">Documentation reader</h2>
+            <dl>
+              <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Scroll the open manual page.</dd></div>
+              <div><dt><kbd>n</kbd> / <kbd>p</kbd></dt><dd>Move through headings on the open manual page.</dd></div>
+              <div><dt><kbd>g</kbd></dt><dd>Go to the top of the open manual page.</dd></div>
+              <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Open the previous or next page in the manual navigation order.</dd></div>
+              <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>Go to the top or bottom of the open page.</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>Search only the local Documentation index.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>Ctrl</kbd>+<kbd>.</kbd></dt><dd>Open the shared command palette, including while focus is inside the manual frame.</dd></div>
+              <div><dt><kbd>?</kbd></dt><dd>Open the full keyboard reference from the reader or its manual frame.</dd></div>
+              <div><dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt><dd>Open an unlinked, keyboard-focused documentation image in the image viewer.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="code-widget-keys-title">
+            <h2 id="code-widget-keys-title">Inline code examples</h2>
+            <dl>
+              <div><dt>Eye / Edit control</dt><dd>Toggle a code example between its default read view and scratch editing.</dd></div>
+              <div><dt>Copy / Reset controls</dt><dd>Activate with the native button keys, <kbd>Enter</kbd> or <kbd>Space</kbd>; regular text selection and copy shortcuts remain unchanged.</dd></div>
+              <div><dt><kbd>Tab</kbd></dt><dd>Insert two spaces in the scratch buffer.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Return to read mode; if multiple cursors are active, the first <kbd>Esc</kbd> collapses them before the next exits.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></dt><dd>Undo / redo scratch edits.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Add a secondary cursor on an adjacent line.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+<kbd>.</kbd> / <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Open the shared palette; scratch examples do not use the Source Desk Emacs kill-line binding.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="unicode-keys-title">
+            <h2 id="unicode-keys-title">Unicode and mathematical glyphs</h2>
+            <dl>
+              <div><dt><kbd>Alt</kbd>+<kbd>K</kbd></dt><dd>Open the searchable glyph keyboard from the Core search or Source Desk.</dd></div>
+              <div><dt><code>\alpha</code>, then <kbd>Space</kbd></dt><dd>Insert a mapped Unicode glyph when the mathematical keymap is enabled; for example, <code>\alpha</code> becomes <code>α</code>.</dd></div>
+              <div><dt><kbd>Backspace</kbd> / <kbd>Esc</kbd></dt><dd>Backspace edits the pending key sequence; Escape cancels it without insertion.</dd></div>
+              <div><dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Move between glyph keyboard tabs when the tab list has focus.</dd></div>
+              <div><dt><kbd>↓</kbd> / <kbd>Enter</kbd></dt><dd>Focus the first glyph result; Enter inserts it when the keyboard search has exactly one visible glyph.</dd></div>
+              <div><dt>Auto / Always on / Off</dt><dd>Auto enables keymaps in Monad <code>.mon</code>/<code>.wisp</code> buffers and Core search. Change the mode in the glyph keyboard.</dd></div>
+              <div><dt>Search by name or <code>U+…</code></dt><dd>Find Unicode character names, mapped sequences, and Core declarations; select a result to insert it or open its source.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="image-keys-title">
+            <h2 id="image-keys-title">Image viewer</h2>
+            <dl>
+              <div><dt><kbd>+</kbd> / <kbd>=</kbd></dt><dd>Zoom in by one step.</dd></div>
+              <div><dt><kbd>-</kbd></dt><dd>Zoom out by one step.</dd></div>
+              <div><dt><kbd>0</kbd> / <kbd>1</kbd></dt><dd>Fit the image to the stage / show it at actual size.</dd></div>
+              <div><dt><kbd>↑</kbd> / <kbd>↓</kbd> / <kbd>←</kbd> / <kbd>→</kbd></dt><dd>Pan the zoomed image.</dd></div>
+              <div><dt><kbd>Ctrl</kbd>+wheel / <kbd>⌘</kbd>+wheel</dt><dd>Zoom around the image stage.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close the viewer and return focus to the image opener.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="history-keys-title">
+            <h2 id="history-keys-title">Commit history</h2>
+            <dl>
+              <div><dt><kbd>n</kbd> / <kbd>p</kbd></dt><dd>Move to the next or previous commit in the log; with a patch open, move between its hunks.</dd></div>
+              <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Scroll the commit log down or up; with a patch open, scroll the patch instead.</dd></div>
+              <div><dt><kbd>g</kbd></dt><dd>Return to the top of the history page, or the patch when focus is inside it.</dd></div>
+              <div><dt><kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Move focus through commit entries; <kbd>Enter</kbd> opens the focused commit.</dd></div>
+              <div><dt>Hunk headers / Fold all</dt><dd>Toggle individual diff sections or collapse / expand every hunk.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close the selected patch and return focus to its commit.</dd></div>
+              <div><dt>Previous / Next hunk</dt><dd>Buttons remain available for pointer, touch, and assistive-technology use.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="file-keys-title">
+            <h2 id="file-keys-title">File search and completions</h2>
+            <dl>
+              <div><dt><kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Choose a matching path or glob completion.</dd></div>
+              <div><dt><kbd>Enter</kbd></dt><dd>Open the selected completion or first match.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Dismiss path completions without opening a file.</dd></div>
+              <div><dt>Exact path field · <kbd>Enter</kbd></dt><dd>Open the entered project-relative file or directory.</dd></div>
+              <div><dt><code>*.org</code> · <code>src/**/*.c</code></dt><dd>Search filenames anywhere or nested C paths.</dd></div>
+            </dl>
+          </section>
+          <section aria-labelledby="split-keys-title">
+            <h2 id="split-keys-title">Universal workspace windows</h2>
+            <dl>
+              <div><dt><kbd>←</kbd> / <kbd>→</kbd></dt><dd>Resize the open source pane by one step when the divider is focused.</dd></div>
+              <div><dt><kbd>Shift</kbd>+<kbd>←</kbd> / <kbd>→</kbd></dt><dd>Resize by a larger step.</dd></div>
+              <div><dt><kbd>Home</kbd> / <kbd>End</kbd></dt><dd>Set the source pane to its narrowest / widest permitted size.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close the pane and return focus to its opener.</dd></div>
+            </dl>
+          </section>
+        </div>
+        <footer class="portal-footer">
+          <span>MONAD · KEYBOARD REFERENCE</span>
+          <span><a href="index.html">Return to the guide →</a></span>
+        </footer>
+      </div>
+    </main>
+  </body>
+</html>

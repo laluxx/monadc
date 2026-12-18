@@ -1,0 +1,26 @@
+Cycle 103 — Typed Substitution Preservation and Certified Context Morphisms
+Base: Cycle 102 (additive; designed to overlay the full Cycle 102 tree)
+Added Monad modules: 10
+Monad source lines: 1693
+No inherited file is included or modified.
+New source-level tests: 19/19 passing.
+Focused regression tests (Cycles 101–103): 48/48 passing.
+Finite model: 5,800 deterministic random dependent-map trials.
+Native monadc compilation: not executed; monadc unavailable.
+Important: the supplied physical baseline is Cycle 98 with Cycle 101 and 102 overlays.
+The complete Cycle 99–100 source baseline was not supplied; full compatibility unverified.
+
+SHA-256 of delta payload files (excluding this manifest):
+0041e8e7a0278142ba025c4f75895dae15b7502e7f177e1ae7b5bbf019b7178f  core/Syntax/Agda/Core/Checkers/KernelSubstitutionCoherenceChecking.mon
+8412260e75a901af109c0d573859159083a1a0b16ed0aed0da5da7b6abe9cde3  core/Syntax/Agda/Core/Checkers/KernelSubstitutionExamples.mon
+10eb23a2b04cdeeff26609a0cd4d053f4f57578710fc94fc38214c6e6bc187bb  core/Syntax/Agda/Core/Checkers/KernelSubstitutionPreservationChecking.mon
+ec91ed16963d28b3e861e2fff5c75d8398bb75af7378c690fbb6c5e74a004a4b  core/Syntax/Agda/Core/Checkers/KernelSubstitutionProgram.mon
+bc20ad6928610aae599d1956e76e5144375809d4a4ebb5ca029042bec2c64006  core/Syntax/Agda/Core/Checkers/KernelTelescopeMorphismChecking.mon
+a419cfb30f3b6bf8b80bf85548332ecb1ee01f4711f3088addfae56d011b3a14  core/Syntax/Agda/Core/Checkers/KernelTypedSubstitutionChecking.mon
+06f3d9bc2517365a3fe02cb471ce6b9922d78a3ae243387e9a7f6c7676fc1ba7  core/Syntax/Agda/Core/Rules/KernelSubstitutionCoherence.mon
+c21d59c829d6e78d722029784621867d210fd6e5f612918473abcf1f86220cde  core/Syntax/Agda/Core/Rules/KernelSubstitutionPreservation.mon
+8cd3a59451cf706eb7231f56c333b520b3d9311908fd8c5213e4141bdb343224  core/Syntax/Agda/Core/Rules/KernelTelescopeMorphismBridge.mon
+454343c4ba2c59bd5335b1240692559c7e19f74949f5d61faee3629f2c80161a  core/Syntax/Agda/Core/Rules/KernelTypedSubstitutions.mon
+9e4dacdd39051e3f26592df55a0c16640b7702ac5ce0d14c52481567242d4c6e  core/docs/Cycle103-Typed-Substitution-Preservation-and-Context-Morphisms.org
+453d1fbfe861385765cdd0860c39f2dbc965e384bdf20739d771373418ac20ff  core/tests/run_cycle103_monadc.sh
+a15fc5cd1c7b592b8a195d95fea613853ec0e24e9425681b3685b4b8027a29c4  core/tests/test_cycle103_substitution.py

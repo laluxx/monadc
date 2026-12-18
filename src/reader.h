@@ -23,6 +23,17 @@ struct AST;
 struct ASTLayoutField;
 typedef struct AST AST;
 
+void reader_set_diagnostic_policy(const MonDiagnosticPolicy *policy);
+bool reader_diagnostic_json_enabled(void);
+void reader_emit_diagnostic_at_id(MonDiagnosticId id, const char *filename,
+                                  int line, int column, int end_column,
+                                  const char *message, const char *hint);
+void reader_emit_warning_at_id(MonDiagnosticId id, const char *filename,
+                               int line, int column, const char *message);
+void reader_error_at_id(MonDiagnosticId id, int line, int column,
+                        int end_column, const char *format, ...)
+    __attribute__((noreturn));
+
 /* Internal parse-transaction ledger. Nodes are registered at allocation time;
  * abort destroys every remaining graph exactly once, while commit transfers
  * ownership to the returned AST roots. */
@@ -61,22 +72,10 @@ void parser_set_original_source(const char *orig_source);
 /* Replace all exit(1) calls in the reader/parser.
  * If a recovery point is set (we're inside repl_eval_line), longjmp back.
  * Otherwise fall back to real exit so the standalone compiler still works. */
-#define READER_ERROR(line, col, fmt, ...)                                      \
+#define READER_ERROR_ID(id, line, col, fmt, ...)                               \
   do {                                                                         \
-    snprintf(g_reader_error_msg, sizeof(g_reader_error_msg), fmt,              \
-             ##__VA_ARGS__);                                                   \
-    reader_diagnostic_raise(current_filename, (line), (col), (col),            \
-                            g_reader_error_msg, NULL);                         \
-    fprintf(stderr, "%s:%d:%d: error: %s\n",                                   \
-            current_filename ? current_filename : "<input>", (line), (col),    \
-            g_reader_error_msg);                                               \
-    if (g_reader_escape_set) {                                                 \
-      g_reader_escape_set = false;                                             \
-      longjmp(g_reader_escape, 1);                                             \
-    }                                                                          \
-    exit(1);                                                                   \
+    reader_error_at_id((id), (line), (col), (col), (fmt), ##__VA_ARGS__);      \
   } while (0)
-
 /// AST
 
 typedef enum {
@@ -114,6 +113,7 @@ typedef struct ASTParam {
   char *effect_name;  // effect label on the arrow following this parameter
   bool is_rest;       // Variadic . args
   bool is_anon;       // Name was generated, user wrote type only e.g. Int
+  bool is_implicit;   // Agda-style implicit Pi binder
   uint64_t binder_id; // persistent lexical identity, 0 before resolution
 } ASTParam;
 
@@ -153,9 +153,11 @@ typedef enum {
   PAT_RANGE_INT,      // 48..57 (inclusive, interpreted through Enum)
   PAT_LITERAL_FLOAT,  // 3.14
   PAT_LITERAL_STRING, // "abc"
+  PAT_LITERAL_NIL,    // nil
   PAT_LIST_EMPTY,     // []
   PAT_LIST,           // [p1 p2 ... | tail?]
   PAT_CONSTRUCTOR,    // Red, Green, Circle, Rectangle ...
+  PAT_VALUE_EXPR,     // expression evaluated and compared with the scrutinee
 } PatternKind;
 
 typedef struct ASTPattern {
@@ -170,6 +172,8 @@ typedef struct ASTPattern {
   /* For PAT_CONSTRUCTOR: field sub-patterns */
   struct ASTPattern *ctor_fields;
   int ctor_field_count;
+  // PAT_VALUE_EXPR: evaluate this expression and compare it with the scrutinee.
+  struct AST *value_expr;
   uint64_t binder_id; // PAT_VAR declaration identity
 } ASTPattern;
 
@@ -194,6 +198,12 @@ typedef struct ASTDataConstructor {
   char *result_type;    // constructor codomain
 } ASTDataConstructor;
 
+typedef struct ASTDataParameter {
+  char *name;
+  char *type_name;
+  bool is_implicit;
+} ASTDataParameter;
+
 // A single field in a layout definition
 typedef struct ASTLayoutField {
   char *name;       // field name
@@ -206,6 +216,8 @@ typedef struct ASTLayoutField {
 
 typedef struct AST {
   ASTType type;
+  bool is_opaque;    // top-level opaque definition; body remains executable
+  bool is_primitive; // compiler-owned primitive declaration; no runtime value
   union {
     double number;
     char *symbol;
@@ -224,6 +236,7 @@ typedef struct AST {
       struct AST **items;
       size_t count;
       size_t capacity;
+      bool is_postfix_index;
     } list;
 
     // AST_ARRAY
@@ -240,9 +253,13 @@ typedef struct AST {
     struct {
       ASTParam *params; // parameter list
       int param_count;
-      char *return_type; // return type name, NULL if absent
-      char *docstring;   // NULL if absent
-      char *alias_name;  // NULL if absent
+      int hidden_index_count;        // trailing implicit Nat shape arguments
+      int erased_hidden_index_count; // leading hidden indices unused at runtime
+      bool dependent_signature_validated;
+      char *return_type;   // return type name, NULL if absent
+      char *class_context; // declared class predicates before =>
+      char *docstring;     // NULL if absent
+      char *alias_name;    // NULL if absent
       bool naked;
       bool has_effect_arrows;
       char **effect_qualifier_rows;
@@ -253,6 +270,7 @@ typedef struct AST {
       struct AST **body_exprs; // all body expressions
       int body_count;
       struct AST *pattern_match; // original clauses retained for dep coverage
+      bool pattern_match_expression; // explicit (match target with ...) form
     } lambda;
 
     // AST_ASM - inline assembly block
@@ -275,6 +293,8 @@ typedef struct AST {
       struct AST *predicate; // the expression after |
       char *docstring;       // NULL if absent
       char *alias_name;      // NULL if absent
+      char **type_parameters;
+      size_t type_parameter_count;
     } refinement;
 
     // AST_TYPE_SET
@@ -336,9 +356,12 @@ typedef struct AST {
 
     // AST_DATA
     struct {
-      char *name;           // "Maybe", "Color"
-      char *kind_signature; // e.g. "Nat -> Type -> Type"
-      char **type_params;   // e.g. ["a"] for Maybe a
+      char *name;               // "Maybe", "Color"
+      char *kind_signature;     // e.g. "Nat -> Type -> Type"
+      char *type_operator_name; // Optional binary spelling, e.g. "_≡_"
+      ASTDataParameter *parameters;
+      int parameter_count;
+      char **type_params; // e.g. ["a"] for Maybe a
       int type_param_count;
       ASTDataConstructor *constructors;
       int constructor_count;
@@ -354,6 +377,7 @@ typedef struct AST {
       char **superclass_type_vars; // ["a"]
       int superclass_count;
       char **assoc_types; // ["Result"]
+      char **assoc_kinds; // optional result kinds, e.g. ["Type -> Type"]
       int assoc_count;
       // Method signatures: name + type string
       char **method_names; // ["=", "!="]
@@ -448,14 +472,15 @@ AST *ast_new_set(void);
 AST *ast_new_map(void);
 AST *ast_new_pmatch(ASTPMatchClause *clauses, int clause_count);
 AST *ast_new_data(const char *name, const char *kind_signature,
+                  ASTDataParameter *parameters, int parameter_count,
                   char **type_params, int type_param_count,
                   ASTDataConstructor *constructors, int constructor_count,
                   char **deriving, int deriving_count);
 AST *ast_new_class(const char *name, const char *type_var,
                    char **superclass_names, char **superclass_type_vars,
-                   int superclass_count, char **assoc_types, int assoc_count,
-                   char **method_names, char **method_types, int method_count,
-                   char **default_names, AST **default_bodies,
+                   int superclass_count, char **assoc_types, char **assoc_kinds,
+                   int assoc_count, char **method_names, char **method_types,
+                   int method_count, char **default_names, AST **default_bodies,
                    int default_count, char **law_names, char **law_types,
                    AST **law_bodies, int law_count);
 AST *ast_new_instance(const char *class_name, const char *type_name,
@@ -546,6 +571,7 @@ ASTList parse_all(const char *source);
 
 // Parse a single expression (for REPL)
 AST *parse(const char *source);
+AST *parse_type_ast(const char *source);
 
 const char *parser_get_filename(void);
 
@@ -554,7 +580,8 @@ AST *desugar_let_ast(AST *let_list);
 
 // Parse an I<n>/U<n> type name. Returns true and fills *out_width and
 // *out_signed when the name matches the pattern and the width is valid.
-// Calls compiler_error (fatal) when the pattern matches but width is bad.
+// Emits MON_DIAG_INVALID_INTEGER_TYPE_WIDTH when the pattern matches but the
+// width is invalid.
 // Returns false when the name does not match I/U at all.
 bool parse_int_type(const char *name, int line, int col, int *out_width,
                     bool *out_signed);

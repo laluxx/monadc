@@ -1,0 +1,39 @@
+#+TITLE: Executable Emacs help inside Monad Documentation
+#+DESCRIPTION: Browser-scoped command discovery, physical key inspection, and paper buffers
+#+LANGUAGE: en
+
+* Goal
+
+This is an executable subset of the [[wiki:GNU_Emacs][GNU Emacs]] help experience, not a port of GNU Emacs Lisp. All command names exposed in the browser resolve to callbacks in the shared keymap and command registry. A key binding cannot claim to run an action that has no implementation.
+
+Use [[command:describe-bindings][describe-bindings]] or C-h b to inspect active bindings. Help uses the same selected window as GNU Info, Org and Wikipedia. q returns from temporary buffers, while C-x b switches to a named buffer and C-x C-b lists buffers; C-x o moves between split windows without changing the other windows' buffers.
+
+* Help keymap
+
+| Key | Command | Meaning |
+|-----+---------+---------|
+| C-h k | describe-key | Capture the next physical key sequence; display documentation without executing it |
+| C-h c | describe-key-briefly | Show the bound command name in the echo area |
+| C-h b | describe-bindings | Effective map after global and mode-local shadowing |
+| C-h m | describe-mode | Document the current mode's active bindings |
+| C-h w | where-is | Find the keys assigned to an interactive command |
+| C-h f | describe-function | Describe a registered command |
+| C-h x | describe-command | Describe an interactive browser command |
+| C-h a | apropos-command | Search descriptions and command names |
+| C-h l | view-lossage | Inspect up to 300 intercepted key sequences from this tab |
+| C-h ? | help-for-help | List the help commands |
+| C-h i | info | Enter the local GNU Info directory |
+
+* Prefix keys and input behavior
+
+=which-key= style hints appear when an incomplete key prefix is entered, but a prefix does not time out. C-x C-h (the help character following a prefix) lists all active bindings extending that prefix. C-g abandons an incomplete sequence or pending key inspection. Modifier keydown events do not cancel a prefix.
+
+Minibuffer text inputs retain normal typing, while the core C-x, C-h and M-x chords remain available. In Org source editing, C-c C-o follows the Org link at point, and C-c C-w inserts a self-hosted Wikipedia annotation.
+
+* Portability and limits
+
+A browser cannot intercept every operating-system or browser-reserved key. Physical keystrokes are normalized from web keyboard events; reserved keys never appear in the local lossage list. Interactive help documents *browser-registered* commands, not native Emacs package features absent from this implementation. The help buffer does not evaluate Emacs Lisp or execute [[wiki:Org-mode][Org Babel]] source.
+
+* Other documentation
+
+The [[file:org-web-contract.org][Org hypertext contract]] defines native internal references, [[wiki:Hypertext][hypertext]] and [[info:info#Top][GNU Info]] links. Use [[command:monad-open-info][the Info reader]] to explore installed local manuals.

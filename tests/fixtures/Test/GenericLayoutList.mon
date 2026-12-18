@@ -1,0 +1,14 @@
+module Test.GenericLayoutList [reverse-layout-list]
+
+
+import Builtin.List
+
+
+reverse-layout-list : List a → List a
+reverse-layout-list values = reverse-layout-onto values []
+
+
+reverse-layout-onto : List a → List a → List a
+reverse-layout-onto [] acc = acc
+reverse-layout-onto (value ∷ rest) acc =
+  reverse-layout-onto rest (value ∷ acc)

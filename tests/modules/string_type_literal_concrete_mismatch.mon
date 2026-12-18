@@ -1,0 +1,16 @@
+:TEST-ID tests.modules.string-type-literal-concrete-mismatch
+:TEST-TIER regression
+:TEST-SECTION modules
+:TEST-CONTEXT monadc.context.types.string-type-literals
+:TEST-PURPOSE An imported concrete quoted string type literal rejects an incompatible argument.
+:TEST-ATOM A String argument does not satisfy an exported "Int" parameter.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC Couldn't match expected type
+:TEST-MENU-PATH modules/string-type-literal-concrete-mismatch
+:TEST-CLI-TARGET modules string-type-literal-concrete-mismatch
+
+import Test.StringTypeLiterals
+
+module Main
+
+int-only-by-type-literal "not an Int"

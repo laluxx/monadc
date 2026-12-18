@@ -1,0 +1,356 @@
+#+TITLE: Monad · Mathematical Source Language and Executable GADT Domains
+#+SUBTITLE: Cycle 38 — Normative language/compiler contract, independent of compiler readiness
+#+AUTHOR: Laluxx · Monad Language Research
+#+OPTIONS: toc:3 num:t
+#+LANGUAGE: en
+
+* Status and governing principle
+
+This document is a *normative target specification* for Monad's mathematical
+surface, rather than an explanation of what a particular revision of =monadc=
+can currently parse. Its examples are intentional requirements, not bugs to
+paper over with =method=, =define=, ASCII operators, or hand-written wrappers.
+
+  *Write the mathematics first. Implement the compiler against that source.*
+
+In type theory, the program should look like type theory. In algebra, the
+program should look like algebra. In geometry, the program should look like
+geometry. Mathematical Unicode is the ordinary spelling, not an exotic mode.
+
+A module containing proof-search code must not need boilerplate accessors and
+artificial encodings in order to express judgments, contexts, substitutions,
+induction, or recursive definitions. The language must supply the machinery.
+
+** Normative priorities
+
+- MUST preserve source mathematical structure during lexing, parsing,
+  elaboration, HIR construction, diagnostics and pretty printing.
+- MUST permit keyword-free top-level signatures and equational multiclause
+  definitions of functions owned by a nominal data/GADT/language domain.
+- MUST permit a GADT or =language= declaration to define typed syntax that
+  can be quoted, interpreted, elaborated, compiled and executed.
+- MUST NOT allow any such language to fabricate checked proofs, cast away
+  indices, admit axioms, or bypass kernel rechecking.
+- MUST distinguish the *grammar* of a language from its *semantics* and the
+  *authority* of the trusted checker.
+- MUST retain ordinary qualified names and explicit disambiguation when
+  actual ambiguities exist.
+- SHOULD prefer familiar Agda mathematical syntax and conventions wherever
+  they already express the desired meaning.
+- MUST NOT block a mathematical source refactor on present-day reader/lexer,
+  typechecker, HIR, or backend limitations. Those are implementation tasks.
+
+* I. Nominal types with their mathematical presentations
+
+The following is one declaration, not two types or a separate namespace alias:
+
+#+begin_src monad
+;;; I. Injection-backed discrete embeddings
+
+data Embedding 4 _↝_ :: Set → Set → Set
+  AsEmbedding : Injection a b → a ↝ b
+#+end_src
+
+The nominal identity is =Data.Embedding.Embedding=. The mixfix view =_↝_= is
+an alternative, scope-controlled presentation of that *same* type constructor.
+
+- =Embedding A B= and =A ↝ B= elaborate to the same type application.
+- =4= is the relative infix precedence, not an extra type parameter.
+- The two underscores denote exactly two argument positions.
+- Non-associativity is the default for infix types; use explicit parentheses
+  for ambiguities. A future =infixl/infixr= policy can override it.
+- Application binds more tightly than any user operator; dependent arrows
+  bind more weakly than user operators.
+- Type names, constructors and functions can all have mixfix presentations.
+- Module exports explicitly include the canonical name and any operator
+  view; shadowing/renaming is lexical and hygienic.
+- The older =Type= spelling remains a valid surface synonym where a single
+  universe is intended; =Set ℓ=, =𝒰 ℓ= and universe levels must have a
+  coherent elaboration, with no unproved universe collapsing.
+
+An alternative explicit declaration =infix 4 _↝_= is accepted. This does not
+make a separately declared fixity obligatory when the fixity is embedded in
+the GADT declaration itself.
+
+* II. Definitions are equations; ownership is elaborated
+
+#+begin_src monad
+apply-embedding : a ↝ b → a → b
+apply-embedding (AsEmbedding injection) x =
+  apply-injection injection x
+
+identity-embedding : a ↝ a
+identity-embedding = AsEmbedding IdentityInjection
+
+compose-embedding : a ↝ b → b ↝ c → a ↝ c
+compose-embedding (AsEmbedding first) (AsEmbedding second) =
+  AsEmbedding (ComposeInjection first second)
+
+swap-embedding : Fin n → Fin n → Fin n ↝ Fin n
+swap-embedding first second =
+  AsEmbedding (SwapFinInjection first second)
+#+end_src
+
+None of these declarations needs a =method= or =define= token. A definition is
+owned by its declaring module. Domain-specific association is inferred for
+organization, name lookup, tooling and APIs, never as an implicit proof.
+
+** Ownership resolution algorithm (normative)
+
+1. Register lexical module, all nominal types/languages it declares, and all
+   imported declarations in a name-resolution environment.
+2. Predeclare each signature; group subsequent equations of the same name,
+   regardless of whether its result is a GADT, proposition or ordinary value.
+3. Determine *declaring owner*: the explicit nested =module= block, or its
+   enclosing module. A nominal type sharing the module's terminal name is
+   its default *domain association* (not a prerequisite for equations).
+4. For tooling, infer additional associated domains from the resolved
+   signature, including its receiver, result head, constraint context, and
+   language/syntax registrations. An associated domain is not a new owner.
+5. If two distinct names match an unqualified use, apply lexical visibility,
+   expected types, explicit signatures and coherent elaboration. If more
+   than one candidate remains, issue an ambiguity diagnostic; NEVER silently
+   select one on declaration order.
+6. Explicit =Type.method=, =Module.name=, or =for Type= associations remain
+   possible where intended; explicit ownership does not gate top-level
+   function declaration.
+
+The legacy =method= and =define= keywords may remain as compatible surface
+forms, lowering to the same declaration semantics. They are not mandatory and
+MUST NOT carry unspoken extra trusted authority. No implicit receiver rewriting
+is permitted to alter the meaning of the declared type.
+
+* III. Top-level pattern equations are primary, not desugared afterthoughts
+
+#+begin_src monad
+identity-renaming : (n : Nat) → Renaming n n
+identity-renaming zero    = empty
+identity-renaming (suc n) = lift (identity-renaming n)
+
+lookup : Renaming n m → Fin n → Fin m
+lookup (cons image _)    zero    = image
+lookup (cons _     rest) (suc i) = lookup rest i
+
+subst : Substitution n m → Expr n → Expr m
+subst σ (var i)       = lookup σ i
+subst σ (Π A B)       = Π (subst σ A) (subst (lift σ) B)
+subst σ (Σ A B)       = Σ (subst σ A) (subst (lift σ) B)
+subst σ (J A a C d b p) =
+  J (subst σ A) (subst σ a)
+    (subst (lift (lift σ)) C)
+    (subst σ d) (subst σ b) (subst σ p)
+#+end_src
+
+Here =J='s motive is under exactly TWO binders. The parser must retain
+clause groups, patterns, guards, coverage constraints, absurd cases and source
+ranges. Type-directed GADT refinement and unification happen when elaborating
+patterns. Compilation may produce decision trees; it must never erase the
+proof obligations of indexed pattern matching.
+
+Agda-style =with= and pattern synonyms, copatterns, =where=, dependent
+implicit ={}= arguments, instance ={{}}= arguments, and absurd patterns =()=
+are requested mathematical constructs. The compiler can implement them in
+stages, but source modules should not be forced to mimic a weaker language.
+
+Guards are an accepted sibling of pattern equations, not their replacement.
+Prefer a leading =and= where multi-line Boolean conditions are readable:
+
+#+begin_src monad
+valid-unifier? : Unifier → Bool
+valid-unifier? (UnifierState next declarations assignments pending original) =
+  next ≥ 0
+    and distinct-declarations? next declarations
+    and all-declared?         next declarations
+    and valid-assignments?    declarations assignments assignments
+    and valid-constraints?    declarations pending
+    and valid-constraints?    declarations original
+#+end_src
+
+Preserve visually intentional alignment in concrete source and source maps.
+Do not rewrite equations into a generic =case= expression merely to satisfy a
+legacy parser. A concrete =case= remains valid when useful to a programmer.
+
+* IV. First-class GADT languages are executable syntax
+
+A language is not just a data namespace. Its constructors define typed
+syntactic constructors, and its registered operations establish how that
+syntax is interpreted. Example target source:
+
+#+begin_src monad
+;;; A fragment of a dependently scoped object language.
+
+data Expr :: Nat → Set
+  var  : Fin n → Expr n
+  app  : Expr n → Expr n → Expr n
+  lam  : Expr (suc n) → Expr n
+  Π    : Expr n → Expr (suc n) → Expr n
+  Σ    : Expr n → Expr (suc n) → Expr n
+  Id   : Expr n → Expr n → Expr n → Expr n
+  refl : Expr n → Expr n
+  J    : Expr n → Expr n → Expr (suc (suc n)) →
+         Expr n → Expr n → Expr n → Expr n
+
+language Expr
+  syntax        : term
+  quotation     : ⟦_⟧
+  antiquotation : $_
+  elaboration   : elaborate-expr
+  semantics     : interpret-expr
+  lowering      : lower-expr-to-hir
+#+end_src
+
+This is an *intended Monad syntax declaration*. The =language= block
+registers an extensible syntax category, a typed quotation/antiquotation
+surface, and semantic phase handlers. Its registration does not constitute a
+proof that an arbitrary =Expr= is well-typed, total, or closed.
+
+** Execution and staging requirements
+
+- Parse language productions into lossless concrete syntax with locations.
+- Give syntactic extensions lexically scoped, hygienic names and declared
+  precedences, with explicit conflict diagnostics.
+- Quotation =⟦ ... ⟧= constructs *typed syntax values* after elaboration;
+  antiquotation only inserts values of the expected syntactic category.
+- No unchecked ambient string-to-AST or AST-to-Proof coercion.
+- Associated operations may define =eval=, =normalize=, =interpret=,
+  =elaborate=, =compile=, =quote= and =unquote= as ordinary equations. A phase
+  registration chooses the operation; registration is not a magical method.
+- Language ASTs remain a first-class Monad value available to libraries and
+  the REPL. Compiler lowering preserves origin, scope, binding structure,
+  effects, proof obligations and generated/quoted source provenance.
+- Typed syntax may generate runtime code and HIR; it cannot bypass native
+  effects, staging, memory ownership, normalization or runtime safety checks.
+- Trusted proof issuance is a separate, sealed kernel action: it requires
+  independently checked typing, conversion, universe constraints, and
+  termination/totality when relevant.
+
+User-defined syntax may become executable through ordinary Monad definitions
+without making the compiler trust user-defined inference rules as axioms.
+A =data= or =language= declaration does not automatically turn any Bool
+predicate into a proof. Proof construction uses actual checked terms.
+
+* V. Mathematical source obligations — Unicode by default
+
+** Lexer and source preservation
+
+- Support Unicode scalar identifiers and mathematical operator glyphs,
+  including Greek letters, subscripts, superscripts, math alphanumerics,
+  arrows and mathematical relation symbols.
+- Preserve Unicode code points for diagnostics and symbol identity; do not
+  silently NFKC-fold distinct source spellings. A documented, explicit alias
+  table may map =->= to =→= in the grammar, but it must preserve source spans.
+- Source ranges must be in usable Unicode-aware positions (code points,
+  UTF-16 for LSP interop, and original byte offsets).
+- Distinguish syntax tokens for =≡= (propositional equality), judgmental
+  conversion =≃ᵈ= (if introduced), =:= (declaration/type annotation), and
+  assignment/equational definition ===. Their meanings must not collapse.
+- Prefer canonical mathematical notation in pretty printers and compiler
+  diagnostics. ASCII remains an ergonomic alias when meaningful.
+- Do not apply visually deceptive normalization that changes identifiers or
+  equates unrelated operators; detect suspicious/confusable source where
+  appropriate, especially in proof kernel declarations.
+
+** Surface library conventions
+
+- =;;; I. ...= introduces numbered, coherent mathematical sections.
+- =|= comments explain invariants, intended constructive proof, and
+  hypotheses immediately before the declaration they govern.
+- Name the principal type of a module explicitly; avoid redundant evidence.
+- Prefer =λ=, =Π=, =Σ=, =∀=, =∃=, =Γ=, =Δ=, =⊢=, =≡=, =↝=,
+  =∷=, =𝒰=, and appropriate symbols in the mathematical code itself.
+- Use multiline type signatures when telescope, constraints or binders are
+  complex; prefer *several equations* to nested case ladders.
+- Preserve guard alignment, including a leading =and= on continuation lines.
+- In a proof, the return type should state the mathematical claim; a =Bool=
+  observation is not a replacement for propositional evidence.
+- No =unsafeCast=, no hidden unchecked proof constructor, no fallback that
+  invents a finite index, and no exceptional branch where an indexed type
+  makes that branch uninhabited.
+
+* VI. Compiler phases, trust boundaries and implementation pressure
+
+The desired pipeline is:
+
+  Mathematical concrete syntax (Unicode, scopes, fixities)
+  ├─ GADT/language syntax registration and hygienic quotation
+  ├─ name/domain resolution + implicit/instance search
+  ├─ elaboration of top-level patterns and dependent equations
+  ├─ termination, coverage, positivity, universe and effect constraints
+  ├─ independently rechecked proof terms (trusted kernel)
+  └─ language-neutral HIR (SSA / effects / regions / provenance)
+     └─ native backends, interpreter, tools and editor
+
+The *source language* dictates this work; the current compiler must not
+quietly dictate the source style. HIR remains shared by Monad and a future C
+front-end. Do not lower mathematical constructs to a lossy ad hoc IR before
+the type and proof checking obligations have been discharged.
+
+** Non-negotiable acceptance examples
+
+1. =data Embedding 4 _↝_ :: Set → Set → Set= declares one nominal type,
+   respects precedence and supports =a ↝ b= in signatures.
+2. =apply-embedding (AsEmbedding f) x = ...= works without =method=.
+3. =identity-embedding = ...= works without =define=.
+4. Multiple constructor equations elaborate as one definition and generate
+   a coverage/termination obligation when required.
+5. Pattern matching on indexed constructors refines indices, never coerces.
+6. Dependent =J= retains *both* bound indices in renaming and substitution.
+7. Syntax quotation and elaboration preserve hygiene and source positions.
+8. Two ambiguous unqualified operations yield a precise error, not a silent
+   arbitrary selection; explicit qualification resolves them.
+9. A syntax extension cannot export privileged =Checked= or =Proof= from an
+   unverified object; compiler and kernel are independent authorities.
+10. Diagnostics/AST projection preserve operators, mathematical symbols,
+    original clause structure and the readable proof tree.
+11. The compiler can consume all target Core sources without requiring the
+    library author to reintroduce old keywords, hand-written receivers, or
+    ASCII rewrites. Existing syntax may remain backwards compatible.
+12. Complete conformance requires native parse, elaboration, kernel
+    checking (where relevant), and execution/regression tests. A source
+    contract or Python model alone is not conformance.
+
+** Required compiler implementation sequence
+
+- M1: Unicode tokenisation, fixity and nominal/mixfix presentations.
+- M2: Equational declaration grouping, keyword-free ownership resolution,
+  pattern coverage and GADT branch refinement.
+- M3: =language= declarations, typed quotation/antiquotation and hygienic
+  staging, plus preserved AST/provenance/diagnostics.
+- M4: dependent elaboration, universes, effects, totality and proof kernel.
+- M5: verified lowering through shared HIR, native execution and editor
+  round-trip for the mathematical syntax.
+
+These are dependencies and acceptance gates, *not* permission to postpone
+writing the intended mathematical source. Record diagnostics by stable ID and
+provide precise location-aware messages, never unspecified parser failure.
+
+* VII. Formal references and careful differences
+
+- Agda Language Reference, Mixfix Operators:
+  https://agda.readthedocs.io/en/latest/language/mixfix-operators.html
+- Agda Language Reference, Core language and function definitions:
+  https://agda.readthedocs.io/en/latest/language/core-language.html
+- Agda Language Reference, Module system:
+  https://agda.readthedocs.io/en/latest/language/module-system.html
+- Lean 4 Reference, Elaboration and Compilation:
+  https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/
+- Lean 4 Reference, Notations and Macros:
+  https://lean-lang.org/doc/reference/latest/Notations-and-Macros/
+- Lean 4 Reference, Syntax and Macro Hygiene:
+  https://lean-lang.org/doc/reference/latest/Notations-and-Macros/Macros/
+
+Monad's inline fixity in =data Embedding 4 _↝_=, inferred domain
+associations and GADT-backed executable language registrations are *Monad
+proposals*, not syntax claims about Agda or Lean. They require explicit
+implementation and a semantic specification, while preserving the good
+architectural separation between elaboration and kernel authority.
+
+* VIII. Project decision
+
+Do not reject, downgrade or mechanically translate the mathematical Core
+source because the present compiler does not implement it. Preserve these
+files as acceptance targets. The next compiler cycles should grow toward
+the source contract, with precise diagnostics for unsupported features.
+
+This is a design commitment; mechanical source checks do not certify
+semantic preservation, safety, termination or successful native execution.

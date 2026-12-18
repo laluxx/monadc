@@ -42,18 +42,18 @@ class (Functor t, Foldable t) => Traversable t where
   sequence values ->
     traverse (lambda (value) value) values
 
-  ;; higher-kinded: t, f, m :: Type -> Type
-  ;; minimal complete definition: traverse
-  ;;
-  ;; laws: identity, composition, and naturality follow the standard
-  ;; Traversable contract and must preserve the structure's traversal order.
+  | higher-kinded: t, f, m :: Type -> Type
+  | minimal complete definition: traverse
+  |
+  | laws: identity, composition, and naturality follow the standard
+  | Traversable contract and must preserve the structure's traversal order.
 
 
 class (Traversable t, FoldableWithKey t) => TraversableWithKey t where
   traverseWithKey :: Applicative f => (Key t -> a -> f b) -> t a -> f (t b)
   mapWithKey      :: (Key t -> a -> b) -> t a -> t b
 
-  ;; Key is inherited from FoldableWithKey, so keyed folds and traversals cannot
-  ;; silently disagree about the index domain. mapWithKey remains primitive
-  ;; until Core has a universally available Identity applicative whose erasure
-  ;; semantics are part of the foundation.
+  | Key is inherited from FoldableWithKey, so keyed folds and traversals cannot
+  | silently disagree about the index domain. mapWithKey remains primitive
+  | until Core has a universally available Identity applicative whose erasure
+  | semantics are part of the foundation.

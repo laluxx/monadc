@@ -1,0 +1,161 @@
+#+TITLE: Monad / Cycle 53 — First-Class Agda Module Presentations
+#+SUBTITLE: Resolved names, dependent application, categorical views, and native acceptance
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+Cycle 53 starts the integration program (cycles 53–72) with a *bounded*, executable
+module-system slice. The input baseline is the provided Cycle 52 =core/=. There
+was NO previously implemented Cycle 53. All changes belong to the Agda
+compatibility subsystem (=Syntax/Agda*=, =tests/=, =docs/= and =proofs/Cycle53/=).
+
+A mutaform module is simultaneously a mathematical view of resolved declarations
+and a presentation through syntax. It is *not* a mechanism for promoting raw
+source, runtime evaluation, or syntactic equality into trusted proof evidence.
+
+* Primary upstream research
+
+- Cockx, Liesnikov, /Building a Correct-by-Construction Type Checker for a
+  Dependently Typed Core Language/, APLAS 2024:
+  https://jesper.cx/files/building-a-cbc-type-checker.pdf
+- Agda Core source (2026) and its explicitly scoped reduction machine:
+  https://github.com/jespercockx/agda-core
+  https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Reduce.agda
+- Agda 2.10.0 Module System, notably name modification, qualified import,
+  module application, public opening, and ambiguous names:
+  https://agda.readthedocs.io/en/latest/language/module-system.html
+- De Bruin, Liesnikov, Cockx, /Improving Agda's Module System/:
+  https://jesper.cx/files/agda-modules.pdf
+
+The former Agda Core repo is a *core calculus*, not a complete surface module
+elaborator. In particular, its Agda =open import= statements are imports in its
+implementation language and NOT a reason to claim Agda Core implements opening.
+
+* A precise model of presentation and semantic identity
+
+Let =Γ= be a valid dependent telescope, =Σ= a checked signature, and =d= a
+globally identified declaration. Name presentations are pairs =(n, d)= where
+=n= is an identifier visible in some module scope, whereas =d= is the resolved
+symbol with provenance and an instantiated type. In a parameterized module
+we additionally retain =σ=, a well-typed substitution into the module telescope.
+
+  [[Γ ⊢ A : 𝒰ᵢ]]   [[Δ ⊢ σ : Γ]]
+  ------------------------------
+            [[Δ ⊢ A[σ] : 𝒰ᵢ]]
+
+Given an export =d : A= in =Γ=, its instantiated view in =Δ= refers to the same
+origin with substitution =σ=, at type =A[σ]=. An alias or opening must not
+replace =d= by a string-like reconstruction of its alleged identity.
+
+The Python reference =cycle53_agda_modules_reference.py= uses existing
+=scoped_kernel_reference.py= to validate the telescope and the dependent
+argument sequence. It represents an instance as =(origin, arguments, type)=.
+It uses *only closed* reference arguments in this first slice and rejects
+open-context module application and nested parameterized modules. This avoids
+silently pretending those cases are implemented.
+
+* Names and namespaces
+
+1. Imported module =Data.Nat= introduces a qualified reference =Data.Nat.x=
+   but does not automatically make =Nat.x= or =x= visible.
+2. =open Data.Nat= provides additional unqualified name presentations.
+3. Explicit =as= binds a local module alias.
+4. Objects and submodules are separately selectable namespaces; a datatype
+   may have both. The selector implementation models explicit =module X=.
+5. Two different origins visible under the same printed name produce an
+   ambiguous lookup rather than last-write-wins. Reopening an identical
+   reference does not produce a different declaration in the reference.
+6. A private export never enters the public resolved interface.
+7. =open ... public= adds its selected names to the exported view, without
+   changing the underlying declaration identities.
+8. Selecting names not present in the resolved interface is an error in the
+   bounded reference, rather than a forged successful import.
+
+* Source directive surface and limitations
+
+The existing =Syntax/Agda.mon= continues to tokenize Agda source. The new
+=agda-module-directive-tokens= projects =open=, =import= and =module= token
+streams into the typed elaborator boundary. It does not claim to parse or
+resolve a full module declaration AST.
+
+The executable reference accepts a strict subset: =import Module [as Alias]=,
+=open Module ...=, =open import Module ...= and =module Alias = ResolvedModule=.
+It supports =using (...)=, =hiding (...)=, =renaming (x to y)=, =module X=
+and =public=; named modules must already exist in the resolved registry.
+
+Agda 2.10 admits =using= with =hiding= under precedence/overlap rules. Our
+validation accepts disjoint lists and rejects explicitly overlapping names.
+=using= and =renaming= sources must be disjoint. Advanced fixity modifiers,
+implicit arguments, full nested lexical scoping, and =module M Δ = N args=
+are not yet implemented by the directive parser. They fail closed.
+
+* First category: safe presentations, not raw syntax
+
+A finite presentation =P= consists of visible names and their mapping to
+resolved origins with instantiated types. A morphism =f : P → Q= maps each
+name to a name presenting the *same* origin at the *same* type.
+Composition and identity are pointwise, and hence associative and unital.
+The reference implements finite morphisms with explicit totality and identity
+checks. A genuinely dependently indexed functor or presheaf requires stronger
+type-indexed proofs; this category is an initial, strictly smaller model.
+
+=proofs/Cycle53/Presentation.agda= encodes an analogous category with origin
+and fibre labels and exhibits pointwise unit/associativity proofs. It does NOT
+prove full dependent-substitution preservation, nor does its mere presence
+mean Agda has mechanically typechecked it: the local Agda binary is unavailable.
+
+The remaining major goal is to formalize reindexing on the category of
+well-formed telescopes and prove preservation via:
+
+  Γ ⊢ t : A       Δ ⊢ σ : Γ
+  ----------------------
+       Δ ⊢ t[σ] : A[σ]
+
+This is a theorem requirement, never assumed as a public =Bool= law.
+
+* Verification and trust boundary
+
+- Source: =Syntax/Agda/ModuleTheory.mon=, compiler-facing first-class module
+  candidates and pure presentation transformations.
+- Structural reader: =Syntax/Agda.mon=, now exports module directive tokens.
+- Executable reference: =tests/cycle53_agda_modules_reference.py=.
+- Regression suite: =tests/test_cycle53_agda_modules.py=.
+- Agda candidate: =proofs/Cycle53/Presentation.agda=.
+- Native gate: =tests/run_cycle53_native.sh=, explicitly fails blocked in the
+  absence of both native compiler and a non-noop native acceptance runner.
+
+No Python result is a kernel proof; no nominal origin string grants authority.
+The compiler must assign opaque identities, elaborate module applications,
+check dependent telescopes, stage declarations atomically, preserve provenance
+in typed HIR, and invoke an independent checker before publication.
+
+* Roadmap — the planned 20-cycle implementation phase
+
+This is a research programme, NOT a claim that future cycles are complete.
+
+| Cycle | Primary kernel/module integration milestone |
+|-------+---------------------------------------------|
+|    53 | Scoped module presentations and checked closed instances |
+|    54 | Native qualified scope graphs and multi-namespace lexical shadowing |
+|    55 | Hygienic =using/hiding/renaming=, ambiguity and public exports |
+|    56 | Dependent module telescopes and open-context instantiation |
+|    57 | Canonical substitutions in the native typed HIR |
+|    58 | Signature environments, declaration identity and incremental invalidation |
+|    59 | Intrinsically scoped lambda-Pi-Sigma-U-Id elaboration boundary |
+|    60 | Dependent substitution-preservation mechanization |
+|    61 | Native normalization machine and typed closures |
+|    62 | Definitional equality, bounded unknown, eta discipline |
+|    63 | Explicit derivation-producing typing checker |
+|    64 | Signature and universe consistency checking |
+|    65 | Indexed inductive families and strict positivity |
+|    66 | Coverage, dependent case trees and termination checking |
+|    67 | Proof erasure and safe reflection/quotation |
+|    68 | Native module reindexing and naturality/coherence proofs |
+|    69 | Independent kernel artifact rechecking |
+|    70 | Atomic elaboration/TC transactions and recovery |
+|    71 | Cross-module adversarial tests and differential validation |
+|    72 | Native end-to-end acceptance, metatheory audit and trust report |
+
+Every later milestone must ship real source, tests, a strict =core/= delta,
+and explicitly mark missing proof or unavailable compiler gates as blocked.

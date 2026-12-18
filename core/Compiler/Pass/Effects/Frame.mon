@@ -1,0 +1,708 @@
+;;; Frame.mon --- A disjoint stack ownership model for first-class calls
+
+:author   Laluxx
+:version  0.6.0
+:keywords compiler frames stack slot phi snapshots sysv64
+
+;;; Commentary:
+
+ Persistent homes remain mandatory for phi values and values escaping
+ their block. Cycle 41 distinguishes local spans crossing interior
+ calls from spans consumed before a call or defined by one. Volatile
+ locations are permitted only for the latter; call-live local spans
+ use a callee-preserved bank or a stack word. Signed32 copies can be
+ rematerialized as before. Dedicated callee-save words are derived
+ from the actual assigned registers and restored at every normal exit.
+
+ All indices are allocated densely even when nominal SSA value IDs have
+ arbitrary gaps. Parameter snapshots, phi edge-transfer temporaries, call
+ argument snapshots and the outgoing argument area are distinct regions.
+ A mandatory 16-byte frame alignment ensures outgoing argument zero is
+ physically at RSP + 0 when CALL executes.
+
+ Each region is separately sized using original graph properties. The
+ outgoing area is placed at the bottom of the frame after alignment, not
+ at an arbitrary word offset. The seventh argument is at current RSP,
+ and the callee sees it at incoming [RSP + 8].
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Either
+import Data.Maybe
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Support.Bytes
+import Compiler.IR.EffectSSA
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.HomeIntervals
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Pass.Effects.Frame where
+
+
+;;; I. Value homes are nominal associations, not nominal slot numbers
+
+data EffectHome :: Set
+  EffectValueAt : ValueId → SlotId → EffectHome
+  EffectLiteral : ValueId → Int → EffectHome
+  EffectResident : ValueId → GPR → EffectHome
+
+home-value : EffectHome → ValueId
+home-value (EffectValueAt id _) = id
+home-value (EffectLiteral id _) = id
+home-value (EffectResident id _) = id
+
+home-word : EffectHome → Maybe SlotId
+home-word (EffectValueAt _ slot) = Just slot
+home-word _ = Nothing
+
+find-effect-location : ValueId → List EffectHome → Maybe EffectHome
+find-effect-location _ [] = Nothing
+find-effect-location id (head ∷ rest)
+  | nat-equal? id (home-value head) -> Just head
+  | otherwise -> find-effect-location id rest
+
+find-effect-home : ValueId → List EffectHome → Maybe SlotId
+find-effect-home id homes =
+  find-effect-location id homes
+    | Nothing = Nothing
+    | Just home = home-word home
+
+make-effect-homes : SlotId → List ValueId → List EffectHome
+make-effect-homes _ [] = []
+make-effect-homes slot (id ∷ rest) =
+  (∷ (EffectValueAt id slot) (make-effect-homes (S slot) rest))
+
+value-home-slots : List EffectHome → List SlotId
+value-home-slots [] = []
+value-home-slots (EffectValueAt _ slot ∷ rest) = slot ∷ value-home-slots rest
+value-home-slots (_ ∷ rest) = value-home-slots rest
+
+value-home-ids : List EffectHome → List ValueId
+value-home-ids [] = []
+value-home-ids (head ∷ rest) =
+  (∷ (home-value head) (value-home-ids rest))
+
+| RAX/R10/R11 are lowering scratch. RSP/RBP are frame registers.
+| Distinct banks; the frame pointer is never an allocation candidate.
+resident-bank : List GPR
+resident-bank = [R8, R9, RCX, RDX]
+
+callee-resident-bank : List GPR
+callee-resident-bank = [R12, R13, R14, R15, RBX]
+
+all-resident-bank : List GPR
+all-resident-bank = resident-bank ++ callee-resident-bank
+
+bank-for-lifetime : HomeLifetime → List GPR
+bank-for-lifetime (CallLiveLifetime _ _ _) = callee-resident-bank
+bank-for-lifetime (LocalLifetime _ _ _) = resident-bank
+bank-for-lifetime _ = []
+
+
+data ActiveHome :: Set
+  ActivePlacement : HomeLifetime → EffectHome → ActiveHome
+
+live-local-homes : HomeLifetime → List ActiveHome → List ActiveHome
+live-local-homes _ [] = []
+live-local-homes next (ActivePlacement lifetime home ∷ rest)
+  | home-lifetimes-disjoint? next lifetime -> live-local-homes next rest
+  | otherwise -> ActivePlacement lifetime home ∷ live-local-homes next rest
+
+resident-busy? : GPR → List ActiveHome → Bool
+resident-busy? _ [] = False
+resident-busy? wanted (ActivePlacement _ (EffectResident _ reg) ∷ rest) =
+  register=? wanted reg or resident-busy? wanted rest
+resident-busy? wanted (_ ∷ rest) = resident-busy? wanted rest
+
+local-slot-busy? : SlotId → List ActiveHome → Bool
+local-slot-busy? _ [] = False
+local-slot-busy? wanted (ActivePlacement _ (EffectValueAt _ slot) ∷ rest) =
+  nat-equal? wanted slot or local-slot-busy? wanted rest
+local-slot-busy? wanted (_ ∷ rest) = local-slot-busy? wanted rest
+
+first-resident : List GPR → List ActiveHome → Maybe GPR
+first-resident [] _ = Nothing
+first-resident (reg ∷ rest) active
+  | resident-busy? reg active -> first-resident rest active
+  | otherwise -> Just reg
+
+| Among k+1 consecutive slots, at least one is absent from k active
+| placements. The fuel exhaustion branch is unreachable for that bound;
+| the chosen slot is still checked by the complete admission gate.
+first-local-slot : Nat → SlotId → List ActiveHome → SlotId
+first-local-slot Z slot _ = slot
+first-local-slot (S fuel) slot active
+  | local-slot-busy? slot active -> first-local-slot fuel (S slot) active
+  | otherwise -> slot
+
+choose-local-home : Nat → ValueId → HomeLifetime → List ActiveHome → EffectHome
+choose-local-home base value lifetime active =
+  first-resident (bank-for-lifetime lifetime) active
+    | Just reg = EffectResident value reg
+    | Nothing =
+        EffectValueAt value (first-local-slot (S (length active)) base active)
+
+| All pinned words occupy the prefix [0,pinned-count). Local homes
+| are first-fit over the remaining interval pool. Because facts appear
+| in lexical order, discarded local intervals can never become active
+| again. The active set is discarded naturally at a block transition.
+allocate-effect-homes : Nat → Nat → List ActiveHome → List HomeFact →
+                        List EffectHome
+allocate-effect-homes _ _ _ [] = []
+allocate-effect-homes base pinned active (FactForHome value PinnedLifetime ∷ rest) =
+  EffectValueAt value pinned ∷ allocate-effect-homes base (S pinned) active rest
+allocate-effect-homes base pinned active (FactForHome value (LiteralLifetime literal) ∷ rest) =
+  EffectLiteral value literal ∷ allocate-effect-homes base pinned active rest
+allocate-effect-homes base pinned active (FactForHome value lifetime ∷ rest) =
+  live-local-homes lifetime active
+    | live =
+        choose-local-home base value lifetime live
+          | home =
+              home ∷ allocate-effect-homes base pinned
+                (ActivePlacement lifetime home ∷ live) rest
+
+plan-effect-homes : List HomeFact → List EffectHome
+plan-effect-homes facts =
+  allocate-effect-homes (pinned-home-count facts) 0 [] facts
+
+| Count physical words, not the number of logical value associations.
+home-slot-limit : List EffectHome → Nat
+home-slot-limit [] = 0
+home-slot-limit (EffectValueAt _ slot ∷ rest) =
+  max-nat (S slot) (home-slot-limit rest)
+home-slot-limit (_ ∷ rest) = home-slot-limit rest
+
+resident-home-count : List EffectHome → Nat
+resident-home-count [] = 0
+resident-home-count (EffectResident _ _ ∷ rest) = S (resident-home-count rest)
+resident-home-count (_ ∷ rest) = resident-home-count rest
+
+literal-home-count : List EffectHome → Nat
+literal-home-count [] = 0
+literal-home-count (EffectLiteral _ _ ∷ rest) = S (literal-home-count rest)
+literal-home-count (_ ∷ rest) = literal-home-count rest
+
+| The used preserved mask is derived once from nominal assignments.
+| Repeated occupants of a preserved register still require one save.
+home-register-used? : GPR → List EffectHome → Bool
+home-register-used? _ [] = False
+home-register-used? reg (EffectResident _ other ∷ rest) =
+  register=? reg other or home-register-used? reg rest
+home-register-used? reg (_ ∷ rest) = home-register-used? reg rest
+
+used-registers-in : List GPR → List EffectHome → List GPR
+used-registers-in [] _ = []
+used-registers-in (reg ∷ rest) homes
+  | home-register-used? reg homes ->
+      reg ∷ used-registers-in rest homes
+  | otherwise -> used-registers-in rest homes
+
+callee-homes-used : List EffectHome → List GPR
+callee-homes-used = used-registers-in callee-resident-bank
+
+callee-resident-home-count : List EffectHome → Nat
+callee-resident-home-count [] = 0
+callee-resident-home-count (EffectResident _ reg ∷ rest)
+  | register-member? reg callee-resident-bank -> S (callee-resident-home-count rest)
+callee-resident-home-count (_ ∷ rest) = callee-resident-home-count rest
+
+;;; II. Frame accounting and explicit reserved regions
+
+data EffectFrame :: Set
+  StackFrame : FramePlan → List EffectHome →
+               Nat → Nat → Nat → Nat → Nat → EffectFrame
+
+| frame, value associations, start of phi temporary region,
+| phi capacity, start of call snapshot region, snapshot capacity,
+| count of outgoing argument slots. The outgoing region begins at
+| aligned-frame-slots - outgoing-count.
+
+effect-frame-plan : EffectFrame → FramePlan
+effect-frame-plan (StackFrame plan _ _ _ _ _ _) = plan
+
+effect-frame-homes : EffectFrame → List EffectHome
+effect-frame-homes (StackFrame _ homes _ _ _ _ _) = homes
+
+effect-phi-start : EffectFrame → SlotId
+effect-phi-start (StackFrame _ _ start _ _ _ _) = start
+
+effect-phi-capacity : EffectFrame → Nat
+effect-phi-capacity (StackFrame _ _ _ count _ _ _) = count
+
+effect-snapshot-start : EffectFrame → SlotId
+effect-snapshot-start (StackFrame _ _ _ _ start _ _) = start
+
+effect-snapshot-capacity : EffectFrame → Nat
+effect-snapshot-capacity (StackFrame _ _ _ _ _ count _) = count
+
+effect-outgoing-count : EffectFrame → Nat
+effect-outgoing-count (StackFrame _ _ _ _ _ _ count) = count
+
+effect-value-words : EffectFrame → Nat
+effect-value-words frame = home-slot-limit (effect-frame-homes frame)
+
+effect-callee-registers : EffectFrame → List GPR
+effect-callee-registers frame = callee-homes-used (effect-frame-homes frame)
+
+effect-callee-start : EffectFrame → SlotId
+effect-callee-start frame =
+  nat-add (effect-value-words frame)
+    (length (frame-parameters (effect-frame-plan frame)))
+
+effect-callee-count : EffectFrame → Nat
+effect-callee-count frame = length (effect-callee-registers frame)
+
+effect-callee-end : EffectFrame → SlotId
+effect-callee-end frame =
+  nat-add (effect-callee-start frame) (effect-callee-count frame)
+
+effect-frame-slots : EffectFrame → Nat
+effect-frame-slots frame =
+  frame-spills (effect-frame-plan frame)
+
+effect-outgoing-start : EffectFrame → SlotId
+effect-outgoing-start frame =
+  nat-sub (effect-frame-slots frame) (effect-outgoing-count frame)
+
+
+;;; III. Distinguishable planning failures
+
+data EffectFrameError :: Set
+  FrameTooWide : Nat → EffectFrameError
+  UnknownValueHome : ValueId → EffectFrameError
+  UnknownParameterHome : ParamId → EffectFrameError
+  MissingPhiTemporary : Nat → EffectFrameError
+  MissingCallSnapshot : Nat → EffectFrameError
+  MissingOutgoingArgument : Nat → EffectFrameError
+  OverlappingFrameRegions : EffectFrameError
+  InvalidHomeInventory : EffectFrameError
+  UnsafeHomeLifetime : EffectFrameError
+  InvalidFrameAlignment : Nat → EffectFrameError
+  UnsafeFrameDisplacement : Nat → EffectFrameError
+  ImpossibleIncomingParameter : ParamId → EffectFrameError
+
+
+;;; IV. Bound every region by a graph-derived maximum
+
+max-nat : Nat → Nat → Nat
+max-nat a b
+  | nat-less? a b -> b
+max-nat a _ = a
+
+max-phi-blocks : List EffectBlock → Nat
+max-phi-blocks [] = 0
+max-phi-blocks (block ∷ rest) =
+  max-nat (length (effect-phis block)) (max-phi-blocks rest)
+
+max-arity-instructions : List EffectInstruction → Nat
+max-arity-instructions [] = 0
+max-arity-instructions (Invoke _ _ args ∷ rest) =
+  max-nat (length args) (max-arity-instructions rest)
+max-arity-instructions (_ ∷ rest) = max-arity-instructions rest
+
+max-arity-blocks : List EffectBlock → Nat
+max-arity-blocks [] = 0
+max-arity-blocks (block ∷ rest) =
+  max-nat (max-arity-instructions (effect-instructions block))
+          (max-arity-blocks rest)
+
+outgoing-argument-count : Nat → Nat
+outgoing-argument-count arity
+  | nat-less? 6 arity -> nat-sub arity 6
+outgoing-argument-count _ = 0
+
+frame-slot-count-even : Nat → Nat
+frame-slot-count-even count
+  | even-slot-count? count -> count
+frame-slot-count-even count = S count
+
+parameter-homes-after : Nat → List ParamId → List ParameterHome
+parameter-homes-after _ [] = []
+parameter-homes-after index (name ∷ rest) =
+  (∷ (ParameterInFrame name index)
+     (parameter-homes-after (S index) rest))
+
+frame-with-homes : EffectCFG → List EffectHome → Either EffectFrameError EffectFrame
+frame-with-homes graph homes =
+  let valueCount = home-slot-limit homes in
+  let paramCount = length (effect-parameters graph) in
+  let phiCount = max-phi-blocks (effect-blocks graph) in
+  let argsCount = max-arity-blocks (effect-blocks graph) in
+  let outgoing = outgoing-argument-count argsCount in
+  let phiStart = nat-add (nat-add valueCount paramCount) (length (callee-homes-used homes)) in
+  let snapshotsStart = nat-add phiStart phiCount in
+  let rawTotal =
+        nat-add (nat-add snapshotsStart argsCount) outgoing in
+  let total = frame-slot-count-even rawTotal in
+  if frame-bytes-exceeds-limit? (nat-mul total 8)
+  then Left (FrameTooWide (nat-mul total 8))
+  else Right (StackFrame
+    (NativeFrame total
+      (parameter-homes-after valueCount (effect-parameters graph))
+      (nat-mul total 8))
+    homes phiStart phiCount snapshotsStart argsCount outgoing)
+
+frame-for-effects : VerifiedEffects → Either EffectFrameError EffectFrame
+frame-for-effects verified =
+  verified-effects-source verified
+    | graph =
+        frame-with-homes graph (plan-effect-homes (home-facts-for graph))
+
+| Cycle 40 is also a checked comparison route (all calls pin every
+| nonliteral within their body). No alternate emitter is introduced.
+cycle40-frame-for-effects : VerifiedEffects → Either EffectFrameError EffectFrame
+cycle40-frame-for-effects verified =
+  verified-effects-source verified
+    | graph =
+        frame-with-homes graph (plan-effect-homes (cycle40-home-facts-for graph))
+
+| Retain the old layout as a comparison route for tests and diagnostics.
+unique-frame-for-effects : VerifiedEffects → Either EffectFrameError EffectFrame
+unique-frame-for-effects verified =
+  verified-effects-source verified
+    | graph =
+        frame-with-homes graph
+          (make-effect-homes 0
+            (declaration-ids (all-declarations (effect-blocks graph))))
+
+;;; V. Accessors enforce all range obligations in one place
+
+value-location : EffectFrame → ValueId → Either EffectFrameError EffectHome
+value-location frame value =
+  find-effect-location value (effect-frame-homes frame)
+    | Nothing = Left (UnknownValueHome value)
+    | Just home = Right home
+
+value-slot : EffectFrame → ValueId → Either EffectFrameError SlotId
+value-slot frame value =
+  find-effect-home value (effect-frame-homes frame)
+    | Nothing = Left (UnknownValueHome value)
+    | Just slot = Right slot
+
+callee-slot-in : GPR → SlotId → List GPR → Maybe SlotId
+callee-slot-in _ _ [] = Nothing
+callee-slot-in reg index (head ∷ rest)
+  | register=? reg head -> Just index
+  | otherwise -> callee-slot-in reg (S index) rest
+
+effect-callee-slot : EffectFrame → GPR → Maybe SlotId
+effect-callee-slot frame reg =
+  callee-slot-in reg (effect-callee-start frame) (effect-callee-registers frame)
+
+callee-slot? : EffectFrame → SlotId → Bool
+callee-slot? frame slot =
+  nat-leq? (effect-callee-start frame) slot and
+  nat-less? slot (effect-callee-end frame)
+
+phi-scratch-slot : EffectFrame → Nat → Either EffectFrameError SlotId
+phi-scratch-slot frame index
+  | nat-less? index (effect-phi-capacity frame) =
+      Right (nat-add (effect-phi-start frame) index)
+phi-scratch-slot _ index = Left (MissingPhiTemporary index)
+
+argument-snapshot-slot : EffectFrame → Nat →
+                         Either EffectFrameError SlotId
+argument-snapshot-slot frame index
+  | nat-less? index (effect-snapshot-capacity frame) =
+      Right (nat-add (effect-snapshot-start frame) index)
+argument-snapshot-slot _ index = Left (MissingCallSnapshot index)
+
+outgoing-word-slot : EffectFrame → Nat → Either EffectFrameError SlotId
+outgoing-word-slot frame index
+  | nat-less? index (effect-outgoing-count frame) =
+      Right (nat-sub (nat-sub (effect-frame-slots frame) 1) index)
+outgoing-word-slot _ index = Left (MissingOutgoingArgument index)
+
+parameter-slot : EffectFrame → ParamId →
+                 Either EffectFrameError SlotId
+parameter-slot frame name =
+  find-parameter name (frame-parameters (effect-frame-plan frame))
+    | Nothing = Left (UnknownParameterHome name)
+    | Just (ParameterInFrame _ slot) = Right slot
+
+value-address : EffectFrame → ValueId →
+                Either EffectFrameError Memory
+value-address frame name =
+  value-slot frame name
+    | Left err = Left err
+    | Right slot = Right (LocalWord slot)
+
+parameter-address : EffectFrame → ParamId →
+                    Either EffectFrameError Memory
+parameter-address frame name =
+  parameter-slot frame name
+    | Left err = Left err
+    | Right _ = Right (ParameterWord name)
+
+
+;;; VI. Executable interval-disjointness and alignment checks
+
+frame-phi-end : EffectFrame → Nat
+frame-phi-end frame =
+  nat-add (effect-phi-start frame) (effect-phi-capacity frame)
+
+frame-snap-end : EffectFrame → Nat
+frame-snap-end frame =
+  nat-add (effect-snapshot-start frame) (effect-snapshot-capacity frame)
+
+parameter-region-exact? : Nat → List ParameterHome → Bool
+parameter-region-exact? _ [] = True
+parameter-region-exact? index (ParameterInFrame _ slot ∷ rest) =
+  nat-equal? index slot and parameter-region-exact? (S index) rest
+
+frame-regions-disjoint? : EffectFrame → Bool
+frame-regions-disjoint? frame =
+  nat-equal? (effect-callee-end frame) (effect-phi-start frame) and
+  parameter-region-exact? (effect-value-words frame)
+    (frame-parameters (effect-frame-plan frame)) and
+  nat-leq? (frame-phi-end frame) (effect-snapshot-start frame) and
+  nat-leq? (frame-snap-end frame) (effect-outgoing-start frame) and
+  nat-equal? (nat-add (effect-outgoing-start frame)
+    (effect-outgoing-count frame)) (effect-frame-slots frame) and
+  nat-equal? (frame-bytes (effect-frame-plan frame))
+    (nat-mul (effect-frame-slots frame) 8) and
+  even-slot-count? (effect-frame-slots frame)
+
+| Static inventory checks do NOT prove safe sharing; the graph-aware
+| gate below checks lifetimes and endpoint locations.
+static-homes-valid? : List EffectHome → Bool
+static-homes-valid? [] = True
+static-homes-valid? (EffectResident _ reg ∷ rest) =
+  register-member? reg all-resident-bank and static-homes-valid? rest
+static-homes-valid? (EffectLiteral _ literal ∷ rest) =
+  fits-signed-width? 4 literal and static-homes-valid? rest
+static-homes-valid? (_ ∷ rest) = static-homes-valid? rest
+
+validate-effect-frame-structure : EffectFrame → Either EffectFrameError EffectFrame
+validate-effect-frame-structure frame
+  | not (frame-regions-disjoint? frame) -> Left OverlappingFrameRegions
+  | not (static-homes-valid? (effect-frame-homes frame)) -> Left InvalidHomeInventory
+  | not (even-slot-count? (effect-frame-slots frame)) ->
+      Left (InvalidFrameAlignment (frame-bytes (effect-frame-plan frame)))
+  | frame-bytes-exceeds-limit? (frame-bytes (effect-frame-plan frame)) ->
+      Left (UnsafeFrameDisplacement (frame-bytes (effect-frame-plan frame)))
+  | otherwise -> Right frame
+
+| Legacy graph-free admission remains conservative: it cannot authorize
+| reused slots or non-stack locations. New native entry points must
+| supply their verified SSA graph to the source-facing gate below.
+slot-member? : SlotId → List SlotId → Bool
+slot-member? _ [] = False
+slot-member? wanted (head ∷ rest) =
+  nat-equal? wanted head or slot-member? wanted rest
+
+has-duplicate-slot : List SlotId → Bool
+has-duplicate-slot [] = False
+has-duplicate-slot (slot ∷ rest) =
+  slot-member? slot rest or has-duplicate-slot rest
+
+frame-register-memory-disjoint? : EffectFrame → Bool
+frame-register-memory-disjoint? frame =
+  nat-equal? (length (effect-frame-homes frame))
+    (length (value-home-slots (effect-frame-homes frame))) and
+  not (has-duplicate-slot (value-home-slots (effect-frame-homes frame)))
+
+validate-effect-frame : EffectFrame → Either EffectFrameError EffectFrame
+validate-effect-frame frame
+  | not (frame-register-memory-disjoint? frame) -> Left UnsafeHomeLifetime
+  | otherwise -> validate-effect-frame-structure frame
+
+;;; VIb. Source-facing placement verification, independent of first-fit.
+
+home-location-equal? : EffectHome → EffectHome → Bool
+home-location-equal? (EffectValueAt _ a) (EffectValueAt _ b) = nat-equal? a b
+home-location-equal? (EffectResident _ a) (EffectResident _ b) = register=? a b
+home-location-equal? _ _ = False
+
+home-matches-fact? : EffectHome → HomeFact → Bool
+home-matches-fact? (EffectLiteral value literal) (FactForHome id (LiteralLifetime expected)) =
+  nat-equal? value id and integer-equal literal expected
+home-matches-fact? (EffectResident value reg) (FactForHome id lifetime) =
+  nat-equal? value id and register-member? reg (bank-for-lifetime lifetime) and
+  local-home-lifetime? lifetime
+home-matches-fact? (EffectValueAt value _) (FactForHome id _) =
+  nat-equal? value id
+home-matches-fact? _ _ = False
+
+| Any two occupants of the same location must have nonoverlapping local
+| spans. A literal may instead have a dedicated stack home (old mode),
+| but such a home cannot alias any other association.
+home-pair-safe? : EffectHome → HomeFact → EffectHome → HomeFact → Bool
+home-pair-safe? a x b y =
+  not (home-location-equal? a b) or
+  home-lifetimes-disjoint? (fact-lifetime x) (fact-lifetime y)
+
+home-safe-against? : EffectHome → HomeFact → List EffectHome → List HomeFact → Bool
+home-safe-against? _ _ [] [] = True
+home-safe-against? home fact (other ∷ rest) (otherFact ∷ tail) =
+  home-pair-safe? home fact other otherFact and
+  home-safe-against? home fact rest tail
+home-safe-against? _ _ _ _ = False
+
+home-inventory-safe? : List EffectHome → List HomeFact → Bool
+home-inventory-safe? [] [] = True
+home-inventory-safe? (home ∷ rest) (fact ∷ tail) =
+  home-matches-fact? home fact and home-safe-against? home fact rest tail and
+  home-inventory-safe? rest tail
+home-inventory-safe? _ _ = False
+
+| Exact source-derived region boundaries. Checking the proposed homes
+| rather than re-running the allocator allows alternative safe colorings.
+effect-frame-geometry-equal? : EffectFrame → EffectFrame → Bool
+effect-frame-geometry-equal? a b =
+  nat-equal? (effect-frame-slots a) (effect-frame-slots b) and
+  nat-equal? (frame-bytes (effect-frame-plan a)) (frame-bytes (effect-frame-plan b)) and
+  parameter-homes-equal? (frame-parameters (effect-frame-plan a))
+    (frame-parameters (effect-frame-plan b)) and
+  nat-equal? (effect-phi-start a) (effect-phi-start b) and
+  nat-equal? (effect-phi-capacity a) (effect-phi-capacity b) and
+  nat-equal? (effect-snapshot-start a) (effect-snapshot-start b) and
+  nat-equal? (effect-snapshot-capacity a) (effect-snapshot-capacity b) and
+  nat-equal? (effect-outgoing-count a) (effect-outgoing-count b)
+
+validate-effect-frame-for : VerifiedEffects → EffectFrame →
+                            Either EffectFrameError EffectFrame
+validate-effect-frame-for source frame =
+  validate-effect-frame-structure frame
+    | Left err = Left err
+    | Right _ =
+        verified-effects-source source
+          | graph =
+              home-facts-for graph
+                | facts =
+                    validate-effect-home-facts graph frame facts
+
+home-facts-match-declarations? : List HomeFact → List EffectDefinition → Bool
+home-facts-match-declarations? [] [] = True
+home-facts-match-declarations? (fact ∷ rest) (declaration ∷ tail) =
+  nat-equal? (fact-value fact) (declared-id declaration) and
+  home-facts-match-declarations? rest tail
+home-facts-match-declarations? _ _ = False
+
+validate-effect-home-facts : EffectCFG → EffectFrame → List HomeFact →
+                             Either EffectFrameError EffectFrame
+validate-effect-home-facts graph frame facts
+  | not (home-facts-match-declarations? facts
+      (all-declarations (effect-blocks graph))) -> Left InvalidHomeInventory
+  | not (check-source-home-facts? (effect-blocks graph) facts) ->
+      Left UnsafeHomeLifetime
+  | not (home-inventory-safe? (effect-frame-homes frame) facts) ->
+      Left InvalidHomeInventory
+  | otherwise ->
+      frame-with-homes graph (effect-frame-homes frame)
+        | Left err = Left err
+        | Right expected
+          | not (effect-frame-geometry-equal? expected frame) ->
+              Left OverlappingFrameRegions
+          | otherwise -> Right frame
+
+;;; VII. Initial parameter preservation precedes all user effects
+
+capture-one-parameter : EffectFrame → Nat → ParamId →
+                        Either EffectFrameError (List Instruction)
+capture-one-parameter frame index name =
+  parameter-slot frame name
+    | Left err = Left err
+    | Right _ =
+        incoming-at index
+          | IncomingRegister register ->
+              Right [Move64ToMemory (ParameterWord name) register]
+          | IncomingStack offset ->
+              Right [Move64 R11 (FromMemory (IncomingArgument offset)) ,
+                     Move64ToMemory (ParameterWord name) R11]
+
+capture-effect-parameters : EffectFrame → Nat → List ParamId →
+                            Either EffectFrameError (List Instruction)
+capture-effect-parameters _ _ [] = Right []
+capture-effect-parameters frame index (name ∷ rest) =
+  capture-one-parameter frame index name
+    | Left err = Left err
+    | Right first =
+        capture-effect-parameters frame (S index) rest
+          | Left err = Left err
+          | Right tail = Right (first ++ tail)
+
+| Save and restore through owned RBP-relative words rather than extra
+| pushes. This keeps incoming stack argument offsets and outgoing RSP
+| alignment invariant for odd/even saved-register counts.
+save-callee-words : SlotId → List GPR → List Instruction
+save-callee-words _ [] = []
+save-callee-words index (reg ∷ rest) =
+  Move64ToMemory (LocalWord index) reg ∷ save-callee-words (S index) rest
+
+restore-callee-words : SlotId → List GPR → List Instruction
+restore-callee-words _ [] = []
+restore-callee-words index (reg ∷ rest) =
+  restore-callee-words (S index) rest ++
+    [Move64 reg (FromMemory (LocalWord index))]
+
+effect-callee-saves : EffectFrame → List Instruction
+effect-callee-saves frame =
+  save-callee-words (effect-callee-start frame) (effect-callee-registers frame)
+
+effect-callee-restores : EffectFrame → List Instruction
+effect-callee-restores frame =
+  restore-callee-words (effect-callee-start frame) (effect-callee-registers frame)
+
+effect-return-epilogue : EffectFrame → List Instruction
+effect-return-epilogue frame = effect-callee-restores frame ++ [ReleaseFrame]
+
+make-effect-prologue : EffectFrame → List ParamId →
+                       Either EffectFrameError (List Instruction)
+make-effect-prologue frame params =
+  capture-effect-parameters frame 0 params
+    | Left err = Left err
+    | Right captures =
+        Right ([ PushFramePointer , SetFramePointer ,
+                 ReserveFrame (frame-bytes (effect-frame-plan frame)) ] ++
+               effect-callee-saves frame ++ captures)
+
+
+;;; VIII. Postconditions for future coloring and frame refactoring
+
+frame-snapshot-disjoint-value? : EffectFrame → Bool
+frame-snapshot-disjoint-value? frame =
+  all-value-below (effect-snapshot-start frame) (effect-frame-homes frame)
+
+all-value-below : Nat → List EffectHome → Bool
+all-value-below _ [] = True
+all-value-below bound (EffectValueAt _ slot ∷ rest) =
+  nat-less? slot bound and all-value-below bound rest
+all-value-below bound (_ ∷ rest) = all-value-below bound rest
+
+frame-parameter-disjoint-value? : EffectFrame → Bool
+frame-parameter-disjoint-value? frame =
+  all-parameter-above (effect-value-words frame)
+    (frame-parameters (effect-frame-plan frame))
+
+all-parameter-above : Nat → List ParameterHome → Bool
+all-parameter-above _ [] = True
+all-parameter-above lower (ParameterInFrame _ index ∷ rest) =
+  nat-leq? lower index and all-parameter-above lower rest
+
+frame-abi-alignment? : EffectFrame → Bool
+frame-abi-alignment? frame =
+  even-slot-count? (effect-frame-slots frame) and
+  nat-equal? (frame-bytes (effect-frame-plan frame))
+    (nat-mul (effect-frame-slots frame) 8)
+
+frame-can-snapshot? : EffectFrame → Nat → Bool
+frame-can-snapshot? frame count =
+  count <= effect-snapshot-capacity frame
+
+frame-can-transfer-phis? : EffectFrame → Nat → Bool
+frame-can-transfer-phis? frame count =
+  count <= effect-phi-capacity frame

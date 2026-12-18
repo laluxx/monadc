@@ -1,11 +1,13 @@
 #ifndef INFER_H
 #define INFER_H
 
+#include "compiler_diagnostic.h"
 #include "env.h"
 #include "reader.h"
 #include "types.h"
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // Forward declaration
 typedef struct InferCtx InferCtx;
@@ -51,7 +53,7 @@ typedef struct {
 //  free (bound == NULL) or resolved (bound points to a concrete type or
 //  another variable).  The union-find structure lives in the Substitution.
 //
-#define INFER_MAX_VARS 4096
+#define INFER_MAX_VARS 8192
 #define INFER_MAX_HOLES 256
 
 typedef struct InferHole {
@@ -104,6 +106,11 @@ typedef struct InferGradeApplication {
 //      .quantified     = {0}
 //      .quantified_count = 1
 //      .type           = Arrow(Var(0), Var(0))
+typedef struct InferClassPredicate {
+  char *class_name;
+  Type *type;
+} InferClassPredicate;
+
 typedef struct TypeScheme {
   int *quantified;
   int quantified_count;
@@ -117,8 +124,14 @@ typedef struct TypeScheme {
   size_t *effect_trait_predicate_stages;
   char **effect_trait_predicate_names;
   size_t effect_trait_predicate_count;
+  InferClassPredicate *class_predicates;
+  size_t class_predicate_count;
   bool owns_type;
 } TypeScheme;
+
+bool scheme_add_class_predicate(TypeScheme *scheme, const char *name,
+                                Type *type);
+bool scheme_add_lambda_class_predicates(TypeScheme *scheme, const AST *lambda);
 
 // Maps quantified type variable IDs to their concrete types at a call site.
 // Used by codegen to drive monomorphization.
@@ -141,27 +154,7 @@ void infer_set_trace(bool enabled);
 //  after inference.  It forms a singly-linked scope chain exactly like
 //  the codegen Env.
 //
-typedef struct InferEnvEntry {
-  char *name;
-  TypeScheme *scheme;
-  struct InferEnvEntry *next;
-} InferEnvEntry;
-
-typedef struct InferEnv {
-  InferEnvEntry **buckets;
-  size_t size;
-  struct InferEnv *parent;
-  struct TypeClassRegistry *tc_registry; /* borrowed from CodegenContext */
-} InferEnv;
-
-InferEnv *infer_env_create(void);
-InferEnv *infer_env_create_child(InferEnv *parent);
-void infer_env_free(InferEnv *env);
-/* Frees each distinct scheme stored in this environment exactly once before
- * releasing the table. Intended for compilation-unit root environments. */
-void infer_env_free_owned_schemes(InferEnv *env);
-void infer_env_insert(InferEnv *env, const char *name, TypeScheme *scheme);
-TypeScheme *infer_env_lookup(InferCtx *ctx, const char *name);
+#include "infer_env.h"
 
 /// Substitution
 //
@@ -214,11 +207,17 @@ typedef struct InferCtx {
   TypeConstraint *constraints;
   size_t constraint_count;
   size_t constraint_cap;
+  InferClassPredicate *class_obligations;
+  size_t class_obligation_count;
   InferEnv *env;        // local HM environment
   struct DepCtx *dctx;  // TT Master Global Scope
   const char *filename; // for error messages
   bool had_error;
   char error_msg[2048];
+  MonDiagnosticId diagnostic_id;
+  int diagnostic_line;
+  int diagnostic_column;
+  MonDiagnosticFormat diagnostic_format;
   /* Hole tracking — explicit ? in expressions */
   bool has_holes;
   int hole_count;
@@ -235,6 +234,9 @@ typedef struct InferCtx {
    */
   Type **lambda_argument_hints;
   size_t lambda_argument_hint_count;
+  int lexical_type_var_from[64];
+  Type *lexical_type_var_to[64];
+  int lexical_type_var_count;
   InferGradeApplication *grade_applications;
   size_t grade_application_count;
   size_t grade_application_cap;
@@ -244,6 +246,7 @@ typedef struct InferCtx {
 InferCtx *infer_ctx_create(InferEnv *env, struct DepCtx *dctx,
                            const char *filename);
 void infer_ctx_free(InferCtx *ctx);
+void infer_ctx_set_diagnostic_format(InferCtx *ctx, MonDiagnosticFormat format);
 
 /// Fresh Type Variables
 
@@ -252,6 +255,7 @@ Type *infer_fresh_named(InferCtx *ctx,
                         const char *hint); // same, with debug name
 Type *infer_freshen_annotation_vars(InferCtx *ctx, Type *t, int *from,
                                     Type **to, int *count);
+Type *infer_freshen_lexical_type(InferCtx *ctx, Type *t);
 
 /// Constraint Generation
 
@@ -280,6 +284,7 @@ bool infer_unify_one(InferCtx *ctx, Type *a, Type *b, int line, int col);
 //  happens in infer_unify_all after the full expression is walked.
 //
 Type *infer_expr(InferCtx *ctx, AST *ast);
+bool infer_nat_literal_value(const AST *ast, uint64_t *value);
 
 /// Generalisation and Instantiation
 //

@@ -1,0 +1,237 @@
+#+TITLE: Monad 𝓓₂₀ — The Scoped λΠΣ𝒰Id Kernel Frontier
+#+SUBTITLE: De Bruijn contexts, simultaneous substitution, normalization by evaluation, and a tiny trust boundary
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Abstract
+
+The language core advances from a /named, raw dependent calculus/ (Cycle 19)
+to a /scope-indexed syntax/ and a new independent executable checker. Scope
+safety is the necessary first refinement; it is NOT an intrinsic proof of
+/typing/. The future trusted construction has the form
+
+   ⟦Γ ⊢ t ⇐ A⟧     and     ⟦Γ ⊢ t ⇒ A⟧
+
+but the new Monad =SCExpr n= deliberately means only “n available
+object-language bindings”. A candidate is not a checked theorem. No native
+certificate issuer is introduced by this work.
+
+Reference design: an MLTT-style predicative, NONCUMULATIVE hierarchy with
+Π/Σ, 𝟙, Id and full dependent J. The Python checker is executable, bounded
+and captures substitution/conversion invariants, but is not part of the
+production trusted computing base (TCB). This is a theory-development step,
+not a claim of formal normalization, canonicity, or kernel soundness.
+
+* I. Typing and scope are different relations
+
+#+begin_example
+  Γ ::= · | Γ ▷ A           ⊢ Γ ctx
+  i : Fin |Γ|              Γ ⊢ #i scoped
+  Γ ⊢ t ⇐ A                (typing: not implied by scoped)
+
+   Γ ⊢ A scoped      Γ ▷ A ⊢ B scoped
+  ───────────────────────────────────── SC-Π
+       Γ ⊢ Π(A,B) scoped
+
+   Γ ⊢ A scoped      Γ ▷ A ⊢ t scoped
+  ───────────────────────────────────── SC-λ
+       Γ ⊢ λ(A,t) scoped
+
+   Γ ⊢ A scoped     Γ ▷ y:A ▷ p:Id A a y ⊢ C scoped
+  ─────────────────────────────────────────────── SC-J-motive
+                Γ ⊢ J(A,a,C,d,b,q) scoped
+#+end_example
+
+Here =Γ ▷ y:A ▷ p:Id A a y= is a TWO-binder extension. In the motive,
+=#0= refers to =p= and =#1= refers to =y=. Older Γ entries shift by two.
+The motive's own formation must additionally be verified semantically:
+
+#+begin_example
+         Γ,y:A,p:Id A a y ⊢ C : 𝒰ₖ
+         Γ ⊢ d : C[y↦a,p↦refl A a]
+         Γ ⊢ b : A     Γ ⊢ q : Id A a b
+        ─────────────────────────────────────────── J
+               Γ ⊢ J(A,a,C,d,b,q) : C[y↦b,p↦q]
+#+end_example
+
+A context telescope records =Aᵢ= in the *prefix* of length i. The type of
+=#k= under all Γ must be raised by k+1 to reindex its own prefix into Γ:
+
+#+begin_example
+  Γ = Γ₀ ▷ A₀ ▷ A₁ ▷ … ▷ Aₙ
+  lookupΓ(#k) = ↑⁽ᵏ⁺¹⁾(Aₙ₋ₖ)        (SC-Var, weakening)
+#+end_example
+
+This is not only a documentation detail. Forgetting the weakening is an
+unsound source of dependent substitution bugs. Type contexts are *checked*
+inductively, not merely syntactically well-formed.
+
+* II. Capture-free renaming and substitution: explicit algebra
+
+For a term =t= in Γ extended by k binders, let =σ= be a simultaneous vector
+of k replacement terms in Γ, ordered from newest binder to oldest. For a
+local traversal depth d the variable case is:
+
+#+begin_example
+     subσ(#i) = #i                          if i < d
+               ↑ᵈ σ[i−d]                    if d ≤ i < d+k
+               #(i−k)                        otherwise
+
+     ↑ᵏ #i = #i                              if i < d
+           #(i+k)                            otherwise
+
+     subσ under Π / Σ / λ / let  : depth d ↦ d+1
+     subσ under J motive         : depth d ↦ d+2
+#+end_example
+
+Substitution maps the J motive's *p* first, then *y*:
+
+#+begin_example
+   C   [ #0 ↦ q, #1 ↦ b ]  ≡  C(b,q)
+   C   [ #0 ↦ refl A a, #1 ↦ a ]  ≡  C(a,refl A a)
+#+end_example
+
+No named-variable alpha-renaming is needed after successful lowering. In the
+reference model, structural =shift= and =instantiate= satisfy randomized
+properties. The following mathematical properties remain formal obligations:
+
+- Identity substitution: t[id] ≡ t.
+- Functorial renaming: rename id t = t; rename ρ (rename σ t) = rename (ρ∘σ) t.
+- Substitution composition: (t[σ])[τ] = t[σ∘τ] with lifted binder contexts.
+- Type preservation of substitution and weakening.
+- Stability of Π/Σ/Id/J typing under every valid renaming/substitution.
+
+Tests are finite evidence, *not proofs of these quantified statements*.
+
+* III. Normalization by evaluation (NbE)
+
+The reference implementation separates three layers:
+
+| Layer | Representation | Meaning |
+|-------+----------------+---------|
+| Syntax | de Bruijn /indices/ (#0, #1, ...) | names absent, binders local |
+| Values | closure + semantic objects | applications reduce without AST substitution |
+| Neutrals | de Bruijn /levels/ (ℓ=0,1,...) | open variables remain stable under extension |
+
+#+begin_example
+             ⟦ t ⟧ρ = v                 evaluation into values
+             ↓ₙ(v) = t′                 quotation under n binders
+             nfₙ(t) = ↓ₙ(⟦t⟧ρₙ)         normalization
+
+        ρₙ = ⟨ neutral(ℓ0), …, neutral(ℓn−1) ⟩
+        index = n − level − 1
+
+        ⟦ (λ A. t) u ⟧ρ  ↦  ⟦t⟧(ρ ▷ ⟦u⟧ρ)
+        ⟦ fst ⟨a,b⟩ ⟧ρ  ↦  ⟦a⟧ρ
+        ⟦ snd ⟨a,b⟩ ⟧ρ  ↦  ⟦b⟧ρ
+        ⟦ J(A,a,C,d,b,refl A a) ⟧ρ  ↦  ⟦d⟧ρ
+#+end_example
+
+=J= applied to an *unknown neutral path* remains a neutral J; normalization
+must NOT invent refl or assert UIP. Quotation reopens the motive with TWO
+fresh neutrals, at levels n and n+1, ensuring that p remains #0 and y #1.
+
+Equality =Γ ⊢ t ≡ u= here compares normal forms at depth |Γ| under an
+explicit positive budget, supporting β/Σ/J/ζ/annotation erasure. It does NOT
+add function η, Σ η, equality reflection, proof irrelevance, delta-unfolding,
+or user rewrite rules. No axiom K is assumed. An exhausted budget raises =Unknown= rather than
+returning True, False, or a trusted negative certificate. A future native
+kernel should employ a proven terminating algorithm on typable terms; a fuel
+cutoff is only a reference safety device, never a mathematical termination
+proof.
+
+* IV. Independent synthesis and checking (the candidate relation)
+
+#+begin_example
+            Γ ⊢ f ⇒ Π(A,B)      Γ ⊢ a ⇐ A
+           ───────────────────────────────── APP
+                   Γ ⊢ f a ⇒ B[#0↦a]
+
+            Γ ⊢ (a,b : Σ(A,B)) ⇒ Σ(A,B)
+           ──────────────────────────────── SND
+            Γ ⊢ snd(a,b) ⇒ B[#0↦fst(a,b)]
+
+            Γ ⊢ t ⇒ A       Γ ⊢ A ≡ B
+           ─────────────────────────── CONV
+                   Γ ⊢ t ⇐ B
+#+end_example
+
+The reference checker synthesizes types for all candidate constructors and
+checks the expected type by conversion; its annotations are validated, not
+unchecked ascriptions. =SCProduct=/=SCSum= require sort-forming premises.
+Universe arithmetic follows the Cycle 19 reference fragment: Type-in-Type
+and implicit cumulativity are rejected. Unknown variables are rejected by
+=Fin n= scope validation and the independent checker.
+
+* V. The kernel boundary and what this work DOES NOT establish
+
+A state-of-the-art theorem prover is NOT achieved by importing an AST with
+appropriate glyphs. The requirements for independent kernel admission are:
+
+1. A rigorously defined serialized closed-term format and universe solution;
+   validate all sizes, codes, constructors and inaccessible local indices.
+2. A native small checker that fully rechecks Γ, formation, typing, J,
+   conversion and final closedness rather than trusting elaborator output.
+3. Total primitive recursion/positivity gates before adding inductive data;
+   preserve consistency by forbidding unchecked general recursion in proofs.
+4. Metatheory of subject reduction, progress/canonicity for closed 𝟙, strong
+   normalization (or an appropriate termination argument), decidability of
+   conversion, and consistency of the chosen universe discipline.
+5. Differential checking of named-to-scoped lowering (α/capture/holes),
+   independent reference interpretation, and native integration.
+6. Appropriate fuzz/property testing, including adversarial binder nesting,
+   proof-relevant identity motives, substitution under J, and resource caps.
+
+Native syntax compilation ≠ native theorem checking ≠ verified mathematical
+soundness. Do not mark the kernel verified until a separate independent
+checker is implemented and subjected to the necessary proof obligations.
+
+* VI. Unicode and notation, not copied compiler grammar
+
+The paper uses actual codepoints: Γ Δ Θ ⊢ ∋ ∈ ∀ ∃ Π Σ λ 𝒰 ℕ 𝟙 ⊤ ⊥
+≡ ≠ ↦ → ⇒ ⇐ ⟦ ⟧ ⟨ ⟩ ↑ ↓ ∘ ▷ ∷ ⊔ ℓ ρ σ τ α β η ζ ι.
+
+These are presentation/semantic glyphs, NOT assertions that Monad's reader
+accepts them as operators. A native reader must normalize or forbid unsafe
+identifier confusables, distinguish =Id= from =≡= and reject lookalikes of
+=⊢= or =𝒰=. The Unicode typography is not an excuse to enlarge the TCB.
+
+* VII. Research grounding and independent comparison
+
+- Agda /actual substitution representation/ uses DeBruijn indices, lifted
+  substitutions under binders and explicit weakening:
+  https://github.com/agda/agda/blob/master/src/full/Agda/Syntax/Internal.hs
+- PLFA's intrinsically typed de Bruijn chapter distinguishes raw terms,
+  intrinsically scoped terms and typed judgments:
+  https://plfa.github.io/DeBruijn/
+- Lean 4 documentation explains that a small kernel rechecks proof terms,
+  independent of tactics and elaboration:
+  https://lean-lang.org/doc/reference/latest/
+- Lean 4's definitional equality includes additional design features (η,
+  proof irrelevance, reducibility) deliberately NOT claimed for Monad:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/
+- Generic bidirectional typing implementations describe normalization using
+  closures, neutral levels and term indices to avoid capture-prone AST
+  substitution during evaluation:
+  https://link.springer.com/chapter/10.1007/978-3-031-57262-3_7
+- NbE foundations and bibliography:
+  https://www.pls-lab.org/en/Normalization_by_Evaluation
+
+The source is original, and the calculus deliberately differs from both
+Agda and Lean 4. No proof has been mechanically checked by those systems.
+
+* VIII. Acceptance evidence and next research cycle
+
+Run =python3 -B core/tests/check_cycle20_scoped.py= and the source,
+scoped-kernel and differential named-lowering unit suites. A checked
+named-to-scoped bridge is exercised by =tests/scoped_lowering_reference.py=;
+it rejects missing names, duplicate context binders, and collisions in J.
+It is not the production compiler lowering. The native acceptance gate must remain BLOCKED (exit 2) absent a
+verified compiler/independent kernel. Next: make native term lowering from
+=DCExpr= to =SCExpr n= total on valid inputs and explicitly error-bearing
+on invalid names, then integrate type checking through the compiler HIR.
+
+The next kernel engineering cycle should also address universe parameter
+solving and native trust separation. Adding higher inductives or univalence
+before these boundaries are executable would be premature.

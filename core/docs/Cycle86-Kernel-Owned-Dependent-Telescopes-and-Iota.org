@@ -1,0 +1,232 @@
+#+TITLE: Cycle 86 — Kernel-Owned Dependent Constructor Telescopes and Typed ι-Conversion
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-01
+#+OPTIONS: toc:2 num:t
+#+KEYWORDS: Monad Agda Core proof-relevant dependent telescope self-hosting
+
+* Abstract
+
+Cycle 86 fills a missing compositional link between certified inductive
+signatures, native bidirectional checking, and typed dependent elimination.
+The earlier constructor checker required ordinary =HasType= premises for
+every field. A constructor containing a nested value of a newly admitted
+inductive family could not pass that operation: the family is deliberately
+not an ordinary global of the fixed =CheckedSignature= prefix.
+
+This cycle introduces *no additional expression language or signature*.
+It uses the existing =SCExpr=, =Constructor=, =KernelSignature=,
+=KernelHasType=, =KernelConverts=, and =Context=, and replaces the missing
+proof boundary with kernel-owned, proof-indexed telescopes.
+
+The central feature is an atomic native certificate for an inductive
+constructor and its dependent case reduction. A reduction is not a proof
+of conversion until both its endpoints have independently checked typing
+at the same instantiated motive type.
+
+* I. Problem: the ordinary-checker boundary
+
+The previous constructor judgment had the essential rule:
+
+#+begin_example
+  HasType Σ Γ x A
+  CheckedConstructorArguments Σ Γ (C[x]) xs D
+  -------------------------------------------------
+  CheckedConstructorArguments Σ Γ (Takes A C) (x :: xs) D
+#+end_example
+
+Here Σ is the closed *ordinary* global signature, not the complete
+inductive kernel K. In particular, an admitted family =Chain= may not be
+referred to through =HasType Σ Γ (Con node [leaf]) Chain=.
+
+The kernel-native synthesis judgment =K; Γ ⊢ t ⇒ A= already exists and is
+strictly stronger in this fragment. The previous constructor checker did
+not use it recursively for dependent fields. Thus constructor formation,
+field checking, case typing, and native conversion did not form one
+compositional executable path.
+
+* II. The native field telescope
+
+For an original constructor telescope
+
+  c : (x₀ : A₀) → (x₁ : A₁ x₀) → ... → (xₖ : Aₖ x₀ ... xₖ₋₁) → D
+
+Cycle 86 adds =KernelCheckedFields K Γ C args D=. Its formation rules are
+intrinsic and indexed by the *actual constructor expression*:
+
+#+begin_example
+                       ----------------------
+                       KFieldsEnd (Returns D) [] D
+
+  K;Γ ⊢ x : A      KernelCheckedFields K Γ (C[x]) xs D
+  -----------------------------------------------------
+  KernelCheckedFields K Γ (Takes A C) (x :: xs) D
+#+end_example
+
+=KFieldsTake= contains both the independently constructed typing proof
+and the recursive telescope proof for
+
+  substitute-constructor (single n x) remaining
+
+rather than substituting into the original final type or rewriting the
+raw field list. The result type is computed existentially by
+=NativeCheckedConstructorFields=, and the admission checker compares
+that result with the originally certified family head.
+
+No constructor is admitted from numerical identifier equality alone.
+The complete provenance is recovered via =resolve-native-head= and
+=KernelClosedHead=, which retain the original constructor and the
+=DataMember K family= proof.
+
+* III. Mutual induction for compositional typing
+
+=KernelHasType= and =KernelCheckedFields= must be defined mutually. The
+kernel can type a constructor because its checked fields already have
+kernel typing, while a field may itself be a constructor expression.
+This is inductive, not circular reasoning: successful proof trees are
+finite, and source-level recursion decreases explicit fuel while the
+constructor telescope loses a field at every step.
+
+  KNativeConstructor :
+    head : KernelClosedHead K
+    fields : KernelCheckedFields K Γ (original head telescope) xs D
+    -----------------------------------------------------------------
+    K;Γ ⊢ Con (head-id head) xs : D
+
+There is deliberately no constructor of type =Bool → KernelHasType=,
+=Nat → KernelHasType=, or =Term → KernelHasType= without real premises.
+
+* IV. Dependent case motives and branch bodies
+
+For an admitted closed family D and motive P, the supported case rule
+requires the original family membership, the original certification,
+
+  K;Γ ⊢ s : D
+  K;Γ,x:D ⊢ P(x) : Uℓ
+
+and one checked branch for **every** original constructor. For each
+constructor, the branch goal is the original dependent Π telescope
+=branch-goal n constructor P=; its body is checked with
+=check-native= rather than the earlier ordinary =check-proof=.
+
+This matters for a branch containing native ADT constructors, dependent
+applications, or values whose typing proof cannot exist in Σ alone.
+
+=exact-coverage= rejects missing, repeated and extraneous constructor
+identities before any branch proof can be published. The typed branch
+list is reconstructed in the declaration inventory's original order.
+
+**Scope limit.** This is nonrecursive case elimination over admitted
+closed data families. A recursive family may be case-split, but this
+rule does NOT introduce an induction hypothesis. General eliminators,
+mutual recursion, indexed impossibility, and termination still require
+separate checked rules.
+
+* V. Typed ι conversion and replay
+
+For a scrutinee visibly headed by the constructor =c=, the certified
+redex and reduct are:
+
+  source = Case (Con c xs) P original-arms
+  target = apply-constructor-branch (selected-arm c) xs
+
+The new =KCIotaNative= is *not* an axiom asserting arbitrary equality.
+Its premises include the original =KernelNativeCase=, an equality
+identifying the scrutinee's actual constructor spine, an equality
+identifying the selected arm in the checked case inventory, and a
+=KernelHasType= derivation for the computed target at =P (Con c xs)=.
+
+#+begin_example
+  K;Γ ⊢ source : P (Con c xs)
+  K;Γ ⊢ target : P (Con c xs)
+  source --ι--> target (checked original constructor and branch)
+  -----------------------------------------------------------
+  K;Γ ⊢ source ≡ target
+#+end_example
+
+The executable =reconstruct-native-iota= function:
+
+1. Reconstructs the original native case using =public-synth-native=.
+2. Requires the =KNativeCase= proof, not merely a raw =Case= node.
+3. Extracts the constructor and its original checked branch inventory.
+4. Computes the source and target in the one =Term= representation.
+5. Rechecks the target at the precisely instantiated motive type.
+6. Builds =KCIotaNative= only if all those steps succeed.
+
+=replay-exact-native-iota= then compares the caller's family, source,
+target, and type against the independently reconstructed values. The
+result is =ExactNativeIota=, not a diagnostic or an unchecked =Bool=.
+
+* VI. Complete atomic program transaction
+
+=GoalNativeIota= extends the already established =KernelGoal=. The
+unchanged =KernelProgramAdmission= checks declarations and dependent
+contexts first, then checks all goals in one immutable kernel signature.
+=KernelProgramEvidence.goal-judgment= projects
+
+  HasIotaEquality source target A source-proof target-proof conversion
+
+which is consumed unchanged by =KernelTypedHandoff=. A failed last goal
+prevents publication of the earlier successful goals. No new HIR
+expression form is necessary to represent this evidence.
+
+* VII. Example programs and negative tests
+
+The supplied Monad fixtures include:
+
+- =Chain=: =leaf : Chain=, =node : Chain → Chain=, a nested constructor
+  =node (node leaf)=, and a checked case whose selected branch is an
+  annotated lambda. Its reduct must be typed at =Unit=.
+- =TaggedChain=: a constructor with fields =seed : Unit=,
+  =identity : seed ≡ seed=, and =tail : TaggedChain=. The second field
+  type depends on the actual first value; the third field is native ADT.
+- Thirteen negative programs, including missing/extra fields, untyped
+  recursive fields, incorrect identity witnesses, foreign constructor
+  and branch identities, incomplete/duplicated coverage, forged ι
+  targets, wrong result types, and incorrect family origin.
+
+These are Monad programs that request the checker. Their intended
+success/failure is NOT counted as observed native execution until the
+production =monadc= driver compiles and runs them.
+
+* VIII. Testing and honest verification
+
+The Python suite independently models a finite recursive and dependent
+field checker, validates typed case dispatch, and performs seeded
+mutation trials. It also asserts the actual Monad call graph, the
+absence of a second syntax/kernel, the expected proof premises, and
+import closure. Such tests are useful but do *not* typecheck Monad source.
+
+The separate =run_cycle86_monadc.sh= gate reports =BLOCKED= until a
+real compiler and explicitly configured driver are present. This is a
+failure to establish native acceptance, not a passing compiler test.
+
+Mechanically checked Agda proofs of substitution, native subject
+reduction, consistency, and completeness are still outstanding.
+
+* IX. Known limits and the next engineering cut
+
+The fixed ordinary-prefix =CheckedSignature= remains a restriction.
+In particular, two different admitted inductive families cannot yet be
+mutually nested through ordinary =HasType= formation. The remaining
+large slices include:
+
+1. Native interleaved signature formation with ordered access to
+   previously admitted inductive families during later admission.
+2. Indexed GADT constructor return unification and typed index transport.
+3. Recursive induction, size/positivity and totality-preserving reduction.
+4. Independent compiler acceptance, kernel proof-object replay and
+   eventual compiler bootstrap.
+
+* X. Invariants to preserve in later cycles
+
+- One =SCExpr= and one =KernelSignature= only.
+- No typed constructors without independently checked fields.
+- No branch without exact original constructor membership and motive.
+- No ι conversion without checked endpoints and original branch identity.
+- No compiler-level success from source-contract/model tests alone.
+- No unproved conversion from observation of evaluation to =Converts=.
+- No untrusted serialized proof can substitute for source rechecking.
+
+The source serves both as an executable implementation candidate and as
+paper-style mathematical documentation. The correct acceptance standard
+is eventually native compilation, execution, and independent checking.

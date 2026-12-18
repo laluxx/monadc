@@ -1,0 +1,98 @@
+#+TITLE: Cycle 108 — Type-Directed Conversion of Open Dependent Eliminations
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:2 num:t
+
+* Abstract
+
+The previous cycle gave a positive kernel-neutral certificate to a case
+whose scrutinee has a variable-headed elimination spine. It did not
+provide a type-directed way to relate *two different neutral cases*.
+Here we implement the smallest meaningful closed vertical slice:
+
+  one canonical family, one motive, the same checked branch inventory,
+  independently checked neutral scrutinees, and certified conversion
+  between those scrutinees, producing conversion between the full cases.
+
+The result uses the ORIGINAL =KernelConverts= judgment and the existing
+=KCCaseScrutinee= rule, not a second definitional-equality relation.
+
+* I. Source and target judgments
+
+Write K;Γ ⊢ s : D and K;Γ,x:D ⊢ P(x) : Uℓ. The input terms are
+
+  case s P branches,    case t P branches.
+
+They share the precise *binder-indexed* motive and the *same list of
+original constructor arms*. Their checking derives
+
+  K;Γ ⊢ case s P branches : P(s)
+  K;Γ ⊢ case t P branches : P(t).
+
+Assume a checked equality K;Γ ⊢ s ≡ t : D. The existing congruence
+=KCFibreInstantiation= gives K;Γ ⊢ P(s) ≡ P(t). We independently check
+P(s) as a universe-typed expression and apply =KKernelConversion= to
+reclassify the target case at P(s). The existing =KCCaseScrutinee= then
+constructs conversion between the full cases.
+
+No J/UIP/axiom-K, equality reflection, unsafeCoerce or proof irrelevance
+is needed. This is judgmental congruence, not transport along a
+propositional identity proof.
+
+* II. Positive neutral evidence is a premise, not a post-hoc guess
+
+For both cases, the checker calls =certify-neutral-case-head=, which
+requires variable-headed scrutinee evidence and a reconstructed
+=KNativeCase=. The source and target must belong to the same original
+admitted family. A constructor-headed case, unknown global, bad inventory,
+malformed motive or exhausted fuel cannot be accepted as neutral.
+
+* III. Structural frames
+
+The isolated checker proceeds through three elimination contexts:
+
+- =App=, with independently checked function type and converted arguments;
+- =First=, with both pairs checked at the same dependent Σ-type;
+- =Second=, with separately checked projections at the requested type.
+
+All frame results construct =KCApplication=, =KCFirstCongruence= or
+=KCSecondCongruence= in the ORIGINAL kernel and retain both endpoint
+=KernelHasType= derivations. If a dependent application would require
+reclassification between unequal codomain fibres not justified by the
+supplied expected type, it is rejected rather than coerced.
+
+* IV. Worked open term
+
+Let Γ = (f : Shade → Pigment), and let Pigment's unique constructor be
+ink : Shade → Pigment. Write dark : Shade. Consider
+
+  s = f ((λ x. x) dark),   t = f dark.
+
+Both s and t have a neutral variable head f. Their arguments are typed
+and β-convertible, hence the kernel supplies s ≡ t : Pigment.
+With branches =ink x ↦ x=, both cases are typed at Shade and the new
+case-congruence algorithm certifies their equality. For dependent motive
+
+  P(p) = Id Pigment p p,
+
+the target initially has type Id Pigment t t. The fibre-congruence proof
+reclassifies it into Id Pigment s s before final case conversion.
+
+* V. Safety and completeness boundary
+
+The checker is deliberately incomplete. It does NOT compare different
+motives or branch inventories, discharge η equalities, solve metas, unfold
+unknown global definitions, or construct a general proof of conversion
+soundness for all Agda programs. Its finite budgets are explicit.
+
+The isolated source closure is SHA-256 pinned. The independent Python
+model tests only a finite first-order analogue, NOT the Monad algorithms.
+Until production =monadc= compiles and executes the new canaries, native
+acceptance and mechanized proof checking remain BLOCKED.
+
+* VI. Next local slices
+
+- Compare canonical branches pointwise under their original telescope,
+  deriving branch congruence without changing the nominal inventory.
+- Introduce a context-transport theorem for Π/Σ domain conversion.
+- Obtain a true native execution receipt for the dependency-closed
+  checker instead of treating source conformance as execution.

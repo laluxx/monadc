@@ -1,0 +1,99 @@
+/* One persistent Emacs-style two-pane workspace for every Monad route.
+   The first pane is never copied or remounted: active source editor buffers,
+   document scroll, local selection and unsaved input remain intact. */
+:root { --monad-workspace-top: 62px; --monad-pane-divider: 5px; }
+body[data-monad-workspace="vertical"] > .site-frame,
+body[data-monad-workspace="vertical"] > #monad-info-root,
+body[data-monad-workspace="vertical"] > main,
+body[data-monad-workspace="vertical"] > .info-application,
+body[data-monad-workspace="vertical"] > .reader-app,
+body[data-monad-workspace="vertical"] > .editor-app,
+body[data-monad-workspace="vertical"] > .org-app {
+  width: calc(50vw - var(--monad-pane-divider)) !important;
+  max-width: calc(50vw - var(--monad-pane-divider)) !important;
+  min-width: 0 !important;
+}
+body[data-monad-workspace="horizontal"] > .site-frame,
+body[data-monad-workspace="horizontal"] > #monad-info-root,
+body[data-monad-workspace="horizontal"] > main,
+body[data-monad-workspace="horizontal"] > .info-application,
+body[data-monad-workspace="horizontal"] > .reader-app,
+body[data-monad-workspace="horizontal"] > .editor-app,
+body[data-monad-workspace="horizontal"] > .org-app {
+  height: calc(50dvh + 31px) !important;
+  max-height: calc(50dvh + 31px) !important;
+  overflow: auto !important;
+  overscroll-behavior: contain;
+}
+body[data-monad-workspace]:not([data-monad-workspace="single"]) .portal-header.monad-shell-header {
+  position: fixed !important; top: 0; left: 0; width: 100vw !important;
+  max-width: none !important; z-index: 1000;
+}
+body[data-monad-workspace]:not([data-monad-workspace="single"]) > .site-frame,
+body[data-monad-workspace]:not([data-monad-workspace="single"]) > #monad-info-root {
+  padding-top: var(--monad-workspace-top);
+}
+.monad-pane-dock {
+  position: fixed; z-index: 501; display: flex; flex-direction: column;
+  min-width: 0; min-height: 0; overflow: hidden; border: 1px solid var(--ui-line,#b8bfb6);
+  background:var(--ui-paper,#f5f3ed); box-shadow:-5px 0 24px #102c2414;
+}
+.monad-pane-dock--vertical {
+  top:var(--monad-workspace-top); right:0; bottom:0;
+  width:calc(50vw + var(--monad-pane-divider)); border-left: 2px solid var(--ui-accent,#689078);
+}
+.monad-pane-dock--horizontal {
+  top:calc(50dvh + 31px); left:0; right:0; bottom:0;
+  border-top:2px solid var(--ui-accent,#689078);
+}
+.monad-pane-dock-toolbar {
+  flex:none; min-height:32px; display:flex; align-items:center;justify-content:space-between;
+  gap:9px;padding:3px 10px 3px 13px;border-bottom:1px solid var(--ui-line,#cbd3c9);
+  background:var(--ui-raised,#fafbf7); color:var(--ui-subtle,#4c6658);
+  font:600 10px/1.2 var(--ui-code,monospace); letter-spacing:.06em;
+}
+.monad-pane-dock-toolbar > span {display:flex;align-items:center;gap:8px}
+.monad-pane-dock-toolbar .nytrix {width:13px;height:13px;flex-basis:13px}
+.monad-pane-dock-actions {display:flex;gap:2px;align-items:center}
+.monad-pane-dock-actions button {
+  display:inline-flex;gap:6px;align-items:center;justify-content:center;
+  min-width:28px;min-height:25px;padding:2px 7px;border:0;border-radius:5px;
+  background:transparent;color:inherit;cursor:pointer;font:inherit;
+}
+.monad-pane-dock-actions button:hover,.monad-pane-dock-actions button:focus-visible {
+  background:var(--ui-hover,#e6eae2);outline:2px solid transparent;
+}
+.monad-pane-dock-actions kbd {font:inherit;letter-spacing:0}
+.monad-pane-dock iframe {display:block;width:100%;height:100%;flex:1;min-height:0;border:0;background:var(--ui-paper,#fff)}
+html.monad-embedded-pane :is(.portal-header.monad-shell-header,.info-react-site-header) {
+  display:none !important;
+}
+html.monad-embedded-pane .site-frame {padding-top:0 !important}
+html.monad-embedded-pane body {margin:0;min-width:0;max-width:100vw;overflow-x:hidden}
+html.monad-embedded-pane .info-react-app {min-height:100dvh; height:100dvh}
+html.monad-embedded-pane .info-react-app .info-react-topbar {top:0}
+@media(max-width:680px) {
+  .monad-pane-dock--vertical {top:var(--monad-workspace-top);}
+  .monad-pane-dock-actions kbd {display:none}
+  .monad-pane-dock-toolbar {padding:3px 6px}
+}
+@media(prefers-reduced-motion:reduce){.monad-pane-dock *{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
+
+body[data-monad-workspace="horizontal"] > #info-react-root {height:calc(50dvh - 31px)!important;min-height:0;}
+
+/* Cycle 25: React Source Desk participates in precisely the same two-pane layout. */
+body[data-monad-workspace="vertical"] > #source-react-root {
+  width:calc(50vw - var(--monad-pane-divider)) !important;
+  max-width:calc(50vw - var(--monad-pane-divider)) !important;
+  min-width:0 !important;
+}
+body[data-monad-workspace="horizontal"] > #source-react-root {
+  height:calc(50dvh - 31px) !important;
+  max-height:calc(50dvh - 31px) !important;
+  min-height:0 !important;
+  overflow:hidden;
+}
+body[data-monad-workspace]:not([data-monad-workspace="single"]) > #source-react-root {
+  margin-top:var(--monad-workspace-top);
+}
+html.monad-embedded-pane #source-react-root {height:100dvh !important; margin:0!important;}

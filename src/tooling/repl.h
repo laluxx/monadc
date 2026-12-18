@@ -2,6 +2,7 @@
 #define REPL_H
 
 #include "codegen.h"
+#include "compiler_diagnostic.h"
 #include "embed/include/monad/compiler.h"
 #include "env.h"
 #include "infer.h"
@@ -13,6 +14,7 @@
 #include <stdint.h>
 
 typedef struct RuntimeValue RuntimeValue;
+typedef struct ReplClosureEnvSlot ReplClosureEnvSlot;
 
 typedef struct {
   LLVMOrcLLJITRef jit;             // persistent ORC LLJIT across expressions
@@ -27,25 +29,44 @@ typedef struct {
   size_t reload_form_count;
   char *reload_source_path;
   bool suppress_result_output;
+  bool core_init_failed;
   /* Keep asynchronous backend failures at the embedding boundary instead
    * of letting LLVM's default ORC reporter print implementation details. */
   char backend_error[4096];
   bool backend_error_pending;
   char last_diagnostic[4096];
   /* Immutable observation, not a QTT proof. Strings remain owned until the
-   * next evaluation/error or disposal; hosts must copy before reentry. */
+   * next evaluation/error or disposal; hosts must copy before reentry.
+   * severity is the policy-resolved severity; code retains registry identity.
+   */
   monad_compiler_diagnostic_t diagnostic;
   char *diagnostic_source;
   char *diagnostic_message;
   char *diagnostic_output;
   bool batch_active;
   bool batch_failed;
+  uint8_t jit_cache_build_fingerprint[32];
+  uint8_t jit_cache_source_fingerprint[32];
+  uint8_t jit_cache_object_fingerprint[32];
+  uint8_t jit_cache_pending_fingerprint[32];
+  bool jit_cache_build_fingerprint_valid;
+  bool jit_cache_source_fingerprint_valid;
+  bool jit_cache_object_fingerprint_valid;
+  bool jit_cache_pending_fingerprint_valid;
+  char jit_cache_pending_path[4096];
+  ReplClosureEnvSlot *closure_env_slots;
 } REPLContext;
 
 void repl_init(REPLContext *ctx);
+void repl_init_with_policy(REPLContext *ctx,
+                           const MonDiagnosticPolicy *diagnostic_policy);
 /* Initialize an evaluator embedded in a host that owns process signals.
  * Unlike repl_init, this does not replace the host's SIGINT handler. */
 void repl_init_embedded(REPLContext *ctx);
+/* Initialize an embedded evaluator without importing or compiling Monad core.
+ */
+void repl_init_embedded_without_core(REPLContext *ctx);
+bool repl_core_loading_disabled(void);
 void repl_dispose(REPLContext *ctx);
 bool repl_eval_line(REPLContext *ctx, const char *line);
 /* Evaluate one complete source unit while preserving its module/file identity
@@ -87,9 +108,10 @@ bool repl_call_closure_guarded(REPLContext *ctx, RuntimeValue *closure,
                                int argc, RuntimeValue **argv,
                                RuntimeValue **result);
 
-void repl_run(void);
-int repl_attach(uint64_t pid);
-int repl_connect(const char *target);
+int repl_run(const MonDiagnosticPolicy *diagnostic_policy);
+int repl_attach(uint64_t pid, const MonDiagnosticPolicy *diagnostic_policy);
+int repl_connect(const char *target,
+                 const MonDiagnosticPolicy *diagnostic_policy);
 
 char **repl_completion(const char *text, int start, int end);
 char *repl_completion_generator(const char *text, int state);

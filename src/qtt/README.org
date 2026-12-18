@@ -46,11 +46,10 @@ celebrates becoming more real, not pretending to be done.
 * Roadmap to literature-grade QTT and automatic reclamation
 
 The combined judgment, inferred-effect plan, and layered/contextual modal
-roadmap are specified in
-[[file:../context/type-theory.org][context/type-theory.org]]. This document
-remains the implementation contract for the quantitative/resource subsystem;
-the cross-system context document owns notation shared with effects and
-staging.
+roadmap are research material in this subsystem README. The
+[[file:../../mark/docs/language.mark][Mark language manual]] records the
+current project-facing boundary; it does not replace this implementation
+contract or claim a complete quantitative type theory.
 
 The effect-row algebra is implemented in =effects/effect.[ch]=. It supports
 normalized duplicate-label rows, open tail variables, unification, handling,
@@ -110,9 +109,10 @@ agreement.
   The symbolic source judgment is the convergence target; the typed-Core path
   remains a compact checker/lowering layer and is migrated rule by rule.
 
-The convergence destination is
-[[file:../context/ir.org][Monad Semantic IR]]. It must absorb these judgments,
-not sit beside them as another semantic model.
+The convergence destination is the existing compiler semantic IR. Its
+current pipeline is summarized in the
+[[file:../../mark/docs/compiler.mark][Mark compiler manual]]; it must absorb
+these judgments, not sit beside them as another semantic model.
 
 [FIX id:fix.qtt.canonical-solved-rules-2026-07-30 date:2026-07-30 by:codex src:qtt/rules.c,qtt/rules.h,tests/test_qtt_rules.py conf:high]
   Solved sequence, exclusive choice, graded =let=, closure capture, and direct

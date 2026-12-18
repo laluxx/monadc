@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#eff5ed">
+  <meta name="description" content="Self-hosted, offline Wikipedia for the Monad compiler documentation workspace.">
+  <title>Wikipedia · Monad Knowledge</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+  <link rel="stylesheet" href="wiki-reader.css">
+  <script src="settings.js"></script>
+  <script src="wiki-core.js" defer></script>
+  <script src="wiki-reader.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+  <link rel="stylesheet" href="emacs-help.css">
+  <script src="emacs-help.js" defer></script>
+      <link rel="stylesheet" href="repl-workspace.css">
+    <script src="repl-contract.js" defer></script>
+    <script src="repl-workspace.js" defer></script>
+    <script src="monad-icons.js" defer></script>
+    <script src="themes.js" defer></script>
+      <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+<body class="wiki-full-page" data-page="wiki">
+  <a class="wiki-skip" href="#wiki-document">Skip to article</a>
+  <div class="wiki-layout">
+    <header class="wiki-topbar">
+      <a class="wiki-logo" href="index.html"><span class="wiki-logo-mark">M</span><span><b>MONAD</b><small>LOCAL KNOWLEDGE</small></span></a>
+      <div class="wiki-product-name"><span class="wiki-live-dot"></span> WIKIPEDIA / OFFLINE READER</div>
+      <nav class="wiki-toplinks" aria-label="Return to workspace">
+        <a href="reader.html">Documentation</a><a href="info.html">GNU Info</a><a href="editor.html">Source Desk</a>
+      </nav>
+      <button class="wiki-shortcuts-button" id="wiki-shortcuts" type="button" title="Keyboard shortcuts">? &nbsp; Keys</button>
+    </header>
+    <aside class="wiki-sidebar" aria-label="Encyclopedia library">
+      <div class="wiki-panel-heading"><div><div class="wiki-overline">01 / LOCAL CORPUS</div><h2>Encyclopedia</h2></div><span class="wiki-sidebar-indicator">W</span></div>
+      <div class="wiki-stat-box"><span class="wiki-overline">ARTICLES ON DEVICE</span><strong id="wiki-article-count">—</strong><small id="wiki-snapshot">Checking local index…</small></div>
+      <p class="wiki-side-label">QUICK ACCESS</p>
+      <nav class="wiki-quicklinks" aria-label="Suggested topics">
+        <button data-wiki-query="Programming language" type="button">Programming language</button>
+        <button data-wiki-query="Type theory" type="button">Type theory</button>
+        <button data-wiki-query="Compiler" type="button">Compiler</button>
+        <button data-wiki-query="Lambda calculus" type="button">Lambda calculus</button>
+        <button data-wiki-query="Proof assistant" type="button">Proof assistant</button>
+      </nav>
+      <div class="wiki-side-help"><b>WORD-LEVEL RESEARCH</b><p>In any Monad document or editor, select text and press <kbd>Alt</kbd> + <kbd>W</kbd> to open the same encyclopedia in place.</p></div>
+      <a class="wiki-setup-link" href="#setup">Corpus setup & attribution ↗</a>
+    </aside>
+    <main class="wiki-main" id="wiki-document">
+      <div class="wiki-search-toolbar">
+        <form id="wiki-search-form" role="search">
+          <label for="wiki-query-input" class="wiki-overline">SEARCH YOUR LOCAL WIKIPEDIA</label>
+          <div class="wiki-search-row"><span aria-hidden="true">⌕</span><input id="wiki-query-input" type="search" maxlength="180" spellcheck="false" autocomplete="off" placeholder="Search any word, concept, symbol or phrase…"><button type="submit">Search <kbd>↵</kbd></button></div>
+        </form>
+        <div class="wiki-toolbar-controls"><button id="wiki-back" type="button" disabled title="Previous article (Alt+Left)">← Back</button><button id="wiki-forward" type="button" disabled title="Next article (Alt+Right)">Forward →</button><span id="wiki-workspace-status" role="status" aria-live="polite">Local reading environment</span></div>
+      </div>
+      <div class="wiki-reader-scroll" id="wiki-reader-scroll" tabindex="0">
+        <div id="setup" class="wiki-reading-column" aria-live="polite"></div>
+      </div>
+      <footer class="wiki-modeline"><span id="wiki-modeline-left">MONAD · WIKIPEDIA</span><span id="wiki-modeline-right">READ ONLY · NO RUNTIME NETWORK</span></footer>
+    </main>
+    <aside class="wiki-right-pane" aria-label="Article contents">
+      <div class="wiki-panel-heading"><div><div class="wiki-overline">02 / ARTICLE MAP</div><h2>Contents</h2></div></div>
+      <nav id="wiki-outline" class="wiki-outline-list" aria-label="Article headings"></nav>
+      <div class="wiki-keymap"><div class="wiki-overline">READER KEYS</div><dl>
+        <div><dt><kbd>/</kbd></dt><dd>Search</dd></div>
+        <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>Scroll article</dd></div>
+        <div><dt><kbd>Alt</kbd> + <kbd>←</kbd></dt><dd>History back</dd></div>
+        <div><dt><kbd>Alt</kbd> + <kbd>W</kbd></dt><dd>Look up selection</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>Keyboard reference</dd></div>
+      </dl></div>
+      <p class="wiki-license-tiny">Article text © individual Wikipedia contributors. CC BY-SA 4.0, subject to source and revision metadata in each article.</p>
+    </aside>
+  </div>
+  <dialog id="wiki-keys-dialog" class="wiki-keys-dialog" aria-labelledby="wiki-keys-title"><h2 id="wiki-keys-title">Wikipedia reader commands</h2><p>Press <kbd>/</kbd> for local search, <kbd>j</kbd>/<kbd>k</kbd> to scroll, <kbd>Alt</kbd> + arrow keys for history, or select any term and press <kbd>Alt</kbd> + <kbd>W</kbd> for a new search. Every lookup stays in your local imported corpus.</p><button id="wiki-close-keys" type="button">Close</button></dialog>
+  <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+</body>
+</html>

@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 
 import os
+import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from .monad_binary import resolve_monad_binary
+from .core_inventory import audit_core_sources
+from .core_manifest import EXPECTED_REJECTIONS
 from src.tooling.console import Console, color_enabled, format_duration_ns
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,6 +24,18 @@ CORE_ROOT = ROOT / os.environ.get("MONAD_CORE_ROOT", "core")
 MONAD = resolve_monad_binary()
 UI = Console(color=color_enabled("always"), project="monad")
 TRACKED_FILES: set[Path] | None = None
+MONAD_ERROR_DIAGNOSTIC = re.compile(
+    r"(?:^|:\s)(?:internal compiler error|error|fatal)\[MON-\d{5}\]:"
+)
+
+
+@dataclass
+class CoreTestWorkspace:
+    home: Path
+    core: Path
+    test_sources: Path
+    stripped_sources: Path
+    env: dict[str, str]
 
 
 @dataclass
@@ -34,80 +53,187 @@ def discover_modules() -> list[Path]:
         for path in sorted(CORE_ROOT.rglob("*.mon"))
         if path.is_file()
         if not any(part.startswith(".") for part in path.relative_to(CORE_ROOT).parts)
-        if has_active_tests_block(path)
     ]
     selected = os.environ.get("MONAD_CORE_TEST_FILTER")
     return [path for path in modules if selected in str(path)] if selected else modules
 
 
-def has_active_tests_block(path: Path) -> bool:
-    for line in path.read_text(encoding="utf-8").splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith(";;"):
-            continue
-        if re.match(r"^\(?tests(?:\s|$)", stripped):
-            return True
-    return False
-
-
 def count_assertions(path: Path) -> int:
     count = 0
+    in_tests = False
+    test_indent = 0
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.lstrip()
-        if stripped.startswith(";;"):
+        indent = len(line) - len(stripped)
+        if not in_tests and parse_tests_heading(stripped):
+            in_tests = True
+            test_indent = indent
             continue
-        if re.match(r"^\(?assert-eq(?:\s|\(|$)", stripped):
+        if in_tests and stripped and indent <= test_indent and not stripped.startswith(";;"):
+            in_tests = False
+        if in_tests and re.match(r"^\(?assert-eq(?:\s|\(|$)", stripped):
             count += 1
     return count
 
 
-def run_module(path: Path) -> ModuleResult:
-    before = artifact_snapshot(path)
-    start = time.perf_counter_ns()
-    env = os.environ.copy()
-    keep_home = os.environ.get("MONAD_KEEP_CORE_TEST_HOME")
+@contextmanager
+def test_workspace() -> Iterator[CoreTestWorkspace]:
+    keep_home = bool(os.environ.get("MONAD_KEEP_CORE_TEST_HOME"))
     home_context = (
-        tempfile.TemporaryDirectory(prefix="monadc-core-home-")
-        if not keep_home else None
+        None if keep_home else tempfile.TemporaryDirectory(prefix="monadc-core-home-")
     )
-    home = home_context.name if home_context else tempfile.mkdtemp(prefix="monadc-core-home-")
+    home = Path(
+        home_context.name
+        if home_context
+        else tempfile.mkdtemp(prefix="monadc-core-home-")
+    )
     try:
-        home_path = Path(home)
-        temp_core = home_path / "core"
-        rel = path.relative_to(CORE_ROOT)
-        materialize_core_tree(temp_core, rel)
-        test_file = temp_core / rel
-        env["MONAD_CORE"] = str(temp_core)
-        env["HOME"] = home
+        core = home / "core"
+        test_sources = home / "test-sources"
+        stripped_sources = home / "stripped-sources"
+        materialize_core_tree(core)
+        env = os.environ.copy()
+        env["MONAD_CORE"] = str(core)
+        env["HOME"] = str(home)
+        env.pop("MONAD_CORE_CACHE", None)
+        yield CoreTestWorkspace(home, core, test_sources, stripped_sources, env)
+    finally:
+        if home_context:
+            home_context.cleanup()
+        else:
+            print(f"preserved core test home: {home}")
+
+
+def run_module(path: Path, workspace: CoreTestWorkspace | None = None) -> ModuleResult:
+    if workspace is None:
+        with test_workspace() as temporary_workspace:
+            return run_module(path, temporary_workspace)
+
+    rel = path.relative_to(CORE_ROOT)
+    test_file = workspace.core / rel
+    test_source = workspace.test_sources / rel
+    stripped_source = workspace.stripped_sources / rel
+    stripped_source.parent.mkdir(parents=True, exist_ok=True)
+    if not test_source.exists():
+        test_source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, test_source)
+    before = artifact_snapshot(test_file)
+    start = time.perf_counter_ns()
+    os.replace(test_file, stripped_source)
+    try:
+        shutil.copyfile(test_source, test_file)
         result = subprocess.run(
             [str(MONAD), "test", str(test_file)],
-            # The compiler names its default test executable relative to cwd;
-            # its incremental linker writes <executable>.mldstate beside it.
-            # Keep both in the per-module home instead of the checkout root.
-            cwd=home_path,
-            env=env,
+            # Keep compiler outputs and linker state inside the shared
+            # per-suite workspace, never beside checkout sources.
+            cwd=workspace.home,
+            env=workspace.env,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             check=False,
         )
     finally:
-        if home_context:
-            home_context.cleanup()
-        elif keep_home:
-            print(f"preserved core test home: {home}")
+        if test_file.exists():
+            test_file.unlink()
+        os.replace(stripped_source, test_file)
     elapsed_ns = time.perf_counter_ns() - start
-    cleanup_artifacts(path, before)
+    cleanup_artifacts(test_file, before)
     passed = result.returncode == 0
-    if passed:
-        update_test_cookies(path)
-    return ModuleResult(path, passed, elapsed_ns, result.stdout, count_assertions(path))
+    output = result.stdout
+    expected_rejection = EXPECTED_REJECTIONS.get(rel.as_posix())
+    if expected_rejection is not None:
+        # Only the first compiler error establishes the rejection. Otherwise
+        # an import failure or recovery cascade could masquerade as success.
+        diagnostic = next(
+            (line for line in strip_ansi(output).splitlines()
+             if MONAD_ERROR_DIAGNOSTIC.search(line)),
+            "",
+        )
+        location = re.match(r"^(.*?):\d+:\d+:\s", diagnostic)
+        in_fixture = location is not None and Path(location.group(1)) == test_file
+        passed = (
+            result.returncode > 0
+            and in_fixture
+            and re.search(expected_rejection, diagnostic) is not None
+        )
+        if not passed:
+            output += (
+                "\nExpected a semantic rejection in "
+                f"{rel.as_posix()} matching {expected_rejection!r}; "
+                "successful compilation, crashes, parser failures, and "
+                "dependency failures do not satisfy this contract.\n"
+            )
+    elif passed:
+        update_test_cookies(test_file)
+    return ModuleResult(path, passed, elapsed_ns, output, count_assertions(path))
+
+
+def run_modules(
+    modules: list[Path],
+    jobs: int,
+    name_width: int,
+) -> list[ModuleResult]:
+    if not modules:
+        return []
+
+    worker_count = min(max(1, jobs), len(modules))
+    results: list[ModuleResult | None] = [None] * len(modules)
+    if worker_count == 1:
+        with test_workspace() as workspace:
+            for index, module in enumerate(modules):
+                result = run_module(module, workspace)
+                results[index] = result
+                print_result(result, index + 1, len(modules), name_width)
+    else:
+        tracked_files()
+        pending: queue.Queue[tuple[int, Path]] = queue.Queue()
+        completed: queue.Queue[tuple[int, ModuleResult] | None] = queue.Queue()
+        for index, module in enumerate(modules):
+            pending.put((index, module))
+
+        def worker() -> None:
+            try:
+                with test_workspace() as workspace:
+                    while True:
+                        try:
+                            index, module = pending.get_nowait()
+                        except queue.Empty:
+                            break
+                        result = run_module(module, workspace)
+                        completed.put((index, result))
+            finally:
+                completed.put(None)
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            workers = [executor.submit(worker) for _ in range(worker_count)]
+            workers_left = worker_count
+            while workers_left:
+                item = completed.get()
+                if item is None:
+                    workers_left -= 1
+                    continue
+                index, result = item
+                results[index] = result
+                print_result(result, index + 1, len(modules), name_width)
+            for future in workers:
+                future.result()
+
+    return [result for result in results if result is not None]
 
 
 def materialize_core_tree(destination: Path, active_test: Path | None = None) -> None:
+    module_paths = tuple(CORE_ROOT.rglob("*.mon"))
+    generated_artifacts = {
+        artifact
+        for module in module_paths
+        for artifact in artifact_candidates(module)
+    }
     for source in sorted(CORE_ROOT.rglob("*")):
         rel = source.relative_to(CORE_ROOT)
         if any(part.startswith(".") for part in rel.parts):
+            continue
+        if source.is_file() and source in generated_artifacts:
             continue
         target = destination / rel
         if source.is_dir():
@@ -115,7 +241,7 @@ def materialize_core_tree(destination: Path, active_test: Path | None = None) ->
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if source.suffix == ".mon":
-            include_tests = active_test is None or source.relative_to(CORE_ROOT) == active_test
+            include_tests = source.relative_to(CORE_ROOT) == active_test
             text = (source.read_text(encoding="utf-8") if include_tests
                     else materialize_test_source(source, False))
             target.write_text(text, encoding="utf-8")
@@ -233,7 +359,7 @@ def format_tests_block(assertions: list[str]) -> str:
 def convert_test_line(stripped: str) -> str:
     if not stripped or stripped.startswith(";;"):
         return ""
-    if stripped.startswith(":"):
+    if stripped.startswith(":") and not re.match(r"::(?:\s|$)", stripped):
         return ""
     if not stripped.startswith("assert-eq "):
         return stripped
@@ -249,9 +375,15 @@ def convert_test_line(stripped: str) -> str:
 def parse_test_drawer(stripped: str) -> str:
     if not stripped or stripped.startswith(";;"):
         return ""
+    # A continued type annotation is source code, not a drawer delimiter.
+    if re.match(r"::(?:\s|$)", stripped):
+        return ""
     match = re.fullmatch(r":([^:]+):", stripped)
     if match:
         return match.group(1)
+    # A single-colon section label groups assertions without opening a drawer.
+    if re.fullmatch(r":[A-Za-z][A-Za-z0-9_-]*", stripped):
+        return ""
     if stripped.startswith(":"):
         raise ValueError(f"invalid test drawer marker: {stripped}")
     return ""
@@ -423,7 +555,8 @@ def extract_diagnostics(output: str) -> list[str]:
 def is_primary_diagnostic(line: str) -> bool:
     stripped = line.strip()
     return (
-        " error:" in stripped
+        MONAD_ERROR_DIAGNOSTIC.search(stripped) is not None
+        or " error:" in stripped
         or stripped.startswith("error:")
         or "Type inference failed" in stripped
         or "Dependent Type Error" in stripped
@@ -461,25 +594,54 @@ def strip_ansi(value: str) -> str:
 
 
 def main() -> int:
-    modules = discover_modules()
+    discovered = discover_modules()
+    all_roles, source_errors = audit_core_sources(CORE_ROOT)
+    modules = discovered
     assertion_target = sum(count_assertions(module) for module in modules)
     name_width = max((len(str(module.relative_to(ROOT))) for module in modules), default=0)
 
-    UI.header("core-test", "core + prelude module verification")
+    UI.header("core-test", "exhaustive Core module compilation and source-role verification")
     UI.section("Selection")
-    UI.row("modules", str(len(modules)))
+    UI.row("source files", str(sum(all_roles.values())))
+    UI.row("native modules", str(all_roles["native"]))
+    UI.row("non-native sources", str(all_roles["non-native"]))
+    UI.row("fixture sources", str(all_roles["fixture"]))
+    UI.row("expected-negative specs", str(all_roles["expected-negative"]))
+    UI.row("selected modules", str(len(modules)))
     UI.row("assertions", str(assertion_target))
     selected = os.environ.get("MONAD_CORE_TEST_FILTER")
     if selected:
         UI.row("filter", selected)
 
-    results: list[ModuleResult] = []
+    if source_errors:
+        UI.section("Source inventory failures")
+        for error in source_errors:
+            UI.fail(error)
+        return 1
+
+    if not selected:
+        UI.section("Dependent kernel contracts")
+        contract = subprocess.run(
+            [
+                sys.executable, "-B", "-m",
+                "src.testing.contracts.test_dependent_kernel", "-v",
+            ],
+            cwd=ROOT,
+            env=os.environ.copy(),
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        print(contract.stdout, end="")
+        if contract.returncode:
+            UI.fail("dependent kernel/opaque-function contract failed")
+            return contract.returncode
+
     started = time.perf_counter_ns()
-    UI.section("Modules")
-    for index, module in enumerate(modules, start=1):
-        result = run_module(module)
-        results.append(result)
-        print_result(result, index, len(modules), name_width)
+    UI.section("Modules and semantic rejection contracts")
+    jobs = max(1, int(os.environ.get("MONAD_CORE_TEST_JOBS", "1")))
+    results = run_modules(modules, jobs, name_width)
     elapsed_ns = time.perf_counter_ns() - started
 
     failures = [result for result in results if not result.passed]
@@ -506,14 +668,14 @@ def main() -> int:
 
     if failures:
         UI.fail(
-            f"{len(failures)} core/prelude module{'s' if len(failures) != 1 else ''} failed "
+            f"{len(failures)} core module{'s' if len(failures) != 1 else ''} failed "
             f"· {passed}/{len(results)} passed · {format_duration(elapsed_ns)}"
         )
         return 1
     module_word = "module" if len(results) == 1 else "modules"
     assertion_word = "assertion" if assertion_total == 1 else "assertions"
     UI.ok(
-        f"core/prelude green · {len(results)} {module_word} · {assertion_total} {assertion_word} "
+        f"core green · {len(results)} {module_word} · {assertion_total} {assertion_word} "
         f"· {format_duration(elapsed_ns)}"
     )
     return 0

@@ -1,0 +1,21 @@
+:TEST-ID tests.wisp.pattern-synonym-mixfix-list-spine
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Underscore-delimited pipe names coexist with bracket list-spine patterns.
+:TEST-ATOM Mixfix pattern synonyms using `_ |_` remain one token without consuming the list-spine separator.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+module Main [_|_ head-or-zero tests]
+
+pattern _|_ first rest = [first|rest]
+infixr 5 _|_
+
+head-or-zero : [Int] → Int
+head-or-zero [] = 0
+head-or-zero [first|_] = first
+
+tests
+  assert-eq (head-or-zero (_|_ 42 [])) 42 "mixfix list constructor alias"
+  assert-eq (head-or-zero (_|_ 7 (_|_ 9 []))) 7 "nested list construction"
+  assert-eq (head-or-zero []) 0 "empty list pattern"

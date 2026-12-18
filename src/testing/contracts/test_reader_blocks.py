@@ -131,7 +131,7 @@ class ReaderBlockTests(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0, result.stdout[-4000:])
             self.assertIn(
-                "configuration_literal_invalid_entry.mon:20:", result.stdout
+                "configuration_literal_invalid_entry.mon:19:", result.stdout
             )
             self.assertIn(
                 "configuration entry must have the form NAME = VALUE",

@@ -1,0 +1,28 @@
+:TEST-ID tests.core.wisp.nested-local-scrutinee
+:TEST-CONTEXT monadc.context.wisp
+:TEST-PURPOSE Parenthesized local expressions support nested constructor clauses.
+:TEST-ATOM Verify a local def scrutinee selects each constructor result.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/wisp/nested-local-scrutinee
+
+module Main
+
+data MaybeInt
+  = Missing
+  | Present Int
+
+define to-maybe-int :: Int -> MaybeInt
+  value -> (if (< value 0) Missing (Present value))
+
+define extract-maybe-int :: Int -> Int
+  value ->
+    def extracted (to-maybe-int value
+      | Missing -> 41
+      | Present inner -> inner)
+    extracted
+
+tests
+  assert-eq (extract-maybe-int -1) 41 "nested local scrutinee selects nullary constructor"
+  assert-eq (extract-maybe-int 8) 8 "nested local scrutinee binds constructor payload"

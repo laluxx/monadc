@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e8">
+    <meta name="description" content="A source-linked Monad guide with Mark-authored language and compiler documentation.">
+    <title>Monad · Language guide</title>
+    <script src="settings.js"></script>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="site.css?v=source-path-links-1">
+    <link rel="stylesheet" href="portal.css?v=dashboard-redesign-1">
+    <link rel="stylesheet" href="editor.css">
+    <link rel="stylesheet" href="code-widgets.css?v=paper-read-mode-2">
+    <link rel="stylesheet" href="vendor/katex/katex.min.css">
+    <script src="vendor/katex/katex.min.js" defer></script>
+    <script src="vendor/katex/contrib/auto-render.min.js" defer></script>
+    <script src="math.js" defer></script>
+    <script src="themes.js" defer></script>
+    <script src="keyboard-overlay.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="palette-ui.js" defer></script>
+    <script src="code-widgets.js?v=paper-read-mode-2" defer></script>
+    <script src="recent-files.js" defer></script>
+    <script src="performance-trace.js" defer></script>
+
+    <script src="page-chrome.js" defer></script>
+    <script src="site.js?v=cycle20-navigation" defer></script>
+    <script type="module" src="sigma-explorer.js"></script>
+    <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+    <script src="wiki-core.js" defer></script>
+    <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+    <link rel="stylesheet" href="emacs-help.css">
+    <link rel="stylesheet" href="landing-fluid.css">
+    <script src="emacs-help.js" defer></script>
+      <link rel="stylesheet" href="repl-workspace.css">
+    <script src="repl-contract.js" defer></script>
+    <script src="repl-workspace.js" defer></script>
+    <script src="monad-icons.js" defer></script>
+    <script src="landing-interactions.js" defer></script>
+        <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+  <body class="portal-page portal-page--dashboard" data-page="overview">
+    <a class="skip-link" href="#top">Skip to Monad overview</a>
+    <div class="site-frame">
+      <main id="top">
+        <div class="portal-content">
+          <section class="portal-hero" id="overview" aria-labelledby="hero-title">
+            <div class="portal-hero-copy">
+              <p class="eyebrow"><span class="eyebrow-rule"></span> THE LOCAL LANGUAGE GUIDE</p>
+              <h1 id="hero-title">Types close to the metal.<br><em>Room to think.</em></h1>
+              <p class="portal-hero-lede">
+                Monad is an experimental functional systems language implemented
+                in C and LLVM. This local guide connects the language, shipped
+                Core, and compiler to their checked-out source.
+              </p>
+              <div class="hero-actions">
+                <a class="button button-primary" href="#dashboard">Open the dashboard <span aria-hidden="true">→</span></a>
+                <a class="text-action" href="info.html">GNU Info workspace <span aria-hidden="true">↗</span></a>
+                <a class="text-action" href="editor.html">Source Desk <span aria-hidden="true">↗</span></a>
+              </div>
+              <div class="hero-meta">
+                <span><b class="meta-square"></b> Functional systems language</span>
+                <span><b class="meta-square"></b> C + LLVM implementation</span>
+                <span><b class="meta-square"></b> S-expressions + Wisp</span>
+              </div>
+              <dl class="hero-project-stats" aria-label="Live Core source statistics">
+                <div><dt>Core files</dt><dd id="core-file-count">—</dd></div>
+                <div><dt>Source lines</dt><dd id="core-line-count">—</dd></div>
+                <div><dt>Definitions</dt><dd id="core-definition-count">—</dd></div>
+              </dl>
+              <p class="project-stats-status" id="project-stats-status" role="status" aria-live="polite">
+                Counting this checkout…
+              </p>
+            </div>
+            <aside class="sigma-explorer" aria-labelledby="sigma-explorer-title">
+              <div class="sigma-explorer-heading">
+                <div>
+                  <p class="eyebrow">A DEPENDENT PAIR / INTERACTIVE TYPE SHAPE</p>
+                  <h2 id="sigma-explorer-title">
+                    <a class="sigma-symbol-link" href="editor.html?path=core%2FSyntax%2FAgda%2FBuiltin%2FSigma.mon&amp;line=22&amp;mode=read#workspace" aria-label="Open the Sigma type definition in source">Σ</a>
+                    <span>(x : A) → B(x)</span>
+                  </h2>
+                </div>
+                <a class="sigma-source-link" href="editor.html?path=core%2FSyntax%2FAgda%2FBuiltin%2FSigma.mon&amp;line=22&amp;mode=read#workspace">
+                  Source <span aria-hidden="true">↗</span>
+                </a>
+              </div>
+              <div class="sigma-stage" id="sigma-stage" data-sigma-stage>
+                <svg class="sigma-stage-fallback" viewBox="0 0 600 250" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M300 42 145 112M300 42 455 112M145 128 300 205M455 128 300 205"></path>
+                  <circle cx="300" cy="42" r="21"></circle>
+                  <circle cx="145" cy="120" r="21"></circle>
+                  <circle cx="455" cy="120" r="21"></circle>
+                  <circle cx="300" cy="205" r="21"></circle>
+                </svg>
+                <div class="sigma-node-controls" role="group" aria-label="Select a Sigma type component">
+                  <button class="sigma-node sigma-node--root" type="button" data-sigma-node="sum" aria-pressed="true">Σ</button>
+                  <button class="sigma-node sigma-node--domain" type="button" data-sigma-node="domain" aria-pressed="false">A</button>
+                  <button class="sigma-node sigma-node--family" type="button" data-sigma-node="family" aria-pressed="false">B(x)</button>
+                  <button class="sigma-node sigma-node--pair" type="button" data-sigma-node="pair" aria-pressed="false">(x, y)</button>
+                </div>
+                <button class="sigma-reset" type="button" data-sigma-reset>Reset view</button>
+                <p class="sigma-stage-instruction">Drag to turn · select a node to inspect it</p>
+              </div>
+              <div class="sigma-node-detail" id="sigma-node-detail" aria-live="polite" aria-atomic="true">
+                <strong id="sigma-node-title">A type that carries its dependency</strong>
+                <p id="sigma-node-description">
+                  The second component has type B(x), so its valid type depends on the first value x : A.
+                </p>
+              </div>
+            </aside>
+          </section>
+
+          <section class="landing-section landing-orbit" id="dashboard" aria-labelledby="dashboard-title">
+            <header class="landing-heading">
+              <p class="eyebrow landing-index"><span aria-hidden="true">∷</span> 01 / THE WORKSPACE</p>
+              <h2 id="dashboard-title">A language you can <em>enter.</em></h2>
+              <p class="landing-lede">Not a collection of pages. One connected environment for reading, building, navigating, and experimenting with Monad.</p>
+            </header>
+            <nav class="landing-paths" aria-label="Choose a Monad workspace">
+              <a class="landing-path landing-path--info" href="info.html" aria-label="Open GNU Info">
+                <span class="landing-path-icon" data-monad-icon="book"></span>
+                <span class="landing-path-copy"><span class="landing-path-eyebrow">01 / READ</span><strong>GNU <i>Info</i></strong><small>Navigate manuals in shared Emacs windows.</small></span>
+                <span class="landing-path-arrow" aria-hidden="true">↗</span>
+              </a>
+              <a class="landing-path landing-path--source" href="editor.html">
+                <span class="landing-path-icon" data-monad-icon="source"></span>
+                <span class="landing-path-copy"><span class="landing-path-eyebrow">02 / WRITE</span><strong>Source <i>Desk</i></strong><small>Edit, fold, search, and follow source.</small></span>
+                <span class="landing-path-arrow" aria-hidden="true">↗</span>
+              </a>
+              <a class="landing-path landing-path--core" href="core.html">
+                <span class="landing-path-icon" data-monad-icon="layers"></span>
+                <span class="landing-path-copy"><span class="landing-path-eyebrow">03 / UNDERSTAND</span><strong>Core <i>Explorer</i></strong><small>Trace definitions back to their declarations.</small></span>
+                <span class="landing-path-arrow" aria-hidden="true">↗</span>
+              </a>
+              <a class="landing-path landing-path--org" href="org.html">
+                <span class="landing-path-icon" data-monad-icon="org"></span>
+                <span class="landing-path-copy"><span class="landing-path-eyebrow">04 / CONNECT</span><strong>Org <i>Hypertext</i></strong><small>Follow semantic links between code and ideas.</small></span>
+                <span class="landing-path-arrow" aria-hidden="true">↗</span>
+              </a>
+              <a class="landing-path landing-path--wiki" href="wiki.html">
+                <span class="landing-path-icon" data-monad-icon="globe"></span>
+                <span class="landing-path-copy"><span class="landing-path-eyebrow">05 / RESEARCH</span><strong>Wikipedia</strong><small>Explore the imported, offline encyclopedia.</small></span>
+                <span class="landing-path-arrow" aria-hidden="true">↗</span>
+              </a>
+              <a class="landing-path landing-path--keys" href="shortcuts.html">
+                <span class="landing-path-icon" data-monad-icon="command"></span>
+                <span class="landing-path-copy"><span class="landing-path-eyebrow">06 / COMMAND</span><strong>Emacs <i>Keys</i></strong><small>Discover the keymap and command vocabulary.</small></span>
+                <span class="landing-path-arrow" aria-hidden="true">↗</span>
+              </a>
+            </nav>
+            <div class="dashboard-constellation" aria-label="Jump to a capability">
+              <a class="constellation-chip constellation-chip--read" href="info.html"><span data-monad-icon="book"></span> Read manuals</a>
+              <a class="constellation-chip constellation-chip--code" href="editor.html"><span data-monad-icon="source"></span> Browse source</a>
+              <a class="constellation-chip constellation-chip--search" href="core.html"><span data-monad-icon="search"></span> Search definitions</a>
+              <button class="constellation-chip constellation-chip--command" type="button" data-monad-command="execute-extended-command"><span data-monad-icon="command"></span> Command palette</button>
+              <button class="constellation-chip constellation-chip--repl" type="button" data-monad-command="monad-repl-host"><span data-monad-icon="terminal"></span> REPL sessions</button>
+              <a class="constellation-chip constellation-chip--org" href="org.html"><span data-monad-icon="org"></span> Org contracts</a>
+            </div>
+            <nav class="dashboard-inline-links" aria-label="More language destinations">
+              <a href="history.html"><span data-monad-icon="history"></span> Source history</a>
+              <a href="downloads.html"><span data-monad-icon="folder"></span> Downloads</a>
+              <a href="reader.html?manual=mark/index.html"><span data-monad-icon="book"></span> Authored manual</a>
+              <button type="button" data-monad-command="monad-open-keymap"><span data-monad-icon="keyboard"></span> Inspect shortcuts</button>
+            </nav>
+          </section>
+
+          <section class="landing-section landing-live" aria-labelledby="live-title">
+            <header class="landing-live-intro">
+              <p class="eyebrow landing-index"><span aria-hidden="true">◌</span> LIVE / THIS MACHINE</p>
+              <h2 id="live-title">Your local <em>environment.</em></h2>
+              <p>Direct signals from the running documentation server. No fabricated green lights.</p>
+            </header>
+            <div id="dashboard-react-status" class="dashboard-status-section" aria-label="Live local infrastructure status">
+              <ul class="dashboard-status-grid">
+                <li class="dashboard-status-card" data-dashboard-status="compiler" data-state="checking">
+                  <span class="landing-status-icon" data-monad-icon="cpu"></span>
+                  <span class="landing-status-text"><a class="landing-status-link" href="downloads.html"><strong>Compiler</strong> ↗</a> <span data-dashboard-state>Checking</span><small data-dashboard-detail>Checking local binary</small></span>
+                </li>
+                <li class="dashboard-status-card" data-dashboard-status="info" data-state="checking">
+                  <span class="landing-status-icon" data-monad-icon="book"></span>
+                  <span class="landing-status-text"><a class="landing-status-link" href="info.html"><strong>GNU Info</strong> ↗</a> <span data-dashboard-state>Checking</span><small data-dashboard-detail>Checking installed manuals</small></span>
+                </li>
+                <li class="dashboard-status-card" data-dashboard-status="wikipedia" data-state="checking">
+                  <span class="landing-status-icon" data-monad-icon="globe"></span>
+                  <span class="landing-status-text"><a class="landing-status-link" href="wiki.html"><strong>Wikipedia</strong> ↗</a> <span data-dashboard-state>Checking</span><small data-dashboard-detail>Checking offline index</small></span>
+                </li>
+                <li class="dashboard-status-card" data-dashboard-status="repl" data-state="checking">
+                  <span class="landing-status-icon" data-monad-icon="terminal"></span>
+                  <span class="landing-status-text"><a class="landing-status-link" href="org.html?path=documentation%2Frepl-contract.org"><strong>REPL</strong> ↗</a> <span data-dashboard-state>Checking</span><small data-dashboard-detail>Checking evaluator contract</small></span>
+                </li>
+              </ul>
+              <button class="landing-refresh" data-dashboard-refresh type="button"><span data-monad-icon="refresh"></span> Refresh status</button>
+            </div>
+          </section>
+
+          <section class="landing-section landing-experiment" aria-labelledby="experiment-title">
+            <header class="landing-heading landing-heading--split">
+              <p class="eyebrow landing-index"><span aria-hidden="true">λ</span> 02 / EXPERIMENT</p>
+              <h2 id="experiment-title">Think in <em>expressions.</em></h2>
+              <p class="landing-lede">The console is wired to a versioned local runtime contract. Sessions are independent; evaluation only works when a runtime is connected.</p>
+            </header>
+            <div class="landing-repl-stream" role="group" aria-label="Open a REPL session">
+              <button type="button" data-repl-launch="host"><span class="landing-repl-glyph" aria-hidden="true">λ</span><strong>Host REPL</strong><small>Compiler host environment</small><span aria-hidden="true">↗</span></button>
+              <button type="button" data-repl-launch="core"><span class="landing-repl-glyph" aria-hidden="true">∀</span><strong>Core REPL</strong><small>Core expression session</small><span aria-hidden="true">↗</span></button>
+              <button type="button" data-repl-launch="wisp"><span class="landing-repl-glyph" aria-hidden="true">≡</span><strong>Wisp REPL</strong><small>Indented syntax session</small><span aria-hidden="true">↗</span></button>
+            </div>
+            <p class="landing-contract-note"><span data-monad-icon="info"></span> The interface is operational; compiler evaluation remains unavailable until a sandboxed evaluator is connected. <a href="org.html?path=documentation%2Frepl-contract.org">Read the REPL contract ↗</a></p>
+          </section>
+
+          <section class="landing-section landing-build" id="quick-start" aria-labelledby="quick-start-title">
+            <header class="landing-heading landing-heading--split">
+              <p class="eyebrow landing-index"><span aria-hidden="true">⌘</span> 03 / BUILD &amp; VERIFY</p>
+              <h2 id="quick-start-title">Build from the <em>checkout.</em></h2>
+              <p class="landing-lede">Three commands. Your local compiler, your tests, your documentation server. Run these from the project root.</p>
+            </header>
+            <div class="build-kickers"><span><span data-monad-icon="cpu"></span> Native compiler</span><span><span data-monad-icon="check"></span> Host contracts</span><span><span data-monad-icon="book"></span> Self-hosted docs</span></div>
+            <ol class="landing-command-stream">
+              <li><span class="landing-command-number">01 / BUILD</span><code><span class="landing-prompt">$</span> ./make all</code><span data-dashboard-copy-root data-copy-command="./make all"></span><p>Produces <code>build/bin/monad</code>.</p></li>
+              <li><span class="landing-command-number">02 / TEST</span><code><span class="landing-prompt">$</span> ./make test</code><span data-dashboard-copy-root data-copy-command="./make test"></span><p>Runs language fixtures and host contracts.</p></li>
+              <li><span class="landing-command-number">03 / SERVE</span><code><span class="landing-prompt">$</span> python3 documentation/serve.py --port 8000</code><span data-dashboard-copy-root data-copy-command="python3 documentation/serve.py --port 8000"></span><p>Starts the local reading and research workspace.</p></li>
+            </ol>
+            <p class="landing-reference"><span data-monad-icon="org"></span> Read the source <a href="org.html?path=documentation%2FREADME.org">Project README ↗</a> <span aria-hidden="true">·</span> <a href="downloads.html">Downloads ↗</a></p>
+          </section>
+
+          <section class="landing-section landing-syntax" id="language" aria-labelledby="language-title">
+            <header class="landing-heading landing-heading--split">
+              <p class="eyebrow landing-index"><span aria-hidden="true">( )</span> 04 / LANGUAGE SURFACES</p>
+              <h2 id="language-title">Two ways to <em>write.</em></h2>
+              <p class="landing-lede">Two syntaxes, one compiler pipeline. Enter either guide or open the corresponding REPL session.</p>
+            </header>
+            <p class="syntax-ribbon"><span data-monad-icon="flow"></span> Shared pipeline <span aria-hidden="true">·</span> <span data-monad-icon="lambda"></span> symbolic expression <span aria-hidden="true">·</span> <span data-monad-icon="indent"></span> indentation</p>
+            <div class="landing-syntax-stream">
+              <article class="landing-syntax-branch landing-syntax-branch--lisp">
+                <header><span class="landing-syntax-glyph" aria-hidden="true">( )</span><span class="eyebrow">S-EXPRESSION SURFACE</span><h3><a href="lisp.html">Lisp <span aria-hidden="true">↗</span></a></h3></header>
+                <pre class="landing-syntax-code" aria-label="Monad S-expression example"><code><span class="syntax-keyword">(define</span> (compose f g)
+  <span class="syntax-keyword">(lambda</span> (x) (f (g x))))</code></pre>
+                <p>Parentheses expose every structural relationship explicitly.</p>
+                <div class="landing-syntax-actions"><a href="lisp.html">Read the Lisp guide ↗</a><button type="button" data-monad-command="monad-repl-host">Try Host REPL ↗</button></div>
+              </article>
+              <article class="landing-syntax-branch landing-syntax-branch--wisp">
+                <header><span class="landing-syntax-glyph" aria-hidden="true">↳</span><span class="eyebrow">INDENTATION SURFACE</span><h3><a href="wisp.html">Wisp <span aria-hidden="true">↗</span></a></h3></header>
+                <pre class="landing-syntax-code" aria-label="Monad Wisp example"><code><span class="syntax-keyword">define</span> compose f g =
+  <span class="syntax-keyword">lambda</span> x → f (g x)</code></pre>
+                <p>Indentation carries the shape; the syntax stays compact.</p>
+                <div class="landing-syntax-actions"><a href="wisp.html">Read the Wisp guide ↗</a><button type="button" data-monad-command="monad-repl-wisp">Try Wisp REPL ↗</button></div>
+              </article>
+            </div>
+            <a class="landing-reference landing-reference--link" href="reader.html?manual=mark/language.html#doc.language.surface"><span data-monad-icon="book"></span> Language documentation ↗</a>
+          </section>
+
+          <section class="landing-section landing-deep" id="surfaces" aria-labelledby="surfaces-title">
+            <header class="landing-heading landing-heading--split">
+              <p class="eyebrow landing-index"><span aria-hidden="true">∑</span> 05 / GO DEEPER</p>
+              <h2 id="surfaces-title">Follow the <em>ideas.</em></h2>
+              <p class="surface-lede">The source tree, compiler, notes, history, and knowledge index stay connected through live links and named commands.</p>
+            </header>
+            <nav class="landing-deep-links" aria-label="Explore Monad documentation and tools">
+              <a href="core.html"><span data-monad-icon="layers"></span><strong>Definitions</strong><small>Indexed Core</small><span aria-hidden="true">↗</span></a>
+              <a href="reader.html?manual=mark/index.html"><span data-monad-icon="book"></span><strong>Handbook</strong><small>Authored manual</small><span aria-hidden="true">↗</span></a>
+              <a href="history.html"><span data-monad-icon="history"></span><strong>History</strong><small>Changes and commits</small><span aria-hidden="true">↗</span></a>
+              <a href="changelog.html"><span data-monad-icon="spark"></span><strong>Changelog</strong><small>Evolution of Monad</small><span aria-hidden="true">↗</span></a>
+              <a href="shortcuts.html"><span data-monad-icon="keyboard"></span><strong>Keys</strong><small>Emacs commands</small><span aria-hidden="true">↗</span></a>
+              <a href="downloads.html"><span data-monad-icon="folder"></span><strong>Releases</strong><small>Downloads and artifacts</small><span aria-hidden="true">↗</span></a>
+            </nav>
+            <p class="landing-closing">Navigate by mouse, by keyboard, or by <kbd>M-x</kbd>. <span class="landing-key-hints"> <kbd>C-c C-r</kbd> REPL · <kbd>C-c C-i</kbd> Info · <kbd>C-c C-s</kbd> Source</span> <button type="button" data-monad-command="monad-open-keymap">Inspect the command map ↗</button></p>
+          </section>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>

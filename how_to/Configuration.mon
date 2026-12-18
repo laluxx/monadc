@@ -27,7 +27,7 @@ layout FormatterOptions
 ;;; 2. Write a literal configuration
 
 configuration formatting :: FormatterOptions
-    line-width = 100
+    line-width  = 100
 
     ;; Comments and blank lines belong to the configuration reader.
     indentation = 2

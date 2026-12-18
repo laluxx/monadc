@@ -1,0 +1,214 @@
+#+TITLE: Monad Cycle 102 — Executable Foundation and Staged Native Bootstrap
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:2 num:t
+
+* Abstract
+
+Cycle 101 found a real 151-module kernel closure and removed an evaluator ↔
+certifier import cycle. The next step is not another parallel type theory.
+It is to lower the first native acceptance boundary while retaining the
+original canonical syntax and proof-producing algorithms.
+
+Cycle 102 introduces an executable *foundation* conformance program whose
+source transitive closure contains 32 Monad modules. The smaller source
+closure is *not* a new kernel, typed AST, interpreter, declaration store,
+or semantic shortcut. Its functions reuse the existing SCExpr, Fin, Sub,
+StructuralEquality, KernelFusionMaps, and KernelStructuralFusion modules.
+
+The five native stages are independently reproducible:
+
+| Stage      | Real modules | Native obligation                             |
+|------------+--------------+-----------------------------------------------|
+| syntax     |           22 | Compile the canonical SCExpr term module      |
+| equality   |           24 | Compile propositional structural equality     |
+| algebra    |           31 | Compile certified map and term fusion         |
+| canaries   |           32 | Evaluate 36 positive and adversarial cases    |
+| full       |          151 | Evaluate the Cycle 101 24-case program suite  |
+
+The first four import closures are strictly nested. The full case suite is
+an *independent entrypoint*, not a syntactic child of the foundational
+canaries; it is checked independently against its original source manifest.
+The 151-module full closure remains unchanged in this cycle.
+
+No production monadc binary is present in the distributed Core archive.
+Consequently, native acceptance remains BLOCKED. Stage counts are not
+maturity percentages and do not establish Agda parity or self-hosting.
+
+* I. The existing source of truth
+
+The following are *identities*, not translations:
+
+#+begin_src monad
+  type Term n = SCExpr n
+  type Sub n m = CMSubstitution n m
+#+end_src
+
+The next modules are imported instead of reimplemented:
+
+- =Syntax.Agda.Core.Syntax.Term=: the canonical term grammar;
+- =Syntax.Agda.Core.Syntax.Substitute=: the existing capture-avoiding substitution;
+- =Syntax.Agda.Core.Checkers.StructuralEquality=: constructive =Maybe (a ≡ b)=;
+- =Syntax.Agda.Core.Rules.KernelFusionMaps=: finite map extensionality;
+- =Syntax.Agda.Core.Checkers.KernelFusionMapsChecking=: certified binder squares;
+- =Syntax.Agda.Core.Rules.KernelStructuralFusion=: indexed fusion proof trees;
+- =Syntax.Agda.Core.Checkers.KernelStructuralFusionChecking=: actual recursive proofs.
+
+The foundation module contains no constructor for =KernelHasType=,
+=KernelConverts=, or any inductive signature. Every one of those remains
+within the larger kernel where type formation and declaration admission
+can be checked independently.
+
+* II. Four proof-indexed foundation operations
+
+** II.1 Structural equality
+
+For well-scoped terms in the same scope, the decision procedure returns:
+
+\[
+   \operatorname{sameScoped}(a,b) : \operatorname{Maybe}(a\equiv b).
+\]
+
+A successful result carries reflexive propositional identity after the
+original structural comparison. It is not a general definitional-equality
+algorithm. The comparison does not normalize open terms.
+
+** II.2 Extensional equality of finite maps
+
+\[
+\frac{\forall i:\operatorname{Fin}\,n.\;\sigma(i)\equiv\tau(i)}
+     {\sigma\equiv\tau : \operatorname{Sub}\,n\,m}.
+\]
+
+The corresponding =EqualImages= proof is indexed by the exact input maps.
+No Boolean can be converted into a proof without reconstructing every image.
+The failure includes the position of the first unequal image.
+
+** II.3 One- and two-binder composition squares
+
+\[
+\begin{aligned}
+  \uparrow\sigma;\uparrow\tau &\equiv \uparrow(\sigma;\tau),\\
+  \uparrow^2\sigma;\uparrow^2\tau &\equiv \uparrow^2(\sigma;\tau).
+\end{aligned}
+\]
+
+The second equation is indispensable for the two dependent binders in an
+identity eliminator's motive. It cannot safely be replaced by the first.
+Both equations are established from finite map evidence, not asserted as
+unchecked axioms.
+
+** II.4 Structural substitution fusion
+
+\[
+\frac{\Gamma\xrightarrow{\sigma}\Delta\xrightarrow{\tau}\Theta
+\qquad t:\operatorname{Term}\,\Gamma}
+{(t[\sigma])[\tau]\equiv t[\sigma;\tau]}.
+\]
+
+=FusionDerivation= retains the child derivations. For Π, Σ, and λ, it
+retains the one-binder square; for J it retains the two-binder square.
+For constructors, records, and cases it preserves nominal identities and
+recursively visits each field or branch. The checker can return a failure
+if the finite recursion budget is exhausted. Such a failure never proves
+an inequality or constitutes a successful negative conformance case.
+
+* III. No false proof authority
+
+A raw =FoundationGoal= has no proof. An accepted result is indexed by the
+*same* goal. A =FoundationCertificate= can only be built from a successful
+original algorithm. A failed check returns an error, not a weakened proof.
+
+A =FoundationBatch= retains one certificate per original goal and is
+atomic: any rejected goal yields =Left (FailedAt index cause)=. The
+result cannot contain a successful prefix presented as a whole-program
+certificate.
+
+This structure is intentionally separate from the full typed kernel:
+
+  syntax identity ≠ judgmental conversion ≠ typing ≠ verified bootstrap.
+
+The 36 case IDs are stable. Positive cases require actual evidence.
+Negative cases demand a specific structural mismatch or a specific
+substitution-image index. Unsupported code, wrong failure phase, or fuel
+exhaustion cannot count as rejection success.
+
+* IV. Coverage of genuine Monad constructs
+
+The new source-level conformance program contains:
+
+- canonical closed globals, dependent λ and applications;
+- a dependent Σ and open pair;
+- an identity eliminator with a two-binder motive;
+- nominally distinct constructors and a dependent case;
+- records, projections, annotations, let bindings and reflexivity;
+- singleton and two-image substitutions;
+- structural fusion over terms with binders and under J;
+- independent incorrect endpoints and incorrect map image indices.
+
+The canaries are executable Monad terms rather than Python replacements.
+The independent Python finite model tests 10,000 instances of the
+*mathematical* one- and two-binder map equation. This does not imply the
+Monad implementation itself has run.
+
+* V. Reproducible closure and real native gate
+
+=core/tools/cycle102_bootstrap_stages.py= discovers original import edges,
+computes each dependency-first transitive closure, pins SHA-256 of each
+source, and writes =core/bootstrap/cycle102-stages.json=. It rejects:
+
+- a missing import, duplicate module identity, or import cycle;
+- an invalid dependency order;
+- a noncumulative foundation stage;
+- changed source bytes and stale manifests.
+
+The larger full suite deliberately retains its independent closure.
+
+=core/tests/run_cycle102_monadc.sh= demands an executable native driver via
+=MONAD_CYCLE102_NATIVE_DRIVER=. The driver interface is:
+
+#+begin_src shell
+  driver --stage canaries \
+    --entry Syntax.Agda.Core.Checkers.KernelBootstrapFoundationCanaries \
+    <32 module paths in dependency-first order>
+#+end_src
+
+The real driver must compile the source, evaluate the Monad case list,
+inspect each expected outcome, and print exactly:
+
+#+begin_example
+  MONAD_C102_NATIVE_PASS canaries 36
+#+end_example
+
+The shell gate never prints that pass line itself. A missing or failing
+driver returns status 2 (BLOCKED) or status 1 (FAIL). A printed token is
+still not a mathematical proof of soundness; it is an operational test
+observation and must originate from a trustworthy compiler/evaluator.
+
+* VI. Verification and remaining obligations
+
+Verified from the source archive and independent Python tooling:
+
+1. The 32-module foundational source closure is acyclic and pinned.
+2. The 151-module full suite remains available independently.
+3. Every positive source goal retains its original proof index.
+4. No negative case treats a fuel failure as a desired mismatch.
+5. Changed source causes the manifest verification to fail.
+6. The native gate blocks absent compilers and rejects failing drivers.
+
+Not verified:
+
+1. Production monadc accepts any of the new Monad modules.
+2. The 36 Monad canaries evaluate to the expected observations.
+3. The source is mechanically proved in Agda or another proof assistant.
+4. Monad can compile itself or replace its host typechecker.
+
+* VII. Next vertical slice
+
+Cycle 103 should run the 22-module syntax stage with production monadc and
+work through the first real parser/elaborator errors. After that, get the
+24-module equality stage to execute its first proof-producing comparison.
+Only then should native integration or self-hosting percentages increase.
+
+If production monadc is not available, a useful next source-only slice is
+a compiler diagnostic/feature matrix tied to each stage's real syntax
+constructs, not an additional speculative kernel implementation.

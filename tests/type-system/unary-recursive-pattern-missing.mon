@@ -1,0 +1,17 @@
+:TEST-ID tests.type-system.unary-recursive-pattern-missing
+:TEST-CONTEXT monadc.context.dep.category-contract
+:TEST-PURPOSE Reject a recursive unary constructor partition missing the one-successor case.
+:TEST-ATOM Covering zero and at least two successors does not cover exactly one successor.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC non-exhaustive patterns
+:TEST-TIER regression
+module Main
+
+data Count :: Type
+  Zero : Count
+  Next : Count -> Count
+
+
+define incomplete :: Count -> Bool
+  Zero -> True
+  [Next [Next _]] -> False

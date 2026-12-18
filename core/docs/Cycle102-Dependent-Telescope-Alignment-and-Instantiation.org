@@ -1,0 +1,226 @@
+#+title: Cycle 102 — Certified Dependent Telescopes and Typed Instantiation
+#+subtitle: Source-level kernels, explicit proof boundaries, and a path to native self-hosting
+#+author: Laluxx
+#+date: 2026-11-02
+#+options: toc:2 num:t
+
+* Abstract
+
+Cycle 102 adds two substantial Monad-native source-level vertical slices.
+The first admits an intrinsically scoped sequence of paired domain types
+and checks domain conversion in two independently constructed contexts.
+The second instantiates that telescope with two dependent argument sequences
+and checks each argument at the exact type resulting from the preceding
+simultaneous substitutions. Terminal terms can be compared only after their
+instantiations are explicitly typechecked in a single original context.
+
+A successful source-level certificate is not yet a proof of native monadc
+execution, subject reduction, substitution preservation or Agda compatibility.
+The mathematical distinctions below are preserved in the public types.
+
+* I. Two parallel dependent contexts
+
+Write the original context as Γ and two dependent extensions as
+
+  ΓL[0] = Γ                               ΓR[0] = Γ
+  ΓL[j+1] = ΓL[j], A[j]                  ΓR[j+1] = ΓR[j], D[j]
+
+where A[j] and D[j] are SCExpr (n+j), never SCExpr n.
+The raw source type KernelRawTelescope n (n+k) preserves this index.
+
+For each binder, the alignment constructor stores four independent premises:
+
+  K ; ΓL[j] ⊢ A[j] ≡ D[j] : U(ℓL[j])
+  K ; ΓR[j] ⊢ A[j] ≡ D[j] : U(ℓR[j])
+  K ⊢ ΓL[j+1] context
+  K ⊢ ΓR[j+1] context
+
+Neither syntactic equality of contexts nor UIP is assumed. In particular
+these premises are not sufficient to manufacture a function taking a term
+in ΓL[k] to a term in ΓR[k]. A true transport requires a typed context map,
+substitution preservation and proofs that its images respect each binder.
+
+* II. Endpoint families and terms
+
+An aligned terminal family (B,C) at scope n+k is admitted only after
+
+  K ; ΓL[k] ⊢ B ≡ C : U(ℓ)
+  K ; ΓR[k] ⊢ B ≡ C : U(ℓ)
+
+are independently produced by check-kernel-definitional. The results
+remain distinct KernelConverts values, indexed by different contexts.
+
+A terminal term comparison at type T additionally requires
+
+  K ; ΓL[k] ⊢ T : U(ℓ)     K ; ΓR[k] ⊢ T : U(ℓ)
+  K ; ΓL[k] ⊢ t ≡ u : T    K ; ΓR[k] ⊢ t ≡ u : T.
+
+The second typing proof is never constructed by reusing the first.
+These checks are useful for compiler admission and elaboration contracts,
+but do not constitute a cross-context equality theorem.
+
+* III. Substitution environments for dependently ordered arguments
+
+Let σL[j] and σR[j] map the j-prefix contexts into the original Γ:
+
+  σL[0] = idΓ                         σR[0] = idΓ
+  σL[j+1] = cons(x[j], σL[j])         σR[j+1] = cons(y[j], σR[j]).
+
+The arguments x[j] and y[j] are SCExpr n (in Γ, not in ΓL[j] or ΓR[j]).
+The instantiation checker requires
+
+  K ; Γ ⊢ x[j] : reindex(σL[j], A[j])
+  K ; Γ ⊢ y[j] : reindex(σR[j], D[j]).
+
+These are the original substitution operators from
+Syntax.Agda.Core.Syntax.Substitute and ContextMorphisms.
+The shape of KernelRawEnvironment n (n+k) guarantees the argument count
+is exactly the telescope count without a separately checked Nat equality.
+
+* IV. Comparison after instantiation in one context
+
+For terminal families B and C, one can compare
+
+  K ; Γ ⊢ reindex(σL[k], B) ≡ reindex(σR[k], C) : U(ℓ)
+
+because both resulting expressions have scope n. This does NOT require
+the unproved claim ΓL[k] ≃ ΓR[k]. It requires exactly one ordinary
+original-context definitional comparison. Its endpoints are still
+independently well typed before the equality proof can be built.
+
+For terminal terms (T,t,u), the checker first establishes
+
+  K ; Γ ⊢ T[σL] ≡ T[σR] : U(ℓ),
+
+and then, explicitly at the source type,
+
+  K ; Γ ⊢ t[σL] ≡ u[σR] : T[σL].
+
+The second proof independently checks u[σR] at T[σL]. No cast from
+T[σR] is inferred from type similarity or printed normalization output.
+
+* V. The three-variable identity example
+
+The illustrative context contains a carrier family Shade with
+constructors light and dark:
+
+  x : Shade
+  p : Id Shade x x
+  q : Id (Id Shade x x) p p.
+
+Some source domains are spelled as beta redexes; a later domain mentions
+both x and p. This tests real dependent scoping: in the third binder,
+x is V(FS FZ) and p is V FZ. In the final context, x is V(FS(FS FZ)).
+
+One source and target environment assign dark, refl dark, and
+refl (refl dark). A contrasting pair assigns dark on the left and light
+on the right. Both may be individually well typed, but dark and light
+are distinct constructors: no terminal definitional equality is implied.
+
+The examples are native execution *candidates*. Their existence as Monad
+source must not be conflated with native acceptance by monadc.
+
+* VI. Atomic source-to-proof transactions
+
+Both compiler-facing entrypoints begin from the ORIGINAL Signature Σ:
+
+  certify Σ
+    → admit-kernel-batch declarations
+    → check-native-context Γ
+    → check-telescope-alignment
+    → check-telescope-goals
+
+or, for an application,
+
+  certify Σ
+    → admit-kernel-batch declarations
+    → check-native-context Γ
+    → check-telescope-alignment
+    → check-environment-with
+    → check-instance-goals.
+
+A failed late binder, argument or goal returns only an error. The
+VerifiedTelescopeProgram and VerifiedInstanceProgram constructors are reached
+only after every previous premise succeeds. Diagnostic *Report constructors
+cannot be substituted for proof-indexed certificates.
+
+* VII. Explicit soundness and completeness limitations
+
+1. KernelTelescopeAlignment does NOT construct a TypedContextMap.
+2. Independent equality under two contexts does NOT equate the contexts.
+3. No arbitrary inhabitant of Id A D yields judgmental equality A ≡ D.
+4. Weak-head normalization is not assumed complete or strongly normalizing.
+5. No proof irrelevance, UIP, equality reflection or unchecked coercion.
+6. Each instance is independently checked: the fundamental theorem for all
+   substitutions has NOT been established.
+7. The Monad source modules have NOT passed native monadc compilation.
+8. Test-level finite models do NOT replace proof assistant mechanization.
+9. The available Cycle 98 snapshot plus Cycle 101 delta is NOT the complete
+   Cycle 100 source tree, so the strict delta cannot be native-tested against
+   the actual full Cycle 100 baseline without that baseline.
+
+* VIII. Verification gates
+
+- Source-contract inspection: important constructors have original term,
+  context and signature indices; imports resolve against the installed base.
+- Independent finite semantics: evaluate beta, dependent identity families,
+  simultaneous substitution order and adversarial rejection.
+- Strict delta: archive contains only added/changed files, all under core/.
+- Native monadc: blocked if executable and full Cycle 100 source are absent;
+  must not be reported as passed.
+- Mechanical proofs: still open, especially substitution preservation,
+  subject reduction and conversion completeness.
+
+* IX. Substantial next vertical slices
+
+** Cycle 103 — Fundamental theorem of typed substitution
+
+Extend KernelHasType, KernelConverts and KernelValidContext by a single
+proof-producing substitution-preservation induction covering variables,
+Pi, Sigma, Id, J, native constructor spines, and native case trees.
+Expose proof-indexed composition and binder lifting from one authoritative
+CMSubstitution implementation. Check the theorem in Agda and replay its
+new premises in Monad. No unproved transport constructor.
+
+** Cycle 104 — First-class module parameters with checked elaboration
+
+Lower module parameter telescopes and erased instances through the certified
+telescope/environment APIs into canonical SCExpr and typed HIR. Support
+nested parameterized modules, local opens, substitution of module exports,
+and deterministic signature keys. Add source-to-native acceptance tests.
+
+** Cycle 105 — Indexed GADT elimination and coverage
+
+Implement indexed constructor unification, dependent index refinement,
+forced arguments, pattern coverage and residual case trees. Retain proof
+binders; never erase Id constraints by UIP. Recheck final dependent motive
+and branch typing in the single original kernel.
+
+** Cycle 106 — Universe constraints and metavariable solving
+
+Introduce level meta variables, max/suc constraints, occurs checks,
+graph-based solver and proof-carrying solutions. Preserve blocked goals
+instead of guessing a default universe. Integrate solver results into
+definitional equality and declaration admission.
+
+** Cycle 107 — Native compiler integration and executable self-hosting
+
+Replace source-contract-only acceptance with real monadc parse/typecheck,
+proof replay, typed HIR emission, and execution of a nontrivial Monad-written
+kernel test programme. Preserve independent kernel rechecking and fail-close
+on missing compiler capabilities.
+
+* X. Suggested test command
+
+#+begin_src shell
+python3 -B -m unittest discover -s core/tests -p 'test_cycle102*.py' -v
+bash core/tests/run_cycle102_monadc.sh
+#+end_src
+
+* XI. Engineering completion figures
+
+Percentages are calibrated engineering estimates on the supplied Cycle 101
+dashboard; they are not independently measured feature coverage. The only
+subsystems credited a modest increase are dependent context construction,
+substitution environments, native proof orchestration, and compiler-facing
+source replay. Actual native integration and self-hosting remain at zero.

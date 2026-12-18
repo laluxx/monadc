@@ -1,0 +1,108 @@
+#+TITLE: Monad Emit — Cycle 07 / 20: AArch64 Scalar HIR-to-ELF
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+FILETAGS: :monad:emit:hir:aarch64:aapcs64:cycle07:
+
+* Objective and precise delivered slice
+
+HIR module object emission no longer rejects AArch64 outright. The new
+=a64_object.c= encodes real little-endian AArch64 instructions directly,
+builds deterministic ELF64 relocatable objects, and emits CALL26 relocations
+for internal and external symbols. =hir_module_emit_object= dispatches
+AArch64 AAPCS64+ELF to this backend; x86-64 paths are unchanged.
+
+ABI contracts now include an eight-integer-argument function and a
+zero-initialized local, beyond the two-argument internal/external calls.
+
+This is *scalar-only*, and uses per-value/local stack homes rather than
+claiming a complete target Machine IR register allocator. It borrows the
+semantic decisions and verified IR contract from the newer backend without
+importing its incompatible global/type/cache assumptions wholesale.
+
+* Capability matrix
+
+| Facility | Status | Details |
+|----------+--------+---------|
+| ELF64 ET_REL AArch64 output | DONE | EM_AARCH64=183; .text, .rela.text, .symtab, .strtab, .shstrtab |
+| Internal calls | DONE | mdfn_ helper symbol, R_AARCH64_CALL26 relocation |
+| External calls | DONE | Undefined global symbols + CALL26, linked against external C |
+| AAPCS64 integer args | DONE (<=8) | x0..x7, direct scalar integer return x0 |
+| Caller/callee stack discipline | DONE (subset) | preserve x29/x30; frame 16-byte aligned |
+| SSA homes and locals | DONE | bounded slots, deterministic zero init, no exposed stale stack |
+| 64-bit scalar operations | DONE (subset) | constants, copy, +,-,*,and/or/xor, shifts, rotate, compare, select |
+| Control flow | DONE (subset) | direct/conditional branches, labels, return; checked displacement |
+| Verified HIR module ownership | DONE | input not changed by object generation |
+| Optimization | PARTIAL | O2 tested for corpus without remaining PHIs/unsupported ops |
+| Profile block layout | DONE (safe subset) | Reordering is skipped when a conditional false-edge cannot be repaired without changing semantics |
+| Failure-atomic artifact | DONE | temp file followed by atomic rename; unsupported ops rejected |
+| PHI edge lowering | DONE Cycle 08 | copies are staged on actual CFG edges |
+| Division/modulo traps | DONE Cycle 08 | BRK for divisor zero and INT64_MIN/-1 |
+| FP/SIMD/aggregates/stack args | DEFERRED (Cycle 10 classifies only) | no emitted FP ABI or aggregate/stack lowering claim |
+| Mach-O Apple Arm64 | TODO | only Linux ELF completed |
+| Register allocation/scheduling | DEFERRED (Cycle 09 skipped) | temporary stack homes are intentional |
+| QEMU execution | VERIFIED | O0 and O2 static AArch64 executables ran successfully under =qemu-aarch64= |
+| Physical AArch64 hardware | UNVERIFIED | no hardware execution claim |
+
+* Verified evidence
+
+- Full existing GCC and Clang =make check= matrices pass with changes.
+- =contrats/test_hir_a64.py=: 4 Python tests pass, asserting machine type,
+  symbol tables, two real CALL26 relocation records, scalar opcodes, stable
+  object bytes, explicit error refusal, and O0/O2 cross linking.
+- Real GNU readelf confirms EM_AARCH64 ET_REL and relocations.
+- LLVM objdump disassembles prologues, branches, arithmetic and direct calls.
+- Clang AArch64 cross-compiled C caller + LLD creates two static executables
+  (unoptimized and O2 HIR) with no remaining relocations.
+- New test binaries pass Clang ASan/UBSan + leak detection, including refused
+  unsupported instructions.
+- =qemu-aarch64= executed both linked binaries: 25*19 input pairs per binary
+  for the absolute-value entry and external-call bridge, plus the eight-argument
+  ABI and zero-initialized local checks. The HIR interpreter independently
+  compares all 475 O0/O2 entry results.
+- The first O2 QEMU run failed: profile block layout moved the conditional's
+  unlabeled false-return block after the taken block, making it unreachable.
+  =opt_profile_layout.c= now refuses that reorder unless it can preserve the
+  false edge. The interpreter differential and optional QEMU run retain this
+  regression coverage.
+- Physical AArch64 hardware was not available; no hardware execution claim.
+- No claims about performance, SIMD, security hardening or full AAPCS64 yet.
+
+* Autonomous contracts
+
+#+begin_src sh
+cd emit
+make hir-a64-acceptance
+make hir-contracts
+# optional on a Linux host with qemu-aarch64 installed:
+qemu-aarch64 build/hir_a64_executable
+qemu-aarch64 build/hir_a64_executable_o2
+#+end_src
+
+* Cycle 08 fastest next vertical slice
+
+** PHI legalization and lazy guards before feature expansion
+
+The most useful next import is AArch64 SSA PHI edge resolution, with
+failure-atomic clone-based lowering, critical-edge splitting, and differential
+execution of HIR's =def=, =guard=, Option/Result matches on AArch64. This
+unlocks the semantic language rather than just unstructured SSA.
+
+Next add checked signed division semantics, >8 argument stack placement and
+FP scalar ABI, then SIMD and Mach-O. Keep both target capability checks and
+Python contracts target-specific; don't silently call the x86 writer.
+
+** Porting style
+
+Retain the root wildcard compilation layout for now. New code has explicit
+=a64_object.h= API, =a64_object.c= encoder+container scope, and independent
+acceptance fixtures in =tests/= and =contrats/=. Avoid wholesale copying the
+~6,000-line foreign AArch64 encoder: port algorithms at the exact HIR/Machine
+IR boundary once the corresponding verifier and ABI contract exist.
+
+* Estimated remaining cycles
+
+The original sequence changed after Cycle 08. Cycle 09 was skipped at the
+user's direction; Cycle 10 adds persistent typed signatures and a bitvector
+oracle, Cycle 11 is planned for per-value typed SSA and ABI legalization, and
+Cycle 12 is the optional LLVM bridge. See =PORTING.org= for the current
+Cycle 10–20 trajectory. This is a planning budget, not a promise of parity.

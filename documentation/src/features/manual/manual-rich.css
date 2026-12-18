@@ -1,0 +1,37 @@
+/* Cycle 34 · navigation that is genuinely linked to the chapter graph. */
+.manual-agda-app .manual-library__page{align-items:center;gap:10px;min-height:34px}
+.manual-agda-app .manual-library__chapter-icon{width:13px;height:13px;flex:0 0 13px;color:var(--ui-muted);opacity:.8}
+.manual-agda-app .manual-library__page.is-active .manual-library__chapter-icon{color:var(--ui-accent);opacity:1}
+.manual-agda-app .manual-library__page>span:nth-child(2){flex:1;overflow-wrap:normal}
+.manual-agda-app .manual-library__group-header .nytrix:first-child{color:var(--ui-accent);opacity:.9}
+.manual-agda-app .manual-outline__item{align-items:flex-start;min-height:34px;gap:10px}
+.manual-agda-app .manual-outline__section-icon{width:12px;height:12px;flex:0 0 12px;color:var(--ui-muted);margin-top:3px}
+.manual-agda-app .manual-outline__item.is-current .manual-outline__section-icon{color:var(--ui-accent)}
+.manual-agda-app .manual-outline{min-height:0;padding-bottom:14px}
+.manual-agda-app .manual-outline__tip{display:none}
+.manual-agda-app .manual-related{margin:0 20px 26px;padding:21px 4px 0;border-top:1px solid var(--ui-line)}
+.manual-agda-app .manual-related header{display:flex;align-items:center;gap:9px;color:var(--ui-muted);font:700 9px/1.5 var(--ui-code);letter-spacing:.08em;margin:0 0 11px}
+.manual-agda-app .manual-related header .nytrix{width:14px;height:14px;color:var(--ui-accent)}
+.manual-related__items{display:grid;gap:2px}
+.manual-related__items button,.manual-related>a{display:flex;align-items:center;text-align:left;gap:10px;width:100%;min-height:36px;border:0;border-radius:6px;padding:7px 8px;background:transparent;color:var(--ui-subtle);cursor:pointer;text-decoration:none;font:520 11px/1.45 var(--ui-text)}
+.manual-related__items button:hover,.manual-related>a:hover{background:var(--ui-hover);color:var(--ui-strong)}
+.manual-related__items button>span:nth-child(2){flex:1;min-width:0}
+.manual-related__items .nytrix,.manual-related>a .nytrix{width:13px;height:13px;flex:0 0 13px;color:var(--ui-accent)}
+.manual-related__items button>.nytrix:last-child,.manual-related>a>.nytrix:last-child{width:10px;height:10px;flex:0 0 10px;color:var(--ui-muted)}
+.manual-related>a{margin-top:13px;border-top:1px solid var(--ui-line);border-radius:0;padding-top:14px;color:var(--ui-accent);font-weight:650}
+.manual-agda-app .manual-paper__document pre.manual-codeblock{transition:max-height .2s ease}
+.manual-agda-app .manual-paper__document pre.manual-codeblock.is-collapsed{max-height:108px;min-height:108px;overflow:hidden!important;mask-image:linear-gradient(#000 0 55%,transparent 100%)}
+.manual-agda-app .manual-paper__document .manual-code-fold{position:absolute;top:9px;right:80px;border:0;padding:7px 8px;display:inline-flex;align-items:center;gap:5px;background:transparent;color:var(--ui-subtle);border-radius:5px;font:640 10px/1.3 var(--ui-text);cursor:pointer}
+.manual-agda-app .manual-paper__document .manual-code-fold:hover{background:var(--ui-hover);color:var(--ui-ink)}
+.manual-agda-app .manual-paper__document .manual-code-fold .nytrix{width:11px;height:11px;flex:0 0 11px;transform:rotate(-90deg)}
+.manual-agda-app .manual-paper__document pre.manual-codeblock.is-collapsed .manual-code-fold .nytrix{transform:rotate(90deg)}
+.manual-agda-app .manual-paper__document pre.manual-codeblock.is-collapsed .manual-code-fold{z-index:1}
+.manual-agda-app .manual-paper__document :is(.highlight,.highlight-agda,.highlight-monad):has(pre.is-collapsed){max-height:110px;overflow:hidden}
+.manual-agda-app .manual-paper__document :is(.highlight,.highlight-agda,.highlight-monad):has(pre.is-collapsed):hover{max-height:none}
+.manual-search__suggestions{display:flex;flex-wrap:wrap;gap:7px;margin:2px 0 13px}
+.manual-search__suggestions button{display:flex;align-items:center;gap:7px;border:1px solid var(--ui-line);background:var(--ui-paper);border-radius:6px;color:var(--ui-subtle);padding:6px 9px;font:550 10px var(--ui-text);cursor:pointer}
+.manual-search__suggestions button:hover{background:var(--ui-hover);color:var(--ui-strong)}
+.manual-search__suggestions .nytrix,.manual-search__results small .nytrix{width:12px;height:12px;flex:0 0 12px;color:var(--ui-accent)}
+.manual-search__results small .nytrix{margin-right:6px;vertical-align:middle}
+.manual-agda-app .manual-paper__document .manual-table-scroll{scrollbar-color:var(--ui-line) transparent}
+.manual-agda-app .manual-paper__document a:has(.nytrix--external)::after{content:none}

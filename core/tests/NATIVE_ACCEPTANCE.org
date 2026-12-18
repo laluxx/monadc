@@ -1,0 +1,93 @@
+#+TITLE: Core Native Acceptance and Evidence
+#+AUTHOR: human+ChatGPT
+#+DATE: 2026-10-21
+#+STARTUP: overview
+#+OPTIONS: toc:2 num:nil
+
+* Scope
+
+=run_cycle09_native.sh= is the one *strict verification entry point* for the
+Core cycle 06--09 compiler-facing contracts, not a new test implementation of
+Monad. Run it from a /complete compiler checkout/ containing the updated
+=core/= tree, =build/bin/monad=, and the executable root =./make= harness.
+Its results cannot be used to claim the yet-unimplemented Core integration
+coverage of temporary files, pipes, injected syscalls, or resource lifetimes.
+
+The scripts in this directory never silently substitute checked-in =.ll=,
+Python reference models, or mock compiler scripts for production evidence.
+Cycle 09's harness regression tests *do* simulate compiler/probe executions;
+those fixtures demonstrate runner correctness alone and must not appear in a
+native completion claim.
+
+* Run and results
+
+From the repository root, with a separately built, current-source JSONL probe:
+
+#+begin_src sh
+export MONAD_JSON_PROBE="$PWD/build/bin/json_probe"
+bash core/tests/run_cycle09_native.sh
+#+end_src
+
+If that probe is unavailable, omit the environment variable and the runner
+will write =BLOCKED= rather than skipping the differential requirement. Use
+=--json-probe '/absolute/probe --argument'= to override the environment or
+=--report /path/evidence.json= to select another output location.
+
+Default artifact: =core/build/cycle09-native-evidence.json= (a generated file
+not included in incremental handoffs). The report includes the UTC interval,
+optional Git commit, SHA-256 digests of the checked Core source files and the
+compiler executable, exact commands, exit codes, short output excerpts,
+per-gate status, new IR hashes/mtimes, and the probe executable hash. This
+source/probe fingerprint alone does *not* prove that the external probe was
+compiled from this precise source: retain the build recipe/revision separately.
+
+Exit status:
+
+- =0 PASS=: every required check, embedded Monad test, Core test suite,
+  source/reference contract, fresh ordered Float IR predicate and external
+  JSONL differential case passed.
+- =1 FAIL=: at least one /executed/ check failed or an emitted IR or JSONL
+  result violated its contract. Other blocked dependencies remain visible.
+- =2 BLOCKED=: no executed check failed, but at least one required prerequisite
+  or independently checkable artifact is absent.
+
+Native commands run on the actual compiler:
+
+- =monad check=: =core/IO.mon=, =core/prelude/Sequence.mon=,
+  =core/IO/File.mon=, =core/prelude/Data/Eq.mon=,
+  =core/prelude/Data/Ord.mon=, and =core/Data/Json.mon=.
+- =monad test=: =IO/File.mon=, =Data/Eq.mon=, =Data/Ord.mon=, and
+  =Data/Json.mon= (only when the corresponding source check passed).
+- =./make test-core=: requires a present make script and all source checks.
+- The source/reference suite discovers =test_cycle0[1-8]*.py= only. Cycle 09
+  harness tests do not recursively call themselves: run them separately with
+  =python3 -B -m unittest -v core.tests.test_cycle09_native_gate=.
+- A separately supplied probe must speak the =test_cycle05_json_probe.py=
+  JSON-lines request/response protocol and match the deterministic corpus,
+  including malformed UTF-8, boundary budgets and duplicate-key ordering.
+
+Compiler, make, and probe subprocesses receive a private temporary =HOME= and
+=MONAD_CORE= pointing at this checkout. This prevents stale per-user Core
+module objects from hiding source changes or creating false linker failures.
+
+The gate explicitly invokes the compiler's source-emission workflow for
+=core/prelude/Data/Eq.mon= and =core/prelude/Data/Ord.mon= after successful
+=check= commands, then validates fresh =core/prelude/Data/Eq.ll= and
+=core/prelude/Data/Ord.ll=. It requires ordered =fcmp oeq= for Eq,
+=fcmp ole= or =fcmp olt= for Ord, and absence of unsafe fast-math flags.
+Fresh IR is attributed to this invocation only when its timestamp passes the
+freshness policy; a stale file cannot satisfy the gate. Do not describe a
+copied or handwritten =.ll= file as compiler evidence.
+
+* Archive-only evidence (2026-10-21)
+
+The supplied =core.tar(20261021-095846).gz= has no root compiler checkout or
+=./make=. The Python mock suite tests runner decision logic, not Monad
+language compilation. Full-checkout results are recorded in =core/TODO.org=.
+
+* Next native actions
+
+1. Build a current-source JSONL probe and prove its provenance and full
+   differential corpus against the compiled implementation.
+2. Separately implement end-to-end file read/copy integration against real
+   temporary files/pipes and syscall failures for the Cycle 08 closure.

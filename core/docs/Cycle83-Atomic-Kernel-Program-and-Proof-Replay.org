@@ -1,0 +1,240 @@
+#+TITLE: Monad Cycle 83 — Atomic Kernel Program, Intrinsic Goals and Source-Level Proof Replay
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* Central construction
+
+A source program P consists of a list of declarations and a list of dependent
+kernel goals. The program is checked against one certified ordinary signature
+Σ and one source context Γ. A successful call computes an *exact* closed
+kernel signature K, validates Γ in K, and produces evidence for each goal
+under K and Γ. The implementation is native Monad source in the canonical
+Agda-Core tree. It uses one =SCExpr= and does not introduce a second checker,
+substitution calculus, or namespace registry.
+
+Mathematically the intended executable rule is:
+
+  certify Σ = checked Σ
+  admit (checked Σ) declarations = K
+  K ⊢ Γ ctx
+  ∀ i.  K;Γ ⊢ goalᵢ verified
+  ---------------------------------------------------------
+  Σ;Γ ⊢ program(declarations, goals) committed
+
+Each premise is recovered by an actual existing Monad checker. Importantly,
+this is NOT yet a mechanically checked theorem of soundness for the full
+language, nor proof that production =monadc= executes the resulting code.
+
+* I. A substantial Monad-owned vertical slice
+
+| Module | What it implements |
+|--------+--------------------|
+| Rules/KernelProgramGoals.mon | GADT goals and indexed checked-goal batches, reusing KernelSignature, CanonicalValue, ClosedEliminator and ReplayedKernelIota |
+| Checkers/KernelProgramChecking.mon | Proof-producing formation/constructor/case/ι checking, exact source/type/target comparisons, indexed failure position |
+| Checkers/KernelProgramAdmission.mon | Atomic declarations→context→goals pipeline and success certificate indexed by Σ and Γ |
+| Checkers/KernelProgramReplay.mon | Independent re-admission of raw global signatures and all declarations and goals; rechecking from the original source |
+| Rules/KernelProgramEvidence.mon | Derivation-preserving proof-to-native-HIR handoff with KernelHasType and KernelConverts |
+| Checkers/KernelProgramExamples.mon | First-class closed two-constructor datatype and constructive success/negative source programs |
+| Checkers/KernelConversionReplay.mon (modified) | Reveal original ClosedEliminator provenance from a checked ι replay |
+
+The six new Monad modules are the feature implementation. The Python
+finite model is a conformance challenge only; it is *not* the implementation.
+
+* II. No unchecked introduction of authority
+
+Goals are only untrusted descriptions of expected results:
+
+#+begin_src text
+  GoalSort A ℓ
+  GoalConstructor family constructor fields result A
+  GoalCase family scrutinee motive branches result A
+  GoalIota family scrutinee motive branches source target A
+#+end_src
+
+A CheckedKernelGoal is indexed by the original KernelSignature and context.
+A canonical constructor proof must literally inhabit
+
+  CanonicalValue K Γ (Con constructor fields) (Global family)
+
+It must also prove =result ≡ Con constructor fields= and
+=A ≡ Global family=. Its family label is therefore a genuine typing index,
+not a comment. The case proof carries =ClosedEliminator K Γ= and proofs
+that the recovered original family, complete case AST, and motive instance
+match the request *exactly*.
+
+The ι proof contains both endpoint typings at one common type AND a
+KernelConverts derivation. Cycle 82's =ReplayedKernelIota= is reused, but
+Cycle 83 also checks that the case actually belongs to the requested
+original family, the source is its case term, and the source is identical
+to the raw scrutinee/motive/branch term. It does not use a Boolean cast or
+nominal matching alone.
+
+The general-purpose =CheckConversion= operation from Cycle 82 remains
+available for diagnostics. It is intentionally absent from this compiler
+*admission* slice because untyped reflexive conversion does not suffice
+to establish =KernelHasType=. It cannot be used to forge a proof of an
+ill-typed program by feeding =a ≡ a= to the dispatcher.
+
+* III. Atomic, typed source-to-kernel execution
+
+The entrypoint is:
+
+#+begin_src monad
+  check-kernel-program : (fuel : Nat) →
+    (checked : CheckedSignature Σ) → (Γ : Context n) →
+    KernelProgram n → Either KernelProgramError (VerifiedKernelProgram Σ Γ)
+#+end_src
+
+=admit-kernel-batch= is reused unchanged. It verifies all family IDs against
+ordinary global names and against other published family/constructor/record
+IDs. The returned =Transaction keys kernel= contains the actual new world.
+
+=check-program-context= walks every dependent binder of Γ and checks the
+binding's universe in the final K, so a locally bound admitted datatype
+is allowed, while a raw unknown family is rejected. It returns an
+intrinsically indexed =KernelValidContext kernel Γ=, not a Boolean.
+
+=check-kernel-goals= then checks every requested judgment under that *same*
+K and Γ. Its failure is =GoalAt index error=. Because the transaction is
+pure and failure returns only an error, no successful prefix is published
+when any later declaration, context binder or goal fails.
+
+* IV. Independent replay begins from a RAW signature
+
+The stronger entrypoint is:
+
+#+begin_src monad
+  replay-raw-kernel-program : (fuel : Nat) →
+    (Σ : Signature k) → (Γ : Context n) → KernelProgram n →
+    Either ProgramReplayError (VerifiedKernelProgram Σ Γ)
+#+end_src
+
+It calls =certify fuel Σ= to check EVERY ordinary global definition and
+its actual body against the previous certified prefix. It does not accept
+claimed =CheckedSignature= or =KernelSignature= objects as authority.
+Afterwards it calls the entire Monad-owned atomic checker again. The
+same raw source is reconstructed by =recheck-kernel-program= from an
+existing in-memory package, but the original package's evidence is never
+used by the new checking pass.
+
+This is *source-level independent rechecking*: a native binary proof decoder,
+source parser integration and an independent compiled stage are still
+outstanding. The checker runs the same underlying Monad rules; it does
+not yet establish an independent kernel implementation in machine code.
+
+* V. Executable Monad examples
+
+The fixture =KernelProgramExamples.mon= declares a closed =Choice= family:
+
+#+begin_src monad
+  example-family = DataBody 831 832 "Choice" DCZero
+    [Returns 833 "left" (Global 831), Returns 834 "right" (Global 831)]
+#+end_src
+
+Then a single KernelProgram requests sorting of =Global 831=, typing of
+=Con 833 []=, dependent case typing with motive =Unit=, and a certified
+ι step to =Trivial=. It also defines negative programs for the wrong
+ι target, missing case branch, foreign constructor and wrong universe.
+
+These are actual Monad values and executable calls, not pseudocode for
+an external C++ or Python implementation. Without a working native compiler
+and a verified execution command, the example cannot be *claimed* to have
+passed its native acceptance gate.
+
+* VI. Evidence available to the compiler
+
+=goal-judgment= preserves the derivation object of a completed goal:
+
+  HasUniverse A ℓ (KernelHasType K Γ A (U ℓ))
+  HasExpression term A (KernelHasType K Γ term A)
+  HasIotaEquality source target A
+    (KernelHasType K Γ source A)
+    (KernelHasType K Γ target A)
+    (KernelConverts K Γ source target)
+
+Thus the typed HIR consumer can operate on real type judgments. It may
+only erase proofs after an appropriate trusted proof replay. These values
+are not automatically machine-authenticated merely because a parser can
+quote a constructor name.
+
+* VII. Tests and precise evidence status
+
+Run from a repository root whose =core/= contains Cycle 82:
+
+#+begin_src sh
+  tar -xzf core-cycle83-atomic-kernel-program-delta-over82.tar.gz
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle83*.py' -v
+  python3 core/tools/cycle81_core_audit.py --strict
+  bash core/tests/run_cycle83_monadc.sh
+#+end_src
+
+The Cycle 83 suite checks six implementation modules, dependency closure,
+critical no-forgery/provenance structure and a finite independent model
+including valid transactions, duplicate IDs, invalid global bodies, wrong
+context types, constructor misownership, exact coverage, tampered ι results
+and whole-program atomic rejection. It does not compile or execute Monad.
+
+=run_cycle83_monadc.sh= explicitly returns code 2 BLOCKED in the supplied
+standalone Core archive because a production monadc and a verified native
+self-hosted proof-replay entrypoint are unavailable. Agda proof checking
+was not performed. These are development blockers, not successful tests.
+
+* VIII. Agda parity dashboard — end of Cycle 83
+
+Each estimate is a coarse engineering maturity assessment, not a measured
+coverage claim or a theorem. 100% means modern, state-of-the-art Agda
+capability *including native execution, integration, and testing*.
+
+| Subsystem | Cycle 82 | Cycle 83 |
+|-----------+----------+----------|
+| Well-scoped terms, contexts and binders | 57% | 58% |
+| Renaming and dependent substitution | 54% | 54% |
+| Universes and level constraints | 29% | 29% |
+| Π, Σ, identity and J typing | 42% | 42% |
+| Global signatures and declaration admission | 41% | 44% |
+| Definitional equality and conversion evidence | 34% | 35% |
+| Environment/stack evaluation | 37% | 37% |
+| First-class ADTs and inductive signatures | 39% | 41% |
+| Indexed GADTs and dependent constructors | 32% | 32% |
+| Records, fields and projections | 27% | 27% |
+| Case trees and coverage checking | 44% | 45% |
+| Strict positivity and termination | 15% | 15% |
+| First-class parameterized modules and namespaces | 33% | 33% |
+| Instance resolution and erased quantities | 16% | 16% |
+| Reflection and metaprogramming | 12% | 12% |
+| Unicode source parsing and elaboration | 30% | 30% |
+| Typed HIR and independent native reference checker | 26% | 28% |
+| Mechanically verified metatheory | 2% | 2% |
+| Production monadc integration | 0% | 0% |
+| End-to-end self-hosting | 0% | 0% |
+
+* IX. Correct next step (Cycle 84)
+
+1. Native compiler integration is the number one priority. Obtain an
+   actual =monadc= executable and establish a tested invocation that can
+   compile =KernelProgramExamples.mon= and run all positive/negative paths.
+2. Bridge the admitted-goal judgments into the production typed HIR;
+   independently replay them in compiled Monad before accepting a program.
+3. Complete a genuine typed conversion *admission* goal, requiring
+   =KernelHasType= for both endpoints rather than an untyped equality.
+4. Implement signature weakening/reindexing for *interleaved* ordinary,
+   data, record and indexed declarations; the ordinary-prefix restriction
+   cannot be lifted merely by editing a registry.
+5. Only then extend this vertical path through recursive/indexed
+   eliminators, strict positivity, termination and general coverage.
+
+STOP RULE: Do not increase surface feature breadth by layering new proof
+objects on top of a still-unexecuted self-hosted kernel. Native acceptance
+is a mandatory measured milestone before further parity claims.
+
+* X. Research correspondence
+
+Upstream Jesper Cockx's Agda Core is an Agda-implemented well-scoped
+syntax, environment evaluator, formal judgment calculus and
+correct-by-construction checker. Cycle 83 primarily advances the
+integration and trustworthy publication boundary rather than claiming
+implementation of every upstream Agda feature:
+
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://jesper.cx/files/building-a-cbc-type-checker.pdf
+- https://jesper.sikanda.be/files/IFIP28-2024.html

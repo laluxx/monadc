@@ -17,6 +17,22 @@ class QttQuantitativeInstantiationTests(unittest.TestCase):
 #include "effects/effect.h"
 #include <assert.h>
 
+MONAD_THREAD_LOCAL const char *current_filename = "qtt-instantiation";
+MONAD_THREAD_LOCAL char g_reader_error_msg[4096];
+MONAD_THREAD_LOCAL jmp_buf g_reader_escape;
+MONAD_THREAD_LOCAL bool g_reader_escape_set = false;
+bool reader_diagnostic_raise_id(MonDiagnosticId id, const char *filename,
+                                int line, int column, int end_column,
+                                const char *message, const char *hint) {
+    (void)id; (void)filename; (void)line; (void)column; (void)end_column;
+    (void)message; (void)hint;
+    return false;
+}
+char *reader_type_syntax_expand(const char *type_text) {
+    (void)type_text;
+    return NULL;
+}
+
 static Type arrow(Type *parameter, Type *result) {
     Type value = {0};
     value.kind = TYPE_ARROW;
@@ -407,6 +423,7 @@ int main(void) {
                     "-ffunction-sections", "-fdata-sections",
                     "-iquote", str(ROOT / "src"), str(harness),
                     str(ROOT / "src" / "infer.c"),
+                    str(ROOT / "src" / "infer_env.c"),
                     str(ROOT / "src" / "types.c"),
                     str(ROOT / "src" / "qtt" / "quantity.c"),
                     str(ROOT / "src" / "qtt" / "constraints.c"),

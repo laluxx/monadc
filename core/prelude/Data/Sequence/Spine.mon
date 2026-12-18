@@ -163,9 +163,9 @@ define iterate-spine :: (a -> a) -> a -> Spine Lazy a
       (defer (lambda (_) (iterate-spine next (next value))))
 
 
-;; The two constructors above are guarded values, but they do not justify a
-;; blanket ProductiveSequence instance for every `Spine Lazy a`: callers can
-;; still construct a Spine containing an arbitrary nonproductive Lazy tail.
+| The two constructors above are guarded values, but they do not justify a
+| blanket ProductiveSequence instance for every `Spine Lazy a`: callers can
+| still construct a Spine containing an arbitrary nonproductive Lazy tail.
 
 
 define spine-lazy-head? :: Spine Lazy Int -> Int?

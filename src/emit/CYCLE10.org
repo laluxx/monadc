@@ -1,0 +1,158 @@
+#+TITLE: Monad Emit — Cycle 10: Persistent typed HIR and legal bitvectors
+#+STARTUP: overview
+
+* Baseline and reproducibility
+
+The reconstruction available for this work is the original =emit.tar(5).gz=
+with incremental Cycles 03 through 08 overlaid in order. The Cycle 09 tar
+is absent from the available =src/= package list, and the user explicitly
+requested that Cycle 09 be skipped. No Cycle 09 sources were applied or are
+claimed as inspected or tested; Cycle 10 is applied directly to the Cycle 08
+tree.
+
+This Cycle 10 archive is intentionally *additive only*: it adds new root
+headers/C modules, tests and docs. The existing Makefile compiles =*.c= and
+=tests/test_*.c= and discovers =contrats/test_*.py=. The archive preserves
+the old Makefile, integrated =SHA256SUMS= and evolving docs; integration adds
+one focused acceptance target. The compiler executing these tests was the
+verified Cycle 08 reconstruction with only the additive Cycle 10 changes.
+
+* Delivered vertical slice
+
+1. Persistent =MHTY v1= typed module wrapper over the exact current verified
+   HIR SSA code and MHIR serializer, with ABI-keyed deterministic digests.
+2. Source integer widths, signedness, F32/F64/pointer scalar declarations;
+   verified signature ownership, executable-IR parameter classes and return
+   type register classes, bounded failure-atomic decode.
+3. Scalar ABI classifier for SysV AMD64, Win64 and AAPCS64, including mixed
+   integer/FP arguments, stack overflow locations and Win64 shadow space.
+4. Exact independent bitvector oracle for widths 1..64: signed/unsigned
+   add/sub/mul, division, remainder, dynamic left/right shifts, bitwise and
+   ordering operations, cast semantics and ISO C definedness categories.
+5. Autonomous Python =contrats/test_hir_typed.py= with six separate unittest
+   contracts including a 10,000-case Python big-integer differential oracle,
+   conversions, canonical transport, corrupt/truncated/well-hashed malicious
+   metadata, external linked O0/O2 calls and native boundaries.
+
+* Verification commands
+
+#+begin_src sh
+cd emit
+make hir-typed-acceptance
+make build/test_emit_hir_typed build/test_emit_hir_bitvector
+./build/test_emit_hir_typed
+./build/test_emit_hir_bitvector
+python3 -m unittest discover -s contrats -p 'test_hir_typed.py' -v
+make check-gcc
+make check-clang
+make hir-contracts
+#+end_src
+
+The new tests have no external pip requirements. Native link acceptance is
+skipped in the Python runner unless Linux x86-64 and =cc= are available.
+
+* Hard nonclaims
+
+- Persistent typed **interface** is implemented; individual SSA values and
+  memory operations have not yet acquired universally enforced type IDs.
+- Native narrow integer ABI extension/truncation is not proved by metadata.
+- Signed/unsigned dynamic C operations now have an independent reference
+  semantics; emission of each through shared HIR SSA remains subsequent work.
+- Cycle 10 does not execute typed calls on AArch64. Cycle 08's scalar backend
+  ran under QEMU, but physical AArch64 hardware remains unverified; the
+  AAPCS64 classifier is structural planning, not runtime ABI evidence.
+- The C lexer, preprocessor, parser and bootstrap do not yet exist.
+- The inherited full-suite bounds-JIT sanitizer defect is not fixed here.
+- C source conversion details are standard-version/target-dependent and
+  need to be selected explicitly by a future C frontend.
+
+* Integration audit corrections
+
+- UBSan reproduced signed =__int128= overflow in the archived unsigned
+  =UINT64_MAX * UINT64_MAX= path. Unsigned multiplication now stays in defined
+  =uint64_t= modulo arithmetic before width masking; the boundary regression
+  passes under Clang ASan/UBSan.
+- Removed the Python contract's same-file self-comparison and output-text
+  assertions. Repeatability now compares serialized digests across distinct
+  executions, and conversion-oracle coverage checks the full width/sign set.
+- Added valid F32/F64 typed-signature round trips and AAPCS64 mixed GPR/FPR,
+  FP-result and FP-overflow classification checks. This verifies metadata and
+  plans only; it does not claim FP machine-code or C ABI execution.
+
+* Efficiency improvements / 20-cycle trajectory
+
+| Cycle | Scope | Main acceptance gate |
+|-------+-------+----------------------|
+| 10 THIS | Versioned typed signatures/wire, scalar ABI plan, bitvector oracle | canonical streams, C/Python independent oracle, linked objects |
+| 11 | Per-value type IDs in verified SSA, typed casts/unsigned divide/dynamic shifts, target C narrow ABI | randomized x86 native and AArch64 QEMU differential |
+| 12 | Optional LLVM backend reusing SAME HIR SSA, explicit capabilities | LLVM-native roundtrip differential |
+| 13 | Typed module dependency DAG, content hashes, interprocedural summaries | deterministic incremental invalidation |
+| 14 | HIR memory object model, provenance, volatility, atomics policy | bounded memory/concurrency contracts |
+| 15 | Loop and SIMD legality, SCEV, test-guided vectorization | scalar vs vector differential oracle |
+| 16 | E-graph correctness and genuine affine tiling where profitable | verified legality + perf evidence |
+| 17 | WASM capability gate and structural legalization | runtime with available engine |
+| 18 | eBPF capability gate / verifier compatibility | verifier plus kernel/emulator where available |
+| 19 | JIT, linker, unwind and relocations, sanitizer inheritance | ASan/UBSan, target ABI, repeated JIT execution |
+| 20 | Differential fuzzing, C compiler bootstrap pilot, benchmark and audit | evidence-driven feature-maturity report |
+
+These are engineering planning targets, not a promise of full C standard
+conformance or state-of-the-art parity by a fixed cycle number. Compile
+correctly first; improve readability and performance only on proved behavior.
+
+* Coding and research policy
+
+- Keep the unified HIR as the *single semantic lowering destination* for
+  Lisp, mathematical Monad syntax and a future C frontend.
+- Compare semantics and architecture, never blindly copy whole backends.
+- Prefer theorem-shaped contracts: total bitvector operation where defined,
+  explicit undefined cases, deterministic serialization, independently
+  reproducible target ABI classification.
+- Use =///= file headers, =////= sections, narrow private helpers,
+  failure-atomic ownership and explicit invariant comments.
+- Reference: ISO C N1570 6.3.1.3/6.5.7, SysV AMD64 psABI and Arm AAPCS64.
+
+* Final Cycle 10 integration audit
+
+Cycle 09 was skipped as requested. Cycle 10 was added directly to the Cycle
+08 worktree; no Cycle 09 implementation or acceptance claim is included.
+
+The MHTY wrapper keeps the executable MHIR payload intact while persisting one
+owned signature per HIR function and binding a target ABI to the digest.
+Verification rechecks HIR, arity and executable integer/FP register classes;
+the type table does not grant optimizer proofs or enforce per-value widths.
+The scalar ABI classifier is a placement plan, not call lowering. The
+bitvector oracle specifies widths 1..64 and C-definedness independently of the
+native backend.
+
+Observed verification:
+
+- =make hir-typed-acceptance=: passed; all six typed-HIR Python contracts,
+  both C boundary binaries and the linked O0/O2 x86-64 callers succeeded.
+- =make check= and forced =make -B check-gcc check-clang=: passed across the
+  142-source Emit tree; the source audit and all compiled C tests passed.
+- =make hir-contracts=: all 28 Python contracts passed.
+- The Python oracle compared 10,000 arithmetic cases and the complete
+  1,144-combination integer-width/sign conversion matrix to independent
+  Python integer semantics.
+- External C callers exercised 65,537 calls for each x86-64 O0/O2 object.
+  Typed transport rejected all 812 truncations, 812 single-byte corruptions,
+  trailing data and a forged signature with a recomputed SHA-256 digest.
+- Clang ASan/UBSan with leak detection passed for both new C test binaries;
+  strict =-std=c99 -Wpedantic -Werror= syntax checks passed for both modules
+  and tests.
+- The original unsigned multiplication path was reproduced under UBSan as
+  signed =__int128= overflow at =UINT64_MAX * UINT64_MAX=. Unsigned
+  multiplication now uses defined =uint64_t= modular arithmetic; the
+  regression passes under UBSan.
+- The package's tautological Python self-comparison and output-text assertions
+  were removed. Repeatability compares the serialized file across executions;
+  the ABI corpus now covers valid F32/F64 signature round trips, AAPCS64 mixed
+  integer/FP slots, FP overflow and FP return placement.
+- Both the package manifest and integrated-tree manifest were refreshed and
+  checksum-verified after all source, test and documentation edits.
+
+Cycle 10 does not exercise typed AArch64 calls. The earlier Cycle 08 scalar
+path has QEMU O0/O2 evidence, but physical AArch64 hardware remains untested.
+There is still no general C parser, value-level SSA type enforcement, narrow
+native integer ABI legalization, FP/SIMD codegen, aggregate lowering or memory
+and provenance model.

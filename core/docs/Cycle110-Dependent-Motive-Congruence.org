@@ -1,0 +1,145 @@
+#+TITLE: Cycle 110 — Dependent Motive Congruence
+#+SUBTITLE: Reimplementing Agda Core case conversion in Monad
+#+STARTUP: overview
+
+* Reference and scope
+
+The reference implementation is =jespercockx/agda-core= at commit
+=0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc=, inspected directly from source.
+This is the target for reimplementation, not an assertion of parity with
+all features of production Agda.
+
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L84-L93][CCase]] compares scrutinees, motives under aligned extended scopes,
+  and =ConvBranches= indexed by the original datatype constructors.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L157-L161][CBBranch]] compares branch bodies under the constructor field scope.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L245-L254][convertCase]] constructs those premises after checking nominal identity.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L159-L184][TyCase]] keeps motive formation, branch checking and scrutinee typing separate.
+
+Monad differs in representation: methods are full dependent lambda terms
+at =branch-goal=, rather than upstream's separately scoped branch bodies.
+Our explicit universe-typed bridges and retained method reclassifications
+are additional typed evidence around upstream's untyped structural
+conversion. They are not a port of nonexistent upstream judgments.
+
+Supporting research: Cockx and Abel, [[https://doi.org/10.1017/S0956796819000182][Elaborating dependent (co)pattern
+matching: No pattern left behind]] (2020), provides the setting of well-typed
+case trees and preservation obligations. [[https://jesper.sikanda.be/posts/agda-core.html][Agda Core: The Dream and the Reality]]
+explains the derivation-producing checker and bounded-conversion approach.
+Neither source proves the new Monad rule: that is a separate obligation.
+
+* Mathematical slice
+
+Let D be one admitted finite closed or ordered linked family. For identical
+scrutinee s and exact method inventory bs, check independently:
+
+  K;Γ,x:D ⊢ P : Uℓ       K;Γ,x:D ⊢ Q : Uℓ
+  K;Γ,x:D ⊢ P ≡ Q
+  K;Γ ⊢ case(s,P,bs) : P(s)
+  K;Γ ⊢ case(s,Q,bs) : Q(s)
+
+For EACH original constructor c_i, construct a checked type bridge
+B_i(P) ≡ B_i(Q). Retain the method at B_i(P), at B_i(Q), and its explicit
+reclassification from the latter to the former. No arbitrary cast or
+propositional identity proof supplies this conversion.
+
+Also check P(s) ≡ Q(s) as types. Reclassify the complete target case to
+P(s) using =KKernelConversion= with the REVERSED fibre conversion. Only
+then apply the single new =KCCaseMotive= rule. Its premises retain both
+native cases, family/scrutinee/branch identities, both motive typings,
+extended-context motive conversion, result-type conversion, and the
+target typing at the source result type.
+
+Branch-goal bridges are recomputed by the existing bounded checker; this
+slice does not claim a universal substitution-congruence theorem. A
+convertible motive whose branch bridges are unsupported is rejected.
+Both motives must check at the source motive's inferred universe; general
+universe cumulativity and cross-sort conversion are outside this slice.
+
+* Complete three-component composition
+
+The public =replay-complete-case-conversion= first invokes Cycle 109:
+
+  case(s,P,bs) ≡ case(t,P,ds) : P(s)
+
+It then invokes the motive-only checker:
+
+  case(t,P,ds) ≡ case(t,Q,ds) : P(t)
+
+A checked bridge P(s) ≡ P(t) reclassifies BOTH endpoints of the second
+edge to P(s). Existing transitivity composes the edges. No additional
+trusted simultaneous-conversion rule is introduced. This entrypoint
+inherits Cycle 108's positive neutral-scrutinee requirement; the motive-only
+entrypoint also supports constructor scrutinees.
+
+* Source and examples
+
+- [[file:../Syntax/Agda/Core/Rules/KernelMotiveCongruence.mon][KernelMotiveCongruence.mon]] retains typed bridges and branch transports.
+- [[file:../Syntax/Agda/Core/Checkers/KernelMotiveCongruenceChecking.mon][KernelMotiveCongruenceChecking.mon]] reconstructs raw cases and builds evidence.
+- [[file:../Syntax/Agda/Core/Checkers/KernelMotiveCongruenceCanaries.mon][KernelMotiveCongruenceCanaries.mon]] supplies twelve programs with precise verdicts.
+
+The dependent positive example is
+
+  P(p) = Id Pigment p p
+  Q(p) = Id Pigment ((λq.q) p) p.
+
+Its constructor method is checked beneath the original Shade field binder.
+The combined example additionally beta-expands the method and changes the
+argument of an unknown neutral function. Negative cases cover result type,
+missing arms, incompatible motive, changed scrutinee, zero checking fuel,
+changed methods on the motive-only path, and incompatible combined methods.
+
+* Verification and present limits
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle110*.py' -v
+python3 -B core/tools/cycle110_motive_congruence.py --check
+bash core/tests/run_cycle110_monadc.sh
+MONAD_CORE_TEST_FILTER=KernelMotiveCongruence ./make --jobs 2 core
+#+end_src
+
+The Python source contracts check the authored boundary. The independent
+finite model implements capture-avoiding de Bruijn substitution and beta
+normalization, exercising motive fibres and branch binders. It is not a proof
+of the Monad implementation and does not execute any Monad definitions.
+The twelve canaries remain execution candidates, not twelve observed passes.
+
+This checkout already has unresolved inherited imports in the Cycle 109
+closure (including Syntax.Parameters and KernelSubstitutionJudgments).
+The new closure checker reports those failures without stubbing modules,
+rewriting historical manifests, or declaring an incomplete closure valid.
+Changing KernelCaseTyping also invalidates inherited source-hash snapshots;
+regeneration must wait for the real dependency closure to be restored.
+The native gate requires that closure, then a real production driver with
+an exact execution receipt for all twelve canaries. No driver is bundled.
+
+Observed checks in this checkout:
+
+- Cycle 110: 16/16 Python source-contract and finite-model tests pass;
+  300 seeded open-instantiation experiments are included in one model test.
+- Cycles 108–109: 44 tests, 2 failures and 6 errors, at inherited dependency
+  closure and native-gate preconditions; the suites are not green.
+- Focused =./make core=: 0/3 modules pass, all blocked at the inherited
+  =Syntax.Agda.Core.Syntax.Parameters= import (MON-00056), before checking
+  the new definitions. No Monad assertions execute.
+- Native driver gate: BLOCKED without =MONAD_CYCLE110_NATIVE_DRIVER=.
+
+Logs are under =build/test/cycle110/= and are generated artifacts.
+
+No percentage dashboard increase is claimed. Positivity, termination,
+indexed elimination, machine-checked metatheory, native integration and
+self-hosting are not established by this source slice.
+
+* What should be done next
+
+Implement one bounded upstream-aligned slice: derivation-producing
+conversion of Π types with distinct convertible domains, following
+upstream =CPi= and =convPis=. This removes the fixed-domain restriction
+that currently blocks richer dependent motive and method comparisons.
+Use original scoped syntax and signature, explicit binder-context
+transport, and both endpoint typings; do not add a parallel typechecker.
+
+Exit gates: authored Monad programs for beta-convertible domains and
+codomains referring to the transported binder; rejection of incompatible
+domains and exhausted budgets; independent capture-sensitive substitution
+experiments; source-contract suite; and a separate fail-closed native gate.
+Restore the inherited closure before claiming source-hash or native passes.

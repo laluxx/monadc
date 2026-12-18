@@ -1,0 +1,227 @@
+#+TITLE: Monad — Cycle 84: Typed Conversion Transactions, Proof Replay and Compiler Handoff
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* I. Main result: a single, substantive Monad-owned vertical slice
+
+Cycle 83 certified complete source programs with closed family constructors,
+dependent cases and one ι-reduction step. Cycle 82 had a general conversion
+trace checker but its returned =KernelConverts= judgment was not paired with
+typing proofs for the initial term and EVERY intermediate term. In particular,
+a successful untyped reflexive equality is not permission to admit an
+ill-typed expression. Cycle 84 closes that structural gap for a conservative
+fragment of certified ordinary conversion and closed-family ι.
+
+The new end-to-end execution is implemented in native Monad source as:
+
+  raw Σ, Γ, declarations, goals
+    → certify Σ
+    → admit declarations in the original immutable KernelSignature
+    → check dependent Γ
+    → typecheck every raw recipe against that same kernel
+    → replay each conversion step and its typed target
+    → compare source, final target and common type exactly
+    → commit all-or-nothing program
+    → project KernelHasType + KernelConverts into typed compiler work
+
+No second term AST, duplicated signature registry, unchecked cast, Python
+implementation of a kernel, or additional authority from source tags is
+introduced. The one object grammar remains =SCExpr n= through =Term n=.
+
+** Mathematical rule
+
+For a raw recipe r₀ and instructions i₁,...,iₖ, the checker constructs:
+
+  K;Γ ⊢ t₀ : A
+  K;Γ ⊢ t₀ ≡ t₁    K;Γ ⊢ t₁ : A
+             ...
+  K;Γ ⊢ tₖ₋₁ ≡ tₖ  K;Γ ⊢ tₖ : A
+  --------------------------------------------------------------
+  K;Γ ⊢ trace(r₀; i₁,...,iₖ) : (t₀ ≡ tₖ) at A
+
+ALL premises are reconstructed in Monad. In particular, the complete
+=CertifiedTypedSteps K Γ t₀ A instructions tₖ= is indexed by the exact
+input instruction list; the result is not a Boolean convertibility flag.
+
+The fragment is conservative: ordinary steps must be recognized by the
+original proof-producing =Converter=; ι steps must start at an =SCCase=,
+use the original named family and complete branches, and pass the existing
+subject-reduction rechecker. A conversion at a mismatched type fails, even
+when the raw terms happen to be equal. No equality reflection or UIP/K is
+introduced.
+
+* II. Monad implementation, by source module
+
+| File | Principal operations |
+|------+----------------------|
+| Rules/TypedConversionRequests.mon | KernelTermRecipe, CertifiedTermRecipe, TypedConversionInstruction, CertifiedTypedStep, CertifiedTypedSteps, CheckedTypedTranscript, derivation projections |
+| Checkers/KernelTermEvidence.mon | check-kernel-term-recipe, check-exact-recipe: ordinary checked syntax, canonical constructors, original dependent cases |
+| Checkers/TypedConversionReplay.mon | recheck-typed-step, recheck-typed-iota-step, recheck-typed-steps, replay-exact-typed-trace with indexed first-failure diagnostics |
+| Checkers/KernelTypedHandoff.mon | replay-to-kernel-work; carry actual KernelJudgment derivations into one compiler worklist |
+| Checkers/KernelTypedExamples.mon | executable Monad programs covering positive typed two-step conversion and eight rejection paths |
+| Rules/KernelProgramGoals.mon (modified) | GoalTypedTrace and corresponding CheckedKernelGoal constructor |
+| Checkers/KernelProgramChecking.mon (modified) | invoke typed replay inside atomic program batch |
+| Rules/KernelProgramEvidence.mon (modified) | expose HasTypedConversion while retaining two endpoint typings and KernelConverts |
+
+New Monad source: 728 lines across five modules. Existing modules are
+extended in place; the original typing GADT and SCExpr are not duplicated.
+
+* III. Trust boundaries, no forged semantic authority
+
+** Source recipes are not typing judgments
+
+=OrdinaryTerm t A= asks the existing =check-proof= to derive
+=HasType Σ Γ t A=. In particular, an ill-typed constructor application
+cannot be passed to the ordinary checker simply because the caller asserts
+its result type.
+
+=ConstructorTerm f c args= calls =check-canonical-value= against the real
+kernel and checks its inferred result matches =Global f=. Constructor IDs
+from other families and unsaturated dependent telescopes are rejected.
+
+=ClosedCaseTerm f s P branches= calls =check-closed-eliminator= on the
+original case grammar, checks nominal family identity, complete branch
+inventory, motives and types, and retains =KClosedCase= evidence.
+
+** Each intermediate result is typed at exactly the same A
+
+=OrdinaryConversion recipe= checks its requested target before asking the
+existing converter for =KernelConverts source target=. This is essential:
+=ConvRefl= alone does not imply either endpoint is well typed.
+
+=ClosedIotaReduction family recipe= independently checks the requested
+target's typing, then uses =replay-raw-iota= with the CURRENT source and
+original family ID. This replay reconstructs both endpoint typings, the
+exact type, and the subject-reduction witness. It is not a source-only
+constructor tag comparison.
+
+=StepsNext= preserves the exact intermediate term as the next step's input.
+=steps-equality= composes the existing proof-relevant conversion derivations.
+The final endpoint and expected type are verified by =same-scoped=, which
+returns propositional identity rather than a Boolean cast.
+
+** Compiler integration is additive, not a new checker
+
+=GoalTypedTrace= is a genuine member of the same =KernelGoal= program
+language. The existing =check-kernel-program= stages declarations, validates
+the context, checks ALL goals, and only then returns =CommittedProgram=.
+On failure, no accepted prefix escapes.
+
+=KernelTypedHandoff= starts from raw globals and invokes
+=replay-raw-kernel-program=; the result is a worklist of original
+=KernelJudgment= records with their actual =KernelHasType= and
+=KernelConverts= values. This is an in-memory typed HIR handoff candidate,
+not machine-authenticated proof serialization.
+
+* IV. Concrete native Monad examples
+
+The positive fixture has the closed two-constructor =Choice= datatype from
+Cycle 83, a constructor value =left=, a complete case with motive =Unit=,
+and a typed trace:
+
+#+begin_src monad
+example-typed-steps =
+  [ ClosedIotaReduction 831 (OrdinaryTerm Trivial Unit)
+  , OrdinaryConversion (OrdinaryTerm Trivial Unit)
+  ]
+
+example-typed-goal =
+  GoalTypedTrace example-initial-case example-typed-steps
+    example-case Trivial Unit
+#+end_src
+
+This verifies the original case under K at Unit, its ι reduct at Unit,
+and the reflexive second step at Unit. It is one goal within a larger
+atomic program containing previous sort, constructor, case and ι goals.
+
+Eight further Monad programs challenge wrong source, wrong target, wrong
+type, wrong nominal family, untypable middle term, incomplete branch
+inventory, forged reflexivity and incorrect empty-trace endpoint.
+The outcome is encoded as a =ProgramReplayReport= only AFTER the actual
+rechecker returns its certificate or a specific failure.
+
+* V. Verification and reproducibility
+
+From the repository root with Cycle 83 applied:
+
+#+begin_src sh
+  tar -xzf core-cycle84-typed-conversion-vertical-delta-over83.tar.gz
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle84*.py' -v
+  python3 -B core/tools/cycle81_core_audit.py --strict
+  bash core/tests/run_cycle84_monadc.sh
+#+end_src
+
+- 14 new Cycle 84 tests pass.
+- 415 targeted tests passed across Cycles 65–68 and 70–84.
+- 3,000 seeded independent finite-model mutation challenges are included
+  inside the new suite.
+- The local import graph has zero missing edges.
+- Fresh strict TAR application, unchanged inherited files and ZIP/TAR
+  parity are checked during packaging.
+- No native =monadc= is supplied: =run_cycle84_monadc.sh= exits 2,
+  reporting BLOCKED, rather than silently treating source inspection as
+  native execution.
+- No Agda mechanical proof-checking of Monad's metatheory is claimed.
+
+The external finite-model test is ONLY an adversarial specification check:
+Monad owns the actual code and judgments. Source contracts and a model cannot
+prove that a native compiler accepts the submitted Monad definitions.
+
+* VI. Remaining formal proof obligations
+
+1. Mechanically prove preservation of every admitted ordinary beta/delta/J
+   step in the full kernel-extended signature; current typed steps recheck
+   both endpoints and still depend on the old =Converts= calculus.
+2. Extend typed synthesis/checking of general kernel-owned terms, such as
+   lambdas with inductive-family domains and indexed dependent functions;
+   the present recipe checker conservatively delegates the ordinary fragment
+   to =Derivations=.
+3. Integrate genuine recursive/indexed induction with strict positivity,
+   termination and coverage, without granting eliminator authority to a
+   merely formed signature entry.
+4. Implement a proof-object byte encoding and an independently EXECUTED
+   Monad rechecker; raw source replay is not authenticated binary replay.
+5. Provide actual production =monadc=, its documented CLI invocation,
+   and a native fixture driver to compile, execute, and compare both
+   positive and negative Monad examples.
+6. Prove signature weakening/reindexing before allowing interleaved
+   ordinary, data, indexed and record declarations.
+
+* VII. Stop rule / next cycle
+
+Do not call Cycle 84 a native bootstrap milestone. Its improvement is
+real integration of typed conversion inside the Monad-owned kernel program.
+If production compiler access becomes available, the NEXT top priority is
+an end-to-end acceptance test with actual execution and independent replay.
+Without compiler access, the most useful next mathematical slice would be
+kernel-native bidirectional synthesis/checking for open inductive families,
+followed by induction and termination rather than another wrapper API.
+
+* VIII. Agda parity dashboard — Cycle 84
+
+Approximate engineering estimates only. 100% means a modern state-of-the-art
+Agda implementation with correct algorithms, full native compiler integration,
+serious regression coverage, and mechanized evidence when applicable.
+
+| Subsystem | Cycle 83 | Cycle 84 |
+|-----------+----------+----------|
+| Well-scoped terms, contexts and binders | 58% | 58% |
+| Renaming and dependent substitution | 54% | 54% |
+| Universes and level constraints | 29% | 29% |
+| Π, Σ, identity and J typing | 42% | 42% |
+| Global signatures and declaration admission | 44% | 44% |
+| Definitional equality and conversion evidence | 35% | 38% |
+| Environment/stack evaluation | 37% | 37% |
+| First-class ADTs and inductive signatures | 41% | 41% |
+| Indexed GADTs and dependent constructors | 32% | 32% |
+| Records, fields and projections | 27% | 27% |
+| Case trees and coverage checking | 45% | 45% |
+| Strict positivity and termination | 15% | 15% |
+| First-class parameterized modules and namespaces | 33% | 33% |
+| Instance resolution and erased quantities | 16% | 16% |
+| Reflection and metaprogramming | 12% | 12% |
+| Unicode source parsing and elaboration | 30% | 30% |
+| Typed HIR and independent native reference checker | 28% | 30% |
+| Mechanically verified metatheory | 2% | 2% |
+| Production monadc integration | 0% | 0% |
+| End-to-end self-hosting | 0% | 0% |

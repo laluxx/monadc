@@ -3,9 +3,9 @@
 /*
  * emit_compat.h — upstream base/ shims for the ported emit infrastructure.
  *
- * The the compatibility-facing emitter files (ir/eval.c, the ir/opt pass family, ir/tv.c,
- * native/machine/stack.c, ...) include two upstream headers that describe
- * the *process*, not the emitter:
+ * The the compatibility-facing emitter files (ir/eval.c, the ir/opt pass
+ * family, ir/tv.c, native/machine/stack.c, ...) include two upstream headers
+ * that describe the *process*, not the emitter:
  *
  *   base/compat.h  — platform shims (dlfcn, size arithmetic, alloc helpers)
  *   base/common.h  — env truthiness, colors, arena, progress locking, timers
@@ -91,12 +91,25 @@ static inline bool emit_env_truthy(const char *v) {
          !emit_ascii_ieq(v, "never");
 }
 
+struct MonDiagnosticPolicy;
+
+/* A backend invocation may supply its active diagnostic policy. The returned
+ * prior pointer lets nested invocations restore the outer scope; emit parallel
+ * workers inherit the scoped policy until their joined tasks complete. */
+const struct MonDiagnosticPolicy *
+emit_set_diagnostic_policy(const struct MonDiagnosticPolicy *policy);
+const struct MonDiagnosticPolicy *emit_active_diagnostic_policy(void);
+bool emit_json_diagnostics_active(void);
+bool emit_debug_env_enabled(const char *name);
+
 /* --- verbosity (base/common.h) -----------------------------------------
  * Pass pipelines report per-pass timings at level 1 and above. The emit layer
  * reads MONAD_EMIT_VERBOSE rather than a mutable global, so two pipelines in
  * one process cannot disagree about the level. */
 
 static inline int emit_verbose_level(void) {
+  if (emit_json_diagnostics_active())
+    return 0;
   const char *flag = getenv("MONAD_EMIT_VERBOSE");
   if (!flag || !*flag)
     return 0;
@@ -133,8 +146,8 @@ static inline const char *emit_tail_name(const char *name) {
   return tail ? tail + 1 : name;
 }
 
-static inline emit_builtin_alloc_kind_t emit_builtin_alloc_kind(
-    const char *name) {
+static inline emit_builtin_alloc_kind_t
+emit_builtin_alloc_kind(const char *name) {
   const char *leaf = emit_tail_name(name);
   if (!leaf)
     return EMIT_BUILTIN_ALLOC_NONE;
@@ -267,10 +280,10 @@ void emit_log_emit(emit_log_level_t level, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 bool emit_log_enabled(emit_log_level_t level);
 
-#define EMIT_LOG_V1(level, ...)                                             \
-  do {                                                                       \
-    if (emit_log_enabled((level)))                                           \
-      emit_log_emit((level), __VA_ARGS__);                                   \
+#define EMIT_LOG_V1(level, ...)                                                \
+  do {                                                                         \
+    if (emit_log_enabled((level)))                                             \
+      emit_log_emit((level), __VA_ARGS__);                                     \
   } while (0)
 
 #define EMIT_LOG_V2(level, ...) EMIT_LOG_V1(level, __VA_ARGS__)

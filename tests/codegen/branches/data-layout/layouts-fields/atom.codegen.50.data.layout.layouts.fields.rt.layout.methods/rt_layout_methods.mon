@@ -26,7 +26,7 @@ layout Color
   [b :: U8]
   where
     method fromRGB :: U8 - U8 - U8 -> ◯
-      (Color r g b)
+      r g b -> (Color r g b)
 
     method eql? :: ◯ - ◯ -> Bool
       s o -> (and (= s.r o.r)
@@ -37,7 +37,7 @@ define red   :: (Color 255 0 0)
 define black :: (Color   0 0 0)
 
 ;; NOTE All 5 should work
-define red :: (Color.fromRGB 255 0 0)
+define red :: (Color.fromRGB (U8 255) (U8 0) (U8 0))
 ;; red :: (Color.fromRGB 255 0 0)
 ;; define red (Color.fromRGB 255 0 0)
 ;; define red Color.fromRGB 255 0 0

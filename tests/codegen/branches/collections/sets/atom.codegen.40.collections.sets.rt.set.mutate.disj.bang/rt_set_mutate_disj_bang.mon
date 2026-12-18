@@ -18,8 +18,9 @@
 :TEST-MENU-PATH codegen/branches/collections/sets/atom.codegen.40.collections.sets.rt.set.mutate.disj.bang
 :TEST-ATOM-LEAF atom.codegen.40.collections.sets.rt.set.mutate.disj.bang
 :TEST-CLI-TARGET codegen branches collections sets
+import Data.Set
 (module Main)
 (define [s :: Set] {1 2 3})
 (disj! s 2)
-(show (contains? s 2))
-(show (count s))
+(show (member? 2 s))
+(show (cardinality s))

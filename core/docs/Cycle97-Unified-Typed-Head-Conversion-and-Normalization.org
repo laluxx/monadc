@@ -1,0 +1,278 @@
+#+TITLE: Monad Core — Cycle 97: Unified Typed Head Conversion and Weak-Head Computation
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-02
+#+LANGUAGE: en
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+A dependently typed language cannot infer definitional equality from the
+fact that an untyped evaluator happened to return a value. Computation
+and equality must be linked by typing derivations at the precise source
+and target type. The previous Monad cycles introduced certified reductions
+for beta, constructor-case iota, dependent projections and identity
+elimination =J=, but exposed them through multiple independent replay
+interfaces. Cycle 97 constructs a single finite proof-relevant calculus
+for this established fragment, a matching exact-endpoint kernel replayer,
+and a bounded *weak-head* normalization algorithm.
+
+The implementation retains the original =Term n= (=SCExpr=), original
+=KernelSignature=, original =KernelHasType= and =KernelConverts=. Its
+new datatypes describe *derivations and untrusted reduction instructions*,
+not a second term syntax. The compiler consumes the result through the
+original atomic =KernelGoal= admission and =HasTypedConversion= worklist.
+
+An unsuccessful computation or insufficient fuel produces no certificate.
+This specification makes **no claim** that Monad's production compiler
+has compiled the files, that the full language is normalizing, or that
+Agda-style global definitional equality is complete.
+
+* I. The five-rule head reduction calculus
+
+** I.1. Judgments
+
+Let $K$ be the original kernel signature and $\Gamma$ a well-formed
+context. The typing judgment remains
+
+\[
+K;\Gamma\vdash t:A.
+\]
+
+The novel one-step relation carries a *rule identifier* $r$:
+
+\[
+K;\Gamma\vdash t\longrightarrow_r u:A.
+\]
+
+Its introduction forms correspond to five existing typed certificates:
+
+- $\beta$: an annotated lambda applied in a left-associated spine;
+- $\iota$: a case on a checked constructor of an admitted family;
+- $\pi_1$: projection from an explicitly annotated dependent pair;
+- $\pi_2$: the dependent second projection, with a certified fibre conversion;
+- $J_\mathrm{refl}$: reflexive identity elimination.
+
+These reduction labels are *requests*, not evidence. A source program
+cannot construct the internal =KernelUnifiedStep= simply by choosing
+one of the five labels. The actual proof is reconstructed from the
+original proof-producing checkers of Cycles 86, 88, 89, 95 and 96.
+
+** I.2. Source and target typing
+
+Every inhabitant $d: t\longrightarrow_r u:A$ admits total projections
+
+\[
+\mathsf{sourceTyping}(d):K;\Gamma\vdash t:A,
+\qquad
+\mathsf{targetTyping}(d):K;\Gamma\vdash u:A
+\]
+
+and
+
+\[
+\mathsf{converts}(d):K;\Gamma\vdash t\equiv u.
+\]
+
+No projection calls an evaluator. Each merely extracts a premise from
+the original certificate or constructs =KCTransitive= from certified
+premises.
+
+* II. Dependent projection cannot forget its fibre
+
+** II.1. First projection
+
+For $p=(a,b):\Sigma(x:A).B(x)$, the first projection computes
+
+\[
+\mathrm{fst}(p)\longrightarrow_{\pi_1} a:A.
+\]
+
+The certificate consists of the original typing of =First p= at =A=,
+the original typing of =a= at =A=, and =KCFirstNative=.
+
+** II.2. Second projection
+
+The source type of the second projection is not definitionally the raw
+text of the second field's introduction type:
+
+\[
+\begin{aligned}
+  &b:B(a),\\
+  &\mathrm{snd}(p):B(\mathrm{fst}(p)).
+\end{aligned}
+\]
+
+The old missing obligation was the conversion
+
+\[
+ B(a) \equiv B(\mathrm{fst}(p)).
+\]
+
+Cycle 96 constructs it from the certified first-projection step,
+well-formedness of =B= under =x:A=, and =KCFibreInstantiation=.
+Cycle 97 does **not** reimplement or weaken that reasoning. It calls
+=reconstruct-primitive= and pattern-matches its *actual*
+=SecondComputed= proof. The unified rule therefore inherits the same
+source typing, dependent target typing, and type conversion.
+
+This also explains why a nominally identical second-component value
+with an incorrectly instantiated fibre is rejected rather than coerced.
+
+* III. Exact finite traces
+
+Let $s=[r_0,\ldots,r_{k-1}]$ be an untrusted instruction list. The
+kernel reconstructs a chain
+
+\[
+\begin{aligned}
+K;\Gamma\vdash&t_0\longrightarrow_{r_0}t_1:A,\\
+K;\Gamma\vdash&t_1\longrightarrow_{r_1}t_2:A,\\
+               &\ \vdots\\
+K;\Gamma\vdash&t_{k-1}\longrightarrow_{r_{k-1}}t_k:A.
+\end{aligned}
+\]
+
+=KernelUnifiedSteps= is intrinsically indexed by every intermediate
+term: one cannot compose mismatching endpoints, contexts, kernel
+signatures or types. Its eliminator constructs the transitive
+=KernelConverts= proof. The empty trace uses reflexive conversion but
+also retains an independently produced typing derivation; this is not
+an arbitrary untyped reflexivity escape hatch.
+
+The public entrypoint =replay-exact-unified= recomputes every step from
+the original source, checks its inferred type against the requested one,
+and compares its actual final reduct with the raw claimed endpoint.
+A failed step returns its zero-based location and no successful prefix.
+
+* IV. Deterministic weak-head normalization
+
+** IV.1. Deliberate scope
+
+The decision function =head-instruction= recognizes a potential next
+step in the precise fragment:
+
+- a left-associated application with a beta redex in the function spine;
+- a case whose scrutinee is visibly a constructor;
+- =First= or =Second= of a visible annotated =Pair=;
+- =ElimJ= whose path syntax is =Refl= (the anchor is rechecked).
+
+It does **not** descend into the body of an arbitrary lambda,
+into the argument of a neutral function, into the scrutinee of a
+non-constructor case, or into an arbitrary record. A term with no
+recognized head candidate is *normal for this grammar*, not necessarily
+normal for full Agda. There is no hidden metavariable solver or
+recursion/termination assumption.
+
+** IV.2. Fuel and sound failure
+
+The evaluator is structural recursion on a natural-number fuel:
+
+\[
+\begin{aligned}
+\mathsf{normalize}(0,t) &=
+  \begin{cases}
+    \mathsf{normal}(t),&\text{if no supported head redex exists},\\
+    \mathsf{FuelExhausted},&\text{otherwise};
+  \end{cases}\\
+\mathsf{normalize}(1+k,t) &=
+  \begin{cases}
+    \mathsf{normal}(t),&\text{if neutral},\\
+    d: t\to u;\ \mathsf{normalize}(k,u),&\text{otherwise}.
+  \end{cases}
+\end{aligned}
+\]
+
+Every successful recursive call consumes fuel, and every recognized
+redex is independently checked. An invalid constructor inventory or
+incorrect =J= anchor rejects normalization. The checker does not
+reinterpret ill-typed reduction as neutral. It returns a
+=CheckedWeakHead= containing the full finite derivation and a witness
+that =head-instruction= is =Nothing= for the resulting term.
+
+This is a total algorithm in source-level design, but bounded fuel
+is an operational limitation: it does not prove termination of all
+well-typed programs.
+
+* V. Atomic compiler integration
+
+Two raw goal constructors are added to the original =KernelGoal=:
+
+#+begin_src monad
+GoalUnifiedTrace : List UnifiedInstruction →
+                   (source target A : Term n) → KernelGoal n
+
+GoalWeakHeadNormalization : Nat →
+                            (source target A : Term n) → KernelGoal n
+#+end_src
+
+Both are discharged by the constructive replayers. The checked
+=KernelGoal= holds the exact typed certificate; the existing
+=KernelJudgment= projection emits =HasTypedConversion=, preserving
+source typing, target typing, and equality evidence. The single
+=KernelProgram= admission process remains atomic. A correct first
+goal followed by a forged second goal rejects the entire program.
+
+The compiler must still recheck a serialized derivation independently
+when native proof export is implemented. No capability is obtained
+from diagnostic success summaries.
+
+* VI. Worked calculations
+
+** VI.1. Linked family elimination
+
+The previously admitted =Pigment= case has the reduction chain
+
+\[
+\mathrm{case}\;(\mathrm{ink}\;\mathrm{dark})\;P\;bs
+  \longrightarrow_\iota (\lambda x.x)\;\mathrm{dark}
+  \longrightarrow_\beta \mathrm{dark}.
+\]
+
+The source's expected type is =Shade=. The same type is retained
+throughout the trace.
+
+** VI.2. Three-argument branches
+
+A =Palette= case can select a branch with three curried parameters:
+
+\[
+\mathrm{case}\;(\mathrm{extend}\;a\;b\;c)
+ \longrightarrow_\iota
+ (((\lambda a.\lambda b.\lambda c.\mathrm{empty})\;a)\;b)\;c
+ \longrightarrow_\beta^3 \mathrm{empty}.
+\]
+
+The left-associated beta-spine checker reconstructs the typing of
+each *whole* application after reducing its function prefix.
+
+** VI.3. Primitive rules
+
+Cycle 97 also supplies =First=, =Second= and reflexive =ElimJ=
+examples using the same exact replayer; no parallel evaluator is
+introduced. One incorrect label or endpoint rejects a transaction.
+
+* VII. Verification and outstanding obligations
+
+Structural source tests and a separate finite Python model cover all
+five rules, order of beta-spine arguments, substitution of a bound
+variable, missing/duplicate branches, incompatible =J= endpoints,
+fuel exhaustion, and neutral terms. They are **not** proof that the
+Monad code compiles, that all cases are exhaustive in the production
+compiler, or that the independent model simulates the full calculus.
+
+The following still require substantial work:
+
+1. Native compilation and execution of the Monad-written kernel by
+   production =monadc=, including exact positive and adversarial cases.
+2. Mechanized subject reduction and the substitution/congruence lemmas
+   underlying the currently rechecked proof-producing rules.
+3. General congruence/normalization under dependent binders,
+   neutral case scrutinees, recursive definitions, and records.
+4. A terminating conversion algorithm including neutral comparison,
+   universe constraints and meta-variable handling, with independently
+   checked conversion evidence.
+5. Proof-object serialization and rechecking by the compiler's actual
+   final trust boundary.
+
+Thus the narrow five-rule head fragment is unified in Monad source,
+but none of the broad Agda-parity subsystems should be assigned 100%.

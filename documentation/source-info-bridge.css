@@ -1,0 +1,48 @@
+/* Native source buffer in the same paper-first reading frame as GNU Info. */
+.monad-buffer[data-buffer="source"]{background:var(--paper,#f5f3ed)}
+.monad-buffer[data-buffer="source"] .monad-buffer-content{padding:clamp(1rem,3vw,3rem) clamp(1rem,4.6vw,5rem);scrollbar-gutter:stable}
+.source-info-header{max-width:1050px;margin:0 auto 2rem}
+.source-info-overline{font:650 .72rem/1.5 ui-monospace,monospace;letter-spacing:.17em;color:var(--pine,#376246)}
+.source-info-title{font:400 clamp(2rem,4.2vw,4.5rem)/1.05 Georgia,serif;letter-spacing:-.055em;margin:.6rem 0 .5rem;overflow-wrap:anywhere}
+.source-info-path{font:500 clamp(.83rem,1.2vw,1rem)/1.6 ui-monospace,monospace;color:var(--pine,#365d45);overflow-wrap:anywhere}
+.source-info-note{font:400 .98rem/1.75 ui-sans-serif,system-ui;color:var(--muted,#718074);max-width:66ch;margin:1rem 0}
+.source-info-revision{margin:1.4rem 0 0;border-top:1px solid var(--line,#d9dfd6);padding-top:.9rem;font:500 .75rem/1.7 ui-monospace,monospace;color:var(--muted,#6c7a71)}
+.source-info-actions{display:flex;flex-wrap:wrap;gap:1rem 1.8rem;align-items:center;padding:1rem 0}
+.source-info-actions a,.source-info-actions button,.source-info-pagination button,.source-info-retry{border:0;border-bottom:1px solid currentColor;background:transparent;padding:.45rem .1rem;text-decoration:none;color:var(--pine,#315d47);font:650 .84rem/1.4 ui-sans-serif,system-ui;cursor:pointer}
+.source-info-actions .source-info-primary{font-weight:750}
+.source-info-actions button:hover,.source-info-actions a:hover{color:var(--clay,#b36b38)}
+.source-info-pagination{max-width:1050px;margin:0 auto 1rem;display:flex;justify-content:space-between;align-items:center;gap:1rem;border-top:1px solid var(--line,#d6dcd5);border-bottom:1px solid var(--line,#d6dcd5);padding:.75rem 0}
+.source-info-pagination span{font:500 .76rem/1.4 ui-monospace,monospace;color:var(--muted,#6c7a71)}
+.source-info-pagination button:disabled{opacity:.32;cursor:default}
+.source-info-code-region{max-width:1150px;margin:0 auto;overflow-x:auto;tab-size:4;overscroll-behavior:contain}
+.source-info-code{margin:0;padding:0 0 0 5.5rem;counter-reset:none;list-style:none;min-width:max-content}
+.source-info-line{position:relative;min-height:1.8em;white-space:pre;font:400 clamp(.86rem,1.05vw,1.02rem)/1.8 ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--ink,#24332b);padding:0 .35rem;border-radius:2px}
+.source-info-line:hover{background:color-mix(in srgb,var(--pine,#315d47) 5%,transparent)}
+.source-info-line.source-info-target{background:color-mix(in srgb,var(--pine,#315d47) 10%,transparent);box-shadow:inset 2px 0 0 var(--pine,#315d47)}
+.source-info-line:focus-visible{outline:2px solid var(--pine,#315d47);outline-offset:0}
+.source-info-line-link{position:absolute;left:-5.25rem;width:4.5rem;text-align:right;color:var(--muted,#8b968a);text-decoration:none;font:inherit;opacity:.75}
+.source-info-line-link:hover,.source-info-line-link:focus-visible{color:var(--pine,#315d47);opacity:1;text-decoration:underline}
+.source-info-text{font:inherit;color:inherit;user-select:text}
+.source-info-status{max-width:1050px;margin:1.5rem auto;font:500 .78rem/1.5 ui-monospace,monospace;color:var(--muted,#6c7a71)}
+.source-info-picker{width:min(45rem,calc(100vw - 2rem));max-height:min(85vh,48rem);background:var(--paper,#f8f8f2);color:var(--ink,#27372c);border:1px solid var(--line,#ced8ce);border-radius:6px;padding:clamp(1.2rem,2.5vw,2.3rem);box-shadow:0 25px 90px #1b34243b}
+.source-info-picker::backdrop{background:#101f16a0;backdrop-filter:blur(3px)}
+.source-info-picker h2{font:400 clamp(1.9rem,3vw,2.6rem)/1.2 Georgia,serif;letter-spacing:-.03em;margin:0}
+.source-info-picker p{font:.9rem/1.6 ui-sans-serif,system-ui;color:var(--muted,#607366)}
+.source-info-picker input{display:block;width:100%;margin:1rem 0;border:0;border-bottom:2px solid var(--pine,#315d47);padding:.8rem 0;background:transparent;color:inherit;font:1rem/1.5 ui-monospace,monospace;outline-offset:4px}
+.source-info-picker-results{max-height:45vh;overflow:auto}
+.source-info-choice{width:100%;display:block;padding:.72rem .4rem;text-align:left;background:transparent;border:0;border-bottom:1px solid var(--line,#dce4db);font:500 .82rem/1.5 ui-monospace,monospace;color:inherit;cursor:pointer;overflow-wrap:anywhere}
+.source-info-choice[aria-selected="true"],.source-info-choice:hover{background:color-mix(in srgb,var(--pine,#315d47) 11%,transparent)}
+.source-info-picker-cancel{margin-top:1rem;border:0;background:transparent;color:var(--pine,#315d47);padding:.5rem;text-decoration:underline;cursor:pointer}
+@media(max-width:680px){.source-info-code{padding-left:3.5rem}.source-info-line-link{left:-3.2rem;width:2.8rem}.source-info-pagination{gap:.5rem}.source-info-pagination button{font-size:.7rem}}
+@media(prefers-reduced-motion:reduce){.source-info-picker::backdrop{backdrop-filter:none}}
+/* Match frame chrome to the selected buffer, never show stale Info pointers
+ * when Source is being displayed over its native Info document. */
+.source-info-top-chrome{display:flex;align-items:center;gap:clamp(.6rem,1.4vw,1.7rem);min-width:0;flex:1;font:500 .8rem/1.5 ui-monospace,monospace;color:var(--ink,#263629)}
+.source-info-top-chrome[hidden],.source-info-mode-chrome[hidden]{display:none!important}
+.source-info-top-path{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;font-weight:650}
+.source-info-top-line{white-space:nowrap;color:var(--muted,#64776b)}
+.source-info-top-back{border:0;background:transparent;color:var(--pine,#315d47);font:650 .78rem ui-sans-serif,system-ui;white-space:nowrap;cursor:pointer}
+.source-info-active .info-document-toolbar .info-node-location,.source-info-active .info-document-toolbar .info-node-actions{display:none!important}
+.source-info-active .info-modeline #info-modeline-file,.source-info-active .info-modeline #info-modeline-position,.source-info-active .info-modeline #info-point-position{display:none!important}
+.source-info-mode-chrome{font:500 .72rem/1.4 ui-monospace,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+@media(max-width:740px){.source-info-top-chrome .info-overline{display:none}.source-info-top-chrome{gap:.5rem}}

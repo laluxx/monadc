@@ -1,0 +1,164 @@
+#+TITLE: Monad Cycle 57 — Dependent Nested Modules and Substitution Fusion
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3
+
+* Abstract
+
+Cycle 57 is the fifth concrete integration increment after Cycle 52. It
+extends Cycle 56's existing =ContextMorphism=, =ModuleFamily=, =apply_module=,
+=Telescope= and =ModuleApplication= without creating an incompatible
+second term calculus. Every module occurrence is over a frozen registry and a
+checked ambient dependent context. No Python result is a certificate.
+
+* Upstream research and correspondence
+
+- Agda Core /Syntax/Context.agda: a =Telescope α β= is an extension over an
+  ambient scope =α=, not just an array of parameter types. =ExtendTel= makes
+  dependencies on previously declared parameters explicit. C57's outer/inner
+  splitting reflects this distinction; its finite reference substitutes the
+  parent arguments before checking the child's residual dependent fibres.
+  https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Syntax/Context.agda
+- Agda Core /Syntax/Substitute.agda: indexed =Subst α β=, =liftBindSubst=,
+  =substExtScopeKeep=, and mutually defined substitution traversals. In
+  particular =TCase= requires substitution under the branch telescope and a
+  motive binder. Monad's =ContextMorphisms.mon= already treats =J='s motive
+  under TWO binders. C57 reuses that traversal and tests it explicitly.
+  https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Syntax/Substitute.agda
+- Agda Core /Reduce.agda: environment-based evaluation distinguishes an
+  environment from the syntax being reduced. The reference replays the
+  complete environment and never treats a normalized result as theorem
+  authority. Future compiler integration must avoid erasing binder indices
+  before the independent kernel checks the resulting typed HIR.
+  https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Reduce.agda
+- Agda 2.10 module system: =module M1 Δ = M2 terms modifiers= allows
+  parameterized aliases with residual telescopes. =open module= is elaborated
+  as application followed by open. Renaming retains declaration identity;
+  =public= controls re-exports; ambiguity may persist until lookup.
+  https://agda.readthedocs.io/en/latest/language/module-system.html
+
+* Contexts, substitutions and mathematical semantics
+
+With contexts Γ, Δ and Ξ, =ContextMorphism(Γ,Δ,σ)= means that the source Γ has a
+well-typed simultaneous substitution in target Δ. The map is contravariant
+with respect to term indexing. We write σ : Δ ⇒ Γ when emphasizing context
+morphisms, and Γ ⊢ t : A implies Δ ⊢ t[σ] : A[σ].
+
+Two maps σ : Δ ⇒ Γ and τ : Ξ ⇒ Δ compose as =σ.compose(τ)= (which applies τ to
+every image of σ). This direction is deliberately tested. For all well-typed
+terms, the required fusion equation is
+
+   (t[σ])[τ] ≡ t[σ ; τ],
+
+including terms in the Π, Σ, Id, J, λ and let forms. Under J's motive the
+substitution lifts twice, preserving target and equality-path binders.
+
+* Nested module application
+
+A registered parent family has telescope Ω and a directly nested family has
+telescope Ω·Θ with the *same indexed outer prefix and parameter modalities*.
+The full child application is checked again, not inferred from the successful
+parent application. For ambient Δ, checked outer arguments a and child
+arguments b, =apply_nested= constructs
+
+   parent[a] : Signature(Ω)[a]
+   child[a,b] : Signature(Ω·Θ)[a,b].
+
+Each field's dependent type and body are checked under Δ. In particular a
+field =witness : Id A x y= cannot lose its identity witness, even though
+both x and y may be definitionally equal.
+
+The reference requires the child's registered qualified path to be an
+immediate extension of its parent's path and exact matching telescope prefix.
+It does NOT yet elaborate arbitrary nested source declarations or prove that
+a qualified path alone constitutes Agda's full module scope ownership relation.
+Cycle 58 must establish the relation from parsed, checked source scope graphs.
+
+* Partial module applications
+
+Given Ω·Θ and an already validated prefix, =partial_nested= uses Cycle 56
+=Telescope= for the remaining telescope. The result contains
+source-origin metadata, checked prefix, ambient scope and dependent residual
+types. =finish_partial= checks the residual application against the frozen
+signature again. The residual application is a reference model of:
+
+   module Specialized (y : A) = Outer.Child A x y ...
+
+not a claim to accept all of Agda's implicit and instance argument syntax.
+
+* Public views and naturality
+
+For a well-formed name selection =P= (including =using= and =renaming=),
+public opening and reindexing must commute:
+
+              public_P(F) ─── σ* ──▶ public_P(F[σ])
+                   │                      ▲
+                 view                 selected view
+                   │                      │
+                   ▼                      │
+                    F ───── σ* ──────────▶ F[σ]
+
+Cycle 57 checks each selected nominal identity and the definitional equality
+of reindexed field types. Distinct labels may resolve to the same origin;
+a forged new origin or altered dependent type is rejected. Private entries
+remain private. An open-context public view cannot be imported in an empty
+context, and all imports retain a frozen registry revision.
+
+* Canonical replay: an observation, never proof authority
+
+The explicit versioned UTF-8 JSON envelope stores a module path pair,
+registry fingerprint, ambient context and checked argument terms. The
+frozen family profiles are supplied separately by the trusted environment.
+The decoder rejects extra keys, duplicate keys, noncanonical byte syntax,
+wrong AST arities, negative/bool indices, stale signatures and unknown
+constructors. It then RECOMPUTES both full applications, argument typing,
+declaration typing and bodies. SHA-256 is for reproducibility and stale-data
+detection; it is not a signature, MAC, seal or kernel authorization.
+
+* Mechanization boundary
+
+=proofs/Cycle57/SubstitutionNaturality.agda= is a candidate --safe fragment
+covering scoped renaming over an explicit Π/λ/Σ/Id/J-shaped syntax, including
+J's two-binder motive, plus naturality of a list of semantic presentations.
+The regression contract
+=src.testing.contracts.test_agda_proof_submissions= checks it together with
+=Cycle62.ScopedRenamingShape= using =agda --safe --without-K=; the contract
+copies the source and primitive library into temporary storage. It is still
+not a complete proof of dependent substitution preservation. The theorem
+establishes properties of this Agda model only, not Monad's implementation.
+More work is required for full substitution fusion, universe conversion, type
+preservation, positivity, termination and independent kernel checking.
+
+* Verification and native admission
+
+- Run =python3 -B -m unittest discover -s core/tests -p 'test_cycle57*.py' -v=.
+- Run =python3 -B -m unittest src.testing.contracts.test_agda_proof_submissions -v=.
+- The fail-closed native gate: =bash core/tests/run_cycle57_native.sh=.
+- Reference tests are bounded examples, not universality proofs.
+- =monadc= must compile actual Unicode mathematical source and implement TC
+  primitives; Python reference success is never a native success.
+- The Agda contract skips with an explicit reason if =agda= or primitive
+  sources are unavailable; a local acceptance result requires an actual
+  successful Agda check.
+- The independent kernel must recheck HIR and all dependent field judgments.
+
+* Consequence: Cycle 58 — source-to-scope elaboration transactions
+
+The next cycle should consume exactly this checked family/alias and frozen
+scope-graph machinery. In order:
+
+1. Parse qualified Unicode source modules and application telescopes with
+   reliable spans; reject malformed binder modalities and unresolved syntax.
+2. Derive parent-child ownership from parsed scope declarations, rather than
+   inferring it from path prefixes; connect data/record-generated modules.
+3. Elaborate =module M Δ = N terms modifiers= and =open module M ...=
+   transactionally, retaining residual dependent telescope types.
+4. Check lexical import/open/public/using/hiding/renaming and ambiguous
+   candidates with Cycle 53–55 scopes and Cycle 57 reindexing naturality.
+5. Lower accepted module declarations to a typed-HIR request containing
+   explicit binders, type arguments, declaration identity, source spans and
+   registry revision; require independent checker admission.
+6. Test rollback, resource limits, frozen-registry replay, Unicode/Agda
+   syntax and negative binder capture, with a fresh all-cycle regression run.
+
+Cycle 59 then independently rechecks typed HIR, and Cycle 60 pursues native
+=monadc= acceptance. Do not expand the modal calculus in this workstream.

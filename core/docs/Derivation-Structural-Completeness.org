@@ -1,0 +1,131 @@
+#+TITLE: Monad Cycle 34 · Finite Injection Completeness and Intrinsic Evidence
+#+AUTHOR: Laluxx + research collaboration
+#+OPTIONS: toc:3 num:nil
+
+* Goal: expressive GADTs without an unchecked constructor
+
+The structural =Injection A B= of Cycle 33 is trustworthy by construction,
+but until this cycle its finite generators preserve order. That is too weak:
+=Fin 3 ↣ Fin 3= includes permutations such as (2,0,1).
+
+Cycle 34 adds two *typed* constructors with precise computation:
+
+  Injection · finite structural maps
+  ├─ Identity     Fin n ↣ Fin n
+  ├─ Skip         Fin n ↣ Fin (S n) (one omitted index)
+  ├─ Swap         Fin n ↣ Fin n     (transposition)
+  ├─ Lift         Fin n ↣ Fin m ⇒ Fin (S n) ↣ Fin (S m)
+  └─ Compose      Fin n ↣ Fin m ↣ Fin k
+
+Neither =SwapFinInjection= nor =LiftFinInjection= accepts an arbitrary
+unchecked function, Boolean law, or public =Proof= constructor. The
+existing =IdentityInjection=, =WeakenFinInjection= and =ShiftFinInjection=
+are retained for source compatibility.
+
+* Mathematical reading
+
+A transposition swaps exactly two indices (possibly identical):
+
+  τᵢⱼ(x) = j if x = i
+         = i if x = j
+         = x otherwise.
+
+Hence τᵢⱼ ∘ τᵢⱼ = id. In particular τᵢᵢ = id and τᵢⱼ is injective.
+The implementation reuses =Data.Fin.swap-index=, avoiding duplicated
+comparisons in =Data.Injection=.
+
+A lifted injection fixes the newest index:
+
+  ↑f(FZ)    = FZ
+  ↑f(FS x)  = FS (f x).
+
+  f : Fin n ↣ Fin m
+  ───────────────────────────────────  Lift
+  ↑f : Fin (S n) ↣ Fin (S m)
+
+If ↑f x = ↑f y, constructor disjointness implies that both are =FZ=,
+or both are successors, in which case =FS= injectivity and injectivity of
+f give x = y. This is proved as a candidate in
+[[file:../proofs/Cycle34/StructuralFinite.agda][Cycle 34's Agda development]].
+
+These are *raw index embeddings*. A substitution under a dependent
+binder additionally requires the corresponding telescope typing proof.
+=lift-embedding= does not issue that proof.
+
+* Finite completeness by constructive synthesis
+
+For a finite injection f : Fin n ↣ Fin m, construct a term R(f) by
+induction on n. No arbitrary function is placed inside a GADT term.
+
+** Empty source
+
+For n = 0, start at IdentityInjection : Fin 0 ↣ Fin 0 and compose m
+skip-one generators to embed Fin 0 into Fin m. This correctly handles
+m = 0 and the empty map into any nonempty codomain.
+
+** Nonempty source
+
+Let y₀ = f(FZ), τ = swap(0,y₀), and define for 0 ≤ i < n−1:
+
+  g(i) = pred(τ(f(FS i))).
+
+Because f is injective, f(FS i) ≠ y₀. Therefore τ(f(FS i)) ≠ 0;
+=pred= is well-defined and g : Fin (n−1) ↣ Fin (m−1).
+By induction we have R(g). Then the construction is exactly:
+
+  R(f) = Compose (Lift R(g)) (Swap 0 y₀).
+
+  FZ  ↦  FZ  ↦  y₀
+  FS i ↦ FS(g i) ↦ f(FS i)
+
+This is an inductive *mathematical argument*, not yet a machine-checked
+Agda completeness proof. In particular, no decidable Boolean outcome has
+been promoted into native proof authority.
+
+The reference function =synthesize= independently builds this algebra
+as a finite, recursively validated tree. The exhaustive oracle tests all
+injective tuples through codomain size 6, including permutations and
+empty domains. It rejects collisions, out-of-range indices, wrong GADT
+shapes and unauthorised arbitrary-function constructors.
+
+* Refactor ownership and compatibility
+
+- =Data.Injection= owns the only structural injection constructor algebra.
+- =Data.Embedding= continues to own the public =Embedding A B= wrapper.
+- Raw finite convenience methods now delegate to the same structural
+  injections where their semantics agree, rather than duplicating index
+  arithmetic; =lift-embedding-fin= remains raw by design.
+- =Data.FiniteMap= continues to hold arbitrary finite functions and
+  compute untrusted observations. =Data.DecidableSetoid= is unchanged.
+- Existing Cycle 29–33 names are preserved. No mixfix surface is needed.
+
+* Verification, trust boundary and outstanding obligations
+
+Passing Python and source-contract tests establishes compatibility and
+finite evidence, NOT compilation of Monad GADTs, Agda kernel checking,
+or the totality/effect analysis of arbitrary Monad closures.
+
+- Agda =Cycle34.StructuralFinite= defines the lifting theorem and a small
+  checked-evidence interpretation of the structural grammar. It is
+  SUBMITTED for typechecking and is not described as accepted here.
+- The Agda grammar allows a permutation only as a *proof-carrying*
+  injection; the direct native =SwapFinInjection= proof requires separate
+  typechecking of transposition involutivity.
+- General finite synthesis in native Monad is OPEN; the Python synthesis
+  establishes a candidate constructive algorithm, not a theorem token.
+- Full finite completeness in Agda, subject reduction, and dependent
+  telescope-preserving lifting remain OPEN.
+- Native compiler acceptance remains BLOCKED because =monadc=/build are
+  absent from the provided Core archive.
+
+* Primary library comparisons
+
+Agda Function.Bundles.Injection bundles =to=, =cong=, and =injective= for
+setoids; Lean 4/mathlib Function.Embedding bundles =toFun= and =inj'=.
+Both require actual proof evidence. This Cycle keeps Monad's intrinsically
+safe finite grammar and extends its expressiveness without conflating
+finite decision procedures with kernel-checked witnesses.
+
+- https://agda.github.io/agda-stdlib/master/Function.Bundles.html
+- https://leanprover-community.github.io/mathlib4_docs/Mathlib/Logic/Embedding/Basic.html
+- https://plfa.github.io/DeBruijn/

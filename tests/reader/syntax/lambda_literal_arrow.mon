@@ -1,0 +1,14 @@
+:TEST-ID tests.reader.syntax.lambda-arrow
+:TEST-CONTEXT monadc.context.language.dep-parser-coverage
+:TEST-PURPOSE The Unicode lambda reader accepts an arrow separator.
+:TEST-ATOM A lambda written as λ parameter -> body compiles and executes.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 NDIK
+:TEST-TIER regression
+;;; lambda_literal_arrow.mon --- Arrow-separated Unicode lambda
+
+(module Main)
+
+(define increment (λx -> (+ x 1)))
+
+(show (increment 41))

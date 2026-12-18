@@ -1,0 +1,148 @@
+#+TITLE: Monad Core — Cycle 109: Canonical Branch Congruence
+#+SUBTITLE: Original constructor telescopes, checked method conversion, and neutral-case composition
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3
+
+* Abstract
+
+Cycle 108 established congruence of dependent eliminators whose constructor
+methods were *literally the same*. This is insufficient for canonical
+conversion: two methods may compute the same result, yet be written by
+different beta-reducing Monad terms. Cycle 109 closes this local gap for the
+already admitted finite closed and linked families. It does not introduce
+induction for recursive families, indexed case unification or a second
+representation of terms.
+
+The implementation modifies exactly one trusted kernel judgment by adding
+=KCCaseBranches=. Its premises contain the two independently checked
+=KernelNativeCase= objects, family/scrutinee/motive identities and a
+proof-relevant list of pairwise convertible methods. The latter is indexed
+by the *original admitted constructor telescopes*. No numeric branch-ID
+list, guessed motive type, or successful evaluator status grants authority.
+
+* I. The semantic gap
+
+The original eliminator for a closed family =D= and motive =P= has a branch
+method =b_i : B_i(P)= for every canonical constructor =c_i=. With a common
+scrutinee =s=, the desired rule is
+
+  K;Γ ⊢ s : D            K;Γ,x:D ⊢ P(x) : Uℓ
+  ∀i . K;Γ ⊢ b_i ≡ d_i : B_i(P)
+  -------------------------------------------------------  cong-case-branches
+  K;Γ ⊢ case(s,P,b⃗) ≡ case(s,P,d⃗) : P(s)
+
+This is *definitional congruence*, not a theorem asserting all functions
+are extensionally equal. The methods are compared at their full dependent
+Π telescopes. A method for one constructor is not admissible at another's
+goal even when the methods have an equal-looking printed type.
+
+* II. Canonical inventories belong to the signature
+
+The procedure first synthesizes both raw cases via the existing
+=public-synth-native=. It then checks:
+
+  1. Both result types are exactly the externally requested =A=.
+  2. Both terms and canonical lists match the reconstructed expressions.
+  3. Both scrutinees and motives coincide in the first, branch-only phase.
+  4. Both cases have equal original family IDs in *one* KernelSignature.
+  5. The method list of the FIRST certified case yields the constructor
+     telescope list via =kernel-native-constructors=.
+  6. The SECOND case is independently admitted and cannot have arbitrary
+     missing, extra or permuted alternatives.
+
+This construction is not a duplicate signature. It projects the underlying
+canonical family declaration from =KernelCaseRule= or
+=KernelLinkedCaseRule=, the only two currently admitted sources of case
+authority. A raw integer identifier never becomes a new constructor.
+
+* III. Dependent branch-pair induction
+
+For an original constructor =C_i=, the algorithm derives the branch goal
+=B_i(P)= from =branch-goal=, then checks both source and destination methods.
+It invokes the *existing* kernel definitional-equality checker to construct
+=K;Γ ⊢ b_i ≡ d_i=. On success, =KBPStep= retains the two typing derivations
+and the conversion proof, together with the proof for the remaining
+constructors. The empty inventory is represented by =KBPDone=.
+
+  K;Γ ⊢ b : branch-goal(C,P)
+  K;Γ ⊢ d : branch-goal(C,P)
+  K;Γ ⊢ b ≡ d
+  pointwise(cs,P,bs,ds)
+  ---------------------------------------------------------- KBPStep
+  pointwise(C::cs,P,(id(C),b)::bs,(id(C),d)::ds)
+
+There is no unchecked =zip=, no permissive arm reordering and no fallback
+from an exhausted conversion budget to a successful equality certificate.
+
+* IV. The original kernel conversion rule
+
+The source expands =KernelConverts= by exactly one rule:
+
+  c₁ : KernelNativeCase(K,Γ)    c₂ : KernelNativeCase(K,Γ)
+  scrutinee(c₁) ≡ scrutinee(c₂)
+  motive(c₁) ≡ motive(c₂)
+  family(c₁) ≡ family(c₂)
+  pointwise(constructors(c₁),motive(c₁),branches(c₁),branches(c₂))
+  ---------------------------------------------------------------------
+                converts(term(c₁),term(c₂))
+
+Both complete case expressions and their result types are supplied by
+=KNativeCase=. This rule is legitimate only for the supported one-layer
+case eliminator and must not be generalized to unsupported recursive or
+indexed elimination without corresponding typing premises.
+
+* V. Composition with Cycle 108
+
+For different convertible neutral scrutinees =s ≡ t=, the cycle compares
+branches first at =s= and then uses Cycle 108's certified scrutinee rule:
+
+  case(s,P,bs)  ≡  case(s,P,ds)  ≡  case(t,P,ds)
+         branch           neutral scrutinee
+
+The intermediate term is checked at the ORIGINAL motive instance =P(s)=.
+Cycle 108 supplies =P(s) ≡ P(t)= and independently retypes the second case
+back at =P(s)=. Their composition is =KCTransitive=, rather than a new
+trusted simultaneous congruence shortcut.
+
+* VI. Implementation and verification boundary
+
+Source modules:
+
+  Rules/KernelBranchCongruence.mon
+  Checkers/KernelBranchCongruenceChecking.mon
+  Checkers/KernelBranchCongruenceCanaries.mon
+
+The conformance suite runs only once the original Shade and Pigment
+families have been admitted to the immutable kernel. Positive examples
+include conversion of beta-expanded constructor methods, multiple
+constructors and a mixed branch/scrutinee conversion. Negative cases
+cover wrong nominals, missing methods, different motives, different
+result types, nonconvertible branch bodies, different scrutinees and
+exhausted budgets.
+
+The independent Python finite model checks only method-by-method coverage
+and symbolic beta normalization. It is NOT a Monad interpreter, a proof of
+the KernelConverts rule, a native compiler test or a proof of soundness.
+
+A trustworthy native acceptance gate must compile the actual Monad
+modules, execute the original conformance entrypoint and validate its
+case count. Without production monadc this gate returns BLOCKED.
+
+* VII. Remaining obligations
+
+- Full compiler elaboration of the new proof-indexed GADT and conversion.
+- Mechanical subject-congruence proof for the admitted closed-family
+  eliminators, including the interaction with reduction.
+- Structural congruence for different motives, which requires comparing
+  dependent motive types and branch goal transports.
+- Indexed constructors, dependent index unification, impossible patterns,
+  complete recursive induction and termination.
+- Native end-to-end execution, independent kernel rechecking, and actual
+  compiler self-hosting.
+
+The current source does not claim Agda --without-K confluence or UIP. It
+uses no K principle, no equality reflection, no unsafe cast, and no IO-based
+proof authority. 100% Agda-level completeness remains unearned until the
+implementation is operationally compiled and meaningfully verified.
+
+Cycle 109 explicitly separates *fuel exhaustion* from failed branch conversion.

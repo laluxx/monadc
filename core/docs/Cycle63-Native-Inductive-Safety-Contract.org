@@ -1,0 +1,124 @@
+#+TITLE: Cycle 63 — Kernel-owned Inductive Families, Direct Strict Positivity and Total Fold
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* I. Motivation and research
+
+The previous native session (Cycles 60–62) admitted acyclic closed definitions
+and their global references. It could not introduce *data* constructors or
+recursion. Cycle 63 introduces a deliberately narrow and checkable extension:
+closed ordinary inductive families, synthesized constructor types, and a
+structurally recursive eliminator. Existing global types, binder shifting,
+substitution, conversion, revisioned staging and dependency DAGs are reused.
+
+Agda reference material:
+- https://agda.readthedocs.io/en/latest/language/data-types.html
+- https://agda.readthedocs.io/en/latest/language/positivity-checking.html
+- https://agda.readthedocs.io/en/latest/language/termination-checking.html
+- https://agda.readthedocs.io/en/latest/language/coverage-checking.html
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+
+Agda's actual positivity analysis supports nested and mutually recursive
+occurrences and its termination checker supports lexicographic size-change
+arguments. We intentionally implement *neither*. An unsupported expression
+is rejected; a success status is never permission to assume full parity.
+
+* II. Kernel-owned schema
+
+New request operation =submit_inductive= has fields =schema=, =op=,
+=expected_revision=, =families=. Each family has =owner=, =origin=,
+=level=, =constructors=. Each constructor has =origin= and =fields=.
+Fields can be ={"kind":"recursive"}= or ={"kind":"constant","typ":TERM}=.
+
+No source-provided type or body is copied into the new constructor's global
+signature. The kernel synthesizes its type from the certified field list:
+
+  I : Sort u
+  C : F₁ → ... → Fₙ → I
+
+The family and its constructors are process-owned neutral globals. They are
+not transparent definitions and have no unfoldable bodies. Constructor
+names and family names are fresh and checked against the exact owning module.
+
+The implementation rejects parameterized and indexed families, dependent
+constructor fields, coinductive declarations, higher-order and nested
+recursive occurrences, and mutually recursive families. It does accept
+multiple direct recursive fields and closed nonrecursive fields whose types
+are checked against the earlier signature. The family may be empty.
+
+* III. Strict positivity and termination
+
+A field is admissible if it is exactly a direct recursive occurrence of I,
+or its closed type is well-formed and excludes I both syntactically and after
+δ-normalisation. Occurrences under Π, Σ, or other type formers are rejected
+rather than classified with an incomplete polarity algorithm. This is a
+strict subset of Agda's strict-positivity criterion.
+
+The only recursive operation introduced in Cycle 63 is =Fold=:
+
+  Fold { family, result, scrutinee, branches }
+
+Its scrutinee must inhabit I. The result is an independently checked type R.
+Every constructor must appear in exactly one branch. For each field, a
+constant field contributes its original type to the branch algebra; a direct
+recursive field contributes R. All branches must typecheck against their
+synthesized algebra types. Evaluation proceeds only by structurally folding
+immediate constructor children before applying the checked branch algebra.
+
+There is no general fixed point, unguarded recursive declaration, or unchecked
+termination flag. On neutral scrutinees the Fold stays neutral; reduction
+is bounded by the independent kernel's existing step budget.
+
+* IV. Atomicity, boundedness and authority
+
+Families, constructors, globals, and the session signature are staged as
+private copies. Any invalid field, constructor, family, malformed term, or
+revision mismatch causes rollback of all staged entries. Successful batches
+advance the session revision once; they do not write a production signature.
+
+The native wire accepts a bounded number of families, constructors, fields,
+branches, terms and evaluation steps. Unrecognised term constructors or
+protocol fields are rejected. Successful results are explicitly marked
+=_NOT_MONADC= and =trusted=false=.
+
+The process-owning bootstrap signature is selected by the caller/launcher.
+Neither authenticated compiler ownership nor a production =monadc= HIR ABI
+is available. An independent standalone checker is useful but does not
+establish the logical soundness of a production compiler or certify Monad
+mathematical source modules.
+
+* V. Verify / inspect
+
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle63*.py' -v
+  bash core/tests/run_cycle63_native.sh
+
+The native runner compiles the Cycle 63 standalone session, executes positive
+and adversarial tests, and then returns 2 for the unavailable production gate.
+The separately compiled Cycle 60 standalone checker remains independent of
+and unable to import these session-only constructors.
+
+Proof candidate: =proofs/Cycle63/PolynomialFoldNaturality.agda= develops
+structural fold and its naturality under mapped trees. The Agda executable is
+not present, so it is NOT mechanically checked. It does not prove that the
+native checker is sound; in particular preservation and strong normalization
+of the complete calculus remain open proof obligations.
+
+* VI. Consequence and exact Cycle 64 hand-off
+
+Cycle 64 must connect this syntactic safety gate to *mechanically checked*
+metatheory. Do not add new unchecked recursion while proof holes remain.
+
+1. Install a reproducible Agda toolchain and typecheck the Cycle 52–63 proof
+   candidates, recording exact failures rather than counting text as proof.
+2. Repair and strengthen foundational renaming/substitution lemmas for scoped
+   Π, Σ, Id, J and global constants. State assumptions explicitly.
+3. Formalize a typed polynomial family schema and prove well-typed fold
+   branch substitution and the two β cases (recursive/nonrecursive fields).
+4. Establish an explicit preservation statement for kernel-owned constructors
+   and structural fold, with no arbitrary recursive self-reference.
+5. Treat the native checker as an executable cross-check, not proof authority.
+
+Cycle 65 may deepen opacity once Cycle 64 records the mechanically verified
+boundary. Cycle 66 should connect Unicode source to nominal inductive globals;
+Cycles 67–72 should integrate the actual =monadc= compiler and wider Agda
+inductive forms only when the production HIR/kernel API is available.

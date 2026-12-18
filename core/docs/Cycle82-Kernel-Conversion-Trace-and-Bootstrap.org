@@ -1,0 +1,181 @@
+#+TITLE: Cycle 82 — Kernel Conversion, Independent Replay and Native Entry Boundary
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* Central property
+
+Monad must eventually typecheck Monad using its own kernel. Not merely
+represent Agda Core, simulate finite models in Python, or construct a
+second compiler implementation. For each accepted term, the successful
+computation must carry and permit independent reconstruction of evidence
+in one trusted signature and one canonical term language (=SCExpr n=).
+
+Cycle 82 extends the existing =KernelHasType= judgment and produces
+=KernelConverts= proofs with a certified closed-family ι rule. The *source*
+and *target* of an ι step are determined by Cycle 80's original family
+inventory and Cycle 81's type-preserving branch application. A compiler
+cannot turn a numeric constructor head match into definitional equality.
+
+* I. What Cycle 81 left open
+
+The ordinary =Converts Σ Γ a b= judgment knows only =CheckedSignature Σ=.
+A closed datatype has a formation witness in =KernelSignature Σ keys=,
+not an ordinary =Define=. Its constructor and case proofs therefore use
+=KernelHasType=, while type formation and typed conversion were missing
+for those same expressions. Cycle 81 proved a specific branch reduction
+with old =HasType= for its target, but did not promote that evidence to a
+usable kernel-level conversion rule.
+
+* II. The mathematical rule added
+
+Given an admitted closed family D and a checked dependent case C, assume
+that the canonical constructor scrutinee and original branch inventory
+produce a concrete step =C →ι R=. Cycle 81 additionally reconstructs:
+
+        KernelSignature; Γ ⊢ C : P(scrutinee)
+        CheckedSignature; Γ ⊢ R : P(scrutinee)
+        source(C) = source(step)
+
+Then this cycle may construct:
+
+        KernelSignature; Γ ⊢ C ≡ R
+
+The new =KCIota= is admissible only with ALL those premises. In the
+source, the result typing uses =HasType= and the case source typing uses
+the existing =ClosedEliminator= witness; the conversion is indexed by
+=KernelSignature=, preserving the original nominal inventory.
+
+Importantly: =KernelConverts= is a proof-relevant definitional conversion
+judgment. It is NOT a proof of intensional identity terms =Equal A a b=.
+Neither UIP, axiom K, equality reflection, nor extensionality is inserted.
+
+* III. New and enriched Monad implementation
+
+| Monad module | Purpose |
+|--------------+---------|
+| Rules/KernelCaseTyping.mon (modified) | KernelConverts, KCIota, congruence; KClosedFamily, KPiFormation, KLambda, KApplication, KKernelConversion |
+| Rules/KernelConversion.mon | Checked old conversion, checked typed ι, exact goal checks, reflexivity, composition, symmetric conversion, proof-relevant transitive chains |
+| Checkers/KernelTypeFormation.mon | Original signature membership determines the closed family universe; products checked in dependent contexts; indexed kernel-valid context fragment |
+| Checkers/KernelConversionReplay.mon | Rebuild closed eliminator from raw source inputs, recompute typed ι and independently compare source/target/type |
+| Checkers/KernelConversionTrace.mon | Executable finite transcript interpreter for ordinary and ι conversions, with exact intermediate endpoints and bounded budget |
+| Checkers/KernelBootstrap.mon | Single Monad-native proof-producing dispatcher for sort, constructors, cases, ι, ordinary conversion and traces |
+
+The =KernelBootstrap= API is a candidate native entrypoint. Its requests
+are instructions containing canonical SCExpr values, NOT a new AST. Its
+results hold derivation objects, NOT Boolean authorization flags.
+
+* IV. Which conversions are soundly promoted?
+
+The typed ι conversion constructor consumes the previous cycle's
+=TypedKernelReduction=, obtained only from =check-typed-kernel-iota=.
+The target typing proof was reconstructed by =check-inventory-branch-application=
+using original =CheckedConstructorArguments= and =CheckedConstructorBranch=.
+
+=KCSymmetric=, =KCTransitive= and congruence lift genuine kernel conversion
+proofs. For type changing conversion, =KKernelConversion= additionally
+requires an independently checked target universe formation via
+=KernelHasType kernel Γ B (U ℓ)=.
+
+A proof =KernelConverts kernel Γ a b= by itself is NOT a typing derivation
+for =a= or =b=. =TypedKernelEquality= carries BOTH proofs at the same type.
+
+The old =Converts= proof calculus is preserved unchanged and embedded via
+=KCOrdinary=. Unsupported cases fail rather than assume normalization
+completeness, a new universe equation or a speculative type transport.
+
+* V. Replay and adversarial verification
+
+The untrusted request includes the original family ID, raw scrutinee,
+raw motive and raw alternatives. =replay-raw-iota= calls:
+
+  1. =check-closed-eliminator=, consuming the original KernelSignature;
+  2. =check-typed-iota-conversion=, constructing genuine preservation;
+  3. =same-scoped= on each requested source, target and result type.
+
+A wrong constructor family, invalid motive, unsaturated fields, omitted or
+extra branches, wrong result type, wrong target, or exhausted fuel fails.
+The =KernelConversionTrace= interpreter independently checks each recipe
+before composing its =KernelConverts= proof; the caller may not replace
+the endpoint of a successfully replayed prefix with an arbitrary term.
+
+* VI. Exact self-hosting acceptance criterion
+
+The following work is INCOMPLETE and must not be reported as passed:
+
+- No accessible production =monadc= binary in the supplied archive.
+- No native compilation or execution of the new Monad source.
+- No native typed HIR integration or independent binary proof decoder.
+- No verified two-stage bootstrap or byte-identical kernel recheck.
+- Agda candidate proof has not been mechanically checked in this release.
+- Case checking is still restricted to the supported nonrecursive closed
+  family fragment; general indexed and recursive eliminators are absent.
+- Independent subject reduction of all the underlying lambda calculus,
+  positivity/termination checking and total kernel type checking remain
+  obligations, not proved by this module's tests.
+
+One potential improvement to the present calculus is to internalize all
+case/family formation in a single interleaved signature, replacing the
+currently separate =CheckedSignature= prefix plus kernel family list.
+Such integration requires coherent signature thinning, weakening and
+substitution proofs; it must not be done by a second term grammar.
+
+* VII. Verification and installation
+
+From repository root with Cycle 81 installed:
+
+#+begin_src sh
+  tar -xzf core-cycle82-kernel-conversion-replay-delta-over81.tar.gz
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle82*.py' -v
+  python3 core/tools/cycle81_core_audit.py --strict
+  bash core/tests/run_cycle82_monadc.sh  # exits 2 (BLOCKED) without native integration
+#+end_src
+
+The finite-model test is an independent challenge of the source contracts;
+its success does not show that Monad syntax was accepted or run by =monadc=.
+
+* VIII. Engineering maturity — approximate, not a proof of Agda parity
+
+100% means a genuinely state-of-the-art, fully implemented modern Agda
+capability, including execution, tests and integration (not source volume).
+Percentages are directional engineering estimates, not measured coverage.
+
+| Subsystem | Cycle 81 | Cycle 82 |
+|-----------+----------+----------|
+| Well-scoped terms, contexts and binders | 57% | 57% |
+| Renaming and dependent substitution | 54% | 54% |
+| Universes and level constraints | 28% | 29% |
+| Π, Σ, identity and J typing | 41% | 42% |
+| Global signatures and declaration admission | 40% | 41% |
+| Definitional equality and conversion evidence | 30% | 34% |
+| Environment/stack evaluation | 37% | 37% |
+| First-class ADTs and inductive signatures | 38% | 39% |
+| Indexed GADTs and dependent constructors | 32% | 32% |
+| Records, fields and projections | 27% | 27% |
+| Case trees and coverage checking | 43% | 44% |
+| Strict positivity and termination | 15% | 15% |
+| First-class parameterized modules and namespaces | 33% | 33% |
+| Instance resolution and erased quantities | 16% | 16% |
+| Reflection and metaprogramming | 12% | 12% |
+| Unicode source parsing and elaboration | 30% | 30% |
+| Typed HIR and independent native reference checker | 25% | 26% |
+| Mechanically verified metatheory | 2% | 2% |
+| Production monadc integration | 0% | 0% |
+| End-to-end self-hosting | 0% | 0% |
+
+* IX. Critical path — Cycle 83 and subsequent work
+
+1. Merge the immutable ordinary-prefix and inductive-family worlds into
+   one elaborator/checker access path, with signature weakening and
+   independent derivation rechecking across declaration entries.
+2. Establish a native =monadc= invocation on a tiny representative core
+   module and run it on a checked closed case, including bad inputs.
+3. Make checked ι/β/δ conversion recursive through dependent contexts,
+   with a sound kernel-normalization procedure and explicit budget errors.
+4. Introduce indexed GADT case reduction only after rechecking index
+   equation transport; use original constructor telescopes, not head IDs.
+5. Build and independently replay native typed HIR/derivation output, then
+   commence a real two-stage compiler bootstrap with reproducibility checks.
+
+STOP RULE: Before expanding into another class of inductive eliminators,
+obtain a demonstrably executable Monad Core entrypoint and a native
+independent derivation replay for the existing closed-family fragment.

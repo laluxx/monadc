@@ -1,0 +1,11 @@
+:TEST-ID tests.type-system.optional-requires-safe-elimination
+:TEST-CONTEXT monadc.context.types.typekind-enum
+:TEST-PURPOSE A nullable value cannot be used as its inner type without narrowing.
+:TEST-ATOM Adding one to an `Int?` input must reject the possible `nil` case.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC narrow the optional value
+:TEST-TIER regression
+module Main
+
+define increment :: Int? -> Int
+  value -> value + 1

@@ -1,0 +1,11 @@
+:TEST-ID tests.reader.syntax.class-law-nullary-wildcard
+:TEST-CONTEXT monadc.context.reader.syntax-declarations
+:TEST-PURPOSE A zero-argument class law can bind a wildcard property parameter.
+:TEST-ATOM A nullary Bool law's `(_)` property clause is not parsed as an applied type constraint.
+:TEST-EXPECT compile
+:TEST-TIER regression
+;;; class_law_nullary_wildcard.mon --- Nullary class law property parameters
+
+class Witness a where
+  law always-true :: Bool
+    _ -> True

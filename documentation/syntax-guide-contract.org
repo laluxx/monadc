@@ -1,0 +1,94 @@
+#+TITLE: Monad Language Guide / Structural Lens Contract
+#+AUTHOR: Monad Documentation
+#+OPTIONS: toc:2
+
+* Status and scope
+
+This contract describes the browser-based Lisp and Wisp guide surfaces. It
+specifies a *structural teaching tool*, not a substitute for the Monad
+compiler's actual parser, type checker, elaborator, or evaluator. The small
+source examples are illustrative sketches. Their acceptance is not asserted.
+
+* Canonical implementation
+
+- ~Lisp guide (lisp.html)~ and ~Wisp guide (wisp.html)~ are presentation documents.
+- ~syntax-guide-model.js~ is a pure JavaScript
+  structural-analysis module suitable for unit testing without a browser.
+- ~syntax-guide-workbench.js~ owns the DOM,
+  selected example and the local editing interaction.
+- ~syntax-guide.css~ supplies the responsive,
+  document-first visual system. The page does not import homepage card CSS.
+- ~emacs-keymap.js~ owns keyboard sequence parsing and
+  dispatch. No private or competing key parser is installed here.
+- ~repl-workspace.js~ owns REPL sessions and
+  transport. The guide merely stages an input; evaluation requires an
+  explicit second action from the user.
+
+* Pure structural model
+
+#+BEGIN_SRC text
+analyze(mode: "lisp" | "wisp", source: string)
+ -> { mode, lines, characters, depth, pairs,
+      diagnostics: [{kind, message, severity, line, column}], clean }
+#+END_SRC
+
+The upper bound is 64 KiB of source. No compiler process is launched. Errors
+are structural hints. The Lisp lens checks matching parentheses, square and
+curly delimiters, treats semicolon comments and quoted strings separately,
+and reports unterminated strings. The Wisp lens counts indentation nesting,
+warns about tab indentation, trailing spaces, and nonmatching dedents.
+Neither model claims to validate complete Monad grammar or types.
+
+Diagnostic line and column are one-based, Unicode-code-point columns. The
+DOM adapter converts code-point columns into textarea UTF-16 offsets before
+setting selection. Source remains in editable textarea storage; the
+colorized reading mirror is separate and text-node-safe.
+
+* Commands and keyboard map
+
+| Binding | Command | Contract |
+|---------+---------+----------|
+| C-c C-n | monad-syntax-next-example | Load next illustrative sketch |
+| C-c C-p | monad-syntax-previous-example | Load previous sketch |
+| C-c C-c | monad-syntax-send-to-repl | Stage current form in matching REPL input |
+| C-c C-y | monad-syntax-copy | Copy source or explicitly select it if denied |
+| C-c C-l | monad-syntax-toggle-colors | Toggle color-coded read mirror |
+| C-c C-t | monad-syntax-other-surface | Navigate Lisp ↔ Wisp |
+| C-c C-e | monad-syntax-focus-editor | Focus source textarea |
+| M-x | execute-extended-command | Open shared executable command palette |
+
+The command names are discoverable in the shared workspace registry. Each
+entry has an actual handler. Browser- and OS-reserved shortcuts may remain
+unavailable on particular platforms. Ordinary text input and IME composition
+are preserved; only commands explicitly marked ~allowInText~ intercept an
+editable field.
+
+* REPL transfer
+
+#+BEGIN_SRC text
+MonadRepl.open(mode, {code, origin: "syntax-guide"})
+#+END_SRC
+
+The target mode is ~host~ for the Lisp guide and ~wisp~ for the Wisp guide.
+The current textarea bytes are staged in the REPL input, never automatically
+executed. The transport is still the explicit ~monad.repl.v1~ contract. If
+no local runtime is installed, the REPL reports that fact. No browser eval
+and no fictitious compiler output are permitted.
+
+* Navigation and accessibility
+
+The intro, shape chapter, live workbench, and external references are
+semantic sections with stable URLs. All action buttons have textual labels;
+icons are decorative. The source field has an associated label, status and
+structural diagnostics are announced through live regions, and each
+observation is a focusable button returning the caret to its source line.
+The page respects prefers-reduced-motion and responds without horizontal
+scrolling at narrow mobile widths.
+
+* Deferred work
+
+The integration does not currently guarantee validated language samples,
+compiler-driven completion, AST projection, true source evaluation, or
+language-server protocol diagnostics. Those require the compiler runtime
+and its authoritative language specification. Do not market a structural
+observation as a compile or type-check result.

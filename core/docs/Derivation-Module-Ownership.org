@@ -1,0 +1,64 @@
+#+TITLE: Monad Cycle 33 · GADT-Owned Mathematical Mappings
+#+AUTHOR: Laluxx + research collaboration
+#+OPTIONS: toc:3
+
+* Motivation and real issue
+
+In Monad, a top-level =method= belongs to the type whose name matches the
+module's terminal name. Earlier Data.Injection, Data.Embedding, Data.FiniteMap,
+and Data.DecidableSetoid declared methods without owning such a type.
+This violated the language's *actual* module method rule, even though
+Python source-contract tests accepted the surface.
+
+* The semantic repair
+
+  Injection a b · intrinsically injective structural morphism
+  ├─ IdentityInjection    a ↪ a
+  ├─ WeakenFinInjection  Fin n ↪ Fin (S n)
+  ├─ ShiftFinInjection   Fin n ↪ Fin (S n)
+  ├─ SkipFinInjection    Fin n ↪ Fin (S n), one omitted index
+  └─ ComposeInjection    (a ↪ b) → (b ↪ c) → (a ↪ c)
+
+=Injection= is a GADT, rather than a Bool-qualified function. Its finite
+constructors are mathematically injective: =fin-weaken= preserves distinct
+indices, =FS= is injective, =insert-index= skips exactly one target, and
+composition preserves injectivity. There is NO general constructor
+=A → B → Injection A B=, because arbitrary function injectivity cannot be
+obtained by simply declaring a GADT. Full general =Injection A B= should
+later admit an arbitrary mapping *only* with a checked injectivity witness
+and verified termination/purity. The existing reference proof checker does
+not confer such authority.
+
+=Embedding A B= reuses =Injection A B= on discrete equality instead of
+maintaining an independent injectivity checker. For a nontrivial setoid,
+respectfulness and reflection remain additional obligations; reinterpreting
+a raw injection as a setoid embedding without these is INVALID.
+
+=FiniteMap n m= holds arbitrary finite functions (possibly noninjective),
+so its methods can remain bounded Boolean observations. =DecidableSetoid n=
+has only two law-preserving constructors for now: discrete and universal
+relations. Observing a raw relation is an equivalence is NOT the same as
+constructing a verified setoid object. Other setoids require checked laws.
+
+* Preservation and module rule
+
+The public finite-map and injection predicate names from Cycles 29–32 remain
+unchanged for source compatibility. All four modules now define a type
+bearing the module's terminal name. The modules do not duplicate the
+finite search algorithms introduced in Cycle 31.
+
+* Remaining implementation obligations
+
+- Native compiler must parse, typecheck and execute indexed GADTs.
+- Native interpreter must type-refine constructor branches under GADT indices.
+- Verify totality and effect guarantees for general arrow-backed injections.
+- General proof-carrying injections require an equality type/proof kernel.
+- Full setoid morphisms need congruence and reflection witnesses.
+- Contract and finite reference tests cannot certify Monad typechecking.
+
+* Reference points
+
+- Agda standard library =Function.Bundles.Injection=: total map + congruence + injectivity.
+- Lean 4/mathlib =Function.Embedding=: =toFun= + =inj'=.
+- Monad chooses structural GADT evidence as an immediately safe finite subset;
+  it is *not* a claim to support every injection representable in Agda/Lean.

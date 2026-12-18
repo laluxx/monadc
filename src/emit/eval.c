@@ -61,6 +61,32 @@ static _Thread_local ir_eval_global_t *ir_eval_globals;
 static _Thread_local size_t ir_eval_global_len;
 static _Thread_local size_t ir_eval_global_cap;
 
+void ir_eval_globals_clear(void);
+
+/* Explicitly release thread-local interpreter caches before a worker exits.
+ * The arena is retained between calls for performance; pthread thread exit
+ * does not run C TLS destructors for malloc-owned buffers automatically. */
+void ir_eval_thread_cleanup(void) {
+  /* Calling while a nested evaluation is active would invalidate references
+   * held by the evaluator; only clean at a completed invocation boundary. */
+  if (ir_eval_pool.depth != 0) return;
+  for (size_t i=0;i<ir_eval_pool.slot_cap;i++) {
+    free(ir_eval_pool.slots[i].values);
+    free(ir_eval_pool.slots[i].known);
+    free(ir_eval_pool.slots[i].vector_values);
+    free(ir_eval_pool.slots[i].vector_width);
+  }
+  free(ir_eval_pool.slots);
+  for (size_t i=0;i<ir_eval_pool.label_cache_len;i++) {
+    free(ir_eval_pool.label_cache[i].pc);
+    free(ir_eval_pool.label_cache[i].found);
+  }
+  free(ir_eval_pool.label_cache);
+  memset(&ir_eval_pool, 0, sizeof(ir_eval_pool));
+  ir_eval_globals_clear();
+}
+
+
 void ir_eval_globals_clear(void) {
   for (size_t i = 0; i < ir_eval_global_len; ++i)
     free(ir_eval_globals[i].name);

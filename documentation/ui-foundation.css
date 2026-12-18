@@ -1,0 +1,366 @@
+/*
+ * Monad UI foundation / Cycle 21
+ * A single semantic skin for every workspace, including Info, Org, Wikipedia,
+ * Source Desk, and the public portal. App-specific layouts retain ownership of
+ * their geometry. These rules provide shared interaction, color, and typography.
+ */
+:root {
+  --ui-paper: var(--paper, #f3f0e8);
+  --ui-raised: var(--paper-raised, #faf8f2);
+  --ui-ink: var(--ink, #202721);
+  --ui-muted: var(--muted, #69716a);
+  --ui-subtle: var(--text-secondary, #535d54);
+  --ui-accent: var(--pine, #28483a);
+  --ui-strong: var(--pine-deep, #1a352a);
+  --ui-key: var(--clay, #bd5738);
+  --ui-line: var(--line, #d9d8cd);
+  --ui-line-quiet: var(--line-soft, #e5e3d9);
+  --ui-hover: var(--surface-hover, #e9ece3);
+  --ui-wash: var(--surface-soft, #edf0e9);
+  --ui-input: var(--input-surface, #f3f0e8);
+  --ui-serif: var(--display, "Iowan Old Style", Georgia, serif);
+  --ui-text: var(--sans, Inter, system-ui, sans-serif);
+  --ui-code: var(--mono, "Maple Mono NF", ui-monospace, monospace);
+  --ui-rad-xs: 5px;
+  --ui-rad-sm: 8px;
+  --ui-rad-md: 12px;
+  --ui-rad-lg: 17px;
+  --ui-control-height: 38px;
+  --ui-ease: cubic-bezier(.22, 1, .36, 1);
+  --ui-speed: 170ms;
+  --ui-shadow: 0 12px 38px color-mix(in srgb, var(--ui-ink) 11%, transparent);
+}
+
+/* Persistent visual grammar: readable selection, native inputs, and reliable focus. */
+html { accent-color: var(--ui-accent); }
+body { -webkit-font-smoothing: antialiased; }
+body ::selection { background: var(--mint, #c8dfc8); color: var(--ui-ink); }
+body :is(button, input, textarea, select) { accent-color: var(--ui-accent); }
+body :is(button, [role="button"], summary) { -webkit-tap-highlight-color: transparent; }
+body :is(button, [role="button"], summary):not(:disabled) { cursor: pointer; }
+body :is(button, input, textarea, select):disabled,
+body [aria-disabled="true"] { cursor: not-allowed; }
+body :is(a, button, input, select, textarea, summary, [role="button"], [tabindex="0"]):focus-visible {
+  outline: var(--focus-ring-width, 3px) solid var(--ui-key);
+  outline-offset: 3px;
+}
+body :is(a, button, summary, input, textarea, select) {
+  transition-timing-function: var(--ui-ease);
+}
+body :is(input, select, textarea) {
+  caret-color: var(--ui-accent);
+}
+body :is(input, select, textarea)::placeholder { color: var(--text-soft, #788176); opacity: 1; }
+body :is(kbd, .keyboard-shortcut-hint) {
+  font-family: var(--ui-code);
+  font-variant-numeric: tabular-nums;
+}
+body :is(pre, code, samp) { font-family: var(--ui-code); }
+body :is(pre, code) { tab-size: var(--code-tab-size, 2); }
+body pre { max-width: 100%; }
+body pre:not([style*="white-space"]) { overflow-x: auto; }
+body :is(h1, h2, h3) { text-wrap: balance; }
+body :is(p, li, dd, blockquote) { overflow-wrap: break-word; }
+body :is(dialog, [role="dialog"]) { color: var(--ui-ink); }
+body dialog::backdrop { background: color-mix(in srgb, var(--ui-ink) 53%, transparent); }
+body :is(a, button)[aria-current="page"] { color: var(--ui-strong); }
+body :is(nav, [role="navigation"]) :is(a, button)[aria-current="page"] {
+  font-weight: 680;
+  text-decoration-color: var(--ui-accent);
+}
+body :is(.visually-hidden, .sr-only) {
+  /* Preserve accessibility helpers from older pages rather than restyling them. */
+}
+
+/* Shared navigation and actions, without introducing any extra navigation bars. */
+.portal-header,
+.editor-topbar,
+.manual-reader-header,
+.info-topbar,
+.wiki-topbar,
+.org-page-topbar {
+  border-bottom-color: var(--ui-line);
+  background-color: var(--ui-raised);
+  color: var(--ui-ink);
+}
+.portal-brand-mark,
+.editor-brand-mark,
+.info-brand-symbol,
+.syntax-brand-mark,
+.wiki-logo-mark {
+  border-radius: var(--ui-rad-sm);
+  letter-spacing: -.04em;
+}
+.info-brand-symbol,
+.editor-brand-mark,
+.portal-brand-mark { border-color: var(--ui-line); }
+.wiki-logo-mark,
+.syntax-brand-mark { background: var(--ui-strong); color: var(--ui-paper); }
+.portal-header :is(button, summary),
+.editor-topbar button,
+.manual-reader-toolbar button,
+.info-topbar button,
+.wiki-topbar button,
+.org-page-topbar button {
+  transition: background-color var(--ui-speed) var(--ui-ease),
+              border-color var(--ui-speed) var(--ui-ease),
+              color var(--ui-speed) var(--ui-ease);
+}
+.portal-header :is(button, summary):hover,
+.editor-topbar button:hover:not(:disabled),
+.manual-reader-toolbar button:hover:not(:disabled),
+.info-topbar button:hover:not(:disabled),
+.wiki-topbar button:hover:not(:disabled),
+.org-page-topbar button:hover:not(:disabled) {
+  border-color: var(--ui-line);
+}
+:is(.portal-nav, .portal-page-menu-popover, .info-primary-links,
+    .wiki-toplinks, .syntax-topnav, .org-page-topbar nav) a[aria-current="page"] {
+  color: var(--ui-strong);
+  text-decoration-color: var(--ui-accent);
+}
+:is(.wiki-toplinks, .org-page-topbar nav, .info-primary-links) a {
+  position: relative;
+  text-decoration: none;
+  text-underline-offset: 5px;
+}
+:is(.wiki-toplinks, .org-page-topbar nav, .info-primary-links) a:hover,
+:is(.wiki-toplinks, .org-page-topbar nav, .info-primary-links) a:focus-visible {
+  color: var(--ui-accent);
+  text-decoration: underline;
+}
+:is(.wiki-toplinks, .org-page-topbar nav, .info-primary-links) a[aria-current="page"] {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+}
+
+/* Inputs and interactive objects must respond consistently, not only on hover. */
+:is(.portal-page, .editor-body, .manual-reader-body, .syntax-page,
+    .org-document-page, .info-page, .wiki-full-page)
+  :is(input[type="search"], input[type="text"], input[type="url"], select, textarea) {
+  border-radius: var(--ui-rad-sm);
+}
+:is(.portal-page, .editor-body, .manual-reader-body, .syntax-page,
+    .org-document-page, .info-page, .wiki-full-page)
+  :is(input[type="search"], input[type="text"], input[type="url"], select, textarea):not(:disabled):focus-visible {
+  border-color: var(--ui-accent);
+}
+:is(.portal-page, .editor-body, .manual-reader-body, .syntax-page,
+    .org-document-page, .info-page, .wiki-full-page)
+  :is(button, [role="button"])[aria-pressed="true"],
+:is(.portal-page, .editor-body, .manual-reader-body, .syntax-page,
+    .org-document-page, .info-page, .wiki-full-page)
+  :is(button, [role="button"])[aria-expanded="true"] {
+  border-color: color-mix(in srgb, var(--ui-accent) 46%, var(--ui-line));
+}
+:is(.portal-page, .editor-body, .manual-reader-body, .syntax-page,
+    .org-document-page, .info-page, .wiki-full-page) [role="status"] {
+  font-variant-numeric: tabular-nums;
+}
+:is(.portal-page, .editor-body, .manual-reader-body, .syntax-page,
+    .org-document-page, .info-page, .wiki-full-page) :is(button, input, select)[aria-invalid="true"] {
+  border-color: var(--ui-key);
+}
+
+/* Public pages: the same editorial cadence, calm cards, and purposeful affordances. */
+.portal-page :is(.portal-page-heading, .downloads-hero) h1,
+.portal-page .portal-hero h1 { color: var(--ui-ink); }
+.portal-page :is(.portal-page-heading, .downloads-hero) .eyebrow,
+.portal-page :is(.landing-heading, .portal-hero) .eyebrow { color: var(--ui-key); }
+.portal-page :is(.portal-page-heading, .downloads-hero) .section-intro,
+.portal-page .portal-hero-lede { color: var(--ui-subtle); }
+.portal-page :is(.landing-path, .portal-chip, .hero-actions .button, .portal-card,
+                 .keyboard-command-row, .setting-card) {
+  transition: background-color var(--ui-speed) var(--ui-ease),
+              border-color var(--ui-speed) var(--ui-ease),
+              box-shadow var(--ui-speed) var(--ui-ease),
+              transform var(--ui-speed) var(--ui-ease);
+}
+.portal-page :is(.landing-path, .portal-chip, .portal-card):focus-within {
+  border-color: var(--ui-accent);
+}
+.portal-page :is(.landing-path, .portal-card):hover {
+  box-shadow: 0 8px 27px color-mix(in srgb, var(--ui-ink) 7%, transparent);
+}
+.portal-page .landing-path-icon { color: var(--ui-accent); }
+.portal-page .landing-path-arrow { color: var(--ui-key); }
+.portal-page :is(.portal-more-menu-popover, .portal-page-menu-popover) {
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-rad-md);
+  background: var(--ui-raised);
+  box-shadow: var(--ui-shadow);
+}
+.portal-page .portal-more-menu[open] > summary,
+.portal-page .portal-page-menu[open] > summary { color: var(--ui-strong); }
+
+/* Content surfaces: typographic consistency without changing scroll ownership. */
+:is(.manual-reader-body, .info-page, .wiki-full-page, .org-document-page)
+  :is(.manual-content, .manual-article, .info-node-body, .wiki-reading-column, .org-entry-intro) a:not([class*="button"]) {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+:is(.manual-reader-body, .info-page, .wiki-full-page, .org-document-page)
+  :is(.manual-content, .manual-article, .info-node-body, .wiki-reading-column, .org-entry-intro) :is(pre, blockquote) {
+  border-color: var(--ui-line);
+}
+.manual-reader-body :is(.manual-reader-header, .manual-directory-toolbar),
+.info-page :is(.info-topbar, .info-pane-heading),
+.wiki-full-page :is(.wiki-topbar, .wiki-search-toolbar) {
+  color: var(--ui-ink);
+}
+
+/* GNU Info: one rail, document-first; keep all navigation controls operational. */
+.info-application { grid-template-rows: 64px minmax(0, 1fr); }
+.info-topbar { min-height: 64px; }
+.info-topbar-actions button,
+.info-topbar .info-nav-toggle,
+.info-topbar .info-commands-button {
+  border-radius: var(--ui-rad-sm);
+  min-height: var(--ui-control-height);
+}
+.info-topbar .info-commands-button { border-color: var(--ui-line); }
+.info-document { max-width: 1120px; }
+.info-node-body .info-reading-code,
+.info-node-body .info-reading-definition {
+  background-color: var(--ui-wash);
+  border-radius: var(--ui-rad-sm);
+}
+.info-library, .info-outline-pane { border-radius: var(--ui-rad-md); }
+.info-library input, .info-outline-pane input,
+.info-entry, .info-directory-home, .info-node-footer-links button {
+  border-radius: var(--ui-rad-sm);
+}
+.info-minibuffer { border-radius: var(--ui-rad-md); }
+
+/* Wikipedia inherited a second, fixed-green palette. Replace it with the site
+ * tokens, including the night theme. Keep the article/library/outline grid. */
+.wiki-full-page,
+.wiki-full-page .wiki-layout { background: var(--ui-paper); color: var(--ui-ink); }
+.wiki-full-page .wiki-topbar,
+.wiki-full-page .wiki-main,
+.wiki-full-page .wiki-reading-column,
+.wiki-full-page .wiki-stat-box,
+.wiki-full-page .wiki-keys-dialog { background: var(--ui-raised); color: var(--ui-ink); }
+.wiki-full-page .wiki-sidebar,
+.wiki-full-page .wiki-right-pane { background: var(--ui-wash); border-color: var(--ui-line); }
+.wiki-full-page .wiki-right-pane { background: var(--ui-paper); }
+.wiki-full-page .wiki-product-name,
+.wiki-full-page .wiki-panel-heading h2,
+.wiki-full-page .wiki-stat-box strong,
+.wiki-full-page .wiki-landing :is(h1,h2),
+.wiki-full-page .wiki-article-title,
+.wiki-full-page .wiki-section-title { color: var(--ui-strong); }
+.wiki-full-page :is(.wiki-logo small,.wiki-overline,.wiki-side-label,
+    .wiki-stat-box small,.wiki-toolbar-controls span,.wiki-modeline,
+    .wiki-license-tiny,.wiki-side-help p,.wiki-keymap dd) { color: var(--ui-muted); }
+.wiki-full-page :is(.wiki-landing p,.wiki-article-paragraph,.wiki-article-lead) { color: var(--ui-subtle); }
+.wiki-full-page :is(.wiki-setup-link,.wiki-quicklinks button,
+    .wiki-outline-list button,.wiki-toolbar-controls button,
+    .wiki-toplinks a,.wiki-landing a) { color: var(--ui-accent); }
+.wiki-full-page :is(.wiki-quicklinks button,.wiki-outline-list button) {
+  border-radius: var(--ui-rad-sm);
+}
+.wiki-full-page :is(.wiki-quicklinks button,.wiki-outline-list button):hover {
+  background: var(--ui-hover); color: var(--ui-strong);
+}
+.wiki-full-page :is(.wiki-quicklinks button,.wiki-outline-list button)[aria-current],
+.wiki-full-page .wiki-quicklinks button[aria-pressed="true"] {
+  color: var(--ui-strong); background: var(--mint, #c8dfc8);
+}
+.wiki-full-page .wiki-search-toolbar { border-color: var(--ui-line); }
+.wiki-full-page .wiki-search-row {
+  border-color: var(--ui-line);
+  border-radius: var(--ui-rad-sm);
+  background: var(--ui-input);
+  box-shadow: none;
+}
+.wiki-full-page .wiki-search-row:focus-within { border-color: var(--ui-accent); }
+.wiki-full-page .wiki-search-row input { color: var(--ui-ink); font-family: var(--ui-text); }
+.wiki-full-page .wiki-search-row > span { color: var(--ui-muted); }
+.wiki-full-page .wiki-search-row button,
+.wiki-full-page .wiki-keys-dialog button {
+  border-radius: var(--ui-rad-sm);
+  background: var(--ui-strong);
+  color: var(--ui-paper);
+}
+.wiki-full-page .wiki-search-row button:hover,
+.wiki-full-page .wiki-keys-dialog button:hover { background: var(--ui-accent); }
+.wiki-full-page .wiki-sidebar-indicator { color: var(--ui-strong); background: var(--mint, #c8dfc8); }
+.wiki-full-page .wiki-live-dot { background: var(--ui-accent); }
+.wiki-full-page .wiki-shortcuts-button,
+.wiki-full-page :is(.wiki-keymap, .wiki-side-help, .wiki-stat-box, .wiki-keys-dialog,
+                    .wiki-landing pre, .wiki-landing code, .wiki-modeline, .wiki-keymap kbd) {
+  border-color: var(--ui-line);
+  background: var(--ui-wash);
+  color: var(--ui-ink);
+}
+.wiki-full-page .wiki-shortcuts-button:hover { background: var(--ui-hover); }
+.wiki-full-page .wiki-modeline { color: var(--ui-muted); }
+.wiki-full-page .wiki-landing pre { border-radius: var(--ui-rad-sm); }
+.wiki-full-page .wiki-landing code { border-radius: var(--ui-rad-xs); }
+.wiki-full-page .wiki-keys-dialog::backdrop { background: color-mix(in srgb, var(--ui-ink) 50%, transparent); }
+
+/* Syntax surfaces, editor, manual, and Org use the same compact controls. */
+.syntax-page :is(.syntax-command-button, .syntax-example-buttons button):hover { color: var(--ui-accent); }
+.syntax-page .syntax-connections a:hover { border-color: var(--ui-accent); }
+.org-document-page .org-page-topbar button {
+  min-height: var(--ui-control-height);
+  border-radius: var(--ui-rad-sm);
+  background: var(--ui-raised);
+  border-color: var(--ui-line);
+}
+.org-document-page .org-page-topbar button:hover { background: var(--ui-hover); }
+.org-document-page .org-entry-intro h1 { font-family: var(--ui-serif); color: var(--ui-ink); }
+.org-document-page .org-entry-intro p { font-family: var(--reading-font, var(--ui-serif)); color: var(--ui-subtle); }
+.editor-body :is(.save-button,.open-button,.reload-button),
+.manual-reader-body :is(.manual-command-button,.manual-home-button) {
+  border-radius: var(--ui-rad-sm);
+}
+
+/* Responsive navigation: never hide the only path to another workspace. */
+@media (max-width: 760px) {
+  .org-document-page .org-page-topbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 60px;
+    gap: 5px 14px;
+    padding-block: 9px;
+  }
+  .org-document-page .org-page-topbar nav {
+    display: flex;
+    flex: 1 0 100%;
+    order: 3;
+    overflow-x: auto;
+    scrollbar-width: thin;
+    gap: 16px;
+    padding: 4px 0 3px;
+  }
+  .org-document-page .org-page-topbar nav a { white-space: nowrap; }
+  .org-document-page .org-page-topbar button { margin-left: auto; }
+  .wiki-full-page .wiki-topbar {
+    flex-wrap: wrap;
+    height: auto;
+    align-content: center;
+    min-height: 64px;
+    gap: 6px 12px;
+    padding-block: 8px;
+  }
+  .wiki-full-page .wiki-toplinks { flex: 1 0 100%; order: 3; overflow-x: auto; margin: 0; padding-block: 4px; }
+  .wiki-full-page .wiki-toplinks a { white-space: nowrap; font-size: 11px; }
+  .wiki-full-page .wiki-layout { min-height: 0; }
+  .info-application { grid-template-rows: auto minmax(0, 1fr); }
+  .info-topbar { min-height: 58px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-setting-motion="full"]) *,
+  :root:not([data-setting-motion="full"]) *::before,
+  :root:not([data-setting-motion="full"]) *::after {
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+    animation-duration: .01ms !important;
+  }
+}
+@media print {
+  .portal-header, .org-page-topbar, .wiki-topbar, .editor-topbar { box-shadow: none; }
+  body { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

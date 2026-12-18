@@ -1660,6 +1660,13 @@ def simpler_exprs(expr: Expr) -> list[Expr]:
 def failure_signature(outcome: CaseOutcome) -> str:
     text = outcome.compiler_output or outcome.message or outcome.status
     for line in text.splitlines():
+        diagnostic = re.search(
+            r"(?:^|:\s)(?:internal compiler error|error|warning|fatal)"
+            r"\[(MON-\d{5})\]:",
+            line,
+        )
+        if diagnostic:
+            return diagnostic.group(1)
         if ": error:" in line or ": warning:" in line or "error:" in line:
             return re.sub(r"/[^\s:]+", "<path>", line.strip())[:200]
     return (outcome.message or outcome.status)[:200]

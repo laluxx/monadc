@@ -1,0 +1,22 @@
+:TEST-ID tests.type-system.string-type-literal-concrete-mismatch
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION type-system
+:TEST-CATEGORY type-annotations
+:TEST-SUBSET string-type-literals
+:TEST-QUALITY language-contract-regression
+:TEST-CONTEXT monadc.context.types.string-type-literals
+:TEST-PURPOSE A quoted concrete type name constrains values instead of behaving as a polymorphic type variable.
+:TEST-ATOM A String argument must be rejected by a function annotated with the quoted type literal "Int".
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC Couldn't match expected type
+:TEST-MENU type-system/string-type-literal-concrete-mismatch
+:TEST-MENU-PATH type-system/string-type-literal-concrete-mismatch
+:TEST-CLI-TARGET type-system string-type-literal-concrete-mismatch
+
+module Main
+
+define int-only-by-string-type :: "Int" -> "Int"
+  value -> value
+
+int-only-by-string-type "not an Int"

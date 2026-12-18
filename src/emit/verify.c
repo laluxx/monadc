@@ -4,9 +4,10 @@
  * IR verifier: structural and semantic sanity checks on the IR
  * after each transform pass to catch malformed ops or type mismatches.
  */
-#include "ir_internal.h"
-#include "ir.h"
+#include "emit_compat.h"
 #include "emit_internal.h"
+#include "ir.h"
+#include "ir_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,15 +17,16 @@ static bool ir_value_valid(const ir_func_t *f, int v) {
 }
 
 static bool ir_verify_inst_err(const ir_func_t *f, char *err, size_t err_len,
-                                const ir_inst_t *in, size_t index,
-                                const char *reason) {
+                               const ir_inst_t *in, size_t index,
+                               const char *reason) {
   char detail[384];
   const char *why = reason ? reason : "invalid instruction";
   ir_cfg_t cfg = {0};
-  if (f && index < f->len && ir_cfg_build_topology(f, &cfg) &&
-      cfg.inst_block && index < f->len) {
+  if (f && index < f->len && ir_cfg_build_topology(f, &cfg) && cfg.inst_block &&
+      index < f->len) {
     size_t block = cfg.inst_block[index];
-    if (block < cfg.block_count && cfg.block_label && cfg.block_label[block] >= 0)
+    if (block < cfg.block_count && cfg.block_label &&
+        cfg.block_label[block] >= 0)
       snprintf(detail, sizeof(detail), "%s [block=%zu label=L%lld]", why, block,
                (long long)cfg.block_label[block]);
     else
@@ -36,8 +38,7 @@ static bool ir_verify_inst_err(const ir_func_t *f, char *err, size_t err_len,
   return ir_inst_err(err, err_len, in, index, why);
 }
 
-static bool ir_value_defined(const ir_func_t *f, const bool *defined,
-                              int v) {
+static bool ir_value_defined(const ir_func_t *f, const bool *defined, int v) {
   return ir_value_valid(f, v) && defined && defined[v];
 }
 
@@ -63,7 +64,6 @@ bool ir_label_referenced(const ir_func_t *f, int64_t label) {
   return false;
 }
 
-
 /*
  * Instruction flags are part of IR's typed ABI metadata.  Keeping their
  * legality here prevents a malformed bundle from silently changing a call or
@@ -75,9 +75,8 @@ static bool ir_flags_valid(const ir_inst_t *in) {
   unsigned allowed = 0;
   switch (in->op) {
   case IR_CALL:
-    allowed = IR_INST_F_EXTERN | IR_INST_F_RET_F64 |
-              IR_INST_F_RET_F32 | IR_INST_F_SRET |
-              IR_INST_F_EFFECTS_KNOWN;
+    allowed = IR_INST_F_EXTERN | IR_INST_F_RET_F64 | IR_INST_F_RET_F32 |
+              IR_INST_F_SRET | IR_INST_F_EFFECTS_KNOWN;
     break;
   case IR_RET:
     allowed = IR_INST_F_RET_F64 | IR_INST_F_RET_F32;
@@ -108,8 +107,7 @@ static bool ir_flags_valid(const ir_inst_t *in) {
   return (in->flags & ~allowed) == 0 &&
          !((in->flags & IR_INST_F_MEM_F64) &&
            (in->flags & IR_INST_F_MEM_BYTE)) &&
-         !((in->flags & IR_INST_F_RET_F64) &&
-           (in->flags & IR_INST_F_RET_F32));
+         !((in->flags & IR_INST_F_RET_F64) && (in->flags & IR_INST_F_RET_F32));
 }
 
 /*
@@ -117,8 +115,7 @@ static bool ir_flags_valid(const ir_inst_t *in) {
  * Keep this check separate from the scalar operand verifier so malformed
  * incoming sets cannot reach SSA destruction or a native backend.
  */
-static bool ir_verify_phi_edges(const ir_func_t *f, char *err,
-                                 size_t err_len) {
+static bool ir_verify_phi_edges(const ir_func_t *f, char *err, size_t err_len) {
   ir_cfg_t cfg = {0};
   if (!ir_cfg_build(f, &cfg))
     return ir_err(err, err_len, "native IR verify: cannot build CFG");
@@ -130,8 +127,9 @@ static bool ir_verify_phi_edges(const ir_func_t *f, char *err,
     size_t predecessors = cfg.pred_offsets[block + 1] - cfg.pred_offsets[block];
     if (phi->phi_incoming_len != predecessors) {
       ir_cfg_free(&cfg);
-      return ir_verify_inst_err(f, err, err_len, phi, i,
-                             "phi incoming edges do not match CFG predecessors");
+      return ir_verify_inst_err(
+          f, err, err_len, phi, i,
+          "phi incoming edges do not match CFG predecessors");
     }
     for (size_t k = 0; k < phi->phi_incoming_len; ++k) {
       bool matched = false;
@@ -145,8 +143,9 @@ static bool ir_verify_phi_edges(const ir_func_t *f, char *err,
       }
       if (!matched) {
         ir_cfg_free(&cfg);
-        return ir_verify_inst_err(f, err, err_len, phi, i,
-                               "phi incoming label is not a CFG predecessor");
+        return ir_verify_inst_err(
+            f, err, err_len, phi, i,
+            "phi incoming label is not a CFG predecessor");
       }
     }
   }
@@ -155,7 +154,7 @@ static bool ir_verify_phi_edges(const ir_func_t *f, char *err,
 }
 
 static bool ir_verify_cfg_structure(const ir_func_t *f, char *err,
-                                     size_t err_len) {
+                                    size_t err_len) {
   ir_cfg_t cfg = {0};
   if (!ir_cfg_build(f, &cfg))
     return ir_err(err, err_len, "native IR verify: cannot build CFG");
@@ -175,8 +174,9 @@ static bool ir_verify_cfg_structure(const ir_func_t *f, char *err,
     if ((op == IR_BR || op == IR_BR_IF || op == IR_RET) &&
         end != cfg.block_end[block]) {
       ir_cfg_free(&cfg);
-      return ir_verify_inst_err(f, err, err_len, &f->data[end - 1], end - 1,
-                             "terminator is followed by a non-NOP instruction");
+      return ir_verify_inst_err(
+          f, err, err_len, &f->data[end - 1], end - 1,
+          "terminator is followed by a non-NOP instruction");
     }
   }
   ir_cfg_free(&cfg);
@@ -191,11 +191,12 @@ static bool cfg_dominates_bit_debug(const ir_cfg_t *cfg, size_t dominator,
 }
 
 static bool ir_value_dominates_use(const ir_func_t *f, const ir_cfg_t *cfg,
-                                     const int *definitions, int value,
-                                     size_t use, char *err, size_t err_len,
-                                     const ir_inst_t *in) {
+                                   const int *definitions, int value,
+                                   size_t use, char *err, size_t err_len,
+                                   const ir_inst_t *in) {
   if (value < 0 || !definitions || definitions[value] < 0)
-    return ir_verify_inst_err(f, err, err_len, in, use, "value has no definition");
+    return ir_verify_inst_err(f, err, err_len, in, use,
+                              "value has no definition");
   size_t def = (size_t)definitions[value];
   size_t def_block = cfg->inst_block[def];
   size_t use_block = cfg->inst_block[use];
@@ -209,39 +210,41 @@ static bool ir_value_dominates_use(const ir_func_t *f, const ir_cfg_t *cfg,
   if ((def_block == use_block && def < use) ||
       (def_block != use_block && ir_cfg_dominates(cfg, def_block, use_block)))
     return true;
-  if (getenv("TRACE_DOM")) {
-    fprintf(stderr, "[dom-debug] def_block=%zu (label=%lld reachable=%d) "
-                    "use_block=%zu (label=%lld reachable=%d)\n",
+  if (emit_debug_env_enabled("TRACE_DOM")) {
+    fprintf(stderr,
+            "[dom-debug] def_block=%zu (label=%lld reachable=%d) "
+            "use_block=%zu (label=%lld reachable=%d)\n",
             def_block, (long long)cfg->block_label[def_block],
             cfg->reachable[def_block], use_block,
             (long long)cfg->block_label[use_block], cfg->reachable[use_block]);
     for (size_t b = 0; b < cfg->block_count; ++b) {
-      fprintf(stderr, "  block %zu label=%lld reachable=%d idom=%d succ=[",
-              b, (long long)cfg->block_label[b], cfg->reachable[b],
+      fprintf(stderr, "  block %zu label=%lld reachable=%d idom=%d succ=[", b,
+              (long long)cfg->block_label[b], cfg->reachable[b],
               cfg->idom ? cfg->idom[b] : -2);
-      for (size_t si = cfg->succ_offsets[b]; si < cfg->succ_offsets[b + 1]; ++si)
+      for (size_t si = cfg->succ_offsets[b]; si < cfg->succ_offsets[b + 1];
+           ++si)
         fprintf(stderr, "%zu ", cfg->succ_blocks[si]);
       fprintf(stderr, "] pred=[");
-      for (size_t pi = cfg->pred_offsets[b]; pi < cfg->pred_offsets[b + 1]; ++pi)
+      for (size_t pi = cfg->pred_offsets[b]; pi < cfg->pred_offsets[b + 1];
+           ++pi)
         fprintf(stderr, "%zu ", cfg->pred_blocks[pi]);
       fprintf(stderr, "] dominates_use_block=%d\n",
               cfg_dominates_bit_debug(cfg, use_block, b));
     }
   }
   return ir_verify_inst_err(f, err, err_len, in, use,
-                         "value definition does not dominate its use");
+                            "value definition does not dominate its use");
 }
 
 static bool ir_select_condition_is_boolean(const ir_func_t *f, int value,
-                                            size_t before, unsigned depth) {
+                                           size_t before, unsigned depth) {
   if (!f || value < 0 || value >= f->next_value || depth > 16)
     return false;
   for (size_t i = before; i-- > 0;) {
     const ir_inst_t *def = &f->data[i];
     if (def->dst != value)
       continue;
-    if (def->op == IR_CMP_I64 || def->op == IR_CMP_F64 ||
-        def->op == IR_CMP_F32)
+    if (def->op == IR_CMP_I64 || def->op == IR_CMP_F64 || def->op == IR_CMP_F32)
       return true;
     if (def->op == IR_CONST_I64)
       return def->imm == 0 || def->imm == 1;
@@ -252,7 +255,7 @@ static bool ir_select_condition_is_boolean(const ir_func_t *f, int value,
 }
 
 static bool ir_verify_select_types(const ir_func_t *f, char *err,
-                                    size_t err_len) {
+                                   size_t err_len) {
   ir_type_map_t types = {0};
   if (!ir_type_map_init(&types, f, ir_max_local(f)))
     return ir_err(err, err_len, "native IR verify: cannot build type map");
@@ -269,7 +272,7 @@ static bool ir_verify_select_types(const ir_func_t *f, char *err,
           types.value_v128_f64[value] || types.value_v128_f32[value]) {
         ir_type_map_free(&types);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                                   "select.i64 requires i64 operands");
+                                  "select.i64 requires i64 operands");
       }
     }
   }
@@ -277,8 +280,7 @@ static bool ir_verify_select_types(const ir_func_t *f, char *err,
   return true;
 }
 
-static bool ir_verify_dominance(const ir_func_t *f, char *err,
-                                 size_t err_len) {
+static bool ir_verify_dominance(const ir_func_t *f, char *err, size_t err_len) {
   ir_cfg_t cfg = {0};
   if (!ir_cfg_build(f, &cfg))
     return ir_err(err, err_len, "native IR verify: cannot build CFG");
@@ -295,11 +297,11 @@ static bool ir_verify_dominance(const ir_func_t *f, char *err,
     return ir_err(err, err_len, "native IR verify: out of memory");
   }
 
-#define CHECK_DOMINATES(value)                                                \
-  do {                                                                        \
-    if (!ir_value_dominates_use(f, &cfg, definitions, (value), i, err, err_len, \
-                                 in))                                         \
-      goto fail;                                                              \
+#define CHECK_DOMINATES(value)                                                 \
+  do {                                                                         \
+    if (!ir_value_dominates_use(f, &cfg, definitions, (value), i, err,         \
+                                err_len, in))                                  \
+      goto fail;                                                               \
   } while (0)
 
   for (size_t i = 0; i < f->len; ++i) {
@@ -318,11 +320,11 @@ static bool ir_verify_dominance(const ir_func_t *f, char *err,
         if (pred >= 0 && !cfg.reachable[pred])
           continue;
         if (pred < 0 || value < 0 || !definitions || definitions[value] < 0 ||
-            !ir_cfg_dominates(&cfg,
-                                  cfg.inst_block[(size_t)definitions[value]],
-                                  (size_t)pred)) {
-          ir_verify_inst_err(f, err, err_len, in, i,
-                          "phi value does not dominate its predecessor edge");
+            !ir_cfg_dominates(&cfg, cfg.inst_block[(size_t)definitions[value]],
+                              (size_t)pred)) {
+          ir_verify_inst_err(
+              f, err, err_len, in, i,
+              "phi value does not dominate its predecessor edge");
           goto fail;
         }
         (void)phi_block;
@@ -352,7 +354,8 @@ static bool ir_verify_dominance(const ir_func_t *f, char *err,
     case IR_STORE_LOCAL:
     case IR_RET:
     case IR_BR_IF:
-      if (in->a >= 0) CHECK_DOMINATES(in->a);
+      if (in->a >= 0)
+        CHECK_DOMINATES(in->a);
       break;
     case IR_STORE_I64:
       CHECK_DOMINATES(in->a);
@@ -398,9 +401,12 @@ static bool ir_verify_dominance(const ir_func_t *f, char *err,
     case IR_CAPTURE_RET:
       break;
     case IR_BOUNDS_CHECK:
-      if (in->a >= 0) CHECK_DOMINATES(in->a);
-      if (in->b >= 0) CHECK_DOMINATES(in->b);
-      if (in->c >= 0) CHECK_DOMINATES(in->c);
+      if (in->a >= 0)
+        CHECK_DOMINATES(in->a);
+      if (in->b >= 0)
+        CHECK_DOMINATES(in->b);
+      if (in->c >= 0)
+        CHECK_DOMINATES(in->c);
       break;
     default:
       CHECK_DOMINATES(in->a);
@@ -440,8 +446,9 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
     const ir_inst_t *in = &f->data[i];
     if (in->op != IR_CALL && in->arg_sizes) {
       free(defined);
-      return ir_verify_inst_err(f, err, err_len, in, i,
-                             "non-call instruction has aggregate argument metadata");
+      return ir_verify_inst_err(
+          f, err, err_len, in, i,
+          "non-call instruction has aggregate argument metadata");
     }
     if (in->op < 0 || in->op >= IR_OP_COUNT) {
       free(defined);
@@ -450,7 +457,7 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
     if (!ir_flags_valid(in)) {
       free(defined);
       return ir_verify_inst_err(f, err, err_len, in, i,
-                             "invalid instruction flags");
+                                "invalid instruction flags");
     }
     if (in->op == IR_PHI) {
       /*
@@ -465,14 +472,15 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
           f->data[prev - 1].op != IR_PHI) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                               "phi is not at the start of its block");
+                                  "phi is not at the start of its block");
       }
     }
     if ((in->op == IR_CMP_I64 || in->op == IR_CMP_F64 ||
          in->op == IR_CMP_F32) &&
         in->cmp > IR_CMP_GE) {
       free(defined);
-      return ir_verify_inst_err(f, err, err_len, in, i, "unknown comparison predicate");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "unknown comparison predicate");
     }
     unsigned required_effects = ir_inst_effects(in);
     unsigned known_effects = ir_effect_known_mask();
@@ -480,9 +488,9 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
       free(defined);
       return ir_verify_inst_err(f, err, err_len, in, i, "invalid effect mask");
     }
-    bool trusted_call_ok =
-        in->op == IR_CALL && (in->flags & IR_INST_F_EFFECTS_KNOWN) &&
-        (in->effects & IR_EFFECT_CALL) != 0;
+    bool trusted_call_ok = in->op == IR_CALL &&
+                           (in->flags & IR_INST_F_EFFECTS_KNOWN) &&
+                           (in->effects & IR_EFFECT_CALL) != 0;
     if (in->effects != required_effects && !trusted_call_ok) {
       char detail[192];
       snprintf(detail, sizeof(detail),
@@ -496,36 +504,40 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
     if ((in->range.has_min && !in->range.has_max) ||
         (!in->range.has_min && in->range.has_max)) {
       free(defined);
-      return ir_verify_inst_err(f, err, err_len, in, i, "incomplete range fact");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "incomplete range fact");
     }
-    if (in->range.has_min && in->range.has_max && in->range.min > in->range.max) {
+    if (in->range.has_min && in->range.has_max &&
+        in->range.min > in->range.max) {
       free(defined);
       return ir_verify_inst_err(f, err, err_len, in, i, "invalid range fact");
     }
     if (in->dst < 0 && (in->range.has_min || in->range.has_max)) {
       free(defined);
       return ir_verify_inst_err(f, err, err_len, in, i,
-                           "range fact attached to non-value instruction");
+                                "range fact attached to non-value instruction");
     }
     if (in->op == IR_CONST_I64 && in->range.has_min && in->range.has_max &&
         (in->imm < in->range.min || in->imm > in->range.max)) {
       free(defined);
       return ir_verify_inst_err(f, err, err_len, in, i,
-                           "constant is excluded by its range fact");
+                                "constant is excluded by its range fact");
     }
     if ((!in->debug.line && in->debug.column) ||
         (!in->debug.line && in->debug.file && in->debug.file[0])) {
       free(defined);
-      return ir_verify_inst_err(f, err, err_len, in, i, "invalid debug location");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "invalid debug location");
     }
     if (in->dst >= f->next_value) {
       free(defined);
-      return ir_verify_inst_err(f, err, err_len, in, i, "invalid destination value");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "invalid destination value");
     }
     if (in->dst >= 0 && defined && defined[in->dst]) {
       free(defined);
       return ir_verify_inst_err(f, err, err_len, in, i,
-                          "destination value is already defined");
+                                "destination value is already defined");
     }
     switch (in->op) {
     case IR_NOP:
@@ -544,18 +556,19 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
     case IR_CONST_F32:
       if (in->dst < 0) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "constant has no destination");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "constant has no destination");
       }
       break;
-  case IR_SQRT_F64:
-  case IR_SIN_F64:
-  case IR_COS_F64:
-    if (in->dst < 0 || !ir_value_defined(f, defined, in->a)) {
-      free(defined);
-      return ir_verify_inst_err(f, err, err_len, in, i,
-                           "unary f64 operand is invalid");
-    }
-    break;
+    case IR_SQRT_F64:
+    case IR_SIN_F64:
+    case IR_COS_F64:
+      if (in->dst < 0 || !ir_value_defined(f, defined, in->a)) {
+        free(defined);
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "unary f64 operand is invalid");
+      }
+      break;
     case IR_COPY:
     case IR_I64_TO_F64:
     case IR_F64_TO_I64:
@@ -575,7 +588,8 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
     case IR_VEC8_SHUFFLE_F32:
       if (in->dst < 0 || !ir_value_defined(f, defined, in->a)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "invalid unary value operand");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "invalid unary value operand");
       }
       break;
     case IR_SELECT_I64:
@@ -584,15 +598,17 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
           !ir_value_defined(f, defined, in->c) ||
           !ir_select_condition_is_boolean(f, in->a, i, 0)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i,
-                                   "select.i64 requires an evaluated boolean and i64 values");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "select.i64 requires an evaluated boolean and i64 values");
       }
       break;
     case IR_PHI:
       if (in->dst < 0 || in->phi_incoming_len == 0 || !in->phi_incoming) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i,
-                               "phi requires a destination and incoming edges");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "phi requires a destination and incoming edges");
       }
       /*
        * PHIs may read a backedge value defined later in linear IR. CFG
@@ -603,16 +619,21 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
         int v = in->phi_incoming[k].value;
         bool has_definition = false;
         for (size_t j = 0; j < f->len; ++j)
-          if (f->data[j].dst == v) { has_definition = true; break; }
+          if (f->data[j].dst == v) {
+            has_definition = true;
+            break;
+          }
         if (!ir_value_valid(f, v) || !has_definition) {
           free(defined);
-          return ir_verify_inst_err(f, err, err_len, in, i, "phi has invalid incoming value");
+          return ir_verify_inst_err(f, err, err_len, in, i,
+                                    "phi has invalid incoming value");
         }
         for (size_t j = 0; j < k; ++j) {
           if (in->phi_incoming[j].predecessor_label ==
               in->phi_incoming[k].predecessor_label) {
             free(defined);
-            return ir_verify_inst_err(f, err, err_len, in, i, "phi has duplicate predecessor");
+            return ir_verify_inst_err(f, err, err_len, in, i,
+                                      "phi has duplicate predecessor");
           }
         }
       }
@@ -626,25 +647,31 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
     case IR_ADDR_LOCAL:
       if (in->dst < 0 || in->imm < 0) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "invalid local address");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "invalid local address");
       }
       break;
     case IR_ADDR_SYMBOL:
       if (in->dst < 0 || !in->symbol || !in->symbol[0]) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "addr.symbol requires a non-empty symbol");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "addr.symbol requires a non-empty symbol");
       }
       break;
     case IR_ALLOCA:
       if (in->dst < 0 || in->imm < 0) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "alloca requires a valid destination and positive size");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "alloca requires a valid destination and positive size");
       }
       break;
     case IR_COPY_STRUCT:
       if (in->a < 0 || in->b < 0 || in->imm < 0) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "copy.struct requires valid src, dst, and size");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "copy.struct requires valid src, dst, and size");
       }
       break;
     case IR_CAPTURE_RET:
@@ -652,22 +679,24 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
           (f->data[i - 1].op != IR_CALL &&
            f->data[i - 1].op != IR_CAPTURE_RET)) {
         free(defined);
-        return ir_inst_err(
-            err, err_len, in, i,
-            "capture.ret requires a call/capture chain immediately before it and selector 0..13");
+        return ir_inst_err(err, err_len, in, i,
+                           "capture.ret requires a call/capture chain "
+                           "immediately before it and selector 0..13");
       }
       break;
     case IR_STORE_LOCAL:
       if (in->imm < 0 || !ir_value_defined(f, defined, in->a)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "invalid local store");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "invalid local store");
       }
       break;
     case IR_STORE_I64:
       if (!ir_value_defined(f, defined, in->a) ||
           !ir_value_defined(f, defined, in->c)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "invalid memory store");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "invalid memory store");
       }
       break;
     case IR_VEC4_STORE_I64:
@@ -678,7 +707,7 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
           !ir_value_defined(f, defined, in->b >= 0 ? in->b : in->c)) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                               "invalid vector memory store");
+                                  "invalid vector memory store");
       }
       break;
     case IR_VEC4_FMA_F64:
@@ -688,27 +717,30 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
           !ir_value_defined(f, defined, in->c)) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                               "invalid ternary vector operands");
+                                  "invalid ternary vector operands");
       }
       break;
     case IR_RET:
       if (in->a >= 0 && !ir_value_defined(f, defined, in->a)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "invalid return value");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "invalid return value");
       }
       break;
     case IR_BR:
       if (!ir_label_exists(f, in->imm)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "missing branch target label");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "missing branch target label");
       }
       break;
     case IR_BR_IF:
       if (!ir_value_defined(f, defined, in->a) ||
           !ir_label_exists(f, in->imm)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i,
-                            "invalid conditional branch operand or target");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "invalid conditional branch operand or target");
       }
       break;
     case IR_CALL:
@@ -718,109 +750,119 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
       }
       if (in->imm < 0) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "negative call arg count");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "negative call arg count");
       }
-      if (in->imm == 0 &&
-          (in->a >= 0 || in->b >= 0 || in->c >= 0 || in->d >= 0 ||
-           in->e >= 0 || in->f >= 0)) {
+      if (in->imm == 0 && (in->a >= 0 || in->b >= 0 || in->c >= 0 ||
+                           in->d >= 0 || in->e >= 0 || in->f >= 0)) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                            "zero-argument call has value operands");
+                                  "zero-argument call has value operands");
       }
-      if (in->imm == 1 &&
-          (in->b >= 0 || in->c >= 0 || in->d >= 0 || in->e >= 0 ||
-           in->f >= 0)) {
+      if (in->imm == 1 && (in->b >= 0 || in->c >= 0 || in->d >= 0 ||
+                           in->e >= 0 || in->f >= 0)) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                            "one-argument call has extra value operand");
+                                  "one-argument call has extra value operand");
       }
       if (in->imm == 2 &&
           (in->c >= 0 || in->d >= 0 || in->e >= 0 || in->f >= 0)) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                            "two-argument call has extra value operand");
+                                  "two-argument call has extra value operand");
       }
       if (in->imm == 3 && (in->d >= 0 || in->e >= 0 || in->f >= 0)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i,
-                            "three-argument call has extra value operand");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "three-argument call has extra value operand");
       }
       if (in->imm == 4 && (in->e >= 0 || in->f >= 0)) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                            "four-argument call has extra value operand");
+                                  "four-argument call has extra value operand");
       }
       if (in->imm == 5 && in->f >= 0) {
         free(defined);
         return ir_verify_inst_err(f, err, err_len, in, i,
-                            "five-argument call has extra value operand");
+                                  "five-argument call has extra value operand");
       }
       if (in->imm > 0 && !ir_value_defined(f, defined, in->a)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "call arg0 is invalid");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "call arg0 is invalid");
       }
       if (in->imm > 1 && !ir_value_defined(f, defined, in->b)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "call arg1 is invalid");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "call arg1 is invalid");
       }
       if (in->imm > 2 && !ir_value_defined(f, defined, in->c)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "call arg2 is invalid");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "call arg2 is invalid");
       }
       if (in->imm > 3 && !ir_value_defined(f, defined, in->d)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "call arg3 is invalid");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "call arg3 is invalid");
       }
       if (in->imm > 4 && !ir_value_defined(f, defined, in->e)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "call arg4 is invalid");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "call arg4 is invalid");
       }
       if (in->imm > 5 && !ir_value_defined(f, defined, in->f)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "call arg5 is invalid");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "call arg5 is invalid");
       }
       if (in->imm > IR_CALL_MAX_ARGS) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i,
-                            "call exceeds the maximum supported argument count");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "call exceeds the maximum supported argument count");
       }
       if (in->arg_sizes && in->imm <= 0) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i,
-                               "zero-argument call has aggregate argument metadata");
+        return ir_verify_inst_err(
+            f, err, err_len, in, i,
+            "zero-argument call has aggregate argument metadata");
       }
       if (in->arg_sizes) {
         for (int64_t arg = 0; arg < in->imm; ++arg) {
           uint32_t packed = in->arg_sizes[arg];
           unsigned c0 = IR_ARG_AGG_CLASS(packed, 0);
           unsigned c1 = IR_ARG_AGG_CLASS(packed, 1);
-          if (packed != 0 &&
-              (IR_ARG_AGG_SIZE(packed) == 0 ||
-               c0 > IR_ARG_CLASS_AAPCS_INTEGER_A16 ||
-               c1 > IR_ARG_CLASS_AAPCS_INTEGER_A16)) {
+          if (packed != 0 && (IR_ARG_AGG_SIZE(packed) == 0 ||
+                              c0 > IR_ARG_CLASS_AAPCS_INTEGER_A16 ||
+                              c1 > IR_ARG_CLASS_AAPCS_INTEGER_A16)) {
             free(defined);
             return ir_verify_inst_err(f, err, err_len, in, i,
-                                   "invalid aggregate argument metadata");
+                                      "invalid aggregate argument metadata");
           }
         }
       }
       if (in->imm <= 6) {
         if (in->extra_args || in->extra_args_len != 0) {
           free(defined);
-          return ir_verify_inst_err(f, err, err_len, in, i,
-                              "call has stray stack-args for a register-only arity");
+          return ir_verify_inst_err(
+              f, err, err_len, in, i,
+              "call has stray stack-args for a register-only arity");
         }
       } else {
         size_t want = (size_t)(in->imm - 6);
         if (!in->extra_args || in->extra_args_len != want) {
           free(defined);
-          return ir_verify_inst_err(f, err, err_len, in, i,
-                              "call stack-arg count does not match arity");
+          return ir_verify_inst_err(
+              f, err, err_len, in, i,
+              "call stack-arg count does not match arity");
         }
         for (size_t k = 0; k < want; ++k) {
           if (!ir_value_defined(f, defined, in->extra_args[k])) {
             free(defined);
-            return ir_verify_inst_err(f, err, err_len, in, i, "call stack-arg is invalid");
+            return ir_verify_inst_err(f, err, err_len, in, i,
+                                      "call stack-arg is invalid");
           }
         }
       }
@@ -833,7 +875,8 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
       if (!ir_value_defined(f, defined, in->a) ||
           !ir_value_defined(f, defined, in->b)) {
         free(defined);
-        return ir_verify_inst_err(f, err, err_len, in, i, "invalid value operands");
+        return ir_verify_inst_err(f, err, err_len, in, i,
+                                  "invalid value operands");
       }
       break;
     }
@@ -856,16 +899,15 @@ bool ir_verify(const ir_func_t *f, char *err, size_t err_len) {
   return true;
 }
 
-bool ir_analyze_binary_fold(ir_op_t op, int64_t a, int64_t b,
-                                       int64_t *out) {
+bool ir_analyze_binary_fold(ir_op_t op, int64_t a, int64_t b, int64_t *out) {
   if (!out)
     return false;
   switch (op) {
   case IR_ADD_I64:
     /*
-     * the Emit i64 add/sub/mul wrapping semantics.  Spell that in unsigned arithmetic rather
-     * than relying on signed C overflow, since this evaluator is shared by
-     * constant folding, SCCP, and the IR VM.
+     * the Emit i64 add/sub/mul wrapping semantics.  Spell that in unsigned
+     * arithmetic rather than relying on signed C overflow, since this evaluator
+     * is shared by constant folding, SCCP, and the IR VM.
      */
     *out = (int64_t)((uint64_t)a + (uint64_t)b);
     return true;
@@ -918,9 +960,9 @@ bool ir_analyze_binary_fold(ir_op_t op, int64_t a, int64_t b,
   case IR_ROR32_I64: {
     uint32_t word = (uint32_t)a;
     unsigned shift = (unsigned)((uint64_t)b & 31u);
-    *out = (int64_t)(uint32_t)(shift == 0 ? word
-                                           : (word >> shift) |
-                                                 (word << (32 - shift)));
+    *out = (int64_t)(uint32_t)(shift == 0
+                                   ? word
+                                   : (word >> shift) | (word << (32 - shift)));
     return true;
   }
   default:
@@ -928,8 +970,7 @@ bool ir_analyze_binary_fold(ir_op_t op, int64_t a, int64_t b,
   }
 }
 
-bool ir_analyze_cmp_fold(ir_cmp_t cmp, int64_t a, int64_t b,
-                                    int64_t *out) {
+bool ir_analyze_cmp_fold(ir_cmp_t cmp, int64_t a, int64_t b, int64_t *out) {
   switch (cmp) {
   case IR_CMP_EQ:
     *out = a == b;
@@ -1033,8 +1074,7 @@ static bool ir_i64_mul_checked(int64_t a, int64_t b, int64_t *out) {
 #endif
 }
 
-static bool ir_range_from_corners(const int64_t *v, size_t n,
-                                      ir_range_t *out) {
+static bool ir_range_from_corners(const int64_t *v, size_t n, ir_range_t *out) {
   if (!v || n == 0 || !out)
     return false;
   int64_t lo = v[0];
@@ -1050,7 +1090,7 @@ static bool ir_range_from_corners(const int64_t *v, size_t n,
 }
 
 static bool ir_verify_fact_singleton(const ir_value_fact_t *fact,
-                                       int64_t *value) {
+                                     int64_t *value) {
   if (!fact || !value)
     return false;
   if (fact->known_const) {
@@ -1065,25 +1105,19 @@ static bool ir_verify_fact_singleton(const ir_value_fact_t *fact,
   return false;
 }
 
-static bool ir_fact_binary_range(ir_op_t op,
-                                     const ir_value_fact_t *a,
-                                     const ir_value_fact_t *b,
-                                     ir_range_t *out) {
+static bool ir_fact_binary_range(ir_op_t op, const ir_value_fact_t *a,
+                                 const ir_value_fact_t *b, ir_range_t *out) {
   if (!a || !b || !out)
     return false;
   if (op == IR_AND_I64) {
     if (b->known_const && b->const_value >= 0) {
-      *out = (ir_range_t){.has_min = true,
-                              .has_max = true,
-                              .min = 0,
-                              .max = b->const_value};
+      *out = (ir_range_t){
+          .has_min = true, .has_max = true, .min = 0, .max = b->const_value};
       return true;
     }
     if (a->known_const && a->const_value >= 0) {
-      *out = (ir_range_t){.has_min = true,
-                              .has_max = true,
-                              .min = 0,
-                              .max = a->const_value};
+      *out = (ir_range_t){
+          .has_min = true, .has_max = true, .min = 0, .max = a->const_value};
       return true;
     }
   }
@@ -1170,8 +1204,7 @@ static bool ir_fact_binary_range(ir_op_t op,
   }
   case IR_MOD_I64: {
     int64_t mod = 0;
-    if (!ir_verify_fact_singleton(b, &mod) || mod == 0 ||
-        mod == INT64_MIN)
+    if (!ir_verify_fact_singleton(b, &mod) || mod == 0 || mod == INT64_MIN)
       return false;
     int64_t mod_abs = mod < 0 ? (mod == INT64_MIN ? INT64_MAX : -mod) : mod;
     int64_t limit = mod_abs - 1;
@@ -1227,10 +1260,8 @@ static bool ir_fact_binary_range(ir_op_t op,
     return true;
   }
   case IR_ROR32_I64:
-    *out = (ir_range_t){.has_min = true,
-                           .has_max = true,
-                           .min = 0,
-                           .max = 0xffffffffLL};
+    *out = (ir_range_t){
+        .has_min = true, .has_max = true, .min = 0, .max = 0xffffffffLL};
     return true;
   case IR_AND_I64:
     if (!a->range.has_min || !a->range.has_max || !b->range.has_min ||
@@ -1267,17 +1298,17 @@ static bool ir_fact_binary_range(ir_op_t op,
   return true;
 }
 
-bool ir_metadata_summary(const ir_func_t *f,
-                             ir_metadata_summary_t *summary, char *err,
-                             size_t err_len) {
+bool ir_metadata_summary(const ir_func_t *f, ir_metadata_summary_t *summary,
+                         char *err, size_t err_len) {
   if (!f)
     return ir_err(err, err_len, "native IR metadata: missing function");
   if (!summary)
     return ir_err(err, err_len, "native IR metadata: missing summary output");
   char verify_err[256] = {0};
   if (!ir_verify(f, verify_err, sizeof(verify_err)))
-    return ir_err(err, err_len, "native IR metadata: verifier rejected input: %s",
-                   verify_err);
+    return ir_err(err, err_len,
+                  "native IR metadata: verifier rejected input: %s",
+                  verify_err);
   memset(summary, 0, sizeof(*summary));
   summary->instructions = f->len;
   summary->values = f->next_value > 0 ? (size_t)f->next_value : 0;
@@ -1323,18 +1354,20 @@ bool ir_metadata_summary(const ir_func_t *f,
 }
 
 void ir_metadata_summary_dump(FILE *out, const char *name,
-                                  const ir_metadata_summary_t *summary) {
+                              const ir_metadata_summary_t *summary) {
   if (!out || !summary)
     return;
-  fprintf(out,
-          "ir metadata function=%s insts=%zu values=%zu locals=%zu labels=%zu branches=%zu br_if=%zu calls=%zu returns=%zu ranges=%zu debug=%zu vector_attempted=%zu vector_rejected=%zu vectorized=%zu effects=0x%x\n",
-          name && name[0] ? name : "<anon>", summary->instructions,
-          summary->values, summary->locals, summary->labels,
-          summary->branches, summary->conditional_branches, summary->calls,
-          summary->returns, summary->range_facts, summary->debug_locs,
-          summary->vectorize_attempted_loops,
-          summary->vectorize_rejected_loops, summary->vectorized_loops,
-          summary->effect_mask);
+  fprintf(
+      out,
+      "ir metadata function=%s insts=%zu values=%zu locals=%zu labels=%zu "
+      "branches=%zu br_if=%zu calls=%zu returns=%zu ranges=%zu debug=%zu "
+      "vector_attempted=%zu vector_rejected=%zu vectorized=%zu effects=0x%x\n",
+      name && name[0] ? name : "<anon>", summary->instructions, summary->values,
+      summary->locals, summary->labels, summary->branches,
+      summary->conditional_branches, summary->calls, summary->returns,
+      summary->range_facts, summary->debug_locs,
+      summary->vectorize_attempted_loops, summary->vectorize_rejected_loops,
+      summary->vectorized_loops, summary->effect_mask);
   for (int op = 0; op < IR_OP_COUNT; ++op) {
     if (summary->ops[op])
       fprintf(out, "  op %-14s %zu\n", ir_op_name((ir_op_t)op),
@@ -1343,15 +1376,15 @@ void ir_metadata_summary_dump(FILE *out, const char *name,
 }
 
 bool ir_analyze_values(const ir_func_t *f, ir_value_fact_t *facts,
-                           size_t fact_count, char *err, size_t err_len) {
+                       size_t fact_count, char *err, size_t err_len) {
   if (!f)
     return ir_err(err, err_len, "native IR analysis: missing function");
   if (f->next_value < 0)
     return ir_err(err, err_len, "native IR analysis: invalid value count");
   if ((size_t)f->next_value > fact_count)
     return ir_err(err, err_len,
-                   "native IR analysis: fact table too small (%zu < %d)",
-                   fact_count, f->next_value);
+                  "native IR analysis: fact table too small (%zu < %d)",
+                  fact_count, f->next_value);
   if (facts && fact_count > 0)
     memset(facts, 0, fact_count * sizeof(*facts));
 
@@ -1444,8 +1477,8 @@ bool ir_analyze_values(const ir_func_t *f, ir_value_fact_t *facts,
       if (have_input && all_const)
         ir_fact_set_const(dst, const_value);
       else if (have_input && (have_min || have_max))
-        dst->range = (ir_range_t){.has_min = have_min, .has_max = have_max,
-                                      .min = lo, .max = hi};
+        dst->range = (ir_range_t){
+            .has_min = have_min, .has_max = have_max, .min = lo, .max = hi};
       break;
     }
     case IR_CMP_I64:
@@ -1458,7 +1491,7 @@ bool ir_analyze_values(const ir_func_t *f, ir_value_fact_t *facts,
           facts[in->b].known_const) {
         int64_t folded = 0;
         if (ir_analyze_cmp_fold(in->cmp, facts[in->a].const_value,
-                                    facts[in->b].const_value, &folded))
+                                facts[in->b].const_value, &folded))
           ir_fact_set_const(dst, folded);
       }
       break;
@@ -1468,7 +1501,7 @@ bool ir_analyze_values(const ir_func_t *f, ir_value_fact_t *facts,
           facts[in->b].known_const) {
         int64_t folded = 0;
         if (ir_analyze_binary_fold(in->op, facts[in->a].const_value,
-                                       facts[in->b].const_value, &folded)) {
+                                   facts[in->b].const_value, &folded)) {
           ir_fact_set_const(dst, folded);
           break;
         }
@@ -1487,8 +1520,7 @@ bool ir_analyze_values(const ir_func_t *f, ir_value_fact_t *facts,
   return true;
 }
 
-bool ir_validate_constraints(const ir_func_t *f, char *err,
-                                 size_t err_len) {
+bool ir_validate_constraints(const ir_func_t *f, char *err, size_t err_len) {
   if (!f)
     return ir_err(err, err_len, "native IR constraints: missing function");
   bool *known = NULL;
@@ -1509,31 +1541,34 @@ bool ir_validate_constraints(const ir_func_t *f, char *err,
       free(value);
       return ir_verify_inst_err(f, err, err_len, in, i, "unknown opcode");
     }
-    if (in->range.has_min && in->range.has_max && in->range.min > in->range.max) {
+    if (in->range.has_min && in->range.has_max &&
+        in->range.min > in->range.max) {
       free(known);
       free(value);
-      return ir_verify_inst_err(f, err, err_len, in, i, "range minimum exceeds maximum");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "range minimum exceeds maximum");
     }
-    if ((in->op == IR_SHL_I64 || in->op == IR_SAR_I64) &&
-        in->b >= 0 && known && known[in->b] &&
-        (value[in->b] < 0 || value[in->b] >= 64)) {
+    if ((in->op == IR_SHL_I64 || in->op == IR_SAR_I64) && in->b >= 0 && known &&
+        known[in->b] && (value[in->b] < 0 || value[in->b] >= 64)) {
       free(known);
       free(value);
-      return ir_verify_inst_err(f, err, err_len, in, i, "constant shift amount out of range");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "constant shift amount out of range");
     }
-    if ((in->op == IR_DIV_I64 || in->op == IR_MOD_I64) &&
-        in->b >= 0 && known && known[in->b] && value[in->b] == 0) {
+    if ((in->op == IR_DIV_I64 || in->op == IR_MOD_I64) && in->b >= 0 && known &&
+        known[in->b] && value[in->b] == 0) {
       free(known);
       free(value);
-      return ir_verify_inst_err(f, err, err_len, in, i, "constant divide/modulo by zero");
+      return ir_verify_inst_err(f, err, err_len, in, i,
+                                "constant divide/modulo by zero");
     }
-    if ((in->op == IR_DIV_I64 || in->op == IR_MOD_I64) &&
-        in->a >= 0 && in->b >= 0 && known && known[in->a] && known[in->b] &&
+    if ((in->op == IR_DIV_I64 || in->op == IR_MOD_I64) && in->a >= 0 &&
+        in->b >= 0 && known && known[in->a] && known[in->b] &&
         value[in->a] == INT64_MIN && value[in->b] == -1) {
       free(known);
       free(value);
       return ir_verify_inst_err(f, err, err_len, in, i,
-                          "constant signed divide/modulo overflow");
+                                "constant signed divide/modulo overflow");
     }
     if (in->dst >= 0 && known) {
       if (in->op == IR_CONST_I64) {

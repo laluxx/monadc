@@ -1,5 +1,6 @@
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,11 +20,14 @@
 #include "cli.h"
 #include "codegen.h"
 #include "compat.h"
+#include "compiler_diagnostic.h"
+#include "config.h"
 #include "dep.h"
 #include "emit/native_cli.h"
 #include "env.h"
 #include "features.h"
 #include "ffi.h"
+#include "linker_config.h"
 #include "macro.h"
 #include "module.h"
 #include "module_object.h"
@@ -41,6 +45,7 @@
 #include "tooling/format.h"
 #include "tooling/linker/monad_linker.h"
 #include "tooling/lint.h"
+#include "tooling/test_command.h"
 #include "typeclass.h"
 #include "types.h"
 #include "typst_emit.h"
@@ -65,6 +70,8 @@ typedef struct CompiledExport {
   LLVMValueRef func_ref; // FUNC only — valid only when not skipped
   AST *source_ast;       // FUNC only — core-owned implementation metadata
   char *hm_scheme;       // FUNC only — portable principal type scheme
+  bool is_opaque;        // dependent delta opacity, independent of code body
+  bool is_primitive;     // compiler-owned source primitive
   int adt_tag;           // ADT constructor only
 } CompiledExport;
 
@@ -74,12 +81,22 @@ typedef struct CompiledLayout {
   bool exported;
 } CompiledLayout;
 
+typedef struct CompiledTypeAlias {
+  char *name;
+  char **parameters;
+  size_t parameter_count;
+  char *target_name;
+  bool transparent;
+} CompiledTypeAlias;
+
 typedef struct CompiledModule {
   char *module_name;
+  char *source_identity;
   char *obj_path;
-  char *link_path;      // verified .mo for this compile, or NULL
-  bool was_skipped;     // compiled from .o timestamp, no LLVMValueRef
-  bool object_reused;   // linked object predates this compiler run
+  char *link_path;    // verified .mo for this compile, or NULL
+  bool was_skipped;   // compiled from .o timestamp, no LLVMValueRef
+  bool object_reused; // linked object predates this compiler run
+  bool qtt_interface_rejected;
   bool persistent_core; /* immutable Core metadata kept by batch */
   bool compiling;       // reserved during recursive dependency scan
   CompiledExport *exports;
@@ -88,6 +105,9 @@ typedef struct CompiledModule {
   CompiledLayout *layouts;
   size_t layout_count;
   size_t layout_cap;
+  CompiledTypeAlias *type_aliases;
+  size_t type_alias_count;
+  size_t type_alias_cap;
   TypeClassRegistry *tc_registry;
   QttInterface *qtt_interface;
   struct CompiledModule *next;
@@ -99,6 +119,109 @@ static CompiledModule *g_compiled = NULL;
  * ordinary CLI and REPL retain their strict per-transaction ownership. */
 static bool g_batch_mode = false;
 static const CompilerFlags *g_active_build_flags = NULL;
+
+static bool driver_trace_enabled(const char *environment_variable) {
+  if (g_active_build_flags && g_active_build_flags->diagnostic_policy.format ==
+                                  MON_DIAGNOSTIC_FORMAT_JSON)
+    return false;
+  return getenv(environment_variable) != NULL;
+}
+
+/* The reader's nominal registry is transient across recursive compilations.
+ * Imported signatures, unlike source spellings, retain resolved type identity.
+ * Restore only the constructors evidenced by those signatures. */
+static bool publish_dependent_nominal_type(DepCtx *ctx, const char *name);
+
+static bool is_nominal_type_constructor_name(const char *name) {
+  return name && name[0] >= 'A' && name[0] <= 'Z';
+}
+
+static bool publish_imported_type_names(DepCtx *ctx, const Type *type) {
+  if (!type)
+    return true;
+  switch (type->kind) {
+  case TYPE_LAYOUT:
+    return !is_nominal_type_constructor_name(type->layout_name) ||
+           (type_nominal_register(type->layout_name) &&
+            publish_dependent_nominal_type(ctx, type->layout_name));
+  case TYPE_APP:
+    return (!type->app_constructor || strcmp(type->app_constructor, "S") == 0 ||
+            !(type->app_constructor[0] >= 'A' &&
+              type->app_constructor[0] <= 'Z') ||
+            type_nominal_register(type->app_constructor)) &&
+           publish_imported_type_names(ctx, type->app_arg);
+  case TYPE_ARROW:
+    return publish_imported_type_names(ctx, type->arrow_param) &&
+           publish_imported_type_names(ctx, type->arrow_ret);
+  case TYPE_FN:
+    for (int i = 0; i < type->param_count; i++)
+      if (!publish_imported_type_names(ctx, type->params[i].type))
+        return false;
+    return publish_imported_type_names(ctx, type->return_type);
+  case TYPE_LIST:
+  case TYPE_UNION:
+  case TYPE_INTERSECTION:
+    for (int i = 0; i < type->list_count; i++)
+      if (!publish_imported_type_names(ctx, type->list_types[i]))
+        return false;
+    return true;
+  case TYPE_ARR:
+    return publish_imported_type_names(ctx, type->arr_element_type);
+  case TYPE_PTR:
+  case TYPE_OPTIONAL:
+  case TYPE_COLL:
+  case TYPE_SET:
+    return publish_imported_type_names(ctx, type->element_type);
+  case TYPE_MAP:
+    return publish_imported_type_names(ctx, type->map_key_type) &&
+           publish_imported_type_names(ctx, type->map_value_type);
+  default:
+    return true;
+  }
+}
+
+static bool publish_dependent_nominal_type(DepCtx *ctx, const char *name) {
+  if (!ctx || !name)
+    return true;
+  if (!type_nominal_is_registered(name) && !type_nominal_register(name))
+    return false;
+  char internal_name[320];
+  snprintf(internal_name, sizeof(internal_name), "__type_%s", name);
+  DepEnvEntry *entry = dep_env_lookup(ctx->globals, internal_name);
+  if (!entry) {
+    dep_env_declare(ctx->globals, internal_name, val_universe_n(0));
+    entry = dep_env_lookup(ctx->globals, internal_name);
+  }
+
+  /* Imported simple aliases are visible to HM through the type-alias
+   * registry, but their dependent definition does not cross the module
+   * boundary. Reuse the target's already-published kernel value so
+   * constructor fields such as `ValueId = Nat` remain definitionally equal
+   * to Nat rather than an unrelated forward nominal. */
+  if (entry && !entry->def_val) {
+    for (TypeAlias *alias = g_aliases; alias; alias = alias->next) {
+      if (alias->parameter_count != 0 || !alias->alias_name ||
+          strcmp(alias->alias_name, name) != 0 || !alias->target_name)
+        continue;
+      const char *target_name = strrchr(alias->target_name, '.');
+      target_name = target_name ? target_name + 1 : alias->target_name;
+      char target_type_name[320];
+      snprintf(target_type_name, sizeof(target_type_name), "__type_%s",
+               target_name);
+      DepEnvEntry *target = dep_env_lookup(ctx->globals, target_type_name);
+      const char *target_symbol = target_type_name;
+      if (!target || !target->type || !target->def_val) {
+        target = dep_env_lookup(ctx->globals, target_name);
+        target_symbol = target_name;
+      }
+      if (target && target->type && target->def_val)
+        dep_env_define(ctx->globals, internal_name, target->type,
+                       term_fvar(target_symbol), target->def_val, false);
+      break;
+    }
+  }
+  return true;
+}
 
 /* Return the number of fields exposed by an FFI layout name.  Clang records
  * typedef'd record names as alias entries with zero fields, while the named
@@ -130,16 +253,211 @@ static int ffi_wisp_layout_arity(const FFIContext *ffi,
   return 0;
 }
 
+static bool is_c_identifier_byte(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+static bool source_mentions_ffi_name(const char *source, const char *name) {
+  if (!source || !name || !*name)
+    return false;
+  size_t name_length = strlen(name);
+  const char *match = source;
+  while ((match = strstr(match, name)) != NULL) {
+    bool left_boundary =
+        match == source || !is_c_identifier_byte((unsigned char)match[-1]);
+    bool right_boundary =
+        !is_c_identifier_byte((unsigned char)match[name_length]);
+    if (left_boundary && right_boundary)
+      return true;
+    match++;
+  }
+  return false;
+}
+
+typedef struct {
+  const char *start;
+  uint32_t length;
+  uint32_t hash;
+} SourceIdentifier;
+
+typedef struct {
+  SourceIdentifier *slots;
+  size_t capacity;
+  size_t count;
+  SourceIdentifier inline_slots[128];
+} SourceIdentifierSet;
+
+static uint32_t source_identifier_hash(const char *text, size_t length) {
+  uint32_t hash = UINT32_C(2166136261);
+  for (size_t i = 0; i < length; i++) {
+    hash ^= (unsigned char)text[i];
+    hash *= UINT32_C(16777619);
+  }
+  return hash;
+}
+
+static bool source_identifier_matches(const SourceIdentifier *identifier,
+                                      const char *text, size_t length,
+                                      uint32_t hash) {
+  return identifier->start && identifier->hash == hash &&
+         identifier->length == length &&
+         memcmp(identifier->start, text, length) == 0;
+}
+
+static bool source_identifier_set_grow(SourceIdentifierSet *set) {
+  if (set->capacity > SIZE_MAX / 2)
+    return false;
+  size_t capacity = set->capacity * 2;
+  if (capacity > SIZE_MAX / sizeof(*set->slots))
+    return false;
+  SourceIdentifier *slots = calloc(capacity, sizeof(*slots));
+  if (!slots)
+    return false;
+  for (size_t i = 0; i < set->capacity; i++) {
+    SourceIdentifier identifier = set->slots[i];
+    if (!identifier.start)
+      continue;
+    size_t index = identifier.hash & (capacity - 1);
+    while (slots[index].start)
+      index = (index + 1) & (capacity - 1);
+    slots[index] = identifier;
+  }
+  if (set->slots != set->inline_slots)
+    free(set->slots);
+  set->slots = slots;
+  set->capacity = capacity;
+  return true;
+}
+
+static bool source_identifier_set_insert(SourceIdentifierSet *set,
+                                         const char *start, size_t length) {
+  if (length > UINT32_MAX)
+    return false;
+  uint32_t hash = source_identifier_hash(start, length);
+  size_t index = hash & (set->capacity - 1);
+  while (set->slots[index].start) {
+    if (source_identifier_matches(&set->slots[index], start, length, hash))
+      return true;
+    index = (index + 1) & (set->capacity - 1);
+  }
+  if (set->count + 1 > set->capacity - set->capacity / 4) {
+    if (!source_identifier_set_grow(set))
+      return false;
+    index = hash & (set->capacity - 1);
+    while (set->slots[index].start)
+      index = (index + 1) & (set->capacity - 1);
+  }
+  set->slots[index] = (SourceIdentifier){
+      .start = start,
+      .length = (uint32_t)length,
+      .hash = hash,
+  };
+  set->count++;
+  return true;
+}
+
+static void source_identifier_set_free(SourceIdentifierSet *set) {
+  if (set->slots != set->inline_slots)
+    free(set->slots);
+  set->slots = NULL;
+  set->capacity = 0;
+  set->count = 0;
+}
+
+static bool source_identifier_set_build(SourceIdentifierSet *set,
+                                        const char *source) {
+  memset(set, 0, sizeof(*set));
+  set->slots = set->inline_slots;
+  set->capacity = sizeof(set->inline_slots) / sizeof(set->inline_slots[0]);
+
+  const char *cursor = source;
+  while (*cursor) {
+    while (*cursor && !is_c_identifier_byte((unsigned char)*cursor))
+      cursor++;
+    const char *start = cursor;
+    while (*cursor && is_c_identifier_byte((unsigned char)*cursor))
+      cursor++;
+    if (cursor != start &&
+        !source_identifier_set_insert(set, start, (size_t)(cursor - start))) {
+      source_identifier_set_free(set);
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool source_identifier_set_contains(const SourceIdentifierSet *set,
+                                           const char *name) {
+  if (!name || !*name)
+    return false;
+  size_t length = strlen(name);
+  if (length > UINT32_MAX || !set->capacity)
+    return false;
+  uint32_t hash = source_identifier_hash(name, length);
+  size_t index = hash & (set->capacity - 1);
+  while (set->slots[index].start) {
+    if (source_identifier_matches(&set->slots[index], name, length, hash))
+      return true;
+    index = (index + 1) & (set->capacity - 1);
+  }
+  return false;
+}
+
+static bool source_name_is_identifier(const char *name) {
+  if (!name || !*name)
+    return false;
+  for (const unsigned char *byte = (const unsigned char *)name; *byte; byte++)
+    if (!is_c_identifier_byte(*byte))
+      return false;
+  return true;
+}
+
+static void register_ffi_wisp_arities(const FFIContext *ffi, const char *source,
+                                      bool register_nominals) {
+  if (!ffi || !source || (ffi->function_count == 0 && ffi->struct_count == 0))
+    return;
+  SourceIdentifierSet identifiers;
+  bool indexed = source_identifier_set_build(&identifiers, source);
+  for (int fi = 0; fi < ffi->function_count; fi++) {
+    const char *name = ffi->functions[fi].name;
+    bool mentioned = indexed && source_name_is_identifier(name)
+                         ? source_identifier_set_contains(&identifiers, name)
+                         : source_mentions_ffi_name(source, name);
+    if (mentioned)
+      wisp_register_arity(name, ffi->functions[fi].param_count);
+  }
+  for (int si = 0; si < ffi->struct_count; si++) {
+    const FFIStruct *layout = &ffi->structs[si];
+    if (!layout->name)
+      continue;
+    bool mentioned =
+        indexed && source_name_is_identifier(layout->name)
+            ? source_identifier_set_contains(&identifiers, layout->name)
+            : source_mentions_ffi_name(source, layout->name);
+    if (mentioned) {
+      int arity = ffi_wisp_layout_arity(ffi, layout);
+      if (arity > 0)
+        wisp_register_arity(layout->name, arity);
+    }
+    if (register_nominals)
+      type_nominal_register(layout->name);
+  }
+  if (indexed)
+    source_identifier_set_free(&identifiers);
+}
+
 /* Populate Wisp's frontend arity registry from include directives in one
- * source unit.  Dependency compilation intentionally clears that registry
- * when it finishes, so callers may replay this small pre-pass immediately
- * before parsing the unit that owns the source. */
+ * source unit. Dependency compilation can clear that registry, so parse the
+ * current unit's headers once after dependencies and before local Wisp parsing.
+ */
 static void register_source_ffi_arities(const char *source) {
   if (!source)
     return;
   FFIContext *ffi = ffi_context_create();
   if (!ffi)
     return;
+  ffi->emit_diagnostics = false;
   const char *p = source;
   while (*p) {
     while (*p == ' ' || *p == '\t')
@@ -188,14 +506,7 @@ static void register_source_ffi_arities(const char *source) {
     if (*p == '\n')
       p++;
   }
-  for (int fi = 0; fi < ffi->function_count; fi++)
-    wisp_register_arity(ffi->functions[fi].name,
-                        ffi->functions[fi].param_count);
-  for (int si = 0; si < ffi->struct_count; si++) {
-    int arity = ffi_wisp_layout_arity(ffi, &ffi->structs[si]);
-    if (arity > 0)
-      wisp_register_arity(ffi->structs[si].name, arity);
-  }
+  register_ffi_wisp_arities(ffi, source, true);
   ffi_context_free(ffi);
 }
 
@@ -203,19 +514,73 @@ static void register_source_ffi_arities(const char *source) {
  * are checked by HM inference and resolved by the typeclass registry.  Do not
  * reinterpret a class method such as Enum.succ as the dependent Nat
  * constructor with the same spelling. */
-static bool ast_list_contains_typeclass_call(AST *ast,
-                                             TypeClassRegistry *registry) {
-  if (!ast || ast->type != AST_LIST)
+static bool ast_contains_typeclass_call(AST *ast, TypeClassRegistry *registry) {
+  if (!ast)
     return false;
-  if (ast->list.count > 0 && ast->list.items[0]->type == AST_SYMBOL &&
-      tc_is_method(registry, ast->list.items[0]->symbol)) {
-    return true;
-  }
-  for (size_t i = 0; i < ast->list.count; i++) {
-    if (ast_list_contains_typeclass_call(ast->list.items[i], registry))
+  switch (ast->type) {
+  case AST_LIST:
+    if (ast->list.count > 0 && ast->list.items[0]->type == AST_SYMBOL &&
+        tc_is_method(registry, ast->list.items[0]->symbol))
       return true;
+    for (size_t i = 0; i < ast->list.count; i++)
+      if (ast_contains_typeclass_call(ast->list.items[i], registry))
+        return true;
+    return false;
+  case AST_ARRAY:
+    for (size_t i = 0; i < ast->array.element_count; i++)
+      if (ast_contains_typeclass_call(ast->array.elements[i], registry))
+        return true;
+    return false;
+  case AST_LAMBDA:
+    if (ast->lambda.body_count > 0) {
+      for (int i = 0; i < ast->lambda.body_count; i++)
+        if (ast_contains_typeclass_call(ast->lambda.body_exprs[i], registry))
+          return true;
+    } else if (ast_contains_typeclass_call(ast->lambda.body, registry)) {
+      return true;
+    }
+    return ast_contains_typeclass_call(ast->lambda.pattern_match, registry);
+  case AST_PMATCH:
+    for (int i = 0; i < ast->pmatch.clause_count; i++) {
+      ASTPMatchClause *clause = &ast->pmatch.clauses[i];
+      if (ast_contains_typeclass_call(clause->body, registry))
+        return true;
+      for (int j = 0; j < clause->guard_count; j++)
+        if (ast_contains_typeclass_call(clause->guard_conds[j], registry) ||
+            ast_contains_typeclass_call(clause->guard_bodies[j], registry))
+          return true;
+    }
+    return false;
+  case AST_RANGE:
+    return ast_contains_typeclass_call(ast->range.start, registry) ||
+           ast_contains_typeclass_call(ast->range.step, registry) ||
+           ast_contains_typeclass_call(ast->range.end, registry);
+  case AST_SET:
+    for (size_t i = 0; i < ast->set.element_count; i++)
+      if (ast_contains_typeclass_call(ast->set.elements[i], registry))
+        return true;
+    return false;
+  case AST_MAP:
+    for (size_t i = 0; i < ast->map.count; i++)
+      if (ast_contains_typeclass_call(ast->map.keys[i], registry) ||
+          ast_contains_typeclass_call(ast->map.vals[i], registry))
+        return true;
+    return false;
+  case AST_REFINEMENT:
+    return ast_contains_typeclass_call(ast->refinement.predicate, registry);
+  case AST_TESTS:
+    for (int i = 0; i < ast->tests.count; i++)
+      if (ast_contains_typeclass_call(ast->tests.assertions[i], registry))
+        return true;
+    return false;
+  case AST_JUDGMENT:
+    return ast_contains_typeclass_call(ast->judgment.context, registry) ||
+           ast_contains_typeclass_call(ast->judgment.expression, registry) ||
+           ast_contains_typeclass_call(ast->judgment.equal_to, registry) ||
+           ast_contains_typeclass_call(ast->judgment.claimed_type, registry);
+  default:
+    return false;
   }
-  return false;
 }
 
 static void trace_qtt_toplevel(AST *ast) {
@@ -272,6 +637,10 @@ static void ffi_libs_add(FFIContext *ffi) {
         dir_stem[dlen] = '\0';
       }
     }
+    /* This API is supplied by the selected runtime archive. Do not infer a
+     * second -lmonad dependency from an unrelated installed shared library. */
+    if (strcmp(dir_stem, "monad") == 0 && strcmp(base, "process.h") == 0)
+      continue;
     /* Try progressively shorter stems by stripping trailing digits
      * e.g. glfw3 -> glfw, gl2 -> gl, so headers like glfw3.h and
      * gl2.h find their actual libraries libglfw.so and libGL.so */
@@ -380,6 +749,18 @@ static CompiledModule *registry_find(const char *name) {
   if (!name)
     return NULL;
 
+  for (CompiledModule *m = g_compiled; m; m = m->next) {
+    if (m->module_name && strcmp(m->module_name, name) == 0)
+      return m;
+  }
+
+  /* Short-name imports are supported only when their tail is unambiguous.
+   * A qualified request such as Data.Nat must not bind to another module
+   * whose final component happens to be Nat. */
+  if (strchr(name, '.') || strchr(name, '/'))
+    return NULL;
+
+  CompiledModule *match = NULL;
   const char *name_dot = strrchr(name, '.');
   const char *name_tail_dot = name_dot ? name_dot + 1 : name;
   const char *name_tail_slash = registry_path_tail(name);
@@ -393,23 +774,27 @@ static CompiledModule *registry_find(const char *name) {
     const char *mn_tail_dot = mn_dot ? mn_dot + 1 : mn;
     const char *mn_tail_slash = registry_path_tail(mn);
 
-    if (strcmp(mn, name) == 0)
-      return m;
     if (strcmp(mn_tail_dot, name) == 0)
-      return m;
+      goto found_match;
     if (strcmp(mn_tail_slash, name) == 0)
-      return m;
+      goto found_match;
     if (strcmp(mn, name_tail_dot) == 0)
-      return m;
+      goto found_match;
     if (strcmp(mn, name_tail_slash) == 0)
-      return m;
+      goto found_match;
     if (strcmp(mn_tail_dot, name_tail_dot) == 0)
-      return m;
+      goto found_match;
     if (strcmp(mn_tail_slash, name_tail_slash) == 0)
-      return m;
+      goto found_match;
+    continue;
+
+  found_match:
+    if (match && match != m)
+      return NULL;
+    match = m;
   }
 
-  return NULL;
+  return match;
 }
 
 static CompiledModule *registry_find_by_obj(const char *obj_path) {
@@ -446,6 +831,176 @@ static void registry_grow(CompiledModule *m) {
     return;
   m->export_cap *= 2;
   m->exports = realloc(m->exports, sizeof(CompiledExport) * m->export_cap);
+}
+
+static void registry_clear_type_aliases(CompiledModule *module) {
+  if (!module)
+    return;
+  for (size_t i = 0; i < module->type_alias_count; i++) {
+    CompiledTypeAlias *alias = &module->type_aliases[i];
+    free(alias->name);
+    for (size_t parameter = 0; parameter < alias->parameter_count; parameter++)
+      free(alias->parameters[parameter]);
+    free(alias->parameters);
+    free(alias->target_name);
+  }
+  free(module->type_aliases);
+  module->type_aliases = NULL;
+  module->type_alias_count = 0;
+  module->type_alias_cap = 0;
+}
+
+static bool registry_push_type_alias(CompiledModule *module, const char *name,
+                                     const char *const *parameters,
+                                     size_t parameter_count,
+                                     const char *target_name,
+                                     bool transparent) {
+  if (!module || !name || !*name || !target_name ||
+      (parameter_count && !parameters))
+    return false;
+  if (module->type_alias_count == module->type_alias_cap) {
+    size_t capacity = module->type_alias_cap ? module->type_alias_cap * 2 : 4;
+    if (capacity < module->type_alias_cap ||
+        capacity > SIZE_MAX / sizeof(*module->type_aliases))
+      return false;
+    CompiledTypeAlias *aliases =
+        realloc(module->type_aliases, capacity * sizeof(*aliases));
+    if (!aliases)
+      return false;
+    module->type_aliases = aliases;
+    module->type_alias_cap = capacity;
+  }
+
+  CompiledTypeAlias alias = {0};
+  alias.name = strdup(name);
+  alias.target_name = strdup(target_name);
+  alias.parameters = parameter_count
+                         ? calloc(parameter_count, sizeof(*alias.parameters))
+                         : NULL;
+  if (!alias.name || !alias.target_name ||
+      (parameter_count && !alias.parameters)) {
+    free(alias.name);
+    free(alias.target_name);
+    free(alias.parameters);
+    return false;
+  }
+  alias.parameter_count = parameter_count;
+  alias.transparent = transparent && parameter_count == 0;
+  for (size_t i = 0; i < parameter_count; i++) {
+    alias.parameters[i] = strdup(parameters[i]);
+    if (!alias.parameters[i]) {
+      for (size_t j = 0; j < i; j++)
+        free(alias.parameters[j]);
+      free(alias.parameters);
+      free(alias.name);
+      free(alias.target_name);
+      return false;
+    }
+  }
+  module->type_aliases[module->type_alias_count++] = alias;
+  return true;
+}
+
+static char *compiled_type_alias_target(const AST *declaration) {
+  if (!declaration || declaration->type != AST_REFINEMENT ||
+      !declaration->refinement.base_type)
+    return NULL;
+  const size_t parameter_count = declaration->refinement.type_parameter_count;
+  size_t length = strlen(declaration->refinement.name) + 1;
+  for (size_t i = 0; i < parameter_count; i++) {
+    size_t parameter_length =
+        strlen(declaration->refinement.type_parameters[i]);
+    if (parameter_length > SIZE_MAX - length - 1)
+      return NULL;
+    length += parameter_length + 1;
+  }
+  char *application = malloc(length);
+  if (!application)
+    return NULL;
+  size_t used =
+      (size_t)sprintf(application, "%s", declaration->refinement.name);
+  for (size_t i = 0; i < parameter_count; i++)
+    used += (size_t)sprintf(application + used, " %s",
+                            declaration->refinement.type_parameters[i]);
+  char *target =
+      parameter_count ? type_alias_expand_application(application) : NULL;
+  free(application);
+  return target ? target : strdup(declaration->refinement.base_type);
+}
+
+static bool registry_capture_type_aliases(CompiledModule *module,
+                                          ModuleDecl *module_decl,
+                                          const ASTList *expressions,
+                                          size_t first_code) {
+  registry_clear_type_aliases(module);
+  if (!module || !module_decl || !expressions)
+    return true;
+  for (size_t i = first_code; i < expressions->count; i++) {
+    AST *declaration = expressions->exprs[i];
+    if (!declaration || declaration->type != AST_REFINEMENT ||
+        !declaration->refinement.name || !declaration->refinement.base_type)
+      continue;
+    if (module_decl_is_exported(module_decl, declaration->refinement.name)) {
+      char *target = compiled_type_alias_target(declaration);
+      bool transparent = !declaration->refinement.predicate &&
+                         declaration->refinement.type_parameter_count == 0;
+      if (!target ||
+          !registry_push_type_alias(
+              module, declaration->refinement.name,
+              (const char *const *)declaration->refinement.type_parameters,
+              declaration->refinement.type_parameter_count, target,
+              transparent)) {
+        free(target);
+        return false;
+      }
+      free(target);
+    }
+    const char *alias_name = declaration->refinement.alias_name;
+    if (alias_name && *alias_name &&
+        module_decl_is_exported(module_decl, alias_name) &&
+        !registry_push_type_alias(
+            module, alias_name, NULL, 0, declaration->refinement.name,
+            !declaration->refinement.predicate &&
+                declaration->refinement.type_parameter_count == 0))
+      return false;
+  }
+  return true;
+}
+
+static bool register_imported_type_aliases(const CompiledModule *module,
+                                           ImportDecl *import) {
+  if (!module || !import)
+    return true;
+  bool unqualified = import->mode != IMPORT_QUALIFIED;
+  bool qualified =
+      import->mode == IMPORT_QUALIFIED || import->mode == IMPORT_UNQUALIFIED;
+  const char *prefix = import_decl_prefix(import);
+  for (size_t i = 0; i < module->type_alias_count; i++) {
+    const CompiledTypeAlias *alias = &module->type_aliases[i];
+    if (!import_decl_includes_symbol(import, alias->name))
+      continue;
+    if (unqualified) {
+      type_alias_register_parameterized(
+          alias->name, (const char *const *)alias->parameters,
+          alias->parameter_count, alias->target_name);
+      if (alias->transparent)
+        type_alias_mark_transparent(alias->name);
+    }
+    if (qualified && prefix && *prefix) {
+      size_t length = strlen(prefix) + 1 + strlen(alias->name) + 1;
+      char *qualified_name = malloc(length);
+      if (!qualified_name)
+        return false;
+      snprintf(qualified_name, length, "%s.%s", prefix, alias->name);
+      type_alias_register_parameterized(
+          qualified_name, (const char *const *)alias->parameters,
+          alias->parameter_count, alias->target_name);
+      if (alias->transparent)
+        type_alias_mark_transparent(qualified_name);
+      free(qualified_name);
+    }
+  }
+  return true;
 }
 
 static void registry_push_var(CompiledModule *m, const char *local,
@@ -497,8 +1052,9 @@ static Type *registry_resolve_user_type(Env *env, const char *name) {
 static void registry_push_func(CompiledModule *m, const char *local,
                                const char *mangled, Type *ret, EnvParam *params,
                                int pc, LLVMValueRef fn, AST *source_ast,
-                               EnvEntryKind kind, int adt_tag,
-                               Env *provider_env, TypeScheme *provider_scheme) {
+                               EnvEntryKind kind, int adt_tag, bool is_opaque,
+                               bool is_primitive, Env *provider_env,
+                               TypeScheme *provider_scheme) {
   registry_grow(m);
   CompiledExport *e = &m->exports[m->export_count++];
   memset(e, 0, sizeof(*e));
@@ -531,6 +1087,8 @@ static void registry_push_func(CompiledModule *m, const char *local,
   e->param_count = pc;
   e->func_ref = fn;
   e->source_ast = ast_clone(source_ast);
+  e->is_opaque = is_opaque;
+  e->is_primitive = is_primitive;
   if (provider_scheme)
     e->hm_scheme = infer_type_scheme_serialize(provider_scheme);
   if (pc > 0 && params) {
@@ -549,7 +1107,7 @@ static void registry_push_func(CompiledModule *m, const char *local,
       e->params[i].type = type_clone(param_type ? param_type : type_unknown());
     }
   }
-  if (getenv("MONAD_MODULE_DEBUG")) {
+  if (driver_trace_enabled("MONAD_MODULE_DEBUG")) {
     fprintf(stderr, "[module-export] %s kind=%d return=%s", local, (int)kind,
             type_to_string(e->return_type));
     for (int i = 0; i < e->param_count; i++)
@@ -604,6 +1162,7 @@ static void registry_free_module(CompiledModule *m) {
   if (!m)
     return;
   free(m->module_name);
+  free(m->source_identity);
   free(m->obj_path);
   free(m->link_path);
   for (size_t i = 0; i < m->export_count; i++) {
@@ -628,6 +1187,7 @@ static void registry_free_module(CompiledModule *m) {
     type_free(m->layouts[i].type);
   }
   free(m->layouts);
+  registry_clear_type_aliases(m);
   tc_registry_free(m->tc_registry);
   qtt_interface_free(m->qtt_interface);
   free(m);
@@ -683,10 +1243,8 @@ const char **repl_get_compiled_obj_paths(void) {
 
 static char *read_file(const char *path) {
   FILE *f = fopen(path, "rb");
-  if (!f) {
-    fprintf(stderr, "Cannot open file: %s\n", path);
-    exit(1);
-  }
+  if (!f)
+    return NULL;
   fseek(f, 0, SEEK_END);
   long sz = ftell(f);
   fseek(f, 0, SEEK_SET);
@@ -695,6 +1253,31 @@ static char *read_file(const char *path) {
   src[n] = '\0';
   fclose(f);
   return src;
+}
+
+static void emit_driver_error(CompilerFlags *flags, MonDiagnosticId id,
+                              const char *filename, const AST *ast,
+                              const char *message) {
+  uint32_t line = ast && ast->line > 0 ? (uint32_t)ast->line : 0;
+  uint32_t column = ast && ast->column > 0 ? (uint32_t)ast->column : 0;
+  uint32_t end_column =
+      ast && ast->end_column > 0 ? (uint32_t)ast->end_column : 0;
+  if (mon_diag_emit(stderr, &flags->diagnostic_policy, id, filename, line,
+                    column, line, end_column, message))
+    flags->diagnostic_failed = true;
+}
+
+static void emit_nominal_type_registration_failure(CompilerFlags *flags,
+                                                   const char *filename,
+                                                   const AST *ast,
+                                                   const char *name) {
+  char message[512];
+  snprintf(message, sizeof(message),
+           "validated nominal type '%s' could not be published to the "
+           "compiler type registry",
+           name ? name : "<unknown>");
+  emit_driver_error(flags, MON_DIAG_INTERNAL_NOMINAL_TYPE_REGISTRATION_FAILED,
+                    filename, ast, message);
 }
 
 static int64_t file_mtime_ns(const char *path) {
@@ -745,67 +1328,6 @@ static const char *host_no_pie_flag(void) {
 }
 
 static bool file_exists(const char *path) { return access(path, F_OK) == 0; }
-
-/* Return whether NAME can be resolved through the host PATH.  This is kept
- * deliberately small and side-effect free because it runs for every native
- * fixture link.  The linker itself still validates that the selected tool can
- * consume the target objects. */
-static bool host_command_exists(const char *name) {
-  if (!name || !*name)
-    return false;
-  const char *path = getenv("PATH");
-  if (!path || !*path)
-    return false;
-
-  const char *cursor = path;
-  while (*cursor) {
-    const char *sep = strchr(cursor, ':');
-    size_t dir_len = sep ? (size_t)(sep - cursor) : strlen(cursor);
-    if (dir_len == 0)
-      dir_len = 1; /* an empty PATH component means the current dir */
-
-    char candidate[1024];
-    if (dir_len + 1 + strlen(name) + 1 <= sizeof(candidate)) {
-      if (dir_len == 1 && cursor[0] == ':')
-        snprintf(candidate, sizeof(candidate), "./%s", name);
-      else
-        snprintf(candidate, sizeof(candidate), "%.*s/%s", (int)dir_len, cursor,
-                 name);
-      if (access(candidate,
-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
-                 F_OK
-#else
-                 X_OK
-#endif
-                 ) == 0)
-        return true;
-    }
-    if (!sep)
-      break;
-    cursor = sep + 1;
-  }
-  return false;
-}
-
-/* lld is substantially faster for Monad's many-object fixture links, but it
- * is not available on every supported host.  Prefer it when installed and
- * retain an explicit MONAD_LINKER=bfd escape hatch for toolchain debugging.
- * MONAD_LINKER=lld makes the choice explicit and lets clang report a useful
- * error if that linker is unavailable. */
-static const char *host_linker_flag(void) {
-#if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
-  const char *requested = getenv("MONAD_LINKER");
-  return (requested && strcmp(requested, "lld") == 0) ? " -fuse-ld=lld" : "";
-#else
-  const char *requested = getenv("MONAD_LINKER");
-  if (requested && strcmp(requested, "bfd") == 0)
-    return "";
-  if ((requested && strcmp(requested, "lld") == 0) ||
-      (!requested && host_command_exists("ld.lld")))
-    return " -fuse-ld=lld";
-  return "";
-#endif
-}
 
 static bool dir_exists(const char *path) {
   struct stat st;
@@ -1040,6 +1562,10 @@ static char *monad_core_dir(void) {
   return strdup("/usr/local/lib/monad/core");
 }
 
+static bool monad_core_loading_disabled(void) {
+  return repl_core_loading_disabled();
+}
+
 static char *runtime_archive_path(void) {
   const char *env_runtime = getenv("MONAD_RUNTIME_LIB");
   if (env_runtime && *env_runtime)
@@ -1167,13 +1693,23 @@ static LLVMCodeGenOptLevel codegen_opt_level(int level) {
   return LLVMCodeGenLevelAggressive;
 }
 
-static bool emit_object(LLVMModuleRef mod, const char *obj_path,
-                        int opt_level) {
+static bool emit_object(LLVMModuleRef mod, const char *obj_path, int opt_level,
+                        MonDiagnosticId *failure_id, char *failure_message,
+                        size_t failure_message_size) {
+  if (failure_id)
+    *failure_id = MON_DIAG_NONE;
+  if (failure_message && failure_message_size)
+    failure_message[0] = '\0';
   char *triple = LLVMGetDefaultTargetTriple();
   char *error = NULL;
   LLVMTargetRef target;
   if (LLVMGetTargetFromTriple(triple, &target, &error) != 0) {
-    fprintf(stderr, "target error: %s\n", error);
+    if (failure_id)
+      *failure_id = MON_DIAG_TARGET_INITIALIZATION_FAILED;
+    if (failure_message && failure_message_size)
+      snprintf(failure_message, failure_message_size,
+               "cannot initialize target '%s': %s",
+               triple ? triple : "<unknown>", error ? error : "unknown error");
     LLVMDisposeMessage(error);
     LLVMDisposeMessage(triple);
     return false;
@@ -1181,11 +1717,26 @@ static bool emit_object(LLVMModuleRef mod, const char *obj_path,
   LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
       target, triple, "generic", "", codegen_opt_level(opt_level), LLVMRelocPIC,
       LLVMCodeModelDefault);
+  if (!tm) {
+    if (failure_id)
+      *failure_id = MON_DIAG_TARGET_INITIALIZATION_FAILED;
+    if (failure_message && failure_message_size)
+      snprintf(failure_message, failure_message_size,
+               "cannot create target machine for '%s'",
+               triple ? triple : "<unknown>");
+    LLVMDisposeMessage(triple);
+    return false;
+  }
   char buf[512];
   snprintf(buf, sizeof(buf), "%s", obj_path);
   bool ok = true;
   if (LLVMTargetMachineEmitToFile(tm, mod, buf, LLVMObjectFile, &error) != 0) {
-    fprintf(stderr, "emit error for %s: %s\n", obj_path, error);
+    if (failure_id)
+      *failure_id = MON_DIAG_OBJECT_EMISSION_FAILED;
+    if (failure_message && failure_message_size)
+      snprintf(failure_message, failure_message_size,
+               "cannot emit object file '%s': %s", obj_path,
+               error ? error : "unknown LLVM error");
     LLVMDisposeMessage(error);
     ok = false;
   }
@@ -1242,24 +1793,113 @@ register_interface_effect_judgment(const char *identity, const char *name,
      * authoritative; refusing the whole module here made harmless
      * duplicate/reordered Prelude imports abort Data.Set at boot. */
     if (qtt_compiler_trace_detailed())
-      fprintf(stderr, "warning: retained existing effect judgment for %s\n",
+      fprintf(stderr, "qtt trace: retained existing effect judgment for %s\n",
               name);
     return true;
   }
   return true;
 }
 
+static void emit_codegen_context_error(CodegenContext *ctx, MonDiagnosticId id,
+                                       const char *message) {
+  if (mon_diag_emit(stderr, &ctx->diagnostic_policy, id, parser_get_filename(),
+                    0, 0, 0, 0, message) &&
+      ctx->diagnostic_failed)
+    *ctx->diagnostic_failed = true;
+}
+
+static bool module_declares_name(AST **expressions, size_t expression_count,
+                                 const char *name) {
+  if (!expressions || !name)
+    return false;
+
+  for (size_t i = 0; i < expression_count; i++) {
+    AST *expression = expressions[i];
+    if (!expression)
+      continue;
+
+    switch (expression->type) {
+    case AST_LIST:
+      if (expression->list.count >= 2 &&
+          expression->list.items[0]->type == AST_SYMBOL &&
+          strcmp(expression->list.items[0]->symbol, "define") == 0 &&
+          expression->list.items[1]->type == AST_SYMBOL &&
+          strcmp(expression->list.items[1]->symbol, name) == 0)
+        return true;
+      break;
+    case AST_DATA:
+      if (expression->data.name && strcmp(expression->data.name, name) == 0)
+        return true;
+      for (int j = 0; j < expression->data.constructor_count; j++)
+        if (expression->data.constructors[j].name &&
+            strcmp(expression->data.constructors[j].name, name) == 0)
+          return true;
+      break;
+    case AST_CLASS:
+      if (expression->class_decl.name &&
+          strcmp(expression->class_decl.name, name) == 0)
+        return true;
+      for (int j = 0; j < expression->class_decl.method_count; j++)
+        if (expression->class_decl.method_names[j] &&
+            strcmp(expression->class_decl.method_names[j], name) == 0)
+          return true;
+      break;
+    case AST_REFINEMENT:
+      if ((expression->refinement.name &&
+           strcmp(expression->refinement.name, name) == 0) ||
+          (expression->refinement.alias_name &&
+           strcmp(expression->refinement.alias_name, name) == 0))
+        return true;
+      break;
+    case AST_TYPE_SET:
+      if (expression->type_set.name &&
+          strcmp(expression->type_set.name, name) == 0)
+        return true;
+      break;
+    case AST_LAYOUT:
+      if (expression->layout.name && strcmp(expression->layout.name, name) == 0)
+        return true;
+      break;
+    default:
+      break;
+    }
+  }
+
+  return false;
+}
+
 static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
-                              ImportDecl *import) {
+                              ImportDecl *import, AST **local_expressions,
+                              size_t local_expression_count) {
+  /* Recover declaration ownership before decoding portable signatures. The
+   * importer may have compiled another dependency since this module, clearing
+   * the transient registry. A serialized nominal Int must retain the pos /
+   * negsuc representation when its constructors are explicitly imported. */
+  if (dep)
+    for (size_t i = 0; i < dep->export_count; i++) {
+      CompiledExport *entry = &dep->exports[i];
+      AST *data = entry->source_ast;
+      if (entry->kind == ENV_ADT_CTOR && data && data->type == AST_DATA &&
+          import_decl_includes_symbol(import, entry->local_name) &&
+          !type_nominal_declare(data->data.name)) {
+        emit_codegen_context_error(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY,
+                                   "cannot restore imported data type name");
+        return false;
+      }
+    }
   if (dep && dep->qtt_interface) {
     for (size_t i = 0;
          i < qtt_interface_effect_declaration_count(dep->qtt_interface); i++) {
       const QttEffectDeclaration *declaration =
           qtt_interface_effect_declaration(dep->qtt_interface, i);
       if (!qtt_effect_declaration_register(declaration)) {
-        fprintf(stderr, "conflicting imported effect declaration: %s\n",
-                declaration && declaration->name ? declaration->name
-                                                 : "<invalid>");
+        char message[512];
+        snprintf(message, sizeof(message),
+                 "conflicting imported effect declaration: %s",
+                 declaration && declaration->name ? declaration->name
+                                                  : "<invalid>");
+        emit_codegen_context_error(
+            ctx, MON_DIAG_CONFLICTING_IMPORTED_EFFECT_DECLARATION, message);
         return false;
       }
     }
@@ -1268,8 +1908,12 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
       const QttEffectHandlerProfile *profile =
           qtt_interface_handler_profile(dep->qtt_interface, i);
       if (!qtt_effect_handler_profile_register(profile)) {
-        fprintf(stderr, "conflicting imported effect-handler profile: %s\n",
-                profile && profile->name ? profile->name : "<invalid>");
+        char message[512];
+        snprintf(message, sizeof(message),
+                 "conflicting imported effect-handler profile: %s",
+                 profile && profile->name ? profile->name : "<invalid>");
+        emit_codegen_context_error(
+            ctx, MON_DIAG_CONFLICTING_IMPORTED_HANDLER_PROFILE, message);
         return false;
       }
     }
@@ -1279,8 +1923,12 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
           qtt_interface_trait_implication(dep->qtt_interface, i);
       if (!edge || !qtt_effect_trait_implication_register(edge->premise,
                                                           edge->consequence)) {
-        fprintf(stderr, "invalid imported effect-trait implication from %s\n",
-                edge && edge->provenance ? edge->provenance : "<unknown>");
+        char message[512];
+        snprintf(message, sizeof(message),
+                 "invalid imported effect-trait implication from %s",
+                 edge && edge->provenance ? edge->provenance : "<unknown>");
+        emit_codegen_context_error(
+            ctx, MON_DIAG_INVALID_IMPORTED_EFFECT_IMPLICATION, message);
         return false;
       }
     }
@@ -1308,7 +1956,7 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
       do_import = import_decl_includes_symbol(import, e->local_name);
       break;
     case IMPORT_HIDING:
-      do_import = !import_decl_includes_symbol(import, e->local_name);
+      do_import = import_decl_includes_symbol(import, e->local_name);
       break;
     }
     if (!do_import)
@@ -1330,15 +1978,25 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
       env_insert_from_module(ctx->env, qn, dep->module_name,
                              type_clone(e->type), gv, true);
       EnvEntry *eq = env_lookup(ctx->env, qn);
-      if (eq)
+      if (eq) {
         eq->llvm_name = strdup(e->mangled_name);
+        eq->is_implicit_import = import->is_implicit;
+      }
 
-      if (import->mode != IMPORT_QUALIFIED) {
+      bool import_unqualified =
+          import->mode != IMPORT_QUALIFIED &&
+          !(import->preserve_existing_unqualified &&
+            (env_lookup(ctx->env, e->local_name) ||
+             module_declares_name(local_expressions, local_expression_count,
+                                  e->local_name)));
+      if (import_unqualified) {
         env_insert_from_module(ctx->env, e->local_name, dep->module_name,
                                type_clone(e->type), gv, true);
         EnvEntry *el = env_lookup(ctx->env, e->local_name);
-        if (el)
+        if (el) {
           el->llvm_name = strdup(e->mangled_name);
+          el->is_implicit_import = import->is_implicit;
+        }
       }
     } else { /* FUNC */
       /* Constructor metadata is also a reliable declaration of its
@@ -1395,10 +2053,17 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
       if (ent) {
         ent->module_name = strdup(dep->module_name);
         ent->llvm_name = strdup(e->mangled_name);
+        ent->is_implicit_import = import->is_implicit;
+        ent->is_opaque = e->is_opaque;
+        ent->is_primitive = e->is_primitive;
         env_entry_set_source_ast(ent, ast_clone(e->source_ast), true);
       }
-      if (e->hm_scheme)
-        (void)env_set_portable_scheme(ctx->env, qn, e->hm_scheme);
+      if (e->hm_scheme) {
+        if (e->kind == ENV_ADT_CTOR)
+          (void)env_install_hm_scheme(ctx->env, qn, e->hm_scheme);
+        else
+          (void)env_set_portable_scheme(ctx->env, qn, e->hm_scheme);
+      }
       const QttInterfaceContract *qtt_contract =
           compiled_qtt_contract(dep, e->local_name);
       if (qtt_contract && qtt_contract->hm_scheme)
@@ -1421,8 +2086,12 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
                                    register_interface_effect_judgment(
                                        parser_get_filename(), qn, qtt_contract);
         if (registered_callable && !registered_judgment) {
-          fprintf(stderr, "incoherent imported effect judgment: %s.%s\n",
-                  dep->module_name, e->local_name);
+          char message[512];
+          snprintf(message, sizeof(message),
+                   "incoherent imported effect judgment: %s.%s",
+                   dep->module_name, e->local_name);
+          emit_codegen_context_error(
+              ctx, MON_DIAG_INCOHERENT_IMPORTED_EFFECT_JUDGMENT, message);
           return false;
         }
         if (qtt_contract->hm_scheme)
@@ -1435,12 +2104,19 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
                dep->module_name, e->local_name, qn,
                (unsigned long long)qtt_contract->callable_contract_fingerprint);
       if ((!qtt_contract || !qtt_contract->has_ownership_signature) &&
-          e->source_ast && !dep->object_reused)
+          dep->source_identity && !dep->object_reused &&
+          !dep->qtt_interface_rejected)
         qtt_compiler_register_import(parser_get_filename(), qn,
                                      dep->module_name, e->local_name,
-                                     e->source_ast);
+                                     dep->source_identity);
 
-      if (import->mode != IMPORT_QUALIFIED) {
+      bool import_unqualified =
+          import->mode != IMPORT_QUALIFIED &&
+          !(import->preserve_existing_unqualified &&
+            (env_lookup(ctx->env, e->local_name) ||
+             module_declares_name(local_expressions, local_expression_count,
+                                  e->local_name)));
+      if (import_unqualified) {
         env_insert_func(ctx->env, e->local_name,
                         clone_params(e->params, e->param_count), e->param_count,
                         type_clone(e->return_type), fn, NULL, NULL);
@@ -1453,10 +2129,17 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
         if (ent2) {
           ent2->module_name = strdup(dep->module_name);
           ent2->llvm_name = strdup(e->mangled_name);
+          ent2->is_implicit_import = import->is_implicit;
+          ent2->is_opaque = e->is_opaque;
+          ent2->is_primitive = e->is_primitive;
           env_entry_set_source_ast(ent2, ast_clone(e->source_ast), true);
         }
-        if (e->hm_scheme)
-          (void)env_set_portable_scheme(ctx->env, e->local_name, e->hm_scheme);
+        if (e->hm_scheme) {
+          if (e->kind == ENV_ADT_CTOR)
+            (void)env_install_hm_scheme(ctx->env, e->local_name, e->hm_scheme);
+          else
+            (void)env_set_portable_scheme(ctx->env, e->local_name, e->hm_scheme);
+        }
         if (qtt_contract && qtt_contract->has_ownership_signature)
           (void)qtt_compiler_register_contract(
               parser_get_filename(), e->local_name, dep->module_name,
@@ -1480,8 +2163,12 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
               register_interface_effect_judgment(parser_get_filename(),
                                                  e->local_name, qtt_contract);
           if (registered_callable && !registered_judgment) {
-            fprintf(stderr, "incoherent imported effect judgment: %s.%s\n",
-                    dep->module_name, e->local_name);
+            char message[512];
+            snprintf(message, sizeof(message),
+                     "incoherent imported effect judgment: %s.%s",
+                     dep->module_name, e->local_name);
+            emit_codegen_context_error(
+                ctx, MON_DIAG_INCOHERENT_IMPORTED_EFFECT_JUDGMENT, message);
             return false;
           }
           if (qtt_contract->hm_scheme)
@@ -1495,10 +2182,11 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
               dep->module_name, e->local_name, e->local_name,
               (unsigned long long)qtt_contract->callable_contract_fingerprint);
         if ((!qtt_contract || !qtt_contract->has_ownership_signature) &&
-            e->source_ast && !dep->object_reused)
+            dep->source_identity && !dep->object_reused &&
+            !dep->qtt_interface_rejected)
           qtt_compiler_register_import(parser_get_filename(), e->local_name,
                                        dep->module_name, e->local_name,
-                                       e->source_ast);
+                                       dep->source_identity);
       }
     }
   }
@@ -1519,19 +2207,25 @@ static char *get_obj_path(const char *source_path, bool is_main_module,
 
   char *core_prefix = monad_core_dir();
   bool is_core_path = dir_prefix_matches(resolved_source, core_prefix);
+  const char *installed_core_prefix = "/usr/local/lib/monad/core";
+  bool is_installed_core_path =
+      dir_prefix_matches(resolved_source, installed_core_prefix);
 
   const char *core_cache_override = getenv("MONAD_CORE_CACHE");
   bool share_prelude_cache = core_cache_override && *core_cache_override &&
-                             (strstr(resolved_source, "/prelude/") != NULL ||
-                              strstr(resolved_source, "\\prelude\\") != NULL);
-  if (is_core_path && (home || share_prelude_cache)) {
+                             (is_core_path || is_installed_core_path);
+  if ((is_core_path || is_installed_core_path) &&
+      (home || share_prelude_cache)) {
+    const char *cache_prefix =
+        is_core_path ? core_prefix : installed_core_prefix;
     const char *rel = resolved_source;
     char core_real[1024];
-    if (source_real_valid && host_realpath(core_prefix, core_real)) {
+    if (source_real_valid && host_realpath(cache_prefix, core_real) &&
+        dir_prefix_matches(resolved_source, core_real)) {
       rel = source_real + strlen(core_real);
-    } else if (strncmp(resolved_source, core_prefix, strlen(core_prefix)) ==
+    } else if (strncmp(resolved_source, cache_prefix, strlen(cache_prefix)) ==
                0) {
-      rel = resolved_source + strlen(core_prefix);
+      rel = resolved_source + strlen(cache_prefix);
     }
     while (*rel == '/' || *rel == '\\')
       rel++;
@@ -1952,7 +2646,7 @@ static bool semantic_cache_publish(const CompiledModule *module,
   if (!semantic_cache_enabled())
     return false;
   if (!semantic_cache_eligible(module, source_path, source, exprs)) {
-    if (getenv("MONAD_SEMANTIC_CACHE_TRACE") &&
+    if (driver_trace_enabled("MONAD_SEMANTIC_CACHE_TRACE") &&
         source_is_prelude_file(source_path)) {
       fprintf(stderr,
               "[semantic-cache] ineligible %s exports=%zu "
@@ -2001,7 +2695,7 @@ static bool semantic_cache_publish(const CompiledModule *module,
 #endif
   bool good = file != NULL;
   if (good) {
-    const char magic[] = "MONAD-SEMANTIC-2";
+    const char magic[] = "MONAD-SEMANTIC-3";
     uint64_t flag_hash = semantic_cache_flags(flags);
     uint32_t exports = (uint32_t)module->export_count;
     uint32_t layouts = (uint32_t)module->layout_count;
@@ -2025,11 +2719,13 @@ static bool semantic_cache_publish(const CompiledModule *module,
       char *result =
           entry->return_type ? qtt_type_serialize(entry->return_type) : NULL;
       uint32_t kind = (uint32_t)entry->kind;
+      uint32_t opaque = entry->is_opaque ? 1u : 0u;
       int32_t tag = entry->adt_tag;
       uint32_t params = (uint32_t)entry->param_count;
       good = ((!entry->type || type) && (!entry->return_type || result)) &&
              semantic_cache_write_bytes(file, &kind, sizeof(kind)) &&
              semantic_cache_write_bytes(file, &tag, sizeof(tag)) &&
+             semantic_cache_write_bytes(file, &opaque, sizeof(opaque)) &&
              semantic_cache_write_string(file, entry->local_name) &&
              semantic_cache_write_string(file, entry->mangled_name) &&
              semantic_cache_write_string(file, type) &&
@@ -2100,7 +2796,7 @@ static CompiledModule *semantic_cache_load(const char *source_path,
     free(embedded_mqti);
     return NULL;
   }
-  const char magic[] = "MONAD-SEMANTIC-2";
+  const char magic[] = "MONAD-SEMANTIC-3";
   char actual[sizeof(magic)];
   uint64_t source_hash, object_hash, interface_hash, compiler_hash, flag_hash;
   uint32_t count, layout_count, reserved;
@@ -2135,8 +2831,10 @@ static CompiledModule *semantic_cache_load(const char *source_path,
          semantic_cache_read_bytes(file, &reserved, sizeof(reserved)) &&
          count <= 4096 && layout_count <= 16 && reserved == 0;
   if (good) {
-    char *source = file_exists(source_path) ? read_file(source_path) : NULL;
-    good = !source || semantic_cache_leaf_source(source_path, source);
+    bool has_source = file_exists(source_path);
+    char *source = has_source ? read_file(source_path) : NULL;
+    good = !has_source ||
+           (source && semantic_cache_leaf_source(source_path, source));
     free(source);
   }
   if (good) {
@@ -2146,12 +2844,14 @@ static CompiledModule *semantic_cache_load(const char *source_path,
   }
   for (size_t i = 0; good && i < count; i++) {
     CompiledExport *entry = &exports[i];
-    uint32_t kind, params;
+    uint32_t kind, opaque, params;
     int32_t tag;
     char *type = NULL, *result = NULL;
     loaded_exports = i + 1;
     good = semantic_cache_read_bytes(file, &kind, sizeof(kind)) &&
            semantic_cache_read_bytes(file, &tag, sizeof(tag)) &&
+           semantic_cache_read_bytes(file, &opaque, sizeof(opaque)) &&
+           opaque <= 1 &&
            (entry->local_name = semantic_cache_read_string(file)) &&
            (entry->mangled_name = semantic_cache_read_string(file)) &&
            (type = semantic_cache_read_string(file)) &&
@@ -2162,6 +2862,7 @@ static CompiledModule *semantic_cache_load(const char *source_path,
     if (good) {
       entry->kind = (EnvEntryKind)kind;
       entry->adt_tag = tag;
+      entry->is_opaque = opaque != 0;
       entry->type = *type ? qtt_type_deserialize(type) : NULL;
       entry->return_type = *result ? qtt_type_deserialize(result) : NULL;
       entry->param_count = (int)params;
@@ -2289,6 +2990,7 @@ static CompiledModule *semantic_cache_load(const char *source_path,
     return NULL;
   }
   CompiledModule *module = registry_new(module_name, object_path, true);
+  module->source_identity = strdup(source_path);
   free(module->exports);
   free(module->layouts);
   module->exports = exports;
@@ -2311,7 +3013,7 @@ static CompiledModule *semantic_cache_load(const char *source_path,
   module->persistent_core =
       g_batch_mode && source_is_reusable_core_module(source_path, "");
   register_compiled_module_wisp_arities(module);
-  if (getenv("MONAD_SEMANTIC_CACHE_TRACE"))
+  if (driver_trace_enabled("MONAD_SEMANTIC_CACHE_TRACE"))
     printf("[semantic-cache] hit %s\n", module_name);
   free(path);
   free(embedded_sema);
@@ -2455,8 +3157,14 @@ static void append_cached_core_objects(const char ***objects, size_t *count,
  * contracts carrying a complete ownership/ABI signature become linkable
  * exports.  Layouts, macros, typeclasses, and FFI headers remain deliberately
  * unavailable until their own manifests are proof-carrying. */
-static CompiledModule *load_certified_binary_module(const char *module_name,
-                                                    const char *source_path) {
+static CompiledModule *
+load_certified_binary_module(const char *module_name, const char *source_path,
+                             bool *interface_rejected,
+                             QttInterfaceError *error_out) {
+  if (interface_rejected)
+    *interface_rejected = false;
+  if (error_out)
+    *error_out = QTT_INTERFACE_OK;
   if (!module_name || !source_path)
     return NULL;
 
@@ -2509,10 +3217,10 @@ static CompiledModule *load_certified_binary_module(const char *module_name,
       qtt_interface_artifact_fingerprint(interface) != object_fingerprint ||
       !qtt_interface_module(interface) ||
       strcmp(qtt_interface_module(interface), module_name) != 0) {
-    fprintf(stderr,
-            "error: certified binary interface rejected for module '%s' "
-            "(interface error=%d, object binding mismatch)\n",
-            module_name, (int)error);
+    if (interface_rejected)
+      *interface_rejected = true;
+    if (error_out)
+      *error_out = error;
     qtt_interface_free(interface);
     free(object_path);
     free(interface_path);
@@ -2553,7 +3261,7 @@ static CompiledModule *load_certified_binary_module(const char *module_name,
                                     ? signature->result_type
                                     : signature->result.type),
                        parameters, (int)signature->parameter_count, NULL, NULL,
-                       ENV_FUNC, 0, NULL, NULL);
+                       ENV_FUNC, 0, contract->is_opaque, false, NULL, NULL);
     free(mangled);
     if (parameters) {
       for (size_t p = 0; p < signature->parameter_count; p++) {
@@ -2581,6 +3289,13 @@ static FFIContext *get_global_ffi(void) {
 
 static CompiledModule *compile_one(const char *source_path,
                                    CompilerFlags *flags, bool is_main_module);
+static CompiledModule *compile_one_inner(const char *source_path,
+                                         CompilerFlags *flags,
+                                         bool is_main_module);
+
+static bool compiler_text_output_enabled(const CompilerFlags *flags) {
+  return flags && flags->diagnostic_policy.format != MON_DIAGNOSTIC_FORMAT_JSON;
+}
 
 static bool source_is_prelude_file(const char *path) {
   if (!path)
@@ -2606,15 +3321,96 @@ static bool source_is_prelude_file(const char *path) {
   return false;
 }
 
-/* Core/prelude modules are immutable ABI metadata in a batch worker.  Their
- * reader declarations are retained by the scoped reader registry below; the
- * one known opaque ABI exception (Data.Map) stays transactional.  This keeps
- * the cache conservative while retaining the whole prelude dependency closure.
- */
+static bool source_has_module_import(const char *source) {
+  if (!source)
+    return false;
+
+  const char *p = source;
+  while (*p) {
+    while (*p == ' ' || *p == '\t')
+      p++;
+    if ((strncmp(p, "import", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) ||
+        (*p == '(' && strncmp(p + 1, "import", 6) == 0 &&
+         (p[7] == ' ' || p[7] == '\t')))
+      return true;
+    while (*p && *p != '\n')
+      p++;
+    if (*p == '\n')
+      p++;
+  }
+  return false;
+}
+
+/* Core/prelude modules, canonical Agda builtins, and their Primitive/text
+ * support modules are immutable ABI metadata in a batch worker. Their reader
+ * declarations are retained by the scoped reader registry below; the known
+ * opaque prelude exceptions stay transactional. Retaining this closure keeps
+ * initializer symbols referenced by cached prelude objects linkable. */
 static bool source_is_reusable_core_module(const char *path,
                                            const char *source) {
-  if (!source_is_prelude_file(path) || !source)
+  static const char *builtin_markers[] = {
+      "Syntax/Agda/Builtin/",
+      "Syntax\\Agda\\Builtin\\",
+  };
+  static const char *support_markers[] = {
+      "core/Primitive.mon",    "core\\Primitive.mon",
+      "core/Text/Unicode.mon", "core\\Text\\Unicode.mon",
+      "core/Text/Format.mon",  "core\\Text\\Format.mon",
+  };
+  if (!path || !source)
     return false;
+
+  bool reusable = source_is_prelude_file(path);
+  char real[1024];
+  const char *candidates[] = {path, NULL};
+  size_t candidate_count = 1;
+  if (host_realpath(path, real))
+    candidates[candidate_count++] = real;
+  for (size_t ci = 0; !reusable && ci < candidate_count; ci++) {
+    const char *candidate = candidates[ci];
+    for (size_t mi = 0;
+         !reusable && mi < sizeof(builtin_markers) / sizeof(builtin_markers[0]);
+         mi++) {
+      const char *marker = builtin_markers[mi];
+      const size_t marker_len = strlen(marker);
+      for (const char *match = candidate;
+           (match = strstr(match, marker)) != NULL; match++) {
+        bool at_component_boundary =
+            match == candidate || match[-1] == '/' || match[-1] == '\\';
+        const char *filename = match + marker_len;
+        if (!at_component_boundary || !*filename || strchr(filename, '/') ||
+            strchr(filename, '\\'))
+          continue;
+        size_t filename_len = strlen(filename);
+        if (filename_len > 4 &&
+            strcmp(filename + filename_len - 4, ".mon") == 0) {
+          reusable = true;
+          break;
+        }
+      }
+    }
+  }
+  for (size_t ci = 0; !reusable && ci < candidate_count; ci++) {
+    const char *candidate = candidates[ci];
+    for (size_t mi = 0;
+         !reusable && mi < sizeof(support_markers) / sizeof(support_markers[0]);
+         mi++) {
+      const char *marker = support_markers[mi];
+      size_t marker_len = strlen(marker);
+      for (const char *match = candidate;
+           (match = strstr(match, marker)) != NULL; match++) {
+        bool at_component_boundary =
+            match == candidate || match[-1] == '/' || match[-1] == '\\';
+        if (at_component_boundary && match[marker_len] == '\0') {
+          reusable = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!reusable)
+    return false;
+
   /* Map helpers expose an intentionally opaque, representation-polymorphic
    * ABI.  Until that ABI is fully serialized in .mqti, rebuild this one
    * primitive per transaction instead of retaining an unsafe signature. */
@@ -2657,7 +3453,10 @@ static bool mon_file_stem(const char *filename, char *out, size_t out_size) {
 }
 
 typedef struct {
-  char **items;
+  struct {
+    char *stem;
+    char *module_name;
+  } *items;
   size_t count;
 } CoreModuleList;
 
@@ -2712,9 +3511,17 @@ static CoreModuleList core_primitive_module_stems(void) {
       if (!marked)
         continue;
 
+      char module_name[sizeof(stem) + sizeof("Data.")];
+      if (di == 0)
+        snprintf(module_name, sizeof(module_name), "Data.%s", stem);
+      else
+        snprintf(module_name, sizeof(module_name), "%s", stem);
+
       modules.items =
-          realloc(modules.items, sizeof(char *) * (modules.count + 1));
-      modules.items[modules.count++] = strdup(stem);
+          realloc(modules.items, sizeof(*modules.items) * (modules.count + 1));
+      modules.items[modules.count].stem = strdup(stem);
+      modules.items[modules.count].module_name = strdup(module_name);
+      modules.count++;
     }
     closedir(dir);
   }
@@ -2724,10 +3531,13 @@ static CoreModuleList core_primitive_module_stems(void) {
    * lexical discovery order keeps bootstrap reproducible across hosts. */
   for (size_t i = 0; i < modules.count; i++) {
     for (size_t j = i + 1; j < modules.count; j++) {
-      if (strcmp(modules.items[i], modules.items[j]) > 0) {
-        char *tmp = modules.items[i];
+      if (strcmp(modules.items[i].module_name, modules.items[j].module_name) >
+          0) {
+        char *tmp_stem = modules.items[i].stem;
+        char *tmp_module_name = modules.items[i].module_name;
         modules.items[i] = modules.items[j];
-        modules.items[j] = tmp;
+        modules.items[j].stem = tmp_stem;
+        modules.items[j].module_name = tmp_module_name;
       }
     }
   }
@@ -2737,8 +3547,10 @@ static CoreModuleList core_primitive_module_stems(void) {
 static void core_module_list_free(CoreModuleList *modules) {
   if (!modules)
     return;
-  for (size_t i = 0; i < modules->count; i++)
-    free(modules->items[i]);
+  for (size_t i = 0; i < modules->count; i++) {
+    free(modules->items[i].stem);
+    free(modules->items[i].module_name);
+  }
   free(modules->items);
   modules->items = NULL;
   modules->count = 0;
@@ -2765,21 +3577,25 @@ static void compile_prelude_dir(const char *dir, const char *current_source,
 
     if (is_current_module)
       continue;
+    char path[1024];
+    int path_n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+    if (path_n < 0 || (size_t)path_n >= sizeof(path) || !file_exists(path) ||
+        path_is_current_source(path, current_source))
+      continue;
+
+    /* Implicit prelude imports are also compile-time macro imports. */
+    macro_scope_allow(path);
+    reader_syntax_scope_allow(path);
+
     CompiledModule *cached_prelude = registry_find(module_name);
     if (cached_prelude) {
       if (g_batch_mode && cached_prelude->persistent_core &&
-          getenv("MONAD_BATCH_TRACE_REUSE"))
+          driver_trace_enabled("MONAD_BATCH_TRACE_REUSE"))
         printf("[batch-reuse] %s\n", cached_prelude->module_name);
       register_compiled_module_wisp_arities(cached_prelude);
       continue;
     }
 
-    char path[1024];
-    int path_n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
-    if (path_n < 0 || (size_t)path_n >= sizeof(path))
-      continue;
-    if (!file_exists(path) || path_is_current_source(path, current_source))
-      continue;
     CompiledModule *prelude_cm = compile_one(path, flags, false);
     register_compiled_module_wisp_arities(prelude_cm);
     parser_set_context(current_source, source);
@@ -2790,35 +3606,83 @@ static void compile_prelude_dir(const char *dir, const char *current_source,
 
 static void compile_prelude_modules(const char *current_source,
                                     CompilerFlags *flags, const char *source) {
-  if (source_is_prelude_file(current_source))
+  if (monad_core_loading_disabled() || source_is_prelude_file(current_source))
     return;
 
   char *core_dir = monad_core_dir();
 
   bool is_core_library = dir_prefix_matches(current_source, core_dir);
 
-  if (is_core_library) {
-    const char *p = source;
-    while (*p) {
-      while (*p == ' ' || *p == '\t')
-        p++;
-      if ((strncmp(p, "import", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) ||
-          (*p == '(' && strncmp(p + 1, "import", 6) == 0 &&
-           (p[7] == ' ' || p[7] == '\t'))) {
-        free(core_dir);
-        return;
-      }
-      while (*p && *p != '\n')
-        p++;
-      if (*p == '\n')
-        p++;
-    }
+  const char *source_name = current_source;
+  for (const char *at = current_source; *at; at++)
+    if (*at == '/' || *at == '\\')
+      source_name = at + 1;
+  if (is_core_library && (strcmp(source_name, "Primitive.mon") == 0 ||
+                          strcmp(source_name, "Primitive.monad") == 0)) {
+    free(core_dir);
+    return;
+  }
+
+  if (is_core_library && source_has_module_import(source)) {
+    free(core_dir);
+    return;
   }
 
   char path[1024];
   snprintf(path, sizeof(path), "%s/prelude", core_dir);
   compile_prelude_dir(path, current_source, flags, source);
   free(core_dir);
+}
+
+/* Syntax transformers must be registered before any source using the
+ * prelude is parsed. Subr is deliberately the bootstrap module: unlike the
+ * rest of the prelude, it is compiled before primitive type modules. */
+static void compile_subr_prelude(const char *current_source,
+                                 CompilerFlags *flags, const char *source) {
+  if (monad_core_loading_disabled() || source_is_prelude_file(current_source))
+    return;
+
+  char *core_dir = monad_core_dir();
+  char path[1024];
+  int path_n = snprintf(path, sizeof(path), "%s/prelude/Subr.mon", core_dir);
+  free(core_dir);
+  if (path_n < 0 || (size_t)path_n >= sizeof(path) || !file_exists(path) ||
+      path_is_current_source(path, current_source))
+    return;
+
+  char *subr_source = read_file(path);
+  if (!subr_source) {
+    emit_driver_error(flags, MON_DIAG_SOURCE_FILE_OPEN_FAILED, path, NULL,
+                      "cannot reopen required Subr prelude module");
+    exit(1);
+  }
+
+  macro_scope_allow(path);
+  reader_syntax_scope_allow(path);
+  CompiledModule *subr = registry_find("Subr");
+  if (!subr) {
+    subr = compile_one(path, flags, false);
+  } else if (!macro_is_registered("!")) {
+    /* Batch workers retain compiled Core modules but clear transaction-local
+     * macro ASTs after each unit. Re-read this macro-only bootstrap module so
+     * cached object reuse never makes its syntax unavailable. */
+    reader_syntax_scope_push(path);
+    macro_scope_push(path);
+    (void)reader_syntax_register_declarations(subr_source, path);
+    ASTList forms = wisp_parse_all(subr_source, path);
+    macro_scope_pop();
+    for (size_t i = 0; i < forms.count; i++)
+      ast_free(forms.exprs[i]);
+    free(forms.exprs);
+    reader_syntax_scope_pop();
+  }
+
+  register_compiled_module_wisp_arities(subr);
+  /* Subr's `!` is a Syntax macro, so it has no compiled runtime export from
+   * which to recover its Wisp arity after this module-local scope is popped. */
+  wisp_register_arities_from_source(subr_source);
+  free(subr_source);
+  parser_set_context(current_source, source);
 }
 
 /* Return the source binding name from either spelling accepted by the
@@ -3021,8 +3885,19 @@ static void emit_live_module_manifest(CodegenContext *ctx,
   LLVMDisposeBuilder(builder);
 }
 
-static CompiledModule *compile_one(const char *source_path,
-                                   CompilerFlags *flags, bool is_main_module) {
+static CompiledModule *compile_one_inner(const char *source_path,
+                                         CompilerFlags *flags,
+                                         bool is_main_module) {
+  bool text_output_enabled = compiler_text_output_enabled(flags);
+  codegen_set_trace(text_output_enabled &&
+                    (flags->trace_codegen || flags->verbose_level > 0));
+  infer_set_trace(text_output_enabled &&
+                  (flags->trace_dep || flags->verbose_level > 1));
+  g_trace_enabled = text_output_enabled && flags->trace_dep;
+  wisp_set_trace(text_output_enabled && flags->trace_ast);
+  qtt_compiler_set_trace(flags->verbose_level, flags->trace_qtt,
+                         flags->diagnostic_policy.format ==
+                             MON_DIAGNOSTIC_FORMAT_JSON);
 
   /* Resolve the checkout/install core once and expose the same path to the
    * module resolver. Without this, prelude discovery can find a core beside
@@ -3063,11 +3938,12 @@ static CompiledModule *compile_one(const char *source_path,
         (int64_t)(_phase_t1.tv_nsec - _phase_t0.tv_nsec);                      \
     uint64_t _phase_ns = _phase_delta_ns > 0 ? (uint64_t)_phase_delta_ns : 0;  \
     double _ms = (double)_phase_ns / 1e6;                                      \
-    if (flags->timings) {                                                      \
+    if (flags->timings && compiler_text_output_enabled(flags)) {               \
       printf("[timing]\t%s\t%s\t%llu\n", my_source_path, name,                 \
              (unsigned long long)_phase_ns);                                   \
       fflush(stdout);                                                          \
-    } else if ((flags->verbose_level > 0 || flags->trace_codegen) &&           \
+    } else if (compiler_text_output_enabled(flags) &&                          \
+               (flags->verbose_level > 0 || flags->trace_codegen) &&           \
                _ms > 50.0) {                                                   \
       printf("  [phase] %s: %.1f ms\n", name, _ms);                            \
     }                                                                          \
@@ -3086,7 +3962,8 @@ static CompiledModule *compile_one(const char *source_path,
   if (!is_main_module) {
     char *guessed = path_to_module_name(my_source_path);
     CompiledModule *cached = registry_find(guessed);
-    if (cached) {
+    if (cached && cached->source_identity &&
+        registry_path_equal(cached->source_identity, my_source_path)) {
       /* Reusing code must also replay the frontend contract.  A fresh
        * module parse still needs dependency function arities even when
        * their object code was compiled earlier in this REPL. */
@@ -3154,7 +4031,8 @@ static CompiledModule *compile_one(const char *source_path,
     char *guessed = path_to_module_name(my_source_path);
     CompiledModule *cached = registry_find(guessed);
     free(guessed);
-    if (cached) {
+    if (cached && cached->source_identity &&
+        registry_path_equal(cached->source_identity, my_source_path)) {
       for (size_t fi = 0; fi < cached->export_count; fi++)
         if (cached->exports[fi].kind == ENV_FUNC ||
             cached->exports[fi].kind == ENV_ADT_CTOR)
@@ -3181,7 +4059,8 @@ static CompiledModule *compile_one(const char *source_path,
     if (!_existing) {
       /* Register placeholder so recursive calls see it immediately */
       char *guessed = path_to_module_name(my_source_path);
-      registry_new(guessed, obj_path, true);
+      CompiledModule *placeholder = registry_new(guessed, obj_path, true);
+      placeholder->source_identity = strdup(my_source_path);
       free(guessed);
     }
     /* If _existing but was_skipped=true, fall through to run full codegen
@@ -3208,7 +4087,8 @@ static CompiledModule *compile_one(const char *source_path,
       (packed_current || ((obj_t > 0 && obj_t > src_t && obj_t >= compiler_t) &&
                           object_has_matching_interface(obj_path)));
 
-  if (flags->verbose_level > 0 || flags->trace_codegen) {
+  if (compiler_text_output_enabled(flags) &&
+      (flags->verbose_level > 0 || flags->trace_codegen)) {
     if (skip_emit)
       printf("[skip]    %s (%s is up to date)\n", my_source_path,
              packed_current ? ".mo" : ".o");
@@ -3223,15 +4103,18 @@ static CompiledModule *compile_one(const char *source_path,
 
   // Read + parse
   char *source = read_file(my_source_path);
+  if (!source) {
+    char message[768];
+    snprintf(message, sizeof(message), "cannot open source file '%s'",
+             my_source_path);
+    emit_driver_error(flags, MON_DIAG_SOURCE_FILE_OPEN_FAILED, my_source_path,
+                      NULL, message);
+    exit(1);
+  }
   reader_syntax_scope_push(my_source_path);
   macro_scope_push(my_source_path);
+  (void)reader_syntax_register_declarations(source, my_source_path);
 
-  PHASE_START();
-
-  /* Pre-pass: parse FFI includes to populate Wisp constructor/function
-   * arities before the full Wisp expansion runs. */
-  register_source_ffi_arities(source);
-  PHASE_END("ffi pre-pass");
   PHASE_START();
 
   /* Register builtin arities before wisp parse so forms like
@@ -3244,6 +4127,8 @@ static CompiledModule *compile_one(const char *source_path,
     wisp_register_arities_from_env(tmp_env);
     env_free(tmp_env);
   }
+
+  compile_subr_prelude(my_source_path, flags, source);
 
   /* Auto-load primitive type method files (Int.mon, String.mon, etc.).
    * We identify type method files by matching against the canonical set
@@ -3265,10 +4150,20 @@ static CompiledModule *compile_one(const char *source_path,
       }
     }
 
+    bool in_core_library = false;
     bool in_core_data_dir = false;
+    bool is_primitive_core_source = false;
     {
       char *core_dir = monad_core_dir();
       char data_dir[1024];
+      in_core_library = dir_prefix_matches(my_source_path, core_dir);
+      const char *source_name = my_source_path;
+      for (const char *at = my_source_path; *at; at++)
+        if (*at == '/' || *at == '\\')
+          source_name = at + 1;
+      is_primitive_core_source =
+          in_core_library && (strcmp(source_name, "Primitive.mon") == 0 ||
+                              strcmp(source_name, "Primitive.monad") == 0);
       snprintf(data_dir, sizeof(data_dir), "%s/Data", core_dir);
       in_core_data_dir = same_dir_path(src_dir, data_dir);
       if (!in_core_data_dir) {
@@ -3277,11 +4172,15 @@ static CompiledModule *compile_one(const char *source_path,
       }
       free(core_dir);
     }
-    if (in_core_data_dir || source_is_prelude_file(my_source_path))
+    /* Core modules with explicit imports own their bootstrap dependencies;
+     * do not eagerly compile every primitive type module into them. */
+    if (is_primitive_core_source || in_core_data_dir ||
+        source_is_prelude_file(my_source_path) ||
+        (in_core_library && source_has_module_import(source)))
       goto skip_primitive_type_autoload;
 
     for (size_t _ti = 0; _ti < primitive_modules.count; _ti++) {
-      const char *stem = primitive_modules.items[_ti];
+      const char *stem = primitive_modules.items[_ti].stem;
 
       char type_paths[2][1024];
       int type_path_count = 0;
@@ -3315,7 +4214,8 @@ static CompiledModule *compile_one(const char *source_path,
           const char *current_stem = slash ? slash + 1 : current_base;
 
           if (strcmp(current_stem, stem) == 0) {
-            if (flags->verbose_level > 0 || flags->trace_codegen) {
+            if (compiler_text_output_enabled(flags) &&
+                (flags->verbose_level > 0 || flags->trace_codegen)) {
               fprintf(stderr,
                       "[type-debug] skip self type module stem=%s current=%s "
                       "candidate=%s\n",
@@ -3349,7 +4249,8 @@ static CompiledModule *compile_one(const char *source_path,
           continue;
 
         /* Compile the type method file as a dependency */
-        if (flags->verbose_level > 0 || flags->trace_codegen)
+        if (compiler_text_output_enabled(flags) &&
+            (flags->verbose_level > 0 || flags->trace_codegen))
           printf("[type]    %s\n", type_path);
         CompiledModule *type_cm = compile_one(type_path, flags, false);
         register_compiled_module_wisp_arities(type_cm);
@@ -3402,13 +4303,19 @@ static CompiledModule *compile_one(const char *source_path,
               register_compiled_module_wisp_arities(dep_cm);
               reader_syntax_scope_allow(dep_src);
               macro_scope_allow(dep_src);
+              char *syntax_source = read_file(dep_src);
+              if (syntax_source) {
+                (void)reader_syntax_register_declarations(syntax_source,
+                                                          dep_src);
+                free(syntax_source);
+              }
               parser_set_context(my_source_path, source);
               /* dep headers already in global FFI context */
             } else if (dep_src) {
               CompiledModule *cached =
                   load_cached_semantic_module(mod_name, dep_src, flags);
               if (!cached)
-                load_certified_binary_module(mod_name, dep_src);
+                load_certified_binary_module(mod_name, dep_src, NULL, NULL);
             }
             free(dep_src);
           }
@@ -3447,8 +4354,24 @@ static CompiledModule *compile_one(const char *source_path,
               /* Re-parse dep's headers into our FFI context
                * so types like VkApplicationInfo are visible */
               char *dep_source = read_file(dep_src);
+              if (!dep_source) {
+                char message[768];
+                snprintf(message, sizeof(message),
+                         "cannot reopen imported source file '%s'", dep_src);
+                emit_driver_error(flags, MON_DIAG_SOURCE_FILE_OPEN_FAILED,
+                                  dep_src, NULL, message);
+                exit(1);
+              }
+              (void)reader_syntax_register_declarations(dep_source, dep_src);
               wisp_register_arities_from_source(dep_source);
               FFIContext *dep_ffi = ffi_context_create();
+              if (!dep_ffi) {
+                emit_driver_error(flags, MON_DIAG_COMPILER_OUT_OF_MEMORY,
+                                  dep_src, NULL,
+                                  "out of memory preparing imported C headers");
+                exit(1);
+              }
+              dep_ffi->emit_diagnostics = false;
               const char *dp = dep_source;
               while (*dp) {
                 while (*dp == ' ' || *dp == '\t')
@@ -3488,22 +4411,14 @@ static CompiledModule *compile_one(const char *source_path,
                 if (*dp == '\n')
                   dp++;
               }
-              for (int fi = 0; fi < dep_ffi->function_count; fi++)
-                wisp_register_arity(dep_ffi->functions[fi].name,
-                                    dep_ffi->functions[fi].param_count);
-              for (int si = 0; si < dep_ffi->struct_count; si++) {
-                int arity =
-                    ffi_wisp_layout_arity(dep_ffi, &dep_ffi->structs[si]);
-                if (arity > 0)
-                  wisp_register_arity(dep_ffi->structs[si].name, arity);
-              }
+              register_ffi_wisp_arities(dep_ffi, dep_source, false);
               ffi_context_free(dep_ffi);
               free(dep_source);
             } else if (dep_src) {
               CompiledModule *cached =
                   load_cached_semantic_module(mod_name, dep_src, flags);
               if (!cached)
-                load_certified_binary_module(mod_name, dep_src);
+                load_certified_binary_module(mod_name, dep_src, NULL, NULL);
             }
             free(dep_src);
           }
@@ -3516,21 +4431,20 @@ static CompiledModule *compile_one(const char *source_path,
     }
   }
 
-  /* Nested dependency compilation may clear the process-local FFI arity
-   * table. Replay this module's includes after the dependency scan so its
-   * constructors are available to the Wisp parser below. */
+  /* Register this module's FFI names after dependencies so its constructors
+   * are available to the Wisp parser without parsing the same headers twice. */
   register_source_ffi_arities(source);
   wisp_register_arities_from_source(source);
   parser_set_context(my_source_path, source);
   AST *_feat_early = detect_features();
   ast_free(_feat_early);
-  wisp_set_trace(flags->trace_ast);
   /* The preceding span includes recursive prelude and import compilation.
    * Keep it out of the local Wisp/reader cost reported by --timings. */
   PHASE_END("frontend setup + dependencies");
   PHASE_START();
+  /* Signature elaboration can reparse source-owned notation during codegen.
+   * Keep its import scope active until this module has finished compiling. */
   ASTList exprs = wisp_parse_all(source, my_source_path);
-  reader_syntax_scope_pop();
   macro_scope_pop();
 
   /* Reader recovery may deliberately leave a null slot after emitting a
@@ -3545,6 +4459,7 @@ static CompiledModule *compile_one(const char *source_path,
     free(exprs.exprs);
     free(my_source_path);
     free(source);
+    reader_syntax_scope_pop();
     return NULL;
   }
 
@@ -3552,16 +4467,37 @@ static CompiledModule *compile_one(const char *source_path,
    * compile optimizes the requested program unit.  Re-optimizing dependency
    * instance declarations here can erase quantified class evidence before
    * their own checking pass (notably Eq a => Eq {a}). */
-  if (flags->optimization_level > 0 && is_main_module) {
+  bool pattern_warnings_enabled =
+      mon_diag_warning_enabled(&flags->diagnostic_policy,
+                               MON_DIAG_INCOMPLETE_PATTERN_MATCH) ||
+      mon_diag_warning_enabled(&flags->diagnostic_policy,
+                               MON_DIAG_UNREACHABLE_PATTERN_CLAUSE);
+  if ((flags->optimization_level > 0 || pattern_warnings_enabled) &&
+      is_main_module) {
     OptimizationOptions opt_options = optimization_options_default();
     opt_options.level =
         flags->optimization_level >= 2 ? OPT_LEVEL_AGGRESSIVE : OPT_LEVEL_BASIC;
-    opt_options.print_stats =
-        flags->verbose_level > 0 && !flags->trace_semantic;
-    opt_options.trace_semantic = flags->trace_semantic;
+    opt_options.print_stats = compiler_text_output_enabled(flags) &&
+                              flags->verbose_level > 0 &&
+                              !flags->trace_semantic;
+    opt_options.trace_semantic =
+        compiler_text_output_enabled(flags) && flags->trace_semantic;
+    opt_options.diagnostic_policy = &flags->diagnostic_policy;
+    opt_options.diagnostic_failed = &flags->diagnostic_failed;
     opt_options.source_name = my_source_path;
     OptimizationStats opt_stats = {0};
     optimize_ast_list(&exprs, &opt_options, &opt_stats);
+    if (flags->diagnostic_failed) {
+      for (size_t i = 0; i < exprs.count; i++)
+        ast_free(exprs.exprs[i]);
+      free(exprs.exprs);
+      free(base);
+      free(obj_path);
+      free(my_source_path);
+      free(source);
+      reader_syntax_scope_pop();
+      return NULL;
+    }
   }
 
   /* Surface AST for typst emission — parsed before wisp desugaring.
@@ -3574,7 +4510,7 @@ static CompiledModule *compile_one(const char *source_path,
     surface_exprs = parse_all(source);
   }
 
-  if (flags->trace_ast) {
+  if (compiler_text_output_enabled(flags) && flags->trace_ast) {
     /* Show fully desugared AST after all reader transforms */
     fprintf(stderr, "\n=== desugared AST (%s) ===\n", my_source_path);
     for (size_t i = 0; i < exprs.count; i++) {
@@ -3591,16 +4527,22 @@ static CompiledModule *compile_one(const char *source_path,
        flags->bytecode_disassemble || flags->bytecode_decompile ||
        flags->bytecode_dump_sections || flags->bytecode_trace ||
        flags->bytecode_baseline_jit)) {
-    fprintf(stderr,
-            "bytecode: register VM substrate v%u.%u is available; "
-            "AST-to-bytecode lowering is not wired into compile yet\n",
-            BC_VERSION_MAJOR, BC_VERSION_MINOR);
-    if (flags->bytecode_baseline_jit)
-      fprintf(stderr, "bytecode: baseline JIT flag accepted; backend lowering "
-                      "is pending\n");
+    char message[512];
+    snprintf(
+        message, sizeof(message),
+        "bytecode VM substrate v%u.%u is available, but source-to-bytecode "
+        "lowering is not implemented%s%s",
+        BC_VERSION_MAJOR, BC_VERSION_MINOR,
+        flags->bytecode_baseline_jit
+            ? "; bytecode baseline JIT lowering is unavailable"
+            : "",
+        flags->jit ? "; bytecode mode skips the LLVM compiler requested "
+                     "by --jit"
+                   : "");
+    (void)mon_diag_emit(stderr, &flags->diagnostic_policy,
+                        MON_DIAG_BYTECODE_LOWERING_UNAVAILABLE, my_source_path,
+                        0, 0, 0, 0, message);
     if (flags->jit) {
-      fprintf(stderr, "bytecode: -jit requested; skipping LLVM compile because "
-                      "bytecode lowering is pending\n");
       for (size_t i = 0; i < exprs.count; i++)
         ast_free(exprs.exprs[i]);
       free(exprs.exprs);
@@ -3610,6 +4552,7 @@ static CompiledModule *compile_one(const char *source_path,
       free(my_source_path);
       free(source);
       type_alias_free_all();
+      reader_syntax_scope_pop();
       return NULL;
     }
   }
@@ -3630,7 +4573,11 @@ static CompiledModule *compile_one(const char *source_path,
 
     FILE *jf = fopen(json_path, "w");
     if (!jf) {
-      perror(json_path);
+      char message[768];
+      snprintf(message, sizeof(message), "cannot write AST JSON file '%s': %s",
+               json_path, strerror(errno));
+      emit_driver_error(flags, MON_DIAG_AST_JSON_WRITE_FAILED, json_path, NULL,
+                        message);
     } else {
       fprintf(jf, "[\n");
       for (size_t i = 0; i < exprs.count; i++) {
@@ -3640,7 +4587,8 @@ static CompiledModule *compile_one(const char *source_path,
       }
       fprintf(jf, "]\n");
       fclose(jf);
-      if (flags->verbose_level > 0 || flags->trace_ast)
+      if (compiler_text_output_enabled(flags) &&
+          (flags->verbose_level > 0 || flags->trace_ast))
         printf("  wrote json: %s\n", json_path);
     }
 
@@ -3654,6 +4602,7 @@ static CompiledModule *compile_one(const char *source_path,
     free(my_source_path);
     wisp_clear_arities();
     type_alias_free_all();
+    reader_syntax_scope_pop();
     return NULL;
   }
 
@@ -3689,7 +4638,9 @@ static CompiledModule *compile_one(const char *source_path,
       printf("  wrote typst: %s  ->  %s\n", typ_path,
              pdf_path ? pdf_path : "(no pdf)");
     else
-      fprintf(stderr, "  typst compile failed (is `typst` on PATH?)\n");
+      emit_driver_error(
+          flags, MON_DIAG_TYPST_EMISSION_FAILED, typ_path, NULL,
+          "Typst PDF generation failed; check the Typst tool output");
     free(pdf_path);
 
     for (size_t i = 0; i < surface_exprs.count; i++)
@@ -3713,6 +4664,7 @@ static CompiledModule *compile_one(const char *source_path,
     free(my_source_path);
     wisp_clear_arities();
     type_alias_free_all();
+    reader_syntax_scope_pop();
     return NULL;
   }
 
@@ -3731,23 +4683,38 @@ static CompiledModule *compile_one(const char *source_path,
     const char *head = expr->list.items[0]->symbol;
     if (strcmp(head, "module") == 0) {
       if (module_decl) {
-        fprintf(stderr, "%s:%d: error: duplicate module declaration\n",
-                my_source_path, expr->line);
+        emit_driver_error(flags, MON_DIAG_DUPLICATE_MODULE_DECLARATION,
+                          my_source_path, expr,
+                          "a source file declares its module more than once");
         exit(1);
       }
-      module_decl = parse_module_decl(expr);
+      ModuleParseDiagnostic parse_diagnostic;
+      module_decl = parse_module_decl(expr, &parse_diagnostic);
       if (!module_decl) {
-        fprintf(stderr, "%s:%d: error: invalid module declaration\n",
-                my_source_path, expr->line);
+        emit_driver_error(
+            flags,
+            parse_diagnostic.id ? parse_diagnostic.id
+                                : MON_DIAG_INVALID_MODULE_DECLARATION,
+            my_source_path,
+            parse_diagnostic.location ? parse_diagnostic.location : expr,
+            parse_diagnostic.message ? parse_diagnostic.message
+                                     : "invalid module declaration");
         exit(1);
       }
       module_context_set_decl(mod_ctx, module_decl);
       first_code = i + 1;
     } else if (strcmp(head, "import") == 0) {
-      ImportDecl *imp = parse_import_decl(expr);
+      ModuleParseDiagnostic parse_diagnostic;
+      ImportDecl *imp = parse_import_decl(expr, &parse_diagnostic);
       if (!imp) {
-        fprintf(stderr, "%s:%d: error: invalid import\n", my_source_path,
-                expr->line);
+        emit_driver_error(
+            flags,
+            parse_diagnostic.id ? parse_diagnostic.id
+                                : MON_DIAG_INVALID_IMPORT_DECLARATION,
+            my_source_path,
+            parse_diagnostic.location ? parse_diagnostic.location : expr,
+            parse_diagnostic.message ? parse_diagnostic.message
+                                     : "invalid import declaration");
         exit(1);
       }
       module_context_add_import(mod_ctx, imp);
@@ -3771,7 +4738,8 @@ static CompiledModule *compile_one(const char *source_path,
   }
   module_context_add_prelude_imports(mod_ctx);
   const char *mod_name = module_decl->name;
-  if (flags->verbose_level > 0 || flags->trace_codegen)
+  if (compiler_text_output_enabled(flags) &&
+      (flags->verbose_level > 0 || flags->trace_codegen))
     printf("  module: %s\n", mod_name);
 
   /* Top-level method validation is not performed here. */
@@ -3785,11 +4753,28 @@ static CompiledModule *compile_one(const char *source_path,
       // Fallback: pre-scan missed it (e.g. non-standard path)
       char *dep_src = module_name_to_path(imp->module_name);
       if (!file_exists(dep_src)) {
-        if (!load_certified_binary_module(imp->module_name, dep_src)) {
-          fprintf(stderr,
-                  "error: cannot find source or certified binary module '%s' "
-                  "(tried: %s)",
-                  imp->module_name, dep_src);
+        bool interface_rejected = false;
+        QttInterfaceError interface_error = QTT_INTERFACE_OK;
+        if (!load_certified_binary_module(imp->module_name, dep_src,
+                                          &interface_rejected,
+                                          &interface_error)) {
+          char message[768];
+          if (interface_rejected) {
+            snprintf(message, sizeof(message),
+                     "certified binary interface rejected for module '%s' "
+                     "(interface error=%d, object binding mismatch)",
+                     imp->module_name, (int)interface_error);
+            emit_driver_error(flags,
+                              MON_DIAG_CERTIFIED_MODULE_INTERFACE_REJECTED,
+                              my_source_path, NULL, message);
+          } else {
+            snprintf(message, sizeof(message),
+                     "cannot find source or certified binary module '%s' "
+                     "(tried: %s)",
+                     imp->module_name, dep_src ? dep_src : "<unresolved>");
+            emit_driver_error(flags, MON_DIAG_MISSING_IMPORT_MODULE,
+                              my_source_path, NULL, message);
+          }
           free(dep_src);
           exit(1);
         }
@@ -3814,14 +4799,36 @@ static CompiledModule *compile_one(const char *source_path,
   LLVMInitializeNativeAsmParser();
 
   CodegenContext ctx;
-  codegen_init(&ctx, mod_name);
+  if (!codegen_init_checked(&ctx, mod_name, &flags->diagnostic_policy)) {
+    AST failure_span = {0};
+    failure_span.line = ctx.initialization_failure_line;
+    failure_span.column = ctx.initialization_failure_column;
+    failure_span.end_column = ctx.initialization_failure_end_column;
+    emit_driver_error(flags,
+                      ctx.initialization_failure_id != MON_DIAG_NONE
+                          ? ctx.initialization_failure_id
+                          : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING,
+                      my_source_path, &failure_span,
+                      ctx.error_msg[0]
+                          ? ctx.error_msg
+                          : "code generation initialization failed");
+    exit(1);
+  }
+  ctx.diagnostic_failed = &flags->diagnostic_failed;
   ctx.module_ctx = mod_ctx;
   ctx.test_mode = flags->test_mode;
   ctx.optimization_level = is_main_module ? flags->optimization_level : 0;
   ctx.live_debug = flags->optimization_level == 0;
   ctx.ffi = get_global_ffi();
+  if (ctx.ffi) {
+    ctx.ffi->diagnostic_policy = ctx.diagnostic_policy;
+    ctx.ffi->diagnostic_failed = ctx.diagnostic_failed;
+    ctx.ffi->emit_diagnostics = true;
+  }
 
   DepCtx *dep_ctx = dep_ctx_create(my_source_path);
+  dep_ctx_set_diagnostic_policy(dep_ctx, &flags->diagnostic_policy,
+                                &flags->diagnostic_failed);
   dep_register_builtins(dep_ctx);
   ctx.env->dep_ctx = dep_ctx;
 
@@ -3839,20 +4846,26 @@ static CompiledModule *compile_one(const char *source_path,
     ImportDecl *imp = mod_ctx->imports[i];
     CompiledModule *dep = registry_find(imp->module_name);
     if (!dep) {
-      fprintf(stderr, "internal error: '%s' not in registry after compile\n",
-              imp->module_name);
+      char message[512];
+      snprintf(message, sizeof(message),
+               "module '%s' is absent from the registry after compilation",
+               imp->module_name);
+      emit_driver_error(flags, MON_DIAG_INTERNAL_MODULE_REGISTRY_MISSING,
+                        my_source_path, NULL, message);
       exit(1);
     }
-    if (!imp->for_syntax && !declare_externals(&ctx, dep, imp)) {
-      fprintf(stderr, "failed to declare imports from '%s'\n",
-              imp->module_name);
+    if (!register_imported_type_aliases(dep, imp)) {
+      emit_driver_error(flags, MON_DIAG_COMPILER_OUT_OF_MEMORY, my_source_path,
+                        NULL, "out of memory importing module type aliases");
       exit(1);
     }
-
+    if (!imp->for_syntax &&
+        !declare_externals(&ctx, dep, imp, exprs.exprs, exprs.count)) {
+      exit(1);
+    }
     /* Headers from imported modules are already in the global FFI context
      * (parsed when that module was compiled) — nothing to do here. */
   }
-
   /* Auto-declare primitive type method modules (Int, String, etc.).
    * The canonical list is owned by the core manifest. For each stem,
    * find its compiled module in the registry and call declare_externals
@@ -3861,20 +4874,14 @@ static CompiledModule *compile_one(const char *source_path,
     CoreModuleList primitive_modules = core_primitive_module_stems();
 
     for (size_t _ti = 0; _ti < primitive_modules.count; _ti++) {
-      const char *stem2 = primitive_modules.items[_ti];
+      const char *stem2 = primitive_modules.items[_ti].stem;
+      const char *primitive_module_name =
+          primitive_modules.items[_ti].module_name;
 
       /* Find the compiled module for this primitive type */
       CompiledModule *type_mod = NULL;
       for (CompiledModule *_cm = g_compiled; _cm; _cm = _cm->next) {
-        const char *mn = _cm->module_name;
-        /* Match exact name, or tail after last dot (e.g. "src.Int" -> "Int"),
-         * or tail after last slash (defensive, for any un-normalised paths) */
-        const char *dot = strrchr(mn, '.');
-        const char *slash = strrchr(mn, '/');
-        const char *tail_dot = dot ? dot + 1 : mn;
-        const char *tail_slash = slash ? slash + 1 : mn;
-        if (strcmp(mn, stem2) == 0 || strcmp(tail_dot, stem2) == 0 ||
-            strcmp(tail_slash, stem2) == 0) {
+        if (strcmp(_cm->module_name, primitive_module_name) == 0) {
           type_mod = _cm;
           break;
         }
@@ -3887,9 +4894,7 @@ static CompiledModule *compile_one(const char *source_path,
       bool already = false;
       for (size_t ii = 0; ii < mod_ctx->import_count; ii++) {
         const char *imn = mod_ctx->imports[ii]->module_name;
-        const char *slash = strrchr(imn, '/');
-        const char *tail = slash ? slash + 1 : imn;
-        if (strcmp(tail, stem2) == 0 || strcmp(imn, stem2) == 0) {
+        if (strcmp(imn, primitive_module_name) == 0) {
           already = true;
           break;
         }
@@ -3902,9 +4907,13 @@ static CompiledModule *compile_one(const char *source_path,
       char *old_mn = type_mod->module_name;
       type_mod->module_name = (char *)stem2; /* temporary, not freed */
 
+      /* Primitive methods are available by receiver lookup (for example
+       * Int.double).  These synthetic imports must not replace an existing
+       * explicit binding, earlier primitive import, or local declaration. */
       ImportDecl *syn = import_decl_create(stem2, NULL, IMPORT_UNQUALIFIED);
-      if (!declare_externals(&ctx, type_mod, syn)) {
-        fprintf(stderr, "failed to declare core imports from '%s'\n", stem2);
+      syn->is_implicit = true;
+      syn->preserve_existing_unqualified = true;
+      if (!declare_externals(&ctx, type_mod, syn, exprs.exprs, exprs.count)) {
         exit(1);
       }
       import_decl_free(syn);
@@ -3913,7 +4922,6 @@ static CompiledModule *compile_one(const char *source_path,
     }
     core_module_list_free(&primitive_modules);
   }
-
   PHASE_END("imports + externals");
   PHASE_START();
 
@@ -3928,8 +4936,10 @@ static CompiledModule *compile_one(const char *source_path,
 
   LLVMValueRef init_fn;
   if (is_main_module) {
-    LLVMTypeRef mt =
-        LLVMFunctionType(LLVMInt32TypeInContext(ctx.context), NULL, 0, 0);
+    LLVMTypeRef arguments[] = {LLVMInt32TypeInContext(ctx.context),
+                              LLVMPointerType(LLVMInt8TypeInContext(ctx.context), 0)};
+    LLVMTypeRef mt = LLVMFunctionType(LLVMInt32TypeInContext(ctx.context),
+                                      arguments, 2, 0);
     init_fn = LLVMAddFunction(ctx.module, "main", mt);
   } else {
     LLVMTypeRef vt =
@@ -3941,6 +4951,18 @@ static CompiledModule *compile_one(const char *source_path,
   LLVMPositionBuilderAtEnd(ctx.builder, entry_blk);
   ctx.init_fn = init_fn;
   ctx.top_level_fn = init_fn;
+
+  if (is_main_module) {
+    LLVMTypeRef arguments[] = {LLVMInt32TypeInContext(ctx.context),
+                              LLVMPointerType(LLVMInt8TypeInContext(ctx.context), 0)};
+    LLVMTypeRef registration_type = LLVMFunctionType(
+        LLVMVoidTypeInContext(ctx.context), arguments, 2, 0);
+    LLVMValueRef registration = LLVMGetNamedFunction(ctx.module, "monad_process_init");
+    if (!registration)
+      registration = LLVMAddFunction(ctx.module, "monad_process_init", registration_type);
+    LLVMValueRef values[] = {LLVMGetParam(init_fn, 0), LLVMGetParam(init_fn, 1)};
+    LLVMBuildCall2(ctx.builder, registration_type, registration, values, 2, "");
+  }
 
   if (is_main_module && flags->optimization_level == 0) {
     LLVMTypeRef start_type =
@@ -4022,10 +5044,198 @@ static CompiledModule *compile_one(const char *source_path,
 
   /// Phase 6.5: Dependent Type Checking (Shadow Pass)
 
-  g_trace_enabled = flags->trace_dep;
-  if (flags->verbose_level > 0 || flags->trace_dep)
+  g_trace_enabled = compiler_text_output_enabled(flags) && flags->trace_dep;
+  if (compiler_text_output_enabled(flags) &&
+      (flags->verbose_level > 0 || flags->trace_dep))
     printf("[dep] running bidirectional type checker...\n");
   bool dep_failed = false;
+
+  /* Imported/FFI layouts are already resolved in the value environment.
+   * Publish their nominal type names before checking function telescopes:
+   * an imported annotation must not become an unbound value variable. */
+  for (Env *scope = ctx.env; scope; scope = scope->parent) {
+    for (size_t bucket = 0; bucket < scope->size; bucket++) {
+      for (EnvEntry *entry = scope->buckets[bucket]; entry;
+           entry = entry->next) {
+        if (entry->kind == ENV_LAYOUT &&
+            is_nominal_type_constructor_name(entry->name) &&
+            !type_nominal_register(entry->name)) {
+          emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                                 entry->name);
+          exit(1);
+        }
+        if (entry->kind == ENV_LAYOUT &&
+            is_nominal_type_constructor_name(entry->name) &&
+            !publish_dependent_nominal_type(dep_ctx, entry->name)) {
+          emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                                 entry->name);
+          exit(1);
+        }
+        bool published =
+            publish_imported_type_names(dep_ctx, entry->type) &&
+            publish_imported_type_names(dep_ctx, entry->return_type);
+        for (int parameter = 0; published && parameter < entry->param_count;
+             parameter++)
+          published = publish_imported_type_names(
+              dep_ctx, entry->params[parameter].type);
+        if (!published) {
+          emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                                 entry->name);
+          exit(1);
+        }
+      }
+    }
+  }
+  /* Imported ADT constructors need their source declaration in the
+   * dependent environment. HM's erased constructor signatures cannot
+   * preserve GADT indices. Publish all imported family and constructor names
+   * first, so signatures can refer to constructors regardless of hash-table
+   * iteration order. */
+  for (Env *scope = ctx.env; scope; scope = scope->parent)
+    for (size_t bucket = 0; bucket < scope->size; bucket++)
+      for (EnvEntry *entry = scope->buckets[bucket]; entry;
+           entry = entry->next) {
+        AST *data = entry->source_ast;
+        if (!entry->module_name || entry->kind != ENV_ADT_CTOR || !data ||
+            data->type != AST_DATA || entry->adt_tag < 0 ||
+            entry->adt_tag >= data->data.constructor_count)
+          continue;
+        if (!type_nominal_declare(data->data.name)) {
+          emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                                 data->data.name);
+          exit(1);
+        }
+        dep_register_data_type(dep_ctx, data);
+
+        char family_name[320];
+        snprintf(family_name, sizeof(family_name), "__type_%s",
+                 data->data.name);
+        if (!dep_env_lookup(dep_ctx->globals, family_name))
+          dep_env_declare(dep_ctx->globals, family_name, val_universe_n(0));
+
+        ASTDataConstructor *constructor =
+            &data->data.constructors[entry->adt_tag];
+        if (!constructor->name)
+          continue;
+        char constructor_name[320];
+        snprintf(constructor_name, sizeof(constructor_name), "__ctor_%s",
+                 constructor->name);
+        dep_register_imported_constructor_placeholder(
+            dep_ctx, constructor->name, constructor->field_count);
+      }
+
+  /* Now register each exported constructor using its dependent signature.
+   * The AST view contains only that constructor: importing one constructor
+   * must not make unexported sibling constructors available to the checker. */
+  for (Env *scope = ctx.env; scope; scope = scope->parent)
+    for (size_t bucket = 0; bucket < scope->size; bucket++)
+      for (EnvEntry *entry = scope->buckets[bucket]; entry;
+           entry = entry->next) {
+        AST *data = entry->source_ast;
+        if (!entry->module_name || entry->kind != ENV_ADT_CTOR || !data ||
+            data->type != AST_DATA || entry->adt_tag < 0 ||
+            entry->adt_tag >= data->data.constructor_count)
+          continue;
+        dep_register_data_type(dep_ctx, data);
+        ASTDataConstructor *constructor =
+            &data->data.constructors[entry->adt_tag];
+        AST imported_data = *data;
+        imported_data.data.constructors = constructor;
+        imported_data.data.constructor_count = 1;
+        Term *registered = dep_toplevel(dep_ctx, &imported_data, NULL);
+        term_free(registered);
+        if (dep_ctx->had_error)
+          break;
+      }
+  for (Env *scope = ctx.env; scope; scope = scope->parent)
+    for (size_t bucket = 0; bucket < scope->size; bucket++)
+      for (EnvEntry *entry = scope->buckets[bucket]; entry; entry = entry->next)
+        if (entry->module_name) {
+          dep_register_imported_constructor(dep_ctx, entry);
+        }
+  for (Env *scope = ctx.env; scope; scope = scope->parent)
+    for (size_t bucket = 0; bucket < scope->size; bucket++)
+      for (EnvEntry *entry = scope->buckets[bucket]; entry; entry = entry->next)
+        if (entry->module_name && entry->kind == ENV_FUNC)
+          dep_register_imported_function(dep_ctx, entry);
+  /* Imported datatype declarations can replace a previously published
+   * transparent alias with a forward family declaration. Restore aliases
+   * only after all imported constructors have been registered. */
+  for (Env *scope = ctx.env; scope; scope = scope->parent)
+    for (size_t bucket = 0; bucket < scope->size; bucket++)
+      for (EnvEntry *entry = scope->buckets[bucket]; entry;
+           entry = entry->next) {
+        if (!entry->module_name)
+          continue;
+        if (entry->kind == ENV_LAYOUT &&
+            is_nominal_type_constructor_name(entry->name) &&
+            !publish_dependent_nominal_type(dep_ctx, entry->name)) {
+          emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                                 entry->name);
+          exit(1);
+        }
+        bool published =
+            publish_imported_type_names(dep_ctx, entry->type) &&
+            publish_imported_type_names(dep_ctx, entry->return_type);
+        for (int parameter = 0; published && parameter < entry->param_count;
+             parameter++)
+          published = publish_imported_type_names(
+              dep_ctx, entry->params[parameter].type);
+        if (!published) {
+          emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                                 entry->name);
+          exit(1);
+        }
+      }
+  for (TypeAlias *alias = g_aliases; alias; alias = alias->next) {
+    if (alias->parameter_count != 0 || !alias->alias_name ||
+        !alias->target_name ||
+        !is_nominal_type_constructor_name(alias->alias_name))
+      continue;
+    const char *target_name = strrchr(alias->target_name, '.');
+    target_name = target_name ? target_name + 1 : alias->target_name;
+    char target_type_name[320];
+    snprintf(target_type_name, sizeof(target_type_name), "__type_%s",
+             target_name);
+    DepEnvEntry *target = dep_env_lookup(dep_ctx->globals, target_type_name);
+    if (!target || !target->type || !target->def_val)
+      target = dep_env_lookup(dep_ctx->globals, target_name);
+    if (target && target->type && target->def_val &&
+        !publish_dependent_nominal_type(dep_ctx, alias->alias_name)) {
+      emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                             alias->alias_name);
+      exit(1);
+    }
+  }
+  if (ctx.ffi)
+    for (int i = 0; i < ctx.ffi->struct_count; i++) {
+      const char *name = ctx.ffi->structs[i].name;
+      if (is_nominal_type_constructor_name(name) &&
+          !type_nominal_register(name)) {
+        emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                               name);
+        exit(1);
+      }
+      if (is_nominal_type_constructor_name(name) &&
+          !publish_dependent_nominal_type(dep_ctx, name)) {
+        emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                               name);
+        exit(1);
+      }
+    }
+  for (int i = 0; i < ctx.tc_registry->class_count; i++) {
+    TCClass *class = &ctx.tc_registry->classes[i];
+    for (int associated = 0; associated < class->assoc_count; associated++) {
+      if (!type_nominal_register(class->assoc_types[associated])) {
+        emit_nominal_type_registration_failure(flags, my_source_path, NULL,
+                                               class->assoc_types[associated]);
+        exit(1);
+      }
+      dep_register_type_constructor_with_result_kind(
+          dep_ctx, class->assoc_types[associated], 1,
+          class->assoc_kinds ? class->assoc_kinds[associated] : NULL);
+    }
+  }
 
   /* Recursive dependency compilation clears the transient type-name
    * registry. Republish this unit's nominal declarations here, after all
@@ -4035,10 +5245,9 @@ static CompiledModule *compile_one(const char *source_path,
    * constructor family before checking any function body. */
   for (size_t i = first_code; i < exprs.count; i++)
     if (exprs.exprs[i] && exprs.exprs[i]->type == AST_DATA) {
-      if (!type_nominal_register(exprs.exprs[i]->data.name)) {
-        fprintf(stderr, "%s:%d: error: could not register data type '%s'\n",
-                my_source_path, exprs.exprs[i]->line,
-                exprs.exprs[i]->data.name);
+      if (!type_nominal_declare(exprs.exprs[i]->data.name)) {
+        emit_nominal_type_registration_failure(
+            flags, my_source_path, exprs.exprs[i], exprs.exprs[i]->data.name);
         exit(1);
       }
       dep_register_data_type(dep_ctx, exprs.exprs[i]);
@@ -4062,8 +5271,49 @@ static CompiledModule *compile_one(const char *source_path,
         continue;
     }
 
-    if (ast_list_contains_typeclass_call(expr, ctx.tc_registry))
+    if (ast_contains_typeclass_call(expr, ctx.tc_registry))
       continue;
+
+    if (expr->type == AST_LIST && expr->list.count >= 2 &&
+        expr->list.items[0] && expr->list.items[0]->type == AST_SYMBOL &&
+        strcmp(expr->list.items[0]->symbol, "var") == 0 &&
+        expr->list.items[1]) {
+      AST *value = NULL;
+      bool consumes_following_expression = false;
+      if (expr->list.count >= 3) {
+        value = expr->list.items[2];
+      } else if (expr->list.count == 2 && i + 1 < exprs.count) {
+        value = exprs.exprs[i + 1];
+        consumes_following_expression = true;
+      }
+      if (value) {
+        AST define_head = {.type = AST_SYMBOL, .symbol = "define"};
+        AST *define_items[] = {&define_head, expr->list.items[1], value};
+        AST definition = {.type = AST_LIST,
+                          .is_opaque = expr->is_opaque,
+                          .list = {.items = define_items, .count = 3}};
+        definition.line = expr->line;
+        definition.column = expr->column;
+        Term *out_type = NULL;
+        Term *elaborated = dep_toplevel(dep_ctx, &definition, &out_type);
+        if (!elaborated || dep_ctx->had_error) {
+          dep_failed = true;
+          break;
+        }
+        term_free(elaborated);
+        term_free(out_type);
+        if (consumes_following_expression)
+          i++;
+        continue;
+      }
+    }
+
+    if (expr->type == AST_JUDGMENT &&
+        !dep_register_toplevel_signature(dep_ctx, expr, exprs.exprs,
+                                         exprs.count, i)) {
+      dep_failed = true;
+      break;
+    }
 
     Term *out_type = NULL;
     Term *elaborated = dep_toplevel(dep_ctx, expr, &out_type);
@@ -4086,7 +5336,6 @@ static CompiledModule *compile_one(const char *source_path,
 
   if (dep_failed) {
     dep_error_print(dep_ctx);
-    fprintf(stderr, "Compilation halted due to dependent type errors.\n");
     dep_ctx_free(dep_ctx);
     exit(1);
   }
@@ -4108,19 +5357,23 @@ static CompiledModule *compile_one(const char *source_path,
   QttBindingSummary qtt_bindings =
       qtt_bindings_resolve_many(exprs.exprs, exprs.count);
   if (qtt_bindings.error != QTT_BINDINGS_OK) {
-    if (qtt_bindings.error == QTT_BINDINGS_DUPLICATE_BINDER &&
-        qtt_bindings.duplicate_name) {
-      fprintf(stderr,
-              "%s: error: quantitative binder resolution failed: "
-              "duplicate binder '%s'\n",
-              my_source_path, qtt_bindings.duplicate_name);
+    char message[512];
+    MonDiagnosticId diagnostic_id;
+    if (qtt_bindings.error == QTT_BINDINGS_DUPLICATE_BINDER) {
+      diagnostic_id = MON_DIAG_DUPLICATE_QUANTITATIVE_BINDER;
+      snprintf(message, sizeof(message),
+               "quantitative binder resolution failed: duplicate binder '%s'",
+               qtt_bindings.duplicate_name ? qtt_bindings.duplicate_name
+                                           : "<unknown>");
     } else {
-      fprintf(stderr,
-              "%s: error: quantitative binder resolution failed "
-              "(code %d, after %llu binder(s))\n",
-              my_source_path, (int)qtt_bindings.error,
-              (unsigned long long)qtt_bindings.binder_count);
+      diagnostic_id = MON_DIAG_QTT_BINDINGS_OUT_OF_MEMORY;
+      snprintf(message, sizeof(message),
+               "quantitative binder resolution failed (code %d, after "
+               "%llu binder(s))",
+               (int)qtt_bindings.error,
+               (unsigned long long)qtt_bindings.binder_count);
     }
+    emit_driver_error(flags, diagnostic_id, my_source_path, NULL, message);
     dep_ctx_free(dep_ctx);
     exit(1);
   }
@@ -4190,13 +5443,14 @@ static CompiledModule *compile_one(const char *source_path,
         expr->list.items[0]->type == AST_SYMBOL) {
       const char *h = expr->list.items[0]->symbol;
       if (strcmp(h, "module") == 0) {
-        fprintf(stderr, "%s:%d: error: 'module' must be first\n",
-                my_source_path, expr->line);
+        emit_driver_error(flags, MON_DIAG_MODULE_DECLARATION_NOT_FIRST,
+                          my_source_path, expr,
+                          "'module' must be the first declaration");
         exit(1);
       }
       if (strcmp(h, "import") == 0) {
-        fprintf(stderr, "%s:%d: error: 'import' must precede code\n",
-                my_source_path, expr->line);
+        emit_driver_error(flags, MON_DIAG_IMPORT_AFTER_CODE, my_source_path,
+                          expr, "'import' must precede code");
         exit(1);
       }
     }
@@ -4225,31 +5479,6 @@ static CompiledModule *compile_one(const char *source_path,
     LLVMBuildRet(ctx.builder, rc);
   } else {
     LLVMBuildRetVoid(ctx.builder);
-
-    const char *tail = strrchr(mod_name, '.');
-    if (tail && tail[1]) {
-      char tail_init_name[256];
-      snprintf(tail_init_name, sizeof(tail_init_name), "__init_%s", tail + 1);
-      for (char *p = tail_init_name; *p; p++) {
-        if (*p == '.')
-          *p = '_';
-      }
-
-      if (strcmp(tail_init_name, init_name) != 0 &&
-          !LLVMGetNamedFunction(ctx.module, tail_init_name)) {
-        LLVMTypeRef vt =
-            LLVMFunctionType(LLVMVoidTypeInContext(ctx.context), NULL, 0, 0);
-        LLVMValueRef alias_fn = LLVMAddFunction(ctx.module, tail_init_name, vt);
-        LLVMSetLinkage(alias_fn, LLVMExternalLinkage);
-
-        LLVMBasicBlockRef alias_entry =
-            LLVMAppendBasicBlockInContext(ctx.context, alias_fn, "entry");
-        LLVMPositionBuilderAtEnd(ctx.builder, alias_entry);
-
-        LLVMBuildCall2(ctx.builder, vt, init_fn, NULL, 0, "");
-        LLVMBuildRetVoid(ctx.builder);
-      }
-    }
   }
 
   if (duplicate_module_test_main) {
@@ -4279,6 +5508,8 @@ static CompiledModule *compile_one(const char *source_path,
     cm->link_path = packed_current ? strdup(current_module_path) : NULL;
     free(cm->module_name);
     cm->module_name = strdup(mod_name);
+    free(cm->source_identity);
+    cm->source_identity = strdup(my_source_path);
     cm->was_skipped = false;
     cm->object_reused = skip_emit;
     cm->persistent_core =
@@ -4286,6 +5517,7 @@ static CompiledModule *compile_one(const char *source_path,
     cm->compiling = false;
   } else {
     cm = registry_new(mod_name, obj_path, false);
+    cm->source_identity = strdup(my_source_path);
     cm->persistent_core =
         g_batch_mode && source_is_reusable_core_module(my_source_path, source);
   }
@@ -4307,8 +5539,11 @@ static CompiledModule *compile_one(const char *source_path,
   for (size_t bi = 0; bi < ctx.env->size; bi++) {
     EnvEntry *ent = ctx.env->buckets[bi];
     while (ent) {
-      if (ent->kind == ENV_BUILTIN || ent->module_name != NULL ||
-          ent->name[0] == '*') {
+      bool explicitly_reexported =
+          ent->module_name != NULL && module_decl &&
+          module_decl->mode == EXPORT_SELECTED && !strchr(ent->name, '.') &&
+          module_decl_is_exported(module_decl, ent->name);
+      if (ent->kind == ENV_BUILTIN || ent->name[0] == '*') {
         ent = ent->next;
         continue;
       }
@@ -4350,17 +5585,34 @@ static CompiledModule *compile_one(const char *source_path,
           adt_result_name = ent->type->layout_name;
         else if (ent->type->kind == TYPE_APP)
           adt_result_name = ent->type->app_constructor;
+        if (adt_result_name &&
+            strncmp(adt_result_name, "__type_", 7) == 0)
+          adt_result_name += 7;
       }
       bool exported_adt_constructor =
           adt_result_name &&
           module_decl_is_exported(module_decl, adt_result_name);
+      const char *accessor_result_name = NULL;
+      if (ent->kind == ENV_FUNC && strncmp(_local_name, "__field_", 8) == 0 &&
+          ent->param_count == 1 && ent->params && ent->params[0].type) {
+        if (ent->params[0].type->kind == TYPE_LAYOUT)
+          accessor_result_name = ent->params[0].type->layout_name;
+        else if (ent->params[0].type->kind == TYPE_APP)
+          accessor_result_name = ent->params[0].type->app_constructor;
+        if (accessor_result_name &&
+            strncmp(accessor_result_name, "__type_", 7) == 0)
+          accessor_result_name += 7;
+      }
+      const char *accessor_result_basename =
+          accessor_result_name ? strrchr(accessor_result_name, '.') : NULL;
+      if (accessor_result_basename)
+        accessor_result_basename++;
+      else
+        accessor_result_basename = accessor_result_name;
       bool exported_adt_accessor =
-          ent->kind == ENV_FUNC && strncmp(ent->name, "__field_", 8) == 0 &&
-          ent->param_count == 1 && ent->params && ent->params[0].type &&
-          ent->params[0].type->kind == TYPE_LAYOUT &&
-          ent->params[0].type->layout_name &&
-          module_decl_is_exported(module_decl,
-                                  ent->params[0].type->layout_name);
+          accessor_result_name &&
+          (module_decl_is_exported(module_decl, accessor_result_name) ||
+           module_decl_is_exported(module_decl, accessor_result_basename));
       bool exported_type_method = false;
       if (ent->kind == ENV_FUNC) {
         const char *method_dot = strchr(ent->name, '.');
@@ -4373,6 +5625,30 @@ static CompiledModule *compile_one(const char *source_path,
             exported_type_method =
                 module_decl_is_exported(module_decl, receiver_name);
           }
+        }
+      }
+      bool selected_import_member =
+          ent->module_name && module_decl &&
+          module_decl->mode == EXPORT_SELECTED &&
+          module_decl_is_exported(module_decl, _local_name);
+      bool reexported_import =
+          ent->module_name && !ent->is_implicit_import && module_decl &&
+          module_decl->mode == EXPORT_SELECTED &&
+          (explicitly_reexported || selected_import_member ||
+           exported_adt_constructor || exported_adt_accessor ||
+           exported_type_method);
+      if (ent->module_name && !reexported_import) {
+        ent = ent->next;
+        continue;
+      }
+      if (ent->module_name && strchr(ent->name, '.') && reexported_import) {
+        EnvEntry *unqualified_alias = env_lookup(ctx.env, _local_name);
+        if (unqualified_alias && unqualified_alias != ent &&
+            unqualified_alias->module_name && unqualified_alias->llvm_name &&
+            ent->llvm_name &&
+            strcmp(unqualified_alias->llvm_name, ent->llvm_name) == 0) {
+          ent = ent->next;
+          continue;
         }
       }
       if (!force_export && !exported_adt_constructor &&
@@ -4413,7 +5689,10 @@ static CompiledModule *compile_one(const char *source_path,
       }
 
       char *ms = NULL;
-      if (ent->kind == ENV_FUNC && ent->func_ref) {
+      if (reexported_import && ent->llvm_name) {
+        ms = strdup(ent->llvm_name);
+      }
+      if (!ms && ent->kind == ENV_FUNC && ent->func_ref) {
         const char *implementation_name = LLVMGetValueName(ent->func_ref);
         if (implementation_name &&
             strncmp(implementation_name, "__impl_", 7) == 0) {
@@ -4424,6 +5703,8 @@ static CompiledModule *compile_one(const char *source_path,
           ms = strdup(implementation_name);
         }
       }
+      if (!ms && ent->kind == ENV_FUNC && ent->is_primitive)
+        ms = strdup(_local_name);
       if (!ms)
         ms = mangle(mod_name, _local_name);
 
@@ -4451,7 +5732,8 @@ static CompiledModule *compile_one(const char *source_path,
                                           : export_signature->type,
             export_signature->params, export_signature->param_count,
             ent->func_ref, export_signature->source_ast, ent->kind,
-            ent->adt_tag, ctx.env, export_signature->scheme);
+            ent->adt_tag, ent->is_opaque, export_signature->is_primitive,
+            ctx.env, export_signature->scheme);
         if (ent->func_ref) {
           const char *cur = LLVMGetValueName(ent->func_ref);
           if (!cur || strcmp(cur, ms) != 0)
@@ -4475,7 +5757,8 @@ static CompiledModule *compile_one(const char *source_path,
                   ent->return_type ? ent->return_type : ent->type, ent->params,
                   ent->param_count, ent->func_ref,
                   other->source_ast ? other->source_ast : ent->source_ast,
-                  other->kind, other->adt_tag, ctx.env,
+                  other->kind, other->adt_tag, other->is_opaque,
+                  other->is_primitive, ctx.env,
                   other->scheme ? other->scheme : ent->scheme);
             }
           }
@@ -4561,6 +5844,12 @@ static CompiledModule *compile_one(const char *source_path,
     }
   }
 
+  if (!registry_capture_type_aliases(cm, module_decl, &exprs, first_code)) {
+    emit_driver_error(flags, MON_DIAG_COMPILER_OUT_OF_MEMORY, my_source_path,
+                      NULL, "out of memory recording exported type aliases");
+    exit(1);
+  }
+
   PHASE_END("finalize + registry");
   PHASE_START();
 
@@ -4570,19 +5859,26 @@ static CompiledModule *compile_one(const char *source_path,
   /// Phase 10: Verify + optional IR/asm output
 
   char *error = NULL;
-  if (LLVMVerifyModule(ctx.module, LLVMPrintMessageAction, &error) != 0) {
-    fprintf(stderr, "IR verification failed for %s:\n%s\n", my_source_path,
-            error ? error : "");
+  if (LLVMVerifyModule(ctx.module, LLVMReturnStatusAction, &error) != 0) {
+    char message[1536];
+    snprintf(message, sizeof(message),
+             "generated LLVM IR failed verification: %s",
+             error ? error : "LLVM verifier returned no detail");
     if (base && *base) {
       char bad_ir[512];
       snprintf(bad_ir, sizeof(bad_ir), "%s.bad.ll", base);
       char *dump_error = NULL;
       if (LLVMPrintModuleToFile(ctx.module, bad_ir, &dump_error) == 0) {
-        fprintf(stderr, "wrote invalid IR: %s\n", bad_ir);
+        size_t used = strlen(message);
+        if (used < sizeof(message))
+          snprintf(message + used, sizeof(message) - used,
+                   " (invalid IR saved to %s)", bad_ir);
       }
       if (dump_error)
         LLVMDisposeMessage(dump_error);
     }
+    emit_driver_error(flags, MON_DIAG_INTERNAL_INVALID_LLVM_IR, my_source_path,
+                      NULL, message);
     LLVMDisposeMessage(error);
     exit(1);
   }
@@ -4596,7 +5892,8 @@ static CompiledModule *compile_one(const char *source_path,
     LLVMPrintModuleToFile(ctx.module, ir, &error);
     if (error)
       LLVMDisposeMessage(error);
-    else if (flags->verbose_level > 0 || flags->trace_codegen)
+    else if (compiler_text_output_enabled(flags) &&
+             (flags->verbose_level > 0 || flags->trace_codegen))
       printf("  wrote IR: %s\n", ir);
   }
   if (flags->emit_asm) {
@@ -4635,12 +5932,20 @@ static CompiledModule *compile_one(const char *source_path,
       (semantic_cache_enabled() &&
        semantic_cache_eligible(cm, my_source_path, source, &exprs));
   if (object_emitted) {
+    MonDiagnosticId failure_id;
+    char failure_message[1024];
     if (!emit_object(ctx.module, obj_path,
-                     is_main_module ? flags->optimization_level : 0)) {
-      fprintf(stderr, "failed to emit object for %s\n", my_source_path);
+                     is_main_module ? flags->optimization_level : 0,
+                     &failure_id, failure_message, sizeof(failure_message))) {
+      emit_driver_error(
+          flags, failure_id ? failure_id : MON_DIAG_OBJECT_EMISSION_FAILED,
+          my_source_path, NULL,
+          failure_message[0] ? failure_message
+                             : "native object emission failed");
       exit(1);
     }
-    if (flags->verbose_level > 0 || flags->trace_codegen)
+    if (compiler_text_output_enabled(flags) &&
+        (flags->verbose_level > 0 || flags->trace_codegen))
       printf("  wrote object: %s\n", obj_path);
   }
   if (object_emitted && !cm->persistent_core)
@@ -4689,8 +5994,12 @@ static CompiledModule *compile_one(const char *source_path,
           qtt_interface_artifact_fingerprint(loaded) == object_fingerprint) {
         qtt_interface_free(cm->qtt_interface);
         cm->qtt_interface = loaded;
+        cm->qtt_interface_rejected = false;
       } else {
         qtt_interface_free(loaded);
+        qtt_interface_free(cm->qtt_interface);
+        cm->qtt_interface = NULL;
+        cm->qtt_interface_rejected = file_exists(interface_path);
         if (qtt_compiler_trace_detailed())
           printf("[qtt] interface rejected: %s error=%d "
                  "artifact=%s\n",
@@ -4770,7 +6079,22 @@ static CompiledModule *compile_one(const char *source_path,
   type_alias_free_all(); // clear aliases between compilations
   PHASE_END("interface + cleanup");
   free(my_source_path);
+  reader_syntax_scope_pop();
   return cm;
+}
+
+static CompiledModule *compile_one(const char *source_path,
+                                   CompilerFlags *flags, bool is_main_module) {
+  WispArityScope *scope = wisp_arity_scope_push();
+  if (!scope) {
+    emit_driver_error(flags, MON_DIAG_COMPILER_OUT_OF_MEMORY, source_path, NULL,
+                      "out of memory creating module-local Wisp arity scope");
+    return NULL;
+  }
+  CompiledModule *module =
+      compile_one_inner(source_path, flags, is_main_module);
+  wisp_arity_scope_pop(scope);
+  return module;
 }
 
 static bool copy_binary_file(const char *source_path, const char *output_path) {
@@ -4881,12 +6205,22 @@ bool compile_module_to_object(const char *source_path,
   const char *emitted =
       module->link_path ? module->link_path : module->obj_path;
   if (!emitted || !file_exists(emitted)) {
+    char message[512];
+    snprintf(message, sizeof(message),
+             "compiled module '%s' did not produce an object artifact",
+             source_path ? source_path : "<unknown>");
+    emit_driver_error(&flags, MON_DIAG_INTERNAL_MODULE_OBJECT_MISSING,
+                      source_path, NULL, message);
     reset_compiler_after_package_build();
     return false;
   }
   if (output_object && !copy_binary_file(emitted, output_object)) {
-    fprintf(stderr, "error: cannot stage compiled module '%s' as '%s'\n",
-            emitted, output_object);
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot stage compiled module '%s' as '%s'", emitted,
+             output_object);
+    emit_driver_error(&flags, MON_DIAG_MODULE_OBJECT_STAGING_FAILED,
+                      source_path, NULL, message);
     reset_compiler_after_package_build();
     return false;
   }
@@ -4898,17 +6232,23 @@ bool compile_module_to_object(const char *source_path,
 }
 
 static bool compile(CompilerFlags *flags) {
+  const CompilerFlags *previous_build_flags = g_active_build_flags;
+  g_active_build_flags = flags;
+  reader_set_diagnostic_policy(&flags->diagnostic_policy);
+  reader_syntax_set_diagnostic_policy(&flags->diagnostic_policy);
   g_ffi_link_libs[0] = '\0';
   g_ffi_link_libs_len = 0;
-  codegen_set_trace(flags->trace_codegen || flags->verbose_level > 0);
-  infer_set_trace(flags->trace_dep || flags->verbose_level > 1);
-  qtt_compiler_set_trace(flags->verbose_level, flags->trace_qtt);
-
   CompiledModule *main_mod = compile_one(flags->input_file, flags, true);
-  if (!main_mod) {
-    /* Emit-only and empty units can still compile/register dependency
-     * modules before returning NULL.  They need the same registry teardown
-     * as a linked main module, especially in a persistent batch worker. */
+  if (!main_mod || flags->diagnostic_failed) {
+    /* Emit-only, empty, and warning-promoted units can still compile/register
+     * dependency modules. They need the same registry teardown as a linked
+     * main module, especially in a persistent batch worker. */
+    if (flags->diagnostic_failed && main_mod && !main_mod->object_reused) {
+      if (main_mod->obj_path)
+        remove(main_mod->obj_path);
+      if (main_mod->link_path)
+        remove(main_mod->link_path);
+    }
     registry_free_all(g_batch_mode);
     qtt_compiler_reset();
     /* A batch worker may compile hundreds of independent modules.  Macro
@@ -4932,7 +6272,8 @@ static bool compile(CompilerFlags *flags) {
      * otherwise glibc keeps peak compilation pages mapped indefinitely. */
     malloc_trim(0);
 #endif
-    return true; /* emit-json/JIT mode, no linking needed */
+    g_active_build_flags = previous_build_flags;
+    return !flags->diagnostic_failed; /* no link after promoted warning */
   }
 
   // Collect .o files: registry is prepend (newest first), reverse to get
@@ -5018,16 +6359,18 @@ static bool compile(CompilerFlags *flags) {
   /* Prefer lld for the generated executable link when available.  The
    * fallback remains Clang's target-default linker, preserving portability
    * on hosts without lld and allowing MONAD_LINKER=bfd for diagnostics. */
-  const char *ld_flag = host_linker_flag();
+  const char *ld_flag = monad_host_linker_flag();
 
   char *runtime_archive = runtime_archive_path();
   bool live_enabled = flags->optimization_level == 0;
   char *live_archive = live_enabled ? live_archive_path(runtime_archive) : NULL;
   if (live_enabled && (!live_archive || !file_exists(live_archive))) {
-    fprintf(stderr, "[error] linking failed\n");
-    fprintf(stderr,
-            "[error] live evaluator archive not found beside runtime: %s\n",
-            live_archive ? live_archive : "(null)");
+    char message[512];
+    snprintf(message, sizeof(message),
+             "linking failed: live evaluator archive not found beside runtime: %s",
+             live_archive ? live_archive : "(null)");
+    emit_driver_error(flags, MON_DIAG_LIVE_EVALUATOR_ARCHIVE_MISSING,
+                      flags->input_file, NULL, message);
     free(live_archive);
     free(runtime_archive);
     free(exec_name);
@@ -5084,7 +6427,9 @@ static bool compile(CompilerFlags *flags) {
              strlen(link_tail) + 1;
   char *cmd = malloc(cmd_len + 1);
   if (!cmd) {
-    fprintf(stderr, "[error] out of memory building link command\n");
+    emit_driver_error(
+        flags, MON_DIAG_LINK_COMMAND_ALLOCATION_FAILED, flags->input_file, NULL,
+        "out of memory while building the executable link command");
     exit(1);
   }
   size_t w = (size_t)sprintf(cmd, "clang%s", ld_flag);
@@ -5115,7 +6460,8 @@ static bool compile(CompilerFlags *flags) {
   bool reuse_link = link_plan_ready && link_plan.stats.previous_state_loaded &&
                     link_plan.stats.inputs == link_plan.stats.retained &&
                     link_plan.stats.changed == 0 && file_exists(exec_name);
-  if (flags->verbose_level > 0 || flags->trace_codegen)
+  if (compiler_text_output_enabled(flags) &&
+      (flags->verbose_level > 0 || flags->trace_codegen))
     printf("\n[link] %s%s\n", reuse_link ? "reuse " : "", cmd);
   struct timespec _lt0, _lt1;
   clock_gettime(CLOCK_MONOTONIC, &_lt0);
@@ -5125,20 +6471,33 @@ static bool compile(CompilerFlags *flags) {
       (int64_t)(_lt1.tv_sec - _lt0.tv_sec) * INT64_C(1000000000) +
       (int64_t)(_lt1.tv_nsec - _lt0.tv_nsec);
   double _lms = (double)_link_ns / 1e6;
-  if (flags->timings) {
+  if (flags->timings && compiler_text_output_enabled(flags)) {
     printf("[timing]\t%s\tlink\t%llu\n", flags->input_file,
            (unsigned long long)(_link_ns > 0 ? _link_ns : 0));
     fflush(stdout);
-  } else if (flags->verbose_level > 0 || flags->trace_codegen) {
+  } else if (compiler_text_output_enabled(flags) &&
+             (flags->verbose_level > 0 || flags->trace_codegen)) {
     printf("[link] %.0f ms\n", _lms);
   }
   if (rc == 0) {
-    if (link_plan_ready && !mld_link_plan_commit(&link_plan) &&
-        (flags->verbose_level > 0 || flags->trace_codegen))
-      fprintf(stderr,
-              "[link-state] warning: incremental state commit failed\n");
+    if (link_plan_ready && !mld_link_plan_commit(&link_plan)) {
+      MonDiagnosticId id = MON_DIAG_LINK_STATE_COMMIT_FAILED;
+      bool warning_enabled =
+          mon_diag_warning_enabled(&flags->diagnostic_policy, id);
+      if (flags->verbose_level > 0 || flags->trace_codegen || warning_enabled) {
+        MonDiagnosticPolicy policy = flags->diagnostic_policy;
+        if (flags->verbose_level > 0 || flags->trace_codegen)
+          policy.warning_groups |= MON_WARNING_GROUP_EXTRA;
+        if (mon_diag_emit(stderr, &policy, id, NULL, 0, 0, 0, 0,
+                          "incremental linker state commit failed")) {
+          flags->diagnostic_failed = true;
+          rc = 1;
+        }
+      }
+    }
     /* printf("[done] %s", exec_name); */
-    if (flags->verbose_level > 0 || flags->trace_codegen)
+    if (compiler_text_output_enabled(flags) &&
+        (flags->verbose_level > 0 || flags->trace_codegen))
       printf("[done] %s\n\n", exec_name);
     bool keep_objects =
         flags->emit_obj || flags->emit_ir || flags->emit_asm || flags->emit_bc;
@@ -5147,12 +6506,14 @@ static bool compile(CompilerFlags *flags) {
         if (!is_persistent_core_object(objs[i]) &&
             !is_published_module_object(objs[i]))
           remove(objs[i]);
-    if (flags->run_after_compile) {
+    if (flags->run_after_compile && !flags->diagnostic_failed) {
       fflush(stdout);
-      rc = cmd_run_executable(exec_name);
+      rc = cmd_run_executable_with_policy(exec_name, &flags->diagnostic_policy);
     }
   } else {
-    fprintf(stderr, "[error] linking failed\n");
+    emit_driver_error(
+        flags, MON_DIAG_EXECUTABLE_LINK_FAILED, flags->input_file, NULL,
+        "linking failed: the host linker could not produce the requested executable");
   }
 
   free(cmd);
@@ -5182,7 +6543,33 @@ static bool compile(CompilerFlags *flags) {
 #if defined(__GLIBC__)
   malloc_trim(0);
 #endif
-  return rc == 0;
+  g_active_build_flags = previous_build_flags;
+  return rc == 0 && !flags->diagnostic_failed;
+}
+
+static int compile_test_command_file(const CompilerFlags *command_flags,
+                                     const char *program) {
+  char *quiet_argv[] = {(char *)program, "--test-run",
+                        command_flags->input_file, "--quiet", NULL};
+  char *normal_argv[] = {(char *)program, "--test-run",
+                         command_flags->input_file, NULL};
+  bool quiet = command_flags->verbose_level == 0;
+  CompilerFlags build_flags =
+      parse_flags(quiet ? 4 : 3, quiet ? quiet_argv : normal_argv);
+  build_flags.mode = CMD_COMPILE;
+  env_require_explicit_effect_arrows(!build_flags.allow_implicit_effects);
+  if (compile(&build_flags))
+    return 0;
+
+  if (quiet) {
+    build_flags = parse_flags(3, normal_argv);
+    build_flags.mode = CMD_COMPILE;
+    env_require_explicit_effect_arrows(!build_flags.allow_implicit_effects);
+    if (compile(&build_flags))
+      return 0;
+  }
+
+  return 1;
 }
 
 static void reset_compiler_after_package_build(void) {
@@ -5222,11 +6609,12 @@ bool monad_build_package(const char *source_path, const char *output_name,
 
   g_ffi_link_libs[0] = '\0';
   g_ffi_link_libs_len = 0;
+  const CompilerFlags *previous_build_flags = g_active_build_flags;
   g_active_build_flags = flags;
-  bool success = build_project_with_compiler(source_path, output_name,
-                                             flags && flags->verbose_level > 0,
-                                             false, NULL, NULL);
-  g_active_build_flags = NULL;
+  bool success = build_project_with_compiler(
+      source_path, output_name, flags && flags->verbose_level > 0, false,
+      flags ? &flags->diagnostic_policy : NULL, NULL, NULL);
+  g_active_build_flags = previous_build_flags;
   monad_setenv("MONAD_MODULE_PATH", old_module_path ? old_module_path : "");
   free(old_module_path);
   reset_compiler_after_package_build();
@@ -5264,8 +6652,11 @@ void cmd_batch(const CompilerFlags *template_flags) {
 
     char *tab = strchr(line, '\t');
     if (!tab || tab == line || tab[1] == '\0') {
-      fprintf(stderr, "batch: line %zu must be <input.mon> TAB <output-path>\n",
-              line_no);
+      char message[256];
+      snprintf(message, sizeof(message),
+               "line %zu must be <input.mon> TAB <output-path>", line_no);
+      mon_diag_emit(stderr, &template_flags->diagnostic_policy,
+                    MON_DIAG_INVALID_BATCH_JOB, NULL, 0, 0, 0, 0, message);
       all_ok = false;
       continue;
     }
@@ -5303,11 +6694,15 @@ void cmd_batch(const CompilerFlags *template_flags) {
   }
 
   if (ferror(stdin)) {
-    fprintf(stderr, "batch: failed while reading stdin\n");
+    mon_diag_emit(stderr, &template_flags->diagnostic_policy,
+                  MON_DIAG_BATCH_INPUT_READ_FAILED, NULL, 0, 0, 0, 0,
+                  "failed while reading batch input");
     all_ok = false;
   }
   if (jobs == 0 && all_ok)
-    fprintf(stderr, "batch: no jobs received\n");
+    mon_diag_emit(stderr, &template_flags->diagnostic_policy,
+                  MON_DIAG_EMPTY_BATCH_INPUT, NULL, 0, 0, 0, 0,
+                  "no compilation jobs were received");
   if (jobs == 0)
     all_ok = false;
   free(batch_home);
@@ -5326,32 +6721,58 @@ bool repl_compile_module(CodegenContext *ctx, ImportDecl *imp) {
 
   char *src_path = module_name_to_path(mod_name);
   if (!src_path) {
-    fprintf(stderr, "import error: cannot resolve module '%s'\n", mod_name);
+    char message[512];
+    snprintf(message, sizeof(message), "cannot resolve imported module '%s'",
+             mod_name);
+    emit_codegen_context_error(ctx, MON_DIAG_MISSING_IMPORT_MODULE, message);
     return false;
   }
   if (!file_exists(src_path)) {
-    fprintf(stderr, "import error: cannot find '%s' (tried: %s)\n", mod_name,
-            src_path);
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot find source or certified binary module '%s' (tried: %s)",
+             mod_name, src_path);
+    emit_codegen_context_error(ctx, MON_DIAG_MISSING_IMPORT_MODULE, message);
     free(src_path);
     return false;
+  }
+
+  if (monad_core_loading_disabled()) {
+    char *core_dir = monad_core_dir();
+    bool is_core_module = dir_prefix_matches(src_path, core_dir);
+    free(core_dir);
+    if (is_core_module) {
+      emit_codegen_context_error(
+          ctx, MON_DIAG_MISSING_IMPORT_MODULE,
+          "Monad core loading is disabled for this Glemax session");
+      free(src_path);
+      return false;
+    }
   }
 
   /* Use dummy flags — no special emit, not a main module */
   CompilerFlags flags = {0};
   flags.emit_obj = true; /* ensure .o is written so deps link later */
   flags.test_mode = false;
+  flags.diagnostic_policy = ctx->diagnostic_policy;
 
   /* compile_one populates the global g_compiled registry */
+  const CompilerFlags *previous_build_flags = g_active_build_flags;
+  g_active_build_flags = &flags;
   CompiledModule *cm = compile_one(src_path, &flags, false);
-  free(src_path);
+  g_active_build_flags = previous_build_flags;
 
   if (!cm) {
-    fprintf(stderr, "import error: compile_one failed for '%s'\n", mod_name);
+    free(src_path);
     return false;
   }
 
   /* Inject the module's exports into the REPL's env + current LLVM module */
-  return declare_externals(ctx, cm, imp);
+  parser_set_context(src_path, NULL);
+  bool declared = declare_externals(ctx, cm, imp, NULL, 0);
+  parser_set_context("<input>", NULL);
+  free(src_path);
+  return declared;
 }
 
 typedef struct {
@@ -5414,6 +6835,15 @@ static bool header_collect_paths(const char *path, HeaderPathList *paths) {
   }
   closedir(directory);
   return ok;
+}
+
+static void header_paths_free(HeaderPathList *paths) {
+  for (size_t i = 0; i < paths->count; ++i)
+    free(paths->items[i]);
+  free(paths->items);
+  paths->items = NULL;
+  paths->count = 0;
+  paths->capacity = 0;
 }
 
 static int header_path_compare(const void *left, const void *right) {
@@ -5603,40 +7033,55 @@ static bool header_write_module(const char *source, CompiledModule *module) {
     unlink(temporary);
   if (ok)
     printf("generated %s\n", output);
-  else
-    fprintf(stderr, "header: could not write %s\n", output);
   free(output);
   free(temporary);
   return ok;
 }
 
-int cmd_header(const char *path) {
+int cmd_header(const char *path, CompilerFlags *flags) {
   HeaderPathList paths = {0};
   struct stat status;
   if (!path || stat(path, &status) != 0 ||
       (!S_ISDIR(status.st_mode) && !header_path_is_monad(path))) {
-    fprintf(stderr, "header expects a .mon file or directory\n");
+    char message[512];
+    snprintf(message, sizeof(message),
+             "header expects a .mon file or directory: %s",
+             path ? path : "(missing path)");
+    emit_driver_error(flags, MON_DIAG_INVALID_HEADER_INPUT, NULL, NULL,
+                      message);
     return 1;
   }
   if (!header_collect_paths(path, &paths)) {
-    fprintf(stderr, "header: could not traverse %s\n", path);
+    char message[512];
+    snprintf(message, sizeof(message), "cannot enumerate source files under %s",
+             path);
+    emit_driver_error(flags, MON_DIAG_HEADER_SOURCE_TRAVERSAL_FAILED, NULL,
+                      NULL, message);
+    header_paths_free(&paths);
     return 1;
   }
   qsort(paths.items, paths.count, sizeof(*paths.items), header_path_compare);
-  CompilerFlags flags = {0};
-  flags.emit_obj = true;
+  CompilerFlags compile_flags = *flags;
+  compile_flags.emit_obj = true;
   bool ok = true;
   for (size_t i = 0; i < paths.count; ++i) {
-    CompiledModule *module = compile_one(paths.items[i], &flags, false);
-    if (!module || !header_write_module(paths.items[i], module)) {
-      fprintf(stderr, "header: failed for %s\n", paths.items[i]);
+    CompiledModule *module = compile_one(paths.items[i], &compile_flags, false);
+    if (!module || compile_flags.diagnostic_failed) {
+      flags->diagnostic_failed = true;
+      ok = false;
+      break;
+    }
+    if (!header_write_module(paths.items[i], module)) {
+      char message[512];
+      snprintf(message, sizeof(message),
+               "cannot write generated interface for %s", paths.items[i]);
+      emit_driver_error(flags, MON_DIAG_HEADER_OUTPUT_WRITE_FAILED, NULL, NULL,
+                        message);
       ok = false;
       break;
     }
   }
-  for (size_t i = 0; i < paths.count; ++i)
-    free(paths.items[i]);
-  free(paths.items);
+  header_paths_free(&paths);
   registry_free_all(false);
   qtt_compiler_reset();
   wisp_clear_arities();
@@ -5649,14 +7094,16 @@ int cmd_header(const char *path) {
   return ok ? 0 : 1;
 }
 
-void cmd_eval(const char *code) {
+void cmd_eval(CompilerFlags *flags) {
+  const char *code = flags ? flags->eval_code : NULL;
   if (!code || !*code) {
-    fprintf(stderr, "eval requires code\n");
+    emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION, NULL, NULL,
+                      "eval requires code");
     exit(1);
   }
 
   REPLContext ctx;
-  repl_init(&ctx);
+  repl_init_with_policy(&ctx, flags ? &flags->diagnostic_policy : NULL);
   bool ok = true;
   char *source = strdup(code);
   char *cursor = source;
@@ -5712,19 +7159,25 @@ int main(int argc, char **argv) {
   }
 
   CompilerFlags flags = parse_flags(argc, argv);
+  if (config_initialize_default_flags(&flags)) {
+    flags.diagnostic_failed = true;
+    return 1;
+  }
+  reader_set_diagnostic_policy(&flags.diagnostic_policy);
+  reader_syntax_set_diagnostic_policy(&flags.diagnostic_policy);
   env_require_explicit_effect_arrows(!flags.allow_implicit_effects);
+  g_active_build_flags = &flags;
   switch (flags.mode) {
   case CMD_REPL:
     if (flags.attach_pid)
-      return repl_attach(flags.attach_pid);
-    repl_run();
-    return 0;
+      return repl_attach(flags.attach_pid, &flags.diagnostic_policy);
+    return repl_run(&flags.diagnostic_policy);
   case CMD_CONNECT:
-    return repl_connect(flags.connect_target);
+    return repl_connect(flags.connect_target, &flags.diagnostic_policy);
   case CMD_HEADER:
-    return cmd_header(flags.input_file);
+    return cmd_header(flags.input_file, &flags);
   case CMD_NEW:
-    cmd_new(flags.package_name);
+    cmd_new(flags.package_name, &flags);
     return 0;
   case CMD_BUILD:
     cmd_build(&flags);
@@ -5733,46 +7186,55 @@ int main(int argc, char **argv) {
     cmd_run(&flags);
     return 0;
   case CMD_CLEAN:
-    cmd_clean();
+    cmd_clean(&flags);
     return 0;
   case CMD_INSTALL:
-    cmd_install();
+    cmd_install(&flags);
     return 0;
   case CMD_TEST:
-    cmd_test(&flags);
-    return 0;
+    if (!flags.input_file) {
+      cmd_test(&flags);
+      return 0;
+    }
+    if (compile_test_command_file(&flags, argv[0]) != 0)
+      return 1;
+    return test_command_run_compiled(flags.input_file,
+                                     &flags.diagnostic_policy);
   case CMD_BATCH:
     cmd_batch(&flags);
     return 0;
   case CMD_CHECK:
-    cmd_check(flags.input_file);
+    cmd_check(&flags);
     return 0;
   case CMD_LINT:
-    return cmd_lint(flags.input_file, flags.lint_json, flags.lint_fix);
+    return cmd_lint(flags.input_file, flags.lint_json, flags.lint_fix,
+                    &flags.diagnostic_policy);
   case CMD_FORMAT:
     return cmd_format(
         flags.input_file,
         flags.format_ascii ? FORMAT_CONTROL_ASCII : FORMAT_CONTROL_GLYPH,
         flags.format_doc_glyph ? FORMAT_DOC_GLYPH : FORMAT_DOC_INLINE,
-        flags.format_write, flags.format_check);
+        flags.format_write, flags.format_check, &flags.diagnostic_policy);
   case CMD_LSP:
     cmd_lsp();
     return 0;
   case CMD_EVAL:
-    cmd_eval(flags.eval_code);
+    cmd_eval(&flags);
     return 0;
   case CMD_DEBUG:
     cmd_debug(&flags);
     return 0;
   case CMD_EMIT_X86_64:
-    return native_cli_emit_x86_64(flags.input_file, flags.output_name);
+    return native_cli_emit_x86_64(flags.input_file, flags.output_name,
+                                  &flags.diagnostic_policy);
   case CMD_SPIRV: {
     char *error = NULL;
     int written = spirv_write_monad_module(flags.input_file, flags.output_name,
                                            flags.spirv_name, &error);
     if (!written) {
-      fprintf(stderr, "error: %s\n",
-              error ? error : "cannot emit SPIR-V module");
+      emit_driver_error(&flags, MON_DIAG_SPIRV_MODULE_EMISSION_FAILED,
+                        flags.input_file, NULL,
+                        error ? error : "cannot emit SPIR-V module");
       free(error);
       return 1;
     }

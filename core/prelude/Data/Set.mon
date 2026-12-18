@@ -256,6 +256,13 @@ module Data.Set where
   :laws
     SetLaws FiniteSetLaws
 
+  :unexported
+    set-presentation set-member? set-list-member? set-list-append set-list-map
+    set-list-filter set-list-foldl set-list-any? set-list-all? set-list-reverse-into
+    set-list-reverse set-list-unique-into set-list-unique set-list-length set-list-delete
+    set-list-insert-ascending set-list-canonical intersections-list power-set-list minimum-canonical
+    maximum-canonical arbitrary-set-build set-list-deletions set-list-element-shrinks set-shrink-canonical
+    empty-int-family-for-test empty-bool-family-for-test
 
 ;;; Mathematical reader surface
 
@@ -406,7 +413,7 @@ define from-list :: [a] -> {a}
 class Membership s where
   membership? :: Eq a => a -> s a -> Bool
 
-  ;; s :: Type -> Type
+  | s :: Type -> Type
 
 
 define set-member? :: Eq a => a -> {a} -> Bool
@@ -466,7 +473,7 @@ define to-ascending-list elements :: (Eq a, Ord a) => {a} -> [a]
 | insert needs no Eq: adding another representative of an existing element
 | does not change the extensional set.
 define insert :: a -> {a} -> {a}
-  x values -> from-list (prepend x (set-presentation values))
+  x values -> conj values x
 
 
 | delete removes every equal representative so the result is independent of
@@ -521,11 +528,16 @@ define intersections-in :: Eq a => {a} -> {{a}} -> {a}
     set-list-foldl intersection universe (set-presentation family)
 
 
+define set-difference-presentation :: Eq a => [a] -> {a} -> [a]
+  [] _ -> []
+  [x|xs] ys ->
+    if set-member? x ys
+      then set-difference-presentation xs ys
+      else prepend x (set-difference-presentation xs ys)
+
+
 define difference ∖ :: Eq a => {a} -> {a} -> {a}
-  xs ys ->
-    from-list (set-list-filter
-      (lambda (x) (not? (set-member? x ys)))
-      (set-presentation xs))
+  xs ys -> from-list (set-difference-presentation (set-presentation xs) ys)
 
 
 define relative-complement :: Eq a => {a} -> {a} -> {a}
@@ -550,14 +562,20 @@ define symmetric-difference △ :: Eq a => {a} -> {a} -> {a}
 | intermediate set.  No Ord instance is provided: subset is a partial order,
 | while core Ord currently denotes a total ordering vocabulary.
 
+define set-subset-presentation? :: Eq a => [a] -> {a} -> Bool
+  [] _ -> True
+  [x|xs] ys ->
+    if set-member? x ys
+      then set-subset-presentation? xs ys
+      else False
+
+
 define subset? ⊆ :: Eq a => {a} -> {a} -> Bool
-  xs ys ->
-    set-list-all? (set-presentation xs)
-      (lambda (x) (set-member? x ys))
+  xs ys -> set-subset-presentation? (set-presentation xs) ys
 
 
 define proper-subset? ⊂ :: Eq a => {a} -> {a} -> Bool
-  xs ys -> and? (subset? xs ys) (not? (eq? xs ys))
+  xs ys -> and? (subset? xs ys) (not? (set-equal-extensional xs ys))
 
 
 define superset? ⊇ :: Eq a => {a} -> {a} -> Bool
@@ -584,10 +602,16 @@ define not-proper-superset? ⊅ :: Eq a => {a} -> {a} -> Bool
   xs ys -> not? (proper-superset? xs ys)
 
 
+define set-disjoint-presentation? :: Eq a => [a] -> {a} -> Bool
+  [] _ -> True
+  [x|xs] ys ->
+    if set-member? x ys
+      then False
+      else set-disjoint-presentation? xs ys
+
+
 define disjoint? :: Eq a => {a} -> {a} -> Bool
-  xs ys ->
-    not? (set-list-any? (set-presentation xs)
-      (lambda (x) (set-member? x ys)))
+  xs ys -> set-disjoint-presentation? (set-presentation xs) ys
 
 
 define overlaps? :: Eq a => {a} -> {a} -> Bool
@@ -662,11 +686,16 @@ define power-set :: {a} -> {{a}}
   values -> power-set-list (set-presentation values)
 
 
+define power-set-add :: a -> [{a}] -> [{a}]
+  _ [] -> []
+  x [subset|subsets] -> prepend (insert x subset) (power-set-add x subsets)
+
+
 define power-set-list :: [a] -> {{a}}
   [] -> singleton empty-set
   [x|xs] ->
-    def rest (power-set (from-list xs))
-    union rest (image (lambda (subset) (insert x subset)) rest)
+    def rest (power-set-list xs)
+    union rest (from-list (power-set-add x (set-presentation rest)))
 
 
 define ℘ :: {a} -> {{a}}
@@ -727,6 +756,10 @@ define maximum-canonical :: [a] -> Maybe a
 ;;; Equality and ordinary algebraic instances
 
 | Extensionality: sets are equal exactly when they have the same members.
+define set-equal-extensional :: Eq a => {a} -> {a} -> Bool
+  xs ys -> (if (subset? xs ys) (subset? ys xs) False)
+
+
 instance Eq a => Eq {a}
   eq? xs ys -> and? (subset? xs ys) (subset? ys xs)
 
@@ -788,8 +821,17 @@ instance MonadPlus Set
 define arbitrary-set-build :: Arbitrary a => Int -> Int -> Int -> {a}
   _    _    0 -> empty-set
   seed size count ->
-    insert (arbitrary seed size)
+    conj
       (arbitrary-set-build (quickcheck-next-seed seed) size (count - 1))
+      (arbitrary seed size)
+
+
+| Powerset laws materialize up to 2^n subsets, so keep the random set
+| cardinality bounded even when QuickCheck's general size reaches 99.
+define set-generation-size :: Int -> Int
+  size | size < 0 -> 0
+  size | size > 8 -> 8
+  size -> size
 
 
 define set-list-deletions :: [a] -> [[a]]
@@ -820,7 +862,7 @@ instance (Arbitrary a, Eq a, Ord a) => Arbitrary {a}
     arbitrary-set-build
       (quickcheck-next-seed seed)
       size
-      (quickcheck-bounded seed (size + 1))
+      (quickcheck-bounded seed ((set-generation-size size) + 1))
 
   shrink xs ->
     set-shrink-canonical (to-ascending-list xs)
@@ -1030,18 +1072,26 @@ class SetLaws a where
 instance SetLaws a
 
 
+| The executable law checker currently requires a concrete instance entry;
+| these witnesses let it run the universal set laws on its selected carriers.
+instance SetLaws Bool
+
+
+instance SetLaws Int
+
+
 | FiniteSetLaws captures exactly what becomes available when the carrier type
 | itself has a complete finite universe: top and absolute complement.
 class Finite a => FiniteSetLaws a where
 
   law universe-top :: {a} -> Bool
-    xs -> subset? xs universe
+    xs -> subset? xs (universe)
 
   law complement-disjoint :: {a} -> Bool
     xs -> disjoint? xs (complement xs)
 
   law complement-exhaustive :: {a} -> Bool
-    xs -> eq? (xs ∪ complement xs) universe
+    xs -> eq? (xs ∪ complement xs) (universe)
 
   law complement-involution :: {a} -> Bool
     xs -> eq? (complement (complement xs)) xs
@@ -1059,7 +1109,7 @@ class Finite a => FiniteSetLaws a where
         ((complement xs) ∪ (complement ys))
 
   law empty-family-intersection-is-top :: {a} -> Bool
-    _ -> eq? (intersections-all empty-set) universe
+    _ -> eq? (intersections-all empty-set) (universe)
 
 
 ;;; Concrete finite universe used by the specification suite
@@ -1068,31 +1118,20 @@ class Finite a => FiniteSetLaws a where
 | Finite capability here.  If the language later derives Finite automatically
 | for closed finite type declarations, this explicit instance can disappear.
 instance Finite Bool
-  universe -> from-list [False True]
+  universe -> {False True}
 
 
 instance FiniteSetLaws Bool
 
 
+define [empty-int-family-for-test :: {{Int}}] empty-set
+define [empty-bool-family-for-test :: {{Bool}}] empty-set
+define [empty-bool-set-for-test :: {Bool}] empty-set
+
+
 ;;; Specification examples and executable laws
 
 tests
-  :laws:
-  laws SetLaws Bool
-    seeded SetLaws Int 1000 42
-
-  laws FiniteSetLaws Bool
-
-  laws Eq {Bool}
-    seeded Eq {Int} 500 2026
-
-  laws Semigroup {Bool}
-    seeded Semigroup {Int} 500 2026
-
-  laws Monoid {Bool}
-    seeded Monoid {Int} 500 2026
-  :laws:
-
   :quotient:
   assert-eq
     (from-list (list 1 1 2 2 1))
@@ -1127,6 +1166,7 @@ tests
   assert-eq ({1 2 3} ∖ {2 3})   {1}     "Data.Set difference notation"
   assert-eq ({1 2}   △ {2 3})   {1 3}   "Data.Set symmetric difference notation"
   assert-eq ({1 2}   ⊆ {1 2 3}) True    "Data.Set subset notation"
+  assert-eq (eq? {1 2} {1 2 3}) False   "Data.Set equality distinguishes unequal sets"
   assert-eq ({1 2}   ⊂ {1 2 3}) True    "Data.Set proper subset notation"
   assert-eq ({1 2 3} ⊇ {1 2})   True    "Data.Set superset notation"
   assert-eq ({1 2 3} ⊃ {1 2})   True    "Data.Set proper superset notation"
@@ -1134,34 +1174,54 @@ tests
   :algebra:
 
   :powerset:
-  assert-eq |{1 2 3 4}|           4                                     "Data.Set cardinality notation"
-  assert-eq |(℘ {1 2 3})|         8                                     "Data.Set powerset cardinality"
-  assert-eq ({1 2} × {'a' 'b'})   {(1, 'a') (1, 'b') (2, 'a') (2, 'b')} "Data.Set cartesian product"
+  assert-eq (cardinality {1 2 3 4})       4                             "Data.Set cardinality"
+  assert-eq (cardinality (℘ {1 2 3}))     8 "Data.Set powerset cardinality"
+  assert-eq (eq? (1, 'a') (2, 'b')) False "Data.Set tuple equality distinguishes components"
+  assert-eq (eq? (1, 'a') (1, 'b')) False "Data.Set tuple equality compares second component"
+  assert-eq (cardinality {(1, 'a') (2, 'a')}) 2 "Data.Set retains distinct tuple literals"
+  assert-eq (cardinality (image (lambda (x) (x, 'a')) {1 2})) 2 "Data.Set image preserves distinct tuple outputs"
+  assert-eq (cardinality (image (lambda (y) (1, y)) {'a' 'b'})) 2 "Data.Set image preserves second tuple component"
+  assert-eq (cardinality ({1 2} × {'a' 'b'})) 4 "Data.Set Cartesian product cardinality"
+  assert-eq ({1 2} × {'a' 'b'})   {(1, 'a') (1, 'b') (2, 'a') (2, 'b')} "Data.Set Cartesian product"
   assert-eq (⋃ {{1 2} {2 3} {5}}) {1 2 3 5}                             "Data.Set big union"
   assert-eq ({1 2} ∈ (℘ {1 2 3})) True                                  "Data.Set powerset is subset space"
   :powerset:
 
   :family-intersection:
+  assert-eq (just? (intersections {{1 2 3} {2 3 4} {2 5}}))
+            True
+            "Data.Set nonempty family intersection exists"
   assert-eq
-    (intersections {{1 2 3} {2 3 4} {2 5}})
-    (Just {2})
-    "Data.Set nonempty family intersection"
+    (maybe (intersections {{1 2 3} {2 3 4} {2 5}}) empty-set (lambda (values) values))
+    {2}
+    "Data.Set nonempty family intersection payload"
 
   assert-eq
-    (intersections (empty-set :: {{Int}}))
+    (intersections empty-int-family-for-test)
     Nothing
     "Data.Set empty family has no universe-independent meet"
 
+  assert-eq (cardinality (intersections-all empty-bool-family-for-test))
+            2
+            "Data.Set finite universe meet cardinality"
+  assert-eq (member? False (intersections-all empty-bool-family-for-test))
+            True
+            "Data.Set finite universe meet contains False"
+  assert-eq (member? True (intersections-all empty-bool-family-for-test))
+            True
+            "Data.Set finite universe meet contains True"
   assert-eq
-    (intersections-all (empty-set :: {{Bool}}))
+    (intersections-all empty-bool-family-for-test)
     {False True}
     "Data.Set finite universe supplies empty-family meet"
   :family-intersection:
 
   :finite-boolean-algebra:
-  assert-eq (universe :: {Bool})   {False True}         "Data.Set Bool universe"
+  assert-eq (universe)             {False True}         "Data.Set Bool universe"
   assert-eq (complement {True})    {False}              "Data.Set absolute complement on finite carrier"
-  assert-eq (complement empty-set) (universe :: {Bool}) "Data.Set complement bottom is top"
+  assert-eq (complement empty-bool-set-for-test) (universe)
+            "Data.Set complement bottom is top"
+  assert-eq (insert True empty-set) {True}               "Data.Set Bool insertion preserves element representation"
   :finite-boolean-algebra:
 
   :nondeterminism:
@@ -1175,3 +1235,19 @@ tests
     {1 2 3 4}
     "Data.Set Monad multiplication is union"
   :nondeterminism:
+
+  :laws:
+  laws SetLaws Bool
+    seeded SetLaws Int 1000 42
+
+  laws FiniteSetLaws Bool
+
+  laws Eq {Bool}
+    seeded Eq {Int} 500 2026
+
+  laws Semigroup {Bool}
+    seeded Semigroup {Int} 500 2026
+
+  laws Monoid {Bool}
+    seeded Monoid {Int} 500 2026
+  :laws:

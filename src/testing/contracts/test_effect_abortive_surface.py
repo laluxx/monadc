@@ -1,11 +1,12 @@
 """Real source-to-executable abortive handler slice."""
 
-from pathlib import Path
+import json
 import os
 import re
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 from src.testing.monad_binary import resolve_monad_binary
 ROOT = Path(__file__).resolve().parents[3]
@@ -45,6 +46,25 @@ def _judgment_commitment(row, constraints, result, predicates):
 
 
 class AbortiveSurfaceTests(unittest.TestCase):
+    def compile_diagnostics(self, arguments, cwd, environment):
+        compiled = subprocess.run(
+            [
+                str(resolve_monad_binary()),
+                "--diagnostic-format=json",
+                *arguments,
+            ],
+            cwd=cwd,
+            env=environment,
+            text=True,
+            capture_output=True,
+        )
+        diagnostics = [
+            json.loads(line)
+            for line in compiled.stderr.splitlines()
+            if line.strip()
+        ]
+        return compiled, diagnostics
+
     def test_abortive_handler_eliminates_a_strict_nested_context(self):
         program = r'''
 (effect Demo.Nested.raise exception raise 0 False String Int)
@@ -90,12 +110,15 @@ define invalid
             source.write_text(program)
             environment = os.environ.copy()
             environment["MONAD_CORE"] = str(ROOT / "core")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("multiple matching operations", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00531")
+            self.assertEqual(
+                diagnostics[0]["name"], "abortive-handler-multiple-operations"
+            )
 
     def test_abortive_direct_lowering_rejects_residual_effectful_context(self):
         program = r'''
@@ -115,12 +138,15 @@ define invalid
             source.write_text(program)
             environment = os.environ.copy()
             environment["MONAD_CORE"] = str(ROOT / "core")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("residual effectful context", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00533")
+            self.assertEqual(
+                diagnostics[0]["name"], "abortive-handler-effectful-context"
+            )
 
     def test_abortive_context_consumes_core_owned_latent_call_contract(self):
         program = r'''
@@ -141,12 +167,12 @@ define invalid
             source.write_text(program)
             environment = os.environ.copy()
             environment["MONAD_CORE"] = str(ROOT / "core")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("residual effectful context", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00533")
 
     def test_abortive_context_rejects_consumed_effect_trait_obligation(self):
         program = r'''
@@ -168,12 +194,12 @@ define invalid
             source.write_text(program)
             environment = os.environ.copy()
             environment["MONAD_CORE"] = str(ROOT / "core")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("residual effectful context", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00533")
 
     def test_abortive_context_consumes_imported_latent_call_contract(self):
         provider_program = r'''
@@ -208,12 +234,12 @@ define invalid
                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertEqual(
                 built_provider.returncode, 0, built_provider.stdout)
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(consumer)], cwd=work,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("residual effectful context", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(consumer)], work, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00533")
 
     def test_imported_qualified_effect_obligation_reaches_core(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -254,12 +280,12 @@ define invalid
                 r"EFFECTJUDGMENT row=[0-9a-f]{16} "
                 r"constraints=[0-9a-f]{16} result=1 count=1 .*"
                 r"predicates=0:io")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(consumer)], cwd=work,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("residual effectful context", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(consumer)], work, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00533")
 
     def test_v12_rejects_self_consistent_judgment_forged_against_callable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -330,9 +356,7 @@ define observed
                 env=environment, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn(
-                "incoherent imported effect judgment: "
-                "QualifiedProvider.qualified", compiled.stdout)
+            self.assertIn("[MON-00060]", compiled.stdout)
 
     def test_unconsumed_qualified_stage_remains_latent(self):
         program = r'''
@@ -382,12 +406,12 @@ define invalid
             source.write_text(program)
             environment = os.environ.copy()
             environment["MONAD_CORE"] = str(ROOT / "core")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("branch-sensitive lowering", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00532")
 
     def test_operation_scheme_identity_is_alpha_invariant(self):
         program = r'''
@@ -498,13 +522,12 @@ define value
             source.write_text(program)
             environment = os.environ.copy()
             environment["MONAD_CORE"] = str(ROOT / "core")
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("one-shot handler lowering is not implemented",
-                          compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00507")
 
     def test_unhandled_perform_and_wrong_clause_fail_closed(self):
         unhandled = r'''
@@ -526,23 +549,21 @@ define value
             environment["MONAD_CORE"] = str(ROOT / "core")
             source = directory / "Unhandled.mon"
             source.write_text(unhandled)
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("unhandled effect operation 'Demo.Unhandled.raise'",
-                          compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00503")
 
             source = directory / "WrongClause.mon"
             source.write_text(wrong_clause)
-            compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(source)], cwd=ROOT,
-                env=environment, text=True,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(compiled.returncode, 0, compiled.stdout)
-            self.assertIn("expected type 'String'", compiled.stdout)
-            self.assertIn("actual type 'Int'", compiled.stdout)
+            compiled, diagnostics = self.compile_diagnostics(
+                [str(source)], ROOT, environment
+            )
+            self.assertNotEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(len(diagnostics), 1, compiled.stderr)
+            self.assertEqual(diagnostics[0]["code"], "MON-00495")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,253 @@
+#+TITLE: Monad Core — Cycle 96: Dependent Σ Fibre Conversion and Head Computation
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-02
+#+LANGUAGE: en
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+A dependent pair $(a,b)$ with type $\Sigma(x:A).B(x)$ introduces its second
+component at $B(a)$, but its second projection synthesizes the type
+$B(\mathrm{fst}(a,b))$. These types need not be syntactically identical. A
+correct dependent type theory must derive their definitional equality from
+the first-projection computation rather than pretending that the first
+projection is its reduct during type checking.
+
+Cycle 96 fills the precise omission left by Cycle 95. A typed first
+projection, a formed dependent fibre, and the original second-field typing
+are combined by congruence and conversion to construct a typing proof of
+the reduct at the exact second-projection type. The result is installed
+behind the original =replay-exact-primitive= API, so the atomic compiler
+checker needs no new trusted constructor or new term syntax.
+
+It also checks the concrete substitution-naturality square for this
+operation, using the existing typed substitution and motive interchange
+machinery, with separately replayed source and destination computations.
+
+This specification describes *source-level Monad implementation*. Neither
+the Monad compiler nor an Agda proof checker is available in this build;
+source-contract and independent finite-model tests are not mechanical
+verification of the executable Monad definitions.
+
+* I. The original judgments and the discrepancy
+
+We retain the single intrinsically scoped representation =Term n=, the
+pre-existing dependent substitution =instantiate=, and the authoritative
+=KernelSignature=. Let $K;\Gamma\vdash t:A$ mean the original judgment
+=KernelHasType=, and let $K;\Gamma\vdash a\equiv b$ denote the original
+judgmental-conversion family =KernelConverts=.
+
+For an explicitly annotated pair $p=(a,b):\Sigma(x:A).B(x)$ we have
+
+\[
+\frac{K;\Gamma\vdash a:A\qquad K;\Gamma\vdash b:B(a)
+      \qquad K;\Gamma\vdash\Sigma(x:A).B(x):\mathcal U_\ell}
+     {K;\Gamma\vdash (a,b):\Sigma(x:A).B(x)}.
+\]
+
+The second projection rule is
+
+\[
+\frac{K;\Gamma\vdash p:\Sigma(x:A).B(x)}
+     {K;\Gamma\vdash\mathrm{snd}(p):B(\mathrm{fst}(p))}.
+\]
+
+Notice that =instantiate n B x= and
+=instantiate n B (First (Pair x y (Sigma A B)))= are not the same raw
+syntax in general. Rechecking $b$ directly against the latter is not a
+valid implementation of the general conversion principle.
+
+* II. A small, nonaxiomatic congruence rule
+
+The new =KCFibreInstantiation= constructor belongs to the same mutual
+kernel judgments as =KKernelConversion= and =KCFirstNative=. Its rule is
+
+\[
+\frac{K;\Gamma,x:A\vdash B(x):\mathcal U_\ell\quad
+      K;\Gamma\vdash u:A\quad K;\Gamma\vdash v:A\quad
+      K;\Gamma\vdash u\equiv v}
+     {K;\Gamma\vdash B(u)\equiv B(v)}.
+\]
+
+The equation is judgmental congruence for a well-formed type family. It
+is NOT equality reflection: it does not infer judgmental equality from
+any term of propositional identity type. It is compatible with ordinary
+intensional dependent type theory without the axiom K and without UIP.
+
+The rule is deliberately explicit about all five inputs: the dependent
+fibre, its formation derivation, both typed arguments, and the original
+conversion derivation. Unlike an unsound converter success flag, every
+constructor field is proof-relevant and indexed by exact endpoints.
+
+* III. Constructing the missing transport
+
+The first-projection computation is already represented by
+=KCFirstNative=. It requires both source and reduct typing:
+
+\[
+K;\Gamma\vdash\mathrm{fst}(a,b):A,
+\quad K;\Gamma\vdash a:A,
+\quad K;\Gamma\vdash\mathrm{fst}(a,b)\equiv a.
+\]
+
+Applying the new congruence rule to the checked family =B= gives
+
+\[
+K;\Gamma\vdash B(\mathrm{fst}(a,b))\equiv B(a).
+\]
+
+Symmetry yields $B(a)\equiv B(\mathrm{fst}(a,b))$. The field $b$ already
+has the former type by dependent pair introduction, so the existing
+=KKernelConversion= derives
+
+\[
+\boxed{K;\Gamma\vdash b:B(\mathrm{fst}(a,b))}.
+\]
+
+This is exactly the missing target premise of =SecondComputed=, and the
+original =KCSecondNative= consequently certifies the head reduction
+
+\[
+\mathrm{snd}((a,b):\Sigma(x:A).B(x))\longrightarrow_\beta b.
+\]
+
+There is no call to an untyped evaluator and no invented coercion object.
+
+* IV. The executable checking algorithm
+
+The implementation in =KernelSigmaFiberReplay.mon= has the following
+ordered obligations. The earliest failing premise determines the failure
+reason, with no partial published certificate.
+
+1. Check the full dependent context $\Gamma$.
+2. Establish $K;\Gamma\vdash A:\mathcal U_\ell$.
+3. Establish $K;\Gamma,x:A\vdash B(x):\mathcal U_k$.
+4. Independently typecheck $\mathrm{fst}(a,b)$ and $a$ at $A$.
+5. Independently typecheck $b$ at $B(a)$.
+6. Check that $B(\mathrm{fst}(a,b))$ is a formed type.
+7. Construct =KCFirstNative= from the two endpoint proofs.
+8. Apply =KCFibreInstantiation= and =KCSymmetric=.
+9. Build =KKernelConversion= of the original $b$ proof.
+10. Return an intrinsically indexed =CheckedSecondFibre= certificate.
+
+The constructor =SecondFibreChecked= does not accept a fabricated
+=first-projection= parameter: its first-projection syntax is fixed by the
+indices $(a,b,A,B)$. This prevents an unrelated first-projection equality
+from being substituted into a perfectly typed but wrong pair.
+
+The old =KernelSigmaJReplay.check-second-primitive= preserves its cheap
+syntactic path. When $b$ already checks at the synthesized projection
+type, nothing additional is required. When it does not, the new checking
+algorithm constructs the typed fibre conversion and supplies its result
+typing to the original =SecondComputed= judgment. Failure propagates as
+=PrimitiveFibreRejected=.
+
+The external =replay-exact-primitive= still compares original source,
+reduct and expected type through =same-scoped=, refining indices only on
+=Just refl=. Thus a wrong proposed source, target or result type cannot
+reuse the genuine certificate for another reduction.
+
+* V. Completeness of the explicitly annotated head fragment
+
+The *restricted* family of primitive Σ head redexes has exactly two
+constructors:
+
+\[
+\mathrm{fst}(\mathrm{Pair}\ a\ b\ (\mathrm{Sigma}\ A\ B)),\qquad
+\mathrm{snd}(\mathrm{Pair}\ a\ b\ (\mathrm{Sigma}\ A\ B)).
+\]
+
+Their reductions, assuming checked pair introduction, are respectively
+$a$ and $b$. The first case was already handled by Cycle 95; this cycle
+closes the dependent second case. Other terms, including neutral pairs,
+are not members of this *head-redex* fragment and must not receive a
+fabricated head reduction certificate.
+
+The phrase "100% of this fragment" refers **only** to the coverage of
+these two source-level reduction cases and to the complete set of stated
+checking/rejection obligations. It must NOT be used to claim 100% Agda
+parity, 100% native compiler acceptance, or a mechanically established
+completeness theorem. The latter remain unverified.
+
+* VI. Substitution naturality of the same head computation
+
+Given a typed context morphism $K;\Delta\vdash\sigma:\Gamma$, define
+$a'=a[\sigma]$, $b'=b[\sigma]$, $A'=A[\sigma]$, and
+$B'=B[\uparrow\sigma]$. The desired square is
+
+\[
+\begin{array}{ccc}
+\mathrm{snd}(a,b)&\longrightarrow_\beta&b\\
+\downarrow[\sigma]&&\downarrow[\sigma]\\
+\mathrm{snd}(a',b')&\longrightarrow_\beta&b'.
+\end{array}
+\]
+
+The dependent type square is less trivial:
+
+\[
+B[\mathrm{fst}(a,b)][\sigma]\equiv
+B[\uparrow\sigma][\mathrm{fst}(a',b')].
+\]
+
+=KernelSigmaHeadNaturality.mon= reconstructs both head-reduction proofs
+independently and checks that the underlying context morphism is typed.
+It then invokes the original =check-motive-interchange= algorithm and
+checks the exact resulting source and type expressions by structural
+propositional equality. Neither a guessed original nor a guessed target
+is accepted. The outcome is the proof-relevant =SecondHeadNaturality=.
+
+This is a concrete checked naturality operation, not a complete
+metatheoretic proof that every reduction in Monad commutes with every
+substitution. It also does not normalize arbitrary open expressions.
+
+* VII. Kernel trust and rejected cases
+
+The cycle does not add any of the following mechanisms:
+
+- untyped conversion elevated directly to typing evidence;
+- propositional equality reflection, UIP, axiom K, or unsound casts;
+- an independent expression syntax or second signature registry;
+- a speculative conversion with an unformed fibre;
+- a second-projection certificate for a neutral nonpair;
+- a certificate for an ill-typed dependent second component;
+- a reduction with mismatched target or expected type.
+
+All authority flows through the same original =KernelHasType= and
+=KernelConverts= GADTs and the same =KernelSignature=. The compiler's
+existing =GoalPrimitiveReduction= and =HasTypedConversion= provide the
+atomic proof-carrying result without introducing an extra worklist form.
+
+* VIII. Verification and executable integration boundary
+
+The Python checks are an **independent finite model and source-contract
+audit**, not execution of the Monad modules. They cover the two head
+reduction forms, malformed and neutral shapes, dependent binder
+instantiation, substitution under one binder, source/target exactness,
+and use of the original kernel evidence.
+
+A separate =run_cycle96_monadc.sh= gate is deliberately blocked until
+the production compiler and a genuine native acceptance driver are
+supplied. A fully completed native acceptance cycle must additionally:
+
+1. compile the changed Monad modules with the actual production reader;
+2. run both positive Σ head reductions and check their dependent types;
+3. reject the adversarial goals in the same compiler transaction;
+4. execute the naturality example with a nontrivial typed substitution;
+5. independently recheck the generated proofs in the native kernel;
+6. compare the source and resulting typed HIR with expected judgments.
+
+These are *remaining* engineering obligations. No passing Python suite
+will make them mechanically discharged.
+
+* IX. Next barriers toward Agda-level completeness
+
+The completed source-level Σ head fragment is useful, but it does not
+replace: general judgmental conversion/NbE, open neutral evaluation,
+record eta, arbitrary indexed elimination, universe metas, termination,
+subject-reduction metatheory, or an operationally self-hosting compiler.
+
+Next cycles should preferentially connect this conversion rule to a
+unified evaluator and derivation rechecker, with actual native compiler
+execution. The architecture should not acquire another kernel merely to
+make the statistics look larger.

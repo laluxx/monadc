@@ -1,0 +1,141 @@
+#+TITLE: Cycle 126 — J-Certified Singleton Contraction
+#+SUBTITLE: Proof-relevant variable solving without K; source-ready, not native-verified
+#+DATE: 2026-11-03
+#+STARTUP: overview
+
+* Statement and authority boundary
+
+This cycle implements a candidate proof-relevant equivalence for ONE
+adjacent newest variable/equality pair, preserving the existing immutable
+KernelSignature, canonical SCExpr, CMSubstitution, context and typing rules.
+It does not implement general dependent unification or coverage.
+
+Assume K;Γ ⊢ A : Uℓ and K;Γ ⊢ t : A. Both assumptions are rechecked in the
+original kernel before the source context is constructed.
+
+#+begin_example
+  S ≔ Γ , x : A , p : Id_A x t
+
+  collapse : S -> Γ             x ↦ t,  p ↦ refl_A t
+  expand   : Γ -> S             Γ variables weakened twice
+
+  expand ; collapse : Γ -> Γ    structural identity on every variable image
+  collapse ; expand : S -> S   NOT judgmentally the identity on p
+#+end_example
+
+The actual code's =compose a b= applies =a= then =b=. The arrows above
+name substitutions by their source/target variable lists, not the
+oppositely directed semantic environment interpretation.
+
+The source inverse has type (in S):
+
+#+begin_example
+  Id_(Σ(z:A).Id_A z t) ((t,refl t)) ((x,p))
+#+end_example
+
+It is not a conversion witness. A proof that p is definitionally equal to
+refl t for arbitrary x,p would be invalid. The exact J motive is
+
+#+begin_example
+  P(y,q) = Id_(Σ(z:A).Id_A z y) ((y,refl y)) ((x,q))
+  d      = refl ((x,refl x)) : P(x,refl x)
+  J A x P d t p : P(t,p)
+#+end_example
+
+The initial and final Σ points are in ONE dependent fibre. Consequently
+this argument does not discard or flatten the proof coordinate. Its J
+reduction uses only reflexivity and is valid without K/UIP.
+
+* Concrete source implementation
+
+- =Syntax/Agda/Core/Rules/KernelSingletonContraction.mon=: original two-binder context, exact collapse/expand maps, dependent Σ-fibre, J motive and witness, source path type, four-binder-safe continuation substitution, and proof-indexed checked receipt. The contraction's source inverse is indexed by an actual =KernelHasType= derivation.
+- =Syntax/Agda/Core/Checkers/KernelSingletonContraction.mon=: rechecks the original carrier and solution, complete source context, both actual typed maps, exact Γ-composite, native J term and continuation, with stage-specific failure constructors. Explicit supplied-source gate rejects wrong endpoint, reversed equation, and fixed reflexive-loop telescope.
+- =Syntax/Agda/Core/Rules/KernelProgramGoals.mon=, =Rules/KernelProgramEvidence.mon= and =Checkers/KernelProgramChecking.mon=: =GoalSingletonContraction= is a normal raw compiler goal, yielding =HasSingletonContraction= only after checker construction. The normal =KernelTypedHandoff= still transports the batch, with no special trust bypass.
+- =Syntax/Agda/Core/Checkers/KernelSingletonContractionCanaries.mon=: 24 native Monad assertions exercising generic types, Π-valued earlier solutions, full Σ evidence, dependent continuation, source-shape adversaries, fuel failure, and raw program/worklist atomic rejection.
+
+The general continuation =C : Term (n+2)= uses the actual x and p binders.
+When J operates on the Σ point, C is reindexed through fst and snd of
+the new point. The original Γ variables are shifted by FOUR binders; the
+motive does not collapse the path binder into the point binder. The final
+candidate is independently checked at the original requested type C.
+
+The constructor =KernelSingletonContraction= does not add a new
+=KernelHasType= or =KernelConverts= rule and does not alter the pre-existing
+=CertifiedContextEquivalence=, whose inverse laws are judgmental.
+
+* Research basis and correspondence
+
+1. Cockx, Devriese, Piessens, /Unifiers as Equivalences/ (ICFP 2016), §4.2 solution (19), §4.4 printed page 277. The *solution* rule has a J-based left inverse; the independent *deletion* rule (20) uses K. https://jesper.sikanda.be/files/unifiers-as-equivalences.pdf
+2. Agda --without-K reference: the J eliminator is admissible, but reflexive-equation deletion is disallowed. Indexed equality must live at the suitable universe level. https://agda.readthedocs.io/en/latest/language/without-k.html
+3. Upstream Agda Core at 0c2d2cf, =Syntax/Substitute.agda=: =liftBindSubst= extends substitution under an existing binder, =substTerm= handles the source grammar and =composeSubst= composes in explicit source-to-target order. https://raw.githubusercontent.com/jespercockx/agda-core/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda
+4. Upstream =Rules/Typing.agda= carries signature-relative =TyTerm= judgments; =Syntax/Signature.agda= records actual telescope/signature ownership. Monad's kernel remains a separate implementation and is NOT asserted to be upstream behavior. https://raw.githubusercontent.com/jespercockx/agda-core/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda
+5. Lean 4's Language Reference §13.8 shows pattern matching uses explicit motives, dependent generalization, and recursors. Lean's =Eq= is proof-irrelevant =Prop=, so a Lean proof cannot authorize K in the Agda-style Monad kernel. https://lean-lang.org/doc/reference/latest/Terms/Pattern-Matching/
+
+* Proof and independent models
+
+- =proofs/Cycle126/SingletonContraction.agda=: semantic source Γ,x,p theorem, explicit without-K J, right/left laws, generic dependent continuation transport, concrete x/p-dependent goal and reflexive computation; no postulate or K. It must still be checked by an installed Agda compiler (not available in this container).
+- =proofs/Cycle126/SingletonContraction.lean=: Lean 4 cross-check sketch using dependent equality transport. Lean was not installed, and its proof irrelevance is explicitly distinguished from Agda without-K.
+- =tests/test_cycle126_contraction_model.py=: independent finite *non-UIP* groupoid interpreter. Nontrivial loop arrows cannot be identified with reflexivity. Exhaustive + seeded generated checks cover more than 1,000 Σ solution points and 1,500 context-map trials. This is NOT an interpreter of Monad's AST.
+- =tests/test_cycle126_source_contract.py=: static contracts, not executable Monad semantics.
+- =tests/test_cycle126_agda.py=: optional real Agda typecheck; marked SKIP if Agda is missing.
+
+* Reproducible verification and current blockers
+
+Run from the repository root (the supplied archive has only =core/=):
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle126*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle12[0-5]*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelSingletonContractionCanaries \
+  --manifest core/build/test/cycle126/contraction-closure.json --write
+python3 -B core/tools/cycle114_foundation.py --kernel-check
+MONAD_CORE_TEST_FILTER=KernelSingletonContractionCanaries ./make --no-color core
+#+end_src
+
+Observed here: Cycle 126 Python suite 26 tests, 25 PASS, 1 SKIP (no Agda).
+Cycle 120–125 tests 194 collected, 175 PASS, 11 SKIP, 8 ERRORS.
+All eight errors are due to the archive missing either parent
+=src/testing/contracts/test_agda_proof_submissions.py= or the unresolved
+=Data.Tuple= module in shared bootstrap closure. No assertion failure was
+reported by this older suite. All other regression claims remain unmade.
+
+The new entry's bootstrap closure FAILS for the pre-existing unresolved
+=Data.Tuple= import by =Data.Fin=, =Data.Sequence.Producer= and
+=Logic.Derivation.ContextMorphisms=. The foundation audit reports the same
+blocker; its zero-exit status was not forged by generating missing imports.
+The supplied archive has no root =./make=, installed =monadc=, =agda= or
+=lean=. Thus native execution and checking of the proof sources are
+UNVERIFIED, with ZERO new native Monad assertions executed. Cycle 125's
+isolated =Builtin/Sigma.mon:26:69 MON-00092= is a previously observed
+failure, NOT a fresh diagnosis in this Cycle 126 environment.
+
+A successful static closure or reference model would not certify the Monad
+term. Before promotion to NATIVE_VERIFIED, repair the original-tree tool
+closure, compile the full exact canary dependency closure, run every
+positive/negative Monad assertion, check Agda --safe --without-K and replay
+through the original raw-goal typed-work pipeline.
+
+* Bounded contract, deliberately excluded operations
+
+Supported: fresh adjacent x:A and p:x=t, t scoped in preceding Γ,
+original native maps, Σ/J inverse, exact retained composite, one concrete
+checked continuation C depending on x and p, fail-closed budget.
+
+Unsupported: solving an x that occurs in its own t, arbitrary binder
+permutations, arbitrary telescope suffix contractions, deletion of a
+fixed loop p:t=t, constructor injectivity, completeness, an MGU, an
+impossibility oracle, judgmental equality from the Σ homotopy, external
+trusted symbols, compilation of Monad by Monad.
+
+* Exit status and next concrete gate
+
+SOURCE_READY (candidate native Monad algorithms and model/source tests are
+present); NOT NATIVE_VERIFIED, NOT AGDA_VERIFIED, NOT SELF_HOSTED.
+The first Cycle 127 prerequisite is clearing the actual full-closure
+bootstrap/native J admission gate and making the 24 assertions execute.
+Only then can dependent coverage consume the checked context receipt.
+
+The planned ten-cycle proof-relevant coverage thread is maintained in
+[[file:Selfhosting-Roadmap.org][Selfhosting-Roadmap.org]]. The maturity
+estimates remain unchanged until substantive execution evidence emerges.

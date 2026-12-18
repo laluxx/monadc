@@ -12,6 +12,7 @@ static bool require_explicit_effect_arrows = true;
 void env_require_explicit_effect_arrows(bool required) {
   require_explicit_effect_arrows = required;
 }
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,12 +70,11 @@ static bool text_path_byte_pointer_compatible(Type *a, Type *b) {
           pointer->element_type->kind == TYPE_CHAR);
 }
 
-Env *env_create(void) {
+static Env *env_create_sized(size_t bucket_count) {
   Env *t = malloc(sizeof(Env));
   if (!t)
     return NULL;
-  t->size = INITIAL_SIZE;
-  t->count = 0;
+  t->size = bucket_count;
   t->buckets = calloc(t->size, sizeof(EnvEntry *));
   if (!t->buckets) {
     free(t);
@@ -82,15 +82,57 @@ Env *env_create(void) {
   }
   t->parent = NULL;
   t->infer_env = NULL;
+  t->diagnostic_format = MON_DIAGNOSTIC_FORMAT_HUMAN;
   return t;
 }
 
+Env *env_create(void) { return env_create_sized(INITIAL_SIZE); }
+
 Env *env_create_child(Env *parent) {
-  Env *t = env_create();
+  Env *t = env_create_sized(INITIAL_SIZE);
   if (!t)
     return NULL;
   t->parent = parent;
+  if (parent)
+    t->diagnostic_format = parent->diagnostic_format;
   return t;
+}
+
+void env_set_diagnostic_format(Env *env, MonDiagnosticFormat format) {
+  if (env)
+    env->diagnostic_format = format;
+}
+
+bool env_reserve_buckets(Env *table, size_t bucket_count) {
+  if (!table)
+    return false;
+  if (bucket_count <= table->size)
+    return true;
+
+  size_t new_size = INITIAL_SIZE;
+  while (new_size < bucket_count) {
+    if (new_size > SIZE_MAX / 2)
+      return false;
+    new_size *= 2;
+  }
+
+  EnvEntry **buckets = calloc(new_size, sizeof(*buckets));
+  if (!buckets)
+    return false;
+  for (size_t i = 0; i < table->size; i++) {
+    EnvEntry *entry = table->buckets[i];
+    while (entry) {
+      EnvEntry *next = entry->next;
+      size_t index = hash(entry->name) % new_size;
+      entry->next = buckets[index];
+      buckets[index] = entry;
+      entry = next;
+    }
+  }
+  free(table->buckets);
+  table->buckets = buckets;
+  table->size = new_size;
+  return true;
 }
 
 static void free_entry_fields(EnvEntry *e) {
@@ -221,11 +263,13 @@ bool env_is_local(Env *table, const char *name) {
 static EnvEntry *new_entry(const char *name) {
   EnvEntry *e = calloc(1, sizeof(EnvEntry));
   if (!e)
-    READER_ERROR(1, 1, "out of memory while allocating environment entry");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while allocating environment entry");
   e->name = strdup(name);
   if (!e->name) {
     free(e);
-    READER_ERROR(1, 1, "out of memory while copying environment name");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while copying environment name");
   }
   e->arity_min = -1;
   e->arity_max = -1;
@@ -237,7 +281,6 @@ static void chain(Env *table, EnvEntry *e) {
   unsigned int idx = hash(e->name) % table->size;
   e->next = table->buckets[idx];
   table->buckets[idx] = e;
-  table->count++;
 }
 
 void env_insert(Env *table, const char *name, Type *type, LLVMValueRef value) {
@@ -270,8 +313,17 @@ Type *env_lookup_layout(Env *table, const char *name) {
   for (Env *scope = table; scope; scope = scope->parent) {
     unsigned index = hash(name) % scope->size;
     for (EnvEntry *entry = scope->buckets[index]; entry; entry = entry->next) {
-      if (entry->kind == ENV_LAYOUT && entry->name &&
-          strcmp(entry->name, name) == 0)
+      if (!entry->name || strcmp(entry->name, name) != 0)
+        continue;
+      if (entry->kind == ENV_LAYOUT)
+        return entry->type;
+      /* A data declaration may name one of its constructors identically to
+       * the type (for example `data Token = Token Int`).  The constructor
+       * occupies the value namespace entry, but its result type still carries
+       * the nominal layout needed by type lookup. */
+      if (entry->kind == ENV_ADT_CTOR && entry->type &&
+          entry->type->kind == TYPE_LAYOUT && entry->type->layout_name &&
+          strcmp(entry->type->layout_name, name) == 0)
         return entry->type;
     }
   }
@@ -372,6 +424,7 @@ void env_insert_from_module(Env *table, const char *name,
     e->value = value;
     e->module_name = module_name ? strdup(module_name) : NULL;
     e->is_exported = is_exported;
+    e->is_primitive = false;
     e->source_text = saved_source;
     return;
   }
@@ -381,6 +434,7 @@ void env_insert_from_module(Env *table, const char *name,
   e->value = value;
   e->module_name = module_name ? strdup(module_name) : NULL;
   e->is_exported = is_exported;
+  e->is_primitive = false;
   chain(table, e);
 }
 
@@ -395,7 +449,8 @@ void env_insert_builtin(Env *table, const char *name, int arity_min,
     free(e->docstring);
     e->docstring = docstring ? strdup(docstring) : NULL;
     if (docstring && !e->docstring)
-      READER_ERROR(1, 1, "out of memory while copying builtin documentation");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while copying builtin documentation");
   } else {
     e = new_entry(name);
     e->kind = ENV_BUILTIN;
@@ -405,7 +460,8 @@ void env_insert_builtin(Env *table, const char *name, int arity_min,
     if (docstring && !e->docstring) {
       free_entry_fields(e);
       free(e);
-      READER_ERROR(1, 1, "out of memory while copying builtin documentation");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while copying builtin documentation");
     }
     chain(table, e);
   }
@@ -451,6 +507,10 @@ void env_insert_func(Env *table, const char *name, EnvParam *params,
   e->return_type = return_type;
   e->func_ref = func_ref;
   e->closure_env = NULL;
+  memset(e->closure_env_key, 0, sizeof(e->closure_env_key));
+  e->closure_env_key_valid = false;
+  e->is_opaque = false;
+  e->is_primitive = false;
   e->arity_min = param_count;
   e->arity_max = param_count;
   e->docstring = docstring ? strdup(docstring) : NULL;
@@ -483,7 +543,6 @@ void env_remove(Env *table, const char *name) {
       *pp = dead->next;
       free_entry_fields(dead);
       free(dead);
-      table->count--;
       return;
     }
     pp = &(*pp)->next;
@@ -706,6 +765,14 @@ static struct DepCtx *env_get_dep(Env *env) {
   return NULL;
 }
 
+static InferCtx *env_infer_ctx_create(Env *env, InferEnv *infer_env,
+                                      const char *filename) {
+  InferCtx *ctx = infer_ctx_create(infer_env, env_get_dep(env), filename);
+  infer_ctx_set_diagnostic_format(ctx, env ? env->diagnostic_format
+                                           : MON_DIAGNOSTIC_FORMAT_HUMAN);
+  return ctx;
+}
+
 bool env_init_infer(Env *root) {
   if (!root)
     return false;
@@ -715,8 +782,7 @@ bool env_init_infer(Env *root) {
   if (!root->infer_env)
     return false;
   /* Bootstrap built-in type schemes into the infer env */
-  InferCtx *bctx =
-      infer_ctx_create(root->infer_env, env_get_dep(root), "<builtins>");
+  InferCtx *bctx = env_infer_ctx_create(root, root->infer_env, "<builtins>");
   if (!bctx) {
     infer_env_free(root->infer_env);
     root->infer_env = NULL;
@@ -736,15 +802,33 @@ struct InferEnv *env_get_infer(Env *env) {
   return NULL;
 }
 
-bool env_check_judgment(Env *env, AST *ast, char *error, size_t error_size) {
+MonDiagnosticId env_check_judgment(Env *env, AST *ast, char *error,
+                                   size_t error_size, uint32_t *error_line,
+                                   uint32_t *error_column) {
   DepCtx *dctx = env_get_dep(env);
+  if (error_line)
+    *error_line = 0;
+  if (error_column)
+    *error_column = 0;
   if (!dctx) {
     if (error && error_size)
       snprintf(error, error_size,
                "dependent context is unavailable for explicit judgment");
-    return false;
+    if (error_line && ast && ast->line > 0)
+      *error_line = (uint32_t)ast->line;
+    if (error_column && ast && ast->column > 0)
+      *error_column = (uint32_t)ast->column;
+    return MON_DIAG_INVALID_DEPENDENT_TYPING_JUDGMENT;
   }
-  return dep_check_surface_judgment(dctx, ast, error, error_size);
+  if (dep_check_surface_judgment(dctx, ast, error, error_size))
+    return MON_DIAG_NONE;
+  if (error_line && dctx->error_line > 0)
+    *error_line = (uint32_t)dctx->error_line;
+  if (error_column && dctx->error_column > 0)
+    *error_column = (uint32_t)dctx->error_column;
+  return dctx->error_id != MON_DIAG_NONE
+             ? dctx->error_id
+             : MON_DIAG_INVALID_DEPENDENT_TYPING_JUDGMENT;
 }
 
 DepDerivation *env_take_judgment_derivation(Env *env) {
@@ -770,7 +854,7 @@ void env_hm_register_type(Env *env, const char *name, Type *type) {
     type_free(type);
     return;
   }
-  InferCtx *ctx = infer_ctx_create(ienv, env_get_dep(env), "<constructor>");
+  InferCtx *ctx = env_infer_ctx_create(env, ienv, "<constructor>");
   TypeScheme *scheme = infer_generalise(ctx, type, ienv);
   infer_env_insert(ienv, name, scheme);
   env_set_scheme(env, name, scheme);
@@ -781,7 +865,9 @@ bool env_install_hm_scheme(Env *env, const char *name,
                            const char *portable_hm_scheme) {
   InferEnv *ienv = env_get_infer(env);
   EnvEntry *entry = env_lookup(env, name);
-  if (!ienv || !entry || entry->kind != ENV_FUNC || !portable_hm_scheme)
+  if (!ienv || !entry ||
+      (entry->kind != ENV_FUNC && entry->kind != ENV_ADT_CTOR) ||
+      !portable_hm_scheme)
     return false;
 
   TypeScheme *scheme = infer_type_scheme_deserialize(portable_hm_scheme);
@@ -887,7 +973,13 @@ static Type *hm_signature_from_lambda(InferCtx *ctx, AST *lambda_ast) {
   int ann_count = 0;
   sig = infer_freshen_annotation_vars(ctx, sig, ann_from, ann_to, &ann_count);
 
-  for (int i = lambda_ast->lambda.param_count - 1; i >= 0; i--) {
+  int first_visible_param = lambda_ast->lambda.hidden_index_count;
+  if (first_visible_param < 0)
+    first_visible_param = 0;
+  if (first_visible_param > lambda_ast->lambda.param_count)
+    first_visible_param = lambda_ast->lambda.param_count;
+  for (int i = lambda_ast->lambda.param_count - 1; i >= first_visible_param;
+       i--) {
     Type *p = NULL;
     if (lambda_ast->lambda.params[i].type_name) {
       p = type_from_name(lambda_ast->lambda.params[i].type_name);
@@ -907,6 +999,103 @@ static Type *hm_signature_from_lambda(InferCtx *ctx, AST *lambda_ast) {
   }
 
   return sig;
+}
+
+static TypeScheme *hm_resolve_lexical_value(void *context, InferCtx *ctx,
+                                            const char *name) {
+  for (Env *scope = context; scope; scope = scope->parent) {
+    unsigned int bucket = hash(name) % scope->size;
+    for (EnvEntry *entry = scope->buckets[bucket]; entry; entry = entry->next) {
+      if (entry->kind != ENV_VAR || !entry->type ||
+          strcmp(entry->name, name) != 0)
+        continue;
+      Type *copy = type_clone(entry->type);
+      Type *remapped = infer_freshen_lexical_type(ctx, copy);
+      type_free(copy);
+      copy = remapped;
+      TypeScheme *scheme = copy ? scheme_mono(copy) : NULL;
+      if (!scheme) {
+        type_free(copy);
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                        "out of memory while resolving lexical HM binding '%s'",
+                        name);
+      }
+      scheme->owns_type = true;
+      return scheme;
+    }
+  }
+  return NULL;
+}
+
+static bool hm_scope_has_lexical_value(Env *scope, const char *name) {
+  unsigned int bucket = hash(name) % scope->size;
+  for (EnvEntry *entry = scope->buckets[bucket]; entry; entry = entry->next)
+    if (entry->kind == ENV_VAR && entry->type && strcmp(entry->name, name) == 0)
+      return true;
+  return false;
+}
+
+static void hm_collect_lexical_free_vars(void *context, InferCtx *ctx,
+                                         InferEnv *hm_env,
+                                         const char *excluded_name, int *out,
+                                         int *count, int capacity) {
+  Env *nearest_scope = context;
+  if (!nearest_scope || !ctx || !ctx->subst)
+    return;
+
+  int body_free[INFER_MAX_VARS];
+  for (Env *scope = nearest_scope; scope; scope = scope->parent) {
+    for (size_t bucket = 0; bucket < scope->size; bucket++) {
+      for (EnvEntry *entry = scope->buckets[bucket]; entry;
+           entry = entry->next) {
+        if (entry->kind != ENV_VAR || !entry->type || !entry->name ||
+            (excluded_name && strcmp(entry->name, excluded_name) == 0) ||
+            infer_env_find_local(hm_env, entry->name))
+          continue;
+
+        bool superseded_in_scope = false;
+        for (EnvEntry *later = entry->next; later; later = later->next) {
+          if (later->kind == ENV_VAR && later->type && later->name &&
+              strcmp(later->name, entry->name) == 0) {
+            superseded_in_scope = true;
+            break;
+          }
+        }
+        if (superseded_in_scope)
+          continue;
+
+        bool shadowed = false;
+        for (Env *nearer = nearest_scope; nearer != scope;
+             nearer = nearer->parent) {
+          if (hm_scope_has_lexical_value(nearer, entry->name)) {
+            shadowed = true;
+            break;
+          }
+        }
+        if (shadowed)
+          continue;
+
+        Type *remapped = infer_freshen_lexical_type(ctx, entry->type);
+        int body_count = 0;
+        infer_free_vars_type(ctx->subst, remapped, body_free, &body_count,
+                             INFER_MAX_VARS);
+        type_free(remapped);
+        for (int i = 0; i < body_count; i++) {
+          int variable = body_free[i];
+          if (variable >= ctx->subst->next_id || *count >= capacity)
+            continue;
+          bool seen = false;
+          for (int j = 0; j < *count; j++)
+            if (out[j] == variable) {
+              seen = true;
+              break;
+            }
+          if (!seen)
+            out[(*count)++] = variable;
+        }
+      }
+    }
+  }
 }
 
 /* Effect labels describe evaluation, not the value-level shape of a
@@ -1003,6 +1192,9 @@ static void normalize_vars(Type *t, int *map, int *next_id) {
   if (t->kind == TYPE_COLL || t->kind == TYPE_PTR || t->kind == TYPE_OPTIONAL) {
     normalize_vars(t->element_type, map, next_id);
   }
+  if (t->kind == TYPE_UNION || t->kind == TYPE_INTERSECTION)
+    for (int i = 0; i < t->list_count; i++)
+      normalize_vars(t->list_types[i], map, next_id);
   if (t->kind == TYPE_ARR) {
     normalize_vars(t->arr_element_type, map, next_id);
   }
@@ -1027,23 +1219,29 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
   if (unresolved_parameter) {
     QttBindingSummary bindings = qtt_bindings_resolve_generated(lambda_ast);
     if (bindings.error != QTT_BINDINGS_OK)
-      READER_ERROR(lambda_ast->line, lambda_ast->column,
-                   "quantitative binding resolution failed for generated "
-                   "definition '%s' (code %d)",
-                   name, (int)bindings.error);
+      READER_ERROR_ID(MON_DIAG_INTERNAL_QTT_BINDING_RESOLUTION_FAILED,
+                      lambda_ast->line, lambda_ast->column,
+                      "quantitative binding resolution failed for generated "
+                      "definition '%s' (code %d)",
+                      name, (int)bindings.error);
   }
 
   InferEnv *child = infer_env_create_child(ienv);
   if (!child)
-    READER_ERROR(
-        1, 1, "out of memory while creating definition inference environment");
-  InferCtx *ctx = infer_ctx_create(child, env_get_dep(env),
-                                   filename ? filename : "<unknown>");
+    READER_ERROR_ID(
+        MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+        "out of memory while creating definition inference environment");
+  InferCtx *ctx =
+      env_infer_ctx_create(env, child, filename ? filename : "<unknown>");
   if (!ctx) {
     infer_env_free(child);
-    READER_ERROR(1, 1,
-                 "out of memory while creating definition inference context");
+    READER_ERROR_ID(
+        MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+        "out of memory while creating definition inference context");
   }
+  infer_env_set_resolver(child, hm_resolve_lexical_value,
+                         hm_collect_lexical_free_vars, env);
+
   /* Pre-bind recursive self references.
    * If the function has an explicit signature, recursive calls must use
    * that signature while inferring the body. Otherwise a recursive call can
@@ -1066,6 +1264,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
   };
 
   if (ctx->had_error) {
+    MonDiagnosticId diagnostic_id = ctx->diagnostic_id != MON_DIAG_NONE
+                                        ? ctx->diagnostic_id
+                                        : MON_DIAG_INCOMPATIBLE_TYPES;
     Type *sig = hm_signature_from_lambda(ctx, lambda_ast);
 
     /* Unification can report a spurious occurs-check when two explicitly
@@ -1085,6 +1286,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       type_free(sig_alpha);
       if (alpha_equal) {
         scheme = infer_generalise(ctx, sig, ienv);
+        if (!scheme_add_lambda_class_predicates(scheme, lambda_ast))
+          READER_ERROR_ID(
+              MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line, lambda_ast->column,
+              "invalid class constraint in signature of '%s'", name);
         infer_env_insert(ienv, name, scheme);
         env_set_scheme(env, name, scheme_clone(scheme));
         infer_expression_judgment_free(&inferred_judgment);
@@ -1098,6 +1303,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
        * differs only in the per-arrow effect metadata. */
       if (hm_value_shapes_equal(inferred, sig)) {
         scheme = infer_generalise(ctx, sig, ienv);
+        if (!scheme_add_lambda_class_predicates(scheme, lambda_ast))
+          READER_ERROR_ID(
+              MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line, lambda_ast->column,
+              "invalid class constraint in signature of '%s'", name);
         infer_env_insert(ienv, name, scheme);
         env_set_scheme(env, name, scheme_clone(scheme));
         infer_expression_judgment_free(&inferred_judgment);
@@ -1117,6 +1326,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
             0;
     if (trusted_default && sig) {
       scheme = infer_generalise(ctx, sig, ienv);
+      if (!scheme_add_lambda_class_predicates(scheme, lambda_ast))
+        READER_ERROR_ID(MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line,
+                        lambda_ast->column,
+                        "invalid class constraint in signature of '%s'", name);
       infer_env_insert(ienv, name, scheme);
       env_set_scheme(env, name, scheme_clone(scheme));
       infer_expression_judgment_free(&inferred_judgment);
@@ -1154,22 +1367,28 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     else
       core_msg = ctx->error_msg;
 
+    if (getenv("MONAD_MAT_LAMBDA_DEBUG")) {
+      fprintf(stderr, "[matrix-scope] failed lambda %s AST: ", name);
+      ast_print(lambda_ast);
+      fprintf(stderr, "\n");
+    }
+
     if (sig) {
-      READER_ERROR(lambda_ast->line, lambda_ast->column,
-                   "\n"
-                   "    • Type inference failed for function ‘%s’\n"
-                   "    • Expected signature :: %s\n"
-                   "    • Provided signature :: %s\n"
-                   "   - Hint: %s",
-                   name, type_to_string(inferred), type_to_string(sig),
-                   core_msg);
+      READER_ERROR_ID(diagnostic_id, lambda_ast->line, lambda_ast->column,
+                      "\n"
+                      "    • Type inference failed for function ‘%s’\n"
+                      "    • Expected signature :: %s\n"
+                      "    • Provided signature :: %s\n"
+                      "   - Hint: %s",
+                      name, type_to_string(inferred), type_to_string(sig),
+                      core_msg);
     } else {
-      READER_ERROR(lambda_ast->line, lambda_ast->column,
-                   "\n"
-                   "    • Type inference failed for function ‘%s’\n"
-                   "    • Expected signature :: %s\n"
-                   "   - Hint: %s",
-                   name, type_to_string(inferred), core_msg);
+      READER_ERROR_ID(diagnostic_id, lambda_ast->line, lambda_ast->column,
+                      "\n"
+                      "    • Type inference failed for function ‘%s’\n"
+                      "    • Expected signature :: %s\n"
+                      "   - Hint: %s",
+                      name, type_to_string(inferred), core_msg);
     }
   } else {
     infer_unify_one(ctx, self_t, inferred, lambda_ast->line,
@@ -1234,16 +1453,19 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
 
           if (!infer_unify_one(ctx, inferred, inst_sig, lambda_ast->line,
                                lambda_ast->column)) {
+            MonDiagnosticId diagnostic_id = ctx->diagnostic_id != MON_DIAG_NONE
+                                                ? ctx->diagnostic_id
+                                                : MON_DIAG_INCOMPATIBLE_TYPES;
             Type *show_exp = subst_apply(ctx->subst, inst_sig);
             Type *show_inf = subst_apply(ctx->subst, inferred);
-            READER_ERROR(lambda_ast->line, lambda_ast->column,
-                         "\n"
-                         "    • Signature mismatch for definition '%s'\n"
-                         "    • Expected type: %s\n"
-                         "    • Inferred type: %s\n"
-                         "    • Details: %s",
-                         name, type_to_string(show_exp),
-                         type_to_string(show_inf), ctx->error_msg);
+            READER_ERROR_ID(diagnostic_id, lambda_ast->line, lambda_ast->column,
+                            "\n"
+                            "    • Signature mismatch for definition '%s'\n"
+                            "    • Expected type: %s\n"
+                            "    • Inferred type: %s\n"
+                            "    • Details: %s",
+                            name, type_to_string(show_exp),
+                            type_to_string(show_inf), ctx->error_msg);
           }
         }
       }
@@ -1309,8 +1531,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     }
 
     if (scheme && !infer_elaborate_effect_row_binders(ctx, scheme))
-      READER_ERROR(lambda_ast->line, lambda_ast->column,
-                   "failed to elaborate lexical effect row binders");
+      READER_ERROR_ID(MON_DIAG_INVALID_EFFECT_QUALIFICATION_CONTEXT,
+                      lambda_ast->line, lambda_ast->column,
+                      "failed to elaborate lexical effect row binders");
 
     if (scheme && lambda_ast->lambda.effect_qualifier_count) {
       size_t arrow_count = 0;
@@ -1319,8 +1542,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
         arrow_count++;
       if (lambda_ast->lambda.effect_qualifier_count &&
           arrow_count > SIZE_MAX / lambda_ast->lambda.effect_qualifier_count)
-        READER_ERROR(lambda_ast->line, lambda_ast->column,
-                     "too many effect qualifications");
+        READER_ERROR_ID(MON_DIAG_EFFECT_QUALIFICATION_LIMIT_EXCEEDED,
+                        lambda_ast->line, lambda_ast->column,
+                        "too many effect qualifications");
       size_t capacity = arrow_count * lambda_ast->lambda.effect_qualifier_count;
       size_t *stages = capacity ? malloc(capacity * sizeof(*stages)) : NULL;
       const char **traits =
@@ -1328,8 +1552,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       if (capacity && (!stages || !traits)) {
         free(stages);
         free(traits);
-        READER_ERROR(lambda_ast->line, lambda_ast->column,
-                     "out of memory elaborating effect qualifications");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lambda_ast->line,
+                        lambda_ast->column,
+                        "out of memory elaborating effect qualifications");
       }
       size_t predicate_count = 0;
       for (size_t q = 0; q < lambda_ast->lambda.effect_qualifier_count; q++) {
@@ -1350,9 +1575,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
         if (!bound) {
           free(stages);
           free(traits);
-          READER_ERROR(lambda_ast->line, lambda_ast->column,
-                       "effect qualification has missing row binder '%s'",
-                       row_name);
+          READER_ERROR_ID(MON_DIAG_EFFECT_ROW_BINDER_NOT_FOUND,
+                          lambda_ast->line, lambda_ast->column,
+                          "effect qualification has missing row binder '%s'",
+                          row_name);
         }
       }
       bool predicates_ok = scheme_set_effect_trait_predicates(
@@ -1360,8 +1586,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       free(stages);
       free(traits);
       if (!predicates_ok)
-        READER_ERROR(lambda_ast->line, lambda_ast->column,
-                     "invalid effect qualification context");
+        READER_ERROR_ID(MON_DIAG_INVALID_EFFECT_QUALIFICATION_CONTEXT,
+                        lambda_ast->line, lambda_ast->column,
+                        "invalid effect qualification context");
     }
 
     /* A compact arrow labelled with a Core-declared trait is shorthand
@@ -1385,8 +1612,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       if (total && (!stages || !traits)) {
         free(stages);
         free(traits);
-        READER_ERROR(lambda_ast->line, lambda_ast->column,
-                     "out of memory elaborating compact effect trait");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lambda_ast->line,
+                        lambda_ast->column,
+                        "out of memory elaborating compact effect trait");
       }
       for (size_t i = 0; i < existing; i++) {
         stages[i] = scheme_effect_trait_predicate_stage(scheme, i);
@@ -1406,8 +1634,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       free(stages);
       free(traits);
       if (!predicates_ok)
-        READER_ERROR(lambda_ast->line, lambda_ast->column,
-                     "invalid compact effect trait context");
+        READER_ERROR_ID(MON_DIAG_INVALID_EFFECT_QUALIFICATION_CONTEXT,
+                        lambda_ast->line, lambda_ast->column,
+                        "invalid compact effect trait context");
     }
 
     size_t failing_effect_stage = SIZE_MAX;
@@ -1423,8 +1652,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
           continue;
         const char *parameter = type_to_string(arrow->arrow_param);
         const char *result = type_to_string(arrow->arrow_ret);
-        READER_ERROR(
-            lambda_ast->line, lambda_ast->column,
+        READER_ERROR_ID(
+            MON_DIAG_EFFECT_ANNOTATION_REQUIRED, lambda_ast->line,
+            lambda_ast->column,
             "\n"
             "    • Missing effect annotation for definition ‘%s’\n"
             "    • Arrow stage: %zu\n"
@@ -1437,8 +1667,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     if (scheme &&
         !infer_validate_effect_annotations(ctx, scheme, &failing_effect_stage,
                                            &failing_effect_label)) {
-      READER_ERROR(
-          lambda_ast->line, lambda_ast->column,
+      READER_ERROR_ID(
+          MON_DIAG_EFFECT_CONTRACT_MISMATCH, lambda_ast->line,
+          lambda_ast->column,
           "\n"
           "    • Effect contract%s for definition ‘%s’\n"
           "    • Arrow stage: %zu\n"
@@ -1454,8 +1685,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       source_grades = qtt_source_grade_scheme(lambda_ast, ctx,
                                               qtt_compiler_module_id(filename));
       if (source_grades.status == QTT_SOURCE_GRADES_OUT_OF_MEMORY)
-        READER_ERROR(
-            lambda_ast->line, lambda_ast->column,
+        READER_ERROR_ID(
+            MON_DIAG_FRONTEND_OUT_OF_MEMORY, lambda_ast->line,
+            lambda_ast->column,
             "out of memory while deriving quantitative scheme for '%s'", name);
       /* Source-grade extraction is an optional refinement over the HM
        * scheme.  HM may accept evaluator-generated or macro-shaped source
@@ -1493,8 +1725,11 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
     if (lambda_ast && lambda_ast->type == AST_LAMBDA &&
         lambda_ast->lambda.return_type) {
       const char *decl_ret = lambda_ast->lambda.return_type;
-      size_t decl_len = strlen(decl_ret);
-      bool decl_is_optional = (decl_len > 0 && decl_ret[decl_len - 1] == '?');
+      Type *declared_return_type = type_from_name(decl_ret);
+      bool decl_is_optional = declared_return_type &&
+                              (declared_return_type->kind == TYPE_OPTIONAL ||
+                               declared_return_type->kind == TYPE_NIL);
+      type_free(declared_return_type);
 
       if (!decl_is_optional) {
         /* Walk the inferred arrow chain to find the return type */
@@ -1505,8 +1740,9 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
 
         if (inf_ret &&
             (inf_ret->kind == TYPE_NIL || inf_ret->kind == TYPE_OPTIONAL)) {
-          READER_ERROR(
-              lambda_ast->line, lambda_ast->column,
+          READER_ERROR_ID(
+              MON_DIAG_NIL_RETURN_REQUIRES_OPTIONAL_TYPE, lambda_ast->line,
+              lambda_ast->column,
               "\n"
               "    • Function ‘%s’ can return nil but return type '%s' does "
               "not end with ‘?’\n"
@@ -1516,6 +1752,10 @@ struct TypeScheme *env_hm_infer_define(Env *env, const char *name,
       }
     }
 
+    if (!scheme_add_lambda_class_predicates(scheme, lambda_ast))
+      READER_ERROR_ID(MON_DIAG_INCOMPATIBLE_TYPES, lambda_ast->line,
+                      lambda_ast->column,
+                      "invalid class constraint in signature of '%s'", name);
     infer_env_insert(ienv, name, scheme);
     env_set_scheme(env, name, scheme_clone(scheme));
   }
@@ -1629,11 +1869,65 @@ static Type *collection_element_type(Type *t) {
   return NULL;
 }
 
+static bool call_type_is_mat(const Type *type) {
+  return type && ((type->kind == TYPE_LAYOUT && type->layout_name &&
+                   strcmp(type->layout_name, "Mat") == 0) ||
+                  (type->kind == TYPE_APP && type->app_constructor &&
+                   strcmp(type->app_constructor, "Mat") == 0));
+}
+
+static Type *call_mat_element_type(Type *type) {
+  if (call_type_is_mat(type))
+    return type->kind == TYPE_LAYOUT ? type->element_type : type->app_arg;
+  if (type && type->kind == TYPE_ARR && type->arr_element_type) {
+    if (!type->arr_is_matrix)
+      return type->arr_element_type;
+    Type *element = type;
+    while (element->arr_element_type &&
+           element->arr_element_type->kind == TYPE_ARR &&
+           element->arr_element_type->arr_is_matrix)
+      element = element->arr_element_type;
+    return element->arr_element_type;
+  }
+  if (type && type->kind == TYPE_COLL)
+    return type->element_type;
+  return NULL;
+}
+
 static bool call_types_compatible(Type *param, Type *arg) {
   if (!param || !arg)
     return true;
+  while (param->kind == TYPE_LIST && param->list_count == 1 &&
+         param->list_types && param->list_types[0])
+    param = param->list_types[0];
+  while (arg->kind == TYPE_LIST && arg->list_count == 1 && arg->list_types &&
+         arg->list_types[0])
+    arg = arg->list_types[0];
+  bool param_is_mat = call_type_is_mat(param);
+  bool arg_is_mat = call_type_is_mat(arg);
+  if (param_is_mat || arg_is_mat) {
+    bool arg_is_shaped = arg_is_mat ||
+                         (arg->kind == TYPE_ARR && arg->arr_element_type) ||
+                         arg->kind == TYPE_COLL;
+    bool param_is_shaped =
+        param_is_mat || (param->kind == TYPE_ARR && param->arr_element_type) ||
+        param->kind == TYPE_COLL;
+    if ((param_is_mat && !arg_is_shaped) || (arg_is_mat && !param_is_shaped))
+      return false;
+    Type *param_element = call_mat_element_type(param);
+    Type *arg_element = call_mat_element_type(arg);
+    return !param_element || !arg_element ||
+           call_types_compatible(param_element, arg_element);
+  }
   if (param->kind == TYPE_VAR || param->kind == TYPE_UNKNOWN ||
       arg->kind == TYPE_VAR || arg->kind == TYPE_UNKNOWN)
+    return true;
+  if ((param->kind == TYPE_UNION || param->kind == TYPE_INTERSECTION ||
+       param->kind == TYPE_ANY) &&
+      type_is_subtype(arg, param))
+    return true;
+  if (param->kind == TYPE_OPTIONAL &&
+      (arg->kind == TYPE_NIL || type_is_subtype(arg, param->element_type)))
     return true;
   if (param->kind == arg->kind)
     return true;
@@ -1677,6 +1971,49 @@ static bool call_types_compatible(Type *param, Type *arg) {
   return arg_is_coll && param_is_coll;
 }
 
+static bool call_types_structurally_unifiable(Type *left, Type *right) {
+  if (!left || !right)
+    return false;
+  if (left->kind == TYPE_VAR || left->kind == TYPE_UNKNOWN ||
+      right->kind == TYPE_VAR || right->kind == TYPE_UNKNOWN)
+    return true;
+  if (left->kind != right->kind)
+    return false;
+  switch (left->kind) {
+  case TYPE_ARROW:
+    return call_types_structurally_unifiable(left->arrow_param,
+                                             right->arrow_param) &&
+           call_types_structurally_unifiable(left->arrow_ret, right->arrow_ret);
+  case TYPE_APP:
+    return left->app_constructor && right->app_constructor &&
+           strcmp(left->app_constructor, right->app_constructor) == 0 &&
+           call_types_structurally_unifiable(left->app_arg, right->app_arg);
+  case TYPE_LIST:
+    if (left->list_count != right->list_count)
+      return false;
+    for (int i = 0; i < left->list_count; i++)
+      if (!call_types_structurally_unifiable(left->list_types[i],
+                                             right->list_types[i]))
+        return false;
+    return true;
+  case TYPE_COLL:
+  case TYPE_OPTIONAL:
+    return call_types_structurally_unifiable(left->element_type,
+                                             right->element_type);
+  case TYPE_ARR:
+    return left->arr_is_matrix == right->arr_is_matrix &&
+           call_types_structurally_unifiable(left->arr_element_type,
+                                             right->arr_element_type);
+  case TYPE_MAP:
+    return call_types_structurally_unifiable(left->map_key_type,
+                                             right->map_key_type) &&
+           call_types_structurally_unifiable(left->map_value_type,
+                                             right->map_value_type);
+  default:
+    return types_equal(left, right);
+  }
+}
+
 bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
                        const char *filename, int line, int col) {
   InferEnv *ienv = env_get_infer(env);
@@ -1684,7 +2021,7 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
     return true;
 
   InferCtx *ctx =
-      infer_ctx_create(ienv, env_get_dep(env), filename ? filename : "<check>");
+      env_infer_ctx_create(env, ienv, filename ? filename : "<check>");
 
   TypeScheme *sc = infer_env_lookup(ctx, name);
   if (!sc) {
@@ -1692,6 +2029,7 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
     return true;
   }
   Type *inst = infer_instantiate(ctx, sc);
+  bool has_class_obligations = sc->class_predicate_count > 0;
   Type *cursor = inst;
   /* fprintf(stderr, "DEBUG hm_check_call entry: name=%s sc->quantified_count=%d
    * sc->type_kind=%d inst_kind=%d\n", */
@@ -1702,6 +2040,26 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
   bool ok = true;
 
   EnvEntry *ee = env_lookup(env, name);
+  int source_hidden_count =
+      ee && ee->source_ast && ee->source_ast->type == AST_LAMBDA
+          ? ee->source_ast->lambda.hidden_index_count
+          : 0;
+  int visible_param_count =
+      ee && ee->source_ast && ee->source_ast->type == AST_LAMBDA
+          ? ee->source_ast->lambda.param_count - source_hidden_count
+          : 0;
+  int scheme_arrow_count = 0;
+  for (Type *arrow = inst; arrow && arrow->kind == TYPE_ARROW;
+       arrow = arrow->arrow_ret)
+    scheme_arrow_count++;
+  int hidden_arrow_count = scheme_arrow_count - visible_param_count;
+  if (hidden_arrow_count < 0)
+    hidden_arrow_count = 0;
+  if (hidden_arrow_count > source_hidden_count)
+    hidden_arrow_count = source_hidden_count;
+  for (int i = 0;
+       i < hidden_arrow_count && cursor && cursor->kind == TYPE_ARROW; i++)
+    cursor = cursor->arrow_ret;
 
   for (int i = 0; i < n && cursor && cursor->kind == TYPE_ARROW; i++) {
     Type *param = cursor->arrow_param;
@@ -1710,14 +2068,15 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
     Type *orig_arg = arg;
 
     bool is_rest_slot =
-        ee && i == ee->param_count - 1 && ee->source_ast &&
-        ee->source_ast->type == AST_LAMBDA &&
+        ee && i + source_hidden_count == ee->param_count - 1 &&
+        ee->source_ast && ee->source_ast->type == AST_LAMBDA &&
         ee->source_ast->lambda.param_count > 0 &&
         ee->source_ast->lambda.params[ee->source_ast->lambda.param_count - 1]
             .is_rest;
 
     if (is_rest_slot) {
-      Type *rest_elem = collection_element_type(ee->params[i].type);
+      Type *rest_elem =
+          collection_element_type(ee->params[i + source_hidden_count].type);
       if (!rest_elem && param && param->kind == TYPE_LIST)
         rest_elem = collection_element_type(param);
       if (!rest_elem)
@@ -1732,8 +2091,8 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
           param_str[sizeof(param_str) - 1] = '\0';
           strncpy(arg_str, type_to_string(rest_arg), sizeof(arg_str) - 1);
           arg_str[sizeof(arg_str) - 1] = '\0';
-          READER_ERROR(
-              line, col,
+          READER_ERROR_ID(
+              MON_DIAG_INCOMPATIBLE_TYPES, line, col,
               "\n"
               "    • Couldn't match expected type '%s' with actual type '%s'\n"
               "    • In argument %d of a call to ‘%s’\n"
@@ -1759,8 +2118,8 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
         act_t_str[sizeof(act_t_str) - 1] = '\0';
 
         if (decl_param->list_count != arg->list_count) {
-          READER_ERROR(
-              line, col,
+          READER_ERROR_ID(
+              MON_DIAG_TUPLE_SIZE_MISMATCH, line, col,
               "\n"
               "    • Couldn't match expected list size %d with actual size %d\n"
               "    • In argument %d of a call to ‘%s’\n"
@@ -1811,17 +2170,18 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
                                    : (j == 2) ? "rd"
                                               : "th";
 
-              READER_ERROR(line, col,
-                           "\n"
-                           "    • Couldn't match expected type '%s' with "
-                           "actual type '%s' at list index %d\n"
-                           "    • In argument %d of a call to ‘%s’\n"
-                           "    • Expected type: %s\n"
-                           "    • Provided type: %s\n"
-                           "  - Hint: the function expects the %d%s element to "
-                           "be '%s', but you passed '%s'",
-                           dt_str, at_str, j, i + 1, name, exp_t_str, act_t_str,
-                           j + 1, suffix, dt_str, at_str);
+              READER_ERROR_ID(
+                  MON_DIAG_INCOMPATIBLE_TYPES, line, col,
+                  "\n"
+                  "    • Couldn't match expected type '%s' with "
+                  "actual type '%s' at list index %d\n"
+                  "    • In argument %d of a call to ‘%s’\n"
+                  "    • Expected type: %s\n"
+                  "    • Provided type: %s\n"
+                  "  - Hint: the function expects the %d%s element to "
+                  "be '%s', but you passed '%s'",
+                  dt_str, at_str, j, i + 1, name, exp_t_str, act_t_str, j + 1,
+                  suffix, dt_str, at_str);
             }
           }
         }
@@ -1855,7 +2215,7 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
         while (ap && pp) {
           bool ap_c = (ap->kind != TYPE_VAR && ap->kind != TYPE_UNKNOWN);
           bool pp_c = (pp->kind != TYPE_VAR && pp->kind != TYPE_UNKNOWN);
-          if (ap_c && pp_c && ap->kind != pp->kind) {
+          if (ap_c && pp_c && !types_equal(ap, pp) && ap->kind != pp->kind) {
             bool a_int = (ap->kind == TYPE_INT || ap->kind == TYPE_HEX ||
                           ap->kind == TYPE_BIN || ap->kind == TYPE_OCT ||
                           ap->kind == TYPE_INT_ARBITRARY);
@@ -1954,8 +2314,8 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
           strncat(sig, " -> ", sizeof(sig) - strlen(sig) - 1);
           strncat(sig, type_to_string(_walk), sizeof(sig) - strlen(sig) - 1);
         }
-        READER_ERROR(
-            line, col,
+        READER_ERROR_ID(
+            MON_DIAG_INCOMPATIBLE_TYPES, line, col,
             "\n"
             "    • Couldn't match expected type '%s' with actual type '%s'\n"
             "    • In argument %d of a call to ‘%s’\n"
@@ -1965,8 +2325,17 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
             arg_desc);
       }
     }
+    if (has_class_obligations &&
+        call_types_structurally_unifiable(param, arg) &&
+        !infer_unify_one(ctx, param, arg, line, col)) {
+      ok = false;
+      break;
+    }
     cursor = cursor->arrow_ret;
   }
+
+  if (ok && has_class_obligations && !infer_unify_all(ctx))
+    ok = false;
 
   /* Cross-argument check: if argument i is a function (arrow) and argument j
    * is a collection, verify that the function's domain matches the
@@ -2028,8 +2397,8 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
           dom_str[sizeof(dom_str) - 1] = '\0';
           elem_str[sizeof(elem_str) - 1] = '\0';
           coll_str[sizeof(coll_str) - 1] = '\0';
-          READER_ERROR(
-              line, col,
+          READER_ERROR_ID(
+              MON_DIAG_INCOMPATIBLE_TYPES, line, col,
               "\n"
               "    • Couldn't match collection element type '%s' with function "
               "domain '%s'\n"
@@ -2044,6 +2413,12 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
     }
   }
 
+  if (!ok && ctx->had_error && ctx->error_msg[0]) {
+    int diagnostic_id =
+        ctx->diagnostic_id ? ctx->diagnostic_id : MON_DIAG_INCOMPATIBLE_TYPES;
+    READER_ERROR_ID(diagnostic_id, line, col, "%s", ctx->error_msg);
+  }
+
   infer_ctx_free(ctx);
   return ok;
 }
@@ -2054,7 +2429,7 @@ bool env_hm_instantiate_call(Env *env, const char *name, Type **out_params,
   if (!ienv)
     return false;
 
-  InferCtx *ctx = infer_ctx_create(ienv, env_get_dep(env), "<instantiate>");
+  InferCtx *ctx = env_infer_ctx_create(env, ienv, "<instantiate>");
 
   TypeScheme *sc = infer_env_lookup(ctx, name);
   if (!sc) {
@@ -2063,18 +2438,36 @@ bool env_hm_instantiate_call(Env *env, const char *name, Type **out_params,
   }
   Type *inst = infer_instantiate(ctx, sc);
   Type *cursor = inst;
+  bool complete = true;
 
   for (int i = 0; i < n; i++) {
     if (cursor && cursor->kind == TYPE_ARROW) {
-      out_params[i] = subst_apply(ctx->subst, cursor->arrow_param);
+      out_params[i] = type_clone(subst_apply(ctx->subst, cursor->arrow_param));
       cursor = cursor->arrow_ret;
     } else {
       out_params[i] = type_unknown();
     }
+    if (!out_params[i])
+      complete = false;
   }
-  if (out_ret)
-    *out_ret = subst_apply(ctx->subst, cursor ? cursor : type_unknown());
+  if (out_ret) {
+    Type *result = cursor ? subst_apply(ctx->subst, cursor) : NULL;
+    *out_ret = result ? type_clone(result) : type_unknown();
+    if (!*out_ret)
+      complete = false;
+  }
+
+  if (!complete) {
+    for (int i = 0; i < n; i++) {
+      type_free(out_params[i]);
+      out_params[i] = NULL;
+    }
+    if (out_ret) {
+      type_free(*out_ret);
+      *out_ret = NULL;
+    }
+  }
 
   infer_ctx_free(ctx);
-  return true;
+  return complete;
 }

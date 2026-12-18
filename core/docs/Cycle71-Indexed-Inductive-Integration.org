@@ -1,0 +1,150 @@
+#+TITLE: Cycle 71 — Indexed Inductive Safety and Proof-Relevant Case Checking
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3
+
+* Status
+
+Cycle 71 adds actual Monad definitions to the self-hosted Agda Core begun
+in Cycle 65. The archive is a strict delta on the released Cycle 70 tree.
+The native Monad compiler is not present in the supplied repository and
+Agda is not installed in the execution environment. The source is not
+claimed to have been compiled by monadc, nor is the Agda file claimed to
+have been mechanically checked.
+
+This cycle deliberately DOES NOT claim a complete Agda Core port or
+soundness of indexed induction. The results are separately classified:
+
+- Monad mathematics and algorithms written in canonical Term n / SCExpr n;
+- source-contract tests and independent finite reference-model tests;
+- native monadc acceptance: BLOCKED;
+- inductive-family kernel authority and dependent subject reduction: OPEN.
+
+* Research basis
+
+- Agda Core upstream: https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- Agda Core Reduce: https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Reduce.agda
+- Jesper Cockx, Agda Core: The Dream and the Reality:
+  https://jesper.sikanda.be/posts/agda-core.html
+- Agda 2.10 indexed coverage:
+  https://agda.readthedocs.io/en/latest/language/coverage-checking.html
+
+In Agda, omitting a constructor clause for an indexed datatype is allowed
+only after the indices cannot unify. A neutral or blocked comparison is not
+proof that the clause is unreachable. Agda Core represents dependent cases
+in core syntax (not merely in compiler-side clauses), which is compatible
+with Monad's mutaform direction.
+
+* Mathematical interpretation
+
+A first-class declaration is NOT a certificate of its own correctness.
+The program constructs structural evidence with an intrinsically indexed
+relation =NoSelf family t= or =SafeConstructor family constructor=.
+
+A direct recursive field is admitted only if its type has the form
+
+    I p₁ … pₖ
+
+with the same nominal I at its head and a structural absence proof for
+I in every index pᵢ. General higher-order positive occurrences and mutual
+inductives are rejected in this fragment. This rejects safe programs but
+does not knowingly accept unsafe ones through an ad hoc positivity rule.
+
+The proof of a constructor's return type and all field types is distinct
+from the proof of strict positivity. The former must depend on a kernel
+signature extended with the inductive declaration and cannot be obtained
+from an untrusted source literal.
+
+* New modules
+
+| File | Role |
+|------+------|
+| Rules/FamilySafety.mon | Intrinsic occurrence proofs and strictly positive constructor judgments |
+| Syntax/IndexConstraints.mon | Owned constructor identities, conservative index comparison, explicit clash authority |
+| Checkers/FamilyAdmission.mon | Proof-indexed pending family signature, unique identities, immutable batches |
+| Checkers/IndexedCoverage.mon | Checked source inventory, exact observations, reachability obligations |
+| Checkers/DependentBranches.mon | Build Π telescope branch types from motives and actually check branch terms |
+
+All five reside under =core/Syntax/Agda/Core/= and use the same Term n.
+The existing term grammar, context morphisms, and evaluation machine remain
+unchanged and are not replaced by a new indexed-pattern AST.
+
+* Strengthened existing sources
+
+- Syntax/Inductives.mon: total constructor metadata and nominal inventories.
+- Checkers/InductiveShape.mon: proof-valued shape entrypoints alongside
+  inherited diagnostic routines.
+- Checkers/ConstructorElaboration.mon: verify dependent field arguments
+  before computing an indexed GADT return spine from the actual result.
+- Rules/InductiveTyping.mon: explicit proof-indexed indexed-constructor and
+  dependent-case premises; no Boolean-to-HasType conversion.
+
+* Why a disjointness witness is currently abstract
+
+The old core's =Signature= stores ordinary definitions with checked bodies;
+it does not yet certify data declarations as kernel-owned constructors.
+Two syntax nodes with different constructor numbers can therefore NOT
+be trusted as semantically disjoint merely from their numbers.
+
+=CheckedDisjointness= has no public constructors in Cycle 71. Consequently
+this cycle's total classifier cannot manufacture an =IndexClash=, and a
+missing indexed branch remains rejected. This is intentionally stricter
+than Agda. The relevant compiler obligation is a real inductive family
+signature and a proof that distinct admitted constructors are disjoint.
+Do not replace this obstacle by =assume=, =unsafeCoerce=, or a Boolean cast.
+
+* Explicit remaining correctness obligations
+
+1. Add a kernel-owned mixed =Signature= of definitions, data and records;
+   its admission must be proof-producing and atomic.
+2. Prove formation for the family's parameter telescope, index telescope,
+   and all constructor field/return types in the extended signature.
+3. Prove constructor origin uniqueness, disjointness and injectivity
+   and expose the resulting checked capability to index unification.
+4. Replace conservative index comparison with a well-scoped first-order
+   unifier that either produces a typed substitution, a conflict proof,
+   or an unresolved constraint. Avoid false contradiction on blocking.
+5. Construct the actual =HasType= / extended typing derivation for
+   =SCConstructor=, =SCCase=, and record projections, including equality
+   transport for indexed GADT branches and dependent motives.
+6. Prove the ι computation rule has the expected instantiated dependent
+   type, and connect it to =Converts= and the Cycle 68 machine.
+7. Prove preservation of capture-free substitution under constructor
+   telescope extension and the motives of dependent cases.
+8. Supply a documented =monadc= acceptance ABI and run Monad sources
+   in the actual production compiler. Agda proof candidates must be
+   checked using Agda with =--safe=.
+
+* Cycle 72 hand-off: concrete dependency order
+
+** A. Trusted inductive prefix
+
+Consume =PendingInductives= and =SafeFamily=, but require trusted
+constructor typing derivations before extending a canonical global
+signature. Do not leave two registries with unrelated nominal authority.
+
+** B. Intrinsic constructor/record typing
+
+Consume the admitted family and existing =HasType=; produce actual
+proof-relevant introduction and elimination rules over =SCExpr=. The
+source declaration and its automatically generated syntax must be two
+views of the SAME checked mathematical object.
+
+** C. Certified indexed case splitting
+
+Connect =CheckedDisjointness= to proven admission. Only then allow
+=IndexedCoverage= to omit impossible constructors. Branch typing must use
+=constructor-branch-goal=, with equality transport when GADT indices
+are specialized by a pattern.
+
+** D. Normalization, conversion and module transport
+
+Teach Cycle 68's machine to reify certified ι computation evidence, then
+verify the same identity after first-class parameterized module
+instantiation, import/open/renaming, and quantity-0 argument erasure.
+
+** E. Native self-hosting gates
+
+Once the production compiler interface is supplied, require it to
+compile the Monad-written checker, reject adversarial ill-typed cases,
+check mathematical proofs, and bootstrap the checker against itself.
+No number of reference-model tests substitutes for this acceptance gate.

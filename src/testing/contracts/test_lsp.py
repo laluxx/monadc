@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -13,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 class MonadLspContract(unittest.TestCase):
     def setUp(self):
         self.server = subprocess.Popen(
-            [str(ROOT / "build/bin/monad"), "lsp"],
+            [str(MONAD), "lsp"],
             cwd=ROOT,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -108,7 +109,7 @@ class MonadLspContract(unittest.TestCase):
         )
         self.assertTrue(diagnostics)
         self.assertEqual(diagnostics[0]["source"], "monad")
-        self.assertEqual(diagnostics[0]["code"], "MONAD-P0001")
+        self.assertEqual(diagnostics[0]["code"], "MON-00236")
         self.assertEqual(diagnostics[0]["severity"], 1)
         self.assertEqual(diagnostics[0]["range"]["start"]["line"], 2)
 
@@ -174,16 +175,22 @@ class MonadLspContract(unittest.TestCase):
         )
         self.assertTrue(any(hint["label"] == ": Int" for hint in hints), hints)
 
-    def test_mat4_wisp_methods_have_diagnostics_and_navigation(self):
-        source = (ROOT / "core/Mat4.mon").read_text(encoding="utf-8")
-        uri, diagnostics = self.open_document("Mat4.mon", source)
+    def test_wisp_method_has_diagnostics_and_navigation(self):
+        source = (
+            "module LspMethodProbe [identity]\n"
+            "\n"
+            "method identity :: Int -> Int\n"
+            "  value -> value\n"
+            "\n"
+            "(show (LspMethodProbe.identity 42))\n"
+        )
+        uri, diagnostics = self.open_document("lsp-method.mon", source)
         self.assertEqual(diagnostics, [], diagnostics)
         symbols = self.request(
             "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
         )
         names = {symbol["name"] for symbol in symbols}
-        self.assertIn("Mat4.identity", names)
-        self.assertIn("Mat4.rotation-x", names)
+        self.assertIn("LspMethodProbe.identity", names)
         analysis = self.request(
             "monad/inspect", {"textDocument": {"uri": uri}}
         )
@@ -194,17 +201,17 @@ class MonadLspContract(unittest.TestCase):
         lines = source.splitlines()
         declaration = next(
             index for index, line in enumerate(lines)
-            if line.startswith("method rotation-x ")
+            if line.startswith("method identity ")
         )
-        use = next(
-            index for index, line in enumerate(lines)
-            if '\"X right hand\"' in line
-        )
+        use = next(index for index, line in enumerate(lines)
+                   if "LspMethodProbe.identity" in line)
         definitions = self.request(
             "textDocument/definition",
             {"textDocument": {"uri": uri},
-             "position": {"line": use,
-                          "character": lines[use].index("rotation-x") + 2}},
+             "position": {
+                 "line": use,
+                 "character": lines[use].index("identity") + 2,
+             }},
         )
         self.assertTrue(definitions, definitions)
         self.assertEqual(definitions[0]["uri"], uri)
@@ -219,24 +226,32 @@ class MonadLspContract(unittest.TestCase):
             "  values -> length values\n",
         )
         self.assertFalse(
-            any(diagnostic["code"] == "MONAD-P0001" for diagnostic in diagnostics),
+            any(diagnostic["severity"] == 1 for diagnostic in diagnostics),
             diagnostics,
         )
 
     def test_vterm_parser_diagnostic_uses_a_valid_source_range(self):
         source = (ROOT / "how_to" / "Vterm.mon").read_text()
         _, diagnostics = self.open_document("lsp-vterm.mon", source)
+        self.assertTrue(diagnostics)
+        self.assertTrue(
+            all(
+                re.fullmatch(r"MON-\d{5}", diagnostic.get("code", ""))
+                for diagnostic in diagnostics
+            ),
+            diagnostics,
+        )
         parser_diagnostic = next(
             (
                 diagnostic
                 for diagnostic in diagnostics
-                if diagnostic["code"] == "MONAD-P0001"
+                if diagnostic["code"] == "MON-00237"
             ),
             None,
         )
         self.assertIsNotNone(parser_diagnostic, diagnostics)
-        self.assertEqual(parser_diagnostic["range"]["start"]["line"], 219)
-        self.assertEqual(parser_diagnostic["range"]["start"]["character"], 7)
+        self.assertEqual(parser_diagnostic["range"]["start"]["line"], 322)
+        self.assertEqual(parser_diagnostic["range"]["start"]["character"], 0)
 
     def test_nested_wisp_applications_parse_with_local_arities(self):
         uri, diagnostics = self.open_document(
@@ -308,7 +323,8 @@ class MonadLspContract(unittest.TestCase):
             "    vt index -> vt\n",
         )
         self.assertFalse(
-            any(diagnostic["code"] == "MONAD-P0001" for diagnostic in diagnostics),
+            any(diagnostic["code"] in {"MON-00148", "MON-90011"}
+                for diagnostic in diagnostics),
             diagnostics,
         )
         folds = self.request(
@@ -332,7 +348,7 @@ class MonadLspContract(unittest.TestCase):
         diagnostic = next(
             item
             for item in diagnostics
-            if item["code"] == "style/group-repeated-pattern-guards"
+            if item["code"] == "MON-02030"
         )
         actions = self.request(
             "textDocument/codeAction",

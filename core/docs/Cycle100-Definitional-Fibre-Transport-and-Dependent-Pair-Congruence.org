@@ -1,0 +1,220 @@
+#+title: Monad Core — Cycle 100: Definitional Fibre Transport and Dependent Pair Congruence
+#+author: Laluxx
+#+date: 2026-11-02
+#+options: toc:2 num:t
+
+* Abstract
+
+Cycle 100 closes a concrete gap in the proof-producing comparison of
+explicitly annotated dependent pairs: their first components may be
+judgmentally equal without being syntactically identical. The component
+pair type is unchanged, but the second fields inhabit *different
+instances* of its dependent family. A correct comparison must make that
+family change explicit, not pretend that the original types are equal.
+
+This release extends the existing kernel conversion relation, defines a
+proof-indexed fibre bridge, constructs it with the native typed checker,
+and integrates the result with the existing bounded equality algorithm
+and atomic KernelProgram. No new object language, signature authority,
+semantic model, or external typechecking oracle is introduced.
+
+The release is source-level infrastructure; native compilation of the
+Monad modules and universal mechanized soundness are not demonstrated.
+
+* I. Setting
+
+Let K be the existing, admitted KernelSignature, Γ a certified context,
+A : Term n a well-formed type, and B : Term (S n) a type family under
+Γ,x:A. Assume:
+
+#+begin_example
+K ; Γ           ⊢ A : U ℓ
+K ; Γ, x : A    ⊢ B : U k
+K ; Γ           ⊢ x₁ : A
+K ; Γ           ⊢ x₂ : A
+K ; Γ           ⊢ x₁ ≡ x₂
+K ; Γ           ⊢ b₁ : B[x₁]
+K ; Γ           ⊢ b₂ : B[x₂]
+#+end_example
+
+The source type, shared by both pairs, is Σ(x:A).B. The introductory
+first components can be different terms. Their conversion must be
+established *at A*, not just their normalization output compared as
+untyped syntax.
+
+* II. Fibre congruence
+
+The original kernel's =KCFibreInstantiation= gives the following rule:
+
+#+begin_example
+              Γ,x:A ⊢ B : U k       Γ ⊢ x₁ ≡ x₂ : A
+              ------------------------------------
+                        Γ ⊢ B[x₁] ≡ B[x₂]
+#+end_example
+
+This is a rule of *definitional* congruence. It is NOT a principle which
+promotes an inhabitant of Id A x₁ x₂ into equality of terms. It is also
+not an implementation of axiom K, UIP, or equality reflection.
+
+The instantiation of the family uses the original capture-avoiding
+=instantiate= function over the single canonical SCExpr syntax.
+
+* III. Typed target reclassification
+
+To compare b₁ and b₂ recursively, they must be checked at a single type.
+The target initially inhabits B[x₂]. The bridge constructs a derivation
+of B[x₁] : U k' using the native type formation checker and applies the
+ordinary conversion rule in the original extended kernel:
+
+#+begin_example
+               b₂ : B[x₂]       B[x₁] : U k'
+               B[x₂] ≡ B[x₁]
+               -----------------------------
+                         b₂ : B[x₁]
+#+end_example
+
+The two occurrences of =b₂= are the same expression, not a converted
+runtime value or an implicit coercion. The resulting typing derivation
+is =KKernelConversion=. It depends explicitly upon the original typing,
+checked target type, and symmetric fibre congruence.
+
+At the certificate level, =KernelFibreBridge K Γ A B x₁ x₂ b₁ b₂=
+retains all the premises. Its projections expose both originally typed
+fields and the reclassified target; the caller cannot supply those
+projections as arbitrary proof-irrelevant flags.
+
+* IV. Dependent pair congruence
+
+After obtaining the fibre bridge, the recursive equality checker proves
+b₁ ≡ b₂ : B[x₁]. Together with the separately checked complete pair
+introductions, this licenses the new =KCPairTransportedFirst= rule:
+
+#+begin_example
+  Γ ⊢ x₁ ≡ x₂ : A                 Γ ⊢ B[x₁] ≡ B[x₂]
+  Γ ⊢ b₁ ≡ b₂ : B[x₁]
+  Γ ⊢ (x₁,b₁) : Σ A B            Γ ⊢ (x₂,b₂) : Σ A B
+  --------------------------------------------------
+                 Γ ⊢ (x₁,b₁) ≡ (x₂,b₂)
+#+end_example
+
+The annotation Σ A B is identical on the two sides. The conversion
+checker does not secretly replace it with a syntactically different
+Σ family. Arbitrary context transport for convertible domains is not
+a consequence of this rule; it remains a separate proof obligation.
+
+* V. The algorithm
+
+The existing =compare-native-from= function first checks BOTH original
+complete terms at the user-requested type. Only after typed weak-head
+normalization does it dispatch to neutral congruence.
+
+On two pair forms, it checks the exact shared Σ annotation. It then
+splits into two cases:
+
+1. If the first fields are syntactically the same, reuse
+   =KDPairFixedFirst=. Both second fields are checked in B[x].
+2. Otherwise check the first fields at A, recursively construct
+   definitional equality, and call =check-fibre-bridge=. Compare the two
+   second fields at B[x] using the bridge's actual typing derivations.
+   Construct =KDPairTransportedFirst=, indexed by the original endpoints.
+
+Any failure exits with an explicit error. In particular:
+
+- Unknown first-field type: =DefinitionPairFirst=.
+- Nonconvertible first fields: =DefinitionPairFirstConversion=.
+- Ill-formed fibre or failed bridge: =DefinitionPairFibre=.
+- Nonconvertible second fields after typing: =DefinitionPairSecond=.
+- Incorrect annotation: =DefinitionPairAnnotation=.
+
+The comparison depth, normalization budget, and native typing fuel are
+independent bounded resources. Exhausting them never grants conversion.
+
+* VI. Executable-source candidates
+
+The central positive program uses the Cycle 87 linked Shade family:
+
+#+begin_example
+A = Shade
+B(x) = Id Shade x x
+x₁ = (λ(z:Shade). z) dark
+x₂ = dark
+b₁ = refl x₁
+b₂ = refl dark
+
+(x₁,b₁) : Σ(x:Shade).Id Shade x x
+(x₂,b₂) : Σ(x:Shade).Id Shade x x
+#+end_example
+
+The pair terms differ in BOTH fields. Their component types include
+B[x₁] and B[x₂], which are different expressions prior to conversion.
+The algorithm's bridge moves b₂ to B[x₁] before asking for reflexivity
+congruence. It is an error to call the older fixed-first rule here.
+
+The source also contains constant-fibre and nested pair programs, which
+ensure the rule is not hardcoded to reflexive identity families.
+
+* VII. Failure cases
+
+The negative cases separately include:
+
+- light versus dark: distinct constructor heads are not convertible;
+- an invalid second proof: no well-typed target pair exists;
+- mismatched Σ annotations: no common dependent family;
+- insufficient fuel: incomplete checking is not a proof;
+- a valid initial goal followed by a false one: atomic rejection.
+
+These tests inspect the Monad source contracts and run an independent
+finite model. They are *not* source execution via monadc. The full
+mathematical proof of soundness for the recursively checked congruence
+relation is still missing.
+
+* VIII. Integration and trust
+
+The kernel rule was added to =KernelConverts=. Its evidence is created by
+=KernelDefinitionalEquality= and independently checked in
+=KernelDefinitionalChecking=. =definitional-converts= consumes the new
+proof constructor and produces the same original kernel conversion
+relation used throughout the compiler. Both source and target typing
+projection functions cover the new constructor.
+
+The request itself remains =GoalDefinitionalEquality=. Therefore the
+atomic kernel program, independent replay interface, and compiler-facing
+worklist require no duplicate request representation.
+
+The native driver gate remains explicitly BLOCKED until production
+=monadc= accepts the Monad-written modules and both positive and negative
+programs execute. No result of a Python finite model is promoted to a
+kernel certificate.
+
+* IX. What is and is not complete
+
+Completed at the source-design and independently tested algorithmic level:
+
+- One canonical, annotated Σ type on both sides;
+- Convertible (rather than syntactically identical) first fields;
+- Typed B[x₁] ≡ B[x₂] from an admitted family and value conversion;
+- Explicit reclassification of the second target field at B[x₁];
+- Recursive second-field comparison in one certified fibre;
+- Projection into original KernelConverts and original typing evidence;
+- Atomic positive, adversarial and bounded-resource programs.
+
+Outstanding for modern Agda parity:
+
+- Proving context transport across independently convertible Π/Σ domains;
+- General indexed or recursive inductive eliminator transport;
+- Neutral conversion modulo metavariables and universe level solving;
+- Strong normalization, confluence and conversion completeness;
+- Native monadc compilation, independent executed replay, and a
+  mechanically checked soundness proof.
+
+The relevant Agda subsystem therefore remains far below 100% maturity.
+No unsound theorem-shaped axiom has been added to hide that distinction.
+
+* X. Release and reproducibility
+
+The strict delta is applied over Cycle 99 and extracts directly into
+=core/=. The combined fallback covers Cycles 96–100 over Cycle 95.
+Both archives contain only changes relative to their stated baselines,
+with a manifest of SHA-256 content digests and a fresh reconstruction
+check. The published parity numbers are engineering estimates, not a
+statistical measurement of Agda features.

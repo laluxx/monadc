@@ -1,5 +1,6 @@
 #include "frontend_transaction.h"
 
+#include "../compiler_diagnostic.h"
 #include "../effects/effect.h"
 #include "../features.h"
 #include "../infer.h"
@@ -34,11 +35,18 @@ static void frontend_oom_diagnostic(MonadFrontendResult *result) {
   if (!result)
     return;
   result->has_diagnostic = true;
+  result->diagnostic.id = MON_DIAG_FRONTEND_OUT_OF_MEMORY;
   result->diagnostic.line = 1;
   result->diagnostic.column = 1;
   result->diagnostic.end_column = 1;
   snprintf(result->diagnostic.message, sizeof(result->diagnostic.message),
            "out of memory during type inference");
+}
+
+static void frontend_pop_reader_context(ReaderDiagnosticContext *context,
+                                        const char *detail) {
+  if (!reader_diagnostic_context_pop(context))
+    reader_diagnostic_abort_invariant(detail);
 }
 
 static uint64_t frontend_module_id(const char *identity) {
@@ -193,7 +201,8 @@ MonadFrontendState *monad_frontend_state_create(void) {
  * other ownership invariants. */
 static void frontend_state_check_affinity(const MonadFrontendState *state) {
   if (state && !pthread_equal(state->owner, pthread_self())) {
-    fputs("monad: frontend state destroyed from a foreign thread\n", stderr);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_EMBED_WRONG_THREAD, NULL, 0, 0,
+                        0, 0, "frontend state destroyed from a foreign thread");
     abort();
   }
 }
@@ -358,6 +367,9 @@ void monad_frontend_set_entry_probe(MonadFrontendEntryProbe probe,
 static void frontend_capture(void *opaque, const ReaderDiagnostic *diagnostic) {
   MonadFrontendResult *result = opaque;
   result->has_diagnostic = true;
+  result->diagnostic.id = diagnostic
+                              ? diagnostic->id
+                              : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING;
   result->diagnostic.line = diagnostic->line;
   result->diagnostic.column = diagnostic->column;
   result->diagnostic.end_column = diagnostic->end_column;
@@ -384,8 +396,10 @@ static bool frontend_parse_bound(const char *source, const char *filename,
   if (!reader_diagnostic_cleanup_defer(&diagnostic, &ast_cleanup,
                                        reader_ast_ledger_abort, &ledger)) {
     reader_ast_ledger_commit(&ledger);
-    reader_diagnostic_context_pop(&diagnostic);
+    frontend_pop_reader_context(
+        &diagnostic, "could not restore reader context after cleanup setup");
     result->has_diagnostic = true;
+    result->diagnostic.id = MON_DIAG_FRONTEND_OUT_OF_MEMORY;
     result->diagnostic.line = 1;
     result->diagnostic.column = 1;
     result->diagnostic.end_column = 1;
@@ -397,6 +411,7 @@ static bool frontend_parse_bound(const char *source, const char *filename,
   if (setjmp(diagnostic.escape) != 0) {
     if (!result->has_diagnostic) {
       result->has_diagnostic = true;
+      result->diagnostic.id = MON_DIAG_FRONTEND_OUT_OF_MEMORY;
       result->diagnostic.line = 1;
       result->diagnostic.column = 1;
       result->diagnostic.end_column = 1;
@@ -406,13 +421,14 @@ static bool frontend_parse_bound(const char *source, const char *filename,
     return false;
   }
   reader_diagnostic_context_arm(&diagnostic);
-  result->ast = wisp_parse_all_with_arity_lookup(
-      source ? source : "", filename, lookup, context);
+  result->ast = wisp_parse_all_with_arity_lookup(source ? source : "", filename,
+                                                 lookup, context);
   if (!reader_diagnostic_cleanup_cancel(&diagnostic, &ast_cleanup))
-    abort();
+    reader_diagnostic_abort_invariant(
+        "could not remove parser AST cleanup from reader recovery state");
   reader_ast_ledger_commit(&ledger);
-  if (!reader_diagnostic_context_pop(&diagnostic))
-    abort();
+  frontend_pop_reader_context(&diagnostic,
+                              "could not restore reader context after parsing");
   return true;
 }
 
@@ -445,8 +461,8 @@ MonadCompilationUnit *monad_compilation_unit_begin(MonadFrontendState *state) {
 bool monad_compilation_unit_parse(MonadCompilationUnit *unit,
                                   const char *source, const char *filename,
                                   MonadFrontendResult *result) {
-  return monad_compilation_unit_parse_with_arity_lookup(
-      unit, source, filename, NULL, NULL, result);
+  return monad_compilation_unit_parse_with_arity_lookup(unit, source, filename,
+                                                        NULL, NULL, result);
 }
 
 bool monad_compilation_unit_parse_with_arity_lookup(
@@ -461,6 +477,7 @@ bool monad_compilation_unit_parse_with_arity_lookup(
   if (!unit->filename) {
     memset(result, 0, sizeof(*result));
     result->has_diagnostic = true;
+    result->diagnostic.id = MON_DIAG_FRONTEND_OUT_OF_MEMORY;
     result->diagnostic.line = 1;
     result->diagnostic.column = 1;
     result->diagnostic.end_column = 1;
@@ -469,8 +486,8 @@ bool monad_compilation_unit_parse_with_arity_lookup(
     return false;
   }
   memcpy(unit->filename, unit_filename, filename_size);
-  bool accepted = frontend_parse_bound(source, filename, lookup, context,
-                                       result);
+  bool accepted =
+      frontend_parse_bound(source, filename, lookup, context, result);
   if (accepted) {
     unit->ast = result->ast;
     memset(&result->ast, 0, sizeof(result->ast));
@@ -584,6 +601,7 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
       return false;
     }
     result->has_diagnostic = true;
+    result->diagnostic.id = MON_DIAG_DUPLICATE_QUANTITATIVE_BINDER;
     result->diagnostic.line = 1;
     result->diagnostic.column = 1;
     result->diagnostic.end_column = 1;
@@ -621,8 +639,8 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
   InferCtx *bootstrap =
       infer_ctx_create(unit->infer_base_env, NULL, unit->filename);
   if (!bootstrap) {
-    if (!reader_diagnostic_context_pop(&diagnostic))
-      abort();
+    frontend_pop_reader_context(
+        &diagnostic, "could not restore reader context after inference setup");
     frontend_oom_diagnostic(result);
     return false;
   }
@@ -637,13 +655,14 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
     TypeScheme *scheme = function_type ? scheme_mono(function_type) : NULL;
     if (!scheme || infer_env_lookup(bootstrap, name)) {
       result->has_diagnostic = true;
+      result->diagnostic.id = MON_DIAG_FRONTEND_NATIVE_IMPORT_FAILED;
       result->diagnostic.line = 1;
       result->diagnostic.column = 1;
       result->diagnostic.end_column = 1;
       snprintf(result->diagnostic.message, sizeof(result->diagnostic.message),
                "cannot import registered scalar function '%s'", name);
-      if (!reader_diagnostic_context_pop(&diagnostic))
-        abort();
+      frontend_pop_reader_context(
+          &diagnostic, "could not restore reader context after import failure");
       return false;
     }
     infer_env_insert(unit->infer_base_env, name, scheme);
@@ -673,6 +692,7 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
         !qtt_compiler_register_contract(unit->filename, name, "runtime", name,
                                         &contract)) {
       result->has_diagnostic = true;
+      result->diagnostic.id = MON_DIAG_FRONTEND_NATIVE_IMPORT_CONTRACT_FAILED;
       result->diagnostic.line = 1;
       result->diagnostic.column = 1;
       result->diagnostic.end_column = 1;
@@ -680,16 +700,18 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
           result->diagnostic.message, sizeof(result->diagnostic.message),
           "cannot establish QTT contract for registered scalar function '%s'",
           name);
-      if (!reader_diagnostic_context_pop(&diagnostic))
-        abort();
+      frontend_pop_reader_context(
+          &diagnostic,
+          "could not restore reader context after import contract failure");
       return false;
     }
   }
   for (size_t i = 0; i < unit->ast.count; i++) {
     InferCtx *context = infer_ctx_create(unit->infer_env, NULL, unit->filename);
     if (!context) {
-      if (!reader_diagnostic_context_pop(&diagnostic))
-        abort();
+      frontend_pop_reader_context(&diagnostic,
+                                  "could not restore reader context after "
+                                  "inference allocation failure");
       frontend_oom_diagnostic(result);
       return false;
     }
@@ -697,14 +719,24 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
     infer_toplevel(context, unit->ast.exprs[i]);
     if (context->had_error) {
       result->has_diagnostic = true;
-      result->diagnostic.line = unit->ast.exprs[i]->line;
-      result->diagnostic.column = unit->ast.exprs[i]->column;
-      result->diagnostic.end_column = unit->ast.exprs[i]->column;
+      result->diagnostic.id =
+          context->diagnostic_id != MON_DIAG_NONE
+              ? context->diagnostic_id
+              : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING;
+      result->diagnostic.line = context->diagnostic_line > 0
+                                    ? context->diagnostic_line
+                                    : unit->ast.exprs[i]->line;
+      result->diagnostic.column = context->diagnostic_column > 0
+                                      ? context->diagnostic_column
+                                      : unit->ast.exprs[i]->column;
+      result->diagnostic.end_column =
+          result->diagnostic.column > 0 ? result->diagnostic.column + 1 : 0;
       snprintf(
           result->diagnostic.message, sizeof(result->diagnostic.message), "%s",
           context->error_msg[0] ? context->error_msg : "type inference failed");
-      if (!reader_diagnostic_context_pop(&diagnostic))
-        abort();
+      frontend_pop_reader_context(
+          &diagnostic,
+          "could not restore reader context after inference failure");
       return false;
     }
     const char *definition_name = frontend_definition_name(unit->ast.exprs[i]);
@@ -724,8 +756,9 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
           lambda, context, frontend_module_id(unit->filename));
       if (grades.status == QTT_SOURCE_GRADES_OUT_OF_MEMORY) {
         qtt_source_grade_result_free(&grades);
-        if (!reader_diagnostic_context_pop(&diagnostic))
-          abort();
+        frontend_pop_reader_context(
+            &diagnostic,
+            "could not restore reader context after grade analysis failure");
         frontend_oom_diagnostic(result);
         return false;
       }
@@ -780,8 +813,9 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
           resource.summary.core_validation ==
               QTT_CORE_VALIDATION_OUT_OF_MEMORY) {
         qtt_shadow_evidence_free(&resource);
-        if (!reader_diagnostic_context_pop(&diagnostic))
-          abort();
+        frontend_pop_reader_context(
+            &diagnostic,
+            "could not restore reader context after resource analysis failure");
         frontend_oom_diagnostic(result);
         return false;
       }
@@ -799,8 +833,8 @@ bool monad_compilation_unit_infer(MonadCompilationUnit *unit,
       qtt_shadow_evidence_free(&resource);
     }
   }
-  if (!reader_diagnostic_context_pop(&diagnostic))
-    abort();
+  frontend_pop_reader_context(
+      &diagnostic, "could not restore reader context after inference");
   unit->inference_committed = true;
   return true;
 }

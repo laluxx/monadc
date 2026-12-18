@@ -20,6 +20,7 @@
 
 import System.Posix.Network
 import System.Posix.FileDescriptor
+import Sequence
 
 module Network.Socket
   [Socket SocketBuffer SocketResult SocketFailure SocketReady
@@ -36,9 +37,9 @@ layout Socket
   [descriptor :: Int]
 
 
-layout SocketBuffer
-  [bytes    :: *U8]
-  [capacity :: Int]
+data SocketBuffer
+  bytes    : *U8
+  capacity : Int
 
 
 data SocketResult
@@ -135,7 +136,7 @@ define buffer-byte :: SocketBuffer -> Int -> U8
 
 
 define buffer-bytes-from :: SocketBuffer -> Int -> Int -> [Byte]
-  _ index byte-count | (>= index byte-count) -> []
+  buffer index byte-count | (>= index byte-count) -> []
   buffer index byte-count ->
     prepend (Byte (buffer-byte buffer index)) (buffer-bytes-from buffer (index + 1) byte-count)
 

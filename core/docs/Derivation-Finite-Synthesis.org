@@ -1,0 +1,111 @@
+#+TITLE: Monad Cycle 35 · Structural Finite Injection Synthesis
+#+AUTHOR: Laluxx + research collaboration
+#+OPTIONS: toc:3 num:nil
+
+* Aim: a native reifier which constructs only lawful injections
+
+An observation =finite-map-injective?= returns a Bool. It cannot be used
+as proof evidence, even after exhaustive finite checking, because a
+native theorem value must derive from constructors accepted by the
+trusted type checker. Cycle 35 reifies a finite function into an
+=Injection (Fin n) (Fin m)= only by generating structural witnesses
+from the existing GADT and checking their denotations.
+
+  Data.Injection · finite witness search
+  ├─ untrusted candidate f : Fin n → Fin m
+  ├─ quick rejection    n > m ∨ collision(f)
+  ├─ search             structural Injection constructors only
+  │  ├─ empty source    identity · weaken … weaken
+  │  └─ successor       lift(tail) · swap(FZ, head)
+  ├─ extensional test   ∀i : Fin n, ⟦candidate⟧ i = f i
+  └─ accepted result   structural Injection; no unchecked constructor
+
+** Exact grammar and exhaustiveness
+
+Let =R(n,m)= be the finite collection of constructor terms generated
+by the rules
+
+  R(0,0)       = {identity}
+  R(0,m+1)     = {r · weaken | r ∈ R(0,m)}
+  R(n+1,0)     = ∅
+  R(n+1,m+1)   = {lift(r) · swap(0,j)
+                 | j : Fin(m+1), r ∈ R(n,m)}.
+
+Only the order of binders and their indexing are important here. The
+=ComposeInjection= interpreter is right-to-left: =f · g= evaluates g∘f.
+
+Assume an injective f : Fin(n+1) → Fin(m+1). Let j=f(FZ). The
+transposition τ=(0 j) makes τ(f(FZ))=FZ. Distinctness ensures no other
+source maps to FZ under τ. Consequently the tail of τ∘f has the form
+=FS∘g= for an injective g : Fin n → Fin m. Inductively reify g into r.
+Then =lift(r) · swap(FZ,j)= has exactly the same denotation as f.
+The =n=0 base is unique extension by weakening.
+
+This is a standard mathematical induction argument, not yet a
+kernel-checked theorem. No equality or surjectivity axiom is silently
+added to Monad.
+
+** Complexity and denial-of-service boundary
+
+The implementation is an exhaustive *reference-grade* search. Its
+worst-case number of complete candidate evaluations is at most
+
+  P(m,n) = m!/(m−n)!   for 0 ≤ n ≤ m,
+
+and each candidate is compared at n indices. Memory is proportional to
+constructor-tree depth (plus the recursively reconstructed witness).
+This is deterministic and total for finite Nat indices, but has
+factorial worst-case running time. The finite-map input is a general
+Monad closure, whose termination and purity are NOT certified by the
+GADT. Use small dimensions and trusted inputs only until a work budget
+and closure-effect restrictions are implemented.
+
+The Python reference already distinguishes =UNKNOWN= on a test-model
+work-budget exhaustion from =REJECTED= for a non-injective input. The
+Monad API currently returns =nil= only for a genuinely unsuccessful
+finite search; it does not yet expose a budgeted three-way result.
+
+** Image preimage (NOT codomain inversion)
+
+A structural injection has at most one source index mapping to a given
+target. =preimage-structural-fin?= uses the shared bounded search. Its
+result is =Fin n?=; it is =nil= outside the image and does not claim
+surjectivity or manufacture an inverse over all of Fin m.
+
+** Agda comparison and trust
+
+The source in [[file:../proofs/Cycle35/FiniteSearch.agda][Cycle35/FiniteSearch.agda]]
+provides a structural empty-source injection, pointwise uniqueness of
+functions from Fin 0, and a typed interpretation soundness observation.
+No axiom, postulate, unchecked rewrite, admitted proof or function
+extensionality is used. The file is UNCHECKED because Agda is absent.
+
+This work follows finite embeddings rather than ordinary partial maps:
+
+- Agda =Data.Fin.Properties= proves =inject₁-injective= and
+  =punchIn-injective=, and =injective⇒≤= for finite injections.
+  https://agda.github.io/agda-stdlib/master/Data.Fin.Properties.html
+- Lean 4/mathlib =Mathlib.Data.Fin.Embedding= provides =succEmb=,
+  =castLEEmb=, and the finite embedding cardinality characterization.
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Fin/Embedding.html
+
+Both developments motivate a *propositionally checked* completeness
+and cardinality layer, but no external library theorem has been
+silently imported as native Monad proof authority.
+
+** Open compiler and metatheory integration
+
+1. Run Monad's parser, GADT type checker, evaluator and totality checker
+   on the new modules and tests. In particular, validate the pattern
+   refinement under =(n,m)=(Z,S m)= and =(S n,S m)=.
+2. Prove constructive search completeness in Agda, including explicit
+   inversion of head transpositions and the 2-binder =J= case where used.
+3. Replace exhaustive search with a direct finite-index decomposition
+   and establish its time/space bound; implement a cost-limited variant
+   with =Found / Rejected / Unknown=, never treating timeout as refutation.
+4. Build a *separate* typed context embedding validator: ordinary
+   injectivity of variable indices cannot establish preservation of
+   dependent source telescope fibres, conversion, or identity motives.
+5. Require native effect/termination evidence for general function
+   closures before claiming a total injective function over arbitrary
+   types.

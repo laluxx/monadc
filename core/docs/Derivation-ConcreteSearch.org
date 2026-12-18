@@ -1,0 +1,89 @@
+#+title: Derivation · Indexed RulePlan Search
+#+subtitle: Constructive equality, exact premises and checked evidence
+
+* Abstract
+
+=Logic.Derivation.ConcreteSearch= closes an important gap between a source
+rule plan and the existing dependent admissibility calculus. It searches
+for a concrete =RulePlan Π Γ e A=, with *all four indices present in the
+result type*. It does not infer an unindexed list of steps and cast the
+result into a claimed goal.
+
+The core trust invariant is:
+
+#+begin_src text
+           Γ ⊢ e : A           Π contains exact premises
+    ────────────────────────────────────────────────
+      discover-plan Π Γ e A fuel : PlanDiscovery Π Γ e A
+#+end_src
+
+A successful outcome contains a constructor-built =RulePlan Π Γ e A=.
+The plan remains open over the premise telescope: supplying a concrete
+=PremiseEvidence Π= is necessary to obtain actual =Derives Γ e A=.
+
+* Decidable equality is proof-relevant
+
+=SameScope Γ Δ=, =SameMember x y=, and =SameExpr Γ e f= are indexed
+identity witnesses. Their only constructors are reflexivity. Structural
+decision procedures may return these witnesses when two descriptions are
+actually equal; an ordinary Boolean =True= is never interpreted as a cast.
+
+The lookup sequence is:
+
+#+begin_src text
+   decide-scope Γ Δ             ⇝ ScopeRefl
+   decide-expr Γ e f            ⇝ ExprRefl
+   decide-type A B              ⇝ ReflTy
+   ──────────────────────────────────────────────
+           PremiseMember (Π ▷ (Δ,f,B)) Γ e A
+#+end_src
+
+These three obligations prevent mixing premises across contexts, changing
+which shadowed variable is selected, or quietly coercing the result type.
+
+* Constructor-directed proof search
+
+When a premise does not exactly match, the search uses only primitive
+=RulePlan= constructors: =RVariable=, =RInteger=, =RPlus=, =RLambda=,
+=RApplication=. It maintains the original conclusion indices. Search
+prefers exact premise evidence, giving reproducible plans.
+
+With no premises:
+
+#+begin_src monad
+  discover-plan NoPremises Empty (Constant 3) TInt 8
+#+end_src
+
+should yield the plan =RInteger 3=. A deeper goal such as
+=Sum (Constant 3) (Constant 4)= yields a composition of =RPlus= with two
+=RInteger= leaves.
+
+With an exact premise the search instead yields =UsePremise= carrying a
+=PremiseMember= witness for that slot. A proof certificate for a *different*
+slot cannot satisfy the dependent evidence telescope.
+
+* Separate checking stage
+
+=check-discovered-plan= runs =execute-plan= (the existing open-proof
+interpreter) with supplied =PremiseEvidence= and then
+=checked-evidence=, which independently reconstructs and checks the
+ordinary derivation. There is no implicit conversion to ambient =Proof=.
+
+An exhausted fuel budget returns =PlanOutOfFuel=; this is inconclusive.
+A syntactically wrong type returns =PlanImpossible= for the supported
+five-rule object language, but it is not an arbitrary mathematical
+non-derivability theorem.
+
+* Boundaries and next steps
+
+The concrete procedure can discover a plan after all schematic parameters
+have been elaborated. It is not yet a compiler that turns the entire
+=RuleDiagram= / =SProofPlan= pair into a higher-order dependent
+=SchemaFamily= for all substitutions. That bridge needs hygienic
+metavariable elaboration and an indexed check of each source-plan node.
+
+The available repository lacks a built native =monadc= and production
+=reader-block schema_= registration. Python reference tests validate the
+mathematical contract and independently check concrete evidence; they do
+not establish that the higher-order GADT code typechecks with the current
+compiler. This remains an explicit native conformance gate.

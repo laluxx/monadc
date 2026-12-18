@@ -1,0 +1,28 @@
+/* Pure structural GNU Info parser tests — no browser, network or React. */
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const vm=require('node:vm');
+const ts=require('typescript');
+const source=fs.readFileSync(require('path').join(__dirname,'../src/features/info/info-format.ts'),'utf8');
+const js=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+const moduleShim={exports:{}};
+vm.runInNewContext(js,{module:moduleShim,exports:moduleShim.exports,Math,Number,Array,String});
+const {parseInfoBlocks,splitInfoLines,infoLinkIntervals,estimateReadingMinutes}=moduleShim.exports;
+const sample=`The Reference\n*************\n\nA paragraph with a linked name and a line\nwrapped across multiple source lines.\n\n* Menu:\n\n* Next section::          Continue reading.\n* Reference::             Navigate elsewhere.\n\n1. Important point\n\n    module Monad where\n    f : Bool → Bool\n\nCommand             Meaning          Shortcut\ncommand             Execute          M-x\n\n‘n’\n     Follow the Next pointer.\n`;
+const kinds=Array.from(parseInfoBlocks(sample),entry=>entry.kind);
+for(const kind of ['heading','paragraph','menu','list','code','definition'])assert.ok(kinds.includes(kind),`recognizes ${kind}`);
+const blocks=parseInfoBlocks(sample);
+assert.equal(blocks[0].lines[0].text,'The Reference');
+assert.equal(blocks.filter(b=>b.kind==='menu').length,2);
+assert.equal(blocks.some(b=>b.kind==='code'&&b.lines.length===2),true,'preserves code examples');
+const lines=splitInfoLines(sample);
+const menu=lines.find(line=>line.text.startsWith('* Next section::'));
+const offset=sample.indexOf('Next section');
+assert.equal(infoLinkIntervals(menu,[{start:offset,end:offset+12,target:{manual:'demo',node:'Next section'}}]).length,1);
+assert.equal(infoLinkIntervals(menu,[{start:-3,end:1,target:{manual:'demo',node:'Bad'}}]).length,0);
+assert.equal(infoLinkIntervals(menu,[{start:offset,end:offset+12,target:{manual:'demo',node:'Next'}},{start:offset+2,end:offset+6,target:{manual:'demo',node:'Overlap'}}]).length,1);
+assert.equal(estimateReadingMinutes('tiny'),1);
+assert.equal(estimateReadingMinutes(('word '.repeat(430))),3);
+const malformed='Title\n-------\n\n<script>alert("x")</script>\n\n  * Not an HTML parser!';
+assert.equal(parseInfoBlocks(malformed).some(b=>b.lines.some(l=>l.text.includes('<script>'))),true,'source text never rewritten to HTML');
+console.log('GNU Info structured rendering model: PASS');

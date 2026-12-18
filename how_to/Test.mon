@@ -1,14 +1,42 @@
-xs = map (+ 3) [1 2 3] ; <- This is supposed to be an array
+define last :: [a] -> a?
+  []     -> nil
+  [x]    -> x
+  [_|xs] -> last xs
 
-last :: [a]    -> a?
-        []     -> nil
-        [x]    -> x
-        [_|xs] -> last xs
 
-for 10 show (last "ciao") ++ "llare"
 
-;; show last xs
-thing = False
 
-if (!thing) show "ciao"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+define is? :: Int -> Int 1 -> 420 + 1 1 -> 69
+define is? :: Int -> Int 1 -> (420 + 1) 1 -> 69
+define is? :: Int -> Int 1 -> 420 (+ 1 1) -> 69
+show is? 1
+
+;; xs = map (+ 3) [1 2 3] ; <- This is supposed to be an array
+
+;; last :: [a]    -> a?
+;;         []     -> nil
+;;         [x]    -> x
+;;         [_|xs] -> last xs
+
+;; for 10 show (last "ciao") ++ "llare"
+
+;; ;; show last xs
+;; thing = False
+
+;; if (!thing) show "ciao"
 

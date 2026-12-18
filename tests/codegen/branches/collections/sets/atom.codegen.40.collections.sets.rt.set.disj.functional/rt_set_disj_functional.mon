@@ -18,9 +18,10 @@
 :TEST-MENU-PATH codegen/branches/collections/sets/atom.codegen.40.collections.sets.rt.set.disj.functional
 :TEST-ATOM-LEAF atom.codegen.40.collections.sets.rt.set.disj.functional
 :TEST-CLI-TARGET codegen branches collections sets
+import Data.Set
 (module Main)
 (define [s :: Set] {1 2 3})
 (define [s2 :: Set] (disj s 2))
-(show (contains? s2 2))
-(show (contains? s 2))
-(show (count s2))
+(show (member? 2 s2))
+(show (member? 2 s))
+(show (cardinality s2))

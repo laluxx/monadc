@@ -1,0 +1,195 @@
+#+TITLE: Indexed Derivation · Intrinsic typing and checked quotation
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args:monad :results output
+
+* Scope and design objective
+
+The Monad library =Logic.Derivation.Indexed= defines a dependent data type
+=Typed Γ A=: a term constructed from the five admitted introduction and
+elimination rules *together with* its typing derivation. A constructor
+cannot assemble an =Int= addition from a function-valued operand, or apply
+an integer as a function, provided the index checker enforces its declared
+constructor result types.
+
+The first cycle established =Logic.Derivation= as a dynamically inspectable
+certificate syntax and checker. This cycle makes the terms themselves
+intrinsically typed and uses the earlier checker as an independent
+quotation check. In mathematical notation, the type of an intrinsic
+term is the judgment =Γ ⊢ t : A=, with =t= represented by the data value.
+
+The *exact* three-index family =Derivation Γ e A= is not claimed to have
+been implemented: the syntax object =e= is recoverable by quotation, not
+yet present as a third explicit type index. In a future cycle we can
+encode =e= as a genuine index, which also demands typed substitution,
+indices for object terms, and trusted definitional equality.
+
+* Typing rules
+
+The following centered trees are the intended introduction and elimination
+rules. All judgments are object-language judgments, not ambient Monad
+sealed =Proof= values.
+
+#+begin_example
+                      ─────────────────────  Int
+                         Γ ⊢ n : Int
+
+                 Γ ⊢ a : Int      Γ ⊢ b : Int
+              ──────────────────────────────────  Add
+                         Γ ⊢ a + b : Int
+
+                       Γ ▷ A ⊢ body : B
+              ──────────────────────────────────  Lam
+                        Γ ⊢ λbody : A → B
+
+             Γ ⊢ function : A → B     Γ ⊢ arg : A
+             ───────────────────────────────────  App
+                       Γ ⊢ function arg : B
+#+end_example
+
+* Membership is structural
+
+The type =Member Γ A= is inhabited exactly when =A= occurs in =Γ= at
+some position. The two constructors are:
+
+#+begin_src monad
+  data Member :: Scope -> Ty -> Type
+    Here  : Member (Push a gamma) a
+    There : Member gamma a -> Member (Push b gamma) a
+#+end_src
+
+The membership proof denotes an individual binder position, not simply
+its type. Thus =Push TInt (Push TInt Empty)= contains TWO different
+membership proofs of =TInt=. Either may be chosen explicitly; the
+checker never substitutes one for the other.
+
+* Intrinsically typed terms
+
+#+begin_src monad
+  data Typed :: Scope -> Ty -> Type
+    Local       : Member gamma a -> Typed gamma a
+    Literal     : Int -> Typed gamma TInt
+    Addition    : Typed gamma TInt -> Typed gamma TInt -> Typed gamma TInt
+    Abstraction : (domain : Ty) -> Typed (Push domain gamma) codomain ->
+                  Typed gamma (Arrow domain codomain)
+    Apply       : (inputTy : Ty) ->
+                  Typed gamma (Arrow inputTy codomain) ->
+                  Typed gamma inputTy -> Typed gamma codomain
+#+end_src
+
+No constructor accepts an arbitrary claimed result type. There is also
+no signature-only method that magically becomes evidence of its own
+existence. Bodyless proof synthesis is a *search* problem over admissible
+constructors, subject to fuel/size and independent checking.
+
+The application rule carries the argument type as a runtime witness so
+proof reconstruction can materialize it. Abstraction's codomain is supplied
+by the explicit result-type argument to erasure and reconstruction.
+
+* Renaming, weakening and the binder rule
+
+A scope embedding =ρ : Γ ↪ Δ= preserves original coordinates, their
+relative order, and their types. It may introduce new entries in Δ.
+The constructors =IdEmbed=, =KeepEmbed=, and =SkipEmbed= supply a small,
+inductive category of such embeddings. The map =rename-member= carries
+structural variable evidence across an embedding; =rename-term= extends
+the operation to proofs/terms. Below an abstraction, =KeepEmbed ρ= is
+used, NOT =SkipEmbed ρ=: the newly introduced binder stays at =Here=.
+
+The expected equations, for all well-typed =t= and composable
+embeddings, are:
+
+#+begin_example
+          rename-term IdEmbed t                       ≡ t
+          rename-term σ (rename-term ρ t)            ≡ rename-term (σ ∘ ρ) t
+          weaken t                                    ≡ rename-term (SkipEmbed IdEmbed) t
+#+end_example
+
+These are laws of the mathematical representation. This cycle provides
+the constructive definitions and executable independent reference tests;
+it does not claim kernel-checked proofs of these universal equations.
+
+* Quotation, lexical hygiene and source interpretation
+
+Quoting to the ordinary calculus is deterministic:
+
+#+begin_src monad
+  quote-term       : (Γ : Scope) -> Typed Γ A -> Term
+  quote-derivation : (Γ : Scope) -> Typed Γ A -> Derivation
+#+end_src
+
+The code chooses binder names =v0=, =v1=, ... by lexical LEVEL, not by
+relative de Bruijn distance. The outermost binding of an open scope is
+=v0= and the next binder is =v1=; a new lambda introduces =vN= where
+=N= is the size of the pre-existing context. Quoting the variable
+membership at =Here= in that lambda therefore yields the *same*
+variable name. Names remain unique even if multiple variables have the
+same type.
+
+A future user-facing renderer may choose =x=, =y=, ... by alpha-renaming
+these indices for display; that transformation must be capture-avoiding.
+The current machine-readable checked form uses canonical names so it
+cannot silently change which variable a proof refers to.
+
+* Independent gate and trust
+
+=checked-quotation= checks the reconstructed =Judgment= using the
+existing first-cycle =check-derivation=. It returns =Derivation?=, not
+=Proof=. The earlier checker is still an ordinary Bool-returning program.
+Its success is strong executable test evidence, but does not by itself
+establish a sealed proof in Monad's trusted kernel.
+
+#+begin_example
+      typed constructors
+             │
+             ▼
+        Typed Γ A
+             │
+       ┌─────┴──────┐
+       ▼            ▼
+     Term       Derivation
+       │            │
+       └─────┬──────┘
+             ▼
+     independent checker
+             │
+             ▼
+       Derivation?      (never silently promotes to Proof)
+#+end_example
+
+* Source and native acceptance
+
+The source lives at =core/Logic/Derivation/Indexed.mon=, imports
+=Logic.Derivation=, and has a native example at
+=core/tests/indexed_derivation_demo.mon=.
+
+The independent Python tests cover variable scope levels, two equal
+binder types that must remain distinct, nested lambda capture, all five
+constructors, source quotation, weakening under binders, refutation of
+ill-typed concrete terms, and the exact Unicode tree renderer.
+
+The supplied Core snapshot does not include a runnable production
+=monadc= executable, nor does it establish that the compiler accepts
+all this GADT indexing and dependent elimination today. Do not report
+native validation as passed until the actual compiler accepts the module
+and the example's =show= output matches the checked oracle.
+
+* Next milestone
+
+The next substantive work is an *actual trusted bridge* from the
+indexed calculus to the ambient judgment language: either a full
+=Derivation Γ e A= family, or a smaller kernel-verified reflection rule
+that checks an independently constructed derivation and returns a
+suitably indexed sealed certificate. Then make the reader-defined
+inference bars elaborate to this checked representation rather than
+merely print ornamental diagrams.
+
+* Cycle 03: exact expression indices
+
+The follow-up module =Logic.Derivation.Judgment= now expresses the stricter
+family =Derives Γ e A= with a separate =JudgedExpr Γ= syntax index, a
+constructive =SameTy= witness, a first-class judgment request and a
+checked quotation gate. See =docs/Derivation-Judgment.org=.
+
+This does NOT turn the new index type into an ambient sealed Monad Proof,
+nor does it imply native compiler support without the corresponding GADT
+implementation and acceptance tests.

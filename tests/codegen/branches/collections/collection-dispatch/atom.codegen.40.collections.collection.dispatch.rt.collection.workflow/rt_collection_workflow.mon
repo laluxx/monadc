@@ -20,13 +20,14 @@
 :TEST-MENU-PATH codegen/branches/collections/collection-dispatch/atom.codegen.40.collections.collection.dispatch.rt.collection.workflow
 :TEST-ATOM-LEAF atom.codegen.40.collections.collection.dispatch.rt.collection.workflow
 :TEST-CLI-TARGET codegen branches collections collection-dispatch
+import Data.Set
 (module Main)
 (define [s :: Set] {1 2 3})
 (conj! s 4)
-(show (contains? s 4))
+(show (member? 4 s))
 (disj! s 1)
-(show (contains? s 1))
-(show (count s))
+(show (member? 1 s))
+(show (cardinality s))
 
 (define [xs :: List] (list))
 (append! xs 10)

@@ -1,0 +1,139 @@
+#+TITLE: Monad · Admissible Inference Schemas as Executable Proof Plans
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-30
+#+OPTIONS: toc:3 num:nil
+
+* Abstract
+
+A readable inference rule is a schematic *description* of a judgment
+transformation. Its horizontal bar does not establish the conclusion. An
+admissible rule must show how to construct the conclusion *from exactly its
+stated premises*, using only rules the underlying calculus already trusts.
+
+In Monad's small intrinsically typed object language, the central object is
+=RulePlan Π Γ e A=: a constructive derivation of =Γ ⊢ e : A= with possible
+open assumptions drawn from a separate finite telescope Π. The distinction
+between Π and Γ is essential. Π holds externally supplied *judgments*;
+Γ holds variables bound inside the expression being typed.
+
+* The finite telescope and exact membership
+
+#+begin_src monad
+  PremiseTel
+    NoPremises
+    AddPremise Γ e A Π
+
+  PremiseMember (AddPremise Γ e A Π) Γ e A
+    FirstPremise
+    LaterPremise p
+#+end_src
+
+Each =PremiseMember= is an indexed witness of a particular premise's place.
+It does not ask for a judgment by its printed name or textual position.
+In particular, when two premises are identical, they still have distinct
+structural membership witnesses; =LaterPremise= cannot silently refer to the
+first one.
+
+=PremiseEvidence Π= is a dependent list of independently constructed
+=Derives Γ e A= witnesses, with a matching telescope index. A function that
+requires =PremiseEvidence Π= cannot legitimately accept a differently shaped
+premise list under the intended native dependent type discipline.
+
+* Typed plans preserve the original inference calculus
+
+There are only six =RulePlan= constructors:
+
+- =UsePremise= selects an actual indexed member of Π.
+- =RVariable= uses a structural variable-membership witness in Γ.
+- =RInteger= introduces an integer literal.
+- =RPlus= combines precisely two =Int= premises.
+- =RLambda= discharges a binder by checking its body under Γ ▷ A.
+- =RApplication= checks a function against =A → B= and an argument against A.
+
+The premise rule is *not* an unrestricted axiom: it applies only if the
+required premise is already a member of Π. For example, Plus takes the form:
+
+#+begin_example
+                 Π ; Γ ⊢ l : Int     Π ; Γ ⊢ r : Int
+                ───────────────────────────────────  Plus
+                         Π ; Γ ⊢ l + r : Int
+#+end_example
+
+A Lambda plan changes the scope for its body but leaves Π unchanged:
+
+#+begin_example
+                         Π ; Γ ▷ A ⊢ body : B
+                ───────────────────────────────────  Lambda
+                   Π ; Γ ⊢ λ(A).body : A → B
+#+end_example
+
+* Execution, checking and the trust boundary
+
+The interpreter =execute-plan= takes =PremiseEvidence Π= and reconstructs an
+ordinary =Derives Γ e A= value by structural recursion. It has no branch
+for an arbitrary textual inference rule. =checked-closed= then runs
+=checked-evidence= for the exact conclusion before returning
+=SchemaAccepted=. A failed independent check returns =SchemaInvalid=;
+this is not a proof of the proposition's negation.
+
+The checker is independent *at the source-calculus level*. Its actual
+soundness depends on the production compiler correctly typechecking the
+GADT indices, binder scopes, proof-irrelevant policy, and pattern
+refinements. Neither the interpreter nor the formatter constructs a new
+ambient =Proof= value. Thus a schema can be first-class while granting
+**no new ambient axioms** to callers.
+
+An open plan with missing premise evidence is not a complete certificate.
+An empty telescope, after execution and independent checking, yields a
+closed object-language derivation, still not an ambient sealed =Proof=.
+
+* First-class dependent schema families
+
+=SchemaFamily= is a telescope of metavariable binders:
+
+- =BindContext= introduces a scope.
+- =BindType= introduces an object-language type.
+- =BindExpression Γ= introduces an expression under a previously supplied Γ.
+- =ClosedSchema= ends with Π, Γ, e, A, and a correctly indexed plan.
+
+=Instantiation family= is indexed by the *particular* family, so
+=SupplyContext=, =SupplyType=, =SupplyExpression=, and =SupplyPremises=
+advance in an exact order. The final premise evidence is specialized to the
+metavariable choices made at earlier binders. This is stronger than parsing
+an untyped list of user-provided values.
+
+=plus-family= demonstrates an admissible Plus schema without adding a new
+primitive Plus axiom. =lambda-family= demonstrates a premise whose context
+is extended by the binder's chosen domain; it cannot be moved into the outer
+context without changing the actual judgment.
+
+* Source notation and integration limits
+
+A future module-owned =schema name where= Unicode reader should elaborate
+structured, source-spanned diagrams into these typed plan constructors.
+It must check names, scope hygiene, metavariable order, positive schema
+admissibility, and rejected counterfeits. Text drawing, first-class rule
+names and rendering are *not* a way to admit arbitrary theorems.
+
+Native compiler acceptance is **unverified in the supplied Core-only
+archive**. In particular, =Instantiation family= needs native support for
+higher-order dependent normalization; diagram syntax additionally needs
+reader integration and robust source spans. The Python tests in
+=tests/test_admissibility_reference.py= execute an independent finite
+reference model; they do not execute the Monad module.
+
+* Validation protocol
+
+1. Execute the portable reference suite and preserve negative cases for
+   missing, swapped, wrong-scope or forged premises.
+2. Run native =monad check= and =monad test= on the exact source, without
+   changing its indexed signatures to satisfy a weaker checker.
+3. Test the unicode schema reader, both valid instances and rejected forged
+   inference rules, using the production compiler.
+4. Inspect the resulting certificate with the independent native checker;
+   do not promote printable trees or Boolean assertions to ambient proofs.
+5. Require the complete =tests/run_derivation_cycle14_native.sh= gate before
+   claiming the subsystem production-ready.
+
+These gates do not replace the larger language soundness and normalization
+proof obligations; they make regression evidence reproducible.

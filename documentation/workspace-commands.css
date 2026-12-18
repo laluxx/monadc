@@ -1,0 +1,15 @@
+.monad-command-dialog{position:fixed;inset:min(9vh,90px) auto auto;z-index:15000;border:1px solid var(--line,#ccd5cd);background:var(--paper-raised,#fff);
+  color:var(--ink,#26372c);width:min(92vw,760px);max-height:82vh;padding:0;box-shadow:0 16px 70px #18332835;overflow:hidden}
+.monad-command-dialog::backdrop{background:#122c2380;backdrop-filter:blur(4px)}
+.monad-command-heading{display:flex;justify-content:space-between;align-items:center;padding:18px 22px;border-bottom:1px solid var(--line,#ddd)}
+.monad-command-heading strong{font:700 .81rem ui-monospace,monospace;letter-spacing:.05em}
+.monad-command-heading button{background:none;border:0;font-size:1rem;cursor:pointer}
+.monad-command-dialog input{display:block;width:calc(100% - 44px);margin:18px 22px;border:0;border-bottom:1px solid var(--line,#ddd);outline:0;padding:10px 0;
+  background:transparent;color:inherit;font:1.2rem ui-sans-serif,system-ui}
+.monad-command-results{overflow:auto;max-height:58vh;padding:8px 20px}.monad-command-choice{display:grid;grid-template-columns:minmax(160px,1fr) minmax(180px,1.4fr) auto;
+  gap:16px;width:100%;align-items:center;text-align:left;padding:12px 8px;border:0;border-bottom:1px solid var(--line,#eee);background:transparent;color:inherit;cursor:pointer}
+.monad-command-choice:hover,.monad-command-choice:focus-visible{background:var(--surface-hover,#f0f4ed)}
+.monad-command-choice strong{font:700 .77rem ui-monospace,monospace}.monad-command-choice span{font:.78rem/1.5 ui-sans-serif,system-ui}
+.monad-command-choice small{font:.63rem ui-monospace,monospace;color:var(--muted,#60786b)}
+.monad-command-status{font:.72rem ui-monospace,monospace;padding:8px 21px;color:var(--muted,#60786b)}
+@media(max-width:680px){.monad-command-choice{grid-template-columns:1fr}.monad-command-dialog{inset:3vh auto auto}}

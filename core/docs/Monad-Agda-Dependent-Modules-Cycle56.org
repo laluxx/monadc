@@ -1,0 +1,187 @@
+#+TITLE: Monad — Cycle 56 / 72: Dependent Modules, Telescopes and Record Receivers
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+
+* Scope and authoritative baseline
+
+This is a strict delta over the uploaded Cycle 52 core plus published 53, 54,
+55. ALL additions are inside =core/Syntax/Agda=, =core/tests=,
+=core/proofs/Cycle56= and this =core/docs= document. No new independent
+syntax universe is introduced: =SCExpr= and =CMSubstitution= from
+=Logic.Derivation.ScopedKernel= and =ContextMorphisms= are reused.
+
+Research sources (consulted this cycle):
+- Agda 2.10 module system: https://agda.readthedocs.io/en/latest/language/module-system.html
+- Agda 2.10 telescopes: https://agda.readthedocs.io/en/latest/language/telescopes.html
+- Agda 2.10 record types: https://agda.readthedocs.io/en/latest/language/record-types.html
+- Jesper Cockx's Agda Core: https://github.com/jespercockx/agda-core
+- Agda Core internals: https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+
+Agda Core formally separates well-scoped syntax, typed judgments, conversion,
+substitution and derivation-producing checking. Its focus is not the whole
+surface module language. This implementation follows the official module
+manual for applications and generated record scopes.
+
+* 1. Contexts and the dependent substitution judgment
+
+Write Γ as a telescope and σ : Δ → Γ as a *tuple of terms typed in Δ*.
+The obligation for each source telescope entry is sequential:
+
+  Γ = (x₀:A₀, x₁:A₁[x₀], ..., xₙ:Aₙ[x₀,...,xₙ₋₁])
+  Δ ⊢ u₀ : A₀
+  Δ ⊢ u₁ : A₁[u₀/x₀]
+  ...
+  Δ ⊢ uₙ : Aₙ[u₀/x₀,...,uₙ₋₁/xₙ₋₁]
+  ----------------------------------------------------
+  Δ ⊢ (u₀,...,uₙ) : Γ
+
+Source and destination contexts are both validated. Index convention in the
+Cycle 20 checker: context = oldest first, Var(0) = newest binder; simultaneous
+replacements = newest first. Do not reverse arguments twice.
+
+If Γ ⊢ t : A and Δ ⊢ σ : Γ:
+
+                        Δ ⊢ t[σ] : A[σ]
+
+THIS is the fundamental typed reindexing invariant. Any successful reference
+check only provides a REFERENCE observation; independent kernel certification
+still requires native implementation.
+
+* 2. Composition and categorical meaning
+
+For σ: Γ→Δ and τ: Δ→Θ, use the reference definition:
+
+              (σ ; τ)[x] := τ[σ[x]]
+
+It must preserve identities, associativity and typing:
+
+             t[idΓ] = t
+             (t[σ])[τ] = t[σ ; τ]
+
+The =ContextMorphism= reference checks types at each sequential fibre on
+creation, checks again on composition, and permits transporting a typed pair
+=(t,A)= only when both source and target judgments succeed.
+
+This is a category of checked contexts and reindexing maps in the restricted
+reference calculus. It is not *yet* a mechanically checked category of the
+complete Monad elaborated syntax. The Agda candidate proves a nontrivial,
+well-scoped *renaming* fragment under binders, not full substitution or J.
+
+* 3. Checked telescope instantiation (not list-of-any)
+
+A parameter telescope can contain explicit, implicit and instance arguments.
+This release retains their visibility but does not infer hidden arguments or
+resolve instances; caller must supply checked terms or elaboration rejects.
+
+A module family is checked once against its own telescope. Applying it in
+another context creates a context morphism from its binder telescope into the
+application context. Every member type and body is transported by that same
+morphism. Declared nominal origin never changes with presentation.
+
+An optional ambient morphism accounts for modules defined under an outer
+context: it is illegal to drop this morphism or silently close over an open
+term. Native HIR must retain this operation and universe information.
+
+* 4. Real integration with previous cycles
+
+=instantiate_registered= fetches the resolved Cycle 53 interface via the
+Cycle 54 ModuleRegistry, constructs a typed module application, and imports
+its reindexed member observations into a fresh Cycle 54 ScopeGraph revision.
+The original graph stays unchanged on rejection. Qualified imports remain
+qualified; ordinary opening and renaming continue to preserve the origin.
+The distinction between a reference ScopeGraph and a verified signature is
+unchanged. Nested non-parametric child modules remain supported only within
+the limitations of the Cycle 53 interface checker.
+
+* 4.1 Restricted source applications and contextual public views
+
+The companion reference now parses two strictly delimited forms:
+
+  module Δ = Record.Dependent A r
+  open module Δ = Record.Dependent A r
+
+The arguments are *local variable names* resolved to de Bruijn terms through
+Cycle 54 scope graph. It rejects qualified expressions, nonlocal global
+references, unsupported modifiers and missing binders. Importing remains
+qualified unless the source says =open module=. This is not the complete Agda
+parser and does not implement implicit argument inference.
+
+A contextual publication =PublishedApplication= stores the origin application,
+source context, signature and lexical revision, selection modifiers and
+canonical exported members. =import_published= replays publication against the
+registry, checks all fields, then constructs a fresh graph. An open-context
+view cannot escape into the empty context and a forged public member cannot
+sneak into the result. These are immutable REFERENCE observations, not kernel
+certificates. A native independent checker must enforce identical invariants
+on compiler-owned signatures and typed HIR before trusting publication.
+
+* 5. Dependent record receiver: two distinct operations
+
+** 5.1 Checked field environment
+
+A record field telescope f₀:A₀, f₁:A₁[f₀], ..., is checked in order. A
+receiver may only be constructed from values satisfying those dependent
+fibres. The observation =project(fᵢ)= returns the original *supplied field
+witness*, its checked type, and its nominal field origin. IMPORTANT: the type
+of fᵢ uses the prefix context with i prior field witnesses only. Applying
+all future field witnesses to its type is a scope bug, not a projection.
+
+This environment is NOT an Agda nominal record eliminator.
+
+** 5.2 Genuine Σ elimination in the existing reference calculus
+
+For Γ ⊢ r : Σ (x:A) B(x):
+
+                      Γ ⊢ fst(r) : A
+                      Γ ⊢ snd(r) : B[fst(r)/x]
+
+The second part is checked by the Cycle 20 Σ checker; the demonstration
+uses a dependent identity type and verifies the actual normalized result.
+Neither 5.1 nor 5.2 justifies constructing a nominal record projection,
+strict positivity evidence, nonterminating eliminators or erased field access.
+
+* 6. Implementer gates — do not confuse reference acceptance with native
+
+- [ ] Native Agda-compatible module telescope grammar including implicit
+      and instance parameters, source spans, irrelevant terms and let/open.
+- [ ] Typed compiler context morphism data structure retained through HIR.
+- [ ] Actual type checking of telescope prefixes with universe constraints.
+- [ ] Hidden/instance argument inference and mismatch diagnostics.
+- [ ] Correct generation of nominal record projection types with receiver
+      substitution, constructor modality and abstract/private restrictions.
+- [ ] Strict positivity and termination, with rejection on unknown/timeout.
+- [ ] Independent checker replay of canonical, CLOSED, versioned artifacts.
+- [ ] Trusted atomic publication only on success; rollback on any error.
+- [ ] Complete Agda mechanization of Π/Σ/Id/J substitution/fusion laws.
+- [ ] Run =monadc= on the Unicode source; no ASCII simplification fallback.
+
+* 7. Testing and adversarial invariants
+
+The new reference suite covers checked category identities and associations,
+restricted source application, contextual publication replay and tampering,
+open-context typed applications, ambient morphisms, capture-avoiding
+substitution, forged origins, malformed telescopes, wrong field witnesses,
+reindexing records, qualified graph integration and stale-reference rejection.
+Source-contract tests ensure no invented proof constructor occurs.
+
+If =monadc= is absent, the native gate exits 2 with BLOCKED. If =agda=
+is absent, mechanization is explicitly NOT VERIFIED. Neither status is a pass.
+
+* 8. The next cycles are consequences, not unrelated tracks
+
+- Cycle 57, =Substitution Fusion & Compositional Module Applications=: every
+  member of a *nested* parameterized module must reindex under composed
+  context morphisms; prove naturality for scope views and identity-preserving
+  public exports, add checked Σ substitution metatheory and proof tests.
+- Cycle 58, =From Syntax to Typed Scope Transactions=: refine the Agda reader
+  into actual module declaration/instantiation elaboration with error spans,
+  modifiers, generated data/record namespaces, rollback and serial replay.
+- Cycle 59, =Typed HIR and Independent Module Rechecking=: include explicit
+  binder, origin, universe, effect/erasure and substitution metadata, replay
+  independently from the compiler's surface scope caches.
+- Cycle 60, =Native Dependent Type Checking Gate=: native source acceptance
+  and checker rejection/acceptance before expanding calculus features.
+
+Beyond 60, continue along the previously scoped Cycle 61–72 compiler and
+kernel hardening milestones. Reassess after actual compiler measurements,
+not after reference test totals alone.

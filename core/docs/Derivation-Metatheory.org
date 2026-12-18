@@ -1,0 +1,195 @@
+#+TITLE: Monad · Cycle 24 — Structural Induction Obligations and Typed Root Reduction
+#+SUBTITLE: Explicit proof questions for the predicative λΠΣ𝒰Id kernel (research, not certification)
+#+AUTHOR: Laluxx · Monad Language Research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t ^:nil
+#+STARTUP: overview
+
+* Abstract
+
+The aim of this increment is *not* to add another object-language axiom.
+It is to turn the outstanding metatheory into precisely stated, repeatably
+checkable obligations: (i) structural renaming and simultaneous substitution
+laws, and (ii) preservation of typing through the computational root rules.
+
+A new reference witness recursively exhibits the subterm obligations of an
+*instantiated* structural equation and checks its conclusion. Replay checks
+the rule, complete premise list, all binder scopes and the equality itself.
+This is a finite, decidable calculation over one term, not an inductive proof
+for arbitrary terms and arities. A future machine-checked development must
+prove the constructor cases parametrically, especially the binder laws.
+
+The native =monadc= compiler, trusted kernel and Agda/Lean tools are not
+present in this snapshot. All results of this cycle therefore have exactly
+*reference* status. No witnesses are exported into Monad =Proof=, no axiom
+is added, and resource exhaustion means =UNKNOWN=, never =VALID=.
+
+* Judgments, maps and object syntax
+
+Let Γ, Δ, Θ be dependent telescopes and suppose
+
+  Γ ⊢ t : A             well-typed term (not merely SCExpr n)
+  ρ : Fin |Γ| → Fin |Δ| raw renaming, Γ ↪ Δ
+  σ : Fin |Γ| → Expr Δ  raw substitution, Γ ⇒ Δ
+  Δ ⊢ σ : Γ             well-typed telescope interpretation
+  Γ ▷ x:A              telescope extension
+  σ↑                    one-binder lifting of σ
+  σ↑↑                   two-binder lifting of σ, for J's motive.
+
+Raw map composition in left-to-right order:
+
+  Γ ─σ⇒ Δ ─τ⇒ Θ
+  (τ ∘ σ)(i) := σ(i)[τ].
+
+A raw substitution is not automatically a *typed* substitution; each
+transported fibre must itself be checked in the destination telescope.
+Likewise intrinsic scope does not imply Γ ⊢ t : A.
+
+* Five structural law schemes
+
+For suitable maps and every term t of the corresponding scope:
+
+  ρ-id    : id⋆t             ≡ t
+  ρ-comp  : τ⋆(ρ⋆t)         ≡ (τ ∘ ρ)⋆t
+  σ-id    : t[id]            ≡ t
+  σ-comp  : (t[σ])[τ]       ≡ t[τ ∘ σ]
+  ρ≡σ     : ρ⋆t             ≡ t[ι ∘ ρ]
+
+The last equation uses ι to embed a renaming image as a variable term.
+All equalities here are *structural* (raw-syntax) equations; they do not
+invoke heterogeneous equality, proof irrelevance or equality reflection.
+
+** Structural induction cases, with explicit scope
+
+The variable case reduces map identity/composition to finite-map lookup.
+Nonbinder constructors follow componentwise congruence. For single-binder
+constructors Π, Σ, λ, let, composition requires the naturality equation
+
+  (τ ∘ σ)↑ ≡ τ↑ ∘ σ↑.
+
+For J, the motive C is in Γ ▷ y:A ▷ p:Id A a y. Therefore the required
+naturality equation is
+
+  (τ ∘ σ)↑↑ ≡ τ↑↑ ∘ σ↑↑,
+
+and the induction hypotheses apply at these exact scopes:
+
+  J A a C d b p
+  ├─ A : Expr Γ                         0 binders
+  ├─ a : Expr Γ                         0 binders
+  ├─ C : Expr (Γ ▷ y ▷ p)              2 binders
+  │  ├─ #0 = equality witness p
+  │  └─ #1 = endpoint y
+  ├─ d : Expr Γ                         0 binders
+  ├─ b : Expr Γ                         0 binders
+  └─ p : Expr Γ                         0 binders
+
+The finite =structural_laws_reference.py= witness traverses *all 16*
+constructors and records every immediate premise. The independent replay
+function recomputes each conclusion and rejects missing/modified premises.
+Yet both implementation paths share the same context-morphism model, so this
+is NOT a formal proof and not a truly independent native kernel.
+
+* Dependent transport of typing
+
+The intended substitution theorem is
+
+         Γ ⊢ t : A        Δ ⊢ σ : Γ
+         ─────────────────────────────── Subst
+                Δ ⊢ t[σ] : A[σ].
+
+The finite evidence requires checking the source/middle/destination contexts
+and images. It then computes the composite transport in two ways, rechecks
+the resulting term in Θ and compares the raw terms. In the *dependent*
+case, a source telescope (A:𝒰₀, x:A) can map to the empty context using
+
+  #1 ↦ 𝟙
+  #0 ↦ ⋆.
+
+Incorrect assignments to dependent fibres are rejected. This does not
+establish the substitution theorem for all derivations and universes.
+
+* Subject reduction obligations: typed root rules
+
+For each root rule t ↦ t′, the research contract is
+
+           Γ ⊢ t : A      t ↦ t′
+           ─────────────────────────── Preservation
+                   Γ ⊢ t′ : A.
+
+The finite executable reference tests the following rules after typechecking
+the *source*; it then rechecks the *target* and compares their normal forms:
+
+  Π-β    : (λ (x:A).t) a        ↦ t[a/x]
+  ζ      : let x:A := a in t    ↦ t[a/x]
+  Σ-β₁   : fst ⟨a,b⟩           ↦ a
+  Σ-β₂   : snd ⟨a,b⟩           ↦ b
+  J-β    : J A a C d a (refl a) ↦ d.
+
+J-β is never applied merely because a raw term contains =Refl=; its
+endpoints must convert, and the term must already satisfy the typing
+judgment. The reference rejects malformed J endpoints and ill-typed source
+redexes. Only *root* steps are tested. Reduction under binders and a full
+compatible contextual closure, subject reduction for every constructor,
+and normalization remain future proof obligations.
+
+* Explicit trust table
+
+| Layer | Evidence supplied | Trusted by a native proof kernel? |
+|-------+-------------------+-----------------------------------|
+| SCExpr / Fin | Structural scope indices | No |
+| CMRenaming / CMSubstitution | Well-scoped map data | No |
+| Finite structural trace | Replayed instance with complete subterm premises | No |
+| Typed root reduction | Reference checker accepts t and t′ at same type | No |
+| Native kernel rechecker | Missing | No |
+| Parametric inductive metatheory | Missing | No |
+
+* Proof development roadmap (not claimed completed)
+
+** Structural renaming / substitution induction
+
+1. Define maps, weakening, lifting and context extension in a chosen
+   mechanization system with structural recursion accepted by its checker.
+2. Prove lift-identity and lift-composition before term-level composition.
+3. Derive term action identity/composition by induction on every constructor.
+4. Prove compatibility of renaming with substitution and double-lift for J.
+5. Prove naturality of single-variable instantiation (=cut=) from the
+   simultaneous substitution laws, not by adding cut as an axiom.
+
+** Typing and computational metatheory
+
+1. Prove context morphism formation and substitution preservation by
+   simultaneous induction on context formation and typing derivations.
+2. Derive subject reduction from typed substitution, preserving binder
+   dependencies and J's motive in its two-extended context.
+3. Establish algorithmic conversion correctness and completeness relative
+   to the specified computational equality (no unrequested η or K).
+4. Prove termination / normalization for the *exact* universe and recursion
+   policy; demonstrate no 𝒰ᵢ : 𝒰ᵢ or unsound fixpoint leaks into proofs.
+5. Only then connect a private native proof-token issuer to a small,
+   independently audited checker. A Python Boolean never grants authority.
+
+* Layout contract
+
+Every Monad navigation tree has a two-space left margin. Long Boolean
+predicates keep =and= at the beginning of continuation lines, with nearby
+arguments aligned where useful. This is a formatting convention, not a
+parser rewrite: indentation changes must not alter semantic grouping.
+
+  Metatheory · finite structural research evidence
+  ├─ Inductive subterm cases and map lifts
+  ├─ Typed root steps, including proof-relevant J
+  └─ Missing native kernel and universal proof obligations
+
+* Files and reproducible checks
+
+- =Logic/Derivation/Metatheory.mon=
+- =tests/structural_laws_reference.py=
+- =tests/typed_reduction_reference.py=
+- =tests/test_cycle24_structural_laws.py=
+- =tests/test_cycle24_typed_reduction.py=
+- =tests/check_cycle24_metatheory.py=
+- =tests/test_cycle24_source_contract.py=
+- =tests/run_derivation_cycle24_native.sh=
+
+All reference evidence is limited to explicitly supplied finite examples.

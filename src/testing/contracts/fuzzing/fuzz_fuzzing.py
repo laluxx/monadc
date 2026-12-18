@@ -21,6 +21,7 @@ from __future__ import annotations
 import random
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import fuzz_codegen as fc
 
@@ -398,6 +399,22 @@ class TestShrinkCandidates(unittest.TestCase):
             for candidate in fc.simpler_exprs(arr):
                 self.assertLessEqual(len(candidate.value), max(len(arr.value), 1))
                 self.assertNotEqual(candidate.value, arr.value)
+
+    def test_failure_signature_uses_stable_diagnostic_identity(self) -> None:
+        first = SimpleNamespace(
+            compiler_output="a.mon:1:2: error[MON-00034]: unknown superclass 'A'",
+            message="",
+            status="COMPILE_FAIL",
+        )
+        wording_changed = SimpleNamespace(
+            compiler_output="b.mon:9:4: error[MON-00034]: missing class 'B'",
+            message="",
+            status="COMPILE_FAIL",
+        )
+        self.assertEqual(fc.failure_signature(first), "MON-00034")
+        self.assertEqual(
+            fc.failure_signature(first), fc.failure_signature(wording_changed)
+        )
 
 
 class TestSectionKeyStability(unittest.TestCase):

@@ -20,6 +20,22 @@ class QttHmSchemeTests(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 
+MONAD_THREAD_LOCAL const char *current_filename = "qtt-hm-scheme";
+MONAD_THREAD_LOCAL char g_reader_error_msg[4096];
+MONAD_THREAD_LOCAL jmp_buf g_reader_escape;
+MONAD_THREAD_LOCAL bool g_reader_escape_set = false;
+bool reader_diagnostic_raise_id(MonDiagnosticId id, const char *filename,
+                                int line, int column, int end_column,
+                                const char *message, const char *hint) {
+    (void)id; (void)filename; (void)line; (void)column; (void)end_column;
+    (void)message; (void)hint;
+    return false;
+}
+char *reader_type_syntax_expand(const char *type_text) {
+    (void)type_text;
+    return NULL;
+}
+
 bool parse_int_type(const char *name, int line, int col,
                     int *width, bool *is_signed) {
     (void)name; (void)line; (void)col; (void)width; (void)is_signed;
@@ -211,6 +227,7 @@ int main(void) {
                     "-ffunction-sections", "-fdata-sections",
                     "-iquote", str(ROOT / "src"), str(harness),
                     str(ROOT / "src" / "infer.c"),
+                    str(ROOT / "src" / "infer_env.c"),
                     str(ROOT / "src" / "types.c"),
                     str(ROOT / "src" / "qtt" / "quantity.c"),
                     str(ROOT / "src" / "qtt" / "constraints.c"),

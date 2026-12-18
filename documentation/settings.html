@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e8">
+    <meta name="description" content="Tune the local Monad documentation site's reading, code, navigation, and Source Desk preferences.">
+    <title>Settings · Monad</title>
+    <script src="settings.js?v=source-pane-wide-1"></script>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="site.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="portal.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="code-widgets.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="settings.css?v=site-preferences-30-1">
+    <script src="themes.js" defer></script>
+    <script src="keyboard-overlay.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="palette-ui.js" defer></script>
+    <script src="code-widgets.js?v=paper-read-mode-2" defer></script>
+    <script src="recent-files.js" defer></script>
+    <script src="performance-trace.js" defer></script>
+
+    <script src="page-chrome.js" defer></script>
+    <script src="site.js?v=site-preferences-30-1" defer></script>
+      <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+    <script src="wiki-core.js" defer></script>
+    <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+  <link rel="stylesheet" href="emacs-help.css">
+  <script src="emacs-help.js" defer></script>
+        <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+  <body class="portal-page" data-page="settings">
+    <a class="skip-link" href="#display">Skip to display settings</a>
+    <main id="top">
+      <div class="portal-content">
+        <header class="portal-page-heading">
+          <div>
+            <p class="eyebrow">PREFERENCES / READING COMFORT</p>
+            <h1>Set the site to your rhythm.</h1>
+            <p class="section-intro">
+              Set how the local site reads, navigates, and presents code.
+              Preferences apply immediately across pages and stay in this
+              browser; executable discovery remains local to this checkout.
+            </p>
+          </div>
+          <div class="portal-page-heading-actions">
+            <a class="portal-chip" href="shortcuts.html#top">Keyboard reference <span aria-hidden="true">↗</span></a>
+          </div>
+        </header>
+
+        <section class="settings-panel" id="display" aria-labelledby="display-title">
+          <div class="settings-intro">
+            <p class="eyebrow">DISPLAY / CODE</p>
+            <h2 id="display-title">Code line spacing</h2>
+            <p>
+              Adjust the vertical distance between code lines in two-pixel steps.
+              The editor, code examples, manual, and History diff use this value.
+            </p>
+          </div>
+          <div class="settings-control">
+            <div class="settings-value-row">
+              <label for="code-line-spacing">Line-height adjustment</label>
+              <output id="code-line-spacing-value" for="code-line-spacing" aria-live="polite">2 px tighter</output>
+            </div>
+            <input
+              id="code-line-spacing"
+              class="settings-range"
+              type="range"
+              min="-8"
+              max="8"
+              step="2"
+              value="-2"
+              aria-describedby="code-line-spacing-help"
+            >
+            <p class="settings-range-labels" id="code-line-spacing-help">
+              <span>More compact</span><span>More open</span>
+            </p>
+            <div class="settings-control-footer">
+              <button class="settings-reset" id="reset-code-line-spacing" type="button">Reset default</button>
+              <span id="settings-status" role="status" aria-live="polite">Saved in this browser.</span>
+            </div>
+          </div>
+          <div class="settings-preview">
+            <div class="settings-preview-heading">
+              <p class="eyebrow">LIVE PREVIEW</p>
+              <span>Monad · map over a list</span>
+            </div>
+            <pre data-language="monad"><code>map : (a → b) → List a → List b
+map f [] = []
+map f (x :: xs) = f x :: map f xs</code></pre>
+          </div>
+        </section>
+
+        <section class="settings-preferences" id="preferences" aria-labelledby="preferences-title">
+          <header class="settings-preferences-heading">
+            <div>
+              <p class="eyebrow">SITE / PERSONALIZATION</p>
+              <h2 id="preferences-title">Thirty live preferences</h2>
+              <p>Every control updates the current page immediately and persists for the next one.</p>
+            </div>
+            <span class="settings-preference-count" id="settings-preference-count">30 OPTIONS</span>
+          </header>
+          <div class="settings-live-preview">
+            <article class="settings-reading-preview" aria-label="Live reading preview">
+              <p class="eyebrow">PAPER PREVIEW</p>
+              <h3>Follow an idea into its source</h3>
+              <p>Monad keeps prose, code, and source links together. Change a reading option to see this sample adapt without reloading.</p>
+              <pre><code>map : (a → b) → List a → List b
+map f [] = []
+map f (x :: xs) = f x :: map f xs</code></pre>
+            </article>
+            <nav class="settings-outline-preview" aria-label="Contents preview">
+              <p class="eyebrow">CONTENTS PREVIEW</p>
+              <a href="#preferences-title">Live preferences</a>
+              <a href="#installation-title">Executable locations</a>
+            </nav>
+          </div>
+          <div id="settings-preference-groups" class="settings-preference-groups"></div>
+          <p id="settings-preference-status" class="settings-preference-status" role="status" aria-live="polite">
+            Preferences apply immediately.
+          </p>
+        </section>
+
+        <section class="settings-installation" id="installation" aria-labelledby="installation-title">
+          <div class="settings-installation-heading">
+            <span class="distribution-icon distribution-icon--compiler" aria-hidden="true"></span>
+            <div>
+              <p class="eyebrow">SYSTEM / INSTALLATION</p>
+              <h2 id="installation-title">Monad executable locations</h2>
+            </div>
+          </div>
+          <p class="settings-installation-intro">
+            The local server checks <code>PATH</code>, configured
+            <code>BINDIR</code> and <code>PREFIX</code>, this checkout’s build
+            and local install, and <code>~/.local/bin</code>. It does not scan
+            the filesystem or run the binaries.
+          </p>
+          <p class="settings-installation-status" id="compiler-path-status" role="status" aria-live="polite">
+            Checking known executable locations…
+          </p>
+          <div id="compiler-path-list"></div>
+          <div class="settings-installation-missing" id="compiler-path-missing" hidden>
+            <p>No Monad executable was found in the checked locations.</p>
+            <a href="downloads.html#releases">Browse Downloads <span aria-hidden="true">↗</span></a>
+          </div>
+        </section>
+
+        <footer class="portal-footer">
+          <span>MONAD · SETTINGS</span>
+          <span>Browser preferences stay local · executable paths stay checkout-specific</span>
+        </footer>
+      </div>
+    </main>
+  </body>
+</html>

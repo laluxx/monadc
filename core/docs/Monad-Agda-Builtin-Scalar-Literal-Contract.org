@@ -1,0 +1,232 @@
+#+TITLE: Monad Core — Agda Builtin Scalars, Text, Literals, and Rewriting
+#+SUBTITLE: Cycle 44 · Language reference and native compiler acceptance contract
+#+AUTHOR: Laluxx / Monad Core
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* I. Scope and research method
+
+This cycle ports *eight additional module interfaces* from the actual
+=Agda.Builtin= distribution. It builds on Cycle 43's canonical Nat, Bool,
+Σ, Maybe, List, Equality, Unit, and universes. It is not a fresh standard
+library and does not replace Monad's existing Core types by similarly named,
+incompatible duplicates.
+
+The source is an executable Monad *language target*. Its syntax is deliberately
+Agda-like, with top-level multiclause definitions, structural patterns, Unicode
+arrows, implicit arguments, and proof-dependent constraints. Source formatting
+is not permission for the compiler to skip typing, termination, or positivity.
+
+The master upstream inventory is =docs/agda-builtin-inventory.json=; each
+ported module has a source link, ownership decision, and acceptance status.
+The 41-module inventory is not a claim that the complete Agda standard library
+has been implemented. =Agda.Primitive= and =Agda.Builtin= are the primitive
+prelude, *not* the much larger =agda-stdlib=.
+
+** I.1 Primary references
+
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Char.agda][Agda.Builtin.Char]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/String.agda][Agda.Builtin.String]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Int.agda][Agda.Builtin.Int]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Word.agda][Agda.Builtin.Word]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/FromNat.agda][Agda.Builtin.FromNat]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/FromNeg.agda][Agda.Builtin.FromNeg]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/FromString.agda][Agda.Builtin.FromString]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Equality/Rewrite.agda][Agda.Builtin.Equality.Rewrite]]
+- [[https://github.com/leanprover/lean4/blob/master/src/Init/Prelude.lean][Lean Init.Prelude]], [[https://github.com/leanprover/lean4/blob/master/src/Init/Data/Int/Basic.lean][Lean Init.Data.Int.Basic]]
+
+** I.2 License and provenance
+
+Agda is distributed under its upstream license; Lean 4 uses Apache-2.0.
+Review [[https://github.com/agda/agda/blob/master/LICENSE][Agda's license]] and
+[[https://github.com/leanprover/lean4/blob/master/LICENSE][Lean's license]]
+before any verbatim source redistribution. The =.mon= files here are new
+adaptations of public mathematical interfaces and computation rules, *not*
+verbatim upstream code. Preserve attribution in future derivative work.
+
+* II. Canonical representation decisions
+
+#+begin_example
+  Agda.Builtin.Char          → Text.Unicode.UnicodeScalar
+  Agda.Builtin.String        → refined Data.String.String (valid UTF-8)
+  Agda.Builtin.Int           → fresh unbounded inductive Int (pos/negsuc)
+  Agda.Builtin.Word.Word64   → existing Data.Int.U64 wrapping representation
+  Agda.Builtin.FromNat       → constraint-indexed Number A record
+  Agda.Builtin.FromNeg       → constraint-indexed Negative A record
+  Agda.Builtin.FromString    → constraint-indexed IsString A record
+  Agda.Builtin.Equality.Rewrite → existing _≡_ and proof-relevant J
+#+end_example
+
+The crucial distinctions are *not optional*:
+
+- =Data.Char.Char= is an ASCII/byte-oriented representation. It must not
+  be equated definitionally with a Unicode scalar. A checked conversion
+  from bytes to scalar values may be added separately.
+- =Data.String.String= stores UTF-8 bytes and permits malformed byte strings.
+  =Builtin.String.String= refines that representation to validated UTF-8.
+  The compiler must prove/check this refinement on construction, including
+  literals and foreign inputs. This is a checked-data invariant, *not* an
+  equality axiom.
+- =Data.Int.Int= is I64. =Builtin.Int.Int= is mathematical ℤ, unbounded.
+  Using an I64 unchecked cast for a theorem-language integer is a bug.
+- =Word64= has the canonical U64 wrapping behavior, not saturation or traps.
+  A second representation would introduce undesirable ABI and type diamonds.
+
+* III. Unicode scalar semantics
+
+** III.1 Valid scalar and conversions
+
+Let =Scalar= = [0, 10FFFF] \ [D800, DFFF] in hexadecimal code points.
+
+#+begin_example
+  Char ≅ UnicodeScalar
+
+  primCharToNat : Char → Nat
+  primNatToChar : Nat → Char
+  primCharEquality : Char → Char → Bool
+#+end_example
+
+=primNatToChar n= reduces =n= modulo =0x110000= and maps surrogate
+results to U+FFFD. Valid scalars round-trip exactly through both operations.
+Negative input is impossible under the indexed =Nat= type. The backend
+cannot optimize modulo arithmetic by overflowing a machine integer.
+
+=primCharToNat= is source-defined through the checked =UnicodeScalar=
+representation and preserves the complete scalar value. The native byte
+conversion used by the compiler's byte-oriented object writers is a distinct
+internal operation; it must not be used as Agda's code-point conversion.
+
+** III.2 Classification and case mapping
+
+The =primIsLower=, =primIsDigit=, =primIsAlpha=, =primIsSpace=,
+=primIsAscii=, =primIsLatin1=, =primIsPrint=, and =primIsHexDigit=
+intrinsics use Unicode character properties, not ASCII shortcuts.
+
+Use a pinned Unicode Character Database and generated immutable tables.
+A backend with no tables must fail the corresponding intrinsic at build or
+link time. Track the Unicode revision with every generated table. Python's
+unicodedata version is not automatically equal to Monad's pinned revision.
+
+=primToUpper= and =primToLower= are *single-scalar* operations. For Unicode
+mappings expanding to multiple scalars, use a documented simple case mapping
+rather than violating the =Char → Char= result type. Full casing belongs to
+string-level APIs with separate, potentially length-changing semantics.
+
+* IV. String semantics — four independent measurements
+
+- Byte length measures the underlying UTF-8 representation length.
+- Scalar length measures the length of =primStringToList=.
+- Grapheme count concerns Unicode extended grapheme clusters.
+- Display width concerns terminal columns; it is environment dependent.
+
+A string containing =a= followed by a combining acute accent is two scalars
+but often one grapheme. A supplementary-plane scalar uses four UTF-8 bytes.
+
+#+begin_example
+  primStringUncons   : String → Maybe (Σ Char (λ _ → String))
+  primStringToList   : String → List Char
+  primStringFromList : List Char → String
+  primStringAppend   : String → String → String
+#+end_example
+
+=primStringUncons= must not split a UTF-8 code point, and it must return a
+validated suffix. =primStringFromList= preserves every scalar, and
+=primStringFromList (primStringToList s) ≡ s= for valid strings. Preservation
+of UTF-8 validity under append is a checked closure property.
+
+The original Agda JS backend may use JS code-unit operations. Monad's
+*normative* character semantics are Unicode scalars across all backends;
+we intentionally do not copy backend-specific UTF-16 quirks.
+
+* V. Unbounded integers and machine words
+
+#+begin_example
+  data Int :: Set
+    pos    : Nat → Int
+    negsuc : Nat → Int
+#+end_example
+
+Interpretation: =pos n= denotes =n= and =negsuc n= denotes =-(n+1)=.
+Zero has exactly one constructor representation. =negsuc zero = -1=.
+Conversions to/from I64 are explicit range-checked operations, not casts.
+Lean =Init.Data.Int.Basic= provides useful additional arithmetic laws, but
+its library is not made into a trusted kernel primitive by importing it.
+
+#+begin_example
+  primWord64FromNat : Nat → Word64
+  primWord64ToNat   : Word64 → Nat
+
+  toNat (fromNat n) = n mod 2^64
+  fromNat (toNat w) = w
+#+end_example
+
+Use modular arithmetic only for machine words. Unsigned wraparound must be
+identical under interpretation, HIR constant folding, and native execution.
+
+* VI. Literal elaboration is dependent type checking
+
+#+begin_example
+  record Number (A : Set ℓ) : Set (lsuc ℓ) where
+    Constraint : Nat → Set ℓ
+    fromNat    : (n : Nat) → {{_ : Constraint n}} → A
+#+end_example
+
+=Negative= has the analogous type with =Nat= magnitude, and =IsString=
+indexes its constraint over a *validated* Unicode string.
+
+For a literal =n= at expected type =A=, elaboration proceeds as follows:
+
+1. Resolve the one nonambiguous dictionary =Number A= (or =Negative A=).
+2. Form the goal =Constraint n=.
+3. Elaborate and kernel-check an evidence term for that goal.
+4. Insert the checked evidence at the implicit instance binder.
+5. Reduce when the source definition is total, pure, and transparent.
+
+If the constraint is unsatisfied, or the instance search ambiguous or
+resource-exhausted, report failure or an explicit unresolved goal. Do not
+silently pick arbitrary candidates or treat =True= as a term of every =Set=.
+
+This contract supports refined types, bounded words, and user-defined
+literal domains. It also requires termination controls and deterministic
+priority for instance resolution. No hidden =Bool → Proof= coercion.
+
+* VII. Rewriting and the trusted kernel
+
+=Equality.Rewrite= must register *the already-defined identity family*.
+Source expression rewriting is elaboration using evidence, with the core
+rechecking =J= or =subst=. The Agda =primRewriteNoMatch= escape hatch
+must not become an ordinary theorem constant. Monad's rewrite failure
+is a diagnostic/elaborator result, not a value inhabiting =x ≡ y=.
+
+Kernel authority remains limited to checked inductive constructors and
+their independently validated eliminators/computation rules. Type-class
+instances, HIR nodes, compiler passes, and runtime tests cannot grant it.
+
+* VIII. Native compiler acceptance matrix (not yet passed)
+
+| Requirement | Positive evidence to execute | Mandatory negative evidence |
+|-------------+------------------------------+-----------------------------|
+| Unicode Char | scalar ↔ Nat valid roundtrip | surrogate construction rejected |
+| Unicode String | supplementary scalar uncons | malformed UTF-8 not admitted |
+| Arbitrary Int | abs(10^120) and negsuc | unchecked I64 overflow rejected |
+| Word64 | modulo 2^64 roundtrip | saturation/trap rejected |
+| Number/Negative | constrained successful literal | missing/ambiguous instance rejected |
+| IsString | validated string conversion | malformed bytes rejected |
+| Equality rewrite | refl-based transport | false equality rejected |
+| HIR | retains sort, dictionary, evidence | no proof issuer from optimizer |
+
+One end-to-end native test must execute source → parser → elaboration →
+scoped HIR → independent kernel validation (for proofs) → interpreter/native.
+The existing Python reference tests do not satisfy this condition.
+
+* IX. Roadmap
+
+- Port Char.Properties, String.Properties, and Word.Properties as actual
+  law-bearing modules, not arbitrary unchecked booleans.
+- Port Float with IEEE semantics and explicit NaN/signed-zero rules.
+- Port reflection with typed, hygienic quotations and a kernel boundary.
+- Port strictness and IO with native effect handling.
+- Postpone cubical primitives until interval, face lattice, Kan operations,
+  and definitional computation are kernel-specified and tested.
+- Never import TrustMe, unsafe quotient axioms, or unchecked proof-producing
+  primitives into the safe theorem-language surface.

@@ -51,6 +51,18 @@ corruption before returning any payload.
   API, round-trips identity/binding sections, and rejects truncation, trailing
   bytes, header mutation, and payload mutation.
 
+** Cycle 1.1 — fingerprinted JIT object images (implemented)
+
+  The MIMG cache adapter stores a target-specific LLVM object in required
+  =IDENTITY= and =MODULES= sections. The identity payload binds the complete
+  build/source/target fingerprint to the object. Reads verify section and
+  root digests, reject foreign-owned files and mismatched fingerprints, and
+  return only validated ELF object bytes. The REPL publishes these cache
+  artifacts through the MIMG atomic mode-0600 writer. Host closure contexts are
+  accessed through stable external slot symbols; a fresh evaluator binds each
+  slot to its current context before execution, so cached objects contain no
+  stale process address.
+
 *** Remaining hardening before Cycle 2
 
 - Windows atomic replacement and directory durability implementation.

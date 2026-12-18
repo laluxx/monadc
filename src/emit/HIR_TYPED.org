@@ -1,0 +1,167 @@
+#+TITLE: Monad Emit — Language-neutral persistent typed HIR
+#+STARTUP: overview
+
+* Design objective
+
+=hir_typed.h= and =hir_bitvector.h= establish a first persistent source-type
+contract around the **same verified HIR SSA** used by Monad, Lisp and a future
+ISO C frontend. This is not a fork of the instruction selector, an alternative
+source parser, or a declaration that the existing 64-bit SSA has suddenly
+become a fully typed memory/aggregate IR.
+
+The compiler architecture remains:
+
+#+begin_example
+Monad syntax -----------\
+Lisp structural syntax --+--> semantic HIR --> verified SSA --> shared passes
+C AST / C semantics ----/                          |             |
+                                                  x86-64        AArch64
+#+end_example
+
+This cycle adds a versioned *typed module* wrapper: every function has a typed
+signature; the same verified executable =hir_module_t= is embedded unchanged.
+Type declarations are transported as source semantics only. No source type
+may be used by an optimizer as an independently proven range, provenance,
+no-overflow, trapping, or effective-type fact.
+
+* Exact scalar type domain
+
+- =SInt(w)= and =UInt(w)= for integral width =1 <= w <= 64=.
+- =F32= and =F64=, represented as floating-point SSA parameter classes.
+- =Pointer(address_space=0)=, 64-bit for the three supported ABI policies.
+- =Void= is only a future return type and is rejected for current signatures.
+- Struct, union, array, vector, function pointer, qualifiers, object lifetime,
+  provenance, generic address spaces and atomics are **not** implemented.
+- Float versus integer parameter and return register *classes* are verified
+  against the executable HIR. In contrast, an =UInt16= declaration does **not**
+  prove that its 64-bit SSA body canonicalizes every intermediate to 16 bits.
+
+The verifier must never accept a malicious serialized signature that grants
+optimization assumptions. The type table is independent of analysis flags.
+
+* MHTY v1 typed module wire format
+
+All fields are fixed little-endian; integers are unsigned. All lengths are
+bounded before allocation. The writer sorts signatures by byte-exact name
+while the embedded MHIR writer independently sorts definitions. Neither the
+input module's insertion order nor host endianness influences the bytes.
+
+| Offset | Bytes | Meaning |
+|--------+-------+---------|
+| 0 | 8 | =MHTY= + version byte 1 + CR LF NUL |
+| 8 | 4 | format version =1= |
+| 12 | 4 | target ABI enum (1 SysV AMD64 / 2 Win64 / 3 AAPCS64) |
+| 16 | 4 | function/signature count, at most 4096 |
+| 20 | 4 | canonical type metadata byte count, at most 2 MiB |
+| 24 | 4 | embedded MHIR byte count, at most 32 MiB |
+| 28 | 4 | reserved zero |
+| 32 | 32 | SHA256(header[0:32] || metadata || MHIR) |
+| 64 | 16 | reserved zero |
+| 80 | variable | canonical function-signature records |
+| 80+metadata_length | variable | complete verified legacy MHIR module |
+
+Each signature is =u16 name_len, u16 arity, 4-byte return type, name bytes,
+4-byte parameter types=. Types are =u8 kind, u8 width, u16 address_space=.
+Names are nonempty, uniquely sorted and validated again through
+=hir_module_find=. The old MHIR codec is preserved byte for byte.
+
+The importer verifies the outer digest first, then re-decodes and verifies
+MHIR, validates all signatures, checks arity and float/integer return/argument
+classes, and only then publishes its owned result. It rejects nonempty
+destinations, truncations, trailing bytes, unknown versions and reserved
+fields, duplicate names, illegal types and forged parameter classes. The
+SHA256 field detects accidental or adversarial changes but is not keyed
+authentication; a hostile party who can rehash files does not gain optimizer
+proof authority.
+
+NOTE: =hir_typed_write(FILE*)= cannot undo bytes already written if an I/O
+error occurs. Failure atomicity applies to read and signature mutation, not
+arbitrary nonseekable output streams.
+
+* Bitvector and C arithmetic contract
+
+Let =w= be an integer width, =m= = =2^w - 1=. The oracle represents values as
+=bits & m=; the signed mathematical interpretation is =x= for =x < 2^(w-1)=,
+otherwise =x - 2^w=. Signed operations use a bounded signed 128-bit
+intermediate (GCC/Clang extension) to detect overflow and define 64-bit
+products; unsigned arithmetic stays in the defined =uint64_t= modulo domain
+before width masking, including =UINT64_MAX * UINT64_MAX=.
+
+For unsigned operations, add/sub/mul/left-shift wrap modulo =2^w=. For signed
+add/sub/mul, the exact mathematical result must fit the corresponding signed
+interval; otherwise the status is =UNDEFINED=. Division by zero and the
+=MIN/-1= signed division/remainder case are undefined. Dynamic shift counts
+must be less than =w=; a negative signed shift operand is rejected once
+represented as a large width-normalized count. Signed left shift is defined
+only for nonnegative lhs with representable signed product. Signed negative
+right shift is tagged =IMPLEMENTATION_DEFINED=; the reference policy supplies
+the arithmetic-shift candidate. Converting an out-of-range value to a signed
+target is likewise =IMPLEMENTATION_DEFINED= (the C implementation can define
+a different conversion or signal); converting to unsigned is modulo =2^w=.
+
+These are **reference semantics for legality and testing**. The current
+backend is not yet instructed to lower all operations through the oracle.
+Future typed SSA legalization must match this domain or reject it.
+
+References: ISO C N1570 clauses 6.3.1.3 (integer conversion), 6.5.5
+(multiplicative), 6.5.7 (shifts); SysV AMD64 psABI, Microsoft x64 calling
+convention and Arm AAPCS64.
+
+* Scalar ABI policy and limitations
+
+=hir_abi_classify= provides deterministic first-pass GPR/FPR/stack placement
+for up to 64 scalar arguments and one scalar result:
+
+| ABI | Integer registers | FP registers | Stack/shadow |
+|-----+-------------------+--------------+--------------|
+| SysV AMD64 | 6 independent slots | 8 independent slots | 8-byte overflow slots |
+| Win64 AMD64 | 4 shared positional slots | same 4 positional slots | 32-byte shadow + stack slots |
+| AAPCS64 | 8 independent slots | 8 independent slots | 8-byte overflow slots |
+
+The outgoing argument stack estimate is rounded to 16-byte alignment.
+This is not a complete frame builder, stack unwind / exception scheme,
+aggregate classification, variadic calling convention or narrow integer
+extend/return implementation. A signature with =UInt16= may be transported,
+but calling the existing emitter with a native C =unsigned short= declaration
+still requires separate ABI legalization and proof. Native integration tests
+therefore call the underlying existing 64-bit HIR ABI only.
+
+* Ownership and coding style
+
+- Every typed signature and its argument array is owned by the typed module.
+- =hir_typed_bind= is failure atomic, validates the body before allocation,
+  and does not store user-borrowed parameter buffers.
+- =hir_typed_read= builds an isolated temporary and publishes only on success.
+- =hir_typed_free= is idempotent and zeroes the structure.
+- No global compiler state, caching side effects, or backend targets are
+  accessed by typed serialization or arithmetic reference functions.
+- New files use =///= semantic file headings and =////= logical sections,
+  ordered as invariants, validation, ownership, algorithms, public API.
+
+* Validation and subsequent research
+
+Run =make hir-typed-acceptance= or
+=python3 -m unittest discover -s contrats -p 'test_hir_typed.py' -v=;
+=make check= and =make hir-contracts= retain broader regressions. The Python
+oracle independently implements all scalar operations over Python's unbounded
+integers and compares 10,000 generated cases. The native linked C caller
+executes 65,537 x86-64 calls on each of O0 and O2. Stream contracts reject
+every truncated and singly corrupted fixture byte, plus a forged type with a
+newly computed cryptographic digest.
+
+Next: persist *per-value* typed SSA semantics, build signed/unsigned dynamic
+integer legalization and C ABI extension rules, then add typed pointers,
+object lifetime and memory effects with provenance-aware verification. Avoid
+lifting untrusted declaration metadata into the optimizer until there is
+an executable normalization, dominance and effect proof.
+
+* Incremental integration
+
+This module is additive on the Cycle 08 tree; Cycle 09 was explicitly skipped,
+and no Cycle 09 content is claimed. The existing =Makefile= uses =$(wildcard
+*.c)= and =$(wildcard tests/test_*.c)=, so new files build automatically. One
+=hir-typed-acceptance= target runs the focused binaries and Python contracts;
+=make hir-contracts= discovers the Python contract as well. Existing APIs and
+the historical =SHA256SUMS= manifest are preserved and updated in place;
+=CYCLE10_SHA256SUMS= records the exact Cycle 10 payload and does not replace
+the integrated-tree manifest.

@@ -1,0 +1,29 @@
+/* Cycle 37: editorial source blocks without copying, converting, or reflowing source bytes. */
+.manual-agda-app .manual-paper__document pre.manual-codeblock{position:relative;padding-top:43px!important;padding-bottom:18px!important}
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-label{left:16px;top:12px}
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-copy,
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-wrap,
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-fold{
+ display:inline-flex;align-items:center;gap:5px;min-height:25px;border:1px solid transparent;border-radius:5px;
+ background:transparent;color:var(--ui-subtle);font:620 10px/1.2 var(--ui-text,system-ui);cursor:pointer
+}
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-wrap{position:absolute;right:73px;top:8px;padding:5px 8px}
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-wrap .nytrix{width:12px;height:12px;flex-basis:12px}
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-wrap:hover,
+.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-wrap[aria-pressed="true"]{
+ color:var(--ui-strong);background:var(--ui-hover);border-color:var(--ui-line)
+}
+.manual-agda-app .manual-paper__document pre.manual-codeblock.is-wrapped,
+.manual-agda-app .manual-paper__document pre.manual-codeblock.is-wrapped code{
+ white-space:pre-wrap!important;overflow-wrap:anywhere;word-break:normal
+}
+.manual-agda-app .manual-paper__document pre.manual-codeblock:focus-within{border-color:var(--ui-accent)}
+@container reading-host (max-width:480px){.manual-agda-app .manual-paper__document pre.manual-codeblock .manual-code-wrap{right:60px}}
+
+.manual-agda-app .manual-paper__document pre.manual-codeblock:has(.manual-code-fold) .manual-code-fold{right:142px}
+.manual-agda-app .manual-paper__document .admonition-title{display:flex;align-items:center;gap:9px}
+.manual-agda-app .manual-paper__document .admonition-title .nytrix{width:16px;height:16px;flex:0 0 16px;color:var(--ui-accent)}
+.manual-agda-app .manual-paper__document .manual-callout--alert{border-color:var(--caution-border);background:var(--caution-surface)}
+.manual-agda-app .manual-paper__document .manual-callout--alert .admonition-title .nytrix{color:var(--clay,var(--ui-accent))}
+.manual-agda-app .manual-paper__document .manual-callout--zap .admonition-title .nytrix{color:var(--manual-code-number,var(--ui-accent))}
+.manual-agda-app .manual-paper__document .manual-callout--shield .admonition-title .nytrix{color:var(--ui-strong)}

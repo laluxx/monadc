@@ -1,0 +1,140 @@
+#+TITLE: Cycle 59 — Typed HIR, Dependent Declaration Rechecking and Atomicity
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:2
+
+* I. Scope and research baseline
+
+This cycle is a strict extension of Cycle 58. The only executable changes
+are in the Agda compatibility subsystem. It does NOT create a second
+substitution calculus, does not mutate the baseline registry, and does not
+claim proof certification. Every new .mon primitive is a compiler contract,
+not evidence that =monadc= understands it today.
+
+Agda Core (Cockx et al.) distinguishes scope-indexed term constructors,
+formal declarative typing judgments and a derivation-producing type
+checker. Its core does not parse the full Agda surface module language.
+The Cycle 59 reference is deliberately less powerful: Python recreates the
+judgment checks by invoking the existing scoped λΠΣ𝒰Id reference kernel,
+without issuing derivation objects.
+
+Sources reviewed:
+- https://github.com/jespercockx/agda-core
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/TypeCheck.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Substitute.agda
+- https://agda.readthedocs.io/en/latest/language/module-system.html
+- Cockx et al., *Building a Correct-by-Construction Type Checker* (APLAS 2024)
+
+* II. Trust boundary
+
+#+begin_example
+UTF-8 source, versioned loaded registry
+        |
+        v
+Cycle 58 scoped source requests (untrusted)
+        |
+        v
+Cycle 59 HIRUnit (untrusted; serializable without pickle)
+        |
+        +--- strict schema, names, spans, binder identity,
+        |    de Bruijn indices, universe levels, checked module arguments
+        v
+source replay + frozen-registry comparison
+        |
+        v
+independently re-run reference typing, conversion, substitution
+        |
+        v
+REFERENCE_RECHECKED_NOT_KERNEL_AUTHORITY
+        |
+        x   NO trusted theorem or native declaration publication
+#+end_example
+
+Digest =SHA256= is a determinism/freshness check. It is not a MAC, a signed
+kernel artifact, a theorem certificate or a replacement for checking.
+
+* III. Mathematical obligations
+
+For each telescope (oldest-to-newest):
+
+  Γ₀ ⊢ A₀ : 𝒰ᵢ
+  Γ₀,x₀:A₀ ⊢ A₁ : 𝒰ⱼ
+  ...
+
+For each frozen declaration, reconstruct
+
+  Γ ⊢ A : 𝒰ᵢ
+  Γ ⊢ t : A
+
+For a module application σ : Δ → Γ, reconstruct all fibres and type
+preservation:
+
+  Γ ⊢ t : A    Δ ⊢ σ : Γ
+  --------------------
+  Δ ⊢ t[σ] : A[σ]
+
+Context morphism composition uses the EXACT Cycle 56 implementation.
+For σ : Δ → Γ, τ : Θ → Δ, demand
+
+  (t[σ])[τ] ≡ t[σ ; τ]
+  (A[σ])[τ] ≡ A[σ ; τ]
+
+This is checked by executable examples, including J under two bound names.
+The proof candidate mechanically describes a smaller scoped renaming law
+for λ, Π, Σ and application; no mechanical check was available here.
+
+* IV. Executable reference, serialization and rejection
+
+- =tests/cycle59_agda_typed_hir_reference.py=: typed-HIR proposal, canonical
+  bounded JSON with a constructor allowlist, and full source replay.
+- =tests/cycle59_hir_runner.py=: runnable positive and rejected source fixture.
+- =tests/test_cycle59_agda_typed_hir.py=: positive/negative, direct dependent
+  judgment, context and provenance checks.
+- =tests/test_cycle59_runner.py=: actual command-line and wire integration.
+- =tests/test_cycle59_source_contract.py=: mathematical/native source contracts.
+- =Syntax/Agda/TypedHIR.mon=: native-facing Agda-compatible mathematical HIR.
+- =proofs/Cycle59/ScopedRenaming.agda=: candidate scoped-renaming proof.
+
+All client-supplied certificate claims, unregistered declaration origins,
+wrong/altered telescope types, unresolved term constructors, contexts with
+invalid indices, stale registries, and malformed wire encodings are
+rejected. Positive reference success still cannot authorize native
+publication. The separate native script exits 2 when its obligations
+cannot be established; it never equates Python tests with compiler proof.
+
+* V. Known limitations
+
+1. Reference checker and frontend share the Cycle 20 reference term calculus;
+   this is functionally separate rechecking, NOT implementation-independent
+   kernel verification in the sense of Agda Core's derivation-producing checker.
+2. The registered signature remains fixed. No new proof declaration is
+   created or installed into an authoritative production compiler signature.
+3. No native HIR ABI or actual =monadc= checker entrypoint is available.
+4. No termination, positivity, guarded recursion, erasure, rewriting or
+   implicit-instance inference is admitted by this limited reference.
+5. The Agda mechanization candidate is not checked by an Agda executable.
+6. The front-end only recognizes Cycle 58's strict Unicode Agda subset.
+
+* VI. Consequence: Cycle 60, real native integration
+
+A non-negotiable acceptance plan:
+
+1. Locate the real =monadc= binary, its typed HIR structures and flags.
+2. Implement a native HIR encoder for these explicit contexts, nominal
+   origins, universe levels, module substitutions and source spans.
+3. Introduce a separate native kernel entrypoint that reconstructs terms,
+   typing, conversion and instantiation from frozen kernel-owned signatures.
+4. Require complete rejection of a malformed item with ZERO declaration
+   publication. Test hostile serialized candidates and source failures.
+5. Evaluate the actual compiled Monad module, including at least one
+   dependent record/nested module application, not only a sample Python run.
+6. Mechanically check the available Agda proof file, then extend its
+   renaming results toward real typed substitution / subject reduction.
+7. Gate all acceptance on compiler output and independent checker verdict.
+   If tools aren't available, mark the milestone blocked; don't add more
+   theoretical surface features as a substitute.
+
+Cycle 61 follows ONLY after a native admission path exists: positivity,
+termination, guarded recursion and proof erasure must then be integrated
+at the same trust boundary.

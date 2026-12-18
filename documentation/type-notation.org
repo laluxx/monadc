@@ -1,0 +1,56 @@
+#+TITLE: Type Notation
+#+LANGUAGE: en
+
+* Typesetting Monad signatures
+:PROPERTIES:
+:CUSTOM_ID: typesetting-monad-signatures
+:END:
+The local documentation reader renders KaTeX equations in Markdown and Org files. It works offline; math source stays editable as ordinary text.
+
+** Inline signatures
+:PROPERTIES:
+:CUSTOM_ID: inline-signatures
+:END:
+Write math between dollar signs or =\(= and =\)=. For example, the Core signature of =map= is \(\operatorname{map} : (a \to b) \to \operatorname{List}\,a \to \operatorname{List}\,b\).
+
+The corresponding declaration lives in the [[../core/Syntax/Agda/Builtin/List.mon][Core List module]]. Use the type-aware Core search on the guide page to find other signatures by shape.
+
+** Display equations
+:PROPERTIES:
+:CUSTOM_ID: display-equations
+:END:
+Use a fenced dollar pair or bracket delimiters on their own lines:
+
+\[
+\operatorname{map} :
+(a \to b) \to \operatorname{List}\,a \to \operatorname{List}\,b
+\]
+
+The reader preserves line breaks in display math and keeps long equations scrollable on narrow screens.
+
+** Org documents
+:PROPERTIES:
+:CUSTOM_ID: org-documents
+:END:
+Org paragraphs use the same inline delimiters. A display equation can use:
+
+[ \forall x : A,\quad f(x) \in B ]
+
+Org source/example blocks and Markdown code fences remain literal; math delimiters inside code are not rendered.
+
+** Supported delimiter forms
+:PROPERTIES:
+:CUSTOM_ID: supported-delimiter-forms
+:END:
+- Inline: =$...$= or =\(...\)=
+- Display: =$$...$$= or =\[...\]=
+
+The vendored renderer is KaTeX 0.16.22, distributed under the MIT license; see [[file:vendor/katex/LICENSE][=vendor/katex/LICENSE=]].
+
+* Connected knowledge
+
+[[wiki:Lambda_calculus][lambda calculus]] · [[wiki:Type_theory][type theory]] · [[command:monad-open-info][GNU Info]]
+
+* Related mathematical concepts
+
+The following context references open in the imported, self-hosted Wikipedia buffer (with no remote lookup): [[wiki:Lambda_calculus][lambda calculus]], [[wiki:Type_theory][type theory]], and [[wiki:Dependent_type][dependent types]].

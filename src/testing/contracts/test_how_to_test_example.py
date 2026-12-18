@@ -38,6 +38,7 @@ if (!thing) show "grouped"
 thing = False
 if !thing show "ran compact"
 if (!thing) show "ran grouped"
+if §thing show "ran unicode"
 """
         with tempfile.TemporaryDirectory() as directory:
             source_path = Path(directory) / "CStyleIf.mon"
@@ -52,7 +53,9 @@ if (!thing) show "ran grouped"
             self.assertEqual(compiled.returncode, 0, compiled.stderr)
             ran = subprocess.run([str(executable)], text=True, capture_output=True)
             self.assertEqual(ran.returncode, 0, ran.stderr)
-            self.assertEqual(ran.stdout, "ran compact\nran grouped\n")
+            self.assertEqual(
+                ran.stdout, "ran compact\nran grouped\nran unicode\n"
+            )
 
     def test_complete_requested_program_runs_without_rewriting(self):
         source = """\

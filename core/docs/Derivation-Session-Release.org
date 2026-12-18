@@ -1,0 +1,29 @@
+#+title: Derivation Cycle 11 · Verification Record
+#+language: en
+
+* Scope
+
+- New =Logic.Derivation.Session=, a pure Monad editor state around the
+  previously indexed =Refinement Π Γ e A=.
+- Stable goal IDs within one session lineage; no re-use after closure.
+- Constructor-directed introduction, exact-plan search and typed application
+  refinement at a selected goal, with conservative failure statuses.
+- Persistent equality-obligation trail with independent IDs.
+- Explicit constraint discharge using constructive =SameTy= witnesses.
+- No change to the trusted =RulePlan=, =Derives=, or sealed ambient =Proof=.
+
+* Unverified native acceptance
+
+No production =monadc= executable or buildable compiler source bundle was
+provided with this Core-only snapshot. Portable Python reference-model tests
+and text-level contracts are not native conformance tests. Source-dependent
+pattern refinement, recursive termination, constructor positivity, and
+instance resolution remain to be checked by production =monadc=.
+
+* Security and logical boundary
+
+Session registry IDs and constraint-state labels are editor state, not
+certificates. =ProvedEquality= contains a typed witness. The sole final
+certificate path is =certify-refinement=. An invalid session, unsolved goal,
+unresolved equality, or failed equality cannot be promoted to a sealed
+ambient =Proof=.

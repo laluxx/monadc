@@ -1,0 +1,94 @@
+#+TITLE: Cycle 77 — Kernel-Owned Dependent Unification and Pattern Splitting
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* I. Purpose
+
+Implement an executable and total Agda-like unifier *in Monad*, preserving
+one canonical SCExpr, one context morphism representation, one unified
+KernelSignature, and proof-relevant equations. This increment does not
+postulate no-confusion, injectivity, equality reflection, K or a generic
+first-order most-general unifier for dependent indices.
+
+The architecture follows Jesper Cockx's proof-relevant unification work and
+Agda's current unifier, which maintains a variable telescope, an equation
+telescope and a typed substitution plus witnesses of equation-system
+equivalence. Three outcomes must remain different: positive success, a
+certified contradiction, and stuck. See:
+
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://agda.github.io/agda/src/Agda.TypeChecking.Rules.LHS.Unify.html
+- https://jesper.cx/files/unifiers-as-equivalences.pdf
+- https://jesper.cx/posts/agda-core.html
+
+* II. Changed implementation
+
+| Module | Purpose |
+|--------+---------|
+| Syntax/PatternProblems.mon | Kernel-member indexed pattern problem and typed input equations |
+| Rules/ConstructorSeparation.mon | Kernel-owned origin lookup, distinct heads, explicit no-confusion gate |
+| Rules/EquationRefinement.mon | Executable reflexive deletion, residual equations, constructive trace |
+| Rules/PatternEquivalences.mon | Identity/compose of restricted context equivalences, outstanding laws |
+| Checkers/ProofRelevantUnifier.mon | Typed finite equation strategy; checked flexible suggestions |
+| Checkers/KernelPatternSplitting.mon | Exact constructor coverage, open plans, typed closed branches |
+| Syntax/KernelSignature.mon | Reuse exact indexed signature member with immutable formation witness |
+| Rules/CheckedIndexEquations.mon | Typed telescope traversals without dropping dependent premises |
+| Checkers/IndexedCoverage.mon | Conservative preview of unresolved dependent equations |
+
+All successful typed results are mathematical Monad values. No generated
+parser table or JSON payload can provide their signature membership.
+
+* III. Acceptance levels
+
+1. Source representation: mathematically typed Monad declarations exist.
+2. Reference checks: independent finite oracle exercises deterministic cases.
+3. Compiler execution: =monadc= must compile and execute these Monad files.
+4. Kernel admission: typechecking and conversion evidence must be tied to
+   the same immutable trusted signature and to a proof of validity.
+5. Mechanization: the Agda proofs must actually typecheck; checking the
+   presence of their source files is not mechanization.
+
+Levels 3–5 are NOT achieved by the available environment. The restricted
+unifier does NOT implement all of Agda's higher-dimensional equality solver.
+
+* IV. Important deliberate refusals
+
+- A =TypedFlexibleSolution= is a proposal, not a dependent context map.
+- Two syntactically different constructor tags do not automatically prove
+  negated definitional equality.
+- Indexed formations in =KernelIndexed= do not grant no-confusion or =TyCase=.
+- A blocked equation is NEVER evidence for an impossible constructor arm.
+- Open dependent cases remain exact-coverage plans until a checked
+  context/substitution equivalence justifies the specialization.
+- A checked closed split still needs a canonical =TyCase= derivation and
+  preservation of dependent ι-computation before trusted publication.
+
+* V. Proof obligations for Cycle 78
+
+1. Define an interleavable checked signature so induction and ordinary globals
+   can be extended without invalidating earlier certificates.
+2. Construct =ConstructorNoConfusion= from certified datatype introduction
+   and elimination, not from a name inequality alone.
+3. Define intrinsically typed context maps with substitution-preservation
+   evidence for every dependent binding.
+4. Implement typed unification rules: deletion, variable solving, conflict,
+   injectivity, record eta, and higher-dimensional index constraints, each
+   returning proof of equivalence of equation telescopes.
+5. Extend =HasType= with canonical =TyConstructor= and =TyCase= and prove
+   ι-conversion preserves the declared motive. Connect to Cycle 68 machine.
+6. Use the REAL monadc on the exact Monad sources, and check the Agda proof
+   candidates with the Agda toolchain. A green Python source-contract suite
+   must never substitute for either acceptance gate.
+
+* VI. Chain of implementation
+
+Cycle 76 unified signatures -> Cycle 77 typed equation traces and kernel
+splitting -> Cycle 78 no-confusion and equation-equivalence proofs -> Cycle 79
+canonical TyCase/ι-preservation -> Cycle 80 module transport and source syntax
+-> later actual compiler self-hosting/Agda mechanization.
+
+* VII. Parity audit policy
+
+Percentages in release reports estimate relative maturity, NOT measured test
+coverage or proven Agda feature parity. Native Monad execution and complete
+self-hosting remain 0% verified until an authenticated production gate passes.

@@ -8,7 +8,11 @@
  * the compiler driver's logger.
  */
 #include "emit_compat.h"
+
+#include "../compiler_diagnostic.h"
+
 #include <stdarg.h>
+#include <stdio.h>
 
 static emit_log_sink_t emit_log_sink = NULL;
 static void *emit_log_sink_ctx = NULL;
@@ -51,6 +55,9 @@ void emit_log_set_sink(emit_log_sink_t sink, void *ctx) {
 }
 
 bool emit_log_enabled(emit_log_level_t level) {
+  if (emit_json_diagnostics_active() &&
+      (level == EMIT_LOG_DEBUG || level == EMIT_LOG_SUCCESS))
+    return false;
   if (!emit_log_sink && !emit_env_truthy(getenv("MONAD_EMIT_LOG")))
     return false;
   return level >= emit_log_threshold();
@@ -63,9 +70,51 @@ void emit_log_emit(emit_log_level_t level, const char *fmt, ...) {
   vsnprintf(msg, sizeof(msg), fmt, ap);
   va_end(ap);
 
+  MonDiagnosticId id = MON_DIAG_NONE;
+  switch (level) {
+  case EMIT_LOG_INFO:
+    id = MON_DIAG_NATIVE_EMIT_LOG_INFO;
+    break;
+  case EMIT_LOG_WARN:
+    id = MON_DIAG_NATIVE_EMIT_LOG_WARNING;
+    break;
+  case EMIT_LOG_ERR:
+    id = MON_DIAG_NATIVE_EMIT_LOG_ERROR;
+    break;
+  case EMIT_LOG_DEBUG:
+  case EMIT_LOG_SUCCESS:
+  default:
+    break;
+  }
+
+  if (id == MON_DIAG_NONE && emit_json_diagnostics_active())
+    return;
+
   if (emit_log_sink) {
-    emit_log_sink(level, msg, emit_log_sink_ctx);
+    if (id == MON_DIAG_NONE) {
+      emit_log_sink(level, msg, emit_log_sink_ctx);
+    } else {
+      char diagnostic[sizeof(msg) + 64];
+      const MonDiagnosticDescriptor *descriptor = mon_diag_lookup(id);
+      snprintf(diagnostic, sizeof(diagnostic), "%s[%s]: %s",
+               mon_diag_severity_name(descriptor->default_severity),
+               mon_diag_code(id), msg);
+      emit_log_sink(level, diagnostic, emit_log_sink_ctx);
+    }
     return;
   }
-  fprintf(stderr, "%s%s\n", emit_log_prefix(level), msg);
+  if (id == MON_DIAG_NONE) {
+    fprintf(stderr, "%s%s\n", emit_log_prefix(level), msg);
+    return;
+  }
+  MonDiagnosticPolicy policy;
+  const MonDiagnosticPolicy *active_policy = emit_active_diagnostic_policy();
+  if (active_policy) {
+    (void)mon_diag_emit(stderr, active_policy, id, NULL, 0, 0, 0, 0, msg);
+  } else {
+    mon_diag_policy_init(&policy);
+    policy.warning_groups = MON_WARNING_GROUP_DEFAULT | MON_WARNING_GROUP_ALL |
+                            MON_WARNING_GROUP_EVERYTHING;
+    (void)mon_diag_emit(stderr, &policy, id, NULL, 0, 0, 0, 0, msg);
+  }
 }

@@ -1,0 +1,23 @@
+:TEST-ID tests.codegen.adt-constructor-same-type-name
+:TEST-TIER regression
+:TEST-CONTEXT monadc.context.how-to.adt
+:TEST-PURPOSE A data type remains resolvable when its constructor shares the type name.
+:TEST-ATOM A same-named constructor can construct a value passed through a typed function.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 NDIK
+:TEST-CODEGEN-ATOM atom.codegen.50.data.layout.adt.constructors.same.type.name
+:TEST-QUALITY branch-regression
+:TEST-SUBSET adt-constructors
+:TEST-CATEGORY 50-data-layout
+:TEST-SECTION codegen
+:TEST-USES-ATOM atom.codegen.category.50.data.layout
+:TEST-MENU branches/data-layout/adt-constructors/atom.codegen.50.data.layout.adt.constructors.same.type.name
+:TEST-MENU-PATH codegen/branches/data-layout/adt-constructors/atom.codegen.50.data.layout.adt.constructors.same.type.name
+:TEST-ATOM-LEAF atom.codegen.50.data.layout.adt.constructors.same.type.name
+:TEST-CLI-TARGET codegen branches data-layout adt-constructors
+
+(module Main)
+(data Same Same Int)
+(define (unwrap [value : Same] -> Int)
+  (match value with | (Same payload) -> payload))
+(show (unwrap (Same 42)))

@@ -1,0 +1,170 @@
+#+title: Persistent Goals and Constraint Discharge
+#+author: Laluxx
+#+language: en
+
+* Abstract
+
+A =Refinement Π Γ e A= represents a partial derivation. A =GoalPath= finds a
+hole in a single snapshot, but it cannot identify that hole after the tree
+changes. =Logic.Derivation.Session= adds a persistent editor layer while
+leaving the proof calculus and its certificate checker untouched.
+
+A =Session Π Γ e A= carries six values: revision, next goal ID, next constraint
+ID, the goal registry, the equality-obligation trail, and its exactly indexed
+refinement tree. The registry is *editor metadata*, not proof evidence.
+
+=GoalKey= identities are session-local and must never be reused along a session
+lineage. A new independent session starts a new namespace: equal numeric keys
+across independent sessions have no relationship. Persistent cross-process
+identity requires an additional externally provided session namespace.
+
+* Mathematical contract
+
+Let =holes(s)= be the ordered set of actual =OpenGoal= addresses in the
+refinement tree, and let =reg(s)= be its key/address registry. A valid
+snapshot has a bijection
+
+                       reg(s) ≅ holes(s)
+
+and satisfies
+
+               ∀ (k,p) ∈ reg(s),   0 ≤ k < next(s).
+
+Both registry keys and paths must be pairwise distinct. Every equality
+obligation has a distinct key below its independent constraint high-water
+mark. Revision numbers are nonnegative and monotonically increase for
+successful edits or obligation updates.
+
+For a successful transition =step-session s k action = SessionUpdated s′=,
+with target path =p= and freshly created subgoals =N=:
+
+         (k,p) ∈ reg(s)        edit(s,p,action) = s′
+       ──────────────────────────────────────────────────────  Refine
+                  (k,p) ∉ reg(s′)
+
+         (j,q) ∈ reg(s)       j ≠ k      q remains open
+       ──────────────────────────────────────────────────────  Frame
+                         (j,q) ∈ reg(s′)
+
+        n = next(s)     new holes = {p₀, …, pₘ₋₁}
+       ──────────────────────────────────────────────────────  Fresh
+            new IDs = {n, …, n + m − 1}
+
+The old target key is *consumed* even when the edit replaces one hole with a
+new hole at a different location. A stale handle never silently selects the
+new subgoal. If the action has no progress, or the key no longer identifies
+an open hole, the session remains unchanged.
+
+The implementation checks the registry before editing and again after
+reconstruction. In particular, invalid addresses do not become permissions
+to construct =ExactGoal= values. The only successful search assignment uses
+=PlanFound (RulePlan Π Γ e A)=, whose indices match the targeted judgment.
+
+* Constraint semantics
+
+The first constraint fragment is decidable equality of object-language =Ty=
+codes. This is intentionally not a general unifier or a solver for arbitrary
+mathematical propositions. There are three separate states:
+
+| =AwaitEquality k A B= | A pending obligation; no conclusion may be drawn. |
+| =ProvedEquality k A B evidence= | Contains =evidence : SameTy A B=. |
+| =RefutedEquality k A B= | A structural equality decision failed; it is not a theorem of inequality. |
+
+The obligation trail is persistent. =require-equality= appends a new pending
+obligation. =discharge-session= runs =decide-type=, retaining a constructive
+=ReflTy= witness only when the indices agree. The rejected outcome is not
+coerced into arbitrary evidence. Both pending and failed constraints prevent
+certificate export.
+
+                decide-type A B = ReflTy
+       ─────────────────────────────────────  Discharge
+                  SameTy A B
+
+This module does not implement higher-order pattern unification, universe
+constraint solving, delayed assignments, or typeclass synthesis. Those are
+future modules and should have their own independent contracts.
+
+* A complete proof is still checked independently
+
+=certify-session= verifies the registry, rejects failed and unresolved
+constraints, and delegates to =certify-refinement=. The latter requires
+=complete= to produce a =RulePlan= with no open goals and invokes the
+existing independent evidence checker with actual =PremiseEvidence=.
+
+      valid(s)      constraints(s) = solved
+      complete(tree(s)) = plan      check(plan,ρ) = certificate
+    ───────────────────────────────────────────────────────────  Certify
+                     SessionCertified(plan, certificate)
+
+The certificate is a =Derives Γ e A= plus its independently checked ordinary
+=Derivation= representation, *not* an ambient sealed Monad =Proof=. A result
+of =NoProgress=, =SessionOpen=, =SessionConstraintsOpen=, or =SessionInvalid=
+never implies logical falsity. No untrusted =SessionValue= record adds a
+constructor to the trusted =RulePlan= calculus.
+
+* Source example
+
+#+begin_src monad
+session = start-session example-open-derivation
+
+; Stable IDs are printed by the Monad renderer, not invented by the editor:
+show (render-session-goals session)
+
+; The selected goal may be searched without touching its sibling:
+step-session session (Key 0) (SearchGoal 32)
+  | SessionUpdated next -> show (render-session-goals next)
+  | StaleGoal -> show "the target no longer exists"
+  _ -> show "the goal remains open"
+
+; Equality obligations must be discharged explicitly:
+checked = discharge-session (require-equality session TInt TInt)
+show (pending-constraints checked)
+#+end_src
+
+An agenda initially appears as:
+
+#+begin_example
+Goals
+  ?m0  lambda.body/plus.left/?goal
+  ?m1  lambda.body/plus.right/?goal
+#+end_example
+
+No nullary law in this module has a leading arrow. Matching is done with
+direct constructor equations and evidence-producing receiver guards, never
+with a redundant =case … of= wrapper. Inline highlights use Org =...=, not
+Markdown backticks.
+
+* Comparison with proof assistants
+
+The design follows the separation expressed in the Lean 4 language reference:
+metavariables can inhabit a partial term, while tactics construct candidate
+proof terms and the kernel checks those terms independently. See:
+
+- https://lean-lang.org/doc/reference/latest/Tactic-Proofs/
+- https://lean-lang.org/doc/reference/latest/Tactic-Proofs/Reading-Proof-States/
+- https://lean-lang.org/doc/api/Lean/MetavarContext.html
+- https://lean-lang.org/doc/reference/latest/Tactic-Proofs/The-Tactic-Language/
+
+These references motivate the architecture; they do not establish Monad
+compiler correctness. In particular Lean's richer metavariable assignment,
+scoping, delayed constraints, elaboration and kernel soundness are not
+implemented by this small module.
+
+* Acceptance gates
+
+1. The exact indexed source must be accepted by the production Monad reader,
+   dependent elaborator, termination checker and positivity checker.
+2. Capture safety and substitution under dependent binders require native
+   proofs or checked implementations, not merely portable models.
+3. A typed goal edit may create fresh goals only from the accepted result of
+   an indexed constructor, not from a textual judgment or Boolean equality.
+4. Every resulting =Session= must satisfy registry uniqueness and exact
+   coverage; every side obligation must have a unique ID.
+5. =certify-session= must reject pending or failed constraints and invoke the
+   independent checker after all holes close.
+6. The Unicode =schema … where= reader and ambient =Proof= boundary are still
+   separate native integration projects.
+
+The attached portable test suite exercises an independent Python transition
+model and source contracts. Those tests do not compile or execute Monad and
+are not substitutes for native kernel validation.

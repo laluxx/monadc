@@ -4,7 +4,7 @@
 :TEST-EXPECT parse-json
 :TEST-TIER regression
 :TEST-COMPILE-FLAGS -O
-:TEST-EXPECT-IR-CONTAINS switch i64
+:TEST-EXPECT-IR-CONTAINS switch i32
 :TEST-MENU-PATH codegen/branches/semantic-analysis/pattern-match-jump-table
 
 module Main

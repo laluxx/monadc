@@ -1,0 +1,234 @@
+#+TITLE: Cycle 120 — Interleaved Definitions, Prefix Formation and Typed δ
+#+STARTUP: overview
+
+* Result and boundary
+
+Cycle 120 adds nonrecursive definitions to the ORIGINAL =KernelSignature=.
+A datatype or record may precede a function whose type and body depend on
+that declaration. Later declarations preserve earlier nominal memberships;
+transparent bodies have an explicit typed δ replay path. Every expression
+remains an original =SCExpr=/=Term n=. There is no independent global registry.
+
+This is a bounded SOURCE_READY slice. It has not compiled or executed in Monad:
+the actual core gate stops at unrelated source-inventory failures. The local
+Agda proof concerns a simply typed signature model, not the dependent kernel.
+General declaration interleaving, complete transparency-aware conversion and
+recursive definition admission are not established by this cycle.
+
+* The mathematical problem: a root cannot justify its future
+
+Before this slice, ordinary definitions belonged to =CheckedSignature Σ= at
+the root of the kernel spine. Data, linked data, indexed formation and records
+could extend that spine, but their identities were absent from the root's
+ordinary typing environment. Moving a function into the root would either
+lose its family dependencies or require an unjustified forward reference.
+
+The new constructor preserves Σ and adds one certified entry:
+
+#+begin_example
+  K : KernelSignature Σ occupied
+  K ; ∅ ⊢ A : U ℓ                 K ; ∅ ⊢ body : A
+  Fresh Σ id                      DisjointKeys [id] occupied
+  ──────────────────────────────────────────────────────────
+  K ▷ Define id A body policy : KernelSignature Σ (id ∷ occupied)
+#+end_example
+
+Both formation derivations refer to K, never K ▷ definition. Self reference
+and forward reference therefore have no membership premise. This admission
+rule is nonrecursive; it cannot replace a termination argument for recursion.
+The same nominal key space covers definitions, families, modules, constructors,
+records and projections. Freshness is checked against both the ordinary root
+and all occupied kernel keys before any successor is returned.
+
+* A bounded derivation interface breaks the module dependency knot
+
+The signature syntax is imported by native typing and its checkers. Importing
+=KernelHasType= back into that syntax would create a dependency cycle. Storing
+raw terms plus a successful-check flag would not solve the logical problem.
+
+=DefinitionDerivation prefix Γ t A= is a finite formation evidence language
+in the existing signature module. Its seventeen constructors reuse ordinary
+=HasType=, original family/record memberships, earlier definition membership,
+variables, ascription, Π, λ, application, Σ, pairs/projections, identity,
+reflexivity and conversion justified by ordinary =Converts Σ=.
+
+It is not another term representation or an alternative body checker.
+=definition-typing-native= structurally interprets EVERY constructor into
+=KernelHasType prefix Γ t A=. The reverse operation, =quote-definition-typing=,
+is deliberately partial. An unsupported native derivation returns =Nothing=;
+there is no catch-all approval, trusted evaluator receipt or erased proof cast.
+
+The admission algorithm is:
+
+1. Use the existing =native-sort= to form A in the exact predecessor.
+2. Use the existing =check-native-term= to check body against A there.
+3. Quote the two genuine derivations into the supported formation fragment.
+4. Store =DefinitionFormed level quoted-type quoted-body= in =KernelDefine=.
+5. Return a successor only through the existing atomic admission transaction.
+
+Native constructor/case/record-value derivations, native J and conversions
+outside ordinary =Converts= have no quotation constructors in this slice.
+For example, a constructor-valued definition can pass native checking and
+still fail admission with =UnsupportedDefinitionDerivation=. Canary 19 makes
+this conservative boundary observable. Ordinary whole derivations wrapped by
+=KOld= remain supported as such; quotation is about proof constructors, not
+an assertion that every term spelling has the same acceptance behavior.
+
+* Original membership survives interleaving
+
+=DefinitionMember kernel definition= retains the complete original declaration:
+nominal identity, declared type, body and policy. Its constructors traverse all
+five extension forms. =LocatedKernelDefinition kernel wanted= is indexed by
+the identifier recovered from that member; an unrelated caller-selected type
+cannot accompany a successful lookup.
+
+Conversely, each existing data, linked-data, indexed and record membership
+acquires a structural passage through =KernelDefine=. Their lookup procedures,
+constructor ownership search, capability projection and generated grammar walk
+the new node. An earlier constructor remains usable after later functions and
+records; indexed formation still gains no constructor/elimination authority.
+
+=kernel-globals= and =transaction-signature= remain compatibility projections
+of the ordinary ROOT. They do not pretend to include the new definitions.
+Native synthesis and global sort formation resolve new definitions from the
+full original spine using =KDefinedGlobal= and the recovered member.
+
+The implementation rechecks bodies when current-signature δ evidence is
+requested. It does not claim a proved general weakening/substitution theorem
+for every dependent =KernelHasType= constructor. The separate Agda model
+proves signature weakening only for its explicitly smaller calculus.
+
+* Typed δ: opacity controls conversion, not admission
+
+An opaque definition must own a checked body and has its declared global type.
+It remains callable; opacity does not introduce an axiom. The δ operation,
+however, must match the actual original =Transparent= constructor:
+
+#+begin_example
+  member : DefinitionMember K (Define id A body Transparent)
+  K ; Γ ⊢ Global id : embed A         K ; Γ ⊢ embed body : embed A
+  ───────────────────────────────────────────────────────────────
+  K ; Γ ⊢ Global id ≡ embed body
+#+end_example
+
+=check-definition-delta= first resolves that member, rejects =Opaque=, compares
+the requested reduct with the EXACT embedded original body, then independently
+checks both endpoints in the current complete kernel and context. The rule
+=KCDefinedDelta= retains both typings and transparent membership.
+
+=GoalDefinitionDelta id target= passes through the original compiler goal
+checker and yields =HasTypedConversion= with source typing, target typing and
+conversion. A Boolean report cannot stand in for that evidence. A different
+but definitionally equal reduct still fails this exact one-step replay API.
+
+This slice adds two authoritative judgment schemes: =KDefinedGlobal= and
+=KCDefinedDelta=. Their premises are explicit. It does not silently add δ to
+every old-root normalizer, expose every aliased Π head automatically, or infer
+recursive conversion completeness from an individual replay operation.
+
+* A genuinely dependent vertical example
+
+The canaries admit =Bit=, then the ordinary function
+
+#+begin_example
+  path : Π (x : Bit). Equal Bit x x
+  path = λ (x : Bit). Refl Bit x
+#+end_example
+
+The existing native application checker infers
+=path off : Equal Bit off off= using capture-avoiding dependent substitution.
+Additional examples admit identity over an original record, pass original
+constructor/record values to named functions, reference earlier definitions,
+retain old constructor membership after later declarations and replay δ under
+a nonempty local context. All positive observations demand original compiler
+judgments, not acceptance flags from a separate implementation.
+
+* Primary-source correspondence
+
+The inspected upstream reference is pinned to
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][Agda Core 0c2d2cf]]. Its
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L94-L97][TyDef rule]] obtains a definition's type from the global signature.
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Signature.agda][Signature.agda]] stores function types and bodies and exposes =getType= and
+=getBody=, embedding closed types with the original substitution machinery.
+Those are the direct source correspondences for membership-based typing and
+closed-body embedding here. Monad's ordered certified admission, finite
+quotation interface and opacity policy are explicitly additional design work;
+this cycle does not claim upstream implements this same transaction protocol.
+Stable primary links are also beside the mathematical Monad source.
+
+* Mechanized model and independent experiments
+
+=core/proofs/Cycle120/SignatureExtension.agda= checks with =--safe --without-K=.
+It proves member transport through arbitrary prefixes, typing weakening under
+signature extension, fresh-name exclusion of an existing member, and both
+endpoint typings for a newly admitted transparent definition's δ step.
+Its types are simple nominal types and arrows. It does not prove dependent
+conversion, Monad quotation refinement, native compiler acceptance or soundness
+of the complete kernel. The ordinary registered proof submission gate includes
+this file and also passes.
+
+The Python experiments use the EXISTING independent closure-based NbE checker.
+Original nominal globals translate to an ordered semantic context. Families
+and opaque definitions stay neutral; distinct families therefore remain
+semantically distinct. Transparent definitions expand their previously checked
+bodies. No new body inference algorithm mirrors Monad quotation. One thousand
+generated interleaving plans check typing and binder-sensitive global weakening;
+additional adversaries cover exact reducts, opacity, self/forward references,
+all nominal collision roles, invalid bodies and failed-batch publication.
+This is independent model evidence, not execution of the Monad source.
+
+* Observed verification
+
+- New Cycle 120 suite: 32/32 pass (10 source/trust contracts, 21 independent
+  semantic tests including 1,000 generated plans, and one actual Agda check).
+- Native gate detects 24 authored assertions, then stops before compilation:
+  Compiler/SSA/{Canaries,Dataflow,Graph,Rename,Verify}.mon lack registered
+  execution/source-contract roles. Zero Cycle 120 assertions have executed.
+- Current canary dependency closure: 166 acyclic modules. Generated manifests
+  and logs belong under =build/test/cycle120/=, not source directories.
+- Full-core import audit still lacks =Syntax.Agda.ScopeGraph=.
+- Global context validation still reports 1,692 source/category errors, mostly
+  stale C source markers; none names the new Cycle 120/core-libs records.
+
+Selected older suites run 341 tests: 339 pass and two error. Cycles 116–119
+pass 119/119; Cycles 112–115 pass 62/63; Cycle 84 passes 27/28; legacy
+107–109 and 110–111 pass 63/63 and 68/68 respectively on unchanged source
+snapshots with their original generated manifests. The two errors are missing
+historical =Universe-Constraint-Engine-Intake.json= and the absent
+=cycle81_core_audit= import. Neither is skipped or replaced with fabricated
+original-member provenance.
+Coarse maturity estimates hold; production integration and self-hosting are 0%.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle120*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[6789]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[2345]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle84*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelDefinitionCanaries \
+  --manifest build/test/cycle120/definition-closure.json --write
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelDefinitionCanaries \
+  --manifest build/test/cycle120/definition-closure.json --check
+MONAD_CORE_TEST_FILTER=KernelDefinitionCanaries ./make --no-color core
+#+end_src
+
+Legacy Cycles 107–111 run unchanged in a source snapshot under build with their
+original generators. The reproducible helper and logs are in
+=build/test/cycle120/legacy-replay.py=. Generated historical hashes are source
+snapshots, not authentication of missing original archive member provenance.
+
+* What should be done next
+
+Cycle 121: strict positivity and inductive universe safety over the original
+constructor telescopes. Existing direct-recursive acceptance is intentionally
+narrow; broader recursors must not precede structural positivity evidence and
+checked universe bounds. Preserve the same signature and distinguish ordinary
+function argument polarity from recursive constructor-result authority.
+
+Exit gates: indexed structural positivity certificates for the supported
+higher-order positive fragment, rejection of negative/mixed/unsupported
+occurrences and universe escapes, dependent telescope canaries, independent
+adversarial experiments, and the actual filtered =./make core= gate. Native
+blockers must remain explicit until those authored examples compile and run.

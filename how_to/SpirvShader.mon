@@ -138,15 +138,15 @@ define chromatic-dawn :: F32Expr -> F32Expr -> RGBA
 define binary-stars :: F32Expr -> F32Expr -> RGBA
   px py ->
     def uv (shader-uv px py)
-    def star-a (point (f32-sub f32-zero k-half) k-eighth)
-    def star-b (point k-half (f32-sub f32-zero k-eighth))
+    def star-a (point (f32-sub (f32-zero) k-half) k-eighth)
+    def star-b (point k-half (f32-sub (f32-zero) k-eighth))
     def cyan (soft-glow uv star-a k-three-q k-thirtytwo)
     def rose (soft-glow uv star-b k-three-q k-thirtytwo)
     def tidal-line (f32-add uv.y (f32-mul uv.x k-quarter))
     def tidal (soft-ridge tidal-line k-eighth k-sixtyfour)
     rgba
       (brighten (brighten k-eighth rose k-three-q) tidal k-quarter)
-      (brighten (brighten f32-zero cyan k-three-q) tidal k-half)
+      (brighten (brighten (f32-zero) cyan k-three-q) tidal k-half)
       (brighten (brighten (brighten k-eighth cyan k-half) rose k-half) tidal k-half)
       k-one
 
@@ -160,16 +160,16 @@ define binary-stars :: F32Expr -> F32Expr -> RGBA
 define causal-fork :: F32Expr -> F32Expr -> RGBA
   px py ->
     def uv (shader-uv px py)
-    def fork-center (point f32-zero f32-zero)
+    def fork-center (point (f32-zero) (f32-zero))
     def pulse (soft-glow uv fork-center k-three-q k-sixtyfour)
     def above (f32-sub uv.y (f32-mul uv.x k-half))
     def below (f32-add uv.y (f32-mul uv.x k-half))
     def blue-line (soft-ridge above k-quarter k-sixtyfour)
     def pink-line (soft-ridge below k-quarter k-sixtyfour)
-    def fading (soft-glow uv (point k-half f32-zero) k-half k-four)
+    def fading (soft-glow uv (point k-half (f32-zero)) k-half k-four)
     rgba
-      (brighten (brighten f32-zero pink-line k-three-q) pulse k-half)
-      (brighten (brighten f32-zero blue-line k-half) fading k-quarter)
+      (brighten (brighten (f32-zero) pink-line k-three-q) pulse k-half)
+      (brighten (brighten (f32-zero) blue-line k-half) fading k-quarter)
       (brighten (brighten k-eighth blue-line k-three-q) pulse k-half)
       k-one
 
@@ -220,5 +220,5 @@ tests
   assert-eq (spirv-word-count chromatic-dawn-module) 197 "dawn binary matches independent reference size"
   assert-eq (spirv-word-count binary-stars-module) 1077 "stars binary matches independent reference size"
   assert-eq (spirv-word-count causal-fork-module) 901 "fork binary matches independent reference size"
-  assert-eq (fragment-ok? (compile-fragment (rgba (literal-bits -1) f32-zero f32-zero f32-one)))
+  assert-eq (fragment-ok? (compile-fragment (rgba (literal-bits -1) (f32-zero) (f32-zero) f32-one)))
     False "out-of-range f32 literal rejected"

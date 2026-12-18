@@ -1,6 +1,8 @@
 #ifndef LSP_H
 #define LSP_H
 
+#include "diagnostic.h"
+
 /// LSP — Language Server Protocol implementation for Monad
 //
 //  This module implements the Language Server Protocol (LSP 3.17) for the
@@ -88,13 +90,6 @@ typedef struct LspLocation {
 /// Diagnostic severity and tags
 
 typedef enum {
-  LSP_SEVERITY_ERROR = 1,
-  LSP_SEVERITY_WARNING = 2,
-  LSP_SEVERITY_INFORMATION = 3,
-  LSP_SEVERITY_HINT = 4,
-} LspSeverity;
-
-typedef enum {
   LSP_DIAG_TAG_UNNECESSARY = 1, /* unused variable, dead code   */
   LSP_DIAG_TAG_DEPRECATED = 2,  /* deprecated symbol            */
 } LspDiagnosticTag;
@@ -109,13 +104,9 @@ typedef struct LspDiagnosticRelated {
 } LspDiagnosticRelated;
 
 typedef struct LspDiagnostic {
+  Diagnostic diagnostic;
   LspRange range;
-  LspSeverity severity;
-  uint32_t tags;        // bitmask of LspDiagnosticTag
-  char *code;           // e.g. "E001", owned
-  char *source;         // "monad", owned
-  char *message;        // human-readable, owned
-  char *message_detail; // extended detail, owned
+  uint32_t tags; // bitmask of LspDiagnosticTag
 
   LspDiagnosticRelated *related;
   size_t related_count;
@@ -895,7 +886,6 @@ typedef struct LspAnalysisResult {
   LspSemanticTokens *tokens;
   LspFoldRange *folds;
   size_t fold_count;
-  char *error_message;
   bool success;
 } LspAnalysisResult;
 

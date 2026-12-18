@@ -674,8 +674,12 @@ and column, and message. The set owns all source-dependent storage and remains
 valid after its source unit is destroyed. Empty sets are first-class successful
 results. Misuse, wrong-session thread, or inability to allocate the result uses
 the ordinary API status channel and never masquerades as a source diagnostic.
+=monad_error_t.code= now exposes a stable =MON-xxxxx= registry code for each
+non-OK embedding status and is null on success. The added field bumps the
+embedding ABI to 3 and the compiler ABI to 2; code strings are static registry
+storage, while diagnostic messages retain their documented owned lifetimes.
 
-The first real input judgment is strict UTF-8 scalar validity. =MONAD-C0001=
+The first real input judgment is strict UTF-8 scalar validity. =MON-00182=
 rejects invalid leading bytes, malformed or truncated continuation sequences,
 overlong encodings, UTF-16 surrogate encodings, and values above U+10FFFF. Its
 range identifies the offending leading byte. The implementation follows
@@ -854,10 +858,11 @@ Status: complete, 2026-08-14.
 
 =monad_compiler_check_source= now invokes the protected frontend transaction
 after strict UTF-8 validation. UTF-8 rejection remains input-phase
-=MONAD-C0001=; reader/Wisp rejection becomes parse-phase =MONAD-C0002=. API
-success still means that an immutable judgment was produced, not that the
-source was accepted. This keeps expected source errors out of the transport
-status channel.
+=MON-00182=; reader/Wisp rejection preserves its specific parse diagnostic
+identity. A missing parser identity is an internal frontend failure
+=MON-90011=, not a generic source-error code. API success still means that an
+immutable judgment was produced, not that the source was accepted. This keeps
+expected source errors out of the transport status channel.
 
 The diagnostic set copies the parser message and source identity, retains the
 source version, and projects parser line/column locations into clamped byte
@@ -1035,8 +1040,9 @@ dependent-checker globals into the installed library.
 
 Inference executes while frontend semantic state remains bound. A protected
 diagnostic context converts both ordinary unification failures and inference
-=READER_ERROR= paths into immutable public diagnostics. =MONAD-C0003= identifies
-the type phase; the source name, source version, byte range, and copied message
+=READER_ERROR= paths into immutable public diagnostics with their specific
+registry identities; a missing frontend identity is an internal failure
+=MON-90011=. The source name, source version, byte range, and copied message
 remain valid after the source unit and compilation transaction are destroyed.
 
 The Cycle 28 installed-header atom submits a heterogeneous collection through
@@ -1212,8 +1218,12 @@ compiler. A future installed aggregate package/link target should select both
 for source-embedding applications.
 
 The Cycle 33 staged installed-SDK atom proves valid-source preparation,
-inference rejection with owned =MONAD-C0003= data, definition counting, source
-buffer independence, and cleanup through the simple host owner.
+inference rejection with its specific diagnostic identity (=MON-00495=),
+definition counting, source buffer independence, and cleanup through the
+simple host owner. The broad source/type/code-generation fallbacks
+=MON-00148=, =MON-00149=, and =MON-00181= are retired. Missing frontend
+identity is internal =MON-90011=, and a native hook failure without a
+specific registered identity is internal =MON-90016=.
 
 ** Cycle 34 — staged per-definition QTT evidence
 
@@ -1748,10 +1758,12 @@ from global-name coincidence.
 * Cycle 48 — structured native-pipeline diagnostics
 
 Native-image construction reports its failing stage and definition instead of
-collapsing every rejection into a generic type mismatch.  Embedding diagnostics
-now distinguish ABI certification, QTT authorization, production codegen,
-LLVM verification, and ORC materialization (=MONAD-C0004= through
-=MONAD-C0008=).
+collapsing every rejection into a generic type mismatch. Embedding diagnostics
+now use the shared registry for unsupported ABI (=MON-00183), QTT
+certification (=MON-00184), specific code-generation failures, LLVM
+verification (=MON-90002), and ORC materialization (=MON-90010). The retired
+broad code-generation fallback (=MON-00181) is never emitted; an unclassified
+native emission failure uses internal =MON-90016=.
 
 Production codegen is executed behind its existing =setjmp= recovery boundary,
 so a codegen failure is converted into an embedding diagnostic instead of

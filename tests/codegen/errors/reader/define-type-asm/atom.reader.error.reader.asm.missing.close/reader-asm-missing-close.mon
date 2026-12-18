@@ -10,7 +10,7 @@
 :TEST-CODEGEN-ATOM atom.reader.error.reader.asm.missing.close
 :TEST-QUALITY diagnostic-branch-regression
 :TEST-EXPECT fail:compile
-:TEST-READER-ERROR Expected ')' to close asm block
+:TEST-READER-ERROR MON-00478
 :TEST-READER-PATH reader.c:3960 parser.asm
 :TEST-CODEGEN-PATH diagnostic.parser.asm
 :TEST-TAG fail
@@ -27,7 +27,7 @@
 :TEST-MENU-PATH codegen/errors/reader/define-type-asm/atom.reader.error.reader.asm.missing.close
 :TEST-ATOM-LEAF atom.reader.error.reader.asm.missing.close
 :TEST-CLI-TARGET codegen errors reader define-type-asm
-:TEST-EXPECT-STDOUT-B64 ZXJyb3I6IHVudGVybWluYXRlZCBzdHJpbmcgbGl0ZXJhbAo=
+:TEST-EXPECT-DIAGNOSTIC MON-00478
 
 (module Main)
-(asm "nop
+(asm "nop"

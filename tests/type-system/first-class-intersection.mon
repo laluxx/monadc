@@ -1,0 +1,29 @@
+:TEST-ID tests.type-system.first-class-intersection-algebra
+:TEST-CONTEXT monadc.context.types.typekind-enum
+:TEST-PURPOSE Intersections parse as type algebra and normalize canonical identities.
+:TEST-ATOM A & Any equals A, A & A equals A, and member order does not change type identity.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-EXPECT-STDOUT-B64 NDIK
+module Main
+
+type RefinedInt = Int & Any
+type RefinedIntAgain = Any & Int & Int
+type Both = Int & Bool
+type BothReversed = Bool & Int
+type Uninhabited = Int & Never
+type MixedPrecedence = Int & Bool | String
+
+define preserve-refined :: RefinedInt -> RefinedIntAgain
+  value -> value
+
+define preserve-impossible :: Both -> BothReversed
+  value -> value
+
+define preserve-uninhabited :: Uninhabited -> Never
+  value -> value
+
+define preserve-mixed-precedence :: MixedPrecedence -> (Int & Bool | String)
+  value -> value
+
+show (preserve-refined 42)

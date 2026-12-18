@@ -1,0 +1,178 @@
+#+TITLE: Monad · Cycle 25 — Typed Substitution and Proof-Relevant Preservation
+#+SUBTITLE: Open judgments, independently replayed reference semantics, and a mechanization contract
+#+AUTHOR: Laluxx · Monad Language Research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t ^:nil
+#+STARTUP: overview
+
+* Abstract
+
+The λΠΣ𝒰Id kernel research develops a structural calculus with explicit
+scope and telescope morphisms. Cycle 24 replayed *finite* structural equations;
+Cycle 25 adds two separate executable checks for the judgment
+
+  Γ ⊢ t : A       Δ ⊢ σ : Γ
+  ────────────────────────── subst-preserves-typing
+         Δ ⊢ t[σ] : A[σ].
+
+This remains a *conjectured general theorem*, not an added axiom. The tests
+exercise separately written term substitution and type-synthesis algorithms:
+reference α uses object classes, explicit context morphisms, and NbE;
+reference β uses tuple syntax, independent parallel substitution, and
+syntactic normalization. Neither implementation is mechanized in Agda, Lean,
+or a compiled Monad proof kernel. Their agreement on individual examples is
+useful as a regression test, *not* a proof of universal preservation.
+Finite agreement is not a theorem and issues no theorem certificate.
+
+* Definitions and interpretation of contexts
+
+  Γ,Δ,Θ : dependent telescopes, oldest binder first
+  Γ ∋ #i : Aᵢ    with #0 denoting the newest declaration
+  ρ : Fin |Γ| → Fin |Δ|           raw renaming
+  σ : Fin |Γ| → Expr Δ           raw simultaneous substitution
+  Δ ⊢ σ : Γ                     typed telescope interpretation
+  σ↑ : (Γ ▷ x:A) ⇒ (Δ ▷ x:A[σ])
+  σ↑↑ : (Γ ▷ y:A ▷ p:Id_A(a,y)) ⇒ ... two dependent extensions.
+
+A context morphism is well typed only if its images are checked *in the
+right fibres*. For each #i:Aᵢ in Γ, the source declaration was originally
+formed in the prefix Γ₀. Its transported destination type is Aᵢ[σ] with the
+necessary weakening back into Γ before substitution. This is stronger than
+checking a tuple of scoped expressions.
+
+* The fundamental transport theorem to mechanize
+
+  Γ ⊢ t : A       Δ ⊢ σ : Γ
+  ──────────────────────────────── Subst
+        Δ ⊢ t[σ] : A[σ]
+
+Structural action on object-language syntax, not just source formatting:
+
+  t ::= #i | 𝒰ₖ | Π(x:A).B | λ(x:A).t | t u | Σ(x:A).B
+      | ⟨a,b⟩ : Σ(x:A).B | fst t | snd t | 𝟙 | ⋆
+      | Id_A(a,b) | refl_A(a) | J(A,a,C,d,b,p)
+      | let x:A := u in t | (t : A).
+
+** Non-binder cases
+
+The variable case is precisely the well-typedness obligation in Δ ⊢ σ : Γ.
+Every congruence constructor requires the induction hypotheses for all
+immediate term and type components; Π/Σ and λ require an induction hypothesis
+in the extended telescope, not the original one.
+
+** Binder case and lifting
+
+  Δ ⊢ σ : Γ       Γ ⊢ A : 𝒰ᵢ
+  ────────────────────────────────────────────────────────── Lift
+  Δ ▷ x:A[σ] ⊢ σ↑ : Γ ▷ x:A.
+
+  (τ ∘ σ)↑ ≡ τ↑ ∘ σ↑
+
+Both equations must be derived from the definition of lifting, not installed
+as independent axioms. There is no implicit appeal to proof irrelevance.
+
+** The two-binder motive of J
+
+Let C be proof relevant:
+
+  Γ,y:A,p:Id_A(a,y) ⊢ C(y,p) : 𝒰ₖ
+
+The de Bruijn representation of C uses #0 = p and #1 = y; an earlier Γ
+variable #i becomes #(i+2). Under simultaneous substitution, *only the
+motive* receives σ↑↑; the endpoints, base and path remain in Γ.
+
+  J(A,a,C,d,b,p)
+  ├─ A, a, d, b, p : Expr Γ
+  └─ C : Expr (Γ ▷ y:A ▷ p:Id_A(a,y))
+
+For composition, the mandatory naturality condition is:
+
+  (τ ∘ σ)↑↑ ≡ τ↑↑ ∘ σ↑↑.
+
+A general proof of this identity must use the one-binder naturality lemma
+with a dependent second binder. Checking this only for closed reflexivity
+would hide the critical case: Cycle 25 tests a truly *open*, neutral p : Id
+and a motive of shape Id_(Id_A(a,y))(p,p), transported to a closed context.
+
+* Dual checking boundary
+
+Two separate implementations review each judgment:
+
+  Typed transport question · Γ ⊢ t : A, Δ ⊢ σ : Γ
+  ├─ Reference α: ContextMorphisms + scoped NbE type checking
+  ├─ Reference β: tuple de Bruijn maps + syntactic-normalization checker
+  ├─ Compare source and target typing; compare raw substitution results
+  └─ Status (never a theorem certificate)
+     ├─ AGREED_PRESERVED  only two valid finite judgments agreed
+     ├─ AGREED_REJECTED   both implementations rejected the same request
+     ├─ DISAGREEMENT     any contradictory evaluation blocks admission
+     └─ UNKNOWN          a resource limit blocks admission
+
+The independent checker deliberately does not import ContextMorphisms or
+ScopedKernel. The *test harness* can import both; it is not a kernel. In the
+source, =CMPreservationObservation= constructors are public diagnostic data.
+Nothing in this cycle may convert them into Proof, Checked, or Derivation.
+
+** Composition witness (instantiated, not universal)
+
+  Γ ─σ⇒ Δ ─τ⇒ Θ
+  (t[σ])[τ] ≡ t[τ ∘ σ]
+
+Both reference checkers verify the transported dependent judgment at the
+intermediate and final context. Raw syntax equality is also compared.
+Finite agreement does not imply the universal substitution composition law.
+
+* Metatheory that remains to be proved
+
+1. Scope preservation for renaming and substitution by induction over all
+   sixteen constructors; derive lift-id, lift-comp and ↑↑-comp from map
+   equations (no unsound function extensionality assumptions).
+2. Context formation and typed substitution under weakening and extension,
+   mutually with well-typedness of dependent telescope entries.
+3. Substitution preservation by induction on *typing derivations*, including
+   Pi/Sigma, proof-relevant J, and conversion under transported types.
+4. Subject reduction for compatible contextual closure of β, ζ, Σ and J
+   reduction, not merely root steps.
+5. Adequacy and termination of conversion / NbE for the precise universe,
+   recursion, and equality discipline. No Type-in-Type, unchecked fixpoint,
+   equality reflection, K, η or impredicativity is silently introduced.
+6. Produce separately checked code or mechanized proof scripts in Agda,
+   Lean 4 or native Monad, and verify them with a trusted kernel/toolchain.
+
+The actual Monad compiler and proof-kernel implementation are absent from
+this archive. This paper is an engineering and mathematical *proof plan*,
+not a completed metatheory or a formal proof.
+
+* Prior research
+
+- Philip Wadler, Wen Kokke, Jeremy Siek et al., /Programming Language
+  Foundations in Agda/, DeBruijn:
+  https://plfa.github.io/DeBruijn/
+- /Programming Language Foundations in Agda/, Substitution, and the σ
+  algebra of parallel substitutions:
+  https://plfa.github.io/Substitution/
+- Lean 4 reference manual, kernel/elaboration and dependent type theory:
+  https://lean-lang.org/doc/reference/latest/
+
+The above are source references, not claims that Cycle 25 has been accepted
+by Agda or Lean 4.
+
+* Reproduction and failure boundaries
+
+#+begin_src sh
+python3 -B core/tests/check_cycle25_preservation.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle25_preservation.py' -q
+python3 -B -m unittest discover -s core/tests -p 'test_cycle25_source_contract.py' -q
+bash core/tests/run_derivation_cycle25_native.sh
+#+end_src
+
+The last command must report =BLOCKED= / exit 2 without the production
+compiler. If it reports a trusted theorem certificate from reference
+results, that is a critical bug rather than success.
+
+* Source style
+
+Preserve the two-space Unicode navigation margin. Multiline boolean guards
+use the operator =and= at the beginning of continuation lines, with closely
+related arguments column-aligned when readable. These are source-style
+constraints, not new parser semantics.

@@ -1,0 +1,46 @@
+#+title: Derivation Cycle 12 · Scoped Metavariables and Certification
+#+author: Laluxx
+#+language: en
+
+* Scope of the cycle
+
+- New =Logic.Derivation.Unification= with immutable assignments, rigid type
+  parameters by absolute scope level, transitive occurs/escape checks,
+  fuel-bounded structural unification, and independent original-trail replay.
+- New =Logic.Derivation.Elaboration= pairing the typed =Session= and the
+  untrusted =Unifier=. Certification requires both replay and the existing
+  derivation checker.
+- New executable-paper documentation, pure Monad demonstration and an
+  independent Python model with adversarial negative tests.
+- Repair an earlier reference test's absolute temporary-directory path so
+  the test suite works from any correctly reconstructed Core source tree.
+
+* Non-goals
+
+No native reader or =monadc= edits, no trusted new equality constructors,
+no universe solver, no dependent pattern unification, no kernel conversion
+changes, no ambient =Proof= promotion. This is first-order *type* unification
+with explicit rigid parameter levels, not full capture-avoiding dependent
+term substitution.
+
+* Reproducible checks
+
+#+begin_src sh
+python -m unittest discover -s core/tests -p 'test_*reference.py' -q
+#+end_src
+
+The full reconstructed Core portable reference suite ran 421 tests and
+passed all 421. Those tests execute Python models and source contracts,
+NOT the native Monad compiler. A native compiler with production dependent
+GADT checking and reader support was unavailable in this workspace.
+
+The incremental tar and patch are required to reconstruct the exact delta
+over Cycle 11. They contain only new and changed source/document/test files.
+
+* Acceptance boundary
+
+A downstream implementer should first use the native compiler to parse
+both modules and the demonstration, then typecheck every dependent branch,
+reject malformed meta assignment attempts, and test the resulting executable
+Monad laws. If the compiler rejects a valid source form, improve the parser
+or elaborator rather than silently weakening the source specification.

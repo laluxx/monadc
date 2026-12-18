@@ -26,7 +26,7 @@ import Sequence
 import Data.Either
 
 module IO
-  [IOError IOEndOfInput IOWriteNoProgress IOStatus IOSameFile IOCombinedFailure
+  [IOError IOEndOfInput IOWriteNoProgress IOInputSequenceTooLong IOStatus IOSameFile IOCombinedFailure
    stdin stdout stderr
    read-byte write-byte write-text write-buffer
    read-byte-result write-byte-result write-text-result write-text-all-result]
@@ -36,6 +36,7 @@ module IO
 data IOError          • errno classification the backend has not supplied. Structured reads use
   = IOEndOfInput      • the raw read count directly: zero is EOF, a negative status is failure, and
   | IOWriteNoProgress • a zero write before completion is an explicit failure.
+  | IOInputSequenceTooLong • bounded terminal escape parsing cannot consume its terminator.
   | IOStatus Int      • must never spin forever or silently lose a suffix. IOCombinedFailure preserves
   | IOSameFile        • a copy destination resolves to the already-open source inode; no truncate occurs.
   | IOCombinedFailure IOError IOError
@@ -93,19 +94,22 @@ define write-text-result :: Int -> String -io-> Either IOError Int
 
 ;;; Exact text output
 
-;; POSIX-style byte sinks may complete only a prefix. `write-text-result`
-;; deliberately reports one primitive attempt; this helper owns the stronger
-;; all-or-error contract used by structured Console and File operations.
+| POSIX-style byte sinks may complete only a prefix. `write-text-result`
+| deliberately reports one primitive attempt; this helper owns the stronger
+| all-or-error contract used by structured Console and File operations.
 define write-text-all-loop :: Int -> String -> Int -io-> Either IOError Int
-  _ text written | empty? text -> Right written
+  _ text written | (= (length text) 0) -> Right written
   fd text written ->
-    def result (write-text-result fd text)
-    (match result with
-     | (Left error) -> (Left error)
-     | (Right count) ->
-         (if (= count 0)
-             (Left IOWriteNoProgress)
-             (write-text-all-loop fd (drop count text) (written + count))))
+    write-text-all-step fd text written (write-text-result fd text)
+
+
+define write-text-all-step :: Int -> String -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  _ _ _ [Right byte-count] | (= byte-count 0) -> Left IOWriteNoProgress
+  _ text written [Right byte-count] | (>= byte-count (length text)) ->
+    Right (written + byte-count)
+  fd text written [Right byte-count] ->
+    write-text-all-loop fd (drop byte-count text) (written + byte-count)
 
 
 define write-text-all-result :: Int -> String -io-> Either IOError Int

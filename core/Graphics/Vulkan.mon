@@ -76,15 +76,15 @@ layout VulkanProgram
   [fragment-word-count :: Int]
 
 
-define vulkan-physical-devices ::  8[VkPhysicalDevice]
-define vulkan-queue-properties :: 32[VkQueueFamilyProperties]
-define vulkan-swap-images      ::  8[VkImage]
-define vulkan-swap-views       ::  8[VkImageView]
-define vulkan-framebuffers     ::  8[VkFramebuffer]
-define vulkan-command-buffers  ::  8[VkCommandBuffer]
-define vulkan-render-finished  ::  8[VkSemaphore]
-define vulkan-pipeline-stages  ::  2[VkPipelineShaderStageCreateInfo]
-define vulkan-surface-formats  :: 64[VkSurfaceFormatKHR]
+define vulkan-physical-devices :: [8 VkPhysicalDevice]
+define vulkan-queue-properties :: [32 VkQueueFamilyProperties]
+define vulkan-swap-images      :: [8 VkImage]
+define vulkan-swap-views       :: [8 VkImageView]
+define vulkan-framebuffers     :: [8 VkFramebuffer]
+define vulkan-command-buffers  :: [8 VkCommandBuffer]
+define vulkan-render-finished  :: [8 VkSemaphore]
+define vulkan-pipeline-stages  :: [2 VkPipelineShaderStageCreateInfo]
+define vulkan-surface-formats  :: [64 VkSurfaceFormatKHR]
 
 define vulkan-clear-color      :: [4 F32]
   [0.018 0.006 0.009 1.0]
@@ -151,7 +151,7 @@ define shader-failed? :: VulkanShader -> Bool
 
 
 define shader-ready? :: VulkanShader -> Bool
-  [VulkanShaderReady module] -> True
+  [VulkanShaderReady shader-module] -> True
   _ -> False
 
 
@@ -161,12 +161,12 @@ define shader-status-or :: I32 -> VulkanShader -> I32
 
 
 define shader-module-or :: VkShaderModule -> VulkanShader -> VkShaderModule
-  _ [VulkanShaderReady module] -> module
+  _ [VulkanShaderReady shader-module] -> shader-module
   fallback _ -> fallback
 
 
 define shader-result :: I32 -> VkShaderModule -> VulkanShader
-  status module | (= status VK_SUCCESS) -> VulkanShaderReady module
+  status shader-module | (= status VK_SUCCESS) -> VulkanShaderReady shader-module
   status _ -> VulkanShaderFailure status
 
 
@@ -174,15 +174,15 @@ define create-shader-module :: VkDevice -> *U32 -> Int -io-> VulkanShader
   :doc "Create a checked Vulkan shader module from WORD-COUNT contiguous SPIR-V words."
   device words word-count ->
     def information (VkShaderModuleCreateInfo VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO nil 0 (word-count * 4) words)
-    def module (VkShaderModule)
-    def status (vkCreateShaderModule device &information nil &module)
-    shader-result status module
+    def created-module (VkShaderModule)
+    def status (vkCreateShaderModule device &information nil &created-module)
+    shader-result status created-module
 
 
 define destroy-shader-module :: VkDevice -> VkShaderModule -io-> Int
   :doc "Destroy MODULE after its pipeline no longer needs it."
-  device module ->
-    vkDestroyShaderModule device module nil
+  device shader-module ->
+    vkDestroyShaderModule device shader-module nil
     0
 
 
@@ -224,8 +224,8 @@ define create-triangle-pipeline :: VkDevice -> VkRenderPass -> VkExtent2D -> Vul
 define continue-triangle-vertex :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanProgram -> VulkanShader -io-> I32
   device render-pass extent program [VulkanShaderFailure status] ->
     status
-  device render-pass extent program [VulkanShaderReady module] ->
-    create-triangle-fragment device render-pass extent program (VulkanShaderReady module)
+  device render-pass extent program [VulkanShaderReady shader-module] ->
+    create-triangle-fragment device render-pass extent program (VulkanShaderReady shader-module)
 
 
 define create-triangle-fragment :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanProgram -> VulkanShader -io-> I32
@@ -237,8 +237,8 @@ define create-triangle-fragment :: VkDevice -> VkRenderPass -> VkExtent2D -> Vul
 define continue-triangle-fragment :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanShader -> VulkanShader -io-> I32
   device render-pass extent vertex-result [VulkanShaderFailure status] ->
     fail-triangle-fragment device vertex-result (VulkanShaderFailure status)
-  device render-pass extent vertex-result [VulkanShaderReady module] ->
-    build-ready-triangle-pipeline device render-pass extent vertex-result (VulkanShaderReady module)
+  device render-pass extent vertex-result [VulkanShaderReady shader-module] ->
+    build-ready-triangle-pipeline device render-pass extent vertex-result (VulkanShaderReady shader-module)
 
 
 define fail-triangle-fragment :: VkDevice -> VulkanShader -> VulkanShader -io-> I32
@@ -249,6 +249,7 @@ define fail-triangle-fragment :: VkDevice -> VulkanShader -> VulkanShader -io-> 
 
 define build-ready-triangle-pipeline :: VkDevice -> VkRenderPass -> VkExtent2D -> VulkanShader -> VulkanShader -io-> I32
   device render-pass extent vertex-result fragment-result ->
+    def vertex-module (shader-module-or nil vertex-result)
     def fragment-module (shader-module-or nil fragment-result)
     def status (build-triangle-pipeline device render-pass extent vertex-module fragment-module)
     destroy-shader-module device fragment-module
@@ -382,7 +383,9 @@ define init-vulkan-window :: Int -> Int -> String -io-> Int
     glfwWindowHint CLIENT_API NO_API
     glfwWindowHint RESIZABLE False
     set! graphics-window-state.handle (glfwCreateWindow width height title nil nil)
-    if graphics-window-state.handle = nil then -1 else init-vulkan-instance title
+    (if (= graphics-window-state.handle nil)
+      -1
+      (init-vulkan-instance title))
 
 
 define init-vulkan-instance :: String -io-> Int
@@ -603,19 +606,25 @@ define init-immediate-images -> Int
 define finish-init-immediate-images :: I32 -io-> Int
   query-status | query-status != VK_SUCCESS -> (Int query-status)
   _ | (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) -> -1
-  _ -> create-immediate-image-views
+  _ -> create-immediate-image-views graphics-image-count
 
 
-define create-immediate-image-views -> Int
-  if (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) then -1
-  else populate-immediate-image-views
+define create-immediate-image-views :: U32 -io-> Int
+  graphics-image-count | graphics-image-count = (U32 0) -> -1
+  graphics-image-count | graphics-image-count > (U32 8) -> -1
+  _ -> populate-immediate-image-views
 
 
 define populate-immediate-image-views -> Int
   def populate-status (vkGetSwapchainImagesKHR graphics-device graphics-swapchain &graphics-image-count &vulkan-swap-images)
-  if populate-status != VK_SUCCESS then (Int populate-status)
-  else if (graphics-image-count = (U32 0)) or (graphics-image-count > (U32 8)) then -1
-  else create-immediate-image-view-at (U32 0)
+  finish-populate-immediate-image-views populate-status graphics-image-count
+
+
+define finish-populate-immediate-image-views :: I32 -> U32 -io-> Int
+  status _ | status != VK_SUCCESS -> (Int status)
+  _ count | count = (U32 0) -> -1
+  _ count | count > (U32 8) -> -1
+  _ _ -> create-immediate-image-view-at (U32 0)
 
 
 define create-immediate-image-view-at :: U32 -io-> Int

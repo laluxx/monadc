@@ -1,0 +1,200 @@
+#+TITLE: Monad Cycle 29 — Injectivity, Partial Maps, and Total Injections
+#+AUTHOR: Laluxx / Monad language research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Abstract
+
+We develop a proof-relevant, constructive account of injections =A ↣ B=
+that distinguishes (1) ordinary total functions satisfying injectivity,
+(2) partial functions injective wherever they are defined, and (3) a
+partial injection equipped with a *totality witness*. An Agda reference
+formalization, =proofs/Cycle29/Injections.agda=, expresses this separation
+without excluded middle, choice, univalence, functional extensionality,
+postulates, or equality reflection. Its status is *SUBMITTED / UNCHECKED*
+until an actual Agda compiler confirms type correctness.
+
+An executable finite model is implemented in =prelude/Data/Injection.mon=
+and independently evaluated in =tests/finite_injections_reference.py=. It
+exhaustively quantifies over =Fin n= and distinguishes an undefined image
+from the legitimate value =FZ=. A finite successful check is a computational
+observation, never an authority to construct =Proof= or =Checked=.
+
+* 1. Notions and notation
+
+** 1.1 Ordinary injection
+
+For a pure total function =f : A → B=, define
+
+  Injective(f) ≔ ∀ x y : A, (f x = f y) → (x = y).
+
+     x : A       y : A       f x = f y
+     ──────────────────────────────────  (Inj)
+                    x = y
+
+An injection =A ↣ B= is a function coupled to this proof. It is NOT
+surjectivity. Every injection A ↣ B determines an equivalence between A
+and its *image*, not necessarily between A and all of B. This agrees with
+the bundled-injection interfaces in the Agda standard library and Lean 4
+mathlib. In intensional type theory, one must also distinguish an
+injective function from stronger homotopy-theoretic notions of embedding
+when identity types need not be propositions.
+
+** 1.2 Partial injection and total injection
+
+We represent a partial mathematical map as a total computation returning
+an optional value:
+
+  p : A → Maybe B
+
+  PartialInjective(p) ≔
+    ∀ x y b, p(x) = just b → p(y) = just b → x = y.
+
+Partiality is *not* a permission for general nontermination: the Agda
+function evaluating the option is itself admitted only under termination
+checking. A totality witness supplies the image of every source:
+
+  Total(p) ≔ ∀ x : A, Σ b : B, p(x) = just b.
+
+  TotalInjection(p) ≔ PartialInjective(p) × Total(p).
+
+  ∀ x, Σ b, p x = just b        PartialInjective(p)
+  ─────────────────────────────────────────────────── (Total↣)
+               TotalInjection(p)
+
+For total dependent programs, =Injection A B= and this
+=TotalInjection A B= construction interconvert without the axiom of
+choice: the totality premise already provides explicit computational
+witnesses. Neither implies surjectivity.
+
+** 1.3 WARNING: total as a semantic language guarantee
+
+A *general-purpose* Monad closure of type =A -> B= need not terminate.
+Consequently neither this paper nor a Boolean finite check entitles the
+compiler to mark arbitrary closures as total. A production
+=TotalInjection= requires a checker-enforced strongly normalizing/total
+fragment, a termination argument or a disciplined effect/partiality
+judgment. The mechanism must be enforced at the trusted boundary.
+
+* 2. Basic constructive laws
+
+** 2.1 Identity and composition
+
+           ─────────────────────────  (Identity↣)
+               id_A : A ↣ A
+
+   f : A ↣ B        g : B ↣ C
+   ───────────────────────── (Composition↣)
+             g ∘ f : A ↣ C
+
+Composition proof: if =g(f(x)) = g(f(y))=, injectivity of =g= gives
+=f(x) = f(y)=; injectivity of =f= yields =x = y=. No choice or
+nonconstructive principle is necessary. The =compose-associative-pointwise=
+lemma asserts equality of applications only; upgrading that to equality
+of records may require an extensionality principle not assumed here.
+
+** 2.2 A left inverse entails injectivity
+
+  g : B → A     ∀ x, g(f(x)) = x     f(x) = f(y)
+  ────────────────────────────────────────────────── (Retraction)
+                         x = y
+
+The derived equality uses the chain
+=x = g(f(x)) = g(f(y)) = y=. This direction is constructive. A reverse
+implication requiring a total =g : B → A= is *not* generally available:
+there may be elements of =B= outside the image, and =A= may be empty.
+
+** 2.3 Canonical inverse restricted to the image
+
+  Image(f,y) ≔ Σ x : A, f(x) = y.
+
+  preimage : Image(f,y) → A
+  preimage (x,p) ≔ x.
+
+       (x,p) : Image(f,y)     (z,q) : Image(f,y)
+       ─────────────────────────────────────────── (Image-Unique)
+                         x = z
+
+The proof uses =f(x) = y = f(z)= and injectivity, so the fibre of an
+injection is subsingleton. No globally defined inverse =B → A= is
+manufactured from a mere injection. The type =Image(f,y)= does not
+assume that all =y : B= are in the image.
+
+* 3. Finite kernel observations and algorithmic completeness
+
+For =f : Fin n → Maybe(Fin m)=, domain enumeration decides:
+
+  total(f)        ≔ ∀ x : Fin n, f(x) ≠ nil
+  partial-inj(f)  ≔ ∀ x y : Fin n,
+                    f(x) = just b ∧ f(y) = just b ⇒ x = y
+  total-inj(f)    ≔ total(f) ∧ partial-inj(f).
+
+The implementation loops through all pairs of =Fin n=, rather than
+probabilistically sampling them. The independent Python model checks
+against an O(n²) equality-based specification, constructs a unique
+inverse-on-image, and checks composition with undefined inputs. An
+exhaustive finite check decides *that specific finite map*, not all
+functions or all inhabitant types.
+
+** Edge cases that must remain correct
+
+- =Fin 0 ↣ Fin 0= is inhabited (empty function).
+- No total injection =Fin 1 ↣ Fin 0= can exist.
+- An undefined input is NOT the defined value 0.
+- =Fin 2 ↣ Fin 3= may have no preimage for one target value.
+- Collision-freedom alone does not imply totality.
+- Totality alone does not imply collision-freedom.
+- A bad source image or budget exhaustion must never yield proof authority.
+
+* 4. Context embeddings and typed renamings
+
+The existing =Logic.Derivation.Indexed.Embedding= and
+=AssumptionEmbedding= record *order-preserving, scope-respecting*
+weakening maps. They are a specialized family of injections, not
+arbitrary permutations and certainly not all set-theoretic injections.
+
+For a renaming =ρ : Fin n → Fin m=, injectivity is a separate property:
+
+  Inj(ρ) ≔ ∀ i j, ρ i = ρ j ⇒ i = j.
+
+Even when =Inj(ρ)= holds, preserving a dependent telescope additionally
+requires type transport and binder preservation. An injective function
+on raw indices is not automatically a well-typed context morphism.
+Keep =TypedContextMorphisms= and the =J= double lift obligations intact.
+
+* 5. Compiler, kernel and metatheory obligations
+
+- [ ] Typecheck =proofs/Cycle29/Injections.agda= with Agda safe mode.
+- [ ] Typecheck prior Cycle 26–28 submissions; resolve actual failures.
+- [ ] Define a checked, pure, total function fragment in native Monad.
+- [ ] Implement propositional equality evidence checked by a small kernel.
+- [ ] Integrate =Injection= with existing scoped and typed renamings.
+- [ ] Develop finite-cardinality monotonicity and the pigeonhole theorem.
+- [ ] Prove partial-injection composition and totalization laws universally.
+- [ ] Keep stronger homotopy embeddings separate unless their extra laws
+      are explicit and accepted by the formal theory.
+- [ ] Do not derive global inverses or surjectivity from injectivity alone.
+
+* 6. Syntax and Unicode policy
+
+The paper uses =↣=, =⇀=, =∘=, =Σ=, =∀=, =≡=, =Γ=, =⊢=,
+=↪=, and =→= where justified. No Agda-style mixfix identifier was added.
+Stable descriptive names such as =compose-injection= and
+=preimage-on-image= are easier to read and do not require additional
+parser, precedence, or associativity rules in Monad. Mixfix may be revisited
+only when a concrete theorem or notation benefits materially.
+
+* 7. Primary references
+
+- Agda standard library, =Function.Bundles= and =Function.Structures=:
+  https://agda.github.io/agda-stdlib/master/Function.Bundles.html
+  https://agda.github.io/agda-stdlib/master/Function.Structures.html
+- Lean 4 mathlib, =Function.Embedding=:
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Logic/Embedding/Basic.html
+- PLFA, structural substitution: https://plfa.github.io/Substitution/
+
+The Agda and Lean libraries are references for design conventions, not
+proof of correctness of the new Monad code. The Agda submission remains
+UNCHECKED until mechanically typechecked, and the native proof-kernel
+boundary remains OPEN.

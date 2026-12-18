@@ -30,7 +30,8 @@ class FormatCliTests(unittest.TestCase):
         self.assertIn("monad build", build.stderr)
         self.assertNotIn("monad format", build.stderr)
         for command in ("new", "run", "clean", "install", "test", "check",
-                        "lint", "eval", "repl", "jit", "debug", "lsp", "spirv"):
+                        "lint", "eval", "repl", "jit", "debug", "lsp",
+                        "spirv"):
             with self.subTest(command=command):
                 page = self.invoke(command, "help")
                 self.assertEqual(page.returncode, 0, page.stderr)

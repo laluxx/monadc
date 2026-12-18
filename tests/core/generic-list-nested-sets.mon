@@ -1,0 +1,15 @@
+:TEST-ID tests.core.generic-list-nested-sets
+:TEST-CONTEXT doc.compiler.pipeline
+:TEST-PURPOSE Generic folds preserve the canonical representation of nested sets.
+:TEST-ATOM A set element carried through a quantified list retains its existing runtime box.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 Mwo=
+:TEST-TIER regression
+:TEST-MENU core
+
+import Data.Set
+
+module Main
+
+
+show (cardinality (unions {{1 2} {2 3}}))

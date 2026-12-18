@@ -1,0 +1,161 @@
+#+TITLE: Cycle 117 — Dependent Application Spines and Converted-Domain Σ Transport
+#+STARTUP: overview
+
+* Result and acceptance boundary
+
+SOURCE_READY: concrete Monad algorithms, proof-indexed evidence, original
+program-goal dispatch, compiler evidence projection and adversarial canaries.
+The canary's exact dependency closure contains 151 acyclic source modules.
+There is no second expression grammar or signature representation.
+
+Native compilation remains blocked before the twelve assertions execute.
+The observed compiler diagnostic is MON-90027 in Parameters.mon: generated
+ADT tag symbol refers to unknown constructor A. Nothing here establishes
+native execution, self-hosting, general substitution admissibility, or the
+soundness/completeness of the enlarged conversion judgment.
+
+* Research correspondence and local extension
+
+The pinned reference is [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L77-L81][Agda Core CPi]], with [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L258-L267][convPis]] as the algorithmic
+reference. It compares domains and aligns codomains in the extended scope.
+Monad already has checked identity context maps and concrete formation replay
+for that alignment. This cycle reuses them for dependent sums; upstream does
+not supply a Σ rule to port directly. This is explicitly a Monad extension.
+
+[[https://agda.readthedocs.io/en/latest/language/built-ins.html][Agda's builtin Σ specification]] gives snd p : B (fst p). That dependency is
+retained literally in our projection certificate, including for neutral pairs.
+A known field of a concrete pair may reduce later; the checker must not guess
+such a field when constructing the general projection type.
+
+* I. Converted domains for dependent sums
+
+The new authoritative conversion constructor is KCSigmaDomains:
+
+#+begin_example
+ K;Γ ⊢ A : U ℓ                  K;Γ ⊢ D : U ℓ
+ K;Γ ⊢ A ≡ D
+ K;Γ,A ⊢ B : U k                K;Γ,D ⊢ C : U k
+ K;Γ,A ⊢ C : U k                K;Γ,A ⊢ B ≡ C
+ -------------------------------------------------
+ K;Γ ⊢ Σ A B ≡ Σ D C
+#+end_example
+
+The proof-producing general converter now handles syntactically distinct Σ
+heads with convertible domains. It reconstructs domain formations, recursively
+compares domains, checks both typed identity maps, retains C's original and
+common-context formation, and compares B/C under Γ,A. The existing fixed-domain
+fast path remains available. All recursive comparison calls use smaller fuel.
+
+KDConvertedSigma retains the concrete context transport, domain/codomain
+equality and both complete Σ typings at their common external type. Its three
+projections return original typing and KernelConverts evidence. The new trusted
+rule still requires a metatheoretic justification for the complete Monad kernel;
+source/model contracts are not that proof.
+
+* II. An application has two checked result fibres
+
+CheckedApplicationTransport reconstructs:
+
+#+begin_example
+ f : Tin                 Tin ≡ Π A B : U (ℓ ⊔ k)
+ A ≡ D : U ℓ             Π A B ≡ Π D C : U (ℓ ⊔ k)
+ a : A                   B[a] ≡ C[a] : U k
+
+ f a : B[a]              f a : C[a]             f a : B[a]
+ original application    common application     symmetric conversion back
+#+end_example
+
+Each displayed type equality is independently replayed by the general checker.
+In particular B[a] ≡ C[a] is checked as a concrete obligation; it is not inferred
+from a missing universal substitution theorem. KKernelConversion reclassifies
+the function/argument, KApplication constructs both applications, and symmetric
+fibre conversion returns the common result to its original fibre.
+
+The entry accepting a prefix proof is an internal typed capability. The public
+spine entry takes raw source/type/views and reconstructs that prefix typing.
+An ApplicationView contains only original argument/type expressions and levels;
+it is requested typing metadata, not another term representation.
+
+* III. Finite spines propagate the computed dependent type
+
+At every step, the next prefix is App prefix argument, its type is exactly
+C[argument], and its retained proof is application-common checked. The checker
+does not discard that derivation and guess a fresh prefix type. The next view
+must independently agree with the preceding computed type.
+
+The certificate is indexed by the whole view list and the exact final term/type.
+The exact replay entry compares both computed indices with the caller's claims
+using scoped structural identity. A definitionally equal but structurally
+changed final claim is deliberately not an exact-endpoint certificate.
+Spine length and recursive comparison fuel both bound construction.
+
+* IV. Dependent pairs and projections preserve original annotations
+
+Σ projection transport checks pair : Σ A B, proves Σ A B ≡ Σ D C, and checks
+B[First pair] ≡ C[First pair] : U k. It retains both pair typings, both first
+projection typings, both second projection typings and the second projection
+converted back to its original fibre.
+
+The pair entry checks the original expression Pair x y (Σ A B). Its target
+view inhabits Σ D C through type conversion; its raw annotation is unchanged.
+This cycle does not claim congruence between differently annotated raw pairs,
+record eta, or general dependent argument congruence at arbitrary fibres.
+
+* V. Original compiler admission and evidence handoff
+
+GoalDependentSpine and GoalSigmaProjectionTransport are raw KernelGoal requests.
+KernelProgramChecking reconstructs their evidence and preserves phase-specific
+errors. KernelProgramEvidence handles both constructors: the spine projects its
+actual final expression typing; Σ projects Second pair at the original fibre.
+This extends the existing checked worklist, with no alternate compiler AST.
+The two positive dispatcher canaries also call goal-judgment and demand an actual
+HasExpression result. A Boolean source observation cannot satisfy that path.
+
+* Verification observed
+
+- 25 new Python tests: 11 source/closure/trust contracts and 14 independent
+  semantic experiments. These do not execute the Monad proof builders.
+- 2,000 generated dependent view instances, checked with the existing independent
+  closure-based normalization-by-evaluation oracle. Whole expressions are inferred
+  afresh there; it does not transcribe the new proof-record/spine algorithm.
+- The reference adversaries distinguish outer/inner neutral endpoints, wrong
+  argument domains, unrelated fibres, malformed families and guessed projections.
+- Twelve real Monad assertions are authored; the native runner discovers twelve.
+  No assertion executed: the Parameters.mon compiler error occurs first.
+- 219 selected existing regressions pass: 88 from Cycles 112–116 (including
+  the actual safe Agda lifting-model check), 63 from 107–109, and 68 from
+  110–111. No all-repository regression claim is made.
+- Current maintained stage manifests are refreshed after reviewing the new kernel
+  rule, goal constructors and original dependency closure. This updates source
+  provenance, not native acceptance. Historical 103/104 snapshots lack their
+  original generator tools in this checkout; no all-historical-manifest claim.
+
+No new Agda proof is claimed. Cycle 116's safe finite-variable model is rerun
+through the recent regression suite, and its scope remains local lifting laws.
+All subsystem estimates hold at their Cycle 116 values pending stronger evidence;
+production integration and end-to-end self-hosting remain 0%.
+
+* Reproduce
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle117*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[23456]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle10[789]*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelDependentEliminationCanaries \
+  --manifest core/bootstrap/cycle117-dependent-elimination.json --check
+MONAD_CORE_TEST_FILTER=KernelDependentEliminationCanaries ./make --no-color core
+#+end_src
+
+Logs belong under build/test/cycle117/. The full-tree audit still identifies
+Syntax.Agda.ScopeGraph as absent. The earlier canonical case-field execution
+failure and universe engine's LevelConstraints arity failure also remain open;
+none is repaired by adding the dependent elimination source slice.
+
+* Next bounded slice
+
+Cycle 118 remains dependent record formation, telescope-driven field checking
+and projection conversion, using original declaration membership. Record eta
+must have explicit admissibility premises; do not grant equality from field
+count, a printed record name or unchecked field substitution. Keep native
+execution failures on the acceptance path while making the source slice concrete.

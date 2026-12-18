@@ -1,0 +1,68 @@
+#+TITLE: Monad Emit / HIR — Autonomous Python Contracts
+#+STARTUP: overview
+
+* How to run
+
+These Python 3 =unittest= contracts deliberately live in =emit/contrats/=, the
+requested runner directory. They are executable from any current working
+directory; they locate =emit/= using the containing file path.
+
+#+begin_src sh
+cd emit
+python3 -m unittest discover -s contrats -p 'test_*.py' -v
+# equivalent convenient target
+make hir-contracts
+#+end_src
+
+No pip packages, network access, fixtures downloaded from remote hosts or
+unsafe source rewriting are required. GCC/Clang-compatible C build tools and
+the current Emit static library are required; native linking additionally
+requires Linux x86-64 and is explicitly skipped elsewhere.
+
+* Contract vs implementation boundaries
+
+| Contract | Behavior enforced |
+|----------+-------------------|
+| =test_hir_semantic.py= / malformed | Duplicate/unbound names, type mismatches, invalid DAG, exponential DAG expansion cap, atomic destination rejection |
+| =test_hir_semantic.py= / differential | Four equation families, both branches, O2 preservation, trap avoided on untaken guard |
+| =test_hir_semantic.py= / projection | UTF-8 mathematical projection deterministic and human-readable |
+| =test_hir_module_regressions.py= | Previous MHIR canonical transport, cache/invalidations and Cycle 03 external ELF native ABI stay working |
+| =test_hir_native.py= | Two real native ELF functions, pre-/post-O2 objects, linked with a C caller, 632 runtime inputs |
+| =test_hir_lisp.py= | Five structural Lisp round-trips, failure-atomic parser rejects, and mathematical tree projection |
+| =test_hir_context.py= | Four-thread optimizer context/PGO isolation, failed-oracle module transaction rollback |
+| =test_hir_a64.py= | AArch64 ET_REL, symbol+CALL26 relocations, deterministic objects, failure atomicity, opcode disassembly and Clang/LLD O0/O2 cross-link (QEMU runtime optional) |
+| =test_hir_patterns.py= | Exhaustive Option/Result/region negative cases, 10,488 pre/O2 interpreter inputs, 8 linked x86 ELF objects |
+
+Native runtime check exercises =abs(x-y)= for 285 pairs and =safe_div(x)= for
+31 arguments at each of O0 and O2: 632 calls altogether.
+The previous interpreter suite checks 25 x-values x 19 y-values x 4
+equation families and two optimization levels: 3,800 evaluations. The new
+Cycle 05 interpreter corpus checks 57 x-values x 23 y-values x 4 families
+and two optimization levels: 10,488 additional evaluations.
+
+* Auto-run integration
+
+Invoke =make hir-contracts= in an existing contract runner after
+=make check=. This target builds only the required test driver and launches
+the Python unittest suite with failure propagated through the exit code.
+Python contracts do *not* call =git=, =curl=, privileged code or destructive
+operations. Generated native objects and linked test executables live under
+=emit/build/=, which can be deleted safely via =make clean=.
+
+* Scope of guarantees
+
+These are bounded behavioral contracts, not universal arithmetic proofs or
+cross-target certification. The executable HIR currently supports scalar i64,
+Bool-as-i64, internally tagged Option/Result i64, exhaustive matches, lexical
+=def=, named regions and lazy guarded branching. Aggregate ABI and other types,
+resources, general patterns, nested closure captures and checked arithmetic
+must be added and tested in later cycles. The unchanged underlying IR evaluator
+and optimizer still carry their inherited limitations.
+
+* Cycle 08 — C and Monad share verified HIR
+
+=test_hir_c_a64_phi.py= checks tagged/guarded SSA PHI edge lowering,
+parallel loop backedges, checked signed division, C LP64/LLP64 data models,
+O0/O2 native x86 execution and AArch64 ELF/disassembly/cross-link. QEMU
+execution runs when an emulator is installed; successful linking alone is
+never reported as AArch64 runtime proof.

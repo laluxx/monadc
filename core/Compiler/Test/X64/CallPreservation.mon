@@ -1,0 +1,405 @@
+;;; CallPreservation.mon --- Call-aware block-local allocation and ABI laws
+;;;
+;;; These tests target the actual Monad graph/ABI/object implementation.
+;;; The independent GNU reference is a separate hardware validation lane.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.HomeIntervals
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Lower
+import Compiler.Pass.Effects.CallABI
+import Compiler.Pass.Effects.Object
+import Compiler.Pass.Effects.Audit
+import Compiler.Analysis.Liveness.Effects
+
+module Compiler.Test.X64.CallPreservation where
+
+;;; I. Boundary semantics: defined by a call, consumed by a call,
+;;; and preserved THROUGH a call are three different situations.
+
+call-chain41 : EffectCFG
+call-chain41 = EffectGraph 60 [0,1]
+  [EffectBasicBlock 60 []
+    [Compute 10 Copy [Parameter 0],
+     Compute 11 Copy [Parameter 1],
+     Invoke 12 "foreign_eight"
+       [Register 10, Register 11, Constant 3, Constant 4,
+        Constant 5, Constant 6, Constant 7, Constant 8],
+     Compute 13 Add [Register 10, Register 12],
+     Invoke 14 "foreign_eight"
+       [Register 13, Constant 2, Constant 3, Constant 4,
+        Constant 5, Constant 6, Constant 7, Constant 8],
+     Compute 15 BitXor [Register 13, Register 14]]
+    (SSAReturn (Register 15))]
+
+fixture-register? : EffectFrame → ValueId → GPR → Bool
+fixture-register? frame value wanted =
+  value-location frame value
+    | Right (EffectResident _ reg) = register=? reg wanted
+    | _ = False
+
+span-call-crossing-law : Bool
+span-call-crossing-law =
+  check-source-home-fact? (effect-blocks call-chain41)
+    (FactForHome 10 (CallLiveLifetime 60 0 3)) and
+  not (check-source-home-fact? (effect-blocks call-chain41)
+    (FactForHome 10 (LocalLifetime 60 0 3))) and
+  check-source-home-fact? (effect-blocks call-chain41)
+    (FactForHome 11 (LocalLifetime 60 1 2)) and
+  not (check-source-home-fact? (effect-blocks call-chain41)
+    (FactForHome 11 (CallLiveLifetime 60 1 2))) and
+  check-source-home-fact? (effect-blocks call-chain41)
+    (FactForHome 12 (LocalLifetime 60 2 3)) and
+  check-source-home-fact? (effect-blocks call-chain41)
+    (FactForHome 13 (CallLiveLifetime 60 3 5))
+
+mixed-span-interference-law : Bool
+mixed-span-interference-law =
+  not (home-lifetimes-disjoint? (LocalLifetime 60 1 3) (CallLiveLifetime 60 3 5)) and
+  not (home-lifetimes-disjoint? (CallLiveLifetime 60 0 3) (CallLiveLifetime 60 3 5)) and
+  home-lifetimes-disjoint? (CallLiveLifetime 60 0 3) (LocalLifetime 60 4 5) and
+  home-lifetimes-disjoint? (CallLiveLifetime 60 0 8) (CallLiveLifetime 9 0 8)
+
+checked-call-chain-frame : Either EffectFrameError EffectFrame
+checked-call-chain-frame =
+  verify-effect-ssa 200 call-chain41
+    | Left _ = Left InvalidHomeInventory
+    | Right accepted =
+        frame-for-effects accepted
+          | Left err = Left err
+          | Right frame = validate-effect-frame-for accepted frame
+
+call-live-bank-law : Bool
+call-live-bank-law =
+  checked-call-chain-frame
+    | Left _ = False
+    | Right frame =
+        fixture-register? frame 10 R12 and fixture-register? frame 11 R8 and
+        fixture-register? frame 12 R9 and fixture-register? frame 13 R13 and
+        fixture-register? frame 14 R8 and fixture-register? frame 15 R9 and
+        nat-equal? (effect-value-words frame) 0 and
+        nat-equal? (effect-callee-count frame) 2 and
+        nat-equal? (effect-callee-start frame) 2 and
+        nat-equal? (effect-phi-start frame) 4 and
+        nat-equal? (effect-snapshot-start frame) 4 and
+        nat-equal? (effect-outgoing-start frame) 12 and
+        nat-equal? (frame-bytes (effect-frame-plan frame)) 112
+
+verified-live-crosscheck-law : Bool
+verified-live-crosscheck-law =
+  verify-effect-ssa 200 call-chain41
+    | Left _ = False
+    | Right source =
+        verify-effect-liveness 200 source
+          | Left _ = False
+          | Right live =
+              checked-call-chain-frame
+                | Left _ = False
+                | Right frame = check-verified-call-homes? frame live
+
+volatile-live-crosscheck-rejected-law : Bool
+volatile-live-crosscheck-rejected-law =
+  frame-with-homes call-chain41
+    [EffectResident 10 R8, EffectResident 11 R9, EffectResident 12 RCX,
+     EffectResident 13 R13, EffectResident 14 R8, EffectResident 15 R9]
+    | Left _ = False
+    | Right frame =
+        not (check-call-live-home frame (CallAlive (AtEffect 60 2)
+          12 [10,11] [10,12])) and
+        check-call-live-home frame (CallAlive (AtEffect 60 4)
+          14 [13] [13,14])
+
+;;; II. Explicit save words and return order. No push/pop count skew.
+
+save-restore-sequence-law : Bool
+save-restore-sequence-law =
+  checked-call-chain-frame
+    | Left _ = False
+    | Right frame =
+        instructions=? (effect-callee-saves frame)
+          [Move64ToMemory (LocalWord 2) R12, Move64ToMemory (LocalWord 3) R13] and
+        instructions=? (effect-return-epilogue frame)
+          [Move64 R13 (FromMemory (LocalWord 3)),
+           Move64 R12 (FromMemory (LocalWord 2)), ReleaseFrame] and
+        frame-abi-alignment? frame and frame-regions-disjoint? frame
+
+return-before-restoration-law : Bool
+return-before-restoration-law =
+  checked-call-chain-frame
+    | Left _ = False
+    | Right frame =
+        lower-effect-terminator frame [] 60 (SSAReturn (Register 10))
+          | Right (NativeEnd code ReturnWord) =
+              instructions=? code
+                [Move64 RAX (FromGPR R12),
+                 Move64 R13 (FromMemory (LocalWord 3)),
+                 Move64 R12 (FromMemory (LocalWord 2)), ReleaseFrame]
+          | _ = False
+
+foreign-result-into-register-law : Bool
+foreign-result-into-register-law =
+  checked-call-chain-frame
+    | Left _ = False
+    | Right frame =
+        lower-effect-call frame 12 "foreign_eight"
+          [Register 10, Register 11, Constant 3, Constant 4,
+           Constant 5, Constant 6, Constant 7, Constant 8]
+          | Left _ = False
+          | Right code =
+              call-atoms-after code
+                | Just (symbol, after) =
+                    primStringEquality symbol "foreign_eight" and
+                    call-atoms=? after [ExistingInstruction (Move64 R9 (FromGPR RAX))]
+                | _ = False
+
+;;; III. Pressure uses the five preserved registers, then owned words.
+;;; The snapshots accept duplicates and volatile sources at their end.
+
+call-pressure41 : EffectCFG
+call-pressure41 = EffectGraph 7 [0,1,2,3,4,5,6,7]
+  [EffectBasicBlock 7 []
+    [Compute 40 Copy [Parameter 0],
+     Compute 41 Copy [Parameter 1],
+     Compute 42 Copy [Parameter 2],
+     Compute 43 Copy [Parameter 3],
+     Compute 44 Copy [Parameter 4],
+     Compute 45 Copy [Parameter 5],
+     Compute 46 Copy [Parameter 6],
+     Invoke 70 "foreign_eight"
+       [Register 40, Register 41, Register 42, Register 43,
+        Register 44, Register 45, Register 46, Parameter 7],
+     Compute 80 Add [Register 40, Register 41],
+     Compute 81 Add [Register 42, Register 43],
+     Compute 82 Add [Register 44, Register 45],
+     Compute 83 Add [Register 46, Register 70],
+     Compute 84 Add [Register 80, Register 81],
+     Compute 85 Add [Register 82, Register 83],
+     Compute 86 Add [Register 84, Register 85]]
+    (SSAReturn (Register 86))]
+
+slot-is? : EffectFrame → ValueId → SlotId → Bool
+slot-is? frame value wanted =
+  value-slot frame value
+    | Left _ = False
+    | Right slot = nat-equal? slot wanted
+
+call-pressure-law : Bool
+call-pressure-law =
+  verify-effect-ssa 200 call-pressure41
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              fixture-register? frame 40 R12 and fixture-register? frame 44 RBX and
+              slot-is? frame 45 0 and slot-is? frame 46 1 and
+              nat-equal? (effect-callee-count frame) 5 and
+              frame-abi-alignment? frame and frame-regions-disjoint? frame
+
+;;; IV. Disallow forged homes and unauthorized memory/register changes.
+
+bad-call-home-plan? : List EffectHome → Bool
+bad-call-home-plan? homes =
+  verify-effect-ssa 200 call-chain41
+    | Left _ = False
+    | Right source =
+        frame-with-homes call-chain41 homes
+          | Left _ = True
+          | Right frame =
+              validate-effect-frame-for source frame
+                | Left _ = True
+                | Right _ = False
+
+volatile-call-crossing-rejected-law : Bool
+volatile-call-crossing-rejected-law =
+  bad-call-home-plan?
+    [EffectResident 10 R8, EffectResident 11 R9, EffectResident 12 RCX,
+     EffectResident 13 R13, EffectResident 14 R8, EffectResident 15 R9]
+
+callee-overlap-rejected-law : Bool
+callee-overlap-rejected-law =
+  bad-call-home-plan?
+    [EffectResident 10 R12, EffectResident 11 R8, EffectResident 12 R9,
+     EffectResident 13 R12, EffectResident 14 R8, EffectResident 15 R9]
+
+frame-pointer-home-rejected-law : Bool
+frame-pointer-home-rejected-law =
+  bad-call-home-plan?
+    [EffectResident 10 RBP, EffectResident 11 R8, EffectResident 12 R9,
+     EffectResident 13 R13, EffectResident 14 R8, EffectResident 15 R9]
+
+reserved-save-memory-rejected-law : Bool
+reserved-save-memory-rejected-law =
+  checked-call-chain-frame
+    | Left _ = False
+    | Right frame =
+        not (abi-body-instruction? frame (Move64ToMemory (LocalWord 2) RAX)) and
+        not (abi-body-instruction? frame (Add64 RAX (FromMemory (LocalWord 3)))) and
+        not (abi-body-instruction? frame (MoveImmediate64 R15 0)) and
+        not (abi-body-instruction? frame (Sub64 RSP (FromSigned32 8))) and
+        not (abi-body-instruction? frame ReleaseFrame) and
+        abi-body-instruction? frame (Move64 R12 (FromGPR RAX))
+
+missing-restore-rejected-law : Bool
+missing-restore-rejected-law =
+  checked-call-chain-frame
+    | Left _ = False
+    | Right frame =
+        not (abi-return-ready? frame
+          (machine-atoms [Move64 RAX (FromGPR R9), ReleaseFrame])) and
+        not (abi-return-ready? frame
+          (machine-atoms [Move64 RAX (FromGPR R9),
+            Move64 R12 (FromMemory (LocalWord 2)),
+            Move64 R13 (FromMemory (LocalWord 2)), ReleaseFrame])) and
+        abi-return-ready? frame
+          (machine-atoms ([Move64 RAX (FromGPR R9)] ++ effect-return-epilogue frame))
+
+;;; V. Actual object writer and alternate old allocation.
+
+cycle40-and41-accepted? : EffectCFG → Bool
+cycle40-and41-accepted? graph =
+  verify-effect-ssa 300 graph
+    | Left _ = False
+    | Right source =
+        cycle40-frame-for-effects source
+          | Left _ = False
+          | Right oldFrame =
+              propose-effect-native-with-frame source oldFrame
+                | Left _ = False
+                | Right old =
+                    check-effect-native old
+                      | Left _ = False
+                      | Right _ =
+                          write-effect-object "cycle40" old
+                            | Left _ = False
+                            | Right _ =
+                                source-to-object-accepts? 300 "cycle41" graph
+
+both-call-plans-law : Bool
+both-call-plans-law =
+  cycle40-and41-accepted? call-chain41 and cycle40-and41-accepted? call-pressure41
+
+forged-writer-prologue-law : Bool
+forged-writer-prologue-law =
+  verify-effect-ssa 200 call-chain41
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              write-effect-object "bad_save"
+                (EffectNative source (effect-native-frame program)
+                  (effect-native-routes program) [] (effect-native-blocks program))
+                | Left ObjectEffectABIInvalid = True
+                | _ = False
+
+remove-return-restores : List CallBlock → List CallBlock
+remove-return-restores [] = []
+remove-return-restores (CallBasicBlock name body prep ReturnWord ∷ rest) =
+  CallBasicBlock name body
+    (machine-atoms [MoveImmediate64 RAX 0, ReleaseFrame]) ReturnWord ∷ rest
+remove-return-restores (head ∷ rest) = head ∷ remove-return-restores rest
+
+forged-writer-epilogue-law : Bool
+forged-writer-epilogue-law =
+  verify-effect-ssa 200 call-chain41
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              write-effect-object "bad_restore"
+                (EffectNative source (effect-native-frame program)
+                  (effect-native-routes program) (effect-native-prologue program)
+                  (remove-return-restores (effect-native-blocks program)))
+                | Left ObjectEffectABIInvalid = True
+                | _ = False
+
+;;; VI. Odd saved masks and exits that do not execute the allocating block.
+
+multi-exit41 : EffectCFG
+multi-exit41 = EffectGraph 10 [0,1,2,3,4,5,6,7]
+  [EffectBasicBlock 91 [] [] (SSAReturn (Constant 91)),
+   EffectBasicBlock 83 []
+    [Compute 1 Copy [Parameter 1], Compute 2 Copy [Parameter 2],
+     Compute 3 Copy [Parameter 3],
+     Invoke 4 "foreign_eight"
+       [Register 1, Register 2, Register 3, Parameter 4,
+        Parameter 5, Parameter 6, Parameter 7, Constant 1],
+     Compute 5 Add [Register 1, Register 2],
+     Compute 6 BitXor [Register 3, Register 4],
+     Compute 7 Equal [Register 5, Register 6]]
+    (SSABranch (Register 7) 19 71),
+   EffectBasicBlock 10 [] [] (SSABranch (Parameter 0) 83 91),
+   EffectBasicBlock 19 [] [] (SSAReturn (Constant 19)),
+   EffectBasicBlock 71 [] [] (SSAReturn (Constant 71))]
+
+count-return-blocks : List CallBlock → Nat
+count-return-blocks [] = 0
+count-return-blocks (CallBasicBlock _ _ _ ReturnWord ∷ rest) =
+  S (count-return-blocks rest)
+count-return-blocks (_ ∷ rest) = count-return-blocks rest
+
+odd-save-mask-multiple-exits-law : Bool
+odd-save-mask-multiple-exits-law =
+  verify-effect-ssa 300 multi-exit41
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              let frame = effect-native-frame program in
+              nat-equal? (effect-callee-count frame) 3 and
+              nat-equal? (frame-bytes (effect-frame-plan frame)) 176 and
+              nat-equal? (count-return-blocks (effect-native-blocks program)) 3 and
+              effect-abi-envelope? program and
+              source-to-object-accepts? 300 "odd_mask" multi-exit41
+
+missing-save-region-rejected-law : Bool
+missing-save-region-rejected-law =
+  verify-effect-ssa 200 call-chain41
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right (StackFrame plan homes phi count snap capacity outgoing) =
+              validate-effect-frame-for source
+                (StackFrame plan homes (nat-sub phi 1) count snap capacity outgoing)
+                | Left _ = True
+                | Right _ = False
+
+resident-call-result-survives : EffectCFG
+resident-call-result-survives = EffectGraph 15 []
+  [EffectBasicBlock 15 []
+    [Invoke 100 "first_call" [Constant 3],
+     Invoke 110 "second_call" [Register 100],
+     Compute 120 Add [Register 100, Register 110]]
+    (SSAReturn (Register 120))]
+
+result-live-across-next-call-law : Bool
+result-live-across-next-call-law =
+  verify-effect-ssa 200 resident-call-result-survives
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              fixture-register? frame 100 R12 and
+              fixture-register? frame 110 R8 and
+              nat-equal? (effect-callee-count frame) 1 and
+              source-to-object-accepts? 200 "call_result_live" resident-call-result-survives

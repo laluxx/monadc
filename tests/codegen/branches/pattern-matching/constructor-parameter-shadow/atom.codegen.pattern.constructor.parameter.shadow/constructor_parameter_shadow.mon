@@ -1,0 +1,20 @@
+:TEST-ID tests.codegen.pattern.constructor-parameter-shadow
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A constructor field pattern may shadow the function parameter without changing projections of later fields.
+:TEST-EXPECT compile, run, stdout
+:TEST-EXPECT-STDOUT-B64 MjAK
+:TEST-MENU branches/pattern-matching/constructor-parameter-shadow
+:TEST-MENU-PATH codegen/branches/pattern-matching/constructor-parameter-shadow
+:TEST-SECTION codegen
+
+module Main []
+
+data Pair :: Set
+  Pair : Int → Int → Pair
+
+second : (pair : Pair) → Int
+second (Pair pair other) = other
+
+show (second (Pair 10 20))

@@ -1,0 +1,40 @@
+:TEST-ID tests.core.char-primitive-codepoint
+:TEST-CONTEXT dec.text-unicode-scalar-conversion-2026-08-11
+:TEST-PURPOSE Builtin.Char converts Unicode scalar values to their exact code points.
+:TEST-ATOM primCharToNat receives the scalar value, not a boxed ADT pointer.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+
+import Builtin.Nat
+import Builtin.Char
+import Data.Either
+import Data.Nat
+import Text.Unicode
+
+module Main
+
+char-code-65 : Nat
+char-code-65 =
+  unicode-scalar 65
+    | Left _ = 0
+    | Right scalar = primCharToNat scalar
+
+char-code-233 : Nat
+char-code-233 =
+  unicode-scalar 233
+    | Left _ = 0
+    | Right scalar = primCharToNat scalar
+
+char-code-8364 : Nat
+char-code-8364 =
+  unicode-scalar 8364
+    | Left _ = 0
+    | Right scalar = primCharToNat scalar
+
+tests
+  assert-eq (nat-to-int char-code-65) 65
+    "primCharToNat converts the ASCII scalar value"
+  assert-eq (nat-to-int char-code-233) 233
+    "primCharToNat preserves a non-ASCII scalar in the native byte range"
+  assert-eq (nat-to-int char-code-8364) 8364
+    "primCharToNat preserves a scalar outside the native byte range"

@@ -1,0 +1,239 @@
+;;; DeadHomeEmission.mon --- physical-home and frame-elision regressions
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Int
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Calls.Layout
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Lower
+import Compiler.Pass.Effects.DeadHomes
+import Compiler.Pass.Effects.FrameOmit
+import Compiler.Pass.Effects.Object
+import Compiler.Pass.Effects.Audit
+
+module Compiler.Test.X64.DeadHomeEmission where
+
+store-home : Nat → CallAtom
+store-home slot = ExistingInstruction (Move64ToMemory (LocalWord slot) RAX)
+
+read-home : Nat → CallAtom
+read-home slot = ExistingInstruction (Add64 RAX (FromMemory (LocalWord slot)))
+
+dead-home-plan-is? : Nat → List CallBlock → List CallBlock → Nat → Bool
+dead-home-plan-is? words old expected count =
+  eliminate-dead-homes words old
+    | DeadHomesRemoved new removed =
+        call-blocks=? new expected and nat-equal? removed count
+
+;;; Physical reused homes: the first write is killed before observation;
+;;; the second is read via ALU memory. Non-value region writes survive.
+
+overwritten-home-law : Bool
+overwritten-home-law =
+  dead-home-plan-is? 2
+    [CallBasicBlock 9 [[store-home 0, store-home 1, store-home 0,
+                        read-home 0, store-home 2]] [] ReturnWord]
+    [CallBasicBlock 9 [[store-home 0, read-home 0, store-home 2]] [] ReturnWord]
+    2
+
+successor-home-law : Bool
+successor-home-law =
+  dead-home-plan-is? 2
+    [CallBasicBlock 11 [[store-home 0, store-home 1]] [] (BranchNonzero 20 30),
+     CallBasicBlock 30 [] [] ReturnWord,
+     CallBasicBlock 20 [[read-home 0]] [] ReturnWord]
+    [CallBasicBlock 11 [[store-home 0]] [] (BranchNonzero 20 30),
+     CallBasicBlock 30 [] [] ReturnWord,
+     CallBasicBlock 20 [[read-home 0]] [] ReturnWord] 1
+
+loop-home-law : Bool
+loop-home-law =
+  dead-home-plan-is? 2
+    [CallBasicBlock 50 [[read-home 0, store-home 0, store-home 1]] []
+      (BranchNonzero 50 80),
+     CallBasicBlock 80 [] [] ReturnWord]
+    [CallBasicBlock 50 [[read-home 0, store-home 0]] [] (BranchNonzero 50 80),
+     CallBasicBlock 80 [] [] ReturnWord] 1
+
+phi-bridge-read-law : Bool
+phi-bridge-read-law =
+  dead-home-plan-is? 1
+    [CallBasicBlock 2 [[store-home 0]] [] (JumpBlock 17),
+     CallBasicBlock 17 [[read-home 0, store-home 4]] [] (JumpBlock 3),
+     CallBasicBlock 3 [] [] ReturnWord]
+    [CallBasicBlock 2 [[store-home 0]] [] (JumpBlock 17),
+     CallBasicBlock 17 [[read-home 0, store-home 4]] [] (JumpBlock 3),
+     CallBasicBlock 3 [] [] ReturnWord] 0
+
+foreign-barrier-law : Bool
+foreign-barrier-law =
+  dead-home-plan-is? 2
+    [CallBasicBlock 1 [[store-home 0], [ExternalJumpAndLink "foreign", store-home 1],
+                       [store-home 0]] [] ReturnWord]
+    [CallBasicBlock 1 [[store-home 0], [ExternalJumpAndLink "foreign", store-home 1],
+                       []] [] ReturnWord] 1
+
+missing-successor-conservative-law : Bool
+missing-successor-conservative-law =
+  dead-home-plan-is? 1
+    [CallBasicBlock 1 [[store-home 0]] [] (JumpBlock 99)]
+    [CallBasicBlock 1 [[store-home 0]] [] (JumpBlock 99)] 0
+
+duplicate-label-fallback-law : Bool
+duplicate-label-fallback-law =
+  dead-home-plan-is? 1
+    [CallBasicBlock 1 [[store-home 0]] [] ReturnWord, CallBasicBlock 1 [] [] ReturnWord]
+    [CallBasicBlock 1 [[store-home 0]] [] ReturnWord, CallBasicBlock 1 [] [] ReturnWord] 0
+
+forged-live-removal-law : Bool
+forged-live-removal-law =
+  not (verify-home-pruning? [0] [HomeLiveAt 1 []]
+    [CallBasicBlock 1 [[store-home 0, read-home 0]] [] ReturnWord]
+    [CallBasicBlock 1 [[read-home 0]] [] ReturnWord])
+
+forged-loop-certificate-law : Bool
+forged-loop-certificate-law =
+  not (verify-home-pruning? [0] [HomeLiveAt 1 [], HomeLiveAt 2 []]
+    [CallBasicBlock 1 [[store-home 0]] [] (JumpBlock 2),
+     CallBasicBlock 2 [[read-home 0]] [] (JumpBlock 1)]
+    [CallBasicBlock 1 [[]] [] (JumpBlock 2),
+     CallBasicBlock 2 [[read-home 0]] [] (JumpBlock 1)])
+
+forged-call-removal-law : Bool
+forged-call-removal-law =
+  not (verify-home-pruning? [0] [HomeLiveAt 1 [0]]
+    [CallBasicBlock 1 [[ExternalJumpAndLink "foreign", store-home 0]] [] ReturnWord]
+    [CallBasicBlock 1 [[ExternalJumpAndLink "foreign"]] [] ReturnWord])
+
+;;; Source-facing native/ELF pipeline. Parameter IDs need not be ordinal.
+
+leaf42 : EffectCFG
+leaf42 = EffectGraph 44 [90, 12]
+  [EffectBasicBlock 44 [] [Compute 8 Add [Parameter 90, Parameter 12]]
+    (SSAReturn (Register 8))]
+
+no-parameter-leaf42 : EffectCFG
+no-parameter-leaf42 = EffectGraph 1 []
+  [EffectBasicBlock 1 [] [] (SSAReturn (Constant 42))]
+
+stack-leaf42 : EffectCFG
+stack-leaf42 = EffectGraph 1 [11,22,33,44,55,66,77]
+  [EffectBasicBlock 1 [] [] (SSAReturn (Parameter 77))]
+
+call-leaf42 : EffectCFG
+call-leaf42 = EffectGraph 1 [9]
+  [EffectBasicBlock 1 [] [Invoke 7 "foreign" [Parameter 9]]
+    (SSAReturn (Register 7))]
+
+emission-shape? : EffectCFG → Bool → Bool
+emission-shape? graph omitted =
+  verify-effect-ssa 300 graph
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              let emission = plan-effect-emission program in
+              emission-shape-matches? emission omitted and
+              source-to-object-accepts? 300 "cycle42" graph
+
+emission-shape-matches? : EffectEmission → Bool → Bool
+emission-shape-matches? emission True =
+  emission-frame-omitted? emission and
+  nat-equal? (frame-bytes (emission-frame emission)) 0 and
+  instructions=? (emission-prologue emission) [] and
+  frame-free-blocks? (emission-blocks emission)
+emission-shape-matches? emission False =
+  not (emission-frame-omitted? emission)
+
+register-leaf-object-law : Bool
+register-leaf-object-law = emission-shape? leaf42 True
+
+constant-leaf-object-law : Bool
+constant-leaf-object-law = emission-shape? no-parameter-leaf42 True
+
+stack-parameter-frame-law : Bool
+stack-parameter-frame-law = emission-shape? stack-leaf42 False
+
+foreign-call-frame-law : Bool
+foreign-call-frame-law = emission-shape? call-leaf42 False
+
+incoming-overwrite-law : Bool
+incoming-overwrite-law =
+  let blocks = [CallBasicBlock 7 [[ExistingInstruction (MoveImmediate64 RDX 99)]] [] ReturnWord] in
+  word-source=? (forward-source (forwardable-parameters 0 [9,8,7] blocks)
+    (FromMemory (ParameterWord 7))) (FromMemory (ParameterWord 7)) and
+  word-source=? (forward-source (forwardable-parameters 0 [9,8,7] blocks)
+    (FromMemory (ParameterWord 9))) (FromGPR RDI)
+
+frame-free-whitelist-law : Bool
+frame-free-whitelist-law =
+  frame-free-instruction? (Add64 RAX (FromGPR RDI)) and
+  not (frame-free-instruction? (Move64 RAX (FromMemory (IncomingArgument 16)))) and
+  not (frame-free-instruction? (Move64 R12 (FromGPR RAX))) and
+  not (frame-free-instruction? (Move64 RAX (FromGPR RSP))) and
+  not (frame-free-instruction? ReleaseFrame)
+
+forged-forwarding-law : Bool
+forged-forwarding-law =
+  verify-effect-ssa 300 leaf42
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              not (verify-frame-omission? program (effect-native-blocks program)
+                [CallBasicBlock 44 [] [ExistingInstruction (Move64 RAX (FromGPR RSI))]
+                  ReturnWord])
+
+;;; Four simultaneous resident values force dead physical spills; after
+;;; pruning the only surviving stores and reads are register operations.
+pressure-leaf42 : EffectCFG
+pressure-leaf42 = EffectGraph 19 [10,20]
+  [EffectBasicBlock 19 []
+    [Compute 1 Add [Parameter 10, Constant 1],
+     Compute 2 Add [Parameter 20, Constant 2],
+     Compute 3 Add [Parameter 10, Constant 3],
+     Compute 4 Add [Parameter 20, Constant 4],
+     Compute 5 BitXor [Register 1, Register 2],
+     Compute 6 Add [Register 1, Register 2],
+     Compute 7 Add [Register 3, Register 4]]
+    (SSAReturn (Register 7))]
+
+actual-dead-home-object-law : Bool
+actual-dead-home-object-law =
+  compile-effect-object 300 "pressure42" pressure-leaf42
+    | Left _ = False
+    | Right accepted =
+        let object = accepted-effect-object accepted in
+        nat-less? 0 (effect-object-dead-stores object) and
+        effect-object-frame-omitted? object and
+        nat-equal? (effect-object-frame-bytes object) 0 and
+        object-has-entry? object and object-has-no-overlapping-fixups? object
+
+smaller-elf-text-law : Bool
+smaller-elf-text-law =
+  compile-effect-object 300 "leaf42" leaf42
+    | Left _ = False
+    | Right accepted =
+        let object = accepted-effect-object accepted in
+        let native = effect-object-source object in
+        call-layout-function (effect-frame-plan (effect-native-frame native))
+          (effect-native-prologue native) (effect-native-entry native)
+          (effect-native-blocks native)
+          | Left _ = False
+          | Right baseline =
+              nat-less? (length (effect-object-text object))
+                (length (call-text-bytes baseline))

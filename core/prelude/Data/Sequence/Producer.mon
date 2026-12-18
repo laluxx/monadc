@@ -190,8 +190,8 @@ instance Functor e => Bifunctor (Step e)
     Yield (map-element value) (map map-state next)
 
 
-;; S is existential: it occurs in the constructor arguments but not in the
-;; Producer result. The compiler must preserve this abstraction boundary.
+| S is existential: it occurs in the constructor arguments but not in the
+| Producer result. The compiler must preserve this abstraction boundary.
 data Producer :: (Type -> Type) -> Type -> Type
   ProducerState : (s -> Step e s a) -> s -> Producer e a
 
@@ -270,7 +270,7 @@ define filter-step :: (a -> Bool) -> Step e s a -> Step e s a
   _ Stop -> Stop
   _ [Skip next] -> Skip next
   predicate [Yield value next]
-    | predicate value -> Yield value next
+    | (predicate value) -> Yield value next
     | otherwise       -> Skip next
 
 
@@ -486,8 +486,22 @@ define append-producer :: Evaluation e =>
 | Zip is left-to-right within each output pair. RIGHT is untouched until LEFT
 | has yielded the value for that pair.
 data ZipState e l r a b
-  = NeedLeft (l -> Step e l a) l (r -> Step e r b) r
+  = NeedLeft (l -> Step e l a) (r -> Step e r b) r l
   | NeedRight a (e l) (l -> Step e l a) (r -> Step e r b) r
+  | NeedLeftDeferred (l -> Step e l a) (r -> Step e r b) (e (l, r))
+
+
+define zip-left-state ::
+  (l -> Step e l a) -> (r -> Step e r b) -> r -> l -> ZipState e l r a b
+  left-transition right-transition right-state state ->
+    NeedLeft left-transition right-transition right-state state
+
+
+define zip-right-state ::
+  a -> e l -> (l -> Step e l a) -> (r -> Step e r b) -> r
+  -> ZipState e l r a b
+  left-value left-next left-transition right-transition state ->
+    NeedRight left-value left-next left-transition right-transition state
 
 
 define zip-left-next :: Evaluation e =>
@@ -498,8 +512,7 @@ define zip-left-next :: Evaluation e =>
   left-transition right-transition right-state [Skip next] ->
     Skip
       (map
-        (lambda (state)
-          (NeedLeft left-transition state right-transition right-state))
+        (zip-left-state left-transition right-transition right-state)
         next)
 
   left-transition right-transition right-state [Yield value next] ->
@@ -517,21 +530,37 @@ define zip-right-next :: Evaluation e =>
   left-value left-next left-transition right-transition [Skip next] ->
     Skip
       (map
-        (lambda (state)
-          (NeedRight left-value left-next left-transition right-transition state))
+        (zip-right-state left-value left-next left-transition right-transition)
         next)
 
   left-value left-next left-transition right-transition [Yield right-value next] ->
     Yield (left-value, right-value)
       (defer
         (lambda (_)
-          (NeedLeft left-transition (demand left-next)
-            right-transition (demand next))))
+          (NeedLeftDeferred left-transition right-transition
+            (defer
+              (lambda (_)
+                (pair (demand left-next) (demand next)))))))
+
+
+define zip-left-deferred-step ::
+  (l -> Step e l a) -> (r -> Step e r b) -> (l, r)
+  -> Step e (ZipState e l r a b) (a, b)
+  left-transition right-transition (left-state, right-state) ->
+    zip-left-next left-transition right-transition right-state
+      (left-transition left-state)
+
+
+define zip-left-deferred-transition :: Evaluation e =>
+  (l -> Step e l a) -> (r -> Step e r b) -> e (l, r)
+  -> Step e (ZipState e l r a b) (a, b)
+  left-transition right-transition next ->
+    zip-left-deferred-step left-transition right-transition (demand next)
 
 
 define zip-transition :: Evaluation e =>
   ZipState e l r a b -> Step e (ZipState e l r a b) (a, b)
-  [NeedLeft left-transition left-state right-transition right-state] ->
+  [NeedLeft left-transition right-transition right-state left-state] ->
     zip-left-next left-transition right-transition right-state
       (left-transition left-state)
 
@@ -539,13 +568,16 @@ define zip-transition :: Evaluation e =>
     zip-right-next left-value left-next left-transition right-transition
       (right-transition right-state)
 
+  [NeedLeftDeferred left-transition right-transition next] ->
+    zip-left-deferred-transition left-transition right-transition next
+
 
 define zip-producer :: Evaluation e =>
   Producer e a -> Producer e b -> Producer e (a, b)
   [ProducerState left-transition left-state]
   [ProducerState right-transition right-state] ->
     ProducerState zip-transition
-      (NeedLeft left-transition left-state right-transition right-state)
+      (NeedLeft left-transition right-transition right-state left-state)
 
 
 define zip-with-producer :: Evaluation e =>
@@ -563,6 +595,18 @@ define zip-with-producer :: Evaluation e =>
 data FlatMapState e a b
   = NeedOuter (a -> Producer e b) (Producer e a)
   | NeedInner (a -> Producer e b) (e (Producer e a)) (Producer e b)
+  | NeedInnerDeferred (a -> Producer e b) (e (Producer e a)) a
+
+
+define flat-map-need-outer ::
+  (a -> Producer e b) -> Producer e a -> FlatMapState e a b
+  expand outer -> NeedOuter expand outer
+
+
+define flat-map-need-inner ::
+  (a -> Producer e b) -> e (Producer e a) -> Producer e b
+  -> FlatMapState e a b
+  expand outer-next inner -> NeedInner expand outer-next inner
 
 
 define flat-map-outer-next :: Evaluation e =>
@@ -571,31 +615,29 @@ define flat-map-outer-next :: Evaluation e =>
   _ Stop -> Stop
 
   expand [Skip outer-next] ->
-    Skip (map (lambda (next) (NeedOuter expand next)) outer-next)
+    Skip (map (flat-map-need-outer expand) outer-next)
 
   expand [Yield value outer-next] ->
     Skip
-      (defer
-        (lambda (_)
-          (NeedInner expand outer-next (expand value))))
+      (defer (lambda (_) (NeedInnerDeferred expand outer-next value)))
 
 
 define flat-map-inner-next :: Evaluation e =>
   (a -> Producer e b) -> e (Producer e a) -> Step e (Producer e b) b
   -> Step e (FlatMapState e a b) b
   expand outer-next Stop ->
-    Skip (map (lambda (next) (NeedOuter expand next)) outer-next)
+    Skip (map (flat-map-need-outer expand) outer-next)
 
   expand outer-next [Skip inner-next] ->
     Skip
       (map
-        (lambda (next) (NeedInner expand outer-next next))
+        (flat-map-need-inner expand outer-next)
         inner-next)
 
   expand outer-next [Yield value inner-next] ->
     Yield value
       (map
-        (lambda (next) (NeedInner expand outer-next next))
+        (flat-map-need-inner expand outer-next)
         inner-next)
 
 
@@ -606,6 +648,10 @@ define flat-map-transition :: Evaluation e =>
 
   [NeedInner expand outer-next inner] ->
     flat-map-inner-next expand outer-next (advance-producer inner)
+
+  [NeedInnerDeferred expand outer-next value] ->
+    flat-map-inner-next expand outer-next
+      (advance-producer (expand value))
 
 
 define flat-map-producer :: Evaluation e =>

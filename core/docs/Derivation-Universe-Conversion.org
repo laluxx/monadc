@@ -1,0 +1,160 @@
+#+TITLE: Monad · Universe-Level Conversion and Constraint Admission
+#+SUBTITLE: Cycle 40 · Rigid max-plus normal forms, flexible metavariables, and an independent trust boundary
+#+AUTHOR: Laluxx · Monad Language Research
+#+OPTIONS: toc:3 num:t
+
+* Status and research purpose
+
+This paper is a *normative compiler implementation contract*, accompanied by
+an executable Python reference. It is NOT a mechanized theorem proof nor a
+native Monad compiler acceptance certificate. The actual implementations of
+GADT elaboration, level constraints, definitional equality and independent
+proof admission remain obligations for =monadc=.
+
+The main goal is to make predicative universe polymorphism as native and
+readable as Agda's =Set ℓ=, *without* treating an unresolved elaborator hole
+as a level, or testing only a few arbitrary assignments to claim a universal
+equality.
+
+* I. Universes and level syntax
+
+We take, as a minimal predicative calculus, the level expressions
+
+  ℓ ::= 0 | α | ?u | lsuc ℓ | ℓ ⊔ ℓ
+
+where α is a *rigid* level parameter and ?u is a *flexible*, unsolved
+elaboration metavariable. =Set ℓ : Set (lsuc ℓ)=. The primitive product and
+sum formation rules in this profile use the maximum of the participating
+levels. The specification does not silently adopt Lean's impredicative
+=Prop= or its conditional =imax= operator, and does not infer =Set : Set=.
+
+#+begin_src monad
+universe ℓ₁ ℓ₂
+
+identity : ∀ {ℓ} {A : Set ℓ} → A → A
+identity x = x
+
+product : ∀ {ℓ₁ ℓ₂} → Set ℓ₁ → Set ℓ₂ → Set (ℓ₁ ⊔ ℓ₂)
+#+end_src
+
+=DCLevel= is the existing object-language representation. Cycle 40 extends
+it with =DCMeta : Nat → DCLevel= instead of inventing another incompatible
+universe AST. Only explicit substitution can eliminate =DCMeta=.
+
+* II. Canonical max-polynomials
+
+For rigid expressions, every universe expression represents a function
+
+  ⟦ℓ⟧ρ = max(c, ρ(α₁)+k₁, ..., ρ(αₙ)+kₙ)
+
+with natural constant =c= and finitely many rigid parameter offsets =kᵢ=.
+The canonical representation is a sorted finite map αᵢ ↦ kᵢ and a constant
+that is replaced by zero if subsumed by one of the parameter offsets.
+
+#+begin_src monad
+successor-polynomial (Supremum c xs) =
+  canonical-supremum (S c) (map increase-offset xs)
+
+max-polynomial (Supremum c xs) (Supremum d ys) =
+  canonical-supremum (max c d) (xs ++ ys)
+#+end_src
+
+Normalization rules include
+
+  ℓ ⊔ 0        ≡ ℓ
+  ℓ ⊔ ℓ        ≡ ℓ
+  ℓ ⊔ κ        ≡ κ ⊔ ℓ
+  lsuc (ℓ ⊔ κ) ≡ lsuc ℓ ⊔ lsuc κ
+  ℓ ⊔ lsuc ℓ  ≡ lsuc ℓ.
+
+No arbitrary metavariable assignment is made by normalization. Parameters
+must use valid canonical Unicode naming; a production reader must preserve
+source spans and reject confusables as appropriate, not merge arbitrary
+visually similar identifiers into a new proof.
+
+* III. Deciding rigid order by a universal condition
+
+Let =P= and =Q= be rigid canonical polynomials. Write =P(0⃗)= for evaluating
+all their parameters at zero. Then:
+
+  (∀ρ, ⟦P⟧ρ ≤ ⟦Q⟧ρ)
+    ⇔ P(0⃗) ≤ Q(0⃗)
+       ∧ ∀ (α ↦ k) ∈ P, ∃ (α ↦ j) ∈ Q, k ≤ j.
+
+WHY NECESSARY: the zero valuation detects the finite constant case.
+If a parameter α in P is missing from Q or has a strictly higher offset,
+let ρ(α) tend to infinity while other parameters remain zero; the left
+side eventually exceeds the right side.
+
+WHY SUFFICIENT: each left-hand constant term is bounded at the zero
+valuation; each α+k term is dominated by α+j in Q. Their maximum is
+therefore bounded for every valuation.
+
+Rigid definitional equality is the conjunction of both directed inequalities:
+
+  P ≡ Q  ⇔  (P ≤ Q) ∧ (Q ≤ P).
+
+The finite Python property tests sample assignments only as independent
+counterexample oracles; the *algorithm itself* is symbolic and makes no
+finite-search assumption about the maximum level value.
+
+* IV. Solving is separate from checking
+
+  Γ ; ?u : Level ⊢ ?u  ≟  lsuc ℓ
+
+is an elaborator constraint, not an already valid conversion. An explicit
+assignment =?u := lsuc ℓ= must first pass an occurs check, avoid cycles,
+and be transitively expanded. The result is then rechecked by the rigid
+normalizer; no guessed =0= default is permitted. A cyclic assignment or
+an unresolved metavariable yields UNKNOWN and fails the kernel's admission
+contract. An *invalid* rigid constraint is REJECTED.
+
+Three-valued observation:
+
+  Solved     — normalized rigid constraint is universally valid
+  Rejected   — constraint is invalid, or a source is malformed
+  Unknown    — a metavariable is missing, a cycle exists, or fuel runs out.
+
+A term is only eligible for independent kernel admission when ALL levels
+are closed and every constraint is rechecked as valid. An observation of
+=Solver.Solved= is not itself a proof of an arbitrary proposition.
+
+* V. Compiler conformance requirements
+
+1. Lex and elaborate =Set ℓ=, =lsuc=, =_⊔_=, implicit =∀ {ℓ}= and the
+   mathematical type-theory Unicode notation as first-class syntax.
+2. Keep rigid universe parameters distinct from elaboration metavariables.
+3. Export normal forms with unambiguous, stable Unicode identifier policy.
+4. Normalize using max/successor algebra, not a numeric upper-bound guess.
+5. Accumulate flexible constraints; perform a valid occurs-checking
+   substitution; reject cycles and unresolved metavariables on admission.
+6. Keep a checked, deterministic, kernel-side universe converter independent
+   from the elaborator's optimization and search tactics.
+7. Report explanatory diagnostics for unknown variables, cycles, inequalities,
+   and exhausted resource budgets, retaining original source expressions.
+8. Prove or independently mechanize conversion soundness, closure under
+   substitution, and universe preservation for Π, Σ and two-binder J.
+9. Preserve Set-level source notation in the HIR's readable tree projection.
+10. Recompile real Core mathematical modules; no ASCII proxy or dynamic
+    Bool conversion may count as native proof-kernel acceptance.
+
+* VI. Explicit non-goals
+
+No impredicative =Prop=, =imax=, unrestricted =Setω= elimination,
+=Set : Set=, proof irrelevance, axiom K, equality reflection, or conversion
+from runtime =True= to a sealed proof constructor is introduced here.
+
+* VII. Research lineage
+
+Agda universe levels:
+https://agda.readthedocs.io/en/latest/language/universe-levels.html
+
+Agda built-in Level (lzero, lsuc, _⊔_):
+https://agda.readthedocs.io/en/latest/language/built-ins.html
+
+Lean 4 universes, and the separate impredicative =imax=:
+https://lean-lang.org/doc/reference/latest/The-Type-System/Universes/
+
+Monad intentionally follows Agda's predicative =Set ℓ= idiom, while
+retaining the option to introduce a carefully specified impredicative
+profile only through a separate research and kernel-review cycle.

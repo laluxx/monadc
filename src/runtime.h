@@ -47,6 +47,8 @@ typedef enum {
   RT_OPAQUE,
   RT_CLOSURE,
   RT_PROOF,
+  RT_BINDING,
+  RT_VALUE_TYPE_COUNT, /* sentinel; not a runtime value */
 } RuntimeValueType;
 
 /// Forward Declarations
@@ -97,6 +99,11 @@ typedef struct RuntimeValue {
     RuntimeClosure *closure_val;
     struct RuntimeProof *proof_val;
     void *opaque_val;
+    struct {
+      char *name;
+      char *type;
+      struct RuntimeValue *value; /* NULL for a declaration without a value */
+    } binding;
 
     struct {
       int64_t numerator;
@@ -326,6 +333,10 @@ RuntimeValue *rt_value_set(RuntimeSet *s);
 RuntimeValue *rt_value_map(RuntimeMap *m);
 RuntimeValue *rt_value_opaque(void *p);
 RuntimeValue *rt_value_proof(const char *conclusion);
+RuntimeValue *rt_value_binding(const char *name, const char *type,
+                               RuntimeValue *value);
+RuntimeValue *rt_binding_get(RuntimeValue *context, const char *name,
+                             const char *type);
 /* Copy a value out of the transient evaluation arena for storage in a live
  * top-level cell.  The embedding layer uses this at the setq boundary so a
  * later arena reset cannot invalidate persistent Lisp state. */
@@ -353,6 +364,11 @@ int rt_value_truthy(RuntimeValue *v);
 void rt_array_set(RuntimeValue *array, size_t index, RuntimeValue *value);
 RuntimeValue *rt_array_get(RuntimeValue *array, size_t index);
 int64_t rt_array_length(RuntimeValue *array);
+
+/* Generate a nested matrix/list from runtime extents and an index callback.
+ * The callback receives one zero-based Int argument per extent. */
+RuntimeValue *rt_matrix_generate(RuntimeValue *dimensions,
+                                 RuntimeValue *callback);
 
 /// Ratio
 
@@ -413,11 +429,57 @@ char *rt_char_string(int64_t codepoint);
 char *rt_int_to_string(int64_t value);
 char *rt_string_concat(const char *a, const char *b);
 RuntimeList *rt_string_to_list(const char *s);
+void *rt_nat_from_int(int64_t value);
+void *primStringUncons(const char *text);
+RuntimeList *primStringToList(const char *text);
+char *primStringFromList(RuntimeList *characters);
+char *primStringAppend(const char *left, const char *right);
+int primStringEquality(const char *left, const char *right);
+void *Builtin_Char__primByteCharToNat(uint8_t character);
+void *primByteCharToNat(uint8_t character);
+void *primNonnegativeIntToNat(int64_t value);
+int primCharEquality(const void *left, const void *right);
+RuntimeValue *primWord64ToNat(RuntimeValue *word);
+RuntimeValue *primWord64FromNat(void *natural);
+int primFloatInequality(double left, double right);
+int primFloatEquality(double left, double right);
+int primFloatLess(double left, double right);
+int primFloatIsInfinite(double value);
+int primFloatIsNaN(double value);
+int primFloatIsNegativeZero(double value);
+int primFloatIsSafeInteger(double value);
+double primFloatPlus(double left, double right);
+double primFloatMinus(double left, double right);
+double primFloatTimes(double left, double right);
+double primFloatDiv(double left, double right);
+double primFloatPow(double left, double right);
+double primFloatNegate(double value);
+double primFloatSqrt(double value);
+double primFloatExp(double value);
+double primFloatLog(double value);
+double primFloatSin(double value);
+double primFloatCos(double value);
+double primFloatTan(double value);
+double primFloatASin(double value);
+double primFloatACos(double value);
+double primFloatATan(double value);
+double primFloatATan2(double y, double x);
+double primFloatSinh(double value);
+double primFloatCosh(double value);
+double primFloatTanh(double value);
+double primFloatASinh(double value);
+double primFloatACosh(double value);
+double primFloatATanh(double value);
+char *primShowChar(void *character);
+char *primShowString(const char *text);
+char *primShowNat(void *natural);
+char *primShowInteger(void *integer);
 void *rt_arr_concat(void *d1, int64_t l1, void *d2, int64_t l2,
                     int64_t elem_size);
 RuntimeValue *rt_coll_wrap(RuntimeValue *coll, RuntimeValue *item);
 RuntimeValue *rt_coll_empty(RuntimeValue *coll);
 RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b);
+RuntimeValue *rt_coll_prepend(RuntimeValue *item, RuntimeValue *coll);
 RuntimeValue *rt_coll_lazy_cons(RuntimeValue *head, RuntimeThunk *tail_thunk);
 RuntimeValue *rt_coll_drop(RuntimeValue *coll, int64_t n);
 int64_t rt_coll_count(RuntimeValue *coll);
@@ -560,6 +622,8 @@ LLVMValueRef get_rt_value_list(CodegenContext *ctx);
 LLVMValueRef get_rt_value_nil(CodegenContext *ctx);
 LLVMValueRef get_rt_value_thunk(CodegenContext *ctx);
 LLVMValueRef get_rt_value_proof(CodegenContext *ctx);
+LLVMValueRef get_rt_value_binding(CodegenContext *ctx);
+LLVMValueRef get_rt_binding_get(CodegenContext *ctx);
 LLVMValueRef get_rt_value_ratio(CodegenContext *ctx);
 LLVMValueRef get_rt_value_array(CodegenContext *ctx);
 LLVMValueRef get_rt_value_opaque(CodegenContext *ctx);
@@ -599,6 +663,7 @@ LLVMValueRef get_rt_arr_concat(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_wrap(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_empty(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_concat(CodegenContext *ctx);
+LLVMValueRef get_rt_coll_prepend(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_lazy_cons(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_drop(CodegenContext *ctx);
 LLVMValueRef get_rt_coll_count(CodegenContext *ctx);

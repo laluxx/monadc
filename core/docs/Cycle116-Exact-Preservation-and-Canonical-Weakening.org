@@ -1,0 +1,236 @@
+#+TITLE: Cycle 116 — Exact Preservation Replay and Canonical Binder-Safe Weakening
+#+STARTUP: overview
+
+* Result and acceptance boundary
+
+SOURCE_READY for the bounded source closure and concrete replay slice.
+Fourteen absent kernel modules now have implementations. The original
+program-goal closure is complete at 142 modules; the converted-lambda canary
+closure at 163; the new preservation canary closure at 157. All are acyclic.
+The full core still has one missing module, =Syntax.Agda.ScopeGraph=, outside
+these compiler/canary closures. It is retained in the full-tree debt inventory.
+
+The concrete algorithms construct existing typed maps, typings and conversion
+evidence, plus exact syntax identities. A checked instance does not establish
+a universal substitution, subject-reduction or trace-naturality theorem.
+Native and mechanical verification are reported separately below. No compiler
+implementation or trusted kernel typing/conversion rule is added.
+
+* Research correspondence
+
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda][Pinned Agda Core substitution]] is the reference for extending a simultaneous
+substitution under binders while fixing the newly introduced variable.
+Monad's original SCExpr extends that grammar with annotated lambda/Pi/Sigma,
+identity elimination, constructors, records and cases. The exact local
+obligations for those extensions are stated beside their implementations.
+
+The relevant equations are not replaced by sampling or naming conventions:
+
+#+begin_example
+ lift ρ FZ     = FZ
+ lift ρ (FS i) = FS (ρ i)
+
+ lift² ρ FZ          = FZ             -- path binder
+ lift² ρ (FS FZ)     = FS FZ          -- endpoint binder
+ lift² ρ (FS (FS i)) = FS (FS (ρ i))  -- original outer variable
+
+ (P[s])[σ]   = (P[lift σ])[s[σ]]
+ (Q[y,p])[σ] = (Q[lift² σ])[y[σ],p[σ]]
+#+end_example
+
+The small Agda model proves pointwise lifting/composition/congruence laws.
+It does not mechanically prove the Monad term traversal or every kernel rule.
+
+* First substantive repair: weakening must preserve local variables
+
+The inherited =weaken-expression= recursively shifted every variable, including
+the locally bound FZ in a lambda body. Applied to a closed identity function,
+it changed =Lam Unit (V FZ)= into a body referring outside that lambda.
+J's motive was vulnerable at both local binder positions. There was also an
+arity mismatch: =shift-substitution= called the explicit-arity weakening
+function with only an image argument.
+
+The correction uses one exhaustive functional-variable traversal:
+
+#+begin_example
+ rename-with : (Fin n → Fin m) → SCExpr n → SCExpr m
+ rename-expression ρ t = rename-with (lookup-renaming ρ) t
+ weaken-expression _ t = rename-with raise-variable t
+ raise-variable i = FS i
+#+end_example
+
+Its binder cases lift the variable action; J lifts twice; case motives lift
+once and methods remain unlifted. Constructor/record/field labels are copied
+unchanged. Terms, term lists and labeled lists share this one traversal.
+No new term representation or evaluator is introduced. The canonical native
+list spine is used in runtime list equations; tuple syntax imports its owner.
+
+Stored substitutions still use the original CMSubstitution. Composition now
+has a two-map public API matching all existing fusion callers. Its implementation
+delegates to one canonical structural engine which does not read erased scope
+indices as runtime values. The old explicit-arity interface delegates to that
+same engine, preserving compatibility for its existing clients.
+
+The mathematical aliases =lift²=, =instantiate²=, =empty-renaming= and the
+constructor/field/arm reindexing projections now have actual definitions and
+exports. They reuse the existing operations; they do not hide alternate engines.
+
+* Typed replay and its exact endpoints
+
+The common substitution boundary retains these premises:
+
+#+begin_example
+ K ; Δ ⊢ σ : Γ
+ K ; Γ ⊢ t : A
+ K ; Δ ⊢ t[σ] : A[σ]
+ t[σ] = requested-term       A[σ] = requested-type
+ ─────────────────────────────────────────────────────
+ ExactKernelSubstitution K Γ Δ σ t A requested-term requested-type
+#+end_example
+
+The checker first certifies the map and independently checks both original
+typings through the existing preservation checker. Expected output syntax
+is compared afterward by constructive structural equality. A bad map, source,
+target, output term or output type rejects without constructing the package.
+
+The restored interfaces build on this boundary:
+
+| Interface | Additional checked premises |
+|-----------+-----------------------------|
+| KernelDerivationAction | Transparent compatibility alias of concrete typed replay; no asserted derivation-induction theorem |
+| KernelInductiveAction | Original Con/Case head shape, then independently checked full introduction/elimination endpoints |
+| KernelInductiveTraceAction | Typed map plus independently replayed source and substituted traces using the same instruction list |
+| KernelCaseInterchangeReplay | Both complete case typings plus concrete whole-case and motive commuting identities |
+| KernelSigmaJSubstitution | Both J typings at the exact original/substituted result fibre plus the double-motive identity |
+| KernelInterchangeLaws | Complete identity premises for motive, J, case, constructor, branch-goal and composition squares |
+
+The historical derivation-action goal comment now states its supported
+concrete-replay meaning. Rule-directed transport of every KernelHasType
+derivation is still an open metatheory obligation; a compatibility name must
+not claim that stronger result.
+
+* Certified computation and the low-level dependency boundary
+
+=BootstrapHeadMachine= implements source-indexed β, ζ, annotation, pair
+projection and guarded reflexive-J steps, with function/projection/path head
+contexts. Finite traces retain every operational step. Normalization requires
+both a trace and a terminal observation, relative to this stated strategy;
+fuel exhaustion is an error. It performs no global delta, constructor dispatch
+or evaluation under binders.
+
+=BootstrapTypedPreservation= additionally retains both complete endpoint
+typings at one type and the original KernelConverts evidence. Its replay
+checks structural agreement between the operational candidate and the existing
+conversion-evidence algorithm before reconstructing both typing premises.
+An ill-typed beta redex can reduce syntactically and still fail typed replay.
+
+=KernelIotaPreservation= supplies the original closed-case conversion path.
+Its reduct comes from the certified case, not from caller endpoints. The
+checker reconstructs the ordinary HasType premise required by the existing
+KCIota rule. It deliberately cannot import KernelBidirectional, because that
+would create a conversion/checking dependency cycle. Kernel-native inductive
+targets continue to use their existing separate NativeIotaCertificate path.
+Rejection by the ordinary checker is incompleteness, not an unsound coercion
+or a claim that subject reduction is false.
+
+* Authored regression requests
+
+The preservation canary contains twenty-three actual assertions covering:
+typed variable substitution; exact term/type negatives; bad images and source
+judgments; domain-dependent Pi/lambda transport; two complete beta traces;
+constant and endpoint-dependent J motives; typed versus ill-typed beta;
+reflexivity guards; exhaustion; original linked-family constructors/cases;
+missing inventory rejection; noninductive shapes; and lambda/J image capture.
+
+Four additional executable regressions live beside the canonical morphism
+engine. They exercise lambda-local preservation, J-local preservation,
+composition, and case-motive/method scopes. Native results for these are
+reported separately; their source presence is not counted as execution.
+
+* Verification commands and evidence
+
+The new Python suite includes source/closure contracts, an actual safe Agda
+check, and independent models. Five thousand generated named substitutions
+are compared with lifted de Bruijn substitutions and composition. Named
+lexical binders provide an independent capture oracle across all original
+constructors, including case methods and J motives. A smaller dependent
+typing reference checks malformed proof images and exact endpoint rejection.
+These Python results are not execution of the Monad algorithms.
+
+Source closure inspection now ignores hidden editor state, matching the native
+core runner. A dangling Emacs lock previously caused an import audit to fail
+while reading a non-source symlink. A regression covers both hidden duplicate
+module text and a dangling lock; genuine source errors remain failures.
+
+Cycle 70's two obsolete presentation-spelling checks now follow the actual
+canonical constructors and the shared variable traversal, retaining their
+binder and nominal-label invariants. No failing semantic assertion is removed.
+The older Cycle 94 suite still exposes two separate inherited failures: an
+outdated extensionality spelling and the absent cycle81_core_audit tool.
+
+Run from the repository root:
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle116*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle103_substitution.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle7[0-4]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[2345]*.py' -v
+python3 src/testing/contracts/test_agda_proof_submissions.py
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelPreservationClosureCanaries \
+  --manifest core/bootstrap/cycle116-preservation-closure.json --check
+python3 -B core/tools/cycle114_foundation.py --kernel-check
+MONAD_CORE_TEST_FILTER=Logic/Derivation/ContextMorphisms.mon ./make --jobs 2 core
+MONAD_CORE_TEST_FILTER=KernelPreservationClosure ./make --jobs 2 core
+#+end_src
+
+The full-tree import audit still fails for ScopeGraph. Native results and
+test totals are recorded in the final handoff below. Logs and Agda interfaces
+belong under =build/test/cycle116/=; the checked Agda source remains under
+=core/proofs/Cycle116/=. Historical bootstrap snapshots are not silently
+relabeled as current native acceptance. The Cycle 116 snapshot fingerprints
+this reviewed source closure only.
+
+* What should be done next
+
+Cycle 117 retains dependent application-spine and Sigma transport as its
+source objective, using the restored typed-map and fibre boundaries. Keep
+the case-field runtime regression and dependent source compiler blockers
+visible as native acceptance gates; repair them before claiming a verified
+end-to-end pipeline. The application/Sigma exit gate requires actual original
+and transported typings, exact dependent result fibres, malformed-domain and
+capture negatives, relevant regression checks, and a real compiler attempt.
+
+* Final handoff
+
+See [[file:Selfhosting-Roadmap.org][the twenty-cycle roadmap]] and [[file:../README.org][the full dashboard]]. No subsystem becomes
+100% because a source cycle or a model test suite was completed. The user's
+quality requirement includes complete stated functionality, rigorous evidence
+and demonstrated native operation; the present result is narrower.
+
+
+Observed final results for this source revision:
+
+| Gate | Actual result |
+|------+---------------|
+| New Cycle 116 suite | 25/25 pass: fourteen source/audit contracts, ten independent model tests and one real Agda model check |
+| Generated binding/fusion checks | 5,000 named substitutions agree with lifted de Bruijn substitution and fusion; original source AST is not executed by these models |
+| Cycle 103 substitution suite | 19/19 pass |
+| Cycle 70–74 source/model suite | 115/115 pass |
+| Cycle 112–115 source/model suite | 63/63 pass |
+| Registered Agda submission gate | Pass, including the new safe pointwise lifting model |
+| New closure snapshot | 157 actual modules, acyclic, exact source hashes validate |
+| Full-tree import audit | BLOCKED: ScopeGraph remains missing |
+| Native canonical morphisms | Three assertions visibly pass; execution fails on the case-field assertion with MON-00261, undefined substitute-fields, and MON-00292, exit 1 |
+| Native preservation canary | Fails before executing any of 23 assertions, MON-90027 in Parameters.mon, generated ADT tag refers to unknown constructor A |
+| Older Cycle 94 suite | 12/14 pass; existing extensionality-spelling assertion and missing cycle81_core_audit import remain failures |
+
+The field traversal has a source definition, so its reported native absence
+requires diagnosis; this revision does not establish whether that remaining
+failure is in source elaboration, module binding, lowering or execution. The
+failing regression is retained. It is not suppressed or counted as a pass.
+
+Only the coarse substitution maturity estimate advances, 74% to 75%, following
+the canonical capture correction and its independent/local mechanical evidence.
+This is not a measured coverage percentage. Global mechanically verified
+metatheory stays 2%; production integration and self-hosting stay 0%.

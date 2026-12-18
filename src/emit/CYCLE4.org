@@ -1,0 +1,120 @@
+#+TITLE: Monad Emit — Cycle 04: HIR Semantic Equations and Contracts
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+FILETAGS: :monad:hir:emit:cycle04:contracts:
+
+* Intent
+
+Convert high-level HIR from a public alias for legacy =ir_*= into a real
+semantic layer with a verified, typed and scoped representation, without
+changing the trusted executable-SSA op numbering, wire format or target APIs.
+A coherent vertical slice is more valuable than blind upstream file copying.
+
+* What was implemented
+
+- =hir_semantic.h/c=: HIR equation-owned AST, bounded DAG of typed expressions,
+  scalar integers and Booleans, lexical =def= names (including legal shadowing),
+  >=/<=/>/</== comparisons, + - * /, nested lazy =guard= expressions.
+- Type checking and lexical resolver; malformed names, missing bindings,
+  mismatched operands, forward/cyclic edge tampering, non-Int roots and
+  excessive recursion and DAG expansion budgets rejected. No partial output
+  on a rejected lower; initialization and destinations require genuinely empty
+  zeroed ownership state.
+- Inferred effects: a divide is tagged MAY_TRAP and remains behind the guard.
+  The semantic layer never mints QTT or optimizer proof flags.
+- Bool parameters are canonicalized to 0/1 at the i64 ABI boundary before
+  semantic equality or guards can observe them.
+- Human-readable, deterministic UTF-8 projection: diamond equation root,
+  typed parameters, aligned nested definitions/guards and two explicit guard
+  arms through maximum verified nesting depth.
+- Lowers to existing verified SSA using labels, conditional branches and PHI
+  nodes for merge values, including nested guards with predecessor tracking.
+- =tests/test_emit_hir_semantic.c=: O0/O2 differential evaluator, scope/type/
+  cycle/atomicity negatives, safe division, lexical shadowing, projection and
+  native codegen fixture generation.
+- =tests/hir_sem_native_caller.c=: linked C-level ABI acceptance for guarded
+  integer equations and canonicalized Bool equality.
+- =contrats/= executable Python 3 tests including Cycle 03 module regression
+  gates (stdlib =unittest=) with a Make target
+  =hir-contracts= for independent auto-run.
+
+* Audit findings and repairs
+
+- A differential Bool test showed that accepting a Bool parameter as raw i64
+  made equality distinguish nonzero representations such as 1 and 2. Lowering
+  now canonicalizes every Bool ABI parameter with an explicit nonzero compare;
+  interpreter and native callers exercise both 0 and nonzero values.
+- A maximum-depth projection test caught a UTF-8 prefix-capacity error. Prefix
+  sizing now counts encoded bytes and appends complete UTF-8 strings with
+  explicit capacity checks. The contract counts all rendered guard arms at
+  depth 95.
+- Optimized native Bool equality exposed a machine-select flag-clobber: loading
+  a zero false value with XOR after `test` replaced the condition flags. The
+  x86-64 encoder now materializes operands before its final test, then executes
+  `cmovne`; the linked C corpus covers O0 and O2.
+- The semantic projection prints each parameter type, and the verifier now
+  rejects duplicate names even when their declared types differ. Destination
+  emptiness checks include capacity and retained metadata, not just pointers.
+
+* Verification record
+
+- Full GCC =make check=: passed.
+- Full Clang =make check= with =-Wpedantic -Werror=: passed.
+- 7 Python behavioral contracts: passed, including 704 new linked native
+  calls and Cycle 03 ABI/cache regression.
+- HIR interpreter differential: 3,872 evaluations before/after O2.
+- ASan/UBSan on the new HIR semantic test executable: passed.
+- Parent CMake/Ninja configuration and full build passed; the generated graph
+  includes =hir_semantic.c= in both compiler targets. The build emitted one
+  warning in unrelated =src/runtime.c:2887= about =RT_VALUE_TYPE_COUNT=.
+- =PREFIX=$HOME/.local ./make install= completed, and the installed
+  =~/.local/bin/monad --help= smoke run passed.
+- Focused Clang analyzer reports no diagnostics in =hir_semantic.c=,
+  =opt_phi_elim.c= or the modified =MACH_SELECT= encoder block. Other analyzer
+  findings are recorded in =AUDIT.org= and remain outside this cycle's edits.
+- Previous full-suite sanitizer JIT bounds issue still reproduces in the old
+  baseline; it is NOT counted as repaired by this cycle.
+
+* Not implemented / boundaries
+
+- Not yet the entire HIR language: no =nil= / optional typed branches, rich
+  patterns, algebraic types, dependent extents, loops/regions, mutable
+  resources, linearity/ownership, explicit effect rows, exception regions,
+  capability handles, or user-facing parser.
+- No independent native AArch64 or LLVM support added this cycle.
+- No new serializer for the semantic AST; existing MHIR v1 remains a verified
+  executable-function interchange format, not a proof-bearing AST interchange.
+- Uses legacy mutable pass control and compiler module optimizer; this must be
+  replaced by context-owned passes to safely run parallel compilation.
+- Scoping is handled by the verifier and lowered single-assignment SSA; there
+  is no source-to-source transformation or optional closure lowering yet.
+
+* Efficient porting and formatting rules
+
+1. Bring in the NEW upstream behavior, not duplicate modules that Monad already
+   has. Compare functions, types and tests before changing source files.
+2. Stabilize one shared HIR verifier + compile-context + target-ABI boundary;
+   only then move target encoders or optimizer rewrites across the boundary.
+3. Group source by authority (HIR semantics, SSA optimizer, machine targets,
+   wire/cache, JIT/linker) in documentation now; physical directory migration
+   only with a verified Makefile/include graph and hash-preserving tests.
+4. Every port changes or adds at least one Python =contrats/= fixture that
+   executes observable behavior and one C-level or native corpus fixture.
+5. Preserve existing =ir_*= ABI and =MDIR= wire compat until a separately
+   versioned migration passes corpus + native tests.
+6. Treat the upstream code as an engineering reference until provenance and
+   applicable copying permissions have been confirmed. Don't copy foreign
+   names, obsolete runtime dependencies, or undocumented placeholder support.
+
+* Recommended next cycle / remaining cycles
+
+Next: Cycle 05 should complete *Option/Result patterns and typed guard tables*
+with exhaustiveness, lazy lowering and structured region/effect scopes. This
+unblocks most frontend-to-HIR lowering and removes reliance on ad hoc branches.
+Cycle 06 should prioritize context ownership and isolation so later multi-target
+ports can share infrastructure without global optimizer races.
+
+For the aggressive 20-cycle target, plan Cycles 05--20 as sixteen further
+substantial vertical slices. The target is feature-coverage parity, not a
+promise of LLVM-class production reliability; the latter is evidence-driven.
+See =PORTING.org= for prioritized mapping and explicit exit conditions.

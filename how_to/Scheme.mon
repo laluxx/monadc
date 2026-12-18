@@ -320,7 +320,7 @@ define scheme-repl-line :: Int -> [Int] -io-> Int
   _ [] | (= readline-status 1) -> 0
   evaluations [] -> scheme-repl evaluations
   evaluations input ->
-    def source (bytes-prefix->text (length input) input)
+    def source (bytes-prefix-to-text (length input) input)
     def ignored (write-text stdout ((interpret source []) ++ "\n"))
     scheme-repl (evaluations + 1)
 
@@ -331,10 +331,7 @@ define scheme-repl :: Int -io-> Int
 
 tests
   assert-eq (interpret "(+ 1 (* 2 3))" []) "7"                 "nested arithmetic evaluates"
-  assert-eq
-    (interpret "(if (> answer 40) answer 0)"
-      (list (ScmBinding "answer" (ScmNumber 42))))
-    "42"                                                       "conditionals and lexical names evaluate"
+  assert-eq (interpret "(if (> answer 40) answer 0)" (list (ScmBinding "answer" (ScmNumber 42)))) "42" "conditionals and lexical names evaluate"
   assert-eq (interpret "'(hello scm)" []) "(hello scm)"        "quote preserves a list as data"
   assert-eq (interpret "'λ" []) "λ"                            "symbols preserve Unicode text"
   assert-eq

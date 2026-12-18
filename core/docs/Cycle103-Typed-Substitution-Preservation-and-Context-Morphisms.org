@@ -1,0 +1,249 @@
+#+title: Cycle 103 — Typed Substitution Preservation and Certified Context Morphisms
+#+author: Laluxx
+#+date: 2026-11-02
+#+language: en
+#+options: toc:3 num:t
+
+* Abstract
+
+We develop a Monad-native, proof-indexed calculus of dependently typed
+context substitutions, together with a kernel checker for individual
+substitution-preservation obligations. A typed map from Γ into Δ consists of
+an ordered derivation for each image, at the type obtained by applying the
+already-checked prefix substitution to the newly introduced domain.
+
+We then construct independently checked instances of the typing and conversion
+substitution lemmas, certify substitution composition with exact structural
+fusion witnesses, check lifting beneath one binder and beneath the two-binder
+motive of Martin-Löf's identity eliminator J, and connect the Cycle 102
+checked telescope environments to this general context morphism interface.
+
+We do not mistake rechecking each concrete instance for a universally
+quantified substitution theorem. Native monadc acceptance has not been proven.
+
+* I. The original syntax and fixed trust boundary
+
+We reuse the same objects as the existing implementation:
+
+- ~SCExpr n~, the unique intrinsically scoped term representation;
+- ~Context n~, holding each domain in its precise predecessor scope;
+- ~Sub n m = CMSubstitution n m~, the unique simultaneous substitution;
+- ~KernelSignature Σ keys~, the certified immutable global environment;
+- ~KernelHasType~, the proof-relevant kernel typing calculus;
+- ~KernelConverts~, the original kernel's conversion calculus;
+- ~CheckedKernelDefinition~, typed comparison replay;
+- ~FusionDerivation~, structural indexed substitution-composition evidence.
+
+No auxiliary AST, unchecked coercion, trusted Boolean result or equality
+reflection is introduced.
+
+* II. Typed context maps
+
+A map is directed from the source context Γ into a target Δ. Its images live
+in Δ, while its source variable domains live in successive prefixes of Γ.
+
+** II.A. Empty context
+
+                  K ⊢ Δ context
+               ------------------  (TM-Empty)
+                K ⊢ ε : ∅ ⇒ Δ
+
+** II.B. Dependent extension
+
+          K ⊢ σ : Γ ⇒ Δ
+          K;Γ ⊢ A : U_ℓ
+          K;Δ ⊢ x : A[σ]
+      --------------------------------  (TM-Extend)
+       K ⊢ (x, σ) : (Γ,A) ⇒ Δ
+
+The order of substitution components matters. ~CMConsSubstitution x σ~ maps
+index zero to x and all older variables through σ. The new image is checked
+at ~reindex σ A~ in the already-validated target Δ, never at the original A
+and never at an arbitrary type inferred from a printed declaration name.
+
+This rule is represented by ~KernelTypedMap~. Both ~map-source-context~ and
+~map-target-context~ are total projections that return context-formation
+derivations. In particular, a client cannot obtain typed-map evidence from a
+length comparison or finite fuel counter.
+
+** II.C. Proof reconstruction
+
+~check-typed-map~ accepts only the original raw source context, target
+context and original CMSubstitution. It verifies target formation, recurses
+on the exact source prefix, checks the source domain, and checks the next
+substitution image at its instantiated type. Any rejection returns ~Left~.
+
+* III. An instance-level substitution preservation calculus
+
+The desired fundamental substitution theorem is:
+
+              K ⊢ σ : Γ ⇒ Δ      K;Γ ⊢ t : A
+              --------------------------------
+                    K;Δ ⊢ t[σ] : A[σ]
+
+The full theorem requires induction on every typing derivation, including
+native inductives, dependent case elimination, Π/Σ formation, conversion,
+identity elimination, universe levels and the mixed original/global
+signature. The Cycle 103 module records only an independently verified
+instance, using the constructor:
+
+~PreservedTyping : TypedMap Γ Δ σ -> HasType Γ t A -> HasType Δ t[σ] A[σ] -> ...~
+
+The final target derivation is *not* synthesized by an unchecked constructor.
+The checker produces the original and destination derivations separately.
+
+** III.A. Formation
+
+  K;Γ ⊢ A : U_ℓ                  K;Δ ⊢ A[σ] : U_ℓ
+
+The same original universe level must check on both sides. No unverified
+universe meta-solving or cumulativity decision is introduced.
+
+** III.B. Typed definitional equality
+
+  K;Γ ⊢ t ≡ u : A                K;Δ ⊢ t[σ] ≡ u[σ] : A[σ]
+
+~KernelPreservedEquality~ retains a ~CheckedKernelDefinition~ on both sides.
+Both substituted endpoints are compared at the *same* instantiated type.
+An identity proof ~Id A x y~ is not converted to judgmental equality ~x ≡ y~.
+
+* IV. Substitution composition and fusion
+
+Suppose Γ -σ-> Δ -τ-> Θ are individually accepted. We do not assume
+that their composition is already a typed map. The checker constructs a
+third certificate, independently validating all its dependent images:
+
+          K ⊢ σ : Γ ⇒ Δ       K ⊢ τ : Δ ⇒ Θ
+          K ⊢ (σ;τ) : Γ ⇒ Θ   [independently checked]
+          --------------------------------------------
+                       TypedComposition
+
+For each original term t, the existing structural fusion checker constructs
+an indexed proof of the *actual expression equation*:
+
+                (t[σ])[τ] = t[σ;τ].
+
+Both t and its source type A obtain separate fusion witnesses. The final
+result is checked at ~A[σ;τ]~ by the kernel. This avoids the invalid inference
+that mere syntactic equality of endpoints supplies their typing.
+
+* V. Binder lifts and the identity eliminator
+
+** V.A. One binder
+
+Starting with ~σ : Γ ⇒ Δ~ and a checked family ~Γ ⊢ A : U~ we separately
+verify ~Δ ⊢ A[σ] : U~. We then check the lifted morphism:
+
+               lift σ : Γ,A ⇒ Δ,A[σ].
+
+Its newest image is the newest target variable. All older images are
+weakened according to the original de Bruijn substitution implementation.
+Both extended contexts are formed and every lifted image is rechecked.
+
+** V.B. The J motive and two binders
+
+The identity eliminator uses a dependent motive under two binders:
+
+              Γ, y:A, p:Id_A(x,y).
+
+The source context and target context are constructed explicitly. In
+particular the second target binder is
+
+  reindex (lift σ) (Id (weaken A) (weaken x) (V FZ)).
+
+The map is ~lift (lift σ)~, never σ itself. The anchor x is checked at A
+in the source and x[σ] at A[σ] in the target. Both J contexts and the
+whole double-lifted map are independently checked before any motive can be
+certified as preserved.
+
+This does not assume the K axiom, UIP, proof irrelevance or identity
+reflection. It does not assert general preservation for every J term.
+
+* VI. From Cycle 102 telescope environments to context maps
+
+Let ~raw : KernelRawTelescope n m~ be a certified pair of aligned
+telescopes over Γ, with source contexts ΓL and ΓR. Let
+~values : KernelRawEnvironment n m~ be independently typed arguments.
+
+The new bridge verifies two maps:
+
+            σL : ΓL ⇒ Γ          σR : ΓR ⇒ Γ.
+
+These are the original ~left-environment-sub values~ and
+~right-environment-sub values~, not a new substitution representation.
+The maps are independently replayed in the kernel, even though the old
+environment checker has already certified their arguments.
+
+One terminal term may now be individually rechecked in Γ after σL and σR.
+Comparison of *different* terminal terms remains a separate typed conversion
+obligation. Two separately valid maps do not imply ΓL ≡ ΓR.
+
+* VII. Atomic compiler-facing proof worklist
+
+The new ~KernelSubstitutionProgram~ stores raw global declaration requests,
+a source context Γ, a destination context Δ, a raw substitution σ, and a
+list of source goals. A transaction performs, in exact order:
+
+1. certify the original global signature;
+2. admit requested kernel declarations atomically;
+3. check the destination context;
+4. check every source context domain and substituted variable image;
+5. replay each source and destination typing, formation or equality goal;
+6. return the fully indexed ~VerifiedSubstitutionProgram~.
+
+Any late failure aborts the whole result. The report type contains counts
+or errors only, never a replacement for mathematical certificates.
+
+* VIII. Adversarial cases
+
+A positive model has dependent source telescope:
+
+                 x : Shade
+                 p : Id Shade x x
+                 q : Id (Id Shade x x) p p
+
+An accepted closed substitution chooses ~x = dark~, ~p = refl dark~,
+~q = refl (refl dark)~. The checker must compute each later dependent
+expected type using the previous substitution.
+
+A negative substitution uses ~x = dark~ and ~p = refl light~. This must be
+rejected at the second image, even if both terms separately exist.
+
+A separate late rejection asks the checker to identify the distinct
+nominal constructors dark and light, despite a previously accepted map.
+No such definitional conversion is introduced.
+
+* IX. Verification and evidence boundaries
+
+- Python tests verify source-level structure and import closure.
+- An independent small finite-model interpreter checks 5,800 deterministic
+  random dependent-map cases, composition, triple indices and rejection.
+- Earlier Cycle 101 and 102 source-model suites are regression checked.
+- Tar extraction and SHA-256 hashes are verified in a fresh tree.
+- There is no native monadc acceptance without the production compiler.
+- There is no mechanically established universal substitution theorem.
+
+The isolated finite model supports only a small subset of the actual Monad
+calculus. No claim of broad compiler compatibility follows from its trials.
+
+* X. Outstanding fundamental substitution proof
+
+The next phase should construct an independent, mutually recursive theorem
+for ~KernelHasType~ and ~KernelConverts~. A sound proof must resolve:
+
+- environment well-formedness and substitution lookup;
+- renaming and weakening preservation;
+- substitution under a dependent binder and under J's two binders;
+- substitution/instantiation fusion for Π, Σ, Id and J;
+- signature membership, global delta reduction and trusted native iota;
+- dependent constructor motive preservation and case-tree substitution;
+- conversion congruence under dependent binder domains;
+- universe solver substitution stability;
+- proof erasure and native production HIR integration.
+
+** No universal proof is invented to hide this obligation.
+
+The correct stopping criterion for this line of research is acceptance of
+these functions by monadc plus kernel-independent replay of their proof
+objects. Source-level program listings alone are insufficient for
+operational self-hosting.

@@ -1,0 +1,214 @@
+#+TITLE: Monad · Mathematical Source Standard for Type Theory
+#+SUBTITLE: Cycle 39 · Agda-level source clarity, native executability, explicit Set universes
+#+AUTHOR: Laluxx · Monad Language Research
+#+LANGUAGE: en
+#+OPTIONS: toc:3 num:t
+
+* Status, scope, and authority
+
+This document is a *normative implementation target* for the reader,
+elaborator, GADT typechecker, conversion engine, HIR, diagnostics, editor and
+native compiler. The mathematical code in =Logic/Derivation.mon=,
+=Logic/Derivation/*.mon= and the related finite indexed libraries is
+intentionally allowed to outrun the currently available compiler. It MUST
+not be retrofitted into mandatory =method=, =define=, a Bool-as-proof API, or
+ASCII spelling just to accommodate a legacy implementation.
+
+A successful source-level or Python reference test DOES NOT certify that a
+Monad source module is natively executable or that a theorem is checked.
+Compilation, verified normalization, trusted proof admission, termination,
+positivity, and universe solving are separate acceptance obligations.
+
+* I. Set is the native mathematical universe vocabulary
+
+Agda-style =Set= is the preferred sort spelling throughout type theory.
+=Type= may remain a compatibility spelling outside mathematical source;
+inside this scope it is rejected by the style gate *where it denotes a
+universe*, without renaming actual object-language structures such as
+=UType=, =TypeAssignment=, or =TypeName=.
+
+#+begin_src monad
+level ℓ₁ ℓ₂
+
+Set ℓ : Set (lsuc ℓ)
+
+identity : ∀ {ℓ} {A : Set ℓ} → A → A
+identity x = x
+
+compose : ∀ {ℓ₁ ℓ₂ ℓ₃}
+          {A : Set ℓ₁} {B : Set ℓ₂} {C : Set ℓ₃} →
+          (B → C) → (A → B) → A → C
+compose g f x = g (f x)
+#+end_src
+
+The universe tower is predicative. Under a predicative profile:
+
+  Set ℓ : Set (lsuc ℓ)
+  Π (x : A) B : Set (ℓ₁ ⊔ ℓ₂)
+  Σ (x : A) B : Set (ℓ₁ ⊔ ℓ₂)
+
+These are LEVEL expressions, not unrestricted terms. =Set : Set= and an
+axiom identifying all universe levels are forbidden. =Setω= is a separate
+sort as needed for level-indexed families, not an implicit solution to
+universe inconsistency. =Prop=, proof irrelevance and quotient eliminators
+are separate design decisions, not aliases silently introduced with =Set=.
+The elaborator MUST preserve universe metavariables, collect constraints,
+normalize =lsuc= and =_⊔_=, and reject unresolved levels at kernel admission.
+
+* II. Definitions are top-level equations, not keyword-marked methods
+
+A type signature owns a group of adjacent (possibly guarded) equations.
+The term on the LHS is a pattern, not a string-based function signature.
+Binders are implicit when the type elaborator has enough information; an
+ambiguous implicit must produce a diagnostic, not a fabricated proof.
+
+#+begin_src monad
+rename : Renaming Γ Δ → Term Γ → Term Δ
+rename ρ (var i)    = var (lookup ρ i)
+rename ρ (Π A B)    = Π (rename ρ A) (rename (lift ρ) B)
+rename ρ (Σ A B)    = Σ (rename ρ A) (rename (lift ρ) B)
+rename ρ (λ A body) = λ (rename ρ A) (rename (lift ρ) body)
+
+valid-substitution : Substitution Γ Δ → Bool
+valid-substitution σ =
+    domains-well-scoped? σ
+      and images-well-typed? σ
+      and equations-respected? σ
+#+end_src
+
+No =method=, =define=, obligatory =where=, mandatory ASCII arrow or ad-hoc
+attribute is required for domain association. Ordinary module lexical
+ownership remains first-class. A function that mentions multiple types
+is *not* ambiguously owned merely because its domain is multi-sorted:
+qualified module scope owns the declaration; associated-domain metadata
+may be inferred for browsing, method syntax and editor navigation.
+
+Patterns must be checked for coverage and impossibility. Constructor
+refinement of a GADT index, dependent pattern matching, implicit
+arguments, with/guard clauses, η and β conversion are subject to the
+actual typed elaborator, not parser text substitution.
+
+* III. A nominal GADT can be presented in mathematical notation
+
+#+begin_src monad
+data Embedding 4 _↝_ :: Set → Set → Set
+  AsEmbedding : Injection A B → A ↝ B
+
+identity-embedding : A ↝ A
+identity-embedding = AsEmbedding IdentityInjection
+
+compose-embedding : A ↝ B → B ↝ C → A ↝ C
+compose-embedding (AsEmbedding f) (AsEmbedding g) =
+  AsEmbedding (ComposeInjection f g)
+#+end_src
+
+=Embedding= is one nominal type with an infix syntactic view =_↝_= and
+precedence 4. It is NOT an extra type, a new axiom or a namespace that
+forces =method= on every function. Operator scopes, associativity,
+resolution and export paths are hygienic and deterministic.
+
+* IV. GADTs as executable embedded languages
+
+A =language= declaration registers a *typed* surface and explicitly
+separated interpretation/elaboration/lowering capabilities. Quotation and
+antiquotation bind syntax safely: capture and stage confusion MUST NOT be
+possible. A GADT constructor is syntax, not theorem authority; only an
+independently checked, sealed kernel result can introduce trusted proofs.
+
+  Unicode text → normalized tokens → hygienic surface AST
+              → elaborated / index-refined GADT → checked HIR
+              → native interpretation / evaluation / compilation
+                                        |
+                                        v
+                              independent proof checker
+
+The editor MUST render the original math syntax, the elaborated indexed
+constructor, the HIR tree and the corresponding diagnostics without erasing
+Unicode glyphs, source spans or original binders. Hashing and wire formats
+must use a documented Unicode normalization policy (NFC recommended);
+confusable glyphs may warn but MUST NOT be silently conflated.
+
+* V. Canonical proof-relevant equivalence
+
+The new =Logic.Derivation.Equivalence= is an example of the language's
+intended epistemic distinction. =Equivalence A _≈_= takes proofs of
+reflexivity/symmetry/transitivity, while =Respectful= takes a map and a
+proof that it preserves the relation. Observational finite checks in
+=Data.DecidableSetoid= cannot create these proofs by returning =True=.
+
+#+begin_src monad
+reflexive : Equivalence A _≈_ → (x : A) → x ≈ x
+reflexive (MkEquivalence refl _ _) x = refl x
+
+compose-respectful :
+  Respectful A B _≈ₐ_ _≈ᵦ_ →
+  Respectful B C _≈ᵦ_ _≈𝒸_ →
+  Respectful A C _≈ₐ_ _≈𝒸_
+compose-respectful (MkRespectful f pf) (MkRespectful g pg) =
+  MkRespectful (λ x → g (f x))
+    (λ x y p → pg (f x) (f y) (pf x y p))
+#+end_src
+
+Unlike the finite observational APIs, this interface REQUIRES the full
+universe-indexed dependent checker to accept it as executable proof code.
+It must not be advertised as compiler-accepted merely because it looks
+like Agda. No function in it can issue a global unchecked theorem seal.
+
+* VI. Mandatory conformance gates for the implementation team
+
+1. Lex Unicode operators and identifiers as real source tokens; preserve
+   spans and operator identity across reader, HIR and pretty printing.
+2. Recognize =Set ℓ= and universe polymorphism, and solve/check levels.
+3. Parse type signatures followed by adjacent keyword-free multiclause
+   equations, including guards, nested pattern dispatch and Unicode names.
+4. Typecheck GADT constructors with implicit indices, dependent result
+   refinement, impossible patterns and exhaustiveness.
+5. Support nominal type aliases/mixfix presentations without duplicating
+   types or changing their definitional equality.
+6. Implement hygienic quotation/antiquotation and an executable GADT
+   language protocol with separate stages and explicit effects.
+7. Require termination/productivity and positivity for trusted recursive
+   definitions and inductives. Budget exhaustion is UNKNOWN, never Proof.
+8. Keep the proof-admission kernel smaller than the elaborator, macros,
+   optimizer or native runtime; no unchecked coercions from Bool.
+9. Provide compiler acceptance tests that exercise these *actual source
+   modules*, not ASCII-only proxy programs.
+10. Run independently checked metatheory for scope, substitution,
+    universes, conversion, proof-relevant =J= and semantic preservation.
+
+* VII. Research provenance and difference from established languages
+
+Agda universe levels and their =Set ℓ= hierarchy:
+https://agda.readthedocs.io/en/latest/language/universe-levels.html
+
+Lean 4 reference: universe and sort system:
+https://lean-lang.org/doc/reference/latest/The-Type-System/Universes/
+
+Monad intentionally follows Agda's mathematical notation for type theory
+while preserving its own language GADT protocol, HIR, systems programming
+and independent theorem-kernel goals. This is a design commitment, not a
+claim of current Agda/Lean feature parity or a machine-checked proof.
+
+* VIII. Cycle 40 · Universe conversion is a mathematical decision procedure
+
+=Logic.Derivation.LevelConstraints= establishes the *normative* predicative
+level algebra with canonical maxima, successor, rigid universes and flexible
+metavariables. =Set ℓ= is a first-class mathematical sort. The compiler must
+not determine level equivalence by looking at a few integer assignments or
+by silently instantiating an unknown level to =0=.
+
+  ∀ρ, ⟦P⟧ρ ≤ ⟦Q⟧ρ
+    ⇔ P(0⃗) ≤ Q(0⃗)
+       ∧ ∀ α+k ∈ P, ∃ α+j ∈ Q, k ≤ j.
+
+The source provides executable mathematical equations, and an independent
+Python reference checks this comparison against finite counterexamples and
+randomized large evaluations. It is NOT a native conversion checker until
+=monadc= supports the entire syntax and independently rechecks it in its
+trusted kernel. See [[file:Derivation-Universe-Conversion.org][the Cycle 40 paper]]
+and [[file:../Logic/Derivation/LevelConstraints.mon][the Core source]].
+
+Substituting unresolved metavariables is an elaboration activity requiring
+occurs checking, cycle detection and explicit remaining obligations.
+=UNKNOWN= is never an admission result. Unicode =ℓ=, =⊔=, =≤= and =Set=
+must be preserved in HIR, source locations and error explanations.

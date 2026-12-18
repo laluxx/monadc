@@ -1,0 +1,7 @@
+/* Monad Org window: extracted from its standalone inline styles. */
+.org-document-page{height:100dvh;overflow:hidden;display:flex;flex-direction:column;background:var(--paper,#f2f2ea)}
+.org-page-topbar{min-height:62px;flex-shrink:0;display:flex;gap:2rem;align-items:center;padding:0 clamp(14px,2vw,35px);border-bottom:1px solid var(--line,#ddd);font:600 .76rem ui-sans-serif,system-ui;letter-spacing:.07em;background:var(--paper-raised,#fff)}
+.org-page-topbar a{color:inherit;text-decoration:none}.org-page-topbar strong{font:600 .7rem ui-monospace,monospace}.org-page-topbar nav{margin-left:auto;display:flex;gap:1.3rem}
+.org-page-topbar button{background:none;border:1px solid var(--line,#ccc);padding:.5rem 1rem;cursor:pointer;color:inherit}
+.org-full-window{display:flex;flex:1;min-height:0;overflow:hidden}.org-entry-intro{margin:7rem auto;max-width:700px;padding:2rem}.org-entry-intro h1{font:400 3rem Georgia,serif}.org-entry-intro p{font:1.2rem/1.8 Georgia,serif}
+@media(max-width:730px){.org-page-topbar nav{display:none}.org-page-topbar{gap:.7rem}}

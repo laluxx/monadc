@@ -18,8 +18,9 @@
 :TEST-MENU-PATH codegen/branches/collections/sets/atom.codegen.40.collections.sets.rt.set.mutate.conj.bang
 :TEST-ATOM-LEAF atom.codegen.40.collections.sets.rt.set.mutate.conj.bang
 :TEST-CLI-TARGET codegen branches collections sets
+import Data.Set
 (module Main)
 (define [s :: Set] {1 2})
 (conj! s 3)
-(show (contains? s 3))
-(show (count s))
+(show (member? 3 s))
+(show (cardinality s))

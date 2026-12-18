@@ -23,10 +23,10 @@
  * v2 = phi(.., v1)) read the live SSA values of their own block.
  *
  */
-#include "opt_util.h"
-#include "ir_internal.h"
 #include "emit_compat.h"
 #include "emit_internal.h"
+#include "ir_internal.h"
+#include "opt_util.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -40,12 +40,15 @@ typedef struct {
 bool ir_phi_elim(ir_func_t *f) {
   if (!f || f->len == 0)
     return true;
+  if (!f->data)
+    return false;
 
   bool has_phi = false;
   for (size_t i = 0; i < f->len; ++i) {
     if (f->data[i].op == IR_PHI) {
+      if (!f->data[i].phi_incoming || f->data[i].phi_incoming_len == 0)
+        return false;
       has_phi = true;
-      break;
     }
   }
   if (!has_phi)
@@ -58,7 +61,9 @@ bool ir_phi_elim(ir_func_t *f) {
    * label instruction) occupies [0, first_label).
    */
   size_t stk_next_lbl[257] = {0};
-  size_t *next_label = f->len <= 256 ? stk_next_lbl : (size_t *)calloc(f->len + 1, sizeof(*next_label));
+  size_t *next_label = f->len <= 256
+                           ? stk_next_lbl
+                           : (size_t *)calloc(f->len + 1, sizeof(*next_label));
   if (!next_label)
     return false;
   next_label[f->len] = f->len;
@@ -116,6 +121,10 @@ bool ir_phi_elim(ir_func_t *f) {
     ir_inst_t *in = &f->data[i];
     if (in->op != IR_PHI)
       continue;
+    if (!in->phi_incoming || in->phi_incoming_len == 0) {
+      ok = false;
+      goto done;
+    }
 
     /*
      * Header position of this PHI: the nearest preceding label.
@@ -187,17 +196,28 @@ bool ir_phi_elim(ir_func_t *f) {
         stores = ns;
         store_cap = ncap;
       }
-      stores[store_count++] =
-          (ir_phi_store_t){.insert_at = insert_at, .slot = slot,
-                             .value = value};
+      stores[store_count++] = (ir_phi_store_t){
+          .insert_at = insert_at, .slot = slot, .value = value};
     }
 
     /*
      * Rewrite the PHI into a single header load (keeps SSA single-def).
      */
     int dst = in->dst;
-    *in = (ir_inst_t){.op = IR_LOAD_LOCAL, .dst = dst, .imm = slot,
-                        .effects = IR_EFFECT_READ_LOCAL};
+    /* PHI edges and auxiliary operands are instruction-owned.  Dropping the
+     * struct without disposing it leaks incoming arrays on every lowered
+     * join. Keep the destination SSA identity, release only PHI metadata. */
+    ir_inst_discard(in);
+    *in = (ir_inst_t){.op = IR_LOAD_LOCAL,
+                      .dst = dst,
+                      .imm = slot,
+                      .a = -1,
+                      .b = -1,
+                      .c = -1,
+                      .d = -1,
+                      .e = -1,
+                      .f = -1,
+                      .effects = IR_EFFECT_READ_LOCAL};
     ++slot;
   }
 
@@ -220,13 +240,17 @@ bool ir_phi_elim(ir_func_t *f) {
       ok = false;
       goto done;
     }
-    memmove(&f->data[at + 1], &f->data[at],
-            (f->len - at) * sizeof(ir_inst_t));
-    f->data[at] = (ir_inst_t){.op = IR_STORE_LOCAL, .dst = -1,
-                                .a = stores[i].value, .b = -1, .c = -1,
-                                .d = -1, .e = -1, .f = -1,
-                                .imm = stores[i].slot,
-                                .effects = IR_EFFECT_WRITE_LOCAL};
+    memmove(&f->data[at + 1], &f->data[at], (f->len - at) * sizeof(ir_inst_t));
+    f->data[at] = (ir_inst_t){.op = IR_STORE_LOCAL,
+                              .dst = -1,
+                              .a = stores[i].value,
+                              .b = -1,
+                              .c = -1,
+                              .d = -1,
+                              .e = -1,
+                              .f = -1,
+                              .imm = stores[i].slot,
+                              .effects = IR_EFFECT_WRITE_LOCAL};
     ++f->len;
   }
 

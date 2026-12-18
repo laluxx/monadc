@@ -6,9 +6,10 @@
 
 void print_usage(const char *prog) {
   printf("Usage: %s <command> [options]\n", prog ? prog : "monad");
-  printf("\nCommands: new, build, run, clean, install, test, batch, check, "
-         "header, lint, format, eval, repl, connect, jit, debug, lsp, spirv, "
-         "emit-x86-64, help\n");
+  printf(
+      "\nCommands: new, build, run, clean, install, test, batch, check, "
+      "header, lint, format, eval, repl, connect, jit, debug, lsp, spirv, "
+      "emit-x86-64, help\n");
   printf("Compiler output: --emit-ir, --emit-bc, --emit-asm, --emit-obj, "
          "--emit-json, --emit-typst, --emit-bytecode\n");
 }
@@ -121,8 +122,8 @@ static const Entry ENTRIES[] = {
      "Runs the REPL evaluator once and exits."},
     {ENTRY_COMMAND, "commands", 'c', "R", "repl", "[--attach PID]",
      "monad repl [--attach PID]", "Start or attach to a REPL",
-     "Without arguments starts the language REPL. --attach opens the "
-     "authenticated control session for a live Monad REPL."},
+     "Starts the Readline interactive editor. --attach opens the authenticated "
+     "control session for a live Monad REPL."},
     {ENTRY_COMMAND, "commands", 'c', "C", "connect", "<PID|ProcessName>",
      "monad connect <PID|ProcessName>", "Connect to a live Monad process",
      "Finds an authenticated live endpoint by exact PID or executable name and "
@@ -183,9 +184,49 @@ static const Entry ENTRIES[] = {
      "monad file.mon --verbose=0", "Set verbosity exactly",
      "Use N from 0 to 9."},
     {ENTRY_FLAG, "general", 'g', "w", "-Wall", "", "monad file.mon -Wall",
-     "Enable all warnings", "Currently accepted as a common compiler flag."},
+     "Enable warnings in the all group",
+     "Enables all warning categories currently registered."},
     {ENTRY_FLAG, "general", 'g', "W", "-Wextra", "", "monad file.mon -Wextra",
-     "Enable extra warnings", "Currently accepted as a common compiler flag."},
+     "Enable the extra warning group",
+     "Includes unreachable clauses and unsupported Eq deriving fields."},
+    {ENTRY_FLAG, "general", 'g', "d", "-Wdefault", "",
+     "monad file.mon -Wdefault", "Enable default warnings",
+     "Includes the seven deriving warnings enabled by default."},
+    {ENTRY_FLAG, "general", 'g', "E", "-Weverything", "",
+     "monad file.mon -Weverything", "Enable every registered warning",
+     "Enables every warning currently defined in the diagnostic registry."},
+    {ENTRY_FLAG, "general", 'g', "n", "-Wno-incomplete-patterns", "",
+     "monad file.mon -Wno-incomplete-patterns",
+     "Disable incomplete pattern warnings",
+     "Overrides warning-group enablement for this category."},
+    {ENTRY_FLAG, "general", 'g', "u", "-Wunreachable-patterns", "",
+     "monad file.mon -Wunreachable-patterns",
+     "Enable unreachable pattern warnings",
+     "Enables warning category MON-02002."},
+    {ENTRY_FLAG, "general", 'g', "N", "-Wno-unreachable-patterns", "",
+     "monad file.mon -Wno-unreachable-patterns",
+     "Disable unreachable pattern warnings",
+     "Overrides warning-group enablement for this category."},
+    {ENTRY_FLAG, "general", 'g', "D", "-Wderiving", "",
+     "monad file.mon -Wderiving", "Enable deriving diagnostics",
+     "Enables warnings about unavailable or unsupported deriving "
+     "implementations."},
+    {ENTRY_FLAG, "general", 'g', "A", "-Wno-deriving", "",
+     "monad file.mon -Wno-deriving", "Disable deriving diagnostics",
+     "Suppresses deriving warnings, including default-group warnings."},
+    {ENTRY_FLAG, "general", 'g', "e", "-Werror", "", "monad file.mon -Werror",
+     "Promote enabled warnings to errors",
+     "Warning IDs retain their original identity and classification."},
+    {ENTRY_FLAG, "general", 'g', "r", "-Werror=incomplete-patterns", "",
+     "monad file.mon -Werror=incomplete-patterns",
+     "Enable and promote one warning category",
+     "Use -Wno-error=<category> to opt that category out of promotion."},
+    {ENTRY_FLAG, "general", 'g', "R", "-Wno-error=deriving", "",
+     "monad file.mon -Wno-error=deriving", "Keep deriving warnings as warnings",
+     "Overrides global -Werror for this category."},
+    {ENTRY_FLAG, "general", 'g', "j", "--diagnostic-format=json", "",
+     "monad file.mon --diagnostic-format=json", "Emit JSON Lines diagnostics",
+     "One schema-version-1 JSON object per diagnostic."},
     {ENTRY_FLAG, "general", 'g', "f",
      "--allow-implicit-effects, allow-implicit-effects", "",
      "monad file.mon --allow-implicit-effects",

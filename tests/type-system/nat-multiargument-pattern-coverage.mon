@@ -1,0 +1,50 @@
+:TEST-ID tests.type-system.nat-multiargument-pattern-coverage
+:TEST-CONTEXT monadc.context.dep.category-contract
+:TEST-PURPOSE Exhaustive constructor combinations across two structural natural parameters compile and execute.
+:TEST-ATOM Nullary constructors do not consume the grouped pattern for the next parameter, in either bracket or parenthesis syntax.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU type-system
+:TEST-MENU-PATH type-system/nat-multiargument-pattern-coverage
+:TEST-CLI-TARGET type-system nat-multiargument-pattern-coverage
+
+module Main
+
+data Count :: Type
+  Zero : Count
+  Next : Count -> Count
+
+
+define count-less? :: Count -> Count -> Bool
+  Zero Zero -> False
+  Zero [Next _] -> True
+  [Next _] Zero -> False
+  [Next a] [Next b] -> count-less? a b
+
+
+define count-less-parens? :: Count -> Count -> Bool
+  Zero Zero -> False
+  Zero (Next _) -> True
+  (Next _) Zero -> False
+  (Next a) (Next b) -> count-less-parens? a b
+
+
+define count-even? :: Count -> Bool
+  Zero -> True
+  [Next Zero] -> False
+  [Next [Next n]] -> count-even? n
+
+
+tests
+  assert-eq (count-less? Zero Zero) False "zero equals zero"
+  assert-eq (count-less? Zero (Next Zero)) True "zero precedes successor"
+  assert-eq (count-less? (Next Zero) Zero) False "successor follows zero"
+  assert-eq (count-less? (Next Zero) (Next (Next Zero))) True "successor recursion"
+  assert-eq (count-less? (Next (Next Zero)) (Next Zero)) False "reverse successor recursion"
+  assert-eq (count-less-parens? Zero (Next Zero)) True "parenthesized second parameter"
+  assert-eq (count-less-parens? (Next Zero) Zero) False "parenthesized first parameter"
+  assert-eq (count-less-parens? (Next Zero) (Next (Next Zero))) True "parenthesized recursion"
+  assert-eq (count-even? Zero) True "zero is even"
+  assert-eq (count-even? (Next Zero)) False "one is odd"
+  assert-eq (count-even? (Next (Next Zero))) True "two is even"
+  assert-eq (count-even? (Next (Next (Next Zero)))) False "three is odd"

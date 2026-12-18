@@ -6,7 +6,11 @@
 #include "debugger.h"
 #include "emit/native_cli.h"
 #include "lsp_repl.h"
+#include "tooling/host_process.h"
 #include <libgen.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +30,67 @@
 
 /// Internal helpers
 
+static void emit_cli_diagnostic(const CompilerFlags *flags, MonDiagnosticId id,
+                                const char *message) {
+  const MonDiagnosticPolicy *policy = flags ? &flags->diagnostic_policy : NULL;
+  (void)mon_diag_emit(stderr, policy, id, NULL, 0, 0, 0, 0, message);
+}
+
+static void emit_policy_diagnostic(const MonDiagnosticPolicy *policy,
+                                   MonDiagnosticId id, const char *message) {
+  (void)mon_diag_emit(stderr, policy, id, NULL, 0, 0, 0, 0, message);
+}
+
+static void emit_cli_out_of_memory(const CompilerFlags *flags,
+                                   const char *operation) {
+  char message[256];
+  snprintf(message, sizeof(message), "out of memory %s",
+           operation ? operation : "processing command");
+  emit_cli_diagnostic(flags, MON_DIAG_CLI_FILE_CREATE_FAILED, message);
+  exit(1);
+}
+
+static void emit_cli_path_failure(const CompilerFlags *flags,
+                                  const char *operation) {
+  if (errno == ENOMEM)
+    emit_cli_out_of_memory(flags, operation);
+  char message[256];
+  snprintf(message, sizeof(message), "%s path is too long",
+           operation ? operation : "requested");
+  emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_PATH_TOO_LONG, message);
+  exit(1);
+}
+
+static void emit_unknown_cli_option(const CompilerFlags *flags,
+                                    const char *option) {
+  char message[256];
+  snprintf(message, sizeof(message), "unrecognized option `%s`",
+           option ? option : "");
+  emit_cli_diagnostic(flags, MON_DIAG_UNKNOWN_COMMAND_LINE_OPTION, message);
+}
+
+static void emit_unexpected_cli_argument(const CompilerFlags *flags,
+                                         const char *argument) {
+  char message[256];
+  snprintf(message, sizeof(message), "unexpected argument `%s`",
+           argument ? argument : "");
+  emit_cli_diagnostic(flags, MON_DIAG_UNEXPECTED_COMMAND_LINE_ARGUMENT,
+                      message);
+}
+
+static void emit_unknown_cli_argument(const CompilerFlags *flags,
+                                      const char *argument) {
+  if (argument && argument[0] == '-')
+    emit_unknown_cli_option(flags, argument);
+  else
+    emit_unexpected_cli_argument(flags, argument);
+}
+
+static bool cli_diagnostics_are_human(const CompilerFlags *flags) {
+  return !flags ||
+         flags->diagnostic_policy.format == MON_DIAGNOSTIC_FORMAT_HUMAN;
+}
+
 static int host_mkdir(const char *path) {
 #if defined(_WIN32)
   return _mkdir(path);
@@ -36,11 +101,76 @@ static int host_mkdir(const char *path) {
 
 static char *cli_strndup(const char *s, size_t n) {
   char *r = malloc(n + 1);
-  if (!r)
+  if (!r) {
+    errno = ENOMEM;
     return NULL;
+  }
   memcpy(r, s, n);
   r[n] = '\0';
   return r;
+}
+
+static char *cli_join_path(const char *directory, const char *name) {
+  if (!directory || !name) {
+    errno = EINVAL;
+    return NULL;
+  }
+  size_t directory_length = strlen(directory);
+  size_t name_length = strlen(name);
+  bool separator = directory_length > 0 &&
+                   directory[directory_length - 1] != '/' &&
+                   directory[directory_length - 1] != '\\';
+  size_t prefix_length = directory_length;
+  if (separator) {
+    if (prefix_length == SIZE_MAX) {
+      errno = ENAMETOOLONG;
+      return NULL;
+    }
+    prefix_length++;
+  }
+  if (prefix_length == SIZE_MAX || name_length > SIZE_MAX - prefix_length - 1) {
+    errno = ENAMETOOLONG;
+    return NULL;
+  }
+  char *path = malloc(prefix_length + name_length + 1);
+  if (!path) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  memcpy(path, directory, directory_length);
+  if (separator)
+    path[directory_length] = '/';
+  memcpy(path + prefix_length, name, name_length + 1);
+  return path;
+}
+
+static char *cli_format_alloc(const char *format, ...) {
+  va_list arguments;
+  va_start(arguments, format);
+  va_list measure_arguments;
+  va_copy(measure_arguments, arguments);
+  int length = vsnprintf(NULL, 0, format, measure_arguments);
+  va_end(measure_arguments);
+  if (length < 0) {
+    va_end(arguments);
+    errno = EIO;
+    return NULL;
+  }
+  size_t capacity = (size_t)length + 1;
+  char *result = malloc(capacity);
+  if (!result) {
+    va_end(arguments);
+    errno = ENOMEM;
+    return NULL;
+  }
+  int written = vsnprintf(result, capacity, format, arguments);
+  va_end(arguments);
+  if (written != length) {
+    free(result);
+    errno = EIO;
+    return NULL;
+  }
+  return result;
 }
 
 static void host_self_path(char *buf, size_t size) {
@@ -52,66 +182,63 @@ static void host_self_path(char *buf, size_t size) {
     buf[0] = '\0';
 #else
   ssize_t n = readlink("/proc/self/exe", buf, size - 1);
-  if (n > 0)
+  if (n > 0) {
     buf[n] = '\0';
-  else
+    static const char deleted[] = " (deleted)";
+    if ((size_t)n >= sizeof(deleted) - 1 &&
+        strcmp(buf + n - (sizeof(deleted) - 1), deleted) == 0)
+      snprintf(buf, size, "/proc/%ld/exe", (long)getpid());
+  } else {
     buf[0] = '\0';
+  }
 #endif
 }
 
-/* Quote one argument for the host shell used by system().  Native Windows
- * uses cmd.exe (even when launched by MSYS2), while Unix hosts use sh. */
-static bool shell_quote_arg(const char *arg, char *out, size_t size) {
-  if (!arg || !out || size < 3)
-    return false;
+static void make_dir(const char *path, const CompilerFlags *flags) {
+  if (host_mkdir(path) == 0)
+    return;
 
-  size_t used = 0;
-#if defined(_WIN32)
-  out[used++] = '"';
-  for (const char *p = arg; *p; p++) {
-    if (used + (*p == '"' ? 2 : 1) + 2 > size)
-      return false;
-    if (*p == '"')
-      out[used++] = '\\';
-    out[used++] = *p;
+  int saved_errno = errno;
+  if (saved_errno == EEXIST) {
+    struct stat status;
+    if (lstat(path, &status) == 0 && S_ISDIR(status.st_mode) &&
+        !S_ISLNK(status.st_mode))
+      return;
   }
-  out[used++] = '"';
-#else
-  out[used++] = '\'';
-  for (const char *p = arg; *p; p++) {
-    const char *escaped = *p == '\'' ? "'\\''" : NULL;
-    size_t needed = escaped ? 4 : 1;
-    if (used + needed + 2 > size)
-      return false;
-    if (escaped) {
-      memcpy(out + used, escaped, needed);
-      used += needed;
-    } else {
-      out[used++] = *p;
-    }
-  }
-  out[used++] = '\'';
-#endif
-  out[used] = '\0';
-  return true;
+  errno = saved_errno;
+  char message[768];
+  snprintf(message, sizeof(message), "cannot create directory '%.600s': %s",
+           path, strerror(errno));
+  emit_cli_diagnostic(flags, MON_DIAG_CLI_DIRECTORY_CREATE_FAILED, message);
+  exit(1);
 }
 
-static void make_dir(const char *path) {
-  if (host_mkdir(path) != 0 && errno != EEXIST) {
-    fprintf(stderr, "Error: cannot create directory '%s': %s\n", path,
-            strerror(errno));
-    exit(1);
-  }
-}
-
-static void write_file(const char *path, const char *content) {
-  FILE *f = fopen(path, "w");
+static void write_file(const char *path, const char *content,
+                       const CompilerFlags *flags) {
+  FILE *f = fopen(path, "wx");
   if (!f) {
-    fprintf(stderr, "Error: cannot write '%s': %s\n", path, strerror(errno));
+    char message[768];
+    snprintf(message, sizeof(message), "cannot create '%s': %s", path,
+             strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_CLI_FILE_CREATE_FAILED, message);
     exit(1);
   }
-  fputs(content, f);
-  fclose(f);
+  bool failed = fputs(content, f) == EOF;
+  int saved_errno = failed ? errno : 0;
+  if (fclose(f) != 0 && !failed) {
+    failed = true;
+    saved_errno = errno;
+  }
+  if (failed) {
+    if (!saved_errno)
+      saved_errno = EIO;
+    (void)remove(path);
+    char message[768];
+    snprintf(message, sizeof(message), "cannot finish writing '%s': %s", path,
+             strerror(saved_errno));
+    emit_cli_diagnostic(flags, MON_DIAG_CLI_FILE_CREATE_FAILED, message);
+    exit(1);
+  }
 }
 
 static const char *host_exe_suffix(void) {
@@ -122,11 +249,46 @@ static const char *host_exe_suffix(void) {
 #endif
 }
 
-static int host_system_success(int status) {
+static bool cli_create_temp_file(char *path, size_t capacity) {
 #if defined(_WIN32)
-  return status == 0;
+  char directory[MAX_PATH + 1];
+  DWORD length = GetTempPathA((DWORD)sizeof(directory), directory);
+  if (length == 0 || length >= sizeof(directory)) {
+    errno = ENAMETOOLONG;
+    return false;
+  }
+  if (!GetTempFileNameA(directory, "mnd", 0, path)) {
+    errno = EIO;
+    return false;
+  }
+  if (strlen(path) >= capacity) {
+    (void)DeleteFileA(path);
+    errno = ENAMETOOLONG;
+    return false;
+  }
+  return true;
 #else
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  const char *directory = getenv("TMPDIR");
+  if (!directory || !directory[0])
+    directory = "/tmp";
+  size_t length = strlen(directory);
+  bool has_separator = length > 0 && directory[length - 1] == '/';
+  int written = snprintf(path, capacity, "%s%smonad-check-XXXXXX", directory,
+                         has_separator ? "" : "/");
+  if (written < 0 || (size_t)written >= capacity) {
+    errno = ENAMETOOLONG;
+    return false;
+  }
+  int descriptor = mkstemp(path);
+  if (descriptor < 0)
+    return false;
+  if (close(descriptor) != 0) {
+    int saved_errno = errno;
+    (void)remove(path);
+    errno = saved_errno;
+    return false;
+  }
+  return true;
 #endif
 }
 
@@ -151,22 +313,52 @@ static char *git_config(const char *key) {
 static char *current_year(void) {
   time_t t = time(NULL);
   struct tm *tm_info = localtime(&t);
+  if (!tm_info)
+    return NULL;
   char *buf = malloc(16);
-  snprintf(buf, 16, "%d", tm_info->tm_year + 1900);
+  if (!buf)
+    return NULL;
+  int written = snprintf(buf, 16, "%d", tm_info->tm_year + 1900);
+  if (written < 0 || written >= 16) {
+    free(buf);
+    return NULL;
+  }
   return buf;
 }
 
 static char *read_file_str(const char *path) {
+  if (!path)
+    return NULL;
   FILE *f = fopen(path, "rb");
   if (!f)
     return NULL;
-  fseek(f, 0, SEEK_END);
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return NULL;
+  }
   long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  char *buf = malloc(sz + 1);
-  size_t n = fread(buf, 1, sz, f);
+  if (sz < 0 || (uintmax_t)sz >= (uintmax_t)SIZE_MAX ||
+      fseek(f, 0, SEEK_SET) != 0) {
+    fclose(f);
+    return NULL;
+  }
+  size_t length = (size_t)sz;
+  char *buf = malloc(length + 1);
+  if (!buf) {
+    fclose(f);
+    return NULL;
+  }
+  size_t n = fread(buf, 1, length, f);
+  if (n != length || ferror(f)) {
+    free(buf);
+    fclose(f);
+    return NULL;
+  }
   buf[n] = '\0';
-  fclose(f);
+  if (fclose(f) != 0) {
+    free(buf);
+    return NULL;
+  }
   return buf;
 }
 
@@ -204,8 +396,24 @@ static char *yaml_scalar(const char *content, const char *key) {
   return NULL;
 }
 
+static void yaml_list_free(char **items, size_t count) {
+  if (!items)
+    return;
+  for (size_t index = 0; index < count; ++index)
+    free(items[index]);
+  free(items);
+}
+
 static char **yaml_list(const char *content, const char *key, int *count) {
+  if (!count) {
+    errno = EINVAL;
+    return NULL;
+  }
   *count = 0;
+  if (!content || !key) {
+    errno = EINVAL;
+    return NULL;
+  }
   char search[128];
   snprintf(search, sizeof(search), "%s:", key);
   const char *p = content;
@@ -226,8 +434,12 @@ static char **yaml_list(const char *content, const char *key, int *count) {
     return NULL;
   p++;
 
-  int cap = 8;
-  char **items = malloc(sizeof(char *) * cap);
+  size_t capacity = 8;
+  char **items = calloc(capacity, sizeof(*items));
+  if (!items) {
+    errno = ENOMEM;
+    return NULL;
+  }
   while (*p) {
     const char *line = p;
     while (*line == ' ' || *line == '\t')
@@ -239,11 +451,33 @@ static char **yaml_list(const char *content, const char *key, int *count) {
         end++;
       while (end > line && (end[-1] == ' ' || end[-1] == '\t'))
         end--;
-      if (*count >= cap) {
-        cap *= 2;
-        items = realloc(items, sizeof(char *) * cap);
+      if ((size_t)*count == capacity) {
+        if (capacity > SIZE_MAX / 2 ||
+            capacity * 2 > SIZE_MAX / sizeof(*items) || *count == INT_MAX) {
+          yaml_list_free(items, (size_t)*count);
+          *count = 0;
+          errno = ENOMEM;
+          return NULL;
+        }
+        size_t new_capacity = capacity * 2;
+        char **grown = realloc(items, new_capacity * sizeof(*items));
+        if (!grown) {
+          yaml_list_free(items, (size_t)*count);
+          *count = 0;
+          errno = ENOMEM;
+          return NULL;
+        }
+        items = grown;
+        capacity = new_capacity;
       }
-      items[(*count)++] = cli_strndup(line, end - line);
+      char *item = cli_strndup(line, (size_t)(end - line));
+      if (!item) {
+        yaml_list_free(items, (size_t)*count);
+        *count = 0;
+        errno = ENOMEM;
+        return NULL;
+      }
+      items[(*count)++] = item;
     } else if (*line != '\0' && *line != '\n' && *line != '\r') {
       break;
     }
@@ -360,10 +594,10 @@ static int levenshtein(const char *a, const char *b) {
 }
 
 static const char *SUBCOMMANDS[] = {
-    "new",         "build",  "run",     "clean",  "install", "test",
-    "batch",       "check",  "lint",    "trace",  "debug",   "lsp",
-    "eval",        "repl",   "connect", "header", "jit",     "spirv",
-    "emit-x86-64", "format", "help",    NULL};
+    "new",   "build",       "run",    "clean",   "install", "test",
+    "batch", "check",       "lint",   "trace",   "debug",   "lsp",
+    "eval",  "repl",        "connect", "header",  "jit",
+    "spirv", "emit-x86-64", "format", "help",    NULL};
 
 static bool parse_optimization_flag(const char *arg, int *level) {
   if (strcmp(arg, "-O") == 0 || strcmp(arg, "optimize") == 0 ||
@@ -440,6 +674,31 @@ static bool trace_apply_item(const char *item, CompilerFlags *flags) {
   return false;
 }
 
+static bool parse_trace_value(const char *value, CompilerFlags *flags) {
+  const char *cursor = value;
+  char item[32];
+  while (*cursor) {
+    size_t length = 0;
+    while (cursor[length] && cursor[length] != ',')
+      length++;
+    size_t copy_length = length < sizeof(item) - 1 ? length : sizeof(item) - 1;
+    memcpy(item, cursor, copy_length);
+    item[copy_length] = '\0';
+
+    if (length >= sizeof(item) || !trace_apply_item(item, flags)) {
+      char message[256];
+      snprintf(message, sizeof(message), "unknown trace pass `%s`", item);
+      emit_cli_diagnostic(flags, MON_DIAG_UNKNOWN_TRACE_PASS, message);
+      exit(1);
+    }
+
+    cursor += length;
+    if (*cursor == ',')
+      cursor++;
+  }
+  return true;
+}
+
 static bool parse_trace_flag(const char *arg, CompilerFlags *flags) {
   if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0 ||
       strcmp(arg, "verbose") == 0) {
@@ -493,33 +752,7 @@ static bool parse_trace_flag(const char *arg, CompilerFlags *flags) {
   }
   if (strncmp(arg, "--trace=", 8) != 0)
     return false;
-
-  const char *p = arg + 8;
-  char item[32];
-  while (*p) {
-    size_t n = 0;
-    while (p[n] && p[n] != ',')
-      n++;
-    size_t copy_n = n < sizeof(item) - 1 ? n : sizeof(item) - 1;
-    memcpy(item, p, copy_n);
-    item[copy_n] = '\0';
-
-    if (!trace_apply_item(item, flags)) {
-      fprintf(stderr, "Unknown trace pass: %s\n", item);
-      exit(1);
-    }
-
-    p += n;
-    if (*p == ',')
-      p++;
-  }
-  return true;
-}
-
-static bool parse_trace_value(const char *value, CompilerFlags *flags) {
-  char arg[96];
-  snprintf(arg, sizeof(arg), "--trace=%s", value);
-  return parse_trace_flag(arg, flags);
+  return parse_trace_value(arg + 8, flags);
 }
 
 static bool parse_bytecode_flag(const char *arg, CompilerFlags *flags) {
@@ -569,12 +802,52 @@ static bool parse_bytecode_flag(const char *arg, CompilerFlags *flags) {
 static bool parse_positive_int(const char *value, int *out) {
   if (!value || !*value)
     return false;
+  errno = 0;
   char *end = NULL;
   long parsed = strtol(value, &end, 10);
-  if (*end != '\0' || parsed <= 0 || parsed > 1000000)
+  if (errno == ERANGE || end == value || *end != '\0' || parsed <= 0 ||
+      parsed > 1000000)
     return false;
   *out = (int)parsed;
   return true;
+}
+
+static bool parse_positive_pid(const char *value, uint64_t *out) {
+  if (!value || !*value)
+    return false;
+  for (const unsigned char *cursor = (const unsigned char *)value; *cursor;
+       cursor++)
+    if (*cursor < '0' || *cursor > '9')
+      return false;
+
+  errno = 0;
+  char *end = NULL;
+  unsigned long long parsed = strtoull(value, &end, 10);
+  if (errno || end == value || *end || parsed == 0 ||
+      parsed > (unsigned long long)UINT64_MAX)
+    return false;
+  *out = (uint64_t)parsed;
+  return true;
+}
+
+static void parse_debug_positive_integer(int argc, char **argv, int *index,
+                                         CompilerFlags *flags,
+                                         const char *option, int *value) {
+  if (*index + 1 >= argc) {
+    char message[256];
+    snprintf(message, sizeof(message), "%s requires a positive integer",
+             option);
+    emit_cli_diagnostic(flags, MON_DIAG_MISSING_OPTION_ARGUMENT, message);
+    exit(1);
+  }
+  if (!parse_positive_int(argv[*index + 1], value)) {
+    char message[256];
+    snprintf(message, sizeof(message), "%s requires a positive integer",
+             option);
+    emit_cli_diagnostic(flags, MON_DIAG_INVALID_OPTION_VALUE, message);
+    exit(1);
+  }
+  (*index)++;
 }
 
 static bool parse_debug_flag(int argc, char **argv, int *index,
@@ -590,30 +863,18 @@ static bool parse_debug_flag(int argc, char **argv, int *index,
     return true;
   }
   if (!strcmp(arg, "--debug-fps")) {
-    if (*index + 1 >= argc ||
-        !parse_positive_int(argv[*index + 1], &flags->debug_target_fps)) {
-      fprintf(stderr, "%s requires a positive integer\n", arg);
-      exit(1);
-    }
-    (*index)++;
+    parse_debug_positive_integer(argc, argv, index, flags, arg,
+                                 &flags->debug_target_fps);
     return true;
   }
   if (!strcmp(arg, "--debug-blink-ms")) {
-    if (*index + 1 >= argc ||
-        !parse_positive_int(argv[*index + 1], &flags->debug_blink_ms)) {
-      fprintf(stderr, "%s requires a positive integer\n", arg);
-      exit(1);
-    }
-    (*index)++;
+    parse_debug_positive_integer(argc, argv, index, flags, arg,
+                                 &flags->debug_blink_ms);
     return true;
   }
   if (!strcmp(arg, "--debug-blinks")) {
-    if (*index + 1 >= argc ||
-        !parse_positive_int(argv[*index + 1], &flags->debug_blink_count)) {
-      fprintf(stderr, "%s requires a positive integer\n", arg);
-      exit(1);
-    }
-    (*index)++;
+    parse_debug_positive_integer(argc, argv, index, flags, arg,
+                                 &flags->debug_blink_count);
     return true;
   }
   return false;
@@ -622,6 +883,18 @@ static bool parse_debug_flag(int argc, char **argv, int *index,
 static bool parse_common_flag(int argc, char **argv, int *index,
                               CompilerFlags *flags) {
   const char *arg = argv[*index];
+  MonDiagnosticId invalid_diagnostic;
+  MonDiagnosticOptionResult diagnostic_option = mon_diag_policy_parse_option(
+      &flags->diagnostic_policy, arg, &invalid_diagnostic);
+  if (diagnostic_option == MON_DIAG_OPTION_INVALID) {
+    char message[256];
+    snprintf(message, sizeof(message), "unrecognized option `%s`", arg);
+    mon_diag_emit(stderr, &flags->diagnostic_policy, invalid_diagnostic, NULL,
+                  0, 0, 0, 0, message);
+    exit(1);
+  }
+  if (diagnostic_option == MON_DIAG_OPTION_APPLIED)
+    return true;
 
   if (!strcmp(arg, "--emit-ir") || !strcmp(arg, "emit-ir") ||
       !strcmp(arg, "--emit-llvm") || !strcmp(arg, "emit-llvm"))
@@ -652,22 +925,27 @@ static bool parse_common_flag(int argc, char **argv, int *index,
            !strcmp(arg, "--repl") || !strcmp(arg, "--interactive") ||
            !strcmp(arg, "interactive"))
     flags->start_repl = true;
-  else if (!strcmp(arg, "-Wall") || !strcmp(arg, "Wall") ||
-           !strcmp(arg, "warnings")) {
-  } else if (!strcmp(arg, "-Wextra") || !strcmp(arg, "Wextra") ||
-             !strcmp(arg, "extra-warnings")) {
-  } else if (parse_optimization_flag(arg, &flags->optimization_level)) {
+  else if (!strcmp(arg, "Wall") || !strcmp(arg, "warnings"))
+    (void)mon_diag_policy_parse_option(&flags->diagnostic_policy, "-Wall",
+                                       NULL);
+  else if (!strcmp(arg, "Wextra") || !strcmp(arg, "extra-warnings"))
+    (void)mon_diag_policy_parse_option(&flags->diagnostic_policy, "-Wextra",
+                                       NULL);
+  else if (parse_optimization_flag(arg, &flags->optimization_level)) {
   } else if (parse_trace_flag(arg, flags)) {
   } else if (!strcmp(arg, "trace")) {
     if (*index + 1 >= argc) {
-      fprintf(stderr, "trace requires an argument\n");
+      emit_cli_diagnostic(flags, MON_DIAG_MISSING_OPTION_ARGUMENT,
+                          "trace requires an argument");
       exit(1);
     }
     parse_trace_value(argv[++(*index)], flags);
   } else if (!strcmp(arg, "-o") || !strcmp(arg, "--output") ||
              !strcmp(arg, "output")) {
     if (*index + 1 >= argc) {
-      fprintf(stderr, "%s requires an argument\n", arg);
+      char message[256];
+      snprintf(message, sizeof(message), "%s requires an argument", arg);
+      emit_cli_diagnostic(flags, MON_DIAG_MISSING_OPTION_ARGUMENT, message);
       exit(1);
     }
     flags->output_name = argv[++(*index)];
@@ -675,6 +953,19 @@ static bool parse_common_flag(int argc, char **argv, int *index,
     return false;
   }
   return true;
+}
+
+static void parse_common_option_tail(int argc, char **argv, int first,
+                                     const char *program_name,
+                                     CompilerFlags *flags) {
+  for (int index = first; index < argc; index++) {
+    if (parse_common_flag(argc, argv, &index, flags))
+      continue;
+    emit_unknown_cli_argument(flags, argv[index]);
+    if (cli_diagnostics_are_human(flags))
+      print_usage(program_name);
+    exit(1);
+  }
 }
 
 static bool is_dispatch_word(const char *arg) {
@@ -691,6 +982,10 @@ static bool is_dispatch_word(const char *arg) {
     if (strcmp(arg, SUBCOMMANDS[i]) == 0)
       return true;
   return false;
+}
+
+static bool is_repl_dispatch_word(const char *arg) {
+  return arg && (strcmp(arg, "-i") == 0 || strcmp(arg, "repl") == 0);
 }
 
 static bool is_test_suite_word(const char *arg) {
@@ -758,7 +1053,7 @@ static bool is_common_option_word(const char *arg) {
          strcmp(arg, "timings") == 0;
 }
 
-static void suggest_subcommand(const char *unknown) {
+static const char *suggest_subcommand(const char *unknown) {
   const char *best = NULL;
   int best_d = 4; /* only suggest if distance <= 3 */
   for (int i = 0; SUBCOMMANDS[i]; i++) {
@@ -768,14 +1063,38 @@ static void suggest_subcommand(const char *unknown) {
       best = SUBCOMMANDS[i];
     }
   }
-  if (best)
-    fprintf(stderr, "\n  Did you mean \x1b[33m%s\x1b[0m?\n", best);
+  return best;
+}
+
+static CompilerFlags parse_repl_command(int argc, char **argv,
+                                        CompilerFlags flags) {
+  flags.mode = CMD_REPL;
+  flags.start_repl = true;
+  if (argc <= 2)
+    return flags;
+  if (argc != 4 || strcmp(argv[2], "--attach") != 0) {
+    emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                        "usage: monad repl [--attach PID]");
+    exit(1);
+  }
+  uint64_t pid = 0;
+  if (!parse_positive_pid(argv[3], &pid)) {
+    emit_cli_diagnostic(&flags, MON_DIAG_INVALID_PROCESS_ID,
+                        "--attach requires a positive PID");
+    exit(1);
+  }
+  flags.attach_pid = pid;
+  return flags;
 }
 
 CompilerFlags parse_flags(int argc, char **argv) {
   CompilerFlags flags = {0};
+  const char *program_name = argc > 0 && argv[0] ? argv[0] : "monad";
   flags.mode = CMD_COMPILE;
+  mon_diag_policy_init(&flags.diagnostic_policy);
   config_apply_default_flags(&flags);
+  if (flags.diagnostic_failed)
+    exit(1);
 
   if (argc < 2) {
     flags.mode = CMD_REPL;
@@ -789,7 +1108,6 @@ CompilerFlags parse_flags(int argc, char **argv) {
    * The rest of the parser is intentionally subcommand-first, so normalize
    * leading option words/flags by applying them, then dispatching from the
    * first real command or input path. */
-  char **normalized_argv = NULL;
   int first = 1;
   while (first < argc && !is_dispatch_word(argv[first])) {
     int before = first;
@@ -805,14 +1123,8 @@ CompilerFlags parse_flags(int argc, char **argv) {
     return flags;
   }
   if (first > 1) {
-    int normalized_argc = argc - first + 1;
-    normalized_argv = malloc(sizeof(char *) * (normalized_argc + 1));
-    normalized_argv[0] = argv[0];
-    for (int i = first; i < argc; i++)
-      normalized_argv[i - first + 1] = argv[i];
-    normalized_argv[normalized_argc] = NULL;
-    argv = normalized_argv;
-    argc = normalized_argc;
+    argv += first - 1;
+    argc -= first - 1;
   }
 
   /* Help is a suffix in the command grammar: `monad <command> help`.
@@ -824,7 +1136,8 @@ CompilerFlags parse_flags(int argc, char **argv) {
 
   if (strcmp(argv[1], "trace") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s trace <pass> [file.mon] [options]\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad trace <pass> [file.mon] [options]");
       exit(1);
     }
     parse_trace_value(argv[2], &flags);
@@ -834,75 +1147,62 @@ CompilerFlags parse_flags(int argc, char **argv) {
       return flags;
     }
     flags.input_file = argv[3];
-    for (int i = 4; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 4, program_name, &flags);
     return flags;
   }
 
   // Help
   if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
-    print_usage(argv[0]);
+    print_usage(program_name);
     exit(0);
   }
   if (strcmp(argv[1], "help") == 0) {
     if (argc >= 3)
       print_subcommand_menu(argv[2]);
     else
-      print_usage(argv[0]);
+      print_usage(program_name);
     exit(0);
   }
   if (strcmp(argv[1], "menu") == 0 || strcmp(argv[1], "flags") == 0) {
-    fprintf(stderr, "Unknown command: %s\n", argv[1]);
+    char message[256];
+    snprintf(message, sizeof(message), "unknown command `%s`", argv[1]);
+    emit_cli_diagnostic(&flags, MON_DIAG_UNKNOWN_COMMAND, message);
     exit(2);
   }
 
   if (strcmp(argv[1], "-d") == 0 || strcmp(argv[1], "--debug") == 0 ||
       strcmp(argv[1], "debug") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s debug <file.mon> [options]\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad debug <file.mon> [options]");
       exit(1);
     }
     flags.mode = CMD_DEBUG;
     flags.input_file = argv[2];
-    for (int i = 3; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown debug flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 3, program_name, &flags);
     return flags;
   }
 
   if (strcmp(argv[1], "-jit") == 0 || strcmp(argv[1], "--jit") == 0 ||
       strcmp(argv[1], "jit") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s jit <file.mon> [options]\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad jit <file.mon> [options]");
       exit(1);
     }
     flags.jit = true;
     flags.emit_bytecode = true;
     flags.bytecode_baseline_jit = true;
     flags.input_file = argv[2];
-    for (int i = 3; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 3, program_name, &flags);
     return flags;
   }
 
   // Subcommands
   if (strcmp(argv[1], "new") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s new <name>\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad new <name>");
       exit(1);
     }
     flags.mode = CMD_NEW;
@@ -911,9 +1211,9 @@ CompilerFlags parse_flags(int argc, char **argv) {
   }
   if (strcmp(argv[1], "spirv") == 0) {
     if (argc < 3) {
-      fprintf(stderr,
-              "Usage: %s spirv <shader> [-o <module.mon>] [--name <binding>]\n",
-              argv[0]);
+      emit_cli_diagnostic(
+          &flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+          "usage: monad spirv <shader> [-o <module.mon>] [--name <binding>]");
       exit(1);
     }
     flags.mode = CMD_SPIRV;
@@ -925,7 +1225,7 @@ CompilerFlags parse_flags(int argc, char **argv) {
       } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
         flags.spirv_name = argv[++i];
       } else {
-        fprintf(stderr, "Unknown spirv argument: %s\n", argv[i]);
+        emit_unknown_cli_argument(&flags, argv[i]);
         exit(1);
       }
     }
@@ -933,8 +1233,9 @@ CompilerFlags parse_flags(int argc, char **argv) {
   }
   if (strcmp(argv[1], "emit-x86-64") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s emit-x86-64 <input.mdir> [-o <output.s>]\n",
-              argv[0]);
+      emit_cli_diagnostic(
+          &flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+          "usage: monad emit-x86-64 <input.mdir> [-o <output.s>]");
       exit(1);
     }
     flags.mode = CMD_EMIT_X86_64;
@@ -944,7 +1245,7 @@ CompilerFlags parse_flags(int argc, char **argv) {
           i + 1 < argc) {
         flags.output_name = argv[++i];
       } else {
-        fprintf(stderr, "Unknown emit-x86-64 argument: %s\n", argv[i]);
+        emit_unknown_cli_argument(&flags, argv[i]);
         exit(1);
       }
     }
@@ -959,8 +1260,9 @@ CompilerFlags parse_flags(int argc, char **argv) {
         flags.input_file = argv[i];
         flags.run_after_compile = true;
       } else {
-        fprintf(stderr, "Unknown flag: %s\n", argv[i]);
-        print_usage(argv[0]);
+        emit_unknown_cli_argument(&flags, argv[i]);
+        if (cli_diagnostics_are_human(&flags))
+          print_usage(program_name);
         exit(1);
       }
     }
@@ -980,13 +1282,7 @@ CompilerFlags parse_flags(int argc, char **argv) {
     flags.mode = CMD_CHECK;
     if (argc >= 3)
       flags.input_file = argv[2];
-    for (int i = 3; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown check flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 3, program_name, &flags);
     return flags;
   }
   if (strcmp(argv[1], "lint") == 0) {
@@ -999,7 +1295,7 @@ CompilerFlags parse_flags(int argc, char **argv) {
       else if (!flags.input_file)
         flags.input_file = argv[i];
       else {
-        fprintf(stderr, "Unknown lint argument: %s\n", argv[i]);
+        emit_unexpected_cli_argument(&flags, argv[i]);
         exit(1);
       }
     }
@@ -1023,34 +1319,18 @@ CompilerFlags parse_flags(int argc, char **argv) {
       else if (!flags.input_file)
         flags.input_file = argv[i];
       else {
-        fprintf(stderr, "Unknown format argument: %s\n", argv[i]);
+        emit_unexpected_cli_argument(&flags, argv[i]);
         exit(2);
       }
     }
     return flags;
   }
-  if (strcmp(argv[1], "-i") == 0 || strcmp(argv[1], "repl") == 0) {
-    flags.mode = CMD_REPL;
-    flags.start_repl = true;
-    if (argc > 2) {
-      if (argc != 4 || strcmp(argv[2], "--attach") != 0) {
-        fprintf(stderr, "Usage: %s repl [--attach PID]\n", argv[0]);
-        exit(1);
-      }
-      char *end = NULL;
-      errno = 0;
-      unsigned long long pid = strtoull(argv[3], &end, 10);
-      if (errno || !end || *end || pid == 0) {
-        fprintf(stderr, "--attach requires a positive PID\n");
-        exit(1);
-      }
-      flags.attach_pid = (uint64_t)pid;
-    }
-    return flags;
-  }
+  if (is_repl_dispatch_word(argv[1]))
+    return parse_repl_command(argc, argv, flags);
   if (strcmp(argv[1], "connect") == 0) {
     if (argc != 3 || !argv[2][0]) {
-      fprintf(stderr, "Usage: %s connect <PID|ProcessName>\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad connect <PID|ProcessName>");
       exit(1);
     }
     flags.mode = CMD_CONNECT;
@@ -1059,7 +1339,8 @@ CompilerFlags parse_flags(int argc, char **argv) {
   }
   if (strcmp(argv[1], "header") == 0) {
     if (argc != 3 || !argv[2][0]) {
-      fprintf(stderr, "Usage: %s header <file.mon|directory>\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad header <file.mon|directory>");
       exit(1);
     }
     flags.mode = CMD_HEADER;
@@ -1073,7 +1354,8 @@ CompilerFlags parse_flags(int argc, char **argv) {
   if (strcmp(argv[1], "-e") == 0 || strcmp(argv[1], "--eval") == 0 ||
       strcmp(argv[1], "eval") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s eval <code>\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad eval <code>");
       exit(1);
     }
     flags.mode = CMD_EVAL;
@@ -1099,64 +1381,41 @@ CompilerFlags parse_flags(int argc, char **argv) {
         flags.input_file = argv[2];
       option_start = 3;
     }
-    for (int i = option_start; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown test flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, option_start, program_name, &flags);
     return flags;
   }
 
   /* monad batch [options] -> compile tab-delimited jobs from stdin. */
   if (strcmp(argv[1], "batch") == 0) {
     flags.mode = CMD_BATCH;
-    for (int i = 2; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown batch flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 2, program_name, &flags);
     return flags;
   }
 
   // monad --test <file.mon>  ->  compile with tests embedded, keep binary
   if (strcmp(argv[1], "--test") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s --test <file.mon>\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad --test <file.mon>");
       exit(1);
     }
     flags.test_mode = true;
     flags.input_file = argv[2];
-    int start = 3;
-    for (int i = start; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 3, program_name, &flags);
     return flags;
   }
 
   // Internal flag used by cmd_test — compile with tests + _test suffix
   if (strcmp(argv[1], "--test-run") == 0) {
     if (argc < 3) {
-      fprintf(stderr, "Usage: %s --test-run <file.mon>\n", argv[0]);
+      emit_cli_diagnostic(&flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                          "usage: monad --test-run <file.mon>");
       exit(1);
     }
     flags.test_mode = true;
     flags.test_run = true;
     flags.input_file = argv[2];
-    for (int i = 3; i < argc; i++) {
-      if (!parse_common_flag(argc, argv, &i, &flags)) {
-        fprintf(stderr, "Unknown flag: %s\n", argv[i]);
-        print_usage(argv[0]);
-        exit(1);
-      }
-    }
+    parse_common_option_tail(argc, argv, 3, program_name, &flags);
     return flags;
   }
 
@@ -1175,10 +1434,18 @@ CompilerFlags parse_flags(int argc, char **argv) {
           break;
         }
       if (!known) {
-        fprintf(stderr, "\x1b[31merror:\x1b[0m unknown subcommand '%s'\n", a1);
-        suggest_subcommand(a1);
-        fprintf(stderr, "\n");
-        print_usage(argv[0]);
+        char message[256];
+        const char *suggestion = suggest_subcommand(a1);
+        if (suggestion)
+          snprintf(message, sizeof(message),
+                   "unknown command `%s`; did you mean `%s`?", a1, suggestion);
+        else
+          snprintf(message, sizeof(message), "unknown command `%s`", a1);
+        emit_cli_diagnostic(&flags, MON_DIAG_UNKNOWN_COMMAND, message);
+        if (cli_diagnostics_are_human(&flags)) {
+          fprintf(stderr, "\n");
+          print_usage(program_name);
+        }
         exit(1);
       }
     }
@@ -1186,19 +1453,21 @@ CompilerFlags parse_flags(int argc, char **argv) {
 
   /* monad <file.mon> [flags...]  ->  normal compile */
   flags.input_file = argv[1];
-  for (int i = 2; i < argc; i++) {
-    if (!parse_common_flag(argc, argv, &i, &flags)) {
-      fprintf(stderr, "Unknown flag: %s\n", argv[i]);
-      print_usage(argv[0]);
-      exit(1);
-    }
-  }
+  parse_common_option_tail(argc, argv, 2, program_name, &flags);
   return flags;
 }
 
 char *get_base_executable_name(const char *path) {
+  if (!path || !path[0])
+    return NULL;
   char *copy = strdup(path);
+  if (!copy)
+    return NULL;
   char *base = basename(copy);
+  if (!base) {
+    free(copy);
+    return NULL;
+  }
   char *dot = strrchr(base, '.');
   if (dot)
     *dot = '\0';
@@ -1226,7 +1495,13 @@ char *get_default_executable_path(const char *path) {
     return base;
 
   size_t directory_length = (size_t)(slash - path);
-  size_t total = directory_length + 1 + strlen(base) + 1;
+  size_t base_length = strlen(base);
+  if (base_length > SIZE_MAX - 2 ||
+      directory_length > SIZE_MAX - base_length - 2) {
+    free(base);
+    return NULL;
+  }
+  size_t total = directory_length + base_length + 2;
   char *result = malloc(total);
   if (!result) {
     free(base);
@@ -1239,7 +1514,42 @@ char *get_default_executable_path(const char *path) {
   return result;
 }
 
-void cmd_new(const char *package_name) {
+static bool cli_package_name_safe(const char *name) {
+  if (!name || !name[0])
+    return false;
+  for (const unsigned char *cursor = (const unsigned char *)name; *cursor;
+       ++cursor) {
+    if (*cursor < 0x20 || *cursor == 0x7f || *cursor == '"' ||
+        *cursor == '\\' || *cursor == ':' || *cursor == '#')
+      return false;
+  }
+  return true;
+}
+
+void cmd_new(const char *package_name, const CompilerFlags *flags) {
+  if (!cli_package_name_safe(package_name)) {
+    emit_cli_diagnostic(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                        "project name is empty or contains unsafe characters");
+    exit(1);
+  }
+
+  struct stat existing;
+  if (lstat(package_name, &existing) == 0) {
+    char message[768];
+    snprintf(message, sizeof(message), "project path '%.700s' already exists",
+             package_name);
+    emit_cli_diagnostic(flags, MON_DIAG_CLI_DIRECTORY_CREATE_FAILED, message);
+    exit(1);
+  }
+  if (errno != ENOENT) {
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot inspect project path '%.600s': %s", package_name,
+             strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_CLI_DIRECTORY_CREATE_FAILED, message);
+    exit(1);
+  }
+
   char *author = git_config("user.name");
   if (!author) {
     char *u = getenv("USER");
@@ -1249,57 +1559,61 @@ void cmd_new(const char *package_name) {
   if (!email)
     email = strdup("");
   char *year = current_year();
+  if (!author || !email || !year)
+    emit_cli_out_of_memory(flags, "preparing project metadata");
 
-  make_dir(package_name);
-  char src_path[512];
-  snprintf(src_path, sizeof(src_path), "%s/src", package_name);
-  make_dir(src_path);
+  char *src_path = cli_join_path(package_name, "src");
+  if (!src_path)
+    emit_cli_path_failure(flags, "project source");
+  char *manifest_path = cli_join_path(package_name, "package.yaml");
+  if (!manifest_path)
+    emit_cli_path_failure(flags, "project manifest");
+  char *main_path = cli_join_path(src_path, "Main.mon");
+  if (!main_path)
+    emit_cli_path_failure(flags, "project main source");
+  char *gitignore_path = cli_join_path(package_name, ".gitignore");
+  if (!gitignore_path)
+    emit_cli_path_failure(flags, "project ignore file");
+  char *readme_path = cli_join_path(package_name, "README.md");
+  if (!readme_path)
+    emit_cli_path_failure(flags, "project README");
 
-  {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/package.yaml", package_name);
-    char content[2048];
-    snprintf(
-        content, sizeof(content),
-        "name:                %s\n"
-        "version:             0.1.0.0\n"
-        "github:              \"%s/%s\"\n"
-        "license:             MIT\n"
-        "author:              \"%s\"\n"
-        "maintainer:          \"%s\"\n"
-        "copyright:           \"%s %s\"\n"
-        "\nextra-source-files:\n"
-        "\ndescription:         A Monad package\n"
-        "\ndependencies:\n- core >= 0.1 && < 1.0\n"
-        "\nmonad-options:\n- -Wall\n- -Wextra\n"
-        "\nexecutables:\n  %s:\n    main: Main.mon\n    source-dirs: src\n",
-        package_name, author, package_name, author, email, year, author,
-        package_name);
-    write_file(path, content);
+  char *manifest = cli_format_alloc(
+      "name:                %s\n"
+      "version:             0.1.0.0\n"
+      "github:              \"%s/%s\"\n"
+      "license:             MIT\n"
+      "author:              \"%s\"\n"
+      "maintainer:          \"%s\"\n"
+      "copyright:           \"%s %s\"\n"
+      "\nextra-source-files:\n"
+      "\ndescription:         A Monad package\n"
+      "\ndependencies:\n- core >= 0.1 && < 1.0\n"
+      "\nmonad-options:\n- -Wall\n- -Wextra\n"
+      "\nexecutables:\n  %s:\n    main: Main.mon\n    source-dirs: src\n",
+      package_name, author, package_name, author, email, year, author,
+      package_name);
+  char *main_source = cli_format_alloc(
+      "(module Main)\n\n(show \"Say Hello to %s!\")\n", package_name);
+  char *readme = cli_format_alloc("# %s\n\nA Monad language project.\n\n"
+                                  "## Build\n\n```sh\nmonad run\n```\n",
+                                  package_name);
+  if (!manifest || !main_source || !readme)
+    emit_cli_out_of_memory(flags, "formatting project files");
+
+  if (host_mkdir(package_name) != 0) {
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot create project directory '%.600s': %s", package_name,
+             strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_CLI_DIRECTORY_CREATE_FAILED, message);
+    exit(1);
   }
-  {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/src/Main.mon", package_name);
-    char content[256];
-    snprintf(content, sizeof(content),
-             "(module Main)\n\n(show \"Say Hello to %s!\")\n", package_name);
-    write_file(path, content);
-  }
-  {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/.gitignore", package_name);
-    write_file(path, "build/\n*.o\n*.ll\n*.s\n");
-  }
-  {
-    char path[512];
-    snprintf(path, sizeof(path), "%s/README.md", package_name);
-    char content[512];
-    snprintf(content, sizeof(content),
-             "# %s\n\nA [Monad](https://github.com/nytrix-lang) project.\n\n"
-             "## Build\n\n```sh\nmonad run\n```\n",
-             package_name);
-    write_file(path, content);
-  }
+  make_dir(src_path, flags);
+  write_file(manifest_path, manifest, flags);
+  write_file(main_path, main_source, flags);
+  write_file(gitignore_path, "build/\n*.o\n*.ll\n*.s\n", flags);
+  write_file(readme_path, readme, flags);
 
   printf("\n");
   printf("  ╭─ %s/\n", package_name);
@@ -1312,6 +1626,14 @@ void cmd_new(const char *package_name) {
   printf("  ╰─ \x1b[32m✓\x1b[0m Ready!\n\n");
   printf("  cd %s && monad run\n\n", package_name);
 
+  free(src_path);
+  free(manifest_path);
+  free(main_path);
+  free(gitignore_path);
+  free(readme_path);
+  free(manifest);
+  free(main_source);
+  free(readme);
   free(author);
   free(email);
   free(year);
@@ -1353,10 +1675,11 @@ static bool file_has_main_module(const char *path) {
 }
 
 static char *find_main_recursive(const char *dir) {
-  char candidate[1024];
-  snprintf(candidate, sizeof(candidate), "%s/Main.mon", dir);
-  if (access(candidate, F_OK) == 0 && file_has_main_module(candidate))
-    return strdup(candidate);
+  char *candidate = cli_join_path(dir, "Main.mon");
+  if (candidate && access(candidate, F_OK) == 0 &&
+      file_has_main_module(candidate))
+    return candidate;
+  free(candidate);
 
   DIR *d = opendir(dir);
   if (!d)
@@ -1366,14 +1689,15 @@ static char *find_main_recursive(const char *dir) {
   while ((ent = readdir(d)) != NULL && !result) {
     if (ent->d_name[0] == '.')
       continue;
-    char full[1024];
-    snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-    if (strcmp(full, candidate) == 0)
+    char *full = cli_join_path(dir, ent->d_name);
+    if (!full)
       continue;
     struct stat st;
-    if (stat(full, &st) != 0)
+    if (lstat(full, &st) != 0) {
+      free(full);
       continue;
-    if (S_ISDIR(st.st_mode)) {
+    }
+    if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode)) {
       result = find_main_recursive(full);
     } else if (S_ISREG(st.st_mode)) {
       size_t len = strlen(ent->d_name);
@@ -1381,6 +1705,7 @@ static char *find_main_recursive(const char *dir) {
         if (file_has_main_module(full))
           result = strdup(full);
     }
+    free(full);
   }
   closedir(d);
   return result;
@@ -1397,7 +1722,7 @@ typedef struct {
   char *monad_options;
 } BuildInfo;
 
-static BuildInfo resolve_build_info(void) {
+static BuildInfo resolve_build_info(const CompilerFlags *flags) {
   BuildInfo bi = {0};
 
   char yaml_path[1024] = "package.yaml";
@@ -1418,94 +1743,148 @@ static BuildInfo resolve_build_info(void) {
     }
   }
   if (!found) {
-    fprintf(stderr, "Error: package.yaml not found\n");
+    emit_cli_diagnostic(flags, MON_DIAG_PACKAGE_MANIFEST_NOT_FOUND,
+                        "package.yaml not found");
     exit(1);
   }
 
-  char proj_root[1024] = ".";
-  {
-    char tmp[1024];
-    snprintf(tmp, sizeof(tmp), "%s", yaml_path);
-    char *sl = strrchr(tmp, '/');
-    if (sl) {
-      *sl = '\0';
-      snprintf(proj_root, sizeof(proj_root), "%s", tmp);
-    }
-  }
-  bi.project_root = strdup(proj_root);
+  bi.project_root = strdup(yaml_path);
+  if (!bi.project_root)
+    emit_cli_out_of_memory(flags, "resolving the project root");
+  char *root_separator = strrchr(bi.project_root, '/');
+  if (root_separator)
+    *root_separator = '\0';
+  else
+    strcpy(bi.project_root, ".");
 
   char *yaml = read_file_str(yaml_path);
   if (!yaml) {
-    fprintf(stderr, "Error: cannot read %s\n", yaml_path);
+    char message[768];
+    snprintf(message, sizeof(message), "cannot read %.740s", yaml_path);
+    emit_cli_diagnostic(flags, MON_DIAG_PACKAGE_MANIFEST_READ_FAILED, message);
     exit(1);
   }
 
+  errno = 0;
   bi.pkg_name = yaml_scalar(yaml, "name");
   if (!bi.pkg_name) {
-    fprintf(stderr, "Error: 'name' not in package.yaml\n");
+    if (errno == ENOMEM)
+      emit_cli_out_of_memory(flags, "reading the package name");
+    emit_cli_diagnostic(flags, MON_DIAG_PACKAGE_NAME_MISSING,
+                        "'name' is not defined in package.yaml");
     exit(1);
   }
 
+  errno = 0;
   bi.exe_name = yaml_first_exe(yaml);
-  if (!bi.exe_name)
+  if (!bi.exe_name && errno == ENOMEM)
+    emit_cli_out_of_memory(flags, "reading the executable name");
+  if (!bi.exe_name) {
     bi.exe_name = strdup(bi.pkg_name);
+    if (!bi.exe_name)
+      emit_cli_out_of_memory(flags, "copying the executable name");
+  }
 
+  errno = 0;
   char *src_dirs = yaml_exe_field(yaml, bi.exe_name, "source-dirs");
+  if (!src_dirs && errno == ENOMEM)
+    emit_cli_out_of_memory(flags, "reading source directories");
+  errno = 0;
   if (!src_dirs)
     src_dirs = yaml_scalar(yaml, "source-dirs");
-  if (!src_dirs)
+  if (!src_dirs && errno == ENOMEM)
+    emit_cli_out_of_memory(flags, "reading source directories");
+  if (!src_dirs) {
     src_dirs = strdup("src");
+    if (!src_dirs)
+      emit_cli_out_of_memory(flags, "allocating the default source directory");
+  }
   bi.src_dirs = src_dirs; /* owned by bi */
 
+  errno = 0;
   char *main_val = yaml_exe_field(yaml, bi.exe_name, "main");
-  if (!main_val)
+  if (!main_val && errno == ENOMEM)
+    emit_cli_out_of_memory(flags, "reading the main source path");
+  if (!main_val) {
     main_val = strdup("Main.mon");
+    if (!main_val)
+      emit_cli_out_of_memory(flags, "allocating the default main source path");
+  }
 
-  char try_path[4096];
-  snprintf(try_path, sizeof(try_path), "%s/%s/%s", proj_root, src_dirs,
-           main_val);
+  char *source_root = cli_join_path(bi.project_root, bi.src_dirs);
+  if (!source_root)
+    emit_cli_path_failure(flags, "package source");
+  char *try_path = cli_join_path(source_root, main_val);
+  if (!try_path)
+    emit_cli_path_failure(flags, "package main source");
   if (access(try_path, F_OK) == 0 && file_has_main_module(try_path)) {
-    bi.main_file = strdup(try_path);
+    bi.main_file = try_path;
+    try_path = NULL;
   } else {
-    char search_dir[4096];
-    snprintf(search_dir, sizeof(search_dir), "%s/%s", proj_root, src_dirs);
-    bi.main_file = find_main_recursive(search_dir);
+    errno = 0;
+    bi.main_file = find_main_recursive(source_root);
     if (!bi.main_file) {
-      fprintf(stderr, "Error: cannot find main file '%s' in '%s'\n", main_val,
-              search_dir);
+      if (errno == ENOMEM)
+        emit_cli_out_of_memory(flags, "searching for the package main source");
+      char message[1024];
+      snprintf(message, sizeof(message),
+               "cannot find main file '%.300s' in '%.650s'", main_val,
+               source_root);
+      emit_cli_diagnostic(flags, MON_DIAG_PACKAGE_MAIN_NOT_FOUND, message);
       free(yaml);
       free(main_val);
+      free(try_path);
+      free(source_root);
       exit(1);
     }
   }
+  free(try_path);
+  free(source_root);
   free(main_val);
 
-  char build_dir[4096];
-  snprintf(build_dir, sizeof(build_dir), "%s/build", proj_root);
-  make_dir(build_dir);
-  bi.build_dir = strdup(build_dir);
-
-  char out_path[8192];
-  snprintf(out_path, sizeof(out_path), "%s/%s", build_dir, bi.exe_name);
-  bi.out_path = strdup(out_path);
+  bi.build_dir = cli_join_path(bi.project_root, "build");
+  if (!bi.build_dir)
+    emit_cli_path_failure(flags, "package build");
+  bi.out_path = cli_join_path(bi.build_dir, bi.exe_name);
+  if (!bi.out_path)
+    emit_cli_path_failure(flags, "package output");
 
   int opt_count = 0;
+  errno = 0;
   char **opts = yaml_list(yaml, "monad-options", &opt_count);
+  if (!opts && errno == ENOMEM)
+    emit_cli_out_of_memory(flags, "reading package options");
   if (opts && opt_count > 0) {
     size_t total = 1;
-    for (int i = 0; i < opt_count; i++)
-      total += strlen(opts[i]) + 1;
+    for (int i = 0; i < opt_count; i++) {
+      size_t length = strlen(opts[i]);
+      size_t separator_length = i > 0 ? 1 : 0;
+      if (separator_length > SIZE_MAX - total ||
+          length > SIZE_MAX - total - separator_length) {
+        yaml_list_free(opts, (size_t)opt_count);
+        emit_cli_out_of_memory(flags, "joining package options");
+      }
+      total += separator_length + length;
+    }
     bi.monad_options = malloc(total);
-    bi.monad_options[0] = '\0';
+    if (!bi.monad_options) {
+      yaml_list_free(opts, (size_t)opt_count);
+      emit_cli_out_of_memory(flags, "joining package options");
+    }
+    char *destination = bi.monad_options;
     for (int i = 0; i < opt_count; i++) {
       if (i > 0)
-        strcat(bi.monad_options, " ");
-      strcat(bi.monad_options, opts[i]);
-      free(opts[i]);
+        *destination++ = ' ';
+      size_t length = strlen(opts[i]);
+      memcpy(destination, opts[i], length);
+      destination += length;
     }
-    free(opts);
+    *destination = '\0';
+    yaml_list_free(opts, (size_t)opt_count);
   } else {
     bi.monad_options = strdup("");
+    if (!bi.monad_options)
+      emit_cli_out_of_memory(flags, "allocating package options");
   }
 
   free(yaml);
@@ -1524,11 +1903,12 @@ static void build_info_free(BuildInfo *bi) {
 }
 
 static int do_build(const BuildInfo *bi, const CompilerFlags *flags) {
+  make_dir(bi->build_dir, flags);
   return monad_build_package(bi->main_file, bi->out_path, flags) ? 0 : 1;
 }
 
 void cmd_build(const CompilerFlags *flags) {
-  BuildInfo bi = resolve_build_info();
+  BuildInfo bi = resolve_build_info(flags);
   printf("╭─ Build %s\n╰", bi.pkg_name);
   fflush(stdout);
 
@@ -1544,7 +1924,7 @@ void cmd_build(const CompilerFlags *flags) {
 }
 
 void cmd_run(const CompilerFlags *flags) {
-  BuildInfo bi = resolve_build_info();
+  BuildInfo bi = resolve_build_info(flags);
   printf("╭─ Run %s\n╰", bi.pkg_name);
   fflush(stdout);
 
@@ -1561,31 +1941,57 @@ void cmd_run(const CompilerFlags *flags) {
   printf("\n│\n├─ \x1b[32m✓\x1b[0m Build %s\n╰─▶ ", bi.exe_name);
   fflush(stdout);
 
-  rc = cmd_run_executable(bi.out_path);
+  rc = cmd_run_executable_with_policy(bi.out_path,
+                                      flags ? &flags->diagnostic_policy : NULL);
   printf("\n");
   build_info_free(&bi);
   exit(rc == 0 ? 0 : 1);
 }
 
-int cmd_run_executable(const char *path) {
+int cmd_run_executable_with_policy(const char *path,
+                                   const MonDiagnosticPolicy *policy) {
   if (!path || !path[0])
     return 1;
 
-  char executable[2048];
+  const char *executable = path;
+  char *owned_executable = NULL;
   bool has_separator = strchr(path, '/') != NULL || strchr(path, '\\') != NULL;
+  if (!has_separator) {
+    size_t path_length = strlen(path);
+    if (path_length > SIZE_MAX - 3) {
+      emit_policy_diagnostic(policy, MON_DIAG_EXECUTABLE_PATH_TOO_LONG,
+                             "executable path is too long");
+      return 1;
+    }
+    owned_executable = malloc(path_length + 3);
+    if (!owned_executable) {
+      emit_policy_diagnostic(policy, MON_DIAG_EXECUTABLE_PATH_OUT_OF_MEMORY,
+                             "out of memory preparing executable path");
+      return 1;
+    }
 #if defined(_WIN32)
-  snprintf(executable, sizeof(executable), "%s%s", has_separator ? "" : ".\\",
-           path);
+    snprintf(owned_executable, path_length + 3, ".\\%s", path);
 #else
-  snprintf(executable, sizeof(executable), "%s%s", has_separator ? "" : "./",
-           path);
+    snprintf(owned_executable, path_length + 3, "./%s", path);
 #endif
-  char quoted[4096];
-  if (!shell_quote_arg(executable, quoted, sizeof(quoted))) {
-    fprintf(stderr, "error: executable path is too long\n");
+    executable = owned_executable;
+  }
+
+  char *arguments[] = {(char *)executable, NULL};
+  int status = host_process_run(executable, arguments);
+  free(owned_executable);
+  if (status < 0) {
+    char message[768];
+    snprintf(message, sizeof(message), "cannot execute '%s': %s", path,
+             strerror(errno));
+    emit_policy_diagnostic(policy, MON_DIAG_EXECUTABLE_LAUNCH_FAILED, message);
     return 1;
   }
-  return system(quoted) == 0 ? 0 : 1;
+  return status;
+}
+
+int cmd_run_executable(const char *path) {
+  return cmd_run_executable_with_policy(path, NULL);
 }
 
 static void clean_ext_in_dir(const char *dir, const char *ext) {
@@ -1600,14 +2006,41 @@ static void clean_ext_in_dir(const char *dir, const char *ext) {
     size_t elen = strlen(ext);
     if (nlen > elen && strcmp(ent->d_name + nlen - elen, ext) == 0) {
       char full[1024];
-      snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
-      remove(full);
+      int written = snprintf(full, sizeof(full), "%s/%s", dir, ent->d_name);
+      if (written > 0 && (size_t)written < sizeof(full))
+        (void)remove(full);
     }
   }
   closedir(d);
 }
 
+#if defined(_WIN32)
+static bool clean_remove_reparse_point(const char *path) {
+  DWORD attributes = GetFileAttributesA(path);
+  if (attributes == INVALID_FILE_ATTRIBUTES ||
+      !(attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+    return false;
+  if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+    (void)RemoveDirectoryA(path);
+  else
+    (void)DeleteFileA(path);
+  return true;
+}
+#endif
+
 static void rmdir_recursive(const char *path) {
+#if defined(_WIN32)
+  if (clean_remove_reparse_point(path))
+    return;
+#endif
+  struct stat path_status;
+  if (lstat(path, &path_status) != 0)
+    return;
+  if (!S_ISDIR(path_status.st_mode) || S_ISLNK(path_status.st_mode)) {
+    (void)remove(path);
+    return;
+  }
+
   DIR *d = opendir(path);
   if (!d)
     return;
@@ -1616,17 +2049,23 @@ static void rmdir_recursive(const char *path) {
     if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
       continue;
     char full[1024];
-    snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
-    struct stat st;
-    if (stat(full, &st) != 0)
+    int written = snprintf(full, sizeof(full), "%s/%s", path, ent->d_name);
+    if (written <= 0 || (size_t)written >= sizeof(full))
       continue;
-    if (S_ISDIR(st.st_mode))
+#if defined(_WIN32)
+    if (clean_remove_reparse_point(full))
+      continue;
+#endif
+    struct stat st;
+    if (lstat(full, &st) != 0)
+      continue;
+    if (S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode))
       rmdir_recursive(full);
     else
-      remove(full);
+      (void)remove(full);
   }
   closedir(d);
-  rmdir(path);
+  (void)rmdir(path);
 }
 
 static bool clean_has_package(void) {
@@ -1696,7 +2135,7 @@ static size_t clean_standalone_directory(const char *directory) {
   return removed;
 }
 
-void cmd_clean(void) {
+void cmd_clean(const CompilerFlags *flags) {
   if (!clean_has_package()) {
     size_t removed = clean_standalone_directory(".");
     printf("╭─ Clean standalone directory\n");
@@ -1705,13 +2144,20 @@ void cmd_clean(void) {
     printf("╰─ \x1b[32m✓\x1b[0m sources preserved\n");
     return;
   }
-  BuildInfo bi = resolve_build_info();
+  BuildInfo bi = resolve_build_info(flags);
 
   printf("╭─ Clean %s\n", bi.pkg_name);
 
   /* Remove build/ */
   char build_dir[1024];
-  snprintf(build_dir, sizeof(build_dir), "%s/build", bi.project_root);
+  int build_length =
+      snprintf(build_dir, sizeof(build_dir), "%s/build", bi.project_root);
+  if (build_length < 0 || (size_t)build_length >= sizeof(build_dir)) {
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_PATH_TOO_LONG,
+                        "project build path is too long to clean");
+    build_info_free(&bi);
+    exit(1);
+  }
   if (access(build_dir, F_OK) == 0) {
     rmdir_recursive(build_dir);
     printf("│  removed build/\n");
@@ -1720,7 +2166,14 @@ void cmd_clean(void) {
   /* Remove .o, .ll, .s from source-dirs
      source-dirs is a single path for now; split on spaces if ever needed */
   char src_full[1024];
-  snprintf(src_full, sizeof(src_full), "%s/%s", bi.project_root, bi.src_dirs);
+  int source_length = snprintf(src_full, sizeof(src_full), "%s/%s",
+                               bi.project_root, bi.src_dirs);
+  if (source_length < 0 || (size_t)source_length >= sizeof(src_full)) {
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_PATH_TOO_LONG,
+                        "project source path is too long to clean");
+    build_info_free(&bi);
+    exit(1);
+  }
   clean_ext_in_dir(src_full, ".o");
   clean_ext_in_dir(src_full, ".ll");
   clean_ext_in_dir(src_full, ".s");
@@ -1731,8 +2184,8 @@ void cmd_clean(void) {
   build_info_free(&bi);
 }
 
-void cmd_install(void) {
-  BuildInfo bi = resolve_build_info();
+void cmd_install(const CompilerFlags *flags) {
+  BuildInfo bi = resolve_build_info(flags);
 
   /* Build if binary doesn't exist yet */
   if (access(bi.out_path, F_OK) != 0) {
@@ -1750,25 +2203,47 @@ void cmd_install(void) {
   }
 
   const char *home = getenv("HOME");
-  if (!home) {
-    fprintf(stderr, "Error: $HOME not set\n");
+  if (!home || !home[0]) {
+    emit_cli_diagnostic(flags, MON_DIAG_INSTALL_HOME_UNAVAILABLE,
+                        "$HOME is not set");
     exit(1);
   }
 
   /* Ensure ~/.local/bin exists */
   char local[512], local_bin[512];
-  snprintf(local, sizeof(local), "%s/.local", home);
-  snprintf(local_bin, sizeof(local_bin), "%s/.local/bin", home);
-  make_dir(local);
-  make_dir(local_bin);
+  int local_length = snprintf(local, sizeof(local), "%s/.local", home);
+  int bin_length =
+      snprintf(local_bin, sizeof(local_bin), "%s/.local/bin", home);
+  if (local_length < 0 || (size_t)local_length >= sizeof(local) ||
+      bin_length < 0 || (size_t)bin_length >= sizeof(local_bin)) {
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_PATH_TOO_LONG,
+                        "installation destination path is too long");
+    build_info_free(&bi);
+    exit(1);
+  }
+  make_dir(local, flags);
+  make_dir(local_bin, flags);
 
   char dest[8192];
-  snprintf(dest, sizeof(dest), "%s/%s", local_bin, bi.exe_name);
+  int dest_length =
+      snprintf(dest, sizeof(dest), "%s/%s", local_bin, bi.exe_name);
+  if (dest_length < 0 || (size_t)dest_length >= sizeof(dest)) {
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_PATH_TOO_LONG,
+                        "installation destination path is too long");
+    build_info_free(&bi);
+    exit(1);
+  }
 
-  /* Copy with install(1) to set correct permissions */
-  char cmd[32768];
-  snprintf(cmd, sizeof(cmd), "install -m 755 %s %s", bi.out_path, dest);
-  int rc = system(cmd);
+  /* Keep argument boundaries intact; package and HOME paths are user data. */
+  char *install_arguments[] = {"install", "-m", "755", bi.out_path, dest, NULL};
+  int rc = host_process_run("install", install_arguments);
+  if (rc < 0) {
+    char message[768];
+    snprintf(message, sizeof(message), "cannot launch install for '%.700s': %s",
+             bi.out_path, strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_LAUNCH_FAILED, message);
+    rc = 1;
+  }
 
   if (rc == 0) {
     printf("│  → %s\n", dest);
@@ -1777,7 +2252,9 @@ void cmd_install(void) {
     /* Warn if ~/.local/bin not in PATH */
     const char *path_env = getenv("PATH");
     if (!path_env || !strstr(path_env, local_bin)) {
-      printf("\n  hint: ~/.local/bin is not in your PATH\n");
+      (void)mon_diag_emit(stdout, flags ? &flags->diagnostic_policy : NULL,
+                          MON_DIAG_INSTALL_PATH_HINT, NULL, 0, 0, 0, 0,
+                          "~/.local/bin is not in your PATH");
       printf("  add to your shell rc:\n");
       printf("    export PATH=\"$HOME/.local/bin:$PATH\"\n\n");
     }
@@ -1789,7 +2266,7 @@ void cmd_install(void) {
   exit(rc == 0 ? 0 : 1);
 }
 
-void cmd_check(const char *input_file) {
+void cmd_check(const CompilerFlags *flags) {
   /* If a specific file was given, check just that file (no link).
    * Otherwise find the project's main file and check the whole project.
    * Either way: compile only, no link, no binary emitted.
@@ -1802,49 +2279,67 @@ void cmd_check(const char *input_file) {
       snprintf(self, sizeof(self), "%s", buf);
   }
 
-  const char *target = input_file;
+  const char *target = flags ? flags->input_file : NULL;
   BuildInfo bi = {0};
   bool used_bi = false;
 
   if (!target) {
     /* No file given — find the project main file */
-    bi = resolve_build_info();
+    bi = resolve_build_info(flags);
     used_bi = true;
     target = bi.main_file;
   }
 
   /* Compile with --emit-obj so dependencies are resolved and type-checked,
    * but suppress the linker step by not passing -o.
-   * We use a temp output name that we delete afterwards.            */
+   * The unique temporary path and argv-based launch keep user source paths
+   * from being interpreted by a shell. */
   char tmp_out[1024];
-  snprintf(tmp_out, sizeof(tmp_out), "/tmp/__monad_check_%d", (int)getpid());
+  if (!cli_create_temp_file(tmp_out, sizeof(tmp_out))) {
+    char message[256];
+    snprintf(message, sizeof(message),
+             "cannot create temporary check output: %s", strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_CLI_FILE_CREATE_FAILED, message);
+    if (used_bi)
+      build_info_free(&bi);
+    exit(1);
+  }
 
-  char cmd[4096];
-  snprintf(cmd, sizeof(cmd), "%s %s -o %s 2>&1", self, target, tmp_out);
-
-  int rc = system(cmd);
+  char *arguments[] = {self, (char *)target, "-o", tmp_out, NULL};
+  int rc = host_process_run(self, arguments);
+  if (rc < 0) {
+    char message[768];
+    snprintf(message, sizeof(message),
+             "cannot launch compiler for '%.680s': %s", target,
+             strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_LAUNCH_FAILED, message);
+    rc = 1;
+  }
 
   /* Clean up any binary that was produced */
-  remove(tmp_out);
+  (void)remove(tmp_out);
   if (host_exe_suffix()[0]) {
     char tmp_exe[1060];
-    snprintf(tmp_exe, sizeof(tmp_exe), "%s%s", tmp_out, host_exe_suffix());
-    remove(tmp_exe);
+    int written =
+        snprintf(tmp_exe, sizeof(tmp_exe), "%s%s", tmp_out, host_exe_suffix());
+    if (written > 0 && (size_t)written < sizeof(tmp_exe))
+      (void)remove(tmp_exe);
   }
 
   if (used_bi)
     build_info_free(&bi);
-  exit(host_system_success(rc) ? 0 : 1);
+  exit(rc == 0 ? 0 : 1);
 }
 
 void cmd_debug(const CompilerFlags *flags) {
 #if defined(_WIN32)
-  (void)flags;
-  fprintf(stderr, "monad debug is not available on this Windows build.\n");
+  emit_cli_diagnostic(flags, MON_DIAG_UNSUPPORTED_COMMAND_PLATFORM,
+                      "monad debug is not available on this Windows build");
   exit(1);
 #else
   if (!flags || !flags->input_file) {
-    fprintf(stderr, "Usage: monad debug <file.mon> [options]\n");
+    emit_cli_diagnostic(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                        "usage: monad debug <file.mon> [options]");
     exit(1);
   }
 
@@ -1889,89 +2384,21 @@ void cmd_lsp(void) {
 }
 
 void cmd_test(const CompilerFlags *flags) {
-  const char *input_file = flags ? flags->input_file : NULL;
-  if (!input_file) {
-    const char *suite =
-        (flags && flags->test_suite) ? flags->test_suite : "list";
-    if (is_help_word(suite)) {
-      print_test_help();
-      exit(0);
-    }
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "python3 -B -m src.testing.suites %s", suite);
-    int rc = system(cmd);
-    exit(host_system_success(rc) ? 0 : 1);
+  const char *suite = (flags && flags->test_suite) ? flags->test_suite : "list";
+  if (is_help_word(suite)) {
+    print_test_help();
+    exit(0);
   }
 
-  char self[1024] = "monad";
-  {
-    char buf[1024] = {0};
-    host_self_path(buf, sizeof(buf));
-    if (buf[0])
-      snprintf(self, sizeof(self), "%s", buf);
+  char *arguments[] = {"python3",     "-B", "-m", "src.testing.suites",
+                       (char *)suite, NULL};
+  int rc = host_process_run("python3", arguments);
+  if (rc < 0) {
+    char message[256];
+    snprintf(message, sizeof(message), "cannot launch test runner: %s",
+             strerror(errno));
+    emit_cli_diagnostic(flags, MON_DIAG_EXECUTABLE_LAUNCH_FAILED, message);
+    rc = 1;
   }
-
-  char cmd[4096];
-  snprintf(cmd, sizeof(cmd), "%s --test-run %s%s", self, input_file,
-           (flags && flags->verbose_level > 0) ? "" : " --quiet");
-  int build_rc = system(cmd);
-  if (!host_system_success(build_rc) && (!flags || flags->verbose_level == 0)) {
-    /* A test build may lose a short-lived host compiler/linker process
-     * without producing a diagnostic.  Retry once without --quiet: a
-     * persistent language error remains a failure and is now visible,
-     * while an ephemeral launcher failure does not make the suite red. */
-    snprintf(cmd, sizeof(cmd), "%s --test-run %s", self, input_file);
-    build_rc = system(cmd);
-  }
-  if (!host_system_success(build_rc)) {
-    fprintf(stderr, "test build failed\n");
-    exit(1);
-  }
-
-  char *base = get_default_executable_path(input_file);
-  if (!base) {
-    fprintf(stderr, "test: cannot derive an output path for '%s'\n",
-            input_file);
-    exit(1);
-  }
-  size_t test_bin_length =
-      strlen(base) + strlen("_test") + strlen(host_exe_suffix()) + 1;
-  char *test_bin_name = malloc(test_bin_length);
-  if (!test_bin_name) {
-    free(base);
-    fprintf(stderr, "test: out of memory deriving test output path\n");
-    exit(1);
-  }
-  snprintf(test_bin_name, test_bin_length, "%s_test%s", base,
-           host_exe_suffix());
-
-  printf("\n");
-  int run_rc = cmd_run_executable(test_bin_name);
-
-  remove(test_bin_name);
-
-  size_t state_length = strlen(test_bin_name) + strlen(".mldstate") + 1;
-  char *test_state = malloc(state_length);
-  if (test_state) {
-    snprintf(test_state, state_length, "%s.mldstate", test_bin_name);
-    remove(test_state);
-    free(test_state);
-  }
-
-  char obj[4096];
-  snprintf(obj, sizeof(obj), "%s.test.o", base);
-  remove(obj);
-
-  if (run_rc != 0) {
-    fprintf(stderr, "test failed with exit code %d\n", run_rc);
-
-    free(base);
-    free(test_bin_name);
-    exit(1);
-  }
-
-  printf("\n\x1b[32m✓\x1b[0m %s tests passed\n", base);
-  free(base);
-  free(test_bin_name);
-  exit(0);
+  exit(rc);
 }

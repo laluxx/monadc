@@ -1,0 +1,471 @@
+;;; EncodingFields.mon --- AMD64 scalar operand field construction
+;;;
+;;; Code ported at the algorithm level from Nytrix object64.c:
+;;; mach_rbp_disp, mach_rsp_disp, mach_rex, mach_mov_preg_imm_keep_flags,
+;;; mach_imul_preg_preg_imm, mach_alu_preg_imm, mach_movzx_preg_preg,
+;;; mach_shift_preg_imm, mach_mul_preg_imm_from_preg, mach_cmov_cc.
+;;;
+;;; These are checked byte builders, not a second Machine IR. Address
+;;; formation is kept separate from address ownership. The canonical
+;;; verified encoder currently admits only its own frame-relative objects;
+;;; arbitrary addresses and conditional moves still require later IR
+;;; admission. Cycle 38 uses LEA/SHL internally for literal multiplication
+;;; and MOVZX for canonical Boolean materialization, not source shifts.
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.Target.X64.ABI
+import Compiler.Support.Bytes
+import Compiler.Support.NatSet
+
+module Compiler.Target.X64.EncodingFields where
+
+
+;;; I. Architectural fields and typed operand descriptions
+
+data FieldError :: Set
+  FieldSerialization : ByteError → FieldError
+  FieldStackPointerIndex : FieldError
+  FieldInvalidExtension : Nat → FieldError
+  FieldInvalidCount : Nat → FieldError
+  FieldInstructionTooLong : Nat → FieldError
+
+data IndexScale :: Set
+  ScaleOne : IndexScale
+  ScaleTwo : IndexScale
+  ScaleFour : IndexScale
+  ScaleEight : IndexScale
+
+data EffectiveAddress :: Set
+  BaseAddress : GPR → Int → EffectiveAddress
+  BaseIndexAddress : GPR → GPR → IndexScale → Int → EffectiveAddress
+  IndexAddress : GPR → IndexScale → Int → EffectiveAddress
+  InstructionPointerAddress : Int → EffectiveAddress
+
+data DisplacementForm :: Set
+  DisplaceNone : DisplacementForm
+  Displace8 : ByteVector → DisplacementForm
+  Displace32 : ByteVector → DisplacementForm
+
+| The extension bits belong to the address, not the opcode. The reg field
+| is supplied independently by a load/store/LEA instruction.
+data AddressFields :: Set
+  AddressBits : Nat → Nat → Nat → Nat → ByteVector → ByteVector →
+                AddressFields
+
+field-low : GPR → Nat
+field-low register = low-three-bits (register-code register)
+
+field-high : GPR → Nat
+field-high register = upper-register-bit (register-code register)
+
+field-scale : IndexScale → Nat
+field-scale ScaleOne = 0
+field-scale ScaleTwo = 1
+field-scale ScaleFour = 2
+field-scale ScaleEight = 3
+
+field-modrm : Nat → Nat → Nat → Nat
+field-modrm mode reg rm = nat-add (nat-mul 64 mode)
+  (nat-add (nat-mul 8 reg) rm)
+
+field-sib : Nat → Nat → Nat → Nat
+field-sib scale index base = field-modrm scale index base
+
+field-rex : Nat → Nat → Nat → Nat → Nat
+field-rex w r x b = nat-add 64
+  (nat-add (nat-mul 8 w)
+    (nat-add (nat-mul 4 r) (nat-add (nat-mul 2 x) b)))
+
+field-word-rex : GPR → GPR → Nat
+field-word-rex reg rm = field-rex 1 (field-high reg) 0 (field-high rm)
+
+field-reg-rex : GPR → Nat
+field-reg-rex reg = field-rex 1 0 0 (field-high reg)
+
+field-opcode-register : Nat → GPR → Nat
+field-opcode-register opcode register = nat-add opcode (field-low register)
+
+field-signed : Nat → Int → Either FieldError ByteVector
+field-signed width value =
+  write-signed width value
+    | Left err = Left (FieldSerialization err)
+    | Right bytes = Right bytes
+
+field-unsigned : Nat → Nat → Either FieldError ByteVector
+field-unsigned width value =
+  write-unsigned width value
+    | Left err = Left (FieldSerialization err)
+    | Right bytes = Right bytes
+
+field-zero? : Int → Bool
+field-zero? (pos Z) = True
+field-zero? _ = False
+
+field-register-prefix : GPR → ByteVector
+field-register-prefix register
+  | register-code register < 8 -> []
+  | otherwise -> [65]
+
+field-lowbyte-prefix : GPR → GPR → ByteVector
+field-lowbyte-prefix reg source
+  | register-code reg >= 8 -> [field-rex 0 (field-high reg) 0 (field-high source)]
+  | register-code source >= 4 -> [field-rex 0 0 0 (field-high source)]
+  | otherwise -> []
+
+
+;;; II. Narrow displacement selection with special base/index encodings
+
+| Mod=00 with r/m=5 is RIP-relative, NOT RBP or R13. With SIB base=5
+| it means no base, even with REX.B. Force an explicit zero disp8 for
+| those base registers. RSP/R12 always require a SIB byte.
+field-base-displacement : GPR → Int → Either FieldError DisplacementForm
+field-base-displacement base offset
+  | field-zero? offset and not (nat-equal? (field-low base) 5) ->
+      Right DisplaceNone
+  | fits-signed-width? 1 offset ->
+      field-signed 1 offset
+        | Left err = Left err
+        | Right bytes = Right (Displace8 bytes)
+  | otherwise ->
+      field-signed 4 offset
+        | Left err = Left err
+        | Right bytes = Right (Displace32 bytes)
+
+field-displacement-mode : DisplacementForm → Nat
+field-displacement-mode DisplaceNone = 0
+field-displacement-mode (Displace8 _) = 1
+field-displacement-mode (Displace32 _) = 2
+
+field-displacement-bytes : DisplacementForm → ByteVector
+field-displacement-bytes DisplaceNone = []
+field-displacement-bytes (Displace8 bytes) = bytes
+field-displacement-bytes (Displace32 bytes) = bytes
+
+field-base-bits : GPR → DisplacementForm → AddressFields
+field-base-bits base displacement
+  | nat-equal? (field-low base) 4 ->
+      AddressBits (field-displacement-mode displacement) 4 0 (field-high base)
+        [field-sib 0 4 (field-low base)] (field-displacement-bytes displacement)
+  | otherwise ->
+      AddressBits (field-displacement-mode displacement) (field-low base)
+        0 (field-high base) [] (field-displacement-bytes displacement)
+
+field-base-index-bits : GPR → GPR → IndexScale → DisplacementForm →
+                        AddressFields
+field-base-index-bits base index scale displacement =
+  AddressBits (field-displacement-mode displacement) 4
+    (field-high index) (field-high base)
+    [field-sib (field-scale scale) (field-low index) (field-low base)]
+    (field-displacement-bytes displacement)
+
+| A SIB index of 4 with X=0 means no index; R12 with X=1 IS a
+| legal index. Reject RSP itself, rather than silently dropping an index.
+field-address : EffectiveAddress → Either FieldError AddressFields
+field-address (BaseAddress base offset) =
+  field-base-displacement base offset
+    | Left err = Left err
+    | Right displacement = Right (field-base-bits base displacement)
+field-address (BaseIndexAddress base RSP scale offset) =
+  Left FieldStackPointerIndex
+field-address (BaseIndexAddress base index scale offset) =
+  field-base-displacement base offset
+    | Left err = Left err
+    | Right displacement =
+        Right (field-base-index-bits base index scale displacement)
+field-address (IndexAddress RSP _ _) = Left FieldStackPointerIndex
+field-address (IndexAddress index scale offset) =
+  field-signed 4 offset
+    | Left err = Left err
+    | Right bytes =
+        Right (AddressBits 0 4 (field-high index) 0
+          [field-sib (field-scale scale) (field-low index) 5] bytes)
+field-address (InstructionPointerAddress offset) =
+  field-signed 4 offset
+    | Left err = Left err
+    | Right bytes = Right (AddressBits 0 5 0 0 [] bytes)
+
+field-address-instruction : ByteVector → GPR → AddressFields → ByteVector
+field-address-instruction opcodes register
+  (AddressBits mode rm x b sib displacement) =
+  [field-rex 1 (field-high register) x b] ++ opcodes ++
+    [field-modrm mode (field-low register) rm] ++ sib ++ displacement
+
+field-check-instruction : ByteVector → Either FieldError ByteVector
+field-check-instruction bytes
+  | length bytes > 15 -> Left (FieldInstructionTooLong (length bytes))
+  | otherwise ->
+      check-octets bytes
+        | Left err = Left (FieldSerialization err)
+        | Right checked = Right checked
+
+field-memory-op : ByteVector → GPR → EffectiveAddress →
+                  Either FieldError ByteVector
+field-memory-op opcodes register address =
+  field-address address
+    | Left err = Left err
+    | Right bits ->
+        field-check-instruction (field-address-instruction opcodes register bits)
+
+field-load64 : GPR → EffectiveAddress → Either FieldError ByteVector
+field-load64 destination address = field-memory-op [139] destination address
+
+field-store64 : EffectiveAddress → GPR → Either FieldError ByteVector
+field-store64 address source = field-memory-op [137] source address
+
+field-lea64 : GPR → EffectiveAddress → Either FieldError ByteVector
+field-lea64 destination address = field-memory-op [141] destination address
+
+
+;;; III. Flag-preserving constant materialization
+
+| MOV r32, imm32 zero-extends the result into r64. This is safe even
+| between CMP and SETcc. Do not copy Nytrix's XOR-zero shortcut: without
+| flag liveness it would destroy the predicate. Negative signed32 words
+| use C7 /0, whose immediate is sign extended as required.
+field-move-zero-extended : GPR → Nat → Either FieldError ByteVector
+field-move-zero-extended register value =
+  field-unsigned 4 value
+    | Left err = Left err
+    | Right bytes =
+        Right (field-register-prefix register ++
+          [field-opcode-register 184 register] ++ bytes)
+
+field-move-sign-extended : GPR → Int → Either FieldError ByteVector
+field-move-sign-extended register value =
+  field-signed 4 value
+    | Left err = Left err
+    | Right bytes =
+        Right ([field-reg-rex register, 199,
+                field-modrm 3 0 (field-low register)] ++ bytes)
+
+field-move-wide : GPR → Int → Either FieldError ByteVector
+field-move-wide register value =
+  field-signed 8 value
+    | Left err = Left err
+    | Right bytes =
+        Right ([field-reg-rex register, field-opcode-register 184 register] ++ bytes)
+
+field-materialize64 : GPR → Int → Either FieldError ByteVector
+field-materialize64 register (pos value)
+  | fits-unsigned? 4 value -> field-move-zero-extended register value
+field-materialize64 register value
+  | fits-signed-width? 4 value -> field-move-sign-extended register value
+  | otherwise -> field-move-wide register value
+
+
+;;; IV. Group-1 immediate and three-operand integer multiplication
+
+| Immediate width is signed. Positive 128 cannot be written as imm8
+| because the processor would use -128. Preserve the same RFLAGS
+| semantics as the original instruction, including CMP.
+field-group-immediate : Nat → GPR → Int → Either FieldError ByteVector
+field-group-immediate extension register value
+  | extension >= 8 -> Left (FieldInvalidExtension extension)
+  | fits-signed-width? 1 value ->
+      field-signed 1 value
+        | Left err = Left err
+        | Right bytes ->
+            Right ([field-reg-rex register, 131,
+                    field-modrm 3 extension (field-low register)] ++ bytes)
+  | otherwise ->
+      field-signed 4 value
+        | Left err = Left err
+        | Right bytes ->
+            Right ([field-reg-rex register, 129,
+                    field-modrm 3 extension (field-low register)] ++ bytes)
+
+| IMUL r64,r/m64,imm8/32. The destination and source may alias; the
+| source is read before the destination is written. FromSigned32 on the
+| existing destructive Multiply64 maps to this form with dst=src.
+field-imul-immediate : GPR → GPR → Int → Either FieldError ByteVector
+field-imul-immediate destination source value
+  | fits-signed-width? 1 value ->
+      field-signed 1 value
+        | Left err = Left err
+        | Right bytes ->
+            Right ([field-word-rex destination source, 107,
+                    field-modrm 3 (field-low destination) (field-low source)] ++ bytes)
+  | otherwise ->
+      field-signed 4 value
+        | Left err = Left err
+        | Right bytes ->
+            Right ([field-word-rex destination source, 105,
+                    field-modrm 3 (field-low destination) (field-low source)] ++ bytes)
+
+| Three-operand memory IMUL. The caller must validate the address owner;
+| the encoder chooses the signed immediate width independently of disp32.
+field-imul-memory-immediate : GPR → EffectiveAddress → Int →
+                              Either FieldError ByteVector
+field-imul-memory-immediate destination address value
+  | fits-signed-width? 1 value ->
+      field-imul-memory-width 107 1 destination address value
+  | otherwise ->
+      field-imul-memory-width 105 4 destination address value
+
+field-imul-memory-width : Nat → Nat → GPR → EffectiveAddress → Int →
+                          Either FieldError ByteVector
+field-imul-memory-width opcode width destination address value =
+  field-signed width value
+    | Left err = Left err
+    | Right immediate ->
+        field-memory-op [opcode] destination address
+          | Left err = Left err
+          | Right prefix -> field-check-instruction (prefix ++ immediate)
+
+field-imul-memory : GPR → EffectiveAddress → Either FieldError ByteVector
+field-imul-memory destination address = field-memory-op [15, 175] destination address
+
+
+;;; V. Scalar operand families (restricted admission in the canonical ISA)
+
+data ZeroExtendWidth :: Set
+  ZeroExtendByte : ZeroExtendWidth
+  ZeroExtendHalf : ZeroExtendWidth
+
+field-half-prefix : GPR → GPR → ByteVector
+field-half-prefix reg source
+  | register-code reg >= 8 or register-code source >= 8 ->
+      [field-rex 0 (field-high reg) 0 (field-high source)]
+  | otherwise -> []
+
+| MOVZX r32,r/m8/r/m16 clears the upper word without changing flags.
+| A mandatory bare REX distinguishes SPL/BPL/SIL/DIL from AH/CH/DH/BH.
+field-movzx : ZeroExtendWidth → GPR → GPR → ByteVector
+field-movzx ZeroExtendByte destination source =
+  field-lowbyte-prefix destination source ++
+    [15, 182, field-modrm 3 (field-low destination) (field-low source)]
+field-movzx ZeroExtendHalf destination source =
+  field-half-prefix destination source ++
+    [15, 183, field-modrm 3 (field-low destination) (field-low source)]
+
+data ImmediateShift :: Set
+  ShiftLeftWord : ImmediateShift
+  ShiftRightLogicalWord : ImmediateShift
+  ShiftRightArithmeticWord : ImmediateShift
+  RotateRightWord : ImmediateShift
+  RotateLeftWord : ImmediateShift
+
+field-shift-extension : ImmediateShift → Nat
+field-shift-extension ShiftLeftWord = 4
+field-shift-extension ShiftRightLogicalWord = 5
+field-shift-extension ShiftRightArithmeticWord = 7
+field-shift-extension RotateRightWord = 1
+field-shift-extension RotateLeftWord = 0
+
+| As in Nytrix, callers must normalize their IR shift count before
+| entering this builder. Zero is a whole-sequence no-op, not an encoded
+| instruction. Explicit word shift/rotate operations normalize counts
+| modulo 64 before reaching this builder.
+field-shift-immediate : ImmediateShift → GPR → Nat → Either FieldError ByteVector
+field-shift-immediate shift register count
+  | count >= 64 -> Left (FieldInvalidCount count)
+  | nat-equal? count 0 -> Right []
+  | nat-equal? count 1 ->
+      Right [field-reg-rex register, 209,
+             field-modrm 3 (field-shift-extension shift) (field-low register)]
+  | otherwise ->
+      Right [field-reg-rex register, 193,
+             field-modrm 3 (field-shift-extension shift) (field-low register), count]
+
+shift-kind=? : ImmediateShift → ImmediateShift → Bool
+shift-kind=? a b = nat-equal? (field-shift-extension a) (field-shift-extension b)
+
+| D3 /digit is the CL form; REX.W makes the count mask six bits.
+field-shift-cl : ImmediateShift → GPR → ByteVector
+field-shift-cl kind register =
+  [field-reg-rex register, 211,
+   field-modrm 3 (field-shift-extension kind) (field-low register)]
+
+| F7 /6=DIV, /7=IDIV. The reg field is an extension, not a GPR.
+field-divide-register : Bool → GPR → ByteVector
+field-divide-register signed source =
+  [field-reg-rex source, 247,
+   field-modrm 3 (divide-extension signed) (field-low source)]
+
+divide-extension : Bool → Nat
+divide-extension True = 7
+divide-extension False = 6
+
+field-cqo : ByteVector
+field-cqo = [72, 153]
+
+data IntegerCondition :: Set
+  ConditionEqual : IntegerCondition
+  ConditionNotEqual : IntegerCondition
+  ConditionSignedLess : IntegerCondition
+  ConditionSignedGreaterEqual : IntegerCondition
+  ConditionSignedLessEqual : IntegerCondition
+  ConditionSignedGreater : IntegerCondition
+  ConditionUnsignedBelow : IntegerCondition
+  ConditionUnsignedAboveEqual : IntegerCondition
+  ConditionUnsignedBelowEqual : IntegerCondition
+  ConditionUnsignedAbove : IntegerCondition
+
+field-condition-code : IntegerCondition → Nat
+field-condition-code ConditionEqual = 4
+field-condition-code ConditionNotEqual = 5
+field-condition-code ConditionSignedLess = 12
+field-condition-code ConditionSignedGreaterEqual = 13
+field-condition-code ConditionSignedLessEqual = 14
+field-condition-code ConditionSignedGreater = 15
+field-condition-code ConditionUnsignedBelow = 2
+field-condition-code ConditionUnsignedAboveEqual = 3
+field-condition-code ConditionUnsignedBelowEqual = 6
+field-condition-code ConditionUnsignedAbove = 7
+
+field-invert-condition : IntegerCondition → IntegerCondition
+field-invert-condition ConditionEqual = ConditionNotEqual
+field-invert-condition ConditionNotEqual = ConditionEqual
+field-invert-condition ConditionSignedLess = ConditionSignedGreaterEqual
+field-invert-condition ConditionSignedGreaterEqual = ConditionSignedLess
+field-invert-condition ConditionSignedLessEqual = ConditionSignedGreater
+field-invert-condition ConditionSignedGreater = ConditionSignedLessEqual
+field-invert-condition ConditionUnsignedBelow = ConditionUnsignedAboveEqual
+field-invert-condition ConditionUnsignedAboveEqual = ConditionUnsignedBelow
+field-invert-condition ConditionUnsignedBelowEqual = ConditionUnsignedAbove
+field-invert-condition ConditionUnsignedAbove = ConditionUnsignedBelowEqual
+
+field-cmov64 : IntegerCondition → GPR → GPR → ByteVector
+field-cmov64 condition destination source =
+  [field-word-rex destination source, 15, nat-add 64 (field-condition-code condition),
+   field-modrm 3 (field-low destination) (field-low source)]
+
+field-setcc : IntegerCondition → GPR → ByteVector
+field-setcc condition destination =
+  field-lowbyte-prefix RAX destination ++
+    [15, nat-add 144 (field-condition-code condition),
+     field-modrm 3 0 (field-low destination)]
+
+field-push64 : GPR → ByteVector
+field-push64 register = field-register-prefix register ++
+  [field-opcode-register 80 register]
+
+field-pop64 : GPR → ByteVector
+field-pop64 register = field-register-prefix register ++
+  [field-opcode-register 88 register]
+
+| LEA for x*(1+scale) preserves architectural flags. The canonical
+| MultiplyLiteral64 abstraction discards flag knowledge, even for LEA.
+| No consumer can use an accidental surviving CMP across this operation.
+field-lea-multiply : GPR → GPR → IndexScale → Either FieldError ByteVector
+field-lea-multiply destination source scale =
+  field-lea64 destination (BaseIndexAddress source source scale (pos 0))
+
+| Displacements are relative to the byte after the instruction. Keep
+| the branch/relocation owner responsible for choosing the displacement.
+field-jump-rel32 : Int → Either FieldError ByteVector
+field-jump-rel32 displacement =
+  field-signed 4 displacement
+    | Left err = Left err
+    | Right bytes = Right ([233] ++ bytes)
+
+field-jcc-rel32 : IntegerCondition → Int → Either FieldError ByteVector
+field-jcc-rel32 condition displacement =
+  field-signed 4 displacement
+    | Left err = Left err
+    | Right bytes = Right ([15, nat-add 128 (field-condition-code condition)] ++ bytes)

@@ -1,0 +1,130 @@
+#+title: Monad Derivation · Scoped First-Order Unification
+#+author: Laluxx
+#+language: en
+
+* Abstract
+
+=Logic.Derivation.Unification= defines the first independently replayed
+metavariable constraint solver in the derivation subsystem. Its purpose is
+*not* to install another equality rule. It is an elaboration-side algorithm
+whose successful assignments must be checked before closed types or proof
+certificates can be exported.
+
+The accepted fragment is intentionally exact: rigid type parameters indexed
+by absolute scope levels; flexible metavariables declared at a fixed depth;
+=Int=; and structural function types. The module does not purport to solve
+higher-order, dependent, universe, universe-polymorphic, instance, or
+heterogeneous equality problems.
+
+* Scoped syntax
+
+#+begin_src monad
+  data UType
+    UInteger   : UType
+    UArrow     : UType -> UType -> UType
+    UParameter : Int -> UType
+    UHole      : MetaId -> UType
+#+end_src
+
+A declaration =Declared ?m d= records that the rigid type parameters
+=α₀, …, α₍d−1₎= were visible when =?m= was introduced. A rigid parameter
+is a *level*, not an index relative to the newest binder. Consequently,
+context extension preserves existing level references unchanged. Assigning
+=?m@d := αₗ= is permitted only if =0 ≤ ℓ < d=.
+
+This is a scoped *type* fragment, not a claim to have implemented
+capture-avoiding substitution for arbitrary dependent lambda terms. The
+latter will need a scope-indexed syntax family and structural renamings.
+
+* Inference rules
+
+An admissible assignment simultaneously satisfies occurrence and scope.
+The equality witnesses here describe the mathematical relation, not new
+constructors of Monad's sealed =Proof=.
+
+#+begin_example
+             ?m ∉ FV(σ(t))       FV(σ(t)) ⊆ scope(?m)
+       ──────────────────────────────────────────────────  Assign
+                       σ ⊢ ?m := t admissible
+
+                     σ ⊢ l ≐ l′       σ ⊢ r ≐ r′
+       ──────────────────────────────────────────────────  Arrow
+                       σ ⊢ l → r ≐ l′ → r′
+#+end_example
+
+The metavariable ordering matters. When =?m@d ≐ ?n@e= with =d < e=,
+assign =?n := ?m= rather than assigning =?m := ?n=. In the opposite
+orientation a lower-scope metavariable would incorrectly acquire a
+higher-scope dependency. At equal depths either orientation is admissible;
+the algorithm chooses deterministically.
+
+* Transactional search
+
+=unify-types fuel state= validates the submitted state *before* solving.
+A finite fuel budget bounds structural equation decomposition and recursive
+normalization. Failure returns a reason but **no partially solved state**.
+Budget exhaustion returns =Suspended state= and never a logical refutation.
+A successful =Unified state= still isn't a certificate: callers must request
+=solution-valid?= explicitly.
+
+The unifier retains both a pending worklist and the entire immutable
+original equation trail. =solution-valid?= requires:
+
+- A complete, unique declaration table for every allocated metavariable ID.
+- Distinct, declared assignment keys without transitive cycles.
+- Scope availability for all referenced rigid levels and metavariables,
+  including transitively assigned aliases.
+- No pending equations.
+- Structural equality of both normalized sides of *every* original equation.
+
+An unresolved metavariable can remain flexible if no equation requires a
+particular value; =close-type= refuses to export such an open type to =Ty=.
+
+* Boundary to proof-state certification
+
+=Logic.Derivation.Elaboration= pairs the existing indexed =Session= with a
+separate =Unifier=. Neither half grants authority over the other. The final
+export condition is:
+
+#+begin_example
+            valid-session(s)       solution-valid?(σ)
+            ─────────────────────────────────────────────
+                        certify-session(s) = d
+            ─────────────────────────────────────────────
+                       certify-elaboration(s,σ) = d
+#+end_example
+
+The actual =ElaborationCertified= constructor is available only through the
+path which independently checks the underlying =RulePlan= via
+=certify-session=. No unification success is promoted to =SameTy=,
+=Derives= or the ambient sealed =Proof=.
+
+* Independent tests and trust limitations
+
+The Python model independently implements the first-order fragment and
+checks direct/transitive occurs, rigid-level escape, meta orientation,
+inconsistent heads, budget suspension, continuation, source conformance,
+malformed assignments, old-trail replay and closed projection. These tests
+are a model of the intended semantics. They are *not* a native =monadc=
+compile or a mechanized soundness proof.
+
+Before enabling real dependent elaboration, prove or compile-check:
+
+- GADT constructor refinement and positivity/termination in production Monad.
+- Typing and checking of rigid levels in actual context telescopes.
+- All metavariable assignments against their expected types, not just scope.
+- Structural capture-avoiding substitution under dependent binders.
+- Universe constraints, postponed equations, and deterministic rollback.
+- Independent trusted kernel conversion and explicit final proof checking.
+
+* Primary technical references
+
+- Lean 4, =Lean.MetavarContext=, local contexts, assignments and depth:
+  https://lean-lang.org/doc/api/Lean/MetavarContext.html
+- Lean 4 metaprogramming guide, local-context restrictions on assignment:
+  https://leanprover-community.github.io/lean4-metaprogramming-book/main/04_metam.html
+- Agda, =Agda.TypeChecking.MetaVars.Occurs=: occurs checking and pruning:
+  https://hdiff.luite.com/file/Agda/2.8.0/src/full/Agda/TypeChecking/MetaVars/Occurs.hs
+
+The architecture borrows their separation of speculative elaboration from
+trusted checking, not their full unification algorithms or guarantees.

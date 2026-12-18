@@ -1,0 +1,123 @@
+;;; RelativeEncoding.mon --- checked short/near fixups and NOP padding
+;;;
+;;; Adapted from Nytrix x86/object64.c mach_patch_rel8/mach_patch_rel32,
+;;; mach_add_patch_kind, and x86/object/loop_align.h mach_emit_align_nops.
+;;; Cycle 39 consumes these component primitives in canonical short/near
+;;; CFG layout, with checked alignment gaps and width-bearing fixups.
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Target.X64.EncodingFields
+
+module Compiler.Target.X64.RelativeEncoding where
+
+data RelativeSize :: Set
+  Relative8 : RelativeSize
+  Relative32 : RelativeSize
+
+data RelativeError :: Set
+  RelativeFieldOutside : Nat → RelativeError
+  RelativeTargetOutside : Nat → RelativeError
+  RelativeOutOfRange : Int → RelativeError
+  RelativeHoleNotZero : Nat → RelativeError
+  RelativeBytesRejected : ByteError → RelativeError
+
+relative-width : RelativeSize → Nat
+relative-width Relative8 = 1
+relative-width Relative32 = 4
+
+| Compute from the end of the field, not the instruction opcode.
+relative-value : RelativeSize → Nat → Nat → Int
+relative-value size field target =
+  signed-difference target (nat-add field (relative-width size))
+
+relative-fit? : RelativeSize → Nat → Nat → Bool
+relative-fit? size field target =
+  fits-signed-width? (relative-width size) (relative-value size field target)
+
+relative-write : RelativeSize → Nat → Int → ByteVector →
+                 Either RelativeError ByteVector
+relative-write size field displacement bytes
+  | not (fits-signed-width? (relative-width size) displacement) ->
+      Left (RelativeOutOfRange displacement)
+  | otherwise ->
+      write-signed (relative-width size) displacement
+        | Left err = Left (RelativeBytesRejected err)
+        | Right replacement =
+            patch-range field replacement bytes
+              | Left err = Left (RelativeBytesRejected err)
+              | Right patched = Right patched
+
+| A caller must reserve a zeroed displacement once; do not silently
+| overwrite an already resolved branch or relocation field. A zero
+| displacement remains indistinguishable from an untouched hole, so the
+| layout owner must separately establish disjoint patch intervals.
+relative-patch : RelativeSize → Nat → Nat → ByteVector →
+                 Either RelativeError ByteVector
+relative-patch size field target bytes
+  | nat-add field (relative-width size) > length bytes ->
+      Left (RelativeFieldOutside field)
+  | target > length bytes -> Left (RelativeTargetOutside target)
+  | not (slice-zero? field (relative-width size) bytes) ->
+      Left (RelativeHoleNotZero field)
+  | otherwise ->
+      relative-write size field (relative-value size field target) bytes
+
+short-jump : Int → Either FieldError ByteVector
+short-jump displacement =
+  field-signed 1 displacement
+    | Left err = Left err
+    | Right bytes = Right ([235] ++ bytes)
+
+short-jcc : IntegerCondition → Int → Either FieldError ByteVector
+short-jcc condition displacement =
+  field-signed 1 displacement
+    | Left err = Left err
+    | Right bytes = Right ([nat-add 112 (field-condition-code condition)] ++ bytes)
+
+;;; Intel/AMD multi-byte NOP sequences, one through nine bytes. Repeated
+;;; sequences may pad an address without destroying registers or flags.
+
+data CodeAlignment :: Set
+  Align16 : CodeAlignment
+  Align32 : CodeAlignment
+  Align64 : CodeAlignment
+
+code-alignment-width : CodeAlignment → Nat
+code-alignment-width Align16 = 16
+code-alignment-width Align32 = 32
+code-alignment-width Align64 = 64
+
+single-nop : Nat → ByteVector
+single-nop 0 = []
+single-nop 1 = [144]
+single-nop 2 = [102, 144]
+single-nop 3 = [15, 31, 0]
+single-nop 4 = [15, 31, 64, 0]
+single-nop 5 = [15, 31, 68, 0, 0]
+single-nop 6 = [102, 15, 31, 68, 0, 0]
+single-nop 7 = [15, 31, 128, 0, 0, 0, 0]
+single-nop 8 = [15, 31, 132, 0, 0, 0, 0, 0]
+single-nop _ = [102, 15, 31, 132, 0, 0, 0, 0, 0]
+
+| Explicit fuel keeps this function total even for a caller passing a huge
+| unaligned offset. Every step consumes a positive number of bytes.
+nop-padding-with-fuel : Nat → Nat → ByteVector
+nop-padding-with-fuel Z _ = []
+nop-padding-with-fuel (S fuel) count
+  | nat-leq? count 9 -> single-nop count
+  | otherwise -> single-nop 9 ++ nop-padding-with-fuel fuel (nat-sub count 9)
+
+nop-padding : Nat → ByteVector
+nop-padding count = nop-padding-with-fuel count count
+
+code-alignment-padding : CodeAlignment → Nat → Either RelativeError ByteVector
+code-alignment-padding alignment position =
+  alignment-gap position (code-alignment-width alignment)
+    | Left err = Left (RelativeBytesRejected err)
+    | Right gap = Right (nop-padding gap)

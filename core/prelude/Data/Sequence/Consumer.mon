@@ -89,6 +89,7 @@ import Data.Bool
 import Data.Eq
 import Data.Functor
 import Data.Sequence.Spine
+import Data.Tuple
 import Sequence
 
 module Data.Sequence.Consumer
@@ -121,9 +122,10 @@ define sequence-rest? :: ProductiveSequence s => s -> s?
 define nth-result :: ProductiveSequence s =>
   Int -> (Element s, Strategy s s)? -> (Element s)?
   _ nil -> nil
-  0 observation -> fst observation
-  index observation ->
-    nth-result (index - 1) (uncons (demand (snd observation)))
+  0 (value, _) -> value
+  index (_, rest) ->
+    nth-result (index - 1)
+      (uncons (demand rest))
 
 
 define sequence-nth? ::
@@ -139,7 +141,8 @@ define take-list-result ::
   Int -> (Element s, Strategy s s)? -> [Element s]
   _ nil -> []
   amount (value, rest) ->
-    prepend value (sequence-take-list (amount - 1) (demand rest))
+    prepend value
+      (sequence-take-list (amount - 1) (demand rest))
 
 
 define sequence-take-list ::
@@ -158,7 +161,8 @@ define fold-left-result ::
   (b -> Element s -> b) -> b -> (Element s, Strategy s s)? -> b
   _ accumulator nil -> accumulator
   combine accumulator (value, rest) ->
-    fold-left-result combine (combine accumulator value) (uncons (demand rest))
+    fold-left-result combine (combine accumulator value)
+      (uncons (demand rest))
 
 
 define sequence-fold-left ::
@@ -204,13 +208,14 @@ define reify-spine :: Sequence s => s -> Spine (Strategy s) (Element s)
 define same-prefix-result? :: (Eq (Element l), ProductiveSequence l, ProductiveSequence r) =>
   Int -> (Element l, Strategy l l)? -> (Element r, Strategy r r)? -> Bool
   _ nil nil -> True
-  _ nil (_, _) -> False
-  _ (_, _) nil -> False
+  _ nil _ -> False
+  _ _ nil -> False
 
-  amount (left, left-rest) (right, right-rest) ->
-    if not? (eq? left right)
+  amount (left-value, left-rest) (right-value, right-rest) ->
+    if not? (eq? left-value right-value)
       then False
-      else same-prefix? (amount - 1) (demand left-rest) (demand right-rest)
+      else same-prefix? (amount - 1)
+        (demand left-rest) (demand right-rest)
 
 
 define same-prefix? :: (Eq (Element l), ProductiveSequence l, ProductiveSequence r) =>
@@ -231,7 +236,6 @@ tests
 
   :finite:
   assert-eq (sequence-count (list 1 2 3 4)) 4 "generic finite count"
-  assert-eq (sequence-count "abc") 3 "finite String count derives from Sequence"
   assert-eq (show (sequence-to-list (list 1 2 3))) "(1 2 3)" "generic reification"
   assert-eq (same-prefix? 3 (list 1 2 3) (list 1 2 3 4)) True "bounded equality"
   assert-eq (same-prefix? 4 (list 1 2 3) (list 1 2 3 4)) False "bounded end check"

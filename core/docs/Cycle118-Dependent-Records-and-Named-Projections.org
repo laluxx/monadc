@@ -1,0 +1,243 @@
+#+TITLE: Cycle 118 — Bounded Dependent Records, Named Projections and Canonical η
+#+STARTUP: overview
+
+* Result and acceptance boundary
+
+SOURCE_READY for the bounded record source slice. Original record admission,
+native formation/introduction/projection checking, dependent result-fibre
+comparison, canonical nonempty eta and independently retyped projection beta
+are implemented over SCExpr and KernelSignature. Both eta and beta requests
+flow through the existing KernelGoal dispatcher and compiler evidence handoff.
+There is no alternate record AST, signature registry or substitution engine.
+
+The final native runner discovers twenty authored assertions but stops at
+source inventory: five Compiler/SSA modules lack execution/source-contract
+roles. An earlier attempt with eighteen assertions reached compilation and
+failed at MON-90027 in Parameters.mon, unknown ADT constructor A. Neither
+attempt executes any new assertion. Source and independent semantic tests do not establish
+Monad-native execution or whole-kernel soundness. Source readiness is distinct
+from a native-verified cycle, production integration or self-hosting.
+
+* Research correspondence
+
+Pinned reference: [[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][jespercockx/agda-core at 0c2d2cf]].
+
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Signature.agda#L89-L112][Record signatures]] retain the original constructor-argument telescope.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/TypeCheck.agda#L114-L131][inferProj]] recovers record membership and substitutes predecessor projections
+  into the original field telescope rather than guessing a field's type.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L94-L99][CProj]] provides named projection congruence.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L126-L147][CEtaRecords]] and [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L314-L368][its checker]] require a nonempty field scope for untyped eta.
+
+[[https://agda.readthedocs.io/en/latest/language/record-types.html][Agda's record documentation]] describes dependency on earlier fields and
+record eta. Monad's canonical nonempty eta is deliberately narrower than full
+Agda record equality, including typed empty-record eta and arbitrary fieldwise
+conversion. Our grammar uses original numeric field origins rather than the
+upstream name scopes; those identities must remain nominal, never ordinal.
+
+* I. Admission must bound every field's universe
+
+Review found an actual formation gap: FormedClosedRecord retained a closed
+record level and separately well-formed fields, but no relation between their
+universe levels. This would be insufficient to justify the new record-sort rule.
+
+BoundedRecordFields now retains, for each original field:
+
+#+begin_example
+ Γ, x₀:A₀, …, xᵢ₋₁:Aᵢ₋₁ ⊢ Aᵢ : U ℓᵢ
+ value(ℓᵢ) = a       value(ℓ) = b       a ≤ b
+ quantity(xᵢ) = Many
+#+end_example
+
+RecordLevelBound contains two existing LevelValue derivations and an inductive
+RecordNatBelow proof. Open levels have no closed value witness. Admission
+rejects a field at U 1 in a record declared at U 0; it permits smaller field
+sorts in a larger declared record universe. It does not introduce cumulativity
+or cast an existing A : U a derivation into A : U b.
+
+Original dependent contexts, unique record/module/constructor/field origins,
+freshness against ordinary globals and disjointness from the kernel spine are
+still checked. Parameterized and non-Many field declarations remain unsupported.
+The older FormedRecordFields helper is a formation-only diagnostic; it no longer
+suffices to construct FormedClosedRecord.
+
+The closed declaration checker currently uses the ordinary checked prefix and
+local field binders. It does not silently gain interleaved access to later or
+other kernel-owned record declarations. That remains a signature integration
+obligation, not an inferred capability from a successful local field check.
+
+* II. Native introduction consumes the exact original telescope
+
+KRecordFamily obtains the record sort from original RecordMember evidence.
+KRecordValue requires KernelRecordValues at the declaration's opened telescope.
+For each field, the checker compares the exact nominal ID, checks the value at
+parameter-type p, then substitutes that checked value into the remaining fields:
+
+#+begin_example
+ Γ ⊢ v : A                 Γ ⊢ vs ⇐ rest[v]
+ ----------------------------------------------------
+ Γ ⊢ [(f,v) | vs] ⇐ FieldBind f A rest
+#+end_example
+
+Missing, extra, duplicate and reordered fields fail. An arbitrary list with
+matching length or printed names is insufficient. The public native entry
+reconstructs context formation and membership; it accepts no typing derivation
+supplied by an untrusted source request.
+
+The new closed-record capability and request-phase diagnostics reflect actual
+introduction/projection rules. They do not themselves construct proof authority.
+Legacy RecordElaboration remains explicitly diagnostic.
+
+* III. A projection substitutes earlier projections of the same receiver
+
+For R = { x : A ; p : B x }, neutral r : R gives
+
+#+begin_example
+ Γ ⊢ r.x : A                    Γ ⊢ r.p : B (r.x).
+#+end_example
+
+RecordProjectionType is an indexed path through the original opened telescope.
+Stepping past field f substitutes Proj f receiver into the rest; it does not
+substitute a guessed stored value. Distinctness evidence guards a skipped ID.
+KRecordProjection retains original membership, receiver typing and this exact
+path. A field from a different record or a positional ordinal is rejected.
+
+Type-valued projections are sorted by native synthesis. Otherwise a carrier
+field such as r.Carrier would fall back into the ordinary root, which has no
+record typing authority.
+
+The same issue occurs for a field whose type is Sigma (r.Carrier) P. Native
+Sigma formation, annotated pair introduction and first/second projection now
+use the EXISTING KSigmaFormation/KDependentPair/KFirstProjection/KSecondProjection
+rules. In particular the second component retains P[First pair]. This adds no
+new trusted Sigma rule. The carrier-record canaries include this nested case.
+
+* IV. Changed receivers retain the dependent result fibre
+
+KDNamedProjection integrates same-field congruence with the existing general
+converter; all source/target/conversion projections are implemented.
+The standalone record projection checker additionally handles different
+computed result types:
+
+#+begin_example
+ Γ ⊢ r ≡ s : R       Γ ⊢ r.f : A       Γ ⊢ s.f : B
+ Γ ⊢ A ≡ B : U k
+ ---------------------------------------------------
+ Γ ⊢ r.f ≡ s.f : A
+#+end_example
+
+It independently synthesizes both projections, compares A/B, compares receivers
+at the same original record type, and reclassifies the target back to A before
+constructing KCRecordProjectionCongruence. The expected common type must match
+the computed source type structurally. No arbitrary dependent field type is
+identified merely because both receivers have the same nominal record head.
+
+The positive changed-receiver canary uses a native beta redex around a neutral
+record, exercising recursive named projection comparisons inside identity fibres.
+This is not a claim of complete receiver normalization or eta-aware conversion
+in every native checking position.
+
+* V. Canonical nonempty eta and typed beta
+
+RecordEtaExpansion builds the complete original inventory of receiver projections.
+The checker independently types the receiver and its full constructed record.
+KCRecordEta retains membership, NonEmptyRecordFields, the exact expansion and
+both typings. Empty records still have introduction and projection inventory
+semantics; this untyped eta operation explicitly rejects them.
+
+KCRecordProjectionBeta requires a well-typed original record, exact nominal
+value lookup and BOTH endpoint typings at the projection's computed type.
+Its checker rechecks the selected stored value at that exact type before
+accepting structural endpoint/type claims.
+
+This bounded beta entry may reject dependent cases that require reductions of
+predecessor named projections inside types: the old ordinary converter does not
+provide all those reductions. The independent Sigma model supports such semantic
+reductions, but that fact does not upgrade the Monad checker. This limitation is
+retained explicitly rather than accepting a raw projection reduction as typing.
+Generalized record fieldwise congruence, recursive/coinductive records, erased
+fields, parameterized records and universal projection preservation remain open.
+
+* VI. Original compiler goals and evidence
+
+GoalRecordEta and GoalRecordProjectionBeta carry raw requests and exact claims.
+KernelProgramChecking reconstructs certificates and reports RecordConversionError
+through GoalRecordRejected. KernelProgramEvidence returns HasTypedConversion
+with both original KernelHasType premises and KernelConverts. Positive canaries
+require this compiler evidence constructor, not an accepted status flag.
+The three new typing rules and three conversion rules in KernelCaseTyping are
+explicit trusted extensions; this cycle does not mechanically prove their full
+metatheory. Existing ordinary conversion/typing authority is not weakened.
+
+* Verification and current gates
+
+The source contract suite, independent model, selected regressions, native gate
+and manifest audit are reported separately. No native result is inferred from
+source hashes or the independent encoding. Actual final counts are recorded
+below, including failed older gates.
+
+Observed source/model results:
+
+- 33/33 new tests pass: twelve source/closure/trust contracts and twenty-one
+  independent semantic experiments, including 1,000 generated telescopes.
+- Selected existing suites: 316 pass out of 318, with two errors. Cycles
+  112–117 run 113 tests with one missing intake-provenance JSON error; 75–76
+  pass 47; Cycle 85 runs 27 with one missing cycle81_core_audit import; 107–109
+  pass 63 and 110–111 pass 68 after regenerating reviewed legacy snapshots.
+  The two failing tests are retained and not skipped.
+- The generated 156-module manifest validates against current source. The
+  new corruption regression rejects a changed module hash.
+- The full-core import audit still identifies Syntax.Agda.ScopeGraph as missing.
+  Earlier canonical case-field execution and LevelConstraints arity failures
+  remain outside this slice and are not reported fixed.
+
+The independent model encodes record telescopes into existing dependent Sigma
+syntax, then uses closure-based normalization-by-evaluation and whole-expression
+typing from scoped_kernel_reference. That encoding is ONLY a test oracle; it is
+not a production record representation. Neutral dependent types, nominal IDs,
+wrong fibres, original universe bounds, nonempty eta observations and nested
+Sigma fields are exercised. One thousand generated nominal dependent telescopes
+include positive projection checks and wrong-fibre negatives.
+
+Reproduce from the repository root:
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle118*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[234567]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle7[56]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle85*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle10[789]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[01]*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelRecordCanaries \
+  --manifest build/test/cycle118/record-closure.json --write
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelRecordCanaries \
+  --manifest build/test/cycle118/record-closure.json --check
+MONAD_CORE_TEST_FILTER=KernelRecordCanaries ./make --no-color core
+#+end_src
+
+Generated source manifests and logs belong under build/test/cycle118/. The
+source test reconstructs a fresh temporary manifest there, validates it against
+current source and verifies that a corrupted SHA-256 is rejected. The repository
+clean policy classifies JSON elsewhere under core outside core/tests as generated
+state; a pre-existing ignored JSON is not a durable authored artifact.
+Legacy Cycles 107–111 still require their own generator --write after source
+review before their pinned snapshot tests can run following clean. They are not
+presented as durable original release manifests or native proof receipts.
+The earlier Universe-Constraint-Engine-Intake.json is currently absent; the
+historical member hashes cannot be reconstructed from modified source. Its
+regression remains failing. No new Agda theorem is claimed.
+All coarse subsystem estimates hold pending stronger verification.
+
+* Next bounded cycle
+
+Cycle 119: scoped universe algebra and original-kernel admission. Reuse the
+supplied polynomial/Horn engine, derive rigid closed-level evidence and bridge
+solved scoped SCExpr candidates into actual native admission. Reject unsolved,
+ill-scoped, cyclic or inconsistent assignments before publication. Named DCExpr
+closing alone is not the required scoped admission certificate.
+
+Executable exit gates: a Cycle 119 source/model suite, adversarial native
+canaries through KernelGoal/KernelProgramChecking, an exact acyclic source
+manifest and the real filtered ./make core run, reporting any compiler blocker.
+Production integration/self-hosting cannot be completed while native gates fail.

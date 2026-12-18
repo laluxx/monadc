@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14221d">
+  <meta name="description" content="A living, keyboard-driven introduction to Monad’s lisp source surface.">
+  <title>Monad / Lisp · Language Surface</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <script src="settings.js"></script>
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="syntax-guide.css">
+  <link rel="stylesheet" href="emacs-keys.css">
+  <link rel="stylesheet" href="workspace-commands.css">
+  <link rel="stylesheet" href="repl-workspace.css">
+  <script src="themes.js" defer></script>
+  <script src="emacs-keymap.js" defer></script>
+  <script src="workspace-commands.js" defer></script>
+  <script src="repl-contract.js" defer></script>
+  <script src="repl-workspace.js" defer></script>
+  <script src="monad-icons.js" defer></script>
+  <script src="syntax-guide-model.js" defer></script>
+  <script src="syntax-guide-workbench.js" defer></script>
+      <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+<body class="syntax-page syntax-page--lisp" data-page="syntax" data-syntax-mode="lisp">
+<a class="skip-link" href="#syntax-content">Skip to language documentation</a>
+<header class="syntax-topline" aria-label="Language navigation">
+  <a class="syntax-wordmark" href="index.html" aria-label="Monad documentation home"><span class="syntax-brand-mark">M</span><span>MONAD <small>LANGUAGE WORKSPACE</small></span></a>
+  <nav class="syntax-topnav" aria-label="Workspace">
+    <a href="lisp.html" aria-current="page">Lisp</a>
+    <a href="wisp.html" >Wisp</a>
+    <a href="info.html">GNU Info</a>
+    <a href="editor.html">Source Desk</a>
+  </nav>
+  <button type="button" class="syntax-command-button" data-guide-action="commands" aria-label="Open command palette">M-x <span>Commands</span></button>
+</header>
+<main class="syntax-main" id="syntax-content">
+  <section class="syntax-intro" aria-labelledby="syntax-title">
+    <div class="syntax-intro-copy">
+      <p class="syntax-overline">MONAD / LANGUAGE / S-EXPRESSION SURFACE / SYMBOLIC FORMS</p>
+      <h1 id="syntax-title">Thinking in parentheses.</h1>
+      <p class="syntax-intro-lede">A form is a shape you can navigate. Nested expressions make structure explicit and leave very little to interpretation. Read the tree, then follow it into the compiler.</p>
+      <div class="syntax-intro-actions">
+        <a href="#syntax-workbench" class="syntax-inline-action"><span data-monad-icon="terminal"></span> Explore a form</a>
+        <button type="button" data-guide-action="open-repl" class="syntax-inline-action"><span data-monad-icon="lambda"></span> Open Host REPL</button>
+        <a href="wisp.html" class="syntax-inline-action"><span data-monad-icon="flow"></span> Switch to Wisp</a>
+      </div>
+    </div>
+    <div class="syntax-hero-art" aria-hidden="true"><span>λ</span><small>shape / syntax</small></div>
+  </section>
+
+  <nav class="syntax-chapters" aria-label="On this page">
+    <a href="#syntax-shape"><span>01</span> Read the shape</a>
+    <a href="#syntax-workbench"><span>02</span> Interactive lens</a>
+    <a href="#syntax-connect"><span>03</span> Continue exploring</a>
+  </nav>
+
+  <section class="syntax-chapter syntax-chapter--shape" id="syntax-shape" aria-labelledby="shape-title">
+    <div class="syntax-chapter-heading"><p class="syntax-overline">01 / UNDERSTAND</p><h2 id="shape-title">The shape of a program.</h2></div>
+    <div class="syntax-chapter-content"><p class="syntax-aphorism">A form begins with an opening delimiter, contains its operands, and closes where its scope ends.</p>
+      <ol class="syntax-principles">
+          <li class="syntax-principle"><span class="syntax-principle-number">01</span><div><h3>Forms</h3><p>Explicit boundaries. Parentheses make nesting visible even without indentation.</p></div></li>
+          <li class="syntax-principle"><span class="syntax-principle-number">02</span><div><h3>Names</h3><p>A symbolic vocabulary for declarations, functions, and transformations.</p></div></li>
+          <li class="syntax-principle"><span class="syntax-principle-number">03</span><div><h3>Structure</h3><p>The structural lens below counts balanced delimiters, not type correctness.</p></div></li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="syntax-chapter syntax-chapter--lab" id="syntax-workbench" aria-labelledby="workbench-title">
+    <div class="syntax-chapter-heading"><p class="syntax-overline">02 / EXPLORE</p><h2 id="workbench-title">A form you can touch.</h2></div>
+    <div class="syntax-chapter-content syntax-workbench" data-syntax-workbench>
+      <p class="syntax-workbench-explainer">Edit a sketch and inspect its visible structure. This lens <strong>does not compile or type-check</strong> the text.</p>
+      <div class="syntax-example-picker" role="group" aria-label="Choose example">
+        <span class="syntax-picker-title">EXAMPLES</span>
+        <div id="syntax-example-buttons" class="syntax-example-buttons"></div>
+      </div>
+      <div class="syntax-lab-grid">
+        <div class="syntax-lab-editor">
+          <div class="syntax-input-heading"><label for="syntax-source">Source form</label><span id="syntax-example-description">Illustrative example</span></div>
+          <div class="syntax-input-plane"><div class="syntax-line-rail" id="syntax-line-rail" aria-hidden="true">01</div><textarea id="syntax-source" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-describedby="syntax-lens-note" rows="10">(define (compose f g)
+  (lambda (x) (f (g x))))</textarea></div>
+          <div class="syntax-workbench-actions" aria-label="Example actions">
+            <button type="button" data-guide-action="copy"><span data-monad-icon="copy"></span> Copy form</button>
+            <button type="button" data-guide-action="send"><span data-monad-icon="terminal"></span> Send to REPL</button>
+            <button type="button" data-guide-action="reset"><span data-monad-icon="refresh"></span> Reset</button>
+            <button type="button" data-guide-action="preview"><span data-monad-icon="code"></span> Toggle colors</button>
+          </div>
+          <p class="syntax-action-status" id="syntax-action-status" role="status" aria-live="polite">Edit freely. The source is local to this page.</p>
+        </div>
+        <aside class="syntax-inspection" aria-label="Structural lens">
+          <div class="syntax-lens-heading"><span data-monad-icon="spark"></span><h3>Structural lens</h3><span class="syntax-lens-label">LOCAL / INSTANT</span></div>
+          <dl class="syntax-metrics">
+            <div><dt>Lines</dt><dd id="syntax-line-count">—</dd></div>
+            <div><dt>Pairs</dt><dd id="syntax-pair-count">—</dd></div>
+            <div><dt>Max depth</dt><dd id="syntax-depth">—</dd></div>
+          </dl>
+          <p class="syntax-lens-summary" id="syntax-lens-summary" role="status" aria-live="polite">Analyzing visible structure…</p>
+          <ol id="syntax-diagnostics" class="syntax-diagnostics" aria-label="Structural observations"></ol>
+          <div class="syntax-colorized-wrap" id="syntax-colorized-wrap"><p class="syntax-overline">COLOR-CODED READING</p><pre id="syntax-colorized" class="syntax-colorized" aria-label="Syntax color preview"></pre></div>
+          <p class="syntax-lens-note" id="syntax-lens-note">Structural hints only. Use the Monad compiler to verify syntax, types, or evaluation. The demonstration uses illustrative parenthetical forms, not a verified compiler AST.</p>
+        </aside>
+      </div>
+      <p class="syntax-key-help"><kbd>C-c C-n</kbd> Next example <span>·</span> <kbd>C-c C-p</kbd> Previous <span>·</span> <kbd>C-c C-c</kbd> Send to REPL <span>·</span> <kbd>M-x</kbd> Commands</p>
+    </div>
+  </section>
+
+  <section class="syntax-chapter syntax-chapter--connect" id="syntax-connect" aria-labelledby="connect-title">
+    <div class="syntax-chapter-heading"><p class="syntax-overline">03 / CONNECT</p><h2 id="connect-title">Take the next step.</h2></div>
+    <div class="syntax-chapter-content"><ul class="syntax-connections">
+      <li><a href="editor.html"><span data-monad-icon="source"></span><strong>Source Desk</strong><span>Inspect actual checked-out source files.</span><b>↗</b></a></li>
+      <li><a href="info.html"><span data-monad-icon="book"></span><strong>GNU Info</strong><span>Navigate the locally installed manuals.</span><b>↗</b></a></li>
+      <li><a href="org.html"><span data-monad-icon="org"></span><strong>Org documentation</strong><span>Structured notes, links and source contracts.</span><b>↗</b></a></li>
+      <li><a href="wiki.html?title=Lisp_(programming_language)"><span data-monad-icon="globe"></span><strong>Read about Lisp notation</strong><span>Look up the concept in the local Wikipedia corpus.</span><b>↗</b></a></li>
+      <li><a href="wisp.html"><span data-monad-icon="flow"></span><strong>The Wisp surface</strong><span>Study the other syntax using the same workbench.</span><b>↗</b></a></li>
+    </ul></div>
+  </section>
+  <footer class="syntax-footer"><a href="index.html">← Monad home</a><a href="org.html?path=documentation%2Fsyntax-guide-contract.org">Read interface contract</a><button type="button" data-guide-action="commands">M-x · All commands</button></footer>
+</main>
+</body>
+</html>

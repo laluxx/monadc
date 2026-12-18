@@ -1,0 +1,160 @@
+#+TITLE: Monad Cycle 67 — Certified Global Signatures and Constructive Conversion
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* Research and design boundary
+
+Upstream Agda Core (Jesper Cockx):
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/TypeCheck.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/Converter.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Signature.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Substitute.agda
+
+This cycle does not reproduce upstream source verbatim: its implementation
+uses the existing =SCExpr n= canonical Monad term representation, and fills
+the missing signature-indexed derivation/δ-reduction gap from Cycle 66.
+The earlier Python and C++ checkers remain conformance oracles, not the
+implementation of the self-hosted Monad theory.
+
+* New mathematical invariants
+
+** One signature-indexed typing relation
+
+=HasType Σ Γ t A= replaces the unqualified typing relation in the Monad
+core. The signature Σ is a formal index on all derivations; weakening a
+signature is not a syntactic cast. =TyGlobal= demands BOTH =Entry Σ d=
+and =CheckedSignature Σ=; =Entry= determines the nominal identity and the
+declaration type simultaneously.
+
+** A checked signature is constructed from checked prefixes
+
+The only extension constructor =CheckedSnoc= demands:
+1. the declaration d being certified;
+2. a certificate for the previous signature Σ;
+3. a constructive =Fresh Σ (identifier d)= witness;
+4. a proof that the declaration type is a universe in Σ;
+5. a proof that the body has precisely that type in Σ.
+
+The constructor works for transparent and opaque functions alike. Opaque
+is a *reduction policy*, not a hole for unverified axioms.
+
+** Delta is not free conversion
+
+=ConvDelta= requires an entry whose actual constructor contains
+=Transparent=. The computational =transparent-checked= traverses the
+certified spine directly, preserving its dependent signature index.
+An opaque identifier or a forged HIR label cannot produce that witness.
+
+** Successful conversion is a proof term, not a Boolean
+
+=StructuralEquality.same-scoped= produces =Maybe (a ≡ b)= by constructors.
+Only =Just refl= yields reflexive =Converts= evidence. =Converter= then
+joins two certified reduction paths and recursively checks applications,
+projections, and Π/Σ/λ codomains under *unchanged binder domains*. J path
+conversion is permitted only when the type, motive, base, and endpoint
+are structurally identical. No Boolean normalization result can produce
+proof evidence. Fuel exhaustion and distinct heads remain distinct errors.
+
+This algorithm is SOUND AS A DESIGN SCHEMA for its indexed rules, but
+incomplete for normalizing below binders and for η and general case/record
+conversion. WITHOUT native compilation, the claimed soundness is a formal
+intention, not a mechanically checked theorem.
+
+* Modified files
+
+| Source | Consequence |
+|--------+-------------|
+| Rules/Typing.mon | signature-indexed HasType/Converts; nominal membership; δ; checked prefix |
+| Rules/ConversionEvidence.mon | δ evidence and signature-indexed reduction paths |
+| Checkers/Derivations.mon | global proof construction; proof-directed conversion; Π/Σ head exposure |
+| Checkers/GlobalTypeCheck.mon | certified wrappers beside existing observation API |
+| Checkers/Signature.mon | proof-carrying admission, validation and batch wrappers |
+| tests/test_cycle66_selfhosted_signature.py | historical expectation now checks signature-indexed paths |
+
+* New substantive modules
+
+| Module | Semantics |
+|--------+-----------|
+| Rules/SignatureMembership.mon | structural proofs of nat apartness, freshness, entry lookup, transparent lookup |
+| Checkers/StructuralEquality.mon | indexed propositional equality decision of every SCExpr constructor |
+| Checkers/Converter.mon | bounded certificate-producing head conversion, Π/Σ/sort exposure |
+| Checkers/CertifiedSignature.mon | prefix certification, context certification, atomic proof batch |
+
+* Compiler feature requests — MUST NOT be papered over
+
+C67.C01: Elaborate dependent GADT indices =Entry Σ d= through pattern
+         matching and transport an inferred identity =id ≡ identifier d=.
+C67.C02: Support mutally recursive / forward-declared indexed data
+         =CheckedSignature= and =HasType= with strict positivity checks.
+C67.C03: Elaborate =CheckedSnoc= where the body and its declared type are
+         checked against the *preceding* Σ, not the extended signature.
+C67.C04: Resolve nominal declarations with dependent existential results
+         while preserving identity across =Earlier= constructors.
+C67.C05: Implement implicit signature index elaboration in every
+         =HasType Σ Γ= and =Converts Σ Γ= rule.
+C67.C06: Correctly elaborate =Maybe (a ≡ b)= / =Just refl= for the full
+         indexed SCExpr grammar, including the two-binder J motive.
+C67.C07: Support conversion proof objects as *erased* HIR values with
+         independent kernel replay, not unchecked runtime propositions.
+C67.C08: Prove/verify strict termination of prefix validation,
+         membership proof search and bounded conversion.
+C67.C09: Ensure users cannot manufacture =CheckedSignature= as theorem
+         authority merely by constructing a datatype in ordinary source;
+         trusted publication must recheck kernel-owned derivations.
+C67.C10: Implement the monadc driver and signature API that can actually
+         compile and run the new Monad files; absent here.
+C67.C11: Enforce universe level closure, predicativity, and no unresolved
+         =DCMeta= or =DCParameter= at kernel admission.
+C67.C12: Resolve qualified imports, pattern synonyms and mathematical
+         Unicode without replacing their syntax by an ASCII approximation.
+
+* Validation ledger
+
+- New Cycle 67 tests: =tests/test_cycle67_certified_core.py=.
+- Existing Cycle 65/66 and historical tests are separate regression suites.
+- =tests/run_cycle67_monadc.sh= blocks if the compiler or verified adapter
+  is absent; source-checking is never labelled native execution.
+- =proofs/Cycle67/SignatureMembership.agda= is only a proof *candidate*;
+  mechanically validate using =agda --safe --without-K= once available.
+- No full subject reduction, substitution preservation, canonicity,
+  strong normalization, universe consistency or Agda Core parity is claimed.
+- Explicit limitation: conversion covers head βδζ/Σ/J plus certain
+  signature-preserving congruences. It does not yet prove general
+  dependent transport between distinct binder domains or full η/record
+  equality; arbitrary contextual conversion must not be added blindly.
+
+* Consequence — Cycle 68 (must consume Cycle 67 source)
+
+Cycle 68: port Agda.Core.Reduce environment and stack semantics IN MONAD,
+including typed environments and frames for applications, projections
+and case analysis. This must preserve =HasType Σ Γ= and =Converts Σ Γ=.
+Implement reduction with a proof witness for each transition; prove or
+mechanically test environment/substitution fusion. Do not add another AST.
+
+* Cycle 69 — Records, data, branches
+
+Extend the canonical =SCExpr= and certified global signature with
+nontrivial data/record declarations, constructor arguments and indexed
+elimination; introduce positivity and coverage as constructor-indexed
+premises. Reuse Cycle 63 native oracles only as comparison, not as the
+Monad source implementation. Do not permit recursive proof functions
+before a kernel-checked termination criterion exists.
+
+* Cycle 70 — Mutaform modules
+
+Connect Cycle 53–59 dependent module views and source elaboration to the
+self-hosted =CheckedSignature=. Public openings and renamings preserve
+nominal =Entry= evidence and produce reindexing obligations in the kernel.
+
+* Cycles 71–72 — Real bootstrapping and verification
+
+When production compiler sources and a stable HIR/kernel API are present:
+compile the actual Monad files, retain erased derivation witnesses,
+independently replay them, run upstream-aligned examples and attacks, and
+compare the checker with the mechanized metatheory. The compiler's own
+theory is Monad source, but theorem authority still requires a minimal
+trusted bootstrap kernel, not ordinary user-defined data constructors.
+
+The cycle counter is not a license to declare Agda Core fully implemented
+before these acceptance gates actually pass.

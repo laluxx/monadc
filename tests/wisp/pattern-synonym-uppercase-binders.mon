@@ -1,0 +1,19 @@
+:TEST-ID tests.wisp.pattern-synonym-uppercase-binders
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Pattern synonym parameters retain their declared value identities regardless of capitalization.
+:TEST-ATOM Uppercase parameters must not become anonymous type-only lambda parameters during synonym lowering.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+import Data.Tuple
+
+module Main
+
+pattern keep A = A
+pattern reverse-pair A B = pair B A
+
+
+tests
+  assert-eq (keep 42) 42 "uppercase value parameter"
+  assert-eq (reverse-pair 7 11) (pair 11 7) "distinct uppercase parameter identities"

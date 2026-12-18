@@ -1,0 +1,416 @@
+{
+  "manual": "mark",
+  "upstream": {
+    "project": "Agda",
+    "version": "v2.9.0-rc3",
+    "reference": "https://agda.readthedocs.io/en/v2.9.0-rc3/",
+    "content": "Local scaffold. Use the offline importer for upstream prose."
+  },
+  "pages": [
+    {
+      "path": "index.html",
+      "title": "Welcome to Monad’s documentation!",
+      "group": "Welcome"
+    },
+    {
+      "path": "overview.html",
+      "title": "Overview",
+      "group": "Overview"
+    },
+    {
+      "path": "getting-started/what-is-monad.html",
+      "title": "What is Monad?",
+      "group": "Getting Started"
+    },
+    {
+      "path": "getting-started/installation.html",
+      "title": "Installation",
+      "group": "Getting Started"
+    },
+    {
+      "path": "getting-started/troubleshooting.html",
+      "title": "Troubleshooting",
+      "group": "Getting Started"
+    },
+    {
+      "path": "getting-started/hello-world.html",
+      "title": "‘Hello world’ in Monad",
+      "group": "Getting Started"
+    },
+    {
+      "path": "getting-started/taste-of-monad.html",
+      "title": "A Taste of Monad",
+      "group": "Getting Started"
+    },
+    {
+      "path": "getting-started/tutorials.html",
+      "title": "A List of Tutorials",
+      "group": "Getting Started"
+    },
+    {
+      "path": "language/abstract-definitions.html",
+      "title": "Abstract definitions",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/built-ins.html",
+      "title": "Built-ins",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/coinduction.html",
+      "title": "Coinduction",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/copatterns.html",
+      "title": "Copatterns",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/core-language.html",
+      "title": "Core language",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/coverage-checking.html",
+      "title": "Coverage Checking",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/cubical.html",
+      "title": "Cubical",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/cubical-compatible.html",
+      "title": "Cubical compatible",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/cumulativity.html",
+      "title": "Cumulativity",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/data-types.html",
+      "title": "Data Types",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/flat-modality.html",
+      "title": "Flat Modality",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/foreign-function-interface.html",
+      "title": "Foreign Function Interface",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/function-definitions.html",
+      "title": "Function Definitions",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/function-types.html",
+      "title": "Function Types",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/generalization-of-declared-variables.html",
+      "title": "Generalization of Declared Variables",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/guarded-type-theory.html",
+      "title": "Guarded Type Theory",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/implicit-arguments.html",
+      "title": "Implicit Arguments",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/instance-arguments.html",
+      "title": "Instance Arguments",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/irrelevance.html",
+      "title": "Irrelevance",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/lambda-abstraction.html",
+      "title": "Lambda Abstraction",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/let-and-where.html",
+      "title": "Local Definitions: let and where",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/lexical-structure.html",
+      "title": "Lexical Structure",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/literal-overloading.html",
+      "title": "Literal Overloading",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/local-rewriting.html",
+      "title": "Local Rewriting",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/lossy-unification.html",
+      "title": "Lossy Unification",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/mixfix-operators.html",
+      "title": "Mixfix Operators",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/modalities.html",
+      "title": "Modalities",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/module-system.html",
+      "title": "Module System",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/mutual-recursion.html",
+      "title": "Mutual Recursion",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/opaque-definitions.html",
+      "title": "Opaque definitions",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/pattern-synonyms.html",
+      "title": "Pattern Synonyms",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/polarity-annotations.html",
+      "title": "Polarity Annotations",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/positivity-checking.html",
+      "title": "Positivity Checking",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/postulates.html",
+      "title": "Postulates",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/pragmas.html",
+      "title": "Pragmas",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/prop.html",
+      "title": "Prop",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/record-types.html",
+      "title": "Record Types",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/reflection.html",
+      "title": "Reflection",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/rewriting.html",
+      "title": "Rewriting",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/run-time-irrelevance.html",
+      "title": "Run-time Irrelevance",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/safe-monad.html",
+      "title": "Safe Monad",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/sized-types.html",
+      "title": "Sized Types",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/sort-system.html",
+      "title": "Sort System",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/syntactic-sugar.html",
+      "title": "Syntactic Sugar",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/syntax-declarations.html",
+      "title": "Syntax Declarations",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/telescopes.html",
+      "title": "Telescopes",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/termination-checking.html",
+      "title": "Termination Checking",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/two-level-type-theory.html",
+      "title": "Two-Level Type Theory",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/universe-levels.html",
+      "title": "Universe Levels",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/with-abstraction.html",
+      "title": "With-Abstraction",
+      "group": "Language Reference"
+    },
+    {
+      "path": "language/without-k.html",
+      "title": "Without K",
+      "group": "Language Reference"
+    },
+    {
+      "path": "tools/automatic-proof-search.html",
+      "title": "Automatic Proof Search (Auto)",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/cabal-flags.html",
+      "title": "Cabal flag reference",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/command-line-options.html",
+      "title": "Command-line options",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/compilers.html",
+      "title": "Compilers",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/debugging.html",
+      "title": "Debugging",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/emacs-mode.html",
+      "title": "Emacs Mode",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/literate-programming.html",
+      "title": "Literate Programming",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/generating-html.html",
+      "title": "Generating HTML",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/generating-latex.html",
+      "title": "Generating LaTeX",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/interface-files.html",
+      "title": "Interface files",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/library-management.html",
+      "title": "Library Management",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/performance-debugging.html",
+      "title": "Performance debugging",
+      "group": "Tools"
+    },
+    {
+      "path": "tools/search-definitions-in-scope.html",
+      "title": "Search Definitions in Scope",
+      "group": "Tools"
+    },
+    {
+      "path": "contribute/documentation.html",
+      "title": "Documentation",
+      "group": "Contribute"
+    },
+    {
+      "path": "team.html",
+      "title": "The Monad Team and License",
+      "group": "About"
+    },
+    {
+      "path": "genindex.html",
+      "title": "Index",
+      "group": "Indices and tables"
+    },
+    {
+      "path": "search.html",
+      "title": "Search Page",
+      "group": "Indices and tables"
+    },
+    {
+      "path": "language/quantities.html",
+      "title": "Quantitative usage and ownership",
+      "group": "Monad Extensions"
+    },
+    {
+      "path": "language/dependent-pattern-matching.html",
+      "title": "Dependent pattern matching",
+      "group": "Monad Extensions"
+    },
+    {
+      "path": "language/identity-types.html",
+      "title": "Identity types and eliminators",
+      "group": "Monad Extensions"
+    },
+    {
+      "path": "language/compilation.html",
+      "title": "Compilation and runtime",
+      "group": "Monad Extensions"
+    },
+    {
+      "path": "tools/intermediate-representation.html",
+      "title": "Intermediate representations",
+      "group": "Monad Extensions"
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+:TEST-ID tests.core.array-literal-evaluated-once
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A side-effecting array element is evaluated once while inferring its element type.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 MQpbMSAyXQo=
+:TEST-TIER regression
+:TEST-MENU core
+
+(module Main)
+(define counter 0)
+(define (next)
+  (set! counter (+ counter 1))
+  counter)
+(define values ~[(next) 2])
+(show counter)
+(show values)

@@ -1,0 +1,25 @@
+Monad — Cycle 82: Kernel-owned conversion, native entrypoint and independent replay
+Incremental strict delta over the Cycle 81 reconstructed Core tree.
+Install from repository root with Cycle 81 already installed:
+  tar -xzf core-cycle82-kernel-conversion-replay-delta-over81.tar.gz
+  python3 -B -m unittest discover -s core/tests -p "test_cycle82*.py" -v
+  python3 core/tools/cycle81_core_audit.py --strict
+  bash core/tests/run_cycle82_monadc.sh  # expected status 2 / BLOCKED
+
+Baseline files: 720; final files before manifest: 729.
+Unchanged inherited files are omitted. No deletion is required.
+Native monadc run: NOT VERIFIED. Agda proof candidate: NOT MECHANICALLY VERIFIED.
+
+SHA-256                                                        STATUS     FILE
+6afcbced154ddb96cef361bb7ea279d897fcd4749d130802104501760008f9a9 ADDED      core/Syntax/Agda/Core/Checkers/KernelBootstrap.mon
+b8cb789b8ca09ac14d206b132a0a4db5bf834280b080b65ed7bbe6a7c4bbd6bf ADDED      core/Syntax/Agda/Core/Checkers/KernelConversionReplay.mon
+13c50cb00247f9cfe647c0295f241dc0b87863a1a093d9e910831df1be232eb4 ADDED      core/Syntax/Agda/Core/Checkers/KernelConversionTrace.mon
+e63314f3b05509ec36f31634b7ee015b8014780874ae93a0a404228cbf7affc6 ADDED      core/Syntax/Agda/Core/Checkers/KernelTypeFormation.mon
+5bfee62241a20a030f987a40707691e08f8f27d8a96d70b0ffa18e335d385ad2 MODIFIED   core/Syntax/Agda/Core/README.org
+44eb6fd9fc46f0ef251a7c6220978be143fb9f81c4fe1f5dae63ab4eac188b6e MODIFIED   core/Syntax/Agda/Core/Rules/KernelCaseTyping.mon
+09d89603f902062a7f96fe4801fc20653641adca3a81a25e1a81c975c46415a8 ADDED      core/Syntax/Agda/Core/Rules/KernelConversion.mon
+76aa58f9175bcc2980afad66b53ac87e5168a22ff2a1fa9341ce662dc6888f12 ADDED      core/docs/Cycle82-Kernel-Conversion-Trace-and-Bootstrap.org
+785bb019edd980980139e9efb0fa933e144e94c2074adabe2e8312b9df1c05d8 ADDED      core/proofs/Cycle82/ClosedIota.agda
+d89aded1f64900cfa5215cf25429d5aedc3ccfa575e33db3ad8815b064619e2a ADDED      core/tests/run_cycle82_monadc.sh
+2eb432b20c127fd36e03c3410d2f86d77b7e3f092c106425aeb43bcf937d8ea3 ADDED      core/tests/test_cycle82_kernel_conversion.py
+SELF           ADDED      core/releases/Cycle82-delta-manifest.txt (self-hash omitted)

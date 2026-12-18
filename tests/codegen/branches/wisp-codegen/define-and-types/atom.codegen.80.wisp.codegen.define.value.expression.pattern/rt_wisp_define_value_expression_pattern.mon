@@ -1,0 +1,41 @@
+:TEST-ID tests.codegen.rt-wisp-value-expression-pattern
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.80.wisp.codegen.define.value.expression.pattern
+:TEST-QUALITY branch-regression
+:TEST-SUBSET define-and-types
+:TEST-CATEGORY 80-wisp-codegen
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.wisp.define-signature-clause
+:TEST-PURPOSE Typed Wisp clauses treat computed parenthesized expressions as value patterns across indented, wrapped, and compact definitions without confusing multi-argument signatures for inline clauses.
+:TEST-ATOM The value pattern (+ 1 1) matches 2 while the literal pattern 1 remains distinct, and ordinary multi-argument typed clauses still compile.
+:TEST-EXPECT compile, run
+:TEST-COVERAGE wisp.c typed signature clause normalization, pmatch.c value-pattern equality, and multi-argument signature preservation
+:TEST-USES-ATOM atom.codegen.category.80.wisp.codegen
+:TEST-MENU branches/wisp-codegen/define-and-types/atom.codegen.80.wisp.codegen.define.value.expression.pattern
+:TEST-MENU-PATH codegen/branches/wisp-codegen/define-and-types/atom.codegen.80.wisp.codegen.define.value.expression.pattern
+:TEST-ATOM-LEAF atom.codegen.80.wisp.codegen.define.value.expression.pattern
+:TEST-CLI-TARGET codegen branches wisp-codegen define-and-types
+:TEST-EXPECT-STDOUT-B64 NDIwCjY5CjQyMAo2OQo0MjAKNjkKNDIK
+
+module Main
+
+define is? :: Int -> Int
+  1 -> 420
+  + 1 1 -> 69
+
+(define is-scheme? :: Int -> Int
+  1 -> 420
+  (+ 1 1) -> 69)
+
+define is-inline? :: Int -> Int 1 -> 420 (+ 1 1) -> 69
+
+define add :: Int -> Int -> Int
+  left right -> left + right
+
+show is? 1
+show is? 2
+show is-scheme? 1
+show is-scheme? 2
+show is-inline? 1
+show is-inline? 2
+show (add 20 22)

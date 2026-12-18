@@ -1,0 +1,261 @@
+#+TITLE: Cycle 125 — Native Dependent Index Solution Instances
+#+AUTHOR: Monad Core
+#+STARTUP: overview
+
+* Status and concrete compiler slice
+
+SOURCE_READY, not NATIVE_VERIFIED. Over 500 new Monad lines implement scoped
+context-refinement recipes, native proof judgments, dependent solution replay
+and authored compiler canaries. The implementation is inside the original
+compiler goal/checked-worklist path, not a Python-side implementation.
+
+The concrete modules are:
+
+- =Syntax/IndexRefinements.mon=: retain/instantiate recipes over the original
+  Context/SCExpr/CMSubstitution grammars, with prefix-scoped actuals.
+- =Rules/KernelIndexSolutions.mon=: original native equation typing, checked
+  refinement maps, dependent proof-image traces and final full-map projection.
+- =Checkers/KernelIndexedUnification.mon=: computes and rechecks the refined
+  context, checks the entire original problem, and constructs actual witnesses
+  for every instantiated equation and subsequent proof-dependent domain.
+- =Checkers/KernelIndexedUnificationCanaries.mon=: 26 source assertions,
+  including complete raw-program replay into the original checked worklist.
+
+GoalIndexSolution reaches KernelProgramChecking, returns HasIndexSolution,
+and is carried by KernelTypedWork after normal declaration/context/goal replay.
+A later failed goal returns rejection of the whole compiler worklist, rather
+than exposing a successful prefix.
+
+This is recipe-guided SOLUTION INSTANCE checking, not automatic MGU search or
+an equivalence of equation telescopes. The recipe remains untrusted compiler
+input. There is no new KernelHasType/KernelConverts constructor, parallel term
+AST, signature authority, proof-erasure rule or constructor-clash axiom.
+
+* I. From proposals to a checked dependent context instance
+
+Earlier IndexUnification could produce a typed occurs-checked variable proposal;
+DependentEquationUnifier retained a dependent diagnostic trace. Neither could
+use the proposal as a substitution through all later equation proof binders.
+Cycle 125 builds such a concrete native typed substitution and checks every
+subsequent target typing instead of assuming a universal preservation theorem.
+
+IndexRefinementPlan processes the original context from oldest binder to newest:
+
+#+begin_example
+  RefineEmpty      : Plan 0 0
+  RetainIndex      : Plan n m → Plan (suc n) (suc m)
+  InstantiateIndex : Plan n m → Term m → Plan (suc n) m
+#+end_example
+
+The actual in InstantiateIndex lives in the REFINED PREFIX. The variable being
+instantiated and all later variables are outside that Fin namespace. Self and
+forward support cannot be expressed by a well-scoped recipe actual. This is a
+restricted ordering discipline, not a complete occurs-check/reordering unifier.
+The compiler must translate source variables to the refined namespace; it
+cannot reinterpret the same numeric index in the original context.
+
+Given a checked prefix map σ:Γ→Δ and next original domain A, the two rules are:
+
+#+begin_example
+  retain:
+    target  ≔ Δ , A[σ]
+    images  ≔ (V zero) ∷ weakenEveryImage σ
+
+  instantiate image:
+    target  ≔ Δ
+    images  ≔ image ∷ σ
+#+end_example
+
+Every resulting full KernelTypedMap is independently rechecked by the existing
+native map checker. A source variable's image is checked against its original
+domain instantiated by the actual prefix images. Retaining a binder weakens
+EVERY prior image, not just the most recent one. The domain A[σ] is checked in
+the actual target context; it is not replaced with the old uninstantiated A.
+
+For example, source (A:U₀),(x:A),(y:A) can retain A and x, then instantiate y to
+x. Its refined context is still (A:U₀),(x:A), not a closed Unit surrogate. The
+native equation y=x then obtains a witness in that abstract dependent fibre.
+Other canaries instantiate A itself, retype subsequent values/proofs, and retain
+new variables after earlier instantiations.
+
+* II. Original validity precedes equation solution replay
+
+A successful target instance cannot repair a malformed ORIGINAL problem.
+Before searching for witnesses, check-kernel-index-telescope verifies the
+complete original DependentEquationRequests using native typing:
+
+#+begin_example
+  K;Γ ⊢ A : Uℓ       K;Γ ⊢ lhs : A       K;Γ ⊢ rhs : A
+  ──────────────────────────────────────────────────────────
+  KernelIndexEquation K Γ A lhs rhs
+#+end_example
+
+The next original equation is checked in Γ,p:Id A lhs rhs. The proof binder is
+a genuine context extension, even if the identity is not known to be inhabited.
+Its formation and later dependent equation types are retained in
+KernelIndexTelescope. The original source context itself comes from the checked
+refinement map, not an unchecked Context constructor.
+
+This prevents, for example, checking x:Unit in a source context with x:A merely
+because the recipe later instantiates A to Unit. The original equation still
+fails before any target witness is attempted.
+
+Unlike the older ordinary-signature-only proposal path, these equations and
+images use KernelHasType in the SAME KernelSignature. Supported kernel-owned
+datatypes and actual constructor values therefore participate directly. The
+native shade canaries instantiate an actual admitted family variable to one of
+its original constructor values. This grants no indexed elimination authority
+to a merely formed indexed family.
+
+* III. The whole dependent proof telescope gets actual checked images
+
+For each equation, the checker computes Aσ,lhsσ,rhsσ and independently checks
+its target formation and both endpoint typings. It then checks the canonical
+candidate
+
+#+begin_example
+  witness ≔ Refl Aσ lhsσ
+  K;Δ ⊢ witness : (Equal A lhs rhs)[σ]
+#+end_example
+
+The existing native checker/conversion machinery must actually establish that
+typing. A syntactic test or evaluator observation cannot replace it. Supported
+β-convertible endpoints can succeed; equations requiring unsupported conversion
+or noncanonical proof search remain blocked.
+
+The next proof-context map is σ⁺ ≔ witness ∷ σ. The checker certifies the WHOLE
+map from Γ,p:Id A lhs rhs to Δ before processing the next original request.
+Later equation types and terms therefore substitute the actual earlier proof
+images, not guessed reflexivity flags or erased Unit values.
+
+The certificate stores the original problem, checked context recipe, target
+context/map, native target equations, each actual witness typing, every extended
+typed map, and the recursive solution trace. FinalIndexSolutionMap projects the
+complete final map including all original variables AND all equality proof
+images without pretending that dependent index arithmetic is a proof.
+
+The canaries include
+
+#+begin_example
+  x:Unit
+  p : x = star
+  q : p = p
+  r : q = refl p
+#+end_example
+
+Choosing x↦star, p↦refl star, q↦refl p and r↦refl q gives one fully checked
+instance. A separate later J equation verifies the path-proof image is
+substituted while preserving both local motive binders.
+
+Fuel/budget exhaustion is an error. A failed canonical witness is explicitly
+IndexBlockedEquation with its ordinal and native diagnostic. Neither a blocked
+constructor equation nor failed conversion provides a contradiction certificate
+or permission to omit a case arm.
+
+* IV. A selected proof instance is not a context equivalence
+
+Retaining an arbitrary loop p:x=x does not make p definitionally refl. A source
+canary leaves its equation to refl blocked; explicitly instantiating that
+variable to refl instead supplies one valid selected instance. These operations
+have different mathematical meanings.
+
+A solution map Δ→Γ.Equations proves that target environments yield original
+solutions. It does not show that every original solution is represented, that
+solutions factor uniquely, or that a backward map and inverse laws exist.
+Even an equation blocked here can have a propositional solution by reasoning
+outside the canonical witness strategy. Blocking is not a proof of impossibility.
+
+The original CertifiedContextEquivalence interface requires pointwise
+judgmental inverse conversions. A general proof-relevant variable-solving step
+instead needs the appropriate propositional dependent inverse laws; these
+cannot be fabricated from the instance map. Full MGU search, constructor
+injectivity/no-confusion, heterogeneous equation decomposition and general
+coverage refinement remain unfinished.
+
+The next cycle is adjusted to establish the missing equivalence prerequisite
+before advancing the roadmap's broader dependent coverage work. This preserves
+the research's actual obligation instead of consuming HasIndexSolution as if it
+proved complete coverage.
+
+* V. Research and pinned source correspondence
+
+[[https://jesper.sikanda.be/files/unifiers-as-equivalences.pdf][Cockx, Devriese and Piessens, Unifiers as Equivalences (ICFP 2016)]]
+models dependent equations as telescopes and requires equivalences for general
+unification transformations. The framework preserves proof dependence; Section 4.4 constructs the
+solution rule’s inverse using J, illustrating the stronger equivalence
+obligation beyond an instance map. We implement the former boundary and explicitly leave the latter
+open; no UIP, K or injectivity of arbitrary type constructors is assumed.
+
+Pinned local inspection of
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][jespercockx/agda-core at 0c2d2cf]] confirms that original substitution
+lifts beneath binders and retains constructor/data parameter/index spines.
+Monad reuses its original scoped substitution and native typing interfaces.
+The refinement recipe and finite solution-replay compiler goal are explicit
+Monad extensions, not a claim that this is upstream's complete unifier.
+
+=proofs/Cycle125/DependentInstances.agda= is a safe, without-K semantic model.
+It checks universe-polymorphic dependent map extension, retention of earlier images, a composition
+law and a chosen proof-dependent instance. A separate actual Agda test rejects
+generic loop erasure by refl matching. These are supporting semantic laws and
+an explicit theory boundary, not refinement proofs of the Monad implementation
+or evidence of native Monad execution.
+
+* VI. Observed gates
+
+Logs, source snapshots and manifests remain under =build/test/cycle125/=.
+Failing trust-boundary tests were run before source implementation. A separate
+regression first failed before correcting the authored negative worklist test
+to require WorkRejected, rather than merely failing a positive result count.
+
+- 31 new host/model/Agda tests pass: eight source/lexical/trust contracts,
+  twenty-one independent semantic tests, and two actual Agda gates.
+- The independent model evaluates under actual semantic environments and NbE,
+  independently of Monad's raw reindex algorithm. One thousand generated full
+  typed maps check dependent source domains, varied retained suffixes, actual
+  witness fibres, and all final proof images. Successful validation of immutable
+  complete reference contexts is memoized; the unchanged checker runs on each
+  first encounter, and exceptions are not cached.
+- Selected older tests pass 241/241: Cycles 74/77/78 (59), Cycle 103 typed
+  substitution (19), and Cycles 120–124 (163). The registered Agda proof gate passes.
+- The complete compiler-canary dependency closure has 184 real acyclic modules.
+  Closure hashes validate. These are source-integrity checks, not compilation.
+- The real native gate discovers 26 assertions but stops on 99 unrelated
+  Compiler source-role inventory failures observed in the shared tree. Those
+  backend files were not edited by this cycle.
+- A diagnostic-only temporary snapshot omits exactly the observed inventory
+  failures, none in the dependency closure. All 184 dependencies remain
+  byte-identical. Inventory passes there; the current compiler then fails in
+  Builtin/Sigma.mon with MON-00092, a type mismatch involving its dependent
+  Sigma constructor. Zero new Monad assertions execute. This is the current
+  observed blocker, not an inference from the earlier Parameters.mon failure.
+- Full import audit still lacks Syntax.Agda.ScopeGraph. Historical missing
+  provenance/audit artifacts and 1,692 global context source/category errors
+  remain open. Production/self-hosting and all coarse maturity estimates hold.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle125*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+MONAD_CORE_TEST_FILTER=KernelIndexedUnificationCanaries ./make --no-color core
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelIndexedUnificationCanaries \
+  --manifest build/test/cycle125/solution-closure.json --check
+#+end_src
+
+* What should be done next
+
+Cycle 126: J-certified singleton variable-equation contraction, before general
+dependent coverage refinement. Construct the two context maps and actual
+propositional dependent inverse laws for the singleton telescope
+(x:A),(p:x=t), with correctly transported later goals. This is the missing
+obligation that a chosen solution instance cannot supply.
+
+A fixed reflexive proof binder alone must remain uncontracted without its own
+valid theorem. Use original Term/J/substitution, actual typed map/transport
+receipts, source positive/adversarial cases, an independent binding-sensitive
+model and a safe local Agda law. Preserve this cycle's instance-vs-equivalence,
+loop-proof and failed-worklist regressions. Require the real native canary gate;
+its failure stays a failure until the source closure executes.
+
+The twenty-cycle roadmap is updated with this prerequisite explicitly. Source
+cycle completion alone does not imply Agda parity or an operational bootstrap.
+The full Cycle 111 → Cycle 125 dashboard is in [[file:../README.org][core/README.org]].

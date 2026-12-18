@@ -637,25 +637,25 @@ def catalogue(binary: Path, *, phases: bool) -> list[BenchmarkSpec]:
         compile_spec(
             "workload/reader",
             "Reader-syntax-heavy compile workload with a warm Core cache.",
-            "tests/reader_syntax_dynamic_capacity.mon",
+            "tests/reader/syntax/reader_syntax_dynamic_capacity.mon",
             policy="warm", tags=("workload", "reader"), binary=binary, phases=phases,
         ),
         compile_spec(
             "workload/inference",
             "Polymorphic recursive inference workload with a warm Core cache.",
-            "tests/polymorphic_recursive_filter.mon",
+            "tests/type-system/polymorphic_recursive_filter.mon",
             policy="warm", tags=("workload", "inference"), binary=binary, phases=phases,
         ),
         compile_spec(
             "workload/qtt",
             "QTT ownership/elaboration compile workload with a warm Core cache.",
-            "tests/qtt_projected_mutation.mon",
+            "tests/inbox/qtt_projected_mutation.mon",
             policy="warm", tags=("workload", "qtt"), binary=binary, phases=phases,
         ),
         compile_spec(
             "workload/codegen",
             "Recursive collection/pattern code-generation workload with a warm Core cache.",
-            "tests/recursive_collection_match.mon",
+            "tests/inbox/recursive_collection_match.mon",
             policy="warm", tags=("workload", "codegen"), binary=binary, phases=phases,
         ),
     ]

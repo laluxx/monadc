@@ -1,0 +1,18 @@
+:TEST-ID tests.wisp.legacy-spaced-type-signature
+:TEST-CONTEXT monadc.context.wisp.define-signature-clause
+:TEST-PURPOSE Wrapped legacy spaced-dash type signatures preserve each argument arrow across indentation.
+:TEST-EXPECT pass
+:TEST-TIER regression
+:TEST-MENU wisp
+:TEST-MENU-PATH wisp/legacy-spaced-type-signature
+:TEST-CLI-TARGET wisp legacy-spaced-type-signature
+
+(module Wisp.LegacySpacedTypeSignature [])
+
+define sum-five :: Int - Int - Int
+                   Int - Int -> Int
+  a b c d e -> a + b + c + d + e
+
+tests
+  assert-eq (sum-five 1 2 3 4 5) 15
+    "wrapped spaced-dash signature keeps five typed arguments"

@@ -1,0 +1,173 @@
+#+TITLE: Monad · Cycle 36 · Canonical finite injections
+#+SUBTITLE: Inductive normal forms, injective insertion, and syntax as mathematics
+#+DATE: 2026-10-31
+#+STARTUP: overview
+
+* NOTE · superseded by Cycle 37
+
+The Cycle 36 closure-based reifier and its defensive =FZ= fallback in the
+historical source excerpt below have been *removed from the implementation*.
+Cycle 37 uses an immutable image vector and optional puncturing; see
+[[file:Derivation-Canonical-Vector-Reification.org][the Cycle 37 research specification]].
+
+* 0. Statement of purpose
+
+This cycle replaces factorial enumeration by a direct *structural* finite
+reifier, and adds =ConsFinInjection= as a constructor of the existing
+=Injection= GADT. The change is mathematical, not decorative: its operational
+clauses correspond to a constructive inductive decomposition of the space
+of injections =Fin n ↣ Fin m=.
+
+The authoritative boundary remains strict. =Data.Injection= is a proposed
+Monad module, and the Python model is independent reference evidence.
+The Agda file is a proof *submission* until successfully checked with
+=agda --safe --without-K=. No code in the Core archive is permitted to
+issue a trusted Monad theorem certificate.
+
+* 1. Canonical structural form
+
+Let =insₕ : Fin m → Fin (1+m)= insert an index around a distinguished
+= h : Fin (1+m)=. It is injective and its image omits =h=.
+
+#+begin_example
+     h : Fin (S m)       t : Injection (Fin n) (Fin m)
+     ───────────────────────────────────────────────────  Cons
+           Cons h t : Injection (Fin (S n)) (Fin (S m))
+
+     ⟦Cons h t⟧ FZ      ≡ h
+     ⟦Cons h t⟧ (FS i)  ≡ insₕ (⟦t⟧ i)
+#+end_example
+
+=Cons= is intrinsically injective: when =Cons h t x ≡ Cons h t y=,
+case analysis on =x,y= yields:
+
+1. =FZ,FZ=: reflexivity;
+2. =FZ,FS i= or =FS i,FZ=: impossible because =h= is omitted;
+3. =FS i,FS j=: apply injectivity of =insₕ=, then of =t=.
+
+The third case is a *composition of actual equality proofs*, not a Boolean
+oracle. The Agda development performs precisely this analysis.
+
+* 2. Total decomposition on finite, injective inputs
+
+Given a function =f : Fin (S n) → Fin (S m)= whose injectivity and total
+computability have already been established, define its head =h = f FZ=.
+For every tail index =i : Fin n=, injectivity gives =f (FS i) ≠ h=,
+so there is exactly one =j : Fin m= with =insₕ j ≡ f (FS i)=.
+Define =g i = j=. Then the equation
+
+#+begin_example
+   f FZ       ≡ h
+   f (FS i)   ≡ insₕ (g i)
+
+   ─────────────────────────────────────  Head–tail decomposition
+              f ≡ₚ ⟦Cons h (reify g)⟧
+#+end_example
+
+holds *pointwise* (=≡ₚ=); no functional extensionality is required.
+Finite injectivity descends from =f= to =g= because insertion is injective.
+The recursion decreases both the source and target cardinalities. For
+=n=0= the empty function is uniquely determined. For =n>m=, a finite
+injection cannot exist by the pigeonhole principle.
+
+This yields the expected canonical family: a chain of =Cons= nodes terminated
+by a uniquely determined empty injection. Two arbitrary older GADT trees
+may differ syntactically even when they denote the same finite map; the
+canonical reifier intentionally does NOT claim syntactic uniqueness of all
+=Injection= terms. Every returned normal form is extensionally unique
+for its image vector.
+
+* 3. Proposed Monad language surface
+
+The grammar follows Agda's equations; the function clauses are grouped
+under their owning =method= in =module Data.Injection=. No new mixfix syntax
+is necessary; local Unicode is used for explanation, not to hide semantics.
+
+#+begin_src monad
+  data Injection :: Type -> Type -> Type
+    ConsFinInjection : Fin (S m) -> Injection (Fin n) (Fin m) ->
+                       Injection (Fin (S n)) (Fin (S m))
+
+  method apply-injection :: Injection a b -> a -> b
+    (ConsFinInjection head _) FZ -> head
+    (ConsFinInjection head tail) (FS i) ->
+      insert-index head (apply-injection tail i)
+
+  method direct-injection-fin? :: (n : Nat) -> (m : Nat) ->
+                                  (Fin n -> Fin m) ->
+                                  (Injection (Fin n) (Fin m))?
+    Z m _ -> empty-injection-fin m
+    (S _) Z _ -> nil
+    (S Z) (S Z) f -> ConsFinInjection (f FZ) IdentityInjection
+    (S n) (S (S m)) f ->
+      def head (f FZ)
+      direct-injection-fin? n (S m)
+        (i -> remove-head-nonempty head (f (FS i)))
+        | nil  -> nil
+        | tail -> ConsFinInjection head tail
+#+end_src
+
+The untrusted raw input function =f= is an ordinary Monad closure. Its arrow does not
+by itself imply termination, purity, or stable observations. The public
+=synthesize-injection-fin?= validates finite distinctness and *rechecks*
+that the GADT's denotation equals the observed target map. The defensive
+=FZ= fallback in =remove-head-nonempty= has no proof status and is reached
+only on noninjective observations. It is not a general mathematical inverse.
+
+For an effectful or state-changing closure, repeated observations can
+inconsistently change. This means a native *certified reifier* must use an
+immutable =Vec n (Fin m)= snapshot or a compiler-proven pure/total
+function. Until then no theorem or extensional equality certificate should
+be issued based on the arbitrary-closure API.
+
+* 4. Mechanized proof obligations and current evidence
+
++ =proofs/Cycle36/CanonicalInjection.agda= defines =cons-map=,
+  =cons-injective=, =cons-head=, =cons-tail=, omission, and pointwise
+  congruence. These are candidate Agda proofs, not typechecked here.
++ =tests/cycle36_direct_reference.py= contains two independent algorithms:
+  the older transposition-based reifier and the new deletion/Cons reifier.
++ Exhaustive enumeration of small finite injections and randomized tests
+  validate denotations, absence of collision, and bounded normal-form sizes.
++ =tests/check_cycle36_canonical.py= rejects removal of constructor
+  equations, image checking, and the trusted boundary.
+
+Mechanized tasks still OPEN:
+
+1. Prove the inverse-of-insertion lemma and normalized decomposition
+   constructively in Agda, with explicit negative equality witnesses.
+2. Prove universal completeness of the canonical =Cons= representation;
+   distinguish pointwise equality from equality of proof bundles.
+3. Implement kernel-checked finite injectivity decision procedures with
+   effect/totality requirements and immutable observations.
+4. Typecheck and execute the native Monad source, including all GADT
+   refinements and top-level multiclause equations.
+5. Connect finite injections to *typed* dependent telescope morphisms;
+   raw injectivity alone cannot establish typing preservation.
+
+* 5. Complexity
+
+The normalized GADT contains O(n+m) nodes; its head recursion is linear in
+source cardinality, with an empty-map tail of size at most the remaining
+codomain cardinality. With eager immutable residual vectors, materializing
+the successive tails costs O(n²) element visits, and a primitive finite
+index deletion may add a factor depending on the unary-Fin representation.
+The currently proposed closure-based Monad implementation can repeatedly
+recompute residual images; it is an executable specification, not a proven
+O(n²) implementation. The previous factorial candidate enumeration is no
+longer on the public synthesis path.
+
+* 6. Relevant mathematics and library precedents
+
+- Agda =Data.Fin.Properties=: inject₁, skip and finite injectivity laws.
+  https://agda.github.io/agda-stdlib/master/Data.Fin.Properties.html
+- Lean/mathlib =Fin.succAboveEmb= and =Fin.predAbove=, exposing canonical
+  omission and its inverse-on-complement.
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Fin/Embedding.html
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Fin/SuccPred.html
+- Lean =Fin.succAboveEquiv= relates finite ordinals to a subtype that
+  excludes the distinguished hole, rather than inventing a total inverse.
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Logic/Equiv/Fin/Basic.html
+
+The design uses existing mathematical structure, not borrowed notation
+for its own sake. No additional mixfix operator was needed in Cycle 36.

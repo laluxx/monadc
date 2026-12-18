@@ -1,0 +1,36 @@
+:TEST-ID tests.core.generic-list-append-layout-elements
+:TEST-CONTEXT doc.compiler.pipeline
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 MDEKMDEyCg==
+:TEST-TIER regression
+:TEST-MENU core
+
+import Builtin.List
+import Builtin.Nat
+import Data.Nat
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.Operation
+import Builtin.String
+
+module Main
+
+
+instruction-number : RuntimeInstruction → String
+instruction-number (HPrimitive (RuntimeBind identity Signed64) _ _) = primShowNat identity
+instruction-number _ = "wrong"
+
+
+instruction-numbers : List RuntimeInstruction → String
+instruction-numbers [] = ""
+instruction-numbers (first ∷ rest) = primStringAppend (instruction-number first) (instruction-numbers rest)
+
+
+show (instruction-numbers (Builtin.List._++_
+  ((HPrimitive (RuntimeBind 0 Signed64) Add []) ∷ [])
+  ((HPrimitive (RuntimeBind 1 Signed64) Mul []) ∷ [])))
+
+
+show (instruction-numbers (Builtin.List._++_
+  ((HPrimitive (RuntimeBind 0 Signed64) Add []) ∷ [])
+  (Builtin.List._++_ ((HPrimitive (RuntimeBind 1 Signed64) Mul []) ∷ [])
+    ((HPrimitive (RuntimeBind 2 Signed64) Sub []) ∷ []))))

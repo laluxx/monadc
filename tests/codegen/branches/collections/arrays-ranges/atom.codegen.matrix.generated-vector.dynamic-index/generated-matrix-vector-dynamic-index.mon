@@ -1,0 +1,34 @@
+:TEST-ID tests.codegen.matrix.generated-vector.dynamic-index
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY 40-collections
+:TEST-SUBSET arrays-ranges
+:TEST-QUALITY behavior-regression
+:TEST-CONTEXT monadc.context.language.codegen-branch-coverage, monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Generated matrices keep scalar types through named indexing and slicing, and display their selected values.
+:TEST-ATOM atom.codegen.matrix.generated-vector.dynamic-index
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MTEKMTIKKDEwIDExKQo=
+:TEST-MENU branches/collections/arrays-ranges/atom.codegen.matrix.generated-vector.dynamic-index
+:TEST-MENU-PATH codegen/branches/collections/arrays-ranges/atom.codegen.matrix.generated-vector.dynamic-index
+:TEST-ATOM-LEAF atom.codegen.matrix.generated-vector.dynamic-index
+
+(module Main)
+(define generated (generate [3] i -> (i + 10)))
+(define select (lambda ([xs : Mat] [index : Int] -> Int)
+  xs[index]))
+(define select-range (lambda ([xs : Mat] [start : Int] [end : Int] -> Mat)
+  (xs start..end)))
+(define select-range-postfix (lambda ([xs : Mat] [start : Int] [end : Int] -> Mat)
+  xs[start..end]))
+(show (select generated 1))
+(show (select generated -1))
+(show (select-range-postfix generated 1 2))
+(assert-eq (select-range generated 1 2) [10 11]
+  "named matrix range preserves selected values")
+(assert-eq (select-range generated 2 -1) [11 12]
+  "named matrix range normalizes negative endpoint")
+(assert-eq (select-range-postfix generated 1 2) [10 11]
+  "named postfix matrix range preserves selected values")
+(assert-eq (select-range-postfix generated 2 -1) [11 12]
+  "named postfix matrix range normalizes negative endpoint")

@@ -1,4 +1,5 @@
 #include "bytecode.h"
+#include "compiler_diagnostic.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -221,7 +222,8 @@ static char *bc_strdup(const char *s) {
   size_t n = strlen(s) + 1;
   char *p = malloc(n);
   if (!p) {
-    fprintf(stderr, "bytecode: out of memory copying string\n");
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0,
+                        0, 0, 0, "out of memory copying bytecode string");
     abort();
   }
   memcpy(p, s, n);
@@ -229,7 +231,11 @@ static char *bc_strdup(const char *s) {
 }
 
 static void bc_die_oom(size_t bytes) {
-  fprintf(stderr, "bytecode: out of memory requesting %zu bytes\n", bytes);
+  char message[96];
+  snprintf(message, sizeof(message),
+           "out of memory requesting %zu bytecode bytes", bytes);
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0,
+                      0, 0, message);
   abort();
 }
 
@@ -369,11 +375,11 @@ static void print_padding(FILE *out, size_t width) {
 static size_t location_text_width(BcSourceSpan span) {
   char buf[160];
   if (span.file && span.line)
-    return (size_t)snprintf(buf, sizeof(buf), "%s:%u:%u: note:", span.file,
+    return (size_t)snprintf(buf, sizeof(buf), "%s:%u:%u: at:", span.file,
                             span.line, span.column);
   if (span.line)
     return (size_t)snprintf(buf, sizeof(buf),
-                            "<bytecode>:%u:0: note:", span.line);
+                            "<bytecode>:%u:0: at:", span.line);
   return 0;
 }
 
@@ -392,10 +398,10 @@ static void print_location_field(FILE *out, BcSourceSpan span,
   char buf[160];
   size_t w;
   if (span.file && span.line)
-    w = (size_t)snprintf(buf, sizeof(buf), "%s:%u:%u: note:", span.file,
+    w = (size_t)snprintf(buf, sizeof(buf), "%s:%u:%u: at:", span.file,
                          span.line, span.column);
   else if (span.line)
-    w = (size_t)snprintf(buf, sizeof(buf), "<bytecode>:%u:0: note:", span.line);
+    w = (size_t)snprintf(buf, sizeof(buf), "<bytecode>:%u:0: at:", span.line);
   else {
     print_padding(out, column_width + 1);
     return;

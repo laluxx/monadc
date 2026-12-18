@@ -1,0 +1,28 @@
+:TEST-ID tests.codegen.data-colon-layout-fields
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.50.data.layout.layouts.fields.data.colon.fields
+:TEST-QUALITY branch-regression
+:TEST-SUBSET layouts-fields
+:TEST-CATEGORY 50-data-layout
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.style.large-layouts
+:TEST-PURPOSE Data field declarations using single-colon annotations behave as layouts.
+:TEST-ATOM `data SocketBuffer` fields construct and project like bracketed layout fields.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MzEKNDcK
+:TEST-MENU-PATH codegen/branches/data-layout/layouts-fields/atom.codegen.50.data.layout.layouts.fields.data.colon.fields
+:TEST-CLI-TARGET codegen branches data-layout layouts-fields
+(module Main)
+
+data SocketBuffer
+  bytes : *U8
+  capacity : Int
+
+layout BracketedSocketBuffer
+  [bytes :: *U8]
+  [capacity :: Int]
+
+define data-buffer (SocketBuffer nil 31)
+define bracketed-buffer (BracketedSocketBuffer nil 47)
+show data-buffer.capacity
+show bracketed-buffer.capacity

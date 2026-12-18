@@ -83,6 +83,26 @@ define bad :: Int -> Int
         self.assertNotEqual(built.returncode, 0)
         self.assertIn("glyph control flow", built.stderr)
 
+    def test_nested_layout_if_keeps_each_else_with_its_condition(self):
+        built, ran = self.compile_and_run('''\
+module Main
+
+define classify :: Int -> Int
+  value -> if value == 0
+           then 10
+           else if value == 1
+                then 11
+                else 12
+
+show (classify 0)
+show (classify 1)
+show (classify 2)
+''')
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertIsNotNone(ran)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.splitlines(), ["10", "11", "12"])
+
     def test_glyphs_in_strings_and_comments_remain_data(self):
         built, ran = self.compile_and_run('''\
 module Main
@@ -93,6 +113,18 @@ show "├─ ╰─╮ ▶"
         self.assertIsNotNone(ran)
         self.assertEqual(ran.returncode, 0, ran.stderr)
         self.assertEqual(ran.stdout.strip(), "├─ ╰─╮ ▶")
+
+    def test_typed_lambda_syntax_rewrites_code_but_not_strings(self):
+        built, ran = self.compile_and_run('''\
+module Main
+
+show "Agda syntax: λx : A. e"
+show ((λ value : Int. value) 7)
+''')
+        self.assertEqual(built.returncode, 0, built.stderr)
+        self.assertIsNotNone(ran)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.splitlines(), ["Agda syntax: λx : A. e", "7"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,18 @@
+:TEST-ID tests.modules.string-type-literal-abi
+:TEST-TIER regression
+:TEST-SECTION modules
+:TEST-CONTEXT monadc.context.types.string-type-literals
+:TEST-PURPOSE Imported quoted string type literals preserve polymorphic and concrete function signatures.
+:TEST-ATOM The exported "a" signature accepts independent Int and String calls while "Int" remains concrete.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MzcKYWNyb3NzIEFCSQo0MQo=
+:TEST-MENU-PATH modules/string-type-literal-abi
+:TEST-CLI-TARGET modules string-type-literal-abi
+
+import Test.StringTypeLiterals
+
+module Main
+
+show (identity-by-type-literal 37)
+show (identity-by-type-literal "across ABI")
+show (int-only-by-type-literal 41)

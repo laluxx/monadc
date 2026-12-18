@@ -1,0 +1,104 @@
+#+TITLE: Cycle 73 — Self-hosted certified inductive signature admission
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :results none
+
+* Mathematical objective
+
+A declaration =data F : Set where ...= is a *mathematical object* in Monad,
+whose syntax, constructor introduction rules, and runtime representation are
+derived from the original object. The admitted family and its constructor
+identities must remain the same across module applications, imports, renaming,
+syntax generation, evaluation, and independent rechecking.
+
+This cycle extends the Cycle 66–67 checked ordinary signature with a separate,
+proof-indexed *inductive part of the same checked global world*. It does not
+replace =SCExpr= or weaken the trusted =CheckedSignature= of definitions.
+A source literal and its generated grammar cannot create a certificate.
+
+** Research grounding
+
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Signature.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/TypeCheck.agda
+- https://jesper.cx/posts/agda-core.html
+- https://agda.readthedocs.io/en/stable/language/data-types.html
+
+Agda Core is itself research-in-progress; the Agda 2 frontend is a substantially
+wider target, and its complete positivity, termination and coverage algorithms
+are not implemented by this cycle.
+
+* New native mathematical source
+
+| File | Obligation |
+|------+------------|
+| Rules/InductiveFormation.mon | Indexed formation proofs for exact constructor fields/returns; closed direct recursive fragment |
+| Syntax/InductiveSignature.mon | Proof-indexed inductive extensions, constructive key freshness, immutable lookup |
+| Checkers/InductiveAdmission.mon | Total, atomic family admission and all-or-nothing batches |
+| Checkers/CertifiedConstructors.mon | Look up admitted constructors and check dependent argument spines, including nested direct-recursive trees |
+| Checkers/CertifiedAutomaticSyntax.mon | Generate executable constructor grammar ONLY from the admitted family certificates |
+
+Three existing Monad modules were enriched, joining the first-class source
+literal and automatic declaration paths to the new checked world.
+
+* Exact support and proof boundary
+
+The supported family fragment has:
+
+- No *unapplied* datatype parameters at admission time.
+- No indices on constructor result types (the result is precisely =Global F=).
+- Strictly positive fields, where recursive arguments have type =Global F=.
+- Nonrecursive fields checked against the existing derivation-producing checker.
+- Structural constructor nesting, with explicit failure on foreign constructors.
+- Source names that are fresh against ordinary globals, constructors, module
+  identities, and all earlier inductive entries.
+- No mutation of the ordinary signature or publication on a failed batch.
+
+Full indexed GADTs, higher-order positivity, mutual/coinductive families,
+dependent eliminators, constructor injectivity/disjointness as conversion
+*theorems*, and native trusted =TyConstructor= remain outstanding. Merely
+constructing a =CertifiedInductive= in source is NOT a production-authenticated
+kernel session; the actual compiler and Agda toolchains are unavailable.
+
+In particular, we intentionally do NOT make the previously abstract
+=CheckedDisjointness= directly constructible from a raw family declaration.
+Disjointness under definitional equality must be justified by the final
+inductive typing and computation rules, not just distinct nominal numbers.
+
+* Acceptance and tests
+
+The source-contract tests check absence of unchecked authority paths, exact
+indices, pure atomic batches, and reuse of the existing SCExpr/Signature
+machinery. Independent Python property tests test a conservative model of
+key collision and direct constructor shapes; they do NOT execute Monad.
+
+The native gate must run real =monadc= on the acceptance fixtures before the
+cycle can be declared compiler-integrated. It must fail closed otherwise.
+The Agda proof candidate is unchecked until the Agda typechecker accepts it.
+
+* Next cycle — Cycle 74
+
+1. Define full dependent index telescopes with checked parameter and field
+   substitutions, and retain exact universe constraints.
+2. Expand =CertifiedInductive= with indexed constructor formation evidence.
+3. Implement typed unification and equality transport, distinguishing
+   solved, contradictory and blocked equations.
+4. Add =TyData=, =TyConstructor=, =TyRecord= and =TyCase= with proof-carrying
+   constructor and elimination rules in the canonical typing judgment.
+5. Establish typed ι-reduction and constructor disjointness from kernel
+   admission, not from raw syntax names.
+6. Connect the Monad module syntax =module Agda.Core.Rules.Typing
+   {{@0 globals : Globals}} {{@0 sig : Signature}} where= to compiler-owned
+   module elaboration and independent checking.
+
+* System maturity scoring policy
+
+The final response reports non-additive, rough engineering estimates *relative
+to state-of-the-art full Agda*, not percentages of tests passing. Source design
+or a Python oracle alone does not count as native self-hosting. Values reflect
+feature coverage, trusted evidence, integration, mechanization, and breadth.
+Native proven self-hosting remains near zero until =monadc= executes the
+Monad-written checker under an independently validated bootstrap.
+
+Unsupported recursive/indexed forms are rejected rather than assigned an
+unverified introduction or elimination rule.

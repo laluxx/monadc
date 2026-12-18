@@ -1,0 +1,354 @@
+;;; LiteralMultiply.mon --- Cycle 38 tests of the real Monad product path
+;;;
+;;; No C or Python oracle is used to stand in for these native-host laws.
+;;; Each fixture reaches the canonical selector, encoder, symbolic model,
+;;; concrete/check-local model or the textual bootstrap. The reference
+;;; tool separately measures real x86-64 behavior.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.Machine
+import Compiler.IR.CFG
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+import Compiler.Target.X64.Verify
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.LiteralMultiply
+import Compiler.Target.X64.Assembly
+import Compiler.Target.X64.Encode
+import Compiler.Support.Bytes
+import Compiler.Semantics.X64
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+import Compiler.Semantics.Word.X64.Denotation
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Footprint
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Obligation
+import Compiler.Semantics.Word.X64.CFG.Universal.Discharge.Laws.Word
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Lower
+import Compiler.Bootstrap.Text.Assembly
+
+module Compiler.Test.X64.LiteralMultiply where
+
+product-test-frame : FramePlan
+product-test-frame = NativeFrame 40 [ParameterInFrame 99 40] 336
+
+product-bytes? : Instruction → ByteVector → Bool
+product-bytes? instruction expected =
+  encode-instruction product-test-frame instruction
+    | Left _ = False
+    | Right actual = byte-vector=? actual expected
+
+product-refused? : Instruction → Bool
+product-refused? instruction =
+  encode-instruction product-test-frame instruction
+    | Left _ = True
+    | Right _ = False
+
+;;; I. Actual selected instruction encodings including special registers.
+product-lea-law : Bool
+product-lea-law =
+  product-bytes? (MultiplyLiteral64 RAX (FromGPR RCX) (pos 3))
+    [72, 141, 4, 73] and
+  product-bytes? (MultiplyLiteral64 R9 (FromGPR R12) (pos 5))
+    [79, 141, 12, 164] and
+  product-bytes? (MultiplyLiteral64 R10 (FromGPR R9) (pos 9))
+    [79, 141, 20, 201]
+
+product-lea-fallback-law : Bool
+product-lea-fallback-law =
+  product-bytes? (MultiplyLiteral64 RAX (FromGPR RSP) (pos 3))
+    [72, 107, 196, 3] and
+  product-bytes? (MultiplyLiteral64 R9 (FromGPR R13) (pos 5))
+    [77, 107, 205, 5] and
+  product-bytes? (MultiplyLiteral64 R10 (FromGPR RBP) (pos 9))
+    [76, 107, 213, 9]
+
+product-shift-law : Bool
+product-shift-law =
+  product-bytes? (MultiplyLiteral64 RAX (FromGPR RAX) (pos 2))
+    [72, 209, 224] and
+  product-bytes? (MultiplyLiteral64 R9 (FromGPR R9) (pos 2147483648))
+    [73, 193, 225, 31] and
+  product-bytes? (MultiplyLiteral64 R10 (FromGPR R10) (negsuc 9223372036854775807))
+    [73, 193, 226, 63]
+
+product-simple-law : Bool
+product-simple-law =
+  product-bytes? (MultiplyLiteral64 RAX (FromGPR RAX) (negsuc 0))
+    [72, 247, 216] and
+  product-bytes? (MultiplyLiteral64 R9 (FromGPR R10) (pos 0))
+    [65, 185, 0, 0, 0, 0] and
+  product-bytes? (MultiplyLiteral64 R10 (FromGPR R9) (pos 1))
+    [77, 139, 209]
+
+product-memory-boundaries-law : Bool
+product-memory-boundaries-law =
+  product-bytes? (MultiplyLiteral64 R10 (FromMemory (LocalWord 15)) (negsuc 127))
+    [76, 107, 85, 128, 128] and
+  product-bytes? (MultiplyLiteral64 R10 (FromMemory (LocalWord 16)) (pos 128))
+    [76, 105, 149, 120, 255, 255, 255, 128, 0, 0, 0] and
+  product-bytes? (MultiplyLiteral64 RAX (FromMemory (IncomingArgument 16)) (pos 0))
+    [72, 107, 69, 16, 0]
+
+product-rejects-loss-law : Bool
+product-rejects-loss-law =
+  product-refused? (MultiplyLiteral64 R9 (FromGPR R10) (pos 2147483648)) and
+  product-refused? (MultiplyLiteral64 RAX (FromGPR RAX) (pos 9223372036854775808)) and
+  product-refused? (MultiplyLiteral64 RAX (FromGPR RAX) (pos 2147483651)) and
+  product-refused? (MultiplyLiteral64 RAX (FromMemory (LocalWord 40)) (pos 3)) and
+  product-refused? (MultiplyLiteral64 RAX (FromMemory (LocalWord 0)) (pos 2147483648)) and
+  product-refused? (MultiplyLiteral64 RAX (FromSigned32 (pos 3)) (pos 2))
+
+;;; II. Selection does not accidentally clobber any live source.
+product-selector : Selector
+product-selector = SelectWith amd64-binding product-test-frame R10 R11
+
+selected-product? : GPR → MachineOperand → Int → List Instruction → Bool
+selected-product? dest source k expected =
+  select-binary product-selector dest Mul source (ReadImmediate k)
+    | Left _ = False
+    | Right code = instructions=? code expected
+
+product-direct-register-law : Bool
+product-direct-register-law =
+  selected-product? RAX (ReadPhysical physical-two) (pos 3)
+    [MultiplyLiteral64 RAX (FromGPR RCX) (pos 3)] and
+  selected-product? RAX (ReadPhysical physical-two) (negsuc 128)
+    [MultiplyLiteral64 RAX (FromGPR RCX) (negsuc 128)] and
+  selected-product? RAX (ReadPhysical physical-one) (pos 7)
+    [Multiply64 RAX (FromSigned32 (pos 7))]
+
+product-wide-selection-law : Bool
+product-wide-selection-law =
+  selected-product? RAX (ReadPhysical physical-two) (pos 4294967296)
+    [Move64 RAX (FromGPR RCX), MultiplyLiteral64 RAX (FromGPR RAX) (pos 4294967296)] and
+  selected-product? RAX (ReadPhysical physical-one) (pos 2147483651)
+    [MoveImmediate64 R10 (pos 2147483651), Multiply64 RAX (FromGPR R10)]
+
+product-parameter-law : Bool
+product-parameter-law =
+  selected-product? RAX (ReadParameter 99) (pos 9)
+    [MultiplyLiteral64 RAX (FromMemory (ParameterWord 99)) (pos 9)] and
+  selected-product? RAX (ReadParameter 99) (pos 4294967296)
+    [Move64 RAX (FromMemory (ParameterWord 99)),
+     MultiplyLiteral64 RAX (FromGPR RAX) (pos 4294967296)]
+
+;;; III. Architectural and symbolic values are checked independently.
+product-symbolic : MachineState
+product-symbolic = NativeState
+  [(RAX, ConstantWord (pos 77)), (RCX, ConstantWord (pos 6)),
+   (R10, ConstantWord (pos 0)), (R11, ConstantWord (pos 511))]
+  [(LocalWord 0, ConstantWord (pos 7))] FlagsUnavailable
+
+product-rho : Valuation
+product-rho = InterpretAtoms [] [] [] []
+
+product-concrete : Either DenotationError ConcreteState
+product-concrete = denote-state product-rho product-symbolic
+
+checked-product? : Instruction → Bool
+checked-product? instruction =
+  product-concrete
+    | Left _ = False
+    | Right before =
+        check-local product-rho instruction product-symbolic before
+          | Left _ = False
+          | Right result = local-is-checked? result and local-word-refinement? result
+
+product-local-refinement-law : Bool
+product-local-refinement-law =
+  checked-product? (MultiplyLiteral64 RAX (FromGPR RCX) (pos 5)) and
+  checked-product? (MultiplyLiteral64 RAX (FromMemory (LocalWord 0)) (pos 3)) and
+  checked-product? (MultiplyLiteral64 RCX (FromGPR RCX) (pos 8)) and
+  checked-product? (MultiplyLiteral64 RCX (FromGPR RCX) (pos 1))
+
+product-symbolic-shape-law : Bool
+product-symbolic-shape-law =
+  step-native (MultiplyLiteral64 RAX (FromGPR RCX) (pos 5)) product-symbolic
+    | Left _ = False
+    | Right after =
+        read-gpr RAX after
+          | Left _ = False
+          | Right meaning =
+              meaning=? meaning (WordApplied Mul [ConstantWord (pos 6), ConstantWord (pos 5)])
+
+product-source-stays-live-law : Bool
+product-source-stays-live-law =
+  product-concrete
+    | Left _ = False
+    | Right before =
+        concrete-step (MultiplyLiteral64 RAX (FromGPR RCX) (pos 9)) before
+          | Left _ = False
+          | Right after =
+              check-exact-frame (MultiplyLiteral64 RAX (FromGPR RCX) (pos 9)) before after and
+              product-after-match? after
+
+product-after-match? : ConcreteState → Bool
+product-after-match? after =
+  read-concrete-register RAX after
+    | Left _ = False
+    | Right result =
+        read-concrete-register RCX after
+          | Left _ = False
+          | Right source =
+              word-equal? result (word-of-int (pos 54)) and
+              word-equal? source (word-of-int (pos 6))
+
+product-no-stale-flags-law : Bool
+product-no-stale-flags-law =
+  check-body-origin
+    [Compare64 RAX (FromGPR RCX), MultiplyLiteral64 RAX (FromGPR RCX) (pos 3),
+     MoveImmediate64 R10 (pos 0), SetLowByte IfEqual R10]
+    (JumpBlock 1) OriginUnknown
+      | Left _ = True
+      | Right _ = False
+
+product-fresh-flags-law : Bool
+product-fresh-flags-law =
+  check-body-origin
+    [MultiplyLiteral64 RAX (FromGPR RCX) (pos 3), Test64 RAX RAX]
+    (BranchNonzero 1 2) OriginUnknown
+      | Right OriginTest = True
+      | _ = False
+
+;;; IV. Memory arithmetic reaches real effect and bootstrap entry points.
+product-effect-frame : EffectFrame
+product-effect-frame = StackFrame (NativeFrame 2 [] 16)
+  [EffectValueAt 1 0, EffectValueAt 2 1] 2 0 2 0 0
+
+product-effect-home-law : Bool
+product-effect-home-law =
+  lower-compute product-effect-frame 2 Mul [Register 1, Constant (pos 9)]
+    | Left _ = False
+    | Right actual = call-atoms=? actual
+        [ExistingInstruction (MultiplyLiteral64 RAX (FromMemory (LocalWord 0)) (pos 9)),
+         ExistingInstruction (Move64ToMemory (LocalWord 1) RAX)]
+
+product-effect-wide-law : Bool
+product-effect-wide-law =
+  lower-compute product-effect-frame 2 Mul [Register 1, Constant (pos 4294967296)]
+    | Left _ = False
+    | Right actual = call-atoms=? actual
+        [ExistingInstruction (Move64 RAX (FromMemory (LocalWord 0))),
+         ExistingInstruction (MultiplyLiteral64 RAX (FromGPR RAX) (pos 4294967296)),
+         ExistingInstruction (Move64ToMemory (LocalWord 1) RAX)]
+
+product-word-readback-law : Bool
+product-word-readback-law =
+  product-concrete
+    | Left _ = False
+    | Right before =
+        check-word-step (MultiplyLiteral64 RAX (FromGPR RCX) (pos 5)) before
+          | Left _ = False
+          | Right step =
+              readback-word-step step
+                | Left _ = False
+                | Right replay = check-old-value-preservation replay
+
+product-invalid-concrete-law : Bool
+product-invalid-concrete-law =
+  product-concrete
+    | Left _ = False
+    | Right before =
+        concrete-step (MultiplyLiteral64 RAX (FromGPR RCX) (pos 4294967296)) before
+          | Left _ = True
+          | Right _ = False
+
+product-assembly-law : Bool
+product-assembly-law =
+  show-instruction product-test-frame (MultiplyLiteral64 R9 (FromGPR R12) (pos 5))
+    | Left _ = False
+    | Right rendered = primStringEquality rendered "    lea r9, [r12 + r12*4]\n"
+
+product-bootstrap-shift-law : Bool
+product-bootstrap-shift-law =
+  compile-word-assembly
+    "module Example where\nmain : Signed64\nmain = mul(3, 4294967296)\n"
+      | Left _ = False
+      | Right assembly = primStringEquality assembly
+          ".text\nmonad_main:\n  pushq %rbp\n  movq %rsp, %rbp\n  subq $16, %rsp\n  movl $3, %eax\n  shlq $32, %rax\n  movq %rax, -8(%rbp)\n  movq -8(%rbp), %rax\n  leave\n  ret\n.globl _start\n_start:\n  call monad_main\n  movq %rax, %rdi\n  movq $60, %rax\n  syscall\n.section .note.GNU-stack,\"\",@progbits\n"
+
+;;; V. Nytrix MOVZX: canonical full-word Booleans without pre-zeroing.
+product-movzx-byte-law : Bool
+product-movzx-byte-law =
+  product-bytes? (ZeroExtendLowByte64 RAX RAX) [15, 182, 192] and
+  product-bytes? (ZeroExtendLowByte64 RAX RSP) [64, 15, 182, 196] and
+  product-bytes? (ZeroExtendLowByte64 R9 R12) [69, 15, 182, 204] and
+  product-bytes? (ZeroExtendLowByte64 R10 RDI) [68, 15, 182, 215]
+
+product-compare-selection-law : Bool
+product-compare-selection-law =
+  emit-comparison Equal RAX (FromGPR RCX)
+    | Left _ = False
+    | Right actual = instructions=? actual
+        [Compare64 RAX (FromGPR RCX), SetLowByte IfEqual RAX, ZeroExtendLowByte64 RAX RAX]
+
+product-movzx-code : List Instruction
+product-movzx-code =
+  [Compare64 RAX (FromGPR RCX), SetLowByte IfSignedLess R11,
+   ZeroExtendLowByte64 R11 R11]
+
+product-movzx-boolean-law : Bool
+product-movzx-boolean-law =
+  execute-native product-movzx-code product-symbolic
+    | Left _ = False
+    | Right after =
+        read-gpr R11 after
+          | Left _ = False
+          | Right result = meaning=? result
+              (WordApplied Less [ConstantWord (pos 77), ConstantWord (pos 6)])
+
+product-movzx-concrete-law : Bool
+product-movzx-concrete-law =
+  product-concrete
+    | Left _ = False
+    | Right before =
+        concrete-run product-movzx-code before
+          | Left _ = False
+          | Right after =
+              read-concrete-register R11 after
+                | Left _ = False
+                | Right result =
+                    word-equal? result word-zero and
+                    flag-knowledge-equal? (concrete-flags after)
+                      (comparison-flags (word-of-int (pos 77)) (word-of-int (pos 6)))
+
+product-movzx-flags-law : Bool
+product-movzx-flags-law =
+  check-body-origin (product-movzx-code ++ [SetLowByte IfEqual R10])
+    (JumpBlock 1) OriginUnknown
+      | Right OriginCompare = True
+      | _ = False
+
+product-movzx-arbitrary-law : Bool
+product-movzx-arbitrary-law =
+  checked-product? (ZeroExtendLowByte64 RAX RCX) and
+  checked-product? (ZeroExtendLowByte64 R11 R11)
+
+product-movzx-render-law : Bool
+product-movzx-render-law =
+  show-instruction product-test-frame (ZeroExtendLowByte64 R9 R12)
+    | Left _ = False
+    | Right rendered = primStringEquality rendered "    movzx r9d, r12b\n"
+
+literal-multiply-cycle38-law : Bool
+literal-multiply-cycle38-law =
+  product-lea-law and product-lea-fallback-law and product-shift-law and
+  product-simple-law and product-memory-boundaries-law and product-rejects-loss-law and
+  product-direct-register-law and product-wide-selection-law and product-parameter-law and
+  product-local-refinement-law and product-symbolic-shape-law and product-source-stays-live-law and
+  product-no-stale-flags-law and product-fresh-flags-law and product-effect-home-law and
+  product-effect-wide-law and product-word-readback-law and product-invalid-concrete-law and product-assembly-law and product-bootstrap-shift-law and
+  product-movzx-byte-law and product-compare-selection-law and product-movzx-boolean-law and
+  product-movzx-concrete-law and product-movzx-flags-law and product-movzx-arbitrary-law and
+  product-movzx-render-law

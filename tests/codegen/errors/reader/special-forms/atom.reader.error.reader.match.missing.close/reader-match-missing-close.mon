@@ -10,7 +10,7 @@
 :TEST-CODEGEN-ATOM atom.reader.error.reader.match.missing.close
 :TEST-QUALITY diagnostic-branch-regression
 :TEST-EXPECT fail:compile
-:TEST-READER-ERROR Expected ')' to close match expression
+:TEST-READER-ERROR MON-00228
 :TEST-READER-PATH reader.c:3326 parser.match
 :TEST-CODEGEN-PATH diagnostic.parser.match
 :TEST-TAG fail
@@ -27,7 +27,7 @@
 :TEST-MENU-PATH codegen/errors/reader/special-forms/atom.reader.error.reader.match.missing.close
 :TEST-ATOM-LEAF atom.reader.error.reader.match.missing.close
 :TEST-CLI-TARGET codegen errors reader special-forms
-:TEST-EXPECT-STDOUT-B64 ZXJyb3I6IG1hdGNoIGV4cHJlc3Npb24gcmVxdWlyZXMgYXQgbGVhc3Qgb25lIGNsYXVzZQo=
+:TEST-EXPECT-DIAGNOSTIC MON-00228
 
 (module Main)
-(match 1 with [1 -> 1]
+(match 1 with | 1 -> 1

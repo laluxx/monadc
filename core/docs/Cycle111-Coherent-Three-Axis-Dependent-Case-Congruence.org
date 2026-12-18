@@ -1,0 +1,208 @@
+#+TITLE: Cycle 111 — Coherent Three-Axis Dependent-Case Congruence
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-03
+#+OPTIONS: toc:3 num:t
+
+* I. The mathematical problem
+
+A dependent elimination is not determined only by its scrutinized value.
+It has three logically independent inputs: a scrutinee, a motive under a
+family binder, and one method for each originally admitted constructor.
+Let an immutable certified kernel signature K admit the finite family D,
+with original constructor inventory C_0,...,C_k, and let
+
+  L = case(s; P; b_0,...,b_k)
+  R = case(t; Q; d_0,...,d_k).
+
+Cycles 108, 109 and 110 independently supported changing the scrutinee,
+methods and motive. Cycle 111 composes these operations in one source-
+level subsystem without altering KernelConverts, KernelHasType, SCExpr,
+Sub, KernelSignature or the runtime evaluator.
+
+** I.1. What the theorem does *not* say
+
+A checked path of definitional conversions does not identify different
+identity proofs. Neither UIP, axiom K, equality reflection, function
+extensionality nor unchecked transport is used. In particular, the
+term-level existence of an Id witness is not permission to invent a
+judgmental conversion.
+
+The following construction applies to checked, original, closed-family
+case elimination. No new induction hypotheses are synthesized and
+there is no implied support for arbitrary recursive/indexed eliminators.
+
+* II. The four corners and their different result types
+
+The desired square is
+
+    case(s,P,b) -------- motive/branches -------> case(s,Q,d)
+        |                                         |
+        | scrutinee                               | scrutinee
+        v                                         v
+    case(t,P,b) -------- motive/branches -------> case(t,Q,d).
+
+The corner types are, respectively,
+
+     P(s)             Q(s)
+     P(t)             Q(t).
+
+These expressions need not be syntactically equal; rewriting all corners
+as if their types were P(s) would lose dependent information. The caller
+chooses A = P(s). To return a final typing at A, the checker must
+construct a checked equality A ≡ Q(t) in a well-formed universe.
+
+** II.1. Premises for the top and bottom edges
+
+Each horizontal edge is derived by replay-motive-and-branches, which
+first constructs motive equality under Extend Γ D, then constructs the
+original per-constructor branch-goal equivalences, then checks methods
+at the original constructor telescopes. The top edge is
+
+     K;Γ ⊢ case(s,P,b) ≡ case(s,Q,d)
+
+and the bottom edge is
+
+     K;Γ ⊢ case(t,P,b) ≡ case(t,Q,d).
+
+Both calls recover original declarations through the immutable
+KernelSignature, not through user-provided branch IDs.
+
+** II.2. Premises for the vertical edges
+
+The vertical comparison uses the already-certified neutral-case theorem.
+It is valid only for scrutinees that possess positive neutral-head
+certificates in the existing kernel. The right edge holds Q and d fixed;
+the left edge holds P and b fixed. For example,
+
+     K;Γ ⊢ case(s,Q,d) ≡ case(t,Q,d)
+
+requires evidence of s ≡ t : D, complete original branch formation,
+correct motive formation under Γ,x:D and typed result-fibre conversion.
+A failed reduction, unsupported global or exhausted fuel is NOT a
+neutral-head witness.
+
+** II.3. The two conversion paths
+
+From the four separately replayed edges we can construct two proofs:
+
+     upper = trans(top,   right)
+     lower = trans(left,  bottom).
+
+Both are inhabitants of the SAME judgment
+
+     K;Γ ⊢ case(s,P,b) ≡ case(t,Q,d).
+
+We do not assert that the terms =upper= and =lower= themselves are
+propositionally equal. No higher equality proof is invented. It is
+useful to retain both derivations for independent replay and regression
+checking of the square.
+
+* III. Typed result transport
+
+The target case is independently synthesized at Q(t), not at P(s).
+To obtain a proof at A, the checker independently computes
+
+     K;Γ ⊢ A : Uℓ
+     K;Γ ⊢ A ≡ Q(t) : Uℓ
+     K;Γ ⊢ case(t,Q,d) : Q(t).
+
+It then uses the existing KKernelConversion rule, with symmetry of the
+checked type conversion, to get
+
+     K;Γ ⊢ case(t,Q,d) : A.
+
+This use of definitional equality is fundamental: no unchecked cast or
+user-asserted replacement of binder-dependent fibres occurs.
+
+* IV. Actual Monad algorithms
+
+** IV.1. KernelCaseCongruenceCube.mon
+
+The indexed CaseCongruenceCube stores four original edge certificates,
+the final type conversion, and the separately typed destination. Its
+=upper-route= and =lower-route= projections call only KCTransitive on
+existing KernelConverts. CaseCongruenceFixed covers s = t, including
+constructor-headed cases where neutrality would be false.
+
+** IV.2. KernelCaseCongruenceCubeChecking.mon
+
+=recheck-original-case-endpoints= independently synthesizes both raw
+cases; it checks exact source type A, target natural type Q(t), and
+reconstructed original expressions. =replay-open-case-cube= requires
+positive successful replay of BOTH independent paths. Any error
+propagates with its original reason; no exception handler substitutes
+a successful equality. =replay-complete-case-congruence= is the public
+raw-input entrypoint and distinguishes a fixed scrutinee from a genuine
+open cube by scoped structural equality.
+
+** IV.3. KernelCaseCongruenceCubeCanaries.mon
+
+Eighteen positive and adversarial source programs use the previously
+admitted Shade and Pigment families. Positive examples change each
+coordinate alone, all coordinates together, or change a genuinely
+dependent identity motive. Negative examples include wrong inventories,
+nonconvertible motives, different neutral arguments, constructor-headed
+targets, wrong result type, malformed methods and exhausted fuel.
+
+* V. Three-axis example and genuinely dependent motive
+
+Take Γ = f : Shade → Pigment with no definition for f, and define
+
+     s = f ((λx.x) dark)
+     t = f dark
+     P(p) = Shade
+     Q(p) = (λ(_:Pigment).Shade) p.
+
+The constructor method b is the identity Shade → Shade, while d is its
+β-expanded equivalent. Every original method type is computed from
+ink : Shade → Pigment. Both routes across the square are checked.
+
+For a genuinely dependent fibre, instead choose
+
+     P(p) = Id Pigment p p
+     Q(p) = Id Pigment ((λz.z) p) p.
+
+The source and target motives differ syntactically under the original
+binder, and each target result depends on the corresponding neutral
+scrutinee. The checker must establish equality at the appropriate
+universe before reclassifying the final endpoint.
+
+* VI. Trust, verification and limits
+
+** VI.1. Present trusted surface
+
+No Cycle 111 changes are made to the constructors of KernelHasType or
+KernelConverts. All conversion certificates must be obtained from the
+already admitted source kernel. The independent Python reference model
+and source-contract tests are separate verification layers; they do NOT
+execute Monad source.
+
+** VI.2. Native compilation
+
+No production monadc binary or executable native test driver is present
+in the supplied archive. The native gate deliberately returns BLOCKED
+without such a driver and rejects incorrect completion receipts. Native
+compilation, execution and independent target proof replay remain open.
+
+** VI.3. Remaining obligations
+
+- The source kernel's earlier congruence rules still require a formal
+  soundness proof at the appropriate language universe and telescope.
+- This cycle checks two proof paths but does not prove equality of proof
+  objects, and must not be described as a cubical/coherence theorem.
+- Only positive neutral scrutinee conversion is supported when s differs
+  from t; arbitrary constructor-headed s ≡ t is not newly recognized.
+- No η, higher inductive equality, arbitrary recursive induction,
+  general indexed elimination or proof-irrelevant identity principle.
+- Total runtime normalization requires independently checked termination
+  or carefully bounded evaluation; fuel exhaustion has no equality status.
+- A future compiler integration must compile the source under a pinned
+  module closure, execute the 18 Monad canaries, and independently replay
+  emitted derivations against the immutable original signature.
+
+* VII. Assessment against Agda
+
+The local three-coordinate case-congruence fragment is more complete,
+but there is no reason to declare total Agda parity or self-hosting.
+The production monadc and mechanical metatheory columns remain at 0%
+and 2% respectively until independent evidence changes that assessment.

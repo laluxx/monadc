@@ -19,6 +19,7 @@ module System.Posix.Network
   [SockAddrIn
    AF_INET SOCK_STREAM SOCK_CLOEXEC SOL_SOCKET SO_REUSEADDR SO_RCVTIMEO SHUT_WR
    sys-socket sys-bind sys-listen sys-accept sys-accept-close-on-exec
+   sys-reuse-address
    sys-recv sys-send-from sys-send-text-from sys-shutdown-write sys-receive-timeout
    sys-network-buffer-allocate sys-network-buffer-release]
 

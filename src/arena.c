@@ -1,4 +1,5 @@
 #include "arena.h"
+#include "compiler_diagnostic.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,11 @@ static ArenaBlock *block_new(size_t min_size) {
   // Allocate the header and the usable memory in one shot.
   ArenaBlock *b = malloc(sizeof(ArenaBlock) + sz);
   if (!b) {
-    fprintf(stderr, "arena: out of memory requesting %zu bytes\n", sz);
+    char message[96];
+    snprintf(message, sizeof(message),
+             "out of memory requesting %zu arena bytes", sz);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0,
+                        0, 0, 0, message);
     abort();
   }
   b->base = (char *)(b + 1);

@@ -1,0 +1,116 @@
+#+TITLE: Monad Agda Core — Coherent Proof-Relevant Coverage Roadmap
+#+STARTUP: overview
+#+TODO: PLANNED ACTIVE SOURCE_READY NATIVE_VERIFIED
+
+* Objective and acceptance vocabulary
+
+Reimplement =jespercockx/agda-core= in Monad over the original scoped syntax,
+with derivation-producing algorithms that can eventually compile and check
+their own source closure. The user owns no further manual cycle handoffs:
+the agent maintains this roadmap and prints the subsystem dashboard after
+each completed source cycle. No subagents are authorized in this work.
+
+The supplied Cycle 111 dashboard is the baseline. Percentages are engineering
+estimates of subsystem maturity, not measured coverage or proof percentages.
+Every change needs a source/test explanation. Mechanized metatheory, production
+integration and self-hosting estimates advance only with their respective
+observed gates. Source, independent models, proof checking and native execution
+are reported separately. No native success is inferred from a driver stub,
+source hash, formatting check or Python model.
+
+SOURCE_READY means that the bounded Monad algorithms, authored examples,
+research correspondence and specified source/model regressions are present.
+It does not mean Monad has compiled or executed them. NATIVE_VERIFIED requires
+compilation/execution of the real source closure and the actual acceptance
+suite. A failed gate is recorded with its failure and never relabelled passed.
+This bounded ten-cycle thread takes proof-relevant equivalences through their
+first checked coverage consumers. Operational self-hosting follows only after
+independent parser, HIR and native execution gates; source cycles alone do not
+establish that outcome.
+
+* Bounded cycles and the Cycle 126–135 thread
+
+| Cycle | State   | Concrete vertical slice                                              | Required source/regression exit gate                                                                                                                                  |
+|-------+---------+----------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+|   113 | SOURCE_READY  | Converted annotated-lambda checking and general congruence           | Both original lambda typings, checked body/context transports, lambda constructor methods at converted Pi motives; capture/domain/budget negatives                    |
+|   114 | SOURCE_READY | Recover foundational modules and certify structural erased-binder usage | Original Parameters/Module/Globals restored; full term occurrence traversal; exact absence certificates, complete bounded closure and capture negatives |
+|   115 | SOURCE_READY | Intake supplied universe engine and bind transaction replay to exact current inputs | Six applied members reviewed, provenance retained; current-policy ledger reconstruction, cross-branch/default/forgery negatives and independent arithmetic regressions |
+|   116 | SOURCE_READY | Exact preservation replay, complete compiler import closure and canonical binder-safe weakening | Fourteen missing kernel interfaces implemented; original compiler/canary closures acyclic and complete; capture/fibre/endpoint negatives, independent binding models and checked local Agda laws; native gates separately reported |
+|   117 | SOURCE_READY | Dependent application spines and converted-domain Sigma transport | Checked function/argument reclassification and result fibres; original Sigma formation, dependent pairs and projections with capture-sensitive positives/negatives |
+|   118 | SOURCE_READY | Dependent record formation, field checking and projection conversion | Original record telescope, checked field substitution and projection result types; supported record eta with explicit nonempty/typing premises |
+|   119 | SOURCE_READY | Scoped universe algebra, metavariable admission and original-kernel integration | Reuse supplied polynomial/Horn engine; derive rigid level evidence, scope/occurs checks and original SCExpr admission; reject unresolved/inconsistent levels before publication |
+|   120 | SOURCE_READY | Interleaved signature extension and definition transparency          | Checked weakening/reindexing through data and definitions; transparent unfolding and nominal membership remain signature-bound                                        |
+|   121 | SOURCE_READY | Strict positivity and inductive universe safety                      | Structural positivity certificates over original constructor telescopes; reject negative/mixed unsupported occurrences and universe escapes                           |
+|   122 | SOURCE_READY | Checked induction methods and typed finite recursor unfoldings                        | Form induction hypotheses and recursive method types; typed iota replay preserves exact motives and recursive argument ownership                                      |
+|   123 | SOURCE_READY | Structural-call certificates and guarded recursive publication                      | Original-telescope full-body guards; prefix-proof storage and guarded publication in KernelDefine; constructor-gated δ with typed endpoints; unsupported method derivations reject                                 |
+|   124 | SOURCE_READY | Indexed-family and constructor admission                             | Mandatory original-proof indexed constructor universe bounds; checked dependent parameter specialization and original-spine publication; indexed elimination remains separate                                                      |
+|   125 | SOURCE_READY | Native dependent index solution instances                             | Scoped retain/instantiate recipes; original/target equation replay and full checked proof-image maps; blocked results remain explicit; general MGU/equivalence remains unfinished             |
+|   126 | SOURCE_READY | J-certified singleton contraction and dependent continuation | Exact maps, J-derived Σ-pair inverse, original kernel goal/worklist, 24 native assertions authored; native and Agda execution still blocked |
+|   127 | SOURCE_CLOSURE_READY | Exact original-kernel singleton replay and complete local import closure | Data.Tuple added to canonical prelude; 185-module canary closure; raw proof/body/map checks, 35 new native assertions authored but not run; source is not native-verified |
+|   128 | PLANNED | Checked equality orientation and symmetric variable solution | Construct symmetry by J and replay the original kernel term; support t=x as a derived rule, retain nontrivial loop witnesses, never rewrite by untyped pattern choice |
+|   129 | PLANNED | One dependent telescope suffix after singleton contraction | Lift the checked contraction through a single later binder whose type depends on x AND p; reconstruct both maps, their homotopy and actual continuation replay |
+|   130 | PLANNED | Composable proof-relevant context equivalences | Implement composition of dependent Σ-homotopies with original substitution transport, recheck all source/target contexts, refuse judgmental conversion shortcuts |
+|   131 | PLANNED | Scoped adjacent-binder exchange with explicit dependency checks | Permit only provably independent exchanges, replay captured type substitutions and all residual proof fibres; reject dependent inversions without a witness |
+|   132 | PLANNED | Safe constructor conflict evidence, not arbitrary impossibility | Build checked no-confusion for a small original inductive family, with immutable constructor provenance and actual negative evidence; exhausted budget remains blocked |
+|   133 | PLANNED | Dependent constructor-index injectivity with proper transports | Handle one concrete indexed family using context equivalences and signature-bound constructor telescopes; reject heterogenous equality shortcuts requiring K |
+|   134 | PLANNED | First trusted dependent coverage consumer | Coverage splitting consumes only certified context equivalences and checked contradiction evidence; never infer missing branches from selected instances |
+|   135 | PLANNED | End-to-end proof-relevant dependent case tree | Build, recheck and execute a bounded nested case tree with accepted/rejected branches, dependent continuation transport and explicit native boundaries |
+
+* Research and implementation discipline
+
+Pinned starting reference:
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][Agda Core at 0c2d2cf]]. Each cycle must inspect the relevant primary source,
+pin its correspondence beside the Monad implementation, and identify Monad
+extensions explicitly. Use primary papers for obligations not implemented
+upstream (for example size-change termination), and record what they do and
+do not establish for this implementation.
+
+Use failing regression contracts before source edits, actual Monad canaries,
+and independent binding-sensitive models where useful. Keep work in core;
+change host implementation only when needed for a separately stated gate.
+Never introduce a parallel kernel AST or let a model grant proof authority.
+If new evidence changes the critical path, amend the remaining bounded plan
+and explain why; do not silently skip an acceptance gate.
+
+* Per-cycle handoff
+
+Report the concrete source behavior and artifacts, exact observed checks and
+remaining blockers, one next bounded cycle with executable gates, and the
+full subsystem table comparing the supplied Cycle 111 baseline to the current
+cycle. Preserve this information in the linked cycle specification/context.
+
+
+* Current handoff
+
+[[file:Cycle127-Native-Singleton-Replay-and-Closure.org][Cycle 127]] adds
+canonical raw J witness replay, exact source/typed-map/motive/transport
+comparisons, original-kernel rechecking, and proof-indexed compiler
+worklist admission. The missing native product prelude =Data.Tuple= is
+provided without duplicating Sigma or the kernel's SCExpr language.
+
+The canonical Cycle 127 canary import closure is acyclic and complete:
+185 real Monad modules. Cycle 127 Python tests: 47 pass, 4 skip (51 total).
+Cycle 126 regressions: 25 pass, 1 skip. Cycle 120–125 regressions:
+178 pass, 11 skip, 5 parent-tree environment errors (194 total), zero
+assertion failures. Local foundation audit still misses unrelated
+=Syntax.Agda.ScopeGraph=. This archive contains no =monadc=, root
+=./make=, Agda or Lean executable, so ZERO new Monad canary assertions
+executed and no mechanical Agda/Lean theorem check was observed. Static
+closure and independent finite-groupoid model results confer no native
+kernel authority. Maturity estimates remain unchanged.
+
+* What should be done next
+
+Cycle 128 must add J-certified symmetry for the opposite equation
+orientation and preserve full proof-coordinate transport. Only admitted
+native checks, not text matching or a Lean proof-irrelevant shortcut,
+may authorize this rule. Native Cycle 126/127 canaries and safe Agda
+proof checking remain open acceptance gates; run them in the actual
+compiler repository when toolchain and parent source are available.
+
+Cycles 128–135 stay on proof-relevant unification → dependent coverage:
+checked orientation, one residual dependent suffix, compositional homotopies,
+scoped binder exchange, guarded no-confusion, dependent constructor index
+constraints, coverage receipt consumption, and an executable bounded case
+tree. Each cycle re-reads relevant Agda Core and Lean 4 primary sources and
+reports its tests, blockers and full maturity dashboard.

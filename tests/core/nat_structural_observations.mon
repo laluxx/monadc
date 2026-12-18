@@ -1,0 +1,29 @@
+:TEST-ID tests.core.nat.structural-observations
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Structural natural comparisons and parity are independently usable without importing Mat.
+:TEST-ATOM Comparisons and parity preserve Peano semantics without machine integer conversion.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/nat/structural-observations
+
+import Data.Nat
+
+module Main
+
+
+tests
+  assert-eq (nat-less? Z Z) False "zero is not below itself"
+  assert-eq (nat-less? Z (S Z)) True "zero precedes successor"
+  assert-eq (nat-less? (S Z) Z) False "successor does not precede zero"
+  assert-eq (nat-less? (S Z) (S (S Z))) True "comparison recurses structurally"
+  assert-eq (nat-equal? Z Z) True "zero equality"
+  assert-eq (nat-equal? (S Z) (S Z)) True "successor equality"
+  assert-eq (nat-equal? Z (S Z)) False "unequal constructors"
+  assert-eq (nat-equal? (S Z) Z) False "constructor inequality is symmetric"
+  assert-eq (nat-leq? (S Z) (S Z)) True "nonstrict comparison includes equality"
+  assert-eq (nat-leq? (S (S Z)) (S Z)) False "nonstrict comparison rejects larger value"
+  assert-eq (nat-even? Z) True "zero is even"
+  assert-eq (nat-even? (S Z)) False "one is odd"
+  assert-eq (nat-even? (S (S Z))) True "two is even"
+  assert-eq (nat-even? (S (S (S Z)))) False "three is odd"

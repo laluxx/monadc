@@ -1,0 +1,60 @@
+:TEST-ID tests.type-system.parameterized-adt-scalar-dispatch
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Generic class-constrained functions preserve parameterized ADT payload types across Int, Bool, and a user-defined carrier.
+:TEST-ATOM Constructor elimination, class dispatch, reconstruction, and projection preserve payload values without numeric constraints on storage.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU type-system
+:TEST-MENU-PATH type-system/parameterized-adt-scalar-dispatch
+
+module Main
+
+
+class PayloadCombine a where
+  merge-payload :: a -> a -> a
+
+
+instance PayloadCombine Int
+  merge-payload left right -> left + right
+
+
+instance PayloadCombine Bool
+  merge-payload left right -> or? left right
+
+
+data Payload a
+  = Payload a
+
+
+define merge-wrapped :: PayloadCombine a => Payload a -> Payload a -> Payload a
+  [Payload left] [Payload right] -> Payload (merge-payload left right)
+
+
+define unwrap-payload :: Payload a -> a
+  [Payload value] -> value
+
+
+data Switch
+  = Down
+  | Up
+
+
+instance PayloadCombine Switch
+  merge-payload Down value -> value
+  merge-payload Up Down -> Up
+  merge-payload Up Up -> Down
+
+
+define switch-up? :: Switch -> Bool
+  Down -> False
+  Up -> True
+
+
+tests
+  assert-eq (unwrap-payload (Payload 2)) 2 "integer payload round trip"
+  assert-eq (unwrap-payload (merge-wrapped (Payload 2) (Payload 3))) 5 "generic integer payload merge"
+  assert-eq (unwrap-payload (merge-wrapped (Payload False) (Payload True))) True "same generic function merges Boolean payloads"
+  assert-eq (unwrap-payload (merge-wrapped (Payload False) (Payload False))) False "Boolean payload merge preserves false"
+  assert-eq (switch-up? (unwrap-payload (merge-wrapped (Payload Up) (Payload Down)))) True "custom carrier needs no Num"
+  assert-eq (switch-up? (unwrap-payload (merge-wrapped (Payload Up) (Payload Up)))) False "custom carrier instance selects its own operation"
+  assert-eq (unwrap-payload (Payload "unconstrained")) "unconstrained" "storage remains independent of arithmetic classes"

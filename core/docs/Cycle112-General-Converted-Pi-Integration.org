@@ -1,0 +1,150 @@
+#+TITLE: Cycle 112 — Converted Pi in the General Definitional-Equality Checker
+#+SUBTITLE: Mutually recursive conversion, lower-layer context replay and motive use
+#+STARTUP: overview
+
+* Upstream correspondence
+
+This continues the reimplementation of =jespercockx/agda-core= at pinned
+revision =0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc=:
+
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L77-L81][CPi]] compares domains and aligned codomains.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L258-L267][convPis]] constructs this rule using the general conversion checker.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L346-L350][convertWhnf]] selects Pi conversion automatically from the exposed heads.
+
+Cycle 111 introduced a separate raw product entrypoint. Cycle 112 puts its
+mathematical congruence into the ORIGINAL general equality judgment and
+checker. It introduces no second evaluator, term representation, signature
+or trusted conversion rule. Monad's typed context replay remains additional
+evidence around upstream's untyped conversion rule.
+
+* General judgment and projections
+
+=KDConvertedPi= is a constructor of KernelDefinitionalEquality. It retains:
+
+1. A typed recursive comparison A ≡ D : Uℓ in Γ.
+2. Both identity context maps between Γ,A and Γ,D.
+3. C : Uk in Γ,D, C[id] : Uk in Γ,A, C : Uk in Γ,A, and C[id] ≡ C.
+4. A typed recursive comparison B ≡ C : Uk under Γ,A.
+5. Both original products typed at the caller's requested common T.
+
+The conversion projection constructs the EXISTING KCPiDomains from the
+recursive source/target/domain/codomain proofs. Source and target projection
+functions handle the new constructor explicitly. Their definitions share
+one mutual group with the conversion projection, avoiding forward-reference
+assumptions when domain and codomain typings are extracted.
+
+* Algorithm and import boundary
+
+The fixed-domain Pi path remains available. For syntactically distinct
+domains, compare-neutral-from enters compare-pi-domains-from inside the
+same mutual checker. This helper:
+
+- Forms A at its actual universe and checks D at that same universe.
+- Recursively compares A and D through compare-native-from.
+- Forms B in Γ,A and obtains its codomain universe k.
+- Invokes the lower-level check-pi-context-transport for C.
+- Recursively compares B and C in Γ,A, at Uk, then returns KDConvertedPi.
+
+Both recursive comparisons receive smaller comparison fuel. The head budget
+and native check budget remain explicit. No call restarts the public checker
+with a fresh comparison limit.
+
+Importing the separate Cycle 111 checker here would produce a cycle through
+domain/codomain replay. Instead the new KernelPiContextTransport rules and
+checker depend only on the existing native checker, typed maps and scoped
+syntax. They contain no dependency on the general converter. An acyclicity
+source test traverses locally present imports; it deliberately does NOT treat
+unresolved inherited imports as proof of a complete dependency closure.
+
+The lower replay checks the original, reindexed and common-context codomain
+independently. It is not a generic context-conversion theorem. Maps and exact
+reindexing evidence remain in the returned package for independent replay.
+
+* Actual caller path: case motives
+
+The twelve authored Monad programs include direct general equality requests,
+reversed domains, beta-computed codomains, nested changed Pi domains, a
+captured outer binder, foreign nominal domains and separate budget failures.
+An equal non-product request checks that ordinary general conversion remains
+available.
+
+Two examples call the CURRENT =replay-raw-motive= entrypoint, rather than
+a product-specific API. The context is
+
+  Γ = (g : Πx:Shade. Id Shade x x), (p : Pigment).
+
+The two motives are
+
+  P(_) = Πx:Shade. Id Shade x x
+  Q(_) = Πx:((λX:U0.X) Shade). Id Shade x x.
+
+The ink constructor method returns the neutral g beneath its field binder.
+Using a neutral function matters: the current native checker still requires
+literal annotation domains when directly checking lambdas. Both methods can
+be independently checked at P and Q by existing type conversion, and the
+general converter now handles the changed Pi domain inside the motive,
+branch-goal and result comparisons. The reverse motive direction is also
+included.
+
+These are authored programs, not observed native successes. The independent
+normal-form model verifies relevant typing, capture and conversion examples;
+it does not implement the Monad case checker or its derivation objects.
+
+* Reproducible gates and current baseline
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[12]*.py' -v
+python3 -B core/tests/test_cycle110_motive_model.py
+python3 -B core/tests/test_cycle101_domain_transport.py
+python3 -B core/tools/cycle112_general_pi.py --check
+bash core/tests/run_cycle112_monadc.sh
+MONAD_CORE_TEST_FILTER=KernelGeneralPi ./make --jobs 2 core
+#+end_src
+
+During this work the workspace received a newer Cycle 110 source baseline.
+Its original motive kernel rules, thirteen-canary suite and registered
+source-hash stage were preserved. Cycle 111's Pi rule was reapplied as an
+addition to that baseline, and Cycle 112 uses its =replay-raw-motive= API.
+The earlier Cycle 110 candidate documentation is historical, not the current
+source contract. No replacement stubs or fabricated manifests are introduced.
+
+Observed results:
+
+- Cycles 111–112: 31 Python source-contract/model tests pass (18 + 13).
+- Eight independent Cycle 110 substitution-model tests pass.
+- Existing domain-transport suite: 12/12 pass.
+- The newer Cycle 110 source suite runs 17 tests with one failure and two
+  errors at inherited closure/manifest/native-gate preconditions.
+- Existing Cycles 98/99: 32 tests, two errors; Cycle 100: 16 tests, one error.
+  These errors are the inherited absent Python cycle81_core_audit helper.
+- Focused Core run selects the general Pi canary module and stops at inherited
+  Syntax.Agda.Core.Syntax.Parameters (MON-00056), before executing assertions.
+- Full closure audit rejects inherited missing imports; native driver gate
+  reports BLOCKED without MONAD_CYCLE112_NATIVE_DRIVER.
+
+Logs are generated under =build/test/cycle112/=. Source tests and models are
+not a proof of the Monad implementation, operational self-hosting, or kernel
+soundness. Native compilation and mechanically checked metatheory remain
+separate unfulfilled gates.
+
+* What should be done next
+
+Implement annotated-lambda checking and congruence for convertible domains,
+following upstream [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L74-L76][CLam]] while accounting for Monad's explicit domain annotation.
+The current literal-domain lambda check is now the immediate obstacle to
+using lambda-valued constructor methods at converted Pi motive types.
+
+Exit gates: actual lambda methods independently check at a converted expected
+Pi type; general equality compares their bodies under a checked common binder
+context; both original function typings and body transports are retained;
+use such a lambda as a motive's constructor method; reject incompatible
+domains, captured variables and exhausted budgets. Reuse the same native
+syntax/checker and preserve the separate native acceptance gate.
+
+
+* Subsequent lambda boundary
+
+[[file:Cycle113-Converted-Lambda-Domains.org][Cycle 113]] adds converted-annotation lambda checking and general body
+congruence, including actual lambda constructor methods in the motive checker.
+The earlier literal-domain limitation described above is superseded for this
+bounded replay fragment. Native execution remains separately blocked.

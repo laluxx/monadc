@@ -1,0 +1,57 @@
+:TEST-ID tests.core.algebra.finite-fields
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Prime-field arithmetic and totalized inverses can be imported independently of Mat.
+:TEST-ATOM GF2 and GF3 preserve their exact operation tables, characteristic, and conjugation.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/algebra/finite-fields
+
+import Algebra.Scalar
+import Algebra.FiniteField
+
+module Main
+
+
+tests
+  assert-eq (plus GZero GZero) GZero "GF2 zero plus zero"
+  assert-eq (plus GZero GOne) GOne "GF2 left identity"
+  assert-eq (plus GOne GZero) GOne "GF2 right identity"
+  assert-eq (plus GOne GOne) GZero "GF2 characteristic two"
+  assert-eq (times GZero GZero) GZero "GF2 zero times zero"
+  assert-eq (times GZero GOne) GZero "GF2 left annihilator"
+  assert-eq (times GOne GZero) GZero "GF2 right annihilator"
+  assert-eq (times GOne GOne) GOne "GF2 unit product"
+  assert-eq (negative GZero) GZero "GF2 negative zero"
+  assert-eq (negative GOne) GOne "GF2 negative one"
+  assert-eq (reciprocal GZero) GZero "GF2 totalized zero inverse"
+  assert-eq (reciprocal GOne) GOne "GF2 nonzero inverse"
+  assert-eq (conjugate GZero) GZero "GF2 conjugate zero"
+  assert-eq (conjugate GOne) GOne "GF2 conjugate one"
+  assert-eq (plus TZero TZero) TZero "GF3 zero plus zero"
+  assert-eq (plus TZero TOne) TOne "GF3 zero plus one"
+  assert-eq (plus TZero TTwo) TTwo "GF3 zero plus two"
+  assert-eq (plus TOne TZero) TOne "GF3 one plus zero"
+  assert-eq (plus TOne TOne) TTwo "GF3 one plus one"
+  assert-eq (plus TOne TTwo) TZero "GF3 one plus two"
+  assert-eq (plus TTwo TZero) TTwo "GF3 two plus zero"
+  assert-eq (plus TTwo TOne) TZero "GF3 two plus one"
+  assert-eq (plus TTwo TTwo) TOne "GF3 two plus two"
+  assert-eq (times TZero TZero) TZero "GF3 zero times zero"
+  assert-eq (times TZero TOne) TZero "GF3 zero times one"
+  assert-eq (times TZero TTwo) TZero "GF3 zero times two"
+  assert-eq (times TOne TZero) TZero "GF3 one times zero"
+  assert-eq (times TOne TOne) TOne "GF3 one times one"
+  assert-eq (times TOne TTwo) TTwo "GF3 one times two"
+  assert-eq (times TTwo TZero) TZero "GF3 two times zero"
+  assert-eq (times TTwo TOne) TTwo "GF3 two times one"
+  assert-eq (times TTwo TTwo) TOne "GF3 two times two"
+  assert-eq (negative TZero) TZero "GF3 negative zero"
+  assert-eq (negative TOne) TTwo "GF3 sign remains observable"
+  assert-eq (negative TTwo) TOne "GF3 negative two"
+  assert-eq (reciprocal TZero) TZero "GF3 totalized zero inverse"
+  assert-eq (reciprocal TOne) TOne "GF3 inverse one"
+  assert-eq (reciprocal TTwo) TTwo "GF3 inverse two"
+  assert-eq (conjugate TZero) TZero "GF3 conjugate zero"
+  assert-eq (conjugate TOne) TOne "GF3 conjugate one"
+  assert-eq (conjugate TTwo) TTwo "GF3 conjugate two"

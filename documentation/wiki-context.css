@@ -1,0 +1,7 @@
+/* Small optional launch affordance, never a docked right-side Wikipedia pane. */
+.wiki-context-root{position:fixed;right:12px;bottom:20px;z-index:120;pointer-events:none}
+.wiki-context-root button{pointer-events:auto;font:600 .7rem ui-sans-serif,system-ui;cursor:pointer;border:1px solid #d0dcd1;background:#f9fcf8;color:#326048;box-shadow:0 2px 11px #1c392212}
+.wiki-launcher{padding:8px 12px;border-radius:6px;letter-spacing:.02em}
+.wiki-selection-action{position:fixed;padding:9px 11px;border-radius:5px;white-space:nowrap;z-index:121}
+.wiki-selection-action[hidden]{display:none!important}
+@media(max-width:800px){.wiki-launcher{font-size:.68rem}}

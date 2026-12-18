@@ -254,21 +254,21 @@ module Sequence
 
 class Evaluation (Strategy s) => Sequence s where
   type Element s
-  type Strategy s
+  type Strategy s :: Type -> Type
   uncons :: s -> (Element s, Strategy s s)?
   lower  :: s -> Producer (Strategy s) (Element s)
 
   lower values ->
     ProducerState sequence-transition values
 
-  ;; Minimal complete definition: Element, Strategy, and uncons.
-  ;;
-  ;; Element s :: Type.
-  ;; Strategy s :: Type -> Type.
-  ;; `lower` is derived from uncons and may be overridden only by a coherent,
-  ;; construction-total, demand-neutral, demand-refining producer representation.
-  ;; The compiler must resolve Evaluation (Strategy s) when accepting the
-  ;; Sequence instance so all generic consumers inherit that evidence once.
+  | Minimal complete definition: Element, Strategy, and uncons.
+  |
+  | Element s :: Type.
+  | Strategy s :: Type -> Type.
+  | `lower` is derived from uncons and may be overridden only by a coherent,
+  | construction-total, demand-neutral, demand-refining producer representation.
+  | The compiler must resolve Evaluation (Strategy s) when accepting the
+  | Sequence instance so all generic consumers inherit that evidence once.
 
 
 define sequence-step :: (a, e s)? -> Step e s a
@@ -290,19 +290,19 @@ instance Evaluation e => Sequence (Producer e a)
 
 
 class Sequence s => ProductiveSequence s where
-  ;; Erased law certificate. The compiler must prove that every finite sequence
-  ;; of uncons observations and demanded continuations terminates. No second
-  ;; runtime observer is introduced.
+  | Erased law certificate. The compiler must prove that every finite sequence
+  | of uncons observations and demanded continuations terminates. No second
+  | runtime observer is introduced.
 
 
 class ProductiveSequence s => FiniteSequence s where
-  ;; Erased well-foundedness certificate. Every continuation chain reaches nil
-  ;; after finitely many visible observations. No runtime length/fuel is required.
+  | Erased well-foundedness certificate. Every continuation chain reaches nil
+  | after finitely many visible observations. No runtime length/fuel is required.
 
 
 class ProductiveSequence s => InfiniteSequence s where
-  ;; Erased coinductive certificate. nil is unreachable and every finite visible
-  ;; demand terminates.
+  | Erased coinductive certificate. nil is unreachable and every finite visible
+  | demand terminates.
 
 
 class Foldable c => MaterializedSequence c where
@@ -330,8 +330,8 @@ class Foldable c => MaterializedSequence c where
   law reverse-involution :: c a -> Bool
     xs -> (reverse (reverse xs)) = xs
 
-  ;; Compatibility capability for the current finite Coll API. It is not part
-  ;; of the mathematical definition of sequence or finiteness.
+  | Compatibility capability for the current finite Coll API. It is not part
+  | of the mathematical definition of sequence or finiteness.
 
 
 method starts-with? :: [a] -> [a] -> Bool
@@ -342,7 +342,7 @@ method ends-with? :: [a] -> [a] -> Bool
   values suffix -> __rt_ends_with? values suffix
 
 
-method concat :: Semigroup (c a) => c a -> c a -> c a
+method concat :: Semigroup s => s -> s -> s
   xs ys -> append xs ys
 
 
@@ -417,21 +417,21 @@ method take-while :: [a] -> (a -> Bool) -> [a]
   [] _ -> []
   [x|xs] predicate
     | predicate x -> prepend x (take-while xs predicate)
-    | otherwise   -> []
+    _             -> []
 
 
 method drop-while :: [a] -> (a -> Bool) -> [a]
   [] _ -> []
   [x|xs] predicate
     | predicate x -> drop-while xs predicate
-    | otherwise   -> prepend x xs
+    _             -> prepend x xs
 
 
 method filter :: (a -> Bool) -> [a] -> [a]
   _ [] -> []
   predicate [x|xs]
     | predicate x -> prepend x (filter predicate xs)
-    | otherwise   -> filter predicate xs
+    _             -> filter predicate xs
 
 
 method any? :: [a] -> (a -> Bool) -> Bool
@@ -443,7 +443,7 @@ method all? :: [a] -> (a -> Bool) -> Bool
   [] _ -> True
   [x|xs] predicate
     | predicate x -> all? xs predicate
-    | otherwise   -> False
+    _             -> False
 
 
 method zip :: [a] -> [b] -> [(a, b)]
@@ -497,7 +497,7 @@ instance MaterializedSequence Coll
   filter predicate xs -> filter predicate xs
   prepend value xs    -> __rt_prepend value xs
   null? xs            -> null? xs
-  length xs           -> length xs
+  length xs           -> __rt_count xs
   reverse xs          -> reverse xs
   at xs index         -> at xs index
   nth xs index        -> nth xs index

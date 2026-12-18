@@ -200,8 +200,8 @@ define interpolate :: String -> String -> HTML
   template value -> text (replace-first-placeholder template value)
 
 
-;; Compile-time reader implementation. reader-line has the neutral shape
-;; (reader-line INDENT TAG ITEM ...). Blank and comment lines are ignored.
+| Compile-time reader implementation. reader-line has the neutral shape
+| (reader-line INDENT TAG ITEM ...). Blank and comment lines are ignored.
 
 define html-line-indent :: Syntax -> Syntax
   line -> (syntax-list-ref line 1)

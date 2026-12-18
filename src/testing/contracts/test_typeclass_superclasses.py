@@ -12,7 +12,12 @@ MONAD = resolve_monad_binary()
 
 
 class TypeclassSuperclassTests(unittest.TestCase):
-    def run_monad(self, source: str, output_name: str = "out"):
+    def run_monad(
+        self,
+        source: str,
+        output_name: str = "out",
+        use_project_core: bool = False,
+    ):
         with tempfile.TemporaryDirectory(prefix="monadc-superclass-") as td:
             root = Path(td)
             core = root / "core"
@@ -23,7 +28,7 @@ class TypeclassSuperclassTests(unittest.TestCase):
             output = root / output_name
             fixture.write_text(textwrap.dedent(source).strip() + "\n", encoding="utf-8")
             env = os.environ.copy()
-            env["MONAD_CORE"] = str(core)
+            env["MONAD_CORE"] = str(ROOT / "core" if use_project_core else core)
             env["HOME"] = str(home)
             result = subprocess.run(
                 [str(MONAD), str(fixture), "-o", str(output)],
@@ -102,8 +107,10 @@ class TypeclassSuperclassTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertRegex(
             result.stdout,
-            r"case\.mon:2:\d+: error: unknown superclass 'Missing' for class 'Child'",
+            r"case\.mon:2:\d+: error\[MON-00034\]:",
         )
+        self.assertIn("Missing", result.stdout)
+        self.assertIn("Child", result.stdout)
 
     def test_superclass_instance_requires_parent_instance(self):
         result, _ = self.run_monad(
@@ -117,10 +124,12 @@ class TypeclassSuperclassTests(unittest.TestCase):
         )
 
         self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("error[MON-00041]", result.stdout)
         self.assertIn(
-            "superclass constraint requires instance 'Eq Int' before 'Ord Int'",
+            "Eq Int",
             result.stdout,
         )
+        self.assertIn("Ord Int", result.stdout)
 
     def test_superclass_instance_accepts_parent_instance(self):
         result, run_output = self.run_monad(
@@ -151,10 +160,12 @@ class TypeclassSuperclassTests(unittest.TestCase):
         )
 
         self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("error[MON-00041]", result.stdout)
         self.assertIn(
-            "superclass constraint requires instance 'Foldable Int' before 'Traversable Int'",
+            "Foldable Int",
             result.stdout,
         )
+        self.assertIn("Traversable Int", result.stdout)
 
     def test_instance_method_numeric_literal_uses_expected_type(self):
         result, run_output = self.run_monad(
@@ -207,6 +218,21 @@ class TypeclassSuperclassTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(run_output.endswith("1\n"), run_output)
+
+    def test_numeric_class_defaults_link_through_imported_int_instance(self):
+        result, run_output = self.run_monad(
+            """
+            module Main
+            import Numeric
+            show (sub 7 4)
+            show (gcd 6 4)
+            show (lcm 6 4)
+            """,
+            use_project_core=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(run_output, "3\n2\n12\n")
 
     def test_subtype_operator_arbitrary_width_chain(self):
         result, run_output = self.run_monad(
@@ -338,6 +364,33 @@ class TypeclassSuperclassTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertTrue(run_output.endswith("42\n"), run_output)
+
+    def test_imported_scalar_instance_unboxes_adt_fields(self):
+        result, run_output = self.run_monad_modules(
+            {
+                "User/Equality.mon": """
+                    (module User.Equality [Eq eq?])
+                    (class Eq a where (eq?) :: a -> a -> Int)
+                    (instance Eq Int where
+                      (eq? x y) => (if (= x y) 1 0))
+                """,
+                "User/Term.mon": """
+                    (module User.Term [Term Empty TInteger term-equal?])
+                    (import User.Equality)
+                    (data Term Empty | TInteger Int)
+                    (define (term-equal? [left : Term] [right : Term] -> Int)
+                      (match left with | (TInteger x) -> (match right with | (TInteger y) -> (eq? x y) | _ -> 0) | _ -> 0))
+                """,
+            },
+            """
+                (module Main)
+                (import User.Term)
+                (show (term-equal? (TInteger 3) (TInteger 3)))
+            """,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(run_output.endswith("1\n"), run_output)
 
 
 if __name__ == "__main__":

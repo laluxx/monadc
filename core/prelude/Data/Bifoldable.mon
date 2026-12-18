@@ -58,14 +58,14 @@ class Bifoldable p where
       mempty
       values
 
-  ;; higher-kinded: p :: Type -> Type -> Type
-  ;; minimal complete definition: bifoldr and bifoldl
-  ;;
-  ;; bifoldMap is derived once from the structure's right-fold order, mirroring
-  ;; Foldable's own foldMap default. An instance that also has Bifunctor must
-  ;; keep bifoldr/bifoldl agreeing with bimap about which value occupies which
-  ;; slot; nothing here enforces that beyond the instance author's care, the
-  ;; same trust Foldable already places in Functor for ordinary containers.
+  | higher-kinded: p :: Type -> Type -> Type
+  | minimal complete definition: bifoldr and bifoldl
+  |
+  | bifoldMap is derived once from the structure's right-fold order, mirroring
+  | Foldable's own foldMap default. An instance that also has Bifunctor must
+  | keep bifoldr/bifoldl agreeing with bimap about which value occupies which
+  | slot; nothing here enforces that beyond the instance author's care, the
+  | same trust Foldable already places in Functor for ordinary containers.
 
 
 class (Bifunctor p, Bifoldable p) => Bitraversable p where
@@ -75,21 +75,21 @@ class (Bifunctor p, Bifoldable p) => Bitraversable p where
   bisequenceA values ->
     bitraverse (lambda (value) value) (lambda (value) value) values
 
-  ;; higher-kinded: p :: Type -> Type -> Type; f :: Type -> Type
-  ;; minimal complete definition: bitraverse
-  ;;
-  ;; laws: identity, composition, and naturality follow the standard
-  ;; Traversable contract, applied independently on each slot; bimap and
-  ;; bifoldMap must agree with the effect-free and Const-applicative
-  ;; specializations of bitraverse, the same coherence Traversable already
-  ;; requires against Functor and Foldable.
+  | higher-kinded: p :: Type -> Type -> Type; f :: Type -> Type
+  | minimal complete definition: bitraverse
+  |
+  | laws: identity, composition, and naturality follow the standard
+  | Traversable contract, applied independently on each slot; bimap and
+  | bifoldMap must agree with the effect-free and Const-applicative
+  | specializations of bitraverse, the same coherence Traversable already
+  | requires against Functor and Foldable.
 
 
 ;;; Either instance
-;;
-;; Either is the smallest genuine two-slot structure already in Core, and the
-;; one every Haskell developer reaches for first, so it anchors this module's
-;; tests the way Coll anchors Foldable's.
+|
+| Either is the smallest genuine two-slot structure already in Core, and the
+| one every Haskell developer reaches for first, so it anchors this module's
+| tests the way Coll anchors Foldable's.
 
 
 define bifoldr-either :: (a -> c -> c) -> (b -> c -> c) -> c -> Either a b -> c
@@ -116,37 +116,45 @@ instance Bitraversable Either
   bitraverse leftEffect rightEffect values -> bitraverse-either leftEffect rightEffect values
 
 
+define bifold-test-left-int :: Int -> Either Int Int
+  value -> Left value
+
+
+define bifold-test-right-int :: Int -> Either Int Int
+  value -> Right value
+
+
 tests
   :bifoldable-either:
   assert-eq
-    (bifoldr (lambda (x acc) (x + acc)) (lambda (x acc) (x + acc)) 0 (Left 5 :: Either Int Int))
+    (bifoldr (lambda (x acc) (x + acc)) (lambda (x acc) (x + acc)) 0 (bifold-test-left-int 5))
     5
     "Bifoldable Either bifoldr folds a populated Left slot"
 
   assert-eq
-    (bifoldr (lambda (x acc) (x + acc)) (lambda (x acc) (x + acc)) 0 (Right 7 :: Either Int Int))
+    (bifoldr (lambda (x acc) (x + acc)) (lambda (x acc) (x + acc)) 0 (bifold-test-right-int 7))
     7
     "Bifoldable Either bifoldr folds a populated Right slot"
 
   assert-eq
-    (bifoldMap show show (Left 3 :: Either Int Int))
+    (bifoldMap show show (bifold-test-left-int 3))
     "3"
     "Bifoldable Either bifoldMap on Left derives from bifoldr"
 
   assert-eq
-    (bifoldMap show show (Right 4 :: Either Int Int))
+    (bifoldMap show show (bifold-test-right-int 4))
     "4"
     "Bifoldable Either bifoldMap on Right derives from bifoldr"
   :bifoldable-either:
 
   :bitraversable-either:
   assert-eq
-    (bitraverse (lambda (x) (Just (x + 1))) (lambda (x) (Just (x * 2))) (Left 5 :: Either Int Int))
+    (bitraverse (lambda (x) (Just (x + 1))) (lambda (x) (Just (x * 2))) (bifold-test-left-int 5))
     (Just (Left 6))
     "Bitraversable Either bitraverse runs the effect on Left and leaves Right's shape alone"
 
   assert-eq
-    (bitraverse (lambda (x) (Just (x + 1))) (lambda (x) (Just (x * 2))) (Right 5 :: Either Int Int))
+    (bitraverse (lambda (x) (Just (x + 1))) (lambda (x) (Just (x * 2))) (bifold-test-right-int 5))
     (Just (Right 10))
     "Bitraversable Either bitraverse runs the effect on Right and leaves Left's shape alone"
   :bitraversable-either:

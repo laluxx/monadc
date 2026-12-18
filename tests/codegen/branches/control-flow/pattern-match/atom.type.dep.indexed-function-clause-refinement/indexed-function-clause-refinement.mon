@@ -1,0 +1,27 @@
+:TEST-ID tests.codegen.type.dep.indexed-function-clause-refinement
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY dependent-types
+:TEST-SUBSET indexed-gadts
+:TEST-QUALITY semantic-regression
+:TEST-CONTEXT monadc.context.type-theory.indexed-gadt-refinement
+:TEST-PURPOSE A top-level indexed constructor clause checks field variables using the index forced by its constructor result.
+:TEST-EXPECT compile
+:TEST-MENU branches/control-flow/pattern-match/atom.type.dep.indexed-function-clause-refinement
+:TEST-MENU-PATH codegen/branches/control-flow/pattern-match/atom.type.dep.indexed-function-clause-refinement
+:TEST-ATOM-LEAF atom.type.dep.indexed-function-clause-refinement
+:TEST-CLI-TARGET codegen branches control-flow pattern-match
+
+(module Main)
+
+data NatI :: Type
+  ZI : NatI
+  SI : NatI -> NatI
+
+data FinI :: NatI -> Type
+  FZI : FinI (SI n)
+  FSI : FinI n -> FinI (SI n)
+
+define tailI :: FinI (SI (SI ZI)) -> FinI (SI ZI)
+  FZI -> FZI
+  [FSI i] -> i

@@ -47,6 +47,21 @@
 
 ;;; Code:
 
+| NOTE This can be treated as code and
+| a function that takes a reader-syntax could change
+| the language for that type! all inside monad! at runtime!!
+| code ::
+| '(reader-syntax Formula
+|   ∀_._ ∀       2
+|   ∃_._ ∃       2
+|   □_   □
+|   ◇_   ◇
+|   ¬_   ¬
+|   _->_ implies 1 right
+|   _∨_  ∨       2 left
+|   _∧_  ∧       3 left)
+
+
 reader-syntax Formula
   ∀_._ ∀       2
   ∃_._ ∃       2
@@ -473,7 +488,7 @@ define contradiction-lines-at :: [Formula] -> Int -> (Int, Int)?
 
 define closed-branch-from-lines :: [Formula] -> (Int, Int)? -> Tableau
   formulas nil -> Tableau (branch-formula-entries 1 formulas) IncompleteBranch
-  formulas lines -> Tableau (branch-formula-entries 1 formulas) (ClosedBranch (lines 0) (lines 1))
+  formulas (first, second) -> Tableau (branch-formula-entries 1 formulas) (ClosedBranch first second)
 
 
 define closed-branch-tableau :: [Formula] -> Tableau

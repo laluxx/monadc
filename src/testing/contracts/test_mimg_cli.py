@@ -103,6 +103,8 @@ class MonadAttachCliContracts(unittest.TestCase):
                     chunks.append(chunk)
                 output = b"".join(chunks).decode(errors="replace")
                 self.assertEqual(connector.returncode, 0, output)
+                self.assertIn("warning[MON-02018]", output)
+                self.assertIn("[-Wprocess-control]", output)
                 self.assertIn("target process exited; detached", output)
             finally:
                 if target.poll() is None:
@@ -121,16 +123,18 @@ class MonadAttachCliContracts(unittest.TestCase):
         self.assertIn("monad connect <PID|ProcessName>", result.stdout)
 
     def test_attach_requires_a_numeric_positive_pid(self):
-        result = subprocess.run(
-            [str(MONAD), "repl", "--attach", "not-a-pid"],
-            text=True,
-            input="",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=5,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--attach requires a positive PID", result.stdout)
+        for value in ("not-a-pid", "0", "-1", "+1", " 1", "1x"):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    [str(MONAD), "repl", "--attach", value],
+                    text=True,
+                    input="",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--attach requires a positive PID", result.stdout)
 
     def test_repl_can_pause_inspect_resume_and_detach_from_live_repl(self):
         with tempfile.TemporaryDirectory(prefix="monad-live-repl-") as td:

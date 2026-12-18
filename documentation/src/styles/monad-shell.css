@@ -1,0 +1,260 @@
+/* Cycle 22 / Monad Shell — one visual grammar for navigation and commands.
+ * The legacy pages remain functional without the React build. React reuses
+ * these semantic classes when its compiled shell is available.
+ */
+:root {
+  --shell-height: 62px;
+  --shell-ease: cubic-bezier(.2,.8,.2,1);
+  --shell-spring: cubic-bezier(.16,1,.3,1);
+  --shell-radius: 12px;
+  --shell-shadow: 0 18px 54px color-mix(in srgb, var(--ui-ink,#1d2d24) 16%, transparent);
+}
+.nytrix {
+  display: inline-block; width: 17px; height: 17px; flex: 0 0 17px;
+  background-color: currentColor; vertical-align: middle;
+  -webkit-mask: var(--nytrix-url) center / contain no-repeat;
+  mask: var(--nytrix-url) center / contain no-repeat;
+  opacity: .9; transition: transform 180ms var(--shell-ease),opacity 180ms ease;
+}
+.nytrix--home { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/home.svg'); }
+.nytrix--math { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/math.svg'); }
+.nytrix--library { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/library.svg'); }
+.nytrix--book { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/book.svg'); }
+.nytrix--search { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/search.svg'); }
+.nytrix--terminal { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/terminal.svg'); }
+.nytrix--cpu { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/cpu.svg'); }
+.nytrix--key { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/key.svg'); }
+.nytrix--checklist { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/checklist.svg'); }
+.nytrix--check { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/check.svg'); }
+.nytrix--dots { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/dots.svg'); }
+.nytrix--chevron { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/chevron.svg'); }
+.nytrix--code { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/code.svg'); }
+.nytrix--info { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/info.svg'); }
+.nytrix--globe { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/globe.svg'); }
+.nytrix--history { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/history.svg'); }
+.nytrix--list { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/list.svg'); }
+.nytrix--package { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/package.svg'); }
+.nytrix--gear { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/gear.svg'); }
+.nytrix--layers { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/layers.svg'); }
+.nytrix--file { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/file.svg'); }
+.nytrix--copy { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/copy.svg'); }
+.nytrix--git-branch { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/git-branch.svg'); }
+.nytrix--zap { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/zap.svg'); }
+.nytrix--link { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/link.svg'); }
+.nytrix--route { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/route.svg'); }
+.nytrix--workflow { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/workflow.svg'); }
+
+.nytrix--folder { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/folder.svg'); }
+.nytrix--window { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/window.svg'); }
+.nytrix--wrench { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/wrench.svg'); }
+.nytrix--alert { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/alert.svg'); }
+.nytrix--external { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/external.svg'); }
+
+.nytrix--tag { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/tag.svg'); }
+.nytrix--hash { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/hash.svg'); }
+.nytrix--shield { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/shield.svg'); }
+.nytrix--atom { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/atom.svg'); }
+.nytrix--image { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/image.svg'); }
+.nytrix--new { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/new.svg'); }
+.nytrix--timer { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/timer.svg'); }
+.nytrix--bug { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/bug.svg'); }
+.nytrix--database { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/database.svg'); }
+.nytrix--network { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/network.svg'); }
+.nytrix--lock { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/lock.svg'); }
+.nytrix--box { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/box.svg'); }
+.nytrix--cloud { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/cloud.svg'); }
+.nytrix--rss { --nytrix-url: url('../../vendor/nytrix-assets/assets/website/svg/rss.svg'); }
+
+/* The navigation should read as one quiet, intentional desktop application. */
+body .portal-header.monad-shell-header {
+  position: sticky; top: 0; z-index: 220; min-height: var(--shell-height);
+  display: grid; grid-template-columns: minmax(135px, .7fr) auto minmax(275px,.9fr);
+  align-items: center; justify-content: space-between; gap: clamp(15px,2.4vw,42px);
+  padding: 8px clamp(18px, 3vw, 52px); border-bottom: 1px solid var(--ui-line);
+  background: color-mix(in srgb,var(--ui-paper) 93%,transparent);
+  -webkit-backdrop-filter: blur(24px) saturate(1.18);
+  backdrop-filter: blur(24px) saturate(1.18);
+  box-shadow: 0 2px 12px color-mix(in srgb,var(--ui-ink) 3%,transparent);
+}
+body.is-rendered-preview .monad-shell-header { display: none !important; }
+.monad-shell-brand {gap: 12px; width: max-content; text-decoration: none;}
+.monad-shell-mark {
+  display: grid; width: 38px; height: 38px; place-items:center;
+  border: 1px solid color-mix(in srgb,var(--ui-accent) 60%,var(--ui-line));
+  border-radius: 10px; background:var(--ui-strong); color:var(--ui-paper);
+  box-shadow: none; font-family:var(--ui-serif); font-size: 26px; font-weight:400;
+  letter-spacing:-.06em;
+}
+.monad-shell-brand-copy {display:grid;gap:2px}
+.monad-shell-brand-copy strong {font-family:var(--ui-text);font-size:14px;letter-spacing:-.03em;font-weight:750;color:var(--ui-ink)}
+.monad-shell-brand-copy small {font-family:var(--ui-code);font-size:8px;letter-spacing:.13em;color:var(--ui-muted)}
+body .monad-shell-nav {display:flex;gap:3px;align-items:center;justify-content:center;white-space:nowrap}
+body .monad-shell-nav .monad-shell-link,body .monad-shell-more-trigger {
+  display: inline-flex; height:38px;align-items:center;justify-content:center;gap:8px;
+  border-radius:9px;padding:0 11px;font-size:12px;font-weight:610;
+  color:var(--ui-subtle);text-decoration:none;transition:color 160ms ease,background 160ms ease,transform 160ms var(--shell-ease);
+}
+body .monad-shell-nav :is(.monad-shell-link,.monad-shell-more-trigger)::after {display:none}
+body .monad-shell-nav :is(.monad-shell-link,.monad-shell-more-trigger):hover,
+body .monad-shell-nav :is(.monad-shell-link,.monad-shell-more-trigger):focus-visible {color:var(--ui-strong);background:var(--ui-hover)}
+body .monad-shell-nav .monad-shell-link[aria-current="page"] {color:var(--ui-strong);background:color-mix(in srgb,var(--ui-accent) 10%,var(--ui-raised));font-weight:740}
+.monad-shell-more-trigger > span {color:inherit;font-size:inherit;transform:none}
+.monad-shell-more-trigger .nytrix--chevron {width:10px;height:10px;flex-basis:10px;transition:transform .18s var(--shell-ease)}
+.monad-shell-more[open] > summary > span:not(.nytrix--chevron) {transform:none}
+.monad-shell-more[open] .nytrix--chevron {transform:rotate(180deg)}
+body .monad-shell-popover {min-width:220px;border-radius:14px;padding:7px;box-shadow:var(--shell-shadow);background:var(--ui-raised);border-color:var(--ui-line)}
+body .monad-shell-popover .monad-shell-menu-link {display:flex;gap:10px;align-items:center;border-radius:8px;padding:11px 12px;font-size:12px;text-decoration:none;color:var(--ui-ink)}
+body .monad-shell-popover .monad-shell-menu-link:hover {background:var(--ui-hover)}
+body .monad-shell-popover .monad-shell-menu-link .nytrix {color:var(--ui-accent)}
+body .monad-shell-actions {display:flex;justify-content:flex-end;gap:7px;align-items:center}
+body .monad-shell-search,body .monad-shell-command,body .monad-shell-icon-button {
+  min-height:37px; border:1px solid transparent;border-radius:10px; background:transparent;
+  color:var(--ui-subtle);display:inline-flex;gap:8px;align-items:center;justify-content:center;
+  padding:0 10px;text-decoration:none;font-size:11px;font-weight:600;white-space:nowrap;
+  transition:background 150ms ease,border-color 150ms ease, color 150ms ease,transform 150ms var(--shell-ease);
+}
+body .monad-shell-search {width:clamp(150px,15vw,248px);background:var(--ui-raised);border-color:var(--ui-line);justify-content:flex-start;font-weight:450;color:var(--ui-muted)}
+body .monad-shell-search span:nth-child(2) {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body .monad-shell-search kbd {margin-left:auto}
+body .monad-shell-command {color:var(--ui-strong);background:color-mix(in srgb,var(--ui-accent) 7%,var(--ui-raised))}
+body .monad-shell-icon-button {width:37px;padding:0;border-color:var(--ui-line)}
+body .monad-shell-actions :is(button,a):hover {background:var(--ui-hover);color:var(--ui-strong);border-color:var(--ui-accent);transform:translateY(-1px)}
+body .monad-shell-actions :is(button,a):active {transform:translateY(0)}
+body .monad-shell-actions kbd {margin-left:0;padding:2px 5px;border-radius:5px;font-size:9px;color:var(--ui-muted);background:var(--ui-wash);border:1px solid var(--ui-line)}
+body .monad-shell-mobile-menu {display:none}
+/* Avoid the second, permanent key-help toolbar. The keymap remains one click away. */
+body .location-key-strip {display:none}
+
+/* One elegant, centralized command interface for M-x, navigation and search. */
+body dialog.monad-unified-palette {
+  position:fixed;inset:0;margin:clamp(5vh,75px) auto auto;
+  width:min(760px,calc(100vw - 28px));max-height:min(78vh,780px);
+  padding:0;border:1px solid var(--ui-line);border-radius:18px;
+  color:var(--ui-ink);background:var(--ui-raised);box-shadow:0 28px 92px #07191150;
+  overflow:hidden;animation:monad-palette-in 230ms var(--shell-spring) both;
+}
+body dialog.monad-unified-palette[open] {display:flex;flex-direction:column}
+body dialog.monad-unified-palette::backdrop {
+  background: transparent;
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+@keyframes monad-palette-in {from{opacity:0;transform:translateY(-9px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
+.monad-palette-topline {display:flex;align-items:center;justify-content:space-between;padding:15px 22px 0}
+.monad-palette-identity {display:inline-flex;align-items:center;gap:9px;font-family:var(--ui-code);font-size:10px;letter-spacing:.11em;font-weight:650;color:var(--ui-accent)}
+.monad-palette-close {display:flex;gap:8px;align-items:center;border:0;background:transparent;color:var(--ui-muted);border-radius:8px;padding:4px 7px}
+.monad-palette-close:hover {background:var(--ui-hover);color:var(--ui-strong)}
+.monad-palette-close .nytrix {width:14px;height:14px;flex-basis:14px}
+.monad-palette-close kbd {font-family:var(--ui-code);font-size:10px}
+body dialog.monad-unified-palette h2.monad-palette-heading {margin:8px 22px 16px;font-family:var(--ui-serif);font-size:clamp(22px,4vw,30px);font-weight:500;letter-spacing:-.035em;color:var(--ui-ink)}
+.monad-palette-field {display:flex;gap:12px;align-items:center;margin:0 20px 13px;padding:0 14px;height:53px;border:1px solid var(--ui-line);border-radius:12px;background:var(--ui-paper);transition:border-color 160ms ease,box-shadow 160ms ease}
+.monad-palette-field:focus-within {border-color:var(--ui-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--ui-accent) 15%,transparent)}
+.monad-palette-field > .nytrix {width:20px;height:20px;flex-basis:20px;color:var(--ui-accent)}
+body dialog.monad-unified-palette input.palette-input {flex:1;width:100%;min-width:0;box-shadow:none!important;border:0!important;outline:0!important;background:transparent!important;font:500 15px/1.5 var(--ui-text);padding:0;margin:0;color:var(--ui-ink)}
+.monad-palette-field > kbd {font-size:10px;border:1px solid var(--ui-line);color:var(--ui-muted);padding:4px 6px;border-radius:5px}
+body dialog.monad-unified-palette .palette-search-scope {margin:0 20px 9px;font-size:11px;color:var(--ui-muted);border:0;gap:8px;min-height:0}
+.monad-palette-results-wrap {padding:8px 10px 8px;border-top:1px solid var(--ui-line);max-height:min(47vh,480px);min-height:0;flex:1;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+body dialog.monad-unified-palette .palette-results {padding:0;display:grid;gap:3px;max-height:initial;overflow:visible}
+body dialog.monad-unified-palette .palette-result {
+  border:1px solid transparent;border-radius:10px;padding:11px 14px;min-height:57px;
+  display:grid;grid-template-columns:34px minmax(0,1fr) 18px;gap:11px;align-items:center;text-align:left;
+  background:transparent;color:var(--ui-ink);transition:background 130ms ease,transform 130ms ease,border-color 130ms ease
+}
+body dialog.monad-unified-palette .palette-result[aria-selected="true"],
+body dialog.monad-unified-palette .palette-result:hover,
+body dialog.monad-unified-palette .palette-result:focus-visible {background:var(--ui-hover);border-color:color-mix(in srgb,var(--ui-accent) 19%,transparent)}
+body dialog.monad-unified-palette .palette-result-icon {
+  display:grid;place-items:center;width:34px;height:34px;border-radius:9px;
+  color:var(--ui-accent);background:color-mix(in srgb,var(--ui-accent) 8%,var(--ui-raised));
+  transition:background .16s ease,transform .16s var(--shell-ease);
+}
+body dialog.monad-unified-palette .palette-result:hover .palette-result-icon,
+body dialog.monad-unified-palette .palette-result[aria-selected="true"] .palette-result-icon {
+  background:color-mix(in srgb,var(--ui-accent) 15%,var(--ui-raised));transform:scale(1.04)
+}
+body dialog.monad-unified-palette .palette-result-copy {min-width:0;display:grid;gap:4px}
+body dialog.monad-unified-palette .palette-result-affordance {color:var(--ui-muted);font-size:16px;opacity:0;transition:opacity .14s ease}
+body dialog.monad-unified-palette .palette-result:hover .palette-result-affordance,
+body dialog.monad-unified-palette .palette-result[aria-selected="true"] .palette-result-affordance {opacity:1}
+body dialog.monad-unified-palette .palette-result-name {font-size:13px;font-weight:650;letter-spacing:-.012em;color:var(--ui-ink)}
+body dialog.monad-unified-palette .palette-result-kind {display:flex;flex-wrap:wrap;gap:5px 12px;font-size:11px;line-height:1.4;color:var(--ui-muted)}
+.monad-command-meta {font:10px var(--ui-code);color:var(--ui-accent)}
+body dialog.monad-unified-palette .monad-palette-footer {min-height:46px;display:flex;gap:18px;align-items:center;justify-content:space-between;padding:10px 20px;border-top:1px solid var(--ui-line);color:var(--ui-muted);font-size:10px}
+body dialog.monad-unified-palette .monad-palette-footer .palette-hint {font-size:10px;margin:0;color:var(--ui-muted);padding:0}
+body dialog.monad-unified-palette .monad-palette-footer span {display:flex;gap:5px;align-items:center;white-space:nowrap}
+body dialog.monad-unified-palette .monad-palette-footer kbd {border:1px solid var(--ui-line);border-radius:5px;padding:2px 5px;background:var(--ui-wash)}
+@media(max-width:1420px) {body .monad-shell-header .monad-shell-search {width:155px}}
+@media(max-width:1190px) {
+  body .portal-header.monad-shell-header {grid-template-columns:auto auto minmax(0,1fr);gap:12px}
+  body .monad-shell-nav {display:none}
+  body .monad-shell-mobile-menu {display:block;grid-column:2;grid-row:1}
+  body .monad-shell-mobile-menu > summary {display:flex;align-items:center;gap:7px;white-space:nowrap;list-style:none;padding:9px 11px;border-radius:9px;border:1px solid var(--ui-line);color:var(--ui-ink)}
+  body .monad-shell-mobile-menu > summary::-webkit-details-marker {display:none}
+  body .monad-shell-mobile-menu .monad-shell-popover {position:absolute;right:12px;left:auto;top:calc(100% + 7px);min-width:230px}
+  body .monad-shell-actions {grid-column:3;grid-row:1}
+}
+@media(max-width:760px) {
+  body .portal-header.monad-shell-header {grid-template-columns:auto auto 1fr;padding:8px 12px;gap:7px}
+  body .monad-shell-mark {width:34px;height:34px;font-size:23px}
+  body .monad-shell-brand-copy small {display:none}
+  body .monad-shell-brand-copy strong {font-size:13px}
+  body .monad-shell-mobile-menu > summary {height:35px;padding:7px}
+  body .monad-shell-mobile-menu > summary span:not(.nytrix) {display:none}
+  body .monad-shell-command {min-width:36px;padding:0 9px}
+  body .monad-shell-command span:not(.nytrix),body .monad-shell-command kbd {display:none}
+  body .monad-shell-header .monad-shell-search {width:37px;min-width:37px;flex:0 0 37px;justify-content:center;padding:0}
+  body .monad-shell-search span:not(.nytrix),body .monad-shell-search kbd {display:none}
+  body .monad-shell-icon-button {display:none}
+  body dialog.monad-unified-palette {margin:10px auto auto;width:calc(100vw - 20px);height:calc(100dvh - 20px);max-height:calc(100dvh - 20px);border-radius:14px}
+  body dialog.monad-unified-palette .monad-palette-footer span {display:none}
+  .monad-palette-results-wrap {max-height:none}
+  body dialog.monad-unified-palette .palette-search-scope code {display:none}
+}
+@media(prefers-reduced-motion:reduce) {
+  body dialog.monad-unified-palette {animation:none}
+  .nytrix,body .monad-shell-header *,body dialog.monad-unified-palette * {transition-duration:0.01ms!important;animation-duration:0.01ms!important}
+}
+
+/* Cycle 23: React-owned command surface. Legacy CSS tokens remain canonical
+   until the full design-system port; these additions are intentionally scoped. */
+body .monad-react-palette .monad-palette-heading { max-width: 650px; }
+.monad-react-palette-scopes {
+  display: flex; flex-wrap: nowrap; gap: 7px; align-items: center;
+  margin: 0 20px 12px; padding: 2px 0; overflow-x: auto;
+  scrollbar-width: thin; white-space: nowrap;
+}
+.monad-react-palette-scopes button {
+  display:inline-flex;align-items:center;gap:7px;min-height:34px;
+  padding:7px 12px;border:1px solid var(--ui-line);border-radius:8px;
+  background:var(--ui-paper);color:var(--ui-subtle);font:600 11px/1.25 var(--ui-text);
+  transition:background 165ms var(--shell-ease),color 165ms var(--shell-ease),
+    border-color 165ms var(--shell-ease),transform 165ms var(--shell-ease);
+}
+.monad-react-palette-scopes button[aria-pressed="true"] {
+  color:var(--ui-strong);border-color:color-mix(in srgb,var(--ui-accent) 35%,var(--ui-line));
+  background:color-mix(in srgb,var(--ui-accent) 9%,var(--ui-raised));
+}
+.monad-react-palette-scopes button:hover {color:var(--ui-strong);border-color:var(--ui-accent);transform:translateY(-1px)}
+.monad-react-palette-scopes .nytrix {width:15px;height:15px;flex-basis:15px}
+.monad-react-palette .monad-react-snippet {
+  display:block;margin-top:3px;max-width:100%;white-space:normal;overflow-wrap:anywhere;
+  color:var(--ui-subtle);font:11px/1.5 var(--ui-code);
+}
+.monad-react-palette .palette-result-kind kbd {
+  display:inline-block;margin-left:auto;white-space:nowrap;font:10px var(--ui-code);
+  color:var(--ui-accent);border:1px solid var(--ui-line);border-radius:4px;padding:2px 5px;
+}
+.monad-react-palette .monad-react-command-status {font-family:var(--ui-code);font-size:10px}
+.monad-react-palette .palette-theme-swatch {width:13px;height:13px;border-radius:50%;background:var(--swatch-color)}
+.monad-react-palette :is(button,input):focus-visible {
+  outline:2px solid var(--ui-accent);outline-offset:2px;
+}
+@media (max-width:760px) {
+  .monad-react-palette-scopes {margin-inline:12px;}
+  body .monad-react-palette .palette-result {grid-template-columns:32px minmax(0,1fr) 14px;gap:7px;padding-inline:10px;}
+  body .monad-react-palette .monad-palette-footer {padding-inline:12px;}
+  .monad-react-palette .monad-react-command-status {white-space:normal;}
+}
+@media (prefers-reduced-motion:reduce) {
+  .monad-react-palette-scopes button {transition:none;}
+}

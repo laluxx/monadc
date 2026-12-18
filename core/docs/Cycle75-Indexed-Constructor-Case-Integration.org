@@ -1,0 +1,86 @@
+#+TITLE: Cycle 75 — Indexed constructor introduction and case evidence
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* Research basis
+
+Upstream =Agda.Core.Rules.Typing= (main, consulted 2026-10-31):
+https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Rules/Typing.agda
+
+Upstream =Agda.Core.Checkers.TypeCheck= (main, consulted 2026-10-31):
+https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Checkers/TypeCheck.agda
+
+Reduction and proof-relevant unification:
+https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Reduce.agda
+https://jesper.cx/files/thesis-final-digital.pdf
+
+Agda Core's =TyDataCon= needs field telescope typing, not a source
+identifier; =TyBranches= carries the actual datatype and motive; =inferCase=
+checks the scrutinee and motive before producing an elimination derivation.
+Those are the invariants ported in this cycle, within the capabilities of
+Monad's canonical =SCExpr=. Agda's full coverage/unification is NOT implied.
+
+* Implemented in Monad itself
+
+| File | Typed, total capability |
+|------+-------------------------|
+| Rules/CheckedIndexEquations.mon | Typed index equations, proof-relevant reflexivity/clash/blocking, finite equation telescopes |
+| Rules/IndexedIntroductions.mon | Member-in-formed-inventory proof, proof-indexed constructor arguments and checked dependent return indices |
+| Rules/DependentCaseTyping.mon | Typed motive, exact branch telescopes, validated scrutinee, branch membership |
+| Reduce/CertifiedIota.mon | Indexed source/target iota computation with branch evidence and canonical term reconstruction |
+| Checkers/IndexedCaseAdmission.mon | Exact formed coverage, proof-indexed typed branch compilation, fail-closed cases |
+| Checkers/IndexedCoverage.mon | Consumes typed equation constraints; no blocked-as-impossible shortcut |
+| Rules/InductiveTyping.mon | Stronger typed case inventory obligation |
+| Reduce/ConstructorCase.mon | Checked iota projection into existing evaluator |
+
+There is no second AST, unchecked `TyCase` rule, or implicit proof reflection.
+This source is a self-hosting port candidate, not a claim of working native
+compilation. The independent finite-oracle regression tests do NOT run Monad.
+
+* Remaining soundness and integration requirements
+
+C75.01 Compiler must typecheck GADTs/first-class indexed programs with genuine
+         dependent elimination and implicit erased module parameters.
+C75.02 The authoritative signature must include datatype entries and all
+         unique constructor identities (not only ordinary global functions).
+C75.03 Prove typed substitution of complete dependent field/index telescopes.
+C75.04 Establish constructor disjointness and injectivity from an admitted
+         family, including indexed/forced arguments; not from source names.
+C75.05 Establish typed unification as context/equation-telescope equivalence.
+C75.06 Introduce genuine =TyConstructor= and =TyCase= with exact family
+         membership into the SAME certified typing judgment.
+C75.07 Prove dependent iota subject reduction and integrate it with =Converts=.
+C75.08 Reject unresolved cases; never turn out-of-fuel/blocked constraints
+         into equality, impossibility, or proof certificates.
+C75.09 Compile and RUN every Monad file using native =monadc=; test the
+         actual generated case grammar, not only structural source contracts.
+C75.10 Mechanically check the Agda proof candidate and build subject reduction.
+
+* Verification status
+
+- Source-contract tests: runnable via =test_cycle75_indexed_case_evidence.py=.
+- Independent finite reference model: runnable, but NOT Monad execution.
+- Native =monadc=: blocked (no compiler API in the released repository).
+- Agda proofs: candidate only, unverified by an Agda executable.
+- Source-level compatibility and strict incremental replay: release gate.
+
+* Consequence — Cycle 76
+
+1. Build kernel-owned datatype/record signature entries with certified
+   constructor identity, disjointness, and projection typing.
+2. Add proof-relevant typed index unification and equation-telescope
+   transport for GADT cases, including conservative blocked outcomes.
+3. Insert =TyConstructor= / =TyCase= into the canonical =HasType= only once
+   their signature membership and positivity premises are structurally
+   available; avoid a second independent typing calculus.
+4. Make iota and projection reduction return actual =Converts= evidence and
+   prove/validate dependent subject reduction.
+5. Then integrate checked syntax generation, first-class parameterized
+   modules and erased/instance parameters with compiler-owned names.
+
+* Progress dashboard policy
+
+Percentages are engineering estimates against modern Agda: they combine
+source breadth, mathematically justified evidence, native implementation,
+mechanical checking, and compiler bootstrapping. They are not formal
+measurements, and source-only work must never count as native acceptance.

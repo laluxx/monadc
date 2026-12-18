@@ -1,0 +1,100 @@
+#+TITLE: Cycle 62 — Checked Global References, Dependency DAGs and Unfolding
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* I. Native boundary inherited from Cycles 60–61
+
+Source candidates and serialised HIR are untrusted. The C++17 checker owns a
+process-local signature selected by its launcher. The new =Global= term carries
+only a nominal origin; its type, binder telescope, unfolding policy and closed
+body are read from the native-owned signature environment. Neither a source
+symbol nor a JSON digest establishes a trusted theorem or kernel certificate.
+
+The standalone Cycle 60 interface still rejects =Global= in the absence of a
+native-owned session. No production =monadc= compiler interface is present.
+
+Research:
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Signature.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Reduce.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- https://agda.readthedocs.io/en/latest/language/opaque-definitions.html
+
+* II. Dependent global closure
+
+Given a checked owning module telescope Δ and a checked definition
+
+  Δ ⊢ t : T
+
+create a closed global with type Π Δ . T and transparent body λ Δ . t.
+Application via existing Π elimination checks actuals sequentially; this
+reuses the Cycle 60 de Bruijn substitution and Cycle 56 conceptual context
+morphisms. Global occurrences do not carry a client-supplied signature.
+
+* III. Strictly ordered dependency graph
+
+The native checker scans every new type and body for direct Global origins.
+The origin must already exist in the process-owned *staged* environment. A
+proposal is inserted into that environment only after the entire declaration
+has passed typechecking. Hence self references, forward references, and
+mutually recursive definitions are rejected. Transitive dependency cycles are
+impossible under this strict prefix ordering.
+
+The =dependencies= session request is read-only and returns the checked
+origins, direct dependency edges and unfolding policies. It is an observation,
+not a proof object. Invalid multi-member batches discard both the staged
+signature and the staged global table, preserving the revision.
+
+Bootstrap limitations: the inherited bootstrap format is validated using
+Cycle 61 before any global environment exists; initial entries may not
+contain Global references. Initial type-only entries cannot be referenced as
+proof-bearing global terms. Name normalization remains the frontend's job.
+
+* IV. Conversion policy
+
+Transparent definitions unfold their closed λ-bodies in the restricted
+reference normalizer. Opaque definitions remain neutral but keep their checked
+types and can be used as arguments. The policy is immutable once admitted.
+This is only a coarse subset of Agda's elaborator-controlled =opaque unfolding=
+blocks and must not be mistaken for full Agda opacity semantics.
+
+Cycle 62 deliberately permits no general recursion and no inductive
+extensions. Well-founded recursive global definitions require the termination
+and positivity checks introduced in the next cycle.
+
+* V. Verification protocol
+
+Run =python3 -B -m unittest discover -s core/tests -p 'test_cycle62*.py'=.
+Run =bash core/tests/run_cycle62_native.sh= for the native protocol and the
+intentionally BLOCKED (2) production gate. This verifies the restricted
+experimental C++ checker but does not invoke =monadc= or mechanically verify
+the Agda candidate. No proof of subject reduction or kernel consistency is
+claimed.
+
+* VI. Consequence — Cycle 63 hand-off
+
+Cycle 63 must consume the newly established =Global= constructor and its
+native-owned dependency DAG, not invent another constant environment.
+
+1. Define a bounded signature format for strictly positive inductive families,
+   constructor telescopes and explicit elimination principles.
+2. Implement a positivity analysis, with negative test cases (function domain,
+   nested non-positive occurrences, forbidden negative self references).
+3. Extend a *separate* guarded/structural termination check for recursive
+   definitions; reject unannotated general recursion, including via aliases.
+4. Require coverage and constructor discrimination before allowing proof
+   elimination or native evaluation of recursive definitions.
+5. Preserve atomic session admission, global origin identity, de Bruijn
+   substitution, and transparent/opaque conversion policy.
+6. Expand mechanical Agda checking from prefix-DAG properties toward the
+   actual dependent substitution and subject-reduction lemmas.
+7. Test with the real production =monadc= HIR/ABI when available; do not
+   promote the standalone session's success to production authority.
+
+* VII. Linked milestones
+
+- Cycle 63: positivity, termination, coverage for admitted constants.
+- Cycle 64: mechanically checked dependent substitution/typing lemmas.
+- Cycle 65: context-dependent unfolding and module opacity elaboration.
+- Cycle 66: source-to-native global resolution with independent identity audit.
+- Cycle 67+: kernel ABI integration, proof erasure, native evaluation and
+  reproducible end-to-end acceptance, conditional on access to =monadc=.

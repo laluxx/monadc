@@ -143,7 +143,7 @@ define [space :: Char] (Char 0x20)
 define [del   :: Char] (Char 0x7f)
 
 define [delta :: Int] (Int 0x61) - (Int 0x41)
-;; Distance between lowercase and uppercase ASCII letters.
+| Distance between lowercase and uppercase ASCII letters.
 
 
 method ascii? :: Self -> Bool
@@ -692,8 +692,8 @@ tests
   assert-eq (brace-close? 0x7d) True "brace-close accepts close brace"
   :Punctuation-helpers:
 
-  ;; Case conversion is compiled as methods; unqualified calls are not asserted
-  ;; in this core profile.
+  | Case conversion is compiled as methods; unqualified calls are not asserted
+  | in this core profile.
 
   :Byte-conversion:
   assert-eq (ord 0x41) 65 "ord A"
@@ -772,14 +772,14 @@ tests
   :Round-trips:
 
   :Module-behavior:
-  ;; unqualified case helpers currently collide with module-object emission
-  ;; case helpers are plain definitions in this core profile
+  | unqualified case helpers currently collide with module-object emission
+  | case helpers are plain definitions in this core profile
   assert-eq (Char.hex-digit->int 0x46) 15 "module qualified hex conversion"
   assert-eq (Char.int->hex-digit 15) 0x66 "module qualified int hex conversion"
   :Module-behavior:
 
   :Dot-dispatch:
-  ;; case-helper dot dispatch is not part of the compiling core profile
+  | case-helper dot dispatch is not part of the compiling core profile
   assert-eq (0x37.digit?) True "dot digit"
   assert-eq (0x51.alpha?) True "dot alpha"
   assert-eq (0x5f.underscore?) True "dot underscore"

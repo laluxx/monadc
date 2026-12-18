@@ -41,7 +41,7 @@ from src.tooling.console import Console, color_enabled, format_duration_ns
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_ROOT = ROOT / "tests"
-CONTEXT_ROOT = ROOT / "context"
+DOC_ROOT = ROOT / "mark" / "docs"
 MONAD = resolve_monad_binary()
 TEST_STATE_ROOT = ROOT / "build" / "test"
 RESULTS_FILE = TEST_STATE_ROOT / "results.json"
@@ -823,36 +823,36 @@ def split_context_refs(raw: str) -> list[str]:
     return [part.strip() for part in raw.split(',') if part.strip()]
 
 
-def collect_context_ids() -> set[str]:
+def collect_doc_ids() -> set[str]:
     ids: set[str] = set()
-    if not CONTEXT_ROOT.exists():
+    if not DOC_ROOT.exists():
         return ids
-    pattern = re.compile(r'[:=]ID:\s+(monadc\.context\.\S+)')
-    for org_file in sorted(CONTEXT_ROOT.glob('*.org')):
-        for line in org_file.read_text(encoding='utf-8', errors='replace').splitlines():
+    pattern = re.compile(r'^\[DOC id:(doc\.[a-z0-9.-]+)(?:\s|])')
+    for mark_file in sorted(DOC_ROOT.glob('*.mark')):
+        for line in mark_file.read_text(encoding='utf-8', errors='replace').splitlines():
             match = pattern.search(line)
             if match:
                 ids.add(match.group(1))
     return ids
 
 
-def validate_context_links(cases: list[TestCase]) -> list[str]:
-    if not CONTEXT_ROOT.exists():
-        return [f"{CONTEXT_ROOT}: error: context directory is missing; cannot validate TEST-CONTEXT links"]
-    known = collect_context_ids()
+def validate_doc_links(cases: list[TestCase]) -> list[str]:
+    if not DOC_ROOT.exists():
+        return [f"{DOC_ROOT}: error: Mark documentation directory is missing"]
+    known = collect_doc_ids()
     errors: list[str] = []
     for case in cases:
-        contexts = split_context_refs(case.metadata.get('TEST-CONTEXT', ''))
-        if not contexts:
+        references = split_context_refs(case.metadata.get('TEST-CONTEXT', ''))
+        if not references:
             src = case.origin or case.fixture or TEST_ROOT
             errors.append(f"{src.resolve()}:{case.origin_line}:{case.origin_col}: error: {case.name} has no TEST-CONTEXT")
             continue
-        for context_id in contexts:
-            if context_id.startswith('monadc.context.') and context_id not in known:
+        for document_id in references:
+            if document_id.startswith('doc.') and document_id not in known:
                 src = case.origin or case.fixture or TEST_ROOT
                 errors.append(
                     f"{src.resolve()}:{case.origin_line}:{case.origin_col}: error: "
-                    f"{case.name} references missing context ID {context_id}"
+                    f"{case.name} references missing Mark document ID {document_id}"
                 )
     return errors
 
@@ -1500,6 +1500,7 @@ def artifact_candidates(fixture: Path) -> list[Path]:
         stem.with_suffix(".ll"),
         stem.with_suffix(".bc"),
         stem.with_suffix(".s"),
+        stem.with_suffix(".json"),
         stem,
         Path(f"{stem}_test"),
     ]
@@ -1696,7 +1697,7 @@ def save_first_failure(path: Path, first_failure: tuple[TestCase, TestResult] | 
 
     contexts = case.metadata.get("TEST-CONTEXT", "").strip()
     if contexts:
-        lines.extend(["", "** Context Links"])
+        lines.extend(["", "** TEST-CONTEXT References"])
         for context_id in [part.strip() for part in contexts.split(",") if part.strip()]:
             lines.append(f"- ={context_id}=")
 
@@ -2076,7 +2077,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--list-tiers", action="store_true", help="list test tiers and exit")
     parser.add_argument("--tier", action="append", default=None, help="test tier(s) to run: regression, known-fail, future, generated; comma-separated values are allowed")
     parser.add_argument("--all-tiers", action="store_true", help="run/list every tier instead of the default regression gate")
-    parser.add_argument("--validate-context-links", action="store_true", help="validate every TEST-CONTEXT value against context/*.org IDs and exit")
+    parser.add_argument("--validate-doc-links", action="store_true", help="validate Mark document IDs in TEST-CONTEXT and exit")
     parser.add_argument("--validate-metadata", action="store_true", help="validate required TEST-* metadata and exit")
     parser.add_argument("--name", action="append", default=[], help="regex filter over test names; can be repeated")
     parser.add_argument("--only-failed", action="store_true", help="run only tests that failed in the previous saved results")
@@ -2127,11 +2128,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         errors = validate_test_metadata(all_tests)
         print_validation_errors("METADATA VALIDATION", errors)
         validation_errors.extend(errors)
-    if args.validate_context_links:
-        errors = validate_context_links(all_tests)
-        print_validation_errors("CONTEXT LINK VALIDATION", errors)
+    if args.validate_doc_links:
+        errors = validate_doc_links(all_tests)
+        print_validation_errors("DOCUMENTATION LINK VALIDATION", errors)
         validation_errors.extend(errors)
-    if args.validate_metadata or args.validate_context_links:
+    if args.validate_metadata or args.validate_doc_links:
         return 2 if validation_errors else 0
 
     if args.list_tiers:

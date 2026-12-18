@@ -18,7 +18,7 @@
 ;;; Code:
 
 import Data.Bool
-import Sequence
+import Data.Eq
 
 module Text.Show
   [Show render showsPrec renderList]
@@ -35,6 +35,9 @@ class Show a where
     x -> (render x) = (showsPrec 0 x "")
 
 type ShowSample {ShowRed ShowGreen}
+
+instance Eq ShowSample
+  (eq? x y) => (x = y)
 
 instance Show ShowSample
   render x -> if x = ShowRed then "ShowRed" else "ShowGreen"

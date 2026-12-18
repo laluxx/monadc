@@ -1,0 +1,46 @@
+:TEST-ID tests.type-system.postfix-parameterized-type
+:TEST-CONTEXT monadc.context.language.type-composition
+:TEST-PURPOSE Unary generic annotations accept postfix type application.
+:TEST-ATOM Postfix application accepts a type variable or grouped compound argument.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+
+module Main
+
+data Tree a
+  = TreeLeaf a
+
+define identity-tree :: a Tree -> a Tree
+  tree -> tree
+
+define identity-tree-prefix :: Tree a -> Tree a
+  tree -> tree
+
+define apply-function-tree :: (Int -> Int) Tree -> Int
+  [TreeLeaf transform] -> transform 41
+
+define increment :: Int -> Int
+  value -> value + 1
+
+define apply-transform :: (Int -> Int) -> Int
+  transform -> transform 41
+
+define tree-value :: a Tree -> a
+  [TreeLeaf value] -> value
+
+define identity-list :: a List -> a List
+  values -> values
+
+define list-first :: a List -> a
+  [value|_] -> value
+
+define identity-array :: a array -> a array
+  values -> values
+
+tests
+  assert-eq (tree-value (identity-tree (TreeLeaf 42))) 42 "postfix generic ADT annotation"
+  assert-eq (tree-value (identity-tree-prefix (TreeLeaf 42))) 42 "prefix generic ADT annotation remains supported"
+  assert-eq (apply-function-tree (TreeLeaf increment)) 42 "compound postfix argument retains its function type"
+  assert-eq (apply-transform increment) 42 "parenthesized arrow remains a function type"
+  assert-eq (list-first (identity-list (list 42))) 42 "postfix List annotation"
+  assert-eq (count (identity-array [42])) 1 "postfix array annotation"

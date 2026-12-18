@@ -1,0 +1,76 @@
+#+TITLE: Agda Core Kernel
+#+STARTUP: overview
+
+* Purpose
+
+This directory contains Monad's source-owned dependent kernel experiment. The
+canonical object language is =Syntax/Term.mon=; signatures, contexts,
+substitution, judgments, conversion evidence, evaluation, and checkers operate
+on that representation rather than a parallel kernel AST.
+
+Upstream reference: [[https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core][Agda Core source]]. Upstream and Monad differ in scope;
+features absent upstream are Monad extensions, not ports.
+
+* Module map
+
+- =Syntax/Term.mon=, =Context.mon=, =Weakening.mon= and =Substitute.mon=:
+  scoped syntax and scope-safe operations.
+- =Syntax/Signature.mon= and =Rules/SignatureMembership.mon=:
+  nominal declarations and checked membership.
+- =Rules/Typing.mon=:
+  proof-indexed typing and conversion judgments.
+- =Rules/ConversionEvidence.mon= and =Checkers/Converter.mon=:
+  bounded reduction paths and constructive conversion.
+- =Checkers/Derivations.mon=:
+  bidirectional synthesis/checking with explicit typing evidence.
+- =Reduce/=:
+  environment/stack evaluation, structural normalization, and inductive
+  computation paths.
+- =Checkers/= and =Rules/=:
+  declaration admission, inductive families, indexed cases, and compiler
+  handoff boundaries.
+
+* Trust and acceptance
+
+A raw signature, source spelling, evaluator result, reference implementation,
+or serialized claim is not proof authority. Authority comes only from checked
+membership and derivations. Fuel exhaustion and unsupported forms reject.
+
+Monad formatting checks parse and format source; they do not execute these
+modules. The repository's core runner and Agda proof-submission contract are
+separate gates. A locally checked Agda model is not a proof of the Monad
+implementation. Production monadc integration and metatheoretic soundness
+require their own observed acceptance.
+
+=Checkers/FamilyAdmission.mon= produces staged positivity and constructor-
+freshness evidence only; it does not publish declarations into the trusted
+signature. Its =let-scope-canary= also exercises dependent local-let binder
+shifting in the native checker.
+
+=core/proofs/Cycle72/GeneratedSyntax.agda= is compiled with Agda's JavaScript
+backend and executed by the proof-submission contract under Node. That canary
+checks only generated-constructor membership; it does not elaborate Monad
+source or bootstrap the Monad compiler.
+
+#+begin_src sh
+./make core
+python3 src/testing/contracts/test_agda_proof_submissions.py
+#+end_src
+
+See =core/README.org= for the current maturity dashboard and verification
+status. Detailed enduring rules belong in topic-named documents under
+=core/docs/=; keep this guide short and cycle-free.
+
+The motive-conversion slice follows upstream =CCase= and
+=convertCase= at a pinned revision. See
+[[file:../../../docs/Cycle110-Dependent-Motive-and-Canonical-Branch-Transport.org][dependent motive congruence]]
+for its explicit branch/result transports, authored canaries, verification
+results, and next bounded continuation.
+
+The [[file:../../../docs/Cycle111-Converted-Domain-Pi-Congruence.org][converted-domain Pi slice]] follows upstream =CPi= and =convPis=,
+retaining both binder-context maps and codomain formation replay. Its
+standalone raw checker is complemented by the
+[[file:../../../docs/Cycle112-General-Converted-Pi-Integration.org][general-converter integration]], which compares distinct domains recursively
+and retains explicit context replay. The
+[[file:../../../docs/Cycle113-Converted-Lambda-Domains.org][annotated-lambda slice]] additionally checks converted annotations and
+compares bodies through original/common/reindexed context replay.

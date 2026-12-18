@@ -208,9 +208,9 @@ define directory-snapshot-latest-modified-seconds? :: [DirectoryEntrySnapshot] -
   [entry|remaining] -> latest-modified-from remaining entry.modified-seconds
 
 
-;; Compatibility observation: empty input retains the historical zero result,
-;; while every non-empty input now computes from an actual timestamp rather
-;; than accidentally treating epoch zero as a synthetic member of the set.
+| Compatibility observation: empty input retains the historical zero result,
+| while every non-empty input now computes from an actual timestamp rather
+| than accidentally treating epoch zero as a synthetic member of the set.
 define directory-snapshot-latest-modified-seconds :: [DirectoryEntrySnapshot] -> Int
   [] -> 0
   [entry|remaining] -> latest-modified-from remaining entry.modified-seconds
@@ -225,9 +225,29 @@ define directory-test-new :: DirectoryEntrySnapshot
 
 tests
   :snapshot-aggregation:
-  assert-eq (directory-snapshot-total-size (list directory-test-old directory-test-new)) 8 "Directory snapshot size aggregates purely"
-  assert-eq (directory-snapshot-total-links (list directory-test-old directory-test-new)) 3 "Directory snapshot link count aggregates purely"
-  assert-eq (show (directory-snapshot-latest-modified-seconds? [])) "nil" "Directory latest timestamp is total on empty input"
-  assert-eq (show (directory-snapshot-latest-modified-seconds? (list directory-test-old directory-test-new))) "-5" "Directory latest timestamp handles pre-epoch values"
-  assert-eq (directory-snapshot-latest-modified-seconds (list directory-test-old directory-test-new)) -5 "Directory compatibility latest no longer injects epoch zero"
+  assert-eq
+    (directory-snapshot-total-size
+      (list directory-test-old directory-test-new))
+    8
+    "Directory snapshot size aggregates purely"
+  assert-eq
+    (directory-snapshot-total-links
+      (list directory-test-old directory-test-new))
+    3
+    "Directory snapshot link count aggregates purely"
+  assert-eq
+    (show (directory-snapshot-latest-modified-seconds? []))
+    "nil"
+    "Directory latest timestamp is total on empty input"
+  assert-eq
+    (show
+      (directory-snapshot-latest-modified-seconds?
+        (list directory-test-old directory-test-new)))
+    "-5"
+    "Directory latest timestamp handles pre-epoch values"
+  assert-eq
+    (directory-snapshot-latest-modified-seconds
+      (list directory-test-old directory-test-new))
+    -5
+    "Directory compatibility latest no longer injects epoch zero"
   :snapshot-aggregation:

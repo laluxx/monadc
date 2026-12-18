@@ -2,9 +2,9 @@
 
 (module Shaders.TriangleVert [triangle-vertex-shader-size triangle-vertex-shader])
 
-define triangle-vertex-shader-size :: Int 1608
+define triangle-vertex-shader-size :: Int 268
 
-define triangle-vertex-shader :: [402 U32]
+define triangle-vertex-shader :: [67 U32]
 [
   0x07230203 0x00010600 0x000d000b 0x0000003c 0x00000000 0x00020011
   0x00000001 0x0006000b 0x00000001 0x4c534c47 0x6474732e 0x3035342e

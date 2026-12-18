@@ -1,0 +1,20 @@
+:TEST-ID tests.type-system.nested-pattern-wildcard-useful
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION type-system
+:TEST-CATEGORY dependent-types
+:TEST-PURPOSE A nested non-unary constructor pattern must not make a later catchall appear redundant.
+:TEST-EXPECT pass
+
+module Main
+
+data Leaf :: Type
+  Empty : Leaf
+  Filled : Leaf
+
+data Box :: Type
+  Wrap : Leaf -> Box
+
+choose :: Box -> Bool
+  [Wrap Empty] -> False
+  _ -> True

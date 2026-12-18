@@ -1,0 +1,42 @@
+:TEST-ID tests.core.generic-adt-error-payload
+:TEST-CONTEXT doc.compiler.pipeline
+:TEST-PURPOSE Generic constructors preserve nominal error payloads across forwarding.
+:TEST-ATOM A constructor tag that overlaps a runtime thunk tag must not be treated as a thunk.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 cGF5bG9hZAo=
+:TEST-TIER regression
+:TEST-MENU core
+
+import Data.Either
+
+module Main
+
+
+data BootstrapPayload
+  = BootstrapPayload0 | BootstrapPayload1 | BootstrapPayload2
+  | BootstrapPayload3 | BootstrapPayload4 | BootstrapPayload5
+  | BootstrapPayload6 | BootstrapPayload7 | BootstrapPayload8
+  | BootstrapPayload9 | BootstrapPayload10 | BootstrapPayloadText String
+
+
+bootstrap-wrap : BootstrapPayload → Either BootstrapPayload Int
+bootstrap-wrap value = Left value
+
+
+bootstrap-forward : Either BootstrapPayload Int → Either BootstrapPayload Int
+bootstrap-forward result =
+  result
+    | Left error = Left error
+    | Right value = Right value
+
+
+bootstrap-payload-text : Either BootstrapPayload Int → String
+bootstrap-payload-text result =
+  result
+    | Left (BootstrapPayloadText text) = text
+    | Left _ = "other"
+    | Right _ = "success"
+
+
+show (bootstrap-payload-text (bootstrap-forward
+  (bootstrap-wrap (BootstrapPayloadText "payload"))))

@@ -1,0 +1,77 @@
+# Documentation changelog
+
+## Unreleased · Focused documentation interfaces
+
+- Published the versioned `/__api` route catalog with query/body field descriptions and executable curl examples; restored bounded, read-only tar listing, member preview, and direct download APIs, with live HTTP coverage for Core type lookup, exact source lines, Unicode, request validation, and archive safety.
+- Added a read-only tar explorer to Source Desk for `.tar`, gzip, bzip2, and xz archives, with bounded catalog rendering, path search, member metadata, safe text previews, and direct member downloads. Rendered document headings and Emacs `;;; Commentary:` sections now toggle their following content in place.
+- Made custom shortcut capture visibly active, preserved assignments when browser storage fails, and ensured Escape and Reset cancel pending capture; rebinding an occupied chord replaces its previous command.
+- Replaced the single-purpose Settings page with 30 browser-local live preferences across Paper & reading, Interface, Navigation, Code, and Source Desk; the manual iframe and companion editor inherit the same choices, cursor shape and position follow their preferences, executable paths use full-width rows, and the Source Desk defaults to its wider pane.
+- Routed Mark source citations through the shared Source Desk pane host so linked definitions open beside the paper reader and obey the source-opening preference.
+- Applied the shared Pine-and-paper navigation across the website with local, theme-aware SVG icons, distinct Commands / Keymap / Reference actions, and an explicit current-page state.
+- Kept the Mark reader’s paper layout intact while opening source citations in the adjacent Source Desk pane; citations now carry a visible source glyph and accessible file/line range, and the editor focuses that exact line.
+- Scoped the reader’s private JavaScript state so it can load beside shared website behavior; optional palette controls now bind only when their inputs exist.
+- Unified Core name, source-path, and structural type queries in one live search field; reused shared palette keyboard navigation and removed the duplicate directory filter.
+- Reworked the Core explorer into a flatter paper-style search surface and made the embedded Source Desk toolbar wrap into deliberate rows with colored line icons, visible labels, and no horizontal scrolling.
+- Kept Source Desk directory browsing and file selection inside the companion pane; a directory entry opens the selected file in place, and split-view actions wrap instead of disappearing beyond the pane edge.
+- Moved `Ctrl+K` to a full-screen, blurred ArrayBox APL keyboard overlay that follows the active site theme, including from Source Desk fields; `Meta+K` opens global search, with `Meta+N`/`Meta+P` result navigation and `Meta+J` activation. Fixed `Meta+K` on Core pages and aligned header labels with `Ctrl+.` for commands while keeping the shortcut inspector click-accessible.
+- Promoted the embedded `Alt+K` Monad glyph workbench above the whole site without moving the Source Desk frame; glyph insertion still targets the original field. ArrayBox’s Dyalog keyboard-layout reference now opens in a themed in-app reader.
+- Made unqualified Source Desk opens read-only by default, replaced JetBrains Mono with locally bundled Maple Mono NF, and kept embedded edit controls and save status visible without horizontal scrolling.
+- Kept the Wisp comment marker `|` upright while rendering the surrounding comment prose in italics.
+- Reworked History navigation so `j`/`k` scroll the visible log or patch, `n`/`p` move through commits or hunks, and the active commit uses an eased solid-green rectangle; constrained the log pane so mouse-wheel scrolling remains native.
+- Rebuilt the Guide opening around a source-linked Sigma definition and an accessible, lazy-loaded 3D type-shape explorer with a static fallback.
+- Flattened code examples across the site into source-preserving paper blocks with no titlebar, card border, shadow, or nested content frame; a floating pen action opens a local scratch editor.
+- Repositioned the manual reader outline to the right, derived sections from generated Mark headings, and corrected the reader’s inherited site-sidebar offset.
+- Added a filterable manual directory dialog to Browse and directory breadcrumbs, and kept source-file breadcrumbs routed to Source Desk.
+- Kept the right-side contents outline visible for short pages and constrained the paper reader shell to the viewport instead of inheriting the Source Desk sidebar offset.
+- Made the Mark-authored Monad manual the sole Documentation corpus and removed the upstream-language archive, reader routes, and search branches.
+- Made documentation paths clickable into Source Desk folders and Mark source files; generated Mark source citations now open precise files in the existing editor pane.
+- Styled the reader as a narrower paper column with Noto Serif reading text, Noto Sans interface labels, and Maple Mono code.
+- Made source breadcrumbs open each folder or exact file, linked patch headers to the current source view, and kept the Source Desk landing on its structured repository listing.
+- Kept ambiguous definition choices in the buffer with aligned kind, signature, and source details; Firefox Back restores the prior selection, scroll, and open chooser. Definition navigation now marks its target with a simple theme-green line fading from 80% opacity to transparent.
+- Added local compiler discovery to Settings: executable paths from `PATH`, `BINDIR`, `PREFIX`, checkout installs, and `~/.local/bin` are reported without scanning the filesystem or running binaries; a site-wide Downloads banner appears only when no checked location is available.
+- Added a dedicated Downloads interface that reads actual `laluxx/monadc` GitHub releases and assets, offers source archives and `./make` build steps when no release exists, and uses locally bundled Nytrix package/compiler icons.
+- Redesigned Source Desk as a full-height file workbench, moved exact-path opening and shortcut help into compact disclosures, and tuned standalone and embedded layouts for narrow screens.
+- Refined the shared navigation into a clear primary row with a keyboard-accessible “More” menu and compact page picker; the header now fits the guide pane beside Source Desk, and contextual shortcuts stay on one deliberate line.
+- Made Escape close an open page menu before other page overlays, marked header shortcuts for assistive technology, and suspended page/editor key handling during IME composition.
+- Expanded `./make benchmark web` to measure Source Desk, Settings, Downloads, compiler status, Documentation, code-widget, Pretext, and local Three.js delivery; benchmark labels use the user-facing Documentation name.
+- Unified full-screen page destinations, result rendering, and picker keyboard selection across every interface; use `/page` to open the Guide, Core explorer, History, Changelog, Blog, Source Desk, Documentation, Downloads, Settings, or keyboard reference.
+- Added persistent code line spacing in two-pixel steps, with a live preview and a 2 px tighter default across Source Desk, documentation examples, and History diffs.
+- Added page-scoped `/` search and global `j`/`k` scrolling, `n`/`p` section navigation, lowercase `g` for page top, and `Shift+g` destination chords including `R` for Downloads and `S` for Settings; History routes `n`/`p` to open diff hunks.
+- Expanded the History workspace and patch reader, added full-width patch focus, and made each diff hunk individually or collectively foldable.
+- Routed every generated Mark documentation page through the single checked Documentation reader entry point.
+- Split the local site into focused guide, Core, history, changelog, blog, and keyboard-reference pages.
+- Added repository-local commit-message and source-path search with a full-screen patch reader.
+- Added previous/next diff-hunk controls and `n`/`p` navigation; additions and removals use green/red semantic colors.
+- Added an RSS feed endpoint and subscription link for published compiler blog posts.
+- Opened project HTML links, including the blog and changelog, as full-pane rendered interfaces in the Source Desk; source editing is an explicit mode.
+- Kept navigation and palette actions inside rendered pages connected to the existing Source Desk pane, removed repeated editor and site mastheads from embedded reading views, and focused edit-mode files at their opened line.
+- Reflowed guide and project-page layouts to their actual available width, fixed the mobile navigation row, and made split-pane sizing and keyboard focus predictable.
+- Standardized keycap notation and linked the complete shortcut reference from the documentation and Source Desk.
+- Refined the shared type scale, reading width, page navigation, and reduced-motion transitions.
+- Added location-specific key strips and a local `/trace` panel for paint, layout-shift, interaction, long-task, and resource timing.
+- Vendored Pretext for cached responsive text layout, added lightweight Monad syntax coloring, and deferred Core declaration links until their file group opens.
+- Redesigned Source Desk around a root-first hierarchical directory browser, breadcrumbs, per-file and recursive per-directory `HEAD` change counts, and structured file metadata.
+- Added opened-buffer `+n`/`−n` diffs, a larger bundled JetBrains Mono editor font, a character-sized block cursor, multi-cursor editing, undo/redo, GNU Emacs commands, and comment toggling.
+- Added read-mode-only definition hover/click navigation and source syntax coloring; edit mode skips syntax overlays and definition lookup while typing.
+- Added a compiler-backed formatter that edits only the current buffer, editor full screen, bounded PNG clipboard export, font selection, parent-directory navigation, and previous/next file history.
+- Kept definition navigation in the existing Source Desk pane and preserved opened file/line targets for Firefox Back.
+- Added page-scoped offline documentation search and kept search results in the original documentation-reader pane interface.
+- Registered documentation HTTP contracts in `./make test` and added `./make benchmark web` for isolated loopback delivery measurements.
+- Kept installed Core fallback modules in the configured writable cache instead of writing object files beside the system installation.
+- Added an ArrayBox-inspired, Monad-styled connected glyph keyboard with searchable Unicode names/code points, keybindings, exact Core declaration links, and an Auto/On/Off mathematical input keymap.
+- Bundled JetBrains Mono Regular WOFF2 with its SIL Open Font License and recorded the ArrayBox interface attribution; no ArrayBox runtimes or branded assets are loaded.
+- Added Nytrix's MIT-licensed website SVG icon set as local vendor assets, with the upstream license retained; the Nytrix brand marks are not used in the Monad interface.
+
+## Earlier documentation updates
+
+- Added local, clickable Git history with an inline patch reader.
+- Added offline KaTeX rendering for inline and display equations in Markdown and Org.
+- Added editable local compiler posts with checkout-local ratings and comments.
+- Added live Core source metrics and quick source-file glob search with completions.
+- Added a shared `/recent` command for the last eight opened files.
+- Unified theme swatches and active-theme feedback across the guide, Source Desk, and Documentation reader.
+- Kept the Mark manual as the sole Monad-authored Documentation corpus and excluded separately licensed reference material from Monad search.
+- Fixed Documentation reader Back/Forward navigation so returning to a chapter replaces the current view instead of adding another history entry.
+- Added offline full-text documentation search with passage previews and direct section links in both palettes.
+- Added page navigation keys and an in-guide shortcut reference.
+- Reworked documentation and editor code surfaces to use the neutral paper-and-ink palette.

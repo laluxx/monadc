@@ -1,7 +1,6 @@
 :TEST-ID tests.codegen.deep.deep_diag_append_wrong_arity
-:TEST-TIER known-fail
-:TEST-STATUS quarantined-baseline-2026-06-15
-:TEST-KNOWN-FAILURE diagnostic-mismatch
+:TEST-TIER regression
+:TEST-STATUS passing-baseline-2026-06-15
 :TEST-SECTION codegen
 :TEST-CATEGORY 90-diagnostics
 :TEST-SUBSET arity
@@ -17,7 +16,7 @@
 :TEST-MENU-PATH codegen/errors/codegen/arity/atom.codegen.90.diagnostics.arity.deep.diag.append.wrong.arity
 :TEST-ATOM-LEAF atom.codegen.90.diagnostics.arity.deep.diag.append.wrong.arity
 :TEST-CLI-TARGET codegen errors codegen arity
-:TEST-EXPECT-STDOUT-B64 ZXJyb3I6Cg==
+:TEST-EXPECT-DIAGNOSTIC error[MON-00500]
 
 (module Main)
 (show (append))

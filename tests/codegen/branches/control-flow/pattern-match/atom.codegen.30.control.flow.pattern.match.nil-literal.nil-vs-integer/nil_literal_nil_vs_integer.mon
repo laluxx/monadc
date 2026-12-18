@@ -1,0 +1,28 @@
+:TEST-ID tests.codegen.nil-literal-nil-vs-integer
+:TEST-TIER regression
+:TEST-STATUS active-2026-10-22
+:TEST-CODEGEN-ATOM atom.codegen.30.control.flow.pattern.match.nil-literal.nil-vs-integer
+:TEST-QUALITY branch-regression
+:TEST-SUBSET pattern-match
+:TEST-CATEGORY 30-control-flow
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE Wisp function equations treat nil as a literal pattern, not a formal binder.
+:TEST-ATOM A present optional Int reaches the later clause after the nil clause fails.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MAoxCg==
+
+:TEST-COVERAGE codegen.c:30-control-flow/pattern-match branch family
+:TEST-USES-ATOM atom.codegen.category.30.control.flow
+:TEST-MENU branches/control-flow/pattern-match/atom.codegen.30.control.flow.pattern.match.nil-literal.nil-vs-integer
+:TEST-MENU-PATH codegen/branches/control-flow/pattern-match/atom.codegen.30.control.flow.pattern.match.nil-literal.nil-vs-integer
+:TEST-ATOM-LEAF atom.codegen.30.control.flow.pattern.match.nil-literal.nil-vs-integer
+:TEST-CLI-TARGET codegen branches control-flow pattern-match
+(module Main)
+
+define classify :: Int? -> Int
+  nil -> 0
+  value -> 1
+
+(show (classify nil))
+(show (classify 42))

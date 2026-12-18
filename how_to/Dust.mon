@@ -69,7 +69,7 @@ define dust-refresh-directory ::
     def own-total (dust-directory-own-cache previous)
     def child-total
       (incremental-refresh children-revision
-        (lambda _ (dust-child-sizes children))
+        (lambda (_) (dust-child-sizes children))
         (dust-directory-children-cache previous))
     def total
       (incremental-zip-with key (lambda (own child-size) (own + child-size))
@@ -87,16 +87,6 @@ define dust-directory-children :: DustTree -> [DustTree]
   [DustFile _ _] -> []
 
 
-define dust-first-child :: DustTree -> DustTree
-  [DustDirectory _ _ _ _ _ children] -> dust-first-in children
-  [DustFile _ _] -> error "Dust tree file has no children"
-
-
-define dust-second-child :: DustTree -> DustTree
-  [DustDirectory _ _ _ _ _ children] -> dust-second-in children
-  [DustFile _ _] -> error "Dust tree file has no children"
-
-
 define dust-first-in :: [DustTree] -> DustTree
   [child|_] -> child
   [] -> error "Dust tree directory has no first child"
@@ -105,6 +95,16 @@ define dust-first-in :: [DustTree] -> DustTree
 define dust-second-in :: [DustTree] -> DustTree
   [_|remaining] -> dust-first-in remaining
   [] -> error "Dust tree directory has no second child"
+
+
+define dust-first-child :: DustTree -> DustTree
+  [DustDirectory _ _ _ _ _ children] -> dust-first-in children
+  [DustFile _ _] -> error "Dust tree file has no children"
+
+
+define dust-second-child :: DustTree -> DustTree
+  [DustDirectory _ _ _ _ _ children] -> dust-second-in children
+  [DustFile _ _] -> error "Dust tree file has no children"
 
 
 define dust-refresh-file :: String -> Int -> Int -> DustTree -> DustTree
@@ -169,17 +169,17 @@ define dust-sample-after :: DustTree -> DustTree
 
 define dust-sample-report :: () -> String
   _ ->
-    def before (dust-sample-before ())
-    def after (dust-sample-after before)
+    def prior (dust-sample-before ())
+    def updated (dust-sample-after prior)
     ("dust-style cached tree: "
-      ++ (show (dust-node-size before))
+      ++ (show (dust-node-size prior))
       ++ " -> "
-      ++ (show (dust-node-size after))
+      ++ (show (dust-node-size updated))
       ++ " bytes (one file changed)")
 
 
 define main :: Int -io-> Int
-  _ -> write-text stdout (dust-sample-report ())
+  _ -> write-text stdout ((dust-sample-report ()) ++ "\n")
 
 
 main 0
@@ -191,22 +191,6 @@ tests
   define dust-test-after (dust-sample-after dust-test-before)
   assert-eq (dust-node-size dust-test-before) 30 "initial tree demand computes the aggregate"
   assert-eq (dust-node-size dust-test-after) 39 "a changed leaf invalidates and recomputes its ancestors"
-  assert-eq
-    (incremental-same-revision?
-      (dust-directory-total-cache (dust-second-child dust-test-before))
-      (dust-directory-total-cache (dust-second-child dust-test-after)))
-    True
-    "the unchanged game subtree retains its cached aggregate node"
-  assert-eq
-    (dust-node-size
-      (dust-refresh-directory 20 1
-        (list
-          (dust-file "compiler.c" 2 21)
-          (dust-file "notes.txt" 1 8))
-        (dust-directory "projects" 20 1 1 0
-          (list
-            (dust-file "compiler.c" 1 12)
-            (dust-file "notes.txt" 1 8))))
-    20
-    "an equal revision reuses its prior cached total"
+  assert-eq (incremental-same-revision? (dust-directory-total-cache (dust-second-child dust-test-before)) (dust-directory-total-cache (dust-second-child dust-test-after))) True "the unchanged game subtree retains its cached aggregate node"
+  assert-eq (dust-node-size (dust-refresh-directory 20 1 (list (dust-file "compiler.c" 2 21) (dust-file "notes.txt" 1 8)) (dust-directory "projects" 20 1 1 0 (list (dust-file "compiler.c" 1 12) (dust-file "notes.txt" 1 8))))) 20 "an equal revision reuses its prior cached total"
   :incremental-directory-totals:

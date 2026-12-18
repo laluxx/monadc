@@ -1,0 +1,210 @@
+#+TITLE: Typed Context Morphisms — Cyclically Independent Telescope Checking
+#+AUTHOR: Laluxx / Monad language research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+#+PROPERTY: header-args :results output
+
+* Abstract
+
+Cycle 28 separates an =intrinsically typed= proof development for a small
+λ→×𝟙 fragment from the still-open λΠΣ𝒰Id metatheory of Monad. The new
+Agda =TypedContexts= submission equips contexts with proof-relevant
+membership and terms with their *actual* type index. In that fragment,
+renaming and simultaneous substitution have intrinsically type-preserving
+signatures; witnesses for their identity laws are written using dependent
+pattern matching and structural induction. The submitted Agda file is
+UNCHECKED because an Agda compiler is unavailable in the archive environment.
+
+In the full dependent reference calculus, the new executable model
+=typed_telescope_reference.py= independently rechecks each fibre of a
+morphism in telescope order. Two implementations (NbE and syntactic
+normalization) must agree on the expected type and the image; disagreement
+or UNKNOWN never grants admission. Finite agreement is not a derivation in
+the native trusted kernel.
+
+* 1. Definitions and orientation
+
+** 1.1 Telescopes and membership
+
+A telescope is constructed oldest-first:
+
+  Γ ::= · | Γ ▷ (x : A)
+
+Under nearest-first de Bruijn indices, its latest binder is =#0=.
+The =j=-th declaration =Aⱼ= is scoped over exactly its preceding prefix:
+
+  Γⱼ = · ▷ (x₀ : A₀) ▷ ⋯ ▷ (xⱼ₋₁ : Aⱼ₋₁)
+  Γⱼ ⊢ Aⱼ : 𝒰ᵢ.
+
+The stored =SCExpr= terms are *scope indexed*, not intrinsically typed.
+Even =SCExpr n= and =Fin n= do not prove the judgement Γ ⊢ t : A.
+
+** 1.2 Context-morphism judgement
+
+A substitution Γ ⇒ Δ supplies one target term for each source binder.
+Writing images oldest-first as (u₀, …, uₙ₋₁), their checking rule is
+inductive over the source telescope:
+
+     Δ ⊢ · : ·                                     (TCM-Empty)
+
+     Δ ⊢ σ : Γ       Γ ⊢ A : 𝒰ᵢ       Δ ⊢ u : A[σ]
+     ───────────────────────────────────────────── (TCM-Extend)
+                   Δ ⊢ (σ,u) : Γ ▷ A
+
+The first premise verifies the *entire* previous prefix; the image of a
+later binder cannot appear in the expected type of an earlier image.
+
+In the implementation, source context types are stored oldest-first,
+while the =Substitution.images= spine is nearest-first. Therefore:
+
+  prefixⱼ = images[n − j : n]
+  expectedⱼ = Aⱼ[prefixⱼ]
+  imageⱼ = images[n − 1 − j]
+
+The dependent check is Δ ⊢ imageⱼ : expectedⱼ.
+For source Γ = · ▷ (T : 𝒰₀) ▷ (x : T) and Δ = ·:
+
+  σ(T) = Unit       ⊢ Unit : 𝒰₀
+  σ(x) = Star       ⊢ Star : Unit
+
+Exchanging these images is not a legal typed morphism, even though the
+raw indices may remain in bounds.
+
+* 2. Category of typed contexts — mathematical obligations
+
+** 2.1 Identity
+
+   Γ ⊢ idΓ : Γ                   (identity)
+
+Each variable maps to itself at the appropriate dependent fibre.
+
+** 2.2 Composition
+
+   Δ ⊢ σ : Γ          Θ ⊢ τ : Δ
+   ──────────────────────────── (composition)
+           Θ ⊢ τ ∘ σ : Γ
+
+The composite sends a source variable =x= to =(σ(x))[τ]=. The new
+reference rechecks both legs AND the full composite; it does not infer
+that its validity follows from two booleans alone. This is finite
+observational evidence, not a general proof of this inference rule.
+
+** 2.3 Dependent binder extension
+
+   Δ ⊢ σ : Γ           Γ ⊢ A : 𝒰ᵢ
+   ─────────────────────────────────── (lifting)
+      Δ ▷ A[σ] ⊢ σ↑ : Γ ▷ A
+
+  σ↑(#0) = #0
+  σ↑(#(i+1)) = weaken(σ(#i)).
+
+The commutation equations for the two-binder motive of intensional Id
+are needed in the eventual proof of preservation of the =J= eliminator.
+
+** 2.4 Double binder for J
+
+   Γ, y : A, p : Id A a y ⊢ P(y,p) : 𝒰ⱼ
+
+The destination telescope has to be extended in the same order, using the
+*transported* endpoint type before the transported proof type. After both
+extensions:
+
+   Δ ▷ y : A[σ] ▷ p : Id (A[σ]) (a[σ]) y
+
+The variable =y= is =#1= in that full telescope; =p= is =#0=. A mistaken
+=#0= for =y= can look harmless in tests without dependent motives.
+
+The typed naturality theorem of J is still OPEN; Cycle 27's double-lift
+law concerns raw substitutions, not typed elimination or conversion.
+
+* 3. Agda: intrinsically typed, explicitly restricted fragment
+
+File: =proofs/Cycle28/TypedContexts.agda=
+
+  Ty    ::= ι | 𝟙 | A ⇒ B | A ⊗ B
+  Ctx   ::= ∅ | Γ ▻ A
+  Var Γ A : Set
+  Tm Γ A  : Set
+
+  Ren Γ Δ = ∀ {A} → Var Γ A → Var Δ A
+  Sub Γ Δ = ∀ {A} → Var Γ A → Tm Δ A
+
+  rename : Ren Γ Δ → Tm Γ A → Tm Δ A
+  subst  : Sub Γ Δ → Tm Γ A → Tm Δ A
+
+These signatures guarantee that, for this simple typed fragment, the
+operations cannot return a term indexed by an unrelated type. This does
+not by itself prove substitution composition, normalization, subject
+reduction, or any dependent rule. The submitted =rename-id= and =subst-id=
+proof candidates establish identity laws if Agda typechecks them.
+
+The fragment intentionally has no dependent type expressions in its
+context declarations, no Π/Σ/Id/J types, no universe cumulativity or
+conversion judgement, no proof-irrelevant equality, no untrusted axiom
+or general recursion. It must not be represented as a mechanization of
+the entire Monad foundation.
+
+* 4. Independent full-dependent finite reviewer
+
+=tests/typed_telescope_reference.py= rechecks the same instantiated
+judgements by two different implementations:
+
+  input: Γ, Δ, σ
+     ├─ α: source-indexed telescope prefix + NbE type checking
+     ├─ β: independently serialized tuples + syntactic conversion
+     ├─ compare EVERY candidate image and inferred target fibre
+     ├─ priority: UNKNOWN > disagreement > rejection/acceptance
+     └─ output: AGREED_TYPED | AGREED_REJECTED | DISAGREEMENT | UNKNOWN
+
+Unlike a trust-producing kernel, all four outputs are ordinary forgeable
+data. They have no bridge to private =Proof=, =Checked= or a theorem
+admission API. =review_lift=, =review_double_lift= and
+=review_composition= fully recheck their generated candidate morphisms.
+
+The two reviewers are implementation-distinct but not logically
+independent of the input protocol and common mathematical specification.
+Their agreement reduces risk of accidental bugs; it is not a soundness
+proof, and both can share a modeling error.
+
+* 5. Open proof obligations, ordered by dependency
+
+1. Run =agda --safe --without-K= on Cycles 26–28. Fix genuine compiler
+   errors; a source scanner is not a mechanical proof checker.
+2. Prove renaming/substitution composition for intrinsically typed
+   λ→×𝟙, without functional extensionality; verify in Agda.
+3. Define well-formed dependent telescopes, substitutions and a checked
+   universe discipline as inductive judgements in the mechanized theory.
+4. Prove type formation stability and conversion congruence under typed
+   substitution. Specify precise reduction/conversion fuel behavior.
+5. Prove dependent substitution preservation by mutual induction on
+   context formation, typing, and conversion derivations.
+6. Isolate the =J= step: indexed motive substitution, =J-β=, and the
+   two-binder lift lemma must commute with dependent target fibres.
+7. Check the full Agda-to-Monad representation correspondence and
+   integrate the compiler's independent native kernel. No trusted proof
+   can be issued by the current Core-only interface.
+
+* 6. Reproducible checks
+
+#+begin_src sh
+python3 -B core/tests/check_cycle28_typed_contexts.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle28_*.py' -q
+agda --safe --without-K -i core/proofs core/proofs/Cycle28/TypedContexts.agda
+bash core/tests/run_derivation_cycle28_native.sh
+#+end_src
+
+The native runner is designed to exit =2= when Agda or the Monad compiler
+is unavailable. Its source-only or reference-test success is not authority.
+
+* 7. Research context
+
+- Philip Wadler, Programming Language Foundations in Agda, chapters
+  "DeBruijn" and "Substitution": https://plfa.github.io/Substitution/
+- Agda internal substitution representation, including binder =Lift=:
+  https://github.com/agda/agda/blob/master/src/full/Agda/Syntax/Internal.hs
+- Lean 4 Language Reference, "The Type System" and "The Kernel":
+  https://lean-lang.org/doc/reference/latest/The-Type-System/
+
+The works are conceptual references, not code imports. The actual
+Monad typing and conversion rules must be checked independently.

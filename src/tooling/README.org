@@ -78,12 +78,12 @@ explanation, completeness proposition, and zero or more edits. Every edit has
 an applicability classification. Only machine-applicable edits participate in
 unattended =--fix=.
 
-Missing mandatory effect-arrow annotations belong to the effect phase. Their
-structured code is =effect/missing-arrow-annotation= and their safe edit
-replaces the plain arrow at the reported stage with the inferred compact
-effect arrow. The CLI still reaches this judgment through the legacy reader
-diagnostic bridge. LSP integration must connect semantic compiler diagnostics
-to =lsp_analyze_file=; it must not duplicate effect inference as textual lint.
+Missing mandatory effect-arrow annotations use the compiler's
+=MON-00589= (=effect-annotation-required=) identity; the inferred effect and
+suggested annotation remain explanatory message content, not a separate
+diagnostic or machine-applicable edit. LSP analysis preserves the compiler's
+registry ID as =Diagnostic.code= through =lsp_analysis.c=. Effect inference
+remains compiler-owned; tooling must not duplicate it as textual lint.
 
 * Core judgments
 

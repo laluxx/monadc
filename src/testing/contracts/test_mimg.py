@@ -1,4 +1,4 @@
-"""Contracts for the portable Monad live-image container kernel."""
+"""Contracts for the portable Monad live-image container and JIT cache."""
 
 from pathlib import Path
 import shutil
@@ -19,7 +19,7 @@ class MonadImageContracts(unittest.TestCase):
             work = Path(td)
             harness = work / "mimg_contract.c"
             harness.write_text(r'''
-#include "mimg/mimg.h"
+#include "mimg/cache.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +50,31 @@ int main(int argc, char **argv) {
     if (size != sizeof(bindings) || memcmp(data, bindings, sizeof(bindings)))
         return 5;
     free(data);
+
+    unsigned char object[64] = {0x7f, 'E', 'L', 'F'};
+    uint8_t fingerprint[32];
+    for (unsigned i = 0; i < sizeof(fingerprint); ++i)
+        fingerprint[i] = (uint8_t)(i * 3 + 1);
+    if (!monad_mimg_write_jit_object(argv[1], fingerprint, object,
+                                     sizeof(object), &error))
+        return 6;
+    data = NULL;
+    size_t object_size = 0;
+    if (!monad_mimg_read_jit_object(argv[1], fingerprint, &data, &object_size,
+                                    &error))
+        return 7;
+    if (object_size != sizeof(object) ||
+        memcmp(data, object, sizeof(object)))
+        return 8;
+    free(data);
+    uint8_t wrong_fingerprint[32] = {0};
+    data = NULL;
+    object_size = 0;
+    if (monad_mimg_read_jit_object(argv[1], wrong_fingerprint, &data,
+                                   &object_size, &error))
+        return 9;
+    if (data || object_size)
+        return 10;
     return 0;
 }
 ''')
@@ -57,9 +82,10 @@ int main(int argc, char **argv) {
             subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
                  str(harness), str(ROOT / "src/mimg/mimg.c"),
-                 str(ROOT / "src/glyph/src/sha256.c"),
+                 str(ROOT / "src/mimg/cache.c"),
+                 str(ROOT / "src/HIR/src/hir_sha256.c"),
                  "-iquote", str(ROOT / "src"),
-                 "-iquote", str(ROOT / "src/glyph/src"),
+                 "-iquote", str(ROOT / "src/HIR/src"),
                  "-o", str(binary)], check=True, capture_output=True, text=True,
             )
             image = work / "session.mimg"
@@ -80,9 +106,9 @@ int main(int argc, char **argv) {
             subprocess.run(
                 [cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
                  str(verifier), str(ROOT / "src/mimg/mimg.c"),
-                 str(ROOT / "src/glyph/src/sha256.c"),
+                 str(ROOT / "src/HIR/src/hir_sha256.c"),
                  "-iquote", str(ROOT / "src"),
-                 "-iquote", str(ROOT / "src/glyph/src"),
+                 "-iquote", str(ROOT / "src/HIR/src"),
                  "-o", str(verify_binary)], check=True,
                  capture_output=True, text=True,
             )

@@ -1,0 +1,15 @@
+:TEST-ID tests.wisp.underscored-identifier-not-mixfix
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Underscored word identifiers are not classified as binary mixfix operators.
+:TEST-ATOM The signature "_named_" has one argument and must not receive binary-operator arity.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+module Main [_named_ tests]
+
+_named_ : Int → Int
+_named_ value = value + 1
+
+tests
+  assert-eq (_named_ 41) 42 "underscore word name keeps unary function arity"

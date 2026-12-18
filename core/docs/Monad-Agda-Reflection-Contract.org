@@ -1,0 +1,219 @@
+#+TITLE: Monad — Reflective Core and Executable GADT Languages
+#+SUBTITLE: Cycle 46 · Agda.Builtin.Reflection source-port and Lean 4-grade elaboration boundary
+#+AUTHOR: Laluxx / Monad Core
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* I. Status, provenance, and binding commitments
+
+This document is a *normative compiler target* and *research specification*,
+not a claim that the present production compiler implements every operation.
+The source declarations in =Builtin.Reflection= deliberately approach Agda's
+native notation and constructor vocabulary. Actual implementation is
+independent work, not a verbatim replacement of Agda's compiler or Lean's
+kernel. Preserve upstream licensing and attribution for future source copies.
+
+Primary sources inspected for this cycle:
+- [[https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Reflection.agda][Agda.Builtin.Reflection — upstream 455-line source]]
+- [[https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Reflection/Properties.agda][Agda.Builtin.Reflection.Properties]]
+- [[https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Reflection/External.agda][Agda.Builtin.Reflection.External]]
+- [[https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/][Lean 4 elaboration and kernel checking]]
+- [[https://lean-lang.org/doc/reference/latest/Notations-and-Macros/Macros/][Lean 4 hygienic quotation and macro scopes]]
+- [[https://lean-lang.org/doc/reference/latest/Notations-and-Macros/Elaborators/][Lean 4 term and command elaborators]]
+
+The upstream Agda distribution and =agda-stdlib= are separate libraries.
+=Agda.Builtin.Reflection= has a compiler-owned TC interface; the type's
+ordinary constructors alone do NOT implement quotation, unification or kernel
+checking.
+
+* II. Syntax is data; proofs require rechecking
+
+#+begin_example
+  Unicode source               Compiler quotation      Reflected Term
+  ──────────────               ──────────────────      ──────────────
+  Γ ⊢ t : A                 ─→   quote / syntax ─────→  Term
+                                                        │
+                                                 macro / elaboration
+                                                        │
+                                                        ▼
+                                                scoped typed HIR
+                                                        │
+                                                  independent kernel
+                                                        │
+                                                        ▼
+                                             checked theorem / executable
+#+end_example
+
+There is NO trusted proof constructor in this reflected layer.
+A reflected term may contain unknown syntax, free variables, metavariables,
+postulates, or unsupported sorts. Such a term is useful for tooling, not proof
+evidence. The conversion =Term → Checked= is intentionally absent. Only a
+fully explicit elaborated proof term validated by the independent kernel
+may enter a sealed theorem type. A trusted theorem may not depend on
+unchecked opaque external definitions or hidden axioms.
+
+* III. Exact upstream constructor families
+
+#+begin_example
+  Name / Meta (opaque compiler identities)
+  Associativity, Precedence, Fixity
+  Visibility, Relevance, Quantity, Modality, ArgInfo, Arg, Abs
+  Blocker = blockerAny | blockerAll | blockerMeta
+  Literal = nat | word64 | float | char | string | name | meta
+  Term    = var | con | def | lam | pat-lam | pi
+          | agda-sort | lit | meta | unknown
+  Sort    = set | lit | prop | propLit | inf | unknown
+  Pattern = con | dot | var | lit | proj | absurd
+  Clause  = clause telescope patterns body | absurd-clause telescope patterns
+  Definition = function | data-type | record-type | data-cons | axiom | prim-fun
+  ErrorPart  = strErr | termErr | pattErr | nameErr
+#+end_example
+
+Overloaded constructors (e.g. =lit=, =var=, =con= and =meta=) are resolved
+using their expected owner GADT and dependent target type, not by renaming
+source syntax. Compiler identifiers for =Name= and =Meta= MUST be opaque.
+String renderings are for diagnostics only and may not establish identity.
+
+=ReflectedType= is a synonym for =Term= in the reflected AST. It must never
+be conflated with Monad's =Set ℓ= universe. Monad uses =Set= for mathematical
+sorts, while preserving the upstream object-language distinction between
+=Sort.set=, =Sort.prop=, =Sort.inf= and unknown sorts in quotations.
+=Sort.prop= and =Sort.inf= do not grant Monad a new trusted sort without a
+separately reviewed kernel implementation and its conversion rules.
+
+* IV. Contexts, quotation, and hygiene
+
+A reflected variable =var i args= uses de Bruijn index =i=; binders extend
+its context structurally. An =Abs= carries an informative binder name, but
+that name is not the semantic variable identity. =lam= and the dependent
+codomain of =pi= extend the context by one. Clause telescopes are ordered
+oldest-to-newest and the type of the i-th binder is scoped by exactly the
+preceding i binders. Dot patterns are checked *under the clause telescope*.
+Absurd patterns must not have right-hand sides.
+
+The pure =Builtin.Reflection.Scope= module recursively observes syntactic
+scoping and produces a ScopeObservation. It is not proof certification.
+It may return EscapedIndex or UnknownScope, and neither branch may be
+collapsed into a success. An observation does not validate binder types,
+coverage, termination, positivity, defeq, meta assignments, or declaration
+identities. Reference JSON names are for test syntax only and are never
+compiler-generated Name values.
+
+A later hygienic quotation implementation MUST preserve source binder
+identity, fresh macro scopes and the provenance of antiquotations. Agda's
+quoteTC and Lean 4's macro quotation solve related but not identical tasks:
+Lean's Syntax quotation is parsed/unelaborated, while Agda's reflected Term
+carries the built-in representation exposed to TC. Monad shall document
+which representation is being quoted and use an explicit staged bridge.
+
+* V. TC is an opaque compile-time effect
+
+=TC A= is compiler-owned. Its primitives include returnTC/bindTC, unification,
+inferType/checkType, normalise/reduce, quotation/unquotation, inspection of
+context/declarations, fresh names, declaration and definition operations,
+constraint blockers, instance resolution, and compilation pragmas. Every
+primitive must be implemented in the compiler and indexed in diagnostics.
+There must be NO user-defined constructor for TC or silent IO coercion.
+
+Environment mutations require transaction semantics. On failed elaboration,
+undo any introduced declarations, pending equations, meta assignments and
+macro registrations. =runSpeculative= commits only on the explicit true
+result; failed checks must restore the former environment. =commitTC=
+marks a deliberately non-rollback operation and must be scoped to documented,
+authorized declaration elaboration. Blocking on unsolved metavariables is an
+UNKNOWN/stuck result, not success. Work exhaustion is also UNKNOWN.
+
+=declarePostulate= is an Agda compatibility interface, not a mechanism for
+minting axiom-free proof certificates. Modules using postulates must carry
+explicit axiom dependencies; a kernel mode that disallows axioms must reject
+the declarations rather than treating them as proved theorems. Similarly,
+=pragmaForeign= and =pragmaCompile= may affect code generation but may not
+alter the trusted definitional equality relation or kernel axioms.
+
+* VI. External effects are an explicitly unsafe dependency
+
+The actual Agda.Builtin.Reflection.External provides =execTC=. Monad keeps
+that name for fidelity but places it in =Builtin.Reflection.External=.
+Execution is disabled without explicit compile-time capability permission,
+recorded arguments, reproducible build policy and a sandbox. A successful
+external process result is just untrusted String data. It cannot construct
+a proof even if it prints an AST. Every emitted term must be independently
+elaborated and checked, and any external solver result treated as advice.
+
+* VII. Source language and HIR preservation
+
+The source is deliberately written with Agda-style multiline GADT clauses,
+meaningful constructor alignment, Unicode operators and keyword-free top-level
+equations. Monad shall parse =Set= universes and mixfix names; no =method= or
+=define= keyword is required for inferable ownership. Constructors of the
+same name in distinct GADTs are disambiguated by types, including dependent
+refinement. Unicode byte offset, scalar column and grapheme display column
+must remain distinct in diagnostics.
+
+HIR retains:
+- original source span and macro expansion provenance (SourceInfo);
+- binder ID, visibility, relevance, quantity, erasure and universe levels;
+- expected type, meta-blocker state, and synthesized type judgment;
+- clause telescope, patterns, inaccessible/forced arguments and absurdity;
+- original diagnostic name plus hygienic resolved Name identity;
+- the explicit compile-time TC effect/capability boundary.
+
+The compiler MUST NOT translate reflective unknowns or blocked constraints
+into unchecked constants. Code generation uses only checked HIR and preserves
+semantic equality independent of pretty-printing. Typed executable GADT
+languages can add notation and computation, never theorem axioms.
+
+* VIII. Executable acceptance and negative cases
+
+Positive native tests (not yet claimed to pass):
+1. Quote a closed λ with Unicode binder and reconstruct its type.
+2. Quote a Π-type; verify the domain and codomain scoping separately.
+3. Elaborate a clause telescope with dependent entries in order.
+4. Correctly reconstruct visible, hidden, instance and erased arguments.
+5. Define a function through TC in a transaction, quote it, check it.
+6. Two alpha-renamed quotations produce equivalent scoped meanings.
+7. Recheck a generated equality proof independently after elaboration.
+8. Preserve SourceInfo through a hygienic macro and the HIR pipeline.
+
+Mandatory negative tests:
+1. Reject =var 0= in an empty Γ or a forward telescope reference.
+2. Do not certify unknown, blocked, or unsolved metavariable terms.
+3. Reject malformed arg modality/quantity, absurd clause with a body.
+4. Reject duplicate fields, noncanonical wire forms and forged authority.
+5. Abort a failed declaration transaction without leaking state.
+6. Reject an unbounded elaboration or speculative expansion on budget.
+7. Reject an illicit =Term → Checked= cast or proof from a Bool.
+8. Reject external execution without explicit authorization.
+9. Reject proof depending on external process text without kernel checking.
+10. Reject postulate-dependent theorem in axiom-free kernel mode.
+11. Reject a Name collision based only on display strings.
+12. Reject unsupported Prop/Inf universes rather than assuming semantics.
+
+* IX. What Cycle 46 actually checks
+
+The independent Python reference runs finite, resource-bounded structural
+observations and strict canonical JSON parsing. Its result is one of:
+=OBSERVED_SCOPED=, =REJECTED=, =UNKNOWN=. The first outcome means ONLY
+that the visited syntax was structurally scoped. This is not a typed HIR
+result, a native monadc acceptance result, a mechanized Agda proof, or a
+trusted theorem. The source-contract suite verifies API coverage, stable
+GADT constructor names, and absence of unchecked proof issuers.
+
+* X. Ordered follow-up implementation work
+
+1. Register compiler-owned Name/Meta and TC primitive semantics in one table.
+2. Typecheck mutual reflection GADTs and overloaded constructors in monadc.
+3. Implement hygienic quotation/unquotation and stable provenance in HIR.
+4. Enforce capability-aware transactions and negative acceptance cases.
+5. Implement independent kernel rechecking of generated proof terms.
+6. Add declaration elaboration, pattern lambda and macro integration tests.
+7. Only then expose interactive tactics and programmatic syntax generation.
+
+* XI. Editorial standard
+
+A module about type theory must read like type theory. Its type signature
+comes before its equations. Unicode is the default mathematical alphabet.
+Guard conditions are vertically aligned by meaning. GADT constructor colons
+line up as a block. Avoid meaningless synonyms and duplicated trusted data.
+Every compiler assumption must appear in an .org contract, and each new
+cycle must provide only the genuine file delta against the preceding cycle.

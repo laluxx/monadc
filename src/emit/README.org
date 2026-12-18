@@ -1,4 +1,4 @@
-#+TITLE: Monad Emit — Verified Native Emission Layer
+#+TITLE: Monad Emit — HIR Verified Native Emission Layer
 #+DATE: 2026-10-07
 #+LANGUAGE: en
 #+OPTIONS: toc:2 num:t
@@ -6,10 +6,18 @@
 
 * Purpose
 
-=emit= is Monad's operational lowering and native-emission subsystem.  Its
+=emit= is Monad's HIR operational lowering and native-emission subsystem.
+HIR is the public compiler IR vocabulary as of Cycle 03. =hir.h= provides a
+verified, deep-owned multi-function module and compiles its functions via
+existing Emit machinery. Existing =ir_*= function symbols and MDIR payloads
+remain internal compatibility ABI until their migration can be verified.
+See =HIR.org= for the precise HIR boundary, =C_FRONTEND.org= for the
+future ISO C frontend and Clang-replacement strategy, and =TODO.org= for port
+parity. Its
 input is already-lowered compiler IR; its output is optimized IR, machine IR,
-object bytes, or a W^X executable image.  It is deliberately not a parser,
-source-language lowering layer, or QTT authority checker.
+object bytes, or a W^X executable image. Cycle 08 adds a narrow typed C-AST
+adapter into the existing HIR; Emit still has no source parser and is not a
+QTT authority checker.
 
 The intended authority flow is:
 
@@ -18,20 +26,32 @@ QTT meaning
    |
    | explicit runtime projection
    v
-sealed Glyph graph
+sealed HIR graph
    |
    | verified operational lowering
    v
-Emit IR -> optimized IR -> machine IR -> allocated MIR -> bytes/relocations
+HIR module -> verified SSA -> optimized HIR -> machine IR -> allocated MIR -> bytes/relocations
                                                         -> object or W^X image
 #+END_EXAMPLE
 
-QTT owns quantity/effect/capability meaning.  Glyph owns its verified executable
-graph.  Emit owns preservation of runtime behavior below that boundary.  An
-Emit effect bit is therefore an operational code-motion fact, never permission
+QTT owns quantity/effect/capability meaning. The HIR graph owns its verified
+executable topology. Emit owns preservation of runtime behavior below that
+boundary. An Emit effect bit is therefore an operational code-motion fact, never permission
 to invent or widen a source-level capability.
 
-There is no frontend AST escape hatch in this directory.
+=src/HIR/= is a separate typed graph representation; =integration/hir_graph_emit.c=
+and =hir_graph_emit_artifact.c= lower verified graph artifacts into this
+directory's operational SSA HIR. These are distinct IR layers. The adapter
+objects are part of =libmonad_emit.a=; the graph kernel remains a separate
+static link dependency.
+
+Cycle 08 adds a *typed and bounded C AST adapter* that explicitly elaborates
+through the existing HIR semantic constructors and verifier. It is not a
+second compiler IR and does not bypass SSA verification. There is no general
+C parser or conforming C compiler yet; width/unsigned/pointer semantics
+remain explicit blockers until modeled in shared HIR. The graph-HIR artifact
+entry point replays HIR's QTT dialect verifier; Emit does not perform QTT
+inference or effect checking.
 
 * Architecture
 
@@ -53,6 +73,24 @@ There is no frontend AST escape hatch in this directory.
 no-overflow/narrowing evidence, and =EFFECTS_KNOWN= authority do not survive the
 byte boundary.  Imported IR is structurally verified and canonical metadata is
 reconstructed from semantics that are locally derivable.
+
+** HIR modules, transport and cache (Cycle 03)
+
+| Files | Responsibility |
+|-------+----------------|
+| =hir.h= and =hir_ops.h= | Unified HIR API, stable source-facing opcode vocabulary |
+| =hir_module.c= | Verified deep-owned definitions, entry points, call graph, SCC |
+| =integration/hir_graph_emit.c= | Verified graph-HIR value projection into Emit SSA |
+| =integration/hir_graph_emit_artifact.c= | QTT dialect gate before graph projection |
+| =hir_wire.c= | Canonical SHA-256-protected MHIR multi-function envelope |
+| =hir_sha256.c= | Streaming SHA-256 for module and cache integrity |
+| =hir_cache.c= | Target/policy-scoped artifact identities and atomic file cache |
+| =hir_compile.c= | Transactional module optimization and x86-64 object dispatch |
+| =HIR.org=, =TODO.org= | Living language boundary and backend parity roadmap |
+
+The original single-function MDIR codec remains a versioned payload inside
+MHIR. It carries no proof authority across serialization. HIR verification
+happens after the outer frame and inner instructions have been decoded.
 
 ** Runtime ABI as executable specification
 
@@ -194,6 +232,7 @@ It performs warning-as-error syntax checks, source-tree architecture/hygiene
 auditing, builds the static library, and executes all =tests/test_*.c= contracts.
 The current suite includes:
 
+- sealed graph HIR -> verified Emit module -> optimized native object linked and executed at O0 and O2;
 - verified IR -> O2 -> evaluator -> =MDIR= -> verified MIR -> ELF smoke coverage;
 - runtime-ABI and optimizer-pass catalog invariants;
 - symbol/import/verifier contracts;
@@ -212,6 +251,7 @@ make analyze-all    # analyzer over every Emit translation unit
 make oracle         # VM/native differential oracle
 make coverage       # gcov-compatible coverage build
 make fuzz-mdir      # build libFuzzer + ASan/UBSan hostile MDIR harness
+make hir-graph-acceptance # sealed graph HIR through native execution at O0/O2
 #+END_SRC
 
 The handoff contract is:
@@ -232,13 +272,22 @@ removing optimizer semantics from the check.
 
 * Repository integration
 
-This package is self-contained Emit source.  =integration/apply_cycle3.py= in
-the handoff archive is intended to be run from the Monad compiler repository
-root.  It performs the parent-tree cleanup that cannot be represented inside
-this extracted subsystem: removal of obsolete one-shot import tooling and its
-historical extraction contract, cleanup of the old project blurb/context note,
-conversion of semantic comment headings throughout =src=, retirement of an old
-Emit snapshot if still present, and a final repository-level identity scan.
+The native CLI adapter uses the parent compiler's diagnostic API; the root
+compiler provides it, and =test_emit_cli= links the real
+=../compiler_diagnostic.c=. Graph-HIR integration also requires the sibling
+=src/HIR= package; =make all= builds its kernel archive under
+=$(BUILD)/hir_graph/=. Static graph consumers link =libmonad_emit.a= followed
+by =libmonad_hir_graph.a=. Consumers of =hir_emit_lower_artifact= additionally
+link the production QTT bridge between those archives. The root compiler build
+still does not publish graph-HIR artifacts from its QTT pipeline.
+
+=integration/apply_cycle3.py= in the handoff archive is intended to be run from
+the Monad compiler repository root. It performs the parent-tree cleanup that
+cannot be represented inside this extracted subsystem: removal of obsolete
+one-shot import tooling and its historical extraction contract, cleanup of the
+old project blurb/context note, conversion of semantic comment headings
+throughout =src=, retirement of an old Emit snapshot if still present, and a
+final repository-level identity scan.
 
 The integration script constructs retired spellings at runtime, so the script
 itself does not reintroduce the vocabulary it is designed to eliminate.
@@ -276,9 +325,73 @@ release evidence used for handoff.
 
 See [[file:CYCLE1.org][Cycle 1 invariants, fixes and evidence]] and
 [[file:CYCLE1_RELEASE.org][source-only release contract]].  This Emit-only
-cycle preserves the QTT/Glyph authority separation while strengthening
+cycle preserves the QTT/HIR-graph authority separation while strengthening
 native bounds checks, immutable machine encoding, transactional object
 fallbacks, x86-64 rel32 checks, and SSA-safe algebraic transforms.  The
 new native integer differential test runs 256 evaluator/native comparisons
 on supported Linux x86-64 hosts.  It is a bounded test corpus, not a
 claim of complete opcode legalization or production ABI conformance.
+
+* Cycle 04 — typed HIR equations and auto-run contracts
+
+=hir_semantic.h= implements typed, scoped, guarded HIR semantic equations
+and verified lowering to existing SSA. =make hir-contracts= runs the
+stdlib-only Python acceptance suite in =contrats/=; see =CYCLE4.org= and
+=PORTING.org= for scope, target limits and the road to Cycle 20.
+
+* Cycle 05 — HIR Option/Result and structural patterns
+
+=hir_semantic.h= now models tagged =Option Int= and =Result Int Int=,
+exhaustive matches with per-arm lexical binders and typed named regions.
+See =CYCLE5.org= and =contrats/test_hir_patterns.py=. Run =make hir-contracts=
+or =make hir-patterns-acceptance= for the new native/SSA corpus.
+The standalone acceptance target links all five pattern cases at O0 and O2,
+including the nested tagged-join case.
+The scalar native ABI remains unchanged; general ADTs and resource effects
+are deferred rather than represented by unverified stubs.
+
+* Cycle 06 canonical HIR Lisp
+
+=hir_sexp.h= defines a bounded structural Lisp reader/writer for precisely
+the same typed HIR semantic tree projected by =hir_sem_print=. See =CYCLE6.org=
+for syntax, memory ownership, optimizer context isolation and limitations.
+Run =make hir-contracts= for autonomous Python regression checks.
+
+* Cycle 07 — AArch64 scalar native ELF
+
+=hir_module_emit_object= now accepts an AAPCS64/ELF target for verified scalar
+integer HIR and emits genuine AArch64 relocatable object code. Internal and
+external calls use =R_AARCH64_CALL26=. Other target writers remain unchanged.
+Run =make hir-a64-acceptance= and consult =CYCLE7.org=. Cycle 07 initially
+rejected PHIs and trapping divide/mod; Cycle 08 adds edge-specific PHI copies
+and checked signed division/modulo. =make hir-c-a64-acceptance= cross-links and
+runs the expanded O0/O2 corpus under QEMU. Physical AArch64 hardware remains
+unverified. FP/SIMD, aggregate ABI, stack-passed arguments, Mach-O and register
+allocation remain unsupported.
+
+** Cycle 08 — shared C/Monad HIR boundary and AArch64 control flow
+
+=hir_c_abi.[ch]= owns target-specific LP64/LLP64 scalar layout and integer
+conversion rules. =hir_c_frontend.[ch]= is the initial typed C expression-AST
+adapter into *the same HIR* as Monad mathematical and Lisp syntax. The
+AArch64 backend now resolves PHIs on incoming edges without mutating input
+IR, enables nested guards and loop-carried PHIs, and explicitly traps invalid
+signed divide/mod inputs. QEMU ran the O0/O2 linked AArch64 corpus, including
+the four zero/overflow trap cases. This is not a C parser or a conforming C
+compiler; the supported typed AST is limited to signed 64-bit expressions.
+See =CYCLE8.org= and =C_FRONTEND.org= for evidence and the missing
+types/memory/atomic prerequisites.
+
+** Cycle 10 — persistent typed signatures and bitvector semantics
+
+=hir_typed.h= wraps a verified HIR module in canonical MHTY v1 transport with
+owned scalar signatures and target ABI identity. =hir_abi_classify= plans
+scalar GPR/FPR/stack locations for SysV AMD64, Win64 and AAPCS64, but does not
+lower calls or prove narrow-integer extension. =hir_bitvector.h= provides
+width-indexed signed/unsigned arithmetic, conversions and C-definedness
+reference semantics. The type table is metadata: executable SSA values remain
+the existing representation, and the oracle is not wired into optimization or
+code generation. Cycle 09 was skipped at the user's direction; Cycle 10 is
+layered directly on Cycle 08. Use =make hir-typed-acceptance= and see
+=HIR_TYPED.org= and =CYCLE10.org=. Per-value type IDs, narrow ABI lowering,
+general C parsing and memory/provenance remain unimplemented.

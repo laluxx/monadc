@@ -32,7 +32,7 @@ class AstTransactionTests(unittest.TestCase):
             executable = Path(directory) / "host"
             sources = ["features.c", "macro.c", "pmatch.c", "reader.c",
                        "reader_diagnostic.c", "reader_syntax.c", "types.c",
-                       "wisp.c", "wisp_syntax_policy.c"]
+                       "wisp.c", "wisp_arity.c", "wisp_syntax_policy.c"]
             built = subprocess.run(
                 ["cc", "-g", "-fsanitize=address", "-fno-omit-frame-pointer",
                  "-std=c99", "-D_GNU_SOURCE", "-iquote", str(ROOT / "src"),

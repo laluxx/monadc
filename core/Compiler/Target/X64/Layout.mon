@@ -1,0 +1,811 @@
+;;; Layout.mon --- Checked short/near x86-64 CFG geometry and fixups
+
+:author   Laluxx
+:version  0.4.0
+:keywords compiler block-labels branch-fixups rel32 two-pass checked-layout
+
+;;; Commentary:
+
+ x86 relative branches encode PC-relative displacements from the byte
+ *after* the displacement. The assembler is no longer available to repair
+ a compiler's mistakes: E9 has a 4-byte displacement at opcode+1, 0F 85
+ has its displacement at opcode+2. EB/75 use signed disp8.
+
+ This module reserves all branch holes in pass one, records actual byte
+ locations of nominal blocks, then resolves every hole against the
+ completed label table in pass two. The function prelude also contains a
+ mandatory entry jump: native block order is not entry order. Final offsets are chosen by bounded branch relaxation before resolution.
+
+ The result retains the original labels, branch sites and block intervals.
+ A separate verifier reconstructs the intended control-flow edges from
+ these facts, checks displacement arithmetic, and detects forged labels,
+ overlapping writes, absent destinations and skipped nominal entry blocks.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Maybe
+import Data.Nat
+import Data.Either
+import Compiler.IR.CFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.Select
+import Compiler.Target.X64.Verify
+import Compiler.Support.Bytes
+import Compiler.Target.X64.Encode
+import Compiler.Target.X64.RelativeEncoding
+
+import Compiler.IR.Names
+
+import Compiler.Support.NatSet
+
+import Compiler.IR.Operation
+
+module Compiler.Target.X64.Layout where
+
+
+layout-natural-add : Nat → Nat → Nat
+layout-natural-add Z right = right
+layout-natural-add (S left) right = S (layout-natural-add left right)
+
+layout-natural-subtract : Nat → Nat → Nat
+layout-natural-subtract left Z = left
+layout-natural-subtract Z (S _) = Z
+layout-natural-subtract (S left) (S right) =
+  layout-natural-subtract left right
+
+layout-natural-less? : Nat → Nat → Bool
+layout-natural-less? Z Z = False
+layout-natural-less? Z (S _) = True
+layout-natural-less? (S _) Z = False
+layout-natural-less? (S left) (S right) =
+  layout-natural-less? left right
+
+layout-natural-less-or-equal? : Nat → Nat → Bool
+layout-natural-less-or-equal? Z _ = True
+layout-natural-less-or-equal? (S _) Z = False
+layout-natural-less-or-equal? (S left) (S right) =
+  layout-natural-less-or-equal? left right
+
+
+;;; I. Labels, patch sites and exact code extents
+
+data LabelAddress :: Set
+  LabelAt : BlockId → Nat → LabelAddress
+
+data BranchPatch :: Set
+  PatchPC32 : Nat → BlockId → BranchPatch
+  PatchPC8 : Nat → BlockId → BranchPatch
+
+data BlockExtent :: Set
+  ExtentOf : BlockId → Nat → Nat → BlockExtent
+
+data EncodedTerminal :: Set
+  TerminalBytes : ByteVector → List BranchPatch → EncodedTerminal
+
+data BlockEmission :: Set
+  EmittedBlock : ByteVector → List BranchPatch → BlockEmission
+
+data PassOne :: Set
+  UnresolvedCode : ByteVector → List LabelAddress →
+                   List BranchPatch → List BlockExtent → PassOne
+
+data LaidOutText :: Set
+  TextOf : ByteVector → List LabelAddress →
+           List BranchPatch → List BlockExtent → Nat → LaidOutText
+
+text-bytes : LaidOutText → ByteVector
+text-bytes (TextOf bytes _ _ _ _) = bytes
+
+text-labels : LaidOutText → List LabelAddress
+text-labels (TextOf _ labels _ _ _) = labels
+
+text-patches : LaidOutText → List BranchPatch
+text-patches (TextOf _ _ patches _ _) = patches
+
+text-extents : LaidOutText → List BlockExtent
+text-extents (TextOf _ _ _ extents _) = extents
+
+text-entry-address : LaidOutText → Nat
+text-entry-address (TextOf _ _ _ _ entry) = entry
+
+label-name : LabelAddress → BlockId
+label-name (LabelAt name _) = name
+
+label-offset : LabelAddress → Nat
+label-offset (LabelAt _ offset) = offset
+
+patch-location : BranchPatch → Nat
+patch-location (PatchPC32 offset _) = offset
+patch-location (PatchPC8 offset _) = offset
+
+patch-destination : BranchPatch → BlockId
+patch-destination (PatchPC32 _ name) = name
+patch-destination (PatchPC8 _ name) = name
+
+patch-relative-size : BranchPatch → RelativeSize
+patch-relative-size (PatchPC32 _ _) = Relative32
+patch-relative-size (PatchPC8 _ _) = Relative8
+
+patch-width : BranchPatch → Nat
+patch-width patch = relative-width (patch-relative-size patch)
+
+patch-end : BranchPatch → Nat
+patch-end patch = nat-add (patch-location patch) (patch-width patch)
+
+relative-branch-patch : RelativeSize → Nat → BlockId → BranchPatch
+relative-branch-patch Relative8 = PatchPC8
+relative-branch-patch Relative32 = PatchPC32
+
+extent-name : BlockExtent → BlockId
+extent-name (ExtentOf name _ _) = name
+
+extent-start : BlockExtent → Nat
+extent-start (ExtentOf _ start _) = start
+
+extent-end : BlockExtent → Nat
+extent-end (ExtentOf _ _ end) = end
+
+label-names : List LabelAddress → List BlockId
+label-names [] = []
+label-names (LabelAt name _ ∷ rest) = name ∷ label-names rest
+
+layout-block-id-member? : BlockId → List BlockId → Bool
+layout-block-id-member? _ [] = False
+layout-block-id-member? wanted (head ∷ rest) =
+  (if (_≡ᵇ_ wanted head)
+      True
+      (layout-block-id-member? wanted rest))
+
+find-label : BlockId → List LabelAddress → Maybe Nat
+find-label _ [] = Nothing
+find-label wanted (LabelAt name offset ∷ rest) =
+  (if (_≡ᵇ_ wanted name)
+      (Just offset)
+      (find-label wanted rest))
+find-label wanted (_ ∷ rest) = find-label wanted rest
+
+
+;;; II. Errors preserve the failing address or nominal target
+
+data LayoutError :: Set
+  InstructionEncodingRejected : EncodingError → LayoutError
+  DuplicateBlockLabel : BlockId → LayoutError
+  MissingBlockLabel : BlockId → LayoutError
+  PatchBeyondCode : Nat → LayoutError
+  PatchOverlap : Nat → LayoutError
+  BranchOutOfRange : Nat → BlockId → LayoutError
+  EntryOutsideBody : BlockId → LayoutError
+  BrokenBlockInterval : BlockId → LayoutError
+  BytePatchRejected : ByteError → LayoutError
+  CorruptedBranchHole : Nat → LayoutError
+  InvalidWidthPlan : LayoutError
+  InvalidGeometry : LayoutError
+
+
+;;; III. Near-only compatibility templates; explicit successors
+
+encode-terminal : Terminal → EncodedTerminal
+encode-terminal (JumpBlock target) =
+  TerminalBytes [233 , 0 , 0 , 0 , 0] [PatchPC32 1 target]
+encode-terminal (BranchNonzero yes no) =
+  TerminalBytes [15 , 133 , 0 , 0 , 0 , 0 , 233 , 0 , 0 , 0 , 0]
+    [PatchPC32 2 yes , PatchPC32 7 no]
+encode-terminal ReturnWord = TerminalBytes [195] []
+encode-terminal (RaiseTrap _) = TerminalBytes [15 , 11] []
+
+encoded-terminal-width : EncodedTerminal → Nat
+encoded-terminal-width (TerminalBytes bytes _) = length bytes
+
+| Legacy near-only width. Relaxed users must decode actual terminal sites.
+terminal-width : Terminal → Nat
+terminal-width terminal =
+  encoded-terminal-width (encode-terminal terminal)
+
+encoded-terminal-hole-count : EncodedTerminal → Nat
+encoded-terminal-hole-count (TerminalBytes _ holes) = length holes
+
+terminal-hole-count : Terminal → Nat
+terminal-hole-count terminal =
+  encoded-terminal-hole-count (encode-terminal terminal)
+
+shift-patch : Nat → BranchPatch → BranchPatch
+shift-patch displacement patch =
+  relative-branch-patch (patch-relative-size patch)
+    (nat-add displacement (patch-location patch)) (patch-destination patch)
+
+shift-patches : Nat → List BranchPatch → List BranchPatch
+shift-patches _ [] = []
+shift-patches offset (head ∷ rest) =
+  shift-patch offset head ∷ shift-patches offset rest
+
+emit-block : FramePlan → NativeBlock → Either LayoutError BlockEmission
+emit-block frame (NativeBasicBlock _ fragments preparation terminal) =
+  encode-fragments frame fragments
+    | Left err = Left (InstructionEncodingRejected err)
+    | Right fragmentsBytes =
+        encode-instructions frame preparation
+          | Left err = Left (InstructionEncodingRejected err)
+          | Right preparationBytes =
+              encode-terminal terminal
+                | TerminalBytes terminalBytes holes =
+                    Right (EmittedBlock
+                      (fragmentsBytes ++ preparationBytes ++ terminalBytes)
+                      (shift-patches
+                        (layout-natural-add (length fragmentsBytes)
+                          (length preparationBytes))
+                        holes))
+
+
+;;; IV. Legacy near-only block layout, retained for compatibility
+
+| Extents include terminal instructions. All blocks are laid out once;
+| the entry block does not have to be the first listed block.
+layout-blocks : FramePlan → Nat → List NativeBlock →
+                Either LayoutError PassOne
+layout-blocks _ _ [] = Right (UnresolvedCode [] [] [] [])
+layout-blocks frame origin (block ∷ rest) =
+  emit-block frame block
+    | Left err = Left err
+    | Right (EmittedBlock bytes holes) =
+        layout-blocks frame (layout-natural-add origin (length bytes)) rest
+          | Left err = Left err
+          | Right (UnresolvedCode tail labels patches extents) =
+              Right (UnresolvedCode
+                (bytes ++ tail)
+                (LabelAt (native-block-id block) origin ∷ labels)
+                (shift-patches origin holes ++ patches)
+                (ExtentOf (native-block-id block) origin
+                          (layout-natural-add origin (length bytes)) ∷ extents))
+
+;;; V. Shared branch relaxation over pre-encoded bodies.
+;;;    Nytrix object64.c: mach_add_patch_kind, mach_add_patch_short;
+;;;    object/loop_align.h: mach_build_block_align / mach_emit_align_nops.
+;;;
+;;; No caller may infer widths from a constant near instruction size.
+;;; The body payload is encoded once; trial layouts carry only lengths,
+;;; shared payloads and terminal templates. Calls use the same planner
+;;; and rebase their relocations only after the final labels are known.
+
+data LayoutBody :: Set
+  BodyForLayout : BlockId → Nat → ByteVector → Terminal → LayoutBody
+
+layout-body : BlockId → ByteVector → Terminal → LayoutBody
+layout-body id bytes terminal = BodyForLayout id (length bytes) bytes terminal
+
+layout-body-id : LayoutBody → BlockId
+layout-body-id (BodyForLayout id _ _ _) = id
+
+layout-body-terminal : LayoutBody → Terminal
+layout-body-terminal (BodyForLayout _ _ _ terminal) = terminal
+
+body-names : List LayoutBody → List BlockId
+body-names [] = []
+body-names (body ∷ rest) = layout-body-id body ∷ body-names rest
+
+first-duplicate-body : List LayoutBody → Maybe BlockId
+first-duplicate-body [] = Nothing
+first-duplicate-body (head ∷ rest)
+  | layout-block-id-member? (layout-body-id head) (body-names rest) ->
+      Just (layout-body-id head)
+  | otherwise -> first-duplicate-body rest
+
+first-undefined-edge : List BlockId → List BlockId → Maybe BlockId
+first-undefined-edge _ [] = Nothing
+first-undefined-edge names (target ∷ rest)
+  | not (layout-block-id-member? target names) -> Just target
+  | otherwise -> first-undefined-edge names rest
+
+first-undefined-body-edge : List BlockId → List LayoutBody → Maybe BlockId
+first-undefined-body-edge _ [] = Nothing
+first-undefined-body-edge names (body ∷ rest) =
+  first-undefined-edge names (terminal-successors (layout-body-terminal body))
+    | Just target = Just target
+    | Nothing = first-undefined-body-edge names rest
+
+valid-layout-bodies? : List LayoutBody → Bool
+valid-layout-bodies? [] = True
+valid-layout-bodies? (BodyForLayout id count bytes _ ∷ rest) =
+  nat-equal? count (length bytes) and valid-octets? bytes and
+  not (layout-block-id-member? id (body-names rest)) and valid-layout-bodies? rest
+
+prepare-native-body : FramePlan → NativeBlock → Either LayoutError LayoutBody
+prepare-native-body frame block =
+  encode-fragments frame (native-block-fragments block)
+    | Left err = Left (InstructionEncodingRejected err)
+    | Right fragments =
+        encode-instructions frame (native-block-preparation block)
+          | Left err = Left (InstructionEncodingRejected err)
+          | Right preparation = Right
+              (layout-body (native-block-id block) (fragments ++ preparation)
+                (native-block-end block))
+
+prepare-native-bodies : FramePlan → List NativeBlock → Either LayoutError (List LayoutBody)
+prepare-native-bodies _ [] = Right []
+prepare-native-bodies frame (head ∷ rest) =
+  prepare-native-body frame head
+    | Left err = Left err
+    | Right first =
+        prepare-native-bodies frame rest
+          | Left err = Left err
+          | Right tail = Right (first ∷ tail)
+
+| A branch plan is ordered: entry jump, then each terminal in textual CFG
+| order, taking the conditional edge before the explicit false jump.
+| A later pass may shorten a field but cannot silently reorder the CFG.
+near-terminal-choices : Terminal → List RelativeSize
+near-terminal-choices (JumpBlock _) = [Relative32]
+near-terminal-choices (BranchNonzero _ _) = [Relative32, Relative32]
+near-terminal-choices _ = []
+
+near-body-choices : List LayoutBody → List RelativeSize
+near-body-choices [] = []
+near-body-choices (body ∷ rest) =
+  near-terminal-choices (layout-body-terminal body) ++ near-body-choices rest
+
+jump-template : RelativeSize → BlockId → EncodedTerminal
+jump-template Relative8 target = TerminalBytes [235, 0] [PatchPC8 1 target]
+jump-template Relative32 target = TerminalBytes [233, 0, 0, 0, 0] [PatchPC32 1 target]
+
+conditional-template : RelativeSize → BlockId → EncodedTerminal
+conditional-template Relative8 target = TerminalBytes [117, 0] [PatchPC8 1 target]
+conditional-template Relative32 target = TerminalBytes [15, 133, 0, 0, 0, 0] [PatchPC32 2 target]
+
+join-terminals : EncodedTerminal → EncodedTerminal → EncodedTerminal
+join-terminals (TerminalBytes left first) (TerminalBytes right second) =
+  TerminalBytes (left ++ right) (first ++ shift-patches (length left) second)
+
+data TerminalChoice :: Set
+  ChosenTerminal : EncodedTerminal → List RelativeSize → TerminalChoice
+
+choose-terminal : Terminal → List RelativeSize → Either LayoutError TerminalChoice
+choose-terminal (JumpBlock target) (size ∷ rest) =
+  Right (ChosenTerminal (jump-template size target) rest)
+choose-terminal (BranchNonzero yes no) (a ∷ b ∷ rest) =
+  Right (ChosenTerminal (join-terminals (conditional-template a yes)
+                          (jump-template b no)) rest)
+choose-terminal ReturnWord rest = Right (ChosenTerminal (encode-terminal ReturnWord) rest)
+choose-terminal (RaiseTrap reason) rest =
+  Right (ChosenTerminal (encode-terminal (RaiseTrap reason)) rest)
+choose-terminal _ _ = Left InvalidWidthPlan
+
+| Identify backward targets by actual enumeration, not numeric BlockId.
+| A self-loop is also a target. This conservative loop heuristic does not
+| claim dominance or natural-loop membership.
+backward-targets-in : List BlockId → List BlockId → List BlockId
+backward-targets-in _ [] = []
+backward-targets-in seen (target ∷ rest)
+  | layout-block-id-member? target seen -> target ∷ backward-targets-in seen rest
+  | otherwise -> backward-targets-in seen rest
+
+backward-targets-from : List BlockId → List LayoutBody → List BlockId
+backward-targets-from _ [] = []
+backward-targets-from seen (body ∷ rest) =
+  backward-targets-in (layout-body-id body ∷ seen)
+    (terminal-successors (layout-body-terminal body)) ++
+  backward-targets-from (layout-body-id body ∷ seen) rest
+
+layout-loop-targets : List LayoutBody → List BlockId
+layout-loop-targets = backward-targets-from []
+
+| ELF .text is aligned to 16. Do not promise 32-byte physical alignment.
+| The 7-byte cap avoids overpadding small loops; when the gap exceeds it,
+| leave the original position. This can change non-monotonically when
+| an earlier branch shrinks, so every trial checks *all* displacements.
+loop-padding-count : List BlockId → BlockId → Nat → Nat
+loop-padding-count targets name position
+  | layout-block-id-member? name targets ->
+      alignment-gap position 16
+        | Left _ = 0
+        | Right gap
+          | nat-leq? gap 7 -> gap
+          | otherwise -> 0
+  | otherwise -> 0
+
+data PlacedPayload :: Set
+  PayloadAt : Nat → ByteVector → ByteVector → PlacedPayload
+
+data LayoutGeometry :: Set
+  GeometryOf : Nat → ByteVector → List PlacedPayload →
+              List LabelAddress → List BranchPatch → List BlockExtent → LayoutGeometry
+
+geometry-end : LayoutGeometry → Nat
+geometry-end (GeometryOf end _ _ _ _ _) = end
+
+geometry-labels : LayoutGeometry → List LabelAddress
+geometry-labels (GeometryOf _ _ _ labels _ _) = labels
+
+geometry-patches : LayoutGeometry → List BranchPatch
+geometry-patches (GeometryOf _ _ _ _ patches _) = patches
+
+geometry-blocks : List BlockId → Nat → List LayoutBody → List RelativeSize →
+                  Either LayoutError LayoutGeometry
+geometry-blocks _ cursor [] [] = Right (GeometryOf cursor [] [] [] [] [])
+geometry-blocks _ _ [] (_ ∷ _) = Left InvalidWidthPlan
+geometry-blocks targets cursor (BodyForLayout name size bytes terminal ∷ rest) widths =
+  choose-terminal terminal widths
+    | Left err = Left err
+    | Right (ChosenTerminal (TerminalBytes terminalBytes holes) next) =
+        loop-padding-count targets name cursor
+          | gap =
+              nat-add cursor gap
+                | begin =
+                    nat-add begin size
+                      | terminalAt =
+                          nat-add terminalAt (length terminalBytes)
+                            | end =
+                                geometry-blocks targets end rest next
+                                  | Left err = Left err
+                                  | Right (GeometryOf final _ tail labels patches extents) =
+                                      Right (GeometryOf final []
+                                        (PayloadAt gap bytes terminalBytes ∷ tail)
+                                        (LabelAt name begin ∷ labels)
+                                        (shift-patches terminalAt holes ++ patches)
+                                        (ExtentOf name begin end ∷ extents))
+
+measure-layout : Nat → BlockId → List BlockId → List LayoutBody →
+                  List RelativeSize → Either LayoutError LayoutGeometry
+measure-layout _ _ _ _ [] = Left InvalidWidthPlan
+measure-layout headerSize entry targets blocks (entryWidth ∷ rest) =
+  jump-template entryWidth entry
+    | TerminalBytes stub holes =
+        geometry-blocks targets (nat-add headerSize (length stub)) blocks rest
+          | Left err = Left err
+          | Right (GeometryOf end _ payloads labels patches extents) =
+              Right (GeometryOf end stub payloads labels
+                (shift-patches headerSize holes ++ patches) extents)
+
+geometry-patches-fit? : Nat → List LabelAddress → List BranchPatch → Bool
+geometry-patches-fit? _ _ [] = True
+geometry-patches-fit? end labels (patch ∷ rest) =
+  find-label (patch-destination patch) labels
+    | Nothing = False
+    | Just landing =
+        nat-less? landing end and nat-leq? (patch-end patch) end and
+        relative-fit? (patch-relative-size patch) (patch-location patch) landing and
+        geometry-patches-fit? end labels rest
+
+geometry-valid? : LayoutGeometry → Bool
+geometry-valid? candidate =
+  geometry-patches-fit? (geometry-end candidate)
+    (geometry-labels candidate) (geometry-patches candidate)
+
+data Relaxation :: Set
+  Relaxed : List RelativeSize → LayoutGeometry → Relaxation
+
+relax-widths : Relaxation → List RelativeSize
+relax-widths (Relaxed widths _) = widths
+
+relax-geometry : Relaxation → LayoutGeometry
+relax-geometry (Relaxed _ geometry) = geometry
+
+width-at : Nat → List RelativeSize → Maybe RelativeSize
+width-at _ [] = Nothing
+width-at Z (head ∷ _) = Just head
+width-at (S index) (_ ∷ rest) = width-at index rest
+
+narrow-at : Nat → List RelativeSize → List RelativeSize
+narrow-at _ [] = []
+narrow-at Z (_ ∷ rest) = Relative8 ∷ rest
+narrow-at (S index) (head ∷ rest) = head ∷ narrow-at index rest
+
+short-count : List RelativeSize → Nat
+short-count [] = 0
+short-count (Relative8 ∷ rest) = S (short-count rest)
+short-count (Relative32 ∷ rest) = short-count rest
+
+try-narrow : Nat → BlockId → List BlockId → List LayoutBody → Nat →
+             Relaxation → Relaxation
+try-narrow header entry targets blocks index current =
+  width-at index (relax-widths current)
+    | Just Relative32 =
+        narrow-at index (relax-widths current)
+          | proposed =
+              measure-layout header entry targets blocks proposed
+                | Left _ = current
+                | Right trial
+                  | geometry-valid? trial and nat-leq? (geometry-end trial)
+                      (geometry-end (relax-geometry current)) ->
+                      Relaxed proposed trial
+                  | otherwise -> current
+    | _ = current
+
+| A sweep considers each nominal branch once, including the entry jump.
+| A successful transition only changes Near→Short and never increases
+| total size. Recheck all branches because capped alignment is not monotone.
+relax-sweep : Nat → Nat → Nat → BlockId → List BlockId → List LayoutBody →
+              Relaxation → Relaxation
+relax-sweep Z _ _ _ _ _ current = current
+relax-sweep (S fuel) index header entry targets blocks current =
+  relax-sweep fuel (S index) header entry targets blocks
+    (try-narrow header entry targets blocks index current)
+
+| Normally 1–2 passes suffice. Eight sweeps bound work on adversarial
+| graphs; stopping early is a size optimization limit, never a validity
+| limit since every intermediate geometry has already been checked.
+relax-visit-budget : List RelativeSize → Nat
+relax-visit-budget widths
+  | nat-leq? (length widths) 1024 -> length widths
+  | otherwise -> 1024
+
+relax-rounds : Nat → Nat → BlockId → List BlockId → List LayoutBody →
+               Relaxation → Relaxation
+relax-rounds Z _ _ _ _ current = current
+relax-rounds (S fuel) header entry targets blocks current =
+  relax-sweep (relax-visit-budget (relax-widths current)) 0 header entry targets blocks current
+    | next
+      | nat-equal? (short-count (relax-widths next)) (short-count (relax-widths current)) -> next
+      | otherwise -> relax-rounds fuel header entry targets blocks next
+
+short-widths : List RelativeSize → List RelativeSize
+short-widths [] = []
+short-widths (_ ∷ rest) = Relative8 ∷ short-widths rest
+
+| Most small functions fit all short branches. Avoid quadratic trials
+| in that common case by testing the complete all-short geometry once.
+| Large mixed graphs use at most eight sweeps of the first 1024 fields;
+| untouched fields remain safely near. This is a conservative budget.
+relax-from-baseline : Nat → BlockId → List BlockId → List LayoutBody →
+                      Relaxation → Relaxation
+relax-from-baseline header entry targets blocks baseline =
+  short-widths (relax-widths baseline)
+    | widths =
+        measure-layout header entry targets blocks widths
+          | Left _ -> relax-rounds 8 header entry targets blocks baseline
+          | Right trial
+            | geometry-valid? trial and nat-leq? (geometry-end trial)
+                (geometry-end (relax-geometry baseline)) -> Relaxed widths trial
+            | otherwise -> relax-rounds 8 header entry targets blocks baseline
+
+emit-placed-payloads : List PlacedPayload → ByteVector
+emit-placed-payloads [] = []
+emit-placed-payloads (PayloadAt gap bytes terminal ∷ rest) =
+  nop-padding gap ++ bytes ++ terminal ++ emit-placed-payloads rest
+
+materialize-geometry : ByteVector → LayoutGeometry → Either LayoutError PassOne
+materialize-geometry header (GeometryOf end stub payloads labels patches extents) =
+  header ++ stub ++ emit-placed-payloads payloads
+    | bytes
+      | nat-equal? (length bytes) end -> Right (UnresolvedCode bytes labels patches extents)
+      | otherwise -> Left InvalidGeometry
+
+| The baseline uses near branches plus the capped loop-padding policy.
+| Width trials compare against this aligned baseline. Padding may consume
+| bytes relative to the old unaligned layout; no blanket shrink claim.
+layout-encoded-function : ByteVector → BlockId → List LayoutBody → Either LayoutError PassOne
+layout-encoded-function header entry blocks =
+  first-duplicate-body blocks
+    | Just name = Left (DuplicateBlockLabel name)
+    | Nothing =
+        first-undefined-body-edge (body-names blocks) blocks
+          | Just name = Left (MissingBlockLabel name)
+          | Nothing = layout-encoded-checked header entry blocks
+
+layout-encoded-checked : ByteVector → BlockId → List LayoutBody → Either LayoutError PassOne
+layout-encoded-checked header entry blocks
+  | not (valid-layout-bodies? blocks) -> Left InvalidGeometry
+  | not (layout-block-id-member? entry (body-names blocks)) -> Left (EntryOutsideBody entry)
+  | otherwise ->
+      layout-loop-targets blocks
+        | targets =
+            Relative32 ∷ near-body-choices blocks
+              | widths =
+                  measure-layout (length header) entry targets blocks widths
+                    | Left err = Left err
+                    | Right baseline
+                      | not (geometry-valid? baseline) -> Left InvalidGeometry
+                      | otherwise ->
+                          materialize-geometry header
+                            (relax-geometry (relax-from-baseline (length header) entry
+                              targets blocks (Relaxed widths baseline)))
+
+layout-unresolved : NativeProgram → Either LayoutError PassOne
+layout-unresolved (NativeCFG entry _ frame prologue blocks) =
+  encode-instructions frame prologue
+    | Left err = Left (InstructionEncodingRejected err)
+    | Right header =
+        prepare-native-bodies frame blocks
+          | Left err = Left err
+          | Right prepared = layout-encoded-function header entry prepared
+
+;;; V. No duplicate nominal block identities are admissible
+
+find-duplicate-label : List LabelAddress → Maybe BlockId
+find-duplicate-label [] = Nothing
+find-duplicate-label (LabelAt name _ ∷ rest) =
+  (if (layout-block-id-member? name (label-names rest))
+      (Just name)
+      (find-duplicate-label rest))
+find-duplicate-label (_ ∷ rest) = find-duplicate-label rest
+
+| Near-only historical helper. The producer uses patch-intervals-overlap?.
+patch-overlaps? : Nat → Nat → Bool
+patch-overlaps? first second =
+  layout-natural-less? first (layout-natural-add second 4) and
+  layout-natural-less? second (layout-natural-add first 4)
+
+patch-intervals-overlap? : BranchPatch → BranchPatch → Bool
+patch-intervals-overlap? first second =
+  nat-less? (patch-location first) (patch-end second) and
+  nat-less? (patch-location second) (patch-end first)
+
+first-overlap : BranchPatch → List BranchPatch → Maybe Nat
+first-overlap _ [] = Nothing
+first-overlap head (next ∷ rest)
+  | patch-intervals-overlap? head next -> Just (patch-location head)
+  | otherwise -> first-overlap head rest
+
+| The planner enumerates fields in code order. Readback may reject
+| reordered certificates even when their individual edges agree.
+patch-sites-increasing? : List BranchPatch → Bool
+patch-sites-increasing? [] = True
+patch-sites-increasing? [_] = True
+patch-sites-increasing? (first ∷ second ∷ rest) =
+  nat-leq? (patch-end first) (patch-location second) and
+  patch-sites-increasing? (second ∷ rest)
+
+find-overlapping-patch : List BranchPatch → Maybe Nat
+find-overlapping-patch [] = Nothing
+find-overlapping-patch (head ∷ rest) =
+  first-overlap head rest
+    | Just at = Just at
+    | Nothing = find-overlapping-patch rest
+
+
+;;; VI. Pass two: signed PC-relative displacements
+
+| P = actual displacement-field start; width is carried by the patch.
+resolve-patch : List LabelAddress → BranchPatch → ByteVector →
+                Either LayoutError ByteVector
+resolve-patch labels patch bytes
+  | not (nat-leq? (patch-end patch) (length bytes)) ->
+      Left (PatchBeyondCode (patch-location patch))
+  | not (slice-zero? (patch-location patch) (patch-width patch) bytes) ->
+      Left (CorruptedBranchHole (patch-location patch))
+  | otherwise ->
+      find-label (patch-destination patch) labels
+        | Nothing = Left (MissingBlockLabel (patch-destination patch))
+        | Just landing
+          | not (nat-less? landing (length bytes)) ->
+              Left (BranchOutOfRange (patch-location patch) (patch-destination patch))
+          | not (relative-fit? (patch-relative-size patch) (patch-location patch) landing) ->
+              Left (BranchOutOfRange (patch-location patch) (patch-destination patch))
+          | otherwise ->
+              relative-patch (patch-relative-size patch) (patch-location patch) landing bytes
+                | Left _ = Left (CorruptedBranchHole (patch-location patch))
+                | Right final = Right final
+
+| Each patch is distinct; previously patched holes need not be zero.
+resolve-patches : List LabelAddress → List BranchPatch → ByteVector →
+                  Either LayoutError ByteVector
+resolve-patches _ [] bytes = Right bytes
+resolve-patches labels (patch ∷ rest) bytes =
+  resolve-patch labels patch bytes
+    | Left err = Left err
+    | Right newBytes = resolve-patches labels rest newBytes
+
+
+;;; VII. Compiler admission through the verified native boundary
+
+layout-native : NativeProgram → Either LayoutError LaidOutText
+layout-native native =
+  layout-unresolved native
+    | Left err = Left err
+    | Right (UnresolvedCode bytes labels patches extents) =
+        find-duplicate-label labels
+          | Just name = Left (DuplicateBlockLabel name)
+          | Nothing =
+              find-label (native-entry native) labels
+                | Nothing = Left (EntryOutsideBody (native-entry native))
+                | Just entryAddress =
+                    find-overlapping-patch patches
+                      | Just at = Left (PatchOverlap at)
+                      | Nothing =
+                          resolve-patches labels patches bytes
+                            | Left err = Left err
+                            | Right resolved =
+                                Right (TextOf resolved labels patches
+                                              extents entryAddress)
+
+layout-verified-native : VerifiedNative → Either LayoutError LaidOutText
+layout-verified-native verified = layout-native (accepted-native verified)
+
+
+;;; VIII. Explicit edge and interval observations
+
+find-extent : BlockId → List BlockExtent → Maybe BlockExtent
+find-extent _ [] = Nothing
+find-extent wanted (head ∷ rest) =
+  (if (_≡ᵇ_ (extent-name head) wanted)
+      (Just head)
+      (find-extent wanted rest))
+find-extent wanted (_ ∷ rest) = find-extent wanted rest
+
+block-size : BlockExtent → Nat
+block-size (ExtentOf _ begin end) = layout-natural-subtract end begin
+
+valid-extent? : Nat → BlockExtent → Bool
+valid-extent? codeSize (ExtentOf _ begin end) =
+  layout-natural-less? begin end and
+  layout-natural-less-or-equal? end codeSize
+
+all-extents-valid? : Nat → List BlockExtent → Bool
+all-extents-valid? _ [] = True
+all-extents-valid? codeSize (head ∷ rest) =
+  valid-extent? codeSize head and all-extents-valid? codeSize rest
+
+| Near-only historical observation; use read-terminal-end for relaxed text.
+terminal-site : BlockExtent → Terminal → Nat
+terminal-site block terminal =
+  layout-natural-subtract (extent-end block) (terminal-width terminal)
+
+branch-sites-of : List BranchPatch → List Nat
+branch-sites-of [] = []
+branch-sites-of (head ∷ rest) = patch-location head ∷ branch-sites-of rest
+
+all-patch-destinations-valid? : List LabelAddress → List BranchPatch → Bool
+all-patch-destinations-valid? _ [] = True
+all-patch-destinations-valid? labels (patch ∷ rest) =
+  layout-block-id-member? (patch-destination patch) (label-names labels) and
+  all-patch-destinations-valid? labels rest
+
+
+;;; IX. Inspect final code geometry (for compiler diagnostics and metrics).
+count-short-patches : List BranchPatch → Nat
+count-short-patches [] = 0
+count-short-patches (PatchPC8 _ _ ∷ rest) = S (count-short-patches rest)
+count-short-patches (_ ∷ rest) = count-short-patches rest
+
+count-near-patches : List BranchPatch → Nat
+count-near-patches [] = 0
+count-near-patches (PatchPC32 _ _ ∷ rest) = S (count-near-patches rest)
+count-near-patches (_ ∷ rest) = count-near-patches rest
+
+extent-padding-sum : Nat → List BlockExtent → Nat
+extent-padding-sum _ [] = 0
+extent-padding-sum cursor (extent ∷ rest) =
+  nat-add (nat-sub (extent-start extent) cursor)
+    (extent-padding-sum (extent-end extent) rest)
+
+data LayoutStats :: Set
+  LayoutStatistics : Nat → Nat → Nat → Nat → LayoutStats
+
+layout-stats : LaidOutText → LayoutStats
+layout-stats (TextOf bytes _ [] _ _) = LayoutStatistics (length bytes) 0 0 0
+layout-stats (TextOf bytes _ (entry ∷ rest) extents _) =
+  LayoutStatistics (length bytes)
+    (count-short-patches (entry ∷ rest))
+    (count-near-patches (entry ∷ rest))
+    (extent-padding-sum (patch-end entry) extents)
+
+;;; X. Executable laws, including backward branches
+
+branch-relative-law : Nat → Nat → Bool
+branch-relative-law sourceField target =
+  signed-difference target (layout-natural-add sourceField 4)
+    | delta = branch-relative-width-law delta
+
+branch-relative-width-law : Int → Bool
+branch-relative-width-law delta =
+  branch-relative-width-check delta (fits-signed-width? 4 delta)
+
+branch-relative-width-check : Int → Bool → Bool
+branch-relative-width-check _ False = True
+branch-relative-width-check delta True =
+  i32 delta
+    | Left _ = False
+    | Right displacement = _≡ᵇ_ (length displacement) 4
+
+stable-layout-size? : NativeProgram → Bool
+stable-layout-size? native =
+  layout-native native
+    | Left _ = False
+    | Right laid =
+        layout-unresolved native
+          | Left _ = False
+          | Right (UnresolvedCode original _ _ _) =
+              _≡ᵇ_ (length original) (length (text-bytes laid))

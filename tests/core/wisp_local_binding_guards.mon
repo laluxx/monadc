@@ -1,4 +1,5 @@
 :TEST-ID tests.core.wisp.local-binding-guards
+:TEST-CONTEXT doc.compiler.wisp
 :TEST-PURPOSE Local `def` and `name = value` bindings own following guard clauses.
 :TEST-ATOM Verify guards compare the bound local value, not the function arguments.
 :TEST-EXPECT parse-json

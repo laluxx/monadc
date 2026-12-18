@@ -1,0 +1,21 @@
+:TEST-ID tests.codegen.array-comma-separated-literal
+:TEST-CONTEXT doc.language.surface
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY 40-collections
+:TEST-SUBSET arrays-ranges
+:TEST-QUALITY behavior-regression
+:TEST-PURPOSE Array literals accept commas between elements.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 WzEgMl0K
+:TEST-ATOM atom.codegen.40.collections.arrays.ranges.array.comma.separated
+:TEST-CODEGEN-ATOM atom.codegen.40.collections.arrays.ranges.array.comma.separated
+:TEST-COVERAGE reader.c parser.array comma-separated array literal acceptance
+:TEST-USES-ATOM atom.codegen.category.40.collections
+:TEST-MENU branches/collections/arrays-ranges/atom.codegen.40.collections.arrays.ranges.array.comma.separated
+:TEST-MENU-PATH codegen/branches/collections/arrays-ranges/atom.codegen.40.collections.arrays.ranges.array.comma.separated
+:TEST-ATOM-LEAF atom.codegen.40.collections.arrays.ranges.array.comma.separated
+:TEST-CLI-TARGET codegen branches collections arrays-ranges
+
+(module Main)
+(show [1,2])

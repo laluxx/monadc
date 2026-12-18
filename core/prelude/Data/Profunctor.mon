@@ -27,7 +27,7 @@ class Profunctor p where
   rmap g value ->
     dimap (lambda (x) x) g value
 
-  ;; higher-kinded: p :: Type -> Type -> Type
-  ;; minimal complete definition: dimap
-  ;; law: lmap f = dimap f id
-  ;; law: rmap g = dimap id g
+  | higher-kinded: p :: Type -> Type -> Type
+  | minimal complete definition: dimap
+  | law: lmap f = dimap f id
+  | law: rmap g = dimap id g

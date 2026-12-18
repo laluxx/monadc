@@ -1,0 +1,391 @@
+#+TITLE: Monad Foundations · Constructive Deduction, Equality, and the Dependent Kernel
+#+SUBTITLE: Cycle 18 — A Unicode mathematical specification with an intrinsic executable fragment
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Abstract
+
+The objective is a small, auditable foundation for theorem proving inside a
+programming language that also supports systems computation. The distinction
+between /well-typed proof terms/ and /pretty derivations/ is absolute. A
+renderer, parser, tactic, solver, reflection primitive or HIR optimizer is not
+allowed to create new evidence: a trusted verifier must reconstruct the exact
+judgment from closed constructors and checked definitions.
+
+Cycle 18 introduces a genuinely finite *intuitionistic* natural-deduction
+fragment with intrinsically indexed derivations, admissible renaming and
+capture-free substitution (cut). It supplies a separate reference semantics
+and rejection tests. This is an implemented *source-level* fragment, NOT a
+native-certified dependent calculus: the user's snapshot has no monadc binary.
+
+The second contribution is a precise *research contract* for extending this
+fragment to a predicative Martin-Löf-style dependent theory (Π, Σ, ℕ, Id,
+universe levels) without conflating choices from Agda and Lean. Claims of
+progress must be tied to proof objects, complete native kernel checks, and
+explicit trusted computing base (TCB) decisions.
+
+The design is original to Monad; standard universal mathematical notation and
+inference-rule principles are shared with the established literature. It does
+not reproduce code or prose from other projects.
+
+* I. Judgments, contexts, and Unicode vocabulary
+
+The notation below distinguishes four logically different relations:
+
+| Notation       | Meaning                                 | Evidence / authority |
+|----------------+-----------------------------------------+----------------------|
+| =Γ ctx=        | Γ is a well-formed telescope            | kernel judgment      |
+| =Γ ⊢ A type=   | A is well formed in Γ                   | kernel judgment      |
+| =Γ ⊢ t : A=    | t inhabits A in Γ                       | kernel judgment      |
+| =Γ ⊢ t ≡ u : A=| t and u are definitionally convertible  | kernel conversion    |
+| =Γ ⊢ p : Id A t u= | p proves propositional identity    | explicit proof term  |
+| =Γ ⊢? A=       | elaboration/search goal, possibly open  | *not* evidence       |
+| =Γ ⊢ t ⇐ A=   | bidirectional check against A           | elaborator only      |
+| =Γ ⊢ t ⇒ A=   | bidirectional synthesis of A            | elaborator only      |
+
+Symbols: =Γ Δ Θ= contexts; =A B C= types; =P Q R= formulas; =ℓ ℓ′=
+universe levels; =σ τ= substitutions; =ρ= order-preserving embeddings;
+=Π Σ λ= dependent constructs; =⊤ ⊥ ∧ ∨ ⇒ ∀ ∃= logical constructs;
+=≡= definitional equality *only when qualified by a typing judgment*,
+=Id= propositional identity; =↪= embeddings; =▷= context extension;
+=↦= directed reduction; =≈= external observational equivalence;
+=⊢= derives; =⟦-⟧= semantics; =∷= annotated term (display only).
+
+Use real UTF-8 code points. Do not substitute visually similar =-=>, =|-=
+combinations for =⇒= or =⊢=. The project parser currently does not certify
+that *all* of these symbols are accepted in executable positions. Therefore
+=NaturalDeduction.mon= uses stable ASCII constructor identifiers while
+presenting exact Unicode semantics in source commentary and this paper.
+The production reader must specify token identities, NFC policy, identifier
+normalization, confusable handling, precedence and source spans before an
+operator-spelling migration is attempted. Confusable symbols should never
+silently identify different constructor names.
+
+* II. Executable fragment 𝓝𝓓: constructive propositional logic
+
+** Grammar and structural membership
+
+#+begin_example
+P,Q ::= ⊤ | ⊥ | α(name) | P ∧ Q | P ∨ Q | P ⇒ Q
+Γ   ::= · | Γ ▷ P
+v   ::= here | there v
+p   ::= hyp v | ⋆ | absurd p | ⟨p,p⟩ | fst p | snd p
+      | inl p | inr p | case p of (p | p)
+      | λ p | p p
+#+end_example
+
+=α(name)= is a *proposition variable*, never an axiom asserting α. No closed
+constructor for α exists. Contexts are ordered outermost to innermost; the
+newest hypothesis is =here=. Equal formula shapes do not collapse distinct
+binders. A de Bruijn position is evidence of a structural membership relation,
+not an integer that might index an arbitrary list.
+
+** Rules (introductory/analytical duality)
+
+#+begin_example
+       ────────────── ⊤I             Γ ⊢ b : ⊥
+         Γ ⊢ ⋆ : ⊤                  ──────────── ⊥E
+                                     Γ ⊢ abort b : R
+
+   Γ ⊢ a : P    Γ ⊢ b : Q            Γ ⊢ c : P ∧ Q
+  ────────────────────── ∧I         ────────────── ∧E₁
+       Γ ⊢ ⟨a,b⟩ : P ∧ Q              Γ ⊢ fst c : P
+
+       Γ ⊢ a : P                    Γ ⊢ b : Q
+    ─────────────── ∨I₁          ─────────────── ∨I₂
+     Γ ⊢ inl a : P ∨ Q             Γ ⊢ inr b : P ∨ Q
+
+  Γ ⊢ d : P ∨ Q    Γ ▷ P ⊢ l : R    Γ ▷ Q ⊢ r : R
+ ──────────────────────────────────────────────── ∨E
+               Γ ⊢ case d of l | r : R
+
+       Γ ▷ P ⊢ b : Q         Γ ⊢ f : P ⇒ Q   Γ ⊢ a : P
+    ───────────────── ⇒I   ─────────────────────── ⇒E
+       Γ ⊢ λb : P ⇒ Q                  Γ ⊢ f a : Q
+#+end_example
+
+There is no closed introduction rule for =⊥=, no classical excluded-middle
+constructor, and no proof-producing =Bool= conversion. The =⊥E= rule requires
+an existing proof of =⊥=; it cannot introduce inconsistency unaided.
+These facts support a *metatheoretic consistency conjecture* for the empty
+context but are not an ambient Monad consistency proof.
+
+** Typed contexts, renaming and cut
+
+A context embedding =ρ : Γ ↪ Δ= preserves the order and proposition of every
+retained hypothesis. The transport on membership and proof terms has rules:
+
+#+begin_example
+                  Γ ⊢ v : P         ρ : Γ ↪ Δ
+                 ──────────────────────────── rename-member
+                         Δ ⊢ ρ(v) : P
+
+                  Γ ⊢ d : P         ρ : Γ ↪ Δ
+                 ──────────────────────────── rename-proof
+                         Δ ⊢ ρ(d) : P
+
+                σ : Γ ⇒ Δ        Γ ⊢ d : P
+               ──────────────────────────── substitution
+                        Δ ⊢ d[σ] : P
+
+               Γ ⊢ a : P       Γ ▷ P ⊢ b : Q
+              ──────────────────────────────── cut (derived)
+                         Γ ⊢ b[a] : Q
+#+end_example
+
+The =cut= line is a *derived admissibility theorem*, not an additional
+constructor of =NDProof=. A substitution is a finite environment: every
+hypothesis of Γ has an exactly indexed proof in Δ. Lift under a binder:
+
+#+begin_example
+σ↑(here)     = hyp here
+σ↑(there v)  = weaken (σ(v))
+(λ b)[σ]     = λ (b[σ↑])
+(case d l r)[σ] = case (d[σ]) (l[σ↑ᴾ]) (r[σ↑ᵠ])
+#+end_example
+
+The two =case= branch lifts bind *different formulas*. The identity and
+composition equations are proposed *propositional theorem obligations*, not
+kernel rewrite axioms:
+
+#+begin_example
+  d[id]            ≃ d                    (Subst-Id)
+  d[σ][τ]          ≃ d[σ ; τ]              (Subst-Comp)
+  rename id d      ≃ d                    (Rename-Id)
+  rename (ρ₂∘ρ₁) d ≃ rename ρ₂ (rename ρ₁ d) (Rename-Comp)
+#+end_example
+
+Proof strategy: structural induction on =d=; for introduction and
+=OrElimination= lift the induction hypothesis to extended environments;
+for =Hypothesis= apply the membership lookup lemma. Composition requires
+=lift(σ ; τ) = lift σ ; lift τ= up to the syntactic substitution congruence.
+Record the lemma for *both* disjunction branches. Conversion from these
+meta-equations to propositional Monad equalities needs a typechecked bridge.
+
+** Constructive derivations
+
+#+begin_example
+  ⊢ P ⇒ P
+  ⊢ (Q ⇒ R) ⇒ (P ⇒ Q) ⇒ P ⇒ R
+  ⊢ P ∧ Q ⇒ Q ∧ P
+  ⊢ P ∨ Q ⇒ Q ∨ P
+#+end_example
+
+All examples are constructor terms in =NaturalDeduction.mon=. They are
+propositions parameterized over *formula syntax*, not proofs obtained by
+unsound reflection. They demonstrate that `∨E` can discharge distinct
+branch-local assumptions while preserving the outer Γ.
+
+* III. Semantic oracle: finite Kripke frames
+
+Reference verification uses intuitionistic Kripke semantics. A frame is a
+finite preorder =(W, ≤)= with persistent valuations of atomic propositions:
+
+#+begin_example
+w ⊩ α       iff α ∈ V(w)
+w ⊩ ⊤       always
+w ⊩ ⊥       never
+w ⊩ P ∧ Q   iff w ⊩ P and w ⊩ Q
+w ⊩ P ∨ Q   iff w ⊩ P or  w ⊩ Q
+w ⊩ P ⇒ Q   iff ∀v ≥ w. (v ⊩ P → v ⊩ Q)
+#+end_example
+
+Soundness of every natural-deduction constructor follows by induction on
+its proof tree and persistence of forcing. =⇒I= uses the induction
+hypothesis at *all* future worlds; merely testing the current world gives
+a classical (incorrect) interpretation. The reference oracle implements
+finite checks and adversarial invalid certificates. Finite testing is not a
+proof of all-frame soundness or completeness.
+
+Excluded middle =P ∨ (P ⇒ ⊥)= fails at the root of the two-world frame
+=w₀ ≤ w₁= where =P= becomes true only at =w₁=. This is a required negative
+regression proving the oracle is not silently interpreting implication as
+material implication in a single classical valuation.
+
+* IV. Future dependent core 𝓓: separate proposal, not yet executable
+
+** Universes and formation
+
+A predicative hierarchy with =𝒰₀ : 𝒰₁= and levels =ℓ ::=
+0 | suc ℓ | max ℓ ℓ′= avoids =Type : Type=. The proposed dependent
+formation judgments (with well-formed Γ) are:
+
+#+begin_example
+  Γ ⊢ A : 𝒰ℓ     Γ ▷ x : A ⊢ B : 𝒰ℓ′
+ ──────────────────────────────────── Π-Form
+       Γ ⊢ Π (x : A). B : 𝒰(max ℓ ℓ′)
+
+  Γ ⊢ A : 𝒰ℓ     Γ ▷ x : A ⊢ B : 𝒰ℓ′
+ ──────────────────────────────────── Σ-Form
+       Γ ⊢ Σ (x : A). B : 𝒰(max ℓ ℓ′)
+
+      Γ ⊢ A : 𝒰ℓ      Γ ⊢ a : A      Γ ⊢ b : A
+     ─────────────────────────────────────── Id-Form
+                   Γ ⊢ Id A a b : 𝒰ℓ
+#+end_example
+
+Dependent Π is *not* just the =ImpliesFormula= constructor: codomains
+may depend on the argument. Σ is similarly not the ordinary pair of two
+closed types. Contexts become telescopes of types in earlier contexts,
+with substitutions transporting types as well as terms. The Cycle 18
+implementation must not be misadvertised as this system.
+
+Universe *cumulativity* is a choice: Agda and Lean do not have identical
+sort hierarchies and conversion behavior. Initial research baseline:
+noncumulative predicative data universes, an explicit universe lift for
+cross-level transport, and no impredicative proof-irrelevant Prop until its
+elimination and computational behavior is specified. Do not mix Agda's
+predicative Prop with Lean's impredicative Prop by name alone.
+
+** Identity J (without K), conversion and computation
+
+The proposed intensional identity family has reflexivity and its dependent
+eliminator =J=, with its sole computation rule on reflexivity:
+
+#+begin_example
+     Γ ⊢ a : A
+    ───────────────────── refl
+     Γ ⊢ refl a : Id A a a
+
+  Γ, y : A, p : Id A a y ⊢ C(y,p) type
+  Γ ⊢ d : C(a, refl a)      Γ ⊢ b : A      Γ ⊢ q : Id A a b
+ ────────────────────────────────────────────────────── J
+                    Γ ⊢ J(C,d,b,q) : C(b,q)
+
+              J(C,d,a,refl a) ↦ d                  J-β
+#+end_example
+
+No additional axiom =K= (UIP) is implicit here. No inference from =Id A
+x y= to definitional conversion =x ≡ y= is permitted: propositional
+identity is inhabited proof data, while definitional equality is a judgment
+of the trusted evaluator. The mutually recursive typing, substitution and
+conversion judgments must be founded on a termination/normalization
+argument or a carefully proved semantic model.
+
+** Reduction, kernel and elaborator
+
+Staged, separately tested rules are envisioned:
+
+| Rule | Object-level meaning                                  | Authority |
+|------+-------------------------------------------------------+-----------|
+| β    | =(λx.t) u ↦ t[x:=u]=                                  | kernel    |
+| ι    | constructor-driven recursor computation               | kernel    |
+| ζ    | =let x:=u in t ↦ t[x:=u]=                             | kernel    |
+| δ    | transparent constant unfolds by checked definition  | kernel    |
+| η    | extensionality of functions/products (optional)       | decide explicitly |
+| J-β  | =J C d a (refl a) ↦ d=                                | kernel proposal |
+
+An elaborator may generate implicit arguments, unification constraints,
+coercions, metavariables, generalized definitions and tactics, but *must*
+submit a fully explicit, universe-instantiated, hole-free term to an
+independent kernel checker. HIR lowering, compiler runtime, QTT effects,
+partial recursion or IO cannot be part of proof conversion unless a separate
+soundness argument justifies the bridge. Recursion in checked proofs requires
+structural termination, sized/guarded certificates, or elaboration into
+previously checked recursors. A fuel timeout means =Unknown=, not =False=.
+
+** Proposed trust boundary
+
+#+begin_example
+     Unicode text / user syntax / module grammar
+                        │ parser + spans
+                        ▼
+                 raw Syntax / CST
+                        │ elaboration, synthesis/checking
+                        ▼
+              indexed explicit core terms
+                        │ closure + universe constraints
+                        ▼
+               trusted kernel checker
+                        │ accepted theorem proof
+                        ▼
+                  HIR / SSA / codegen
+                     untrusted for logic
+#+end_example
+
+Do not derive kernel authenticity from pretty-printing, solver assertions,
+foreign runtime values, tactic results, source-file comments or compiler IR.
+The kernel must reject unknown constants, unsolved metas, ill-founded
+recursive definitions, universe cycles, negative inductives, and malformed
+eliminators. Quotients, classical axioms, functional extensionality,
+proof irrelevance, cubical univalence, higher inductives and rewriting are
+*separate audited extensions*, not automatic consequences of Π/Σ/Id.
+
+* V. Assumptions, limitations and research questions
+
+1. =NaturalDeduction.mon= is the executable *source-level* statement of 𝓝𝓓.
+   Its native type checking and totality are unverified in this archive.
+2. The Python model checks a finite independent syntax and finite semantic
+   frames; neither establishes general proof consistency of monadc.
+3. The formula constructor =AtomFormula String= has intensional name
+   identity and no proof introduction; Unicode confusables are lexer risk.
+4. =NDProof= is not the existing ambient =Proof=. A trusted bridge is
+   prohibited until independently validated in the compiler.
+5. Universe stratification, normalization by evaluation (NbE), J, UIP,
+   univalence, coinduction, quantitative/linear modalities and effect
+   separation are research/implementation tasks, not existing features.
+6. The decision between a Lean-inspired impredicative, proof-irrelevant
+   =Prop= and an Agda-style predicative constructive base must be documented
+   *before* changing the kernel. Their elimination rules differ.
+
+* VI. Acceptance criteria and next research cycles
+
+- [X] Intrinsic formulas, contexts, hypotheses and cut-free base constructors.
+- [X] Constructor-level weakening and derived finite substitution / cut.
+- [X] Kripke model oracle with a nonclassical rejection test.
+- [X] Concrete Unicode rule diagrams and dependent extension contract.
+- [ ] Native compile and test =NaturalDeduction.mon= in the real compiler.
+- [ ] Native property check of substitution and =OrElimination= binder indices.
+- [ ] Machine-checkable preservation, weakening, substitution, and
+      canonical forms *inside* a trusted theory/kernel, not just Python tests.
+- [ ] Commit universe levels / cumulativity / separate Prop semantics.
+- [ ] Implement intrinsically scoped dependent contexts and Π/Σ/Id-J.
+- [ ] Implement normalization with tested conversion and a coherent TCB.
+- [ ] Extend Unicode reader with hygienic symbols and elaboration spans.
+
+Stop adding logical constructors when type checking, positivity, coverage,
+termination, conversion or native acceptance cannot keep up. The next
+engineering checkpoint is **native proof typechecking and the first
+machine-checkable substitution theorem**, not introducing classical axioms.
+
+* VII. Research sources and differences
+
+These are primary references for *concepts*, not normative instructions to
+clone the implementations or make mutually incompatible choices:
+
+- Lean 4 Language Reference, /Elaboration and Compilation: The Kernel/:
+  https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/
+  (small kernel, recursors, proposition universe, definitional equality).
+- Lean 4 Language Reference, /Inductive Types/:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/Inductive-Types/
+  (indices, motives, reduction and elimination restrictions).
+- Lean 4, /Theorem Proving in Lean 4/:
+  https://docs.lean-lang.org/theorem_proving_in_lean4/
+  (dependent theory, propositions-as-types, proof terms).
+- Agda, /Universe Levels/:
+  https://agda.readthedocs.io/en/latest/language/universe-levels.html
+  (predicative levels and universe polymorphism).
+- Agda, /Safe Agda/:
+  https://agda.readthedocs.io/en/latest/language/safe-agda.html
+  (positivity, termination, meta closure and inconsistent options).
+- Agda, /Without K/:
+  https://agda.readthedocs.io/en/v2.6.3/language/without-k.html
+  (intensional identity choices and UIP restrictions).
+- Agda, /Lexical Structure/:
+  https://agda.readthedocs.io/en/latest/language/lexical-structure.html
+  (Unicode tokens and restrictions).
+- Agda, /Cubical/:
+  https://agda.readthedocs.io/en/latest/language/cubical.html
+  (optional computational univalence, not part of this cycle).
+
+* VIII. Acceptance commands
+
+#+begin_src sh
+python3 -B core/tests/check_cycle18_foundations.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle18_natural_deduction.py' -v
+bash core/tests/run_derivation_cycle18_native.sh
+#+end_src
+
+The native gate returns status 2 without the real compiler. Its reference
+passes do not grant permission to mark the dependent kernel DONE.

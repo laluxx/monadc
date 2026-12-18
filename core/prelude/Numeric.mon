@@ -73,7 +73,7 @@ class Num a where
   cube x ->
     mul x (mul x x)
 
-  ;; minimal complete definition: add, mul, negate, abs, signum, fromInt
+  | minimal complete definition: add, mul, negate, abs, signum, fromInt
 
 
 class Num a => Ring a where
@@ -152,9 +152,9 @@ class (Num a, Eq a) => Integral a where
     else
       abs (mul (quot x (gcd x y)) y)
 
-  ;; minimal complete definition: quot, rem, div, mod
-  ;; law: quotRem x y = (quot x y, rem x y)
-  ;; law: divMod x y = (div x y, mod x y)
+  | minimal complete definition: quot, rem, div, mod
+  | law: quotRem x y = (quot x y, rem x y)
+  | law: divMod x y = (div x y, mod x y)
 
 
 class Num a => Fractional a where
@@ -162,7 +162,7 @@ class Num a => Fractional a where
   recip     :: a -> a
   fromRatio :: Int -> Int -> a
 
-  ;; law: recip x = divide (fromInt 1) x for non-zero x.
+  | law: recip x = divide (fromInt 1) x for non-zero x.
 
 
 class Fractional a => Floating a where
@@ -180,7 +180,7 @@ class Fractional a => Floating a where
   cosh :: a -> a
   tanh :: a -> a
 
-  ;; law: tan x = divide (sin x) (cos x) when cos x is non-zero.
+  | law: tan x = divide (sin x) (cos x) when cos x is non-zero.
 
 
 class Num a => Real a where
@@ -199,9 +199,9 @@ class Pow a where
   type Result a
   power :: a -> Int -> Result a
 
-  ;; Associated Result lets vectors, matrices, and scalars choose the result
-  ;; domain independently. Example: Pow Vec3 can return Float for a norm-like
-  ;; power while Pow Int returns Int.
+  | Associated Result lets vectors, matrices, and scalars choose the result
+  | domain independently. Example: Pow Vec3 can return Float for a norm-like
+  | power while Pow Int returns Int.
 
 
 define [numeric-test-neg5 :: Int] 0 - 5

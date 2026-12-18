@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e8">
+    <meta name="description" content="Search Monad Core declarations by name, source path, or structural type and open exact source definitions.">
+    <title>Core explorer · Monad</title>
+    <script src="settings.js?v=source-pane-wide-1"></script>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="site.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="portal.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="code-widgets.css?v=site-preferences-30-1">
+    <link rel="stylesheet" href="unicode-input.css">
+    <link rel="stylesheet" href="vendor/katex/katex.min.css">
+    <script src="vendor/katex/katex.min.js" defer></script>
+    <script src="vendor/katex/contrib/auto-render.min.js" defer></script>
+    <script src="math.js" defer></script>
+    <script src="themes.js" defer></script>
+    <script src="keyboard-overlay.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="palette-ui.js" defer></script>
+    <script src="code-widgets.js?v=paper-read-mode-2" defer></script>
+    <script src="recent-files.js" defer></script>
+    <script src="performance-trace.js" defer></script>
+    <script src="monad-syntax.js" defer></script>
+    <script src="unicode-input.js" defer></script>
+
+    <script src="page-chrome.js" defer></script>
+    <script src="site.js?v=site-preferences-30-1" defer></script>
+      <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+    <script src="wiki-core.js" defer></script>
+    <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+  <link rel="stylesheet" href="emacs-help.css">
+  <script src="emacs-help.js" defer></script>
+        <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+  </head>
+  <body class="portal-page" data-page="core">
+    <a class="skip-link" href="#top">Skip to Core explorer</a>
+    <main id="top">
+      <div class="portal-content">
+        <header class="portal-page-heading">
+          <div>
+            <p class="eyebrow">CORE LIBRARY / SOURCE INDEX</p>
+            <h1>Find any Core declaration.</h1>
+            <p class="section-intro">
+              Search names, source paths, and structural type signatures in one
+              field. Clear the query to return to the complete source index.
+            </p>
+          </div>
+          <a class="portal-chip" href="editor.html?folder=core%2FSyntax%2FAgda%2FBuiltin">Browse Core source <span aria-hidden="true">↗</span></a>
+        </header>
+
+        <section class="section-block" id="builtins" aria-labelledby="builtins-title">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">CORE DECLARATION INDEX</p>
+              <h2 id="builtins-title">One search for the whole library</h2>
+            </div>
+            <span class="history-scope">Names · types · source paths</span>
+          </div>
+          <section class="core-search" id="core-search" aria-label="Search Core declarations">
+            <form class="core-search-form" id="core-search-form" role="search">
+              <label for="core-search-query">Search names, signatures, or source paths</label>
+              <div class="core-search-input-row">
+                <input id="core-search-query" name="q" type="search" autocomplete="off" spellcheck="false"
+                  data-unicode-input="core"
+                  placeholder="map · (a → b) → List a → List b · core/…" aria-describedby="core-search-examples core-search-note"
+                  aria-haspopup="listbox" aria-expanded="false">
+                <button class="unicode-open-button" type="button" aria-keyshortcuts="Alt+K" data-unicode-open="core-search-query">Glyphs <kbd>Alt</kbd>+<kbd>K</kbd></button>
+                <button class="button button-primary" type="submit">Search <span aria-hidden="true">→</span></button>
+              </div>
+            </form>
+            <div class="core-search-examples" id="core-search-examples" aria-label="Example Core searches">
+              <button type="button" data-core-query="map"><code>map</code><span>declaration name</span></button>
+              <button type="button" data-core-query="(a → b) → List a → List b"><code>(a → b) → List a → List b</code><span>structural type</span></button>
+              <button type="button" data-core-query="core/Control/Arrow.mon"><code>core/Control/Arrow.mon</code><span>source path</span></button>
+            </div>
+            <p class="core-search-status" id="core-search-status" role="status" aria-live="polite">
+              Search a name, type expression, or source path. Use ↑/↓ to select and Enter to open a result.
+            </p>
+            <div class="core-search-results" id="core-search-results" role="listbox" aria-label="Core declaration results" hidden></div>
+            <p class="core-search-note" id="core-search-note">
+              Type expressions match declared signatures, preserving repeated variables.
+              Add <code>name :: type</code> to constrain a signature query.
+              <a href="editor.html?path=documentation%2Ftype-search.org&amp;mode=read#workspace">How matching works</a> ·
+              <a href="editor.html?path=core%2FSyntax%2FAgda%2FBuiltin%2FList.mon&amp;line=1&amp;mode=read#source">Browse Core source</a>
+            </p>
+          </section>
+
+          <section class="core-directory" aria-labelledby="core-directory-title">
+            <div class="core-directory-toolbar">
+              <h3 id="core-directory-title">Browse every indexed Core definition</h3>
+              <span>Clear the search above to return here</span>
+            </div>
+            <p class="core-directory-status" id="core-directory-status" role="status" aria-live="polite">
+              Loading source definitions…
+            </p>
+            <div class="core-directory-files" id="core-directory-list"></div>
+          </section>
+          <p class="small-note">
+            A module’s canonical type, implementation, and compiler support
+            can differ. Follow each definition into source before relying on behavior.
+          </p>
+        </section>
+
+        <section class="section-block" id="architecture" aria-labelledby="architecture-title">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">COMPILER SOURCE ATLAS</p>
+              <h2 id="architecture-title">Follow implementation points</h2>
+            </div>
+          </div>
+          <p class="section-intro">
+            These links target named implementation functions in the local checkout.
+          </p>
+          <div class="compiler-source-grid" aria-label="Compiler source modules">
+            <a class="compiler-source-card" href="editor.html?path=src%2Fmain.c&amp;line=6817#source"><span class="compiler-source-label">DRIVER</span><strong>Command and compilation</strong><small>main() · src/main.c:6817</small><span>CLI dispatch, module compilation, object emission, and linking.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Freader.c&amp;line=18939#source"><span class="compiler-source-label">READER</span><strong>Expression parsing</strong><small>parse_all() · src/reader.c:18939</small><span>Turns source text into the compiler AST.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Fwisp.c&amp;line=38623#source"><span class="compiler-source-label">WISP</span><strong>Indentation syntax</strong><small>wisp_parse_all() · src/wisp.c:38623</small><span>Expands Wisp input before expression parsing.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Finfer.c&amp;line=8498#source"><span class="compiler-source-label">TYPE INFERENCE</span><strong>HM judgments</strong><small>infer_toplevel() · src/infer.c:8498</small><span>Generates and solves inference constraints.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Fdep.c&amp;line=11583#source"><span class="compiler-source-label">DEPENDENT CHECKING</span><strong>Dependent terms</strong><small>dep_toplevel() · src/dep.c:11583</small><span>Checks and elaborates dependent terms.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Fqtt%2Fcompiler_module.c&amp;line=1497#source"><span class="compiler-source-label">QUANTITATIVE TYPES</span><strong>Ownership analysis</strong><small>qtt_compiler_run_source_pipeline() · src/qtt/compiler_module.c:1497</small><span>Runs the compiler-facing quantitative ownership analysis.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Fcodegen.c&amp;line=10430#source"><span class="compiler-source-label">LLVM BACKEND</span><strong>Expression codegen</strong><small>codegen_expr() · src/codegen.c:10430</small><span>Lowers AST expressions into LLVM values and instructions.</span></a>
+            <a class="compiler-source-card" href="editor.html?path=src%2Fruntime.c&amp;line=4327#source"><span class="compiler-source-label">RUNTIME</span><strong>Runtime declarations</strong><small>declare_runtime_functions() · src/runtime.c:4327</small><span>Declares runtime functions used by generated code.</span></a>
+          </div>
+        </section>
+        <footer class="portal-footer">
+          <span>MONAD · CORE EXPLORER</span>
+          <span>Definitions resolve to checked-out source files and lines.</span>
+        </footer>
+      </div>
+    </main>
+  </body>
+</html>

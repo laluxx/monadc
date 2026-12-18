@@ -1,0 +1,56 @@
+:TEST-ID tests.proofs.agda-indexed-foundations
+:TEST-TIER regression
+:TEST-SECTION proofs
+:TEST-CONTEXT monadc.context.test-contracts.constructive-proofs
+:TEST-PURPOSE Monad proof terms exercise indexed typing, scope weakening, finite indices, and Agda source parsing.
+:TEST-ATOM An intrinsically typed identity, its weakening, and Fin-indexed vector access retain their checked indices while Agda's three-clause skip source parses.
+:TEST-EXPECT compile,run
+:TEST-QUALITY dependent-proof-regression
+:TEST-CLI-TARGET proofs
+
+import Logic.Derivation.Indexed
+import Logic.Derivation
+import Data.Nat
+import Data.Fin
+import Data.Vec
+import Syntax.Agda
+
+module Main []
+
+
+(define [identity-derivation :: (Typed Empty (Arrow TInt TInt))]
+  (Abstraction TInt (Local Here)))
+
+
+(define [weakened-identity :: (Typed (Push TInt Empty) (Arrow TInt TInt))]
+  (weaken identity-derivation))
+
+
+(define [indexed-vector :: (Vec (S (S Z)) Int)]
+  [11 . [22 . []]])
+
+
+define skip-source :: AgdaSource
+  agda Skip
+    skip : ∀ {n} → Fin (suc n) → Fin n → Fin (suc n)
+    skip fzero i = fsuc i
+    skip (fsuc p) fzero = fzero
+    skip (fsuc p) (fsuc i) = fsuc (skip p i)
+
+
+tests
+  assert-eq (quotation-valid? Empty (Arrow TInt TInt) identity-derivation)
+    True "The indexed identity derivation passes the independent checker"
+  assert-eq (quotation-valid? (Push TInt Empty) (Arrow TInt TInt)
+    weakened-identity) True
+    "Weakening preserves the typed identity beneath a new scope entry"
+  assert-eq (vector-entry indexed-vector (FS FZ)) 22
+    "Fin selects a vector element only within its indexed bound"
+  assert-eq (agda-source-valid? skip-source) True
+    "Monad parses the Agda proof-shaped source block"
+  assert-eq (agda-function-clause-count "skip" skip-source) 3
+    "Monad groups all top-level skip clauses under one declaration"
+  assert-eq (agda-function-signature-has-token? "skip" "∀" skip-source) True
+    "Monad preserves the Agda implicit dependent binder"
+  assert-eq (agda-function-signature-has-token? "skip" "→" skip-source) True
+    "Monad preserves the dependent function arrows"

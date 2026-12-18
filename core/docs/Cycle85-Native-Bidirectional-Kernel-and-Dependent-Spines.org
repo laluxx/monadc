@@ -1,0 +1,233 @@
+#+TITLE: Monad — Cycle 85: Kernel-Native Bidirectional Typing, Identity Formation, and Dependent Application Spines
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* Abstract
+
+Cycle 85 provides a proof-producing, Monad-owned vertical slice that closes
+an important compositionality gap left by Cycles 80–84. The existing kernel
+could certify a saturated constructor in isolation and certify an ordinary
+function application, but could not recursively type the application of an
+annotated dependent lambda to a constructor belonging to a newly admitted
+inductive family. That family exists in =KernelSignature= and is deliberately
+absent from the ordinary fixed-prefix =CheckedSignature=.
+
+The new checker constructs =KernelHasType= directly for variables, admitted
+family universes, dependent Π formation, lambda checking, annotation,
+constructor introduction, application, identity formation and reflexivity,
+and a conservative closed-case elimination fragment. All other supported
+ordinary constructors continue through the original =Derivations.synth-proof=
+without inventing another AST or trusted authority.
+
+The original =SCExpr n=, =KernelSignature Σ keys=, =KernelHasType=,
+=KernelConverts=, =KernelProgram= and =KernelJudgment= are retained.
+
+* I. The mathematical seam being closed
+
+Let K be an immutable certified kernel signature and Γ a well-formed
+context. Define the bidirectional judgments
+
+  K;Γ ⊢ t ⇒ A                synthesis
+  K;Γ ⊢ t ⇐ A                checking
+
+Successful synthesis and checking return actual =KernelHasType= derivations,
+not a Boolean or a guessed type. The central dependent application rule is
+
+  K;Γ ⊢ f : Π(x : A). B      K;Γ ⊢ a : A
+  ------------------------------------------------------------
+                K;Γ ⊢ f a : B[a/x].
+
+The type B[a/x] is produced by the original =instantiate= from
+=Syntax.Substitute=, which operates on the canonical =SCExpr=. In particular,
+checking the argument is performed in the KERNEL, not in the older checker
+which does not recognize admitted =Con= values as typed expressions.
+
+* II. Context formation and sound synthesis
+
+Context validity is not inferred from scoping:
+
+              K;Γ valid          K;Γ ⊢ A : U_ℓ
+              --------------------------------
+                     K;Γ,A valid.
+
+=check-native-context= recursively checks original prefix bindings. The
+public operations =public-synth-native= and =check-native-term= require this
+proof before building any derivations. The internal checker accepts the
+corresponding =KernelValidContext= so that recursive premises cannot silently
+change the signature or reuse a different local context.
+
+Variable synthesis uses the established =lookup-type=; global formation is
+recovered from the certified data member, while ordinary globals go through
+=Derivations.synth-proof=. Lookup of an unqualified constructor key first
+finds the original family in the immutable kernel spine and then requires
+=lookup-closed-head= membership in that family. The resulting
+=check-canonical-value= checks saturation and dependent fields. The ID is a
+search key, never evidence. Formed indexed data/record entries are never
+promoted to closed constructor introduction authority.
+
+* III. Dependent lambda, annotation and identity
+
+Lambda synthesis remains intentionally forbidden without an expected Π:
+
+  K;Γ ⊢ A : U_ℓ          K;Γ,x:A ⊢ body ⇐ B
+  ------------------------------------------------
+     K;Γ ⊢ (λ (x:A).body) ⇐ Π(x:A).B.
+
+The actual lambda domain is compared to the expected domain by structural
+propositional equality; a compiler annotation alone cannot cast a lambda
+into an unrelated function type. An ascription only synthesizes A after
+independent formation of A and recursive checking of the annotated term.
+
+For identity:
+
+  K;Γ ⊢ A : U_ℓ      K;Γ ⊢ x : A     K;Γ ⊢ y : A
+  ------------------------------------------------
+              K;Γ ⊢ Id A x y : U_ℓ
+
+  K;Γ ⊢ A : U_ℓ             K;Γ ⊢ x : A
+  -----------------------------------------------
+                K;Γ ⊢ refl x : Id A x x.
+
+These use the same =KIdentity= and =KReflexivity= additions to the ORIGINAL
+=KernelHasType= judgment. Identity types involving admitted kernel families
+are checked natively rather than misdirected to the old ordinary-global
+sort checker. No UIP, K, proof irrelevance, or equality reflection follows.
+
+* IV. Multiargument dependent application, without duplicate substitution
+
+=KernelNativeSpines.mon= derives each application through
+=expose-native-function= and =check-native=:
+
+  t₀ = f                           T₀ = Π(x:A₀).B₀
+  t₁ = t₀ a₀                       T₁ = B₀[a₀/x]
+  t₂ = t₁ a₁                       T₂ = B₁[a₁/y]
+   ...
+
+Each next premise consumes the *previous inferred type*. No independent
+simultaneous substitution is performed. The resulting =SpineTyped= is
+indexed by =apply-arguments f args= and carries the actual KernelHasType.
+
+The code remains deliberately strict about Pi-headed function types. If an
+ordinary definitional reduction exposes a Π, its conversion derivation and
+target Π sort formation are both checked. If conversion or formation fails,
+no KApplication is fabricated.
+
+* V. End-to-end integration through Cycle 83–84
+
+Cycle 85 is not a standalone checker API detached from the compiler:
+
+  raw signature Σ, source declarations and KernelProgram goals
+      | certify ordinary signature; admit kernel constructors atomically
+      | check the actual dependent context
+      | GoalTerm t A → check-native-term t A
+      | KernelHasType → GoalHasTerm → HasExpression → KernelTypedWork
+      | NativeTerm t A → OriginalNative → typed conversion transcript
+      v
+  committed, independently recheckable compiler worklist.
+
+The =NativeTerm= request is a *recipe*, not authority. The kernel rebuilds its
+proof using the original signature and ignores all claimed typing except as
+an exact expected goal. Even a zero-length transcript must typecheck its
+source before =StepsDone= can be constructed. Later failures invalidate the
+whole program: no partial success certificate is returned.
+
+* VI. Executable Monad fixtures
+
+The original closed, two-constructor =Choice= family (nominal family 831)
+is admitted through Cycle 83's own =KernelProgramExamples=. New positive
+programs request the following judgments in one atomic transaction:
+
+1. A checked annotated λ over Choice.
+2. Its application to the original =left= constructor.
+3. A dependent λ returning =refl x : Id Choice x x=.
+4. Application to =left=, with computed =Id Choice left left=.
+5. A nested two-argument λ returning its first constructor.
+6. A zero-length typed transcript whose initial term is typed natively.
+
+Negative examples request an unknown head, an ill-typed argument, a wrong
+lambda domain, a forged expected result, an extra constructor field, an
+ill-typed second argument, an incorrect native term recipe, and a late
+failure after an otherwise well-typed leading goal.
+
+* VII. Trust and limitations
+
+The implementation is a proof-producing SOURCE CANDIDATE, not a compiled
+kernel or a mechanically checked preservation theorem. A new proof rule in
+=KernelHasType= still requires a trusted implementation of Monad's GADT
+semantics; it must not be treated as Agda-checked merely because its type is
+written mathematically. Tests supplied with the archive are source-contract
+checks and an independently written finite model with 4,800 deterministic
+adversarial trials; they DO NOT execute Monad.
+
+Remaining limitations, in descending order of urgency:
+
+- =monadc= is unavailable in the supplied archive. No new Monad module has
+  been accepted or executed by the production compiler.
+- The original nonrecursive closed-case checker still accepts only its
+  supported forms of scrutinee, motives and branches. A nested native
+  application inside a case branch is NOT yet a fully general eliminator.
+- Constructor field checking delegates to the existing ordinary kernel
+  telescope, so fields whose types require newly introduced families may
+  still need native recursive telescope elaboration.
+- Function conversion is incomplete: no general native NbE and no
+  strongly-normalizing indexed conversion closure.
+- Strict positivity, recursive induction, termination checking and
+  indexed-GADT elimination are not verified here.
+- Constructor uniqueness relies on the existing verified nominal
+  admission =DisjointKeys=; full module re-export and mutual signatures
+  require further proofs and native integration.
+- Independent serialized proof-object validation, bytecode/native
+  compilation and self-bootstrap stage comparison remain unavailable.
+
+** Explicit native gate
+
+Run =bash core/tests/run_cycle85_monadc.sh=. Without a production =monadc=
+executable and a version-matched native driver, it returns exit code 2
+with =BLOCKED=. This is neither a pass nor a regression failure in the
+Monad source. The driver is required to compile and execute the original
+Monad fixtures, check the positive program's result, and reject all eight
+negative requests. Static grep/Python output cannot satisfy this gate.
+
+* VIII. Engineering maturity against state-of-the-art Agda
+
+Each cell represents an approximate 0–100 engineering assessment, with
+100 requiring well-tested, native-integrated functionality comparable to
+modern Agda. These are NOT measurements of Agda syntax compatibility or
+mechanically verified semantic equivalence.
+
+| Subsystem | Cycle 84 | Cycle 85 |
+|-----------+----------+----------|
+| Well-scoped terms, contexts and binders | 58% | 59% |
+| Renaming and dependent substitution | 54% | 55% |
+| Universes and level constraints | 29% | 29% |
+| Π, Σ, identity and J typing | 42% | 47% |
+| Global signatures and declaration admission | 44% | 44% |
+| Definitional equality and conversion evidence | 38% | 39% |
+| Environment/stack evaluation | 37% | 37% |
+| First-class ADTs and inductive signatures | 41% | 43% |
+| Indexed GADTs and dependent constructors | 32% | 32% |
+| Records, fields and projections | 27% | 27% |
+| Case trees and coverage checking | 45% | 45% |
+| Strict positivity and termination | 15% | 15% |
+| First-class parameterized modules and namespaces | 33% | 33% |
+| Instance resolution and erased quantities | 16% | 16% |
+| Reflection and metaprogramming | 12% | 12% |
+| Unicode source parsing and elaboration | 30% | 30% |
+| Typed HIR and independent native reference checker | 30% | 33% |
+| Mechanically verified metatheory | 2% | 2% |
+| Production monadc integration | 0% | 0% |
+| End-to-end self-hosting | 0% | 0% |
+
+* IX. Recommended Cycle 86
+
+Next remove the boundary between typed constructor FIELD telescopes and the
+new compositional bidirectional checker. Field checking presently delegates
+to the original ordinary-global checker, which is incomplete for nested
+native kernel-owned inhabitants. Cycle 86 should prove and implement
+kernel-native dependent field checking, including telescopes with later
+field types dependent on earlier fields, and consume that same evidence in
+closed case application and certified ι subject reduction.
+
+The second mandatory priority remains obtaining a real production monadc
+build and executing the Cycle 83–85 fixtures. Until then the operational
+self-hosting score is 0%, regardless of source growth.

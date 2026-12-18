@@ -1,0 +1,11 @@
+:TEST-ID tests.type-system.union-nonexhaustive-match
+:TEST-CONTEXT monadc.context.types.inclusive-unions
+:TEST-PURPOSE Reject a guarded union match that leaves an alternative uncovered.
+:TEST-ATOM Matching only Int? must not claim to handle the Bool member of Int | Bool.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC non-exhaustive union patterns
+:TEST-TIER regression
+module Main
+
+(define (classify-union [value : (Int | Bool)] -> (Int | Bool))
+  value | Int? value -> value)

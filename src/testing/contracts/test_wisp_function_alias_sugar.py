@@ -15,6 +15,39 @@ MONAD = resolve_monad_binary()
 
 
 class WispFunctionAliasSugarTests(unittest.TestCase):
+    def test_unicode_identifier_suffix_stays_attached_to_ascii_name(self):
+        source = """
+            module Main
+            define choose :: Int -> Int
+              value -> value + 1
+            define chooseΣ :: Int -> Int
+              value -> value + 2
+            show (choose 40)
+            show (chooseΣ 40)
+        """
+        with tempfile.TemporaryDirectory(prefix="monad-wisp-unicode-name-") as tmp:
+            work = Path(tmp)
+            program = work / "Main.mon"
+            output = work / "Main"
+            core = work / "core"
+            core.mkdir()
+            program.write_text(textwrap.dedent(source).lstrip(), encoding="utf-8")
+            env = os.environ.copy()
+            env["HOME"] = str(work / "home")
+            env["MONAD_CORE"] = str(core)
+            compiled = subprocess.run(
+                [str(MONAD), str(program), "-o", str(output)],
+                cwd=work, env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout)
+            runtime = subprocess.run(
+                [str(output)], cwd=work, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout)
+            self.assertEqual(runtime.stdout, "41\n42\n")
+
     def test_method_headers_accept_the_same_multiple_alias_syntax(self):
         source = """
             module Main

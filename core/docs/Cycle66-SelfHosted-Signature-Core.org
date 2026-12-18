@@ -1,0 +1,82 @@
+#+TITLE: Cycle 66 — Self-hosted Global Signature and Correct-by-Construction Checker
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* Research target
+
+Upstream: https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+
+- Syntax/Signature.agda: a separate signature of named objects, their
+  declarations and their type-theoretic information.
+- Reduce.agda: explicitly scoped environments, spine/stack frames and
+  normalization controlled by global definitions.
+- Rules/Typing.agda: syntax-indexed derivations of judgments.
+- Checkers/TypeCheck.agda: independent, derivation-producing checking.
+
+Those upstream files are not reproduced verbatim: this is a Monad-native
+port, reusing the existing dependent SCExpr and context-morphism machinery.
+
+* What changed, exactly
+
+** Canonical object syntax (existing files modified)
+
+- =Logic/Derivation/ScopedKernel.mon= adds =SCGlobal Nat= and its pattern.
+- =Logic/Derivation/ContextMorphisms.mon= keeps globals invariant under
+  every local substitution/renaming. Global identifiers are not =Fin n=.
+- =Syntax/Agda/Core/Syntax/Term.mon= exposes the new pattern as =Global=.
+
+** Signature and evaluation (new files)
+
+- =Syntax/Agda/Core/Syntax/Signature.mon=: checked-prefix data discipline,
+  nominal lookup, transparency and duplicate rejection.
+- =Syntax/Agda/Core/Reduce/Signature.mon=: β/ζ/δ, dependent Σ and Id/J
+  in a globally resolved environment, including under binders.
+- =Syntax/Agda/Core/Checkers/Signature.mon=: checks both type and body in
+  the PREVIOUS signature; a rejected batch publishes nothing.
+
+** Proof-producing and observational checking (new and modified files)
+
+- =Syntax/Agda/Core/Checkers/GlobalTypeCheck.mon=: actual dependent
+  bidirectional source-level checker with resolved globals.
+- =Syntax/Agda/Core/Rules/ConversionEvidence.mon=: indexed one-step
+  reduction and compositional conversion traces.
+- =Syntax/Agda/Core/Checkers/Derivations.mon=: syntax-directed checker
+  constructing =HasType= values directly for its supported fragment.
+- =Rules/Typing.mon= receives only genuine congruence constructors.
+- =Rules/Conversion.mon= gains global-aware comparison, deliberately with
+  result =Either EvalError Bool=, NOT a proof.
+- =Reduce.mon= now requires matching reflexivity endpoints to compute J.
+
+* Important soundness findings
+
+1. A separate typed global name without canonical SCExpr support would force
+   parallel term ASTs. We instead changed the ONE representation.
+2. Evaluating an opaque body is prohibited by δ-reduction, but an opaque
+   declaration MUST have a body checked at admission; omitted bodies would
+   silently introduce axioms.
+3. A bool-valued conversion check does not establish =Converts= and cannot
+   be fed to =TyConvert=. The witness-producing algorithm is separate.
+4. Changing a Π/Σ domain by congruence without transporting its dependent
+   codomain is not a sound conversion constructor; we do not add one.
+5. The existing reference redex for J accepted reflexivity without an
+   explicit match on anchor and target. Both reducers now require the
+   matching form rather than reducing an arbitrary raw candidate.
+
+* Unresolved obligations for native typechecking
+
+- Typecheck =Derivations.mon= and its indexed patterns in actual monadc.
+- Add a signature-indexed declarative judgment for Global and typed lookup.
+- Extend proof-producing conversion to β/ζ/δ and full congruence in binders.
+- Establish preservation of subject type for δ-expansion in a checked
+  signature; closed definitions can be safely embedded into any context.
+- Prove termination and confluence for the supported definition fragment.
+- Integrate the modules with the production compiler and mechanically run
+  the Agda proof file. No results are claimed for absent tools.
+
+* Next cycle — Cycle 67
+
+Develop a typed global signature, intrinsically certified references and
+proof-producing conversion, then advance data/record/checker semantics in
+Monad itself. Reuse SCGlobal and the present signature prefix; do not create
+another AST or a second untrusted registry. Keep every change and addition
+in the strict delta and include the previous-cycle dependency audit.

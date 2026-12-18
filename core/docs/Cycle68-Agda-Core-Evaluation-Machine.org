@@ -1,0 +1,166 @@
+#+TITLE: Cycle 68 — Agda Core Evaluation Machine in Monad
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* Objective
+
+Implement the reduction machine from Jesper Cockx's =Agda.Core.Reduce= in
+Monad itself, over the ONE canonical =SCExpr n= grammar and Cycle 67's
+=CheckedSignature=. Do not replace it with a C++/Python-only implementation
+or introduce a second term syntax. Reuse Cycle 23's =CMSubstitution=.
+
+This cycle provides actual Monad definitions for a scoped environment,
+elimination frames, delayed beta/zeta substitution, projection and J
+elimination, delta reduction of certified transparent globals, a bounded
+weak-head engine, full normalization under binders, and a separate proof
+agreement gate. It does not assert native compiler or Agda acceptance.
+
+* Primary upstream research (read in this cycle)
+
+- =https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Reduce.agda=
+  - =Environment α β= and =envToSubst=: delayed substitution;
+  - =Frame α= with application, projection and case continuations;
+  - =State α=: existential full scope, environment, focus, stack;
+  - =step= and =reduce=: one state transition and fuel bounded machine;
+  - =unState=: reify the stack THEN the environment.
+- =https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Substitute.agda=
+  - =SCons=, =liftBindSubst= and =substExtScopeKeep=: typed scope transport.
+- =https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Checkers/Converter.agda=
+  - =reduceTo= returns an existential result *and evidence* of reduction.
+- =https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Conversion.agda=
+  - a conversion rule is a proposition carrying evidence, not =Bool=.
+- =https://jesper.cx/posts/agda-core.html=
+  - machine sharing survives during execution, though naïve reconstruction
+    by substituting environments discards sharing. Sharing-preserving
+    quotation / dead-let elimination remains research work.
+
+* Implementation inventory
+
+| New/modified Monad file | Implemented behavior |
+|-------------------------+----------------------|
+| Reduce/Environment.mon | Scope-indexed delayed env; lookup; env ⇒ existing CMSubstitution; reification |
+| Reduce/Stack.mon | App, first, second and J elimination frames; plug; weaken; reindex |
+| Reduce/Machine.mon | Existential full scope; operational machine; δ with certified transparency; bounded run |
+| Reduce/Strong.mon | Machine-driven normalization under every SCExpr constructor and both J binders |
+| Reduce/Signature.mon | MODIFIED: certified whnf/strong-normalization entrypoints, legacy raw path retained |
+| Checkers/MachineAgreement.mon | Independent derivation agreement; rejects any disagreement; proof retained |
+| Syntax/Agda/Core/README.org | MODIFIED: research mapping, acceptance and Cycle 69 dependency |
+
+The source uses =Environment n m=, whose reification direction is
+=Sub m n=. =EnvExtend= retains =Term m=, not a closed term: this gives
+proper delayed variables in open dependent contexts. When beta introduces
+another binder, all old stack frames are reindexed through weakening.
+
+For a J frame, motive weakening and reindexing are lifted TWICE. For
+transparent delta, the machine receives =CheckedSignature Σ= and resolves
+with =transparent-checked=; it cannot inspect a client-controlled raw
+signature, and opaque globals remain neutral.
+
+* Operational equations
+
+Γ = original context, Δ = internal extended context. A state carries
+
+  Run (Δ : Nat) (env : Env Γ Δ) (focus : Term Δ) (stack : Stack Δ)
+
+and is reified through
+
+  unState Γ (Run Δ env focus stack)
+    = reindex (environment-substitution Γ env)
+              (plug-stack stack focus).
+
+The operational rules include (notation schematic):
+
+  ⟨env, App f a, stack⟩  ↦  ⟨env, f, Apply(a) :: stack⟩
+  ⟨env, Lam A b, Apply(a) :: stack⟩
+     ↦ ⟨EnvExtend env a, b, weaken-stack stack⟩
+  ⟨env, Let A a b, stack⟩
+     ↦ ⟨EnvExtend env a, b, weaken-stack stack⟩
+  ⟨env, First (Pair a b T), stack⟩  ↦  ⟨env, a, stack⟩
+  ⟨env, Second (Pair a b T), stack⟩ ↦  ⟨env, b, stack⟩
+  ⟨env, Refl A a, ElimJ A a P base a :: stack⟩
+     ↦ ⟨env, base, stack⟩
+  ⟨env, Global f, stack⟩ ↦ ⟨env, body(f), stack⟩
+     only when the certified signature proves transparent membership.
+
+A neutral/irreducible focus is reconstructed with its stack, not returned
+without pending eliminations. Zero fuel may return a STABLE state; it may
+not perform a step. Every reducible state consumes one unit of fuel.
+
+* Correctness / trust boundary
+
+1. =Machine n= establishes well-scoping of suspended terms only. It is
+   not intrinsically typed and does not itself construct =HasType=.
+2. =head-normalize= / =strong-normalize= are computational observations;
+   neither constructs a =Converts= judgment.
+3. =MachineAgreement.agree-head= compares a fresh machine observation
+   against Cycle 67's separately produced =ReductionPath=, using indexed
+   =same-scoped ... (Just refl)= matching. Only the earlier proof path is
+   returned as evidence; the machine cannot synthesize one from a Boolean.
+4. An opaque definition is never unfolded by the machine. The body still
+   requires checking at declaration admission.
+5. All evaluation is bounded. Insufficient fuel is UNKNOWN, never a
+   conversion failure or proof of divergence.
+6. Full Agda Core parity is NOT claimed: there are no data constructors,
+   record projections, case branches, indexed inductive eliminators,
+   sharing-preserving quotation, or evidence-carrying machine transitions.
+7. =MachineAgreement= is a conformance gate, not a completeness theorem.
+   The current proof-producing converter may recognize fewer reductions
+   than the machine, so rejection can be conservative.
+
+* Verification
+
+- New =test_cycle68_selfhosted_machine.py=: Monad source/ABI contracts
+  plus independent reference laws for environments and J frame transport.
+- Proof candidate =proofs/Cycle68/StackPlug.agda= establishes the
+  associativity of rebuilding an elimination stack, in a deliberately
+  restricted standalone calculus. Typechecking with Agda is a separate gate.
+- =run_cycle68_monadc.sh= blocks until actual =monadc= CLI / HIR ABI is
+  available, even when arbitrary test artifacts can be compiled with C++.
+- Inherited Cycles 65–67 suites are the immediate compatibility gate.
+- Source-contract tests and Python models NEVER count as executing Monad.
+
+* Compiler feature obligations
+
+C68.C01 Intrinsically scoped existential =Machine n= with a hidden
+        extended scope =m= and GADT index refinement in pattern clauses.
+C68.C02 Multi-clause definitions with GADT-refining patterns, including
+        =Lam= / =ApplyArgument= and =Refl= / =EliminateJ=.
+C68.C03 Correct =Fin n= transport when extending environments; no casts.
+C68.C04 Reindexing a two-binder J motive with lifted substitutions.
+C68.C05 Mutual recursive strong normalization with explicit, decreasing
+        fuel and dependent binder indices.
+C68.C06 Native symbolic constructor equality =same-scoped a b= yielding
+        =Maybe (a ≡ b)=, with no Boolean-to-proof coercion.
+C68.C07 Certified signature erased/proof-relevant indices persist in
+        typed HIR so =transparent-checked= retains nominal identity.
+C68.C08 Correct =Either= / =Maybe= do-pattern elaboration and Unicode
+        mathematical syntax. The implementation is written in Monad.
+C68.C09 Actual compilation of THESE Monad modules and execution of their
+        real functions, with independent kernel checking and failure tests.
+C68.C10 Strong normalization on WELL-TYPED terms, subject reduction of
+        machine stepping, and correspondence to =ReductionPath= require
+        mechanized proofs; no paper assertion substitutes for them.
+
+* Consequence: Cycle 69 — first-class data and record reduction
+
+1. Extend the canonical =SCExpr=, =Syntax.Signature= and proof-relevant
+   typing judgments with Agda-style data and record declarations. Reuse
+   the existing global signature; do not establish a second registry.
+2. Add distinct =DataConstructor=, =RecordConstructor=, =Proj= and
+   =Case= forms and their properly scoped argument telescopes.
+3. Extend THIS =Frame n= with projection and case continuations, including
+   dependent motives over the index telescope and complete branches.
+4. Extend =Machine.advance= with certified constructor-case and
+   record-projection computation; enforce nominal identity, parameter
+   agreement and exact coverage. Do not allow untyped branch selection.
+5. Implement positivity, coverage and structural recursion gates in
+   *Monad* (not just Cycle 63's standalone C++ native checker).
+6. Update substitution, weakening, structural equality, type inference,
+   derivation production and conversion for EVERY new =SCExpr= constructor.
+7. Write Agda proof candidates for environment reification and machine
+   subject reduction; actually check them when the Agda toolchain exists.
+8. Package only new/modified files under =core/=, rerun all available
+   inherited regressions, and report Monad native acceptance separately.
+
+Cycle 70 then connects the resulting checked data/record signature directly
+to the first-class mutaform module elaboration of Cycles 53–59.

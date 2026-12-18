@@ -1,0 +1,250 @@
+#+TITLE: Cycle 121 — Strict Functional Positivity and Predicative Constructor Universes
+#+STARTUP: overview
+
+* Result and actual status
+
+Cycle 121 extends original constructor-field formation to strictly-positive
+functional recursion and closes an independent universe-bound gap in BOTH
+ordinary closed and prefix-linked datatype admission. It reuses SCExpr,
+Constructor, Context, KernelSignature and the existing native term checker.
+There is no second kernel representation or new typing/conversion rule.
+
+Status is SOURCE_READY. Thirty-three new tests pass, but the actual Monad gate
+stops before compilation on five unrelated SSA inventory failures. None of the
+twenty-six authored Monad assertions has executed. The safe Agda model and Agda
+declaration comparisons are separately observed evidence, not Monad execution
+or a proof of the dependent kernel's soundness.
+
+* The missing obligation was not positivity
+
+Before this cycle a constructor field could have an ordinary sort derivation
+without being constrained by the new datatype's declared universe. The same
+gap existed for a linked field using a previously admitted larger family.
+
+For example, the formation path lacked an obligation rejecting
+
+#+begin_example
+  data TooSmall : Set₀ where
+    pack : Set₀ → TooSmall
+#+end_example
+
+The field's TYPE is Set₀, whose SORT is Set₁. Syntactic absence of TooSmall
+and a correct sort derivation do not place this field in Set₀. Likewise a
+field referring to an earlier type at level 1 cannot acquire level 0 merely
+because the receiving declaration requests it.
+
+Both authoritative certificates now REQUIRE a bound receipt indexed by their
+actual original constructor formation proofs:
+
+#+begin_example
+  CertifiedClosed ... (forms : ConstructorFormations Σ D ∅ cs)
+    (bounds : BoundedConstructorFormations forms level) ...
+
+  LinkedCertified ... (forms : LinkedConstructorForms prefix D ∅ cs)
+    (bounds : BoundedLinkedForms forms level) ...
+#+end_example
+
+The older raw constructor arities no longer exist as an unchecked alternative.
+InductiveWorld, KernelData and KernelLinkedData therefore cannot bypass this
+obligation by selecting a different existing publication path. All consumers
+of CertifiedClosed retain the new receipt. Cycle 87's source contract was
+updated to require the strengthened certificate and bound-check operation.
+The previously referenced but undeclared OpenOrUnsolvedUniverse error constructor
+is also declared, with a regression covering that failure path.
+
+* Strict positivity is stronger than a positive sign
+
+A recursive field may now have the shape Π (a : A). B when A contains no
+occurrence of D and B is strictly positive in D:
+
+#+begin_example
+  NoSelf D A                  StrictPositive D B
+  ──────────────────────────────────────────────
+  StrictPositive D (Π A B)
+#+end_example
+
+The recursive leaf is the EXACT unindexed family head. A whole field containing
+no self occurrence remains eligible for ordinary sorting. NoSelf follows every
+original term constructor, including hidden occurrences in J motives, case
+motives and record fields. Pi recursion retains the original binder scope.
+
+Consequently A → D can be accepted, while D → A, D → D and
+(D → A) → A are rejected. The last expression has positive variance by sign
+counting but violates strict positivity: its outer domain still contains D.
+Unknown nested functors, recursive Sigma fields, mutual recursion and higher-order
+indexed fields are not admitted by this extension. IndexedConstructorFormation
+explicitly rejects the new HigherRecursive safety case; staging positivity
+cannot accidentally grant an indexed introduction/elimination rule.
+
+Safety and formation remain distinct judgments. StrictPositive describes an
+occurrence condition. FunctionField separately requires an actual domain sort
+derivation and forms the codomain under Extend Γ A. LinkedFunction retains
+formation of BOTH domain and codomain in the exact earlier kernel. Neither
+an absence proof nor a safety tag turns an ill-sorted term into a field type.
+
+* Sort reconstruction traverses the original proof
+
+InductiveFieldLevel is indexed by FieldFormation; LinkedFieldLevel is indexed
+by LinkedFieldFormation. Their algorithms inspect the retained derivation,
+not an independent list of claimed field levels:
+
+#+begin_example
+  ordinary A : U ℓ          ⇒ field-sort(A) = ℓ
+  recursive D              ⇒ field-sort(D) = declared-level(D)
+  Π (a : A). B             ⇒ field-sort = max(field-sort(A), field-sort(B))
+  earlier family/record    ⇒ field-sort = its actual original declared level
+  defined type f : U ℓ     ⇒ field-sort(Global f) = ℓ
+#+end_example
+
+FunctionField and RegularField retain the exact universe level from their
+HasType witness as explicit proof data. The bound pass reads that stored level;
+it does not rerun sort inference or accept a caller-supplied level detached
+from the original formation proof.
+
+For every field, ClosedLevelBelow actual declared stores both level-evaluation
+proofs and their natural-number order. The original typing/sorting derivation
+is preserved. This does NOT coerce A : U ℓ into A : U declared and does not
+enable cumulativity. Open, unresolved or numerically larger levels reject.
+Every constructor binder also retains evidence that its quantity is Many.
+
+Linked bounds use original EarlierClosed, RecordMember or DefinitionMember
+witnesses. A type-valued definition must have an actual declared universe type;
+a global function/value is not promoted to a type by nominal lookup. Opaque
+and transparent type declarations have their declared sorts independently of
+unfolding policy. Ordered prefix admission and nominal freshness prevent an
+earlier definition from secretly referring to the newly introduced family.
+
+The linked sort reader explicitly rejects a parameterized predecessor shape;
+it does not leave a missing pattern or grant a guessed level. Parameterized
+and general indexed datatype admission remain separate work.
+
+* A dependent vertical example
+
+The original admission and compiler goals now express
+
+#+begin_example
+  data WTree : Set₁ where
+    empty : WTree
+    sup   : (A : Set₀) → (A → WTree) → WTree
+
+  sup Unit (λ (_ : Unit). empty) : WTree
+#+end_example
+
+The second field lives under the actual preceding A binder. Its domain is
+Var zero during declaration formation; original constructor substitution later
+replaces that domain with Unit before checking the supplied function. The first
+field has sort 1; the second has sort max(0, 1). Both fit level 1. The otherwise
+identical declaration at level 0 rejects.
+
+Other canaries construct a small functional tree, eliminate one of its original
+constructors with complete case branches, and use an earlier large family as a
+linked recursive function's domain. They reject negative/mixed/double-negative
+fields, unsupported nesting, ordinary unsorted fields, high universe fields,
+record/definition universe escapes, unresolved levels, wrong return heads,
+unsupported quantities and an entire batch with a failing final declaration.
+
+This is constructor formation and existing nonrecursive case analysis. It does
+not synthesize recursive induction hypotheses, install a fixpoint or certify
+termination of recursive functions.
+
+* Primary-source correspondence
+
+The pinned upstream reference remains
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][Agda Core 0c2d2cf]]. Its
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Signature.agda][Signature.agda]] retains constructor telescopes and datatype sorts. Its
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L201-L210][TyPi and TyType rules]] determine product and successor sorts. This cycle
+keeps those source roles instead of creating a second declaration registry.
+
+The implemented functional-argument criterion directly follows
+[[https://agda.readthedocs.io/en/latest/language/data-types.html#strict-positivity][Agda's strict positivity specification]]: recursive constructor arguments may
+be Pi telescopes ending in D, with D absent from their domains. The same
+page's Brouwer ordinal example has a functional recursive constructor.
+[[https://agda.readthedocs.io/en/latest/language/universe-levels.html][Agda's level algebra]] provides the successor/maximum correspondence used here.
+These primary links are beside the mathematical Monad source as well.
+Our proof-indexed publication receipts are additional Monad admission work;
+this is not a claim that upstream implements this exact certificate protocol.
+
+* Mechanical and independent evidence
+
+The safe Agda module Cycle121.PositiveDescriptions checks without K or function
+extensionality. Its strictly-positive description interpretation has constant,
+recursive and dependent-Pi codes. It proves map identity, composition and
+pointwise-respect laws using pointwise logical relations; it also proves that
+maximum preserves a shared upper bound. Actual SmallTree and level-1 WTree
+Agda declarations typecheck in that module.
+
+A separate test invokes real Agda on six invalid declarations: negative and
+double-negative recursion, a type-valued field at too small a level, an oversized
+Pi domain, an earlier record universe escape and an alias of an earlier large
+family. Each must fail with the corresponding positivity/universe diagnostic.
+These are actual Agda comparisons, not source-text expectations.
+
+The Python reference classifies recursive OCCURRENCE PATHS rather than copying
+Monad's proof constructors. It then uses the existing whole-context closure NbE
+checker with a temporary neutral hypothesis for the new family to check every
+field's actual sort in telescope order. Earlier families and opaque declarations
+remain nominally distinct neutral context entries. One thousand generated
+functional-telescope plans exercise positivity and numerical universe bounds;
+one thousand finite positive maps exercise identity/composition. The reference
+does not supply production certificates or an inductive semantic model.
+
+None of these local results proves refinement of Monad's classifier, the full
+dependent formation judgment, subject reduction, recursor termination or
+native compiler acceptance. Coarse maturity estimates therefore hold.
+
+* Observed gates and reproduction
+
+- 33/33 new tests pass: ten source/trust contracts, twenty-one independent
+  semantic tests and two actual Agda gates (including six rejection fixtures).
+- Registered safe Agda proof submission gate passes.
+- Selected older suites: 414/415 pass. The remaining error is the missing
+  cycle81_core_audit import in Cycle 87. Its changed certificate-shape source
+  contract now requires the additional mandatory bound receipt and passes.
+- The selected older totals comprise 118 inductive/positivity/indexed tests,
+  15 linked-signature tests, 119 tests from Cycles 116–119, 32 from Cycle 120,
+  and 131 legacy tests from Cycles 107–111. Legacy tests run unchanged on a
+  source snapshot under build with their original generators.
+- The current canary closure has 167 acyclic modules. Manifests and generated
+  comparison fixtures live under build/test/cycle121, not source directories.
+- The real filtered core gate detects 26 assertions but stops before compilation
+  on Compiler/SSA/{Canaries,Dataflow,Graph,Rename,Verify}.mon, whose execution/
+  source-contract roles are unregistered. Zero new Monad assertions execute.
+- Full-core import audit still lacks Syntax.Agda.ScopeGraph. Missing historical
+  intake provenance remains unresolved; it is not reconstructed or claimed passed.
+- Global context validation reports 1,692 source/category errors; none names
+  the new Cycle 121/core-libs records.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle121*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle7[02358]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle87*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[6789]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle120*.py' -v
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelPositivityCanaries \
+  --manifest build/test/cycle121/positivity-closure.json --write
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelPositivityCanaries \
+  --manifest build/test/cycle121/positivity-closure.json --check
+MONAD_CORE_TEST_FILTER=KernelPositivityCanaries ./make --no-color core
+#+end_src
+
+The legacy replay helper is build/test/cycle121/legacy-replay.py. Generated
+source hashes are consistency snapshots, not authentication of absent archive
+member provenance. Production compiler integration and end-to-end self-hosting
+remain at 0% until their actual gates run successfully.
+
+* What should be done next
+
+Cycle 122: certified recursive recursor formation and typed computation for the
+supported strictly-positive fragment. In particular, a field children : A → D
+requires a pointwise induction hypothesis Π (a : A). P (children a), not P children.
+This is the next missing connection between newly admitted functional fields
+and useful source-owned recursive reasoning.
+
+Exit gates: original-telescope recursor/method goals carrying their membership
+and motive premises, direct and functional recursive hypotheses, exact typed
+computation replay, rejection of forged hypotheses/fibres/unverified recursive
+calls, independent experiments and the real filtered ./make core gate.
+Termination of general recursive definitions remains Cycle 123's obligation.

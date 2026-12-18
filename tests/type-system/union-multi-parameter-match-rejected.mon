@@ -1,0 +1,12 @@
+:TEST-ID tests.type-system.union-multi-parameter-match-rejected
+:TEST-CONTEXT monadc.context.types.inclusive-unions
+:TEST-PURPOSE Reject multi-parameter union clause matrices until product-domain coverage is implemented.
+:TEST-ATOM A union guard on one parameter cannot prove that all argument tuples are covered.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC multiple parameters
+:TEST-TIER regression
+module Main
+
+(define (classify-pair [value : (Int | Bool)] [offset : Int] -> Int)
+  value offset | Int? value -> (+ value offset)
+  value offset | Bool? value -> (if value offset 0))

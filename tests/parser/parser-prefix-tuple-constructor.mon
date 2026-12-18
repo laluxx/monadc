@@ -1,0 +1,11 @@
+:TEST-ID tests.parser.prefix-tuple-constructor
+:TEST-CONTEXT monadc.context.core-libs.text-parser
+:TEST-PURPOSE Prefix tuple construction emitted by Wisp parses as the ordinary pair constructor.
+:TEST-EXPECT compile, run, prefix and infix tuple construction produce equal pairs
+:TEST-TIER regression
+
+module Parser.PrefixTupleConstructor []
+
+tests
+  assert-eq (, 2 3) (2, 3)
+    "prefix tuple construction agrees with parenthesized tuple syntax"

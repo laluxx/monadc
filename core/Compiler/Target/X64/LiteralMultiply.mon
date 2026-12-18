@@ -1,0 +1,116 @@
+;;; LiteralMultiply.mon --- One-instruction scalar multiplication planning
+;;;
+;;; Nytrix object64.c: mach_mul_preg_imm_from_preg, the immediate IMUL
+;;; helpers and power-of-two shift folding. The plan describes the value
+;;; x * k modulo 2^64, not an arbitrary source shift.
+;;; RSP cannot be the SIB index; R12 can (REX.X). When a base needs a
+;;; disp8=0, prefer the shorter IMUL over a five-byte LEA.
+;;; Every plan is a *single* instruction. The abstract effect forgets flags
+;;; even on flag-preserving LEA/MOV, so no client may read stale flags.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Nat
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.LiteralMultiply where
+
+data LiteralProduct :: Set
+  ProductIMUL : LiteralProduct
+  ProductShift : Nat → LiteralProduct
+  ProductLEA : IndexScale → LiteralProduct
+  ProductNegate : LiteralProduct
+  ProductMove : LiteralProduct
+  ProductZero : LiteralProduct
+
+;;; Bounded search, including INT64_MIN which equals 2^63 modulo 2^64.
+;;; Positive 2^63 remains outside the signed literal domain.
+power-count-search : Nat → Nat → Nat → Nat → Maybe Nat
+power-count-search Z _ _ _ = Nothing
+power-count-search (S fuel) wanted candidate count
+  | nat-equal? wanted candidate -> Just count
+  | wanted < candidate -> Nothing
+  | otherwise ->
+      power-count-search fuel wanted (nat-add candidate candidate) (S count)
+
+literal-power-count : Int → Maybe Nat
+literal-power-count (pos n)
+  | n < 9223372036854775808 ->
+      power-count-search 63 n 1 0
+literal-power-count (negsuc 9223372036854775807) = Just 63
+literal-power-count _ = Nothing
+
+literal-multiply-scale : Int → Maybe IndexScale
+literal-multiply-scale (pos 3) = Just ScaleTwo
+literal-multiply-scale (pos 5) = Just ScaleFour
+literal-multiply-scale (pos 9) = Just ScaleEight
+literal-multiply-scale _ = Nothing
+
+lea-profitable-base? : GPR → Bool
+lea-profitable-base? RSP = False
+lea-profitable-base? RBP = False
+lea-profitable-base? R13 = False
+lea-profitable-base? _ = True
+
+literal-imul-plan : Int → Maybe LiteralProduct
+literal-imul-plan value
+  | fits-signed-width? 4 value -> Just ProductIMUL
+  | otherwise -> Nothing
+
+literal-shift-plan : GPR → GPR → Int → Maybe LiteralProduct
+literal-shift-plan destination source value
+  | register=? destination source ->
+      literal-power-count value
+        | Just (S count) -> Just (ProductShift (S count))
+        | _ -> literal-imul-plan value
+  | otherwise -> literal-imul-plan value
+
+literal-lea-plan : GPR → GPR → Int → Maybe LiteralProduct
+literal-lea-plan destination source value
+  | lea-profitable-base? source ->
+      literal-multiply-scale value
+        | Just scale -> Just (ProductLEA scale)
+        | Nothing -> literal-shift-plan destination source value
+  | otherwise -> literal-shift-plan destination source value
+
+literal-register-plan : GPR → GPR → Int → Maybe LiteralProduct
+literal-register-plan _ _ (pos 0) = Just ProductZero
+literal-register-plan _ _ (pos 1) = Just ProductMove
+literal-register-plan destination source (negsuc 0)
+  | register=? destination source -> Just ProductNegate
+literal-register-plan destination source value =
+  literal-lea-plan destination source value
+
+| A memory operand must really be read, even for multiplication by 0.
+| IMUL r64,m64,imm8/32 folds the home access into the instruction.
+literal-memory-plan : Int → Maybe LiteralProduct
+literal-memory-plan = literal-imul-plan
+
+| For a wide power of two, callers may place the operand into the
+| destination first and use the register plan. There is no implicit
+| scratch clobber and no silent truncation to imm32.
+literal-register-supported? : GPR → GPR → Int → Bool
+literal-register-supported? destination source value =
+  literal-register-plan destination source value
+    | Nothing = False
+    | Just _ = True
+
+literal-memory-supported? : Int → Bool
+literal-memory-supported? value = fits-signed-width? 4 value
+
+literal-in-place-special? : GPR → Int → Bool
+literal-in-place-special? register value =
+  literal-register-plan register register value
+    | Just ProductIMUL = False
+    | Just _ = True
+    | Nothing = False
+
+literal-scale-number : IndexScale → Nat
+literal-scale-number ScaleOne = 1
+literal-scale-number ScaleTwo = 2
+literal-scale-number ScaleFour = 4
+literal-scale-number ScaleEight = 8

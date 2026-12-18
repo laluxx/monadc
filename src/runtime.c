@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,9 +13,12 @@
 #endif
 #else
 #include <dirent.h>
+#include <sys/wait.h>
 #endif
 #include "arena.h"
+#include "compiler_diagnostic.h"
 #include "runtime.h"
+#include "embed/include/monad/process.h"
 
 static uint64_t rt_hash_value(RuntimeValue *v);
 
@@ -34,6 +38,94 @@ static inline RuntimeValue *heap_value(void) {
 }
 
 volatile int rt_interrupted = 0;
+
+static int process_argc;
+static char **process_argv;
+
+void monad_process_init(int argc, char **argv) {
+  process_argc = argc > 0 && argv ? argc : 0;
+  process_argv = argv;
+}
+
+int64_t monad_process_argument_count(void) { return process_argc; }
+
+const char *monad_process_argument(int64_t index) {
+  return index >= 0 && index < process_argc ? process_argv[index] : NULL;
+}
+
+static int64_t process_io_error(void) { return -(errno ? errno : EIO); }
+
+int64_t monad_text_read_file(const char *path, int64_t limit, char **text) {
+  if (!text)
+    return -EINVAL;
+  *text = NULL;
+  if (!path || limit < 0)
+    return -EINVAL;
+  FILE *file = fopen(path, "rb");
+  if (!file)
+    return process_io_error();
+  int64_t status = 0;
+  char *buffer = NULL;
+  if (fseek(file, 0, SEEK_END) != 0) {
+    status = process_io_error();
+  } else {
+    long size = ftell(file);
+    if (size < 0)
+      status = process_io_error();
+    else if ((uint64_t)size > (uint64_t)limit || (uint64_t)size >= SIZE_MAX)
+      status = -EFBIG;
+    else if (fseek(file, 0, SEEK_SET) != 0)
+      status = process_io_error();
+    else {
+      buffer = malloc((size_t)size + 1);
+      if (!buffer)
+        status = -ENOMEM;
+      else if (fread(buffer, 1, (size_t)size, file) != (size_t)size)
+        status = process_io_error();
+      else if (memchr(buffer, '\0', (size_t)size))
+        status = -EILSEQ;
+      else
+        buffer[size] = '\0';
+    }
+  }
+  if (fclose(file) != 0 && status == 0)
+    status = process_io_error();
+  if (status != 0)
+    free(buffer);
+  else
+    *text = buffer;
+  return status;
+}
+
+int64_t monad_text_write_file(const char *path, const char *text) {
+  if (!path || !text)
+    return -EINVAL;
+  FILE *file = fopen(path, "wb");
+  if (!file)
+    return process_io_error();
+  size_t length = strlen(text);
+  int64_t status = fwrite(text, 1, length, file) == length ? 0 : process_io_error();
+  if (fclose(file) != 0 && status == 0)
+    status = process_io_error();
+  return status;
+}
+
+int64_t monad_process_shell(const char *command) {
+  if (!command)
+    return -EINVAL;
+  int status = system(command);
+  if (status < 0)
+    return process_io_error();
+#ifndef _WIN32
+  if (WIFEXITED(status))
+    return WEXITSTATUS(status);
+  if (WIFSIGNALED(status))
+    return 128 + WTERMSIG(status);
+#endif
+  return status;
+}
+
+void monad_process_exit(int64_t status) { exit((int)status); }
 
 char *__rt_join_path(const char *parent, const char *child) {
   if (!parent)
@@ -618,7 +710,8 @@ RuntimeValue *rt_list_nth(RuntimeList *list, int64_t index) {
     int tag = (int)((RuntimeValue *)list)->type;
     if (tag == RT_LIST)
       list = ((RuntimeValue *)list)->data.list_val;
-    else if (tag == RT_NIL || (tag >= 0 && tag <= RT_CLOSURE && tag != RT_LIST))
+    else if (tag == RT_NIL ||
+             (tag >= 0 && tag < RT_VALUE_TYPE_COUNT && tag != RT_LIST))
       return rt_value_nil();
   }
   RuntimeList *cur = list;
@@ -638,7 +731,8 @@ int64_t rt_list_length(RuntimeList *list) {
     int tag = (int)((RuntimeValue *)list)->type;
     if (tag == RT_LIST)
       list = ((RuntimeValue *)list)->data.list_val;
-    else if (tag == RT_NIL || (tag >= 0 && tag <= RT_CLOSURE && tag != RT_LIST))
+    else if (tag == RT_NIL ||
+             (tag >= 0 && tag < RT_VALUE_TYPE_COUNT && tag != RT_LIST))
       return 0;
   }
   int64_t len = 0;
@@ -1062,6 +1156,449 @@ RuntimeList *rt_string_to_list(const char *s) {
   return result;
 }
 
+typedef struct {
+  uint32_t tag;
+  uint32_t padding;
+  uintptr_t fields[2];
+} CorePrimitiveAdt;
+
+static CorePrimitiveAdt *core_primitive_adt(uint32_t tag) {
+  CorePrimitiveAdt *value = calloc(1, sizeof(*value));
+  if (value)
+    value->tag = tag;
+  return value;
+}
+
+void *rt_nat_from_int(int64_t value) {
+  if (value < 0)
+    return NULL;
+  uint64_t node_count = (uint64_t)value + 1;
+  if (node_count > SIZE_MAX / sizeof(CorePrimitiveAdt))
+    return NULL;
+
+  CorePrimitiveAdt *nodes = calloc((size_t)node_count, sizeof(*nodes));
+  if (!nodes)
+    return NULL;
+  for (uint64_t index = 1; index < node_count; index++) {
+    nodes[index].tag = 1;
+    nodes[index].fields[0] = (uintptr_t)&nodes[index - 1];
+  }
+  return &nodes[value];
+}
+
+static bool core_utf8_decode(const unsigned char *text, uint32_t *scalar,
+                             size_t *width) {
+  unsigned char first = text[0];
+  if (first <= 0x7f) {
+    *scalar = first;
+    *width = 1;
+    return true;
+  }
+  if (first >= 0xc2 && first <= 0xdf && (text[1] & 0xc0) == 0x80) {
+    *scalar = ((uint32_t)(first & 0x1f) << 6) | (text[1] & 0x3f);
+    *width = 2;
+    return true;
+  }
+  if (first >= 0xe0 && first <= 0xef && text[1] && text[2] &&
+      (text[1] & 0xc0) == 0x80 && (text[2] & 0xc0) == 0x80 &&
+      !(first == 0xe0 && text[1] < 0xa0) &&
+      !(first == 0xed && text[1] >= 0xa0)) {
+    *scalar = ((uint32_t)(first & 0x0f) << 12) |
+              ((uint32_t)(text[1] & 0x3f) << 6) | (text[2] & 0x3f);
+    *width = 3;
+    return true;
+  }
+  if (first >= 0xf0 && first <= 0xf4 && text[1] && text[2] && text[3] &&
+      (text[1] & 0xc0) == 0x80 && (text[2] & 0xc0) == 0x80 &&
+      (text[3] & 0xc0) == 0x80 && !(first == 0xf0 && text[1] < 0x90) &&
+      !(first == 0xf4 && text[1] >= 0x90)) {
+    *scalar = ((uint32_t)(first & 0x07) << 18) |
+              ((uint32_t)(text[1] & 0x3f) << 12) |
+              ((uint32_t)(text[2] & 0x3f) << 6) | (text[3] & 0x3f);
+    *width = 4;
+    return true;
+  }
+  return false;
+}
+
+static bool core_utf8_encode(uint32_t scalar, char bytes[4], size_t *width) {
+  if (scalar <= 0x7f) {
+    bytes[0] = (char)scalar;
+    *width = 1;
+  } else if (scalar <= 0x7ff) {
+    bytes[0] = (char)(0xc0 | (scalar >> 6));
+    bytes[1] = (char)(0x80 | (scalar & 0x3f));
+    *width = 2;
+  } else if (scalar <= 0xffff && !(scalar >= 0xd800 && scalar <= 0xdfff)) {
+    bytes[0] = (char)(0xe0 | (scalar >> 12));
+    bytes[1] = (char)(0x80 | ((scalar >> 6) & 0x3f));
+    bytes[2] = (char)(0x80 | (scalar & 0x3f));
+    *width = 3;
+  } else if (scalar <= 0x10ffff) {
+    bytes[0] = (char)(0xf0 | (scalar >> 18));
+    bytes[1] = (char)(0x80 | ((scalar >> 12) & 0x3f));
+    bytes[2] = (char)(0x80 | ((scalar >> 6) & 0x3f));
+    bytes[3] = (char)(0x80 | (scalar & 0x3f));
+    *width = 4;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static void *core_unicode_scalar(uint32_t scalar) {
+  CorePrimitiveAdt *value = core_primitive_adt(0);
+  if (value)
+    value->fields[0] = scalar;
+  return value;
+}
+
+static bool core_scalar_from_value(RuntimeValue *value, uint32_t *scalar) {
+  if (!value)
+    return false;
+  if (value->type == RT_OPAQUE) {
+    CorePrimitiveAdt *character = value->data.opaque_val;
+    if (!character || character->tag != 0)
+      return false;
+    *scalar = (uint32_t)character->fields[0];
+    return *scalar <= 0x10ffff && !(*scalar >= 0xd800 && *scalar <= 0xdfff);
+  }
+  if (value->type == RT_CHAR) {
+    *scalar = (unsigned char)value->data.char_val;
+    return true;
+  }
+  return false;
+}
+
+void *primStringUncons(const char *text) {
+  if (!text)
+    text = "";
+  uint32_t scalar = 0;
+  size_t width = 0;
+  CorePrimitiveAdt *maybe = NULL;
+  if (!text[0] ||
+      !core_utf8_decode((const unsigned char *)text, &scalar, &width)) {
+    return core_primitive_adt(0); /* Nothing */
+  }
+
+  CorePrimitiveAdt *pair = core_primitive_adt(0); /* SigmaPair */
+  char *rest = strdup(text + width);
+  void *character = core_unicode_scalar(scalar);
+  maybe = core_primitive_adt(1); /* Just */
+  if (!pair || !rest || !character || !maybe) {
+    free(pair);
+    free(rest);
+    free(character);
+    free(maybe);
+    return NULL;
+  }
+  pair->fields[0] = (uintptr_t)character;
+  pair->fields[1] = (uintptr_t)rest;
+  maybe->fields[0] = (uintptr_t)pair;
+  return maybe;
+}
+
+RuntimeList *primStringToList(const char *text) {
+  RuntimeList *characters = rt_list_new();
+  if (!characters || !text)
+    return characters;
+  const unsigned char *cursor = (const unsigned char *)text;
+  while (*cursor) {
+    uint32_t scalar = 0;
+    size_t width = 0;
+    if (!core_utf8_decode(cursor, &scalar, &width))
+      break;
+    void *character = core_unicode_scalar(scalar);
+    if (!character)
+      return characters;
+    rt_list_append(characters, rt_value_opaque(character));
+    cursor += width;
+  }
+  return characters;
+}
+
+char *primStringFromList(RuntimeList *characters) {
+  size_t capacity = 32;
+  size_t length = 0;
+  char *text = malloc(capacity);
+  if (!text)
+    return NULL;
+  /* Core's generic collection ABI boxes list values, while direct runtime
+   * callers pass RuntimeList*. Normalize both at this primitive boundary. */
+  RuntimeList *list = rt_unbox_list((RuntimeValue *)characters);
+  for (RuntimeList *cursor = list; cursor && !rt_list_is_empty_list(cursor);
+       cursor = rt_list_cdr(cursor)) {
+    uint32_t scalar = 0;
+    size_t width = 0;
+    char bytes[4];
+    if (!core_scalar_from_value(rt_list_car(cursor), &scalar) ||
+        !core_utf8_encode(scalar, bytes, &width)) {
+      free(text);
+      return NULL;
+    }
+    if (length + width + 1 > capacity) {
+      size_t next_capacity = capacity;
+      while (next_capacity < length + width + 1)
+        next_capacity *= 2;
+      char *next = realloc(text, next_capacity);
+      if (!next) {
+        free(text);
+        return NULL;
+      }
+      text = next;
+      capacity = next_capacity;
+    }
+    memcpy(text + length, bytes, width);
+    length += width;
+  }
+  text[length] = '\0';
+  return text;
+}
+
+char *primStringAppend(const char *left, const char *right) {
+  return rt_string_concat(left, right);
+}
+
+int primStringEquality(const char *left, const char *right) {
+  return strcmp(left ? left : "", right ? right : "") == 0;
+}
+
+int primFloatInequality(double left, double right) { return left != right; }
+
+int primFloatEquality(double left, double right) { return left == right; }
+
+int primFloatLess(double left, double right) { return left < right; }
+
+int primFloatIsInfinite(double value) { return isinf(value); }
+
+int primFloatIsNaN(double value) { return isnan(value); }
+
+int primFloatIsNegativeZero(double value) {
+  return value == 0.0 && signbit(value);
+}
+
+int primFloatIsSafeInteger(double value) {
+  return isfinite(value) && trunc(value) == value &&
+         fabs(value) <= 9007199254740991.0;
+}
+
+double primFloatPlus(double left, double right) { return left + right; }
+
+double primFloatMinus(double left, double right) { return left - right; }
+
+double primFloatTimes(double left, double right) { return left * right; }
+
+double primFloatDiv(double left, double right) { return left / right; }
+
+double primFloatPow(double left, double right) { return pow(left, right); }
+
+double primFloatNegate(double value) { return -value; }
+
+double primFloatSqrt(double value) { return sqrt(value); }
+
+double primFloatExp(double value) { return exp(value); }
+
+double primFloatLog(double value) { return log(value); }
+
+double primFloatSin(double value) { return sin(value); }
+
+double primFloatCos(double value) { return cos(value); }
+
+double primFloatTan(double value) { return tan(value); }
+
+double primFloatASin(double value) { return asin(value); }
+
+double primFloatACos(double value) { return acos(value); }
+
+double primFloatATan(double value) { return atan(value); }
+
+double primFloatATan2(double y, double x) { return atan2(y, x); }
+
+double primFloatSinh(double value) { return sinh(value); }
+
+double primFloatCosh(double value) { return cosh(value); }
+
+double primFloatTanh(double value) { return tanh(value); }
+
+double primFloatASinh(double value) { return asinh(value); }
+
+double primFloatACosh(double value) { return acosh(value); }
+
+double primFloatATanh(double value) { return atanh(value); }
+
+static uint32_t core_scalar_payload(void *character) {
+  CorePrimitiveAdt *value = character;
+  return value && value->tag == 0 ? (uint32_t)value->fields[0] : 0xfffd;
+}
+
+void *Builtin_Char__primByteCharToNat(uint8_t character) {
+  return rt_nat_from_int((int64_t)character);
+}
+
+void *primByteCharToNat(uint8_t character) {
+  return Builtin_Char__primByteCharToNat(character);
+}
+
+void *primNonnegativeIntToNat(int64_t value) { return rt_nat_from_int(value); }
+
+/* Builtin.Char.Char is represented by the one-field UnicodeScalar ADT.
+ * Codegen stores the tag in the first word and its Int payload at byte 8. */
+int primCharEquality(const void *left, const void *right) {
+  if (!left || !right)
+    return left == right;
+  int64_t left_scalar;
+  int64_t right_scalar;
+  const size_t payload_offset = sizeof(uint64_t);
+  memcpy(&left_scalar, (const unsigned char *)left + payload_offset,
+         sizeof(left_scalar));
+  memcpy(&right_scalar, (const unsigned char *)right + payload_offset,
+         sizeof(right_scalar));
+  return left_scalar == right_scalar;
+}
+
+RuntimeValue *primWord64ToNat(RuntimeValue *word_value) {
+  uint64_t word = (uint64_t)rt_unbox_int(word_value);
+  if (word >= SIZE_MAX)
+    return NULL;
+  size_t node_count = (size_t)word + 1;
+  if (node_count > SIZE_MAX / sizeof(CorePrimitiveAdt))
+    return NULL;
+
+  CorePrimitiveAdt *natural = calloc(node_count, sizeof(*natural));
+  if (!natural)
+    return NULL;
+  natural[word].tag = 0;
+  for (size_t i = (size_t)word; i > 0; i--) {
+    natural[i - 1].tag = 1;
+    natural[i - 1].fields[0] = (uintptr_t)&natural[i];
+  }
+  return rt_value_opaque(natural);
+}
+
+RuntimeValue *primWord64FromNat(void *natural) {
+  CorePrimitiveAdt *current = natural;
+  if (current && current->tag == RT_OPAQUE)
+    current = rt_unbox_opaque((RuntimeValue *)current);
+  uint64_t word = 0;
+  while (current && current->tag == 1) {
+    word++;
+    current = (CorePrimitiveAdt *)current->fields[0];
+    if (current && current->tag == RT_OPAQUE)
+      current = rt_unbox_opaque((RuntimeValue *)current);
+  }
+  if (!current || current->tag != 0)
+    word = 0;
+  int64_t signed_word;
+  memcpy(&signed_word, &word, sizeof(signed_word));
+  return rt_value_int(signed_word);
+}
+
+static char *core_quote_text(const char *text, char quote) {
+  size_t length = text ? strlen(text) : 0;
+  char *result = malloc(length * 2 + 3);
+  if (!result)
+    return NULL;
+  size_t out = 0;
+  result[out++] = quote;
+  for (size_t i = 0; i < length; i++) {
+    unsigned char byte = (unsigned char)text[i];
+    if (byte == (unsigned char)quote || byte == '\\') {
+      result[out++] = '\\';
+      result[out++] = (char)byte;
+    } else if (byte == '\n' || byte == '\r' || byte == '\t') {
+      result[out++] = '\\';
+      result[out++] = byte == '\n' ? 'n' : byte == '\r' ? 'r' : 't';
+    } else {
+      result[out++] = (char)byte;
+    }
+  }
+  result[out++] = quote;
+  result[out] = '\0';
+  return result;
+}
+
+char *primShowChar(void *character) {
+  uint32_t scalar = core_scalar_payload(character);
+  char bytes[4];
+  size_t width = 0;
+  if (scalar == '\n')
+    return strdup("'\\n'");
+  if (scalar == '\r')
+    return strdup("'\\r'");
+  if (scalar == '\t')
+    return strdup("'\\t'");
+  if (scalar == '\\')
+    return strdup("'\\\\'");
+  if (scalar == '\'')
+    return strdup("'\\''");
+  if (!core_utf8_encode(scalar, bytes, &width))
+    return strdup("'�'");
+  char *result = malloc(width + 3);
+  if (!result)
+    return NULL;
+  result[0] = '\'';
+  memcpy(result + 1, bytes, width);
+  result[width + 1] = '\'';
+  result[width + 2] = '\0';
+  return result;
+}
+
+char *primShowString(const char *text) {
+  return core_quote_text(text ? text : "", '"');
+}
+
+static bool core_primitive_nat_value(void *natural, size_t *result) {
+  if (!result)
+    return false;
+  size_t value = 0;
+  CorePrimitiveAdt *current = natural;
+  while (current && current->tag == 1) {
+    if (value == SIZE_MAX)
+      return false;
+    value++;
+    current = (CorePrimitiveAdt *)current->fields[0];
+  }
+  *result = value;
+  return true;
+}
+
+char *primShowNat(void *natural) {
+  size_t value = 0;
+  if (!core_primitive_nat_value(natural, &value))
+    return NULL;
+  int needed = snprintf(NULL, 0, "%zu", value);
+  if (needed < 0)
+    return NULL;
+  char *text = malloc((size_t)needed + 1);
+  if (text)
+    snprintf(text, (size_t)needed + 1, "%zu", value);
+  return text;
+}
+
+char *primShowInteger(void *integer) {
+  CorePrimitiveAdt *value = integer;
+  if (!value || value->tag > 1)
+    return NULL;
+
+  size_t magnitude = 0;
+  if (!core_primitive_nat_value((void *)value->fields[0], &magnitude) ||
+      (value->tag == 1 && magnitude == SIZE_MAX))
+    return NULL;
+
+  bool negative = value->tag == 1;
+  if (negative)
+    magnitude++;
+  const char *format = negative ? "-%zu" : "%zu";
+  int needed = snprintf(NULL, 0, format, magnitude);
+  if (needed < 0)
+    return NULL;
+  char *result = malloc((size_t)needed + 1);
+  if (!result)
+    return NULL;
+  snprintf(result, (size_t)needed + 1, format, magnitude);
+  return result;
+}
+
 void *rt_arr_concat(void *d1, int64_t l1, void *d2, int64_t l2,
                     int64_t elem_size) {
   if (l1 <= 0 && l2 <= 0)
@@ -1094,7 +1631,7 @@ RuntimeValue *rt_coll_empty(RuntimeValue *coll) {
     return rt_value_list(rt_list_empty());
   if ((uintptr_t)coll >= 0x10000) {
     int _tag = (int)coll->type;
-    if (_tag < 0 || _tag > RT_CLOSURE)
+    if (_tag < 0 || _tag >= RT_VALUE_TYPE_COUNT)
       return rt_value_list(rt_list_empty());
   }
   if (coll->type == RT_STRING)
@@ -1109,7 +1646,7 @@ int rt_coll_is_empty(RuntimeValue *coll) {
     return 1;
   if ((uintptr_t)coll >= 0x10000) {
     int tag = (int)coll->type;
-    if (tag < 0 || tag > RT_CLOSURE)
+    if (tag < 0 || tag >= RT_VALUE_TYPE_COUNT)
       return rt_list_is_empty_list((RuntimeList *)coll);
   }
   if (coll->type == RT_STRING)
@@ -1229,6 +1766,28 @@ RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
   return rt_value_list(_rt_list_append_lists_raw(la_list, lb_list));
 }
 
+RuntimeValue *rt_coll_prepend(RuntimeValue *item, RuntimeValue *coll) {
+  if (!coll)
+    return rt_value_list(rt_list_cons(item, rt_list_empty()));
+
+  if (coll->type == RT_LIST)
+    return rt_value_list(rt_list_cons(item, coll->data.list_val));
+
+  if (coll->type == RT_ARRAY) {
+    size_t length = coll->data.array_val.length;
+    RuntimeValue *result = rt_value_array(length + 1);
+    rt_array_set(result, 0, item);
+    for (size_t i = 0; i < length; i++)
+      rt_array_set(result, i + 1, coll->data.array_val.elements[i]);
+    return result;
+  }
+
+  if (coll->type == RT_STRING && item && item->type == RT_CHAR)
+    return rt_coll_concat(item, coll);
+
+  return rt_coll_concat(item, coll);
+}
+
 RuntimeValue *rt_coll_drop(RuntimeValue *coll, int64_t n) {
   if (!coll)
     return rt_value_list(rt_list_empty());
@@ -1236,7 +1795,7 @@ RuntimeValue *rt_coll_drop(RuntimeValue *coll, int64_t n) {
     n = 0;
   if ((uintptr_t)coll >= 0x10000) {
     int _tag = (int)coll->type;
-    if (_tag < 0 || _tag > RT_CLOSURE)
+    if (_tag < 0 || _tag >= RT_VALUE_TYPE_COUNT)
       return rt_value_list(rt_list_drop((RuntimeList *)coll, n));
   }
   if (coll->type == RT_STRING) {
@@ -1263,7 +1822,7 @@ int64_t rt_coll_count(RuntimeValue *coll) {
     return 0;
   if ((uintptr_t)coll >= 0x10000) {
     int tag = (int)coll->type;
-    if (tag < 0 || tag > RT_CLOSURE)
+    if (tag < 0 || tag >= RT_VALUE_TYPE_COUNT)
       return rt_list_length((RuntimeList *)coll);
   }
   if (coll->type == RT_STRING)
@@ -1295,7 +1854,7 @@ static RuntimeValue *rt_coll_box_raw_list(RuntimeValue *value,
      * first field is not a valid boxed RuntimeValue payload, so normalize
      * it before treating the pointer as a value. */
     if (*(void **)value == NULL || tag == RT_NIL || tag < 0 ||
-        tag > RT_CLOSURE) {
+        tag >= RT_VALUE_TYPE_COUNT) {
       storage->type = RT_LIST;
       storage->data.list_val = (RuntimeList *)value;
       return storage;
@@ -1330,7 +1889,14 @@ int rt_coll_contains(RuntimeValue *coll, RuntimeValue *value) {
   }
   if (coll->type == RT_LIST) {
     RuntimeList *xs = coll->data.list_val;
-    if (value && value->type == RT_STRING) {
+    RuntimeValue *first = rt_list_is_empty_list(xs) ? NULL : rt_list_car(xs);
+    /* Erased strings can cross the collection ABI as character lists.
+     * Keep substring semantics only for that representation; a list of
+     * strings must compare each complete string as an element. An empty
+     * erased string has no first-character tag, so an empty string needle
+     * still identifies it through the substring identity law. */
+    if (value && value->type == RT_STRING &&
+        (!first || first->type == RT_CHAR)) {
       size_t needle_len = strlen(value->data.string_val);
       size_t hay_len = (size_t)rt_list_length(xs);
       if (needle_len == 0)
@@ -1777,6 +2343,10 @@ static uint64_t rt_hash_value(RuntimeValue *v) {
   case RT_KEYWORD:
     return fnv1a(v->data.keyword_val);
 
+  case RT_BINDING:
+    return fnv1a(v->data.binding.name) ^ (fnv1a(v->data.binding.type) * 31) ^
+           rt_hash_value(v->data.binding.value);
+
   case RT_RATIO:
     return (uint64_t)v->data.ratio_val.numerator * 2654435761ULL ^
            (uint64_t)v->data.ratio_val.denominator * 40503ULL;
@@ -1873,7 +2443,8 @@ static void set_insert_noresize(RuntimeSet *s, RuntimeValue *val) {
         first_tomb = slot;
       continue;
     }
-    if (rt_equal_p(cur, val))
+    int equal = rt_equal_p(cur, val);
+    if (equal)
       return; /* already present */
   }
   /* table full (shouldn't happen if resize works) */
@@ -2078,8 +2649,9 @@ RuntimeList *rt_set_seq(RuntimeSet *s) {
   }
   for (size_t i = 0; i < s->capacity; i++) {
     RuntimeValue *v = s->buckets[i];
-    if (v && v != TOMBSTONE)
+    if (v && v != TOMBSTONE) {
       rt_list_append(out, v);
+    }
   }
   return out;
 }
@@ -2131,7 +2703,8 @@ RuntimeSet *rt_set_from_list(RuntimeList *list) {
   RuntimeSet *s = rt_set_new();
   RuntimeList *cur = list;
   while (!rt_list_is_empty_list(cur)) {
-    set_insert(s, rt_list_car(cur));
+    RuntimeValue *value = rt_list_car(cur);
+    set_insert(s, value);
     cur = rt_list_cdr(cur);
   }
   return s;
@@ -2228,13 +2801,13 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   // RuntimeList*
   {
     int ta = (int)a->type;
-    if (ta < 0 || ta > RT_PROOF) {
+    if (ta < 0 || ta >= RT_VALUE_TYPE_COUNT) {
       RuntimeValue tmp_a = {.type = RT_LIST,
                             .data = {.list_val = (RuntimeList *)a}};
       return rt_equal_p(&tmp_a, b);
     }
     int tb = (int)b->type;
-    if (tb < 0 || tb > RT_PROOF) {
+    if (tb < 0 || tb >= RT_VALUE_TYPE_COUNT) {
       RuntimeValue tmp_b = {.type = RT_LIST,
                             .data = {.list_val = (RuntimeList *)b}};
       return rt_equal_p(a, &tmp_b);
@@ -2291,6 +2864,10 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
     return a->data.proof_val && b->data.proof_val &&
            strcmp(a->data.proof_val->conclusion,
                   b->data.proof_val->conclusion) == 0;
+  case RT_BINDING:
+    return strcmp(a->data.binding.name, b->data.binding.name) == 0 &&
+           strcmp(a->data.binding.type, b->data.binding.type) == 0 &&
+           rt_equal_p(a->data.binding.value, b->data.binding.value);
   case RT_ARRAY: {
     if (b->type != RT_ARRAY)
       return 0;
@@ -2361,6 +2938,12 @@ char rt_unbox_char(RuntimeValue *v) {
     v = rt_force(v->data.thunk_val);
   if (v->type == RT_CHAR)
     return v->data.char_val;
+  if (v->type == RT_OPAQUE) {
+    CorePrimitiveAdt *character = v->data.opaque_val;
+    if (character && character->tag == 0 && character->fields[0] <= UINT8_MAX)
+      return (char)character->fields[0];
+    return 0;
+  }
   if (v->type == RT_INT || v->type == RT_BOOL)
     return (char)v->data.int_val;
   return 0;
@@ -2425,9 +3008,14 @@ RuntimeList *rt_unbox_list(RuntimeValue *v) {
   if (v->type == RT_SET)
     return rt_set_seq(v->data.set_val);
   if (v->type == RT_ARRAY) {
-    RuntimeList *lst = rt_list_new();
-    for (size_t i = 0; i < v->data.array_val.length; i++) {
-      rt_list_append(lst, v->data.array_val.elements[i]);
+    /* Array slots can contain native layout pointers as well as tagged
+     * RuntimeValues. rt_list_append copies by inspecting the first word as a
+     * RuntimeValue tag, which misreads an ADT constructor tag as RT_LIST.
+     * Preserve each slot pointer while adapting the collection shape. */
+    RuntimeList *lst = rt_list_empty();
+    for (size_t i = v->data.array_val.length; i > 0; i--) {
+      RuntimeValue *element = v->data.array_val.elements[i - 1];
+      lst = rt_list_cons(element ? element : rt_value_nil(), lst);
     }
     return lst;
   }
@@ -2545,6 +3133,56 @@ RuntimeValue *rt_value_proof(const char *conclusion) {
   return value;
 }
 
+RuntimeValue *rt_value_binding(const char *name, const char *type,
+                               RuntimeValue *value) {
+  RuntimeValue *binding = alloc_value();
+  binding->type = RT_BINDING;
+  binding->data.binding.name = strdup(name);
+  binding->data.binding.type = strdup(type);
+  binding->data.binding.value = value;
+  if (!binding->data.binding.name || !binding->data.binding.type) {
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0,
+                        0, 0, 0, "out of memory creating runtime binding");
+    exit(1);
+  }
+  return binding;
+}
+
+RuntimeValue *rt_binding_get(RuntimeValue *context, const char *name,
+                             const char *type) {
+  if (context && context->type == RT_SET && context->data.set_val) {
+    RuntimeSet *set = context->data.set_val;
+    for (size_t i = 0; i < set->capacity; i++) {
+      RuntimeValue *entry = set->buckets[i];
+      if (entry && entry != TOMBSTONE && entry->type == RT_BINDING &&
+          strcmp(entry->data.binding.name, name) == 0 &&
+          entry->data.binding.value) {
+        bool same_type = strcmp(entry->data.binding.type, type) == 0;
+        bool floating =
+            (strcmp(type, "F32") == 0 || strcmp(type, "Float") == 0) &&
+            (strcmp(entry->data.binding.type, "F32") == 0 ||
+             strcmp(entry->data.binding.type, "Float") == 0);
+        if (same_type || floating || strcmp(type, "?") == 0)
+          return entry->data.binding.value;
+        char message[256];
+        snprintf(message, sizeof(message),
+                 "binding '%s' has type %s, expected %s", name,
+                 entry->data.binding.type, type);
+        (void)mon_diag_emit(stderr, NULL,
+                            MON_DIAG_RUNTIME_BINDING_TYPE_MISMATCH, NULL, 0, 0,
+                            0, 0, message);
+        exit(1);
+      }
+    }
+  }
+  char message[192];
+  snprintf(message, sizeof(message), "binding context has no value for '%s'",
+           name);
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_RUNTIME_BINDING_NOT_FOUND, NULL, 0,
+                      0, 0, 0, message);
+  exit(1);
+}
+
 /* Values produced by a JIT form normally live in g_eval_arena, which is
  * reset after each REPL submission.  Live-image globals need an explicit heap
  * snapshot instead.  This deliberately copies the data-bearing Lisp kinds
@@ -2602,6 +3240,30 @@ static RuntimeValue *persist_value_depth(RuntimeValue *value, unsigned depth) {
     copy->data.keyword_val =
         strdup(value->data.keyword_val ? value->data.keyword_val : "");
     break;
+  case RT_BINDING:
+    copy->data.binding.name = strdup(value->data.binding.name);
+    copy->data.binding.type = strdup(value->data.binding.type);
+    copy->data.binding.value =
+        persist_value_depth(value->data.binding.value, depth + 1);
+    break;
+  case RT_SET: {
+    RuntimeSet *source = value->data.set_val;
+    RuntimeSet *set = rt_set_new();
+    if (source) {
+      set->membership_predicate = source->membership_predicate;
+      set->is_integer_range = source->is_integer_range;
+      set->range_has_end = source->range_has_end;
+      set->range_start = source->range_start;
+      set->range_step = source->range_step;
+      set->range_end = source->range_end;
+      for (size_t i = 0; i < source->capacity; i++)
+        if (source->buckets[i] && source->buckets[i] != TOMBSTONE)
+          set = rt_set_conj_mut(
+              set, persist_value_depth(source->buckets[i], depth + 1));
+    }
+    copy->data.set_val = set;
+    break;
+  }
   case RT_LIST:
     copy->data.list_val = persist_list_depth(value->data.list_val, depth + 1);
     break;
@@ -2848,6 +3510,9 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
     printf("proof : %s",
            val->data.proof_val ? val->data.proof_val->conclusion : "?");
     break;
+  case RT_BINDING:
+    printf("%s : %s", val->data.binding.name, val->data.binding.type);
+    break;
   case RT_RATIO:
     if (val->data.ratio_val.denominator == 1)
       printf("%ld", val->data.ratio_val.numerator);
@@ -3016,13 +3681,15 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
   case RT_THUNK:
     printf("<thunk>");
     break;
+  case RT_VALUE_TYPE_COUNT:
+    printf("#<invalid-runtime-value>");
+    break;
   }
 }
 
 void rt_print_value(RuntimeValue *val) { rt_print_value_indent(val, 0); }
 
 void rt_print_list_unbounded(RuntimeList *list) {
-  rt_interrupted = 0;
   rt_print_list_indent(rt_unbox_list((RuntimeValue *)list), 0);
   printf("\n");
 }
@@ -3083,6 +3750,10 @@ void rt_value_free(RuntimeValue *val) {
       free(val->data.proof_val);
       val->data.proof_val = NULL;
     }
+    break;
+  case RT_BINDING:
+    free(val->data.binding.name);
+    free(val->data.binding.type);
     break;
   default:
     break;
@@ -3365,7 +4036,8 @@ static int64_t gcd(int64_t a, int64_t b) {
 
 RuntimeValue *rt_value_ratio(int64_t n, int64_t d) {
   if (d == 0) {
-    fprintf(stderr, "Error: division by zero\n");
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_RUNTIME_DIVISION_BY_ZERO, NULL,
+                        0, 0, 0, 0, "division by zero");
     exit(1);
   }
   if (d < 0) {
@@ -3396,7 +4068,9 @@ void rt_array_set(RuntimeValue *array, size_t index, RuntimeValue *value) {
   if (!array || array->type != RT_ARRAY)
     return;
   if (index >= array->data.array_val.length) {
-    fprintf(stderr, "Error: array index out of bounds\n");
+    (void)mon_diag_emit(stderr, NULL,
+                        MON_DIAG_RUNTIME_ARRAY_INDEX_OUT_OF_BOUNDS, NULL, 0, 0,
+                        0, 0, "array index out of bounds");
     exit(1);
   }
   array->data.array_val.elements[index] = value;
@@ -3415,6 +4089,72 @@ int64_t rt_array_length(RuntimeValue *array) {
   if (!array || array->type != RT_ARRAY)
     return 0;
   return (int64_t)array->data.array_val.length;
+}
+
+static RuntimeValue *rt_matrix_generate_level(const int64_t *dimensions,
+                                              size_t rank, size_t axis,
+                                              RuntimeValue *callback,
+                                              RuntimeValue **indices) {
+  if (axis == rank)
+    return rt_closure_calln(callback, (int)rank, indices);
+
+  RuntimeList *items = rt_list_new();
+  if (!items)
+    return rt_value_nil();
+  for (int64_t index = 0; index < dimensions[axis]; index++) {
+    indices[axis] = rt_value_int(index);
+    RuntimeValue *item =
+        rt_matrix_generate_level(dimensions, rank, axis + 1, callback, indices);
+    if (!item)
+      return rt_value_nil();
+    rt_list_append(items, item);
+  }
+  return rt_value_list(items);
+}
+
+RuntimeValue *rt_matrix_generate(RuntimeValue *dimensions,
+                                 RuntimeValue *callback) {
+  if (!dimensions || !callback || (callback->type != RT_CLOSURE) ||
+      (dimensions->type != RT_ARRAY && dimensions->type != RT_LIST))
+    return rt_value_nil();
+
+  int64_t rank = dimensions->type == RT_ARRAY
+                     ? rt_array_length(dimensions)
+                     : rt_list_length(rt_unbox_list(dimensions));
+  if (rank <= 0 || rank > 32)
+    return rt_value_nil();
+
+  int64_t *extents = malloc((size_t)rank * sizeof(*extents));
+  RuntimeValue **indices = malloc((size_t)rank * sizeof(*indices));
+  if (!extents || !indices) {
+    free(extents);
+    free(indices);
+    return rt_value_nil();
+  }
+  RuntimeList *dimension_list =
+      dimensions->type == RT_LIST ? rt_unbox_list(dimensions) : NULL;
+  for (int64_t axis = 0; axis < rank; axis++) {
+    RuntimeValue *extent = dimensions->type == RT_ARRAY
+                               ? rt_array_get(dimensions, (size_t)axis)
+                               : rt_list_nth(dimension_list, axis);
+    if (!extent) {
+      free(extents);
+      free(indices);
+      return rt_value_nil();
+    }
+    extents[axis] = rt_unbox_int(extent);
+    if (extents[axis] < 0) {
+      free(extents);
+      free(indices);
+      return rt_value_nil();
+    }
+  }
+
+  RuntimeValue *result =
+      rt_matrix_generate_level(extents, (size_t)rank, 0, callback, indices);
+  free(extents);
+  free(indices);
+  return result;
 }
 
 RuntimeValue *rt_ratio_from_int(int64_t n) { return rt_value_ratio(n, 1); }
@@ -3671,6 +4411,14 @@ RuntimeValue *rt_ast_to_runtime_value(AST *ast) {
       // patterns
       for (int j = 0; j < cl->pattern_count; j++) {
         ASTPattern *pat = &cl->patterns[j];
+        if (pat->kind == PAT_VALUE_EXPR) {
+          RuntimeList *value_pattern = HEAP_LIST();
+          heap_list_append(value_pattern, HEAP_SYM("="));
+          heap_list_append(value_pattern,
+                           rt_ast_to_runtime_value(pat->value_expr));
+          heap_list_append(clause, WRAP_LIST(value_pattern));
+          continue;
+        }
         RuntimeValue *pv = HEAP_VAL();
         pv->type = RT_SYMBOL;
         switch (pat->kind) {
@@ -3686,6 +4434,9 @@ RuntimeValue *rt_ast_to_runtime_value(AST *ast) {
           pv->data.symbol_val = strdup(buf);
           break;
         }
+        case PAT_LITERAL_NIL:
+          pv->data.symbol_val = strdup("nil");
+          break;
         case PAT_LIST_EMPTY:
           pv->data.symbol_val = strdup("[]");
           break;
@@ -3821,6 +4572,8 @@ void declare_runtime_functions(CodegenContext *ctx) {
   DECL0("rt_value_nil", ptr);
   DECL("rt_value_thunk", ptr, ptr);
   DECL("rt_value_proof", ptr, ptr);
+  DECL("rt_value_binding", ptr, ptr, ptr, ptr);
+  DECL("rt_binding_get", ptr, ptr, ptr, ptr);
 
   // --- Ratio ---
   DECL("rt_value_ratio", ptr, i64, i64);
@@ -3890,6 +4643,7 @@ void declare_runtime_functions(CodegenContext *ctx) {
   DECL("rt_coll_wrap", ptr, ptr, ptr);
   DECL("rt_coll_empty", ptr, ptr);
   DECL("rt_coll_concat", ptr, ptr, ptr);
+  DECL("rt_coll_prepend", ptr, ptr, ptr);
   DECL("rt_coll_lazy_cons", ptr, ptr, ptr);
   DECL("rt_coll_drop", ptr, ptr, i64);
   DECL("rt_coll_count", i64, ptr);
@@ -3972,7 +4726,9 @@ LLVMValueRef get_rt_int_to_string(CodegenContext *ctx) {
   LLVMValueRef get_##name(CodegenContext *ctx) {                               \
     LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, #name);                \
     if (!fn) {                                                                 \
-      fprintf(stderr, "Runtime function " #name " not found\n");               \
+      (void)mon_diag_emit(                                                     \
+          stderr, NULL, MON_DIAG_INTERNAL_RUNTIME_FUNCTION_MISSING, NULL, 0,   \
+          0, 0, 0, "required runtime function " #name " is not defined");      \
       exit(1);                                                                 \
     }                                                                          \
     return fn;                                                                 \
@@ -3992,7 +4748,9 @@ GET_RUNTIME_FUNCTION(rt_is_pair)
 LLVMValueRef get_rt_list_is_empty(CodegenContext *ctx) {
   LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_list_is_empty_list");
   if (!fn) {
-    fprintf(stderr, "Runtime function rt_list_is_empty_list not found\n");
+    (void)mon_diag_emit(
+        stderr, NULL, MON_DIAG_INTERNAL_RUNTIME_FUNCTION_MISSING, NULL, 0, 0, 0,
+        0, "required runtime function rt_list_is_empty_list is not defined");
     exit(1);
   }
   return fn;
@@ -4047,6 +4805,8 @@ GET_RUNTIME_FUNCTION(rt_value_list)
 GET_RUNTIME_FUNCTION(rt_value_nil)
 GET_RUNTIME_FUNCTION(rt_value_thunk)
 GET_RUNTIME_FUNCTION(rt_value_proof)
+GET_RUNTIME_FUNCTION(rt_value_binding)
+GET_RUNTIME_FUNCTION(rt_binding_get)
 
 GET_RUNTIME_FUNCTION(rt_print_value)
 GET_RUNTIME_FUNCTION(rt_print_int_grouped)
@@ -4116,6 +4876,7 @@ GET_RUNTIME_FUNCTION(rt_arr_concat)
 GET_RUNTIME_FUNCTION(rt_coll_wrap)
 GET_RUNTIME_FUNCTION(rt_coll_empty)
 GET_RUNTIME_FUNCTION(rt_coll_concat)
+GET_RUNTIME_FUNCTION(rt_coll_prepend)
 GET_RUNTIME_FUNCTION(rt_coll_lazy_cons)
 GET_RUNTIME_FUNCTION(rt_coll_drop)
 GET_RUNTIME_FUNCTION(rt_coll_count)

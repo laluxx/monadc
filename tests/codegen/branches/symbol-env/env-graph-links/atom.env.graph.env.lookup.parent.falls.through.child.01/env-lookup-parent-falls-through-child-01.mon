@@ -27,6 +27,6 @@
 :TEST-EXPECT-STDOUT-B64 MTIK
 
 (module Main)
-(define x 7)
+(define x (Int 7))
 (define (f [y : Int] -> Int) (+ x y))
 (show (f 5))

@@ -82,12 +82,10 @@ class UnifiedTestEntrypointTests(unittest.TestCase):
             tests_root / "machine-code-branch-coverage",
             tests_root / "inbox",
         }
-        support_files = {tests_root / "README.org"}
         files = [
             p for p in tests_root.rglob("*")
             if p.is_file()
             and not any(root == p or root in p.parents for root in support_roots)
-            and p not in support_files
         ]
         self.assertTrue(files)
         # Compiler state and failed LLVM dumps are generated artifacts, while
@@ -100,6 +98,9 @@ class UnifiedTestEntrypointTests(unittest.TestCase):
             ROOT / "tests" / "codegen" / "errors"
             / "finite-type-set" / "atom.type.dep.finite-type-set.non-member-literal"
             / "finite-type-set-non-member-literal.json",
+            ROOT / "tests" / "codegen" / "types" / "hm" / "collections"
+            / "shape-type-sugar" / "atom.type.hm.collections.shape-type-sugar.000"
+            / "shape_type_sugar.json",
         }
         generated_artifacts = {".mo", ".mqti", ".mldstate"}
         non_monad = [

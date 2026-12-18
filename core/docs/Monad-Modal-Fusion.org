@@ -1,0 +1,163 @@
+#+TITLE: Monad · Cycle 49 · Contextual Modal Evaluation and Fusion
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Status and trust boundary
+
+Cycle 49 is a *complete vertical slice of the restricted modal evaluation
+algebra* through syntactic substitution composition, independent operational
+reduction, and finite extensional observations. It is NOT a general evaluator
+for dependent Π/Σ/Id/J, HIR, arbitrary effects, or reflected declarations.
+
+Evidence levels:
+
+1. =Logic.Derivation.ModalFusion= is a normative mathematical Monad module,
+   with keyword-free multiclause equations and indexed constructions.
+2. =proofs/Cycle49/Fusion.agda= proposes explicit constructive induction
+   and definitional computation proofs; their acceptance requires Agda.
+3. =tests/cycle49_modal_fusion_reference.py= implements a second operational
+   machine with syntax-level β, independent of Cycle 48's closure evaluator.
+4. Passing finite reference observations are not kernel certificates.
+5. =TC= and =Builtin.Reflection.Term= cannot be coerced to contextual code,
+   executable values, or admitted theorems.
+
+Primary research:
+- Jason Z. S. Hu and Brigitte Pientka, /A Layered Approach to Intensional
+  Analysis in Type Theory/, TOPLAS 46(4), DOI 10.1145/3707203:
+  https://doi.org/10.1145/3707203
+- Hu and Pientka, /Layered Modal Type Theory/, ESOP 2024:
+  https://doi.org/10.1007/978-3-031-57262-3_3
+- Philip Wadler et al., /Programming Language Foundations in Agda/,
+  substitution and commuting diagrams: https://plfa.github.io/Substitution/
+- Brigitte Pientka, /Contextual Modal Type Theory/, 2025 notes:
+  https://www.cs.uoregon.edu/research/summerschool/summer25/_lectures/Pientka-notes-4.pdf
+
+* I. Scope and typing judgments
+
+Let =Γ, Δ, Θ= be ordered object-language contexts and =A= an object type.
+
+#+begin_example
+  Γ ⊢ t : A             intrinsically typed term
+  Γ ⊢ σ : Δ             simultaneous substitution
+  Γ ⊢ ρ : Env Γ         typed semantic environment
+  □[ Γ ⊢ A ]            contextual quotation of Γ ⊢ t : A
+#+end_example
+
+Unlike raw syntax, =MCVar Γ A= and =ModalCode Γ A= carry scope and type
+indices. Define =⟦ A ⟧ᵀ= by induction: naturals, unit and function space.
+
+#+begin_example
+  eval       : □[ Γ ⊢ A ] → Env Γ → ⟦ A ⟧ᵀ
+  splice     : □[ Δ ⊢ A ] → MCSub Γ Δ → □[ Γ ⊢ A ]
+  id         : MCSub Γ Γ
+  _∘_        : MCSub Δ Θ → MCSub Γ Δ → MCSub Γ Θ
+#+end_example
+
+The source uses the existing =MCSub= GADT; no second shadow structure
+is introduced. Identity is built from =ε= and =lift-sub=. Composition is
+built from =ε= and =_,_= using =substitute= under checked contexts.
+
+* II. Algebra of structural substitution
+
+#+begin_example
+  t[id]                  ≡ t
+  (t[σ])[τ]              ≡ t[σ ∘ τ]
+  (σ ∘ τ) ∘ υ            ≡ σ ∘ (τ ∘ υ)
+  splice (quote t) σ     ≡ quote (t[σ])
+  splice (splice q σ) τ  ≡ splice q (σ ∘ τ)
+#+end_example
+
+The de Bruijn lambda case requires lifting both substitution legs and
+proving that the lift commutes with composition. Nested binders are not
+an informal hygiene argument: their induction cases must be explicit.
+
+There are three different equality layers:
+- definitional equality of syntax by GADT interpretation,
+- intensional identity =_≡_= of object-language terms,
+- extensional semantic agreement at function types.
+
+* III. Evaluation-substitution fusion
+
+The semantic law is a type-indexed observation, *not* unrestricted
+host-language equality of closures.
+
+#+begin_example
+  eval (splice (box t) σ) ρ   ≈ₐ   eval (box t) (interpret-sub σ ρ)
+#+end_example
+
+At =ℕ=, =≈ₐ= compares naturals. At =𝟙= it compares the single value.
+For =A ⇒ B= use the logical relation
+
+#+begin_example
+  f ≈₍A⇒B₎ g   iff   ∀ x y, x ≈ₐ y → f x ≈ᵦ g y
+#+end_example
+
+This statement does not require equating host-language closures or
+postulating extensional equality. Its logical-relations fundamental lemma
+and all binder-lifting cases remain mechanical proof obligations.
+
+* IV. Independent operational evaluator
+
+The Cycle 48 reference uses host closures to represent =λ=. Cycle 49
+implements an independent machine using only closed object-language
+terms and reduction rules:
+
+#+begin_example
+  (λ t) · v      ↦ t[v/0]          when v is a value
+  nat a ⊕ nat b ↦ nat (a + b)
+#+end_example
+
+It handles de Bruijn capture avoidance through explicit =shift=, one-
+binder β substitution and syntactic closing under an environment of
+well-typed closed terms. It does not call the Cycle 48 closure evaluator
+or its substitution routine for evaluation. Typing is independently
+rechecked after each small step for finite reference observations.
+
+Both interpreters must agree at observed base types. At arrow types,
+the reference evaluator probes a declared finite input set. Such a
+finite probe is *evidence for a case*, never proof of universal equality.
+
+* V. Unknown is not proof
+
+The operational machine is work-budgeted. =UnknownEvaluation= signals
+insufficient work or unavailable test representatives. It must NOT be
+converted to =True=, a theorem constructor, or a typed equality witness.
+It rejects noncanonical indices, malformed environments, wrong types,
+negative budgets and unsupported constructors. Its =Observation= record is
+plain diagnostic data and can be forged; replay must recompute its fields.
+
+* VI. Compiler-facing acceptance requirements
+
+** Reader and elaboration
+- [ ] Parse all Unicode glyphs, including =□[ Γ ⊢ A ]= and =≈ₐ=, without
+  silently ASCII-normalizing distinct symbols.
+- [ ] Infer the ownership of keyword-free multiclause top-level equations.
+- [ ] Elaborate indexed constructors =MCVar= and =MCSub= with dependent
+  pattern refinement and coverage.
+- [ ] Preserve source spans, binder identity, and quotations through HIR.
+
+** Operational semantics and trusted equality
+- [ ] Implement =eval= for the stated total fragment, not raw =Term=.
+- [ ] Validate substitution composition using the independent checker.
+- [ ] Enforce termination, positivity and predicative =Set= formation.
+- [ ] Run the kernel on proof terms; no implicit =TC A → A= or IO bridge.
+- [ ] Distinguish syntactic normalization from function extensionality.
+
+** Tests and diagnostics
+- [ ] Compile all source modules with native =monadc=.
+- [ ] Check the Agda proofs with =agda --safe --without-K=.
+- [ ] Reject counterexamples for an escaped de Bruijn variable, mismatched
+  substitution telescope, captured lambda, forged box, and fake proof.
+- [ ] Reject wrong environments and unsolved stage constraints in the
+  appropriate phase; never produce an evaluator success from exhaustion.
+
+* VII. Stop criterion for the modal track
+
+Continue toward Cycle 50 on indexed dependent modal contexts and their
+interaction with Π/Σ/Id/J, then Cycle 51 on elaboration/transactional TC,
+and Cycle 52 on native acceptance. Stop expanding the modal theory when the
+smallest complete dependent example elaborates, checks and executes through
+the real compiler and Agda candidates check mechanically. If Cycle 52
+cannot meet that bar, *stop feature expansion anyway* and record the
+remaining work as compiler acceptance bugs, not new proof constructors.

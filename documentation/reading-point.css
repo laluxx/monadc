@@ -1,0 +1,27 @@
+/* Read-only Emacs point: a composited caret, not a replacement text canvas. */
+.monad-reading-caret {
+  position: fixed;
+  z-index: 35;
+  width: 2px;
+  background: var(--info-accent, #53826c);
+  border-radius: 2px;
+  opacity: .88;
+  pointer-events: none;
+  will-change: transform;
+}
+.monad-reading-caret[hidden] { display: none; }
+.info-modeline .info-point-position {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  font-weight: 450;
+  letter-spacing: .015em;
+}
+.info-node-body ::selection,
+.monad-buffer-content ::selection {
+  background: color-mix(in srgb, var(--info-accent, #53826c) 34%, transparent);
+  color: inherit;
+}
+@media (prefers-reduced-motion: reduce) {
+  .monad-reading-caret { transition: none; }
+}

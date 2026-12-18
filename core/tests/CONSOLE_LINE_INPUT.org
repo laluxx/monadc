@@ -1,0 +1,123 @@
+#+TITLE: Core Console Line Input — Byte-Level Acceptance Contract
+#+AUTHOR: human+ChatGPT
+#+DATE: 2026-10-21
+#+STARTUP: overview
+#+OPTIONS: toc:2 num:nil
+
+* Public surface
+
+| Module | Operation | Result |
+|--------+-----------+--------|
+| =IO.Console= | =read-line-bytes-fd-result= INPUT-FD | =Either IOError [Int]= |
+| =IO.Console= | =read-prompted-line-fd-result= INPUT-FD OUTPUT-FD PROMPT | =Either IOError [Int]= |
+| =IO.Console= | =read-prompted-stdin-result= PROMPT | =Either IOError [Int]= |
+| =IO.Readline= | =read-line-with-prompt-result= PROMPT | =Either IOError [Int]= |
+| =IO.Readline= | =read-line-result= () | =Either IOError [Int]= |
+
+The newly exported =IO.Readline= structured functions delegate to =IO.Console=.
+They are intentionally *different* from the retained =read-line-with-prompt=
+legacy interactive editor, which handles history, cursor editing and search but
+still reports errors via mutable =readline-status= and unchecked byte operations.
+Callers requiring structured errors should use =*-result=.
+
+* Semantics
+
+** Byte and text boundary
+
+- The input result is a list of numeric *octets* in original order. It is not
+  converted into text or a list of Unicode code points. NUL, invalid UTF-8,
+  arbitrary bytes above 127, and leading/trailing whitespace are preserved.
+- The prompt argument is a Monad String; the existing checked Core
+  =write-text-all-result= writes its representation. No new newline or ANSI
+  control characters are inserted. An empty prompt writes zero bytes.
+- Unicode text conversion is a separate decision; an application must
+  validate UTF-8 *before* interpreting the returned octets as Unicode.
+  =Text.Unicode= already owns canonical UTF-8 validation for Strings, but no
+  new byte-list-to-String coercion is implied by this interface.
+
+** End-of-line/EOF table
+
+| Source bytes from current cursor | Structured result | Bytes remaining |
+|----------------------------------+-------------------+-----------------|
+| =LF= | =Right []= | next record, if any |
+| =CR LF= | =Right []= | next record, if any |
+| =space A space LF= | =Right [32,65,32]= | next record, if any |
+| =A CR LF= | =Right [65]= | next record, if any |
+| =A CR CR LF= | =Right [65,13]= | next record, if any |
+| =A CR EOF= | =Right [65,13]= | EOF retained for next call |
+| =EOF= with no bytes | =Left IOEndOfInput= | at EOF |
+| negative syscall after =A= | =Left (IOStatus status)= | partial line discarded |
+
+Only LF is the line-ending byte; an immediately preceding CR is removed on a
+LF-terminated line. A lone CR, including one at EOF, remains ordinary input.
+A nonempty EOF suffix is returned once. The next call observes
+=Left IOEndOfInput=. This distinguishes an empty user-entered line from an
+already closed stream. There is no line-length limit in this cycle; resource
+budgeting is a separate follow-up.
+
+** Error, IO and ownership policy
+
+- Input and prompt-output FDs are *borrowed*. The API never closes either,
+  even at EOF or on syscall failure. It has no cleanup stage to fail.
+- The prompt is fully written (with partial-write retries) before the first
+  read. If writing fails, return that error without consuming input; a write
+  returning zero before all prompt bytes have been emitted becomes
+  =IOWriteNoProgress=.
+- A negative byte-read status becomes =IOStatus status=; do not convert it
+  into EOF, manufacture errno, or return the previously accumulated prefix.
+- The routine does not retry EINTR/EAGAIN, which the raw primitive only exposes
+  as =IOStatus=. A nonblocking caller is responsible for its own policy.
+- On an ordinary canonical TTY, the kernel line discipline handles editing,
+  and the new routine does *not* change termios. On pipes, redirected regular
+  files or pseudoterminals, the same byte framing algorithm applies. If a
+  caller has configured raw/cbreak mode, canonical editing is not supplied by
+  this API and must be managed separately by that caller.
+- Terminal restoration failures are therefore impossible *within the new
+  structured path*: no terminal state was changed. The legacy interactive
+  editor *does* mutate termios and still needs a dedicated checked teardown.
+
+* Reproducible checks
+
+Run offline model, source-contract, real host pipe and PTY reference tests
+without claiming they execute Monad:
+
+#+begin_src sh
+python3 -B -m unittest -v core.tests.test_cycle10_console_line
+python3 -B -m unittest discover -s core/tests -p 'test_cycle*.py' -q
+#+end_src
+
+Run actual compiled assertions and entire Core suite from a full Monad root:
+
+#+begin_src sh
+bash core/tests/run_cycle10_native.sh
+#+end_src
+
+The native runner checks =core/IO.mon=, =core/IO/Console.mon=, and
+=core/IO/Readline.mon=; runs embedded assertions in the latter two; and calls
+=./make test-core=. Exit 2 denotes an absent compiler/root make script; no
+source-only success may be treated as native acceptance. A real Monad
+=IO.Pipe= + PTY/redirected-stdin execution fixture remains to be implemented.
+
+* Observed evidence — Cycle 10
+
+On the standalone Core archive, the focused source/reference test suite passed
+all 15 cases, including *host* pipes and a canonical pseudo-terminal whose
+termios attributes were unchanged across reads. Those host-level references
+are *not* Monad execution. The all-cycle offline Python suite ran 79 tests,
+with one earlier optional native JSONL probe skipped.
+
+In the full compiler checkout, =bash core/tests/run_cycle10_native.sh= passed
+Core dependency checks, embedded Console/Readline assertions, all 15 focused
+contracts, and =./make test-core= (67 modules, 1,278 assertions). The combined
+Cycle contract suite subsequently ran 93 tests, *OK (skipped=1)*. Compiled
+pipe/PTY integration and native syscall fault injection remain unverified.
+
+* Remaining limits
+
+- The historical interactive history/search editor lacks structured per-call
+  input/output errors and checked, observable terminal restoration.
+- The new API reads one octet per syscall and accumulates unbounded input.
+- Typed Unicode conversion and invalid-UTF-8 reporting are not part of this
+  byte-preserving API; no byte-to-scalar confusion is permitted.
+- Native syscall injection and compiled end-to-end tests must be run in the
+  actual language/runtime before declaring this cycle =DONE=.

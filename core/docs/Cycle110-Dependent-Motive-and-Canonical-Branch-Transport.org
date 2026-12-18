@@ -1,0 +1,247 @@
+#+TITLE: Cycle 110 — Dependent Motive Congruence and Canonical Branch Transport
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-03
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+A dependent case carries more structure than the branch expressions it
+executes. Its motive P determines a result fibre P(s) and, from the original
+constructor telescope of its certified datatype, a unique dependent type
+B_c(P) for each constructor method. Changing P is therefore a change to all
+method types, not just a change to a return-type annotation. Cycle 110 adds
+an isolated, proof-relevant implementation of *motive congruence* to the
+existing Monad Agda Core. The implementation neither duplicates the kernel
+signature nor introduces another term calculus or general equality oracle.
+
+The principal deliverables are the mutually defined kernel judgments
+~KCMotiveInstantiation~, ~KCCaseMotive~, and
+~KernelMotiveBranchPointwise~, with a checker that reconstructs the original
+family, both complete native cases, and every dependent method obligation.
+The checker has bounded, explicit failure states. Its certificates are
+source-level mathematical implementations: production ~monadc~ compilation
+and mechanical metatheory remain separate, unverified acceptance gates.
+
+* I. The source language and trusted boundary
+
+Let K be the immutable ~KernelSignature~ admitted by the existing kernel,
+Γ an intrinsically scoped context, D a previously admitted closed family,
+and s a term of type D. All source expressions are the original
+~SCExpr~-derived ~Term n~. All typing and conversion evidence belongs to the
+existing ~KernelHasType~ and ~KernelConverts~ judgments. Branch inventories
+are the exact constructor lists recovered from the original declaration,
+not a fresh syntactic enumeration with independently guessed names.
+
+The supported case representation is:
+
+  case(s ; P ; [(c₁,b₁), …, (cₖ,bₖ)])
+
+where the motive P is well-typed in Γ,x:D, and bᵢ has the method type
+~branch-goal n cᵢ P~ extracted from cᵢ's dependent constructor telescope.
+The implementation does not admit a second constructor registry, erased
+method list, no-confusion axiom, equality reflection, UIP, or axiom K.
+
+* II. Motive formation is a typed premise
+
+The foundational judgment is:
+
+       K; Γ,x:D ⊢ P : Uℓ        K; Γ,x:D ⊢ Q : Uℓ
+       K; Γ,x:D ⊢ P ≡ Q         K; Γ ⊢ s : D
+       ------------------------------------------------ (Motive-inst)
+       K; Γ ⊢ P[s/x] ≡ Q[s/x]
+
+The last line is definitional congruence through capture-avoiding
+instantiation, not propositional identity elimination. In Monad this is
+~KCMotiveInstantiation~. The corresponding certificate
+~CheckedMotiveFibre~ stores the two motive-formation proofs, scrutinee
+typing, and the original binder-context conversion. Its public projection
+~motive-fibre-converts~ invokes only the existing kernel constructor.
+
+The checker reconstructs these premises using:
+
+- ~check-kernel-global-sort~ for the original family;
+- ~KernelContextExtend~ for Γ,x:D;
+- ~check-native~ for the scrutinee and each motive;
+- ~check-kernel-definitional~ under the extended context.
+
+Failure of any premise returns an explicit error, never a conversion proof.
+
+* III. Original constructor telescopes determine every method goal
+
+Suppose the admitted constructor c has a dependent telescope
+
+       c : (x₁ : A₁) → (x₂ : A₂(x₁)) → … → D.
+
+Its method type B_c(P) is derived by the old ~branch-goal~ operation, which
+applies the exact original fields and instantiates the motive at the
+constructed value. A single constructor name is not sufficient for a case:
+the arguments, their order, and the motive-dependent codomain matter.
+
+Cycle 110 introduces a recursive evidence family
+
+       KernelMotiveBranchPointwise K Γ Cs P Q bs
+
+whose zero case is ~KMBEnd~ and whose successor is ~KMBTake~. For each
+original cᵢ it contains:
+
+       K; Γ ⊢ bᵢ : B_cᵢ(P)
+       K; Γ ⊢ bᵢ : B_cᵢ(Q)
+       K; Γ ⊢ B_cᵢ(P) ≡ B_cᵢ(Q)
+
+alongside the tail evidence for the original remaining constructors.
+Constructor identifiers are indexed in the evidence and independently
+checked with ~same-identifier~. No missing, extra, or reordered branch
+can construct this evidence for a different canonical inventory.
+
+The algorithm ~check-motive-branch-telescope~ checks both goal formations,
+both method typings and their goal-type conversion before recursing. The
+result is a typed explanation of why the *same method* remains admissible
+under the new motive, not a syntactic comparison of method texts.
+
+* IV. Case congruence with a changed dependent motive
+
+For identical scrutinee s and canonical branches bs, the main rule is:
+
+       K; Γ ⊢ case(s;P;bs) : P(s)
+       K; Γ ⊢ case(s;Q;bs) : Q(s)
+       K; Γ,x:D ⊢ P ≡ Q
+       K; Γ ⊢ methods(bs) : B(P) ≡ B(Q) pointwise
+       K; Γ ⊢ P(s) ≡ Q(s)
+       K; Γ ⊢ case(s;Q;bs) : P(s)
+       ------------------------------------------------ (Case-motive)
+       K; Γ ⊢ case(s;P;bs) ≡ case(s;Q;bs)
+
+The last typing premise is not suppressed by definitional equality at the
+meta-level. The checker builds it using ~KKernelConversion~ and the
+*symmetric* motive-fibre conversion, after independently checking the
+requested source result type.
+
+The corresponding ~KCCaseMotive~ constructor requires the two original
+~KernelNativeCase~ witnesses, equality of family, scrutinee and branch
+inventories, the under-binder motive conversion, the canonical branch
+proof, the result-fibre conversion, and target typing at the source fibre.
+This is a narrow extension of the authoritative conversion GADT.
+
+* V. Algorithms, exact source endpoints, and failure semantics
+
+~replay-motive-only~ takes raw source-level terms. It does not accept an
+opaque purported success certificate. It performs the following checks in
+order:
+
+1. Check Γ against K, then independently synthesize the source case.
+2. Check that the synthesized source type exactly matches the requested A.
+3. Reconstruct the source canonical case term and exact alternatives.
+4. Independently synthesize the target case, verify its own result fibre.
+5. Check exact scrutinee, branch inventory, and nominal family agreement.
+6. Derive the under-binder motive conversion and all original method goals.
+7. Derive the instantiated result-fibre conversion and checked target at A.
+8. Construct ~MotiveCaseAccepted~ with source typing, target typing and
+   the original ~KernelConverts~ conversion derivation.
+
+Cases on unsupported shapes, wrong motive universes, different constructor
+origins, missing methods, invalid fields, mismatched requested result types
+and insufficient fuel remain failures. In particular, timeout is not
+logical inequivalence and an inability to reduce is not proof of neutrality.
+The error algebra explicitly separates source and target typing failures,
+branch type comparisons and wrong nominal inventory.
+
+* VI. Orthogonal composition with branch congruence
+
+Cycle 109 established pointwise congruence of different methods for one
+fixed motive. The new operation ~replay-motive-and-branches~ composes:
+
+       case(s;P;old) ≡ case(s;Q;old)  (Cycle 110)
+       case(s;Q;old) ≡ case(s;Q;new)  (Cycle 109)
+       ---------------------------------------------------
+       case(s;P;old) ≡ case(s;Q;new)
+
+The composition uses ~KCTransitive~ and explicitly retargets the second
+certificate to the original P(s) fibre after checking type conversion.
+It introduces no new trusted conversion constructor for compositions.
+Cycle 108's independent neutral scrutinee comparison remains orthogonal;
+all three dimensions of case congruence are not collapsed into one
+unchecked general-purpose tactic.
+
+* VII. Worked accepted and rejected cases
+
+The Monad-native canaries reuse the admitted ~Shade~ and ~Pigment~
+declarations and the genuine ~ink~ constructor. Two motives are
+syntactically distinct but definitionally convertible:
+
+       P(p) = Shade
+       Q(p) = (λz : Pigment. Shade) p.
+
+A second, genuinely dependent pair of motives compares
+
+       R(p) = Id Pigment p p
+       S(p) = Id Pigment ((λz:Pigment.z) p) p.
+
+This second example forces under-binder and instantiated dependent
+identity-type conversion, rather than relying on a constant family.
+The branch methods must inhabit both the P-derived and Q-derived original
+method types. A visible constructor scrutinee and an open neutral one are
+both included. An additional accepted case changes the method body using
+the separate Cycle 109 pointwise checker.
+
+Negative canaries mutate the family ID, constructor inventory, motive
+meaning, branch type, source scrutinee, caller-requested result type or
+available fuel. The acceptance protocol checks expected rejection phases:
+a generic failure does not suffice when the failure should have occurred
+at a particular semantic boundary.
+
+* VIII. Verification matrix and trust disclosure
+
+| Verification target                  | Acceptance criterion                      |
+|--------------------------------------+-------------------------------------------|
+| Core module resolution               | No missing local imports                 |
+| Dependency closure                   | SHA-pinned, acyclic, topologically sorted |
+| Cycle 110 independent finite model  | Positive plus adversarial randomized cases |
+| Inherited historical source tests    | No regressions in selected prior cycles   |
+| Strict delta construction            | Only changed or added files over Cycle 109 |
+| Native compilation and execution     | Real monadc driver and exact receipt      |
+| Agda-level soundness                 | Mechanical checker/proof obligations      |
+
+The Python tests establish source-shape and independent finite-model
+properties, not acceptance of the Monad definitions by a compiler. The
+~run_cycle110_monadc.sh~ gate fails closed without an executable native
+driver. A forged positive output in lieu of actual compilation does not
+establish a trustworthy bootstrap; the driver itself must be audited.
+
+* IX. Remaining obligations
+
+** Dependent motive comparison beyond identical family binders
+
+Different but convertible family domains require dependent context
+transport. The present rule refuses to silently coerce between two
+unrelated Γ,x:D contexts. Universes and level polymorphism remain bounded
+by existing kernel formation capabilities.
+
+** Distinct constructor inventories and indexed/mutual inductives
+
+This cycle requires one original certified family and its canonical
+complete constructor list. Indexed family constraints, recursive induction,
+mutual constructor blocks, positivity, termination and general coverage
+are not discharged by the new rule.
+
+** Full motive, branch, and scrutinee congruence
+
+The local algorithms support motive-only conversion and composition with
+pointwise branch replacement. General simultaneous conversion of motive,
+scrutinee and method arrays still requires the exact dependent transport
+and original signature checks from the corresponding distinct proof paths.
+
+** Metatheory and Native compilation
+
+A general substitution-preservation/congruence theorem for every supported
+kernel conversion constructor remains unproved mechanically. Native
+compilation of the new Monad modules by production ~monadc~ has not been
+observed. End-to-end self-hosting and Agda-level parity therefore remain
+unverified, regardless of passing source tests or finite-model trials.
+
+* X. Next cycle
+
+Cycle 111 should consolidate type-directed congruence for simultaneous
+motive/branch/scrutinee changes into a carefully bounded algorithm, and
+produce a smaller compiler-acceptance source set where possible. The most
+important engineering milestone is still executing the Monad-written
+checker in a real native compiler and replaying its evidence independently.

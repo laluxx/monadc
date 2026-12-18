@@ -88,8 +88,8 @@ define wait-process :: Int -io-> Int
   process -> sys-wait-child process
 
 
+╭─ Wait for any child process to change state and return its process identifier.
 define wait-any-child :: () -io-> Int
-  :doc "Wait for any child process to change state and return its process identifier."
   _ -> sys-wait-child -1
 
 

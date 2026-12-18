@@ -1,0 +1,166 @@
+#+title: Derivation · Constructive Symbolic Rule Search
+#+subtitle: Generalized source-level admissibility without adding kernel axioms
+
+* Abstract
+
+=Logic.Derivation.SymbolicSearch= is a first-class symbolic rule-search and
+checking layer, implemented in Monad. It extends the exact-rule recognition
+of =Notation.mon= with recursive proof construction over source-located
+=RuleDiagram= values. The trusted basis remains the five rules of the
+small expression calculus: Variable, IntegerLiteral, Plus, Lambda, and
+Application. This is *not* an arbitrary mathematical theorem prover.
+
+A diagram is untrusted, even when its horizontal bar is beautifully drawn.
+The rule label is for presentation only. Its admissibility comes from an
+independently checked =SProofPlan= tree, never a claimed conclusion.
+
+* Rule example
+
+The schema below is not one of the former two special-case recognizers:
+
+#+begin_src text
+          Γ ⊢ e : Int
+   ───────────────────────────────  Double
+        Γ ⊢ e + e : Int
+#+end_src
+
+Its constructive plan is:
+
+#+begin_src monad
+SPlus (SUse 0) (SUse 0)
+#+end_src
+
+A more deeply composed rule:
+
+#+begin_src text
+                 Γ ⊢ e : Int
+     ──────────────────────────────────  Quadruple
+          Γ ⊢ (e + e) + (e + e) : Int
+#+end_src
+
+is derived without a new case in the elaborator:
+
+#+begin_src monad
+SPlus
+  (SPlus (SUse 0) (SUse 0))
+  (SPlus (SUse 0) (SUse 0))
+#+end_src
+
+* Mathematical contract
+
+The judgment =Π ⊢ g ⇓ p= means that =p= is a plan to derive =g=
+using the ordered premise telescope =Π=. Define =Π[i]= as the exact
+judgment in slot =i=. Every inference bar below has constructive meaning.
+
+#+begin_src text
+             Π[i] = g
+   ───────────────────────────────  Premise
+          Π ⊢ g ⇓ SUse i
+
+             Γ ⊢ e₁ : Int             Γ ⊢ e₂ : Int
+             Π ⊢ e₁ ⇓ p₁             Π ⊢ e₂ ⇓ p₂
+   ────────────────────────────────────────────────  Plus
+              Π ⊢ e₁ + e₂ ⇓ SPlus p₁ p₂
+
+                   Π ⊢ Γ ▷ A, body : B ⇓ p
+   ────────────────────────────────────────────────  Lambda
+             Π ⊢ Γ, λx : A. body : A → B ⇓ SLambda A p
+#+end_src
+
+All source judgments include their context, term and result type. In
+particular an assumption at =Γ= does not justify a goal at =Γ ▷ A= unless
+that exact extended-context premise is present.
+
+Local variables use de Bruijn indices (=SLocalTerm=) to prevent
+name capture. =SIntegerTerm= and =SCallTerm= extend the symbolic term
+alphabet without changing the already existing =Plus=/=Lambda= rules.
+
+For =Application=, the search explores a finite domain-type set extracted
+from the source diagram, then validates both the function and argument
+premises for the chosen candidate. A missing candidate yields at most a
+failure of this finite search procedure, not mathematical nonexistence.
+
+* Three separate acceptance gates
+
+1. =validate-diagram-shape= validates geometry, spans, binders, contexts,
+   kind-correct terms and ordered premise captures. It cannot prove a rule.
+2. =search-symbolic= synthesizes an =SProofPlan= using only the permitted
+   rule constructors, maintaining explicit fuel and inconclusive outcomes.
+3. =verify-symbolic-plan= is a second, independent recursive validator
+   which checks the *whole* plan against the exact premises and goal.
+
+The resulting =DiagramAdmitted= contains a checked **symbolic recipe**,
+not a runtime =Derives Γ e A= witness or the sealed ambient =Proof= type.
+Under well-scoped, type-preserving substitutions, each plan constructor
+corresponds to a primitive rule, providing a structural soundness argument.
+Actual conversion to the dependent =RulePlan= needs elaboration of the
+metavariable telescope and proof-relevant equality; that remains future work.
+
+* Executable Unicode presentation
+
+=render-symbolic-plan= is pure Monad and produces the shared tree style:
+
+#+begin_src monad
+instance Show Path
+ show p -> (ls p)
+
+d = ~/xos/projects/c
+
+show d
+
+=> /home/l/xos/projects/c:
+  drwxr-xr-x 1 l l       82 Jan  4  2026 blip
+  drwxr-xr-x 1 l l       22 Mar  6  2026 calc
+  -rw-r--r-- 1 l l   101617 Oct 13 01:54 chronogenesis.png
+  drwxr-xr-x 1 l l       34 Dec 24  2025 clipboard
+  drwxr-xr-x 1 l l      136 Nov 19  2025 compositor
+  drwxr-xr-x 1 l l      296 Jun 15 01:41 ded
+  drwxr-xr-x 1 l l       62 May 20 19:41 desktop
+  drwxr-xr-x 1 l l      250 Dec 24  2025 eline
+  drwxr-xr-x 1 l l       16 Jul 19 22:01 giochino
+  drwxr-xr-x 1 l l      324 Oct 23 11:36 glemax
+  -rw-r--r-- 1 l l 79421114 Oct 11 06:11 glemax.tar.gz
+  drwxr-xr-x 1 l l      234 May  9 09:17 glyth
+  drwxr-xr-x 1 l l       60 Jan  3  2026 halt
+  drwxr-xr-x 1 l l      254 Nov 15  2025 imp
+  drwxr-xr-x 1 l l      118 Sep 15 01:13 jade
+  drwxr-xr-x 1 l l      430 Dec 14  2025 kite
+  drwxr-xr-x 1 l l       70 Nov 12  2025 lc
+  drwxr-xr-x 1 l l      208 Nov 14  2025 libgccjit
+  drwxr-xr-x 1 l l        0 Feb  8  2026 LNL
+  drwxr-xr-x 1 l l      746 Oct 18 02:09 lume
+  -rw-r--r-- 1 l l       79 Oct 22 18:53 main.c
+  -rw-r--r-- 1 l l  2451824 Apr 11  2026 MapleMono-NF-Regular.ttf
+  drwxr-xr-x 1 l l      158 Feb 20  2026 maw
+
+for f in d
+  ...
+
+#+end_src
+
+
+#+begin_src text
+Derivation
+└── Lambda
+    └── Plus
+        ├── IntegerLiteral
+        │   └── 3 : Int
+        └── IntegerLiteral
+            └── 4 : Int
+#+end_src
+
+The presentation is not evidence and does not influence checking.
+
+* Boundaries and validation
+
+This repository snapshot contains only the portable modules and independent
+reference tests. The tests reimplement the contract in Python and check the
+Monad declarations for regressions, but they do not compile or execute the
+Monad methods. The production Wisp/monadc =schema= reader and GADT elaborator
+are **not** integrated or natively verified by this cycle. Do not advertise
+=reader-block schema_= or sealed =Proof= interoperability as implemented.
+
+The next engineering task is a typed bridge from validated symbolic plans
+to concrete indexed =RulePlan= values, followed by the actual compiler reader
+registration and native differential tests. No textual inference bar may
+introduce a trusted axiom without that bridge.

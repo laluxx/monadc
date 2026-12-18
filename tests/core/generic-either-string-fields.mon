@@ -1,0 +1,26 @@
+:TEST-ID tests.core.generic-either-string-fields
+:TEST-CONTEXT doc.compiler.pipeline
+:TEST-PURPOSE Strings extracted from polymorphic result fields retain their native string representation.
+:TEST-ATOM Both result branches can pass their string payload into an ordinary function.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 Z29vZApiYWQK
+:TEST-TIER regression
+:TEST-MENU core
+
+import Data.Either
+import Builtin.String
+
+module Main
+
+
+pass-string : String → String
+pass-string value = value
+
+
+unwrap-string : Either String String → String
+unwrap-string (Left message) = pass-string message
+unwrap-string (Right value) = pass-string value
+
+
+show (unwrap-string (Right "good"))
+show (unwrap-string (Left "bad"))

@@ -1,0 +1,508 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f3f0e8">
+    <meta
+      name="description"
+      content="Browse and edit Monad source files locally with keyboard-first controls."
+    >
+    <title>Monad Source Desk</title>
+    <script src="settings.js"></script>
+    <link rel="icon" href="favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="site.css?v=source-path-links-1">
+    <link rel="stylesheet" href="editor.css">
+    <link rel="stylesheet" href="editor-buffers.css">
+    <link rel="stylesheet" href="code-widgets.css?v=paper-read-mode-2">
+    <link rel="stylesheet" href="unicode-input.css">
+    <link rel="stylesheet" href="vendor/katex/katex.min.css">
+    <script src="vendor/katex/katex.min.js" defer></script>
+    <script src="vendor/katex/contrib/auto-render.min.js" defer></script>
+    <script src="math.js" defer></script>
+    <script src="file-globs.js" defer></script>
+    <script src="themes.js" defer></script>
+    <script src="image-viewer.js" defer></script>
+    <script src="definition-choice.js" defer></script>
+    <script src="palette-ui.js" defer></script>
+    <script src="code-widgets.js?v=paper-read-mode-2" defer></script>
+    <script src="recent-files.js" defer></script>
+    <script src="performance-trace.js" defer></script>
+    <script src="monad-syntax.js" defer></script>
+    <script src="unicode-input.js" defer></script>
+    <script src="archive-explorer.js" defer></script>
+
+    <script src="editor-features.js" defer></script>
+    <script src="source-editor-state.js" defer></script>
+    <script src="source-buffer-registry.js" defer></script>
+    <script src="minibuffer-completion.js" defer></script>
+    <script src="source-sections.js" defer></script>
+    <script src="source-info-contract.js" defer></script>
+    <script src="editor.js?v=cycle20-source-outline" defer></script>
+      <link rel="stylesheet" href="wiki-context.css">
+    <link rel="stylesheet" href="buffer-workspace.css">
+    <script src="wiki-core.js" defer></script>
+    <script src="org-surface.js" defer></script>
+    <script src="buffer-workspace.js" defer></script>
+    <script src="wiki-context.js" defer></script>
+    <link rel="stylesheet" href="emacs-keys.css">
+    <link rel="stylesheet" href="workspace-commands.css">
+    <script src="emacs-keymap.js" defer></script>
+    <script src="workspace-commands.js" defer></script>
+    <script src="editor-comment-headings.js" defer></script>
+    <script src="editor-info-link.js" defer></script>
+    <link rel="stylesheet" href="repl-workspace.css">
+    <script src="repl-contract.js" defer></script>
+    <script src="repl-workspace.js" defer></script>
+    <script src="monad-icons.js" defer></script>
+    <script src="editor-buffers-ui.js" defer></script>
+  <link rel="stylesheet" href="emacs-help.css">
+  <script src="emacs-help.js" defer></script>
+        <link rel="stylesheet" href="src/features/workspace/pane-workspace.css?v=24">
+<link rel="stylesheet" href="ui-foundation.css?v=21">
+  <script src="ui-foundation.js?v=21" defer></script>
+    <link rel="stylesheet" href="src/styles/monad-shell.css?v=23">
+    <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+    <link rel="stylesheet" href="source-focus-ui.css?v=30">
+    <script src="source-focus-ui.js?v=30" defer></script>
+  </head>
+  <body class="editor-body">
+    <a class="skip-link" href="#workspace">Skip to source workspace</a>
+    <header class="editor-topbar">
+      <a class="editor-brand" href="./" aria-label="Monad guide">
+        <span class="editor-brand-mark" aria-hidden="true">M</span>
+        <span>MONAD</span>
+      </a>
+      <div class="editor-project-title">
+        <p class="eyebrow">LOCAL CODE WORKBENCH</p>
+        <h1>Source Desk</h1>
+      </div>
+      <span class="editor-topbar-note">LOCAL CHECKOUT · SELF-HOSTED READER TOOLS</span>
+      <button
+        class="command-button"
+        id="command-button"
+        type="button"
+        aria-keyshortcuts="Control+K Control+."
+        aria-haspopup="dialog"
+        aria-controls="command-palette"
+      ><span>Commands</span> <kbd>Ctrl</kbd>+<kbd>K</kbd></button>
+      <button
+        class="shortcuts-button"
+        id="shortcuts-button"
+        type="button"
+        aria-keyshortcuts="?"
+        aria-haspopup="dialog"
+        aria-controls="shortcut-dialog"
+      >Keys <kbd>?</kbd></button>
+    </header>
+
+    <main class="editor-main">
+      <div class="editor-layout">
+        <aside class="file-browser" aria-label="Source files">
+          <div class="file-browser-heading">
+            <div>
+              <p class="eyebrow">PROJECT / EXPLORER</p>
+              <h2>Files</h2>
+            </div>
+            <span class="file-count-badge" id="file-count">—</span>
+          </div>
+          <label class="file-filter-label" for="file-filter">Filter paths or glob patterns</label>
+          <div class="file-filter-wrap">
+            <input
+              id="file-filter"
+              class="file-filter"
+              type="search"
+              placeholder="*.org · **/*.mon · src/**/*.c"
+              autocomplete="off"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-haspopup="listbox"
+              aria-controls="file-filter-suggestions"
+              aria-expanded="false"
+              aria-describedby="file-filter-help"
+            >
+            <div
+              class="file-filter-suggestions"
+              id="file-filter-suggestions"
+              role="listbox"
+              aria-label="File path and glob completions"
+              hidden
+            ></div>
+          </div>
+          <p class="file-filter-help" id="file-filter-help">
+            Use <code>*.org</code> for matching filenames anywhere, or
+            <code>src/**/*.c</code> to search nested source folders.
+          </p>
+          <details class="editor-open-details">
+            <summary>Open an exact path</summary>
+            <div class="editor-open-row">
+              <label for="file-path">Project-relative path</label>
+              <div class="editor-open-controls">
+                <input
+                  id="file-path"
+                  type="text"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="core/Data/List.mon"
+                >
+                <button class="open-button" id="open-file" type="button">Open</button>
+              </div>
+              <span class="editor-message" id="file-message" role="status" aria-live="polite">Loading source catalog…</span>
+            </div>
+          </details>
+          <nav class="file-list" id="file-list" aria-label="Project files"></nav>
+          <p class="file-browser-note">
+            Checked-out files only. Generated trees and the read-only reference
+            mirror stay out of this workspace.
+          </p>
+        </aside>
+
+        <section class="editor-panel" id="workspace" aria-labelledby="editor-panel-title">
+          <header class="editor-panel-heading">
+            <div>
+              <p class="eyebrow">WORKSPACE</p>
+              <h2 id="editor-panel-title">Choose a file to begin</h2>
+            </div>
+          </header>
+
+          <div class="editor-toolbar">
+            <div class="editor-toolbar-group editor-toolbar-group--navigation" role="group" aria-label="Buffer navigation">
+              <code id="current-path">Choose a file from the list</code>
+              <button id="source-buffers-toggle" class="workspace-action" type="button" aria-label="Switch Source Desk buffer (Control X B)">Buffers <span id="source-buffers-count">0</span></button>
+              <div class="definition-picker" id="definition-picker" hidden>
+                <button
+                  class="workspace-action"
+                  id="definition-toggle"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="definition-links"
+                >Go to definition</button>
+              </div>
+              <button class="workspace-action unicode-open-button" type="button" aria-keyshortcuts="Alt+K" data-unicode-open="source-text">Glyphs <kbd>Alt</kbd>+<kbd>K</kbd></button>
+            </div>
+            <div class="editor-toolbar-group editor-toolbar-group--actions" role="group" aria-label="File actions">
+              <button class="workspace-action" id="mode-toggle" type="button" aria-keyshortcuts="." hidden>Edit</button>
+              <button class="workspace-action" id="show-file-directory" type="button" hidden>Directory</button>
+              <button class="workspace-action" id="copy-link" type="button" aria-keyshortcuts="Y" disabled>Copy link</button>
+              <a class="workspace-action" id="source-open-in-info" href="info.html"
+                target="_blank" rel="noopener" aria-disabled="true"
+                title="Choose a source file to open its saved version beside GNU Info">
+                Read in Info <span aria-hidden="true">↗</span>
+              </a>
+              <button class="workspace-action" id="format-source" type="button" hidden>Format</button>
+              <button class="workspace-action" id="copy-source-image" type="button" hidden>Copy image</button>
+              <button class="reload-button" id="reload-file" type="button" hidden>Reload latest</button>
+              <button class="workspace-action" id="review-conflict" type="button" hidden>Review conflict</button>
+              <button class="workspace-action" id="export-edits" type="button" hidden
+                title="Save a local copy of your unsaved buffer without changing the repository"
+              >Export edits</button>
+            </div>
+            <div class="editor-toolbar-group editor-toolbar-group--view" role="group" aria-label="Editor view">
+              <label class="editor-font-control" for="editor-font">
+                <span>Font</span>
+                <select id="editor-font" aria-label="Editor font">
+                  <option value="maple">Maple Mono</option>
+                  <option value="system">System monospace</option>
+                </select>
+              </label>
+              <button class="workspace-action" id="fullscreen-toggle" type="button" aria-keyshortcuts="F11">Full screen</button>
+            </div>
+            <div class="editor-toolbar-group editor-toolbar-group--status" role="group" aria-label="Buffer status and save">
+              <span id="cursor-position">Ln —, Col —</span>
+              <span class="buffer-change-count" id="buffer-change-count" role="status" aria-live="polite" hidden>
+                <span class="change-added">+0</span><span class="change-removed">−0</span>
+              </span>
+              <div class="editor-file-state">
+                <span class="file-state-dot" id="file-state-dot" aria-hidden="true"></span>
+                <span id="dirty-state" role="status" aria-live="polite">No file open</span>
+              </div>
+              <button class="save-button" id="save-file" type="button" aria-keyshortcuts="Control+S" disabled>
+                <span id="save-label">Save</span> <kbd>Ctrl</kbd>+<kbd>S</kbd>
+              </button>
+            </div>
+          </div>
+
+          <details class="source-metadata" id="source-metadata">
+            <summary>File details</summary>
+            <dl>
+              <div><dt>Path</dt><dd id="metadata-path">—</dd></div>
+              <div><dt>Type</dt><dd id="metadata-kind">—</dd></div>
+              <div><dt>Size</dt><dd id="metadata-size">—</dd></div>
+              <div><dt>Lines</dt><dd id="metadata-lines">—</dd></div>
+              <div><dt>Modified</dt><dd id="metadata-modified">—</dd></div>
+              <div><dt>Working tree · HEAD</dt><dd id="metadata-working-diff">—</dd></div>
+              <div><dt>SHA-256</dt><dd id="metadata-hash">—</dd></div>
+            </dl>
+          </details>
+
+          <section class="source-comment-headings" id="source-comment-headings"
+            aria-label="Source chapter outline" hidden>
+            <div class="source-comment-headings-bar">
+              <strong>Source chapters</strong>
+              <span class="source-comment-headings-note">Navigate definitions without editing the original source.</span>
+            </div>
+            <nav class="source-comment-headings-list" id="source-comment-headings-list"
+              aria-label="Source chapter shortcuts"></nav>
+          </section>
+
+          <div class="code-surface" id="source">
+            <div class="source-text-wrap">
+              <pre class="source-highlight" id="source-highlight" aria-hidden="true" hidden></pre>
+              <div class="source-line-flash" id="source-line-flash" aria-hidden="true" hidden></div>
+              <div class="definition-links" id="definition-links" hidden></div>
+              <textarea
+                id="source-text"
+                class="source-text"
+                aria-label="Source text. Use arrow keys or Emacs key bindings to navigate."
+                aria-keyshortcuts="Control+S Control+F Control+B Control+N Control+P Control+A Control+E Control+K Control+Y Control+Z Control+Shift+Z Control+Shift+ArrowUp Control+Shift+ArrowDown Control+Slash F11"
+                data-unicode-input="source"
+                autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                wrap="off"
+                disabled
+                aria-describedby="editor-key-help"
+              ></textarea>
+              <span class="editor-caret" id="editor-caret" aria-hidden="true"></span>
+              <div class="editor-multicursor-layer" id="editor-multicursor-layer" aria-hidden="true"></div>
+              <button class="source-definition-hover" id="source-definition-hover" type="button" hidden></button>
+            </div>
+          </div>
+
+          <section class="reader-pane" id="reader-pane" aria-label="Document reading view" hidden>
+            <div class="reader-meta">
+              <span id="reader-format">DOCUMENT</span>
+              <span id="reader-location"></span>
+            </div>
+            <nav class="reader-outline" id="reader-outline" aria-label="On this page" hidden></nav>
+            <article class="reader-content" id="reader-content"></article>
+          </section>
+
+          <section class="html-page-preview" id="html-page-preview" aria-label="Rendered HTML page preview" hidden>
+            <div class="html-page-preview-meta">
+              <span class="eyebrow">RENDERED PAGE</span>
+              <span id="html-page-preview-location"></span>
+            </div>
+            <iframe
+              id="html-page-preview-frame"
+              class="html-page-preview-frame"
+              title="Rendered HTML page preview"
+              sandbox="allow-scripts allow-same-origin allow-forms"
+              referrerpolicy="no-referrer"
+              loading="eager"
+            ></iframe>
+          </section>
+
+          <section class="media-viewer" id="media-viewer" aria-label="Read-only file preview" hidden>
+            <div class="media-viewer-meta">
+              <span id="media-description">Read-only preview</span>
+              <a id="media-download" href="#" download>Open original file</a>
+            </div>
+            <div class="media-viewer-content" id="media-viewer-content"></div>
+          </section>
+
+          <section class="archive-explorer" id="archive-explorer" aria-label="Tar archive explorer" hidden>
+            <header class="archive-header">
+              <div>
+                <p class="eyebrow">ARCHIVE / READ-ONLY INSPECTION</p>
+                <h3 id="archive-title">Archive</h3>
+                <p id="archive-status" role="status" aria-live="polite">Ready</p>
+              </div>
+              <dl class="archive-summary" aria-label="Archive contents">
+                <div><dt>Files</dt><dd id="archive-file-count">—</dd></div>
+                <div><dt>Folders</dt><dd id="archive-directory-count">—</dd></div>
+                <div><dt>Links</dt><dd id="archive-link-count">—</dd></div>
+                <div><dt>Unpacked</dt><dd id="archive-unpacked-size">—</dd></div>
+              </dl>
+            </header>
+            <div class="archive-filter-row">
+              <label for="archive-filter">Narrow archive members</label>
+              <input id="archive-filter" type="search" autocomplete="off"
+                placeholder="Filter member names, paths, and kinds">
+            </div>
+            <div class="archive-workspace">
+              <section class="archive-listing" aria-label="Archive members">
+                <nav class="archive-breadcrumbs" id="archive-breadcrumbs" aria-label="Archive path"></nav>
+                <div class="archive-listing-heading">
+                  <h4 id="archive-listing-heading">Archive root</h4>
+                  <span id="archive-visible-count">0 entries</span>
+                </div>
+                <div class="archive-entry-list" id="archive-entry-list" role="list"></div>
+                <p class="archive-empty" id="archive-empty" hidden>No matching archive entries.</p>
+                <button class="workspace-action archive-load-more" id="archive-load-more"
+                  type="button" hidden>Load more</button>
+              </section>
+              <aside class="archive-member-panel" aria-label="Selected archive member">
+                <header class="archive-member-heading">
+                  <div>
+                    <p class="eyebrow" id="archive-member-type">READY</p>
+                    <h4 id="archive-member-title">Choose a file to inspect</h4>
+                  </div>
+                  <a class="workspace-action archive-member-download" id="archive-download-member"
+                    href="#" download hidden>Download member</a>
+                </header>
+                <dl class="archive-member-metadata" id="archive-member-metadata" hidden>
+                  <div><dt>Size</dt><dd id="archive-member-size">—</dd></div>
+                  <div><dt>Modified</dt><dd id="archive-member-modified">—</dd></div>
+                  <div><dt>Mode</dt><dd id="archive-member-mode">—</dd></div>
+                  <div><dt>Owner / group</dt><dd id="archive-member-owner">—</dd></div>
+                </dl>
+                <p class="archive-member-empty" id="archive-member-empty">Select a regular file to preview its contents.</p>
+                <p class="archive-member-message" id="archive-member-message" role="status"
+                  aria-live="polite" hidden></p>
+                <div class="archive-folded-sections" id="archive-folded-sections" hidden></div>
+                <pre class="archive-member-text" id="archive-member-text" hidden><code id="archive-member-code"></code></pre>
+              </aside>
+            </div>
+            <p class="archive-safety-note">Members are read in place. Nothing is extracted or executed.</p>
+          </section>
+
+          <section class="folder-view" id="folder-view" hidden>
+            <p class="eyebrow">PROJECT DIRECTORY</p>
+            <div class="folder-title-row">
+              <h3 id="folder-title"></h3>
+              <button class="workspace-action" id="folder-up" type="button">Parent directory</button>
+            </div>
+            <nav class="folder-breadcrumbs" id="folder-breadcrumbs" aria-label="Directory path"></nav>
+            <p id="folder-description"></p>
+            <dl class="folder-summary" id="folder-summary">
+              <div><dt>Files</dt><dd id="folder-file-count">0</dd></div>
+              <div><dt>Folders</dt><dd id="folder-subfolder-count">0</dd></div>
+              <div><dt>Size</dt><dd id="folder-size">0 B</dd></div>
+              <div><dt>Working tree</dt><dd id="folder-change-count"><span class="change-added">+0</span><span class="change-removed">−0</span></dd></div>
+            </dl>
+            <nav class="folder-items" id="folder-items" aria-label="Files in this folder"></nav>
+          </section>
+
+          <details class="editor-key-help" id="editor-key-help">
+            <summary>Editor keys <kbd>?</kbd></summary>
+            <div class="editor-key-help-list">
+              <span><kbd>↑ ↓ ← →</kbd> Move</span>
+              <span><kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>B</kbd> Forward / back</span>
+              <span><kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>P</kbd> Next / previous line</span>
+              <span><kbd>Ctrl</kbd>+<kbd>A</kbd> / <kbd>Ctrl</kbd>+<kbd>E</kbd> Line start / end</span>
+              <span><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> Kill / yank</span>
+              <span><kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>Ctrl</kbd>+<kbd>H</kbd> Delete forward / back</span>
+              <span><kbd>Ctrl</kbd>+<kbd>Space</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> Mark / kill region</span>
+              <span><kbd>Alt</kbd>+<kbd>D</kbd> / <kbd>Alt</kbd>+<kbd>Backspace</kbd> Delete word</span>
+              <span><kbd>Tab</kbd> Insert two spaces</span>
+              <span><kbd>Read mode · Hover</kbd> Highlight a definition target</span>
+              <span><kbd>Read mode · Click</kbd> Open its definition</span>
+              <span><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>↑ ↓</kbd> Add cursors</span>
+              <span><kbd>Esc</kbd> Return to one cursor</span>
+              <span><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> Undo / redo</span>
+              <span><kbd>Ctrl</kbd>+<kbd>/</kbd> Toggle comment</span>
+              <span><kbd>F11</kbd> Full screen</span>
+              <span><kbd>Ctrl</kbd>+<kbd>.</kbd> Commands</span>
+              <span><kbd>j</kbd> / <kbd>k</kbd> Scroll page</span>
+              <span><kbd>n</kbd> / <kbd>p</kbd> Sections outside text fields</span>
+              <span><kbd>g</kbd> Go to page top</span>
+              <span><kbd>/</kbd> Search files outside the editor</span>
+              <span><kbd>Shift</kbd>+<kbd>g</kbd> then <kbd>t</kbd> Core</span>
+              <span><kbd>t</kbd> Find a file</span>
+              <span><kbd>.</kbd> Read / edit</span>
+            </div>
+            <p class="caret-behavior-note">
+              Block cursor: 500 ms per blink phase, ten complete cycles, then solid.
+              Typing or moving restarts it; reduced-motion preference stays solid.
+            </p>
+          </details>
+        </section>
+      </div>
+
+      <footer class="editor-footer">
+        <span class="editor-safety-note">
+          Local checkout · atomic saves · revision conflicts are never overwritten · export edits before reloading
+        </span>
+        <a href="./">Guide <span aria-hidden="true">↗</span></a>
+      </footer>
+    </main>
+
+    <dialog class="source-conflict-dialog" id="source-conflict-dialog"
+      aria-labelledby="source-conflict-title" aria-describedby="source-conflict-help">
+      <div class="source-conflict-heading">
+        <div>
+          <p class="eyebrow">SOURCE DESK / REVISION CONFLICT</p>
+          <h2 id="source-conflict-title">Compare before choosing</h2>
+        </div>
+        <button class="workspace-action" id="close-conflict" type="button">Close</button>
+      </div>
+      <p id="source-conflict-help">Your buffer is unchanged. Compare it with the
+        version you opened and the latest file on disk. Nothing here is merged
+        or saved automatically. Export edits before reloading if you need them.</p>
+      <p id="source-conflict-status" role="status" aria-live="polite"></p>
+      <div class="source-conflict-columns">
+        <section>
+          <h3>Opened revision</h3>
+          <pre id="source-conflict-base" tabindex="0"></pre>
+        </section>
+        <section>
+          <h3>Current file on disk</h3>
+          <pre id="source-conflict-disk" tabindex="0"></pre>
+        </section>
+        <section>
+          <h3>Your unsaved edits</h3>
+          <pre id="source-conflict-local" tabindex="0"></pre>
+        </section>
+      </div>
+      <div class="source-conflict-actions">
+        <button class="workspace-action" id="export-conflict-edits" type="button">Export my edits</button>
+        <button class="workspace-action" id="close-conflict-bottom" type="button">Keep editing</button>
+      </div>
+    </dialog>
+
+    <dialog class="command-dialog" id="command-palette" aria-labelledby="command-title">
+      <div class="command-dialog-heading">
+        <div>
+          <p class="eyebrow">COMMAND PALETTE</p>
+          <h2 id="command-title">Find a file or action</h2>
+        </div>
+        <button class="dialog-close" id="close-palette" type="button" aria-label="Close command palette">×</button>
+      </div>
+      <label class="visually-hidden" for="palette-input">Search files and actions</label>
+      <input
+        class="palette-input"
+        id="palette-input"
+        type="search"
+        autocomplete="off"
+        placeholder="Type a path, glob, /file, or /recent…"
+      >
+      <p class="palette-hint" id="palette-hint">↑ ↓ to move · Enter to run · Esc to close · /file paths · /recent recent files</p>
+      <div class="palette-results" id="palette-results" role="listbox" aria-label="Files and actions"></div>
+    </dialog>
+
+    <dialog class="command-dialog shortcut-dialog" id="shortcut-dialog" aria-labelledby="shortcut-title">
+      <div class="command-dialog-heading">
+        <div>
+          <p class="eyebrow">KEYBOARD REFERENCE</p>
+          <h2 id="shortcut-title">Work without leaving the keys</h2>
+        </div>
+        <button class="dialog-close" id="close-shortcuts" type="button" aria-label="Close keyboard shortcuts">×</button>
+      </div>
+      <dl class="shortcut-list">
+        <div><dt><kbd>Ctrl</kbd>+<kbd>.</kbd> or <kbd>Ctrl</kbd>+<kbd>K</kbd></dt><dd>Open commands and file search</dd></div>
+        <div><dt><kbd>t</kbd></dt><dd>Find a project file</dd></div>
+        <div><dt><kbd>.</kbd></dt><dd>Toggle read and edit modes</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Save the current text file</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd>Show this keyboard reference</dd></div>
+        <div><dt><kbd>y</kbd></dt><dd>Copy a link to the current file</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog</dd></div>
+        <div><dt><kbd>↑ ↓ ← →</kbd></dt><dd>Move the editor caret</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>F</kbd> / <kbd>Ctrl</kbd>+<kbd>B</kbd></dt><dd>Move forward or backward one character</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>P</kbd></dt><dd>Move down or up one line</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>A</kbd> / <kbd>Ctrl</kbd>+<kbd>E</kbd></dt><dd>Move to line start or end</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>K</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></dt><dd>Kill to line end or yank the kill ring</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>Ctrl</kbd>+<kbd>H</kbd></dt><dd>Delete forward / backward by one character</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>Space</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd></dt><dd>Set the mark and kill its selected region</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd></dt><dd>Add a cursor on adjacent lines; <kbd>Esc</kbd> collapses to one</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></dt><dd>Undo / redo</dd></div>
+        <div><dt><kbd>Ctrl</kbd>+<kbd>/</kbd></dt><dd>Toggle comments on selected lines</dd></div>
+        <div><dt><kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd></dt><dd>Navigate previous / next file</dd></div>
+        <div><dt><kbd>F11</kbd></dt><dd>Toggle full-screen editor</dd></div>
+      </dl>
+      <p class="palette-hint">See the <a href="shortcuts.html">complete shortcut reference</a> for every interface.</p>
+    </dialog>
+  </body>
+</html>

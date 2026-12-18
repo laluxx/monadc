@@ -1,0 +1,105 @@
+#+TITLE: Monad — Cycle 76: One Certified Signature for Language Objects
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* Purpose
+
+Merge the trusted provenance of ordinary definitions, admitted closed data
+families, indexed-family *formation*, and dependent record *formation* into a
+single immutable, nominally indexed signature spine written in Monad itself.
+
+The syntax of data, record, GADT, constructor and module declarations remains
+Monad-owned. The signature checks what the syntax *means*; syntax registration
+may not grant itself proof authority.
+
+* Upstream research
+
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Signature.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Rules/Typing.agda
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Syntax/Term.agda
+- https://jesper.cx/posts/agda-core.html
+
+Agda Core's typing rules recover datatype and constructor information from a
+signature and separately require typed telescopes for constructor spines,
+case branches and record projections. In particular, a raw constructor name
+and an arbitrary result type are insufficient to derive TyDataCon.
+
+* Implemented Monad sources
+
+- Syntax/Agda/Core/Rules/RecordFormation.mon: checked dependent field
+  telescope, nominal projection inventory, closed-record formation.
+- Syntax/Agda/Core/Syntax/KernelSignature.mon: one proof-indexed spine,
+  carrying the ordinary CheckedSignature and typed data/indexed/record entries.
+- Syntax/Agda/Core/Checkers/KernelAdmission.mon: checked atomic pure extension
+  over all three declaration kinds; one keyspace, no partial publication.
+- Syntax/Agda/Core/Checkers/KernelElaboration.mon: grammar derived from the
+  authoritative spine, certified closed constructor literal admission,
+  sequential dependent record-value checking.
+- Checkers/AutomaticDeclarations.mon: source ADTs and records routed to the
+  unified admission path; old entrypoints retained for compatibility.
+- Checkers/CertifiedAutomaticSyntax.mon: the canonical grammar and constructor
+  elaborator can consume the new signature without inventing IDs.
+
+* Trust model and remaining limitations
+
+There are THREE relevant statuses:
+
+1. Ordinary definitions are checked through CheckedSignature Σ.
+2. A closed, non-indexed data family has restricted positivity and constructor
+   *introduction* evidence from CertifiedInductive; it still lacks general
+   dependent case subject reduction.
+3. An indexed GADT and a dependent record possess formation witnesses, not
+   universal TyCase or TyProj evidence. Their source names are permitted in
+   signature observations, but indexed runtime constructor admission is blocked.
+
+The ordinary signature Σ is currently a fixed certified prefix. Interleaving
+new ordinary definitions after data entries requires a weakening/transport
+lemma for every existing indexed formation proof. Doing so by a bare cast or by
+rechecking against a different signature would invalidate the trust boundary.
+
+For indexed families, proof-producing unification, constructor disjointness,
+injectivity, impossible-branch exclusion and dependent ι-subject reduction
+remain required. For records, projection typing and eta reduction under
+checked dependent field substitution remain required. General recursive and
+parameterized record formation and erased fields also remain future work.
+
+The C++ kernel from Cycles 60–63 remains an independent limited checker; the
+new Monad code is not counted as compiled because monadc is unavailable.
+The Agda proof candidate only models algebraic spine membership; it is not a
+proof of all typing judgments and has not been mechanically typechecked here.
+
+* Concrete next cycle — Cycle 77
+
+** Construct a signature-indexed disjointness theorem
+
+A pair of constructor identities may be declared disjoint only when both
+belong to the same admitted family and their nominal identities are distinct.
+Formed indexed declarations are insufficient; introduce explicit kernel
+admission and typed-indexed-constructor authority first.
+
+** Implement typed indexed unification
+
+Create a proof-producing equation telescope that transports substitutions
+through dependent constructor fields, handles flexible variables with occurs
+checks and rejects rigid contradictions with provenance. No untyped `Bool`
+conversion into a kernel theorem.
+
+** Connect case coverage and ι conversion
+
+Make the existing IndexedCoverage and CertifiedIota modules consume the
+signature membership and unifier results from the same canonical world.
+Missing branches require a contradiction certificate. Preserve the exact
+scrutinee motive and prove typed branch specialization.
+
+** Compiler acceptance
+
+Supply a real monadc executable, invoke it on the changed .mon modules, and
+address missing GADT/instance/erasure/front-end features in the production
+compiler rather than silently rewriting the mathematical source as Python.
+
+* Verification commands
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle76*.py' -v
+bash core/tests/run_cycle76_monadc.sh
+#+end_src

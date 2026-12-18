@@ -19,11 +19,9 @@
 :TEST-ATOM-LEAF atom.codegen.50.data.layout.adt.constructors.rt.data.derived.eq.runtime
 :TEST-CLI-TARGET codegen branches data-layout adt-constructors
 (module Main)
-(class Eq a where
-  (=) :: a -> a -> Bool
-  (!=) :: a -> a -> Bool)
+(import Data.Eq)
 (data TrafficLight Red | Yellow | Green deriving [Eq])
-(show (= Red Red))
-(show (= Red Green))
-(show (!= Red Green))
-(show (!= Red Red))
+(show (eq? Red Red))
+(show (eq? Red Green))
+(show (not-eq? Red Green))
+(show (not-eq? Red Red))

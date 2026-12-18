@@ -1,0 +1,275 @@
+#+TITLE: Monad Derivation · Cycle 23 — Context Morphisms and the Substitution Calculus
+#+SUBTITLE: A proof-oriented research specification for the predicative λΠΣ𝒰Id microkernel
+#+AUTHOR: Laluxx · Monad Language Research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t ^:nil
+#+STARTUP: overview
+
+* Abstract
+
+This paper isolates the *structural* part of the metatheory of Monad's
+experimental dependent kernel. It develops finite renamings and simultaneous
+substitutions over intrinsically well-scoped de Bruijn syntax, derives their
+composition and binder-extension laws, and states the additional *dependent*
+semantic obligations needed to transport typing judgments.
+
+The distinction is essential:
+
+1. =Fin n= indices prove that a renaming does not go out of syntactic scope.
+2. A substitution =SCExpr m= image proves only that the image has legal scope.
+3. A *well-typed context morphism* additionally checks every transported
+   variable type, including the dependencies of the source telescope.
+4. Nothing in this document proves normalization, subject reduction, or
+   logical consistency of the full λΠΣ𝒰Id calculus; none of the reference
+   operations grants theorem authority.
+
+The executable reference model is =tests/context_morphisms_reference.py=;
+source-level candidate data and recursive traversals are
+=Logic/Derivation/ContextMorphisms.mon=. Native compilation is presently
+*blocked*, not implicitly certified by the success of Python tests.
+
+* Scope, variables and dependent telescopes
+
+Fix an ordered telescope Γ = (x₀:A₀, ⋯, xₙ₋₁:Aₙ₋₁). Each Aᵢ is checked in
+its prefix Γᵢ, never in the complete Γ. Indices count from the newest binder:
+
+  Γ ▷ x:A    = context extended on the right by x:A
+  #0         = x (newest binder)
+  #1         = immediately preceding variable
+  Fin n      = {0, ⋯, n−1}
+  Γ ⊢ t : A  = typing judgment, not raw scope membership
+  Γ ⊢ A : 𝒰ᵢ = type formation in an explicitly noncumulative universe
+
+In the raw syntax =SCExpr n=, #i must inhabit =Fin n=. This is the scope
+invariant, not a proof of =Γ ⊢ #i : A=. A type stored in the prefix of #i
+must be shifted across the i+1 later binders before it can be used in Γ.
+
+* Structural renaming Γ ↪ Δ
+
+For |Γ|=n and |Δ|=m, a renaming is a total finite map:
+
+    ρ : Fin n → Fin m
+
+A binder extension =ρ↑ : Fin(n+1) → Fin(m+1)= is defined by:
+
+    ρ↑(0)    = 0
+    ρ↑(i+1)  = ρ(i)+1
+
+The action on raw expressions is structurally recursive:
+
+    ρ⋆(#i)             = #ρ(i)
+    ρ⋆(Π A B)          = Π (ρ⋆A) ((ρ↑)⋆B)
+    ρ⋆(Σ A B)          = Σ (ρ⋆A) ((ρ↑)⋆B)
+    ρ⋆(λ A t)          = λ (ρ⋆A) ((ρ↑)⋆t)
+    ρ⋆(let A a b)      = let (ρ⋆A) (ρ⋆a) ((ρ↑)⋆b)
+    ρ⋆(J A a C d b p)  = J (ρ⋆A) (ρ⋆a) ((ρ↑↑)⋆C)
+                             (ρ⋆d) (ρ⋆b) (ρ⋆p)
+
+In particular, the motive C of J is under TWO fresh binders. The innermost
+variable #0 denotes the equality proof p; #1 denotes its endpoint y. An
+implementation with only a single lift is ill-scoped or loses proof relevance.
+
+The remaining constructors (𝒰ᵢ, app, pair, fst, snd, unit, star, Id, refl,
+annotation) commute homomorphically with renaming.
+
+** Renaming identities and composition
+
+  idₙ(i)          = i
+  (τ ∘ ρ)(i)      = τ(ρ(i))
+
+  Γ -ρ→ Δ -τ→ Θ
+       ⟹  (τ ∘ ρ)⋆t ≡ τ⋆(ρ⋆t)
+       ⟹  id⋆t ≡ t
+
+The structural argument is induction on t. The crucial binder equation is
+
+    (τ ∘ ρ)↑ ≡ τ↑ ∘ ρ↑.
+
+No condition that ρ be injective is required for *raw* renaming. A typing-
+preserving renaming additionally requires that the corresponding variable
+images be valid in the target telescope.
+
+* Simultaneous substitution Γ ⇒ Δ
+
+A raw substitution is an ordered environment of target-scope expressions:
+
+    σ : Fin |Γ| → SCExpr |Δ|
+
+The convention is #0 first. Its lifted environment satisfies:
+
+    σ↑(0)   = #0
+    σ↑(i+1) = ↑(σ(i))
+
+where ↑ shifts every *free* de Bruijn index by one, leaving variables bound
+inside the image's own lambdas alone. Substitution on λ, Π, Σ, let and J
+uses the corresponding lifted environment.
+
+*Derived*, not primitive, cut is single-variable substitution; it should
+not be introduced as an arbitrary trusted cast. If σ maps the most recent
+variable to a and the older variables to themselves, =t[σ]= is capture-
+avoiding instantiation.
+
+Composition is ordered left-to-right:
+
+    Γ -σ⇒ Δ -τ⇒ Θ
+    (τ ∘ σ)(i) := σ(i)[τ]
+
+Then the structural laws to prove are:
+
+    t[id]                    ≡ t                        identity
+    t[σ][τ]                  ≡ t[τ ∘ σ]                 composition
+    t[ρ]                    ≡ ρ⋆t                      renaming-as-substitution
+    (τ ∘ σ)↑                 ≡ τ↑ ∘ σ↑                   binder naturality
+    ρ↑↑                      ≔ (ρ↑)↑                    J double extension
+    ((τ ∘ ρ)↑↑)⋆C           ≡ (τ↑↑)⋆((ρ↑↑)⋆C)          J naturality
+
+These are statements in the *metatheory*. They do not require a new equality
+axiom in the object language; they are intended to be proved by structural
+induction. The current executable tests check finitely many examples but do
+not yet constitute their mechanized inductive derivations.
+
+* Dependent context morphisms and preservation of typing
+
+For each Γ-variable #i, let Aᵢ be its type in Γ. The type stored in the
+source telescope is in Γ's prefix, so let Aᵢ↑Γ denote that type lifted into
+Γ. Then the well-typed substitution judgment is:
+
+                  Δ ⊢ σ(i) : Aᵢ↑Γ[σ]    (∀ i ∈ Fin |Γ|)
+                 ─────────────────────────────────────────  CtxSub
+                            Δ ⊢ σ : Γ
+
+We use the notation =Δ ⊢ σ : Γ= to stress that σ interprets Γ-variables
+in Δ (even though the computational arrow is often written Γ⇒Δ).
+
+The substitution lemma, to be mechanized, is:
+
+           Γ ⊢ t : T          Δ ⊢ σ : Γ
+          ─────────────────────────────────  Substitution
+                    Δ ⊢ t[σ] : T[σ]
+
+and, for type formation,
+
+           Γ ⊢ T : 𝒰ᵢ        Δ ⊢ σ : Γ
+          ─────────────────────────────────  Formation preservation
+                     Δ ⊢ T[σ] : 𝒰ᵢ.
+
+When lifting over a source binder A, the target extends by the transported
+fibre A[σ], not by the raw, untransported A:
+
+               Δ ⊢ σ : Γ        Γ ⊢ A : 𝒰ᵢ
+             ───────────────────────────────────  Lift-Sub
+                 Δ ▷ A[σ] ⊢ σ↑ : Γ ▷ A
+
+This is where raw arity-indexed substitutions differ from well-typed
+morphisms. Raw =σ↑= is always scope-correct, but without the type check
+for A and its image it cannot be used as typing evidence.
+
+* Worked dependent examples
+
+** Universe and dependent fibre
+
+Let Γ = (A:𝒰₀, x:A), with x at #0 and A at #1.
+Take the empty Δ and σ = (#0 ↦ ⋆, #1 ↦ 𝟙):
+
+                    · ⊢ 𝟙 : 𝒰₀
+                    · ⊢ ⋆ : 𝟙
+          ─────────────────────────────────  Γ⇒·
+            · ⊢ (#0 ↦ ⋆, #1 ↦ 𝟙) : Γ
+
+Thus transport of =Γ ⊢ #0 : #1= gives =· ⊢ ⋆ : 𝟙=.
+
+** Equality and two-binder J
+
+For =Γ,y:A,p:Id A a y ⊢ C(y,p):𝒰ₖ=, the source variable
+#2 in C refers to Γ's latest variable, while #1 and #0 are *new*.
+After substitution σ, the result still has #0=p, #1=y and former #2
+transported into Δ under two binders. This is why
+
+    C[σ↑↑] ≠ C[σ↑]     (in general).
+
+The J substitution case will need a dependent proof that the transported
+motive is well formed and that the J-β computation remains type preserving.
+
+* Research obligations and trust boundaries
+
+** Structural obligations
+
+- ☐ Totality of renaming/substitution and scope preservation.
+- ☐ Identity and associative composition for both categories of maps.
+- ☐ Binder-extensionality of map lifting, including two successive lifts.
+- ☐ Explicit naturality of instantiation and renaming under substitutions.
+
+The reference model checks these on small finite corpora and refuses malformed
+source/target scope arities. Structural induction has NOT been encoded in
+Agda, Lean, or Monad's trusted theory.
+
+** Typing and conversion obligations
+
+- ☐ Preservation of judgment formation under *typed* context morphisms.
+- ☐ Dependent substitution lemma for Π, Σ, Id and the full J motive.
+- ☐ Subject reduction for every computational rule β, ζ, Σ-β and J-β.
+- ☐ Correctness and completeness of the reference conversion algorithm.
+- ☐ Strong normalization and canonicity for the exact stated calculus.
+- ☐ Universe formation, no 𝒰ᵢ:𝒰ᵢ, and safe cumulativity policy (currently none).
+- ☐ Proof that resource-limit UNKNOWN cannot become theorem admission.
+
+For the chosen simply/predicatively structured fragment these are plausible
+proof targets; they are NOT claimed results. Lean 4's current kernel has
+additional features and metatheoretic caveats not imported into Monad.
+
+** Trust surface
+
+  [untrusted syntax / typed telescope checker / references]
+                 ↓ structural typing obligations
+  [candidate SCExpr 0 and canonical artifact]
+                 ↓ independent native rechecking (MISSING)
+  [private trusted declaration environment] (MISSING)
+
+The Python =typed_substitution= and =typing_transport= functions call the
+Cycle 20 checker; their results are research observations, NOT independently
+certified theorem values. A forged environment or unverified syntax cannot
+be promoted into =Proof= by a successful Boolean or reference review.
+
+* Visual and layout policy
+
+The following is the preferred navigation tree format for Monad modules:
+
+  ContextMorphisms · structural morphisms of object-language scopes
+  ├─ Fin-indexed renaming Γ ↪ Δ
+  ├─ Lifted substitution Γ ⇒ Δ
+  └─ No theorem authority
+
+Each tree line begins with two spaces, including branches. The top-level
+label and branches share the same left margin. Leading continuation =and=
+lines group related predicates vertically:
+
+#+begin_src monad
+method valid-unifier? :: Unifier -> Bool
+  UnifierState next declarations assignments pending original ->
+    next >= 0
+      and distinct-declarations? next declarations
+      and all-declared?          next declarations
+      and distinct-assignments?  assignments
+      and valid-assignments?     declarations assignments assignments
+      and valid-constraints?     declarations pending
+      and valid-constraints?     declarations original
+#+end_src
+
+This is a formatting policy, not a claim that arbitrary reflow preserves
+Monad's parsing or operator precedence. The parser should be the final
+arbiter when it is available.
+
+* Primary references and attribution
+
+- Wadler, Kokke, Siek et al. /Programming Language Foundations in Agda/,
+  [[https://plfa.github.io/DeBruijn/][DeBruijn]] and
+  [[https://plfa.github.io/Substitution/][Substitution]]: typed renaming,
+  binder extension, parallel substitution, and composition.
+- Agda implementation, [[https://agda.github.io/agda/src/Agda.TypeChecking.Substitute.html][Agda.TypeChecking.Substitute]]: practical shifting,
+  weakening and variable remapping operations.
+- [[https://lean-lang.org/doc/reference/latest/Elaboration-and-Compilation/][Lean 4 Reference — Elaboration and Compilation]] and
+  [[https://lean-lang.org/doc/reference/latest/The-Type-System/][Lean 4 Reference — The Type System]]: independent kernel checking,
+  definitional conversion and explicit trust boundaries.
+
+These are conceptual and mathematical references. No source code from Agda or
+Lean has been copied verbatim; Unicode mathematical notation is standard.

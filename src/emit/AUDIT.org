@@ -1,5 +1,5 @@
 #+TITLE: Monad Emit — Cycle 3 Final Engineering Audit
-#+DATE: 2026-10-07
+#+DATE: 2026-10-23
 #+LANGUAGE: en
 #+OPTIONS: toc:2
 
@@ -122,13 +122,13 @@ any accepted stream must produce IR that also passes =ir_verify=.
 
 * Parent-repository cleanup
 
-The extracted Emit package cannot directly rewrite Monad files that were not in
-the uploaded archive.  The handoff therefore contains
-=integration/apply_cycle3.py=.  It applies the known parent cleanup from the
-repository root, removes obsolete one-shot import/extraction tooling, updates
-the project/context residue, converts semantic headings throughout =src=, and
-runs a final repository-level retired-identity scan.  It fails closed if any
-match remains.
+The Cycle 03 incremental archive contains only =emit/= members; it does not
+contain the parent integration helper described by the previous handoff.
+Parent cleanup must be applied separately in the compiler checkout.  This
+checkout removes the obsolete porting scripts and extraction-specific contract,
+updates stale project/context descriptions, normalizes source-file banners,
+and retires the superseded Emit snapshot.  The final repository identity scan
+is part of the integration audit, not a standalone Emit-only check.
 
 * Remaining non-claims
 
@@ -149,9 +149,17 @@ before packaging:
 
 - GNU C warning-as-error full build and =make check=: pass;
 - Clang =-Wpedantic -Werror= full build and 64 x 24 O3 differential corpus: pass;
-- Clang ASan+UBSan full backend with 8 x 8 O3 differential corpus: pass;
-- focused Clang static analyzer over binary/runtime-ABI/pipeline/new split
-  transforms/verifier/machine ownership paths: no diagnostics;
+- Full =make sanitize= remains BLOCKED by the inherited
+  =test_emit_bounds.c:110= child-process JIT segmentation fault. The HIR
+  semantic test executable is sanitizer-checked separately; this does not
+  convert the full sanitizer gate to PASS.
+- focused Clang static analyzer: no diagnostics from =hir_semantic.c=,
+  =opt_phi_elim.c= or the modified =MACH_SELECT= encoder block. One
+  null-dereference warning remains at =opt_pipeline.c:617= on =f->len=; nine
+  additional diagnostics in other =x64_encode.c= regions remain unadjudicated:
+  target-pointer dereferences at lines 2944--2945, =color_seeded= at 3404,
+  a dead store at 4603, and =known= array dereferences at 5816, 5837, 6034,
+  6055 and 6185. These paths were not changed by Cycle 04;
 - VM/native differential oracle: 24 generated programs passed;
 - =MDIR= libFuzzer target built with the backend itself instrumented by
   =fuzzer-no-link,address,undefined=; an initial 2,000-run smoke campaign found
@@ -160,3 +168,239 @@ before packaging:
 
 The sanitizer and fuzzer builds are intentionally not shipped in the archive;
 only their source/build recipes and the clean source tree are handed off.
+
+* Cycle 05 incremental archive application audit
+
+The Cycle 05 tar contained 12 payload files plus =SHA256SUMS=. Its checksum
+file describes the complete Emit checkout, while the incremental archive omits
+the Cycle 01--04 base files, so a checksum run inside the isolated extraction
+reports those absent base entries. Every checksum-covered member present in
+the tar matched its recorded digest; the complete local manifest is regenerated
+and verified after integration.
+
+The archive's semantic source predates several Cycle 04 hardening changes.
+Cycle 05 was merged into the current implementation instead of replacing it:
+strict zero-initialized storage checks, typed duplicate-name rejection,
+backward-edge validation, Boolean ABI normalization, bounded UTF-8 projection,
+strict empty-destination checks and failure-atomic lowering remain intact.
+Appending a Result match to a full tree also frees both owned binders on the
+failed append path. A nested Option match now returns Result inside a guard;
+the interpreter and linked native tests exercise tag+payload PHI joins at O0
+and O2.
+
+Observed Cycle 05 verification:
+
+- =make check=, =make check-gcc= and =make check-clang=: passed;
+- =make hir-patterns-acceptance= and =make hir-contracts=: passed; all 10
+  Python contracts passed;
+- five semantic families: 13,110 O0/O2 interpreter evaluations; five linked
+  native functions: 5,474 O0/O2 calls;
+- focused Clang ASan/UBSan + leak detection for pattern negatives and the full
+  semantic matrix: passed;
+- parent CMake/Ninja build and installed =monad --help= smoke: passed.
+
+The focused analyzer emitted no warnings from =hir_semantic.c=. The selected
+Emit sweep still reports the previously recorded warning in
+=opt_pipeline.c:617= and nine warnings in other =x64_encode.c= paths; none is
+in the Cycle 05 lowering code. The inherited full-suite JIT bounds sanitizer
+issue at =tests/test_emit_bounds.c:110= remains unresolved and is not reported
+as passing.
+
+* Cycle 06 incremental archive application audit
+
+Cycle 06 adds structural Lisp serialization/parsing for the existing typed
+semantic HIR graph and caller-owned optimizer policy contexts. The parser uses
+existing constructors/verifier, applies byte/depth/expansion limits, and only
+publishes a verified tree. Optimizer pass policy, oracle state and inliner
+registries are invocation-owned; legacy setters use a per-thread default
+context. The interpreter exposes =ir_eval_thread_cleanup= for reusable
+per-thread allocations.
+
+The incremental tar's =SHA256SUMS= described a different, pre-Cycle-05 base.
+Staging it over the current Cycle 05 tree exposed stale hashes for Cycle 05
+semantic sources, tests and documentation. Those current files were preserved;
+the integrated full-tree manifest was regenerated and verified after the
+Cycle 06 merge.
+
+Manual integration corrections:
+
+- The Cycle 06 Makefile dropped =hir_nested_tags_case.o= from the existing
+  Cycle 05 linked native acceptance. The first integrated run failed to link
+  =hir_nested_tags_case=; both O0 and O2 object lists now include it, and the
+  acceptance rerun passes.
+- The new Lisp Python contract pinned obsolete printer wording and test-banner
+  text. Those incidental-output assertions were removed; the C acceptance
+  still checks canonical round-trips, inferred effects, O0/O2 evaluator
+  behavior, malformed-input rejection and failure-atomic destinations.
+- Context-control buffers are now fully zero-initialized before fixed-width
+  copies, avoiding propagation of uninitialized stack bytes. The context
+  concurrency contract also asserts that each explicit fast-math policy is
+  active inside callbacks and that the caller's prior thread state is restored.
+- The API comment for =ir_opt_context_current= now matches its tested behavior:
+  it returns the active context during optimization and the thread's legacy
+  default context outside an invocation; callers must not retain it.
+
+Observed Cycle 06 verification:
+
+- =make -B -j8 check= passed with the current source tree;
+- =make hir-native-acceptance=, =make hir-patterns-acceptance=,
+  =make hir-lisp-acceptance= and =make hir-context-acceptance= passed after
+  correcting the native object list;
+- =make hir-contracts= passed all 13 Python contracts;
+- =make -j8 check-gcc check-clang= passed;
+- parent CMake/Ninja configuration and build passed and compiled
+  =hir_sexp.c= into both executables;
+- focused Clang ASan/UBSan with leak detection passed for Lisp matrix,
+  malformed-input and four-thread context tests;
+- the Lisp suite exercised 4,750 O0/O2 input pairs and rejected 16 malformed
+  forms; the context suite completed 96 concurrent optimizer runs and checked
+  transactional rollback.
+
+The full sanitizer target is not claimed: the inherited JIT bounds failure at
+=tests/test_emit_bounds.c:110= remains the documented blocker. Cycle 06 does
+not establish blanket compiler reentrancy, Lisp macro hygiene or complete SMT
+validation policy. The next planned slice is Cycle 08's AArch64 PHI/guard
+lowering.
+
+* Cycle 07 incremental archive application audit
+
+The Cycle 07 archive adds the AArch64 ELF object writer, HIR target dispatch,
+cross-target caller, C and Python acceptance tests, and Cycle 07 docs. Its
+complete-tree =SHA256SUMS= was stale for 24 files already present in the
+Cycle 06 checkout. Every Cycle 07 payload member matched its packaged digest;
+the existing Cycle 06 source and tests were retained, and the integrated
+manifest is regenerated below.
+
+The first linked QEMU run passed O0 but failed O2 with exit status 1. Disassembly
+and CFG inspection localized the miscompile to shared profile block layout:
+it moved an unlabeled false-return block after the taken branch, leaving that
+block unreachable. =opt_profile_layout.c= now refuses the layout if it cannot
+materialize the false edge without skipping block contents; an unlabeled edge
+can be redirected only when its block is NOPs plus one unconditional branch.
+The AArch64 acceptance also evaluates all 475 fixture input pairs before and
+after O2, so this optimizer invariant is checked even without QEMU.
+
+The linked QEMU caller runs both O0 and O2 objects, checking the 475-pair
+absolute-value entry, external C call, eight-integer AAPCS64 call, and
+zero-initialized local. This verifies the emulated execution path, not physical
+AArch64 hardware. PHI lowering, trapping division/modulo, FP/SIMD, aggregates,
+stack arguments, Mach-O and register allocation remain explicitly outside
+Cycle 07.
+
+Observed Cycle 07 verification:
+
+- Root =./make all= completed successfully, and the built
+  =build/bin/monad --help= displayed the CLI usage.
+- =make hir-a64-acceptance=: passed; GNU readelf, LLVM objdump, Clang/LLD,
+  four Python contracts and both QEMU executables passed;
+- =make check=: passed; full Emit C contract suite and source-tree audit passed;
+- =make -B check-gcc check-clang=: passed. An initial cached GCC build reused
+  a pre-Cycle-07 =hir_compile.o= and rejected AArch64; the forced clean rebuild
+  compiled the new dispatch and passed both full matrices.
+- Focused Clang ASan/UBSan with leak detection passed for positive and
+  unsupported-op AArch64 tests. Strict =-std=c99 -Wpedantic -Werror= syntax
+  compilation exposed missing POSIX declarations for =mkstemp=/=fdopen=;
+  =a64_object.c= now declares the required POSIX.1-2008 feature level and
+  passes the strict compile.
+- =sha256sum -c SHA256SUMS=: every integrated-tree entry passed after refreshing
+  hashes for the inherited stale archive entries and Cycle 07 edits.
+
+The full sanitizer target remains unclaimed because the inherited JIT bounds
+sanitizer failure at =tests/test_emit_bounds.c:110= is still documented.
+
+* Cycle 08 incremental archive application audit
+
+Cycle 08 is a delta archive with a complete-tree manifest. In a delta-only
+staging directory, 142 unchanged manifest entries were absent; every payload
+entry that was present matched its packaged digest. The archive's stale
+=test_emit_hir_a64.c= snapshot was not copied over the current Cycle 07
+interpreter regression. Its unsupported-op check was updated to use
+=IR_CONST_F64= now that integer division is supported. The Cycle 07 profile
+layout fix remains intact.
+
+The integrated AArch64 writer stages every PHI incoming value before publishing
+parallel destinations on its actual CFG edge. Conditional taken edges are
+split, fallthrough PHIs are written separately, and ambiguous predecessor
+labels fail closed. The loop fixture exchanges PHI values across a backedge.
+Division and modulo explicitly BRK for zero and INT64_MIN/-1; the test corpus
+now calls both operations for ordinary signed operands and launches separate
+QEMU trap callers for all four invalid cases at O0 and O2.
+
+Cycle 08 adds the bounded typed signed-i64 C expression AST adapter and
+target-indexed LP64/LLP64 scalar conversion/layout model. The acceptance test
+also found that a negative, invalid data-model enum was treated as LLP64;
+=hir_c_scalar_layout= now accepts only the two defined model values, with a
+regression assertion. The updated object buffer retains explicit null,
+zero-length and overflow-safe behavior. The strict C99 POSIX declaration for
+=mkstemp=/=fdopen= remains in =a64_object.c=.
+
+Observed Cycle 08 verification:
+
+- =make hir-c-a64-acceptance=: passed; the typed C AST and Monad patterns
+  emitted O0/O2 x86-64 and AArch64 objects, and the freestanding QEMU callers
+  exercised guards, pattern matches, loop-carried PHIs, division/modulo and
+  all four trap boundaries;
+- =make hir-a64-acceptance=: passed the prior Cycle 07 ELF, relocation,
+  deterministic-output and O0/O2 QEMU contracts;
+- =make hir-contracts=: all 22 Python contracts passed;
+- =make check= and =make -B check-gcc check-clang=: passed with the merged
+  Cycle 08 test corpus and source tree;
+- Focused Clang ASan/UBSan with leak detection passed for the Cycle 08 test;
+- strict =-std=c99 -Wpedantic -Werror= syntax compilation passed for the
+  AArch64 writer and both C frontend units;
+- Integrated =sha256sum -c SHA256SUMS=: all 162 listed files matched after
+  refreshing hashes for the Cycle 08 overlay and retained Cycle 07 sources.
+
+The archive's claim that QEMU was unavailable did not match this environment:
+=qemu-aarch64= was installed, and the O0/O2 executables and intentional trap
+cases were exercised. No physical AArch64 hardware was available.
+Cycle 08 does not add a C source parser, stack-passed arguments (>8), FP/SIMD,
+aggregates, Mach-O or register allocation. Those remain explicit gaps rather
+than implied support.
+
+* Cycle 10 — persistent typed HIR and bitvector oracle
+
+Cycle 10 was applied directly on the Cycle 08 tree. Cycle 09 was skipped at
+the user's direction; no Cycle 09 archive or implementation was applied. The
+Cycle 10 archive added typed HIR modules, bitvector operations, Python/C
+contracts and documentation without replacing prior implementations. The
+Makefile gained a focused =hir-typed-acceptance= target.
+
+The integrated MHTY v1 wrapper owns per-function signatures, binds target ABI
+identity into a canonical digest and re-verifies its embedded MHIR before
+failure-atomic publication. The ABI classifier is only a scalar
+register/stack placement plan. The independent bitvector oracle models
+width-1..64 operations and C definedness; neither metadata nor oracle is
+promoted to executable-SSA proof.
+
+Code review found two archive-test issues and one arithmetic UB:
+
+- The original unsigned 64-bit product used signed =__int128= and overflowed
+  for =UINT64_MAX * UINT64_MAX=. UBSan reproduced this before the fix. The
+  unsigned path now multiplies in defined =uint64_t= arithmetic and masks to
+  the requested width; the boundary regression passes.
+- The original Python repeatability assertion compared a file to itself and
+  asserted output strings. It now compares output digests across executions;
+  conversion coverage checks the complete width/sign combination set.
+- Added valid F32/F64 signature round trips, AAPCS64 mixed GPR/FPR and FP
+  spill classification, FP results, and explicit F32/F64 type validity tests.
+
+Observed verification:
+
+- =make hir-typed-acceptance=: six Python tests passed; MHTY transport, both C
+  binaries, definedness boundaries, and linked O0/O2 x86-64 execution passed.
+- =make check= and forced GCC/Clang matrices passed; the tree audit covered
+  142 source files. =make hir-contracts= passed all 28 Python contracts.
+- The oracle compared 10,000 arithmetic cases and 1,144 width/sign conversion
+  cases to independent Python integer semantics. External C callers passed
+  65,537 calls at each O0/O2 level. MHTY rejected 812 truncations, 812
+  single-byte corruptions, trailing data and forged typed metadata with a
+  recomputed digest.
+- Focused Clang ASan/UBSan with leak detection passed for both new test
+  binaries. Strict C99 warning-as-error syntax checks passed for both new
+  modules and tests.
+- Both =CYCLE10_SHA256SUMS= and the integrated-tree =SHA256SUMS= were refreshed
+  after the final edits and passed their complete checksum checks.
+
+Cycle 10 does not test typed AArch64 calls or ABI emission. Cycle 08's scalar
+objects were QEMU-tested; physical AArch64 hardware remains untested.

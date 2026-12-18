@@ -1,0 +1,78 @@
+#+TITLE: Monad REPL Web Contract
+#+AUTHOR: Monad Documentation
+
+* Scope and safety
+
+The documentation frontend has a self-hosted console with independent Host,
+Core, and Wisp input histories, command bindings, and output surfaces. It does
+not execute arbitrary expressions locally in the browser and does not pretend
+that an unavailable evaluator succeeded. The documentation server currently
+advertises =available: false=. An actual compiler-backed execution service is
+future integration work requiring isolation, resource limits, and an explicit
+security review.
+
+* Capability negotiation
+
+=GET /__api/repl/capabilities= returns a JSON object:
+
+#+BEGIN_SRC json
+{
+  "contract": "monad.repl.v1",
+  "available": false,
+  "modes": ["host", "core", "wisp"],
+  "endpoint": "/__api/repl/evaluate",
+  "max_input_bytes": 32768,
+  "reason": "No sandboxed Monad evaluator is connected to the documentation server."
+}
+#+END_SRC
+
+* Evaluation request
+
+=POST /__api/repl/evaluate= accepts a JSON object with =contract=, =mode=,
+=code= and =id=. The id is a request-local correlation token (1–64 ASCII
+letters, numbers, underscores or hyphens). Only the three negotiated modes
+are valid. Code must be nonblank and at most 32,768 UTF-8 bytes.
+
+#+BEGIN_SRC json
+{
+  "contract": "monad.repl.v1",
+  "mode": "core",
+  "code": "λ x → x",
+  "id": "repl-17"
+}
+#+END_SRC
+
+For an unconnected engine the server responds HTTP 501 with the same id:
+
+#+BEGIN_SRC json
+{
+  "contract": "monad.repl.v1",
+  "id": "repl-17",
+  "ok": false,
+  "error": {
+    "code": "REPL_NOT_CONNECTED",
+    "message": "The documentation workspace has no executable Monad REPL backend yet."
+  }
+}
+#+END_SRC
+
+For future successful execution use HTTP 200 and =ok: true= plus an
+=output= string. No client can interpret a response with the wrong contract
+or request id as a successful evaluation. Compiler errors should retain
+=ok: false= and a structured =error= object.
+
+* Command surface
+
+The shared keymap registers =C-c C-z= for the REPL console. Its named
+commands are =monad-open-repl=, =monad-repl-host=, =monad-repl-core=, and
+=monad-repl-wisp=. Sessions are in-memory, per browser page; no input is
+persisted in localStorage or sent anywhere except the configured local
+request endpoint.
+
+* Implementation debt
+
+- Add a separately sandboxed Monad evaluator process, not browser =eval=.
+- Enforce request CPU, wall-clock, memory and output-size limits at the process boundary.
+- Prevent filesystem writes and network access unless explicitly authorized.
+- Support cancellation and stream framing without violating request identity.
+- Bind runtime-specific completions and diagnostics to real compiler contracts.

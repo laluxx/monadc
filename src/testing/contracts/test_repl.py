@@ -1,3 +1,4 @@
+import json
 import os
 import pty
 import re
@@ -23,9 +24,7 @@ def clean_output(value: str) -> str:
 
 
 class ReplTests(unittest.TestCase):
-    def run_repl(
-        self, source: str, timeout: int = 15
-    ) -> subprocess.CompletedProcess[str]:
+    def run_repl(self, source: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="monadc-repl-") as td:
             env = os.environ.copy()
             env["HOME"] = td
@@ -46,6 +45,63 @@ class ReplTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(clean_output(result.stdout), "42")
+
+    def test_immediately_invoked_rest_lambdas_use_closure_abi(self):
+        source = (
+            "(begin "
+            "(define (collect . args) args) "
+            "(list (collect 1 2) "
+            "((lambda (. args) args) 3 4) "
+            "((lambda (head . args) (list head args)) 9 1 2)))"
+        )
+        with tempfile.TemporaryDirectory(prefix="monadc-rest-lambda-") as td:
+            env = os.environ.copy()
+            env["HOME"] = td
+            result = subprocess.run(
+                [str(MONAD), "--eval", source],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=15,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(
+            clean_output(result.stdout).splitlines()[-1],
+            "((1 2) (3 4) (9 (1 2)))",
+        )
+
+    def test_tail_position_is_not_inherited_by_let_star_initializers(self):
+        source = (
+            "(begin "
+            "(define (if-bound-body value) "
+            "  (let* ([empty (quote ())] "
+            "         [entry (if (nil? empty) "
+            "                    (list value value) "
+            "                    (quote ()))]) "
+            "    (list entry (cons value entry)))) "
+            "(if-bound-body (quote input)))"
+        )
+        with tempfile.TemporaryDirectory(prefix="monadc-let-star-tail-") as td:
+            env = os.environ.copy()
+            env["HOME"] = td
+            result = subprocess.run(
+                [str(MONAD), "--eval", source],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=15,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(
+            clean_output(result.stdout).splitlines()[-1],
+            "((input input) (input input input))",
+        )
 
     def test_repl_accepts_a_complete_compilable_module_source_unit(self):
         source = (
@@ -100,9 +156,13 @@ class ReplTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-mat4-source-unit-") as td:
             path = Path(td) / "Mat4.mon"
             path.write_text(source, encoding="utf-8")
+            env = os.environ.copy()
+            env["HOME"] = td
+            env["MONAD_CORE"] = str(ROOT / "core")
             compiled = subprocess.run(
                 [str(MONAD), "test", str(path)],
                 cwd=td,
+                env=env,
                 text=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -262,7 +322,7 @@ class ReplTests(unittest.TestCase):
     def test_repl_loads_an_indented_wisp_module_before_importing_it(self):
         vec = ROOT / "core/prelude/Data/Vec.mon"
         result = self.run_repl(
-            f",load {vec}\nVec\n,complete Vec.\n",
+            f",load {vec}\n\nVec\n\n,complete Vec.\n",
             timeout=30,
         )
 
@@ -419,9 +479,9 @@ class ReplTests(unittest.TestCase):
             "(lambda ([x : Int]) (+ (raw-answer) (raw-step x))))\n"
             ":ir raw-caller\n"
             "(raw-caller 3)\n"
-            "(saved-answer)\n"
+            "show saved-answer\n"
             "(define (raw-answer) 100)\n"
-            "(saved-answer)\n"
+            "show saved-answer\n"
             "(raw-caller 3)\n"
             "(define [new-caller :: Int -> Int] "
             "(lambda ([x : Int]) (+ (raw-answer) (raw-step x))))\n"
@@ -467,6 +527,49 @@ class ReplTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(clean_output(result.stdout).splitlines(), ["10", "5"])
+
+    def test_repl_redefines_question_mark_pattern_function_with_integer_patterns(self):
+        result = self.run_repl(
+            "define is? :: Int -> Int\n"
+            "  1 -> 420\n"
+            "  2 -> 69\n"
+            "\n"
+            "is? 1\n"
+            "is? 2\n"
+            "define is? :: Int -> Int\n"
+            "  0 + 1 -> 421\n"
+            "  2 -> 69\n"
+            "\n"
+            "is? 1\n"
+            "is? 2\n"
+            "define is? :: Int -> Int\n"
+            "  (1 + 1) -> 422\n"
+            "  1 -> 421\n"
+            "\n"
+            "is? 2\n"
+            "is? 1\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        output = clean_output(result.stdout)
+        self.assertNotIn("runtime crash", output)
+        self.assertNotIn("called undefined function", output)
+        self.assertEqual(
+            output.splitlines(), ["420", "69", "421", "69", "422", "421"]
+        )
+
+    def test_repl_implicitly_imports_nat_for_typed_pattern_functions(self):
+        result = self.run_repl(
+            "define nat-id :: Nat -> Nat\n"
+            "  n -> n\n"
+            "\n"
+            "show (nat-to-int (nat-id (S (S Z))))\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout)
+        output = clean_output(result.stdout)
+        self.assertNotIn("unknown input parameter type 'Nat'", output)
+        self.assertEqual(output.splitlines(), ["2"])
 
     def test_repl_evaluates_polymorphic_list_pattern_clauses(self):
         result = self.run_repl(
@@ -534,7 +637,7 @@ class ReplTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stdout)
         output = clean_output(result.stdout)
-        self.assertIn("error:", output.lower())
+        self.assertIn("MON-00198", output)
         self.assertNotIn("DEBUG", output)
         self.assertEqual(output.splitlines()[-1], "9")
 
@@ -559,6 +662,144 @@ class ReplTests(unittest.TestCase):
         self.assertNotIn("[dep] Warning:", result.stdout)
         self.assertNotIn("Class:", result.stdout)
         self.assertTrue(clean_output(result.stdout).endswith("False"), result.stdout)
+
+    def test_repl_missing_module_uses_structured_diagnostic(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-repl-missing-") as td:
+            env = os.environ.copy()
+            env["HOME"] = td
+            env["MONAD_NO_PROMPT"] = "1"
+            result = subprocess.run(
+                [str(MONAD), "--diagnostic-format=json", "repl"],
+                input="import Definitely.Missing\n",
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=30,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records = [
+            json.loads(line)
+            for line in result.stderr.splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(records), 1, result.stderr)
+        self.assertEqual(records[0]["code"], "MON-00056")
+        self.assertEqual(records[0]["name"], "missing-import-module")
+        self.assertIn("Definitely.Missing", records[0]["message"])
+
+    def test_connect_failures_emit_registered_json_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-connect-") as td:
+            root = Path(td)
+            empty_runtime = root / "runtime"
+            empty_runtime.mkdir()
+            cases = (
+                (
+                    str(empty_runtime),
+                    "MON-00120",
+                    "repl-process-name-not-found",
+                ),
+                (
+                    str(root / "missing-runtime"),
+                    "MON-00119",
+                    "repl-control-directory-open-failed",
+                ),
+                (
+                    "x" * 600,
+                    "MON-00118",
+                    "repl-control-directory-too-long",
+                ),
+            )
+            for runtime_directory, code, name in cases:
+                with self.subTest(name=name):
+                    env = os.environ.copy()
+                    env["HOME"] = td
+                    env["MONAD_RUNTIME_DIR"] = runtime_directory
+                    result = subprocess.run(
+                        [
+                            str(MONAD),
+                            "--diagnostic-format=json",
+                            "connect",
+                            "DefinitelyNotRunning",
+                        ],
+                        env=env,
+                        text=True,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        check=False,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    records = [
+                        json.loads(line)
+                        for line in result.stderr.splitlines()
+                        if line.strip()
+                    ]
+                    self.assertEqual(len(records), 1, result.stderr)
+                    self.assertEqual(records[0]["code"], code)
+                    self.assertEqual(records[0]["name"], name)
+
+    def test_attach_failure_uses_registered_json_diagnostic(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-attach-") as td:
+            env = os.environ.copy()
+            env["HOME"] = td
+            env["MONAD_RUNTIME_DIR"] = str(Path(td) / "empty-runtime")
+            Path(env["MONAD_RUNTIME_DIR"]).mkdir()
+            result = subprocess.run(
+                [
+                    str(MONAD),
+                    "--diagnostic-format=json",
+                    "repl",
+                    "--attach",
+                    "99999999",
+                ],
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=30,
+            )
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        records = [
+            json.loads(line)
+            for line in result.stderr.splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(records), 1, result.stderr)
+        self.assertEqual(records[0]["code"], "MON-00122")
+        self.assertEqual(records[0]["name"], "repl-process-attach-failed")
+
+    def test_repl_load_missing_source_uses_compiler_diagnostic(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-repl-load-") as td:
+            env = os.environ.copy()
+            env["HOME"] = td
+            env["MONAD_NO_PROMPT"] = "1"
+            missing = Path(td) / "absent source.mon"
+            result = subprocess.run(
+                [str(MONAD), "--diagnostic-format=json", "repl"],
+                input=f":load {missing}\n",
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=30,
+            )
+
+        records = [
+            json.loads(line)
+            for line in result.stderr.splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(records), 1, result.stderr)
+        self.assertEqual(records[0]["code"], "MON-00063")
+        self.assertEqual(records[0]["name"], "source-file-open-failed")
+        self.assertIn(str(missing), records[0]["message"])
 
     def test_repl_imported_values_work_qualified_and_unqualified(self):
         result = self.run_repl(
@@ -636,20 +877,16 @@ class ReplTests(unittest.TestCase):
         self.assertTrue(clean_output(result.stdout).endswith("1"), result.stdout)
 
     def test_repl_imports_every_core_module(self):
-        tracked = subprocess.run(
-            ["git", "ls-files", "core/**/*.mon", "core/*.mon"],
-            cwd=ROOT,
-            check=True,
-            text=True,
-            stdout=subprocess.PIPE,
-        ).stdout.splitlines()
+        core_root = ROOT / "core"
+        sources = sorted(core_root.rglob("*.mon"))
         module_names = []
         module_pattern = re.compile(
             r"^module[ \t]+([A-Za-z_][A-Za-z0-9_.]*)", re.MULTILINE
         )
-        for relative in tracked:
-            path = ROOT / relative
-            if any(part.startswith(".") for part in path.relative_to(ROOT / "core").parts):
+        for path in sources:
+            relative = path.relative_to(core_root)
+            if any(part.startswith(".") or part == "tests"
+                   for part in relative.parts):
                 continue
             match = module_pattern.search(path.read_text(encoding="utf-8"))
             if match:
@@ -658,9 +895,7 @@ class ReplTests(unittest.TestCase):
         self.assertGreater(len(module_names), 20)
         for name in module_names:
             with self.subTest(module=name):
-                result = self.run_repl(
-                    f"import {name}\nshow 4242\n", timeout=60
-                )
+                result = self.run_repl(f"import {name}\nshow 4242\n", timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout)
                 output = clean_output(result.stdout)
                 self.assertNotIn("runtime crash", output)

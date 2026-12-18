@@ -1,0 +1,30 @@
+:TEST-ID tests.type-system.string-type-literal-annotations
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION type-system
+:TEST-CATEGORY type-annotations
+:TEST-SUBSET string-type-literals
+:TEST-QUALITY language-contract-regression
+:TEST-CONTEXT monadc.context.types.string-type-literals
+:TEST-PURPOSE Quoted string type expressions support generic variables and concrete type names in function annotations.
+:TEST-ATOM The contents of a string AST in type position are resolved by the ordinary type-name parser, so "a" is polymorphic and "Int" is concrete.
+:TEST-EXPECT compile, run
+:TEST-MENU type-system/string-type-literal-annotations
+:TEST-MENU-PATH type-system/string-type-literal-annotations
+:TEST-CLI-TARGET type-system string-type-literal-annotations
+
+module Main
+
+define identity-by-string-type :: "a" -> "a"
+  value -> value
+
+define int-by-string-type :: "Int" -> "Int"
+  value -> value
+
+(define [int-value-by-string-type :: "Int"] 29)
+
+tests
+  assert-eq (identity-by-string-type 42) 42 "a string type literal names a generic type variable for Int"
+  assert-eq (identity-by-string-type "typed") "typed" "the same string type literal generalizes across calls"
+  assert-eq (int-by-string-type 23) 23 "a string type literal names a concrete Int type"
+  assert-eq int-value-by-string-type 29 "a string AST is resolved in a value type annotation"

@@ -1,0 +1,25 @@
+:TEST-ID tests.wisp.prefix-bang-subr-macro
+:TEST-CONTEXT monadc.context.wisp.sugar.if-sugar
+:TEST-PURPOSE Module-declared prefix aliases use the implicit Subr Syntax macro.
+:TEST-ATOM Compact and spaced ASCII and Unicode aliases match explicit macro calls, not, and inequality.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+:TEST-MENU-PATH wisp/prefix-bang-subr-macro
+:TEST-CLI-TARGET wisp
+:TEST-EXPECT-STDOUT-B64 VHJ1ZQpUcnVlClRydWUKVHJ1ZQpGYWxzZQpGYWxzZQpGYWxzZQpGYWxzZQpUcnVlClRydWUKRmFsc2UKRmFsc2UKVHJ1ZQo=
+
+;; No explicit import: Subr is loaded as part of the prelude before this unit parses.
+show !False
+show ! False
+(show (! False))
+(show (not False))
+show !True
+show ! True
+(show (! True))
+(show (not True))
+show §False
+show § False
+show §True
+show § True
+show (3 != 4)

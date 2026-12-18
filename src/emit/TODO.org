@@ -1,0 +1,190 @@
+#+TITLE: Monad Emit / HIR — Living Backend Convergence Ledger
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+OPTIONS: toc:2 num:t
+#+FILETAGS: :monad:emit:hir:backend:cycles:todo:
+
+* Direction and non-negotiable quality bar
+
+Parity is **behavior**, not source-line count or a collection of function
+names. An item is complete only when it has verified HIR integration,
+target-appropriate emission, hostile-input handling, native/interpreter
+equivalence tests and documented limitations. Don't directly add foreign
+compiler/runtime dependencies, or disguise assembly text as a live JIT.
+
+The user-facing IR is HIR. The lower-level =ir_*= ABI is temporary and must
+not be renamed without an explicit wire and native-ABI migration plan.
+
+* Parity with the newer upstream compiler backend
+
+States: =DONE= ported and exercised in this repository; =PARTIAL= real code
+exists but more work or evidence is needed; =TODO= absent/unintegrated.
+
+| Subsystem | Status | Main work to reach parity |
+|-----------+--------+--------------------------|
+| HIR instruction SSA, CFG, dominance and verifier | PARTIAL | Rename structural API; add separate region/guard verifier |
+| HIR module ownership and callable graph | DONE | Cycle 03 verified functions, SCC, exact internal symbols |
+| Deterministic module serialization | DONE | Cycle 03 MHIR envelope around MDIR with strict verification |
+| Target+policy-scoped artifact cache | PARTIAL | Cycle 03 SHA-256 cache; compiler-build identity and directory fsync left |
+| Module-level O0--O3 optimization | PARTIAL | Cycle 03 transactional; optimizer registry needs context ownership |
+| x86-64 ELF/COFF/Mach-O multi-function objects | PARTIAL | Cycle 03 HIR entry; ABI/reloc cross-platform tests remaining |
+| Bounds/effects and QTT trust boundary | PARTIAL | Graph-HIR adapter verifies and fails closed; wire the root QTT pipeline and lower resource/effect runtime semantics |
+| Alias analysis, memory SSA, GVN/CSE/SCCP/VRP | PARTIAL | Differential tests per pass, effect-aware memory SSA |
+| Loop scalar evolution, peeling, unswitching, fusion | PARTIAL | Complete legality, profile-guided transforms |
+| Loop and SLP SIMD vectorizers | PARTIAL | Native architecture coverage, scalar fallback and reduction tests |
+| True polyhedral scheduling/tiling | TODO | Generate real loop transformations, not tile metadata |
+| E-graph equality saturation | PARTIAL | Typed rewrites, bounded proof trail, cost model |
+| Interprocedural analysis and PGO | PARTIAL | Call graph SCC effects, IPA summary, profile invalidation |
+| Machine IR, selection, scheduler and regalloc | PARTIAL | Target-independent verifier and adversarial edge/phi tests |
+| AArch64 machine and object encoder | PARTIAL | Cycle 08 adds edge PHIs, checked div/mod and QEMU execution; FP/SIMD, stack args, Mach-O and register allocation remain |
+| LLVM C API integration | TODO | Context ownership, target machine, IR export and optional build |
+| x86 and i386 object backend | PARTIAL | ABI corpus and relocations, cross-target tests |
+| BPF, WASM, AVR, MIPS, PowerPC portable text | TODO | Explicit partial capability and differential semantic fixtures |
+| Source/file bundle and symbol manifest | TODO | Hermetic module bundle + runtime manifest bindings |
+| Lazy/JIT and tiered compilation | PARTIAL | Module-aware symbol resolver, caches, hot counters, W^X tests |
+| Full cross-object linker | TODO | Relocations, symbol visibility, imports, TLS and dynamic linking |
+| PGO profile transport | PARTIAL | Deterministic profile merging and callgraph edge attribution |
+| SMT translation validation | PARTIAL | Native-vs-HIR validation and unsupported semantics policy |
+| Native performance report/benchmarks | TODO | GCC/Clang comparison: compile time, size, runtime, fallback ratios |
+| Optimizer ownership leak fixes | PARTIAL | Cycle 03 PHI owned-edge disposal; failure atomicity remains |
+| Full independent testing | PARTIAL | Native acceptance added; ASan full-suite baseline failure, fuzz expansion remains |
+
+* Cycle plan (living, not fixed)
+
+** DONE Cycle 03 — unified HIR module/cache/object vertical slice
+
+- Public =hir.h= and 93 =HIR_*= opcode aliases.
+- Verified deep-owned HIR modules, entry points, call graphs, SCCs.
+- Canonical MHIR multi-function transport, strict digest and bounds.
+- SHA-256 artifact cache, target and compiler policy isolation.
+- Module optimizer transaction and multi-function native object dispatcher.
+- PHI elimination owned-metadata release.
+- End-to-end C/native verification for normal and optimized object.
+
+** DONE Cycle 04 — HIR semantic graph and textual projection
+
+Added real typed HIR equation nodes, lexical def/shadowing, nested guards,
+verified SSA PHI lowering, effects, mathematical tree projection, 3,800
+differential interpreter evaluations and 632 linked native calls pre/post O2.
+Added the standalone Python auto-run suite under =contrats/=. Remaining:
+patterns, option/result semantics, resource ownership, structured regions
+and the independent HIR semantic wire format. Details: =CYCLE4.org=.
+
+** DONE Cycle 05 — Option/Result patterns, tagged SSA and named regions
+
+Added lossless tagged SSA values and exhaustive two-arm Option/Result matches,
+scoped payload binders, typed named regions, conservative may-trap inference
+and human-readable tree printing. Tested O0/O2 interpreter/native execution,
+malformed trees and ABI compatibility through =contrats/=.
+See =CYCLE5.org=. Remaining: general ADTs/guard tables, aggregate ABI,
+resource ownership/lifetime effects and source-syntax integration.
+
+** DONE Cycle 06 — typed Lisp structural HIR, optimizer contexts
+
+Canonical bounded Lisp S-expressions and deterministic reader/writer represent
+the very same semantic HIR tree printed by the mathematical projection. Parser
+uses typed constructors and lexical verifier and is failure-atomic. Explicit
+optimizer contexts isolate pass/oracle/inliner policy; loaded PGO is per thread.
+Behavioral Python contracts cover 4,750 interpreter pairs, malformed syntax,
+four worker threads, callback-induced module rollback. See =CYCLE6.org=.
+Remaining: source Lisp macros/hygiene, entire compiler-global state audit,
+full SMT proof policy, and LLVM backend.
+
+** DONE Cycle 07 — AArch64 scalar native ELF object vertical slice
+
+Real ELF64 AArch64 output, integer stack homes, AAPCS64 x0..x7 args, branch
+patches, CALL26 relocations, internal/external C links, deterministic output
+and fail-closed unsupported opcodes. Cycle 07's optimized objects subsequently
+passed QEMU execution in its audit; physical hardware remains untested.
+See =CYCLE7.org=.
+
+** DONE Cycle 08 — AArch64 edge PHIs, checked arithmetic and shared C/HIR seam
+
+Two-phase per-edge PHI copies cover conditional edges and loop-carried swaps;
+signed division/modulo reject zero and INT64_MIN/-1 with AArch64 BRK traps.
+A bounded typed signed-i64 C expression AST lowers through the existing HIR
+constructors and shares x86-64/AArch64 object paths with Monad. LP64/LLP64
+scalar layout and integer conversions are target-indexed. The acceptance suite
+executed O0/O2 AArch64 binaries under QEMU, including guards, patterns, loop
+swaps, ordinary div/mod results, and all four div/mod trap boundaries. C8
+still has no C parser and does not add >8 argument stack passing or FP ABI.
+See =CYCLE8.org= and =C_FRONTEND.org=.
+
+** SKIPPED Cycle 09 — Target Machine IR, AArch64 regalloc and FP/SIMD
+
+Cycle 09 was explicitly skipped at the user's direction. No Cycle 09 archive
+or implementation was applied. Machine IR legality, register allocation,
+AAPCS64 stack arguments/FP returns and their runtime verification remain
+deferred; Cycle 10's ABI classifier is a plan, not a replacement for that work.
+
+** DONE Cycle 10 — persistent typed signatures, ABI plans and bitvector oracle
+
+Added owned scalar signatures around the existing verified HIR module and
+canonical, bounded MHTY v1 transport. Signature import re-verifies MHIR and
+checks parameter/result register classes without granting optimization facts.
+Scalar ABI plans cover SysV AMD64, Win64 and AAPCS64; a separate exact
+width-1..64 bitvector oracle reports C undefined and implementation-defined
+cases. Python contracts compare 10,000 arithmetic vectors and width/sign
+conversions against independent big-integer semantics; external x86-64 callers
+exercise the existing 64-bit ABI at O0/O2. See =HIR_TYPED.org= and
+=CYCLE10.org=. No executable SSA type IDs, narrow ABI legalization or C parser
+was added. Run =make hir-typed-acceptance=.
+
+** TODO Cycle 11 — typed SSA values and operation legalization
+
+Attach verifiable type IDs to SSA values; define casts, unsigned operations,
+dynamic shifts and narrow native ABI extension before accepting corresponding
+C source semantics.
+
+** TODO Cycle 12 — LLVM optional independent backend
+
+Add optional LLVM-C translation units, HIR object export and real independent
+LLVM-vs-native result comparisons; keep the default build LLVM-free.
+
+** TODO Cycles 13–20 — Cross-module wire, optimization, portable targets, JIT
+
+The precise sequence and evidence gates live in =PORTING.org=. Python contracts
+must accompany each port and distinguish structural checks from execution.
+
+* Next action
+
+Cycle 09 was skipped; Cycle 10 is complete directly on the Cycle 08 tree.
+Cycle 11 should add per-value typed SSA and real operation/ABI legalization.
+Machine IR legality, allocation, AAPCS64 stack/FP runtime support and physical
+AArch64 hardware verification remain deferred.
+
+* Known inherited sanitizer blocker
+
+The unmodified original Emit archive reproducibly SIGSEGVs under
+=clang -fsanitize=address,undefined= in =test_emit_bounds.c= on the very
+first valid JIT bounds fixture (forked generated function at line 110).
+Normal GCC/Clang builds of that test pass. New HIR test binaries pass
+under ASan/UBSan individually. Do not report =make sanitize= as green until
+this inherited JIT/sanitizer issue is analyzed and repaired with a regression
+fixture, or a legitimate platform-specific exemption is justified.
+
+* Cycle 08 C compiler direction and backend legality
+
+- [X] Document one canonical HIR for Monad, Lisp and future ISO C in C_FRONTEND.org.
+- [X] Add target-indexed C scalar layout and integer conversion contracts.
+- [X] Lower bounded, typed C expression AST into existing HIR, not a forked backend.
+- [X] Stage AArch64 PHI values per CFG edge and handle loop-carried parallel swaps.
+- [X] AArch64 checked integer division/modulo and native/cross-linked contracts.
+- [ ] General C scalar/aggregate type and memory model in HIR (needed for C compiler).
+- [ ] Source C lexer, preprocessor, declarations and C AST frontend.
+- [ ] Replace one production monadc Clang-dependent C compilation unit at a time.
+- [X] Execute AArch64 O0/O2 artifacts under QEMU, including div/mod trap boundaries.
+- [ ] Verify AArch64 on physical hardware.
+- [ ] Add stack-passed arguments and FP ABI support; currently outside Cycle 08.
+
+* Cycle 10 persistent typed interface and bitvector oracle
+
+- [X] Add owned scalar signatures and ABI identity around verified HIR.
+- [X] Add canonical, bounded MHTY v1 writing, digest and failure-atomic import.
+- [X] Re-verify embedded MHIR and reject forged signature/register classes.
+- [X] Classify SysV AMD64, Win64 and AAPCS64 scalar argument/return locations.
+- [X] Add independent width-1..64 operation, conversion and definedness oracle.
+- [X] Compare 10,000 operations and conversion matrices to Python integer semantics.
+- [X] Execute linked x86-64 module at O0/O2; retain C8 AArch64 scope without claiming typed ABI execution.
+- [X] Fix unsigned 64-bit multiplication to avoid signed-128 overflow.
+- [ ] Add type IDs to individual SSA values and use them in verified legalization.

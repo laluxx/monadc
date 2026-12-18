@@ -11,7 +11,8 @@ struct MonadLiveEvaluator {
   REPLContext repl;
 };
 
-MonadLiveEvaluator *monad_live_evaluator_create(void) {
+static MonadLiveEvaluator *
+monad_live_evaluator_create_internal(bool disable_core) {
   MonadLiveEvaluator *evaluator = calloc(1, sizeof(*evaluator));
   if (!evaluator)
     return NULL;
@@ -19,8 +20,24 @@ MonadLiveEvaluator *monad_live_evaluator_create(void) {
    * intentionally image-global: a macro definition must remain available
    * when the next module form is evaluated. */
   wisp_set_preserve_macros(true);
-  repl_init_embedded(&evaluator->repl);
+  if (disable_core)
+    repl_init_embedded_without_core(&evaluator->repl);
+  else
+    repl_init_embedded(&evaluator->repl);
+  if (!disable_core && evaluator->repl.core_init_failed) {
+    repl_dispose(&evaluator->repl);
+    free(evaluator);
+    return NULL;
+  }
   return evaluator;
+}
+
+MonadLiveEvaluator *monad_live_evaluator_create(void) {
+  return monad_live_evaluator_create_internal(false);
+}
+
+MonadLiveEvaluator *monad_live_evaluator_create_without_core(void) {
+  return monad_live_evaluator_create_internal(true);
 }
 
 void monad_live_evaluator_destroy(MonadLiveEvaluator *evaluator) {

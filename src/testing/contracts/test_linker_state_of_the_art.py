@@ -64,7 +64,9 @@ def _build_driver(td: Path) -> Path:
         str(FIXTURE),
         str(LINKER / "incremental_space.c"),
         str(LINKER / "link_state.c"),
+        str(LINKER / "monad_linker.c"),
         str(LINKER / "elf_census.c"),
+        str(ROOT / "src" / "tooling" / "fast_hash64.c"),
         "-o", str(binary),
     ]
     subprocess.run(cmd, check=True, cwd=ROOT)
@@ -94,6 +96,15 @@ def _trace_stat(stderr: str, name: str) -> int:
     match = re.search(rf"{name}=(\d+)", stderr)
     assert match is not None, f"trace missing {name}: {stderr[-2000:]}"
     return int(match.group(1))
+
+
+def _fingerprint(driver: Path, path: Path) -> tuple[int, int]:
+    run = subprocess.run(
+        [str(driver), "fingerprint", str(path)],
+        text=True, capture_output=True, check=True,
+    )
+    values = dict(part.split("=") for part in run.stdout.strip().split())
+    return int(values["fingerprint"]), int(values["size"])
 
 
 def _program_sources(temp: Path) -> tuple[Path, Path]:
@@ -169,20 +180,51 @@ class LinkerAllocatorModelContracts(unittest.TestCase):
         state = Path(self._td.name) / "version.mldstate"
         subprocess.run([str(self.driver), "save", str(state), "4"],
                        check=True, capture_output=True, text=True)
-        blob = bytearray(state.read_bytes())
-        self.assertEqual(blob[:8], b"MLDSTATE")
-        # The loader verifies the checksum before the version, so build a
-        # checksum-consistent file that carries version 999: a structured
-        # rejection, not a corruption story.
-        blob[8:12] = (999).to_bytes(4, "little")
-        checksum = _fnv1a64(bytes(blob[:-8]))
-        blob[-8:] = checksum.to_bytes(8, "little")
-        state.write_bytes(bytes(blob))
-        run = subprocess.run(
-            [str(self.driver), "load", str(state)],
-            text=True, capture_output=True, check=True)
-        self.assertIn("status=unsupported", run.stdout)
-        self.assertNotIn("status=ok", run.stdout)
+        original = state.read_bytes()
+        self.assertEqual(original[:8], b"MLDSTATE")
+
+        # The loader verifies the checksum before the version. Version 1 is
+        # the prior FNV fingerprint scheme; 999 guards general future mismatch.
+        for version in (1, 999):
+            blob = bytearray(original)
+            blob[8:12] = version.to_bytes(4, "little")
+            checksum = _fnv1a64(bytes(blob[:-8]))
+            blob[-8:] = checksum.to_bytes(8, "little")
+            state.write_bytes(bytes(blob))
+            run = subprocess.run(
+                [str(self.driver), "load", str(state)],
+                text=True, capture_output=True, check=True)
+            self.assertIn("status=unsupported", run.stdout)
+            self.assertNotIn("status=ok", run.stdout)
+
+    def test_fingerprint_covers_hash_and_stream_boundaries(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-link-fingerprint-") as td:
+            path = Path(td) / "input.o"
+
+            for length in (0, 1, 7, 8, 9, 31, 32, 33):
+                path.write_bytes(bytes(range(length)))
+                fingerprint, size = _fingerprint(self.driver, path)
+                self.assertNotEqual(fingerprint, 0)
+                self.assertEqual(size, length)
+                if length == 0:
+                    self.assertEqual(fingerprint, 0xEF46DB3751D8E999)
+
+            contents = bytes((index * 37 + 11) & 0xFF for index in range(65539))
+            path.write_bytes(contents)
+            expected, size = _fingerprint(self.driver, path)
+            self.assertEqual(size, len(contents))
+
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 5_000_000_000))
+            self.assertEqual(_fingerprint(self.driver, path), (expected, size))
+
+            for offset in (0, 7, 8, 31, 32, 63, 64, 65535, 65536, 65538):
+                changed = bytearray(contents)
+                changed[offset] ^= 0xFF
+                path.write_bytes(changed)
+                actual, changed_size = _fingerprint(self.driver, path)
+                self.assertEqual(changed_size, size)
+                self.assertNotEqual(actual, expected, f"byte offset {offset}")
 
 
 class LinkerShadowModeContracts(unittest.TestCase):
@@ -215,7 +257,7 @@ class LinkerShadowModeContracts(unittest.TestCase):
             self.assertEqual(run.stdout.strip(), "20")
 
     def test_touching_a_source_without_editing_it_is_not_a_change(self):
-        """Fingerprints are content-addressed (FNV-1a over bytes), so mtime
+        """Fingerprints are content-addressed (XXH64 over bytes), so mtime
         churn must not dirty the plan — the Zig per-content-identity idea."""
         with tempfile.TemporaryDirectory(prefix="monadc-link-touch-") as td:
             temp = Path(td)

@@ -20,7 +20,7 @@ The main executable starts in `src/main.c` and dispatches through `src/cli.c`. S
 - `core/` — shipped Monad core and prelude modules.
 - `tests/` — Monad-source parser, type, codegen, module, runtime, and core tests.
 - `how_to/`, `examples/` — executable examples and demonstrations.
-- `context/` — source-grounded design notes, conventions, and project knowledge; consult the relevant topic when changing compiler behavior.
+- `mark/` — the source-cited Mark manual now lives in a sibling checkout (`../mark`), exported out of this repo; documentation tooling here was retired alongside it.
 
 ## Development Commands
 
@@ -34,6 +34,11 @@ Use the executable `./make` Python frontend for normal development; it is the pr
 ./make deps                 # inspect required host tools and dependencies
 ./make all                  # build the default compiler target
 ./make test                 # run authored .mon tests and host contracts
+./make core                 # TODO
+./make clean                # deep clean of generated state
+./make clean core           # deep clean generated state under core
+./make docs                 # retired: the mark program lives in ../mark
+./make verify-docs          # retired: run mark's own suites from ../mark
 ```
 
 Use `./make help <command>` before less familiar workflows. Global options such as `-j/--jobs` control the frontend; for example, `./make --jobs 4 all`. Command-specific options follow the command, for example `./make test --name '<regex>'` or `./make test codegen collections`. Do not invoke system `make` for root project workflows. The frontend places outputs in `build/bin/`, `build/lib/`, and `build/obj/`; the compiler is `build/bin/monad`.
@@ -65,14 +70,11 @@ ctest --test-dir build --output-on-failure
 - `src/reader.c`, `src/wisp.c`, `src/infer.c`, `src/qtt/pipeline.c`, `src/codegen.c` — central compiler stages.
 - `src/runtime.c`, `src/runtime.h` — native runtime.
 - `src/testing/runner.py` — authored Monad fixture discovery and execution.
-- `tests/README.org` — fixture metadata, layout, and authoring rules.
-- `context/style.org` — Monad-language style guidance.
+- `../mark/docs/testing.mark` — fixture metadata and test authoring guidance (mark sibling checkout).
 
-## Working with `context/`
+## Working with Mark documentation
 
-`context/` is the repository's living, source-grounded knowledge garden—not implementation code or a substitute for checking the current source and tests. Its Org files capture compiler behavior, design decisions, test contracts, known bugs, and subsystem navigation. Records use stable IDs and link claims to source or test evidence; some design material can be exploratory, so check its status and cited evidence before relying on it.
-
-Start at `context/README.org` for the short topic map or `context/context.org` for the full portal. Then open the relevant topic rather than searching the whole garden blindly: `context/navigation.org` routes source files, `context/test-contracts.org` covers test policy, `context/quality.org` covers quality checks, and `context/style.org` covers Monad style. For compiler behavior or tests, read the linked context records and the relevant source/test fixture before editing. When behavior changes, update the relevant context record with the new evidence or a superseding decision; mark uncertain conclusions as inference, and do not leave stale context claiming current behavior. Context maintenance/validation entry points include `./make verify-context` and `./make test-context-lint`; inspect each with `./make help <command>`.
+The editable Monad manual was exported to the sibling `../mark` checkout (`../mark/docs/*.mark`; `mark/docs/testing.mark` covers fixture-metadata conventions). `documentation/` still hosts the reader shell and its tools, but the manual's source of truth, citation validation (`mark/Makefile grammar`), HTML/Info generation (`make -C ../mark docs`), and test-authoring guidance all live with the mark program now. When behavior changes here, update the relevant Mark page inside `../mark` and run its suites (run against this checkout via its `make test`).
 
 ## Runtime/Tooling Preferences
 

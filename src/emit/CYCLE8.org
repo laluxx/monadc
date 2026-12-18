@@ -1,0 +1,70 @@
+#+TITLE: Monad Emit — Cycle 08: Edge-correct PHIs, shared C frontend seam
+#+DATE: 2026-10-23
+#+STARTUP: overview
+
+* Goal
+
+Compile guarded Monad HIR and explicitly typed C frontend AST into the
+identical backend IR, and emit both using AArch64 O0/O2. Keep the current
+object pipeline working and grow the C quality bar.
+
+* Implemented
+
+- Direct AArch64 SSA PHI resolution at the actual incoming CFG edge.
+  Two-phase scratch staging makes loop-carried swaps and cross-dependent
+  joins parallel, preserving source HIR and its SHA-256 digest.
+- Conditional true edges are split in generated machine code; false edges
+  receive their own stores. Explicit and implicit fallthroughs are handled;
+  ambiguous unlabeled predecessors fail closed.
+- A64 signed SDIV/MOD with explicit BRK on divisor zero and INT64_MIN/-1,
+  unlike A64 SDIV's default nontrapping behavior.
+- Target-indexed C LP64/LLP64 scalar model and ISO C integer conversions.
+- Strict bounded typed C expression-AST adapter via the *existing* HIR
+  semantic constructors and verified SSA emitter. This isn't a full parser.
+- New C/Monad shared-object, nested-pattern, loop swap and guarded-division
+  fixtures; x86 native and AArch64 cross-linked C oracles, including direct
+  division/modulo cases and trap-boundary callers.
+- New `contrats/test_hir_c_a64_phi.py` for deterministic ELF, native results,
+  instruction inspection, cross-linking, and optional QEMU execution.
+- `C_FRONTEND.org` as the long-lived language-neutral HIR and C-compiler
+  architecture contract, including formal source->native obligations.
+
+* Verification notes
+
+- x86 native: 23,030 runtime inputs per object for O0 and O2 (46,060 total).
+- AArch64: GNU readelf and LLVM objdump inspected real ELF64 relocatables;
+  Clang/LLD independently linked O0/O2 freestanding executables. Both executed
+  under QEMU. The callers exercised C and Monad guards, Option matching,
+  loop-carried PHI swaps, ordinary signed division/modulo, and the zero and
+  INT64_MIN/-1 trap cases for each operation.
+- The cross-linked O0/O2 QEMU callers passed; physical AArch64 hardware was
+  unavailable and is not claimed.
+- The full Emit check and forced GCC/Clang matrices passed. Focused Clang
+  ASan/UBSan with leak detection passed for the new fixture; strict C99
+  warning-as-error syntax checks passed.
+- The Cycle 7 optimizer fix and interpreter differential were retained rather
+  than overwritten by the incremental archive. The old unsupported-op test
+  now uses floating-point IR because Cycle 8 implements integer division.
+- C scalar layout now rejects invalid data-model enum values; LP64/LLP64 and
+  invalid-target behavior are covered by the C acceptance fixture. Object
+  buffer writes also retain explicit null/overflow and zero-length handling.
+
+* Known limits
+
+- The C frontend accepts a typed AST, not C source text, and only a limited
+  64-bit signed arithmetic/conditional subset. HIR needs real typed memory,
+  widths, provenance and ABI classes to support general C.
+- A64 supports at most eight integer arguments; stack-passed arguments, FP
+  calls, SIMD, full aggregate ABI, PIC, Mach-O and high-quality physical
+  register allocation remain unsupported. The current scalar path spills SSA
+  values to stack, prioritizing deterministic semantics over speed.
+- Existing JIT sanitizer failures may be inherited from prior cycles;
+  don't mark a full suite as clean without re-running it.
+
+* Next-cycle optimization
+
+Cycle 09 was skipped at the user's direction. Cycle 10 adds a persistent
+typed-signature interface, scalar ABI plans and an independent bitvector
+oracle directly on the verified Cycle 08 tree; it does not apply or imply the
+skipped Machine IR legality, allocation or AAPCS64 stack/FP work. Keep those
+backend/runtime claims deferred until a later cycle supplies executable tests.

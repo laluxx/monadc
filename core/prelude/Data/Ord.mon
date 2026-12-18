@@ -339,8 +339,8 @@ tests
   assert-eq (max 2.5 1.5)       2.5  "Ord Float max default"
   assert-eq (clamp 0.0 1.0 1.5) 1.0  "Ord Float clamp default"
   assert-eq (between? 0.0 1.0 0.5) True "Ord Float between default"
-  assert-eq (float-total-less? 1.5 2.5) True "Float total LT finite values"
-  assert-eq (float-total-less-or-equal? 1.5 1.5) True "Float total LTE reflexivity finite"
+  assert-eq (lt? 1.5 2.5) True "Float total LT finite values"
+  assert-eq (lte? 1.5 1.5) True "Float total LTE reflexivity finite"
   assert-eq (compare 2.5 2.5) EQ "Float compare agrees with Eq for finite equality"
   assert-eq (compare 1.5 2.5) LT "Float compare finite ascending"
   :float-instance:
@@ -360,6 +360,6 @@ tests
   assert-eq (eq? LT LT) True "Ordering eq? is reflexive"
   assert-eq (eq? LT EQ) False "Ordering eq? distinguishes constructors"
   assert-eq (not-eq? LT EQ) True "Ordering not-eq? is the complement"
-  assert-eq (minBound :: Ordering) LT "Ordering minBound is LT"
-  assert-eq (maxBound :: Ordering) GT "Ordering maxBound is GT"
+  assert-eq (minBound) LT "Ordering minBound is LT"
+  assert-eq (maxBound) GT "Ordering maxBound is GT"
   :ordering:

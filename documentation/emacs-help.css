@@ -1,0 +1,26 @@
+/* A single paper-like *Help* buffer, following the typography of Info/Org. */
+.emacs-help-paper{max-width:950px;margin:0 auto;padding:1.2rem 0 7rem;font:400 clamp(1.05rem,1.14vw,1.21rem)/1.8 Georgia,"Noto Serif",serif;color:var(--ink,#23372e)}
+.emacs-help-overline{font:650 .67rem/1.4 ui-monospace,monospace;letter-spacing:.2em;color:var(--muted,#69806e)}
+.emacs-help-title{font:400 clamp(2.15rem,3.8vw,3.8rem)/1.11 Georgia,serif;letter-spacing:-.045em;overflow-wrap:anywhere;margin:.8rem 0 1.1rem}
+.emacs-help-subtitle{font:500 clamp(1.2rem,1.9vw,1.65rem)/1.3 Georgia,serif;margin:1.8rem 0 .6rem}
+.emacs-help-intro{max-width:70ch;margin:.4rem 0 1.6rem}
+.emacs-help-meta{font:500 .75rem/1.8 ui-monospace,monospace;color:var(--muted,#667a70)}
+.emacs-help-key .emacs-key-link{font-size:1.1rem}
+.emacs-help-bindings{border-top:1px solid var(--line,#d2dcd6)}
+.emacs-help-binding{display:grid;grid-template-columns:minmax(90px,165px) minmax(155px,1fr) minmax(190px,1.7fr);gap:1rem;align-items:baseline;padding:.84rem .25rem;border-bottom:1px solid var(--line,#d2dcd6);font:500 .79rem/1.55 ui-sans-serif,system-ui}
+.emacs-help-binding .emacs-key-link{justify-self:start}
+.emacs-help-action{appearance:none;background:transparent;border:0;border-bottom:1px solid transparent;color:var(--pine,#285d43);cursor:pointer;text-align:left;padding:.15em 0;font:600 .84rem/1.4 ui-monospace,monospace;overflow-wrap:anywhere}
+.emacs-help-action:hover,.emacs-help-action:focus-visible{border-color:currentColor}
+.emacs-help-binding-description{color:var(--muted,#587267)}
+.emacs-help-query{display:flex;gap:.8rem;flex-wrap:wrap;align-items:center;margin:1.4rem 0}
+.emacs-help-query label{font:.8rem ui-sans-serif,system-ui}
+.emacs-help-query input,.emacs-help-search{border:0;border-bottom:1px solid var(--line,#becdc2);background:transparent;flex:1;min-width:200px;padding:.5rem;font:1rem ui-monospace,monospace;color:inherit;outline-offset:4px}
+.emacs-help-suggestions,.emacs-help-results{display:flex;flex-direction:column;gap:0;padding:1rem 0}
+.emacs-help-suggestions button,.emacs-help-result{padding:.55rem 0;border-bottom:1px solid var(--line,#dce4dd)}
+.emacs-help-result{display:grid;grid-template-columns:minmax(200px,2fr) minmax(0,3fr);gap:1.4rem;align-items:baseline;font:.84rem/1.55 ui-sans-serif,system-ui}
+.emacs-help-lossage{list-style:none;padding:0}.emacs-help-lossage li{display:flex;gap:1.5rem;padding:.5rem 0;border-bottom:1px solid var(--line,#ddd)}
+.emacs-prefix-help{position:fixed;z-index:240;right:clamp(12px,3vw,50px);bottom:clamp(12px,3vw,50px);width:min(390px,calc(100vw - 24px));max-height:55vh;overflow:auto;background:var(--paper-raised,#fff);border:1px solid var(--line,#cbd8cd);box-shadow:0 10px 45px #152f2920;color:var(--ink,#243d30);padding:1.1rem 1.3rem;font:.79rem/1.5 ui-monospace,monospace}
+.emacs-prefix-title{display:flex;align-items:baseline;justify-content:space-between;gap:.7rem;border-bottom:1px solid var(--line,#ddd);padding-bottom:.8rem;margin-bottom:.4rem}.emacs-prefix-title span{font-size:.65rem;color:var(--muted,#77887d)}
+.emacs-prefix-entry{display:flex;gap:1rem;padding:.32rem 0;align-items:baseline}.emacs-prefix-entry kbd{min-width:3rem}.emacs-prefix-entry span{overflow-wrap:anywhere}
+@media(max-width:670px){.emacs-help-binding,.emacs-help-result{grid-template-columns:1fr;gap:.2rem}.emacs-help-paper{padding-top:0}.emacs-prefix-help{bottom:0;right:0;width:100%}}
+@media(prefers-reduced-motion:reduce){.emacs-prefix-help{transition:none}}

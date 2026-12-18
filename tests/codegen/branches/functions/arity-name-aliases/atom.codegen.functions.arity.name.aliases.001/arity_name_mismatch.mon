@@ -16,5 +16,5 @@
 :TEST-CLI-TARGET codegen branches functions arity-name-aliases
 
 (module Main)
-(define (zip3 a b) (+ a b))
-(show (zip 1 2))
+(define (local-pair3 a b) (+ a b))
+(show (local-pair 1 2))

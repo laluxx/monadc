@@ -45,9 +45,9 @@ class Semigroup a where
     sconcat1 x xs
 
   law associativity :: Eq a => a -> a -> a -> Bool
-    x y z -> eq? (append (append x y) z) (append x (append y z))
+    x y z -> (eq? (append (append x y) z) (append x (append y z)))
 
-  ;; minimal complete definition: append
+  | minimal complete definition: append
 
 
 class Semigroup a => Monoid a where
@@ -65,12 +65,12 @@ class Semigroup a => Monoid a where
     mappend x (mconcat xs)
 
   law left-identity :: Eq a => a -> Bool
-    x -> eq? (mappend mempty x) x
+    x -> (eq? (mappend mempty x) x)
 
   law right-identity :: Eq a => a -> Bool
-    x -> eq? (mappend x mempty) x
+    x -> (eq? (mappend x mempty) x)
 
-  ;; minimal complete definition: mempty, plus inherited append
+  | minimal complete definition: mempty, plus inherited append
 
 
 instance Semigroup Int
@@ -78,7 +78,7 @@ instance Semigroup Int
 
 
 instance Semigroup Bool
-  append x y -> x and y
+  append x y -> and? x y
 
 
 instance Semigroup String
@@ -105,8 +105,8 @@ tests
 
   :int-semigroup:
   assert-eq (append 2 3) 5 "Semigroup Int append"
-  assert-eq (sconcat (list 2 3 4)) 9 "Semigroup Int sconcat folds every member"
   assert-eq (sconcat1 2 (list 3 4)) 9 "Semigroup sconcat1 is total for a structural head and tail"
+  assert-eq (sconcat (list 2 3 4)) 9 "Semigroup Int sconcat folds every member"
   assert-eq (append (append 1 2) 3) (append 1 (append 2 3)) "Semigroup Int append associative"
   :int-semigroup:
 

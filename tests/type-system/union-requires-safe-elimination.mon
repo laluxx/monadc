@@ -1,0 +1,11 @@
+:TEST-ID tests.type-system.union-requires-safe-elimination
+:TEST-CONTEXT monadc.context.types.typekind-enum
+:TEST-PURPOSE A union value cannot be used as one alternative's value without narrowing.
+:TEST-ATOM Adding one to an `Int | Bool` input must fail rather than assume the integer case.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC narrow the union value
+:TEST-TIER regression
+module Main
+
+define increment :: (Int | Bool) -> Int
+  value -> value + 1

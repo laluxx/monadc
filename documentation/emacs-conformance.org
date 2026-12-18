@@ -1,0 +1,164 @@
+#+TITLE: Emacs, GNU Info and Org interoperability
+#+DESCRIPTION: A source-visible, test-backed account of what Monad Documentation implements and what remains outside this browser runtime.
+#+LANGUAGE: en
+
+* Scope and authoritative behavior
+
+This workspace uses Emacs key notation, GNU Info node files and a bounded Org interchange contract. It is a web application: it does not embed Emacs Lisp, run an Emacs process, emulate every major mode or take over browser/operating-system reserved shortcuts. A registered command is executable web behavior, not proof of GNU Emacs feature equivalence.
+
+The authoritative references are [[https://www.gnu.org/software/emacs/manual/html_node/emacs/Change-Window.html][GNU Emacs — deleting and resizing windows]], [[https://orgmode.org/manual/Internal-Links.html][Org — internal links]] and [[https://orgmode.org/manual/Search-Options.html][Org — file link search options]].
+
+* Windows, buffers, and keyboard behavior
+
+| Key | Web behavior | Scope and difference |
+|-
+| C-x 2 | Split selected GNU Info window below | Info page; up to eight leaves |
+| C-x 3 | Split selected GNU Info window right | Info page; up to eight leaves |
+| C-x 0 | Delete selected split window | Does not kill its buffer |
+| C-x 1 | Keep selected split window | Does not destroy other page contents |
+| C-x o | Select next split window | Info page |
+| C-x + | Balance all Info splits | Both axes |
+| C-x ^ | Enlarge vertically | Requires an adjacent vertical sibling |
+| C-x { | Shrink horizontally | Requires an adjacent horizontal sibling |
+| C-x } | Enlarge horizontally | Requires an adjacent horizontal sibling |
+| C-x - | Fit selected window to its content | Heuristic based on browser layout and document scroll height |
+| C-x b | Choose a persistent named buffer from the workspace | Native =*info*= / =*info*<N>= buffers share identity between windows; Org/Wikipedia/Help retain one live DOM owner |
+| C-x 4 b | Show an existing buffer in another window | Splits right when there is only one window |
+| C-x <left> | Select the previously used buffer | Local, bounded browser-tab history |
+| C-x <right> | Select the next buffer in local history | Not Emacs's global buffer-list ordering |
+| C-x C-b | List workspace buffers | Opens a Help-style buffer in the selected window |
+| C-c <left> | Undo the last window configuration | Winner-style, enabled without a separate minor-mode toggle |
+| C-c <right> | Redo the last undone window configuration | Winner-style, stores up to 200 snapshots |
+| C-x k | Kill current temporary buffer | Never destroys original static page |
+| q | Return from a temporary Help/Org/Wikipedia buffer | Hides, but does not kill, the buffer |
+| C-h k | Describe next physical key sequence | Does not execute the inspected command |
+| C-h b | List effective key bindings | Uses active web mode's keymap |
+| M-x | Execute registered web commands | No arbitrary Emacs Lisp interpreter |
+
+The window tree keeps structural undo/redo snapshots. They reference the actual browser window objects: an undone deletion can restore the original live Info node, scroll position, and nested split geometry. Redo is cleared after a new geometry change. This is inspired by GNU Emacs Winner mode; it is not a complete implementation of the Winner minor mode, whose activation semantics and frame model differ.
+
+Some key combinations are unavailable when reserved by the operating system or browser. Ctrl-generated Shift punctuation is normalized to the *actual produced character* (for example, =C-x }=), while Shift with named keys remains explicit (=S-TAB=).
+
+* Fluent GNU Info reading surface
+
+The GNU Info page is a single large document plane. The local manual directory and current node graph are floating drawers, not permanent sidebars. When split windows are active, their real native document surfaces remain independent. Restoring a single window clears obsolete split geometry instead of leaving a fractional-width reading pane.
+
+| Key | Reader operation | Conformance boundary |
+|-
+| C-c m | Toggle installed-manual drawer | Monad-specific binding |
+| C-c o | Toggle node-contents drawer | Monad-specific binding |
+| M-< | Move point to beginning of readable node | Source-node point (not the full split manual) |
+| M-> | Move point to end of readable node | Source-node point (not the full split manual) |
+| C-l | Recenter active linked reference | Browser scroll approximation |
+| C-s | Find incrementally in the current node | Does not yet cross nodes, unlike configured Emacs Info isearch |
+| C-r | Reverse through current-node matches | Same current-node limitation |
+| C-x r m | Bookmark selected node locally | Saves current URL target; no shared Emacs bookmark file |
+| C-x r b | Visit locally stored bookmark | Browser localStorage, not Emacs bookmark-alist |
+| C-x r l | List and manage local bookmarks | Local workspace only |
+| C-c + | Increase reading type size | Monad-specific binding |
+| C-c - | Decrease reading type size | Monad-specific binding |
+| C-c 0 | Reset reading type size | Monad-specific binding |
+
+GNU Info menu items and cross references remain *real links* into the installed =.info= node graph. The backend returns bounded text ranges and target nodes; the renderer constructs native anchors with DOM APIs, never injecting downloaded HTML. Hovering an Info cross reference shows a locally fetched, noninteractive preview, without contacting any remote encyclopedia. A link can open another local manual while retaining node history.
+
+Local search highlights text *inside the current node*, preserving link elements and avoiding HTML injection. Browser-native rendering and composited CSS transforms provide fluid movement while keeping text selectable, accessible to assistive technology, and printable. This design does not introduce a custom WebGL text canvas: browser text shaping is the correct default for GNU Info conformance and accessibility.
+
+* Point, mark and native reading selection
+
+GNU Emacs defines point as the cursor location and mark as the other endpoint of the active region. The implementation uses native DOM Range/Selection on the actual rendered Info, Org or Wikipedia text. Positions are Unicode *code-point* offsets, not browser UTF-16 offsets, and hidden duplicate headings are excluded. The browser retains the real, selectable text and actionable links.
+
+| Key | Reader action | Conformance boundary |
+|-
+| C-f / C-b | Move point by one Unicode code point | Logical, not grapheme-cluster movement |
+| C-n / C-p | Move to next / previous logical line | Wrapped visual lines are not yet tracked |
+| C-a / C-e | Start / end of logical line | Source-text newlines |
+| M-f / M-b | Move across Unicode letter/number words | Simplified Unicode word syntax |
+| C-SPC / C-@ | Set mark and activate region | Browser may reserve C-SPC |
+| C-x C-x | Exchange point and mark | Active DOM selection |
+| C-u C-SPC | Pop local mark ring | Native Info: one mark ring per shared buffer; temporary documents keep their own |
+| C-x C-SPC | Pop global mark | Rotate among up to 16 cross-buffer mark locations; no frame sharing |
+| C-x h | Select the entire current rendered reading buffer | Read-only text; no editing effect |
+| C-g | Deactivate selected region | Other pending-key cancellation preserved |
+| RET | Follow GNU Info hyperlink at point | Only when point actually intersects a link; controls retain native Enter |
+
+Each split Info window has independent point and active-region highlighting for each visited node. All windows displaying the *same native Info buffer* share its mark and local mark ring. Native buffers have stable identities: =*info*= by default, with =M-x Info-clone-buffer= creating =*info*<2>=, =*info*<3>= and so on. A named native Info buffer owns its current node, visited set, and backward/forward history; changing nodes redraws every window displaying that buffer. Each window retains its own point and scroll position; after a buffer changes nodes, the old mark is invalidated rather than misapplied to unrelated text. Shared Org/Wikipedia/Help buffers carry their point state with their actual DOM node when moved to another split. A small modeline shows the current logical line and column; the DOM-based caret never intercepts clicks. Mouse selection updates the mark and point, but manual selection by pointer remains browser-native.
+
+These contracts are intentionally narrower than Emacs. GNU Emacs treats visual wrapped lines differently from source lines and has process-wide buffer/mark state. Monad has a browser-tab-wide global mark ring; its =C-x C-SPC= rotates between recently marked Info, Org, Wikipedia, and Help locations without communicating with other tabs or native Emacs frames. Monad's read-only region currently has no kill/yank, full text-property overlays, or editing markers. Source Desk now has independent per-file marks and a local mark ring in its textarea-based editor. Its file buffer registry is still separate from the Info reading frame; complete cross-mode point/mark parity is not claimed.
+
+* Source Desk file-visiting buffers (Cycle 11)
+
+Source Desk now keeps an independent, per-file =source-buffer-registry= in the *same browser tab*. Visiting another file or directory preserves each source buffer's unsaved draft, original disk revision hash, last cursor/selection/scroll position, mark and local mark ring, and edit/preview mode. Returning to an already visited file reuses its in-memory text without refetching and without resetting its document state. A save still uses the server's conditional SHA-256 revision check; a late successful receipt updates the file buffer to which the request belongs, even if the user is reading another file. This does *not* store source drafts in =localStorage= or share them between separate browser tabs.
+
+| Key | Source Desk behavior | Scope / qualification |
+|-
+| C-x C-f | Visit a file by project-relative path | Only files present in the local source catalog; no arbitrary filesystem access |
+| C-x b | Select an already visited source buffer | Uses fuzzy completion; does not create arbitrary scratch buffers |
+| C-x C-b | Show source buffer list with modified status | Help-style buffer, not full Emacs Buffer Menu editing |
+| C-x k | Kill current file-visiting buffer | Modified buffers require confirmation and can be exported first |
+| C-x C-s | Save current editable buffer | Revision-protected; works from preview mode |
+| C-x <left> / C-x <right> | Move through recent source buffers | Local MRU ring, not process-wide buffer-list order |
+| C-x C-q | Toggle source editing/reading view | Only for editable files, not all Emacs read-only semantics |
+| C-SPC | Set the current source buffer mark | Browser/OS may intercept this key |
+| C-x C-x | Exchange source point and mark | Uses the textarea's UTF-16 offsets |
+| C-u C-SPC | Pop local source mark ring | At most 16 marks per file buffer |
+| C-x h | Select the entire source buffer | Native textarea selection |
+| M-g g | Visit a source line | Explicit line number completion |
+| C-s / C-r | Search forward/backward within current source text | Literal Unicode-aware, capped; no full Emacs isearch automaton |
+
+Unlike Info's DOM-based point, a Source Desk file's point is the native textarea selection position (UTF-16 indexing), which lets existing editing, undo and multi-cursor machinery remain authoritative. The source search minibuffer displays bounded literal matches and does not evaluate regular expressions provided by users. =C-g= cancels search and restores the previous selection. Navigating away from the browser tab warns when *any* source buffer remains modified, including hidden buffers. Killing or explicitly reloading a modified buffer is a destructive operation requiring an explicit confirmation; switching files and directories is not.
+
+Source Desk still runs as a separate page from the Info window tree, so the file buffers are *not yet* the same process-wide registry as Info/Org/Wikipedia/Help buffers. Complete cross-page window sharing, external file-watch notifications, persistent recovery across browser restarts, and native Emacs undo/kill-ring behavior for every source buffer are not claimed.
+
+* Org authoring contracts
+
+=*.org= remains the source of truth. The web renderer is a safe, intentionally incomplete projection, not Org export or Org Babel.
+
+- Dedicated targets =<<target>>= resolve from =[[target]]=.
+- Heading references =[[*Heading]]= and =[[#custom-id]]= resolve from explicit identifiers and headings.
+- =#+NAME: theorem= before a source block or table creates a named element referenceable by =[[theorem]]= or =[[file:other.org::theorem]]=.
+- Link destinations in an imported Org document become controlled web actions: =wiki:=, =info:=, =command:=, =file:=, =icon:=, =color:=, or inert text for an unsupported scheme.
+- The renderer uses DOM text nodes instead of evaluating embedded HTML or executing Babel blocks.
+- Duplicate explicit =CUSTOM_ID= properties and =#+NAME= targets, dangling =#+NAME= directives, and unterminated blocks are reported by the Org audit.
+- Source-line references in the document JSON support future diagnostics and source-level navigation.
+
+The following is a real named element:
+
+#+NAME: conformance-identity
+#+BEGIN_SRC monad
+id : ∀ A → A → A
+id _ x = x
+#+END_SRC
+
+Follow [[conformance-identity][this named source block]] or a cross-file =file:= link to find it.
+
+* Shared buffers and resumable reader requests
+
+A browser tab owns a registry of live native Info buffers and temporary buffers. Each split window chooses which buffer to show. =C-x b= can select a buffer displayed in another split, moving its existing DOM node and preserving hyperlinks, local article history, scroll, and event handlers instead of copying the content. =C-x 4 b= displays it in a second window. Native Info buffers are shared objects, and any number of split windows can display the same one; navigation is buffer-wide, but point, scroll and selected window remain independent. =M-x Info-clone-buffer= creates an independent native buffer with its own history, and =C-x b= selects native and temporary buffers by name.
+
+=q= or an ordinary return undraws a temporary buffer without killing it; only =C-x k= explicitly kills the selected temporary buffer. Hidden buffers remain selectable until killed or until the tab is closed. These are actual session-scoped web buffers, not persisted on disk or shared between browser tabs.
+
+Each asynchronous Org/Wikipedia operation belongs to its *buffer*, not to the window where it was first opened. Switching away aborts its in-flight request. Restoring or moving that buffer resumes the unfinished request, without aborting unrelated operations in another split. Successfully rendered buffers retain their DOM, scroll position, and article history while hidden.
+
+* Minibuffer completion
+
+M-x and the Info node/menu selection dialogs now share a deterministic, dependency-free completion engine. Ranking prefers exact matches, then prefixes, word-boundary matches, and Unicode-aware subsequences, with a stable original-order tie-breaker. Every query token must match the command name or description. Completion only *suggests* a command; nothing executes until selected.
+
+| Key | Operation | Scope |
+|-
+| TAB | Complete the shared prefix or a unique candidate | Command, node, menu and manual completion |
+| C-n / C-p | Select next / previous suggestion | Visible minibuffer list |
+| M-p / M-n | Previous / next submitted minibuffer history | Current dialog type, tab-local memory |
+| RET | Execute the selected command or open the selected node | Only a known enabled choice |
+| C-g | Cancel minibuffer input | No command execution |
+
+* Known limits and verification
+
+- Temporary buffers and native Info buffers can be displayed across the split windows of one Info browser tab. They are not shared across browser tabs, sessions, the separate Source Desk page, or native Emacs processes.
+- Window configurations are reversible in memory but do not survive a tab reload. Complete GNU Emacs frame, marker, buffer-file, global mark-ring, and Winner semantics are not claimed.
+- Minibuffer input uses a browser-native dialog rather than an editable Emacs minibuffer. The completion subset is tested, not a complete Emacs completion-styles implementation.
+- GNU Info data comes from installed =.info= files and supports navigation/search/links. The local system's installed manuals determine available subjects.
+- The Org subset does not yet implement all Org export options, =id:= global links, radio targets, Babel execution, arbitrary search-regexp links or native Emacs overlays.
+- Wikipedia requires a separately imported local corpus, and its text projection is intentionally not full MediaWiki rendering.
+- Unit and browser tests verify the features stated here. They do not establish full GNU Emacs, GNU Info, Org, WCAG or browser compatibility certification.
+
+Use [[command:monad-validate-org][Org link audit]] or [[command:Monad-validate-documentation][HTML link audit]], then inspect [[command:describe-bindings][the active keymap]].

@@ -42,8 +42,8 @@ class BytecodeModuleTests(unittest.TestCase):
                         return index;
                     }
 
-                    static uint32_t bc_test_add_const(BcProgram *program,
-                                                      BcValue value) {
+                    uint32_t bc_test_add_const(BcProgram *program,
+                                               BcValue value) {
                         uint32_t index = 0;
                         BcError error;
                         bool ok =
@@ -51,7 +51,7 @@ class BytecodeModuleTests(unittest.TestCase):
                         return bc_test_index(ok, index, &error);
                     }
 
-                    static uint32_t bc_test_add_native_typed(
+                    uint32_t bc_test_add_native_typed(
                         BcProgram *program, const char *name, BcNativeFn fn,
                         void *userdata, BcType return_type, uint8_t min_arity,
                         uint8_t max_arity) {
@@ -63,8 +63,8 @@ class BytecodeModuleTests(unittest.TestCase):
                         return bc_test_index(ok, index, &error);
                     }
 
-                    static uint32_t bc_test_add_inline_cache(BcProgram *program,
-                                                             uint32_t callsite) {
+                    uint32_t bc_test_add_inline_cache(BcProgram *program,
+                                                      uint32_t callsite) {
                         uint32_t index = 0;
                         BcError error;
                         bool ok = bc_program_add_inline_cache(
@@ -72,7 +72,7 @@ class BytecodeModuleTests(unittest.TestCase):
                         return bc_test_index(ok, index, &error);
                     }
 
-                    static uint32_t bc_test_add_deopt_point(
+                    uint32_t bc_test_add_deopt_point(
                         BcProgram *program, uint32_t safepoint,
                         uint32_t first_register, uint32_t register_count,
                         uint32_t source_id) {
@@ -100,11 +100,14 @@ class BytecodeModuleTests(unittest.TestCase):
                     "-std=c99",
                     "-Wall",
                     "-Wextra",
+                    "-Werror",
                     "-iquote",
                     str(ROOT),
                     "-iquote",
                     str(ROOT / "src"),
                     str(ROOT / "src" / "bytecode.c"),
+                    str(ROOT / "src" / "bytecode_lowering.c"),
+                    str(ROOT / "src" / "compiler_diagnostic.c"),
                     str(harness),
                     "-o",
                     str(exe),
@@ -126,6 +129,146 @@ class BytecodeModuleTests(unittest.TestCase):
                 stderr=subprocess.PIPE,
                 text=True,
             )
+
+    def test_typed_ast_eligibility_and_lowering(self):
+        """TEST-ID: tests.bytecode.ast-scalar-lowering
+        TEST-CONTEXT: monadc.context.bytecode.core
+        TEST-PURPOSE: fully typed scalar ASTs lower transactionally to verified bytecode with structured if results.
+        TEST-EXPECT: c-unit
+        TEST-TIER: regression
+        TEST-STATUS: active
+        TEST-COVERAGE: bytecode_lowering.h, bytecode_lowering.c, bytecode.c
+        """
+        harness = textwrap.dedent(
+            r'''
+            #include "bytecode_lowering.h"
+            #include "reader.h"
+            #include "types.h"
+            #include <stdio.h>
+            #include <string.h>
+
+            int main(void) {
+                Type int_type = {.kind = TYPE_INT};
+                Type bool_type = {.kind = TYPE_BOOL};
+                AST n2 = {.type = AST_NUMBER, .number = 2, .literal_str = "2",
+                          .inferred_type = &int_type, .line = 1, .column = 5};
+                AST n3 = {.type = AST_NUMBER, .number = 3, .literal_str = "3",
+                          .inferred_type = &int_type, .line = 1, .column = 9};
+                AST n40 = {.type = AST_NUMBER, .number = 40, .literal_str = "40",
+                           .inferred_type = &int_type, .line = 1, .column = 15};
+                AST n7 = {.type = AST_NUMBER, .number = 7, .literal_str = "7",
+                          .inferred_type = &int_type, .line = 1, .column = 22};
+                AST add_head = {.type = AST_SYMBOL, .symbol = "+"};
+                AST *add_items[] = {&add_head, &n40, &n2};
+                AST sum = {.type = AST_LIST,
+                           .list = {.items = add_items, .count = 3},
+                           .inferred_type = &int_type, .line = 1, .column = 13};
+                AST lt_head = {.type = AST_SYMBOL, .symbol = "<"};
+                AST *lt_items[] = {&lt_head, &n2, &n3};
+                AST condition = {.type = AST_LIST,
+                                 .list = {.items = lt_items, .count = 3},
+                                 .inferred_type = &bool_type,
+                                 .line = 1, .column = 3};
+                AST if_head = {.type = AST_SYMBOL, .symbol = "if"};
+                AST *if_items[] = {&if_head, &condition, &sum, &n7};
+                AST choice = {.type = AST_LIST,
+                              .list = {.items = if_items, .count = 4},
+                              .inferred_type = &int_type,
+                              .line = 1, .column = 1};
+
+                const char *reason = NULL;
+                if (!bc_ast_bytecode_eligible(&choice, &reason)) {
+                    fprintf(stderr, "typed scalar rejected: %s\n",
+                            reason ? reason : "<no reason>");
+                    return 1;
+                }
+                BcProgram program;
+                bc_program_init(&program, "ast-lowering");
+                bc_program_set_debug_mode(&program, BC_DEBUG_FULL_SPANS);
+                BcError error;
+                if (!bc_ast_lower(&choice, "lowering.mon", &program, &error)) {
+                    fprintf(stderr, "lowering failed: %s\n", error.message);
+                    return 2;
+                }
+                BcVM vm;
+                BcValue result = bc_value_nil();
+                bc_vm_init(&vm);
+                if (!bc_vm_run(&vm, &program, &result, &error) ||
+                    result.kind != BC_VALUE_I64 || result.as.i64 != 42) {
+                    fprintf(stderr, "lowered execution failed: %s\n",
+                            error.message);
+                    return 3;
+                }
+                if (!program.spans || program.spans[0].line != 1 ||
+                    strcmp(program.spans[0].file, "lowering.mon") != 0)
+                    return 4;
+                n3.number = 1;
+                n3.literal_str = "1";
+                BcProgram false_branch;
+                bc_program_init(&false_branch, "ast-lowering-false");
+                if (!bc_ast_lower(&choice, "lowering.mon", &false_branch, &error))
+                    return 5;
+                BcVM false_vm;
+                BcValue false_result = bc_value_nil();
+                bc_vm_init(&false_vm);
+                if (!bc_vm_run(&false_vm, &false_branch, &false_result, &error) ||
+                    false_result.kind != BC_VALUE_I64 || false_result.as.i64 != 7) {
+                    fprintf(stderr, "lowered else branch failed: %s\n",
+                            error.message);
+                    return 6;
+                }
+
+                AST local = {.type = AST_SYMBOL, .symbol = "x",
+                             .inferred_type = &int_type,
+                             .resolved_binder_id = 1};
+                size_t old_code_count = program.code_count;
+                if (bc_ast_bytecode_eligible(&local, &reason) ||
+                    bc_ast_lower(&local, "lowering.mon", &program, &error) ||
+                    program.code_count != old_code_count ||
+                    !strstr(error.message, "not bytecode-eligible")) {
+                    fprintf(stderr, "runtime symbol crossed the eligibility boundary\n");
+                    return 7;
+                }
+                bc_vm_free(&false_vm);
+                bc_program_free(&false_branch);
+                bc_vm_free(&vm);
+                bc_program_free(&program);
+
+                Type float_type = {.kind = TYPE_FLOAT};
+                AST f125 = {.type = AST_NUMBER, .number = 1.25,
+                            .literal_str = "1.25",
+                            .inferred_type = &float_type};
+                AST f25 = {.type = AST_NUMBER, .number = 2.5,
+                           .literal_str = "2.5",
+                           .inferred_type = &float_type};
+                AST float_add_head = {.type = AST_SYMBOL, .symbol = "+"};
+                AST *float_items[] = {&float_add_head, &f125, &f25};
+                AST float_sum = {.type = AST_LIST,
+                                 .list = {.items = float_items, .count = 3},
+                                 .inferred_type = &float_type};
+                BcProgram floating;
+                bc_program_init(&floating, "ast-float");
+                if (!bc_ast_lower(&float_sum, "lowering.mon", &floating, &error))
+                    return 8;
+                BcVM float_vm;
+                BcValue float_result = bc_value_nil();
+                bc_vm_init(&float_vm);
+                if (!bc_vm_run(&float_vm, &floating, &float_result, &error) ||
+                    float_result.kind != BC_VALUE_F64 ||
+                    float_result.as.f64 != 3.75) {
+                    fprintf(stderr, "lowered Float execution failed: %s\n",
+                            error.message);
+                    return 9;
+                }
+                bc_vm_free(&float_vm);
+                bc_program_free(&floating);
+                return 0;
+            }
+            '''
+        )
+
+        result = self.compile_and_run(harness)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_register_verifier_sections_debug_and_metadata(self):
         """TEST-ID: tests.bytecode.register-core-contract

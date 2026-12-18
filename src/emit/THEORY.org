@@ -2,13 +2,13 @@
 #+DATE: 2026-10-07
 #+LANGUAGE: en
 #+OPTIONS: toc:3 num:t
-#+FILETAGS: :monad:emit:theory:qtt:glyph:ir:verification:codegen:
+#+FILETAGS: :monad:emit:theory:qtt:hir:ir:verification:codegen:
 #+PROPERTY: CONTEXT_ID_PREFIX monad.emit.theory
 
 * Scope: what Emit is allowed to claim
 
 Emit begins after source typing/resource checking and after the executable
-portion of the program has crossed the Glyph verification boundary.  It claims
+portion of the program has crossed the HIR graph verification boundary. It claims
 *operational preservation* from verified Emit IR to native artifacts.  It does
 not claim to prove the source program, reconstruct QTT quantities, or infer
 capabilities that were not present upstream.
@@ -16,8 +16,8 @@ capabilities that were not present upstream.
 Let:
 
 - =Q= be a QTT-checked source/core term;
-- =G= be a sealed, verified Glyph graph;
-- =pi_rt(G)= be Glyph's runtime-value projection;
+- =G= be a sealed, verified HIR graph;
+- =pi_rt(G)= be the HIR graph's runtime-value projection;
 - =P= be the Emit IR produced from that projection;
 - =L_T(P)= be target/ABI-specific lowering to machine IR for target =T=;
 - =A_T= be register allocation and frame assignment;
@@ -37,7 +37,7 @@ Q  --QTT checks-->  G  --seal/verify-->  pi_rt(G)  -->  P
 The central claim is conditional:
 
 #+BEGIN_EXAMPLE
-Verified_QTT(Q) ∧ Sealed_Glyph(G) ∧ RuntimeProjection(G, P) ∧ WF_IR(P)
+Verified_QTT(Q) ∧ Sealed_HIRGraph(G) ∧ RuntimeProjection(G, P) ∧ WF_IR(P)
 ------------------------------------------------------------------------
 Obs_IR(P, σ) = Obs_T(O_T(E_T(A_T(L_T(P)))), σ)
 #+END_EXAMPLE
@@ -61,11 +61,11 @@ operational effect set.  The backend must obey:
 
 #+BEGIN_EXAMPLE
 Emit cannot derive Auth_Q' from Eff_E.
-Emit may only consume runtime facts already justified by the QTT/Glyph boundary.
+Emit may only consume runtime facts already justified by the QTT/HIR-graph boundary.
 #+END_EXAMPLE
 
 Erasure is permitted after an upstream proof obligation has been discharged;
-strengthening is not.  In particular, protocol/proof-only Glyph edges may
+strengthening is not. In particular, protocol/proof-only HIR graph edges may
 disappear under =pi_rt=, but Emit cannot recreate a wider capability because
 those edges are absent.
 
@@ -74,7 +74,7 @@ This gives a clean trust partition:
 | Layer | Owns | Must not invent |
 |-------+------+-----------------|
 | QTT | quantities, typing, source effects/authority | backend layout facts |
-| Glyph | sealed executable topology, dialect/protocol validity | new source authority |
+| HIR graph | sealed executable topology, dialect/protocol validity | new source authority |
 | Emit IR | runtime values, CFG/SSA, operational effects | source capabilities |
 | Machine IR | ABI locations, vregs/pregs, frame slots | new IR semantics |
 | Encoder/Object | bytes, fixups, relocations, container layout | new machine behavior |
@@ -515,7 +515,7 @@ but to reduce the trusted base:
 3. differentially decode emitted x86-64 bytes and compare operand semantics;
 4. property-test relocation algebra and object round-trips;
 5. derive more target capability entries from executable self-tests;
-6. preserve a small, explicit runtime projection contract from Glyph so proof
+6. preserve a small, explicit runtime projection contract from the HIR graph so proof
    erasure remains auditable;
 7. eventually replace remaining direct-IR object fallbacks with the verified
    machine path once parity is demonstrated.
@@ -525,6 +525,6 @@ but to reduce the trusted base:
 The backend should get *less magical* as it gets faster.  Optimization may
 change representation aggressively, but each stage should expose a narrower
 contract, a smaller authority surface, and a stronger checker than the stage
-before it.  QTT proves what the program is allowed to mean; Glyph seals what is
-executable; Emit proves, as far as its checkers can establish, that native
+before it. QTT proves what the program is allowed to mean; the HIR graph seals
+what is executable; Emit proves, as far as its checkers can establish, that native
 lowering does not change that runtime meaning.

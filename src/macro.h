@@ -39,7 +39,7 @@
  *
  *   macroname__varname__N
  *
- * where N is a global monotonic counter.  Pattern variables and free
+ * where N is a thread-local monotonic counter.  Pattern variables and free
  * references to outer definitions pass through unchanged.
  *
  * #(...) quasi-output
@@ -68,7 +68,7 @@
  *   1. Scan for defines whose lambda has return_type "Syntax" → register
  *      them and remove them from the output (macros are compile-time only).
  *   2. Walk every remaining AST looking for macro call sites → expand.
- *   3. Repeat step 2 to fixpoint (capped at 1 024 rounds).
+ *   3. Repeat step 2 to fixpoint (capped at 64 rounds).
  *
  * Returns a new ASTList.  The caller owns the returned exprs array
  * and should free() it after use; individual AST nodes are live.

@@ -1,7 +1,9 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
-/*  config.h — User Compiler Configuration
+/// config.h — user compiler configuration
+//// Contract
+/*
  *
  *  Owns the small persistent configuration surface used by the CLI:
  *    · Creates ~/.config/monad/flags on first compiler startup
@@ -20,5 +22,6 @@
 #include "cli.h"
 
 void config_apply_default_flags(CompilerFlags *flags);
+bool config_initialize_default_flags(CompilerFlags *flags);
 
 #endif

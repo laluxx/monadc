@@ -20,9 +20,9 @@ class QttProductionMemoryTests(unittest.TestCase):
 """
         consumer = """
 (module Main)
-(import PolyProvider [identity])
-(show (identity 42))
-(show (identity "hello"))
+(import qualified PolyProvider [identity])
+(show (PolyProvider.identity 42))
+(show (PolyProvider.identity "hello"))
 """
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -36,7 +36,10 @@ class QttProductionMemoryTests(unittest.TestCase):
             Path(env["HOME"]).mkdir()
             env["MONAD_CORE"] = str(ROOT / "core")
             compiled = subprocess.run(
-                [str(resolve_monad_binary()), str(main), "-o", str(output)],
+                [
+                    str(resolve_monad_binary()), str(main), "-o", str(output),
+                    "--emit-llvm",
+                ],
                 cwd=directory, env=env, text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )

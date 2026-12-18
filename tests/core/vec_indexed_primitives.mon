@@ -1,0 +1,28 @@
+:TEST-ID tests.core.vec.indexed-primitives
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Vector tabulation, total indexed observation, and snoc work without importing Mat or requiring scalar arithmetic.
+:TEST-ATOM Empty and successor vectors preserve tabulation/indexing round trips and snoc order across Int, Bool, and String instantiations.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/vec/indexed-primitives
+
+import Data.Nat
+import Data.Fin
+import Data.Vec
+
+module Main
+
+
+tests
+  assert-eq (show (vec-to-list (tabulate-vector Z (i -> 99)))) "()" "empty tabulation has no entries"
+  assert-eq (vector-entry (tabulate-vector (S Z) (i -> 7)) FZ) 7 "singleton tabulation is observable"
+  assert-eq (all-fin (S (S (S Z))) (i ->
+    (vector-entry (tabulate-vector (S (S (S Z))) (j -> (fin-to-int j) + 10)) i) = ((fin-to-int i) + 10))) True "tabulation and observation round trip at every index"
+  assert-eq (show (vec-to-list (tabulate-vector (S (S (S Z))) (i -> (fin-to-int i) + 10)))) "(10 11 12)" "tabulation preserves coordinate order"
+  assert-eq (show (vec-to-list (tabulate-vector (S (S Z)) (i -> vector-entry [4 . [9 . []]] i)))) "(4 9)" "tabulating observation rebuilds an existing vector"
+  assert-eq (vector-entry (tabulate-vector (S (S Z)) (i -> (fin-to-int i) = 0)) (FS FZ)) False "tabulation also accepts Boolean elements"
+  assert-eq (vector-entry (tabulate-vector (S Z) (i -> "value")) FZ) "value" "tabulation also accepts String elements"
+  assert-eq (vector-entry (vector-snoc [] "first") FZ) "first" "snoc grows an empty nonnumeric vector"
+  assert-eq (show (vec-to-list (vector-snoc (tabulate-vector (S (S Z)) (i -> (fin-to-int i) + 1)) 3))) "(1 2 3)" "snoc preserves the prefix and appends last"
+  assert-eq (vector-entry (vector-snoc (tabulate-vector (S Z) (i -> False)) True) (FS FZ)) True "snoc preserves the final Boolean value"

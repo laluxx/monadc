@@ -11,20 +11,20 @@
 extern "C" {
 #endif
 
-#define MLD_STATE_VERSION UINT32_C(1)
+#define MLD_STATE_VERSION UINT32_C(2)
 
 typedef enum {
-    MLD_STATE_OK = 0,
-    MLD_STATE_NOT_FOUND,
-    MLD_STATE_IO_ERROR,
-    MLD_STATE_CORRUPT,
-    MLD_STATE_UNSUPPORTED,
-    MLD_STATE_OOM,
+  MLD_STATE_OK = 0,
+  MLD_STATE_NOT_FOUND,
+  MLD_STATE_IO_ERROR,
+  MLD_STATE_CORRUPT,
+  MLD_STATE_UNSUPPORTED,
+  MLD_STATE_OOM,
 } MldStateStatus;
 
 typedef struct {
-    uint64_t generation;
-    MldSpace space;
+  uint64_t generation;
+  MldSpace space;
 } MldLinkState;
 
 void mld_link_state_init(MldLinkState *state);

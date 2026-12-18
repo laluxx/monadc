@@ -1,0 +1,229 @@
+#+TITLE: Monad Core / Cycle 87 — Prefix-Relative Family Introduction
+#+SUBTITLE: An executable calculus for ordered, closed, strictly-positive dependencies
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-01
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+The ordinary signature of an Agda-like dependent language is not a closed
+universe of all types. The introduction of an inductive family creates a
+new type-former which later declarations must be able to reference. Until
+Cycle 86, Monad could use already admitted inductives in *terms* and
+constructor arguments, but the formation of a *later datatype* still ran
+solely against the initial =CheckedSignature Σ=. Thus no later constructor
+could have a field of type =Global earlier-family= unless that family had
+already been unsafely smuggled into the ordinary global prefix.
+
+Cycle 87 implements a conservative, proof-indexed ordered-family extension
+in the original =KernelSignature= spine. It does not invent an alternative
+source AST, general signature registry, interpreter or trusted judgment.
+The authority for a linked family's field formation is a membership in the
+*exact immutable predecessor* of its declaration.
+
+The new rule admits directly positive, closed datatypes whose constructor
+fields may mention: (i) types checked in the ordinary root; (ii) entire
+previously admitted closed family heads; and (iii) the new family itself as
+an entire direct recursive field. Constructor returns must be exactly the
+new family head. Every other occurrence, including a negative occurrence,
+unsupported applied family heads, and general indexed returns, fails closed.
+
+* I. Motivation: the false global-prefix assumption
+
+Let Σ₀ be the certified ordinary definitions and let K₀ be its kernel root.
+An ordered program may introduce:
+
+  Shade   : Set
+  light   : Shade
+  dark    : Shade
+
+  Pigment : Set
+  ink     : Shade → Pigment
+
+  Palette : Set
+  empty   : Palette
+  extend  : Shade → Pigment → Palette → Palette
+
+The type =Shade= must not become a fictitious ordinary =Define= in Σ₀.
+Its authority is instead the earlier =KernelData=, and later constructors
+retain their own nominal origins. The valid predecessor chain is:
+
+  K₀   --Shade-->   K₁   --Pigment-->   K₂   --Palette-->   K₃.
+
+No forward reference from Pigment to Palette is permitted in this fragment.
+The presence of =Shade= as a printed name, or in a syntax-generated module,
+is insufficient to form any field type.
+
+* II. Formation rules and original scope
+
+Let =K; Γ ⊢ A field⁺ D= denote a well-formed field of the new closed
+family =D=, checked relative to the *predecessor* K. There are three
+forms, all using the original intrinsically scoped =Term n= grammar.
+
+** II.1. Ordinary fields
+
+    NoSelf D A       Σ₀;Γ ⊢ A : U ℓ
+    ---------------------------------- FIELD-ORD
+             K;Γ ⊢ A field⁺ D
+
+The absence proof is obtained by =decide-no-self=; no raw Boolean can
+inhabit =NoSelf=. =sort-proof= supplies the actual ordinary typing proof.
+
+** II.2. Earlier-family fields
+
+    K ⊢ E admitted      E ≠ D
+    --------------------------------- FIELD-OLD
+           K;Γ ⊢ E field⁺ D
+
+The first premise is =EarlierClosed K E=, which is either =DataMember=
+or =LinkedDataMember= for the original inductive spine. The second is
+constructive nominal apartness. An earlier *indexed formation* or a
+record formation does not establish this premise; capability is explicit.
+
+** II.3. Direct recursive fields
+
+    --------------------------------- FIELD-SELF
+           K;Γ ⊢ D field⁺ D
+
+This is a special constructor-formation judgment for D. It does not
+assert that D occurs in the preceding kernel, and it does not permit D in
+the domain of a Π type, such as =(D → Unit) → D=.
+
+** II.4. Dependent constructor telescopes
+
+    K;Γ ⊢ A field⁺ D     K;Γ,x:A ⊢ c formed D
+    ------------------------------------------------ CON-TAKE
+             K;Γ ⊢ (x:A)→c formed D
+
+    ------------------------------------------- CON-RETURN
+               K;Γ ⊢ Returns id D formed D
+
+A new constructor's original telescope is NEVER replaced by a flat
+untyped list. Every subsequent binder is checked under precisely its
+predecessor context. Where arbitrary dependent types mention earlier
+inductives under more complicated term syntax, Cycle 87 rejects them
+until native sort formation and substitution are integrated into this rule.
+
+* III. One trusted global spine
+
+The original =KernelSignature Σ occupied= gains one constructor:
+
+  KernelLinkedData :
+    (prefix : KernelSignature Σ occupied) →
+    (family : DataFamily 0) →
+    LinkedClosedFormation prefix family →
+    DisjointKeys (family-keys family) occupied →
+    KernelSignature Σ (family-keys family ++ occupied)
+
+=LinkedClosedFormation= also records a closed universe, positivity staging,
+formation of the entire constructor inventory, within-family uniqueness,
+and freshness against every ordinary global. The checker replays all these
+obligations from source; source registration cannot mint the certificate.
+
+The new =LinkedDataMember= carries proof-indexed paths through original
+data, linked data, indexed formations and records. The original =DataMember=,
+=IndexedMember= and =RecordMember= also survive a linked extension.
+Projection =kernel-globals= still returns exactly Σ₀; the linked datatype
+is not an ordinary definition. Projection =kernel-keys= includes the new
+family, generated module and constructor IDs.
+
+* IV. Executable admission and failure atomicity
+
+=certify-linked= runs the following decision procedure, in order:
+
+  1. Reject an uninstantiated family parameter telescope.
+  2. Check direct strict positivity by =stage-family=.
+  3. Solve the closed universe evidence, rejecting metas/parameters.
+  4. Establish unique family, module and constructor keys.
+  5. Prove freshness against the certified ordinary global prefix.
+  6. Prove disjointness against the *entire preceding* kernel inventory.
+  7. Form every original constructor field with predecessor membership.
+  8. Construct the indexed =LinkedCertified= witness.
+
+=KernelAdmission.admit-one= publishes a =KernelLinkedData= only when the
+entire certificate is returned. A batch failure returns an error, never a
+partially checked prefix or a deserialized success token. The name
+resolution layer is incapable of supplying =LinkedFieldFormation= directly.
+
+* V. Native typing and compositional constructor application
+
+The original =KernelHasType= adds exactly two introduction rules:
+
+  KLinkedFamily:
+    LinkedDataMember K (DataBody D ...) → K;Γ ⊢ Global D : U ℓ
+
+  KLinkedConstructor:
+    (head : LocatedLinkedHead K) →
+    (args : List (Term n)) →
+    KernelCheckedFields K Γ (original-constructor head) args result →
+    K;Γ ⊢ Con (linked-head-id head) args : result.
+
+=check-native-fields= is NOT copied. It is the same native dependent
+field checker used by Cycle 86 and verifies every actual argument against
+its current domain before substituting it into the rest of the telescope.
+=check-kernel-global-sort= now discovers linked family types; the native
+bidirectional checker discovers linked constructor heads and rechecks
+their original nominal identity before providing an indexed derivation.
+
+Thus the derivation for =extend dark (ink dark) (extend light ... empty)=
+is compositional in one kernel. The new terms are usable in ordinary
+=GoalTerm= and =GoalSort= requests and are committed through Cycle 83's
+unchanged =VerifiedKernelProgram= and =KernelTypedHandoff= pipelines.
+
+* VI. Conservativity and explicit missing theorems
+
+This cycle does NOT establish any of the following:
+
+  - A general mutually recursive / forward declared inductive block.
+  - Arbitrary interleaving of ordinary definitions in the kernel spine.
+  - General indexed-family formation against the new linked prefix.
+  - Arbitrary dependent types of later constructor fields involving a
+    previously admitted family under Π/Σ/identity/equality elimination.
+  - General linked-family =TyCase= elimination, recursive induction, or
+    an automatically justified recursor with induction hypotheses.
+  - A proof of subject reduction, injectivity or no-confusion for the new
+    linked families, beyond their nominally distinct constructor origins.
+  - Full universe-level solving, inductive-inductive formation, or
+    mutual strictly-positive occurrence checking.
+  - Production =monadc= acceptance, Agda mechanical proof checking, or
+    any end-to-end self-hosting bootstrap.
+
+Importantly, ordinary =KernelData= continues to retain its original
+=CertifiedInductive Σ family= judgment. =KernelLinkedData= does not
+misrepresent its weaker/different predecessor-relative evidence as an
+ordinary closed-family certificate. Existing unindexed eliminators have
+not silently been broadened to linked families.
+
+A next substantial cycle can extend linked-family eliminator checking and
+ι computation, provided it derives motive and branch certificates from
+this exact same linked-family constructor inventory.
+
+* VII. Verification and obligations for the compiler implementer
+
+=core/tests/test_cycle87_linked_signature.py= checks source contracts and
+runs independent finite-model tests. It is not a substitute for executing
+Monad. The native gate =core/tests/run_cycle87_monadc.sh= reports =BLOCKED=
+without a real compiler and purpose-built driver. When the driver exists,
+its responsibilities are to:
+
+  - Compile all new and changed Monad modules against the current grammar.
+  - Evaluate the positive =linked-replay= and =linked-compiler-work=.
+  - Reject every program in =linked-negative-reports=.
+  - Check the original constructor-argument derivations independently.
+  - Verify that old signature members survive a linked extension.
+  - Reject forward references, collisions, higher-order negative fields,
+    wrong result heads, malformed fields, and attempted false certificates.
+  - Verify termination/resource bounds for the supported finite judgment.
+
+The cycle is a mathematical source implementation with a substantial
+vertical admission/typing path. Until those compiler tests run, there is
+no claim that it is native-accepted or mechanically metatheoretic.
+
+* VIII. Next research program
+
+The shortest path to the Agda Core standard is now to make both ordinary
+and linked families uniformly usable by typed dependent elimination;
+then to implement prefix-relevant substitution and signature weakening,
+and only then first-class mutually recursive inductive blocks. Every
+capability must remain derived from the original immutable declaration
+and an independently replayable kernel judgment.

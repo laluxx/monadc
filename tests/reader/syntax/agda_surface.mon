@@ -1,0 +1,112 @@
+:TEST-ID tests.reader.syntax.agda-surface
+:TEST-CONTEXT monadc.context.reader.programmable-blocks
+:TEST-PURPOSE Monad's Agda syntax module parses dependent signatures, Unicode arrows, lambdas, with-clauses, and common declarations from the core Agda proof corpus.
+:TEST-ATOM The Agda block parser preserves the core/proofs/Cycle30/Embeddings.agda skip proof and groups ordinary and with-generated clauses.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+
+import Syntax.Agda
+
+module Main []
+
+
+define skip-proof :: AgdaSource
+  agda Cycle30.Embeddings
+    skip : ∀ {n} → Fin (suc n) → Fin n → Fin (suc n)
+    skip fzero i = fsuc i
+    skip (fsuc p) fzero = fzero
+    skip (fsuc p) (fsuc i) = fsuc (skip p i)
+
+
+define lambda-proof :: AgdaSource
+  agda Lambda
+    identity : (A : Set) → A → A
+    identity A x = (λ y → y) x
+
+
+define multiline-proof :: AgdaSource
+  agda Multiline
+    compose : ∀ {A B C} →
+      (B → C) → (A → B) → A → C
+    compose f g x = f (g x)
+
+
+define malformed-proof :: AgdaSource
+  agda Malformed
+    broken : (A → A
+
+
+define malformed-lambda-proof :: AgdaSource
+  agda MalformedLambda
+    broken = λ → broken
+
+
+define commented-proof :: AgdaSource
+  agda CommentBoundary
+    {-# OPTIONS --safe --without-K #-}
+    identity : ∀ {A : Set} → A → A
+    identity x = x -- comments and pragmas do not enter the token stream
+
+
+define block-comment-proof :: AgdaSource
+  agda BlockComments
+    value : Set {- ignored -- line-marker text
+      {- nested → comment -}
+    -}
+    value = Set
+
+
+define literal-proof :: AgdaSource
+  agda Literals
+    quoted = "arrow → -- and ( bracket"
+    character = 'a'
+    suffix' = character
+
+
+define with-proof :: AgdaSource
+  agda Cycle30.Embeddings
+    compose-surjective : (A → B) → (B → C) → (A → B) → (B → C) → C
+    compose-surjective f g sf sg y with sg y
+    ... | (b , gb≡y) with sf b
+    ...   | (x , fx≡b) = gb≡y
+
+
+define declarations-proof :: AgdaSource
+  agda CoreGrammar
+    module CoreGrammar where
+    infixr 7 _⇒_
+    data Ty : Set where
+      base : Ty
+      _⇒_ : Ty → Ty → Ty
+    record Identity (A : Set) : Set where
+      constructor mkIdentity
+      field
+        run : A → A
+    rewrite-id : ∀ {A : Set} {x y : A} → x ≡ y → x ≡ y
+    rewrite-id refl rewrite refl = refl
+
+
+define unicode-name-proof :: AgdaSource
+  agda ArrowNames
+    equivalence→bijection : (A → B) → (B → C) → (A → C)
+    equivalence→bijection f g x = g (f x)
+
+
+tests
+  assert-eq (agda-source-valid? skip-proof) True "Agda dependent signature and equations parse"
+  assert-eq (agda-function-clause-count "skip" skip-proof) 3 "Agda top-level clauses group under their function"
+  assert-eq (agda-function-signature-has-token? "skip" "∀" skip-proof) True "Agda implicit quantifier token is retained"
+  assert-eq (agda-function-signature-has-token? "skip" "→" skip-proof) True "Unicode dependent arrows are retained"
+  assert-eq (agda-function-clause-has-token? "identity" "λ" lambda-proof) True "Unicode lambda expression parses in a clause body"
+  assert-eq (agda-function-signature-has-token? "identity" "→" lambda-proof) True "Unicode arrow parses in a dependent function type"
+  assert-eq (agda-function-signature-has-token? "compose" "C" multiline-proof) True "indented type continuations remain in the signature"
+  assert-eq (agda-source-valid? malformed-proof) False "mismatched Agda delimiters are rejected"
+  assert-eq (agda-source-valid? malformed-lambda-proof) False "lambda syntax requires a binder, separator, and body"
+  assert-eq (agda-source-valid? commented-proof) True "Agda comments and compiler directives are excluded from tokens"
+  assert-eq (agda-source-valid? block-comment-proof) True "nested Agda block comments do not become syntax tokens"
+  assert-eq (agda-source-valid? literal-proof) True "quoted symbols shield arrows, comment markers, and delimiters"
+  assert-eq (agda-source-valid? with-proof) True "Agda with-pattern clauses tokenize"
+  assert-eq (agda-function-clause-count "compose-surjective" with-proof) 3 "with-generated clauses group with their function"
+  assert-eq (agda-source-valid? declarations-proof) True "Agda modules, fixities, data, records, fields, and rewrite clauses tokenize"
+  assert-eq (agda-source-valid? unicode-name-proof) True "Unicode arrows inside function names are ordinary Agda name characters"
+  assert-eq (agda-function-clause-count "equivalence→bijection" unicode-name-proof) 1 "Function grouping preserves a Unicode-arrow identifier"

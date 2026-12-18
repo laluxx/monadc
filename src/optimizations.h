@@ -1,7 +1,9 @@
 #ifndef OPTIMIZATIONS_H
 #define OPTIMIZATIONS_H
 
-/*  optimizations.h — AST Optimization Pipeline
+/// optimizations.h — AST optimization pipeline
+//// Public contract
+/*
  *
  *  Implements semantic-level optimization passes over the desugared AST,
  *  running after parsing and desugaring but before dependent checking and
@@ -65,9 +67,10 @@
  *    of that decision.
  */
 
+#include "compiler_diagnostic.h"
+#include "reader.h" /* AST*, ASTList, ASTPattern, ASTDataConstructor */
 #include <stdbool.h>
 #include <stddef.h>
-#include "reader.h"   /* AST*, ASTList, ASTPattern, ASTDataConstructor */
 #include <stdio.h>
 
 /// Optimization levels
@@ -83,13 +86,12 @@
 //    -O2  -> AGGRESSIVE  (default for release builds)
 //
 typedef enum {
-    OPT_LEVEL_NONE       = 0,
-    OPT_LEVEL_BASIC      = 1,
-    OPT_LEVEL_AGGRESSIVE = 2,
+  OPT_LEVEL_NONE = 0,
+  OPT_LEVEL_BASIC = 1,
+  OPT_LEVEL_AGGRESSIVE = 2,
 } OptimizationLevel;
 
 const char *optimization_level_name(OptimizationLevel level);
-
 
 /// Pipeline options
 //
@@ -99,28 +101,25 @@ const char *optimization_level_name(OptimizationLevel level);
 //  fold_strings       — enable (str-append …) folding.  Off by default in
 //                        case the runtime defines its own str-append with
 //                        side effects in scope.
-//  warn_unreachable   — print a diagnostic for each pmatch clause found
-//                        unreachable by an earlier clause (AGGRESSIVE only).
-//  warn_nonexhaustive — print a diagnostic when a pmatch over a known
-//                        `data` type does not cover all constructors and
-//                        has no trailing wildcard/var clause.
+//  diagnostic_policy  — controls centralized pattern-warning emission.
+//  diagnostic_failed  — set when warning promotion makes an emitted warning
+//                        an error; borrowed and optional.
 //  source_name        — file name shown in trace/diagnostic output, NULL ok.
 //
 typedef struct OptimizationOptions {
-    OptimizationLevel  level;
-    bool               print_stats;
-    bool               trace_semantic;
-    bool               fold_strings;
-    bool               warn_unreachable;
-    bool               warn_nonexhaustive;
-    const char        *source_name;
+  OptimizationLevel level;
+  bool print_stats;
+  bool trace_semantic;
+  bool fold_strings;
+  const MonDiagnosticPolicy *diagnostic_policy;
+  bool *diagnostic_failed;
+  const char *source_name;
 } OptimizationOptions;
 
 /*  optimization_options_default: returns a safe zero-initialised options
  *  struct with level=NONE and all flags off.  Callers set what they need.
  */
 OptimizationOptions optimization_options_default(void);
-
 
 /// Pass statistics
 //
@@ -142,21 +141,20 @@ OptimizationOptions optimization_options_default(void);
 //  passes_run             — total fixed-point passes executed.
 //
 typedef struct OptimizationStats {
-    size_t constants_registered;
-    size_t constants_propagated;
-    size_t expressions_folded;
-    size_t branches_folded;
-    size_t strings_folded;
-    size_t identities_elided;
-    size_t ctor_equalities_folded;
-    size_t switch_candidates;
-    size_t pmatch_clauses_seen;
-    size_t pmatch_unreachable;
-    size_t pmatch_nonexhaustive;
-    size_t tail_calls_marked;
-    size_t passes_run;
+  size_t constants_registered;
+  size_t constants_propagated;
+  size_t expressions_folded;
+  size_t branches_folded;
+  size_t strings_folded;
+  size_t identities_elided;
+  size_t ctor_equalities_folded;
+  size_t switch_candidates;
+  size_t pmatch_clauses_seen;
+  size_t pmatch_unreachable;
+  size_t pmatch_nonexhaustive;
+  size_t tail_calls_marked;
+  size_t passes_run;
 } OptimizationStats;
-
 
 /// Data-constructor registry
 //
@@ -171,10 +169,10 @@ typedef struct OptimizationStats {
 //  (this pass executes earlier in the pipeline).
 //
 typedef struct OptDataType {
-    char  *type_name;      // "Color"
-    char **ctor_names;     // ["Red", "Green", "Blue"]
-    int   *ctor_arities;    // [0, 0, 0]
-    int    ctor_count;
+  char *type_name;   // "Color"
+  char **ctor_names; // ["Red", "Green", "Blue"]
+  int *ctor_arities; // [0, 0, 0]
+  int ctor_count;
 } OptDataType;
 
 /*  opt_data_registry_build: scan exprs for top-level (data …) forms and
@@ -184,21 +182,19 @@ typedef struct OptDataType {
  *  data declarations are found.
  */
 OptDataType *opt_data_registry_build(ASTList *exprs, size_t *out_count);
-void         opt_data_registry_free(OptDataType *types, size_t count);
+void opt_data_registry_free(OptDataType *types, size_t count);
 
 /*  opt_data_registry_find: look up a type by name. Returns NULL if absent. */
 const OptDataType *opt_data_registry_find(const OptDataType *types,
-                                           size_t count,
-                                           const char *type_name);
+                                          size_t count, const char *type_name);
 
 /*  opt_data_registry_find_by_ctor: look up the type that declares a given
  *  constructor name (e.g. "Red" -> the "Color" entry).  Returns NULL if no
  *  registered type declares that constructor.
  */
 const OptDataType *opt_data_registry_find_by_ctor(const OptDataType *types,
-                                                   size_t count,
-                                                   const char *ctor_name);
-
+                                                  size_t count,
+                                                  const char *ctor_name);
 
 /// AST node-count helper
 //
@@ -209,7 +205,6 @@ const OptDataType *opt_data_registry_find_by_ctor(const OptDataType *types,
 //
 int ast_node_count(AST *t);
 
-
 /// Free-variable query
 //
 //  opt_fv_count: count syntactic occurrences of name free in ast, with
@@ -218,7 +213,6 @@ int ast_node_count(AST *t);
 //  passes in this file — not a full scope-resolution pass.
 //
 int opt_fv_count(AST *ast, const char *name);
-
 
 /// Pattern-match analysis — public query interface
 //
@@ -243,19 +237,16 @@ bool pattern_covers_constructor(const ASTPattern *p, const char *ctor_name);
  *  later clause unreachable, since the guard may fail at runtime).
  */
 bool pmatch_clause_unreachable(const ASTPattern *candidate,
-                                const ASTPattern *const *prior_patterns,
-                                const bool *prior_has_guard,
-                                int prior_count);
+                               const ASTPattern *const *prior_patterns,
+                               const bool *prior_has_guard, int prior_count);
 
 /*  pmatch_is_exhaustive: given the patterns in one matched column across
  *  all clauses of a pmatch, and the known constructor set of the
  *  scrutinee type, returns true if every constructor is covered by some
  *  clause (PAT_WILDCARD/PAT_VAR cover all constructors trivially).
  */
-bool pmatch_is_exhaustive(const ASTPattern *const *patterns,
-                          int pattern_count,
+bool pmatch_is_exhaustive(const ASTPattern *const *patterns, int pattern_count,
                           const OptDataType *type);
-
 
 /// Range analysis
 //
@@ -266,7 +257,6 @@ bool pmatch_is_exhaustive(const ASTPattern *const *patterns,
 //  step is zero.  Purely advisory: does not allocate or rewrite the AST.
 //
 bool opt_range_literal_length(AST *range_ast, long long *out_length);
-
 
 /// Main entry point
 //
@@ -288,10 +278,8 @@ bool opt_range_literal_length(AST *range_ast, long long *out_length);
 //
 //  Thread safety: not thread-safe.  Call from a single compiler thread.
 //
-void optimize_ast_list(ASTList *exprs,
-                       const OptimizationOptions *options,
+void optimize_ast_list(ASTList *exprs, const OptimizationOptions *options,
                        OptimizationStats *stats);
-
 
 /// Single-expression interface
 //
@@ -302,10 +290,8 @@ void optimize_ast_list(ASTList *exprs,
 //  Returns the (possibly replaced) root node, owned by the caller.
 //  If options is NULL, OPT_LEVEL_BASIC defaults are used.
 //
-AST *optimize_expr_standalone(AST *expr,
-                               const OptimizationOptions *options,
-                               OptimizationStats *stats);
-
+AST *optimize_expr_standalone(AST *expr, const OptimizationOptions *options,
+                              OptimizationStats *stats);
 
 /// Constant table — public read-only snapshot
 //
@@ -315,14 +301,13 @@ AST *optimize_expr_standalone(AST *expr,
 //  Valid until the next optimize_ast_list call or an explicit free.
 //
 typedef struct OptConstantSnapshot {
-    const char **names;    /* interned; do not free individually */
-    AST       **values;    /* read-only; valid until snapshot freed */
-    size_t      count;
+  const char **names; /* interned; do not free individually */
+  AST **values;       /* read-only; valid until snapshot freed */
+  size_t count;
 } OptConstantSnapshot;
 
 OptConstantSnapshot *opt_constant_snapshot(void);
-void                 opt_constant_snapshot_free(OptConstantSnapshot *snap);
-
+void opt_constant_snapshot_free(OptConstantSnapshot *snap);
 
 /// Diagnostic helpers
 //
@@ -330,9 +315,7 @@ void                 opt_constant_snapshot_free(OptConstantSnapshot *snap);
 //  opt_stats_reset: zero all fields of stats.
 //
 void opt_stats_print(const OptimizationStats *stats,
-                     const OptimizationOptions *options,
-                     FILE *fp);
+                     const OptimizationOptions *options, FILE *fp);
 void opt_stats_reset(OptimizationStats *stats);
-
 
 #endif /* OPTIMIZATIONS_H */

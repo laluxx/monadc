@@ -59,14 +59,18 @@ import Sequence
 import Data.Bool
 import Data.Char
 import Data.Either
+import Data.Nat
+import Primitive
 import Function
 import Text.Format
 
 module Text.Unicode
   [UnicodeScalar UnicodeError MalformedUTF8 InvalidScalar
    unicode-version replacement-character replacement-scalar
+   unicode-scalar-to-nat
    unicode-scalar unicode-scalar-value
-   byte-count valid-scalar? ascii-byte? continuation-byte? utf8-prefix-width bytes-prefix->text
+   byte-count valid-scalar? ascii-byte? continuation-byte? utf8-prefix-width
+   bytes-prefix->text bytes-prefix-to-text
    valid-utf8? decode-utf8 decode-utf8-scalars-result
    encode-scalar encode-scalar-result encode-unicode-scalar
    scalars->text scalars->text-result scalar-count
@@ -113,6 +117,13 @@ define unicode-scalar-value :: UnicodeScalar -> Int
   [UnicodeScalarValue value] -> value
 
 
+primitive primNonnegativeIntToNat : Int -> Nat
+
+
+define unicode-scalar-to-nat :: UnicodeScalar -> Nat
+  [UnicodeScalarValue value] -> primNonnegativeIntToNat value
+
+
 define byte-count :: String -> Int
   text -> length text
 
@@ -127,33 +138,73 @@ define continuation-byte? :: Int -> Bool
        | otherwise           -> False
 
 
+define byte-between? :: Int -> Int -> Int -> Bool
+  value low high -> (and? (>= value low) (<= value high))
+
+
+define valid-two-byte-prefix? :: Int -> Int -> Bool
+  first second ->
+    (and? (byte-between? first 0xc2 0xdf) (continuation-byte? second))
+
+
+define valid-three-byte-prefix? :: Int -> Int -> Int -> Bool
+  first second third ->
+    (or? (and? (= first 0xe0)
+               (and? (byte-between? second 0xa0 0xbf) (continuation-byte? third)))
+         (or? (and? (byte-between? first 0xe1 0xec)
+                    (and? (continuation-byte? second) (continuation-byte? third)))
+              (or? (and? (= first 0xed)
+                         (and? (byte-between? second 0x80 0x9f) (continuation-byte? third)))
+                   (and? (byte-between? first 0xee 0xef)
+                         (and? (continuation-byte? second) (continuation-byte? third))))))
+
+
+define valid-four-byte-prefix? :: Int -> Int -> Int -> Int -> Bool
+  first second third fourth ->
+    (or? (and? (= first 0xf0)
+               (and? (byte-between? second 0x90 0xbf)
+                     (and? (continuation-byte? third) (continuation-byte? fourth))))
+         (or? (and? (byte-between? first 0xf1 0xf3)
+                    (and? (continuation-byte? second)
+                          (and? (continuation-byte? third) (continuation-byte? fourth))))
+              (and? (= first 0xf4)
+                    (and? (byte-between? second 0x80 0x8f)
+                          (and? (continuation-byte? third) (continuation-byte? fourth))))))
+
+
+define utf8-prefix-width-three-or-less :: Int -> Int -> Int -> Int
+  first second third ->
+    (if (valid-three-byte-prefix? first second third)
+        3
+        (if (valid-two-byte-prefix? first second)
+            2
+            (if (<= first 0x7f) 1 0)))
+
+
 define utf8-prefix-width :: [Int] -> Int
-  [first second third fourth|rest]
-    | and? (= first 0xf0) (and? (>= second 0x90) (and? (<= second 0xbf) (and? (continuation-byte? third) (continuation-byte? fourth)))) -> 4
-    | and? (>= first 0xf1) (and? (<= first 0xf3) (and? (continuation-byte? second) (and? (continuation-byte? third) (continuation-byte? fourth)))) -> 4
-    | and? (= first 0xf4) (and? (>= second 0x80) (and? (<= second 0x8f) (and? (continuation-byte? third) (continuation-byte? fourth)))) -> 4
-  [first second third|rest]
-    | and? (= first 0xe0) (and? (>= second 0xa0) (and? (<= second 0xbf) (continuation-byte? third))) -> 3
-    | and? (>= first 0xe1) (and? (<= first 0xec) (and? (continuation-byte? second) (continuation-byte? third))) -> 3
-    | and? (= first 0xed) (and? (>= second 0x80) (and? (<= second 0x9f) (continuation-byte? third))) -> 3
-    | and? (>= first 0xee) (and? (<= first 0xef) (and? (continuation-byte? second) (continuation-byte? third))) -> 3
-  [first second|rest]
-    | and? (>= first 0xc2) (and? (<= first 0xdf) (continuation-byte? second)) -> 2
-  [first|rest]
-    | first <= 0x7f -> 1
-    | otherwise     -> 0
-  []                -> 0
+  [first second third fourth|rest] ->
+    (if (valid-four-byte-prefix? first second third fourth)
+        4
+        (utf8-prefix-width-three-or-less first second third))
+  [first second third|rest] -> (utf8-prefix-width-three-or-less first second third)
+  [first second|rest] ->
+    (if (valid-two-byte-prefix? first second)
+        2
+        (if (<= first 0x7f) 1 0))
+  [first|rest] -> (if (<= first 0x7f) 1 0)
+  [] -> 0
+
+
+define bytes-prefix-to-text :: Int -> [Int] -> String
+  width [] -> ""
+  width [byte|rest] ->
+    (if (<= width 0)
+        ""
+        ((char->text (chr byte)) ++ (bytes-prefix-to-text (width - 1) rest)))
 
 
 define bytes-prefix->text :: Int -> [Int] -> String
-  width [] -> ""
-  width [byte|rest]
-    | width <= 0 -> ""
-    | otherwise  -> ((char->text (chr byte)) ++ (bytes-prefix->text (width - 1) rest))
-
-
-define byte-between? :: Int -> Int -> Int -> Bool
-  value low high -> (and? (>= value low) (<= value high))
+  width bytes -> (bytes-prefix-to-text width bytes)
 
 
 define continuation-in? :: Int -> Int -> Int -> Bool
@@ -233,20 +284,20 @@ define encode-unicode-scalar :: UnicodeScalar -> String
 
 
 define encode-scalar-result :: Int -> Either UnicodeError String
-  scalar ->
-    (match (unicode-scalar scalar) with
-     | (Left error) -> (Left error)
-     | (Right value) -> (Right (encode-unicode-scalar value)))
+  scalar -> encode-scalar-result-from (unicode-scalar scalar)
+
+
+define encode-scalar-result-from :: Either UnicodeError UnicodeScalar -> Either UnicodeError String
+  [Left error] -> Left error
+  [Right value] -> Right (encode-unicode-scalar value)
 
 
 | Compatibility encoder: malformed scalar integers become U+FFFD. New code
 | that must distinguish invalid input should use encode-scalar-result or the
 | opaque UnicodeScalar API instead of relying on replacement semantics.
 define encode-scalar :: Int -> String
-  scalar ->
-    (match (encode-scalar-result scalar) with
-     | (Left _) -> (encode-unicode-scalar replacement-scalar)
-     | (Right text) -> text)
+  scalar | valid-scalar? scalar -> encode-valid-scalar scalar
+         | otherwise           -> encode-unicode-scalar replacement-scalar
 
 
 define scalars->text :: [Int] -> String
@@ -256,13 +307,23 @@ define scalars->text :: [Int] -> String
 
 define scalars->text-result :: [Int] -> Either UnicodeError String
   [] -> Right ""
-  [scalar|rest] ->
-    (match (encode-scalar-result scalar) with
-     | (Left error) -> (Left error)
-     | (Right head) ->
-         (match (scalars->text-result rest) with
-          | (Left error) -> (Left error)
-          | (Right tail) -> (Right (head ++ tail))))
+  [scalar|rest] -> combine-scalar-and-tail scalar rest
+
+
+define combine-scalar-and-tail :: Int -> [Int] -> Either UnicodeError String
+  scalar rest ->
+    combine-encoded-scalar-and-tail (encode-scalar-result scalar) rest
+
+
+define combine-encoded-scalar-and-tail :: Either UnicodeError String -> [Int] -> Either UnicodeError String
+  [Left error] _ -> Left error
+  [Right text] rest ->
+    combine-scalar-text-tail text (scalars->text-result rest)
+
+
+define combine-scalar-text-tail :: String -> Either UnicodeError String -> Either UnicodeError String
+  _ [Left error] -> Left error
+  text [Right suffix] -> Right (text ++ suffix)
 
 
 define prepend-scalar :: Int -> [Int] -> [Int]
@@ -455,8 +516,7 @@ define next-regional-run :: Int -> Int -> Int
 
 
 define joiner-code :: Int -> Int
-  scalar | = 0x200d  -> 1
-         | otherwise -> 0
+  scalar -> if (scalar = (Int 0x200d)) then (Int 1) else (Int 0)
 
 
 define grapheme-count-scalars :: [Int] -> Int -> Int -> Int -> Int -> Int
@@ -494,19 +554,20 @@ define wide-scalar? :: Int -> Bool
 
 
 define scalar-width :: Int -> Int
-  scalar | control-scalar? scalar     -> 0
-         | combining-scalar? scalar   -> 0
-         | variation-selector? scalar -> 0
-         | = 0x200d                   -> 0
-         | regional-indicator? scalar -> 2
-         | wide-scalar? scalar        -> 2
-         | otherwise                  -> 1
+  scalar ->
+    if (control-scalar? scalar) then (Int 0)
+    else if (combining-scalar? scalar) then (Int 0)
+    else if (variation-selector? scalar) then (Int 0)
+    else if (scalar = (Int 0x200d)) then (Int 0)
+    else if (regional-indicator? scalar) then (Int 2)
+    else if (wide-scalar? scalar) then (Int 2)
+    else (Int 1)
 
 
 define maximum :: Int -> Int -> Int
   left right
-    | left >= right -> id left
-    | otherwise     -> id right
+    | left >= right -> left
+    | otherwise     -> right
 
 
 define display-width-scalars :: [Int] -> Int -> Int -> Int -> Int -> Int -> Int
@@ -521,8 +582,8 @@ define display-width :: String -> Int
   text -> display-width-scalars (decode-utf8 text) 0 0 -1 0 0
 
 
-;; Compatibility name retained for existing renderers.  Its meaning is now
-;; unambiguously terminal display columns, not scalar count.
+| Compatibility name retained for existing renderers.  Its meaning is now
+| unambiguously terminal display columns, not scalar count.
 define text-width :: String -> Int
   text -> display-width text
 
@@ -546,6 +607,7 @@ tests
   assert-eq (show (decode-utf8 "Aλ🙂")) "(65 955 128578)" "decode UTF-8 scalars"
   assert-eq (scalar-count "Aλ🙂") 3 "scalar count differs from byte count"
   assert-eq (encode-scalar 0x03bb) "λ" "UTF-8 encodes a two-byte scalar"
+  assert-eq (encode-scalar 0xd800) "�" "compatibility encoder replaces an invalid scalar"
   assert-eq (encode-scalar 0x1f642) "🙂" "UTF-8 encodes a supplementary scalar"
   assert-eq (scalars->text ⌜0x41 0x03bb 0x1f642⌝) "Aλ🙂" "scalar sequences encode as text"
   assert-eq (valid-utf8? (bytes-prefix->text 2 (list 0xc0 0x80))) False "overlong UTF-8 is rejected"

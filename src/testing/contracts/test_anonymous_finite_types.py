@@ -61,8 +61,14 @@ define keep :: {Yes, No} -> {Yes No}
             self.assertEqual(execution.stdout.strip(), "Yes")
 
             ir = src.with_suffix(".ll").read_text(encoding="utf-8")
-            self.assertRegex(ir, r"define\s+i1\s+@(?:choose|\"choose\")\(i1")
-            self.assertRegex(ir, r"define\s+i1\s+@(?:keep|\"keep\")\(i1")
+            self.assertRegex(
+                ir,
+                r"define\s+i1\s+@(?:(?:Main__)?choose|\"(?:Main__)?choose\")\(i1",
+            )
+            self.assertRegex(
+                ir,
+                r"define\s+i1\s+@(?:(?:Main__)?keep|\"(?:Main__)?keep\")\(i1",
+            )
 
 
 if __name__ == "__main__":

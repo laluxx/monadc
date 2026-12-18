@@ -1,0 +1,63 @@
+/* Paper-buffer view: substitutes a buffer for the selected window content. */
+.monad-buffer-hidden{display:none!important}
+.monad-buffer{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0;overflow:hidden;background:var(--paper-raised,#fff);color:var(--ink,#26362e)}
+.monad-buffer[hidden]{display:none!important}
+.monad-buffer-toolbar{flex-shrink:0;display:flex;align-items:center;gap:1rem;border-bottom:1px solid var(--line,#d4d9d0);padding:.65rem clamp(1rem,2.2vw,2.8rem);font:600 .75rem/1.4 ui-monospace,monospace;letter-spacing:.03em;color:var(--pine,#315741)}
+.monad-buffer-toolbar button{border:0;background:none;color:inherit;padding:.3rem;cursor:pointer}
+.monad-buffer-name{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.monad-buffer-content{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable;padding:clamp(1rem,2.7vw,3rem) clamp(1rem,4vw,4.8rem);scroll-behavior:auto}
+.monad-buffer-search{display:flex;gap:1rem;padding-bottom:1.1rem;border-bottom:1px solid var(--line,#ddd)}
+.monad-buffer-search input{flex:1;min-width:0;border:0;outline:0;font:1.1rem ui-sans-serif,system-ui;color:inherit;background:transparent}
+.monad-buffer-search button,.monad-buffer-history button{border:0;background:none;color:var(--pine,#315741);cursor:pointer;font:500 .8rem ui-sans-serif,system-ui}
+.monad-buffer-history{display:flex;gap:1.2rem;margin:1rem 0}.monad-buffer-history button:disabled{opacity:.35}
+.monad-buffer-article{width:min(100%,900px);margin:0 auto}
+.monad-buffer-article .wiki-article-title{font:400 clamp(2.2rem,4vw,3.4rem)/1.13 Georgia,serif;letter-spacing:-.045em}
+.monad-buffer-article .wiki-article-paragraph{font:400 clamp(1.04rem,1.2vw,1.2rem)/1.9 Georgia,serif}
+.monad-buffer-status,.monad-buffer-error{font:italic 1.15rem/1.8 Georgia,serif;color:var(--muted,#687a6a)}
+.monad-buffer-error{color:#a13e36}
+.monad-org-paper{max-width:900px;margin:auto;padding-bottom:7rem;font-family:Georgia,"Noto Serif",serif;font-size:clamp(1.08rem,1.3vw,1.28rem);line-height:1.95;color:var(--ink,#213328)}
+.org-cover{padding-bottom:1.5rem;margin-bottom:2rem;border-bottom:1px solid var(--line,#d7ddd4)}
+.org-overline{font:650 .7rem ui-monospace,monospace;color:var(--muted,#6e8271);letter-spacing:.16em}
+.org-document-title{font:400 clamp(2.3rem,4.2vw,4.4rem)/1.12 Georgia,serif;letter-spacing:-.05em;margin:.7rem 0 1rem}
+.org-description{font:italic 1.2rem/1.6 Georgia,serif;color:#648271}
+.org-heading{font-family:Georgia,serif;font-weight:500;letter-spacing:-.025em;line-height:1.35;margin:2.2em 0 .6em}
+.org-heading:first-child{margin-top:0}
+.org-paragraph{margin:.5em 0 1.25em;overflow-wrap:anywhere}
+.org-link{color:var(--pine,#2a684c);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:4px;cursor:pointer}
+.org-link:hover{color:var(--clay,#b45436)}
+.org-link-command::after{content:' ↗';font:650 .65rem ui-monospace,monospace}
+.org-list{margin:1rem 0 1.4rem;padding-left:1.8em}
+.org-list li{padding:.18rem 0}
+.org-source{margin:1.4rem 0;padding:1.2rem 0;border:0;border-top:1px solid var(--line,#dad);border-bottom:1px solid var(--line,#dad);background:transparent;overflow:auto;white-space:pre;font: .88rem/1.65 MapleMono,ui-monospace,monospace}
+.org-quote{margin:1.5rem 0;padding:.6rem 0 .6rem 1.5rem;border-left:2px solid var(--pine,#2b6043);font-style:italic}
+.org-table{border-collapse:collapse;margin:1.5rem 0;width:100%;font-size:.83em}.org-table td,.org-table th{border-bottom:1px solid var(--line,#ddd);padding:.6rem;text-align:left}
+.org-todo{font:700 .7rem ui-monospace,monospace;letter-spacing:.09em;margin-right:.8em;color:#b2703d}.org-todo-done{color:#3c7651}
+.org-tag{display:inline-block;margin-left:.4em;font:600 .62rem ui-monospace,monospace;color:var(--muted);letter-spacing:.06em}
+.org-tag::before{content:'#'}
+.org-icon{color:var(--pine,#265738);font:700 1em ui-monospace,monospace}
+.org-color-success{color:#2d7950}.org-color-danger{color:#b04943}.org-color-warning{color:#b2762c}.org-color-info{color:#4779a5}.org-color-accent{color:#954bb5}.org-color-muted{color:#738178}.org-color-math{color:#5d54a3}.org-color-code{color:#316f72}
+@media(max-width:740px){.monad-buffer-toolbar{flex-wrap:wrap}.monad-buffer-content{padding:1rem}.org-document-title{font-size:2.1rem}}
+
+/* Emacs buffer selection: a true modal minibuffer, not a sidebar. */
+.monad-buffer-switch-dialog {
+  width:min(38rem,calc(100vw - 2rem));max-height:min(75vh,48rem);
+  border:1px solid var(--line,#d0d8cf);border-radius:6px;
+  padding:clamp(1.15rem,2vw,2rem);overflow:auto;
+  background:var(--paper-raised,#fafcf9);color:var(--ink,#24372a);
+  box-shadow:0 16px 65px #14271b33;
+}
+.monad-buffer-switch-dialog::backdrop{background:#14231b55}
+.monad-buffer-switch-dialog h2{margin:0 0 .3rem;font:400 clamp(1.6rem,3vw,2.1rem)/1.2 Georgia,serif}
+.monad-buffer-switch-dialog p{margin:.3rem 0 1.1rem;font:400 .86rem/1.5 ui-sans-serif,system-ui;color:var(--muted,#657267)}
+.monad-buffer-switch-dialog input{box-sizing:border-box;width:100%;border:0;border-bottom:2px solid var(--pine,#315741);border-radius:0;background:transparent;color:inherit;padding:.75rem .15rem;font:1.05rem ui-sans-serif,system-ui;outline-offset:3px}
+.monad-buffer-switch-results{margin-top:1rem;max-height:40vh;overflow:auto}
+.monad-buffer-switch-choice{display:block;width:100%;border:0;border-bottom:1px solid var(--line,#ddd);border-radius:0;padding:.7rem .4rem;background:transparent;color:inherit;text-align:left;font:500 .87rem/1.45 ui-monospace,monospace;cursor:pointer}
+.monad-buffer-switch-choice[aria-selected="true"],.monad-buffer-switch-choice:hover{background:var(--mint,#e5eee6);color:var(--pine-deep,#224d36)}
+.monad-buffer-switch-choice:focus-visible{outline:2px solid var(--pine,#315741);outline-offset:-2px}
+.monad-buffer-list{list-style:none;padding:0;margin:1.5rem 0}
+.monad-buffer-list li{border-bottom:1px solid var(--line,#ddd)}
+.monad-buffer-list button{border:0;width:100%;padding:1rem 0;background:transparent;text-align:left;color:var(--pine,#315741);font:500 1rem/1.4 ui-monospace,monospace;cursor:pointer}
+.monad-buffer-list button:hover,.monad-buffer-list button:focus-visible{text-decoration:underline;text-underline-offset:4px}
+
+.monad-buffer-switch-cancel{margin-top:1rem;border:0;background:transparent;color:var(--pine,#315741);font:600 .85rem/1.4 ui-sans-serif,system-ui;text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.monad-buffer-switch-cancel:focus-visible{outline:2px solid currentColor;outline-offset:3px}

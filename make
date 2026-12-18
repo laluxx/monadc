@@ -777,7 +777,7 @@ def discover_project() -> Project:
         target = target[:-4]
     name = os.environ.get("MAKE_PROJECT_NAME", "").strip() or target or ROOT.name
     runtime_lib = os.environ.get("MAKE_RUNTIME_LIB", "").strip() or parse_make_var("RUNTIME_LIB") or "libmonad.a"
-    source_dirs = [p for p in ("src", "include", "core", "lib", "tests", "context", "docs", "scripts") if (ROOT / p).exists()]
+    source_dirs = [p for p in ("src", "include", "core", "lib", "tests", "mark", "docs", "scripts") if (ROOT / p).exists()]
     source_files = [p for p in ("Makefile", "makefile", "GNUmakefile", "make", "main.c", "runtime.c", "runtime.h") if (ROOT / p).exists()]
     package_files = [
         p
@@ -863,7 +863,7 @@ class BuildConfig:
 
     @cached_property
     def common_cflags(self) -> list[str]:
-        flags = ["-Wall", "-Wextra", "-std=c99", "-fPIC"]
+        flags = ["-Wall", "-Wextra", "-Werror", "-std=c99", "-fPIC"]
         flags.extend(self.llvm_cflags)
         flags.extend(shlex.split(os.environ.get("CFLAGS", "")))
         if self.mode == "debug":
@@ -932,7 +932,15 @@ def _source_sets() -> dict[str, list[Path]]:
     # The runtime library is an exported ABI contract (inputs to libmonad.a,
     # embedded libs, and the compiler library), so its membership is listed
     # explicitly and deliberately instead of being discovered.
-    runtime = [src / name for name in ("arena.c", "runtime.c", "runtime_errors.c", "runtime_control.c")]
+    runtime = [
+        src / name for name in (
+            "arena.c",
+            "runtime.c",
+            "runtime_errors.c",
+            "compiler_diagnostic.c",
+            "runtime_control.c",
+        )
+    ]
     if host_os() != "windows":
         runtime.append(src / "mimg" / "control.c")
 
@@ -944,13 +952,22 @@ def _source_sets() -> dict[str, list[Path]]:
         compiler = [path for path in compiler if path.name != "debugger.c"]
     for directory in ("qtt", "concurrency", "effects", "tooling", "emit"):
         compiler.extend(sorted((src / directory).glob("*.c")))
+    if host_os() != "windows":
+        compiler.extend([
+            src / "mimg" / "mimg.c",
+            src / "mimg" / "cache.c",
+        ])
+    # The REPL's persistent JIT-object cache fingerprints build and source
+    # identity with the same SHA-256 primitive used by HIR images.
+    compiler.append(src / "HIR" / "src" / "hir_sha256.c")
     compiler.append(src / "embed" / "frontend_transaction.c")
 
     embed = [
         src / "embed" / name
         for name in ("runtime.c", "foreign.c", "registry.c", "value.c",
-                     "object_space.c", "monad.c")
+                     "object_space.c", "monad.c", "diagnostic_status.c")
     ]
+    embed.append(src / "compiler_diagnostic.c")
 
     # libmonad-compiler: the embeddable compiler library.  Membership is
     # derived from the sources the executable links, by directory convention
@@ -967,7 +984,8 @@ def _source_sets() -> dict[str, list[Path]]:
     #   - embed.c/monad.c belong to the separate libmonad-embed set.
     api_frontend_only: dict[str, set[str]] = {
         "*": {  # top-level src/*.c
-            "buildsystem.c", "bytecode.c", "cli.c", "completion.c", "config.c",
+            "buildsystem.c", "bytecode.c", "bytecode_lowering.c", "cli.c",
+            "completion.c", "config.c",
             "debugger.c", "dep.c", "live_eval.c", "main.c", "module_export.c",
             "optimizations.c", "spirv.c", "typst_emit.c",
         },
@@ -1320,30 +1338,39 @@ def _signature_matches(path: Path, signature: str) -> bool:
     return payload.get("version") == 1 and payload.get("signature") == signature
 
 
-def _read_depfile(path: Path) -> list[Path]:
+def _read_depfile(path: Path) -> list[str]:
     """Read the first Make depfile rule emitted by ``-MMD -MP``."""
     try:
         text = path.read_text(encoding="utf-8", errors="surrogateescape")
     except OSError:
         return []
-    logical = text.replace("\\\n", " ")
-    first = logical.splitlines()[0] if logical.splitlines() else ""
+    newline = text.find("\n")
+    while newline >= 0:
+        line_end = newline - 1 if newline and text[newline - 1] == "\r" else newline
+        if line_end and text[line_end - 1] == "\\":
+            newline = text.find("\n", newline + 1)
+            continue
+        break
+    first = text[:newline] if newline >= 0 else text
+    first = first.replace("\\\r\n", " ").replace("\\\n", " ").rstrip("\r")
     separator = first.find(": ")
     if separator < 0:
         separator = first.find(":")
     if separator < 0:
         return []
     raw = first[separator + 1:]
-    try:
-        tokens = shlex.split(raw, posix=True)
-    except ValueError:
+    if "\\" not in raw and "'" not in raw and '"' not in raw:
         tokens = raw.split()
-    deps: list[Path] = []
+    else:
+        try:
+            tokens = shlex.split(raw, posix=True)
+        except ValueError:
+            tokens = raw.split()
+    deps: list[str] = []
     for token in tokens:
-        dep = Path(token)
-        if not dep.is_absolute():
-            dep = ROOT / dep
-        deps.append(dep)
+        if not os.path.isabs(token):
+            token = os.path.join(os.fspath(ROOT), token)
+        deps.append(token)
     return deps
 
 
@@ -1351,15 +1378,16 @@ def _compile_command(
     source: Path, output: Path, config: BuildConfig, *, embed: bool = False,
     depfile: Path | None = None, dep_target: Path | None = None,
 ) -> list[str]:
-    flags = config.common_cflags.copy()
     if embed:
-        flags.extend(["-fvisibility=hidden", "-DMONAD_EMBED_BUILD"])
+        extra_flags = ("-fvisibility=hidden", "-DMONAD_EMBED_BUILD")
     elif source.name == "ffi.c":
-        flags.extend(config.ffi_cflags)
+        extra_flags = config.ffi_cflags
+    else:
+        extra_flags = ()
     depfile = depfile or _depfile_path(output)
     dep_target = dep_target or output
     return [
-        config.cc, *config.cppflags, *flags,
+        config.cc, *config.cppflags, *config.common_cflags, *extra_flags,
         "-MMD", "-MP", "-MF", str(depfile), "-MQ", str(dep_target),
         "-c", str(source), "-o", str(output),
     ]
@@ -1399,7 +1427,7 @@ def _freshness_receipt_matches(output: Path, signature: str,
     return True
 
 
-def _inputs_are_current(output: Path, inputs: list[Path],
+def _inputs_are_current(output: Path, inputs: list[str | Path],
                         telemetry: FreshnessTelemetry | None, *, miss_reason: str) -> bool:
     """Return whether every input is present and no newer than ``output``."""
     started = time.perf_counter()
@@ -1408,7 +1436,7 @@ def _inputs_are_current(output: Path, inputs: list[Path],
         output_mtime = output.stat().st_mtime_ns
         for path in inputs:
             try:
-                if path.stat().st_mtime_ns > output_mtime:
+                if os.stat(path).st_mtime_ns > output_mtime:
                     current = False
                     break
             except OSError:
@@ -1436,7 +1464,7 @@ def _compile_is_current(source: Path, output: Path, depfile: Path,
     dependencies = _read_depfile(depfile)
     if telemetry:
         telemetry.depfile_seconds += time.perf_counter() - started
-    if not dependencies or source not in dependencies:
+    if not dependencies or os.fspath(source) not in dependencies:
         if telemetry:
             telemetry.dependencies += len(dependencies)
             telemetry.miss("depfile")
@@ -1473,28 +1501,31 @@ def _bounded_parallel_map(executor: ThreadPoolExecutor, function, items: list[ob
 
 
 def _compile_units(units: list[CompileUnit], config: BuildConfig, *, jobs: int,
-                   profile: BuildProfile | None = None) -> list[dict[str, object]]:
+                   profile: BuildProfile | None = None) -> None:
     planning_started = time.perf_counter()
-    entries: list[dict[str, object]] = []
     pending: list[tuple[CompileUnit, Path, Path, list[str], str]] = []
     seen_outputs: set[Path] = set()
+    seen_output_dirs: set[Path] = set()
     for unit in units:
         output = _object_path(unit.source, unit.kind, config.mode)
         if output in seen_outputs:
             continue
         seen_outputs.add(output)
-        output.parent.mkdir(parents=True, exist_ok=True)
+        output_dir = output.parent
+        if output_dir not in seen_output_dirs:
+            seen_output_dirs.add(output_dir)
+            output_dir.mkdir(parents=True, exist_ok=True)
         depfile = _depfile_path(output)
         command_started = time.perf_counter()
-        canonical = _compile_command(unit.source, output, config, embed=unit.embed)
+        canonical = _compile_command(
+            unit.source, output, config, embed=unit.embed, depfile=depfile
+        )
         if profile:
             profile.compile_freshness.command_seconds += time.perf_counter() - command_started
         signature_started = time.perf_counter()
         command_signature = _compile_signature(canonical, config)
         if profile:
             profile.compile_freshness.signature_seconds += time.perf_counter() - signature_started
-        entries.append({"directory": str(ROOT), "file": str(unit.source.resolve()),
-                        "arguments": canonical})
         if _compile_is_current(
             unit.source, output, depfile, command_signature,
             profile.compile_freshness if profile else None,
@@ -1538,13 +1569,12 @@ def _compile_units(units: list[CompileUnit], config: BuildConfig, *, jobs: int,
         started = time.perf_counter()
         record_start = len(profile.compile_records) if profile else 0
         with ThreadPoolExecutor(max_workers=max(1, jobs)) as executor:
-            _bounded_parallel_map(executor, compile_one, list(pending), jobs=max(1, jobs))
+            _bounded_parallel_map(executor, compile_one, pending, jobs=max(1, jobs))
         if profile:
             profile.compile_wall_seconds += time.perf_counter() - started
             profile.compiler_seconds += sum(
                 elapsed for _source, elapsed in profile.compile_records[record_start:]
             )
-    return entries
 
 
 def _action_signature(label: str, command: list[str], config: BuildConfig,
@@ -2882,11 +2912,11 @@ HANDOFF_GENERATED_ROOTS = {
 HANDOFF_GENERATED_FILES = {
     HANDOFF_FILENAME, SOURCE_MANIFEST_FILENAME, AGENT_BUILD_FILENAME,
     "CMakeCache.txt", "compile_commands.json", ".last-failures",
-    ".test-results.json", ".last-first-failure.org",
+    ".test-results.json", ".last-first-failure.org", "core.tar.gz",
 }
 HANDOFF_GENERATED_SUFFIXES = (
     ".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe", ".pyc", ".pyo",
-    ".gcda", ".gcno", ".profraw", ".profdata", ".mqti", ".msem", ".ll", ".bc", ".tmp",
+    ".gcda", ".gcno", ".profraw", ".profdata", ".mqti", ".msem", ".ll", ".bc", ".tmp", ".core",
 )
 
 
@@ -2919,7 +2949,7 @@ def _lexical_link_within_root(relative_path: str, target: str) -> bool:
     return True
 
 
-def _handoff_ignored(relative: str) -> bool:
+def _handoff_ignored(relative: str, root: Path = ROOT) -> bool:
     relpath = _safe_relpath(relative)
     parts = relpath.split("/")
     name = parts[-1]
@@ -2930,6 +2960,10 @@ def _handoff_ignored(relative: str) -> bool:
     if name.startswith(".#") or name.endswith("~") or name == ".DS_Store":
         return True
     if name.endswith(PATCH_EXTENSION):
+        return True
+    if is_elf_core_dump(root / relpath):
+        return True
+    if is_generated_core_artifact(root / relpath, relpath):
         return True
     return name.endswith(HANDOFF_GENERATED_SUFFIXES)
 
@@ -2960,13 +2994,15 @@ def _git_workspace_paths(root: Path) -> list[str] | None:
             continue
         path = root / relpath
         if path.is_file() or path.is_symlink():
+            if is_elf_core_dump(path):
+                continue
             seen.add(relpath)
             out.append(relpath)
     for raw in untracked.stdout.split("\0"):
         if not raw:
             continue
         relpath = _safe_relpath(raw)
-        if relpath in seen or _handoff_ignored(relpath):
+        if relpath in seen or _handoff_ignored(relpath, root):
             continue
         path = root / relpath
         if path.is_file() or path.is_symlink():
@@ -2989,7 +3025,7 @@ def _scanned_workspace_paths(root: Path) -> list[str]:
         for name in sorted(dirs):
             path = current_path / name
             relative = path.relative_to(root).as_posix()
-            if _handoff_ignored(relative):
+            if _handoff_ignored(relative, root):
                 continue
             if path.is_symlink():
                 out.append(relative)
@@ -3000,7 +3036,7 @@ def _scanned_workspace_paths(root: Path) -> list[str]:
         for name in sorted(files):
             path = current_path / name
             relative = path.relative_to(root).as_posix()
-            if _handoff_ignored(relative):
+            if _handoff_ignored(relative, root):
                 continue
             if path.is_symlink() or path.is_file():
                 out.append(relative)
@@ -3476,7 +3512,7 @@ def _restore_backup_entry(backup_root: Path, relative: str, existed: bool) -> No
 def write_agent_build(package_dir: Path, *, with_binaries: bool, with_vendor: bool) -> None:
     included = [
         "the complete authored working tree (tracked plus unignored new files)",
-        "all compiler/runtime/core/tests/docs/context/examples/tooling/CI configuration present in the checkout",
+        "all compiler/runtime/core/tests/docs/mark/examples/tooling/CI configuration present in the checkout",
         ".agents/skills/monad-handoff/SKILL.md — canonical reasoning-agent round-trip procedure",
         f"{HANDOFF_FILENAME} — cryptographic base/current snapshots for safe round-trip patching",
         f"{SOURCE_MANIFEST_FILENAME} — whole-package hashes for archive integrity",
@@ -3606,9 +3642,7 @@ def run_tar(args: list[str], ctx: AppContext) -> int:
     compat_with_vendor = "--with-vendor" in args
     allow_delete = "--allow-delete" in args or env_flag("MAKE_TAR_ALLOW_DELETE", False)
     verify_build = "--no-verify" not in args and env_flag("MAKE_TAR_VERIFY", True)
-    # --with-context remains accepted as a compatibility no-op: full handoffs now
-    # include every authored workspace file by definition.
-    known = {"--with-binaries", "--with-vendor", "--with-context", "--thin", "--allow-delete", "--no-verify"}
+    known = {"--with-binaries", "--with-vendor", "--thin", "--allow-delete", "--no-verify"}
     unknown = [arg for arg in args if arg not in known]
     if unknown:
         die("tar: unknown option(s): " + " ".join(unknown))
@@ -4320,7 +4354,7 @@ def resolve_jobs(requested: int) -> tuple[int, str]:
         jobs = max(2, jobs)
     total_memory = total_memory_bytes()
     available_memory = available_memory_bytes() or total_memory
-    per_job_mb = env_int("MAKE_JOB_MEMORY_MB", 1536, minimum=1)
+    per_job_mb = env_int("MAKE_JOB_MEMORY_MB", 1024, minimum=1)
     if available_memory > 0 and per_job_mb > 0:
         memory_jobs = max(1, available_memory // (per_job_mb * 1024 * 1024))
         jobs = min(jobs, int(memory_jobs))
@@ -4443,14 +4477,17 @@ def check_source_hygiene() -> int:
 
 GENERATED_DIR_NAMES = frozenset({
     "__pycache__", ".pytest_cache", ".monadc-test-artifacts", "CMakeFiles",
+    "node_modules",
 })
 GENERATED_SUFFIXES = frozenset({
-    ".mqti", ".msem", ".ll", ".bc", ".o", ".obj", ".pyc", ".pyo",
+    ".mqti", ".msem", ".ll", ".bc", ".o", ".obj", ".a", ".d", ".pyc", ".pyo",
     ".gcda", ".gcno", ".profraw", ".profdata", ".tmp", ".witnesses",
+    ".core",
 })
 GENERATED_EXACT_PATHS = frozenset({
     "MANIFEST.json",
     "compile_commands.json",
+    "core.tar.gz",
     "libmonad-embed.a", "libmonad-embed.so", "libmonad-embed.dll",
     "libmonad-compiler.a", "libmonad-compiler.so", "libmonad-compiler.dll",
     "CMakeCache.txt",
@@ -4465,6 +4502,11 @@ GENERATED_TREE_PATHS = frozenset({
     "build", ".hooks",
     "dist",
     ".dryc",
+    ".cache",
+    "core/build",
+    "src/emit/build",
+    "src/embed/build",
+    "src/HIR/build",
     "tests/.last-failures",
 })
 PRESERVED_SOURCE_ARTIFACTS = frozenset()
@@ -4549,8 +4591,7 @@ def generated_artifacts() -> list[Path]:
             if rel.startswith(("tests/", "how_to/")) and path.suffix == "" and os.access(path, os.X_OK):
                 found.add(path)
                 continue
-            # Core JSON is compiler interface/cache output. JSON elsewhere may be source/golden data.
-            if path.suffix.lower() == ".json" and rel.startswith("core/"):
+            if is_generated_core_artifact(path, rel):
                 found.add(path)
     return sorted(found, key=lambda path: (len(path.parts), path.as_posix()))
 
@@ -4566,6 +4607,59 @@ def artifact_size(path: Path) -> int:
     return 0
 
 
+NATIVE_EXECUTABLE_MAGICS = frozenset({
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca",
+})
+
+
+def is_extensionless_core_binary(path: Path, relative: str) -> bool:
+    """Identify compiler-produced extensionless native executables under core/."""
+    if not relative.startswith("core/") or Path(relative).suffix or path.is_symlink():
+        return False
+    try:
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or not metadata.st_mode & 0o111:
+            return False
+        with path.open("rb") as source:
+            magic = source.read(4)
+    except OSError:
+        return False
+    return magic in NATIVE_EXECUTABLE_MAGICS or magic.startswith(b"MZ")
+
+
+def is_elf_core_dump(path: Path) -> bool:
+    """Recognize ELF core-dump files without reading their potentially huge payloads."""
+    if not path.name.startswith(("core", "vgcore")) or path.is_symlink():
+        return False
+    try:
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode):
+            return False
+        with path.open("rb") as source:
+            header = source.read(18)
+    except OSError:
+        return False
+    if len(header) < 18 or header[:4] != b"\x7fELF":
+        return False
+    byte_order = {1: "little", 2: "big"}.get(header[5])
+    return byte_order is not None and int.from_bytes(header[16:18], byte_order) == 4
+
+
+def is_generated_core_artifact(path: Path, relative: str) -> bool:
+    """Classify core compiler outputs shared by cleanup and source packaging."""
+    if not relative.startswith("core/"):
+        return False
+    if path.suffix.lower() == ".json" and not relative.startswith("core/tests/"):
+        return True
+    if path.name.endswith(".module.mo") or path.suffix.lower() == ".mldstate":
+        return True
+    return is_extensionless_core_binary(path, relative)
+
+
 def remove_artifact(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink(missing_ok=True)
@@ -4574,45 +4668,57 @@ def remove_artifact(path: Path) -> None:
 
 
 def command_clean(args: list[str], _ctx: AppContext) -> int:
-    """Deep-clean the repository or enforce cleanliness without mutating it."""
+    """Deep-clean generated state globally or within core."""
     check_only = "--check" in args
-    unknown = [arg for arg in args if arg != "--check"]
+    verbose = "--verbose" in args
+    core_only = "core" in args
+    unknown = [arg for arg in args if arg not in {"--check", "--verbose", "core"}]
     if unknown:
         die("clean: unknown option(s): " + " ".join(unknown))
+    if args.count("core") > 1:
+        die("clean: specify the core scope at most once")
 
-    if not check_only:
+    if not check_only and not core_only:
         migrated = _migrate_legacy_handoff_receipts()
         if migrated and UI.verbose:
             UI.log("HANDOFF", f"preserved {migrated} legacy receipt(s) in {rel(HANDOFF_RECEIPT_DIR)}", "accent_soft")
 
     artifacts = generated_artifacts()
+    if core_only:
+        core_root = ROOT / "core"
+        artifacts = [
+            path for path in artifacts
+            if path == core_root or core_root in path.parents
+        ]
+    scope_name = "core" if core_only else "repository"
     if check_only:
         if not artifacts:
-            UI.ok("repository is clean")
+            UI.ok(f"{scope_name} is clean")
             return 0
         total = sum(artifact_size(path) for path in artifacts)
-        UI.error(f"generated repository state detected ({len(artifacts)} paths · {format_bytes(total)})")
-        visible = artifacts if UI.verbose else artifacts[:10]
+        UI.error(f"generated {scope_name} state detected ({len(artifacts)} paths · {format_bytes(total)})")
+        visible = artifacts if UI.verbose or verbose else artifacts[:10]
         for path in visible:
             UI.error_detail(path.relative_to(ROOT).as_posix())
         if len(artifacts) > len(visible):
             UI.hint(f"{len(artifacts) - len(visible)} more paths; use --verbose to inspect all", stream=sys.stderr)
-        UI.hint("run ./make clean, then stage the deletion before committing", stream=sys.stderr)
+        command = "./make clean core" if core_only else "./make clean"
+        UI.hint(f"run {command}, then stage the deletion before committing", stream=sys.stderr)
         return 1
 
     if not artifacts:
-        UI.ok("repository already clean")
+        UI.ok(f"{scope_name} already clean")
         return 0
     total = sum(artifact_size(path) for path in artifacts)
     removed = 0
     for path in sorted(artifacts, key=lambda item: len(item.parts), reverse=True):
         if not (path.exists() or path.is_symlink()):
             continue
-        if UI.verbose:
+        if UI.verbose or verbose:
             UI.log("CLEAN", rel(path), "accent_soft")
         remove_artifact(path)
         removed += 1
-    UI.ok(f"deep clean removed {removed} paths · reclaimed {format_bytes(total)}")
+    UI.ok(f"deep clean removed {removed} {scope_name} paths · reclaimed {format_bytes(total)}")
     return 0
 
 
@@ -4673,12 +4779,13 @@ def command_test(args: list[str], ctx: AppContext) -> int:
     if runner.is_file():
         metadata_only = any(
             arg in {"--list", "--list-targets", "--list-tiers",
-                    "--validate-context-links", "--validate-metadata"}
+                    "--validate-doc-links", "--validate-metadata"}
             for arg in forwarded
         )
+        built_binary: Path | None = None
         if not no_build and not metadata_only:
             UI.step("test phase 1/3 · build debug compiler")
-            build_project("debug", jobs=jobs)
+            built_binary = build_project("debug", jobs=jobs)
         elif no_build and not metadata_only:
             UI.hint("test phase 1/3 · build skipped (--no-build)")
         env = os.environ.copy()
@@ -4689,15 +4796,15 @@ def command_test(args: list[str], ctx: AppContext) -> int:
             )
             return proc.returncode
 
-        binary = find_binary(build_if_missing=not no_build, jobs=jobs)
+        binary = built_binary or find_binary(build_if_missing=not no_build, jobs=jobs)
         if not binary.is_file():
             die(f"test: compiler binary is missing after build: {binary}")
         UI.step("test phase 2/3 · authored .mon verification")
 
         # Keep test subprocesses independent of a concurrent clean/rebuild of
-        # build/.  The staged executable retains checkout-relative discovery
-        # by carrying sibling core and runtime paths.
-        with tempfile.TemporaryDirectory(prefix=".monadc-test-bin-", dir=str(ROOT)) as stage_name:
+        # build/ or the checkout itself. The staged executable retains core
+        # and runtime discovery through its explicit environment and siblings.
+        with tempfile.TemporaryDirectory(prefix="monadc-test-bin-") as stage_name:
             stage = Path(stage_name)
             staged_binary = stage / binary.name
             try:
@@ -4798,8 +4905,21 @@ def command_bench(args: list[str], ctx: AppContext) -> int:
 
 def command_core_tests(args: list[str], ctx: AppContext) -> int:
     build_project("debug", jobs=ctx.jobs)
-    env = {"MONAD_BINARY": str(BUILD_ROOT / "bin" / executable_name("monad"))}
+    env = {
+        "MONAD_BINARY": str(BUILD_ROOT / "bin" / executable_name("monad")),
+        "MONAD_CORE_TEST_JOBS": str(ctx.jobs),
+    }
     return run_python_module("src.testing.core_runner", args, env=env)
+
+
+def command_core(args: list[str], ctx: AppContext) -> int:
+    """Run core tests or clean core outputs before creating a source handoff."""
+    if args and args[0] == "tar":
+        cleaned = command_clean(["core"], ctx)
+        if cleaned != 0:
+            return cleaned
+        return run_tar(args[1:], ctx)
+    return command_core_tests(args, ctx)
 
 
 # The embedding SDK libraries staged at the checkout root. The embedding
@@ -4908,44 +5028,21 @@ def command_runner_contract(args: list[str], ctx: AppContext) -> int:
 
 def command_how_to_tests(args: list[str], ctx: AppContext) -> int:
     if args:
-        die("test-how-to: no arguments are supported")
+        die("how-to tests: no arguments are supported")
     binary = build_project("debug", jobs=ctx.jobs)
     return run_python_module("src.testing.contracts.test_how_to_examples", env={"MONAD_BINARY": str(binary)})
 
 
-def command_context_tests(module: str) -> CommandFunc:
-    def handler(args: list[str], _ctx: AppContext) -> int:
-        return run_python_module(module, args)
-    return handler
+def command_docs(args: list[str], _ctx: AppContext) -> int:
+    die("docs: the mark program is no longer part of this checkout",
+        hint="it lives as a sibling project (../mark relative to this repo); "
+             "run 'make -C ../mark docs' from its own checkout")
 
 
-def command_verify_context(args: list[str], _ctx: AppContext) -> int:
-    if args:
-        die("verify-context: no arguments are supported")
-    for module, module_args in (
-        ("src.testing.contracts.test_context_lint", ["--verbose"]),
-        ("src.testing.contracts.test_context_refs", []),
-        ("src.testing.contracts.test_context_visualizer", []),
-        ("src.testing.contracts.test_context_graph", []),
-    ):
-        result = run_python_module(module, module_args)
-        if result != 0:
-            return result
-    return subprocess.run(
-        [sys.executable, "-B", "src/tooling/context/context_lint.py", "--skip-info",
-         "--check-src-refs", "--check-test-contexts", "--check-record-refs"],
-        cwd=str(ROOT), check=False,
-    ).returncode
-
-
-def command_verify_context_strict(args: list[str], _ctx: AppContext) -> int:
-    if args:
-        die("verify-context-strict: no arguments are supported")
-    return subprocess.run(
-        [sys.executable, "-B", "src/tooling/context/context_lint.py", "--skip-info", "--all",
-         "--check-src-refs", "--check-test-contexts", "--check-orphaned", "--check-empty-headings",
-         "--check-description"], cwd=str(ROOT), check=False,
-    ).returncode
+def command_verify_docs(args: list[str], _ctx: AppContext) -> int:
+    die("verify-docs: the mark program is no longer part of this checkout",
+        hint="it lives as a sibling project (../mark relative to this repo); "
+             "run 'make -C ../mark test' from its own checkout")
 
 
 def command_fuzzing(args: list[str], ctx: AppContext) -> int:
@@ -4972,6 +5069,19 @@ def command_fuzz_synthesis(args: list[str], ctx: AppContext) -> int:
             "MONAD_CLI_COLOR": "always" if UI.color else "never",
             "MONAD_CLI_GLYPHS": UI.glyph_style,
             "MONAD_CLI_WIDTH": str(UI.width()),
+        },
+    )
+
+
+def command_fuzz_csmith(args: list[str], ctx: AppContext) -> int:
+    return run_python_module(
+        "src.testing.contracts.fuzzing.csmith",
+        args,
+        env={
+            "MONAD_CLI_COLOR": "always" if UI.color else "never",
+            "MONAD_CLI_GLYPHS": UI.glyph_style,
+            "MONAD_CSMITH_JOBS": str(ctx.jobs),
+            "MONAD_CSMITH_VERBOSE": "1" if UI.verbose else "0",
         },
     )
 
@@ -5331,10 +5441,10 @@ MONAD_AREA_STYLES: dict[str, tuple[str, str, str]] = {
     "core": ("core/", "󰏗", "C"),
     "tests": ("tests/", "", "T"),
     "how_to": ("how_to/", "󰋖", "H"),
-    "context": ("context/", "󰉋", "X"),
+    "mark": ("mark/", "󰉋", "M"),
     "other": ("other", "󰉋", "O"),
 }
-MONAD_AREA_ORDER = {"core": 0, "tests": 1, "how_to": 2, "context": 3, "other": 4}
+MONAD_AREA_ORDER = {"core": 0, "tests": 1, "how_to": 2, "mark": 3, "other": 4}
 
 
 def _monad_area(relative: str) -> tuple[str, str, str, str]:
@@ -6122,7 +6232,7 @@ ENVIRONMENT_HELP: tuple[tuple[str, str], ...] = (
     ("MAKE_TARGET=name", "Override the inferred project binary."),
     ("MAKE_PROJECT_NAME=name", "Override the package/project display name."),
     ("MAKE_JOBS=N", "Override automatic parallelism when -j is absent."),
-    ("MAKE_JOB_MEMORY_MB=1536", "Estimated memory budget per automatic build job."),
+    ("MAKE_JOB_MEMORY_MB=1024", "Estimated memory budget per automatic build job."),
     ("MONAD_LINKER=lld|bfd", "Select or override the native fixture linker; default auto-detects lld."),
     ("MONAD_GLYPHS=unicode|ascii", "Select rich Unicode (default) or ASCII-only UI glyphs."),
     ("MONAD_TIMESTAMPS=wall|elapsed|off", "Select wall-clock event stamps, relative elapsed stamps, or no stamps."),
@@ -9130,7 +9240,7 @@ def _print_native_benchmark(profiles: list[tuple[str, BuildProfile]], *, mode: s
     elif noop:
         downstream_actions = noop.actions_run + noop.actions_cached
 
-    memory_budget_mb = env_int("MAKE_JOB_MEMORY_MB", 1536, minimum=1)
+    memory_budget_mb = env_int("MAKE_JOB_MEMORY_MB", 1024, minimum=1)
 
     UI.section("Build graph")
     _benchmark_cards([
@@ -9524,13 +9634,13 @@ def _print_benchmark_comparison(
 
 
 def command_benchmark(args: list[str], ctx: AppContext) -> int:
-    """Dispatch the two distinct compiler-performance benchmark families.
+    """Dispatch independent compiler, language, and website benchmarks.
 
     ``benchmark compiler`` profiles MonadC's native C build.  ``benchmark
-    language`` measures the Monad compiler compiling Monad programs.  Keep
-    the no-target form native for compatibility with existing automation;
-    ``--all`` is intentionally an option of the umbrella command and runs
-    both families with their own defaults.
+    language`` measures the Monad compiler compiling Monad programs.
+    ``benchmark web`` measures loopback HTTP delivery for the documentation
+    site. Keep the no-target form native for compatibility with existing
+    automation.
     """
     if args and args[0] in {"all", "--all"}:
         target, forwarded = args[0], args[1:]
@@ -9547,7 +9657,7 @@ def command_benchmark(args: list[str], ctx: AppContext) -> int:
             forwarded = args[1:]
         if forwarded:
             die("benchmark --all does not accept family-specific options; "
-                "run benchmark compiler or benchmark language separately")
+                "run benchmark compiler, language, or web separately")
         native_status = command_benchmark_compiler([], ctx)
         if native_status != 0:
             return native_status
@@ -9555,10 +9665,12 @@ def command_benchmark(args: list[str], ctx: AppContext) -> int:
 
     if target == "language":
         return command_bench(forwarded, ctx)
+    if target == "web":
+        return run_python_module("src.tooling.web_benchmark", forwarded)
     if target == "compiler":
         return command_benchmark_compiler(forwarded, ctx)
     die(f"benchmark: unknown family '{target}'",
-        hint="choose 'compiler', 'language', or '--all'")
+        hint="choose 'compiler', 'language', 'web', or '--all'")
 
 
 @dataclass(frozen=True)
@@ -9777,7 +9889,7 @@ def _compiler_benchmark_report(
         "engine": {
             "jobs": profiles[0][1].jobs if profiles else jobs,
             "queue_multiplier": env_int("MAKE_COMPILE_QUEUE_MULTIPLIER", 2, minimum=1),
-            "job_memory_mb": env_int("MAKE_JOB_MEMORY_MB", 1536, minimum=1),
+            "job_memory_mb": env_int("MAKE_JOB_MEMORY_MB", 1024, minimum=1),
         },
         "profiles": [_profile_payload(name, profile) for name, profile in profiles],
         "native_samples": native_samples,
@@ -10132,12 +10244,469 @@ def command_ubsan(args: list[str], ctx: AppContext) -> int:
     return command_sanitizer("ubsan", args, ctx)
 
 
+BOOTSTRAP_INPUTS = (
+    "core/Compiler/Bootstrap/Text/Syntax.mon",
+    "core/Compiler/Bootstrap/Text/Lex.mon",
+    "core/Compiler/Bootstrap/Text/Parse.mon",
+    "core/Compiler/Bootstrap/Text/Resolve.mon",
+    "core/Compiler/Bootstrap/Text/Lower.mon",
+    "core/Compiler/Bootstrap/Text/Equivalence.mon",
+    "core/Compiler/Bootstrap/Text/Driver.mon",
+    "core/Compiler/IR/Operation.mon",
+    "core/Compiler/IR/RuntimeHIR.mon",
+    "core/Compiler/Driver/RuntimeHIR.mon",
+)
+
+BOOTSTRAP_STAGE0_TEST = "core/Compiler/Test/TextFrontend.mon"
+BOOTSTRAP_STAGE1_ENTRY = "core/Compiler/Driver/Cli.mon"
+BOOTSTRAP_STAGE0_CHECKS = (
+    ("text-driver", "core/Compiler/Bootstrap/Text/Driver.mon"),
+    ("runtime-hir-backend", "core/Compiler/Driver/RuntimeHIR.mon"),
+)
+
+
+def bootstrap_source_inventory(sources: tuple[str, ...]) -> dict[str, object]:
+    """Inventory source imports; this does not establish native acceptance."""
+    from src.testing.core_inventory import IMPORT_DECLARATION, resolve_import
+
+    visited: set[Path] = set()
+    files: list[dict[str, object]] = []
+    missing: dict[str, set[str]] = {}
+
+    def visit(path: Path) -> None:
+        if path in visited or not path.is_file():
+            return
+        visited.add(path)
+        source = path.read_text(encoding="utf-8")
+        imports = sorted(set(IMPORT_DECLARATION.findall(source)))
+        relative = path.relative_to(ROOT).as_posix()
+        for module in imports:
+            dependency = resolve_import(ROOT / "core", module)
+            if dependency is None:
+                missing.setdefault(module, set()).add(relative)
+            else:
+                visit(dependency)
+        files.append({
+            "path": relative,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "imports": imports,
+        })
+
+    for relative in sources:
+        visit(ROOT / relative)
+    return {
+        "kind": "source-import-inventory; not a native compilation result",
+        "files": files,
+        "missing_imports": [
+            {"module": module, "imported_by": sorted(parents)}
+            for module, parents in sorted(missing.items())
+        ],
+    }
+
+
+def command_bootstrap(args: list[str], ctx: AppContext) -> int:
+    until = "stage2"
+    if args:
+        if len(args) != 2 or args[0] != "--until":
+            UI.error("bootstrap: expected no options or '--until stage0|stage1|stage2'")
+            return 2
+        until = args[1]
+        if until not in {"stage0", "stage1", "stage2"}:
+            UI.error(f"bootstrap: invalid stopping stage {until!r}")
+            UI.hint("choose stage0, stage1, or stage2")
+            return 2
+
+    bootstrap_root = BUILD_ROOT / "bootstrap"
+    bootstrap_root.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    run_id = f"{stamp}-{os.getpid()}"
+    run_dir = bootstrap_root / run_id
+    suffix = 0
+    while run_dir.exists():
+        suffix += 1
+        run_dir = bootstrap_root / f"{run_id}-{suffix}"
+    for stage in ("stage0", "stage1", "stage2", "smoke"):
+        (run_dir / stage).mkdir(parents=True, exist_ok=False)
+
+    commands: list[dict[str, object]] = []
+    stage_results: dict[str, object] = {
+        "stage0": {"status": "pending"},
+        "stage1": {"status": "not-reached"},
+        "stage2": {"status": "not-reached"},
+    }
+
+    def save_json(name: str, value: object) -> None:
+        (run_dir / name).write_text(
+            json.dumps(value, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
+    def run_recorded(name: str, argv: list[str], overrides: dict[str, str],
+                     *, timeout: float | None = None) -> int:
+        env = os.environ.copy()
+        env.update(overrides)
+        started = time.time()
+        try:
+            completed = subprocess.run(
+                argv,
+                cwd=str(ROOT),
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                timeout=timeout,
+            )
+            returncode = completed.returncode
+            stdout = completed.stdout
+            stderr = completed.stderr
+        except subprocess.TimeoutExpired as exc:
+            returncode = 124
+            stdout = exc.stdout or ""
+            stderr = exc.stderr or ""
+            if isinstance(stdout, bytes):
+                stdout = stdout.decode("utf-8", errors="replace")
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", errors="replace")
+            stderr += f"\nbootstrap command timed out after {timeout} seconds\n"
+        except OSError as exc:
+            returncode = 127
+            stdout = ""
+            stderr = str(exc) + "\n"
+        stdout_path = run_dir / f"{name}.stdout.log"
+        stderr_path = run_dir / f"{name}.stderr.log"
+        stdout_path.write_text(stdout, encoding="utf-8")
+        stderr_path.write_text(stderr, encoding="utf-8")
+        commands.append({
+            "name": name,
+            "argv": argv,
+            "cwd": str(ROOT),
+            "env_overrides": overrides,
+            "started_unix": started,
+            "finished_unix": time.time(),
+            "returncode": returncode,
+            "timeout_seconds": timeout,
+            "stdout_log": str(stdout_path.relative_to(run_dir)),
+            "stderr_log": str(stderr_path.relative_to(run_dir)),
+        })
+        save_json("commands.json", commands)
+        if stdout:
+            sys.stdout.write(stdout)
+            sys.stdout.flush()
+        if stderr:
+            sys.stderr.write(stderr)
+            sys.stderr.flush()
+        return returncode
+
+    compiler_environment = {
+        "CPATH": str(ROOT / "src" / "embed" / "include")
+        + (os.pathsep + os.environ["CPATH"] if os.environ.get("CPATH") else ""),
+        "MONAD_RUNTIME_LIB": str(BUILD_ROOT / "lib" / "libmonad.a"),
+    }
+
+    entry_path = ROOT / BOOTSTRAP_STAGE1_ENTRY
+    selected_roots = (BOOTSTRAP_STAGE1_ENTRY,) if entry_path.is_file() else BOOTSTRAP_INPUTS
+    selected_checks = (
+        (("compiler-entry", BOOTSTRAP_STAGE1_ENTRY),)
+        if entry_path.is_file() else BOOTSTRAP_STAGE0_CHECKS
+    )
+    selected_route = (
+        "Compiler.Driver.Cli and its source imports"
+        if entry_path.is_file()
+        else "restricted Bootstrap.Text frontend + RuntimeHIR object backend; CLI absent"
+    )
+    input_records = []
+    for relative in selected_roots:
+        path = ROOT / relative
+        entry: dict[str, object] = {
+            "path": relative,
+            "present": path.is_file(),
+        }
+        if path.is_file():
+            entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        input_records.append(entry)
+    inventory = bootstrap_source_inventory(
+        (*selected_roots, BOOTSTRAP_STAGE0_TEST, BOOTSTRAP_STAGE1_ENTRY)
+    )
+    save_json("source-inventory.json", inventory)
+    save_json("inputs.json", {
+        "selected_route": selected_route,
+        "source_roots": input_records,
+        "stage0_test": {
+            "path": BOOTSTRAP_STAGE0_TEST,
+            "present": (ROOT / BOOTSTRAP_STAGE0_TEST).is_file(),
+        },
+        "stage1_entry": {
+            "path": BOOTSTRAP_STAGE1_ENTRY,
+            "present": entry_path.is_file(),
+        },
+        "dependency_closure": (
+            "Resolved by stage-zero compiler checks below; no closure is claimed "
+            "when those checks fail."
+        ),
+    })
+    save_json("commands.json", commands)
+
+    UI.section("Stage 0")
+    build_command = [
+        str(ROOT / "make"), "--no-color", "--glyphs", "ascii",
+        "--timestamps", "off", "--jobs", str(ctx.jobs), "all",
+    ]
+    build_status = run_recorded("stage0-build", build_command, {})
+    stage0_binary = BUILD_ROOT / "bin" / executable_name("monad")
+    if build_status != 0 or not stage0_binary.is_file():
+        stage_results["stage0"] = {
+            "status": "failed",
+            "build_returncode": build_status,
+            "compiler_binary": str(stage0_binary),
+            "compiler_binary_present": stage0_binary.is_file(),
+        }
+        save_json("result.json", {
+            "status": "failed",
+            "requested_until": until,
+            "stages": stage_results,
+            "run_directory": str(run_dir),
+        })
+        UI.error(f"stage 0 build failed; artifacts and logs: {run_dir}")
+        return build_status or 1
+
+    smoke_source = ROOT / BOOTSTRAP_STAGE0_TEST
+    smoke_copy = run_dir / "smoke" / smoke_source.name
+    if smoke_source.is_file():
+        shutil.copy2(smoke_source, smoke_copy)
+    test_status = run_recorded(
+        "stage0-text-frontend",
+        [str(stage0_binary), "test", str(smoke_source)],
+        {},
+    )
+    if test_status != 0:
+        stage_results["stage0"] = {
+            "status": "failed",
+            "build_returncode": build_status,
+            "smoke_test_returncode": test_status,
+            "compiler_binary": str(stage0_binary),
+            "smoke_source_present": smoke_source.is_file(),
+        }
+        save_json("result.json", {
+            "status": "failed",
+            "requested_until": until,
+            "stages": stage_results,
+            "run_directory": str(run_dir),
+        })
+        UI.error(f"stage 0 native source test failed; artifacts and logs: {run_dir}")
+        return test_status or 1
+
+    stage0_copy = run_dir / "stage0" / executable_name("monad")
+    shutil.copy2(stage0_binary, stage0_copy)
+    stage_results["stage0"] = {
+        "status": "built-and-smoke-tested",
+        "compiler_binary": str(stage0_copy.relative_to(run_dir)),
+        "compiler_sha256": hashlib.sha256(stage0_copy.read_bytes()).hexdigest(),
+        "smoke_source": str(smoke_copy.relative_to(run_dir)),
+        "smoke_test": "stage-zero monad test compiled and executed the TextFrontend test module and its imports",
+        "build_returncode": build_status,
+        "test_returncode": test_status,
+    }
+    save_json("result.json", {
+        "status": "stage0-built-and-smoke-tested",
+        "requested_until": until,
+        "stages": stage_results,
+        "run_directory": str(run_dir),
+    })
+    UI.ok(f"stage 0 built and smoke-tested; no stage-1 compiler is claimed")
+    UI.hint(f"stage artifacts and logs: {run_dir}")
+    if until == "stage0":
+        return 0
+
+    UI.section("Stage 1 source compatibility")
+    compiler = stage0_copy
+    check_results: list[dict[str, object]] = []
+    for name, relative in selected_checks:
+        source = ROOT / relative
+        if not source.is_file():
+            check_results.append({
+                "name": name,
+                "source": relative,
+                "status": "missing-input",
+            })
+            continue
+        returncode = run_recorded(
+            f"stage0-check-{name}",
+            [str(compiler), "check", str(source)],
+            compiler_environment,
+        )
+        check_results.append({
+            "name": name,
+            "source": relative,
+            "status": "passed" if returncode == 0 else "failed",
+            "returncode": returncode,
+        })
+
+    missing_inputs = [
+        relative for relative in selected_roots
+        if not (ROOT / relative).is_file()
+    ]
+    if not (ROOT / BOOTSTRAP_STAGE0_TEST).is_file():
+        missing_inputs.append(BOOTSTRAP_STAGE0_TEST)
+    if not entry_path.is_file():
+        missing_inputs.append(BOOTSTRAP_STAGE1_ENTRY)
+    stage1_reasons = []
+    if missing_inputs:
+        stage1_reasons.append("missing source inputs: " + ", ".join(missing_inputs))
+    for missing in inventory["missing_imports"]:
+        stage1_reasons.append(
+            f"missing imported module {missing['module']}; imported by "
+            + ", ".join(missing["imported_by"])
+        )
+    failed_checks = [
+        result for result in check_results if result.get("status") != "passed"
+    ]
+    if failed_checks:
+        stage1_reasons.append(
+            "stage-zero source checks failed; see their preserved diagnostics"
+        )
+    save_json("inputs.json", {
+        "selected_route": selected_route,
+        "source_roots": input_records,
+        "stage0_test": {
+            "path": BOOTSTRAP_STAGE0_TEST,
+            "present": (ROOT / BOOTSTRAP_STAGE0_TEST).is_file(),
+        },
+        "stage1_entry": {
+            "path": BOOTSTRAP_STAGE1_ENTRY,
+            "present": entry_path.is_file(),
+        },
+        "stage0_source_checks": check_results,
+        "dependency_closure": (
+            "Source checks resolve imports through the C compiler; source hashes "
+            "above inventory the selected roots, not a complete dependency closure."
+        ),
+    })
+    def finish(status: str, returncode: int) -> int:
+        save_json("result.json", {
+            "status": status,
+            "requested_until": until,
+            "stages": stage_results,
+            "run_directory": str(run_dir),
+        })
+        UI.hint(f"exact commands, diagnostics, and stage results: {run_dir}")
+        return returncode
+
+    if stage1_reasons:
+        stage_results["stage1"] = {
+            "status": "blocked",
+            "compiler_executable": None,
+            "source_checks": check_results,
+            "reasons": stage1_reasons,
+        }
+        UI.error("stage 1 was not built; source checks and missing inputs are recorded")
+        for reason in stage1_reasons:
+            UI.error_detail(reason)
+        return finish("blocked-before-stage1", 1)
+
+    # These are source programs for the restricted textual language. Their
+    # process exit values must come from compiler-produced executables.
+    canaries = (
+        ("Constant", "module Bootstrap where\nmain : Signed64\nmain = 42\n", 42),
+        ("Call", "module Bootstrap where\nanswer : Signed64 -> Signed64\n"
+         "answer x = add(x, 3)\nmain : Signed64\nmain = answer(20)\n", 23),
+    )
+    unsupported = run_dir / "smoke" / "Unsupported.mon"
+    unsupported.write_text(
+        "module Bootstrap where\nmain : UnsupportedType\nmain = 42\n",
+        encoding="utf-8",
+    )
+
+    for stage in ("stage1", "stage2"):
+        UI.section(f"{stage}: build and execute")
+        binary = run_dir / stage / executable_name("monadc")
+        result: dict[str, object] = {
+            "status": "failed",
+            "source": BOOTSTRAP_STAGE1_ENTRY,
+            "built_by": str(compiler.relative_to(run_dir)),
+            "compiler_executable": None,
+        }
+        stage_results[stage] = result
+        code = run_recorded(
+            f"{stage}-build", [str(compiler), str(entry_path), "-o", str(binary)],
+            compiler_environment,
+        )
+        result["build_returncode"] = code
+        if code != 0 or not binary.is_file() or not os.access(binary, os.X_OK):
+            result["reason"] = "compiler build failed or produced no executable artifact"
+            UI.error(f"{stage} did not produce an executable compiler")
+            return finish(f"{stage}-failed", 1)
+        result["compiler_executable"] = str(binary.relative_to(run_dir))
+        result["compiler_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        smoke_results: list[dict[str, object]] = []
+        result["smoke_tests"] = smoke_results
+        for name, source_text, expected in canaries:
+            source = run_dir / "smoke" / f"{name}.mon"
+            source.write_text(source_text, encoding="utf-8")
+            program = run_dir / stage / executable_name(name)
+            compile_code = run_recorded(
+                f"{stage}-compile-{name}",
+                [str(binary), str(source), "-o", str(program)], {},
+            )
+            smoke: dict[str, object] = {
+                "source": str(source.relative_to(run_dir)),
+                "compile_returncode": compile_code,
+                "expected_exit_code": expected,
+            }
+            smoke_results.append(smoke)
+            if compile_code != 0 or not program.is_file() or not os.access(program, os.X_OK):
+                smoke["status"] = "failed"
+                result["reason"] = f"{name} did not compile to an executable"
+                UI.error(f"{stage}: {result['reason']}")
+                return finish(f"{stage}-failed", 1)
+            actual = run_recorded(f"{stage}-run-{name}", [str(program)], {}, timeout=10)
+            smoke["actual_exit_code"] = actual
+            smoke["status"] = "passed" if actual == expected else "failed"
+            if actual != expected:
+                result["reason"] = f"{name} returned {actual}; expected {expected}"
+                UI.error(f"{stage}: {result['reason']}")
+                return finish(f"{stage}-failed", 1)
+        rejected = run_recorded(
+            f"{stage}-reject-Unsupported",
+            [str(binary), str(unsupported), "-o", str(run_dir / stage / "Unsupported")], {},
+        )
+        # A launch error or fatal signal does not establish source rejection.
+        if rejected <= 0 or rejected in {126, 127}:
+            result["reason"] = "unsupported source was accepted or the compiler could not run"
+            UI.error(f"{stage}: {result['reason']}")
+            return finish(f"{stage}-failed", 1)
+        result["rejection_returncode"] = rejected
+        result["status"] = "built-and-smoke-tested"
+        UI.ok(f"{stage} built and smoke-tested: native programs returned 42 and 23; unsupported source rejected")
+        save_json("result.json", {
+            "status": f"{stage}-built-and-smoke-tested",
+            "requested_until": until,
+            "stages": stage_results,
+            "run_directory": str(run_dir),
+        })
+        if until == stage:
+            return finish(f"{stage}-built-and-smoke-tested", 0)
+        compiler = binary
+
+    raise AssertionError("bootstrap stopping stage was not reached")
+
+
 COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "all", "Build", "./make [--jobs N] all",
         "Build the project's default target with CPU/RAM-aware parallelism.",
         command_all,
         (("-j, --jobs N", "Override automatic parallelism."),),
+    ),
+    CommandSpec(
+        "bootstrap", "Build", "./make [--jobs N] bootstrap [--until stage0|stage1|stage2]",
+        "Build and verify the C-to-Monad compiler bootstrap stages without conflating a component test with self-hosting.",
+        command_bootstrap,
+        (
+            ("--until stage0", "Build stage 0 and run the native TextFrontend source assertions; no stage-1 compiler is claimed."),
+            ("--until stage1", "Require a built and smoke-tested Monad compiler executable from stage 0."),
+            ("--until stage2", "Default. Require stage 1 to rebuild the same compiler source and pass its smoke tests."),
+        ),
     ),
     CommandSpec(
         "release", "Build", "./make [--jobs N] release",
@@ -10154,12 +10723,15 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Build an optimized profiling binary and libraries.", command_build_mode("perf"),
     ),
     CommandSpec(
-        "benchmark", "Build", "./make [--jobs N] benchmark [compiler|language|--all] [options]",
-        "Profile native compiler builds, Monad language compilation, or both.",
+        "benchmark", "Build", "./make [--jobs N] benchmark [compiler|language|web|--all] [options]",
+        "Benchmark native compiler builds, Monad language compilation, or the local documentation site.",
         command_benchmark,
         (
             ("compiler", "Profile the MonadC native C/compiler project build (default)."),
             ("language", "Benchmark Monad source compilation through the compiler frontend."),
+            ("web", "Measure cold and warm loopback HTTP delivery for the guide, Core, Source Desk, Settings, type search, Documentation reader/search, and local text-layout bundle."),
+            ("web --repeat N --warmup N", "Choose measured and discarded HTTP requests per route (defaults: 12 and 2)."),
+            ("web --json PATH", "Write the HTTP timing and response-size report as JSON."),
             ("--all", "Run both compiler and language benchmark families."),
             ("--mode debug|release|perf", "Build mode to profile; default: debug."),
             ("--workload FILE", "Monad source used for compiler phase/function profiling."),
@@ -10228,9 +10800,10 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         (("local", "Remove the checkout-local installation under ./local."),),
     ),
     CommandSpec(
-        "clean", "Build", "./make clean [--check]",
-        "Deep-clean generated repository state or verify that none is present.", command_clean,
+        "clean", "Build", "./make clean [core] [--check]",
+        "Deep-clean generated repository state globally or within core.", command_clean,
         (
+            ("core", "Limit cleanup or --check to generated artifacts under core; preserve authored sources."),
             ("--check", "Fail without mutating the checkout when generated state is present; intended for Git hooks."),
             ("--verbose", "Show every generated path removed or rejected."),
         ),
@@ -10285,7 +10858,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("--fail-fast", "Stop after the first failing fixture."),
             ("--max-failures N", "Stop after N failures."),
             ("--validate-metadata", "Validate required TEST-* metadata and exit."),
-            ("--validate-context-links", "Validate TEST-CONTEXT references and exit."),
+            ("--validate-doc-links", "Validate Mark document IDs referenced by TEST-CONTEXT and exit."),
             ("--no-build", "Use an existing compiler instead of building first."),
             ("--jobs N", "Run independent fixtures concurrently with N workers."),
             ("--timestamps MODE", "Use wall-clock, elapsed, or disabled event timestamps."),
@@ -10296,12 +10869,26 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         present=False,
     ),
     CommandSpec(
+        "docs", "Quality", "./make docs",
+        "Mark documentation lives in the sibling ../mark checkout (exported); this command is retired.",
+        command_docs,
+        no_args=True,
+    ),
+    CommandSpec(
+        "verify-docs", "Quality", "./make verify-docs",
+        "Mark documentation contracts live in the sibling ../mark checkout (exported); this command is retired.",
+        command_verify_docs,
+        no_args=True,
+    ),
+    CommandSpec(
         "test-core", "Quality", "./make test-core",
         "Run the core module verification suite.", command_core_tests,
     ),
     CommandSpec(
-        "core", "Quality", "./make core",
-        "Alias for the core module verification suite.", command_core_tests,
+        "core", "Quality", "./make core [test options] | ./make core tar [tar options]",
+        "Run the core module suite, or clean core outputs before creating a source handoff.",
+        command_core,
+        (("tar [options]", "Run the existing tar workflow after cleaning generated artifacts under core/."),),
     ),
     CommandSpec(
         "test-embedding", "Quality", "./make test-embedding",
@@ -10331,32 +10918,12 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Run the compiler-facing runner contract.", command_runner_contract,
     ),
     CommandSpec(
-        "test-how-to", "Quality", "./make test-how-to",
+        "how_to", "Quality", "./make how_to",
         "Compile and execute the how-to examples contract.", command_how_to_tests,
     ),
     CommandSpec(
-        "test-context-visualizer", "Quality", "./make test-context-visualizer",
-        "Run context visualizer contract tests.", command_context_tests("src.testing.contracts.test_context_visualizer"),
-    ),
-    CommandSpec(
-        "test-context-lint", "Quality", "./make test-context-lint",
-        "Run context linter contract tests.", command_context_tests("src.testing.contracts.test_context_lint"),
-    ),
-    CommandSpec(
-        "test-context-refs", "Quality", "./make test-context-refs",
-        "Run context reference contract tests.", command_context_tests("src.testing.contracts.test_context_refs"),
-    ),
-    CommandSpec(
-        "test-context-graph", "Quality", "./make test-context-graph",
-        "Run context graph contract tests.", command_context_tests("src.testing.contracts.test_context_graph"),
-    ),
-    CommandSpec(
-        "verify-context", "Quality", "./make verify-context",
-        "Validate context IDs, references, and test links.", command_verify_context,
-    ),
-    CommandSpec(
-        "verify-context-strict", "Quality", "./make verify-context-strict",
-        "Run advisory strict context quality metrics.", command_verify_context_strict,
+        "test-how-to", "Quality", "./make test-how-to",
+        "Compile and execute the how-to examples contract.", command_how_to_tests,
     ),
     CommandSpec(
         "test-fuzzing", "Quality", "./make test-fuzzing",
@@ -10381,6 +10948,34 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("--fail-fast", "Stop after the first failing generated program."),
             ("--no-shrink", "Disable type-preserving failure shrinking."),
             ("--max-shrink-steps N", "Bound type-preserving shrink attempts (default: 8)."),
+        ),
+    ),
+    CommandSpec(
+        "fuzz-csmith", "Quality", "./make fuzz-csmith [options]",
+        "Differentially fuzz the host C/C++ toolchain with Csmith; this does not fuzz Monad .mon compilation.",
+        command_fuzz_csmith,
+        options=(
+            ("--cases N", "Generate N programs (default: 100)."),
+            ("--seed N", "First Csmith seed; each case uses the next integer seed (default: 1)."),
+            ("-j N, --jobs N", "Concurrent cases; defaults to ./make's CPU/RAM-aware job count."),
+            ("--compiler COMMAND", "Subject compiler command; defaults to $CC, then cc."),
+            ("--reference COMMAND", "Differential reference compiler command (default: clang)."),
+            ("--optimization LEVEL", "Shared optimization level: 0, 1, 2, 3, s, or fast (default: 2)."),
+            ("--timeout SECONDS", "Timeout for each generation, compile, and execution process (default: 20)."),
+            ("--csmith PATH", "Csmith executable (default: csmith)."),
+            ("--csmith-arg=ARG", "Pass any installed Csmith generator option; repeat. Seed/output are reserved, and standalone delta/reduce utility modes are rejected."),
+            ("--csmith-help [all]", "Show Csmith's installed basic help; add all for the advanced -hh options, then exit."),
+            ("--compiler-arg=ARG", "Append one argument to the subject compiler command; repeatable."),
+            ("--reference-arg=ARG", "Append one argument to the reference compiler command; repeatable."),
+            ("--csmith-include DIR", "Directory containing csmith.h; otherwise discovered automatically."),
+            ("--cache-dir DIR", "Rolling latest.json/previous.json report cache; same-seed, same-source results are compared."),
+            ("--baseline PATH", "Compare against this campaign report instead of the rolling latest.json."),
+            ("--no-cache", "Disable rolling cache reads/writes; an explicit --baseline still works."),
+            ("--keep", "Retain all generated programs, logs, binaries, and case metadata."),
+            ("--artifacts DIR", "Artifact root; failures are retained here by default."),
+            ("--json PATH", "Write a machine-readable campaign report."),
+            ("-v, --verbose", "Show exact subprocess commands, phase timings, and failed-process diagnostics."),
+            ("Outcome handling", "One-sided compile failures and completed output/exit differences are mismatches (exit 1). One-sided runtime timeouts are separate performance/non-termination candidates (exit 1, no output oracle). Runner errors exit 2; dual compile failures/timeouts are inconclusive."),
         ),
     ),
     CommandSpec(
@@ -10441,14 +11036,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         options=(("--allow-failures", "Return success after reporting quality failures; clean-tree violations still block the push."),),
     ),
     CommandSpec(
-        "context-visualizer", "Quality", "./make context-visualizer",
-        "Render the context corpus visualization.",
-        lambda args, _ctx: subprocess.run(
-            [sys.executable, "-B", "src/tooling/context/visualizer.py", *args],
-            cwd=str(ROOT), check=False,
-        ).returncode,
-    ),
-    CommandSpec(
         "vendor", "Portable", "./make vendor [command-or-path] [dir]",
         "Create a relocatable runtime/toolchain bundle with manifests and dependency metadata.",
         run_vendor,
@@ -10486,7 +11073,6 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("--allow-delete", "Explicitly attest deletions relative to the handoff base."),
             ("--no-verify", "Diagnostic escape hatch: skip staged doctor/build/execute verification."),
             ("--with-vendor", "Compatibility spelling; vendor is now included by default."),
-            ("--with-context", "Compatibility no-op; all authored context is now included."),
             ("MAKE_TAR_WITH_BINARIES=1", "Environment equivalent of --with-binaries."),
             ("MAKE_TAR_THIN=1", "Environment equivalent of --thin."),
         ),

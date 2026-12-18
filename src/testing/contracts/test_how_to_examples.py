@@ -1136,6 +1136,55 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout[-4000:])
             self.assertTrue(executable.exists(), result.stdout[-4000:])
 
+    def test_fully_qualified_module_name_resolves_after_import(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-qualified-module-") as td:
+            temp = Path(td)
+            module_dir = temp / "Logic" / "Derivation"
+            module_dir.mkdir(parents=True)
+            (module_dir / "Value.mon").write_text(
+                "module Logic.Derivation.Value [answer]\n\n"
+                "define answer :: Int 42\n",
+                encoding="utf-8",
+            )
+            source = temp / "Main.mon"
+            source.write_text(
+                "import Logic.Derivation.Value\n\n"
+                "module Main\n\n"
+                "show Logic.Derivation.Value.answer\n",
+                encoding="utf-8",
+            )
+            output = temp / "Main"
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+
+            compile_result = subprocess.run(
+                [str(MONAD), source.name, "-o", str(output)],
+                cwd=temp,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+            self.assertEqual(
+                compile_result.returncode, 0, compile_result.stdout[-4000:]
+            )
+            run_result = subprocess.run(
+                [str(output)],
+                cwd=temp,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(run_result.returncode, 0, run_result.stdout[-4000:])
+            self.assertEqual(run_result.stdout, "42\n")
+
     def test_first_order_modal_logic_executes_across_core_module_boundary(self):
         """Imported recursive ADTs/layouts must preserve their runtime ABI."""
         with tempfile.TemporaryDirectory(prefix="monadc-modal-howto-") as td:
@@ -1267,7 +1316,6 @@ class HowToExampleTests(unittest.TestCase):
         self.assertIn("import Configuration", source_text)
         self.assertIn("layout FormatterOptions", source_text)
         self.assertIn("configuration formatting :: FormatterOptions", source_text)
-        self.assertIn("line-width = 100", source_text)
         self.assertIn("ConfigValidation", source_text)
         self.assertIn("ProjectFile", source_text)
         with tempfile.TemporaryDirectory(prefix="monadc-config-howto-") as td:
@@ -1294,6 +1342,38 @@ class HowToExampleTests(unittest.TestCase):
                 run.stdout,
                 "100\n2\nTrue\n",
             )
+
+    def test_closure_capture_unboxes_layout_pointer(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-layout-capture-") as td:
+            temp = Path(td)
+            source = temp / "LayoutCapture.mon"
+            source.write_text(
+                "(module Main)\n"
+                "(layout Box [x :: Int])\n"
+                "(define b (Box 40))\n"
+                "(define f (lambda (y) (+ b.x y)))\n"
+                "(show (f 2))\n",
+                encoding="utf-8",
+            )
+            output = temp / "layout-capture"
+            env = os.environ.copy()
+            env["HOME"] = str(temp / "home")
+            Path(env["HOME"]).mkdir()
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            compiled = subprocess.run(
+                [str(MONAD), str(source), "-o", str(output)], cwd=temp,
+                env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout[-4000:])
+            run = subprocess.run(
+                [str(output)], cwd=temp, env=env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                check=False, timeout=30,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout[-4000:])
+            self.assertEqual(run.stdout, "42\n")
 
     def test_imported_layout_and_generic_adt_abi_in_standalone_client(self):
         with tempfile.TemporaryDirectory(prefix="monadc-imported-type-abi-") as td:
@@ -1595,7 +1675,7 @@ class HowToExampleTests(unittest.TestCase):
                 check=False, timeout=30,
             )
             self.assertEqual(run.returncode, 0, run.stdout[-4000:])
-            self.assertEqual(run.stdout, "1\nTrue\nTrue\nTrue\n")
+            self.assertEqual(run.stdout, "1\nTrue\nTrue\n(1 2 3)\nTrue\nTrue\n")
 
     def test_reader_declarations_accept_crlf_source_files(self):
         with tempfile.TemporaryDirectory(prefix="monadc-reader-crlf-") as td:
@@ -1879,7 +1959,10 @@ class HowToExampleTests(unittest.TestCase):
                 stderr=subprocess.STDOUT, check=False,
             )
             self.assertNotEqual(result.returncode, 0, result.stdout[-4000:])
-            self.assertRegex(result.stdout, r"BadTransformer\.mon:\d+:\d+: error:")
+            self.assertRegex(
+                result.stdout,
+                r"BadTransformer\.mon:\d+:\d+: error\[MON-00218\]:",
+            )
             self.assertIn("BadTransformer.mon:6:", result.stdout)
             self.assertIn("rejected by transformer", result.stdout)
 
@@ -2179,7 +2262,10 @@ class HowToExampleTests(unittest.TestCase):
             home.mkdir()
             installed_monad = bin_dir / ("monad.exe" if os.name == "nt" else "monad")
             shutil.copy2(MONAD, installed_monad)
-            shutil.copytree(ROOT / "core", installed_core)
+            shutil.copytree(
+                ROOT / "core", installed_core,
+                ignore=shutil.ignore_patterns(".#*"),
+            )
             shutil.copy2(ROOT / "how_to/ReaderSyntax.mon", work / "ReaderSyntax.mon")
             stage_runtime_archives(lib_dir)
             if os.name != "nt":
@@ -2222,7 +2308,10 @@ class HowToExampleTests(unittest.TestCase):
             installed_monad = bin_dir / ("monad.exe" if os.name == "nt" else "monad")
             shutil.copy2(MONAD, installed_monad)
             stage_runtime_archives(lib_dir)
-            shutil.copytree(ROOT / "core", installed_core)
+            shutil.copytree(
+                ROOT / "core", installed_core,
+                ignore=shutil.ignore_patterns(".#*"),
+            )
             shutil.copy2(ROOT / "how_to/WebHTML.mon", work / "WebHTML.mon")
 
             if os.name != "nt":
@@ -2359,7 +2448,10 @@ class HowToExampleTests(unittest.TestCase):
 
             installed_monad = bin_dir / ("monad.exe" if os.name == "nt" else "monad")
             shutil.copy2(MONAD, installed_monad)
-            shutil.copytree(ROOT / "core", installed_core)
+            shutil.copytree(
+                ROOT / "core", installed_core,
+                ignore=shutil.ignore_patterns(".#*"),
+            )
             shutil.copy2(ROOT / "how_to/QuickCheck.mon", work / "QuickCheck.mon")
             stage_runtime_archives(lib_dir)
 

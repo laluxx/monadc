@@ -1,0 +1,135 @@
+#+TITLE: Cycle 113 — Converted Annotated-Lambda Domains
+#+SUBTITLE: Native checking, general congruence and actual constructor methods
+#+STARTUP: overview
+
+* Research correspondence
+
+The pinned reimplementation target remains Agda Core at
+=0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc=:
+
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L74-L76][CLam]] compares lambda bodies after binder alignment.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L197-L205][convLams]] invokes the general conversion checker in that aligned scope.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L343-L348][convertWhnf]] selects lambda comparison from the exposed heads.
+
+Upstream's TLam has no domain annotation. Monad's original Lam does, so the
+new typed rule additionally compares both annotations to a common expected
+domain and independently checks body transport. This is an explicit Monad
+extension around the upstream rule, not an assertion that upstream has these
+additional interfaces. No function extensionality or eta rule is introduced.
+
+* Native annotated-lambda checking
+
+Previously check-native rejected a lambda whenever its annotation differed
+syntactically from the expected Pi domain. For a changed annotation it now:
+
+1. Synthesizes the lambda's own Pi type using the original native checker.
+2. Independently forms the requested Pi type in the original context.
+3. Constructs conversion of these two product types using the existing
+   proof-producing ordinary converter lifted into KernelConverts.
+4. Reclassifies the original complete function using KKernelConversion.
+
+The direct matching-domain body-check path remains. Calls consume native
+fuel and require actual typing/formation/conversion proofs. Nonconvertible
+domains, incompatible codomains and malformed expected types reject.
+This bounded path inherits the supported fragment of the ordinary type
+converter; it is not a complete higher-order elaboration algorithm.
+
+* Checked body transports
+
+The lower KernelPiContextTransport layer now also contains the indexed
+KernelLambdaBodyTransport package. It retains both checked identity maps,
+the original/common/reindexed codomain formations, the body at its original
+annotation context, its explicitly reindexed typing in the common context,
+a separately replayed common-context typing, and both identity-substitution
+equations. No context is cast into another and no universal substitution
+preservation theorem is assumed.
+
+* General equality
+
+The new KDConvertedLambda constructor retains comparisons D ≡ A and E ≡ A,
+both body transports, the recursive body equality in Γ,A, and both original
+lambda typings at Pi A B. Its conversion projection constructs KCLambdaDomains
+in the original KernelConverts. The latter additionally requires formed
+annotation domains, formed common codomain, original and common body typings,
+body conversion, and both complete function typings.
+
+The general checker's decreasing mutual helper compares both annotations to
+the common A, obtains the two body transports, and compares the bodies at B
+under Γ,A. Every recursive comparison receives smaller comparison fuel.
+The original direct KDAnnotatedLambda path remains for identical domains.
+The lower replay checker still has no general-converter dependency.
+
+* Programs and independent experiments
+
+Fourteen Monad canaries use the original admitted Shade/Pigment families.
+They cover direct native checking in both domain directions, general lambda
+equality, a genuinely dependent reflexivity body, beta computation inside
+a body, captured outer variables, incompatible domains, incompatible body
+types, all three budgets, and two motive-conversion requests.
+
+The motive example has p : Pigment and constructor method
+
+  ink x ↦ λ(y : ((λX:U0.X) Shade)). refl Shade y.
+
+The source motive returns Πy:Shade. Id Shade y y and the target motive
+returns the corresponding computed-domain Pi. This is an actual lambda
+method, replacing the previous need to use a neutral function variable.
+The existing replay-raw-motive checks both complete cases, motives, branch
+goals and result fibres. No duplicate case checker or term grammar is added.
+
+Ten independent finite-model tests include capture-avoiding substitution,
+original/common context typing, actual nested lambda methods, rejection of
+nonconvertible annotations, and 150 seeded outer-scope examples. This is not
+a Monad interpreter or proof of the implementation's soundness.
+
+* Verification and baseline preservation
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle113*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[23]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle111_pi*.py' -v
+python3 -B core/tests/test_cycle101_domain_transport.py
+python3 -B core/tools/cycle113_lambda_domains.py --check
+bash core/tests/run_cycle113_monadc.sh
+MONAD_CORE_TEST_FILTER=KernelConvertedLambda ./make --jobs 2 core
+#+end_src
+
+Observed: 16 new source-contract/model tests pass; the local Pi/lambda suites
+across 111–113 pass 47 tests; all 12 existing domain-transport tests pass.
+The applied Cycle 111 case-cube suite runs 25 tests with one failure and two
+errors at its inherited missing-import/closure/native-gate preconditions.
+The standalone product gate was renamed run_pi_domain_conversion_monadc.sh
+to preserve the applied cube's ownership of run_cycle111_monadc.sh.
+
+The focused native Core run selects one module and stops at the inherited
+Syntax.Agda.Core.Syntax.Parameters import (MON-00056), with no assertions
+executed. The closure audit rejects the inherited missing modules; the
+native driver gate reports BLOCKED without a real production driver.
+Generated logs are under build/test/cycle113/.
+
+SOURCE_READY means the bounded source/model exit gate is met. It does not
+mean the fourteen Monad canaries have run or that native self-hosting,
+mechanized soundness or full upstream parity has been established.
+
+* Dashboard basis
+
+The supplied Cycle 111 estimates are the baseline. The source maturity
+estimates for Π/Σ/Id/J typing move 61% -> 62% and conversion 78% -> 79%,
+reflecting converted-domain function checking, explicit body replay and
+new regression coverage. These are judgment estimates, not measurements
+or native acceptance. Other estimates remain at the supplied baseline;
+mechanized metatheory stays 2%, production integration and self-hosting 0%.
+See core/README.org for the complete comparison table.
+
+* What should be done next
+
+Cycle 114 in [[file:Selfhosting-Roadmap.org][the twenty-cycle roadmap]] completes the actual foundational
+bootstrap source closure. Recover or implement the genuinely missing modules
+against the original syntax and judgments, without placeholders or fabricated
+proof authority. Start with Parameters and follow the registered dependency
+graph to the required action/preservation modules.
+
+Exit gates: zero unresolved local imports in the original compiler-relevant
+closure; acyclic module graph; registered checked examples for each recovered
+boundary; source/model regressions; an actual focused native run reported
+separately with its next concrete compiler diagnostic if it remains blocked.

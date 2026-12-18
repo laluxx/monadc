@@ -1,0 +1,238 @@
+#+TITLE: Cycle 106 — Contextual Constructor Exposure and Dependent Case Preservation
+#+AUTHOR: Laluxx
+#+DATE: 2026-11-03
+#+OPTIONS: toc:2 num:t
+
+* Abstract
+
+Cycle 106 extends the existing kernel-certified mixed-head evaluator with
+*contextual scrutinee reduction*. A dependent case is permitted to inspect a
+constructor only after its scrutinee computes to an admitted canonical
+constructor. The computation is never authorized by untyped tag matching;
+its source, target, nominal family, dependent motive, branch inventory, and
+conversion must be reconstructed under the original =KernelSignature=.
+
+The key requirement is preservation of the original case type even though
+reducing the scrutinee changes the syntactic instance of its motive:
+
+  Γ ⊢ s ↦ t : D          Γ,x:D ⊢ P(x) : Uℓ
+  Γ ⊢ case s P bs : P(s)  Γ ⊢ case t P bs : P(t)
+  ------------------------------------------------
+          Γ ⊢ case s P bs ↦ case t P bs : P(s)
+
+The final judgment requires an explicit definitional conversion between
+=P(s)= and =P(t)= and an independently rechecked target at =P(s)=.
+
+This implementation does not provide general inductive recursion, indexed
+case splitting, strong normalization, conversion under all binders, or
+mechanically checked subject reduction. It is a constructive, conservative
+vertical slice over the original Monad syntax.
+
+* I. The preexisting mathematical boundary
+
+Cycle 103 introduced a syntactic head machine over intrinsically scoped
+=SCExpr= terms. Cycle 104 linked ordinary head steps to =KernelHasType=
+and =KernelConverts=. Cycle 105 introduced native ι-replay for admitted closed
+or prefix-linked families. It rejected a case whose scrutinee was not
+immediately a constructor, even when a typed β or ι computation would
+expose the constructor in the next few steps.
+
+This omission matters for programs such as
+
+#+begin_src text
+case ((λ (p : Pigment) → p) (ink dark)) of
+  ink x → x
+#+end_src
+
+The reduction is three steps, not a direct ι-step:
+
+#+begin_src text
+case ((λ p → p) (ink dark)) of ink x → x
+  ↦β-context case (ink dark) of ink x → x
+  ↦ι         (λ x → x) dark
+  ↦β         dark
+#+end_src
+
+The first step is contextual conversion *under the scrutinee*. It cannot be
+licensed by the existence of the ordinary β-redex alone, because the whole
+case has the dependent type =P(s)=, and the new whole case has the type
+=P(t)=.
+
+* II. One original syntax, one conversion judgment
+
+Cycle 106 modifies three existing Monad modules and adds three mathematical
+modules. All types are from the original =SCExpr=, =Context=, =Sub= and
+=KernelSignature= machinery. No second AST, evaluator authority, or
+constructor registry is created.
+
+The new source modules are:
+
+| Module | Responsibility |
+|--------+----------------|
+| =Rules/KernelCaseTyping.mon= | =KCCaseScrutinee= as an original kernel conversion constructor |
+| =Rules/BootstrapCertifiedCases.mon= | =MixedScrutinee= carries the child step and original-fibre typing |
+| =Checkers/KernelCaseScrutineeChecking.mon= | independent family, case, motive, and fibre reconstruction |
+| =Checkers/KernelMixedRetyping.mon= | checked conversion of later step typings back to the original trace type |
+| =Checkers/KernelBootstrapCaseReplay.mon= | deterministic scrutinee-first traversal |
+| =Checkers/KernelScrutineeExposureCanaries.mon= | source-level positive/negative programs |
+| =Checkers/KernelBootstrapCaseNormalization.mon= | unchanged; consumes the new original mixed-step API |
+
+The existing atomic =GoalMixedHeadNormalization= is reused unchanged.
+
+* III. The subject-reduction equation
+
+Suppose we have a fixed family =D=, a motive =P= well-formed under
+=Γ,x:D=, and original branches =bs=. Let =s ↦ t= be a head computation
+certified at the exact family type:
+
+  K;Γ ⊢ s : D
+  K;Γ ⊢ t : D
+  K;Γ ⊢ s ≡ t
+
+Formation of =P= establishes:
+
+  K;Γ,x:D ⊢ P(x) : Uℓ
+
+Then the existing =KCFibreInstantiation= certifies:
+
+  K;Γ ⊢ P(s) ≡ P(t)
+
+The target case is originally checked at =P(t)= and must be converted
+*back* to =P(s)= using =KKernelConversion= and the symmetry of the
+fibre conversion. There is no silent equality reflection and no assumed
+syntactic equality of different motive instances.
+
+One additional issue arises *after* the contextual step. A subsequent ι
+or β step may synthesize at the new type =P(t)=, while the surrounding
+trace must remain indexed by the earlier =P(s)=. The =MixedRetyped=
+constructor admits such a step only if the existing kernel definitional-
+equality checker independently proves =P(t) ≡ P(s)= at a common universe.
+Both endpoints are then retyped by =KKernelConversion=. If this comparison
+fails, the sequence is rejected; the system never treats a prior context
+step as an implicit, untyped cast.
+
+The new =KCCaseScrutinee= constructor requires the original child
+conversion, the motive-instance conversion, and both complete case
+typing derivations at the common source type.
+
+* IV. Preservation of nominal provenance
+
+The checker reconstructs both case expressions:
+
+  Case s P bs
+  Case t P bs
+
+through =public-synth-native=. It requires =KNativeCase= evidence, not
+merely a successful ordinary type inference. For each reconstructed case,
+=kernel-native-family= is checked against the original admitted family.
+
+The result is fail-closed for:
+
+- foreign constructor heads;
+- a missing or duplicate constructor arm;
+- a branch of the wrong dependent function type;
+- a motive not well-formed in the proper family extension;
+- a scrutinee that does not have the exact family type;
+- target case failure after exposure;
+- an unjustified original-to-target motive conversion.
+
+A checked scrutinee step with a correct shape but the wrong family cannot
+be relabeled as a step of a different inductive family.
+
+* V. Operational priority and neutrality
+
+The existing one-step replayer now uses this order:
+
+1. If the case scrutinee is a canonical =Con=, replay certified ι from
+   the original constructor inventory.
+2. Otherwise synthesize the scrutinee's original family type and attempt
+   one recursively checked head step in the scrutinee.
+3. Reconstruct both complete cases, form the original motive and fibre,
+   and publish =MixedScrutinee= only after all premises succeed.
+4. For application heads, continue to reuse the existing
+   =MixedFunction= congruence without evaluating the argument.
+5. If no supported scrutinee step exists, return the explicit
+   =MixedUnsupportedCase= error. Do NOT classify it as a certified
+   normal form.
+
+The total number of outer normalization steps and the checker recursion
+fuel remain distinct, as in Cycles 104–105. An exhausted budget is a
+failure, not an empty proof that the term is normal.
+
+* VI. Nontrivial examples
+
+** VI.a. β before ι
+
+  case ((λ p → p) (ink dark)) of ink x → x
+    ↦β-context case (ink dark) of ink x → x
+    ↦ι (λ x → x) dark
+    ↦β dark
+
+A claim of normality after two steps fails with a step-exhaustion error.
+
+** VI.b. Nested ι/β inside a scrutinee
+
+  case (case (ink dark) of ink x → ink x) of ink y → y
+    ↦ι-context case ((λ x → ink x) dark) of ink y → y
+    ↦β-context case (ink dark) of ink y → y
+    ↦ι (λ y → y) dark
+    ↦β dark
+
+This uses two instances of the original closed-family elimination rule;
+no recursive induction hypothesis is created.
+
+** VI.c. A truly dependent identity motive
+
+  P(p) = Id Pigment p p
+
+The source result type is
+
+  Id Pigment ((λ p → p) (ink dark)) ((λ p → p) (ink dark))
+
+whereas after scrutinee β-reduction the target naturally synthesizes
+
+  Id Pigment (ink dark) (ink dark).
+
+This is the reason =KCFibreInstantiation= is an indispensable premise.
+A structurally correct branch cannot be retyped at the original result
+type by fiat. The Monad source includes this candidate and an exact
+compiler goal; native acceptance remains unverified.
+
+* VII. Evidence and limitations
+
+The independent Python finite model checks the intended reduction traces,
+constructor family inventory, fuel exhaustion, malformed constructor
+fields, incorrect requested endpoints, and nonconstant motives. Source
+contract tests also confirm the actual Monad checker calls the original
+kernel operations, and a SHA-256 dependency audit verifies closure
+integrity and acyclicity.
+
+These tests are not actual execution of the new Monad definitions.
+The production =monadc= executable is not present in this environment.
+The separate native gate therefore returns =BLOCKED= until it receives a
+real compiler/evaluator driver and an exact conformance receipt.
+
+The larger unproved mathematical properties remain:
+
+1. general substitution preservation and conversion under all contexts;
+2. a totality argument for the complete mixed evaluator, not merely a
+   finite-resource result;
+3. strong normalization and equality completeness for supported types;
+4. recursive inductive eliminators, indexed GADTs and strict positivity;
+5. mechanically checked semantics and native production compiler acceptance.
+
+* VIII. Release convention: strict Cycle 106 delta only
+
+The release archive is a set of added or modified paths under =core/=,
+computed by bytewise comparison with the exact Cycle 105 tree. It does
+not contain historical release TARs, previous cumulative deltas or other
+unchanged baggage. The archive is independently extracted over the
+Cycle 105 baseline and compared byte-for-byte with the resulting tree.
+
+* IX. Next vertical slice
+
+A natural follow-up is typed neutral-case semantics and congruence for
+scrutinees that cannot reduce, without accidentally proving coverage or
+normality from a failed evaluator search. Subsequent work should shift
+to an actual production =monadc= bootstrap acceptance test when the
+compiler becomes available.

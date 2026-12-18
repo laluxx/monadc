@@ -25,7 +25,7 @@
 
 import Sequence
 import Control.Strict
-import Data.Bool
+import Builtin.Char
 import Data.Sequence.Producer
 
 module Data.String
@@ -40,7 +40,7 @@ type String { chars ∈ [Char] | True }
 class IsString a where
   fromString :: String -> a
 
-  ;; Conversion pattern for string literals and text-like values.
+  | Conversion pattern for string literals and text-like values.
 
 
 class IsList l where
@@ -48,7 +48,7 @@ class IsList l where
   fromList  :: [Item l] -> l
   fromListN :: Int -> [Item l] -> l
 
-  ;; Conversion pattern for sequence literals and collection builders.
+  | Conversion pattern for sequence literals and collection builders.
 
 
 instance Sequence String
@@ -72,23 +72,77 @@ define byte-length :: String -> Int
   text -> length text
 
 
+string-code-unit : String -> Int -> Char
+string-code-unit source offset = nth source offset
+
+
+string-prefix-at? : String -> String -> Int -> Int -> Int -> Bool
+string-prefix-at? source prefix source-offset prefix-offset prefix-length =
+  (if (prefix-offset >= prefix-length)
+      True
+      (if (primCharEquality
+            (string-code-unit source (source-offset + prefix-offset))
+            (string-code-unit prefix prefix-offset))
+          (string-prefix-at? source prefix source-offset
+            (prefix-offset + 1) prefix-length)
+          False))
+
+
+string-prefix-sized? : String -> String -> Int -> Int -> Int -> Bool
+string-prefix-sized? source prefix source-length prefix-length source-offset =
+  (if (prefix-length > source-length)
+      False
+      (string-prefix-at? source prefix source-offset 0 prefix-length))
+
+
+string-prefix? : String -> String -> Bool
+string-prefix? source prefix =
+  string-prefix-sized? source prefix (byte-length source)
+    (byte-length prefix) 0
+
+
+string-suffix-sized? : String -> String -> Int -> Int -> Bool
+string-suffix-sized? source suffix source-length suffix-length =
+  (if (suffix-length > source-length)
+      False
+      (string-prefix-at? source suffix (source-length - suffix-length)
+        0 suffix-length))
+
+
+string-suffix? : String -> String -> Bool
+string-suffix? source suffix =
+  string-suffix-sized? source suffix (byte-length source)
+    (byte-length suffix)
+
+
+string-includes-from? : String -> String -> Int -> Int -> Int -> Bool
+string-includes-from? source fragment source-length fragment-length offset =
+  (if (fragment-length <= 0)
+      True
+      (if (offset + fragment-length > source-length)
+          False
+          (if (string-prefix-at? source fragment offset 0 fragment-length)
+              True
+              (string-includes-from? source fragment source-length
+                fragment-length (offset + 1)))))
+
+
+string-contains? : String -> String -> Bool
+string-contains? source fragment =
+  string-includes-from? source fragment (byte-length source)
+    (byte-length fragment) 0
+
+
 method startsWith? :: String -> String -> Bool
-  s prefix
-    | byte-length prefix > byte-length s -> False
-    | otherwise -> (take (byte-length prefix) s) = prefix
+  s prefix -> string-prefix? s prefix
 
 
 method endsWith? :: String -> String -> Bool
-  s suffix
-    | byte-length suffix > byte-length s -> False
-    | otherwise -> (drop ((byte-length s) - (byte-length suffix)) s) = suffix
+  s suffix -> string-suffix? s suffix
 
 
 method string-includes? :: String -> String -> Bool
-  s fragment | fragment = ""                         -> True
-             | s = ""                                -> False
-             | (take (length fragment) s) = fragment -> True
-             | otherwise                             -> string-includes? (drop 1 s) fragment
+  s fragment -> string-contains? s fragment
 
 
 method includes? :: String -> String -> Bool
@@ -102,6 +156,8 @@ method copy :: String -> String
 tests
 
   :queries:
+  assert-eq (primCharEquality 'h' 'h') True "Char equality reads scalar payload"
+  assert-eq (primCharEquality 'h' 'i') False "Char equality distinguishes scalars"
   assert-eq ("hello".startsWith? "he") True "Data.String prefix"
   assert-eq ("hello".startsWith? "")   True "Data.String empty prefix"
   assert-eq ("hi".startsWith? "hello") False "Data.String long prefix"
@@ -124,6 +180,8 @@ tests
   assert-eq (length "hello")                                5      "String Sequence length"
   assert-eq (length "λ")                                    2      "String Sequence length counts UTF-8 code units"
   assert-eq (byte-length "Aλ🙂")                            7      "Data.String byte-length names the representation unit"
+  assert-eq (take 3 "∀x")                                   "∀"    "String Sequence take slices UTF-8 code-unit bytes"
+  assert-eq (drop 3 "∀x")                                   "x"    "String Sequence drop slices UTF-8 code-unit bytes"
   assert-eq (show (reverse "abc"))                          "cba"  "String Sequence reverse"
   assert-eq (show (take 2 "abcd"))                          "ab"   "String Sequence take"
   assert-eq (show (drop 2 "abcd"))                          "cd"   "String Sequence drop"

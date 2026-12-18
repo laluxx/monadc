@@ -1,0 +1,83 @@
+#+TITLE: Monad Cycle 78 — Dependent Equation Telescopes and Context Equivalences
+#+AUTHOR: Laluxx
+#+VERSION: 0.1.0
+#+KEYWORDS: agda-core, mutaform, proof-relevant-unification, contextual-substitutions
+
+* I. Research provenance
+
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Syntax/Context.agda
+- https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Syntax/Substitute.agda
+- https://raw.githubusercontent.com/jespercockx/agda-core/main/src/Agda/Core/Rules/Typing.agda
+- https://jesper.cx/files/thesis-final-digital.pdf — proof-relevant unification and telescopic equations
+- https://www.cambridge.org/core/journals/journal-of-functional-programming/article/proofrelevant-unification-dependent-pattern-matching-with-only-the-axioms-of-your-type-theory/E54D56DC3F5D5361CCDECA824030C38E
+
+Agda Core treats contexts as telescopes, and substitutions as scoped maps.
+An equation telescope additionally binds witnesses of equality types, so
+later equations may depend on earlier equality PROOFS, not just indices.
+The reference research explicitly refuses implicit K/UIP and unproved
+constructor injectivity. This distinction is required in self-hosted Monad.
+
+* II. New Monad implementation (not merely interface commentary)
+
+- =Syntax/DependentEquationTelescopes.mon= tracks each proof binder as an
+  actual =Extend Γ (Equal A lhs rhs)= context. =check-dependent-equations=
+  builds a sequential proof-indexed telescope or returns a typed error.
+- =Rules/TypedContextMaps.mon= shares the existing CMSubstitution and
+  checks each substituted dependent domain at its original type.
+- =Rules/ContextEquivalences.mon= implements pointwise conversion
+  construction, inverse witnesses, explicit checked compositions, and
+  equivalence reversal. Equivalences contain maps in BOTH directions.
+- =Rules/EquationContextFormation.mon= proves well-formedness of an
+  identity binder from its existing well-typed-equation premises and
+  constructs valid dependent equality contexts.
+- =Checkers/DependentEquationUnifier.mon= traverses these contexts and
+  checks flexible proposals without erasing proof binders or returning a
+  guessed equivalence.
+- Cycle 77's modules are enriched with explicit interfaces to these.
+
+* III. Why reflexivity is not automatic equation deletion
+
+For ordinary syntactic observations =t ≡ t= yields =refl=, but a dependent
+problem with proof variable =p : Id A t t= is not in general equivalent to a
+problem where =p= is absent. The proof space may contain nontrivial loops;
+using deletion as an equivalence assumes contractibility/UIP/K. This cycle
+therefore narrows the meaning of old =trace-complete= and refuses promotion
+of such a diagnostic to kernel case elimination.
+
+* IV. Formal acceptance requirements
+
+1. Native compiler accepts dependent indexed GADTs, type-indexed module
+   parameters, unicode lambdas, total pattern equations, dependent sums,
+   source-level erased instances and the existing syntax of the Core.
+2. =ContextMap Σ Γ Δ σ= must be independently checked and preserve the
+   substituted dependent type of each variable, including binder lifts.
+3. Mechanical proof: substitution identity, composition, binder lifting,
+   two-binder J preservation, and full substitution typing preservation.
+4. Mechanical proof: equation-telescope formation and context equivalence
+   implies appropriate transport for every dependent equation and motive.
+5. Mechanical proof: appropriate constructor no-confusion, without K,
+   equality reflection or unverified injectivity of indexed datatypes.
+6. Native evaluation and conversion authority must be granted only from
+   checked signatures and proof-producing derivations.
+
+* V. Reproducible testing and blockers
+
+Run =python3 -B -m unittest discover -s core/tests -p 'test_cycle78*.py' -v=.
+The deterministic oracle tests finite contextual assignment,
+reflexivity-binder retention, typed morphism composition, inverse laws,
+and fail-closed incomplete equivalence evidence. It does NOT execute Monad.
+=monadc= and Agda are absent here: acceptance and metatheory are BLOCKED.
+
+* VI. The exact next step — Cycle 79
+
+1. Derive NO-CONFUSION certificates solely from admitted inductive entries.
+2. Implement constructor-head disjointness with typed endpoints and full
+   constructor saturation; no clash from mere different strings or tags.
+3. Build constructor injectivity equivalences over dependent field
+   telescopes, preserving equality proofs without K.
+4. Extend dependent unification with these certified steps, then produce
+   conditional impossible-pattern branches only from actual contradiction.
+5. Integrate typed transformations with Cycle 75 dependent case typing and
+   Cycle 68 environment machine. No new term or substitution representation.
+6. Keep the Agda parity dashboard and native acceptance gates separate.

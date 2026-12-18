@@ -1,0 +1,82 @@
+#+title: Monad Cycle 79 — Kernel-grounded constructor no-confusion
+#+author: Laluxx
+#+options: toc:2
+
+* Purpose
+
+Implement substantial first-class Monad code for constructor recognition,
+nominal separation, typed canonical values, dependent-field equality
+obligations, no-confusion codes and checked closed-case scheduling.
+The standard is Agda Core; no opaque AST, signature, unifier or runtime
+should be created alongside the existing canonical ones.
+
+* Primary upstream research
+
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://jesper.cx/posts/agda-core.html
+- https://agda.readthedocs.io/en/stable/language/without-k.html
+- Cockx, Devriese and Piessens: dependent pattern matching without K.
+
+Agda Core embeds case nodes in its terms. Typed case rules depend on the
+signature's actual constructor inventory and the dependent motive. For
+indexed cases, a constructor omission cannot be justified by superficial
+head inequality; unification must preserve the equation telescope.
+
+* Implementation
+
+1. =Rules/CanonicalHeads.mon= traverses the certified kernel family
+   and returns the original constructor, its scope-indexed telescope,
+   and a membership witness.
+2. =Checkers/CanonicalValues.mon= checks full saturation and every
+   dependent field before producing a typed canonical value.
+3. =Rules/DependentFieldEquations.mon= exposes where two applications
+   need J transport and stops before unsafely reusing dependent tails.
+4. =Checkers/ConstructorInjectivity.mon= classifies canonical values
+   without promoting raw tag comparison to an internal equality theorem.
+5. =Rules/NoConfusionCodes.mon= defines the canonical discrimination
+   code and keeps its interpretation by a genuine dependent eliminator
+   a separate, explicitly unavailable capability.
+6. =Checkers/KernelCaseRefinement.mon= prepares exact closed-family
+   coverage, and carries explicit unresolved indexed-case obligations.
+
+* Logical distinction
+
+  disjoint constructor IDs  ≠  (c xs ≡ d ys → ⊥)
+
+The left is a proposition about kernel-owned syntax identities.
+The right is an internal identity-type theorem and requires an
+eliminator, typed scrutinee and conversion preservation. We do not
+manufacture it via a cast, arbitrary empty datatype or Boolean flag.
+
+Same-head field comparison similarly does not imply equality of
+all dependent arguments without transport in the remaining telescope.
+No K, UIP or equality reflection is assumed.
+
+* Reproducibility and packaging
+
+- Cycle 79 strict delta applies to Cycle 78.
+- The original Cycle 78 TAR.GZ is embedded under =core/releases/=.
+- A combined Cycle 78+79 delta is provided for Cycle 77 users.
+- Everything in the combined archive extracts under top-level =core/=.
+- SHA-256 manifests and fresh extraction checks are required.
+
+* Verification limits
+
+The source-based tests and finite oracle do not execute Monad itself.
+Mechanical Agda verification must not be claimed until the proof modules
+are accepted by an actual Agda installation. Native source acceptance is
+blocked if the compiler entry point is unavailable.
+
+* Mandatory Cycle 80 hand-off
+
+1. Implement the proof-producing TyCase rule for certified closed
+   inductive families, with the appropriate motive and branch telescope.
+2. Give a concrete kernel-owned interpretation of CanonicalCode as a
+   no-confusion theorem for admitted closed datatypes. Do not grant the
+   same authority to formed indexed families without an eliminator.
+3. Complete dependent constructor injectivity using J-based transport
+   of later field types, preserving without-K semantics.
+4. Connect this evidence to indexed pattern splitting, ι-reduction and
+   the existing proof-producing Converts and HasType judgments.
+5. Compile these exact Monad files with monadc and check the Agda proof
+   candidates when the required toolchains become available.

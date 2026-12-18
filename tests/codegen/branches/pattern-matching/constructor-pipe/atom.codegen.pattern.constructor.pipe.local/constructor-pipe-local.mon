@@ -14,10 +14,10 @@ data PathKind
   | Other
 
 define classify :: PathKind -> Int
-  kind | RegularFile  -> 1
-       | Directory    -> 2
-       | SymbolicLink -> 3
-       | Other        -> 4
+  kind | RegularFile  -> (Int 1)
+       | Directory    -> (Int 2)
+       | SymbolicLink -> (Int 3)
+       | Other        -> (Int 4)
 
 show (classify RegularFile)
 show (classify Directory)

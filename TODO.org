@@ -9,10 +9,42 @@
 the user will write toplevel text after the tags, that text should be cleaned up automatically by llms, and become TODO's
 or whatever is appropriate based on what it is
 
+Better C
+
 # TODO Make sure that Spirv shaders work just like HTML
+
+Progress evidence (2026-10-22): Core's =Graphics.Spirv= module passes its
+module-local tests in the 67/69 Core run. The guide's direct uses of nullary
+=f32-zero= as function arguments were not values of type =F32Expr=; explicit
+zero-argument calls fix the guide's type-check. The current =monad test
+how_to/SpirvShader.mon= smoke exits during transitive =Data.Relation= tests,
+before it reports the guide's shader assertions. A separate build-and-run of
+the guide exits 139 with a native crash in =spv-valid-literals?= via
+=spv-color-valid?=; a small shader probe does execute and return =True=. The
+deep-expression failure remains. =monad spirv --help= documents a
+GLSL-to-Monad embedding command, but this does not alone satisfy the
+shader-language showcase contract. Fix the validator/runtime recursion and run
+the guide plus real shader validation cleanly before closing this request.
+
+Embedding correction (2026-10-22): the emitted Monad array declared the
+physical-line count while each line contained six SPIR-V words. The emitter now
+writes one word per line, matching the declared element count. The six
+=test_spirv_include= pytest contracts pass, including recompilation of the
+generated Monad module and byte-for-byte comparison with =glslc= output.
+This fixes embedding output only; shader guide execution still crashes in
+=spv-valid-literals?= and remains open.
 
 # TODO Verify that (camera) costant folds even if it's a function call
 # expecially in src/emit/
+
+Progress evidence (2026-10-22): the requested =(camera)= /
+=camera-move!= call exists only in this TODO snippet; no corresponding Monad
+or Emit implementation is present in the repository source. There is no
+program to compile or observable constant-folding behavior to verify. This
+request is blocked until its caller/API or a concrete source fixture is
+provided; do not treat a mutable runtime camera query as a compile-time
+constant without a defined contract.
+
 #+begin_src monad
 (define (nudge-forward)
   (camera-move! (camera) 0.1 0.0 0.0))
@@ -21,7 +53,149 @@ or whatever is appropriate based on what it is
 
 * Inbox — newly recorded user requests
 
-** TODO Restore the full compiler verification gate [0/4] :compiler:core:tests:
+** DOING Complete the user's matrix-language and green-Core contract :compiler:core:types:syntax:runtime:
+:PROPERTIES:
+:CUSTOM_ID: todo-matrix-language-completion
+:CONTEXT: core/Mat.mon :: how_to/Matrix.mon :: src/reader.c :: src/infer.c :: src/types.c :: src/codegen.c :: src/runtime.c
+:END:
+
+This is the single entry point for the matrix/Core requests throughout the
+conversation. Detailed implementation evidence lives in
+[[#todo-port-glm-vectors-and-matrices][the GLM and ranked-array implementation record]]; whole-project failures
+are tracked in [[#todo-restore-full-compiler-verification][the verification gate record]]. Completion requires every
+acceptance branch below, not just successful compilation of a small example.
+
+Progress evidence (2026-10-22): a generated rank-one value passed to a named
+function with a =Mat= parameter was incorrectly converted from its boxed
+runtime representation to an =arr.fat= data pointer. The global-array
+conversion now extracts raw data only for pointer-like parameters. Matrix
+dispatch also excludes named functions whose result happens to be =Mat=;
+otherwise a range-returning function call was miscompiled as matrix indexing.
+Postfix range indexing through a named =Mat= parameter was separately falling
+through scalar =nth= lowering. Range indices now reuse matrix-slice lowering.
+The focused regression exercises positive and negative dynamic indexing,
+callable and postfix named-parameter inclusive slicing, negative endpoints,
+selected values, and rendering of a returned Mat; it passes. Intrinsic Mat
+values previously fell through nominal-layout display, which emitted nothing;
+the display path now uses the runtime nested-list printer. General
+named-function shape/slice evidence remains incomplete.
+
+Compiler correction (2026-10-22): non-matrix radix literals were inferred as
+=Int= by HM but code generation reconstructed =Byte=/=Hex= from their spelling,
+so ordinary constants failed when passed to explicitly typed =Int= functions.
+Generated numeric values now honor the resolved inferred type. A regression
+covers top-level hexadecimal, binary, and octal constants through an =Int=
+parameter; the focused test passes. =System.Posix.Term= now compiles and its
+local tests pass, removing the prior =Hex= versus =Int= blocker. Matrix literal
+slots retain their separate radix-type inference path. The user's
+=core/Mat.mon= remains untouched.
+
+Parser correction (2026-10-22): multiline explicit parenthesized =match=
+forms left their opening parenthesis unmatched on the header line, so
+scrutinee-clause desugaring rejected them and the later branches escaped the
+enclosing function body. Explicit match candidates now bypass only that
+unmatched-parenthesis exclusion. Wisp continuation collection also preserves
+a statement boundary after a complete inline local =def=. The authored
+regression with a local definition followed by a multiline match passes.
+This repaired the four Core IO modules that had been failing at those forms.
+Core runner update (2026-10-22): tree materialization now excludes generated
+module executables and object/IR files, preventing a concurrent test cleanup
+from deleting a file while another test tree is being copied. Its 13 host
+contracts pass. Optional Nil-test false-branch refinement now allows the
+prelude =Sequence.Consumer= to eliminate an optional tuple before calling
+=fst=, with a new type-system regression; =Modal.mon= also passes after
+destructuring the optional tuple rather than applying it as a function. The
+latest full Core run completed all 69 modules: 67 passed, with two remaining
+failures. Subsequent dependent-checker Nil refinement removes the =Mat?= to
+=Mat= mismatch from =column-from-solution?=; focused compilation now reaches an
+undefined runtime symbol =generate= in the shape-contextual Mat methods.
+=newMat.mon= resolves its singleton =Mat= family as the Self owner, then fails
+inference in =project?= on its shaped optional result.
+
+File IO contract follow-up (2026-10-22): the Directory source readability
+check is green after wrapping long snapshot assertions. Path-kind and
+file-sync contracts now assert Monad's textual Boolean output (=true=/=false=)
+rather than obsolete integer encodings. Two executed directory-listing
+contracts exposed a runtime bug: list membership treated every string query
+as a character-substring search, so lists of names always returned false.
+String substring behavior remains on String values; lists now use element
+equality. The focused probe and all 21 =test_core_io_files= host contracts
+pass; expectations were not weakened.
+
+*** TODO Preserve the user's source and language-design contract
+- [ ] Make the current =core/Mat.mon= compile and execute its complete local
+      laws without changing its Monad source to accommodate compiler defects.
+- [ ] Preserve simultaneous user edits, including colon-field layouts; do not
+      restore an older Mat4 module over the current source or delete drafts.
+- [ ] Support the original Int.mon-style family declarations, multiline
+      spaced-dash signatures, aliases, and nested =sub= methods. Preserve the
+      rotation/rot/r and x/y/z design rather than replacing its spelling.
+- [ ] Explain the compiler/library boundary: intrinsic shape, scalar, rank and
+      storage evidence; ordinary Monad definitions for mathematical operations.
+- [ ] Follow the latest Mat module's explicit zero-based checked operations
+      without silently changing the established one-based grouped-literal
+      callable contract; document and test both boundaries.
+
+*** TODO Finish first-class parameterized shapes and rank inference
+- [ ] Support arbitrary rank and scalar types, including =3x3x3[Float]=,
+      =2x2[Bool]= and =3x3x3x3[Bool]=, without Float-only specialization.
+- [ ] Compose collection and matrix types: =[2x2[Int]]= and
+      =2x2[2x2[Int]]= retain their distinct type structure.
+- [ ] Infer homogeneous literal shapes/scalars; preserve whitespace/plane
+      grouping and reject ragged shapes and incompatible scalar evidence.
+- [ ] Preserve =Hex=/=Bin=/=Oct= matrix slot evidence while compiling ordinary
+      scalar radix literals as =Int=, including top-level constants.
+- [ ] Consume one dimension per supplied index through literals, locals,
+      globals, named parameters, returned values, and chained calls. Preserve
+      selected heterogeneous slot types where selection is static.
+- [ ] Finish inclusive slices, omitted/negative bounds, positive/negative
+      steps, runtime bounds, empty results and checked error boundaries, with
+      honest static versus runtime shape evidence.
+- [ ] Implement contextual construction, =generate=, and =extent= with safe
+      callback ABI, correct scalar results, and no dummy dimensions/fallbacks.
+- [ ] Support the current source's coordinate-equation bodies, including
+      nullary =zero= / =identity= and result-coordinate lambdas in =row=,
+      =column=, =diagonal= and =transpose=. Infer their output shape/scalar from
+      the expected type and indexed inputs, not from operation-name special cases.
+- [ ] Lower local inline guarded bindings and the module's nested =sub= methods
+      through the same Wisp path as ordinary method bodies; retain the full
+      body expression and aliases in arity/signature analysis.
+
+*** TODO Implement the Monad array-language and GLM algebra
+- [ ] Implement the requested APL-like array-language surface in Monad,
+      including elementwise arithmetic/comparisons, scalar/vector recycling
+      (including non-divisible lengths), and Boolean masks.
+- [ ] Preserve Mat's explicitly same-shape algebra where it disallows implicit
+      broadcasting; do not conflate it with opt-in array recycling.
+- [ ] Complete the GLM core inventory and API mapping: vector lengths 2–4,
+      nine matrix shapes 2x2 through 4x4, common/exponential/geometric/integer/
+      matrix/packing/trigonometric/vector-relational groups. Record overload
+      coverage and explicit justified exclusions.
+- [ ] Execute the current Mat module's transforms, products, decompositions,
+      solvers and checked numerical failure laws; keep implementations in Monad
+      rather than wrapping C matrix operations.
+- [ ] Lower homogeneous storage and kernels to contiguous native data with
+      scalar-specialized operations and optimized/vectorizable code; preserve
+      ordinary scalar semantics and avoid per-element dynamic dispatch.
+- [ ] Retain configurable Unicode/glyph declarations as a separately ordered
+      requested extension, not a prerequisite for the readable default syntax.
+
+*** TODO Demonstrate and verify the complete public contract
+- [ ] Complete =how_to/Matrix.mon= as an executable, documented showcase of
+      every supported feature above, including nested parameterization, rank
+      transitions, slicing, arithmetic, masks, GLM and checked failures.
+- [ ] Compile and exercise a real SDL-facing Monad use case using the array
+      language; distinguish this from an S-expression DSL demonstration.
+- [ ] Keep consumer-visible regressions for boundary/type/shape/ABI failures;
+      run actual examples and local assertions, not only fixture compilation.
+- [ ] Repair and verify the incremental Core cycle and its dependents.
+- [ ] Make the complete Core and whole-project gates green by fixing failures
+      at their owning layer, without weakening expectations or hiding modules.
+- [ ] Finish a professional audit table of all task changes, preserving and
+      distinguishing user-existing changes; report evidence, remaining risks,
+      API coverage, and the exact exercised verification.
+
+** DOING Restore the full compiler verification gate [4/8] :compiler:core:tests:
 :PROPERTIES:
 :CUSTOM_ID: todo-restore-full-compiler-verification
 :CONTEXT: src/env.c :: src/wisp.c :: src/testing/runner.py :: ./make test
@@ -29,8 +203,9 @@ or whatever is appropriate based on what it is
 
 Goal: the core cache prewarm, all selected authored `.mon` regressions, and all
 host contracts pass without weakening expectations or removing user-authored
-syntax. Fix compiler behavior at its owner and retain the profiling evidence
-needed to find regressions in the core.
+syntax. Restore and verify the incremental Core cycle, fix compiler behavior at
+its owner, and retain the profiling evidence needed to find regressions in the
+core.
 
 - [X] Profile baseline captured with
       =MONAD_CORE=core build/bin/monad --timings tests/core/core_data_list_algorithms.mon=.
@@ -50,9 +225,121 @@ needed to find regressions in the core.
       `codegen.type.dep.finite-type-set.literal-members` passes.
 - [ ] Fix the compiler roots behind the current authored regression failures;
       preserve test expectations and syntax.
+- [X] Verify the incremental Core cycle through `Control.Incremental` behavior
+      and its dependent tests; repair the root cause if the cycle fails.
+- [ ] Run `./make test-core` and leave every shipped Core module green.
 - [ ] Compile `how_to/Vterm.mon` with its existing Wisp syntax and smoke the
       behavior it exercises.
 - [ ] Run the full `./make test` gate and record the actual result.
+
+Progress evidence (2026-10-21): the latest `./make test --no-build` executed
+1,448 authored fixtures: 1,436 passed and 12 failed. Host contracts passed
+through `test_unified_test_entrypoint`, then `test_repl` failed two tests:
+Mat4's stale `__init_Spirv` linker failure was fixed in its contract by giving
+the compile subprocess a private HOME and current Core path; its focused
+contract now passes. The other REPL failure is a live-call regression: two
+`saved-answer` results do not appear. In the all-module REPL contract,
+grouping Spirv's final `append` call removed 22 shared parse errors; moving
+the source to `core/prelude/Graphics/Spirv.mon` fixed the declared module path
+and its direct import smoke passes. The worktree-aware contract rerun reported
+an `IO.Directory` subprocess exit -11, although an isolated import smoke
+succeeds. The earlier shape-type-sugar JSON-golden allowlist contract passes,
+as do the three batch/cache host contracts. A focused set of eight
+symbol-environment/alias fixtures passes after correcting Nat/Int fixture
+inputs and making the alias-negative case call a unique name. The remaining
+authored failures include Set membership, layout parsing, symbol-env.20,
+boolean return coercion, and matrix shape compile/runtime failures. The
+constructor-pipe test now passes after giving its Int-returning branches
+explicit Int values. A backtick/corner-unquote Wisp fixture and five existing
+quasiquote regressions pass after fixing single-atom corner-unquote parsing.
+`./make bench --workload --no-build --repeat 1 --warmup 0` passes all four
+workloads. The Cycle 09 gate reports 19 PASS and 2 BLOCKED because no native
+JSONL probe is configured. `how_to/Vterm.mon` still fails parsing (current
+diagnostic: line 296, expected `)` to close `define`).
+
+Current Core check (2026-10-21): `./make test-core` selected 67 modules and
+1,278 assertions. `core/prelude/Control/Incremental.mon` passed all 21
+assertions; the other 66 modules passed. `core/Mat.mon` failed to parse with
+`unexpected token type: 2` at the translation definition. This is the
+remaining observed Core blocker from this run; the matrix source remains
+user-authored and must not be rewritten to hide the parser failure.
+
+Latest Core rerun (2026-10-21): `./make test-core` again selected 67 modules
+and 1,278 assertions. The incremental module's 21 assertions passed; the run
+failed only at the unchanged `core/Mat.mon` translation parse error.
+
+Core gate evidence (2026-10-22): `./make test-core` selected 69 modules and
+1,452 assertions; 58 modules passed and 11 failed. Root diagnostics include
+`System.Posix.Term` Hex/Int inference, `core/newMat.mon`'s Self-family source
+path rule, duplicate `nil` binding in `Data.Sequence.Consumer`, and an
+unbound `n` in `Data.Vec`; consumers also fail while importing these modules.
+The rest of the shipped module run, including `Control.Incremental`'s 21
+assertions and `Graphics/Spirv`, passed.
+
+Matrix guide smoke (2026-10-22): `MONAD_CORE=core build/bin/monad test
+how_to/Matrix.mon` passed all 13 authored assertions, including rank-four
+indexing, collection-of-matrix indexing, `2x2[2x2[Int]]` rank reduction,
+named-function shape preservation, runtime slicing, generated Float/Int/Bool
+values, and extent queries. This does not cover the still-open SDL example,
+elementwise operations, GLM API, or native contiguous storage.
+
+Progress evidence (2026-10-22): `./make test` rebuilt the compiler and ran all
+1,461 selected authored fixtures: 1,444 passed and 17 failed. The type-system
+section passed 8/8, including the added union/intersection behavior. Existing
+failures include runtime collection/set and derived-equality behavior, reader
+pipe/index AST expectations, Core/Mat and Vec dependent typing, and codegen
+diagnostics. Host contracts reached `src.testing.contracts.test_repl`, which
+failed with 13 failures and 1 error; observed causes include `System.Posix.Term`
+Hex/Int inference, Mat's unresolved `generate` symbol, and Data.Vec and
+Data.Sequence.Consumer dependent-context errors. No authored expectations or
+user Core sources were changed to hide these failures.
+
+Full-gate rerun (2026-10-22): after adding null-safe dynamic =Int?=/=Bool?=
+checks for erased values, =./make test= ran 1,462 fixtures: 1,444 passed and
+18 failed. The type-system section remained 8/8 green; the same unrelated
+runtime collection/set, reader AST, and Core/Mat regressions remain. Host
+contracts again ended in =src.testing.contracts.test_repl= with 13 failures and
+1 error. =./make test-core= likewise remains 58/69 modules green, failing on
+=System.Posix.Term=, =core/newMat.mon=, =Data.Sequence.Consumer=, and
+=Data.Vec=.
+
+Full-gate rerun (2026-10-22): =./make test= selected 1,467 authored fixtures;
+1,451 passed and 16 failed. The type-system section passed 11/11, including
+the new regression that verifies multi-parameter union clause matches fail
+with an explicit unsupported diagnostic rather than being accepted without
+product-domain coverage. The remaining authored failures include 12 Runtime
+Codegen failures, two Reader Sugar failures, one Maps failure and one Core
+failure. Host contracts failed in =test_repl=: the Mat4 contract references a
+missing =core/Mat4.mon=, and two Mat import subtests fail on the existing
+unresolved =generate= symbol. The SPIR-V embedding contract separately passes
+6/6.
+
+Verification follow-up (2026-10-22): the current =./make test-core= run covers
+69 modules and 1,452 assertions: 67 modules pass. =System.Posix.Term=,
+=Data.Sequence.Consumer=, and =Data.Vec= now pass; remaining failures are
+=core/Mat.mon=, which links an undefined shape-contextual =generate=, and
+=core/newMat.mon=, whose zero-based =from-mat= indexing is rejected by the
+current one-based bounds rule. =how_to/Vterm.mon= still fails at line 323
+while parsing the multiline =sys-vterm-release= body (=Expected ')' to close
+define=), before compilation or local laws can run. These are active compiler
+gaps, not source changes to work around.
+
+Predicate narrowing follow-up (2026-10-22): built-in `Int? value` and
+`Bool? value` guards now refine monomorphic union, optional, and `Any` locals
+in the true branch across HM inference, dependent checking, and codegen.
+Codegen unboxes only inside a branch after the runtime tag predicate succeeds.
+False branches subtract union alternatives proven covered by the tested
+member, and `Int?` false branches refine to `Nil`; arbitrary `Any` complements
+remain unknown. The first-class-union fixture executes both union alternatives,
+optional nil, and mismatching Any values. The focused fixture and full
+type-system selection pass; both QTT host contracts passed before this last
+optional-false-branch addition. General checked-match
+coverage now rejects a missing alternative for a one-parameter =Int | Bool=
+union annotated function when its pattern clauses use recognized =Int?= and
+=Bool?= guards. The positive and negative focused fixtures pass. General
+multi-parameter/overlapping coverage and standalone checked-match syntax remain
+unimplemented. The latest =./make test --name 'type-system' --no-contracts=
+passes 11/11.
 
 ** DONE Wire Monad's language server into OMP [4/4] :tooling:
 :PROPERTIES:
@@ -108,7 +395,7 @@ is not complete merely because it returns JSON.
 ** TODO Use VTerm as the end-to-end Monad LSP workhorse [0/3] :tooling:syntax:tests:
 :PROPERTIES:
 :CUSTOM_ID: todo-vterm-lsp-workhorse
-:CONTEXT: how_to/Vterm.mon :: src/tooling/lsp_analysis.c :: context/lsp.org
+:CONTEXT: how_to/Vterm.mon :: src/tooling/lsp_analysis.c :: mark/docs/development.mark
 :END:
 
 Goal: use `how_to/Vterm.mon` as the real, large Wisp workload for LSP
@@ -123,10 +410,10 @@ rewriting valid syntax to placate the parser.
 - [ ] Re-run OMP/LSP operations after the source is valid and record diagnostics,
       symbol/navigation output, compile result, and local-law result.
 
-** TODO Add prompt-aware line input to Core IO [0/4] :core:tooling:
+** DONE Add prompt-aware line input to Core IO [4/4] :core:tooling:
 :PROPERTIES:
 :CUSTOM_ID: todo-core-prompted-line-input
-:CONTEXT: core/IO/Console.mon :: core/IO/Readline.mon :: context/core-libs.org
+:CONTEXT: core/IO/Console.mon :: core/IO/Readline.mon :: mark/docs/core.mark
 :END:
 
 Goal: provide an ordinary effectful Core API for prompted line input, using the
@@ -134,12 +421,22 @@ existing IO boundary rather than compiler magic. The prompt is written exactly
 as supplied; the returned line preserves entered whitespace and excludes its
 line terminator. EOF and syscall failures remain structured IO errors.
 
-- [ ] Add the public line-input API using the existing Core IO/readline path.
-- [ ] Preserve blank lines and leading/trailing spaces; return EOF and read
+- [X] Add the public line-input API using the existing Core IO/readline path.
+- [X] Preserve blank lines and leading/trailing spaces; return EOF and read
       failures through the existing error type without runtime casts.
-- [ ] Cover both interactive-terminal and piped-stdin behavior, including exact
+- [X] Cover both interactive-terminal and piped-stdin behavior, including exact
       prompt output and the final line without a newline.
-- [ ] Document the API and its text/encoding contract.
+- [X] Document the API and its text/encoding contract.
+
+Evidence (2026-10-22): `IO.Console` exposes descriptor-explicit
+`read-prompted-line-fd-result` and `read-prompted-stdin-result` returning
+`Either IOError [Int]`; the API is byte-preserving, strips LF or CRLF only,
+and performs no implicit UTF-8 decoding. The `write-line-to` helper used an
+unsupported multiline match form, preventing Core imports; it now delegates
+through pattern clauses. `test_core_io_console` executes the API with piped
+stdin and a controlling PTY: exact prompts, retained spaces, blank lines,
+final unterminated input, EOF, and an invalid-descriptor read failure all pass.
+`python3 -m unittest src.testing.contracts.test_core_io_console` passes 5 tests.
 
 *** Evidence: expected prompt and returned-line behavior
 #+begin_src txt
@@ -564,9 +861,9 @@ This file is the canonical *execution index* for humans and coding agents. It
 answers one question quickly: /what work is currently allowed to start, and
 what proves that work complete?/
 
-Durable semantics, proofs, architecture, and subsystem roadmaps belong in their
-canonical =context/= or subsystem documents. This file may summarize them and
-link to them, but should not become a second competing specification.
+Durable semantics and checked project-facing boundaries belong in the Mark
+manual or subsystem documents. This file may summarize them and link to them,
+but should not become a second competing specification.
 
 ** Agent selection algorithm
 
@@ -647,10 +944,172 @@ Commit/push/CI remain separate milestones only when a task explicitly says so.
 
 * Execution queue
 
+** Mat foundations and reusable scalar algebra :core:types:
+:PROPERTIES:
+:CUSTOM_ID: todo-mat-foundation-extraction
+:CONTEXT: mark/docs/core.mark :: core/Mat.mon :: core/prelude/Numeric.mon
+:END:
+
+Goal: make Mat a client of reusable scalar, finite-index and vector
+foundations without changing mathematical meaning, weakening laws, or imposing
+arithmetic on arbitrary parameterized types. Scalar capabilities constrain
+operations, not container declarations. This request authorizes moving Mat
+source definitions to their semantic owners; preserve all unrelated user edits.
+Local implementation and verification are the scope; commit/push/CI are separate.
+The existing [[#todo-matrix-language-completion][matrix-language completion task]] owns full Mat compiler
+support; [[#todo-restore-full-compiler-verification][the verification gate task]] owns the pre-existing broad failures.
+Do not duplicate those roadmaps or claim the extraction proves their contracts.
+
+Extraction map (2026-10-29):
+- Operational scalar arithmetic and signed arithmetic: Algebra.Scalar.
+- Scalar sums/products over finite indices: Algebra.Finite, importing scalar
+  algebra and Fin; do not make structural Data.Fin import arithmetic.
+- Exact semiring, commutative semiring, ring, field: reusable Algebra hierarchy,
+  reconciled with Numeric.Num/Ring rather than two competing arithmetic owners.
+- Involution, ordered field, principal-root extension: separate algebraic
+  capabilities; Float receives operational arithmetic only, never exact laws.
+- Structural Nat comparison/parity: Data.Nat.
+- Fin folds, ordinal observation, index insertion, sum/product bijections,
+  swapping and bounded predicate search: Data.Fin.
+- Vector tabulation, total indexing, snoc: Data.Vec.
+- GF2/GF3 reference fields: finite-field module, independently importable.
+- Vector dot/metric/checked normalization: vector geometry module; operations
+  that construct matrices remain matrix clients to avoid dependency cycles.
+- PLU/PLUQ, reduction, spectral theory, numerical assessments: later Mat
+  submodules, after foundational extraction is executable; these remain matrix
+  theory rather than general scalar abstractions.
+- Abstract LinearMap/semimodule theory: deferred; coordinate matrices alone do
+  not justify a general linear-map abstraction.
+
+*** DOING Establish baseline and extract structural Nat observations [3/4]
+:PROPERTIES:
+:CUSTOM_ID: todo-mat-nat-foundation
+:CONTEXT: mark/docs/core.mark :: core/prelude/Data/Nat.mon :: core/Mat.mon
+:END:
+Goal: first prove one dependency-independent extraction: structural comparison
+and parity work through Data.Nat without importing Mat, and Mat uses that owner.
+- [X] Add an independently importing consumer regression; observe its failure.
+- [X] Move comparison/parity equations unchanged to Data.Nat and remove copies.
+- [X] Execute focused regression and affected Core tests; record any baseline
+      obstruction separately from extraction regressions.
+- [ ] Run required broad gate, update Mark documentation, and verify the installed compiler.
+Baseline (2026-10-29): =./make test-core= aborts on Mat's unclosed
+=:semantic-boundary-regressions:= drawer; authored test selection aborts in
+Tuple.factor-left during prelude warmup (MON-00443). Logs:
+=build/test/mat-refactor-baseline.log= and =build/test/mat-nat-red.log=.
+An isolated Bool/Eq/Nat Core tree runs the consumer through the canonical
+frontend and fails as expected with unknown =nat-less?= before extraction
+(=build/test/mat-nat-isolated-red.log=). This subset is a focused diagnostic,
+not the complete Core gate.
+
+Guardrails: no machine-Int conversions; retain all Mat tests. No DONE claim
+until the gates pass. Baseline and proof logs belong under build/test/.
+
+Implementation evidence (2026-10-29): Data.Nat now owns =nat-less?=,
+=nat-equal?=, =nat-leq?= and =nat-even?=; Mat imports their definitions.
+The original constructor equations are preserved. The consumer initially failed
+with unknown =nat-less?=. Extraction exposed two compiler defects, now covered
+by authored fixtures: nullary constructors consumed the next grouped parameter,
+and coverage conflated =S Z= with all =S= values. Constructor arity lookup and
+an exact depth partition for structurally unary recursive ADTs repair these
+without special-casing Nat names or weakening missing/redundant diagnostics.
+
+The missing Mat drawer closure is repaired without removing assertions.
+Core materialization now preserves continued =::= type annotations instead of
+rejecting or silently dropping them; all 17 runner contracts pass.
+
+Reproduce the focused dependency-independent slice (not the full Core gate):
+#+begin_src sh
+mkdir -p build/test/mat-foundations/core/prelude/Data
+cp core/prelude/Data/{Bool,Eq,Nat}.mon build/test/mat-foundations/core/prelude/Data/
+cp tests/core/nat_structural_observations.mon build/test/mat-foundations/core/NatConsumer.mon
+cp tests/type-system/nat-multiargument-pattern-coverage.mon build/test/mat-foundations/core/PatternCoverage.mon
+MONAD_CORE_ROOT=build/test/mat-foundations/core ./make --no-color test-core
+python3 -m unittest src.testing.contracts.test_run_core
+#+end_src
+
+Proof:
+- Focused Core slice: PASS, 5 modules / 84 assertions, automatic 2 jobs,
+  no --no-build, no batch protocol; log =build/test/mat-foundations-integrated.log=.
+- Nested missing/redundant fixtures: intended MON-00094 / MON-00098 rejections
+  under the same isolated Core; =build/test/mat-pattern-{missing,redundant}.log=.
+- Runner host contracts: PASS, 17 tests; =build/test/mat-runner-contracts.log=.
+- =./make test-core=: FAIL, 17/69 modules pass, 52 fail, predominantly current
+  Tuple integration; Data.Nat passes. =build/test/mat-refactor-core-gate.log=.
+- =./make test=: FAIL in Tuple prelude parsing before authored execution; host
+  =test_run= also fails 5/27 contracts on the same import boundary. Log:
+  =build/test/mat-refactor-full-gate.log=. Batch execution not reached.
+- =PREFIX="$HOME/.local" ./make install=: PASS; installed CLI --help succeeds.
+  Installed independent Nat consumer still fails in installed Tuple parsing
+  (MON-00447); =build/test/mat-installed-consumer.log=. Installation alone is
+  not consumer verification. Keep the final checkbox and heading open.
+- Metadata validation was attempted but reports pre-existing missing fields
+  across unrelated fixtures; it is not a passing claim for the whole corpus.
+
+What should be done next: restore the full Tuple/prelude import gate under
+[[#todo-restore-full-compiler-verification][the existing verification task]], then execute the Fin/Vec extraction below.
+Independent Fin/Vec and scalar consumer proofs may advance alongside the import
+repair. Do not claim the Mat migration or this slice DONE while normal checkout
+and installed consumers cannot execute through the real prelude.
+
+*** DOING Extract finite indices and indexed vector primitives [0/3]
+:PROPERTIES:
+:CONTEXT: core/prelude/Data/Fin.mon :: core/prelude/Data/Vec.mon :: core/Mat.mon :: mark/docs/core.mark
+:END:
+Goal: Data.Fin owns matrix-independent index calculus; Data.Vec owns its own
+introduction and elimination. Mat consumes both without duplicate kernels.
+- [ ] Test empty/successor folds, both traversal orders, bounded search, and
+      sum/product index round trips through independent imports.
+- [ ] Test vector tabulation/indexing round trips and snoc, including empty
+      vectors and heterogeneous instantiations across separate calls.
+- [ ] Move definitions and index laws; pass focused, Core, and full gates.
+Dependency: baseline established; preserve typed bounds and exact fold order.
+
+*** DOING Unify scalar operations and exact algebra [0/4]
+:PROPERTIES:
+:CONTEXT: core/prelude/Numeric.mon :: core/Mat.mon :: mark/docs/core.mark
+:END:
+Goal: expose general coefficient capabilities usable by Mat, Vec and future
+polynomials/weighted relations, with one arithmetic owner and explicit laws.
+- [ ] Resolve Numeric compatibility and dependency direction in a source-backed
+      design record; inventory every MatrixScalar-family use before renaming.
+- [ ] Add consumer tests outside Mat for Bool, wrapping Int, Float operations
+      and a user-defined coefficient type; reject unjustified Float exactness.
+- [ ] Extract operational, semiring/ring/field, involution and ordered/root
+      capabilities; migrate Mat constraints and avoid blind Num-to-field bridges.
+- [ ] Preserve current APIs through checked compatibility where feasible and
+      pass focused, Core, full-suite and installed-import verification.
+Dependency: do not introduce cycles through Numeric/Tuple/Vec/Mat. Bool needs
+no negation; Bool laws are executable specifications, not kernel proof terms.
+
+*** DOING Extract reference finite fields [0/2]
+:PROPERTIES:
+:CONTEXT: core/Mat.mon :: mark/docs/core.mark
+:END:
+Goal: GF2/GF3 can be imported and tested independently of matrix algorithms.
+- [ ] Move field types/operations/instances and exhaustively test finite tables,
+      inverses, and the exact algebra contracts.
+- [ ] Execute existing Mat exact-field assertions and required broad gates.
+Dependency: reusable scalar hierarchy; do not duplicate field instances.
+
+*** TODO Separate vector geometry and organize matrix clients [0/3]
+:PROPERTIES:
+:CONTEXT: core/Mat.mon :: core/prelude/Data/Vec.mon :: mark/docs/core.mark
+:END:
+Goal: vector-only metric operations have a matrix-free owner; matrix theory can
+then split into dependency-ordered submodules with Mat as a compatibility facade.
+- [ ] Inventory vector-only kernels and test zero/empty/nonfinite/overflow
+      behavior before moving them; keep matrix-valued geometry downstream.
+- [ ] Extract vector geometry without matrix imports or false Float laws.
+- [ ] Split matrix algorithms only after facade/re-export tests and the full
+      current Mat local assertions execute; pass Core/full/installed gates.
+Dependency: foundation extractions complete. Preserve numerical checks,
+certificates and exact-versus-observed semantics; no blanket container Scalar.
+
 ** DONE Make the embedding benchmark enforce its Guile target by default [3/3] :embedding:performance:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-strict-guile-default
-:CONTEXT: src/embed/bench/compare/compare.py :: context/embedding.org :: benchmark speed contract
+:CONTEXT: src/embed/bench/compare/compare.py :: mark/docs/embedding.mark :: benchmark speed contract
 :END:
 
 Goal: make the canonical runtime-only embedding benchmark fail when Monad's
@@ -663,7 +1122,7 @@ Completion contract:
 - [X] Focused tests prove the default and prove a single lost row fails the
       default gate rather than producing a successful benchmark exit.
 - [X] The canonical embedding benchmark passes all eight workloads under the
-      default gate and records the result in this TODO and =context/embedding.org=.
+      default gate and records the result in this TODO.
 
 Guardrails: retain correctness/checksum failures, run the three runtimes
 sequentially, and never hide losing rows or variance. This changes the
@@ -680,12 +1139,10 @@ no-option invocation exits nonzero; an explicitly selected Emacs Lisp baseline
 does not bypass the mandatory Guile gate. A fresh no-option run of
 =./make bench embedding --iterations 10000 --repeat 5 --warmup 1= passed all
 seven checked rows and the strict Guile median gate. The raw report and
-machine-specific medians are recorded at
-=context/embedding.org::obs.embedding.guile-gate-default-2026-10-04= and
+machine-specific medians are in
 =src/embed/build/compare/embedding-guile-default-2026-10-04-0958.json=.
 The stronger no-option follow-up uses 100,000 operations, two warmups and
 seven repeats; it also passes 7/7 and is recorded at
-=context/embedding.org::obs.embedding.guile-gate-default-100k-2026-10-04= and
 =src/embed/build/compare/embedding-guile-default-100k-2026-10-04.json=.
 
 Integrated proof refresh (2026-10-06): the current raw report
@@ -693,7 +1150,6 @@ Integrated proof refresh (2026-10-06): the current raw report
 warmups, seven sequential repeats, validated checksums for all 24 runtime
 cells, and a passing strict Guile median gate for all eight workloads. The
 Monad/Guile medians and machine-specific caveats are recorded at
-=context/embedding.org::obs.embedding.fresh-integrated-strict-bench-2026-10-06=.
 
 Current source-provenance refresh (2026-10-06): after build-manifest changes,
 =./make bench embedding --iterations 1000000 --repeat 7 --warmup 2= produced
@@ -702,12 +1158,11 @@ checksums passed; Monad strictly beat Guile in all eight workload medians, and
 the report's 22 source/build hashes plus three driver hashes match the current
 worktree. The closest row is pair-read at 2.102 vs 2.152 ns/op. Full medians
 and the variance caveat are recorded at
-=context/embedding.org::obs.embedding.provenance-refresh-2026-10-06=.
 
 ** DONE Complete the installed compiler query evidence cycle [3/3] :embedding:compiler:qtt:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-compiler-query-cycle
-:CONTEXT: context/embedding.org :: public compiler/QTT query APIs :: installed C contracts
+:CONTEXT: mark/docs/embedding.mark :: public compiler/QTT query APIs :: installed C contracts
 :END:
 
 Goal: provide stable, independently owned source, diagnostic, environment,
@@ -736,13 +1191,12 @@ snapshots (=atom.embedding.30=), inferred QTT evidence (=atom.embedding.34=),
 verified resource/ownership certificates (=atom.embedding.36=), executable
 source and copied native export certificates (=atom.embedding.38=), and a
 nullary certified native export (=atom.embedding.45=). The APIs and ownership
-windows are summarized at
-=context/embedding.org::obs.embedding.compiler-query-cycle-2026-10-04=.
+windows are summarized in =mark/docs/embedding.mark=.
 
 ** DONE Import registered scalar host functions into compiled source [3/3] :embedding:compiler:ffi:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-source-host-imports
-:CONTEXT: context/embedding.org :: src/embed/native_compile.c :: src/embed/surface_load.c
+:CONTEXT: mark/docs/embedding.mark :: src/embed/native_compile.c :: src/embed/surface_load.c
 :END:
 
 Goal: let source loaded by an embedding host call an explicitly registered,
@@ -758,7 +1212,7 @@ Completion contract:
 - [X] Imported address/signature ownership is pinned to the compiled source
       generation and released only after that image can no longer execute.
 - [X] Focused, sanitizer, and SDK gates pass; design limits and proof are
-      recorded in =context/embedding.org=.
+      recorded in this TODO.
 
 Guardrails: reject missing bindings, unsupported/polymorphic signatures, and
 ABI mismatches before publication. Resolve registered bindings from the
@@ -801,7 +1255,7 @@ Completion contract:
 - [X] Execute all three drivers in the smoke suite and the canonical report;
       reject any missing, incorrect, or slower-than-Guile row by default.
 - [X] Record repeated raw samples, provenance, and the verified result in
-      =context/embedding.org=.
+      this TODO and the raw benchmark report.
 
 Guardrails: Monad resolves =monad_find_i64_function= before the timer and makes
 an ordinary typed C call in the loop. Guile =scm_call_1= and Emacs module
@@ -837,7 +1291,7 @@ Completion contract:
       signature, nonzero certificate, and absence of exports for rejected
       source.
 - [X] Run the integrated embedding SDK gate and record the public contract and
-      result ownership rule in =context/embedding.org=.
+      result ownership rule in this TODO and the Mark embedding manual.
 
 Guardrails: borrowed metadata lives exactly as long as its source result;
 invalid or unpublished results report no exports. Native function addresses
@@ -850,7 +1304,6 @@ because the query was absent, then passed after asserting export name, exact
 source. =./make test-embedding= passes all 61 SDK contracts and three QTT
 proof tests. The source result owns copied names/parameter arrays and exposes
 only metadata; JIT addresses remain owned by the runtime generation.
-See =context/embedding.org::obs.embedding.native-export-certificates-2026-10-04=.
 
 ** DONE Reconcile the embedding README with the native source loader [3/3] :embedding:docs:tests:
 :PROPERTIES:
@@ -869,7 +1322,7 @@ Completion contract:
 - [X] Correct stale README claims that no Monad source can yet reach LLVM/ORC
       or that live-source execution still uses a compiler-body stand-in.
 - [X] Run the source-load and nullary-export contract tests and record exact
-      proof in this task and =context/embedding.org=.
+      proof in this task.
 
 Guardrails: documentation must not imply arbitrary Monad source is exportable;
 keep polymorphic, non-scalar, and non-function ABI limits explicit. This local
@@ -882,8 +1335,7 @@ publication. The README now describes that supported closed scalar-function
 subset and its fail-closed limits; preparation remains analysis-only.
 =./make test-embedding= passes all 61 SDK contracts and three QTT proof tests,
 including =atom.embedding.38.executable-source.native-string= and
-=atom.embedding.45.native-call.nullary-void-export=. Context evidence is at
-=context/embedding.org::obs.embedding.native-source-product-boundary-2026-10-04=.
+=atom.embedding.45.native-call.nullary-void-export=.
 
 - `monad header` <monad-file/directory> should generate a .mh
   file for a file or if the arg is a directory do it recursively for all the .mon files
@@ -893,7 +1345,7 @@ including =atom.embedding.38.executable-source.native-string= and
 ** DONE Restore current embedding SDK gate [3/3] :embedding:build:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-current-sdk-gate
-:CONTEXT: context/embedding.org :: installed public ABI
+:CONTEXT: mark/docs/embedding.mark :: installed public ABI
 :OWNER: embedding_audit (make SDK ownership/isolation + new dlopen test); sdk_contract_migration (existing contracts/fixtures); root (integration/docs)
 :END:
 
@@ -939,7 +1391,7 @@ gate was not rerun after this test-only correction.
 ** DONE Bound dynamic-value destruction stack use [3/3] :runtime:embedding:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-bounded-value-release
-:CONTEXT: context/embedding.org :: protected host boundary and ownership
+:CONTEXT: mark/docs/embedding.mark :: protected host boundary and ownership
 :OWNER: external concurrent worker (embed.c); embedding_audit (independent focused regression); root (integration)
 :END:
 
@@ -953,7 +1405,7 @@ Completion contract:
 - [X] Shared children remain valid until their own final release; custom
       allocator accounting returns to zero and existing ownership gates pass.
 - [X] Standalone embedding tests and ASan/UBSan gates pass on the integrated
-      implementation; context records the bounded-stack ownership rule.
+      implementation; this TODO records the bounded-stack ownership rule.
 
 Guardrails: no public ABI change, no extra allocation in final release, no
 resets of migration edits. This local host-safety slice excludes commit/push/CI.
@@ -970,13 +1422,12 @@ tests. The focused =value_release_regression= and
 sanitize= passes the complete same suite under ASan/UBSan. The small-stack
 case releases both 100,000-node car and cdr spines plus shared edges; allocator
 accounting reaches zero, final release makes no host allocations, and retained
-shared children remain readable. See
-[[file:context/embedding.org::#obs.embedding.iterative-value-release-validated][the integrated validation record]].
+shared children remain readable.
 
 ** DONE Validate three-runtime embedding performance [4/4] :runtime:embedding:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-three-runtime-performance
-:CONTEXT: context/embedding.org :: public ABI performance contract
+:CONTEXT: mark/docs/embedding.mark :: public ABI performance contract
 :OWNER: Codex root 01a0fd79 (benchmark coordinator); benchmark_drivers (C drivers); embedding_audit (read-only audit)
 :END:
 
@@ -1035,7 +1486,7 @@ from the compiler-emitted native-call result.
 ** DONE Eliminate measured dynamic embedding losses against Guile [3/3] :runtime:embedding:performance:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-dynamic-performance
-:CONTEXT: context/embedding.org :: src/embed/bench/compare/compare.py
+:CONTEXT: mark/docs/embedding.mark :: src/embed/bench/compare/compare.py
 :END:
 
 Goal: profile and reduce the measured integer-roundtrip, pair-read and
@@ -1232,7 +1683,7 @@ binding-find.
 ** DONE Extend dynamic list-walk scale coverage [3/3] :runtime:embedding:performance:tests:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-list-scale-benchmark
-:CONTEXT: src/embed/bench/compare/compare.py :: context/embedding.org :: public C value API
+:CONTEXT: src/embed/bench/compare/compare.py :: mark/docs/embedding.mark :: public C value API
 :END:
 
 Goal: keep the dynamic Monad/Guile/Emacs comparison representative of both
@@ -1245,7 +1696,7 @@ Completion contract:
 - [X] Run repeated matched samples and require Monad to strictly beat Guile
       on both traversal sizes; preserve raw samples, spread, and provenance.
 - [X] Record the API semantics, results, and integrated =make bench= proof in
-      =context/embedding.org= and this task.
+      this task and the raw benchmark report.
 
 Guardrails: list construction stays outside timed regions; every runtime reads
 all 256 values, checks the proper-list terminator, and produces the same
@@ -1392,7 +1843,7 @@ requires API/ABI review and ownership proofs.
 ** DONE Unbox String and Path parameters at the closure ABI boundary [2/2] :runtime:codegen:embedding:
 :PROPERTIES:
 :CUSTOM_ID: work-closure-abi-string-unboxing
-:CONTEXT: context/embedding.org :: ../glemax/tests/fixtures/module-library-behaviors.mon
+:CONTEXT: mark/docs/embedding.mark :: ../glemax/tests/fixtures/module-library-behaviors.mon
 :END:
 
 Goal: keep typed string/path arguments in their native pointer representation
@@ -1574,7 +2025,7 @@ graded constraint checking during HM.
 ** DOING Core-owned DRY standard library [1/6] :core:compiler:
 :PROPERTIES:
 :CUSTOM_ID: work-core-owned-dry-standard-library
-:CONTEXT: context/core-libs.org
+:CONTEXT: mark/docs/core.mark
 :END:
 
 Goal: keep public types, operations, defaults, instances, laws, and
@@ -1872,8 +2323,7 @@ TODO allow all those:
 
 *** TODO Layer modal type theory
 
-The authoritative design and dependency-ordered roadmap live in
-[[file:context/type-theory.org][context/type-theory.org]].
+The current language overview is in [[file:mark/docs/language.mark][the Mark manual]].
 
 We should go to the declarative judgment:
 
@@ -1925,8 +2375,7 @@ Point.x
 
 *** TODO Purity and inferred effects
 
-The authoritative plan is
-[[file:context/type-theory.org::*Inferred Effect System][Inferred Effect System]].
+The current effects summary is in [[file:mark/docs/systems.mark][the Mark systems manual]].
 Purity is the empty inferred effect row, not a separate Boolean analysis.
 
 =define= can only _define_ constants (functions are also constants)
@@ -1988,7 +2437,7 @@ keeping the property of referential transparency
 
 *** TODO Fix imported collection evidence at module boundaries [0/2] :core:compiler:runtime:
 :PROPERTIES:
-:CONTEXT: context/core-libs.org
+:CONTEXT: mark/docs/core.mark
 :END:
 
 Observed limitation: imported list-tail decomposition exposes only the first
@@ -2001,16 +2450,15 @@ Completion contract:
 - [ ] Bulk descriptor writes implement partial-progress behavior and have a
       regression that writes more than one byte through the imported API.
 
-This task is extracted from the archived IO/Core cycle log; the detailed design
-is recorded in =context/core-libs.org=.
+The public Core boundary is summarized in =mark/docs/core.mark=.
 
 *** TODO Complete the core Unicode text model
 
   [TODO id:todo.unicode.complete-core date:2026-07-26 priority:high]
   After the current first-order modal logic and reader-extension cycle, replace
   the temporary scalar-counting =Text.Unicode.text-width= boundary with the
-  versioned, data-driven Unicode implementation specified in
-  =context/unicode.org=.  Required conformance includes UAX #15, UAX #29,
+  versioned, data-driven Unicode implementation specified in the Mark language
+  documentation. Required conformance includes UAX #15, UAX #29,
   UAX #14, East Asian Width, full case folding, pinned UCD generation, and
   explicit byte/scalar/grapheme/display-width APIs.
 
@@ -2048,12 +2496,13 @@ Acceptance example:
 
 ** Runtime, REPL, code generation, and bytecode
 
-*** TODO Use musttail for closure tail calls [1/2]
+*** DONE Use musttail for closure tail calls [2/2]
   - [X] Annotate straight-line closure-ABI tail dispatch with LLVM =musttail=
         by jumping directly to the closure function pointer.
-  - [ ] Teach branch/if lowering to emit direct returns in tail branches so
-        branch-local closure tail calls can also satisfy LLVM's =musttail=
-        verifier rule.
+  - [X] In closure-ABI tail-position =if= expressions, emit a direct return
+        from each branch rather than merging through a PHI. Each branch-local
+        closure dispatch now ends in a =musttail call= immediately followed by
+        =ret=.
 
   Your closures capture environments and dispatch through function pointers.
   Monadic bind chains like =maybe-bind (f x) g= create N-deep tail call
@@ -2133,21 +2582,24 @@ Acceptance example:
          concurrent edits, so leave that owner untouched until those changes
          are ready.
 
-**** TODO Eligibility classifier: AST/inferred-type -> bytecode-eligible? [0/1]
-   - [ ] Pure function over post-inference AST, called before codegen_expr
-         in repl_eval_line. No boxing, no define, no closures, no runtime
-         value touching -> eligible. Must be mechanically checkable, not
-         heuristic, since a fuzzy boundary here is exactly what rots over
-         time into "sometimes the fast path silently doesn't fire"
+**** TODO Eligibility classifier: AST/inferred-type -> bytecode-eligible? [1/2]
+   - [X] Implement a pure post-inference classifier with an explicit scalar
+         allowlist; reject bound/runtime symbols, unsupported types, and
+         unknown forms without allocating or mutating the AST.
+   - [ ] Call it before =codegen_expr= in =repl_eval_line= once the current
+         owner of =src/tooling/repl.c= has cleared its concurrent edits.
 
-**** TODO BcProgram <-> AST lowering for the eligible subset [1/2]
-   - [ ] Lower eligible forms to BcInstr sequences (arithmetic, comparison,
-         structured if/loop via BC_OP_IF/BC_OP_ELSE/BC_OP_END).
+**** TODO BcProgram <-> AST lowering for the eligible subset [2/3]
+   - [X] Lower typed scalar literals, unary =-= and =not=, binary arithmetic
+         and comparisons, and two-branch =if= forms. Preserve source spans,
+         verify before committing the generated program, and leave the output
+         unchanged on failure.
    - [X] Fix BC_OP_LOOP execution before lowering depends on it: the VM now
          decrements the remaining count at the matching END and repeats the
          body until exhausted, including correctly nested loops. Verification
          rejects writes to any active loop's counter, preventing the body from
-         resetting its bound and making the loop unbounded.
+         resetting its bound and making the repeat unbounded.
+   - [ ] Lower the eligible bounded loop forms to =BC_OP_LOOP=.
 
 **** TODO repl_eval_line dispatch wiring [0/2]
    - [ ] Eligible forms: lower to BcProgram, run via bc_vm_run. Track a
@@ -2230,8 +2682,11 @@ release: thin pointer — ?? is a single null check, table stripped entirely
 The former backlog item claiming that multiline Wisp was broken is intentionally
 not duplicated here: that bug is recorded as completed in the archive.
 
-*** TODO Optimizations [0/2]
-- [ ] Make sure pattern matching become jump tables
+*** TODO Optimizations [1/2]
+- [X] Lower eligible integer equality chains and constructor matches to LLVM
+      switch instructions. Normalize duplicate cases before emitting the
+      switch, preserving the first matching branch as ordered-if semantics
+      require.
 - [ ] The coll type: [a] should NOT be a runtime thing, it should just do monomorphization
 
 ** Syntax and surface language
@@ -2253,7 +2708,7 @@ def [x|xs] (list 1 2 3)     ; x = 1, xs = [2 3]
 def #{name age} (get-user)  ; assumes map with keys :name and :age
 #+end_src
 
-*** TODO Port GLM vector and matrix semantics into Monad [2/11] :compiler:core:syntax:
+*** DOING Port GLM vector and matrix semantics into Monad [8/17] :compiler:core:syntax:
 :PROPERTIES:
 :CUSTOM_ID: todo-port-glm-vectors-and-matrices
 :CONTEXT: historical Main.mon at 87552a89^ :: src/reader.c :: src/infer.c :: src/codegen.c
@@ -2262,17 +2717,37 @@ def #{name age} (get-user)  ; assumes map with keys :name and :age
 Goal: port GLM's vector and matrix API into Monad itself, not through a C
 wrapper. Make homogeneous vectors and multidimensional matrices first-class
 values with compile-time shape and element-type evidence, callable indexing,
-and native operations. This recovers the detailed design in the deleted
-=Main.mon= scratch file (available as =git show 87552a89^:Main.mon=), rather
-than treating the later =Sweet Matrix= sketch as the full specification.
+and native operations. The target is an array-language surface suitable for
+writing SDL programs in Monad: a shape-and-scalar type such as
+=3x3x3[Float]= or =2x2[Bool]= must describe rank, extents, and element type,
+and calling a value with N indices must select N dimensions and return the
+remaining rank with its shape/type evidence intact. This recovers the detailed
+design in the deleted =Main.mon= scratch file (available as
+=git show 87552a89^:Main.mon=), rather than treating the later =Sweet Matrix=
+sketch as the full specification.
 
-- [ ] Inventory GLM's vector/matrix types, operators, and core functions from
-      the local =~/test/glm= headers and manual; track each API as implemented
-      or explicitly excluded, including the reason for exclusions.
+- [X] Inventory the local GLM core umbrella API from =~/test/glm/glm/glm.hpp=
+      and its included headers. The target contains length-2/3/4 vectors,
+      all nine 2x2 through 4x4 matrix shapes, their typed operators, and these
+      GLSL core groups: common, exponential, geometric, integer, matrix,
+      packing, trigonometric, and vector-relational. The function names and
+      per-overload semantics remain implementation work below. =EXT=, =GTC=,
+      and =GTX= headers are separate extension APIs and are excluded from the
+      first port; they require a separately inventoried scope. C++ ABI,
+      qualifier/precision aliases, and swizzle syntax are also not part of the
+      Monad surface contract unless explicitly added later.
 - [ ] Define Monad's surface and type contract: =#[...]= constructs a
       homogeneous vector; nested rows or whitespace-grouped values construct a
-      rectangular matrix with inferred or explicit shape such as =[3x3]= and
-      =[3x3x3]=. Preserve arbitrary rank and reject ragged shapes.
+      rectangular matrix with inferred or explicit arbitrary-rank shape.
+      Shape and scalar type are explicit evidence (for example =3x3x3[Float]=,
+      =3x3x3x3[Bool]=, =2x2[Bool]=); preserve the literal's shape/type through
+      inference and reject ragged shapes or incompatible element types.
+      Shapes compose with collection types: =[2x2[Int]]= means a collection of
+      2x2 Int matrices, with collection indexing followed by two matrix axes.
+- [X] Compose shape-indexed matrices as element types: =2x2[2x2[Int]]= is a
+      2x2 matrix whose elements are 2x2 Int matrices. Variadic indexing crosses
+      both shapes while preserving the scalar type; the registered tensor
+      regression and =how_to/Matrix.mon= cover this form.
 - [X] Specify whitespace grouping as shape syntax: repeated horizontal spaces
       separate same-row groups; blank lines separate row groups/planes. The
       original single-spaced 6x6 grid remains a 6-by-6 matrix, while the
@@ -2282,14 +2757,30 @@ than treating the later =Sweet Matrix= sketch as the full specification.
       variadic indices: positive indices are one-based, negative indices count
       from the end, and zero/out-of-range indices fail. Each index removes one
       nested matrix layer.
-- [ ] Extend callable indexing through general named-function parameters and
-      global definitions, retaining the selected slot type for heterogeneous
-      matrices. Direct matrix literals, immediate local =let= bindings, and
-      matrix literals passed to immediate lambdas are implemented. Homogeneous
-      =#[...]= vectors support zero-based and negative indexing, including
-      dynamic indices and local/function parameter bindings.
-- [ ] Complete vector/matrix slicing across named function parameters and
-      heterogeneous runtime-bounded matrix ranges. Direct vector literals
+- [X] Index typed and inferred global matrix definitions with one or more
+      indices, including composed matrix-valued matrix elements; direct
+      variadic indexing and selected scalar values pass.
+- [X] Extend callable indexing through shape-annotated named-function
+      parameters, retaining the selected scalar type and residual shape.
+      Calling a tensor with N indices removes exactly N leading dimensions.
+      The registered tensor regression covers rank-four =Bool= and nested
+      =2x2[2x2[Int]]= parameters. Heterogeneous function-parameter slot
+      selection remains open. Direct matrix literals, global definitions,
+      immediate local =let= bindings, and matrix literals passed to immediate
+      lambdas are also implemented. Homogeneous =#[...]= vectors support
+      zero-based and negative indexing, including dynamic indices and
+      local/function parameter bindings.
+- [X] Carry statically bounded matrix slices through shape-annotated named
+      function parameters, preserving a typed residual tensor; the rank-four
+      regression exercises a two-axis residual and then indexes it.
+- [X] Carry runtime-bounded homogeneous matrix slices through shape-annotated
+      named function parameters, preserving residual rank and scalar type; the
+      runtime regression selects with dynamic parameters and indexes the
+      result. The dynamic result retains an unknown extent rather than an exact
+      compile-time length.
+- [ ] Complete dynamic vector slicing through named function parameters,
+      exact-shape evidence for runtime-bounded results, and heterogeneous
+      runtime-bounded matrix ranges. Direct vector literals
       support inclusive start/end/step ranges, omitted bounds, negative
       endpoints, and bounds/zero-step checks. Matrix literals and immediate
       local/lambda bindings support inclusive one-based ranges, omitted bounds,
@@ -2298,6 +2789,7 @@ than treating the later =Sweet Matrix= sketch as the full specification.
       require compile-time endpoints to retain selected slot types. Dynamic
       homogeneous slices do not yet retain exact result shape/type evidence;
       named-function vector slicing is not established.
+
 - [ ] Implement elementwise arithmetic, comparisons, and boolean-mask
       selection. Scalars recycle across elements; vector recycling follows the
       archived examples, including repeating a shorter vector when its length
@@ -2308,10 +2800,20 @@ than treating the later =Sweet Matrix= sketch as the full specification.
 - [ ] Lower homogeneous numeric operations to native contiguous storage and
       add vectorized/matrix-optimized code generation without per-element
       dynamic type dispatch. Keep ordinary scalar behavior unchanged.
+- [ ] Optimize shape-indexed storage and operations for SDL workloads; keep
+      exact shape/scalar evidence through inference and avoid boxing or
+      per-element dynamic dispatch where a homogeneous scalar representation is
+      available.
 - [ ] Add authored regressions for shape inference and rejection, all index
       ranks, slicing boundaries, scalar/vector recycling, masks, and observable
       numeric results; document the syntax, shape/indexing rules, and GLM API
       coverage.
+- [ ] Compile and run a real SDL-facing Monad example using the array-language
+      API; keep SDL bindings in Monad-facing modules and do not implement array
+      semantics in a C wrapper.
+- [ ] Preserve =core/Mat.mon='s =method rotation ... sub x/y/z= syntax while
+      generating the exported =rotation-x/y/z= operations; keep its
+      colon-field =Mat4= layout and constructor syntax intact.
 - [ ] Later, make Unicode spellings/glyphs used by matrix syntax configurable
       through a simple language-level declaration. Keep the default readable
       syntax usable without configuration and do not make this extension a
@@ -2336,8 +2838,172 @@ homogeneous vector literals support callable indexing and slicing. Matrix
 slice results preserve selected nested slot types when endpoints are static.
 Runtime endpoints work when every selectable slot has the same structural
 type; heterogeneous matrix ranges require static endpoints.
-First-class named-function matrix/vector operations, dynamic slicing of
-heterogeneous matrix slots, native vectorization, and the GLM API remain open.
+Named-function indexing for explicit shape annotations now works for
+homogeneous tensors, including nested matrix element shapes. Static and
+runtime-bounded homogeneous matrix slicing through shape-annotated named
+parameters also works; dynamic results preserve scalar type and rank but carry
+an unknown extent. Dynamic vector slicing with function parameters, exact
+result-shape evidence, heterogeneous matrix slots, native vectorization, and
+the GLM API remain open.
+
+Compiler correction (2026-10-21): typed multi-axis fixed arrays use the
+runtime Matrix pointer representation, not native fixed-array storage. The
+top-level initializer path previously treated the pointer type as `[N x T]`,
+then generated invalid LLVM. `codegen.c` now excludes matrix-shaped `TYPE_ARR`
+from that fixed-array initializer path. The `shape.type.sugar.000` regression
+passes after the correction; the focused group passes 4/5, with the bounded
+ragged-row case still rejected by the reader before its annotation can be
+checked.
+
+Current typed-tensor regression: the authored fixture covers =2x2x2[Int]=,
+=2x2[Bool]=, =3x3x3x3[Bool]=, variadic indexing, residual rank, inferred
+homogeneous literal shape/scalar, a collection typed as =[2x2[Int]]=, and a
+matrix of matrices typed as =2x2[2x2[Int]]=. Its focused runner passes (1/1);
+the assertions exercise four-axis indexing, partial rank reduction,
+collection-then-matrix indexing, and nested matrix scalar selection.
+=how_to/Matrix.mon=
+demonstrates the same type syntax and passes both =monad check= and
+=monad test how_to/Matrix.mon=, including its local assertions.
+The guide now shows partial-rank results, negative indexing, and the explicit
+runtime limitations. A wrapped legacy spaced-dash Wisp
+signature has a separate authored regression and passes. Earlier shape-typed
+function-value/lambda attempts exposed missing expected-arrow argument
+propagation, but the named definition form now works: the reader reconstructs
+nested shape annotations from tokenized type syntax; the fixed-shape type
+parser recursively resolves nested element shapes; and inference/codegen use
+the parameter shape for matrix calls. A permanent regression proves four-axis
+indexing of =3x3x3x3[Bool]=, four-axis indexing through
+=2x2[2x2[Int]]=, plus static and runtime-bounded range slicing inside named
+tensor functions. The
+focused runner initially reported 1/1 while direct execution exposed a
+chained partial-indexing failure for =2x2[2x2[Int]]=. That defect is now fixed:
+static call-result recovery consumes each matrix axis, and direct
+=MONAD_CORE=core build/bin/monad test= passes all 16 local tensor assertions.
+=how_to/Matrix.mon= passes all 13 local assertions, including nested chained
+calls and Int/Float/Bool generators. This does not establish dynamic named-function vector slicing,
+exact extent evidence for dynamic results, or heterogeneous parameter slots.
+Runtime storage is still nested lists; contiguous
+homogeneous storage and optimized operations remain unimplemented.
+
+Current Mat integration status (2026-10-21): preserve the user-authored
+=core/Mat.mon= exactly. The compiler now registers nominal family members,
+recognizes =Mat= as the base of =Mat4=, and resolves field projections through
+a unique family member layout. A =radians= operation record exported from
+=Math.Angle= makes the source's =radians.sin= / =radians.cos= field syntax
+resolvable; focused Math.Angle runtime assertions for both projections pass.
+The Wisp method-body collector previously treated a blank line as a
+shallower-indentation boundary, so the first rotation method's blank lines
+detached its =sub x/y/z= branches. It now recognizes newline-only lines as
+blank; Wisp expansion emits =rotation.x/y/z= with the inherited =s/c= bindings,
+and the prior invalid-closure LLVM error is gone. Parenthesized infix chains now
+apply operator precedence, and a single operator between known unary function
+applications lowers each operand independently. Lower-case fixed-arity
+function calls now retain deeper-indented argument lines until their arity is
+complete, fixing =render-sine-note-ms=. The new focused Wisp fixture passes and
+outputs =19200= and =1=; direct Audio.Render tests now pass all 11 assertions.
+Grouped Boolean comparisons in multi-parameter Wisp guards now remain
+expressions instead of receiving every clause binding as call arguments.
+=tests.codegen.rt-wisp-where-guarded-multi-grouped= passes, and the real
+=core/Graphics/Vulkan.mon= path passes all 5 assertions.
+The shape-indexed tensor regression exposed a separate Wisp rewrite bug:
+postfix-index lowering treated the =xN= axes in types such as
+=2x2[2x2[Int]]= as calls to =nth=. Both postfix-index rewrite paths now
+recognize shape-axis names, and =rank.indexed.tensor= passes again.
+The user is actively editing =core/Mat.mon=; preserve it exactly. The latest
+source expresses identity and row/column/transpose via coordinate equations,
+not just explicit =generate=. Its full native compilation is not established.
+The earlier minimal =generate= display SIGSEGV was a representation-dispatch
+error: =show= selected native fat-array rendering before boxed matrix
+rendering. It was not evidence of a callback ABI defect. Both rank-one and
+rank-two generator display now execute correctly.
+The direct =tests/core/matrix_generate.mon= run passes eleven assertions covering
+Int coordinates, partial rank reduction, dimensions, guarded Bool callbacks,
+Float scalars and lexical captures. Explicit callback rank must match the
+dimension list; unannotated coordinate types are constrained to Int. Constant
+generator extents are retained in type evidence. Guarded lambda bodies lower
+before enclosing layout collectors, and grouped operands followed by infix
+arithmetic remain one callback expression.
+
+The latest =./make test-core= run selected 70 modules and 1,538 assertions;
+61 passed and 9 failed. Console/File parser errors, Mat's unbound coordinate
+=c= in =diagonal-matrix=, the unrelated =lastMat.mon= and =newMat.mon= Self
+declarations, Sequence.Consumer's duplicate =nil= binder, and Data.Vec's
+unbound index =n= remain. Control.Incremental now passes all 21 assertions
+after the scoped implicit-type-variable support; Graphics.Vulkan and
+System.Posix.Term also pass. Preserve user-owned Core files unless a compiler
+fix is required.
+Direct Mat compilation revealed a pipe ambiguity in
+=strip_define_pipe_comments_in_place=: the valid local guarded binding
+=def next | (condition) then-value else-value= was erased as an inline comment.
+The comment stripper now preserves a parenthesized guard expression. This
+advances expansion beyond =power-nonnegative=, but direct compilation now
+gets past both =cholesky-step?= and row/column methods, but stops in
+=diagonal-matrix= because a multi-coordinate guarded method body leaves =c=
+unbound. The earlier local guarded binding forms also remain unsupported.
+An earlier full Core run reached dependent validation and reported an unbound
+=T= in an explicit context (line 1282); that result is superseded by the
+current direct compile and latest Core run below. This source is user-owned
+and unchanged; generator and how-to regressions pass, but Mat is not yet
+verified end to end.
+The separate parser adjustment that classified every indented pipe line
+without an arrow as prose was tested and reverted: it broke real two-line
+guards in =Data.Sequence.Producer=. Preserve the established indented-guard
+contract.
+Parenthesized binary-operator sections are now rewritten to two-argument
+lambdas; =sumWith 0 (+)= passes an Int regression. The Float section smoke
+produced an invalid runtime value, so scalar-polymorphic sections are not yet
+correct and the Float assertion was not retained. Bare =x -> expression=
+lowering is restricted to method bodies after a top-level function probe
+showed that outer bindings were not captured (the unsafe function rewrite was
+removed). This method-only lowering has not been validated against the broader
+Wisp corpus.
+The latest =./make test-core= run completed with 61/70 modules passing and
+1,538 assertions selected. It reported 9 failures: IO.Console/IO.File
+parser errors (also affecting IO.Directory and IO.Readline), Mat's unbound
+coordinate =r= in =frobenius-length=, unrelated =lastMat.mon= and =newMat.mon=
+Self declarations, Sequence.Consumer's duplicate =nil= binder, and Data.Vec's
+unbound =n=. A fresh direct compile reproduces the Mat coordinate error.
+The focused matrix-generator and operator-section regressions pass. The
+current =how_to/Matrix.mon= no longer passes: its present
+=generate [2] λ -> (Float i) / 2.0= form fails parsing at line 140
+(=expected '.' or another parameter after λ parameter name=). Earlier passes
+were for a different version of that guide and do not verify its current
+source.
+After adding parameterized two-axis fallback/generator lowering, direct
+=core/Mat.mon= compilation advances through =diagonal-matrix= and =kronecker=,
+then fails at =frobenius-length= with unbound =r= for an inline one-axis
+=generate= callback. The latest full Core gate confirms this as Mat's current
+failure. This is a new observed frontier, not a green Mat build; inline shaped
+callbacks and further type/representation failures remain unresolved.
+The unrelated drafts
+=core/lastMat.mon= and
+=core/newMat.mon= fail the existing rule requiring Self refinement to live in
+=Type.mon=. Audio.Render passed all 11 assertions in the preceding Core run,
+and Graphics.Vulkan passed all 5 assertions in the latest run.
+The unrelated drafts
+=core/lastMat.mon= and =core/newMat.mon= both declare Self refinement in files
+not named =Type.mon=; do not rename or rewrite those drafts as part of Mat
+support. The focused
+=rank.indexed.tensor= regression passes (1/1), including named shape-annotated
+indexing, nested matrix element parameters, and a static named-function slice.
+
+Latest whole-project gate after named-function matrix indexing/slicing:
+=./make test= selected 1,450 authored fixtures; 1,441 passed and 9 failed.
+The focused bounded-shape regression passes and no longer fails. The nine
+remaining authored failures are codegen cases in
+collections/sets, layout methods, closures, and Wisp operator sugar; the prior
+matrix-specific shape-bound failure is resolved. The generated
+tensor-fixture JSON sidecar was removed; its host contract passed 8/8 directly.
+The whole gate's remaining authored failures have not been attributed to this
+matrix work or proven pre-existing. Host contracts failed in the REPL contract
+for three observed reasons: it reads the absent =core/Mat4.mon= path; its
+import-all subprocess exited =-11= for =IO.File= after terminal-arity
+warnings; and it tries importing module =Mat4= although the user's source file
+is =core/Mat.mon=. Preserve the user's current source; migrate stale Mat4
+contract assumptions only after establishing the intended layout, and
+investigate the =IO.File= crash independently.
+Exact-shape ragged rejection remains distinct from bounded/dynamic collection
+shapes; only the latter's reader allowance was broadened.
 
 GLM scope inventory: the local =glm/glm.hpp= core umbrella exposes vector
 types of lengths 2–4, all nine 2×2 through 4×4 matrix shapes, and the GLSL
@@ -2346,7 +3012,52 @@ trigonometric, and vector-relational. =EXT=, =GTC=, and =GTX= extensions are
 separate APIs and are not covered by the core-umbrella inventory yet. Monad's
 current grouped literal/Matrix type is not GLM's homogeneous floating-point
 vector/matrix representation; storage, operations, and the API mapping remain
-design work.
+design work. The local-header inventory names the public core families:
+
+- Common: =abs=, =sign=, =floor=, =trunc=, =round=, =roundEven=, =ceil=,
+  =fract=, =mod=, =modf=, =min=, =max=, =clamp=, =mix=, =step=, =smoothstep=,
+  =isnan=, =isinf=, float/integer bit casts, =fma=, =frexp=, =ldexp=.
+- Exponential: =pow=, =exp=, =log=, =exp2=, =log2=, =sqrt=, =inversesqrt=.
+- Geometric: =length=, =distance=, =dot=, =cross=, =normalize=, =faceforward=,
+  =reflect=, =refract=.
+- Integer: =uaddCarry=, =usubBorrow=, =umulExtended=, =imulExtended=,
+  =bitfieldExtract=, =bitfieldInsert=, =bitfieldReverse=, =bitCount=,
+  =findLSB=, =findMSB=.
+- Matrix: =matrixCompMult=, =outerProduct=, =transpose=, =determinant=,
+  =inverse=.
+- Packing: normalized/signed normalized 2x16 and 4x8 pack/unpack, half 2x16,
+  and double 2x32 conversions.
+- Trigonometric: radians/degrees; trigonometric, inverse, hyperbolic, and
+  inverse-hyperbolic functions.
+- Vector relational: component comparisons, =any=, =all=, and boolean-vector
+  complement.
+
+None of these vector/matrix overload families is currently claimed complete
+in Monad. The excluded C++ extension surface and ABI are not silently counted
+as missing core operations.
+
+GLM core umbrella port ledger (per-function array overload coverage):
+
+| GLM core surface | Included API | Monad state |
+|------------------+--------------+-------------|
+| Types            | =vec2/3/4=; =mat2x2= through =mat4x4= (nine shapes) | Arbitrary-rank shape literals/types exist; GLM constructors, scalar-parametric homogeneous storage, and the nine fixed matrix semantics are not wired. |
+| Vector operators | Unary +/-; component-wise +, -, *, /; scalar broadcast; comparisons; bitwise/integer operators where the scalar type permits them | Scalar operators exist; typed array overloads, shape rules, and recycling are not implemented. |
+| Matrix operators | Unary +/-; same-shape +/-, scalar scaling/division, matrix-vector, vector-matrix, and dimension-compatible matrix multiplication | Not implemented. |
+| Common           | =abs sign floor trunc round roundEven ceil fract mod modf min max clamp mix step smoothstep isnan isinf floatBitsToInt floatBitsToUint intBitsToFloat uintBitsToFloat fma frexp ldexp= | Vector/matrix overloads not implemented. |
+| Exponential      | =pow exp log exp2 log2 sqrt inversesqrt= | Vector overloads not implemented. |
+| Trigonometric    | =radians degrees sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh= | Vector overloads not implemented. |
+| Geometric        | =length distance dot cross normalize faceforward reflect refract= | Vector overloads not implemented. |
+| Integer          | =uaddCarry usubBorrow umulExtended imulExtended bitfieldExtract bitfieldInsert bitfieldReverse bitCount findLSB findMSB= | Vector overloads not implemented. |
+| Matrix functions | =matrixCompMult outerProduct transpose determinant inverse= | Not implemented. |
+| Packing          | =packUnorm2x16 packSnorm2x16 packUnorm4x8 packSnorm4x8 unpackUnorm2x16 unpackSnorm2x16 unpackUnorm4x8 unpackSnorm4x8 packDouble2x32 unpackDouble2x32 packHalf2x16 unpackHalf2x16= | Vector/matrix packing API not implemented. |
+| Relational       | =lessThan lessThanEqual greaterThan greaterThanEqual equal notEqual any all not_= | Vector-valued results and reductions not implemented. |
+
+The ledger targets the local =glm.hpp= umbrella only. =glm/ext.hpp=,
+=glm/gtc=, and =glm/gtx= are excluded from this phase because they expose
+separately imported extension APIs; each needs its own inventory and inclusion
+decision. The C++ ABI, precision qualifier aliases, and swizzle conveniences
+are excluded because the Monad port is a language-native typed value API, not
+a binary-compatible C++ facade.
 
 ** Tooling and developer experience
 
@@ -3258,7 +3969,7 @@ html :lang "en"
 
 This example is retained as design evidence.  The active design and work queue
 are under [[*Purity and inferred effects][Purity and inferred effects]] and
-[[file:context/type-theory.org::*Effects: inferred, row-polymorphic, and unobtrusive][the unified type-theory contract]].
+[[file:mark/docs/systems.mark][the Mark systems manual]].
 
 - [X] Preserve the motivating diagnostic as an acceptance example.
 
@@ -3276,7 +3987,7 @@ define const :: λx.λy.x
 *** SUPERSEDED QTT Exact Multiplicity Tracking [4/4]
 
 Superseded by [[file:qtt/README.org][qtt/README.org]] and
-[[file:context/memory.org][context/memory.org]]. Exact =ℕ ∪ {ω}= grades are
+[[file:mark/docs/language.mark][the Mark language manual]]. Exact =ℕ ∪ {ω}= grades are
 implemented. The former “no runtime fallback ever” requirement was replaced by
 the honest rule that opaque sharing, FFI retention, cycles, and concurrency
 must be proved, region-confined, represented with precise bookkeeping, or
@@ -3346,8 +4057,7 @@ semantics, erasure analysis, uniqueness typing.
   - Focused formatting checks passed.
 
   I also tested bulk descriptor writes extensively. The effectful-call defect is fixed, but imported list-tail decomposition still exposes only the first element at this particular module
-  boundary. I withheld the API rather than publishing something that silently writes one byte. The exact limitation and required partial-progress design are recorded in context/core-
-  libs.org.
+  boundary. I withheld the API rather than publishing something that silently writes one byte. The current public Core boundary is summarized in =mark/docs/core.mark=.
 
   Current estimates:
 
@@ -3385,11 +4095,8 @@ test_edited_module_export_updates_program_behavior (20 -> 40).
 ** TODO fix reader '#' regression (feature conditionals)         :syntax:s:tooling:
 The in-flight src refactor broke #-syntax handling: every feature
 conditional (#+FEATURE ... #---) now fails with "unexpected character
-'#'". Five fixtures red across three families (see context/tests.org
-obs.tests.red-triage-2026-10-06 for the minimal repro and the full
-30-red triage). Fix the reader first, then bulk-regenerate the
-expectation goldens that drifted (recipe in
-context/tests.org dec.tests.golden-regeneration-policy-2026-10-06).
+'#'". Fix the reader first, then regenerate only expectations proven stale by
+current behavior. Follow the fixture guidance in =mark/docs/testing.mark=.
 
 ** TODO decide import-vs-prelude shadowing precedence            :syntax:s:
 An imported, EXPORTED top-level `double` does not override the

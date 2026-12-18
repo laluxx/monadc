@@ -1,0 +1,25 @@
+:TEST-ID tests.numeric.builtin-float-inequality
+:TEST-CONTEXT monadc.context.core-libs.data-int-float
+:TEST-PURPOSE The Agda-compatible Float inequality primitive follows IEEE numerical inequality.
+:TEST-ATOM Unequal finite values and NaN compare unequal; equal values and signed zeros do not.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+
+module Tests.BuiltinFloatInequality []
+
+import Builtin.Bool
+
+primitive primFloatInequality : Float → Float → Bool
+primitive primFloatEquality : Float → Float → Bool
+
+tests
+  assert-eq (primFloatInequality 1.0 2.0) True "distinct finite floats are unequal"
+  assert-eq (primFloatInequality 1.0 1.0) False "equal finite floats are not unequal"
+  assert-eq (primFloatInequality 0.0 (-0.0)) False "signed zeros compare numerically equal"
+  assert-eq (primFloatInequality (0.0 / 0.0) 0.0) True "NaN compares numerically unequal"
+  assert-eq (primFloatEquality 1.0 1.0) True "equal finite floats compare equal"
+  assert-eq (primFloatEquality 0.0 (-0.0)) True "signed zeros compare numerically equal"
+  assert-eq (primFloatEquality (0.0 / 0.0) (0.0 / 0.0)) False "NaN is not numerically equal to itself"
+  assert-eq (primFloatLess 1.0 2.0) True "less-than preserves finite IEEE ordering"
+  assert-eq (primFloatLess 2.0 1.0) False "less-than rejects reversed finite ordering"
+  assert-eq (primFloatLess (0.0 / 0.0) 1.0) False "NaN is unordered"

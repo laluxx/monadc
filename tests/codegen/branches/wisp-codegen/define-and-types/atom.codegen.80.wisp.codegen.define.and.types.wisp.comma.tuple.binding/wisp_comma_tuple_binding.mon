@@ -1,0 +1,21 @@
+:TEST-ID tests.codegen.wisp-comma-tuple-binding
+:TEST-TIER regression
+:TEST-CODEGEN-ATOM atom.codegen.80.wisp.codegen.define.and.types.wisp.comma.tuple.binding
+:TEST-QUALITY branch-regression
+:TEST-SUBSET define-and-types
+:TEST-CATEGORY 80-wisp-codegen
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.wisp.define-value
+:TEST-PURPOSE Wisp comma-separated assignment binds tuple values in source order.
+:TEST-ATOM `res,prev = 0,0` binds both names, while a distinct pair proves positional ordering.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MAowCjEKMgo=
+:TEST-MENU-PATH codegen/branches/wisp-codegen/define-and-types/atom.codegen.80.wisp.codegen.define.and.types.wisp.comma.tuple.binding
+:TEST-CLI-TARGET codegen branches wisp-codegen define-and-types
+(module Main)
+res,prev = 0,0
+left,right = 1,2
+show res
+show prev
+show left
+show right

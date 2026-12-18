@@ -1,0 +1,21 @@
+:TEST-ID tests.wisp.unicode-lambda-application
+:TEST-CONTEXT monadc.context.wisp.unicode-lambda-application
+:TEST-PURPOSE Unicode arrow lambdas inside Wisp calls keep their complete function-application body scoped to the lambda binder.
+:TEST-ATOM The lambda body is lowered as one expression, so its parameters remain bound when the lambda is passed as an argument.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+module Main
+
+
+define apply-transform :: (Int -> Int) -> Int -> Int
+  transform value -> transform value
+
+
+define capture-add :: Int -> Int
+  offset -> apply-transform (λ value → (value + offset)) 7
+
+
+tests
+  assert-eq (capture-add 5) 12 "Unicode lambda application keeps its binder in scope"

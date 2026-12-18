@@ -1,0 +1,25 @@
+:TEST-ID tests.type-system.indexed-constructor-comments
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Documentation inside an indexed datatype must not become part of a constructor result type.
+:TEST-ATOM A pipe comment between indexed constructor signatures preserves the signatures on both sides.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU type-system
+
+module Main
+
+
+data Mark :: Type
+  First : Mark
+  | This documentation is not a field or a constructor result.
+  Second : Mark
+
+
+define mark-value :: Mark -> Int
+  First -> 17
+  Second -> 29
+
+
+tests
+  assert-eq (mark-value First) 17 "constructor before comment"
+  assert-eq (mark-value Second) 29 "constructor after comment"

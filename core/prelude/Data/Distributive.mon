@@ -31,13 +31,13 @@ class Functor f => Distributive f where
   collect transform values ->
     distribute (map transform values)
 
-  ;; higher-kinded: f, g :: Type -> Type
-  ;; minimal complete definition: distribute
-  ;; The usual identity/composition distributive laws require explicit
-  ;; Identity/Compose witnesses. Core does not currently expose those
-  ;; witnesses, so do not encode a pseudo-law using `pure`: neither f nor g
-  ;; is required to be Applicative. The executable default equation is:
-  ;; collect transform values = distribute (map transform values)
+  | higher-kinded: f, g :: Type -> Type
+  | minimal complete definition: distribute
+  | The usual identity/composition distributive laws require explicit
+  | Identity/Compose witnesses. Core does not currently expose those
+  | witnesses, so do not encode a pseudo-law using `pure`: neither f nor g
+  | is required to be Applicative. The executable default equation is:
+  | collect transform values = distribute (map transform values)
 
 
 class Functor f => Representable f where
@@ -45,5 +45,5 @@ class Functor f => Representable f where
   tabulate :: (Rep f -> a) -> f a
   index    :: f a -> Rep f -> a
 
-  ;; law: index (tabulate f) = f
-  ;; law: tabulate (index value) = value
+  | law: index (tabulate f) = f
+  | law: tabulate (index value) = value

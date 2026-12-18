@@ -1,0 +1,162 @@
+; Matrix.mon --- Shape-indexed arrays in Monad
+; author: MonadC contributors
+; version: 1.0.0
+; keywords: arrays tensors matrix shapes indexing
+
+; A shape type names each axis from outermost to innermost, followed by the
+; scalar type in brackets. Every axis remains in the type:
+; 3x3x3x3[Bool] is a rank-four array of Bool, not a nested list alias.
+;
+; A collection can compose with a matrix type. [2x2[Int]] means a
+; collection whose element is a 2x2 Int matrix. Indexing the collection
+; selects a matrix; two further indices select one scalar.
+; Shape types compose the same way: 2x2[2x2[Int]] is a 2x2 grid whose
+; elements are 2x2 Int matrices. Four indices reach an Int; two indices
+; leave the selected 2x2[Int] matrix.
+;
+; Nested literals infer their rank, extents, and homogeneous scalar type.
+; Callable indexing is APL-style and one-based: (matrix row column).
+; Postfix bracket indexing is zero-based: matrix[row,column], matching
+; Mat.mon and GLM coordinate conventions. Negative indices count from the end
+; in both forms. Out-of-range indices are rejected. A partial application
+; leaves the remaining lower-rank matrix.
+; Exact dimensions require a rectangular literal. A bounded/dynamic axis,
+; such as 2x..3[Int] or 2x?[Int], retains its bounds while allowing each
+; nested row to have a different length within those bounds.
+;
+; This guide demonstrates the implemented shape/indexing contract, not the
+; unimplemented arithmetic/SDL backend: arrays currently use nested-list
+; runtime storage. Explicit shape annotations on named-function parameters
+; preserve rank and scalar type for indexing.
+
+; Code:
+
+(module Main)
+
+(define [flat-grid :: 9x9[Bool]]
+  [True  False  True  False  True False  True  False True
+   False  True False   True False  True  False True  False
+   True  False  True  False  True False  True  False True
+   False  True False   True False  True  False True  False
+   True  False  True  False  True False  True  False True
+   False  True False   True False  True  False True  False
+   True  False  True  False  True False  True  False True
+   False  True False   True False  True  False True  False
+   True  False  True  False  True False  True  False True])
+
+(define [hypercube :: 3x3x3x3[Bool]]
+  [[[[True False True] [False True False] [True False True]]
+    [[False True False] [True False True] [False True False]]
+    [[True False True] [False True False] [True False True]]]
+   [[[False True False] [True False True] [False True False]]
+    [[True False True] [False True False] [True False True]]
+    [[False True False] [True False True] [False True False]]]
+   [[[True False True] [False True False] [True False True]]
+    [[False True False] [True False True] [False True False]]
+    [[True False True] [False True False] [True False True]]]])
+
+(define inferred-cube
+  [[[True False] [False True]]
+   [[False True] [True False]]])
+
+(define [matrices :: [2x2[Int]]]
+  [[[1 2] [3 4]] [[5 6] [7 8]]])
+
+(define [matrix-grid :: 2x2[2x2[Int]]]
+  [[[[1 2] [3 4]] [[5 6] [7 8]]]
+   [[[9 10] [11 12]] [[13 14] [15 16]]]])
+
+(define rank-four-element
+  (hypercube 3 2 1 3))
+
+(define partially-indexed
+  (hypercube 2 1 2))
+
+(define inferred-element
+  (inferred-cube 2 1 2))
+
+(define collection-matrix-element
+  (((matrices 1) 1) 1))
+
+(define nested-matrix-element
+  (matrix-grid 2 1 2 2))
+
+(define [selected-inner-matrix :: 2x2[Int]]
+  (matrix-grid 2 1))
+
+; One index removes the outer axis and leaves a 3x3x3[Bool].
+(define rank-three-slice
+  (hypercube 2))
+
+; Two indices remove two axes and leave a 3x3[Bool].
+(define rank-two-slice
+  (hypercube 2 1))
+
+; A negative final index selects from the end of that axis.
+(define final-hypercube-element
+  (hypercube 3 2 -1 -1))
+
+; Shape annotations flow through named functions, including matrix-valued
+; elements. Each call index removes exactly one leading axis.
+(define (read-hypercube [tensor : 3x3x3x3[Bool]] -> Bool)
+  (tensor 3 2 1 3))
+
+(define (read-nested-matrix [tensor : 2x2[2x2[Int]]] -> Int)
+  (tensor 2 1 2 2))
+
+(define (slice-hypercube [tensor : 3x3x3x3[Bool]])
+  (tensor 3 2 1..2))
+
+(define (slice-hypercube-at [tensor : 3x3x3x3[Bool]] start end)
+  (tensor 3 2 start..end))
+
+(define named-rank-four-element
+  (read-hypercube hypercube))
+
+(define named-nested-element
+  (read-nested-matrix matrix-grid))
+
+(define named-slice-element
+  ((slice-hypercube hypercube) 2 2))
+
+; Runtime bounds preserve the residual rank and Bool element type; the
+; selected axis length remains dynamic rather than a compile-time constant.
+(define runtime-slice-element
+  ((slice-hypercube-at hypercube 1 2) 2 2))
+
+; generate takes explicit outer-to-inner extents and one Int coordinate per
+; axis. Callback coordinates are zero-based; ordinary matrix calls below use
+; the one-based indexing contract described above. The result scalar is the
+; callback result, not an implicit conversion to Float or Int.
+;
+; A generated matrix retains its rank even when extents are runtime values.
+; extent accepts a zero-based axis number and retrieves that axis's length.
+
+(define generated-integers
+  (generate [2 3] (lambda (r c) (+ (* r 10) c))))
+
+(define generated-floats
+  (generate [2] (lambda (i) (/ (Float i) 2.0))))
+
+; Guards in an explicit lambda belong to its coordinate binders.
+(define generated-mask
+  (generate [2 2]
+    (lambda (r c) (if (= r c) True False))))
+
+
+(tests
+  (assert-eq rank-four-element False "four indices select the typed Bool slot")
+  (assert-eq (partially-indexed 1) True "partial indexing preserves the final vector axis")
+  (assert-eq (inferred-cube 2 1 2) True "nested literals infer rank and Bool scalar")
+  (assert-eq collection-matrix-element 5 "collection indexing composes with matrix axes")
+  (assert-eq nested-matrix-element 12 "matrix-valued elements preserve their scalar")
+  (assert-eq (((matrix-grid 2 1) 2) 1) 11 "chained calls preserve the inner matrix rank")
+  (assert-eq (read-hypercube hypercube) False "named functions retain tensor scalar type")
+  (assert-eq (read-nested-matrix matrix-grid) 12 "named functions retain nested matrix shape")
+  (assert-eq (generated-integers 2 3) 12 "generated coordinates preserve Int arithmetic")
+  (assert-eq (generated-floats 2) 0.5 "generated scalar is Float")
+  (assert-eq (generated-mask 1 1) True "guarded generator returns Bool")
+  (assert-eq (generated-mask 1 2) False "off-diagonal generated mask")
+  (assert-eq (extent generated-integers 1) 3 "extent reads generated matrix dimensions"))
+
+

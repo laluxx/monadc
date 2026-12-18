@@ -77,7 +77,7 @@ module System.Posix.Term where
     STDIN STDOUT STDERR
 
   :masks
-    term-or3 term-or4 term-or5 term-or8
+    term-or-three term-or-four term-or-five term-or-eight
     raw-iflag-mask raw-lflag-mask cbreak-lflag-mask
 
   :primitives
@@ -139,56 +139,56 @@ layout WinSize
   ws_ypixel :: U16
 
 
-define TCGETS      0x5401
-define TCSETS      0x5402
-define TCSETSW     0x5403
-define TCSETSF     0x5404
-define TCGETA      0x5405
-define TCSETA      0x5406
-define TCSETAW     0x5407
-define TCSETAF     0x5408
-define TCSBRK      0x5409
-define TCXONC      0x540A
-define TCFLSH      0x540B
-define TIOCEXCL    0x540C
-define TIOCNXCL    0x540D
-define TIOCSCTTY   0x540E
-define TIOCGPGRP   0x540F
-define TIOCSPGRP   0x5410
-define TIOCOUTQ    0x5411
-define TIOCSTI     0x5412
-define TIOCGWINSZ  0x5413
-define TIOCSWINSZ  0x5414
-define TIOCMGET    0x5415
-define TIOCMBIS    0x5416
-define TIOCMBIC    0x5417
-define TIOCMSET    0x5418
-define TIOCGSOFTCAR 0x5419
-define TIOCSSOFTCAR 0x541A
-define TIOCLINUX   0x541C
-define TIOCCONS    0x541D
-define TIOCGSERIAL 0x541E
-define TIOCSSERIAL 0x541F
-define TIOCPKT     0x5420
-define TIOCNOTTY   0x5422
-define TIOCSETD    0x5423
-define TIOCGETD    0x5424
-define TCSBRKP     0x5425
-define TIOCSBRK    0x5427
-define TIOCCBRK    0x5428
-define TIOCGSID    0x5429
+define TCGETS      :: Int 0x5401
+define TCSETS      :: Int 0x5402
+define TCSETSW     :: Int 0x5403
+define TCSETSF     :: Int 0x5404
+define TCGETA      :: Int 0x5405
+define TCSETA      :: Int 0x5406
+define TCSETAW     :: Int 0x5407
+define TCSETAF     :: Int 0x5408
+define TCSBRK      :: Int 0x5409
+define TCXONC      :: Int 0x540A
+define TCFLSH      :: Int 0x540B
+define TIOCEXCL    :: Int 0x540C
+define TIOCNXCL    :: Int 0x540D
+define TIOCSCTTY   :: Int 0x540E
+define TIOCGPGRP   :: Int 0x540F
+define TIOCSPGRP   :: Int 0x5410
+define TIOCOUTQ    :: Int 0x5411
+define TIOCSTI     :: Int 0x5412
+define TIOCGWINSZ  :: Int 0x5413
+define TIOCSWINSZ  :: Int 0x5414
+define TIOCMGET    :: Int 0x5415
+define TIOCMBIS    :: Int 0x5416
+define TIOCMBIC    :: Int 0x5417
+define TIOCMSET    :: Int 0x5418
+define TIOCGSOFTCAR :: Int 0x5419
+define TIOCSSOFTCAR :: Int 0x541A
+define TIOCLINUX   :: Int 0x541C
+define TIOCCONS    :: Int 0x541D
+define TIOCGSERIAL :: Int 0x541E
+define TIOCSSERIAL :: Int 0x541F
+define TIOCPKT     :: Int 0x5420
+define TIOCNOTTY   :: Int 0x5422
+define TIOCSETD    :: Int 0x5423
+define TIOCGETD    :: Int 0x5424
+define TCSBRKP     :: Int 0x5425
+define TIOCSBRK    :: Int 0x5427
+define TIOCCBRK    :: Int 0x5428
+define TIOCGSID    :: Int 0x5429
 
 
-define IGNBRK  0x0001
-define BRKINT  0x0002
+define IGNBRK  :: Int 0x0001
+define BRKINT  :: Int 0x0002
 define IGNPAR  0x0004
-define PARMRK  0x0008
+define PARMRK  :: Int 0x0008
 define INPCK   0x0010
-define ISTRIP  0x0020
-define INLCR   0x0040
-define IGNCR   0x0080
-define ICRNL   0x0100
-define IXON    0x0400
+define ISTRIP  :: Int 0x0020
+define INLCR   :: Int 0x0040
+define IGNCR   :: Int 0x0080
+define ICRNL   :: Int 0x0100
+define IXON    :: Int 0x0400
 define IXANY   0x0800
 define IXOFF   0x1000
 define IMAXBEL 0x2000
@@ -244,13 +244,13 @@ define B115200 0x1002
 define B230400 0x1003
 
 
-define ISIG    0x0001
-define ICANON  0x0002
+define ISIG    :: Int 0x0001
+define ICANON  :: Int 0x0002
 define XCASE   0x0004
-define ECHO    0x0008
+define ECHO    :: Int 0x0008
 define ECHOE   0x0010
 define ECHOK   0x0020
-define ECHONL  0x0040
+define ECHONL  :: Int 0x0040
 define NOFLSH  0x0080
 define TOSTOP  0x0100
 define ECHOCTL 0x0200
@@ -258,7 +258,7 @@ define ECHOPRT 0x0400
 define ECHOKE  0x0800
 define FLUSHO  0x1000
 define PENDIN  0x4000
-define IEXTEN  0x8000
+define IEXTEN  :: Int 0x8000
 
 
 define VEOF    4
@@ -292,26 +292,26 @@ define STDOUT 1
 define STDERR 2
 
 
-define term-or3 :: Int -> Int -> Int -> Int
+define term-or-three :: Int -> Int -> Int -> Int
   a b c -> bit-or (bit-or a b) c
 
 
-define term-or4 :: Int -> Int -> Int -> Int -> Int
+define term-or-four :: Int -> Int -> Int -> Int -> Int
   a b c d -> bit-or (bit-or (bit-or a b) c) d
 
 
-define term-or5 :: Int -> Int -> Int -> Int -> Int -> Int
+define term-or-five :: Int -> Int -> Int -> Int -> Int -> Int
   a b c d e -> bit-or (bit-or (bit-or (bit-or a b) c) d) e
 
 
-define term-or8 :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
-  a b c d e f g h -> bit-or (term-or4 a b c d) (term-or4 e f g h)
+define term-or-eight :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+  a b c d e f g h -> bit-or (term-or-four a b c d) (term-or-four e f g h)
 
 
-define raw-iflag-mask (term-or8 IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON)
+define raw-iflag-mask (term-or-eight IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON)
 
 
-define raw-lflag-mask (term-or5 ECHO ECHONL ICANON IEXTEN ISIG)
+define raw-lflag-mask (term-or-five ECHO ECHONL ICANON IEXTEN ISIG)
 
 
 define cbreak-lflag-mask (bit-or ECHO ICANON)
@@ -361,7 +361,8 @@ define empty-winsize :: WinSize
   WinSize (U16 0) (U16 0) (U16 0) (U16 0)
 
 
-define tty-get-attr-result :: Int -foreign-> Either Int Termios
+define tty-get-attr-result :: Int -e-> Either Int Termios
+  where e has foreign
   :doc "Read terminal attributes, preserving the raw ioctl status on failure."
   fd ->
     def value empty-termios
@@ -369,25 +370,34 @@ define tty-get-attr-result :: Int -foreign-> Either Int Termios
     if status < 0 then Left status else Right value
 
 
-define tty-get-attr :: Int -foreign-> Termios
+define terminal-result-or-error :: String -> Either Int a -> a
+  _ [Right value] -> value
+  message [Left _] -> error message
+
+
+define tty-get-attr :: Int -e-> Termios
+  where e has foreign
   :doc "Compatibility value observation; fails instead of fabricating attributes."
   fd ->
-    (match (tty-get-attr-result fd) with
-     | (Right value) -> value
-     | (Left _) -> error "System.Posix.Term.tty-get-attr: TCGETS failed")
+    terminal-result-or-error
+      "System.Posix.Term.tty-get-attr: TCGETS failed"
+      (tty-get-attr-result fd)
 
 
-define tty-set-attr :: Int -> Termios -foreign-> Int
+define tty-set-attr :: Int -> Termios -e-> Int
+  where e has foreign
   :doc "Apply terminal attributes immediately via TCSETS."
   fd value -> sys-ioctl fd TCSETS &value
 
 
-define tty-set-attr-drain :: Int -> Termios -foreign-> Int
+define tty-set-attr-drain :: Int -> Termios -e-> Int
+  where e has foreign
   :doc "Apply terminal attributes after output drains via TCSETSW."
   fd value -> sys-ioctl fd TCSETSW &value
 
 
-define tty-set-attr-flush :: Int -> Termios -foreign-> Int
+define tty-set-attr-flush :: Int -> Termios -e-> Int
+  where e has foreign
   :doc "Apply terminal attributes after drain and input flush via TCSETSF."
   fd value -> sys-ioctl fd TCSETSF &value
 
@@ -418,48 +428,60 @@ define tty-cbreak-termios :: Termios -> Termios
     original.c_cc15 original.c_cc16 original.c_cc17 original.c_cc18
 
 
-define terminal-mode-apply :: Int -> (Termios -> Termios) -> Termios -foreign-> Either Int Termios
-  fd transform original ->
-    def status (tty-set-attr fd (transform original))
-    if status < 0 then Left status else Right original
+| Keep mode selection inside Core: an erased Termios -> Termios closure
+| returns a boxed ABI value, while TCSETS requires the native struct pointer.
+define terminal-mode-apply :: Int -> Termios -> Termios -e-> Either Int Termios
+  where e has foreign
+  fd original changed ->
+    def status (tty-set-attr fd changed)
+    (if (< status 0) (Left status) (Right original))
 
 
-define terminal-mode-from-result :: Int -> (Termios -> Termios) -> Either Int Termios -foreign-> Either Int Termios
+define terminal-mode-from-result :: Int -> Bool -> Either Int Termios -e-> Either Int Termios
+  where e has foreign
   _ _ [Left status] -> Left status
-  fd transform [Right original] -> terminal-mode-apply fd transform original
+  fd raw [Right original] ->
+    def changed (if raw (tty-raw-termios original) (tty-cbreak-termios original))
+    terminal-mode-apply fd original changed
 
 
-define terminal-mode-result :: Int -> (Termios -> Termios) -foreign-> Either Int Termios
-  fd transform -> terminal-mode-from-result fd transform (tty-get-attr-result fd)
+define terminal-mode-result :: Int -> Bool -e-> Either Int Termios
+  where e has foreign
+  fd raw -> terminal-mode-from-result fd raw (tty-get-attr-result fd)
 
 
-define tty-raw-mode-result :: Int -foreign-> Either Int Termios
+define tty-raw-mode-result :: Int -e-> Either Int Termios
+  where e has foreign
   :doc "Enable raw mode and return the original attributes on success."
-  fd -> terminal-mode-result fd tty-raw-termios
+  fd -> terminal-mode-result fd True
 
 
-define tty-raw-mode :: Int -foreign-> Termios
+define tty-raw-mode :: Int -e-> Termios
+  where e has foreign
   :doc "Compatibility raw-mode entry; fails if either TCGETS or TCSETS fails."
   fd ->
-    (match (tty-raw-mode-result fd) with
-     | (Right original) -> original
-     | (Left _) -> error "System.Posix.Term.tty-raw-mode: terminal setup failed")
+    terminal-result-or-error
+      "System.Posix.Term.tty-raw-mode: terminal setup failed"
+      (tty-raw-mode-result fd)
 
 
-define tty-cbreak-mode-result :: Int -foreign-> Either Int Termios
+define tty-cbreak-mode-result :: Int -e-> Either Int Termios
+  where e has foreign
   :doc "Enable cbreak mode and return the original attributes on success."
-  fd -> terminal-mode-result fd tty-cbreak-termios
+  fd -> terminal-mode-result fd False
 
 
-define tty-cbreak-mode :: Int -foreign-> Termios
+define tty-cbreak-mode :: Int -e-> Termios
+  where e has foreign
   :doc "Compatibility cbreak entry; fails if either TCGETS or TCSETS fails."
   fd ->
-    (match (tty-cbreak-mode-result fd) with
-     | (Right original) -> original
-     | (Left _) -> error "System.Posix.Term.tty-cbreak-mode: terminal setup failed")
+    terminal-result-or-error
+      "System.Posix.Term.tty-cbreak-mode: terminal setup failed"
+      (tty-cbreak-mode-result fd)
 
 
-define get-winsize-result :: Int -foreign-> Either Int WinSize
+define get-winsize-result :: Int -e-> Either Int WinSize
+  where e has foreign
   :doc "Read terminal window dimensions without conflating failure with zero size."
   fd ->
     def value empty-winsize
@@ -467,35 +489,41 @@ define get-winsize-result :: Int -foreign-> Either Int WinSize
     if status < 0 then Left status else Right value
 
 
-define get-winsize :: Int -foreign-> WinSize
+define get-winsize :: Int -e-> WinSize
+  where e has foreign
   :doc "Compatibility window-size observation; fails if TIOCGWINSZ fails."
   fd ->
-    (match (get-winsize-result fd) with
-     | (Right value) -> value
-     | (Left _) -> error "System.Posix.Term.get-winsize: TIOCGWINSZ failed")
+    terminal-result-or-error
+      "System.Posix.Term.get-winsize: TIOCGWINSZ failed"
+      (get-winsize-result fd)
 
 
-define set-winsize :: Int -> WinSize -foreign-> Int
+define set-winsize :: Int -> WinSize -e-> Int
+  where e has foreign
   :doc "Set terminal window dimensions via TIOCSWINSZ."
   fd ws -> (sys-ioctl fd TIOCSWINSZ &ws)
 
 
-define tty-flush :: Int -> Int -foreign-> Int
+define tty-flush :: Int -> Int -e-> Int
+  where e has foreign
   :doc "Flush terminal queue: 0 input, 1 output, 2 both."
   fd queue -> (sys-ioctl-value fd TCFLSH queue)
 
 
-define tty-flow :: Int -> Int -foreign-> Int
+define tty-flow :: Int -> Int -e-> Int
+  where e has foreign
   :doc "Suspend or resume terminal I/O flow."
   fd action -> (sys-ioctl-value fd TCXONC action)
 
 
-define tty-send-break :: Int -> Int -foreign-> Int
+define tty-send-break :: Int -> Int -e-> Int
+  where e has foreign
   :doc "Send a terminal break."
   fd duration -> (sys-ioctl-value fd TCSBRK duration)
 
 
-define tty-get-modem-result :: Int -foreign-> Either Int Int
+define tty-get-modem-result :: Int -e-> Either Int Int
+  where e has foreign
   :doc "Read modem line bits while preserving ioctl failure."
   fd ->
     def bits 0
@@ -503,63 +531,74 @@ define tty-get-modem-result :: Int -foreign-> Either Int Int
     if status < 0 then Left status else Right bits
 
 
-define tty-get-modem :: Int -foreign-> Int
+define tty-get-modem :: Int -e-> Int
+  where e has foreign
   :doc "Compatibility modem observation; fails if TIOCMGET fails."
   fd ->
-    (match (tty-get-modem-result fd) with
-     | (Right bits) -> bits
-     | (Left _) -> error "System.Posix.Term.tty-get-modem: TIOCMGET failed")
+    terminal-result-or-error
+      "System.Posix.Term.tty-get-modem: TIOCMGET failed"
+      (tty-get-modem-result fd)
 
 
-define tty-set-modem :: Int -> Int -foreign-> Int
+define tty-set-modem :: Int -> Int -e-> Int
+  where e has foreign
   fd bits -> (sys-ioctl fd TIOCMSET &bits)
 
 
-define tty-set-modem-bits :: Int -> Int -foreign-> Int
+define tty-set-modem-bits :: Int -> Int -e-> Int
+  where e has foreign
   fd bits -> (sys-ioctl fd TIOCMBIS &bits)
 
 
-define tty-clear-modem-bits :: Int -> Int -foreign-> Int
+define tty-clear-modem-bits :: Int -> Int -e-> Int
+  where e has foreign
   fd bits -> (sys-ioctl fd TIOCMBIC &bits)
 
 
-define tty-get-pgrp-result :: Int -foreign-> Either Int Int
+define tty-get-pgrp-result :: Int -e-> Either Int Int
+  where e has foreign
   fd ->
     def pgrp 0
     def status (sys-ioctl fd TIOCGPGRP &pgrp)
     if status < 0 then Left status else Right pgrp
 
 
-define tty-get-pgrp :: Int -foreign-> Int
+define tty-get-pgrp :: Int -e-> Int
+  where e has foreign
   fd ->
-    (match (tty-get-pgrp-result fd) with
-     | (Right pgrp) -> pgrp
-     | (Left _) -> error "System.Posix.Term.tty-get-pgrp: TIOCGPGRP failed")
+    terminal-result-or-error
+      "System.Posix.Term.tty-get-pgrp: TIOCGPGRP failed"
+      (tty-get-pgrp-result fd)
 
 
-define tty-set-pgrp :: Int -> Int -foreign-> Int
+define tty-set-pgrp :: Int -> Int -e-> Int
+  where e has foreign
   fd pgrp -> (sys-ioctl fd TIOCSPGRP &pgrp)
 
 
-define tty-get-sid-result :: Int -foreign-> Either Int Int
+define tty-get-sid-result :: Int -e-> Either Int Int
+  where e has foreign
   fd ->
     def sid 0
     def status (sys-ioctl fd TIOCGSID &sid)
     if status < 0 then Left status else Right sid
 
 
-define tty-get-sid :: Int -foreign-> Int
+define tty-get-sid :: Int -e-> Int
+  where e has foreign
   fd ->
-    (match (tty-get-sid-result fd) with
-     | (Right sid) -> sid
-     | (Left _) -> error "System.Posix.Term.tty-get-sid: TIOCGSID failed")
+    terminal-result-or-error
+      "System.Posix.Term.tty-get-sid: TIOCGSID failed"
+      (tty-get-sid-result fd)
 
 
-define tty-make-controlling :: Int -foreign-> Int
+define tty-make-controlling :: Int -e-> Int
+  where e has foreign
   fd -> sys-ioctl-value fd TIOCSCTTY 0
 
 
-define tty-release-controlling :: Int -foreign-> Int
+define tty-release-controlling :: Int -e-> Int
+  where e has foreign
   fd -> sys-ioctl-value fd TIOCNOTTY 0
 
 
@@ -617,8 +656,8 @@ tests
   :constants:
 
   :masks:
-  assert-eq raw-iflag-mask    (term-or8 IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON) "Term raw iflag mask"
-  assert-eq raw-lflag-mask    (term-or5 ECHO ECHONL ICANON IEXTEN ISIG)                        "Term raw lflag mask"
+  assert-eq raw-iflag-mask    (term-or-eight IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON) "Term raw iflag mask"
+  assert-eq raw-lflag-mask    (term-or-five ECHO ECHONL ICANON IEXTEN ISIG)                        "Term raw lflag mask"
   assert-eq cbreak-lflag-mask (bit-or ECHO ICANON)                      "Term cbreak lflag mask"
   :masks:
 

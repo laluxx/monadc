@@ -1,0 +1,327 @@
+#+TITLE: Cycle 94 — Constructive Map Fusion, Scoped Induction and Typed Composition
+#+AUTHOR: Laluxx
+#+VERSION: 0.1.0
+#+KEYWORDS: Monad Agda Core finite extensionality SCExpr dependent substitution J binder
+
+* Abstract
+
+Cycle 94 strengthens the substitution infrastructure of Monad's native
+Agda Core. Cycle 93 certified concrete commuting squares by recursively
+visiting the single =SCExpr= grammar and checking identity at each node.
+Its audit, however, discarded the recursive premises as Booleans; it also
+recomputed both substituted instances of every body when the only
+remaining question was equality of the finite substitution maps.
+
+The present cycle introduces three complementary mathematical objects:
+
+1. =EqualImages σ τ= is a proof that two finite maps agree at every
+   de Bruijn index, newest first. The structural representation of
+   substitutions makes this sufficient to derive =σ ≡ τ= without
+   function extensionality or a new equality axiom.
+2. =FusionDerivation σ τ t= is a complete, syntax-directed certificate of
+   the concrete composition equation. Its premises retain the exact
+   derivations for all constituent terms, including one-binder motives
+   and J's two-binder motive.
+3. =KernelTypedFusion K Γ Δ Θ σ τ t A= connects that syntactic derivation
+   to three independently established kernel typing judgments. Raw
+   equality never grants term formation or conversion privileges.
+
+The release is an incremental delta over Cycle 93. It does not add a
+second AST, a second constructor registry, or a second trusted kernel.
+
+* I. A precise computational foundation
+
+Let =Term n = SCExpr n= and =Sub n m= be the existing finite simultaneous
+substitution. The source has =n= variables and the target has =m=.
+Substitution is contravariant in contexts but acts covariantly on terms:
+
+  σ : Γ ⇒ Δ                 t : Term Γ
+  ────────────────────────────────────
+             t[σ] : Term Δ.
+
+Composition is directed:
+
+  Γ ──σ──▶ Δ ──τ──▶ Θ         (σ ; τ)(i) = σ(i)[τ].
+
+The fundamental equation is:
+
+  (t[σ])[τ] ≡ t[σ ; τ].                                      (F)
+
+In a nondependent, name-based AST this equation appears innocuous. In
+Monad, a term can contain dependent types, explicit annotations,
+constructor argument lists, record field lists, dependent cases, and
+proof-relevant identity eliminators. All recursive occurrences have
+exactly specified scope arities.
+
+The checked equation (F) must never be a license to infer
+=K;Γ ⊢ t : A= from a well-scoped but ill-typed term.
+
+* II. Finite, constructive extensionality
+
+The raw substitution is not an opaque function. It has constructors
+=CMEmptySubstitution= and =CMConsSubstitution=. Therefore we define:
+
+  ImagesEmpty : EqualImages [] []
+
+  ImagesCons : a ≡ b → EqualImages σ τ
+             → EqualImages (a :: σ) (b :: τ).
+
+Structural elimination produces a proposition about the entire map:
+
+  substitution-extensionality : EqualImages σ τ → σ ≡ τ.
+
+Its proof has only two cases. In the cons case, equality of the heads
+and induction on the tails refine both maps to identical constructors;
+then the conclusion is reflexivity. This is NOT function extensionality:
+we exploit the actual finite data representation.
+
+An immediate consequence is that the same witness can act on any term:
+
+  subst-action-extensionality : EqualImages σ τ
+    → (t : Term n) → t[σ] ≡ t[τ].
+
+This is valid for a term that has never been individually examined.
+The term is not involved in generating the map equality; its scope is
+already secured by =Term n=.
+
+The executable checker =check-pointwise-at= compares every concrete
+image with =same-scoped= and returns =EqualImages= on success. A
+negative outcome carries the position of the first mismatching index.
+
+** II.1. Why this boundary is important
+
+A Boolean test of =same-term(t[σ],t[τ])= would not establish equality of
+substitutions. It could succeed on an irrelevant constant term even when
+=σ= and =τ= disagree completely. Checking EVERY image ensures the map
+itself is equal. The resulting certificate is reusable by every client.
+
+There is no type assumption in =EqualImages=. Typed substitution requires
+=KernelTypedSubstitution= and is handled separately in Section VI.
+
+* III. Lifting under one and two binders
+
+One binder creates a new index =0= and shifts every old image:
+
+  ↑σ = [var 0, weaken(σ 0), weaken(σ 1), ...].
+
+The two-binder motive in identity elimination requires:
+
+  ↑²σ = ↑(↑σ).
+
+The innermost J binder is the equality proof; the next index refers to
+its endpoint. Confusing =↑²σ= with =↑σ= causes capture or rewrites the
+proof slot as if it were its endpoint.
+
+Cycle 94 checks two map-level squares:
+
+             (↑σ ; ↑τ)  ≡ ↑(σ ; τ)                          (L1)
+
+             (↑²σ ; ↑²τ) ≡ ↑²(σ ; τ).                        (L2)
+
+The checker returns =OneBinderSquare σ τ= and =TwoBinderSquare σ τ=,
+respectively. Neither is a Boolean. Each carries an =EqualImages=
+certificate over the COMPLETE, correctly arity-indexed maps.
+
+There are projections:
+
+  one-binder-action : OneBinderSquare σ τ
+    → (P : Term (S n))
+    → P[↑σ ; ↑τ] ≡ P[↑(σ ; τ)]
+
+  two-binder-action : TwoBinderSquare σ τ
+    → (Q : Term (S (S n)))
+    → Q[↑²σ ; ↑²τ] ≡ Q[↑²(σ ; τ)].
+
+These apply to every body or motive once the map square is established.
+In contrast to Cycle 93, no second complete comparison of the motive
+is needed merely to change between these two composite maps.
+
+* IV. Proof-relevant induction over all SCExpr constructors
+
+=FusionPremises σ τ t= is a mutually recursive GADT with exactly one
+introduction form for each of the current SCExpr constructors. These are:
+
+  variable, global, universe, unit, star,
+  dependent product, dependent sum, lambda, application,
+  pair, first projection, second projection,
+  identity, reflexivity, J, let, annotation,
+  constructor value, record value, record projection, dependent case.
+
+The constructor cases recurse into field lists. The record and case
+cases recurse into named lists, retaining nominal labels unchanged.
+The binder cases recurse under the corresponding lifted maps and include
+=OneBinderSquare= or =TwoBinderSquare= as additional premises.
+
+For dependent products, the proof shape is:
+
+     Fusion σ τ A       (↑σ ; ↑τ) ≡ ↑(σ ; τ)
+     Fusion (↑σ) (↑τ) B
+     ─────────────────────────────────────
+                    Fusion σ τ (Π A B).
+
+For J, the motive premise is:
+
+   Fusion (↑²σ) (↑²τ) Q.
+
+The remaining five arguments of J are checked in the ordinary context.
+There is NO implicit shift of =base=, =target=, or =path=.
+
+A =FusionDerivation= contains the complete =FusionPremises= tree AND the
+propositional equality of its exact endpoints. =derive-fusion= constructs
+it by recursion with finite fuel; each node's equation is resolved by
+=StructuralEquality.same-scoped=, which returns =Just refl= only when
+both computed SCExpr are structurally identical.
+
+This is stronger than an audit returning =Right True=. It remains a
+per-instance derivation algorithm, not a mechanically established
+universal induction theorem for all maps and all terms. In particular,
+=derive-fusion= can report exhausted fuel; that state is rejection,
+never a proof or a kernel conversion.
+
+** IV.1. Structural defects are observable
+
+Errors distinguish failures in:
+
+  - the left or right subterm;
+  - a term under a binder;
+  - a two-binder J motive;
+  - a numbered constructor argument;
+  - a named record field or case branch;
+  - the computed composition or exact endpoint.
+
+No generic "unsupported constructor is equal" clause is permitted.
+Future SCExpr extensions must add another constructor and checking case,
+or the source cannot establish total coverage of its grammar.
+
+* V. Instantiation, motives and constructor telescopes
+
+The existing =instantiate= and =instantiate²= are defined by composing
+single-variable substitutions with the same =Sub= representation.
+Thus Cycle 94's binder maps provide a reusable ingredient for proving:
+
+       (P[s])[σ] ≡ (P[↑σ])[s[σ]]                         (M1)
+
+       (Q[y,p])[σ] ≡ (Q[↑²σ])[y[σ],p[σ]].                 (M2)
+
+The previous Cycle 93 checker still verifies each concrete interchange
+instance using the original =branch-goal= and actual constructor telescope.
+It has not been replaced by an unproved general rewriting rule. The
+present release specifically strengthens the map-level composition
+premises that a complete proof of (M1) and (M2) will depend upon.
+
+Constructor names and original nominal origins do not transform under
+context substitution. Any branch renaming or construction must continue
+to use its admitted inventory from =KernelSignature=.
+
+* VI. From raw fusion to typed kernel action
+
+The structural equation alone grants no typing evidence. The typed
+vertical slice checks all three stages:
+
+  (1) K;Γ ⊢ t : A        and K;Δ ⊢ σ : Γ
+      K;Δ ⊢ t[σ] : A[σ]
+
+  (2) K;Δ ⊢ t[σ] : A[σ]  and K;Θ ⊢ τ : Δ
+      K;Θ ⊢ (t[σ])[τ] : (A[σ])[τ]
+
+  (3) K;Γ ⊢ t : A        and K;Θ ⊢ (σ ; τ) : Γ
+      K;Θ ⊢ t[σ ; τ] : A[σ ; τ].
+
+It also constructs the fusion proofs for both the TERM and the TYPE:
+
+        (t[σ])[τ] ≡ t[σ ; τ]
+        (A[σ])[τ] ≡ A[σ ; τ].
+
+A successful =KernelTypedFusion= retains all these witnesses, without
+introducing another =KernelHasType= rule. Both the source and the final
+term typing can be projected by their exact original indices.
+
+The compiler submits =GoalTypedFusion= using raw context, maps, term,
+type and expected endpoints. =KernelProgramChecking= independently
+reconstructs the certificates; =KernelProgramEvidence= retains them in
+the typed worklist. Failed goals do not commit partial program prefixes.
+
+The intentional limit is that the typing premises are still obtained by
+independent rechecking. The *universal* theorem mapping any arbitrary
+KernelHasType derivation across any typed substitution, without checking
+its conclusion, remains incomplete.
+
+* VII. Worked example — proof-valued dependent substitution
+
+Let Shade be an already admitted linked family, and let =dark : Shade=.
+
+    Γ = (x : Shade, p : Id Shade x x)
+
+Let σ map the newest proof p to =refl dark= and x to =dark=:
+
+    σ = [refl dark, dark] : Γ ⇒ ·.
+
+Let τ be the identity substitution of the empty context.
+
+The original source variable =p= has type =Id Shade x x=.
+The destination is:
+
+    (p[σ])[τ] = refl dark = p[σ ; τ]
+
+with both resulting types =Id Shade dark dark=. The typed fusion replay
+checks the original source, intermediate image, and final result. A
+request for =dark= as the result or =Shade= as its type is rejected.
+
+A second example structurally traverses nested Π, lambda, case,
+constructor field, and the two-binder J motive. The structural example
+is purposefully separate from the typed one: its construction does not
+pretend that every well-scoped SCExpr is well-typed.
+
+* VIII. Acceptance and falsification
+
+The new tests cover source-contract consistency, exact local import
+closure, atomic compiler handoff, and an independent interpreter for
+syntactic substitution and renaming with de Bruijn variables.
+
+That independent model exercises:
+
+  - lift composition under one and two binders;
+  - substitution composition across all existing SCExpr forms;
+  - extensionality of finite substitution maps over arbitrary terms;
+  - correctly negative J-binder capture controls;
+  - preservation of case branch identifiers;
+  - rejection of wrong image maps, wrong target terms and wrong types.
+
+These independent finite tests are useful engineering evidence. They are
+NOT mechanical proof checking of the Monad sources. In particular,
+=monadc= is not present in the supplied Core archive, so its native
+acceptance gate reports BLOCKED unless a real compiler driver is set.
+
+* IX. Remaining proof obligations and quality gates
+
+The following statements are still OPEN for universal machine-checked
+metatheory, even though concrete instances now have richer certificates:
+
+1. Prove renaming and substitution fusion by total induction over the
+   original single =SCExpr= syntax, mutually with its list traversals.
+2. Derive the one- and two-binder squares for ALL substitutions, rather
+   than checking their concrete finite representations at runtime.
+3. Prove the substitution-instantiation interchange equations =M1= and
+   =M2= using those structural lemmas, not just decision procedures.
+4. Derive preservation for every =KernelHasType= and =KernelConverts= rule,
+   including indexed cases, J and all inductive branch telescopes.
+5. Compile the new Monad modules with production =monadc= and execute the
+   positive and negative examples with an independent derivation rechecker.
+6. Mechanically check the corresponding metatheory with Agda or another
+   accepted proof assistant without K, UIP or equality reflection.
+
+Cycle 94 improves the proof-carrying syntax pipeline, but production
+integration and end-to-end self-hosting remain unverified and must not
+receive inflated maturity scores from source-level testing alone.
+
+* X. Next cycle — applying fusion to real dependent elaboration
+
+Cycle 95 should consume these map and term certificates in typed
+constructor telescope formation, dependent branch substitution and the
+actual J eliminator. The target is to replace instance-specific equality
+comparisons where a derived structural argument suffices and to expose
+precise proof obligations where the argument is still missing.
+
+A successful cycle must retain the same one-syntax, one-signature,
+one-kernel architecture and provide a strict =core/= delta plus both
+positive and adversarial Monad examples.

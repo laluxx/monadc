@@ -651,7 +651,7 @@ define line-source :: [Int] -> String
   bytes -> (bytes-prefix->text (length bytes) bytes)
 
 
-define print-line :: String -io-> Int
+define pl :: String -io-> Int
   text -> write-text stdout (text ++ "\n")
 
 
@@ -673,65 +673,61 @@ define command-free-bare  :: [Int] ⌜0x3a 0x66 0x72 0x65 0x65⌝
 define command-alpha-bare :: [Int] ⌜0x3a 0x61 0x6c 0x70 0x68 0x61⌝
 
 
-define repl-help :: Int -io-> Int
-  _ ->
-    def a (print-line "Untyped λ-calculus")
-    def b (print-line "  M,N ::= x | λx.M | M N")
-    def c (print-line "  application associates left; abstraction extends right")
-    def d (print-line "  both \\x.x and λx.x are accepted")
-    def e (print-line "")
-    def f (print-line "  :step  M       one leftmost-outermost β-step")
-    def g (print-line "  :trace M       trace up to 64 β-steps")
-    def h (print-line "  :free  M       show the free variables FV(M)")
-    def i (print-line "  :alpha M = N   decide α-equivalence")
-    def j (print-line "  :help          show this summary")
-    def k (print-line "  :quit          leave the REPL")
-    1
+repl-help : IO ()
+  pl "Untyped λ-calculus"
+  pl "  M,N ::= x | λx.M | M N"
+  pl "  application associates left; abstraction extends right"
+  pl "  both \\x.x and λx.x are accepted"
+  pl ""
+  pl "  :step  M       one leftmost-outermost β-step"
+  pl "  :trace M       trace up to 64 β-steps"
+  pl "  :free  M       show the free variables FV(M)"
+  pl "  :alpha M = N   decide α-equivalence"
+  pl "  :help          show this summary"
+  pl "  :quit          leave the REPL"
 
 
 ;;;; :step
 
-define repl-step-result :: Term -> Reduction -io-> Int
-  _ [Contracted next] ->
-    def ignored (print-line ("→β  " ++ (render-term next)))
-    1
-  term [Irreducible _] ->
-    def ignored (print-line ("normal form  " ++ (render-term term)))
-    1
+repl-step-result : Term -> Reduction -io-> ()
+repl-step-result _ [Contracted next] =
+    pl "→β  " ++ (render-term next)
+repl-step-result  term [Irreducible _] =
+    pl "normal form  " ++ (render-term term)
 
 
-define repl-step-read :: ReadTerm -io-> Int
-  [ReadFailure message] ->
-    def ignored (print-line message)
-    1
-  [ReadSuccess term] -> repl-step-result term (beta-step term)
+repl-step-read : ReadTerm -io-> ()
+repl-step-read [ReadFailure message] = pl message
+repl-step-read [ReadSuccess term] =
+  repl-step-result term (beta-step term)
 
 
-define repl-step :: [Int] -io-> Int
-  body -> repl-step-read (read-source (line-source body))
+repl-step : [Int] -> ()
+repl-step body = repl-step-read (read-source (line-source body))
 
 
 ;;;; :trace
 
-define trace-reduction :: Int -> Int -> Term -io-> Int
-  index remaining term -> trace-reduction-step index remaining term (beta-step term)
+trace-reduction :: Int -> Int -> Term -io-> ()
+trace-reduction index remaining term =
+  trace-reduction-step index remaining term (beta-step term)
 
 
 define trace-reduction-step :: Int -> Int -> Term -> Reduction -io-> Int
-  _ _ term [Irreducible _] -> print-line ("normal form  " ++ (render-term term))
+  _ _ term [Irreducible _] -> pl ("normal form  " ++ (render-term term))
   index remaining _ [Contracted next]
-    | remaining <= 0 -> print-line "trace limit reached; reduction may continue"
+    | remaining <= 0 -> pl "trace limit reached; reduction may continue"
     | otherwise ->
-        def ignored (print-line ((int->text index) ++ "  →β  " ++ (render-term next)))
+        def ignored (pl ((int->text index) ++ "  →β  " ++ (render-term next)))
         trace-reduction (index + 1) (remaining - 1) next
 
 
 define repl-trace-read :: ReadTerm -io-> Int
   [ReadFailure message] ->
-    def ignored (print-line message)
+    def ignored (pl message)
     1
   [ReadSuccess term] ->
-    def start (print-line ("0      " ++ (render-term term)))
+    def start (pl ("0      " ++ (render-term term)))
     def ignored (trace-reduction 1 64 term)
     1
 
@@ -749,10 +745,10 @@ define render-free-variable-report :: Term -> String
 
 define repl-free-read :: ReadTerm -io-> Int
   [ReadFailure message] ->
-    def ignored (print-line message)
+    def ignored (pl message)
     1
   [ReadSuccess term] ->
-    def ignored (print-line (render-free-variable-report term))
+    def ignored (pl (render-free-variable-report term))
     1
 
 
@@ -785,16 +781,16 @@ define alpha-answer :: Bool -> String
 
 define repl-alpha-right :: Term -> ReadTerm -io-> Int
   _ [ReadFailure message] ->
-    def ignored (print-line message)
+    def ignored (pl message)
     1
   left [ReadSuccess right] ->
-    def ignored (print-line (alpha-answer (alpha-equivalent? left right)))
+    def ignored (pl (alpha-answer (alpha-equivalent? left right)))
     1
 
 
 define repl-alpha-left :: [Int] -> ReadTerm -io-> Int
   _ [ReadFailure message] ->
-    def ignored (print-line message)
+    def ignored (pl message)
     1
   right-bytes [ReadSuccess left] ->
     repl-alpha-right left (read-source (line-source right-bytes))
@@ -802,7 +798,7 @@ define repl-alpha-left :: [Int] -> ReadTerm -io-> Int
 
 define repl-alpha-split :: EquationSplit -io-> Int
   [NoEquation _] ->
-    def ignored (print-line "usage: :alpha M = N")
+    def ignored (pl "usage: :alpha M = N")
     1
   [Equation left right] ->
     repl-alpha-left right (read-source (line-source left))
@@ -816,11 +812,11 @@ define repl-alpha :: [Int] -io-> Int
 
 define repl-evaluate-read :: ReadTerm -io-> Int
   [ReadFailure message] ->
-    def ignored (print-line message)
+    def ignored (pl message)
     1
   [ReadSuccess term] ->
     def normalization (normalize-up-to 4096 term)
-    def ignored (print-line (render-normalization normalization))
+    def ignored (pl (render-normalization normalization))
     1
 
 
@@ -830,7 +826,7 @@ define repl-evaluate :: [Int] -io-> Int
 
 define repl-usage :: String -io-> Int
   usage ->
-    def ignored (print-line usage)
+    def ignored (pl usage)
     1
 
 

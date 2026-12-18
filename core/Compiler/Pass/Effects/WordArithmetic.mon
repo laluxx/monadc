@@ -1,0 +1,167 @@
+;;; WordArithmetic.mon --- target plans for explicit 64-bit arithmetic
+;;;
+;;; The legacy Quot/ShiftL/ShiftR do not specify this contract. The new
+;;; word operations consume bits, not arbitrary mathematical integers.
+;;; Shift counts are masked to six bits, quotient truncates toward zero,
+;;; remainder has dividend's sign, and division traps on zero or overflow.
+;;; Both quotient AND remainder retain MIN/-1's hardware divide fault.
+;;;
+;;; The allocator owns RCX and RDX. Every variable shift and hardware
+;;; division restores the corresponding resident register BEFORE the
+;;; result is published; R10/R11 are exclusively lowering scratch.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Operation
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.LiteralMultiply
+
+module Compiler.Pass.Effects.WordArithmetic where
+
+data DivisionResult :: Set
+  WantQuotient : DivisionResult
+  WantRemainder : DivisionResult
+
+data ExtendedArithmeticPlan :: Set
+  ImmediateWordShift : ImmediateShift → Nat → ExtendedArithmeticPlan
+  VariableWordShift : ImmediateShift → ExtendedArithmeticPlan
+  HardwareWordDivide : DivisionMode → DivisionResult → ExtendedArithmeticPlan
+  PowerWordDivide : DivisionMode → DivisionResult → Nat → ExtendedArithmeticPlan
+
+count-mod64 : Nat → Nat
+count-mod64 n = remainder-of (divide-positive n 64)
+
+literal-word-count : Int → Nat
+literal-word-count (pos n) = count-mod64 n
+literal-word-count (negsuc n) = nat-sub 63 (count-mod64 n)
+
+shift-kind-of : Operation → Maybe ImmediateShift
+shift-kind-of WordShiftLeft = Just ShiftLeftWord
+shift-kind-of WordShiftRightLogical = Just ShiftRightLogicalWord
+shift-kind-of WordShiftRightArithmetic = Just ShiftRightArithmeticWord
+shift-kind-of WordRotateLeft = Just RotateLeftWord
+shift-kind-of WordRotateRight = Just RotateRightWord
+shift-kind-of _ = Nothing
+
+plan-shift : ImmediateShift → Maybe Int → ExtendedArithmeticPlan
+plan-shift kind Nothing = VariableWordShift kind
+plan-shift kind (Just literal) = ImmediateWordShift kind (literal-word-count literal)
+
+| Never admit a signed negative divisor into the strength reducer:
+| particularly -1, whose exceptional MIN input must still trap.
+positive-signed-power : Int → Maybe Nat
+positive-signed-power (pos n) = literal-power-count (pos n)
+positive-signed-power _ = Nothing
+
+division-power : DivisionMode → Int → Maybe Nat
+division-power DivideSigned value = positive-signed-power value
+division-power DivideUnsigned value = literal-power-count value
+
+plan-division : DivisionMode → DivisionResult → Maybe Int → ExtendedArithmeticPlan
+plan-division mode result Nothing = HardwareWordDivide mode result
+plan-division mode result (Just literal) =
+  division-power mode literal
+    | Nothing = HardwareWordDivide mode result
+    | Just count = PowerWordDivide mode result count
+
+plan-extended-arithmetic : Operation → Maybe Int → Maybe ExtendedArithmeticPlan
+plan-extended-arithmetic WordSignedQuot literal =
+  Just (plan-division DivideSigned WantQuotient literal)
+plan-extended-arithmetic WordSignedRem literal =
+  Just (plan-division DivideSigned WantRemainder literal)
+plan-extended-arithmetic WordUnsignedQuot literal =
+  Just (plan-division DivideUnsigned WantQuotient literal)
+plan-extended-arithmetic WordUnsignedRem literal =
+  Just (plan-division DivideUnsigned WantRemainder literal)
+plan-extended-arithmetic operation literal =
+  shift-kind-of operation
+    | Nothing = Nothing
+    | Just kind = Just (plan-shift kind literal)
+
+;;; I. Sequences with explicit fixed-register dependencies.
+
+| Count input is loaded into RCX between save and shift. The input may
+| itself reside in RCX/RDX; do not use a stale spill home.
+save-count-register : List Instruction
+save-count-register = [Move64 R11 (FromGPR RCX)]
+
+finish-variable-shift : ImmediateShift → List Instruction
+finish-variable-shift kind =
+  [Shift64CL kind RAX, Move64 RCX (FromGPR R11)]
+
+prepare-dividend-high : DivisionMode → Instruction
+prepare-dividend-high DivideSigned = SignExtendDividend64
+prepare-dividend-high DivideUnsigned = Xor64 RDX (FromGPR RDX)
+
+select-division-result : DivisionResult → List Instruction
+select-division-result WantQuotient = []
+select-division-result WantRemainder = [Move64 RAX (FromGPR RDX)]
+
+| Both inputs have already been loaded to RAX and R10. A divisor in RDX
+| must be read before CQO/XOR. Preserve old RDX in R11 even for remainder;
+| the result is copied OUT of RDX before restoring that live value.
+finish-hardware-division : DivisionMode → DivisionResult → List Instruction
+finish-hardware-division mode result =
+  [Move64 R11 (FromGPR RDX), prepare-dividend-high mode, Divide64 mode R10] ++
+    select-division-result result ++ [Move64 RDX (FromGPR R11)]
+
+;;; II. Positive power-of-two strength reductions.
+
+| For unsigned remainder, the low k bits can be obtained without a
+| scratch register or an unencodable full-width AND immediate.
+low-power-bits : Nat → List Instruction
+low-power-bits Z = [MoveImmediate64 RAX (pos 0)]
+low-power-bits count
+  | nat-less? count 32 ->
+      [And64 RAX (FromSigned32 (pos (nat-sub (power-2 count) 1)))]
+  | otherwise ->
+      [Shift64Immediate ShiftLeftWord RAX (nat-sub 64 count),
+       Shift64Immediate ShiftRightLogicalWord RAX (nat-sub 64 count)]
+
+| Signed division by +2^k uses x + ((x >> 63) >>> (64-k)).
+| Arithmetic shifting that biased value implements truncation toward
+| zero rather than rounding toward negative infinity. R10 holds bias.
+signed-power-bias : Nat → List Instruction
+signed-power-bias count =
+  [Move64 R10 (FromGPR RAX),
+   Shift64Immediate ShiftRightArithmeticWord R10 63,
+   Shift64Immediate ShiftRightLogicalWord R10 (nat-sub 64 count),
+   Add64 RAX (FromGPR R10)]
+
+| Signed remainder equals ((x+bias) & (2^k-1)) - bias. The bias
+| survives low-power-bits, which never writes R10. No overflow or
+| zero-divisor case can reach this plan; signed powers stop at 2^62.
+power-division-code : DivisionMode → DivisionResult → Nat → List Instruction
+power-division-code _ WantQuotient Z = []
+power-division-code _ WantRemainder Z = [MoveImmediate64 RAX (pos 0)]
+power-division-code DivideUnsigned WantQuotient count =
+  [Shift64Immediate ShiftRightLogicalWord RAX count]
+power-division-code DivideUnsigned WantRemainder count = low-power-bits count
+power-division-code DivideSigned WantQuotient count =
+  signed-power-bias count ++ [Shift64Immediate ShiftRightArithmeticWord RAX count]
+power-division-code DivideSigned WantRemainder count =
+  signed-power-bias count ++ low-power-bits count ++ [Sub64 RAX (FromGPR R10)]
+
+;;; III. Structural checks on the plan's admission domain.
+
+power-division-count-valid? : DivisionMode → Nat → Bool
+power-division-count-valid? DivideSigned count = nat-less? count 63
+power-division-count-valid? DivideUnsigned count = nat-less? count 64
+
+extended-plan-valid? : ExtendedArithmeticPlan → Bool
+extended-plan-valid? (ImmediateWordShift _ count) = nat-less? count 64
+extended-plan-valid? (VariableWordShift _) = True
+extended-plan-valid? (HardwareWordDivide _ _) = True
+extended-plan-valid? (PowerWordDivide mode _ count) = power-division-count-valid? mode count
+
+plan-fixed-register? : ExtendedArithmeticPlan → Bool
+plan-fixed-register? (VariableWordShift _) = True
+plan-fixed-register? (HardwareWordDivide _ _) = True
+plan-fixed-register? _ = False

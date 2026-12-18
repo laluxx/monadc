@@ -1,0 +1,28 @@
+:TEST-ID tests.codegen.type.dep.indexed-match-branch-field-refinement
+:TEST-TIER regression
+:TEST-SECTION codegen
+:TEST-CATEGORY dependent-types
+:TEST-SUBSET indexed-gadts
+:TEST-QUALITY semantic-regression
+:TEST-CONTEXT monadc.context.type-theory.indexed-gadt-refinement
+:TEST-PURPOSE An explicit indexed match checks a constructor field under the index refinement established by its result.
+:TEST-EXPECT compile
+:TEST-MENU branches/control-flow/pattern-match/atom.type.dep.indexed-match-branch-field-refinement
+:TEST-MENU-PATH codegen/branches/control-flow/pattern-match/atom.type.dep.indexed-match-branch-field-refinement
+:TEST-ATOM-LEAF atom.type.dep.indexed-match-branch-field-refinement
+:TEST-CLI-TARGET codegen branches control-flow pattern-match
+
+(module Main)
+
+data NatI :: Type
+  ZI : NatI
+  SI : NatI -> NatI
+
+data FinI :: NatI -> Type
+  FZI : FinI (SI n)
+  FSI : FinI n -> FinI (SI n)
+
+(define tailI (lambda ([index : FinI (SI (SI ZI))] -> FinI (SI ZI))
+  (match index with
+    FZI -> FZI
+    [FSI i] -> i)))

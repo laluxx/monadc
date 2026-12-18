@@ -6,7 +6,7 @@
 :TEST-MENU-PATH reader/sugar
 :TEST-CLI-TARGET reader sugar
 :TEST-TIER regression
-:TEST-EXPECT-DESUGAR (arr 0)
+:TEST-EXPECT-DESUGAR (nth arr 0)
 :TEST-STATUS passing-baseline-2026-06-15
 
 arr[0]

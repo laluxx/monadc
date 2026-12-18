@@ -1,0 +1,193 @@
+#+TITLE: Monad · First-Class Inference Notation
+#+AUTHOR: Laluxx
+#+SUBTITLE: Source spans, metavariable binding and constructive rule elaboration
+
+* Abstract
+
+=Logic.Derivation.Notation= is the first *language-side reader target* for
+Monad's mathematical inference-rule diagrams. It provides a typed vocabulary
+for source captures, a structural verifier of the graphical rule, and an
+admissibility-preserving lowering into the existing =SchemaFamily= calculus.
+This version is deliberately conservative: it elaborates the two established
+=Plus= and =Lambda= schemas, not arbitrary user-proposed inference rules.
+
+This is a concrete, first-class Monad API, but NOT a production parser
+extension. A production registration of =reader-block schema_= and the actual
+capture-to-AST transformer still require the Wisp reader and elaborator. The
+reader/compiler implementation was not included with the supplied Core code.
+
+* Three distinct languages
+
+=Notation= deliberately keeps three levels separate:
+
+1. *Surface description* =RuleDiagram= holds the rule name, the chosen rule
+   presentation, a telescope of scoped metavariables, captured source-located
+   judgments, Unicode bar lexeme and its original source span.
+2. *Validated notation* =NotationResult= is either =RejectedDiagram error= or
+   =Accepted name rule family=. No error constructor carries evidence.
+3. *Admissibility calculus* =SchemaFamily= from =Logic.Derivation.Admissibility=
+   constructs proof terms using =RulePlan= and evidence for every premise.
+
+The permitted interpretation is one-way:
+
+#+begin_example
+  Syntax.Reader source captures (future native bridge)
+                      │
+                      ▼
+                 RuleDiagram
+                      │
+                      ▼
+  geometry + metavariable sorts + scope + exact rule shape
+                      │
+                      ▼
+            Accepted ... SchemaFamily
+                      │
+                      ▼
+     typed Instantiation and PremiseEvidence
+                      │
+                      ▼
+           Derives Γ e A  →  checker
+
+      No untrusted bar → ambient sealed Proof
+#+end_example
+
+* Mathematical rule format
+
+A canonical accepted =Plus= rule is displayed with its premises centered
+against the bar. The annotation =Plus= sits outside the bar's span.
+
+#+begin_example
+                  Γ ⊢ e₁ : Int      Γ ⊢ e₂ : Int
+            ────────────────────────────────────────  Plus
+                       Γ ⊢ e₁ + e₂ : Int
+#+end_example
+
+The =Lambda= rule discharges precisely the argument introduced to the
+object-language context:
+
+#+begin_example
+                       Γ ▷ A ⊢ body : Int
+            ────────────────────────────────────────  Lambda
+                    Γ ⊢ λx : A. body : A → Int
+#+end_example
+
+Rules are not axioms. A successful surface validation recognizes the schema
+whose plan was already admitted by =Admissibility.mon=. It does not trust
+the string =Plus=, or infer correctness from a visually pleasing diagram.
+
+* Span-preserving capture and bar geometry
+
+The =SourceSpan= from =Syntax.Reader= uses 1-based half-open Unicode scalar
+coordinates. Every judgment retains its span; the original =─= run retains
+its own span. The receiver checks:
+
+- The bar is at least three Unicode =─= scalars, and no mixed ASCII hyphens.
+- The bar occupies one source line, and its width equals the span width.
+- All judgments and the bar belong to the same source file.
+- Every premise comes before the bar and the conclusion comes after it.
+- Ordered premise spans do not overlap; premises can share a row.
+- Rendering can re-center the diagram without modifying original spans.
+
+This is different from a terminal visual-cell calculator. Combining Unicode
+marks and East Asian wide glyphs require a display backend; the reader uses
+source scalar offsets, not screen cells or UTF-8 byte offsets.
+
+* Metavariable telescope and exact rule shapes
+
+The metavariable kinds are =ContextMeta=, =TypeMeta= and
+=ExpressionMeta name context=. Later binders may mention earlier kinds.
+Each metavariable name is unique within a diagram. A term metavariable
+can only be used at its specified context, including under a binder:
+
+#+begin_src monad
+  [ContextMeta "Γ", TypeMeta "A",
+   ExpressionMeta "body" (ExtendedContext (ContextName "Γ") (TypeName "A"))]
+#+end_src
+
+The =Plus= recognizer checks two exactly ordered premises of type =Int=,
+scoped under the same Γ, and the conclusion =e₁ + e₂ : Int=. The =Lambda=
+recognizer checks the premise in Γ ▷ A and a conclusion whose type is
+=A → Int=. It allows renaming of metavariables, but not a semantic change
+in context, types, arity, or conclusion. If a diagram isn't one of these
+constructively admitted shapes, its validation returns =UnadmittedRule=.
+
+* Source errors
+
+- =InvalidSource=: source spans, file identity, or source ordering failed.
+- =InvalidBar=: Unicode bar glyph, scalar width or one-line bar constraint
+  failed.
+- =InvalidTelescope=: duplicate names, dependency on an undeclared
+  context or type, or a malformed metavariable binding.
+- =InvalidJudgment=: an unbound expression/type or a context mismatch.
+- =UnadmittedRule=: valid syntax but no admissible proof plan for this
+  particular premises/conclusion arrangement.
+
+A failure is *not* a refutation of a mathematical goal, and fuel exhaustion
+in a later proof search remains inconclusive.
+
+* Executable Monad surface AST
+
+#+begin_src monad
+  data RuleDiagram
+    = Diagram String Rule [MetaBinder] [SJudgment]
+              String SourceSpan SJudgment
+
+  method elaborate-diagram :: RuleDiagram -> NotationResult
+
+  data NotationResult
+    = Accepted String Rule SchemaFamily
+    | RejectedDiagram NotationError
+#+end_src
+
+Two complete =RuleDiagram= examples in =Notation.mon= contain Unicode bar
+lexemes and original line/column captures. =example-plus-notation= and
+=example-lambda-notation= are the outcomes of running the Monad elaborator.
+The normalization renderer delegates to the existing centered =render-schema=
+instead of implementing a second theory of rule presentation.
+
+* Planned module-owned reader contract
+
+The full document syntax from the original =TODO.org= remains:
+
+#+begin_src monad
+  schema plus where
+
+      Γ ⊢ e₁ : Int      Γ ⊢ e₂ : Int
+     ──────────────────────────────────
+              Γ ⊢ e₁ + e₂ : Int
+
+  instance plus with {x : Int} x 3
+#+end_src
+
+The next production Wisp integration must implement a =reader-block schema_=
+registration that captures neutral, span-preserving lines as =Syntax= and
+translates them into =RuleDiagram=. Source hygiene must survive expansion.
+The apparent mathematical syntax alone must never construct an unchecked
+=RulePlan=, =Derives= or sealed =Proof=.
+
+The =Syntax.Reader= snapshot already describes block ownership and immutable
+syntax constructors. It does not expose an executable native handler for
+this particular Unicode bar layout in the currently supplied files; a
+=reader-syntax= declaration here would be misleading until that grammar is
+recognized by the production reader.
+
+* Acceptance and current limits
+
+The independent Python reference checks the diagram algebra against many
+positive and negative cases and invokes the Cycle 05 admissibility oracle
+for independently checked example certificates. Source-contract tests also
+inspect the Monad declarations. Those tests do *not* compile the Monad
+source, register a reader, or prove that Wisp supports the new notation.
+
+For full acceptance, the actual monadc binary must: parse the block,
+retain original spans, elaborate its Syntax objects, typecheck these
+higher-order dependent GADT values, and execute a positive and a rejected
+rule application under its native independent checker.
+
+* Next engineering step
+
+Extend the conservative two-shape elaborator with a *general typed plan
+builder* that resolves rule premises into a =PremiseTel=, constructs only
+primitive =RulePlan= nodes and validates a closed schema. Then connect the
+production block reader. More pretty-printing or additional untrusted
+schema names would not advance soundness.

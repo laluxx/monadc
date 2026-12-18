@@ -1,0 +1,52 @@
+#+title: Monad Derivation · Certified Elaboration Gate
+#+author: Laluxx
+#+language: en
+
+* Purpose
+
+An interactive proof editor maintains two distinct sets of obligations:
+
+- An indexed =Session Π Γ e A= with explicit proof holes and independently
+  checked derivation construction.
+- An untrusted =Unifier= carrying scoped type metavariables, pending
+  equations and immutable originals for later replay.
+
+=Elaboration Π Γ e A= pairs these objects. Its =ElaborationCertified=
+constructor cannot be obtained by solving type equations alone.
+
+* Operations
+
+#+begin_src monad
+method begin-elaboration :: (tel : PremiseTel) -> (gamma : Scope) ->
+                            (expression : JudgedExpr gamma) -> (ty : Ty) ->
+                            Session tel gamma expression ty ->
+                            Elaboration tel gamma expression ty
+
+method solve-type-constraints :: (tel : PremiseTel) -> (gamma : Scope) ->
+                                 (expression : JudgedExpr gamma) -> (ty : Ty) ->
+                                 Int -> Elaboration tel gamma expression ty ->
+                                 ElaborationSolve tel gamma expression ty
+#+end_src
+
+The two components are persistent: solving type equations never edits the
+proof tree, while editing a goal never drops type equations.
+
+* Trusted export boundary
+
+=certify-elaboration= checks, in order:
+
+1. Both state registries are structurally valid.
+2. The original type constraints replay under the final acyclic substitution.
+3. No type equations remain pending.
+4. =certify-session= reconstructs and independently checks the proof.
+
+Failure at any stage yields =ElaborationInvalid= or =ElaborationOpen=, not
+proof evidence. This gate is deliberately conservative; there is no automatic
+promotion from the type unifier to the indexed equality constructors.
+
+* Out-of-scope work
+
+The scoped unifier is not yet threaded into dependent =JudgedExpr Γ=
+indices. Until the native typechecker validates dependent substitutions and
+context morphisms, no speculative unification assignment may rewrite those
+indices. This separation is a correctness property, not a missing shortcut.

@@ -1,0 +1,291 @@
+;;; Roman.mon --- numerals and minimal representations (Project Euler 89)
+
+:author   Laluxx
+:version  0.1.0
+:keywords project-euler roman numerals normal-form greedy-decoding
+
+;;; Commentary:
+
+ Roman numerals have seven atomic symbols. Non-minimal, valid spellings such
+ as VIIII and DCCCC must be decoded to their numerical value before they are
+ rewritten. The minimum spelling uses precisely the six conventional
+ subtractive pairs IV, IX, XL, XC, CD, CM, in descending place-value order.
+
+ A Roman is a symbol, not an Int: the seven constructors are distinct even
+ though their weights are numeric. =convert= is the requested polymorphic
+ list of numeric weights; =value= uses Int for comparisons and subtraction.
+
+ A token sequence is assumed to obey Project Euler's Roman-numeral grammar.
+ The text entry points reject unknown characters and empty interior lines;
+ like the problem statement they do not try to prove that an otherwise
+ well-typed sequence is a grammatically valid ancient Roman numeral.
+
+ =minimal= has the mathematical domain of positive integers. For the useful
+ additive identity 0, it returns the empty list. Negative inputs also return
+ the empty list, and are not Roman representations. Repeated M is supported
+ for positive values above 3999, as required by the Project Euler data.
+
+ =solve-text= accepts the decoded characters of the entire input file,
+ including newline separators. An optional terminal LF and CRLF line endings
+ are supported. File reading remains the caller's responsibility: the
+ supplied Core archive does not contain an IO/file or String-unpacking API.
+ A malformed input returns nil, not a fabricated zero-saving result.
+
+;;; Code:
+
+import Data.Bool
+import Data.Eq
+import Sequence
+
+module Euler where
+  :types       ◯ Roman
+  :conversion    convert value roman-weight
+  :normalization minimal normalize savings
+  :text          roman-char parse-roman render-roman minimal-text
+  :solution      solve-lines solve-text
+  :unexported    char-roman line-prefix skip-line
+
+
+;;; Roman symbols and their weights
+
+| A closed algebraic type prevents arbitrary numbers from masquerading as
+| Roman units. Weights are separate from the constructors themselves.
+data ◯
+  = I | V | X | L | C | D | M
+
+
+| If the =Self= or =◯= is missing infer the type to
+| =Roman -> Int= because it's a =method=
+| Here using -> or :: is the same and even writing it twice should work
+| This should compiler as is.
+method weight w :: Int
+  I -> 1    V -> 5
+  X -> 10   L -> 50
+  C -> 100  D -> 500
+  M -> 1000
+
+
+| Keep numeric overloading at the value literals: there is no implicit
+| cast from a concrete Int to an arbitrary Num instance.
+method convert c :: Num n => [◯] -> [n]
+  [] -> []
+  [I|r] -> [.w|.c]
+  [V|r] -> [.w|.c]
+  [X|r] -> [.w|.c]
+  [L|r] -> [.w|.c]
+  [C|r] -> [.w|.c]
+  [D|r] -> [.w|.c]
+  [M|r] -> [.w|.c]
+
+
+;;; Evaluation (subtractive notation)
+
+| A symbol smaller than its successor is subtracted; every other symbol
+| contributes positively. For example, MCMXCIV = 1000 - 100 + 1000
+| - 10 + 100 - 1 + 5 = 1994. This works for valid non-minimal spellings.
+method value :: [◯] -> Int
+  [] -> 0
+  [symbol|rest] ->
+    rest
+     | [] -> roman-weight symbol
+     | [next|_] ->
+       def current (roman-weight symbol)
+       def following (roman-weight next)
+       current < following
+         | True -> value rest - current
+          _ -> value rest + current
+
+
+;;; Canonical Roman numeral normal form
+
+| Descending greedy decomposition is unique for the standard Roman digit
+| alphabet when the subtractive pairs are treated as indivisible units.
+| Four M's are legitimate here; there is no unsupported 3999 ceiling.
+method minimal :: Num => n -> [◯]
+  n | <= 0 -> []
+  n | >= 1000 -> [M|minimal (n - 1000)]
+  n | >= 900  -> [C M] ++ minimal (n - 900)
+  n | >= 500  -> [D|minimal (n - 500)]
+  n | >= 400  -> [C D] ++ minimal (n - 400)
+  n | >= 100  -> [C|minimal (n - 100)]
+  n | >= 90   -> [X C] ++ minimal (n - 90)
+  n | >= 50   -> [L|minimal (n - 50)]
+  n | >= 40   -> [X L] ++ minimal (n - 40)
+  n | >= 10   -> [X|minimal (n - 10)]
+  n | >= 9    -> [I X] ++ minimal (n - 9)
+  n | >= 5    -> [V|minimal (n - 5)]
+  n | >= 4    -> [I V] ++ minimal (n - 4)
+  n -> [I|minimal (n - 1)]
+
+
+method normalize :: [◯] -> [◯]
+  numerals -> minimal (value numerals)
+
+
+method savings :: [◯] -> Int
+  numerals -> length numerals - length (normalize numerals)
+
+
+;;; Character representation
+
+method -> Char
+  I -> 'I'
+  V -> 'V'
+  X -> 'X'
+  L -> 'L'
+  C -> 'C'
+  D -> 'D'
+  M -> 'M'
+
+| Here the name is inferred to =char->roman?=
+method Char -> ◯?
+  'I' -> I
+  'V' -> V
+  'X' -> X
+  'L' -> L
+  'C' -> C
+  'D' -> D
+  'M' -> M
+   _  -> nil
+
+
+| A final CR is consumed for Windows CRLF lines. A CR elsewhere or an
+| unknown letter fails rather than silently changing the numeral's value.
+method parse-roman :: [Char] -> [◯]?
+  [] -> []
+  ['\r'] -> []
+  [character|remaining] ->
+    char-roman character
+      | nil -> nil
+      | symbol ->
+        parse-roman remaining
+          | nil -> nil
+          | rest -> [symbol|rest]
+
+
+method render-roman :: [◯] -> [Char]
+  [] -> []
+  [symbol|remaining] -> [roman-char symbol|render-roman remaining]
+
+
+method minimal-text :: [Char] -> [Char]?
+  (parse-roman line)
+    | ? -> nil
+    | [] -> nil
+    | numerals -> render-roman (normalize numerals)
+
+
+;;; Pure file-data interface
+
+| Solve already separated nonempty lines, reporting invalid input as nil.
+| An empty collection of lines has zero savings, as for an empty file.
+method solve-lines :: [[Char]] -> Int?
+  [] -> 0
+  [line|more] ->
+    parse-roman line
+      | nil -> nil
+      | [] -> nil
+      | numerals ->
+        solve-lines more
+          | nil -> nil
+          | rest -> savings numerals + rest
+
+
+| Include every character up to, but excluding, the next LF. A terminal
+| CR is retained here and stripped by parse-roman; no assumptions about
+| platform newline conversion enter the numerical algorithm.
+method line-prefix :: [Char] -> [Char]
+  [] -> []
+  ['\n'|_] -> []
+  [character|rest] -> [character|line-prefix rest]
+
+
+| Advance to the first character AFTER the next newline. At EOF the
+| remaining input is empty; it will not generate a spurious blank line.
+method skip-line :: [Char] -> [Char]
+  [] -> []
+  ['\n'|rest] -> rest
+  [_|rest] -> skip-line rest
+
+
+| Solve the raw characters of roman.txt, whether or not a final LF is
+| present. An empty interior line or a bad character invalidates the file.
+method solve-text :: [Char] -> Int?
+  [] -> 0
+  characters ->
+    parse-roman (line-prefix characters)
+      | nil -> nil
+      | [] -> nil
+      | numerals ->
+        solve-text (skip-line characters)
+          | nil -> nil
+          | remaining -> savings numerals + remaining
+
+
+;;; Equational laws
+
+class EulerLaws where
+  law roman-sixteen :: Bool
+    value [X V I] = 16
+
+  law subtractive-nine :: Bool
+    value [I X] = 9
+
+  law valid-nonminimal-nine :: Bool
+    value [V I I I I] = 9
+
+  law canonical-nine :: Bool
+    minimal 9 = [I X]
+
+  law canonical-nineteen-ninety-four :: Bool
+    minimal 1994 = [M C M X C I V]
+
+  law character-saving-nine :: Bool
+    savings [V I I I I] = 3
+
+  law canonical-idempotent :: Bool
+    normalize (minimal 1994) = minimal 1994
+
+  law extended-thousands :: Bool
+    value (minimal 4999) = 4999
+
+
+;;; Executable acceptance examples
+
+tests
+  :roman:
+  assert-eq (convert [I V X L C D M]) [1 5 10 50 100 500 1000]
+    "Every Roman symbol converts to its numeric weight"
+  assert-eq (value [M C M X C I V]) 1994
+    "Canonical subtractive spelling decodes correctly"
+  assert-eq (value [D C C C C]) 900
+    "Valid additive nonminimal spelling decodes correctly"
+  assert-eq (minimal 944) [C M X L I V]
+    "The encoder uses CM XL IV"
+  assert-eq (minimal 49) [X L I X]
+    "The encoder uses XL IX"
+  assert-eq (minimal 0) []
+    "Zero is the empty identity, not a Roman numeral"
+  assert-eq (savings [V I I I I]) 3
+    "VIIII becomes IX, saving three characters"
+  assert-eq (savings [D C C C C]) 3
+    "DCCCC becomes CM, saving three characters"
+  assert-eq (savings [M C M X C I V]) 0
+    "An already minimal numeral saves nothing"
+  assert-eq (parse-roman ['V' 'I' 'I' 'I' 'I']) [V I I I I]
+    "Text decoding keeps the original spelling"
+  assert-eq (parse-roman ['V' 'I' '\r']) [V I]
+    "Windows CRLF line endings are supported"
+  assert-eq (parse-roman ['V' 'Q']) nil
+    "Unknown symbols are rejected"
+  assert-eq (minimal-text ['V' 'I' 'I' 'I' 'I']) ['I' 'X']
+    "Text normalization produces the canonical characters"
+  assert-eq (solve-lines [['V' 'I' 'I' 'I' 'I'] ['D' 'C' 'C' 'C' 'C']]) 6
+    "Line-by-line savings are summed"
+  assert-eq (solve-text ['V' 'I' 'I' 'I' 'I' '\n' 'D' 'C' 'C' 'C' 'C' '\n']) 6
+    "Whole-file solver supports a terminal newline"
+  assert-eq (solve-text ['V' 'I' 'I' 'I' 'I' '\r' '\n' 'D' 'C' 'C' 'C' 'C']) 6
+    "Whole-file solver supports Windows CRLF"
+  assert-eq (solve-text ['V' '\n' '\n' 'I']) nil
+    "An empty interior line is rejected"
+  :roman:

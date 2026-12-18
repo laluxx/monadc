@@ -1,0 +1,140 @@
+#+TITLE: Cycle 64 — Scoped Metatheory, Native Substitution Conformance and Proof Gates
+#+AUTHOR: Laluxx
+#+STARTUP: overview
+
+* I. Research conclusion
+
+Agda Core distinguishes well-scoped syntax, operational semantics, a formal
+judgment of dependent typing/conversion, and a derivation-producing checker.
+Its published correct-by-construction work explicitly does *not* prove the
+full metatheory of dependent type theory, and it does not implement termination
+or positivity checks. It therefore cannot be used as an externally established
+soundness proof of Monad's native checker. See:
+
+- https://github.com/jespercockx/agda-core
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://jesper.cx/files/building-a-cbc-type-checker.pdf
+- https://agda.readthedocs.io/en/stable/getting-started/installation.html
+
+Unlike mere parser tests, the existing Cycle 60--63 native checker performs
+actual dependent inference and reduction, but its C++ implementation still
+requires a formal account of capture-avoiding substitution and conversion.
+The appropriate Cycle 64 deliverable is an independent syntax/semantic proof
+candidate PLUS executable conformance tests for the *actual* kernel functions.
+
+* II. Agda toolchain and honest proof status
+
+Agda toolchain: NOT INSTALLED in the current execution environment.
+Status of the three new Agda files: NOT mechanically checked.
+The container cannot resolve the package repositories, and no binary is
+available locally. Consequently all Agda theorems remain NOT mechanically
+checked. Do NOT report them as a certified proof or subject reduction theorem.
+
+  bash core/tests/run_cycle64_agda.sh
+
+The gate returns status 2 and a BLOCKED message when Agda is absent. With
+Agda installed, it uses --safe and --no-libraries to check the explicitly
+listed files under the provided proofs include path, and propagates *any*
+Agda checker error as a failure. The list also exercises inherited proof
+candidates that subsequent cycles depend upon.
+
+Run =python3 -B core/tests/cycle64_proof_inventory.py= for the honest inventory.
+No inventory entry is classified as mechanically verified by a static scan.
+
+New candidates (all unchecked):
+- =proofs/Cycle64/ScopedCore.agda= — Fin-scoped core grammar with Π, Σ,
+  λ, identity, reflexivity, two-binder J, let and bounded fold algebras;
+  renaming identity/fusion, substitution identity, pointwise congruence;
+  no axioms, function extensionality, or postulates.
+- =proofs/Cycle64/DependentSemanticPreservation.agda= — semantic pullbacks
+  of dependent families/sections, dependent Π and Σ, and J β.
+- =proofs/Cycle64/PolynomialFoldFusion.agda= — an algebra-morphism fusion
+  lemma for the tree polynomial used by the existing Cycle 63 proof model.
+
+The 3 new files are proof *candidates*, not claims that all lemmas have
+already been validated by Agda. The syntactic grammar is an intentional
+model of the native grammar, not the actual C++ source itself; proving
+facts about the model does not establish a refinement theorem for C++.
+
+* III. Executable kernel-level laws
+
+The new =tests/cycle64_native_substitution_laws.cpp= includes the REAL
+=independent_kernel.cpp= with its existing reuse guard. It compiles the
+same =shift= and =subst= implementation used by the native session; it does
+not introduce a replacement evaluator or special JSON authority route.
+
+It generates 2,100 deterministic, bounded well-scoped ASTs and checks:
+- empty simultaneous substitution is the identity;
+- zero-shift is the identity;
+- shifts compose;
+- weakening followed by dropping fresh binders restores the source;
+- sequential and simultaneous substitutions agree when both are scoped;
+- one explicit two-binder J motive with a free variable obeys fusion.
+
+Constructor coverage includes Pi, Sigma, Lam, App, Let, J, Pair, projections,
+Id, Refl, Ann, and finite Fold with constructor algebra fields. The ASTs
+are scoped but not assumed well typed. This tests binder hygiene, *not*
+dependent preservation of types. No arbitrary recursion is admitted.
+
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle64*.py' -v
+  bash core/tests/run_cycle64_native.sh
+
+The native runner *always* exits status 2 at the end unless a future
+production ABI check is implemented. These checks are experimental conformance
+results; monadc has not been linked, and the output is never theorem evidence.
+
+* IV. Outstanding mathematical obligations
+
+1. Full substitution fusion: establish (t[σ])[τ] = t[σ;τ] as a theorem in
+   Agda for Π/Σ/Id/J, let, and finite fold. Cycle 64 provides the syntax,
+   lifting, identity and congruence prerequisites but not this full theorem.
+2. Typed context morphisms: prove Γ ⊢ t : A and Δ ⊢ σ : Γ imply
+   Δ ⊢ t[σ] : A[σ] for the complete native judgment system.
+3. Subject reduction: show each β, ζ, projection, J and Fold contraction
+   preserves dependent typing, including reductions beneath binders.
+4. Inductive preservation: prove synthesized constructor types and finite
+   polynomial folds remain well typed when eliminating constructor values.
+5. Convertibility: establish reflexivity, symmetry, transitivity and
+   substitutivity for native definitional equality; prove reductions respect
+   opacity and global signature revision boundaries.
+6. Refinement: show C++ data/algorithms implement the Agda model, or build
+   an extraction/verified interoperability pipeline. Tests are not this proof.
+7. Toolchain: run Agda and record exact version and file-by-file failures,
+   repair any candidate that Agda rejects, and record proof dependencies.
+8. Production: obtain actual monadc HIR and compiler-owned signature API.
+
+This list deliberately distinguishes semantics, syntax laws, kernel
+preservation, compiler integration and the proof checker. No unverified
+claim is promoted to a trusted Monad term.
+
+* V. Consequence: Cycle 65 and later
+
+Cycle 65 — Scoped opacity, transparent unfolding contexts and conversion.
+It MUST reuse the Cycle 62 kernel-owned globals and Cycle 63 inductions.
+A declaration's nominal identity/type cannot depend on which module view
+exposes its name. An opacity scope limits where δ-reduction is allowed,
+without affecting which declarations exist and without rewriting signatures.
+
+Cycle 65 acceptance contract:
+  C65.1  A transparent declaration unfolds only in an authorized context.
+  C65.2  An opaque declaration remains a neutral reference by default.
+  C65.3  Opening/importing/renaming cannot forge unfolding permission.
+  C65.4  Definitionally equal types stay equal under admitted reindexing,
+         relative to the same unfolding context.
+  C65.5  A rejected change to an unfolding context changes no signature.
+  C65.6  Cross-module and dependent telescope regression tests remain green.
+  C65.7  The Agda proof gate remains independently BLOCKED until typechecked.
+
+Cycle 66 — Source-to-native global resolution and proof erasure: connect
+Unicode source elaboration to the owned signature, recording exact origins
+and binder telescopes. Cycle 67 — indexed inductives and dependent
+eliminators subject to positivity/coverage/termination. Cycles 68--72 —
+production compiler ABI integration and actual mechanical metatheory,
+not merely an accumulating body of executable reference tests.
+
+* VI. Stop condition
+
+Cycle 64 stops on an independently tested implementation of the scoped
+operations, three auditable Agda developments, and strict proof gates. It
+DOES NOT stop on a fictional Agda pass. The next cycle must preserve the
+unresolved obligations rather than reset the trusted boundary.

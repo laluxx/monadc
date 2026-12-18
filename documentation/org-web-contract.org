@@ -1,0 +1,83 @@
+#+TITLE: First-class Org, Info, Wikipedia, and Emacs command contracts
+#+DESCRIPTION: The source-first hypertext model used by the Monad documentation workspace.
+#+LANGUAGE: en
+
+* Source of truth
+
+=*.org= is the canonical authored documentation format for the documentation web and new blog posts. This file is intentionally valid Org source, with source-visible links, portable headings, and standard Org blocks. The reader is a source-preserving, safe projection of a documented subset. No embedded code or inline HTML is executed.
+
+* A single reading window, multiple buffers
+
+The selected window owns one visible buffer. Wikipedia and Org replace that visible content without deleting the previous buffer or opening a permanent sidebar. Use [[command:quit-window][quit-window]] or q to return to what you were reading; C-x b switches to a named buffer and C-x C-b lists available buffers. On GNU Info, C-x 2 and C-x 3 split the window tree; C-x o changes the selected window. C-x 0, C-x 1, C-x +, C-x ^, and C-x - manage the layout.
+
+* Semantic, source-visible hyperlinks
+
+- [[wiki:GNU_Emacs][GNU Emacs]] — article in the imported, local Wikipedia snapshot.
+- [[wiki:Lambda_calculus][λ-calculus]] — selected terms use Alt+W for the same local lookup.
+- [[info:info#Top][The GNU Info manual]] — navigate via the installed Info corpus.
+- [[file:type-search.org][Core type search]] — another Org source inside this checkout.
+- [[command:monad-open-info][Open GNU Info]] — an executable web command, not arbitrary JavaScript.
+- [[command:org-open-changelog][Read changes as Org]] — selects another buffer inside this window.
+- [[color:math][∀ α. α → α]] — a semantic mathematical ink color.
+- [[color:success][verified]] — a semantic success annotation.
+- [[icon:proof][proof]] — a named, allowlisted icon glyph.
+
+All hyperlinks remain explicit text in the Org source, are parsed by =org_contract.py=, and are rendered by =org-surface.js= using DOM methods. No interpolation into executable HTML, JavaScript, or arbitrary filesystem paths is permitted.
+
+* Emacs source editing
+
+In Source Desk editing a =*.org= source, C-c C-l inserts a link, C-c C-o follows the link at point, C-c C-t cycles TODO state, and C-c C-w annotates a selection with a Wikipedia link. M-x presents the executable command catalog. =org-wikipedia-annotate= stores links as =[[wiki:Title][label]]= so they round-trip to actual Org files.
+
+* Native GNU Info
+
+Opening [[info:monad-reader#Top][the bundled reader manual]] relies on real GNU Info node pointers, not an HTML imitation. Installed system manuals under =/usr/share/info= are discovered by the local server; the reader never requests Wikipedia remotely.
+
+* Code and color survive unchanged
+
+#+BEGIN_SRC monad
+module Example where
+
+id : ∀ {A : Set} → A → A
+id x = x
+#+END_SRC
+
+Code examples remain inert, copyable source. Headings remain semantic landmarks; link kinds determine colors and iconography. The rendering layer is intentionally flat and paper-like, not an embedding of another proprietary document format.
+
+* Security and compatibility
+
+Only =documentation/*.org= below the repository documentation directory can be read through the Org JSON API. The server rejects directory escape, unavailable source, symlinks to other roots, and oversized documents. Existing =*.md= blog posts can still be read; new blog posts are written as Org. Org files left by incremental TAR overlays can be retired with the migration tool after verification.
+
+* Further reading
+
+- [[file:emacs-conformance.org][Test-backed Emacs, Info and Org conformance matrix]]
+
+- [[file:emacs-help.org][The executable Emacs help keymap]]
+
+- [[https://orgmode.org/manual/Link-Format.html][The Org Manual — link format]]
+- [[https://orgmode.org/guide/Hyperlinks.html][The Org Compact Guide — hyperlinks]]
+- [[https://orga.js.org/][Orga — Org syntax tree ecosystem]]
+- [[https://www.gnu.org/software/emacs/manual/html_node/info/][GNU Info reader manual]]
+
+* Dedicated targets, heading links, and command inspection
+:PROPERTIES:
+:CUSTOM_ID: help-navigation
+:END:
+
+This section has a stable =CUSTOM_ID= so Org source can point to [[#help-navigation][this exact section]]. An ordinary headline link such as [[*Dedicated targets, heading links, and command inspection][its title]] resolves through the same local Org node graph.
+
+A dedicated Org target, <<cross-link-example>>, can be linked as [[cross-link-example][a local Org reference]] without creating an HTML-specific target.
+For related concepts use [[wiki:Hypertext][hypertext]], [[wiki:GNU_Emacs][GNU Emacs]],
+and [[wiki:Computer_keyboard_shortcut][keyboard shortcuts]] via the self-hosted corpus.
+
+The following help keys perform documented actions in the selected buffer:
+
+- C-h k captures the next *physical* key sequence and opens =*Help*= without running the command.
+- C-h c reports the command briefly.
+- C-h b shows effective bindings, with live key chips and command descriptions.
+- C-h w finds a command's active key sequences.
+- C-h f and C-h x describe registered commands.
+- C-h a searches registered command descriptions.
+- C-h l displays recently intercepted key sequences for the current tab.
+- C-h ? explains the help commands.
+
+These links have ordinary portable Org syntax and do not require scripting.

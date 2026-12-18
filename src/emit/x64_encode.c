@@ -21,8 +21,8 @@
  * Target-specific object scaffolding stays local to preserve x64 relocation,
  * instruction-layout, and ISA encoding invariants.
  */
-#include "objbuf.h"
 #include "machine.h"
+#include "objbuf.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -62,8 +62,9 @@ typedef struct {
   size_t cur_inst;
   bool *color_seeded;
   bool force_stack_reads; /* diagnostic fallback: ignore colored registers */
-  bool no_sticky; /* disable sticky rax (multi-block safety) */
-  unsigned char fused_jcc; /* flags-only CMP jcc opcode for the next BR_IF (0=none) */
+  bool no_sticky;         /* disable sticky rax (multi-block safety) */
+  unsigned char
+      fused_jcc; /* flags-only CMP jcc opcode for the next BR_IF (0=none) */
   /*
    * Callee-save push count (r12-r15/rbx). Frame/vreg homes sit below them.
    */
@@ -78,7 +79,8 @@ typedef struct {
   size_t vec_colors_len;
   bool vec_fast_path;
   /*
-   * Constant vregs are rematerialized at reload sites instead of read from spill homes.
+   * Constant vregs are rematerialized at reload sites instead of read from
+   * spill homes.
    */
   const int64_t *imm_fold;
   const bool *imm_fold_known;
@@ -137,14 +139,11 @@ static bool mach_build_imm_fold(const mach_func_t *mach, int64_t *imm_fold,
   bool has_copy = false;
   for (size_t i = entry->first_inst; i < entry_end && i < mach->inst_len; ++i) {
     const mach_inst_t *in = &mach->insts[i];
-    if (in->opcode == MACH_COPY &&
-        in->dst.kind == MACH_OPERAND_VREG &&
-        in->src0.kind == MACH_OPERAND_IMM &&
-        in->dst.as.reg < mach->vreg_len) {
+    if (in->opcode == MACH_COPY && in->dst.kind == MACH_OPERAND_VREG &&
+        in->src0.kind == MACH_OPERAND_IMM && in->dst.as.reg < mach->vreg_len) {
       imm_fold[in->dst.as.reg] = in->src0.as.imm;
       imm_fold_known[in->dst.as.reg] = true;
-    } else if (in->opcode == MACH_COPY &&
-               in->dst.kind == MACH_OPERAND_VREG &&
+    } else if (in->opcode == MACH_COPY && in->dst.kind == MACH_OPERAND_VREG &&
                in->src0.kind == MACH_OPERAND_VREG &&
                in->dst.as.reg < mach->vreg_len &&
                in->src0.as.reg < mach->vreg_len &&
@@ -170,15 +169,12 @@ static bool mach_build_imm_fold(const mach_func_t *mach, int64_t *imm_fold,
     copy_head[i] = copy_next[i] = UINT32_MAX;
   for (size_t i = entry->first_inst; i < entry_end && i < mach->inst_len; ++i) {
     const mach_inst_t *in = &mach->insts[i];
-    if (in->opcode != MACH_COPY ||
-        in->dst.kind != MACH_OPERAND_VREG ||
+    if (in->opcode != MACH_COPY || in->dst.kind != MACH_OPERAND_VREG ||
         in->src0.kind != MACH_OPERAND_VREG ||
-        in->dst.as.reg >= mach->vreg_len ||
-        in->src0.as.reg >= mach->vreg_len ||
+        in->dst.as.reg >= mach->vreg_len || in->src0.as.reg >= mach->vreg_len ||
         mach->vreg_classes[in->dst.as.reg] !=
             mach->vreg_classes[in->src0.as.reg] ||
-        mach->vreg_types[in->dst.as.reg] !=
-            mach->vreg_types[in->src0.as.reg])
+        mach->vreg_types[in->dst.as.reg] != mach->vreg_types[in->src0.as.reg])
       continue;
     copy_next[in->dst.as.reg] = copy_head[in->src0.as.reg];
     copy_head[in->src0.as.reg] = in->dst.as.reg;
@@ -221,16 +217,15 @@ static bool mach_u8(x64_mach_enc_t *e, unsigned v) {
   return mach_bytes(e, &b, 1);
 }
 static bool mach_rex(x64_mach_enc_t *e, bool w, bool r, bool x, bool b) {
-  unsigned rex = 0x40u | (w ? 0x08u : 0) | (r ? 0x04u : 0) |
-                 (x ? 0x02u : 0) | (b ? 0x01u : 0);
+  unsigned rex = 0x40u | (w ? 0x08u : 0) | (r ? 0x04u : 0) | (x ? 0x02u : 0) |
+                 (b ? 0x01u : 0);
   return rex == 0x40u ? true : mach_u8(e, rex);
 }
 
 static bool mach_i32(x64_mach_enc_t *e, int32_t v) {
-  unsigned char b[4] = {(unsigned char)(v & 0xff),
-                        (unsigned char)((uint32_t)v >> 8),
-                        (unsigned char)((uint32_t)v >> 16),
-                        (unsigned char)((uint32_t)v >> 24)};
+  unsigned char b[4] = {
+      (unsigned char)(v & 0xff), (unsigned char)((uint32_t)v >> 8),
+      (unsigned char)((uint32_t)v >> 16), (unsigned char)((uint32_t)v >> 24)};
   return mach_bytes(e, b, 4);
 }
 
@@ -249,7 +244,8 @@ static bool mach_i64(x64_mach_enc_t *e, int64_t v) {
  */
 static const int mach_color_preg[] = {12, 13, 14, 15, 3, 6, 7};
 #define MIR_CALLEE_COLOR_N 5
-#define MIR_COLOR_N ((int)(sizeof(mach_color_preg) / sizeof(mach_color_preg[0])))
+#define MIR_COLOR_N                                                            \
+  ((int)(sizeof(mach_color_preg) / sizeof(mach_color_preg[0])))
 /*
  * Stack layout below %rbp (after push %rbp; mov %rsp,%rbp):
  *   [rbp - 8*cs_slots .. rbp)     saved colors used by this function
@@ -328,8 +324,7 @@ static bool mach_vreg_home_colorable(const x64_mach_enc_t *e, size_t vreg,
       e->mach->vreg_classes[vreg] != MACH_REGCLASS_GPR ||
       (e->mach->vreg_types[vreg] != MACH_TYPE_I64 &&
        e->mach->vreg_types[vreg] != MACH_TYPE_PTR) ||
-      !e->regalloc.vreg_offsets ||
-      e->regalloc.vreg_len != e->mach->vreg_len)
+      !e->regalloc.vreg_offsets || e->regalloc.vreg_len != e->mach->vreg_len)
     return false;
   size_t first = e->regalloc.vreg_offsets[vreg];
   size_t last = e->regalloc.vreg_offsets[vreg + 1];
@@ -347,15 +342,13 @@ static bool mach_vreg_home_colorable(const x64_mach_enc_t *e, size_t vreg,
   for (size_t pc = seg->start; pc <= seg->end; ++pc)
     if (mach_home_color_boundary(&e->mach->insts[pc]))
       return false;
-  *out = (mach_home_interval_t){.start = seg->start,
-                                .end = seg->end,
-                                .vreg = (uint32_t)vreg};
+  *out = (mach_home_interval_t){
+      .start = seg->start, .end = seg->end, .vreg = (uint32_t)vreg};
   return true;
 }
 
-static bool mach_append_vreg_home(x64_mach_enc_t *e,
-                                  size_t frame_slots_bytes, size_t width,
-                                  size_t *used, int *out) {
+static bool mach_append_vreg_home(x64_mach_enc_t *e, size_t frame_slots_bytes,
+                                  size_t width, size_t *used, int *out) {
   if (!e || !used || !out || *used > SIZE_MAX - width ||
       frame_slots_bytes > SIZE_MAX - *used - width)
     return false;
@@ -367,8 +360,7 @@ static bool mach_append_vreg_home(x64_mach_enc_t *e,
   return true;
 }
 
-static bool mach_build_vreg_homes(x64_mach_enc_t *e,
-                                  size_t frame_slots_bytes) {
+static bool mach_build_vreg_homes(x64_mach_enc_t *e, size_t frame_slots_bytes) {
   if (!e || !e->mach)
     return false;
   const mach_func_t *mach = e->mach;
@@ -418,8 +410,8 @@ static bool mach_build_vreg_homes(x64_mach_enc_t *e,
   for (size_t v = 0; v < mach->vreg_len; ++v) {
     if (offs[v])
       continue;
-    if (!mach_append_vreg_home(e, frame_slots_bytes, mach_vreg_home_size(mach, v),
-                               &used, &offs[v])) {
+    if (!mach_append_vreg_home(e, frame_slots_bytes,
+                               mach_vreg_home_size(mach, v), &used, &offs[v])) {
       free(offs);
       free(intervals);
       free(home_ends);
@@ -443,12 +435,14 @@ static int mach_slot_off(const x64_mach_enc_t *e, const mach_operand_t *op) {
      * non-overlapping offsets instead of a fixed 8-byte stride.
      */
     size_t off = 0;
-    for (size_t slot = 0; slot < op->as.frame_index &&
-                          slot < e->mach->frame_slot_len; ++slot) {
+    for (size_t slot = 0;
+         slot < op->as.frame_index && slot < e->mach->frame_slot_len; ++slot) {
       size_t ssz = e->mach->frame_slots[slot].size;
-      if (ssz < 8) ssz = 8;
+      if (ssz < 8)
+        ssz = 8;
       size_t salign = e->mach->frame_slots[slot].align;
-      if (salign < 1) salign = 1;
+      if (salign < 1)
+        salign = 1;
       off = (off + salign - 1) & ~(salign - 1);
       off += ssz;
     }
@@ -460,22 +454,19 @@ static int mach_slot_off(const x64_mach_enc_t *e, const mach_operand_t *op) {
 }
 
 static void mach_rax_invalidate(x64_mach_enc_t *e);
-static bool mach_is_i64(const mach_func_t *m,
-                        const mach_operand_t *op);
-static bool mach_vreg_future_use_requires_home(
-    const x64_mach_enc_t *e, uint32_t vreg);
-static bool mach_vreg_used_in_later_block(
-    const x64_mach_enc_t *e, uint32_t vreg);
+static bool mach_is_i64(const mach_func_t *m, const mach_operand_t *op);
+static bool mach_vreg_future_use_requires_home(const x64_mach_enc_t *e,
+                                               uint32_t vreg);
+static bool mach_vreg_used_in_later_block(const x64_mach_enc_t *e,
+                                          uint32_t vreg);
 static bool mach_vreg_has_ret_use(const x64_mach_enc_t *e, uint32_t vreg);
 static bool mach_home_is_frame_arg(const x64_mach_enc_t *e, int off);
-static const mach_operand_t *mach_ret_frame_source(
-    const x64_mach_enc_t *e, const mach_operand_t *ret);
-static bool mach_load_call_arg_rax(x64_mach_enc_t *e,
-                                   const mach_inst_t *call,
+static const mach_operand_t *mach_ret_frame_source(const x64_mach_enc_t *e,
+                                                   const mach_operand_t *ret);
+static bool mach_load_call_arg_rax(x64_mach_enc_t *e, const mach_inst_t *call,
                                    const mach_operand_t *arg);
 static bool mach_load_rax(x64_mach_enc_t *e, int off);
-static bool mach_load_op_rax(x64_mach_enc_t *e,
-                             const mach_operand_t *op);
+static bool mach_load_op_rax(x64_mach_enc_t *e, const mach_operand_t *op);
 static bool mach_store_preg_home(x64_mach_enc_t *e, int preg, int off);
 static int mach_carried_vreg_preg(const x64_mach_enc_t *e, uint32_t vreg);
 static bool mach_vreg_can_forward_to_next_rax(const x64_mach_enc_t *e,
@@ -505,8 +496,8 @@ static int mach_vreg_vpreg(const x64_mach_enc_t *e, uint32_t vreg) {
   return seg->color;
 }
 
-static const mach_live_segment_t *mach_fsegment_at(
-    const x64_mach_enc_t *e, uint32_t vreg, size_t inst) {
+static const mach_live_segment_t *mach_fsegment_at(const x64_mach_enc_t *e,
+                                                   uint32_t vreg, size_t inst) {
   return e ? mach_regalloc_segment_at(&e->fp_regalloc, vreg, inst) : NULL;
 }
 
@@ -514,8 +505,7 @@ static bool mach_fsegment_carries(const x64_mach_enc_t *e, uint32_t vreg,
                                   const mach_live_segment_t *seg) {
   if (!e || !seg || seg->start == 0 || seg->reload || seg->color < 0)
     return false;
-  const mach_live_segment_t *prev =
-      mach_fsegment_at(e, vreg, seg->start - 1);
+  const mach_live_segment_t *prev = mach_fsegment_at(e, vreg, seg->start - 1);
   return prev && prev->end + 1 == seg->start && !prev->spill &&
          prev->color == seg->color;
 }
@@ -537,9 +527,8 @@ static int mach_vreg_preg(const x64_mach_enc_t *e, uint32_t vreg) {
   return mach_color_preg[seg->color];
 }
 
-
-static const mach_live_segment_t *mach_segment_at(
-    const x64_mach_enc_t *e, uint32_t vreg, size_t inst) {
+static const mach_live_segment_t *mach_segment_at(const x64_mach_enc_t *e,
+                                                  uint32_t vreg, size_t inst) {
   return e ? mach_regalloc_segment_at(&e->regalloc, vreg, inst) : NULL;
 }
 
@@ -547,8 +536,7 @@ static bool mach_segment_carries(const x64_mach_enc_t *e, uint32_t vreg,
                                  const mach_live_segment_t *seg) {
   if (!e || !seg || seg->start == 0 || seg->reload || seg->color < 0)
     return false;
-  const mach_live_segment_t *prev =
-      mach_segment_at(e, vreg, seg->start - 1);
+  const mach_live_segment_t *prev = mach_segment_at(e, vreg, seg->start - 1);
   return prev && prev->end + 1 == seg->start && !prev->spill &&
          prev->color == seg->color;
 }
@@ -656,15 +644,14 @@ static bool mach_begin_segments(x64_mach_enc_t *e) {
 }
 
 static bool mach_block_unconditional_self_loop(const x64_mach_enc_t *e,
-                                              size_t block) {
+                                               size_t block) {
   if (!e || !e->mach || block >= e->mach->block_len)
     return false;
   const mach_block_t *b = &e->mach->blocks[block];
   if (!b->inst_count)
     return false;
   const mach_inst_t *last = &e->mach->insts[b->first_inst + b->inst_count - 1];
-  return last->opcode == MACH_BR &&
-         last->src1.kind == MACH_OPERAND_BLOCK &&
+  return last->opcode == MACH_BR && last->src1.kind == MACH_OPERAND_BLOCK &&
          last->src1.as.block_index == block;
 }
 
@@ -686,23 +673,19 @@ static bool mach_end_segments(x64_mach_enc_t *e) {
     const mach_live_segment_t *seg = mach_segment_at(e, v, e->cur_inst);
     if (!seg || seg->end != e->cur_inst)
       continue;
-    const mach_live_segment_t *next =
-        mach_segment_at(e, v, e->cur_inst + 1);
+    const mach_live_segment_t *next = mach_segment_at(e, v, e->cur_inst + 1);
     size_t block = mach_block_for_inst(e, e->cur_inst);
     bool preserve_self_loop =
-        block != SIZE_MAX &&
-        mach_block_unconditional_self_loop(e, block) &&
-        mach_regalloc_live_in(&e->regalloc, block, v) &&
-        !seg->spill;
+        block != SIZE_MAX && mach_block_unconditional_self_loop(e, block) &&
+        mach_regalloc_live_in(&e->regalloc, block, v) && !seg->spill;
     /*
      * A carried value continues in its preg across the edge: no home store
      * needed unless it spills (live-out headers still home for the exit
      * path, which reloads from the canonical stack slot).
      */
-    bool needs_home =
-        !preserve_self_loop &&
-        (seg->spill ||
-         (!seg->carried && next && !mach_segment_carries(e, v, next)));
+    bool needs_home = !preserve_self_loop &&
+                      (seg->spill || (!seg->carried && next &&
+                                      !mach_segment_carries(e, v, next)));
     if (mach_vreg_has_ret_use(e, v))
       needs_home = false;
     if (mach_vreg_used_in_later_block(e, v))
@@ -715,9 +698,8 @@ static bool mach_end_segments(x64_mach_enc_t *e) {
         return false;
       mach_rax_invalidate(e);
     }
-    if (seg->spill ||
-        (!preserve_self_loop && !seg->carried &&
-         !mach_segment_at(e, v, e->cur_inst + 1)))
+    if (seg->spill || (!preserve_self_loop && !seg->carried &&
+                       !mach_segment_at(e, v, e->cur_inst + 1)))
       e->color_seeded[v] = false;
   }
   return true;
@@ -726,19 +708,18 @@ static bool mach_end_segments(x64_mach_enc_t *e) {
 static bool mach_add_reloc(x64_mach_enc_t *e, const char *sym, int type);
 
 static bool mach_remat_addr_preg(x64_mach_enc_t *e, int preg,
-                                  const mach_operand_t *addr) {
+                                 const mach_operand_t *addr) {
   if (!e || !addr || preg < 0)
     return false;
   if (addr->kind == MACH_OPERAND_FRAME) {
     unsigned char modrm = (unsigned char)(0x85 | ((preg & 7) << 3));
-    return mach_rex(e, true, preg >= 8, false, false) &&
-           mach_u8(e, 0x8d) && mach_u8(e, modrm) &&
-           mach_i32(e, mach_slot_off(e, addr));
+    return mach_rex(e, true, preg >= 8, false, false) && mach_u8(e, 0x8d) &&
+           mach_u8(e, modrm) && mach_i32(e, mach_slot_off(e, addr));
   }
   if (addr->kind == MACH_OPERAND_SYMBOL && addr->as.symbol) {
     unsigned char modrm = (unsigned char)(0x05 | ((preg & 7) << 3));
-    return mach_rex(e, true, preg >= 8, false, false) &&
-           mach_u8(e, 0x8d) && mach_u8(e, modrm) &&
+    return mach_rex(e, true, preg >= 8, false, false) && mach_u8(e, 0x8d) &&
+           mach_u8(e, modrm) &&
            mach_add_reloc(e, addr->as.symbol, OBJ_RELOC_PC32) && mach_i32(e, 0);
   }
   return false;
@@ -756,8 +737,7 @@ static bool mach_seed_colored_preg(x64_mach_enc_t *e, uint32_t vreg) {
   if (e->color_seeded && e->color_seeded[vreg])
     return true;
   int off = mach_vreg_home_off(e, vreg);
-  if (e->imm_fold && e->imm_fold_known &&
-      e->imm_fold_known[vreg]) {
+  if (e->imm_fold && e->imm_fold_known && e->imm_fold_known[vreg]) {
     /*
      * movabsq $imm64, %preg: rematerialize cheap constants at reload sites.
      */
@@ -778,11 +758,9 @@ static bool mach_seed_colored_preg(x64_mach_enc_t *e, uint32_t vreg) {
           !mach_i32(e, (int32_t)(uint32_t)imm))
         return false;
     } else if (!mach_rex(e, true, false, false, preg >= 8) ||
-               !mach_u8(e, (unsigned)(0xb8 + (preg & 7))) ||
-               !mach_i64(e, imm))
+               !mach_u8(e, (unsigned)(0xb8 + (preg & 7))) || !mach_i64(e, imm))
       return false;
-  } else if (e->addr_fold && e->addr_fold_known &&
-             e->addr_fold_known[vreg]) {
+  } else if (e->addr_fold && e->addr_fold_known && e->addr_fold_known[vreg]) {
     /*
      * Recreate frame/symbol addresses with LEA instead of reading a spill.
      */
@@ -793,8 +771,8 @@ static bool mach_seed_colored_preg(x64_mach_enc_t *e, uint32_t vreg) {
      * movq off(%rbp), %preg — 8B /r dest=REG(preg), src=disp32(rbp).
      */
     unsigned char modrm = (unsigned char)(0x85 | ((preg & 7) << 3));
-    if (!mach_rex(e, true, preg >= 8, false, false) ||
-        !mach_u8(e, 0x8b) || !mach_u8(e, modrm) || !mach_i32(e, off))
+    if (!mach_rex(e, true, preg >= 8, false, false) || !mach_u8(e, 0x8b) ||
+        !mach_u8(e, modrm) || !mach_i32(e, off))
       return false;
   }
   if (e->color_seeded)
@@ -808,8 +786,8 @@ static bool mach_push_callee_saves(x64_mach_enc_t *e, unsigned mask) {
    * order: r12,r13,r14,r15,rbx
    */
   static const unsigned char ops[5][3] = {
-      {2, 0x41, 0x54}, {2, 0x41, 0x55}, {2, 0x41, 0x56}, {2, 0x41, 0x57},
-      {1, 0x53, 0x00}, /* push %rbx */
+      {2, 0x41, 0x54}, {2, 0x41, 0x55}, {2, 0x41, 0x56},
+      {2, 0x41, 0x57}, {1, 0x53, 0x00}, /* push %rbx */
   };
   for (int i = 0; i < MIR_CALLEE_COLOR_N; ++i)
     if (mask & (1u << i)) {
@@ -826,8 +804,8 @@ static bool mach_pop_callee_saves(x64_mach_enc_t *e, unsigned mask) {
    * reverse: rbx, r15..r12
    */
   static const unsigned char ops[5][3] = {
-      {2, 0x41, 0x5c}, {2, 0x41, 0x5d}, {2, 0x41, 0x5e}, {2, 0x41, 0x5f},
-      {1, 0x5b, 0x00}, /* pop %rbx */
+      {2, 0x41, 0x5c}, {2, 0x41, 0x5d}, {2, 0x41, 0x5e},
+      {2, 0x41, 0x5f}, {1, 0x5b, 0x00}, /* pop %rbx */
   };
   for (int i = MIR_CALLEE_COLOR_N - 1; i >= 0; --i)
     if (mask & (1u << i)) {
@@ -878,8 +856,8 @@ static bool mach_vreg_has_ret_use(const x64_mach_enc_t *e, uint32_t vreg) {
   return false;
 }
 
-static const mach_operand_t *mach_ret_frame_source(
-    const x64_mach_enc_t *e, const mach_operand_t *ret) {
+static const mach_operand_t *mach_ret_frame_source(const x64_mach_enc_t *e,
+                                                   const mach_operand_t *ret) {
   if (!e || !e->mach || !ret || ret->kind != MACH_OPERAND_VREG)
     return NULL;
   const mach_operand_t *src = NULL;
@@ -892,8 +870,7 @@ static const mach_operand_t *mach_ret_frame_source(
   return src;
 }
 
-static bool mach_load_call_arg_rax(x64_mach_enc_t *e,
-                                   const mach_inst_t *call,
+static bool mach_load_call_arg_rax(x64_mach_enc_t *e, const mach_inst_t *call,
                                    const mach_operand_t *arg) {
   if (call && call->src0.kind == MACH_OPERAND_SYMBOL && arg &&
       arg->kind == MACH_OPERAND_VREG &&
@@ -913,8 +890,7 @@ static bool mach_save_live_out(x64_mach_enc_t *e, size_t block) {
     return true;
   size_t last = b->first_inst + b->inst_count - 1;
   for (uint32_t v = 0; v < e->colors_len; ++v) {
-    const mach_live_segment_t *seg =
-        mach_segment_at(e, v, last);
+    const mach_live_segment_t *seg = mach_segment_at(e, v, last);
     int preg = mach_vreg_preg(e, v);
     /*
      * `carried` is an incoming-edge contract, not permission to leave the
@@ -979,9 +955,8 @@ static bool mach_flush_colored_to_home(x64_mach_enc_t *e) {
   return true;
 }
 
-
 static bool mach_commit_vreg(x64_mach_enc_t *e, const mach_operand_t *dst,
-                            int off) {
+                             int off) {
   if (dst && dst->kind == MACH_OPERAND_VREG) {
     int preg = mach_vreg_preg(e, dst->as.reg);
     if (preg >= 0) {
@@ -1044,67 +1019,61 @@ static bool mach_mov_reg_rax(x64_mach_enc_t *e, int preg) {
 static bool mach_mov_preg_preg(x64_mach_enc_t *e, int dst, int src) {
   if (dst == src)
     return true;
-  return mach_rex(e, true, src >= 8, false, dst >= 8) &&
-         mach_u8(e, 0x89) &&
+  return mach_rex(e, true, src >= 8, false, dst >= 8) && mach_u8(e, 0x89) &&
          mach_u8(e, (unsigned char)(0xc0 | ((src & 7) << 3) | (dst & 7)));
 }
 
-static bool mach_alu_preg_imm(x64_mach_enc_t *e, mach_opcode_t op,
-                              int dst, int64_t imm) {
+static bool mach_alu_preg_imm(x64_mach_enc_t *e, mach_opcode_t op, int dst,
+                              int64_t imm) {
   if ((int64_t)(int32_t)imm != imm)
     return false;
   if (op == MACH_MUL) {
-    return mach_rex(e, true, dst >= 8, false, dst >= 8) &&
-           mach_u8(e, 0x69) &&
+    return mach_rex(e, true, dst >= 8, false, dst >= 8) && mach_u8(e, 0x69) &&
            mach_u8(e, (unsigned char)(0xc0 | ((dst & 7) << 3) | (dst & 7))) &&
            mach_i32(e, (int32_t)imm);
   }
-  unsigned ext = op == MACH_ADD ? 0
+  unsigned ext = op == MACH_ADD   ? 0
                  : op == MACH_SUB ? 5
                  : op == MACH_AND ? 4
                  : op == MACH_OR  ? 1
                  : op == MACH_XOR ? 6
-                                      : 0xff;
+                                  : 0xff;
   if (ext == 0xff)
     return false;
-  return mach_rex(e, true, false, false, dst >= 8) &&
-         mach_u8(e, 0x81) &&
+  return mach_rex(e, true, false, false, dst >= 8) && mach_u8(e, 0x81) &&
          mach_u8(e, (unsigned char)(0xc0 | (ext << 3) | (dst & 7))) &&
          mach_i32(e, (int32_t)imm);
 }
 
-static bool mach_alu_preg_preg(x64_mach_enc_t *e, mach_opcode_t op,
-                               int dst, int src) {
-  unsigned char opc = op == MACH_ADD ? 0x03
+static bool mach_alu_preg_preg(x64_mach_enc_t *e, mach_opcode_t op, int dst,
+                               int src) {
+  unsigned char opc = op == MACH_ADD   ? 0x03
                       : op == MACH_SUB ? 0x2b
                       : op == MACH_AND ? 0x23
                       : op == MACH_OR  ? 0x0b
                       : op == MACH_XOR ? 0x33
-                                           : 0;
+                                       : 0;
   if (op == MACH_MUL) {
-    return mach_rex(e, true, dst >= 8, false, src >= 8) &&
-           mach_u8(e, 0x0f) && mach_u8(e, 0xaf) &&
+    return mach_rex(e, true, dst >= 8, false, src >= 8) && mach_u8(e, 0x0f) &&
+           mach_u8(e, 0xaf) &&
            mach_u8(e, (unsigned char)(0xc0 | ((dst & 7) << 3) | (src & 7)));
   }
   if (!opc)
     return false;
-  return mach_rex(e, true, dst >= 8, false, src >= 8) &&
-         mach_u8(e, opc) &&
+  return mach_rex(e, true, dst >= 8, false, src >= 8) && mach_u8(e, opc) &&
          mach_u8(e, (unsigned char)(0xc0 | ((dst & 7) << 3) | (src & 7)));
 }
 
-static bool mach_pow2_divisor(const mach_operand_t *op,
-                              const int64_t *imm_fold,
-                              const bool *imm_fold_known,
-                              size_t vreg_len, unsigned *shift_out) {
+static bool mach_pow2_divisor(const mach_operand_t *op, const int64_t *imm_fold,
+                              const bool *imm_fold_known, size_t vreg_len,
+                              unsigned *shift_out) {
   int64_t divisor = 0;
   if (!op || !shift_out)
     return false;
   if (op->kind == MACH_OPERAND_IMM) {
     divisor = op->as.imm;
-  } else if (op->kind == MACH_OPERAND_VREG && imm_fold &&
-             imm_fold_known && op->as.reg < vreg_len &&
-             imm_fold_known[op->as.reg]) {
+  } else if (op->kind == MACH_OPERAND_VREG && imm_fold && imm_fold_known &&
+             op->as.reg < vreg_len && imm_fold_known[op->as.reg]) {
     divisor = imm_fold[op->as.reg];
   } else {
     return false;
@@ -1146,10 +1115,16 @@ static void mach_sdiv_magic(uint64_t ad, int64_t *magic_out,
     p++;
     q1 <<= 1;
     r1 <<= 1;
-    if (r1 >= anc) { q1++; r1 -= anc; }
+    if (r1 >= anc) {
+      q1++;
+      r1 -= anc;
+    }
     q2 <<= 1;
     r2 <<= 1;
-    if (r2 >= ad)  { q2++; r2 -= ad; }
+    if (r2 >= ad) {
+      q2++;
+      r2 -= ad;
+    }
     delta = ad - r2;
   } while (q1 < delta || (q1 == delta && r1 == 0));
   *magic_out = (int64_t)(q2 + 1);
@@ -1180,8 +1155,8 @@ static bool mach_mov_rax_imm(x64_mach_enc_t *e, int64_t v) {
      */
     if (!(mach_u8(e, 0xb8) && mach_i32(e, (int32_t)(uint32_t)v)))
       return false;
-  } else if (!(mach_rex(e, true, false, false, false) &&
-               mach_u8(e, 0xb8) && mach_i64(e, v)))
+  } else if (!(mach_rex(e, true, false, false, false) && mach_u8(e, 0xb8) &&
+               mach_i64(e, v)))
     return false;
   /*
    * Immediate not tied to a slot until store.
@@ -1200,8 +1175,8 @@ static bool mach_load_rax(x64_mach_enc_t *e, int off) {
    */
   if (!e->no_sticky && e->last_rax_valid && e->last_rax_off == off)
     return true;
-  if (!(mach_rex(e, true, false, false, false) && mach_u8(e, 0x8b) && mach_u8(e, 0x85) &&
-        mach_i32(e, off)))
+  if (!(mach_rex(e, true, false, false, false) && mach_u8(e, 0x8b) &&
+        mach_u8(e, 0x85) && mach_i32(e, off)))
     return false;
   e->last_rax_valid = true;
   e->last_rax_off = off;
@@ -1209,8 +1184,8 @@ static bool mach_load_rax(x64_mach_enc_t *e, int off) {
 }
 
 static bool mach_store_rax(x64_mach_enc_t *e, int off) {
-  if (!(mach_rex(e, true, false, false, false) && mach_u8(e, 0x89) && mach_u8(e, 0x85) &&
-        mach_i32(e, off)))
+  if (!(mach_rex(e, true, false, false, false) && mach_u8(e, 0x89) &&
+        mach_u8(e, 0x85) && mach_i32(e, off)))
     return false;
   e->last_rax_valid = true;
   e->last_rax_off = off;
@@ -1218,8 +1193,8 @@ static bool mach_store_rax(x64_mach_enc_t *e, int off) {
 }
 
 static bool mach_load_rcx(x64_mach_enc_t *e, int off) {
-  return mach_rex(e, true, false, false, false) && mach_u8(e, 0x8b) && mach_u8(e, 0x8d) &&
-         mach_i32(e, off);
+  return mach_rex(e, true, false, false, false) && mach_u8(e, 0x8b) &&
+         mach_u8(e, 0x8d) && mach_i32(e, off);
 }
 
 static bool mach_load_op_rax(x64_mach_enc_t *e, const mach_operand_t *op) {
@@ -1258,8 +1233,8 @@ static bool mach_load_op_rax(x64_mach_enc_t *e, const mach_operand_t *op) {
  * in place so each access skips the preg->rax copy; the sticky rax
  * cache is untouched in that case.
  */
-static bool mach_addr_base(x64_mach_enc_t *e,
-                           const mach_operand_t *op, unsigned *base) {
+static bool mach_addr_base(x64_mach_enc_t *e, const mach_operand_t *op,
+                           unsigned *base) {
   if (!e || !op || !base)
     return false;
   if (op->kind == MACH_OPERAND_IMM) {
@@ -1335,16 +1310,15 @@ static bool mach_sib_query(x64_mach_enc_t *e,
   unsigned sc = 1;
   for (int k = 0; k < 2; ++k) {
     const mach_operand_t *s = side[k];
-    if (s->kind != MACH_OPERAND_VREG ||
-        s->as.reg >= e->mach->vreg_len)
+    if (s->kind != MACH_OPERAND_VREG || s->as.reg >= e->mach->vreg_len)
       return false;
     unsigned cand = 0;
     bool scaled = false;
     size_t si = e->def_inst[s->as.reg];
     if (si != SIZE_MAX && si < e->mach->inst_len) {
       const mach_inst_t *sd = &e->mach->insts[si];
-      if (sd->dst.kind == MACH_OPERAND_VREG &&
-          sd->dst.as.reg == s->as.reg && sd->src0.kind == MACH_OPERAND_VREG &&
+      if (sd->dst.kind == MACH_OPERAND_VREG && sd->dst.as.reg == s->as.reg &&
+          sd->src0.kind == MACH_OPERAND_VREG &&
           sd->src1.kind == MACH_OPERAND_IMM) {
         if (sd->opcode == MACH_SHL && sd->src1.as.imm >= 1 &&
             sd->src1.as.imm <= 3) {
@@ -1398,8 +1372,7 @@ static bool mach_sib_query(x64_mach_enc_t *e,
  * [base + index*scale] when the defining ADD decomposes; otherwise falls
  * back to a single base register (rax when no colored preg exists).
  */
-static bool mach_resolve_mem_addr(x64_mach_enc_t *e,
-                                  const mach_operand_t *op,
+static bool mach_resolve_mem_addr(x64_mach_enc_t *e, const mach_operand_t *op,
                                   x64_mem_addr_t *out) {
   out->base = 0;
   out->index = -1;
@@ -1417,8 +1390,8 @@ static bool mach_resolve_mem_addr(x64_mach_enc_t *e,
 /*
  * REX with W/R plus X (index) and B (base) derived from the address.
  */
-static bool mach_rex_for_addr(x64_mach_enc_t *e,
-                              const x64_mem_addr_t *a, bool w, bool r) {
+static bool mach_rex_for_addr(x64_mach_enc_t *e, const x64_mem_addr_t *a,
+                              bool w, bool r) {
   bool xx = a->index >= 0 && (unsigned)a->index >= 8;
   bool bx = a->base >= 8 || (xx && false);
   return mach_rex(e, w, r, xx, bx);
@@ -1434,7 +1407,10 @@ static bool mach_emit_mem(x64_mach_enc_t *e, const x64_mem_addr_t *a,
                           unsigned reg) {
   if (a->index < 0)
     return mach_mem_modrm(e, a->base, reg, false);
-  unsigned log2 = a->scale == 2 ? 1u : a->scale == 4 ? 2u : a->scale == 8 ? 3u : 0u;
+  unsigned log2 = a->scale == 2   ? 1u
+                  : a->scale == 4 ? 2u
+                  : a->scale == 8 ? 3u
+                                  : 0u;
   /*
    * mod=00 forbids displacement, but base fields 100 (rsp/r12) require
    * one and 101 (rbp/r13) means disp32/RIP — both need mod=01 + disp8 0.
@@ -1459,8 +1435,7 @@ static bool mach_mem_modrm(x64_mach_enc_t *e, unsigned base, unsigned reg,
                            bool rex_w) {
   (void)rex_w;
   if ((base & 7) == 4)
-    return mach_u8(e, (unsigned char)((reg << 3) | 0x04)) &&
-           mach_u8(e, 0x24);
+    return mach_u8(e, (unsigned char)((reg << 3) | 0x04)) && mach_u8(e, 0x24);
   if ((base & 7) == 5)
     return mach_u8(e, (unsigned char)(0x40 | (reg << 3) | (base & 7))) &&
            mach_u8(e, 0x00);
@@ -1511,7 +1486,8 @@ static bool mach_is_i64(const mach_func_t *m, const mach_operand_t *op) {
 }
 
 static bool mach_is_f64(const mach_func_t *m, const mach_operand_t *op) {
-  if (!op) return false;
+  if (!op)
+    return false;
   if (op->kind == MACH_OPERAND_VREG)
     return op->as.reg < m->vreg_len &&
            m->vreg_types[op->as.reg] == MACH_TYPE_F64;
@@ -1544,10 +1520,9 @@ static bool mach_operand_is_preg(const mach_operand_t *op) {
 }
 
 static bool mach_inst_has_preg(const mach_inst_t *in) {
-  return in && (mach_operand_is_preg(&in->dst) ||
-                mach_operand_is_preg(&in->src0) ||
-                mach_operand_is_preg(&in->src1) ||
-                mach_operand_is_preg(&in->src2));
+  return in &&
+         (mach_operand_is_preg(&in->dst) || mach_operand_is_preg(&in->src0) ||
+          mach_operand_is_preg(&in->src1) || mach_operand_is_preg(&in->src2));
 }
 
 static bool mach_inst_uses_vreg(const mach_inst_t *in, uint32_t vreg) {
@@ -1558,8 +1533,7 @@ static bool mach_inst_uses_vreg(const mach_inst_t *in, uint32_t vreg) {
     if (ops[i]->kind == MACH_OPERAND_VREG && ops[i]->as.reg == vreg)
       return true;
   for (size_t i = 0; i < in->args_len; ++i)
-    if (in->args[i].kind == MACH_OPERAND_VREG &&
-        in->args[i].as.reg == vreg)
+    if (in->args[i].kind == MACH_OPERAND_VREG && in->args[i].as.reg == vreg)
       return true;
   return false;
 }
@@ -1585,11 +1559,11 @@ static bool mach_inst_preserves_flags(const mach_inst_t *in) {
   case MACH_SIN:
   case MACH_COS:
   case MACH_SHUFFLE:
-  /*
-   * NOTE: MACH_REDUCE_ADD is NOT here — the i64 variant ends with
-   * `add %rdx,%rax`, which writes FLAGS. Fusing a CMP across it would
-   * branch on the add's flags.
-   */
+    /*
+     * NOTE: MACH_REDUCE_ADD is NOT here — the i64 variant ends with
+     * `add %rdx,%rax`, which writes FLAGS. Fusing a CMP across it would
+     * branch on the add's flags.
+     */
     return true;
   default:
     return false;
@@ -1600,8 +1574,8 @@ static bool mach_cmp_branch_fusable(const x64_mach_enc_t *e,
                                     const mach_block_t *blk, size_t cmp_idx,
                                     const mach_inst_t *cmp,
                                     size_t *branch_idx_out) {
-  if (!e || !e->mach || !blk || !cmp ||
-      cmp->dst.kind != MACH_OPERAND_VREG || mach_inst_has_preg(cmp))
+  if (!e || !e->mach || !blk || !cmp || cmp->dst.kind != MACH_OPERAND_VREG ||
+      mach_inst_has_preg(cmp))
     return false;
   size_t branch_idx = cmp_idx + 1;
   while (branch_idx < blk->first_inst + blk->inst_count &&
@@ -1621,11 +1595,10 @@ static bool mach_cmp_branch_fusable(const x64_mach_enc_t *e,
   for (size_t i = cmp_idx + 1; i < branch_idx; ++i)
     if (mach_inst_uses_vreg(&e->mach->insts[i], cmp->dst.as.reg))
       return false;
-  const mach_live_segment_t *seg =
-      mach_segment_at(e, cmp->dst.as.reg, cmp_idx);
+  const mach_live_segment_t *seg = mach_segment_at(e, cmp->dst.as.reg, cmp_idx);
   if (!seg || seg->end != branch_idx ||
       mach_regalloc_live_out(&e->regalloc, (size_t)(blk - e->mach->blocks),
-                                cmp->dst.as.reg))
+                             cmp->dst.as.reg))
     return false;
   if (branch_idx_out)
     *branch_idx_out = branch_idx;
@@ -1633,7 +1606,7 @@ static bool mach_cmp_branch_fusable(const x64_mach_enc_t *e,
 }
 
 static mach_type_t mach_v128_type(const mach_func_t *m,
-                                     const mach_operand_t *op) {
+                                  const mach_operand_t *op) {
   if (!mach_is_v128(m, op))
     return MACH_TYPE_NONE;
   return m->vreg_types[op->as.reg];
@@ -1643,15 +1616,13 @@ static bool mach_op_is_vreg(const mach_operand_t *op, uint32_t vreg) {
   return op && op->kind == MACH_OPERAND_VREG && op->as.reg == vreg;
 }
 
-static bool mach_use_requires_home(const mach_func_t *m,
-                                   const mach_inst_t *in,
+static bool mach_use_requires_home(const mach_func_t *m, const mach_inst_t *in,
                                    uint32_t vreg) {
   if (!m || !in)
     return false;
   if (mach_op_is_vreg(&in->src1, vreg) || mach_op_is_vreg(&in->src2, vreg))
     return true;
-  if (mach_op_is_vreg(&in->dst, vreg) &&
-      in->opcode == MACH_STORE)
+  if (mach_op_is_vreg(&in->dst, vreg) && in->opcode == MACH_STORE)
     return true;
   if (mach_op_is_vreg(&in->src0, vreg)) {
     switch (in->opcode) {
@@ -1762,8 +1733,7 @@ static bool mach_sync_carried_consumers(x64_mach_enc_t *e,
      */
     if (!e->color_seeded[v])
       continue;
-    const mach_live_segment_t *seg =
-      mach_segment_at(e, v, block->first_inst);
+    const mach_live_segment_t *seg = mach_segment_at(e, v, block->first_inst);
     if (seg && seg->carried)
       continue;
     bool used = false;
@@ -1829,8 +1799,8 @@ static bool mach_vreg_used_in_later_block(const x64_mach_enc_t *e,
   return false;
 }
 
-static bool mach_vreg_future_use_requires_home(
-    const x64_mach_enc_t *e, uint32_t vreg) {
+static bool mach_vreg_future_use_requires_home(const x64_mach_enc_t *e,
+                                               uint32_t vreg) {
   if (!e || !e->mach)
     return true;
   /*
@@ -1896,7 +1866,8 @@ static bool mach_store_xmm0_v128(x64_mach_enc_t *e, int off) {
  */
 
 /*
- * vmovdqu ymmN, [rbp+off] — unaligned stack homes need no 32-byte rbp alignment.
+ * vmovdqu ymmN, [rbp+off] — unaligned stack homes need no 32-byte rbp
+ * alignment.
  */
 static bool mach_ymm_load_v256(x64_mach_enc_t *e, int off, unsigned reg) {
   if (reg >= 16)
@@ -1907,7 +1878,8 @@ static bool mach_ymm_load_v256(x64_mach_enc_t *e, int off, unsigned reg) {
 }
 
 /*
- * vmovdqu [rbp+off], ymmN — unaligned stack homes need no 32-byte rbp alignment.
+ * vmovdqu [rbp+off], ymmN — unaligned stack homes need no 32-byte rbp
+ * alignment.
  */
 static bool mach_ymm_store_v256(x64_mach_enc_t *e, int off, unsigned reg) {
   if (reg >= 16)
@@ -1940,13 +1912,11 @@ static bool mach_ymm_store_v256_ptr(x64_mach_enc_t *e, unsigned reg) {
 /*
  * vmovdqa ymmD, ymmS — VEX.256.66.0F 6F /r
  */
-static bool mach_ymm_mov_reg(x64_mach_enc_t *e, unsigned dst,
-                             unsigned src) {
+static bool mach_ymm_mov_reg(x64_mach_enc_t *e, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16)
     return mach_err(e, "x64: unsupported YMM register");
   return mach_u8(e, 0xc4) && mach_u8(e, 0xe1) && mach_u8(e, 0x7d) &&
-         mach_u8(e, 0x6f) &&
-         mach_u8(e, 0xc0 | ((dst & 7) << 3) | (src & 7));
+         mach_u8(e, 0x6f) && mach_u8(e, 0xc0 | ((dst & 7) << 3) | (src & 7));
 }
 
 /*
@@ -1957,8 +1927,7 @@ static bool mach_ymm_op_reg(x64_mach_enc_t *e, unsigned dst, unsigned src,
   if (dst >= 16 || src >= 16)
     return mach_err(e, "x64: unsupported YMM register");
   return mach_u8(e, 0xc4) && mach_u8(e, 0xe1) && mach_u8(e, 0x7d) &&
-         mach_u8(e, opc) &&
-         mach_u8(e, 0xc0 | ((dst & 7) << 3) | (src & 7));
+         mach_u8(e, opc) && mach_u8(e, 0xc0 | ((dst & 7) << 3) | (src & 7));
 }
 
 /*
@@ -1969,8 +1938,8 @@ static bool mach_ymm_op_mem_reg(x64_mach_enc_t *e, unsigned dst, int off,
   if (dst >= 16)
     return mach_err(e, "x64: unsupported YMM register");
   return mach_u8(e, 0xc4) && mach_u8(e, 0xe1) && mach_u8(e, 0x7d) &&
-         mach_u8(e, opc) &&
-         mach_u8(e, 0x85 | ((dst & 7) << 3)) && mach_i32(e, off);
+         mach_u8(e, opc) && mach_u8(e, 0x85 | ((dst & 7) << 3)) &&
+         mach_i32(e, off);
 }
 
 static bool mach_load_xmm_v128_ptr(x64_mach_enc_t *e, unsigned reg) {
@@ -1991,8 +1960,7 @@ static bool mach_store_xmm_v128_ptr(x64_mach_enc_t *e, unsigned reg) {
          mach_u8(e, (unsigned)((reg & 7) << 3));
 }
 
-static bool mach_vec_mov_reg(x64_mach_enc_t *e, unsigned dst,
-                             unsigned src) {
+static bool mach_vec_mov_reg(x64_mach_enc_t *e, unsigned dst, unsigned src) {
   if (dst >= 16 || src >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   unsigned rex = 0x40 | (dst >= 8 ? 0x04 : 0) | (src >= 8 ? 0x01 : 0);
@@ -2016,34 +1984,30 @@ static bool mach_vec_op_mem_reg(x64_mach_enc_t *e, unsigned dst, int off,
   if (dst >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   return (prefix ? mach_u8(e, prefix) : true) &&
-         (dst >= 8 ? mach_rex(e, false, true, false, false) : true) && mach_u8(e, 0x0f) &&
-         mach_u8(e, opc) && mach_u8(e, 0x85 | ((dst & 7) << 3)) &&
-         mach_i32(e, off);
+         (dst >= 8 ? mach_rex(e, false, true, false, false) : true) &&
+         mach_u8(e, 0x0f) && mach_u8(e, opc) &&
+         mach_u8(e, 0x85 | ((dst & 7) << 3)) && mach_i32(e, off);
 }
 
 /*
  * movsd/movss xmmN <-> mem: F2/F3 REX 0F 10/11 modrm disp32.
  */
-static bool mach_load_xmm(x64_mach_enc_t *e, int off, bool f32,
-                          unsigned reg) {
+static bool mach_load_xmm(x64_mach_enc_t *e, int off, bool f32, unsigned reg) {
   if (reg >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   return mach_u8(e, f32 ? 0xf3 : 0xf2) &&
          (reg >= 8 ? mach_rex(e, false, true, false, false) : true) &&
          mach_u8(e, 0x0f) && mach_u8(e, 0x10) &&
-         mach_u8(e, 0x85 | ((reg & 7) << 3)) &&
-         mach_i32(e, off);
+         mach_u8(e, 0x85 | ((reg & 7) << 3)) && mach_i32(e, off);
 }
 
-static bool mach_store_xmm(x64_mach_enc_t *e, int off, bool f32,
-                           unsigned reg) {
+static bool mach_store_xmm(x64_mach_enc_t *e, int off, bool f32, unsigned reg) {
   if (reg >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   return mach_u8(e, f32 ? 0xf3 : 0xf2) &&
          (reg >= 8 ? mach_rex(e, false, true, false, false) : true) &&
          mach_u8(e, 0x0f) && mach_u8(e, 0x11) &&
-         mach_u8(e, 0x85 | ((reg & 7) << 3)) &&
-         mach_i32(e, off);
+         mach_u8(e, 0x85 | ((reg & 7) << 3)) && mach_i32(e, off);
 }
 
 static bool mach_load_xmm0(x64_mach_enc_t *e, int off, bool f32) {
@@ -2058,8 +2022,8 @@ static bool mach_load_xmm1(x64_mach_enc_t *e, int off, bool f32) {
   return mach_load_xmm(e, off, f32, 1);
 }
 
-static bool mach_sse_mov_reg(x64_mach_enc_t *e, unsigned dst,
-                             unsigned src, bool f32) {
+static bool mach_sse_mov_reg(x64_mach_enc_t *e, unsigned dst, unsigned src,
+                             bool f32) {
   if (dst >= 16 || src >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   unsigned rex = 0x40 | (dst >= 8 ? 0x04 : 0) | (src >= 8 ? 0x01 : 0);
@@ -2069,8 +2033,8 @@ static bool mach_sse_mov_reg(x64_mach_enc_t *e, unsigned dst,
          mach_u8(e, (unsigned)(0xc0 | ((dst & 7) << 3) | (src & 7)));
 }
 
-static bool mach_sse_op_reg(x64_mach_enc_t *e, unsigned dst,
-                            unsigned src, bool f32, unsigned opc) {
+static bool mach_sse_op_reg(x64_mach_enc_t *e, unsigned dst, unsigned src,
+                            bool f32, unsigned opc) {
   if (dst >= 16 || src >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   unsigned rex = 0x40 | (dst >= 8 ? 0x04 : 0) | (src >= 8 ? 0x01 : 0);
@@ -2085,13 +2049,13 @@ static bool mach_sse_op_mem_reg(x64_mach_enc_t *e, unsigned dst, int off,
   if (dst >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   return mach_u8(e, f32 ? 0xf3 : 0xf2) &&
-         (dst >= 8 ? mach_rex(e, false, true, false, false) : true) && mach_u8(e, 0x0f) &&
-         mach_u8(e, opc) && mach_u8(e, (unsigned)(0x85 | ((dst & 7) << 3))) &&
-         mach_i32(e, off);
+         (dst >= 8 ? mach_rex(e, false, true, false, false) : true) &&
+         mach_u8(e, 0x0f) && mach_u8(e, opc) &&
+         mach_u8(e, (unsigned)(0x85 | ((dst & 7) << 3))) && mach_i32(e, off);
 }
 
-static bool mach_sse_cmp_reg(x64_mach_enc_t *e, unsigned lhs,
-                             unsigned rhs, bool f32) {
+static bool mach_sse_cmp_reg(x64_mach_enc_t *e, unsigned lhs, unsigned rhs,
+                             bool f32) {
   if (lhs >= 16 || rhs >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
   unsigned rex = 0x40 | (lhs >= 8 ? 0x04 : 0) | (rhs >= 8 ? 0x01 : 0);
@@ -2104,8 +2068,7 @@ static bool mach_sse_cmp_reg(x64_mach_enc_t *e, unsigned lhs,
 static bool mach_mov_rax_xmm(x64_mach_enc_t *e, unsigned dst) {
   if (dst >= 16)
     return mach_err(e, "x64 machine form encode: unsupported XMM register");
-  return mach_u8(e, 0x66) &&
-         mach_rex(e, true, dst >= 8, false, false) &&
+  return mach_u8(e, 0x66) && mach_rex(e, true, dst >= 8, false, false) &&
          mach_u8(e, 0x0f) && mach_u8(e, 0x6e) &&
          mach_u8(e, (unsigned)(0xc0 | ((dst & 7) << 3)));
 }
@@ -2117,8 +2080,8 @@ static bool mach_mov_xmm_rax(x64_mach_enc_t *e, unsigned src) {
          mach_u8(e, (unsigned)(0xc0 | ((src & 7) << 3)));
 }
 
-static bool mach_vextract_i128(x64_mach_enc_t *e, unsigned dst,
-                               unsigned src, unsigned imm) {
+static bool mach_vextract_i128(x64_mach_enc_t *e, unsigned dst, unsigned src,
+                               unsigned imm) {
   if (dst >= 16 || src >= 16)
     return mach_err(e, "x64 machine form encode: unsupported YMM register");
   unsigned vex2 = 0xe3 | (src < 8 ? 0x80 : 0) | (dst < 8 ? 0x20 : 0);
@@ -2132,8 +2095,7 @@ static bool mach_float_begin_segments(x64_mach_enc_t *e) {
   if (!e || !e->fp_fast_path || !e->fp_color_seeded)
     return true;
   for (uint32_t v = 0; v < e->fp_colors_len; ++v) {
-    const mach_live_segment_t *seg =
-        mach_fsegment_at(e, v, e->cur_inst);
+    const mach_live_segment_t *seg = mach_fsegment_at(e, v, e->cur_inst);
     if (!seg || seg->start != e->cur_inst)
       continue;
     e->fp_color_seeded[v] =
@@ -2146,13 +2108,12 @@ static bool mach_float_end_segments(x64_mach_enc_t *e) {
   if (!e || !e->fp_fast_path || !e->fp_color_seeded)
     return true;
   for (uint32_t v = 0; v < e->fp_colors_len; ++v) {
-    const mach_live_segment_t *seg =
-        mach_fsegment_at(e, v, e->cur_inst);
+    const mach_live_segment_t *seg = mach_fsegment_at(e, v, e->cur_inst);
     if (!seg || seg->end != e->cur_inst)
       continue;
-    const mach_live_segment_t *next =
-        mach_fsegment_at(e, v, e->cur_inst + 1);
-    bool needs_home = seg->spill || (next && !mach_fsegment_carries(e, v, next));
+    const mach_live_segment_t *next = mach_fsegment_at(e, v, e->cur_inst + 1);
+    bool needs_home =
+        seg->spill || (next && !mach_fsegment_carries(e, v, next));
     if (needs_home && seg->color >= 0 && e->fp_color_seeded[v]) {
       if (!mach_store_xmm(e, mach_vreg_home_off(e, v),
                           e->mach->vreg_types[v] == MACH_TYPE_F32,
@@ -2165,8 +2126,8 @@ static bool mach_float_end_segments(x64_mach_enc_t *e) {
   return true;
 }
 
-static const mach_live_segment_t *mach_vsegment_at(
-    const x64_mach_enc_t *e, uint32_t vreg, size_t inst) {
+static const mach_live_segment_t *mach_vsegment_at(const x64_mach_enc_t *e,
+                                                   uint32_t vreg, size_t inst) {
   return e ? mach_regalloc_segment_at(&e->vec_regalloc, vreg, inst) : NULL;
 }
 
@@ -2174,15 +2135,13 @@ static bool mach_vsegment_carries(const x64_mach_enc_t *e, uint32_t vreg,
                                   const mach_live_segment_t *seg) {
   if (!e || !seg || seg->start == 0 || seg->reload || seg->color < 0)
     return false;
-  const mach_live_segment_t *prev =
-      mach_vsegment_at(e, vreg, seg->start - 1);
+  const mach_live_segment_t *prev = mach_vsegment_at(e, vreg, seg->start - 1);
   /*
    * CFG joins use canonical stack homes. A register can keep the same color
    * across an edge without being resident in the destination block.
    */
   return prev && prev->block == seg->block && prev->end + 1 == seg->start &&
-         !prev->spill &&
-         prev->color == seg->color;
+         !prev->spill && prev->color == seg->color;
 }
 
 static bool mach_vector_begin_segments(x64_mach_enc_t *e) {
@@ -2205,9 +2164,9 @@ static bool mach_vector_end_segments(x64_mach_enc_t *e) {
     const mach_live_segment_t *seg = mach_vsegment_at(e, v, e->cur_inst);
     if (!seg || seg->end != e->cur_inst)
       continue;
-    const mach_live_segment_t *next =
-        mach_vsegment_at(e, v, e->cur_inst + 1);
-    bool needs_home = seg->spill || (next && !mach_vsegment_carries(e, v, next));
+    const mach_live_segment_t *next = mach_vsegment_at(e, v, e->cur_inst + 1);
+    bool needs_home =
+        seg->spill || (next && !mach_vsegment_carries(e, v, next));
     if (needs_home && seg->color >= 0 && e->vec_color_seeded[v]) {
       bool is_v256 = e->mach && v < e->mach->vreg_len &&
                      e->mach->vreg_types[v] == MACH_TYPE_V256_I64;
@@ -2229,10 +2188,10 @@ static bool mach_seed_vector_preg(x64_mach_enc_t *e, uint32_t vreg) {
     return true;
   bool is_v256 = e->mach && vreg < e->mach->vreg_len &&
                  e->mach->vreg_types[vreg] == MACH_TYPE_V256_I64;
-  if (!(is_v256 ? mach_ymm_load_v256(e, mach_vreg_home_off(e, vreg),
-                                     (unsigned)preg)
-                : mach_load_xmm_v128(e, mach_vreg_home_off(e, vreg),
-                                     (unsigned)preg)))
+  if (!(is_v256
+            ? mach_ymm_load_v256(e, mach_vreg_home_off(e, vreg), (unsigned)preg)
+            : mach_load_xmm_v128(e, mach_vreg_home_off(e, vreg),
+                                 (unsigned)preg)))
     return false;
   if (e->vec_color_seeded)
     e->vec_color_seeded[vreg] = true;
@@ -2240,8 +2199,8 @@ static bool mach_seed_vector_preg(x64_mach_enc_t *e, uint32_t vreg) {
 }
 
 static bool mach_load_vector_operand(x64_mach_enc_t *e,
-                                     const mach_operand_t *op,
-                                     unsigned scratch, unsigned *out_reg) {
+                                     const mach_operand_t *op, unsigned scratch,
+                                     unsigned *out_reg) {
   if (op && op->kind == MACH_OPERAND_VREG) {
     int preg = mach_vreg_vpreg(e, op->as.reg);
     if (preg >= 0) {
@@ -2251,8 +2210,7 @@ static bool mach_load_vector_operand(x64_mach_enc_t *e,
       return true;
     }
   }
-  if (!op || (op->kind != MACH_OPERAND_VREG &&
-              op->kind != MACH_OPERAND_FRAME))
+  if (!op || (op->kind != MACH_OPERAND_VREG && op->kind != MACH_OPERAND_FRAME))
     return mach_err(e, "x64 machine form encode: unsupported vector operand");
   *out_reg = scratch;
   /*
@@ -2267,12 +2225,12 @@ static bool mach_load_vector_operand(x64_mach_enc_t *e,
     return mach_ymm_load_v256(e, mach_slot_off(e, op), scratch);
   return mach_load_xmm_v128(e, mach_slot_off(e, op), scratch);
 }
-static bool mach_load_float_operand(x64_mach_enc_t *e,
-                                    const mach_operand_t *op, bool f32,
-                                    unsigned scratch, unsigned *out_reg);
+static bool mach_load_float_operand(x64_mach_enc_t *e, const mach_operand_t *op,
+                                    bool f32, unsigned scratch,
+                                    unsigned *out_reg);
 
-static bool mach_reduce_add_i64(x64_mach_enc_t *e,
-                                const mach_inst_t *in, int dst_off) {
+static bool mach_reduce_add_i64(x64_mach_enc_t *e, const mach_inst_t *in,
+                                int dst_off) {
   if (!mach_load_op_rax(e, &in->src0) || !mach_mov_reg_rax(e, 2))
     return false;
 
@@ -2283,8 +2241,7 @@ static bool mach_reduce_add_i64(x64_mach_enc_t *e,
               in->src1.as.reg < e->mach->vreg_len && e->mach->vreg_types &&
               e->mach->vreg_types[in->src1.as.reg] == MACH_TYPE_V256_I64;
   if (v256) {
-    if (!mach_vextract_i128(e, 0, v, 0) ||
-        !mach_vextract_i128(e, 1, v, 1) ||
+    if (!mach_vextract_i128(e, 0, v, 0) || !mach_vextract_i128(e, 1, v, 1) ||
         !mach_vec_op_reg(e, 0, 1, 0x66, 0xd4))
       return false;
   } else if (v != 0 && !mach_vec_mov_reg(e, 0, v)) {
@@ -2292,16 +2249,15 @@ static bool mach_reduce_add_i64(x64_mach_enc_t *e,
   }
   if (!mach_u8(e, 0x66) || !mach_u8(e, 0x0f) || !mach_u8(e, 0x70) ||
       !mach_u8(e, 0xc8) || !mach_u8(e, 0x4e) ||
-      !mach_vec_op_reg(e, 0, 1, 0x66, 0xd4) ||
-      !mach_mov_xmm_rax(e, 0) ||
+      !mach_vec_op_reg(e, 0, 1, 0x66, 0xd4) || !mach_mov_xmm_rax(e, 0) ||
       !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x01) ||
       !mach_u8(e, 0xd0) || !mach_commit_vreg(e, &in->dst, dst_off))
     return false;
   return true;
 }
 
-static bool mach_reduce_add_f64(x64_mach_enc_t *e,
-                                const mach_inst_t *in, int dst_off) {
+static bool mach_reduce_add_f64(x64_mach_enc_t *e, const mach_inst_t *in,
+                                int dst_off) {
   unsigned vec = 14;
   if (!mach_load_vector_operand(e, &in->src1, 14, &vec))
     return false;
@@ -2341,8 +2297,7 @@ static bool mach_reduce_add_f64(x64_mach_enc_t *e,
   return mach_store_xmm(e, dst_off, false, 14);
 }
 
-static bool mach_vector_copy(x64_mach_enc_t *e,
-                             const mach_operand_t *dst,
+static bool mach_vector_copy(x64_mach_enc_t *e, const mach_operand_t *dst,
                              const mach_operand_t *src, int dst_off) {
   int assigned = dst && dst->kind == MACH_OPERAND_VREG
                      ? mach_vreg_vpreg(e, dst->as.reg)
@@ -2361,8 +2316,8 @@ static bool mach_vector_copy(x64_mach_enc_t *e,
   return mach_store_xmm_v128(e, dst_off, d);
 }
 
-static bool mach_vector_load(x64_mach_enc_t *e,
-                             const mach_inst_t *in, int dst_off) {
+static bool mach_vector_load(x64_mach_enc_t *e, const mach_inst_t *in,
+                             int dst_off) {
   int assigned = in->dst.kind == MACH_OPERAND_VREG
                      ? mach_vreg_vpreg(e, in->dst.as.reg)
                      : -1;
@@ -2384,8 +2339,8 @@ static bool mach_vector_load(x64_mach_enc_t *e,
   return mach_store_xmm_v128(e, dst_off, d);
 }
 
-static bool mach_vector_store(x64_mach_enc_t *e,
-                              const mach_inst_t *in, int dst_off) {
+static bool mach_vector_store(x64_mach_enc_t *e, const mach_inst_t *in,
+                              int dst_off) {
   unsigned s = 14;
   if (!mach_load_vector_operand(e, &in->src0, 14, &s))
     return false;
@@ -2416,8 +2371,8 @@ static bool mach_vector_binop(x64_mach_enc_t *e, const mach_inst_t *in,
       if (!mach_seed_vector_preg(e, in->src1.as.reg) ||
           !mach_vec_op_reg(e, d, (unsigned)breg, prefix, opc))
         return false;
-    } else if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, &in->src1),
-                                    prefix, opc))
+    } else if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, &in->src1), prefix,
+                                    opc))
       return false;
   } else if (in->src1.kind == MACH_OPERAND_FRAME) {
     if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, &in->src1), prefix, opc))
@@ -2439,9 +2394,8 @@ static bool mach_vector_binop(x64_mach_enc_t *e, const mach_inst_t *in,
 /*
  * Copy for V256_I64: load src into a ymm reg, move to dst, spill if needed.
  */
-static bool mach_vector_ymm_copy(x64_mach_enc_t *e,
-                                  const mach_operand_t *dst,
-                                  const mach_operand_t *src, int dst_off) {
+static bool mach_vector_ymm_copy(x64_mach_enc_t *e, const mach_operand_t *dst,
+                                 const mach_operand_t *src, int dst_off) {
   int assigned = dst && dst->kind == MACH_OPERAND_VREG
                      ? mach_vreg_vpreg(e, dst->as.reg)
                      : -1;
@@ -2481,8 +2435,8 @@ static bool mach_vector_ymm_copy(x64_mach_enc_t *e,
 /*
  * Load for V256_I64 into a ymm register.
  */
-static bool mach_vector_ymm_load(x64_mach_enc_t *e,
-                                  const mach_inst_t *in, int dst_off) {
+static bool mach_vector_ymm_load(x64_mach_enc_t *e, const mach_inst_t *in,
+                                 int dst_off) {
   int assigned = in->dst.kind == MACH_OPERAND_VREG
                      ? mach_vreg_vpreg(e, in->dst.as.reg)
                      : -1;
@@ -2507,8 +2461,8 @@ static bool mach_vector_ymm_load(x64_mach_enc_t *e,
 /*
  * Store for V256_I64: write ymm reg to memory.
  */
-static bool mach_vector_ymm_store(x64_mach_enc_t *e,
-                                   const mach_inst_t *in, int dst_off) {
+static bool mach_vector_ymm_store(x64_mach_enc_t *e, const mach_inst_t *in,
+                                  int dst_off) {
   unsigned s = 14;
   if (in->src0.kind == MACH_OPERAND_VREG) {
     int preg = mach_vreg_vpreg(e, in->src0.as.reg);
@@ -2537,9 +2491,8 @@ static bool mach_vector_ymm_store(x64_mach_enc_t *e,
 /*
  * Binary op for V256_I64: vpaddq/vpsubq/vpand/vpor/vpxor ymm
  */
-static bool mach_vector_ymm_binop(x64_mach_enc_t *e,
-                                   const mach_inst_t *in,
-                                   int dst_off, unsigned opc) {
+static bool mach_vector_ymm_binop(x64_mach_enc_t *e, const mach_inst_t *in,
+                                  int dst_off, unsigned opc) {
   int assigned = in->dst.kind == MACH_OPERAND_VREG
                      ? mach_vreg_vpreg(e, in->dst.as.reg)
                      : -1;
@@ -2610,8 +2563,8 @@ static bool mach_vector_shift(x64_mach_enc_t *e, const mach_inst_t *in,
       if (!mach_seed_vector_preg(e, in->src1.as.reg) ||
           !mach_vec_op_reg(e, d, (unsigned)breg, prefix, opc))
         return false;
-    } else if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, &in->src1),
-                                    prefix, opc))
+    } else if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, &in->src1), prefix,
+                                    opc))
       return false;
   } else if (in->src1.kind == MACH_OPERAND_FRAME) {
     if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, &in->src1), prefix, opc))
@@ -2642,7 +2595,8 @@ static bool mach_vector_fma(x64_mach_enc_t *e, const mach_inst_t *in,
       if (!mach_seed_vector_preg(e, src2->as.reg) ||
           !mach_vec_op_reg(e, d, (unsigned)creg, prefix, add_op))
         return false;
-    } else if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, src2), prefix, add_op))
+    } else if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, src2), prefix,
+                                    add_op))
       return false;
   } else if (src2->kind == MACH_OPERAND_FRAME) {
     if (!mach_vec_op_mem_reg(e, d, mach_slot_off(e, src2), prefix, add_op))
@@ -2683,8 +2637,7 @@ static bool mach_vector_fast_eligible(const mach_func_t *mach) {
           return false;
       continue;
     }
-    const mach_operand_t *ops[] = {&in->dst, &in->src0, &in->src1,
-                                      &in->src2};
+    const mach_operand_t *ops[] = {&in->dst, &in->src0, &in->src1, &in->src2};
     bool vector_inst = false;
     for (size_t k = 0; k < sizeof(ops) / sizeof(ops[0]); ++k)
       if (mach_is_v128(mach, ops[k]))
@@ -2760,8 +2713,7 @@ static bool mach_flush_float_to_home(x64_mach_enc_t *e) {
   for (uint32_t v = 0; v < e->fp_colors_len; ++v) {
     if (!e->fp_color_seeded[v])
       continue;
-    const mach_live_segment_t *seg =
-        mach_fsegment_at(e, v, e->cur_inst);
+    const mach_live_segment_t *seg = mach_fsegment_at(e, v, e->cur_inst);
     if (!seg || seg->color < 0)
       continue;
     if (!mach_store_xmm(e, mach_vreg_home_off(e, v),
@@ -2807,9 +2759,9 @@ static bool mach_seed_float_preg(x64_mach_enc_t *e, uint32_t vreg) {
   return true;
 }
 
-static bool mach_load_float_operand(x64_mach_enc_t *e,
-                                    const mach_operand_t *op, bool f32,
-                                    unsigned scratch, unsigned *out_reg) {
+static bool mach_load_float_operand(x64_mach_enc_t *e, const mach_operand_t *op,
+                                    bool f32, unsigned scratch,
+                                    unsigned *out_reg) {
   if (op && op->kind == MACH_OPERAND_VREG) {
     int preg = mach_vreg_fpreg(e, op->as.reg);
     if (preg >= 0) {
@@ -2819,17 +2771,14 @@ static bool mach_load_float_operand(x64_mach_enc_t *e,
       return true;
     }
   }
-  if (!op || (op->kind != MACH_OPERAND_VREG &&
-              op->kind != MACH_OPERAND_FRAME))
+  if (!op || (op->kind != MACH_OPERAND_VREG && op->kind != MACH_OPERAND_FRAME))
     return mach_err(e, "x64 machine form encode: unsupported float operand");
   *out_reg = scratch;
   return mach_load_xmm(e, mach_slot_off(e, op), f32, scratch);
 }
 
-static bool mach_float_copy(x64_mach_enc_t *e,
-                            const mach_operand_t *dst,
-                            const mach_operand_t *src, int dst_off,
-                            bool f32) {
+static bool mach_float_copy(x64_mach_enc_t *e, const mach_operand_t *dst,
+                            const mach_operand_t *src, int dst_off, bool f32) {
   unsigned d = 14, s = 14;
   int assigned = dst && dst->kind == MACH_OPERAND_VREG
                      ? mach_vreg_fpreg(e, dst->as.reg)
@@ -2851,9 +2800,8 @@ static bool mach_float_copy(x64_mach_enc_t *e,
   return mach_store_xmm(e, dst_off, f32, d);
 }
 
-static bool mach_float_binop(x64_mach_enc_t *e,
-                             const mach_inst_t *in, int dst_off,
-                             bool f32, unsigned opc) {
+static bool mach_float_binop(x64_mach_enc_t *e, const mach_inst_t *in,
+                             int dst_off, bool f32, unsigned opc) {
   unsigned d = 14, a = 14;
   int assigned = in->dst.kind == MACH_OPERAND_VREG
                      ? mach_vreg_fpreg(e, in->dst.as.reg)
@@ -2871,7 +2819,7 @@ static bool mach_float_binop(x64_mach_enc_t *e,
           !mach_sse_op_reg(e, d, (unsigned)breg, f32, opc))
         return false;
     } else if (!mach_sse_op_mem_reg(e, d, mach_slot_off(e, &in->src1), f32,
-                                   opc))
+                                    opc))
       return false;
   } else if (in->src1.kind == MACH_OPERAND_FRAME) {
     if (!mach_sse_op_mem_reg(e, d, mach_slot_off(e, &in->src1), f32, opc))
@@ -2892,13 +2840,11 @@ static bool mach_float_fast_eligible(const mach_func_t *mach) {
   bool has_float = false;
   for (size_t i = 0; i < mach->inst_len; ++i) {
     const mach_inst_t *in = &mach->insts[i];
-    const mach_operand_t *ops[] = {&in->dst, &in->src0, &in->src1,
-                                      &in->src2};
+    const mach_operand_t *ops[] = {&in->dst, &in->src0, &in->src1, &in->src2};
     bool inst_float = false;
     for (size_t k = 0; k < sizeof(ops) / sizeof(ops[0]); ++k) {
       const mach_operand_t *op = ops[k];
-      if (!op || op->kind != MACH_OPERAND_VREG ||
-          op->as.reg >= mach->vreg_len)
+      if (!op || op->kind != MACH_OPERAND_VREG || op->as.reg >= mach->vreg_len)
         continue;
       mach_type_t t = mach->vreg_types[op->as.reg];
       if (t == MACH_TYPE_F32 || t == MACH_TYPE_F64)
@@ -2912,11 +2858,10 @@ static bool mach_float_fast_eligible(const mach_func_t *mach) {
         in->opcode != MACH_DIV && in->opcode != MACH_FMA &&
         in->opcode != MACH_SQRT && in->opcode != MACH_SIN &&
         in->opcode != MACH_COS && in->opcode != MACH_CONVERT &&
-        in->opcode != MACH_SHUFFLE &&
-        in->opcode != MACH_LOAD && in->opcode != MACH_STORE &&
-        in->opcode != MACH_CMP && in->opcode != MACH_BR &&
-        in->opcode != MACH_BR_IF && in->opcode != MACH_NOP &&
-        in->opcode != MACH_RET)
+        in->opcode != MACH_SHUFFLE && in->opcode != MACH_LOAD &&
+        in->opcode != MACH_STORE && in->opcode != MACH_CMP &&
+        in->opcode != MACH_BR && in->opcode != MACH_BR_IF &&
+        in->opcode != MACH_NOP && in->opcode != MACH_RET)
       return false;
   }
   return has_float;
@@ -2951,8 +2896,7 @@ static bool mach_param_slots(const mach_func_t *mach, bool *params) {
         return false;
       }
       stored[in->dst.as.frame_index] = true;
-    } else if (in->opcode == MACH_LOAD &&
-               in->src0.kind == MACH_OPERAND_FRAME) {
+    } else if (in->opcode == MACH_LOAD && in->src0.kind == MACH_OPERAND_FRAME) {
       if (in->src0.as.frame_index >= mach->frame_slot_len) {
         free(stored);
         return false;
@@ -2996,14 +2940,12 @@ static bool mach_spill_params(x64_mach_enc_t *e) {
     bool is_f32 = mach->frame_slots[slot].type == MACH_TYPE_F32;
     bool is_f64 = mach->frame_slots[slot].type == MACH_TYPE_F64;
     bool is_fp = is_f32 || is_f64;
-    bool from_stack = is_win
-                          ? ordinal >= e->target->gp_arg_reg_count
-                          : is_fp ? fp_arg >= e->target->fp_arg_reg_count
-                                  : gp_arg >= e->target->gp_arg_reg_count;
+    bool from_stack = is_win  ? ordinal >= e->target->gp_arg_reg_count
+                      : is_fp ? fp_arg >= e->target->fp_arg_reg_count
+                              : gp_arg >= e->target->gp_arg_reg_count;
     int dst = -8 * (e->cs_slots + (int)slot + 1);
     if (from_stack) {
-      int incoming = is_win ? 16 + (int)ordinal * 8
-                            : 16 + (int)stack_arg * 8;
+      int incoming = is_win ? 16 + (int)ordinal * 8 : 16 + (int)stack_arg * 8;
       if (is_fp) {
         if (!mach_load_xmm0(e, incoming, is_f32) ||
             !mach_store_xmm0(e, dst, is_f32)) {
@@ -3041,16 +2983,17 @@ static bool mach_spill_params(x64_mach_enc_t *e) {
 }
 
 /*
- * SSE scalar op xmm0, mem: F2/F3 0F opc 85 disp — opc: 58 add 5c sub 59 mul 5e div
+ * SSE scalar op xmm0, mem: F2/F3 0F opc 85 disp — opc: 58 add 5c sub 59 mul 5e
+ * div
  */
-static bool mach_sse_op_mem(x64_mach_enc_t *e, int off, bool f32, unsigned opc) {
+static bool mach_sse_op_mem(x64_mach_enc_t *e, int off, bool f32,
+                            unsigned opc) {
   return mach_u8(e, f32 ? 0xf3 : 0xf2) && mach_u8(e, 0x0f) && mach_u8(e, opc) &&
          mach_u8(e, 0x85) && mach_i32(e, off);
 }
 
-
 static bool mach_profile_hot_loop_block(const mach_func_t *mach,
-                                           uint32_t block) {
+                                        uint32_t block) {
   if (!mach || block >= mach->block_len)
     return false;
   uint32_t source_pc = mach->blocks[block].source_pc;
@@ -3058,8 +3001,8 @@ static bool mach_profile_hot_loop_block(const mach_func_t *mach,
 }
 
 static size_t mach_regalloc_hot_peak_live(const mach_func_t *mach,
-                                             const mach_regalloc_t *a,
-                                             size_t inst_len) {
+                                          const mach_regalloc_t *a,
+                                          size_t inst_len) {
   if (!mach || !a || !inst_len)
     return 0;
   int *delta = calloc(inst_len + 1, sizeof(*delta));
@@ -3087,9 +3030,8 @@ static size_t mach_regalloc_hot_peak_live(const mach_func_t *mach,
 }
 
 static void mach_regalloc_summarize(const mach_func_t *mach,
-                                       const mach_regalloc_t *a,
-                                       size_t inst_len,
-                                       native_regalloc_metrics_t *out) {
+                                    const mach_regalloc_t *a, size_t inst_len,
+                                    native_regalloc_metrics_t *out) {
   if (!out)
     return;
   *out = (native_regalloc_metrics_t){0};
@@ -3117,9 +3059,9 @@ static void mach_regalloc_summarize(const mach_func_t *mach,
 }
 
 bool native_x64_regalloc_metrics(const mach_func_t *mach,
-                                    native_regalloc_metrics_t *gpr,
-                                    native_regalloc_metrics_t *fpr,
-                                    native_regalloc_metrics_t *vector) {
+                                 native_regalloc_metrics_t *gpr,
+                                 native_regalloc_metrics_t *fpr,
+                                 native_regalloc_metrics_t *vector) {
   if (gpr)
     *gpr = (native_regalloc_metrics_t){0};
   if (fpr)
@@ -3145,12 +3087,10 @@ bool native_x64_regalloc_metrics(const mach_func_t *mach,
 
   bool fp_eligible = mach_float_fast_eligible(mach);
   for (size_t i = 0; fp_eligible && i < mach->inst_len; ++i)
-    if (mach->insts[i].opcode == MACH_SIN ||
-        mach->insts[i].opcode == MACH_COS)
+    if (mach->insts[i].opcode == MACH_SIN || mach->insts[i].opcode == MACH_COS)
       fp_eligible = false;
   if (mach->vreg_len && fp_eligible) {
-    if (!mach_regalloc_build_class(mach, MACH_REGCLASS_FPR,
-                                      MFP_COLOR_N, &a)) {
+    if (!mach_regalloc_build_class(mach, MACH_REGCLASS_FPR, MFP_COLOR_N, &a)) {
       mach_regalloc_free(&a);
       return false;
     }
@@ -3159,8 +3099,8 @@ bool native_x64_regalloc_metrics(const mach_func_t *mach,
   }
 
   if (mach->vreg_len && mach_vector_fast_eligible(mach)) {
-    if (!mach_regalloc_build_class(mach, MACH_REGCLASS_VECTOR,
-                                      MVEC_COLOR_N, &a)) {
+    if (!mach_regalloc_build_class(mach, MACH_REGCLASS_VECTOR, MVEC_COLOR_N,
+                                   &a)) {
       mach_regalloc_free(&a);
       return false;
     }
@@ -3171,19 +3111,18 @@ bool native_x64_regalloc_metrics(const mach_func_t *mach,
 }
 
 static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
-                                bool tag_return) {
+                                 bool tag_return) {
   (void)tag_return;
   const mach_func_t *mach = e->mach;
-  e->inst_offsets = calloc(mach->inst_len ? mach->inst_len : 1,
-                           sizeof(*e->inst_offsets));
+  e->inst_offsets =
+      calloc(mach->inst_len ? mach->inst_len : 1, sizeof(*e->inst_offsets));
   if (!e->inst_offsets && mach->inst_len)
     return mach_err(e, "x64 machine form encode: OOM (source map)");
   for (size_t i = 0; i < mach->inst_len; ++i)
     e->inst_offsets[i] = SIZE_MAX;
   e->fp_fast_path = mach_float_fast_eligible(mach);
   for (size_t i = 0; e->fp_fast_path && i < mach->inst_len; ++i)
-    if (mach->insts[i].opcode == MACH_SIN ||
-        mach->insts[i].opcode == MACH_COS)
+    if (mach->insts[i].opcode == MACH_SIN || mach->insts[i].opcode == MACH_COS)
       e->fp_fast_path = false;
   e->vec_fast_path = mach_vector_fast_eligible(mach);
   e->last_rax_valid = false;
@@ -3221,14 +3160,18 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   bool has_pointer_constructor_call = false;
   for (size_t i = 0; i < mach->inst_len; ++i) {
     const mach_inst_t *in = &mach->insts[i];
-    if (in->opcode == MACH_CALL &&
-        in->src0.kind == MACH_OPERAND_SYMBOL && in->src0.as.symbol &&
+    if (in->opcode == MACH_CALL && in->src0.kind == MACH_OPERAND_SYMBOL &&
+        in->src0.as.symbol &&
         (monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_LIST_NEW) ||
-         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_LIST_NEW_SIZED) ||
+         monad_runtime_symbol_is(in->src0.as.symbol,
+                                 MONAD_RUNTIME_LIST_NEW_SIZED) ||
          monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_MALLOC) ||
-         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_MALLOC_I64) ||
-         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_ZALLOC_RAW) ||
-         monad_runtime_symbol_is(in->src0.as.symbol, MONAD_RUNTIME_TBUF_NEW_RAW))) {
+         monad_runtime_symbol_is(in->src0.as.symbol,
+                                 MONAD_RUNTIME_MALLOC_I64) ||
+         monad_runtime_symbol_is(in->src0.as.symbol,
+                                 MONAD_RUNTIME_ZALLOC_RAW) ||
+         monad_runtime_symbol_is(in->src0.as.symbol,
+                                 MONAD_RUNTIME_TBUF_NEW_RAW))) {
       has_pointer_constructor_call = true;
     }
   }
@@ -3272,8 +3215,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
       e->fp_color_seeded = calloc(mach->vreg_len, sizeof(*e->fp_color_seeded));
     }
     if (!e->fp_color_seeded ||
-        !mach_regalloc_build_class(mach, MACH_REGCLASS_FPR,
-                                       MFP_COLOR_N, &e->fp_regalloc)) {
+        !mach_regalloc_build_class(mach, MACH_REGCLASS_FPR, MFP_COLOR_N,
+                                   &e->fp_regalloc)) {
       if (e->fp_color_seeded && e->fp_color_seeded != fp_color_seeded_stack)
         free(e->fp_color_seeded);
       e->fp_color_seeded = NULL;
@@ -3287,11 +3230,12 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
       e->vec_color_seeded = vec_color_seeded_stack;
       memset(e->vec_color_seeded, 0, mach->vreg_len * sizeof(bool));
     } else {
-      e->vec_color_seeded = calloc(mach->vreg_len, sizeof(*e->vec_color_seeded));
+      e->vec_color_seeded =
+          calloc(mach->vreg_len, sizeof(*e->vec_color_seeded));
     }
     if (!e->vec_color_seeded ||
-        !mach_regalloc_build_class(mach, MACH_REGCLASS_VECTOR,
-                                       MVEC_COLOR_N, &e->vec_regalloc)) {
+        !mach_regalloc_build_class(mach, MACH_REGCLASS_VECTOR, MVEC_COLOR_N,
+                                   &e->vec_regalloc)) {
       if (e->vec_color_seeded && e->vec_color_seeded != vec_color_seeded_stack)
         free(e->vec_color_seeded);
       e->vec_color_seeded = NULL;
@@ -3315,7 +3259,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
       free(imm_fold_known);
       free(addr_fold);
       free(addr_fold_known);
-      return mach_err(e, "x64 machine form encode: OOM (rematerialization map)");
+      return mach_err(e,
+                      "x64 machine form encode: OOM (rematerialization map)");
     }
     if (!mach_build_imm_fold(mach, imm_fold, imm_fold_known)) {
       free(imm_fold);
@@ -3333,8 +3278,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
       const size_t aend = aentry->first_inst + aentry->inst_count;
       for (size_t i = aentry->first_inst; i < aend && i < mach->inst_len; ++i) {
         const mach_inst_t *ci = &mach->insts[i];
-        if (ci->opcode == MACH_LEA &&
-            ci->dst.kind == MACH_OPERAND_VREG &&
+        if (ci->opcode == MACH_LEA && ci->dst.kind == MACH_OPERAND_VREG &&
             ci->dst.as.reg < mach->vreg_len &&
             (ci->src0.kind == MACH_OPERAND_FRAME ||
              ci->src0.kind == MACH_OPERAND_SYMBOL)) {
@@ -3361,9 +3305,11 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   size_t frame_slots_bytes = 0;
   for (size_t slot = 0; slot < mach->frame_slot_len; ++slot) {
     size_t ssz = mach->frame_slots[slot].size;
-    if (ssz < 8) ssz = 8;
+    if (ssz < 8)
+      ssz = 8;
     size_t salign = mach->frame_slots[slot].align;
-    if (salign < 1) salign = 1;
+    if (salign < 1)
+      salign = 1;
     frame_slots_bytes = (frame_slots_bytes + salign - 1) & ~(salign - 1);
     frame_slots_bytes += ssz;
   }
@@ -3377,13 +3323,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   if ((e->cs_slots & 1) != 0)
     frame += 8;
   if (((size_t)e->cs_slots * 8u + (size_t)frame) % 16u != 0)
-    return mach_err(e, "x64 machine form encode: internal stack alignment error");
+    return mach_err(e,
+                    "x64 machine form encode: internal stack alignment error");
 
   /*
    * push %rbp; mov %rsp,%rbp
    */
-  if (!mach_u8(e, 0x55) || !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
-      !mach_u8(e, 0xe5))
+  if (!mach_u8(e, 0x55) || !mach_rex(e, true, false, false, false) ||
+      !mach_u8(e, 0x89) || !mach_u8(e, 0xe5))
     return false;
   if (!mach_push_callee_saves(e, save_mask))
     return false;
@@ -3391,8 +3338,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
     /*
      * sub $frame, %rsp
      */
-    if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) || !mach_u8(e, 0xec) ||
-        !mach_i32(e, frame))
+    if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) ||
+        !mach_u8(e, 0xec) || !mach_i32(e, frame))
       return false;
   }
   e->last_rax_valid = false;
@@ -3404,13 +3351,12 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   if (base_name && symbol_prefix_len &&
       strncmp(base_name, symbol_prefix, symbol_prefix_len) == 0)
     base_name += symbol_prefix_len;
-  if (base_name && strcmp(base_name, "main") == 0 &&
-      e->target && e->target->abi == NATIVE_ABI_SYSV) {
+  if (base_name && strcmp(base_name, "main") == 0 && e->target &&
+      e->target->abi == NATIVE_ABI_SYSV) {
     char set_args[256];
     snprintf(set_args, sizeof(set_args), "%s%s%s", symbol_prefix,
              MONAD_RUNTIME_SYMBOL_PREFIX, "aot_set_args");
-    if (!mach_u8(e, 0xe8) ||
-        !mach_add_reloc(e, set_args, OBJ_RELOC_PLT32) ||
+    if (!mach_u8(e, 0xe8) || !mach_add_reloc(e, set_args, OBJ_RELOC_PLT32) ||
         !mach_i32(e, 0))
       return false;
   }
@@ -3426,8 +3372,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
       e->def_inst[v] = SIZE_MAX;
     for (size_t i = 0; i < mach->inst_len; ++i) {
       const mach_inst_t *mi = &mach->insts[i];
-      if (mi->dst.kind == MACH_OPERAND_VREG &&
-          mi->dst.as.reg < mach->vreg_len)
+      if (mi->dst.kind == MACH_OPERAND_VREG && mi->dst.as.reg < mach->vreg_len)
         e->def_inst[mi->dst.as.reg] = i;
     }
   }
@@ -3454,8 +3399,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
     for (uint32_t v = 0; v < e->colors_len; ++v) {
       if (e->force_stack_reads)
         break; /* stack-home mode: no colored-register caching at all */
-      const mach_live_segment_t *seg =
-          mach_segment_at(e, v, blk->first_inst);
+      const mach_live_segment_t *seg = mach_segment_at(e, v, blk->first_inst);
       if (seg && seg->carried && seg->color >= 0)
         e->color_seeded[v] = true;
     }
@@ -3506,8 +3450,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             /*
              * Broadcast imm to both qwords via two stores.
              */
-            if (!mach_mov_rax_imm(e, in->src0.as.imm) || !mach_store_rax(e, dst) ||
-                !mach_store_rax(e, dst - 8))
+            if (!mach_mov_rax_imm(e, in->src0.as.imm) ||
+                !mach_store_rax(e, dst) || !mach_store_rax(e, dst - 8))
               return false;
           } else if (mach_is_v128(mach, &in->src0)) {
             if (!mach_load_xmm0_v128(e, a) || !mach_store_xmm0_v128(e, dst))
@@ -3516,22 +3460,21 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             /*
              * SET1_I64: movq scalar→xmm0; punpcklqdq self (broadcast).
              */
-            if (!mach_load_rax(e, a) || !mach_u8(e, 0x66) || !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x0f) || !mach_u8(e, 0x6e) || !mach_u8(e, 0xc0) ||
-                !mach_u8(e, 0x66) || !mach_u8(e, 0x0f) || !mach_u8(e, 0x6c) ||
-                !mach_u8(e, 0xc0) || !mach_store_xmm0_v128(e, dst))
+            if (!mach_load_rax(e, a) || !mach_u8(e, 0x66) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
+                !mach_u8(e, 0x6e) || !mach_u8(e, 0xc0) || !mach_u8(e, 0x66) ||
+                !mach_u8(e, 0x0f) || !mach_u8(e, 0x6c) || !mach_u8(e, 0xc0) ||
+                !mach_store_xmm0_v128(e, dst))
               return false;
           } else if (vt == MACH_TYPE_V256_I64) {
             /*
              * SET1_I64 ymm: vpbroadcastq ymm0, [rbp+a]
              * VEX.256.66.0F38.W1 59 /r → C4 E3 FD 59 85 disp32
              */
-            if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe2) ||
-                !mach_u8(e, 0xfd) || !mach_u8(e, 0x59) ||
-                !mach_u8(e, 0x85) || !mach_i32(e, a) ||
-                !mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                !mach_u8(e, 0x7d) || !mach_u8(e, 0x7f) ||
-                !mach_u8(e, 0x85) || !mach_i32(e, dst))
+            if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe2) || !mach_u8(e, 0xfd) ||
+                !mach_u8(e, 0x59) || !mach_u8(e, 0x85) || !mach_i32(e, a) ||
+                !mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7d) ||
+                !mach_u8(e, 0x7f) || !mach_u8(e, 0x85) || !mach_i32(e, dst))
               return false;
           } else if (vt == MACH_TYPE_V128_F64) {
             /*
@@ -3555,18 +3498,19 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         }
         if (mach_is_float(mach, &in->dst)) {
           bool f32 = mach_is_f32(mach, &in->dst);
-          bool bitwise_gpr_source =
-              in->src0.kind != MACH_OPERAND_IMM &&
-              !mach_is_float(mach, &in->src0);
+          bool bitwise_gpr_source = in->src0.kind != MACH_OPERAND_IMM &&
+                                    !mach_is_float(mach, &in->src0);
           if (e->fp_fast_path && !bitwise_gpr_source) {
             if (!mach_float_copy(e, &in->dst, &in->src0, dst, f32))
               return false;
           } else if (in->src0.kind == MACH_OPERAND_IMM) {
             if (!mach_mov_rax_imm(e, in->src0.as.imm) || !mach_u8(e, 0x66) ||
-                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) || !mach_u8(e, 0x6e) ||
-                !mach_u8(e, 0xc0) || !mach_store_xmm0(e, dst, f32))
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
+                !mach_u8(e, 0x6e) || !mach_u8(e, 0xc0) ||
+                !mach_store_xmm0(e, dst, f32))
               return false;
-          } else if (!mach_load_xmm0(e, a, f32) || !mach_store_xmm0(e, dst, f32))
+          } else if (!mach_load_xmm0(e, a, f32) ||
+                     !mach_store_xmm0(e, dst, f32))
             return false;
           break;
         }
@@ -3578,8 +3522,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          */
         if (in->src0.kind == MACH_OPERAND_VREG &&
             in->dst.kind == MACH_OPERAND_VREG && e->color_seeded &&
-            in->src0.as.reg < e->colors_len &&
-            in->dst.as.reg < e->colors_len) {
+            in->src0.as.reg < e->colors_len && in->dst.as.reg < e->colors_len) {
           int sp = mach_vreg_preg(e, in->src0.as.reg);
           int dp = mach_vreg_preg(e, in->dst.as.reg);
           /*
@@ -3591,8 +3534,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
            */
           const mach_live_segment_t *dseg =
               mach_segment_at(e, in->dst.as.reg, e->cur_inst);
-          if (sp >= 0 && sp == dp && dseg &&
-              e->color_seeded[in->src0.as.reg] &&
+          if (sp >= 0 && sp == dp && dseg && e->color_seeded[in->src0.as.reg] &&
               (dseg->carried ||
                (!mach_vreg_future_use_requires_home(e, in->dst.as.reg) &&
                 !mach_vreg_used_in_later_block(e, in->dst.as.reg)))) {
@@ -3628,23 +3570,21 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
              * vmovdqa ymm0, [rbp+disp32] — VEX.256.66.0F 6F /r
              */
             if (in->src0.kind == MACH_OPERAND_FRAME) {
-              if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                  !mach_u8(e, 0x7e) || !mach_u8(e, 0x6f) ||
-                  !mach_u8(e, 0x85) || !mach_i32(e, a))
+              if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
+                  !mach_u8(e, 0x6f) || !mach_u8(e, 0x85) || !mach_i32(e, a))
                 return false;
             } else if (in->src0.kind == MACH_OPERAND_VREG) {
               if (!mach_load_rax(e, a) || !mach_u8(e, 0xc4) ||
-                  !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
-                  !mach_u8(e, 0x6f) || !mach_u8(e, 0x00))
+                  !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) || !mach_u8(e, 0x6f) ||
+                  !mach_u8(e, 0x00))
                 return false;
             } else
               return mach_err(e, "x64 machine form encode: v256 load");
             /*
              * Store ymm0 back to home.
              */
-            if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                !mach_u8(e, 0x7e) || !mach_u8(e, 0x7f) ||
-                !mach_u8(e, 0x85) || !mach_i32(e, dst))
+            if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
+                !mach_u8(e, 0x7f) || !mach_u8(e, 0x85) || !mach_i32(e, dst))
               return false;
             break;
           }
@@ -3652,8 +3592,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             if (!mach_load_xmm0_v128(e, a) || !mach_store_xmm0_v128(e, dst))
               return false;
           } else if (in->src0.kind == MACH_OPERAND_VREG) {
-            if (!mach_load_rax(e, a) || !mach_u8(e, 0xf3) || !mach_u8(e, 0x0f) ||
-                !mach_u8(e, 0x6f) || !mach_u8(e, 0x00) ||
+            if (!mach_load_rax(e, a) || !mach_u8(e, 0xf3) ||
+                !mach_u8(e, 0x0f) || !mach_u8(e, 0x6f) || !mach_u8(e, 0x00) ||
                 !mach_store_xmm0_v128(e, dst))
               return false;
           } else
@@ -3690,8 +3630,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               return false;
             if (!mach_u8(e, f32 ? 0xf3 : 0xf2) ||
                 !mach_rex_for_addr(e, &A, false, reg >= 8) ||
-                !mach_u8(e, 0x0f) ||
-                !mach_u8(e, 0x10) || !mach_emit_mem(e, &A, reg & 7))
+                !mach_u8(e, 0x0f) || !mach_u8(e, 0x10) ||
+                !mach_emit_mem(e, &A, reg & 7))
               return false;
             if (dreg >= 0) {
               if (e->fp_color_seeded)
@@ -3710,9 +3650,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (!mach_resolve_mem_addr(e, &in->src0, &A))
             return false;
           if (in->byte_width) {
-            if (!mach_rex_for_addr(e, &A, false, false) ||
-                !mach_u8(e, 0x0f) || !mach_u8(e, 0xb6) ||
-                !mach_emit_mem(e, &A, 0))
+            if (!mach_rex_for_addr(e, &A, false, false) || !mach_u8(e, 0x0f) ||
+                !mach_u8(e, 0xb6) || !mach_emit_mem(e, &A, 0))
               return false;
           } else if (!mach_rex_for_addr(e, &A, true, false) ||
                      !mach_u8(e, 0x8b) || !mach_emit_mem(e, &A, 0)) {
@@ -3740,26 +3679,24 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
              * Load src0 to ymm0, then vmovdqa [dest], ymm0.
              */
             if (in->src0.kind == MACH_OPERAND_FRAME) {
-              if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                  !mach_u8(e, 0x7e) || !mach_u8(e, 0x6f) ||
-                  !mach_u8(e, 0x85) || !mach_i32(e, a))
+              if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
+                  !mach_u8(e, 0x6f) || !mach_u8(e, 0x85) || !mach_i32(e, a))
                 return false;
             } else if (in->src0.kind == MACH_OPERAND_VREG) {
               if (!mach_load_rax(e, a) || !mach_u8(e, 0xc4) ||
-                  !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
-                  !mach_u8(e, 0x6f) || !mach_u8(e, 0x00))
+                  !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) || !mach_u8(e, 0x6f) ||
+                  !mach_u8(e, 0x00))
                 return false;
             } else
               return mach_err(e, "x64 machine form encode: v256 store src");
             if (in->dst.kind == MACH_OPERAND_FRAME) {
-              if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                  !mach_u8(e, 0x7e) || !mach_u8(e, 0x7f) ||
-                  !mach_u8(e, 0x85) || !mach_i32(e, dst))
+              if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
+                  !mach_u8(e, 0x7f) || !mach_u8(e, 0x85) || !mach_i32(e, dst))
                 return false;
             } else if (in->dst.kind == MACH_OPERAND_VREG) {
               if (!mach_load_rax(e, dst) || !mach_u8(e, 0xc4) ||
-                  !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) ||
-                  !mach_u8(e, 0x7f) || !mach_u8(e, 0x00))
+                  !mach_u8(e, 0xe1) || !mach_u8(e, 0x7e) || !mach_u8(e, 0x7f) ||
+                  !mach_u8(e, 0x00))
                 return false;
             } else
               return mach_err(e, "x64 machine form encode: v256 store");
@@ -3788,7 +3725,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               if (!mach_load_float_operand(e, &in->src0, f32, 14, &reg) ||
                   !mach_store_xmm(e, dst, f32, reg))
                 return false;
-            } else if (!mach_load_xmm0(e, a, f32) || !mach_store_xmm0(e, dst, f32))
+            } else if (!mach_load_xmm0(e, a, f32) ||
+                       !mach_store_xmm0(e, dst, f32))
               return false;
           } else if (in->dst.kind == MACH_OPERAND_VREG) {
             unsigned reg = 14;
@@ -3799,14 +3737,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               if (!mach_load_float_operand(e, &in->src0, f32, 14, &reg) ||
                   !mach_u8(e, f32 ? 0xf3 : 0xf2) ||
                   !mach_rex_for_addr(e, &A, false, reg >= 8) ||
-                  !mach_u8(e, 0x0f) ||
-                  !mach_u8(e, 0x11) || !mach_emit_mem(e, &A, reg & 7))
+                  !mach_u8(e, 0x0f) || !mach_u8(e, 0x11) ||
+                  !mach_emit_mem(e, &A, reg & 7))
                 return false;
             } else if (!mach_load_xmm0(e, a, f32) ||
                        !mach_u8(e, f32 ? 0xf3 : 0xf2) ||
                        !mach_rex_for_addr(e, &A, false, false) ||
-                       !mach_u8(e, 0x0f) ||
-                       !mach_u8(e, 0x11) || !mach_emit_mem(e, &A, 0))
+                       !mach_u8(e, 0x0f) || !mach_u8(e, 0x11) ||
+                       !mach_emit_mem(e, &A, 0))
               return false;
           }
           break;
@@ -3836,21 +3774,19 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                   !mach_u8(e, (unsigned char)simm))
                 return false;
             } else {
-              if (!mach_rex_for_addr(e, &A, true, false) ||
-                  !mach_u8(e, 0xc7) || !mach_emit_mem(e, &A, 0) ||
-                  !mach_i32(e, (int32_t)simm))
+              if (!mach_rex_for_addr(e, &A, true, false) || !mach_u8(e, 0xc7) ||
+                  !mach_emit_mem(e, &A, 0) || !mach_i32(e, (int32_t)simm))
                 return false;
             }
           } else {
-            if (!mach_load_op_rax(e, &in->src0) ||
-                !mach_mov_reg_rax(e, 10))
+            if (!mach_load_op_rax(e, &in->src0) || !mach_mov_reg_rax(e, 10))
               return false;
             x64_mem_addr_t A;
             if (!mach_resolve_mem_addr(e, &in->dst, &A))
               return false;
             if (in->byte_width) {
-              if (!mach_rex_for_addr(e, &A, false, true) ||
-                  !mach_u8(e, 0x88) || !mach_emit_mem(e, &A, 2))
+              if (!mach_rex_for_addr(e, &A, false, true) || !mach_u8(e, 0x88) ||
+                  !mach_emit_mem(e, &A, 2))
                 return false;
             } else if (!mach_rex_for_addr(e, &A, true, true) ||
                        !mach_u8(e, 0x89) || !mach_emit_mem(e, &A, 2)) {
@@ -3861,14 +3797,16 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         break;
       case MACH_LEA:
         if (in->src0.kind == MACH_OPERAND_FRAME) {
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) || !mach_u8(e, 0x85) ||
-              !mach_i32(e, a) || !mach_commit_vreg(e, &in->dst, dst))
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) ||
+              !mach_u8(e, 0x85) || !mach_i32(e, a) ||
+              !mach_commit_vreg(e, &in->dst, dst))
             return false;
         } else if (in->src0.kind == MACH_OPERAND_SYMBOL && in->src0.as.symbol) {
           /*
            * leaq sym(%rip), %rax — 48 8d 05 rel32
            */
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) || !mach_u8(e, 0x05) ||
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) ||
+              !mach_u8(e, 0x05) ||
               !mach_add_reloc(e, in->src0.as.symbol, OBJ_RELOC_PC32) ||
               !mach_i32(e, 0) || !mach_commit_vreg(e, &in->dst, dst))
             return false;
@@ -3905,7 +3843,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               e->fp_color_seeded[in->dst.as.reg] = true;
           }
           break;
-        } else if (mach_is_f32(mach, &in->dst) && mach_is_i64(mach, &in->src0)) {
+        } else if (mach_is_f32(mach, &in->dst) &&
+                   mach_is_i64(mach, &in->src0)) {
           /* Upstream declared dreg `unsigned` with a -1 sentinel, making
            * the >= 0 checks vacuous and emitting a wrong ModRM reg field
            * when the destination is not a vreg. Keep the int semantics the
@@ -3925,7 +3864,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               e->fp_color_seeded[in->dst.as.reg] = true;
           }
           break;
-        } else if (mach_is_f64(mach, &in->dst) && mach_is_f32(mach, &in->src0)) {
+        } else if (mach_is_f64(mach, &in->dst) &&
+                   mach_is_f32(mach, &in->src0)) {
           /*
            * cvtss2sd: the source may be a fast-path-colored float vreg whose
            * home slot was never written (mach_float_copy skips the home store
@@ -3949,7 +3889,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               e->fp_color_seeded[in->dst.as.reg] = true;
           } else if (!mach_store_xmm(e, dst, false, d))
             return false;
-        } else if (mach_is_f32(mach, &in->dst) && mach_is_f64(mach, &in->src0)) {
+        } else if (mach_is_f32(mach, &in->dst) &&
+                   mach_is_f64(mach, &in->src0)) {
           /*
            * cvtsd2ss: same colored-source handling as cvtss2sd above.
            */
@@ -3980,9 +3921,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (src_reg != 0 && !mach_sse_mov_reg(e, 0, src_reg, f32))
             return false;
           if (!mach_u8(e, f32 ? 0xf3 : 0xf2) ||
-              !mach_rex(e, true, false, false, false) ||
-              !mach_u8(e, 0x0f) || !mach_u8(e, 0x2c) ||
-              !mach_u8(e, 0xc0) ||
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
+              !mach_u8(e, 0x2c) || !mach_u8(e, 0xc0) ||
               !mach_commit_vreg(e, &in->dst, dst))
             return false;
         } else
@@ -3992,7 +3932,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         bool is_f32 = false;
         if (mach_is_f64(mach, &in->dst) && mach_is_f64(mach, &in->src0)) {
           is_f32 = false;
-        } else if (mach_is_f32(mach, &in->dst) && mach_is_f32(mach, &in->src0)) {
+        } else if (mach_is_f32(mach, &in->dst) &&
+                   mach_is_f32(mach, &in->src0)) {
           is_f32 = true;
         } else
           return mach_err(e, "x64 machine form encode: unsupported SQRT type");
@@ -4008,7 +3949,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           return false;
         if (src_reg != d && !mach_sse_mov_reg(e, d, src_reg, is_f32))
           return false;
-        
+
         if (!mach_sse_op_reg(e, d, d, is_f32, 0x51))
           return false;
 
@@ -4043,29 +3984,23 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         if (mach_is_v128(mach, &in->dst)) {
           mach_type_t vt = mach_v128_type(mach, &in->dst);
           if (e->vec_fast_path && vt != MACH_TYPE_V256_I64) {
-            unsigned prefix = vt == MACH_TYPE_V128_I64 ||
-                                      vt == MACH_TYPE_V128_F64
-                                  ? 0x66
-                                  : 0;
-            unsigned opc = in->opcode == MACH_ADD ? 0x58
-                          : in->opcode == MACH_SUB ? 0x5c
-                          : in->opcode == MACH_MUL ? 0x59
-                          : in->opcode == MACH_DIV ? 0x5e
-                          : vt == MACH_TYPE_V128_I64 &&
-                                    in->opcode == MACH_AND
-                                ? 0xdb
-                          : vt == MACH_TYPE_V128_I64 &&
-                                    in->opcode == MACH_OR
-                                ? 0xeb
-                          : vt == MACH_TYPE_V128_I64 &&
-                                    in->opcode == MACH_XOR
-                                ? 0xef
-                                : 0xff;
+            unsigned prefix =
+                vt == MACH_TYPE_V128_I64 || vt == MACH_TYPE_V128_F64 ? 0x66 : 0;
+            unsigned opc =
+                in->opcode == MACH_ADD                               ? 0x58
+                : in->opcode == MACH_SUB                             ? 0x5c
+                : in->opcode == MACH_MUL                             ? 0x59
+                : in->opcode == MACH_DIV                             ? 0x5e
+                : vt == MACH_TYPE_V128_I64 && in->opcode == MACH_AND ? 0xdb
+                : vt == MACH_TYPE_V128_I64 && in->opcode == MACH_OR  ? 0xeb
+                : vt == MACH_TYPE_V128_I64 && in->opcode == MACH_XOR ? 0xef
+                                                                     : 0xff;
             if (opc == 0xff ||
                 (vt != MACH_TYPE_V128_I64 &&
                  (in->opcode == MACH_AND || in->opcode == MACH_OR ||
                   in->opcode == MACH_XOR)))
-              return mach_err(e, "x64 machine form encode: unsupported vector ALU");
+              return mach_err(
+                  e, "x64 machine form encode: unsupported vector ALU");
             if (!mach_vector_binop(e, in, dst, prefix, opc))
               return false;
             break;
@@ -4073,10 +4008,10 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (e->vec_fast_path && vt == MACH_TYPE_V256_I64 &&
               in->opcode != MACH_MUL && in->opcode != MACH_DIV &&
               in->opcode != MACH_SHL && in->opcode != MACH_SAR) {
-            unsigned char opc = in->opcode == MACH_ADD ? 0xd4
-                              : in->opcode == MACH_SUB ? 0xfb
-                              : in->opcode == MACH_AND ? 0xdb
-                              : in->opcode == MACH_OR  ? 0xeb
+            unsigned char opc = in->opcode == MACH_ADD   ? 0xd4
+                                : in->opcode == MACH_SUB ? 0xfb
+                                : in->opcode == MACH_AND ? 0xdb
+                                : in->opcode == MACH_OR  ? 0xeb
                                                          : 0xef;
             if (!mach_vector_ymm_binop(e, in, dst, opc))
               return false;
@@ -4089,11 +4024,12 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
              * paddq/psubq/pand/por/pxor — no packed i64 mul/div.
              */
             if (in->opcode == MACH_MUL || in->opcode == MACH_DIV)
-              return mach_err(e, "x64 machine form encode: no packed i64 mul/div");
-            unsigned char opc = in->opcode == MACH_ADD ? 0xd4
-                              : in->opcode == MACH_SUB ? 0xfb
-                              : in->opcode == MACH_AND ? 0xdb
-                              : in->opcode == MACH_OR  ? 0xeb
+              return mach_err(e,
+                              "x64 machine form encode: no packed i64 mul/div");
+            unsigned char opc = in->opcode == MACH_ADD   ? 0xd4
+                                : in->opcode == MACH_SUB ? 0xfb
+                                : in->opcode == MACH_AND ? 0xdb
+                                : in->opcode == MACH_OR  ? 0xeb
                                                          : 0xef;
             if (!mach_u8(e, 0x66) || !mach_u8(e, 0x0f) || !mach_u8(e, opc) ||
                 !mach_u8(e, 0x85) || !mach_i32(e, b) ||
@@ -4104,30 +4040,31 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
              * vpaddq/vpsubq/vpand/vpor/vpxor ymm — VEX.256.66.0F.W1 opc
              */
             if (in->opcode == MACH_MUL || in->opcode == MACH_DIV)
-              return mach_err(e, "x64 machine form encode: no packed i64 mul/div");
-            unsigned char opc = in->opcode == MACH_ADD ? 0xd4
-                              : in->opcode == MACH_SUB ? 0xfb
-                              : in->opcode == MACH_AND ? 0xdb
-                              : in->opcode == MACH_OR  ? 0xeb
+              return mach_err(e,
+                              "x64 machine form encode: no packed i64 mul/div");
+            unsigned char opc = in->opcode == MACH_ADD   ? 0xd4
+                                : in->opcode == MACH_SUB ? 0xfb
+                                : in->opcode == MACH_AND ? 0xdb
+                                : in->opcode == MACH_OR  ? 0xeb
                                                          : 0xef;
-            if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                !mach_u8(e, 0x7d) || !mach_u8(e, opc) ||
-                !mach_u8(e, 0x85) || !mach_i32(e, b) ||
-                !mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) ||
-                !mach_u8(e, 0x7d) || !mach_u8(e, 0x7f) ||
-                !mach_u8(e, 0x85) || !mach_i32(e, dst))
+            if (!mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7d) ||
+                !mach_u8(e, opc) || !mach_u8(e, 0x85) || !mach_i32(e, b) ||
+                !mach_u8(e, 0xc4) || !mach_u8(e, 0xe1) || !mach_u8(e, 0x7d) ||
+                !mach_u8(e, 0x7f) || !mach_u8(e, 0x85) || !mach_i32(e, dst))
               return false;
           } else if (vt == MACH_TYPE_V128_F64) {
             /*
              * addpd/subpd/mulpd/divpd — 66 0F opc
              */
             if (in->opcode == MACH_AND || in->opcode == MACH_OR ||
-                in->opcode == MACH_XOR || in->opcode == MACH_SHL || in->opcode == MACH_SAR || in->opcode == MACH_ROR)
-              return mach_err(e, "x64 machine form encode: no packed f64 bitwise/shift");
-            unsigned char opc = in->opcode == MACH_ADD ? 0x58
-                              : in->opcode == MACH_SUB ? 0x5c
-                              : in->opcode == MACH_MUL ? 0x59
-                              : in->opcode == MACH_DIV ? 0x5e
+                in->opcode == MACH_XOR || in->opcode == MACH_SHL ||
+                in->opcode == MACH_SAR || in->opcode == MACH_ROR)
+              return mach_err(
+                  e, "x64 machine form encode: no packed f64 bitwise/shift");
+            unsigned char opc = in->opcode == MACH_ADD   ? 0x58
+                                : in->opcode == MACH_SUB ? 0x5c
+                                : in->opcode == MACH_MUL ? 0x59
+                                : in->opcode == MACH_DIV ? 0x5e
                                                          : 0xff;
             if (opc == 0xff || !mach_u8(e, 0x66) || !mach_u8(e, 0x0f) ||
                 !mach_u8(e, opc) || !mach_u8(e, 0x85) || !mach_i32(e, b) ||
@@ -4138,12 +4075,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
              * addps/subps/mulps/divps — 0F opc
              */
             if (in->opcode == MACH_AND || in->opcode == MACH_OR ||
-                in->opcode == MACH_XOR || in->opcode == MACH_SHL || in->opcode == MACH_SAR || in->opcode == MACH_ROR)
-              return mach_err(e, "x64 machine form encode: no packed f32 bitwise/shift");
-            unsigned char opc = in->opcode == MACH_ADD ? 0x58
-                              : in->opcode == MACH_SUB ? 0x5c
-                              : in->opcode == MACH_MUL ? 0x59
-                              : in->opcode == MACH_DIV ? 0x5e
+                in->opcode == MACH_XOR || in->opcode == MACH_SHL ||
+                in->opcode == MACH_SAR || in->opcode == MACH_ROR)
+              return mach_err(
+                  e, "x64 machine form encode: no packed f32 bitwise/shift");
+            unsigned char opc = in->opcode == MACH_ADD   ? 0x58
+                                : in->opcode == MACH_SUB ? 0x5c
+                                : in->opcode == MACH_MUL ? 0x59
+                                : in->opcode == MACH_DIV ? 0x5e
                                                          : 0xff;
             if (opc == 0xff || !mach_u8(e, 0x0f) || !mach_u8(e, opc) ||
                 !mach_u8(e, 0x85) || !mach_i32(e, b) ||
@@ -4157,11 +4096,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             in->opcode == MACH_ROR || in->opcode == MACH_ROR32) {
           if (mach_is_v128(mach, &in->dst)) {
             if (!e->vec_fast_path)
-              return mach_err(e, "x64 machine form encode: vector shift requires fast path");
+              return mach_err(
+                  e,
+                  "x64 machine form encode: vector shift requires fast path");
             mach_type_t vt = mach_v128_type(mach, &in->dst);
             bool is_shift_left = in->opcode == MACH_SHL;
-            unsigned prefix = (vt == MACH_TYPE_V128_I64 ||
-                               vt == MACH_TYPE_V128_F64) ? 0x66 : 0;
+            unsigned prefix =
+                (vt == MACH_TYPE_V128_I64 || vt == MACH_TYPE_V128_F64) ? 0x66
+                                                                       : 0;
             unsigned opc;
             if (vt == MACH_TYPE_V128_I64) {
               /*
@@ -4171,32 +4113,37 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                * back instead of executing garbage.
                */
               if (!is_shift_left)
-                return mach_err(e,
-                    "x64 machine form encode: packed i64 arithmetic "
-                    "right-shift has no SSE2/AVX2 form");
+                return mach_err(
+                    e, "x64 machine form encode: packed i64 arithmetic "
+                       "right-shift has no SSE2/AVX2 form");
               opc = 0xf3; /* PSLLQ */
             } else if (vt == MACH_TYPE_V128_F64) {
-              opc = is_shift_left ? 0xf3 : (in->opcode == MACH_ROR ? 0x30 : 0xe3);
+              opc =
+                  is_shift_left ? 0xf3 : (in->opcode == MACH_ROR ? 0x30 : 0xe3);
             } else if (vt == MACH_TYPE_V128_F32) {
-              opc = is_shift_left ? 0xf2 : (in->opcode == MACH_ROR ? 0x30 : 0xe2);
+              opc =
+                  is_shift_left ? 0xf2 : (in->opcode == MACH_ROR ? 0x30 : 0xe2);
             } else {
-              return mach_err(e, "x64 machine form encode: unsupported vector shift type");
+              return mach_err(
+                  e, "x64 machine form encode: unsupported vector shift type");
             }
             if (!mach_vector_shift(e, in, dst, prefix, opc))
               return false;
             break;
           }
           /*
-           * Scalar 64-bit shift/rotate: dst = a (<op> count) with count in cl or imm.
-           * The variable-count path below overwrites rcx. The stack-slot encoder has no
-           * live-register cache, so this is safe; any register-resident path must evict rcx.
+           * Scalar 64-bit shift/rotate: dst = a (<op> count) with count in cl
+           * or imm. The variable-count path below overwrites rcx. The
+           * stack-slot encoder has no live-register cache, so this is safe; any
+           * register-resident path must evict rcx.
            */
           if (!mach_is_i64(mach, &in->dst))
-            return mach_err(e, "x64 machine form encode: scalar shift/rotate needs i64");
+            return mach_err(
+                e, "x64 machine form encode: scalar shift/rotate needs i64");
           bool is_ror32 = in->opcode == MACH_ROR32;
-          unsigned op = in->opcode == MACH_SHL ? 0xe0
-                                                   : in->opcode == MACH_SAR ? 0xf8
-                                                                                : 0xc8;
+          unsigned op = in->opcode == MACH_SHL   ? 0xe0
+                        : in->opcode == MACH_SAR ? 0xf8
+                                                 : 0xc8;
           int64_t fold = 0;
           bool fold_ok = false;
           if (in->src1.kind == MACH_OPERAND_IMM) {
@@ -4234,9 +4181,10 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           goto mach_div_scalar;
         if (mach_is_float(mach, &in->dst)) {
           bool f32 = mach_is_f32(mach, &in->dst);
-          unsigned opc = in->opcode == MACH_ADD ? 0x58
-                        : in->opcode == MACH_SUB ? 0x5c
-                        : in->opcode == MACH_MUL ? 0x59 : 0xff;
+          unsigned opc = in->opcode == MACH_ADD   ? 0x58
+                         : in->opcode == MACH_SUB ? 0x5c
+                         : in->opcode == MACH_MUL ? 0x59
+                                                  : 0xff;
           if (opc == 0xff || in->opcode == MACH_AND || in->opcode == MACH_OR ||
               in->opcode == MACH_XOR)
             return mach_err(e, "x64 machine form encode: bad float ALU");
@@ -4255,8 +4203,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             in->src0.kind == MACH_OPERAND_VREG) {
           int dp = mach_vreg_preg(e, in->dst.as.reg);
           int ap = mach_vreg_preg(e, in->src0.as.reg);
-          if (dp >= 0 && ap >= 0 &&
-              !mach_seed_colored_preg(e, in->src0.as.reg))
+          if (dp >= 0 && ap >= 0 && !mach_seed_colored_preg(e, in->src0.as.reg))
             return false;
           if (dp >= 0 && ap >= 0) {
             int64_t fold = 0;
@@ -4264,8 +4211,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             if (in->src1.kind == MACH_OPERAND_IMM) {
               fold = in->src1.as.imm;
               fold_ok = (int64_t)(int32_t)fold == fold;
-            } else if (in->src1.kind == MACH_OPERAND_VREG &&
-                       imm_fold_known &&
+            } else if (in->src1.kind == MACH_OPERAND_VREG && imm_fold_known &&
                        in->src1.as.reg < mach->vreg_len &&
                        imm_fold_known[in->src1.as.reg]) {
               fold = imm_fold[in->src1.as.reg];
@@ -4328,10 +4274,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          * scalar form of x *= K; x += C before a modulus: it avoids moving
          * the carried state into %rax and avoids two transient stack homes.
          */
-        if (in->opcode == MACH_MUL &&
-            in->src0.kind == MACH_OPERAND_VREG &&
-            in->dst.kind == MACH_OPERAND_VREG &&
-            n + 2 < blk->inst_count) {
+        if (in->opcode == MACH_MUL && in->src0.kind == MACH_OPERAND_VREG &&
+            in->dst.kind == MACH_OPERAND_VREG && n + 2 < blk->inst_count) {
           int preg = mach_vreg_preg(e, in->src0.as.reg);
           const mach_live_segment_t *src_seg =
               mach_segment_at(e, in->src0.as.reg, e->cur_inst);
@@ -4343,8 +4287,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (in->src1.kind == MACH_OPERAND_IMM) {
             mul_imm = in->src1.as.imm;
             mul_const = (int64_t)(int32_t)mul_imm == mul_imm;
-          } else if (in->src1.kind == MACH_OPERAND_VREG &&
-                     imm_fold_known &&
+          } else if (in->src1.kind == MACH_OPERAND_VREG && imm_fold_known &&
                      in->src1.as.reg < mach->vreg_len &&
                      imm_fold_known[in->src1.as.reg]) {
             mul_imm = imm_fold[in->src1.as.reg];
@@ -4353,15 +4296,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (next->src1.kind == MACH_OPERAND_IMM) {
             add_imm = next->src1.as.imm;
             add_const = (int64_t)(int32_t)add_imm == add_imm;
-          } else if (next->src1.kind == MACH_OPERAND_VREG &&
-                     imm_fold_known &&
+          } else if (next->src1.kind == MACH_OPERAND_VREG && imm_fold_known &&
                      next->src1.as.reg < mach->vreg_len &&
                      imm_fold_known[next->src1.as.reg]) {
             add_imm = imm_fold[next->src1.as.reg];
             add_const = (int64_t)(int32_t)add_imm == add_imm;
           }
-          for (size_t i = next_index + 1;
-               i < blk->first_inst + blk->inst_count; ++i)
+          for (size_t i = next_index + 1; i < blk->first_inst + blk->inst_count;
+               ++i)
             if (mach_inst_uses_vreg(&mach->insts[i], in->src0.as.reg)) {
               src_reused = true;
               break;
@@ -4458,14 +4400,15 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           else if (in->opcode == MACH_XOR)
             op = 0x33;
           else {
-            if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) || !mach_u8(e, 0xaf) ||
-                !mach_u8(e, 0x85) || !mach_i32(e, b) ||
+            if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
+                !mach_u8(e, 0xaf) || !mach_u8(e, 0x85) || !mach_i32(e, b) ||
                 !mach_commit_vreg(e, &in->dst, dst))
               return false;
             break;
           }
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, op) || !mach_u8(e, 0x85) ||
-              !mach_i32(e, b) || !mach_commit_vreg(e, &in->dst, dst))
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, op) ||
+              !mach_u8(e, 0x85) || !mach_i32(e, b) ||
+              !mach_commit_vreg(e, &in->dst, dst))
             return false;
         }
         break;
@@ -4503,7 +4446,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                 !mach_store_xmm0_v128(e, dst))
               return false;
           } else
-            return mach_err(e, "x64 machine form encode: FMA needs f32/f64 v128");
+            return mach_err(e,
+                            "x64 machine form encode: FMA needs f32/f64 v128");
           break;
         }
         if (mach_is_float(mach, &in->dst)) {
@@ -4516,8 +4460,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
               return false;
             if (dreg < 0 && !mach_load_xmm(e, dst, f32, 14))
               return false;
-            if (!mach_sse_op_mem_reg(e, dreg >= 0 ? (unsigned)dreg : 14,
-                                     c_off, f32, 0x58))
+            if (!mach_sse_op_mem_reg(e, dreg >= 0 ? (unsigned)dreg : 14, c_off,
+                                     f32, 0x58))
               return false;
             if (dreg < 0 && !mach_store_xmm(e, dst, f32, 14))
               return false;
@@ -4531,8 +4475,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         return mach_err(e, "x64 machine form encode: unsupported FMA type");
       }
       case MACH_SHUFFLE: {
-        if (!mach_is_v128(mach, &in->dst) ||
-            in->src1.kind != MACH_OPERAND_IMM)
+        if (!mach_is_v128(mach, &in->dst) || in->src1.kind != MACH_OPERAND_IMM)
           return mach_err(e, "x64 machine form encode: bad shuffle");
         mach_type_t vt = mach_v128_type(mach, &in->dst);
         unsigned imm = (unsigned)(in->src1.as.imm & 0xff);
@@ -4614,43 +4557,33 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                               mach->vreg_len, &pow2_shift)) {
           uint32_t mask = ((uint32_t)1 << pow2_shift) - 1;
           if (!mach_load_op_rax(e, &in->src0) ||
-              !mach_rex(e, true, false, false, false) ||
-              !mach_u8(e, 0x89) || !mach_u8(e, 0xc1))
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+              !mach_u8(e, 0xc1))
             return false; /* mov %rax, %rcx */
           if (in->opcode == MACH_DIV) {
-            if (!mach_rex(e, true, false, false, false) ||
+            if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
+                !mach_u8(e, 0xf8) || !mach_u8(e, 63) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) ||
+                !mach_u8(e, 0xe0) || !mach_i32(e, (int32_t)mask) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x01) ||
+                !mach_u8(e, 0xc8) || !mach_rex(e, true, false, false, false) ||
                 !mach_u8(e, 0xc1) || !mach_u8(e, 0xf8) ||
-                !mach_u8(e, 63) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x81) || !mach_u8(e, 0xe0) ||
-                !mach_i32(e, (int32_t)mask) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x01) || !mach_u8(e, 0xc8) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0xc1) || !mach_u8(e, 0xf8) ||
-                !mach_u8(e, pow2_shift) ||
-                !mach_commit_vreg(e, &in->dst, dst))
+                !mach_u8(e, pow2_shift) || !mach_commit_vreg(e, &in->dst, dst))
               return false;
           } else {
-            if (!mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x89) || !mach_u8(e, 0xc2) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0xc1) || !mach_u8(e, 0xfa) ||
-                !mach_u8(e, 63) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x81) || !mach_u8(e, 0xe2) ||
-                !mach_i32(e, (int32_t)mask) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x01) || !mach_u8(e, 0xd0) ||
-                !mach_rex(e, true, false, false, false) ||
+            if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+                !mach_u8(e, 0xc2) || !mach_rex(e, true, false, false, false) ||
+                !mach_u8(e, 0xc1) || !mach_u8(e, 0xfa) || !mach_u8(e, 63) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) ||
+                !mach_u8(e, 0xe2) || !mach_i32(e, (int32_t)mask) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x01) ||
+                !mach_u8(e, 0xd0) || !mach_rex(e, true, false, false, false) ||
                 !mach_u8(e, 0xc1) || !mach_u8(e, 0xf8) ||
                 !mach_u8(e, pow2_shift) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0xc1) || !mach_u8(e, 0xe0) ||
-                !mach_u8(e, pow2_shift) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0x29) || !mach_u8(e, 0xc1) ||
-                !mach_rex(e, true, false, false, false) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
+                !mach_u8(e, 0xe0) || !mach_u8(e, pow2_shift) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x29) ||
+                !mach_u8(e, 0xc1) || !mach_rex(e, true, false, false, false) ||
                 !mach_u8(e, 0x89) || !mach_u8(e, 0xc8) ||
                 !mach_commit_vreg(e, &in->dst, dst))
               return false;
@@ -4664,8 +4597,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          */
         int64_t divisor_imm = 0;
         bool mersenne31 =
-            in->opcode == MACH_MOD &&
-            in->src1.kind == MACH_OPERAND_VREG &&
+            in->opcode == MACH_MOD && in->src1.kind == MACH_OPERAND_VREG &&
             in->src1.as.reg < mach->vreg_len &&
             imm_fold_known[in->src1.as.reg] &&
             ((divisor_imm = imm_fold[in->src1.as.reg]) == INT64_C(2147483647));
@@ -4675,35 +4607,31 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                * r9 = dividend; r8 = signed reciprocal.
                */
               !mach_rex(e, true, false, false, true) || !mach_u8(e, 0x89) ||
-              !mach_u8(e, 0xc1) ||
-              !mach_rex(e, true, false, false, true) || !mach_u8(e, 0xb8) ||
+              !mach_u8(e, 0xc1) || !mach_rex(e, true, false, false, true) ||
+              !mach_u8(e, 0xb8) ||
               !mach_i64(e, INT64_C(-9223372032559808509)) ||
               /*
                * rdx:rax = rax * r8; q = (rdx + dividend) >> 30 - sign.
                */
               !mach_rex(e, true, false, false, true) || !mach_u8(e, 0xf7) ||
-              !mach_u8(e, 0xe8) ||
-              !mach_rex(e, true, true, false, false) || !mach_u8(e, 0x01) ||
-              !mach_u8(e, 0xca) ||
+              !mach_u8(e, 0xe8) || !mach_rex(e, true, true, false, false) ||
+              !mach_u8(e, 0x01) || !mach_u8(e, 0xca) ||
               !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
               !mach_u8(e, 0xfa) || !mach_u8(e, 30) ||
               !mach_rex(e, true, true, false, false) || !mach_u8(e, 0x89) ||
-              !mach_u8(e, 0xc8) ||
-              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
-              !mach_u8(e, 0xf8) || !mach_u8(e, 63) ||
+              !mach_u8(e, 0xc8) || !mach_rex(e, true, false, false, false) ||
+              !mach_u8(e, 0xc1) || !mach_u8(e, 0xf8) || !mach_u8(e, 63) ||
               !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x29) ||
               !mach_u8(e, 0xc2) ||
               /*
                * rax = q * (2^31 - 1); rax = dividend - rax.
                */
               !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
-              !mach_u8(e, 0xd0) ||
-              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
-              !mach_u8(e, 0xe0) || !mach_u8(e, 31) ||
+              !mach_u8(e, 0xd0) || !mach_rex(e, true, false, false, false) ||
+              !mach_u8(e, 0xc1) || !mach_u8(e, 0xe0) || !mach_u8(e, 31) ||
               !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x29) ||
-              !mach_u8(e, 0xd0) ||
-              !mach_rex(e, true, false, false, true) || !mach_u8(e, 0x29) ||
-              !mach_u8(e, 0xc1))
+              !mach_u8(e, 0xd0) || !mach_rex(e, true, false, false, true) ||
+              !mach_u8(e, 0x29) || !mach_u8(e, 0xc1))
             return false;
           const mach_live_segment_t *dst_seg =
               in->dst.kind == MACH_OPERAND_VREG
@@ -4711,8 +4639,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                   : NULL;
           if (dst_seg && dst_seg->carried) {
             int preg = mach_vreg_preg(e, in->dst.as.reg);
-            if (preg < 0 ||
-                !mach_rex(e, true, true, false, preg >= 8) ||
+            if (preg < 0 || !mach_rex(e, true, true, false, preg >= 8) ||
                 !mach_u8(e, 0x89) ||
                 !mach_u8(e, (unsigned char)(0xc8 | (preg & 7))))
               return false;
@@ -4744,38 +4671,32 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         }
         if (sdivisor_known && sdivisor != 0 && sdivisor != 1 &&
             sdivisor != -1) {
-          uint64_t ad = sdivisor >= 0
-                            ? (uint64_t)sdivisor
-                            : (uint64_t)(-(sdivisor + 1)) + 1;
+          uint64_t ad = sdivisor >= 0 ? (uint64_t)sdivisor
+                                      : (uint64_t)(-(sdivisor + 1)) + 1;
           if ((ad & (ad - 1)) != 0) {
             int64_t magic = 0;
             unsigned mshift = 0;
             mach_sdiv_magic(ad, &magic, &mshift);
             bool negate = sdivisor < 0 && in->opcode == MACH_DIV;
-            if (!mach_load_op_rax(e, &in->src0) ||
-                !mach_mov_reg_rax(e, 9) ||
-                !mach_rex(e, true, false, false, true) ||
-                !mach_u8(e, 0xb8) || !mach_i64(e, magic) ||
-                !mach_rex(e, true, false, false, true) ||
+            if (!mach_load_op_rax(e, &in->src0) || !mach_mov_reg_rax(e, 9) ||
+                !mach_rex(e, true, false, false, true) || !mach_u8(e, 0xb8) ||
+                !mach_i64(e, magic) || !mach_rex(e, true, false, false, true) ||
                 !mach_u8(e, 0xf7) || !mach_u8(e, 0xe8) ||
                 !mach_mov_rax_reg(e, 2))
               return false;
             if (magic < 0 && !mach_alu_preg_preg(e, MACH_ADD, 0, 9))
               return false;
             if (mshift > 0 &&
-                (!mach_rex(e, true, false, false, false) ||
-                 !mach_u8(e, 0xc1) || !mach_u8(e, 0xf8) ||
-                 !mach_u8(e, (unsigned char)mshift)))
+                (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
+                 !mach_u8(e, 0xf8) || !mach_u8(e, (unsigned char)mshift)))
               return false;
             if (!mach_mov_preg_preg(e, 1, 9) ||
-                !mach_rex(e, true, false, false, false) ||
-                !mach_u8(e, 0xc1) || !mach_u8(e, 0xf9) ||
-                !mach_u8(e, 63) ||
+                !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc1) ||
+                !mach_u8(e, 0xf9) || !mach_u8(e, 63) ||
                 !mach_alu_preg_preg(e, MACH_SUB, 0, 1))
               return false;
-            if (negate &&
-                (!mach_rex(e, true, false, false, false) ||
-                 !mach_u8(e, 0xf7) || !mach_u8(e, 0xd8)))
+            if (negate && (!mach_rex(e, true, false, false, false) ||
+                           !mach_u8(e, 0xf7) || !mach_u8(e, 0xd8)))
               return false;
             if (in->opcode == MACH_MOD) {
               if (!mach_mov_reg_rax(e, 8) || !mach_mov_rax_reg(e, 9))
@@ -4812,7 +4733,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           /*
            * mov %rdx, %rax then dual-write commit
            */
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) || !mach_u8(e, 0xd0))
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+              !mach_u8(e, 0xd0))
             return false;
           if (!mach_commit_vreg(e, &in->dst, dst))
             return false;
@@ -4821,9 +4743,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         native_mach_div_record(false);
         break;
       case MACH_SELECT: {
-        if (!mach_load_op_rax(e, &in->src0) ||
-            !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x85) ||
-            !mach_u8(e, 0xc0) || !mach_load_op_rax(e, &in->src2))
+        /*
+         * Materialize operands before testing the condition: loading an
+         * immediate zero or seeding a rematerialized zero may use XOR and
+         * overwrite RFLAGS. R10 is reserved scratch (the GPR allocator colors
+         * only callee-saved registers).
+         */
+        if (!mach_load_op_rax(e, &in->src0) || !mach_mov_reg_rax(e, 10) ||
+            !mach_load_op_rax(e, &in->src2))
           return false;
         int true_preg = -1;
         if (in->src1.kind == MACH_OPERAND_VREG) {
@@ -4831,6 +4758,9 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             return false;
           true_preg = mach_vreg_preg(e, in->src1.as.reg);
         }
+        if (!mach_rex(e, true, true, false, true) || !mach_u8(e, 0x85) ||
+            !mach_u8(e, 0xd2))
+          return false;
         if (true_preg >= 0) {
           if (!mach_rex(e, true, false, false, true_preg >= 8) ||
               !mach_u8(e, 0x0f) || !mach_u8(e, 0x45) ||
@@ -4839,11 +4769,12 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         } else if (in->src1.kind == MACH_OPERAND_VREG) {
           int true_slot = mach_slot_off(e, &in->src1);
           if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
-              !mach_u8(e, 0x45) || !mach_u8(e, 0x85) ||
-              !mach_i32(e, true_slot))
+              !mach_u8(e, 0x45) || !mach_u8(e, 0x85) || !mach_i32(e, true_slot))
             return false;
         } else {
-          return mach_err(e, "x64 machine form encode: select true value is not a register");
+          return mach_err(
+              e,
+              "x64 machine form encode: select true value is not a register");
         }
         if (!mach_commit_vreg(e, &in->dst, dst))
           return false;
@@ -4890,8 +4821,9 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (!setcc)
             return mach_err(e, "x64 machine form encode: bad float cond");
           if (!mach_u8(e, 0x0f) || !mach_u8(e, setcc) || !mach_u8(e, 0xc0) ||
-              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) || !mach_u8(e, 0xb6) ||
-              !mach_u8(e, 0xc0) || !mach_commit_vreg(e, &in->dst, dst))
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
+              !mach_u8(e, 0xb6) || !mach_u8(e, 0xc0) ||
+              !mach_commit_vreg(e, &in->dst, dst))
             return false;
           break;
         }
@@ -4952,8 +4884,9 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         if (!setcc)
           return mach_err(e, "x64 machine form encode: bad cmp cond");
         if (!mach_u8(e, 0x0f) || !mach_u8(e, setcc) || !mach_u8(e, 0xc0) ||
-            !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) || !mach_u8(e, 0xb6) ||
-            !mach_u8(e, 0xc0) || !mach_commit_vreg(e, &in->dst, dst))
+            !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
+            !mach_u8(e, 0xb6) || !mach_u8(e, 0xc0) ||
+            !mach_commit_vreg(e, &in->dst, dst))
           return false;
         break;
       }
@@ -4993,10 +4926,10 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         /*
          * cmpq $0, mem; jne rel32
          */
-        if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x83) || !mach_u8(e, 0xbd) ||
-            !mach_i32(e, a) || !mach_u8(e, 0x00) || !mach_u8(e, 0x0f) ||
-            !mach_u8(e, 0x85) || !mach_add_patch(e, in->src1.as.block_index) ||
-            !mach_i32(e, 0))
+        if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x83) ||
+            !mach_u8(e, 0xbd) || !mach_i32(e, a) || !mach_u8(e, 0x00) ||
+            !mach_u8(e, 0x0f) || !mach_u8(e, 0x85) ||
+            !mach_add_patch(e, in->src1.as.block_index) || !mach_i32(e, 0))
           return false;
         break;
       case MACH_CALL: {
@@ -5010,7 +4943,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          * SysV: up to 6 GP + 8 SSE; aggregates ≤16B split per arg_sizes class.
          */
         bool is_win = e->target && e->target->abi == NATIVE_ABI_WIN64;
-        static const int gp_sysv[] = {7, 6, 2, 1, 8, 9}; /* rdi rsi rdx rcx r8 r9 */
+        static const int gp_sysv[] = {7, 6, 2,
+                                      1, 8, 9}; /* rdi rsi rdx rcx r8 r9 */
         static const int gp_win[] = {1, 2, 8, 9};
         const int *gp = is_win ? gp_win : gp_sysv;
         size_t max_gp = is_win ? 4 : 6;
@@ -5077,8 +5011,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         size_t stack_bytes = ((stack_n * 8 + shadow) + 15) & ~(size_t)15;
         if (stack_bytes) {
           if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) ||
-              !mach_u8(e, 0xec) ||
-              !mach_i32(e, (int32_t)stack_bytes))
+              !mach_u8(e, 0xec) || !mach_i32(e, (int32_t)stack_bytes))
             return false;
         }
         gp_n = fp_n = ordinal_n = 0;
@@ -5092,12 +5025,15 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           if (!(in->arg_sizes && in->arg_sizes[ai] > 0 && agg_mem[ai]))
             continue;
           uint32_t size = agg_size[ai];
-          if (!mach_load_op_rax(e, &in->args[ai]) || !mach_rex(e, true, false, false, false) ||
-              !mach_u8(e, 0x89) || !mach_u8(e, 0xc6) || /* mov %rax,%rsi */
-              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) || !mach_u8(e, 0xbc) ||
-              !mach_u8(e, 0x24) ||
-              !mach_i32(e, (int32_t)(shadow + stack_i * 8)) || /* lea disp(%rsp),%rdi */
-              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc7) || !mach_u8(e, 0xc1) ||
+          if (!mach_load_op_rax(e, &in->args[ai]) ||
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+              !mach_u8(e, 0xc6) || /* mov %rax,%rsi */
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) ||
+              !mach_u8(e, 0xbc) || !mach_u8(e, 0x24) ||
+              !mach_i32(e, (int32_t)(shadow +
+                                     stack_i * 8)) || /* lea disp(%rsp),%rdi */
+              !mach_rex(e, true, false, false, false) ||
+              !mach_u8(e, 0xc7) || !mach_u8(e, 0xc1) ||
               !mach_i32(e, (int32_t)size) || /* mov $size,%rcx */
               !mach_u8(e, 0xf3) || !mach_u8(e, 0xa4))
             return false;
@@ -5136,10 +5072,10 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                     return false;
                 } else if (classes[ch] == IR_ARG_CLASS_SSE) {
                   unsigned xn = (unsigned)fp_n++;
-                  unsigned char modrm =
-                      (unsigned char)(0x40 | ((xn & 7) << 3));
-                  if (!mach_u8(e, 0xf2) || !mach_u8(e, 0x0f) || !mach_u8(e, 0x10) ||
-                      !mach_u8(e, modrm) || !mach_u8(e, (unsigned)(ch * 8)))
+                  unsigned char modrm = (unsigned char)(0x40 | ((xn & 7) << 3));
+                  if (!mach_u8(e, 0xf2) || !mach_u8(e, 0x0f) ||
+                      !mach_u8(e, 0x10) || !mach_u8(e, modrm) ||
+                      !mach_u8(e, (unsigned)(ch * 8)))
                     return false;
                 }
               }
@@ -5149,12 +5085,16 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
                */
               uint32_t size = agg_size[ai];
               size_t slots = (size + 7) / 8;
-              if (!mach_load_op_rax(e, &in->args[ai]) || !mach_rex(e, true, false, false, false) ||
+              if (!mach_load_op_rax(e, &in->args[ai]) ||
+                  !mach_rex(e, true, false, false, false) ||
                   !mach_u8(e, 0x89) || !mach_u8(e, 0xc6) || /* mov %rax,%rsi */
-                  !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x8d) || !mach_u8(e, 0xbc) ||
-                  !mach_u8(e, 0x24) ||
-                  !mach_i32(e, (int32_t)(shadow + stack_i * 8)) || /* lea disp(%rsp),%rdi */
-                  !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc7) || !mach_u8(e, 0xc1) ||
+                  !mach_rex(e, true, false, false, false) ||
+                  !mach_u8(e, 0x8d) || !mach_u8(e, 0xbc) || !mach_u8(e, 0x24) ||
+                  !mach_i32(e,
+                            (int32_t)(shadow +
+                                      stack_i * 8)) || /* lea disp(%rsp),%rdi */
+                  !mach_rex(e, true, false, false, false) ||
+                  !mach_u8(e, 0xc7) || !mach_u8(e, 0xc1) ||
                   !mach_i32(e, (int32_t)size) || /* mov $size,%rcx */
                   !mach_u8(e, 0xf3) || !mach_u8(e, 0xa4))
                 return false;
@@ -5166,14 +5106,16 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           bool is_f32 = mach_is_f32(mach, &in->args[ai]);
           bool is_f64 = mach_is_f64(mach, &in->args[ai]);
           bool is_fp = is_f32 || is_f64;
-          bool on_stack = is_win ? ordinal_n >= max_gp
-                                 : is_fp ? fp_n >= max_fp : gp_n >= max_gp;
+          bool on_stack = is_win  ? ordinal_n >= max_gp
+                          : is_fp ? fp_n >= max_fp
+                                  : gp_n >= max_gp;
           if (on_stack) {
             int stack_off = (int)(shadow + stack_i * 8);
             if (is_f32) {
               if (!mach_load_eax(e, aoff) || !mach_store_eax_rsp(e, stack_off))
                 return false;
-            } else if (!mach_load_op_rax(e, &in->args[ai]) || !mach_rex(e, true, false, false, false) ||
+            } else if (!mach_load_op_rax(e, &in->args[ai]) ||
+                       !mach_rex(e, true, false, false, false) ||
                        !mach_u8(e, 0x89) || !mach_u8(e, 0x84) ||
                        !mach_u8(e, 0x24) || !mach_i32(e, stack_off))
               return false;
@@ -5198,9 +5140,9 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         }
         char call_sym[256];
         const char *raw = in->src0.as.symbol;
-        const char *pref =
-            e->target && e->target->symbol_prefix ? e->target->symbol_prefix
-                                                  : "";
+        const char *pref = e->target && e->target->symbol_prefix
+                               ? e->target->symbol_prefix
+                               : "";
         if (in->call_is_extern ||
             native_sym_has_prefix(raw, MONAD_RUNTIME_SYMBOL_PREFIX) ||
             native_sym_has_prefix(raw, NATIVE_SYM_FN_PREFIX))
@@ -5211,17 +5153,16 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             !mach_add_reloc(e, call_sym, OBJ_RELOC_PLT32) || !mach_i32(e, 0))
           return false;
         if (stack_bytes) {
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) || !mach_u8(e, 0xc4) ||
-              !mach_i32(e, (int32_t)stack_bytes))
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) ||
+              !mach_u8(e, 0xc4) || !mach_i32(e, (int32_t)stack_bytes))
             return false;
         }
         mach_rax_invalidate(e);
         if (in->dst.kind == MACH_OPERAND_VREG) {
           if (mach_is_float(mach, &in->dst)) {
             bool f32 = mach_is_f32(mach, &in->dst);
-            int preg = e->fp_fast_path
-                           ? mach_vreg_fpreg(e, in->dst.as.reg)
-                           : -1;
+            int preg =
+                e->fp_fast_path ? mach_vreg_fpreg(e, in->dst.as.reg) : -1;
             if (preg >= 0) {
               if ((unsigned)preg != 0 &&
                   !mach_sse_mov_reg(e, (unsigned)preg, 0, f32))
@@ -5265,8 +5206,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          * undo the callee-save pops.
          */
         if (frame) {
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) || !mach_u8(e, 0xc4) ||
-              !mach_i32(e, frame))
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x81) ||
+              !mach_u8(e, 0xc4) || !mach_i32(e, frame))
             return false;
         }
         if (!mach_pop_callee_saves(e, save_mask))
@@ -5290,7 +5231,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
          * silently discarding inline assembly changes program semantics.
          */
         if (in->src0.kind != MACH_OPERAND_SYMBOL || !in->src0.as.symbol)
-          return mach_err(e, "x64 machine form encode: inline asm needs template");
+          return mach_err(e,
+                          "x64 machine form encode: inline asm needs template");
         {
           const char *t = in->src0.as.symbol;
           if (strcmp(t, "pause") == 0 || strcmp(t, "pause;") == 0) {
@@ -5314,17 +5256,19 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
              */
             bool emitted = false;
             for (const char *p = t; *p; ++p) {
-              if ((p == t || p[-1] == ';') &&
-                  (p[0] == 'n' || p[0] == 'N')) {
+              if ((p == t || p[-1] == ';') && (p[0] == 'n' || p[0] == 'N')) {
                 if (!mach_u8(e, 0x90))
                   return false;
                 emitted = true;
               }
             }
             if (!emitted)
-              return mach_err(e, "x64 machine form encode: unsupported inline asm template");
+              return mach_err(
+                  e,
+                  "x64 machine form encode: unsupported inline asm template");
           } else {
-            return mach_err(e, "x64 machine form encode: unsupported inline asm template");
+            return mach_err(
+                e, "x64 machine form encode: unsupported inline asm template");
           }
         }
         break;
@@ -5354,13 +5298,14 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
             return false;
           int dstp = mach_slot_off(e, &in->src0);
           int srcp = mach_slot_off(e, &in->src1);
-          if (!mach_load_rax(e, srcp) || !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
-              !mach_u8(e, 0xc6) ||
-              !mach_load_rax(e, dstp) || !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
-              !mach_u8(e, 0xc7) ||
-              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0xc7) || !mach_u8(e, 0xc1) ||
-              !mach_i32(e, (int32_t)nbytes) ||
-              !mach_u8(e, 0xf3) || !mach_u8(e, 0xa4))
+          if (!mach_load_rax(e, srcp) ||
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+              !mach_u8(e, 0xc6) || !mach_load_rax(e, dstp) ||
+              !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+              !mach_u8(e, 0xc7) || !mach_rex(e, true, false, false, false) ||
+              !mach_u8(e, 0xc7) || !mach_u8(e, 0xc1) ||
+              !mach_i32(e, (int32_t)nbytes) || !mach_u8(e, 0xf3) ||
+              !mach_u8(e, 0xa4))
             return false;
           mach_rax_invalidate(e);
           break;
@@ -5369,17 +5314,19 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
           return mach_err(e, "x64 machine form encode: bad intrinsic shape");
         unsigned sel = (unsigned)(in->src0.as.imm & 0xff);
         if (sel > 3)
-          return mach_err(e, "x64 machine form encode: bad capture.ret selector");
+          return mach_err(e,
+                          "x64 machine form encode: bad capture.ret selector");
         if (sel == 0) {
-          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) || !mach_u8(e, 0xd0))
+          if (!mach_rex(e, true, false, false, false) || !mach_u8(e, 0x89) ||
+              !mach_u8(e, 0xd0))
             return false;
         } else if (sel == 2) {
-          if (!mach_u8(e, 0x66) || !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
-              !mach_u8(e, 0x7e) || !mach_u8(e, 0xc0))
+          if (!mach_u8(e, 0x66) || !mach_rex(e, true, false, false, false) ||
+              !mach_u8(e, 0x0f) || !mach_u8(e, 0x7e) || !mach_u8(e, 0xc0))
             return false;
         } else if (sel == 3) {
-          if (!mach_u8(e, 0x66) || !mach_rex(e, true, false, false, false) || !mach_u8(e, 0x0f) ||
-              !mach_u8(e, 0x7e) || !mach_u8(e, 0xc8))
+          if (!mach_u8(e, 0x66) || !mach_rex(e, true, false, false, false) ||
+              !mach_u8(e, 0x0f) || !mach_u8(e, 0x7e) || !mach_u8(e, 0xc8))
             return false;
         }
         /*
@@ -5393,7 +5340,8 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
         break;
       }
       default:
-        return mach_err(e, "x64 machine form encode: unsupported opcode (IR fallback)");
+        return mach_err(
+            e, "x64 machine form encode: unsupported opcode (IR fallback)");
       }
       if (in->dst.kind == MACH_OPERAND_VREG && e->color_seeded &&
           in->dst.as.reg < e->colors_len &&
@@ -5429,10 +5377,10 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
     if (e->regalloc.segments[i].reload)
       ++reload_segments;
   }
-  size_t gpr_peak_live = mach_regalloc_peak_live(&e->regalloc, e->mach->inst_len);
+  size_t gpr_peak_live =
+      mach_regalloc_peak_live(&e->regalloc, e->mach->inst_len);
   native_mach_regalloc_record(e->regalloc.segment_len, colored_segments,
-                                 spilled_segments, reload_segments,
-                                 gpr_peak_live);
+                              spilled_segments, reload_segments, gpr_peak_live);
   size_t fp_colored_segments = 0;
   size_t fp_spilled_segments = 0;
   size_t fp_reload_segments = 0;
@@ -5447,8 +5395,7 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   size_t fp_peak_live =
       mach_regalloc_peak_live(&e->fp_regalloc, e->mach->inst_len);
   native_mach_fpr_record(e->fp_regalloc.segment_len, fp_colored_segments,
-                            fp_spilled_segments, fp_reload_segments,
-                            fp_peak_live);
+                         fp_spilled_segments, fp_reload_segments, fp_peak_live);
   size_t vec_colored_segments = 0;
   size_t vec_spilled_segments = 0;
   size_t vec_reload_segments = 0;
@@ -5462,9 +5409,9 @@ static bool mach_encode_function(x64_mach_enc_t *e, const char *name,
   }
   size_t vec_peak_live =
       mach_regalloc_peak_live(&e->vec_regalloc, e->mach->inst_len);
-  native_mach_vector_record(e->vec_regalloc.segment_len,
-                               vec_colored_segments, vec_spilled_segments,
-                               vec_reload_segments, vec_peak_live);
+  native_mach_vector_record(e->vec_regalloc.segment_len, vec_colored_segments,
+                            vec_spilled_segments, vec_reload_segments,
+                            vec_peak_live);
   mach_regalloc_free(&e->vec_regalloc);
   mach_regalloc_free(&e->regalloc);
   mach_regalloc_free(&e->fp_regalloc);
@@ -5524,15 +5471,14 @@ typedef struct {
 
 bool x64_mach_append_function_debug(
     obj_buf_t *code, x64_obj_symbol_def_t *defs, size_t *def_count,
-    x64_obj_reloc_t *relocs, size_t *reloc_count,
-    const mach_func_t *mach, const native_target_info_t *target,
-    const char *symbol, bool tag_return, const ir_func_t *source,
-    native_debug_line_t **debug_lines, size_t *debug_line_count,
-    size_t *debug_line_cap, char *err, size_t err_len) {
+    x64_obj_reloc_t *relocs, size_t *reloc_count, const mach_func_t *mach,
+    const native_target_info_t *target, const char *symbol, bool tag_return,
+    const ir_func_t *source, native_debug_line_t **debug_lines,
+    size_t *debug_line_count, size_t *debug_line_cap, char *err,
+    size_t err_len) {
   if (!code || !defs || !def_count || !relocs || !reloc_count || !mach ||
       !target || !symbol || !symbol[0]) {
-    native_set_err(err, err_len,
-                      "x86-64 machine form append: missing input");
+    native_set_err(err, err_len, "x86-64 machine form append: missing input");
     return false;
   }
   mach_func_t mach_mut = *mach;
@@ -5541,7 +5487,8 @@ bool x64_mach_append_function_debug(
    * destructive (and invalidating any already-built allocation views). */
   mach_inst_t *selected_insts = NULL;
   if (mach->inst_len) {
-    selected_insts = native_malloc_array(mach->inst_len, sizeof(*selected_insts));
+    selected_insts =
+        native_malloc_array(mach->inst_len, sizeof(*selected_insts));
     if (!selected_insts) {
       native_set_err(err, err_len, "x86-64 machine form append: selection OOM");
       return false;
@@ -5552,7 +5499,8 @@ bool x64_mach_append_function_debug(
   }
   if (!isle_apply_mach(&mach_mut)) {
     free(selected_insts);
-    native_set_err(err, err_len, "x86-64 machine form append: selection failed");
+    native_set_err(err, err_len,
+                   "x86-64 machine form append: selection failed");
     return false;
   }
   x64_mach_enc_t enc = {0};
@@ -5599,7 +5547,7 @@ bool x64_mach_append_function_debug(
             realloc(*debug_lines, next * sizeof(**debug_lines));
         if (!grown) {
           native_set_err(err, err_len,
-                            "x86-64 machine form append: source map OOM");
+                         "x86-64 machine form append: source map OOM");
           mach_free_remat_maps(&enc);
           free(enc.code.data);
           free(enc.relocs);
@@ -5621,7 +5569,7 @@ bool x64_mach_append_function_debug(
   if (*def_count >= NATIVE_MAX_DEFS ||
       !obj_emit(code, enc.code.data, enc.code.len)) {
     native_set_err(err, err_len,
-                      "x86-64 machine form append: object buffer is full");
+                   "x86-64 machine form append: object buffer is full");
     free(enc.code.data);
     free(enc.relocs);
     free(enc.block_off);
@@ -5638,7 +5586,7 @@ bool x64_mach_append_function_debug(
   for (size_t i = 0; i < enc.reloc_count; ++i) {
     if (*reloc_count >= X64_OBJ_MAX_RELOCS) {
       native_set_err(err, err_len,
-                        "x86-64 machine form append: relocation limit exceeded");
+                     "x86-64 machine form append: relocation limit exceeded");
       free(enc.code.data);
       free(enc.relocs);
       free(enc.block_off);
@@ -5660,24 +5608,26 @@ bool x64_mach_append_function_debug(
   return true;
 }
 
-bool x64_mach_append_function(
-    obj_buf_t *code, x64_obj_symbol_def_t *defs, size_t *def_count,
-    x64_obj_reloc_t *relocs, size_t *reloc_count,
-    const mach_func_t *mach, const native_target_info_t *target,
-    const char *symbol, bool tag_return, char *err, size_t err_len) {
+bool x64_mach_append_function(obj_buf_t *code, x64_obj_symbol_def_t *defs,
+                              size_t *def_count, x64_obj_reloc_t *relocs,
+                              size_t *reloc_count, const mach_func_t *mach,
+                              const native_target_info_t *target,
+                              const char *symbol, bool tag_return, char *err,
+                              size_t err_len) {
   return x64_mach_append_function_debug(
       code, defs, def_count, relocs, reloc_count, mach, target, symbol,
       tag_return, NULL, NULL, NULL, NULL, err, err_len);
 }
 
 //// Function bundles and relocation assembly
-bool x64_mach_build_bundle(
-    const mach_func_t *rt_main_mir, const mach_func_t *func_mirs,
-    const char *const *func_names, size_t func_count,
-    const native_target_info_t *target, const char *entry_symbol,
-    bool tag_return, obj_buf_t *code, x64_obj_symbol_def_t *defs,
-    size_t *def_count, x64_obj_reloc_t *relocs, size_t *reloc_count,
-    char *err, size_t err_len) {
+bool x64_mach_build_bundle(const mach_func_t *rt_main_mir,
+                           const mach_func_t *func_mirs,
+                           const char *const *func_names, size_t func_count,
+                           const native_target_info_t *target,
+                           const char *entry_symbol, bool tag_return,
+                           obj_buf_t *code, x64_obj_symbol_def_t *defs,
+                           size_t *def_count, x64_obj_reloc_t *relocs,
+                           size_t *reloc_count, char *err, size_t err_len) {
   /* Sequential emission is intentional: reordering functions by
    * instruction count and encodes them on a parallel pool, then splices the
    * results in original order. The per-function byte encoder is identical;
@@ -5704,8 +5654,8 @@ bool x64_mach_build_bundle(
 }
 
 static bool x64_stencil_const_i64(obj_buf_t *code, int64_t imm,
-                              x64_obj_symbol_def_t *defs, size_t *def_count,
-                              const char *symbol) {
+                                  x64_obj_symbol_def_t *defs, size_t *def_count,
+                                  const char *symbol) {
   if (!code || !defs || !def_count || !symbol)
     return false;
   size_t start = code->len;
@@ -5737,8 +5687,8 @@ static bool x64_stencil_const_i64(obj_buf_t *code, int64_t imm,
  * stencil shape used by small programs with one local.
  */
 static bool x64_stencil_local_i64(obj_buf_t *code, int64_t imm,
-                              x64_obj_symbol_def_t *defs, size_t *def_count,
-                              const char *symbol) {
+                                  x64_obj_symbol_def_t *defs, size_t *def_count,
+                                  const char *symbol) {
   if (!code || !defs || !def_count || !symbol)
     return false;
   size_t start = code->len;
@@ -5746,8 +5696,8 @@ static bool x64_stencil_local_i64(obj_buf_t *code, int64_t imm,
    * push rbp; mov rbp,rsp; sub rsp,16; movabs rax,imm; mov [rbp-8],rax;
    * mov rax,[rbp-8]; leave; ret
    */
-  unsigned char bytes[] = {
-      0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x48, 0xb8};
+  unsigned char bytes[] = {0x55, 0x48, 0x89, 0xe5, 0x48,
+                           0x83, 0xec, 0x10, 0x48, 0xb8};
   if (!obj_emit(code, bytes, sizeof(bytes)))
     return false;
   for (int i = 0; i < 8; ++i) {
@@ -5755,8 +5705,8 @@ static bool x64_stencil_local_i64(obj_buf_t *code, int64_t imm,
     if (!obj_emit(code, &b, 1))
       return false;
   }
-  unsigned char mid[] = {0x48, 0x89, 0x45, 0xf8, 0x48, 0x8b, 0x45, 0xf8, 0xc9,
-                         0xc3};
+  unsigned char mid[] = {0x48, 0x89, 0x45, 0xf8, 0x48,
+                         0x8b, 0x45, 0xf8, 0xc9, 0xc3};
   if (!obj_emit(code, mid, sizeof(mid)))
     return false;
   if (*def_count >= NATIVE_MAX_DEFS)
@@ -5769,7 +5719,7 @@ static bool x64_stencil_local_i64(obj_buf_t *code, int64_t imm,
 }
 
 static bool x64_stencil_fold_shift(ir_op_t op, int64_t a, int64_t b,
-                                      int64_t *out) {
+                                   int64_t *out) {
   if (!out || b < 0 || b > (op == IR_ROR32_I64 ? 31 : 63))
     return false;
   unsigned shift = (unsigned)b;
@@ -5781,15 +5731,17 @@ static bool x64_stencil_fold_shift(ir_op_t op, int64_t a, int64_t b,
     *out = a >> shift;
     return true;
   case IR_ROR_I64:
-    *out = shift == 0 ? a
-                       : (int64_t)(((uint64_t)a >> shift) |
-                                   ((uint64_t)a << (64 - shift)));
+    *out =
+        shift == 0
+            ? a
+            : (int64_t)(((uint64_t)a >> shift) | ((uint64_t)a << (64 - shift)));
     return true;
   case IR_ROR32_I64: {
     uint32_t value = (uint32_t)a;
-    *out = (int64_t)(shift == 0 ? value
-                                 : (uint32_t)((value >> shift) |
-                                              (value << (32 - shift))));
+    *out =
+        (int64_t)(shift == 0
+                      ? value
+                      : (uint32_t)((value >> shift) | (value << (32 - shift))));
     return true;
   }
   default:
@@ -5802,7 +5754,7 @@ static bool x64_stencil_fold_shift(ir_op_t op, int64_t a, int64_t b,
  * Rejects mem/extern/PHI/indirect. Returns false if not fully foldable.
  */
 static bool x64_stencil_fold_helper(const ir_func_t *fn, const int64_t *args,
-                                       int argc, int64_t *out) {
+                                    int argc, int64_t *out) {
   if (!fn || !out || argc < 0 || argc > 8)
     return false;
   int64_t *val = NULL;
@@ -5857,9 +5809,8 @@ static bool x64_stencil_fold_helper(const ir_func_t *fn, const int64_t *args,
       pc++;
       continue;
     }
-    if (in->op == IR_CALL || in->op == IR_LOAD_I64 ||
-        in->op == IR_STORE_I64 || in->op == IR_PHI ||
-        in->op == IR_ADDR_LOCAL || in->op == IR_ALLOCA)
+    if (in->op == IR_CALL || in->op == IR_LOAD_I64 || in->op == IR_STORE_I64 ||
+        in->op == IR_PHI || in->op == IR_ADDR_LOCAL || in->op == IR_ALLOCA)
       break;
     if (in->op == IR_CONST_I64 && in->dst >= 0) {
       known[in->dst] = true;
@@ -5893,12 +5844,24 @@ static bool x64_stencil_fold_helper(const ir_func_t *fn, const int64_t *args,
       int64_t a = val[in->a], b = in->b >= 0 ? val[in->b] : 0, r = 0;
       bool okf = true;
       switch (in->op) {
-      case IR_ADD_I64: r = a + b; break;
-      case IR_SUB_I64: r = a - b; break;
-      case IR_MUL_I64: r = a * b; break;
-      case IR_AND_I64: r = a & b; break;
-      case IR_OR_I64: r = a | b; break;
-      case IR_XOR_I64: r = a ^ b; break;
+      case IR_ADD_I64:
+        r = a + b;
+        break;
+      case IR_SUB_I64:
+        r = a - b;
+        break;
+      case IR_MUL_I64:
+        r = a * b;
+        break;
+      case IR_AND_I64:
+        r = a & b;
+        break;
+      case IR_OR_I64:
+        r = a | b;
+        break;
+      case IR_XOR_I64:
+        r = a ^ b;
+        break;
       case IR_SHL_I64:
       case IR_SAR_I64:
       case IR_ROR32_I64:
@@ -5921,13 +5884,27 @@ static bool x64_stencil_fold_helper(const ir_func_t *fn, const int64_t *args,
         break;
       case IR_CMP_I64:
         switch (in->cmp) {
-        case IR_CMP_EQ: r = a == b; break;
-        case IR_CMP_NE: r = a != b; break;
-        case IR_CMP_LT: r = a < b; break;
-        case IR_CMP_LE: r = a <= b; break;
-        case IR_CMP_GT: r = a > b; break;
-        case IR_CMP_GE: r = a >= b; break;
-        default: okf = false; break;
+        case IR_CMP_EQ:
+          r = a == b;
+          break;
+        case IR_CMP_NE:
+          r = a != b;
+          break;
+        case IR_CMP_LT:
+          r = a < b;
+          break;
+        case IR_CMP_LE:
+          r = a <= b;
+          break;
+        case IR_CMP_GT:
+          r = a > b;
+          break;
+        case IR_CMP_GE:
+          r = a >= b;
+          break;
+        default:
+          okf = false;
+          break;
         }
         break;
       default:
@@ -5978,12 +5955,13 @@ static bool x64_stencil_fold_helper(const ir_func_t *fn, const int64_t *args,
  * when all branch conditions fold (br/br_if/label walk). Optionally folds
  * pure direct calls into helper bodies (call stencil).
  */
-static bool x64_try_stencil_bundle_impl(
-    const ir_func_t *rt_main, const ir_func_t *funcs,
-    const char *const *func_names, size_t func_count,
-    const native_target_info_t *target, obj_buf_t *code,
-    x64_obj_symbol_def_t *defs, size_t *def_count, x64_obj_reloc_t *relocs,
-    size_t *reloc_count, char *err, size_t err_len) {
+static bool
+x64_try_stencil_bundle_impl(const ir_func_t *rt_main, const ir_func_t *funcs,
+                            const char *const *func_names, size_t func_count,
+                            const native_target_info_t *target, obj_buf_t *code,
+                            x64_obj_symbol_def_t *defs, size_t *def_count,
+                            x64_obj_reloc_t *relocs, size_t *reloc_count,
+                            char *err, size_t err_len) {
   (void)relocs;
   (void)err;
   (void)err_len;
@@ -6027,8 +6005,7 @@ static bool x64_try_stencil_bundle_impl(
   size_t *lab_at = NULL;
   size_t lab_cap = 0;
   for (size_t i = 0; i < rt_main->len; ++i)
-    if (rt_main->data[i].op == IR_LABEL &&
-        rt_main->data[i].imm >= 0 &&
+    if (rt_main->data[i].op == IR_LABEL && rt_main->data[i].imm >= 0 &&
         (size_t)rt_main->data[i].imm + 1 > lab_cap)
       lab_cap = (size_t)rt_main->data[i].imm + 1;
   if (lab_cap) {
@@ -6087,12 +6064,24 @@ static bool x64_try_stencil_bundle_impl(
       int64_t r = 0;
       bool okf = true;
       switch (in->op) {
-      case IR_ADD_I64: r = a + b; break;
-      case IR_SUB_I64: r = a - b; break;
-      case IR_MUL_I64: r = a * b; break;
-      case IR_AND_I64: r = a & b; break;
-      case IR_OR_I64: r = a | b; break;
-      case IR_XOR_I64: r = a ^ b; break;
+      case IR_ADD_I64:
+        r = a + b;
+        break;
+      case IR_SUB_I64:
+        r = a - b;
+        break;
+      case IR_MUL_I64:
+        r = a * b;
+        break;
+      case IR_AND_I64:
+        r = a & b;
+        break;
+      case IR_OR_I64:
+        r = a | b;
+        break;
+      case IR_XOR_I64:
+        r = a ^ b;
+        break;
       case IR_SHL_I64:
       case IR_SAR_I64:
       case IR_ROR32_I64:
@@ -6115,13 +6104,27 @@ static bool x64_try_stencil_bundle_impl(
         break;
       case IR_CMP_I64:
         switch (in->cmp) {
-        case IR_CMP_EQ: r = a == b; break;
-        case IR_CMP_NE: r = a != b; break;
-        case IR_CMP_LT: r = a < b; break;
-        case IR_CMP_LE: r = a <= b; break;
-        case IR_CMP_GT: r = a > b; break;
-        case IR_CMP_GE: r = a >= b; break;
-        default: okf = false; break;
+        case IR_CMP_EQ:
+          r = a == b;
+          break;
+        case IR_CMP_NE:
+          r = a != b;
+          break;
+        case IR_CMP_LT:
+          r = a < b;
+          break;
+        case IR_CMP_LE:
+          r = a <= b;
+          break;
+        case IR_CMP_GT:
+          r = a > b;
+          break;
+        case IR_CMP_GE:
+          r = a >= b;
+          break;
+        default:
+          okf = false;
+          break;
         }
         break;
       default:
@@ -6222,8 +6225,7 @@ static bool x64_try_stencil_bundle_impl(
       bool ok =
           used_local
               ? x64_stencil_local_i64(code, val[in->a], defs, def_count, entry)
-              : x64_stencil_const_i64(code, val[in->a], defs, def_count,
-                                         entry);
+              : x64_stencil_const_i64(code, val[in->a], defs, def_count, entry);
       free(lab_at);
       free(val);
       free(known);
@@ -6242,15 +6244,14 @@ stencil_unfoldable_call:
   return false;
 }
 
-
 bool x64_try_stencil_bundle(const ir_func_t *rt_main,
-                               const native_target_info_t *target,
-                               obj_buf_t *code, x64_obj_symbol_def_t *defs,
-                               size_t *def_count, x64_obj_reloc_t *relocs,
-                               size_t *reloc_count, char *err, size_t err_len) {
-  return x64_try_stencil_bundle_impl(rt_main, NULL, NULL, 0, target, code,
-                                        defs, def_count, relocs, reloc_count,
-                                        err, err_len);
+                            const native_target_info_t *target, obj_buf_t *code,
+                            x64_obj_symbol_def_t *defs, size_t *def_count,
+                            x64_obj_reloc_t *relocs, size_t *reloc_count,
+                            char *err, size_t err_len) {
+  return x64_try_stencil_bundle_impl(rt_main, NULL, NULL, 0, target, code, defs,
+                                     def_count, relocs, reloc_count, err,
+                                     err_len);
 }
 
 bool x64_try_stencil_bundle_calls(
@@ -6260,6 +6261,6 @@ bool x64_try_stencil_bundle_calls(
     x64_obj_symbol_def_t *defs, size_t *def_count, x64_obj_reloc_t *relocs,
     size_t *reloc_count, char *err, size_t err_len) {
   return x64_try_stencil_bundle_impl(rt_main, funcs, func_names, func_count,
-                                        target, code, defs, def_count, relocs,
-                                        reloc_count, err, err_len);
+                                     target, code, defs, def_count, relocs,
+                                     reloc_count, err, err_len);
 }

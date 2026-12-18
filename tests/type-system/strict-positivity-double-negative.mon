@@ -1,0 +1,14 @@
+:TEST-ID tests.type-system.strict-positivity-double-negative
+:TEST-CONTEXT monadc.context.dep.category-contract
+:TEST-PURPOSE Indexed inductive declarations reject recursion beneath function domains even when net variance is positive.
+:TEST-ATOM Double negation is not strict positivity and must not admit a recursive constructor.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC MON-00044
+:TEST-TIER regression
+:TEST-MENU type-system
+
+module Main
+
+
+data Bad :: Type
+  Wrap : ((Bad -> Int) -> Int) -> Bad

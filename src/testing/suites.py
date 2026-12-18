@@ -42,6 +42,11 @@ SUITES: dict[str, Suite] = {
         (
             py("src.testing.contracts.test_run"),
             py("src.testing.contracts.test_run_core"),
+            py("documentation.test_history_and_feed"),
+            py("documentation.test_manual_search"),
+            py("documentation.test_type_search"),
+            py("documentation.test_web"),
+            py("src.testing.contracts.test_agda_proof_submissions"),
             py("src.testing.contracts.test_cli_duality"),
             py("src.testing.contracts.test_tuple_commas"),
             py("src.testing.contracts.test_windows_portability"),
@@ -59,12 +64,12 @@ SUITES: dict[str, Suite] = {
             py("src.testing.contracts.test_bytecode"),
             py("src.testing.contracts.test_linker_incremental"),
             py("src.testing.contracts.test_linker_state_of_the_art"),
-            py("src.testing.contracts.test_emit_extraction"),
+            py("src.testing.contracts.fuzzing.test_csmith"),
         ),
     ),
     "core": Suite(
         "core",
-        "Core and prelude module tests discovered from active tests blocks.",
+        "Audit every core source role; execute every native-role module.",
         (py("src.testing.core_runner"),),
     ),
     "laws": Suite(

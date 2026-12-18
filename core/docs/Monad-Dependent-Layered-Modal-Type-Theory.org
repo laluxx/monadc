@@ -1,0 +1,260 @@
+#+TITLE: Monad · Dependent Layered Modal Type Theory, Cycle 50
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-31
+#+STARTUP: overview
+
+* Status: normative implementation contract + executable reference
+
+This is a *strict Cycle 50 delta*, extending the Cycle 48–49 layered
+modal subsystem. =DependentModal.mon= gives the native compiler's target
+syntax, mathematical typing interface and closed evaluation obligation.
+=tests/cycle50_dependent_modal_reference.py= supplies independently
+rechecked examples on the existing λΠΣ𝒰IdJ calculus. The tests validate
+reference behavior, NOT a native proof checker or Agda mechanization.
+
+Do not advertise the new source as native kernel certified before all the
+compiler and Agda acceptance tasks in Section IX have been discharged.
+
+* I. Research provenance and chosen modal semantics
+
+- Hu and Pientka, /DeLaM: A Dependent Layered Modal Type Theory for
+  Meta-programming/, POPL 2025: https://arxiv.org/abs/2404.17065
+  (full dependent, layered introspective metaprogramming).
+- Hu, Jang and Pientka, /Normalization by Evaluation for Modal Dependent
+  Type Theory/, JFP 2023:
+  https://www.cambridge.org/core/journals/journal-of-functional-programming/article/normalization-by-evaluation-for-modal-dependent-type-theory/F2803F6894AE7E39D51B2CFC23CA6874
+  (normalization of Kripke-style dependent modalities).
+- Hu and Pientka, /A Layered Approach to Intensional Analysis in Type
+  Theory/, TOPLAS, https://doi.org/10.1145/3707203
+  (layer separation and code inspection).
+- Liesnikov and Cockx, /Building a Correct-by-Construction Type Checker
+  for a Dependently Typed Core Language/:
+  https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf
+  (derivation-producing checking, not mere Boolean acceptance).
+- PLFA, /De Bruijn/ and /Substitution/:
+  https://plfa.github.io/DeBruijn/ ; https://plfa.github.io/Substitution/
+- Agda primitive and reflection interface:
+  https://agda.github.io/agda-stdlib/master/Agda.Builtin.Reflection.html
+- Lean 4 reference, kernel and syntax/elaboration architecture:
+  https://lean-lang.org/doc/reference/latest/
+
+This cycle does not claim the normalization theorems for DeLaM or Mint
+transfer directly to Monad. The calculus, evaluation and compiler trust
+assumptions are different and must be verified independently.
+
+* II. The central judgment
+
+The old simply-typed interface is:
+
+  eval : □[Γ ⊢ A] → Env Γ → ⟦ A ⟧ᵀ
+
+That is NOT a sufficient type for dependent code. The actual target is
+
+  Γ ⊢ t : A       Γ ⊢ ρ : ∅            (ρ closes every Γ variable)
+  ────────────────────────────────────────────────────────────
+  ∅ ⊢ evalᴰ (box t) ρ : A[ρ]
+
+In a computationally canonical presentation:
+
+  evalᴰ : □[Γ ⊢ t ∶ A] → DEnv Γ → DMEvaluation (t[ρ]) (A[ρ])
+
+The output type itself depends on the closing environment. In
+particular, evaluating an equality witness from =Γ ▻ Id A a y= requires
+substituting the actual endpoint and proof to get a valid result type.
+
+Where a *semantic* interpretation of universe codes and dependent
+families is available, a stronger eventual type is
+
+  eval-value : (q : □[Γ ⊢ t ∶ A]) → (ρ : Env Γ) → ⟦ A ⟧ρ
+
+The current Cycle 50 executable reference deliberately returns a
+rechecked syntactic normal form with its rechecked closed type. The
+semantic decoding function is NOT yet implemented; it must be separately
+proved to preserve the typing judgment before one can claim eval-value.
+
+* III. Predicative universes and intensional identity
+
+=SCExpr n= is scope-indexed; =SCTelescope n= stores prefix-scoped types.
+SCExpr alone is NOT typing evidence. The native kernel must check
+
+  Γ ⊢ A : Set ℓ
+  Γ,x:A ⊢ B(x) : Set κ
+  ───────────────────────────────────── Π,Σ formation
+  Γ ⊢ Π(x:A).B(x) : Set (ℓ ⊔ κ)
+  Γ ⊢ Σ(x:A).B(x) : Set (ℓ ⊔ κ)
+
+The existing =DCLevel= representation distinguishes rigid parameters,
+flexible elaborator metavariables and max-plus algebra. =?α= MUST NOT be
+instantiated to zero as a silent optimization. The available Python
+reference uses noncumulative nonnegative INTEGER universe levels only;
+universe polymorphism in the native implementation is still outstanding.
+
+Full proof-relevant identity elimination is required:
+
+  Γ,y:A,p:Id A a y ⊢ C(y,p) : Set κ
+  Γ ⊢ d : C(a,refl a)
+  Γ ⊢ b:A    Γ ⊢ q : Id A a b
+  ───────────────────────────────────────────────────────────────── J
+  Γ ⊢ J(A,a,C,d,b,q) : C(b,q)
+
+=SCJ='s motive is scoped under TWO binders. The code traversal and
+substitution must lift TWO TIMES, and substitution order is newest-first:
+#0 ↦ p and #1 ↦ y. We reject a one-binder treatment as incorrect.
+
+No axiom K, equality reflection, proof irrelevance, or unrestricted
+fixpoint is introduced by this modal feature.
+
+* IV. Contextual substitution and dependent environments
+
+  Δ ⊢ t : A     Γ ⊢ σ : Δ
+  ───────────────────────────────────────── substitution
+  Γ ⊢ t[σ] : A[σ]
+
+=CMSubstitution n m= contains n images in scope m. Its presence alone is
+not enough to establish well-typedness; the telescope-preservation rule
+must be *independently rechecked* oldest-to-newest. Each replacement
+for the j-th variable has type Aⱼ[σ|Γⱼ]. For J, check both extended
+binders and the full motive in the transported telescope.
+
+A dependent closing environment =DEnv Γ= is a telescope of closed values,
+not =List Term= or arbitrary reflection syntax. Every value is checked
+against the type obtained by instantiating its earlier neighbours.
+
+  Γ = (y:𝟙, p:Id 𝟙 ⋆ y)
+  ρ = (⋆, refl ⋆)
+
+The last environment entry has type =Id 𝟙 ⋆ ⋆=, after substituting y.
+A value of type =𝟙= in its place is rejected even if it is well scoped.
+
+* V. Quotation, intensional analysis, and typed eval
+
+The three operations are separate:
+
+- =quoteᴰ= keeps the original syntax and a *compiler-owned checked typing
+  judgment*. It does NOT normalize, run a tactic or infer missing types.
+- =headᴰ= inspects the original node (all 16 constructors supported).
+- =eval-dependent= closes, normalizes and rechecks the term and the
+  instantiated output type, with a kernel-verified reduction relation.
+
+The *reference* implementation performs the following complete, bounded
+restricted pipeline:
+
+1. Check syntax constructor, arities, scope, levels and complexity profile.
+2. Independently verify the judgment in the closure/NbE checker (Cycle 20)
+   and syntactic conversion checker (Cycle 22).
+3. At splicing, recheck every dependent substitution fibre (Cycle 28).
+4. At evaluation, close the full telescope oldest-to-newest and recheck it.
+5. Normalize independently by NbE and syntactic β/Σ/J/ζ conversion.
+6. Compare the two normal forms AND their closed types.
+7. Recheck the output judgment. Return =AGREED_NORMAL= observation.
+8. Disagreement / unknown / rejection are NOT elevated to proof values.
+
+No operation of the form =Term → A=, =TC A → A=, =Bool → Proof=, or
+=ReferenceObservation → DMTyping= is available to ordinary users.
+
+* VI. Agda-oriented source and core module ownership
+
+#+begin_src haskell
+  data DependentBox 4 □[_⊢_∶_] ::
+    (Γ : SCTelescope n) → SCExpr n → SCExpr n → Set
+    boxᴰ : DMTyping Γ t A → □[ Γ ⊢ t ∶ A ]
+
+  quoteᴰ : DMTyping Γ t A → □[ Γ ⊢ t ∶ A ]
+  quoteᴰ evidence = boxᴰ evidence
+
+  eval-dependent : □[ Γ ⊢ t ∶ A ] → (ρ : DEnv Γ) →
+                   DMEvaluation (close-termᴰ t ρ) (close-typeᴰ A ρ)
+#+end_src
+
+The nominal owner remains =DependentBox=; =□[_⊢_∶_]= is its infix/mixfix
+presentation at precedence =4=. The compiler must accept ordinary
+mathematical top-level equations without a compulsory =method= keyword.
+Universes use =Set ℓ=, Unicode is the mathematical default, and GADT
+constructor separators are vertically aligned. Maintain local section
+numbers, proof/implementation distinctions and meaningful guard layout.
+
+* VII. Compiler and HIR implementation pressure
+
+Mandatory compiler responsibilities (not optional source rewrites):
+
+- Hygienic bidirectional elaboration of quotation and dependent splices.
+- Universe polymorphism: explicit =Set ℓ=, levels, flex/rigid distinction,
+  constraints, no silent defaulting before independent kernel validation.
+- Dependent pattern matching with inaccessible/forced patterns and full
+  coverage; two-binder J motive refinement.
+- Intrinsically scoped indices, typed substitutions, explicit telescopes
+  and source spans preserved in HIR.
+- A SEALED typing judgment =DMTyping= admitted only by trusted checking;
+  =TC= can request checking but cannot forge a theorem or postulate proof.
+- A separately validated conversion/normalization certificate, including
+  the original term, its normal form and checked reduction relation.
+- Proof erasure only after checking; quoted syntax cannot be optimized away
+  before intensional inspection.
+- Transactional reflected declarations belong to *Cycle 51*, not evalᴰ;
+  reflection and code effects must never be silently collapsed.
+- Stable diagnostics for escaped scope, malformed environment fibres,
+  universe mismatch, J-binder mismatch, undecided conversion, unsafe
+  cross-stage coercion and unchecked reduction evidence.
+- A totality story: terminating fragment, structural recursion/positivity
+  checks, explicit UNKNOWN on exhausted reference work, no impure execution
+  to fabricate conversion.
+
+Suggested diagnostics: MON-DM-001 escaped variable, MON-DM-002 dependent
+environment mismatch, MON-DM-003 universe constraint, MON-DM-004 J motive,
+MON-DM-005 phase violation, MON-DM-006 normalization unknown, MON-DM-007
+unchecked proof transport. Allocate final identifiers in compiler registry.
+
+* VIII. Independent Agda semantic model
+
+=proofs/Cycle50/DependentModal.agda= models semantic reindexing of a
+*dependent family over environments*, plus proof-relevant J. It provides
+pointwise identity and composition equations without function
+extensionality. It is explicitly NOT an intensional syntax model and
+therefore cannot issue a quotation from an arbitrary semantic function.
+
+  agda --safe --without-K -i core/proofs \
+    core/proofs/Cycle50/DependentModal.agda
+
+The command has not been run here (Agda unavailable). Source-level absence
+of holes is not a substitute for mechanical typechecking.
+
+* IX. Acceptance / stopping criteria
+
+** Cycle 50 finite-reference acceptance
+
+- [X] Raw scope and typing checked by two distinct reference algorithms.
+- [X] Pure contextual quote preserving original terms.
+- [X] Dependent substitutions transport both syntax and types.
+- [X] Ordered dependent closing environments, including an Id witness.
+- [X] Π/Σ/Id/J and predicative fixed levels, including proof-relevant J.
+- [X] Two independently normalized closed results and rechecked type.
+- [X] Adversarial rejection and finite UNKNOWN / disagreement states.
+- [ ] Native compilation of =DependentModal.mon= and all prior modal Core.
+- [ ] Mechanically accepted Agda semantic proof and full source metatheory.
+- [ ] Native kernel-sound normalization/equality certificate and totality.
+
+** Cycle 51 — transactional reflected elaboration
+
+Integrate TC with hygienic quote/unquote, universe constraints, scoped
+construction and rollback. Only a native independent verifier seals results.
+
+** Cycle 52 — mandatory convergence and stop
+
+End the modal-design track after the native source → elaboration → HIR →
+independent verification → typed evaluation acceptance pass, or explicitly
+report the unimplemented compiler obligations. Do NOT expand the theoretical
+surface indefinitely to hide missing implementation evidence.
+
+* X. Commands and reproducibility
+
+#+begin_src sh
+  PYTHONPATH=core/tests python3 -B -m unittest -q \
+    test_cycle50_dependent_modal test_cycle50_modal_source
+
+  python3 -B core/tools/align_gadt_constructors.py --check
+  bash core/tests/run_cycle50_modal_native.sh
+#+end_src
+
+The native runner returns =BLOCKED= / exit 2 when the compiler or native
+proof-checking harness is missing; a passing Python suite is never a
+substitute for that gate.

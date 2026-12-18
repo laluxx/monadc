@@ -41,8 +41,8 @@ class Functor f => Applicative f where
   liftA3 f x y z ->
     applyA (applyA (applyA (pure f) x) y) z
 
-  ;; higher-kinded: f :: Type -> Type
-  ;; minimal complete definition: pure and applyA
+  | higher-kinded: f :: Type -> Type
+  | minimal complete definition: pure and applyA
 
 
 class Applicative f => Alternative f where
@@ -57,4 +57,4 @@ class Applicative f => Selective f where
   select :: f (Either a b) -> f (a -> b) -> f b
   branch :: f (Either a b) -> f (a -> c) -> f (b -> c) -> f c
 
-  ;; Selective sits between Applicative and Monad for statically visible choice.
+  | Selective sits between Applicative and Monad for statically visible choice.

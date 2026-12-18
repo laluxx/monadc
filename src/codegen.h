@@ -1,6 +1,7 @@
 #ifndef CODEGEN_H
 #define CODEGEN_H
 
+#include "compiler_diagnostic.h"
 #include "env.h"
 #include "reader.h"
 #include "types.h"
@@ -58,17 +59,32 @@ typedef struct CodegenContext {
   LLVMValueRef fmt_oct;
   bool test_mode;
   const char
-      *current_function_name; // NULL at top level, set when inside a define
+      *current_function_name;   // NULL at top level, set when inside a define
+  AST *current_function_lambda; // borrowed AST for active source lambda
+  AST *implicit_shape_call;     // borrowed AST currently being shape-expanded
   Type *current_function_return_type; // borrowed while emitting a function body
   bool current_function_polymorphic;
+  struct TypeSubst *current_type_substitution; // borrowed during specialization
+  struct TypeScheme *current_function_scheme;  // borrowed while emitting a body
   int in_coalesce_depth;
   bool tail_position;
+  bool tail_branch_returns;
   bool current_closure_abi;
   int current_closure_param_count;
   bool tail_profile_closed;
   bool repl_host_globals;
   bool live_debug;
   int optimization_level;
+  MonDiagnosticPolicy diagnostic_policy;
+  bool *diagnostic_failed;
+  MonDiagnosticId initialization_failure_id;
+  int initialization_failure_line;
+  int initialization_failure_column;
+  int initialization_failure_end_column;
+  MonDiagnosticId last_diagnostic_id;
+  int last_diagnostic_line;
+  int last_diagnostic_column;
+  int last_diagnostic_end_column;
   int core_inline_depth;
   int string_value_depth;
   struct QttCodegenReplacementScope *qtt_replacement_scope;
@@ -79,7 +95,7 @@ typedef struct CodegenContext {
   MonoCache mono_cache;
   struct TypeClassRegistry *tc_registry;
 
-  /* Error recovery — set by CODEGEN_ERROR, caught by codegen_expr callers */
+  /* Error recovery — set by codegen diagnostics and caught by callers. */
   jmp_buf error_jmp;
   bool error_jmp_set;     // true while a recovery point is active
   struct FFIContext *ffi; /* NULL until first (include ...) */
@@ -91,8 +107,8 @@ typedef struct {
   Type *type;
 } CodegenResult;
 
-void codegen_init(CodegenContext *ctx, const char *module_name);
-bool codegen_init_checked(CodegenContext *ctx, const char *module_name);
+bool codegen_init_checked(CodegenContext *ctx, const char *module_name,
+                          const MonDiagnosticPolicy *diagnostic_policy);
 void codegen_dispose(CodegenContext *ctx);
 /* Transfer the verified module/context to an in-process consumer (for example
  * ORCv2) while releasing all transient production-codegen state.  This is the

@@ -5,11 +5,11 @@
  * the semantic legality of a transform.  Every CFG-changing layout remains
  * verifier-gated.
  */
-#include "opt_util.h"
-#include "opt_loop.h"
-#include "ir_internal.h"
 #include "emit_compat.h"
 #include "emit_internal.h"
+#include "ir_internal.h"
+#include "opt_loop.h"
+#include "opt_util.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -72,9 +72,6 @@ bool ir_icp_profile(ir_func_t *f) {
   }
   return true;
 }
-
-
-
 
 /*
  * @kernel autotune: CALL targets matching *kernel* → larger inline budget,
@@ -143,8 +140,8 @@ static uint64_t ir_layout_block_hot(const ir_cfg_t *cfg, size_t block) {
 }
 
 static bool ir_layout_blocks_are_ordered(size_t a, size_t b,
-                                           const size_t *order,
-                                           size_t block_count) {
+                                         const size_t *order,
+                                         size_t block_count) {
   for (size_t i = 0; i < block_count; ++i)
     if (order[i] == a)
       return true;
@@ -159,8 +156,8 @@ static bool ir_layout_blocks_are_ordered(size_t a, size_t b,
  * has no distinct fallthrough edge.
  */
 static size_t ir_layout_fallthrough_succ(const ir_func_t *f,
-                                           const ir_cfg_t *cfg, size_t block,
-                                           const ir_inst_t *term) {
+                                         const ir_cfg_t *cfg, size_t block,
+                                         const ir_inst_t *term) {
   for (size_t e = cfg->succ_offsets[block]; e < cfg->succ_offsets[block + 1];
        ++e) {
     size_t s = cfg->succ_blocks[e];
@@ -178,14 +175,12 @@ static size_t ir_layout_fallthrough_succ(const ir_func_t *f,
 }
 
 /*
- * The canonical lowering of a source conditional is a BR_IF followed by an
- * unlabeled BR for its false edge.  CFG construction quite correctly makes
- * that BR its own fallthrough block, but block layout cannot branch to an
- * unlabeled block after reordering.  Its terminator is the actual false-arm
- * label, so use that label when materialising the now-non-fallthrough edge.
+ * A branch-only unlabeled false edge can be redirected to its BR target.
+ * Blocks with other instructions need a label of their own; without one,
+ * block layout cannot preserve the false-edge body after reordering.
  */
-static int64_t ir_layout_block_label(const ir_func_t *f,
-                                       const ir_cfg_t *cfg, size_t block) {
+static int64_t ir_layout_block_label(const ir_func_t *f, const ir_cfg_t *cfg,
+                                     size_t block) {
   if (!f || !cfg || block >= cfg->block_count)
     return -1;
   for (size_t i = cfg->block_start[block]; i < cfg->block_end[block]; ++i)
@@ -194,8 +189,12 @@ static int64_t ir_layout_block_label(const ir_func_t *f,
   size_t end = cfg->block_end[block];
   while (end > cfg->block_start[block] && f->data[end - 1].op == IR_NOP)
     --end;
-  if (end > cfg->block_start[block] && f->data[end - 1].op == IR_BR)
+  if (end > cfg->block_start[block] && f->data[end - 1].op == IR_BR) {
+    for (size_t i = cfg->block_start[block]; i + 1 < end; ++i)
+      if (f->data[i].op != IR_NOP)
+        return -1;
     return f->data[end - 1].imm;
+  }
   return -1;
 }
 
@@ -352,6 +351,26 @@ bool ir_block_layout(ir_func_t *f) {
   }
 
   if (changed) {
+    bool repairs_supported = true;
+    for (size_t i = 0; i < blocks; ++i) {
+      size_t b = order[i];
+      const ir_inst_t *last = &f->data[cfg.block_end[b] - 1];
+      if (last->op != IR_BR_IF)
+        continue;
+      size_t fallthrough = ir_layout_fallthrough_succ(f, &cfg, b, last);
+      if (fallthrough == SIZE_MAX ||
+          (i + 1 < blocks && order[i + 1] == fallthrough))
+        continue;
+      if (ir_layout_block_label(f, &cfg, fallthrough) < 0) {
+        repairs_supported = false;
+        break;
+      }
+    }
+    if (!repairs_supported)
+      changed = false;
+  }
+
+  if (changed) {
     /*
      * Rebuild the linear instruction stream in the new block order.  A
      * reordered `br.if` block whose fallthrough successor lands elsewhere in
@@ -367,12 +386,12 @@ bool ir_block_layout(ir_func_t *f) {
       if (last->op != IR_BR_IF)
         continue;
       size_t fallthrough = ir_layout_fallthrough_succ(f, &cfg, b, last);
-      if (i + 1 >= blocks || fallthrough == SIZE_MAX ||
-          order[i + 1] != fallthrough)
+      if (fallthrough != SIZE_MAX &&
+          (i + 1 >= blocks || order[i + 1] != fallthrough))
         ++extra;
     }
-    ir_inst_t *reordered =
-        native_malloc_array(body + extra ? body + extra : 1, sizeof(*reordered));
+    ir_inst_t *reordered = native_malloc_array(body + extra ? body + extra : 1,
+                                               sizeof(*reordered));
     if (!reordered) {
       free(heat);
       free(done);

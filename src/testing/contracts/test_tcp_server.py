@@ -146,8 +146,18 @@ class TcpServerExampleTests(unittest.TestCase):
                 self.assertIsNone(server.poll(), "server stopped accepting clients")
 
                 fdinfo = Path(f"/proc/{server.pid}/fdinfo")
-                descriptors = [path for path in fdinfo.iterdir() if int(path.name) > 2]
-                # One descriptor is the application listener and one is the
+                descriptors = []
+                for path in fdinfo.iterdir():
+                    if int(path.name) <= 2:
+                        continue
+                    try:
+                        target = os.readlink(f"/proc/{server.pid}/fd/{path.name}")
+                    except OSError:
+                        continue
+                    if target.startswith("socket:"):
+                        descriptors.append(path)
+                # Runtime-owned output-capture pipes are not sockets. Count
+                # socket descriptors: the application listener and the
                 # authenticated live-control listener. Accepted client sockets
                 # must still be closed after every exchange.
                 self.assertLessEqual(len(descriptors), 2, "accepted sockets leaked")

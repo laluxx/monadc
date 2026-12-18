@@ -39,6 +39,8 @@ class ReadmeProductTests(unittest.TestCase):
         self.assertIn("./make patch path/to/change.mpatch", readme)
         self.assertIn("./make patch-create --allow-delete", readme)
         self.assertIn("./make tar --thin", readme)
+        self.assertIn("./make clean core", readme)
+        self.assertIn("./make core tar", readme)
         self.assertIn("monad test list", readme)
         self.assertNotIn("tests/main.py", readme)
         self.assertNotIn("tests/run.py", readme)

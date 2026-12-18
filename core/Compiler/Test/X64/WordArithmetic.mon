@@ -1,0 +1,242 @@
+;;; WordArithmetic.mon --- source, encoding, fixed-register and fault laws
+;;; Native Monad host evaluation is independent of the GNU hardware suite.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Data.Maybe
+import Compiler.IR.CFG
+import Compiler.IR.Operation
+import Compiler.IR.EffectSSA
+import Compiler.IR.CallPlan
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.Encode
+import Compiler.Target.X64.Capabilities
+import Compiler.Target.X64.WordSemantics
+import Compiler.Pass.Effects.WordArithmetic
+import Compiler.Pass.Effects.Audit
+import Compiler.Pass.Effects.Object
+import Compiler.Semantics.Word.Canonical
+import Compiler.Semantics.Word.X64.Flags
+import Compiler.Semantics.Word.X64.Concrete
+
+module Compiler.Test.X64.WordArithmetic where
+
+arithmetic-bytes? : Instruction → ByteVector → Bool
+arithmetic-bytes? instruction expected =
+  encode-instruction (NativeFrame 0 [] 0) instruction
+    | Left _ = False
+    | Right actual = byte-vector=? actual expected
+
+shift-byte-law : Bool
+shift-byte-law =
+  arithmetic-bytes? (Shift64Immediate ShiftLeftWord RAX 0) [] and
+  arithmetic-bytes? (Shift64Immediate ShiftRightLogicalWord R9 1) [73,209,233] and
+  arithmetic-bytes? (Shift64Immediate ShiftRightArithmeticWord R15 63) [73,193,255,63] and
+  arithmetic-bytes? (Shift64Immediate RotateLeftWord R8 7) [73,193,192,7] and
+  arithmetic-bytes? (Shift64CL RotateRightWord R10) [73,211,202] and
+  arithmetic-bytes? (Shift64CL ShiftLeftWord RCX) [72,211,225]
+
+division-byte-law : Bool
+division-byte-law =
+  arithmetic-bytes? SignExtendDividend64 [72,153] and
+  arithmetic-bytes? (Divide64 DivideSigned R10) [73,247,250] and
+  arithmetic-bytes? (Divide64 DivideUnsigned R11) [73,247,243] and
+  arithmetic-bytes? (Divide64 DivideSigned RCX) [72,247,249]
+
+illegal-shift-byte-law : Bool
+illegal-shift-byte-law =
+  encode-instruction (NativeFrame 0 [] 0) (Shift64Immediate RotateLeftWord RAX 64)
+    | Left _ = True
+    | Right _ = False
+
+distinct-word-operations-law : Bool
+distinct-word-operations-law =
+  not (operation-equal Quot WordSignedQuot) and
+  not (operation-equal WordSignedQuot WordUnsignedQuot) and
+  not (operation-equal WordRotateLeft WordRotateRight) and
+  nat-equal? (operation-arity WordSignedRem) 2 and
+  effect-word-primitive? WordSignedQuot and
+  not (word-primitive? WordSignedQuot) and
+  not (effect-word-primitive? Quot)
+
+masked-count-law : Bool
+masked-count-law =
+  nat-equal? (literal-word-count (pos 64)) 0 and
+  nat-equal? (literal-word-count (pos 129)) 1 and
+  nat-equal? (literal-word-count (negsuc 0)) 63 and
+  nat-equal? (literal-word-count (negsuc 63)) 0 and
+  nat-equal? (literal-word-count (negsuc 9223372036854775807)) 0
+
+arithmetic-result-is? : Operation → Nat → Nat → Nat → Bool
+arithmetic-result-is? operation a b expected =
+  model-extended-operation operation a b
+    | Left _ = False
+    | Right actual = nat-equal? actual expected
+
+signed-division-law : Bool
+signed-division-law =
+  arithmetic-result-is? WordSignedQuot 18446744073709551609 3 18446744073709551614 and
+  arithmetic-result-is? WordSignedRem 18446744073709551609 3 18446744073709551615 and
+  arithmetic-result-is? WordSignedQuot 7 18446744073709551613 18446744073709551614 and
+  arithmetic-result-is? WordSignedRem 7 18446744073709551613 1 and
+  arithmetic-result-is? WordSignedQuot 18446744073709551609 18446744073709551613 2
+
+unsigned-division-law : Bool
+unsigned-division-law =
+  arithmetic-result-is? WordUnsignedQuot 18446744073709551615 2 9223372036854775807 and
+  arithmetic-result-is? WordUnsignedRem 18446744073709551615 2 1 and
+  arithmetic-result-is? WordUnsignedQuot 18446744073709551615 9223372036854775808 1
+
+divide-zero? : Operation → Bool
+divide-zero? operation =
+  model-extended-operation operation 1 0
+    | Left DivideByZeroWord = True
+    | _ = False
+
+zero-divisor-law : Bool
+zero-divisor-law =
+  divide-zero? WordSignedQuot and divide-zero? WordSignedRem and
+  divide-zero? WordUnsignedQuot and divide-zero? WordUnsignedRem
+
+divide-overflow? : Operation → Bool
+divide-overflow? operation =
+  model-extended-operation operation 9223372036854775808 18446744073709551615
+    | Left DivideOverflowWord = True
+    | _ = False
+
+signed-overflow-law : Bool
+signed-overflow-law = divide-overflow? WordSignedQuot and divide-overflow? WordSignedRem
+
+wide-raw-overflow-law : Bool
+wide-raw-overflow-law =
+  model-divide64 DivideUnsigned 1 0 1
+    | Left DivideOverflowWord = True
+    | _ = False
+
+raw-wide-dividend-law : Bool
+raw-wide-dividend-law =
+  model-divide64 DivideUnsigned 1 1 2
+    | Right (DivisionWords q r) =
+        nat-equal? q 9223372036854775808 and nat-equal? r 1
+    | Left _ = False
+
+shift-model-law : Bool
+shift-model-law =
+  arithmetic-result-is? WordShiftLeft 1 65 2 and
+  arithmetic-result-is? WordShiftRightLogical 18446744073709551615 63 1 and
+  arithmetic-result-is? WordShiftRightArithmetic 18446744073709551614 1 18446744073709551615 and
+  arithmetic-result-is? WordRotateLeft 9223372036854775808 1 1 and
+  arithmetic-result-is? WordRotateRight 1 1 9223372036854775808 and
+  arithmetic-result-is? WordRotateLeft 42 18446744073709551615 21
+
+signed-minus-one-not-reduced-law : Bool
+signed-minus-one-not-reduced-law =
+  plan-extended-arithmetic WordSignedQuot (Just (negsuc 0))
+    | Just (HardwareWordDivide DivideSigned WantQuotient) = True
+    | _ = False
+
+zero-not-reduced-law : Bool
+zero-not-reduced-law =
+  plan-extended-arithmetic WordUnsignedRem (Just (pos 0))
+    | Just (HardwareWordDivide DivideUnsigned WantRemainder) = True
+    | _ = False
+
+wide-unsigned-reduced-law : Bool
+wide-unsigned-reduced-law =
+  plan-extended-arithmetic WordUnsignedRem (Just (negsuc 9223372036854775807))
+    | Just (PowerWordDivide DivideUnsigned WantRemainder count) = nat-equal? count 63
+    | _ = False
+
+fixed-register-shift-law : Bool
+fixed-register-shift-law =
+  register-member? RCX (instruction-reads (Shift64CL RotateRightWord RAX)) and
+  register-member? RAX (instruction-writes (Shift64CL RotateRightWord RAX))
+
+fixed-register-divide-law : Bool
+fixed-register-divide-law =
+  register-member? RAX (instruction-reads (Divide64 DivideSigned R10)) and
+  register-member? RDX (instruction-reads (Divide64 DivideSigned R10)) and
+  register-member? R10 (instruction-reads (Divide64 DivideSigned R10)) and
+  register-member? RAX (instruction-writes (Divide64 DivideSigned R10)) and
+  register-member? RDX (instruction-writes (Divide64 DivideSigned R10))
+
+arithmetic-state : Nat → Nat → ConcreteState
+arithmetic-state x divisor =
+  MachineWords [(RAX, Word x), (RDX, Word 29), (RCX, Word 13),
+                (R10, Word divisor), (R11, Word 0)] [] UntrackedFlags
+
+register-result-is? : ConcreteState → GPR → Nat → Bool
+register-result-is? state reg expected =
+  read-concrete-register reg state
+    | Left _ = False
+    | Right actual = nat-equal? (word-magnitude actual) expected
+
+remainder-restoration-law : Bool
+remainder-restoration-law =
+  concrete-run (finish-hardware-division DivideSigned WantRemainder)
+    (arithmetic-state 18446744073709551609 3)
+    | Left _ = False
+    | Right after =
+        register-result-is? after RAX 18446744073709551615 and
+        register-result-is? after RDX 29 and register-result-is? after RCX 13
+
+shift-restoration-law : Bool
+shift-restoration-law =
+  concrete-run (save-count-register ++ [Move64 RCX (FromGPR R10)] ++
+    finish-variable-shift RotateRightWord) (arithmetic-state 1 65)
+    | Left _ = False
+    | Right after =
+        register-result-is? after RAX 9223372036854775808 and
+        register-result-is? after RCX 13 and register-result-is? after RDX 29
+
+signed-power-sequence-law : Bool
+signed-power-sequence-law =
+  concrete-run (power-division-code DivideSigned WantRemainder 2)
+    (arithmetic-state 18446744073709551609 4)
+    | Left _ = False
+    | Right after =
+        register-result-is? after RAX 18446744073709551613 and
+        register-result-is? after RDX 29 and register-result-is? after RCX 13
+
+;;; IV. The accepted SSA graph reaches final relaxed ELF, not just a
+;;; byte builder. Keep four homes live through the exceptional operation.
+pressure-arithmetic43 : EffectCFG
+pressure-arithmetic43 = EffectGraph 43 [11,12,13,14]
+  [EffectBasicBlock 43 []
+    [Compute 1 Add [Parameter 11, Constant 3],
+     Compute 2 Add [Parameter 12, Constant 4],
+     Compute 3 Add [Parameter 13, Constant 5],
+     Compute 4 Add [Parameter 14, Constant 6],
+     Compute 5 WordSignedRem [Register 1, Register 4],
+     Compute 6 WordRotateRight [Register 5, Register 3],
+     Compute 7 Add [Register 2, Register 3],
+     Compute 8 Add [Register 6, Register 4],
+     Compute 9 BitXor [Register 7, Register 8]]
+    (SSAReturn (Register 9))]
+
+pressure-arithmetic-object-law : Bool
+pressure-arithmetic-object-law =
+  source-to-object-accepts? 400 "arithmetic43" pressure-arithmetic43
+
+power-arithmetic-object-law : Bool
+power-arithmetic-object-law =
+  source-to-object-accepts? 200 "power43"
+    (EffectGraph 0 [0] [EffectBasicBlock 0 []
+      [Compute 1 WordSignedQuot [Parameter 0, Constant 8],
+       Compute 2 WordUnsignedRem [Register 1, Constant 2147483648],
+       Compute 3 WordRotateLeft [Register 2, Constant 65]]
+      (SSAReturn (Register 3))])
+
+trapping-arithmetic-object-law : Bool
+trapping-arithmetic-object-law =
+  source-to-object-accepts? 100 "fault43"
+    (EffectGraph 0 [0] [EffectBasicBlock 0 []
+      [Compute 1 WordSignedQuot [Parameter 0, Constant 0]]
+      (SSAReturn (Register 1))])

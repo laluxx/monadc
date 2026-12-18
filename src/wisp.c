@@ -1,10 +1,15 @@
 #include "wisp.h"
 #include "compat.h"
+#include "compiler_diagnostic.h"
 #include "macro.h"
+#include "pmatch.h"
 #include "reader.h"
 #include "reader_syntax.h"
+#include "wisp_arity.h"
 #include "wisp_syntax_policy.h"
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,26 +21,23 @@ void wisp_set_preserve_macros(bool enabled) { wisp_macros_preserved = enabled; }
 
 /// Arity table
 
-typedef struct ArityEntry {
-  char *name;
-  int arity;
-  bool nullary_function;
-  ParamKind param_kinds[WISP_MAX_PARAMS];
-  int param_fn_arities[WISP_MAX_PARAMS]; // arity of fn params, -1 if unknown
-  struct ArityEntry *next;
-} ArityEntry;
-
-#define ARITY_BUCKETS 128
-
-typedef struct {
-  ArityEntry *buckets[ARITY_BUCKETS];
-  bool failed;
-} ArityTable;
-
 static MONAD_THREAD_LOCAL ArityTable *g_active_wisp_arities = NULL;
 static MONAD_THREAD_LOCAL WispArityLookup g_arity_lookup;
 static MONAD_THREAD_LOCAL void *g_arity_lookup_context;
 static MONAD_THREAD_LOCAL bool g_wisp_trace_enabled = false;
+static MONAD_THREAD_LOCAL unsigned long g_wisp_ignored_lambda_param_counter;
+
+static char *wisp_normalize_mixfix_signature_name(const char *name);
+static char *wisp_normalize_unicode_type_arrows(const char *type);
+static const char *skip_balanced_chars(const char *q);
+static char *wisp_dedent_layout_block(const char *source);
+static bool wisp_is_binary_mixfix_name(const char *name);
+static bool wisp_is_binary_mixfix_name_span(const char *name, size_t length);
+static bool wisp_is_unary_mixfix_name(const char *name);
+
+static int arity_get(ArityTable *table, const char *name) {
+  return arity_table_get(table, name, g_arity_lookup, g_arity_lookup_context);
+}
 
 static bool range_contains(const char *start, const char *end,
                            const char *needle) {
@@ -51,202 +53,60 @@ static bool range_contains(const char *start, const char *end,
   return false;
 }
 
-static bool wisp_debug_enabled(void) {
-  const char *v = getenv("MONAD_WISP_DEBUG");
+static bool wisp_debug_env_enabled(const char *environment_variable) {
+  if (reader_diagnostic_json_enabled())
+    return false;
+  const char *v = getenv(environment_variable);
   return v && v[0] && strcmp(v, "0") != 0;
 }
 
-static unsigned int arity_hash(const char *s) {
-  unsigned int h = 5381;
-  if (!s)
-    return 0;
-  while (*s)
-    h = ((h << 5) + h) + (unsigned char)*s++;
-  return h % ARITY_BUCKETS;
-}
-
-static bool arity_name_valid(const char *name) {
-  return name && name[0] != '\0';
-}
-
-static void arity_set(ArityTable *t, const char *name, int arity) {
-  if (!t || !arity_name_valid(name))
-    return;
-
-  unsigned int h = arity_hash(name);
-  for (ArityEntry *e = t->buckets[h]; e; e = e->next)
-    if (strcmp(e->name, name) == 0) {
-      e->arity = arity;
-      return;
-    }
-  ArityEntry *e = malloc(sizeof(ArityEntry));
-  if (!e) {
-    t->failed = true;
-    return;
-  }
-  e->name = strdup(name);
-  if (!e->name) {
-    free(e);
-    t->failed = true;
-    return;
-  }
-  e->arity = arity;
-  e->nullary_function = false;
-  memset(e->param_kinds, PARAM_VALUE, sizeof(e->param_kinds));
-  memset(e->param_fn_arities, -1, sizeof(e->param_fn_arities));
-  e->next = t->buckets[h];
-  t->buckets[h] = e;
-}
-
-static void arity_mark_nullary_function(ArityTable *t, const char *name) {
-  if (!t || !arity_name_valid(name))
-    return;
-  unsigned int h = arity_hash(name);
-  for (ArityEntry *e = t->buckets[h]; e; e = e->next) {
-    if (strcmp(e->name, name) == 0) {
-      e->nullary_function = true;
-      return;
-    }
-  }
-}
-
-static ArityEntry *arity_get_entry(ArityTable *t, const char *name);
-
-static void arity_set_nullary_function(ArityTable *t, const char *name,
-                                       bool is_function) {
-  ArityEntry *entry = arity_get_entry(t, name);
-  if (entry)
-    entry->nullary_function = is_function;
-}
-
-static void arity_set_name_aliases(ArityTable *t, const char *name, int arity) {
-  if (!t || !name || arity < 0)
-    return;
-
-  const char *suffix = name + strlen(name);
-  while (suffix > name && suffix[-1] >= '0' && suffix[-1] <= '9')
-    suffix--;
-  const char *digits = suffix;
-
-  char *base = NULL;
-  if (digits < name + strlen(name)) {
-    char *end = NULL;
-    long encoded = strtol(digits, &end, 10);
-    if (end != name + strlen(name) || encoded != arity)
-      return;
-    size_t base_length =
-        (size_t)((digits > name && digits[-1] == '/') ? digits - name - 1
-                                                      : digits - name);
-    base = strndup(name, base_length);
-  } else {
-    base = strdup(name);
-  }
-  if (!base)
-    return;
-
-  size_t capacity = strlen(base) + 32;
-  char *numeric = malloc(capacity);
-  char *slash = malloc(capacity);
-  if (numeric && slash) {
-    snprintf(numeric, capacity, "%s%d", base, arity);
-    snprintf(slash, capacity, "%s/%d", base, arity);
-    const char *aliases[] = {base, numeric, slash};
-    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); i++) {
-      ArityEntry *existing = arity_get_entry(t, aliases[i]);
-      if (!existing || existing->arity == arity)
-        arity_set(t, aliases[i], arity);
-    }
-  } else {
-    t->failed = true;
-  }
-  free(numeric);
-  free(slash);
-  free(base);
-}
-
-static void arity_set_with_kinds(ArityTable *t, const char *name, int arity,
-                                 const ParamKind *kinds) {
-  if (!t || !arity_name_valid(name))
-    return;
-
-  arity_set(t, name, arity);
-  if (!kinds)
-    return;
-  unsigned int h = arity_hash(name);
-  for (ArityEntry *e = t->buckets[h]; e; e = e->next)
-    if (strcmp(e->name, name) == 0) {
-      for (int i = 0; i < arity && i < WISP_MAX_PARAMS; i++)
-        e->param_kinds[i] = kinds[i];
-      break;
-    }
-  arity_set_name_aliases(t, name, arity);
-}
-
-static int arity_get(ArityTable *t, const char *name) {
-  if (!t || !arity_name_valid(name))
-    return -2;
-
-  unsigned int h = arity_hash(name);
-  for (ArityEntry *e = t->buckets[h]; e; e = e->next)
-    if (strcmp(e->name, name) == 0)
-      return e->arity;
-  if (g_arity_lookup) {
-    int arity = g_arity_lookup(g_arity_lookup_context, name);
-    if (arity != -2)
-      return arity;
-  }
-  return -2; /* unknown */
-}
-
-static void arity_remove(ArityTable *t, const char *name) {
-  if (!t || !arity_name_valid(name))
-    return;
-
-  unsigned int h = arity_hash(name);
-  ArityEntry **link = &t->buckets[h];
-  while (*link) {
-    ArityEntry *entry = *link;
-    if (strcmp(entry->name, name) == 0) {
-      *link = entry->next;
-      free(entry->name);
-      free(entry);
-      return;
-    }
-    link = &entry->next;
-  }
-}
-
-static ArityEntry *arity_get_entry(ArityTable *t, const char *name) {
-  if (!t || !arity_name_valid(name))
-    return NULL;
-
-  unsigned int h = arity_hash(name);
-  for (ArityEntry *e = t->buckets[h]; e; e = e->next)
-    if (strcmp(e->name, name) == 0)
-      return e;
-  return NULL;
-}
-
-static void arity_free(ArityTable *t) {
-  if (!t)
-    return;
-  for (int i = 0; i < ARITY_BUCKETS; i++) {
-    ArityEntry *e = t->buckets[i];
-    while (e) {
-      ArityEntry *n = e->next;
-      free(e->name);
-      free(e);
-      e = n;
-    }
-    t->buckets[i] = NULL;
-  }
-  t->failed = false;
+static bool wisp_debug_enabled(void) {
+  return wisp_debug_env_enabled("MONAD_WISP_DEBUG");
 }
 
 /// Global FFI arity registry
 
 static MONAD_THREAD_LOCAL ArityTable g_ffi_arities;
 static MONAD_THREAD_LOCAL bool g_ffi_arities_init = false;
+
+struct WispArityScope {
+  ArityTable arities;
+  bool initialized;
+  PmatchPatternAliasScope *pattern_aliases;
+  struct WispArityScope *previous;
+};
+
+static MONAD_THREAD_LOCAL WispArityScope *g_arity_scopes;
+
+WispArityScope *wisp_arity_scope_push(void) {
+  WispArityScope *scope = calloc(1, sizeof(*scope));
+  if (!scope)
+    return NULL;
+  scope->pattern_aliases = pmatch_pattern_alias_scope_push();
+  if (!scope->pattern_aliases) {
+    free(scope);
+    return NULL;
+  }
+  scope->arities = g_ffi_arities;
+  scope->initialized = g_ffi_arities_init;
+  scope->previous = g_arity_scopes;
+  memset(&g_ffi_arities, 0, sizeof(g_ffi_arities));
+  g_ffi_arities_init = false;
+  g_arity_scopes = scope;
+  return scope;
+}
+
+void wisp_arity_scope_pop(WispArityScope *scope) {
+  if (!scope || scope != g_arity_scopes)
+    return;
+  if (g_ffi_arities_init)
+    arity_free(&g_ffi_arities);
+  g_ffi_arities = scope->arities;
+  g_ffi_arities_init = scope->initialized;
+  g_arity_scopes = scope->previous;
+  pmatch_pattern_alias_scope_pop(scope->pattern_aliases);
+  free(scope);
+}
 
 struct WispPersistentState {
   ArityTable arities;
@@ -256,6 +116,10 @@ struct WispPersistentState {
 static MONAD_THREAD_LOCAL WispPersistentState *g_bound_persistent_state;
 static MONAD_THREAD_LOCAL ArityTable g_saved_ffi_arities;
 static MONAD_THREAD_LOCAL bool g_saved_ffi_arities_init;
+
+static void wisp_register_pattern_aliases_from_source(const char *source);
+static bool wisp_pattern_alias_target_is_nullary_constructor(
+    const char *target, char *const *parameters, size_t parameter_count);
 
 WispPersistentState *wisp_persistent_state_create(void) {
   return calloc(1, sizeof(WispPersistentState));
@@ -303,9 +167,29 @@ void wisp_register_arity(const char *name, int arity) {
 }
 
 int wisp_get_arity(const char *name) {
+  if (g_active_wisp_arities) {
+    ArityEntry *entry = arity_get_entry(g_active_wisp_arities, name);
+    if (entry)
+      return entry->arity;
+  }
   if (!g_ffi_arities_init)
     return -99;
   return arity_get(&g_ffi_arities, name);
+}
+
+int wisp_get_active_arity(const char *name) {
+  if (!g_active_wisp_arities)
+    return -2;
+  return arity_get(g_active_wisp_arities, name);
+}
+
+static bool wisp_name_is_constructor(const char *name) {
+  ArityEntry *entry = g_active_wisp_arities
+                          ? arity_get_entry(g_active_wisp_arities, name)
+                          : NULL;
+  if (!entry && g_ffi_arities_init)
+    entry = arity_get_entry(&g_ffi_arities, name);
+  return entry && entry->constructor;
 }
 
 static int wisp_count_line_operands(const char *p) {
@@ -551,9 +435,26 @@ static int wisp_lookup_arity(ArityTable *t, const char *name) {
   int arity = arity_get(t, name);
   if (arity != -2)
     return arity;
-  if (!g_ffi_arities_init)
-    return arity;
-  return arity_get(&g_ffi_arities, name);
+  if (g_ffi_arities_init) {
+    arity = arity_get(&g_ffi_arities, name);
+    if (arity != -2)
+      return arity;
+  }
+
+  /* A declared prefix spelling is a call alias when it is exactly the
+   * token. Attached forms remain ordinary symbols here; the reader splits
+   * their prefix and operand after Wisp has produced canonical source. */
+  const char *target = NULL;
+  size_t prefix_length = 0;
+  if (reader_prefix_syntax_lookup("Wisp", name, &target, &prefix_length) == 1 &&
+      name[prefix_length] == '\0' && target && strcmp(target, name) != 0) {
+    arity = arity_get(t, target);
+    if (arity != -2)
+      return arity;
+    if (g_ffi_arities_init)
+      return arity_get(&g_ffi_arities, target);
+  }
+  return arity;
 }
 
 void wisp_set_trace(bool enabled) { g_wisp_trace_enabled = enabled; }
@@ -562,6 +463,113 @@ void wisp_clear_arities(void) {
   if (g_ffi_arities_init) {
     arity_free(&g_ffi_arities);
     g_ffi_arities_init = false;
+  }
+  wisp_syntax_clear_registered_fixities();
+  pmatch_clear_pattern_aliases();
+}
+
+static bool wisp_parse_fixity_line(char *line, int line_number,
+                                   bool *is_directive) {
+  char *cursor = line;
+  while (*cursor == ' ' || *cursor == '\t')
+    cursor++;
+
+  const char *keyword = NULL;
+  bool right_associative = false;
+  if (strncmp(cursor, "infixl", 6) == 0 &&
+      (cursor[6] == ' ' || cursor[6] == '\t')) {
+    keyword = "infixl";
+  } else if (strncmp(cursor, "infixr", 6) == 0 &&
+             (cursor[6] == ' ' || cursor[6] == '\t')) {
+    keyword = "infixr";
+    right_associative = true;
+  } else if (strncmp(cursor, "infix", 5) == 0 &&
+             (cursor[5] == ' ' || cursor[5] == '\t')) {
+    keyword = "infix";
+  } else {
+    *is_directive = false;
+    return true;
+  }
+
+  *is_directive = true;
+  cursor += strlen(keyword);
+  while (*cursor == ' ' || *cursor == '\t')
+    cursor++;
+  errno = 0;
+  char *precedence_end = NULL;
+  long precedence = strtol(cursor, &precedence_end, 10);
+  if (precedence_end == cursor || errno == ERANGE || precedence < 0 ||
+      precedence > 100 ||
+      (*precedence_end && *precedence_end != ' ' && *precedence_end != '\t')) {
+    reader_error_at_id(MON_DIAG_INVALID_FIXITY_DECLARATION, line_number, 1, 1,
+                       "fixity precedence must be an integer from 0 through "
+                       "100");
+    return false;
+  }
+
+  cursor = precedence_end;
+  bool found_operator = false;
+  while (*cursor) {
+    while (*cursor == ' ' || *cursor == '\t')
+      cursor++;
+    if (!*cursor)
+      break;
+    char *operator_start = cursor;
+    while (*cursor && *cursor != ' ' && *cursor != '\t')
+      cursor++;
+    size_t operator_length = (size_t)(cursor - operator_start);
+    if (operator_length < 3 || operator_start[0] != '_' ||
+        operator_start[operator_length - 1] != '_' ||
+        operator_length - 2 >= 128) {
+      reader_error_at_id(MON_DIAG_INVALID_FIXITY_DECLARATION, line_number, 1, 1,
+                         "fixity operators must use a two-hole name such as "
+                         "_+_");
+      return false;
+    }
+
+    char operator_name[128];
+    size_t name_length = operator_length - 2;
+    memcpy(operator_name, operator_start + 1, name_length);
+    operator_name[name_length] = '\0';
+    const char *canonical = wisp_syntax_canonical_operator(operator_name);
+    if (!wisp_syntax_register_fixity(canonical, (int)precedence,
+                                     right_associative)) {
+      reader_error_at_id(MON_DIAG_INVALID_FIXITY_DECLARATION, line_number, 1, 1,
+                         "fixity table cannot register operator '%s'",
+                         operator_name);
+      return false;
+    }
+    found_operator = true;
+  }
+
+  if (!found_operator) {
+    reader_error_at_id(MON_DIAG_INVALID_FIXITY_DECLARATION, line_number, 1, 1,
+                       "fixity declaration requires at least one operator");
+    return false;
+  }
+  return true;
+}
+
+static void wisp_register_fixities_from_source(char *source) {
+  int line_number = 1;
+  for (char *line = source; line && *line;) {
+    char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    char saved = *line_end;
+    *line_end = '\0';
+
+    bool is_directive = false;
+    if (!wisp_parse_fixity_line(line, line_number, &is_directive))
+      return;
+    if (is_directive)
+      memset(line, ' ', (size_t)(line_end - line));
+
+    *line_end = saved;
+    if (!saved)
+      break;
+    line = line_end + 1;
+    line_number++;
   }
 }
 
@@ -594,7 +602,361 @@ static bool wisp_layout_lbracket_is_field(Lexer *lex) {
   return is_field;
 }
 
+static int measure_indent(const char *s);
+
 #define lexer_next_token(lexer) arity_prescan_next_token(t, (lexer))
+
+static void arity_prescan_method_headers(ArityTable *t, const char *source) {
+  for (const char *line = source; line && *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (*text == '(')
+      text++;
+    if ((size_t)(line_end - text) < 7 || strncmp(text, "method ", 7) != 0) {
+      line = *line_end == '\n' ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const char *name = text + 7;
+    while (name < line_end && (*name == ' ' || *name == '\t'))
+      name++;
+    const char *name_end = name;
+    while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+      name_end++;
+    const char *separator = strstr(name_end, "::");
+    if (name_end == name || !separator || separator >= line_end) {
+      line = *line_end == '\n' ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const char *alias_start = name_end;
+    while (alias_start < separator &&
+           (*alias_start == ' ' || *alias_start == '\t'))
+      alias_start++;
+    const char *alias_end = alias_start;
+    while (alias_end < separator && *alias_end != ' ' && *alias_end != '\t')
+      alias_end++;
+    if (alias_end == separator)
+      alias_start = alias_end;
+
+    const char *signature = separator + 2;
+    const char *signature_end = line_end;
+    const char *source_end = source + strlen(source);
+    const char *signature_line_end = line_end;
+    while (signature_line_end < source_end && *signature_line_end == '\n') {
+      const char *tail = signature_line_end;
+      while (tail > line && isspace((unsigned char)tail[-1]))
+        tail--;
+      if (tail - line < 2 || tail[-2] != '-' || tail[-1] != '>')
+        break;
+
+      const char *next_line = signature_line_end + 1;
+      const char *next_line_end = strchr(next_line, '\n');
+      if (!next_line_end)
+        next_line_end = source_end;
+      const char *next_text = next_line;
+      while (next_text < next_line_end &&
+             (*next_text == ' ' || *next_text == '\t'))
+        next_text++;
+      if (next_text == next_line_end)
+        break;
+
+      signature_line_end = next_line_end;
+      signature_end = signature_line_end;
+    }
+    for (const char *tag = signature; tag + 1 < signature_end; tag++) {
+      if (*tag == ':' &&
+          (strncmp(tag, ":clauses", 8) == 0 || strncmp(tag, ":alias", 6) == 0 ||
+           strncmp(tag, ":doc", 4) == 0)) {
+        signature_end = tag;
+        break;
+      }
+    }
+
+    int arity = 0;
+    int paren_depth = 0, bracket_depth = 0, brace_depth = 0;
+    for (const char *p = signature; p < signature_end; p++) {
+      if (*p == '(')
+        paren_depth++;
+      else if (*p == ')' && paren_depth > 0)
+        paren_depth--;
+      else if (*p == '[')
+        bracket_depth++;
+      else if (*p == ']' && bracket_depth > 0)
+        bracket_depth--;
+      else if (*p == '{')
+        brace_depth++;
+      else if (*p == '}' && brace_depth > 0)
+        brace_depth--;
+      else if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
+               *p == '-' && p + 1 < signature_end && p[1] == '>') {
+        arity++;
+        p++;
+      } else if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
+                 *p == '-' && p > signature && p + 1 < signature_end &&
+                 (p[-1] == ' ' || p[-1] == '\t') &&
+                 (p[1] == ' ' || p[1] == '\t')) {
+        arity++;
+      }
+    }
+
+    if (arity > 0) {
+      char *method_name = strndup(name, (size_t)(name_end - name));
+      arity_set(t, method_name, arity);
+      free(method_name);
+      if (alias_start < alias_end) {
+        char *method_alias =
+            strndup(alias_start, (size_t)(alias_end - alias_start));
+        arity_set(t, method_alias, arity);
+        free(method_alias);
+      }
+    }
+
+    line = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+}
+
+static size_t wisp_type_arrow_width(const char *p, const char *end) {
+  if (!p || !end || p >= end)
+    return 0;
+  size_t remaining = (size_t)(end - p);
+  if (remaining >= 2 && p[0] == '-' && p[1] == '>')
+    return 2;
+  if (remaining >= 3 && (unsigned char)p[0] == 0xE2 &&
+      (unsigned char)p[1] == 0x86 && (unsigned char)p[2] == 0x92)
+    return 3;
+  return 0;
+}
+
+static void arity_prescan_agda_infix_signatures(ArityTable *table,
+                                                const char *source) {
+  for (const char *line = source; line && *line;) {
+    const char *end = strchr(line, '\n');
+    if (!end)
+      end = line + strlen(line);
+
+    const char *name = line;
+    while (name < end && (*name == ' ' || *name == '\t'))
+      name++;
+    const char *name_end = name;
+    while (name_end < end && !isspace((unsigned char)*name_end) &&
+           *name_end != ':')
+      name_end++;
+    size_t name_length = (size_t)(name_end - name);
+    bool binary_mixfix = wisp_is_binary_mixfix_name_span(name, name_length);
+    bool unary_mixfix =
+        name_length >= 2 && ((name[0] == '_' && name[name_length - 1] != '_' &&
+                              memchr(name + 1, '_', name_length - 1) == NULL) ||
+                             (name[0] != '_' && name[name_length - 1] == '_' &&
+                              memchr(name, '_', name_length - 1) == NULL));
+    const char *separator = name_end;
+    while (separator < end && (*separator == ' ' || *separator == '\t'))
+      separator++;
+    bool single_colon = separator < end && *separator == ':' &&
+                        (separator + 1 == end || separator[1] != ':');
+    if ((binary_mixfix || unary_mixfix) && single_colon) {
+      char *operator_name = strndup(name, name_length);
+      if (!operator_name) {
+        table->failed = true;
+        return;
+      }
+      arity_set(table, operator_name, binary_mixfix ? 2 : 1);
+      free(operator_name);
+    } else if (name < end && *name == '_' && single_colon) {
+      const char *surface_end = separator;
+      char *surface_name = strndup(name, (size_t)(surface_end - name));
+      char *operator_name =
+          surface_name ? wisp_normalize_mixfix_signature_name(surface_name)
+                       : NULL;
+      free(surface_name);
+      if (!operator_name) {
+        table->failed = true;
+        return;
+      }
+      if (wisp_is_binary_mixfix_name(operator_name))
+        arity_set(table, operator_name, 2);
+      free(operator_name);
+    }
+
+    line = *end == '\n' ? end + 1 : end;
+  }
+}
+
+static void arity_prescan_indexed_data(ArityTable *t, const char *source) {
+  for (const char *line = source; line && *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if ((size_t)(line_end - text) < 5 || strncmp(text, "data ", 5) != 0) {
+      line = *line_end == '\n' ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const char *type_name = text + 5;
+    while (type_name < line_end && (*type_name == ' ' || *type_name == '\t'))
+      type_name++;
+    const char *type_name_end = type_name;
+    while (type_name_end < line_end && *type_name_end != ' ' &&
+           *type_name_end != '\t')
+      type_name_end++;
+    const char *kind = type_name_end;
+    while (kind < line_end && (*kind == ' ' || *kind == '\t'))
+      kind++;
+    if (type_name_end > type_name && kind + 1 < line_end && kind[0] == ':' &&
+        kind[1] == ':') {
+      int type_arity = 0;
+      int kind_depth = 0;
+      bool in_string = false;
+      bool escaped = false;
+      for (const char *p = kind + 2; p < line_end; p++) {
+        if (in_string) {
+          if (escaped)
+            escaped = false;
+          else if (*p == '\\')
+            escaped = true;
+          else if (*p == '"')
+            in_string = false;
+          continue;
+        }
+        if (*p == '"') {
+          in_string = true;
+          continue;
+        }
+        if (*p == '(' || *p == '[' || *p == '{')
+          kind_depth++;
+        else if ((*p == ')' || *p == ']' || *p == '}') && kind_depth > 0)
+          kind_depth--;
+        else if (kind_depth == 0) {
+          size_t arrow_width = wisp_type_arrow_width(p, line_end);
+          if (arrow_width) {
+            type_arity++;
+            p += arrow_width - 1;
+          }
+        }
+      }
+      char *type_name_copy =
+          strndup(type_name, (size_t)(type_name_end - type_name));
+      if (!type_name_copy) {
+        t->failed = true;
+        break;
+      }
+      arity_set(t, type_name_copy, type_arity);
+      free(type_name_copy);
+    }
+
+    int header_indent = measure_indent(line);
+    bool active_constructor = false;
+    char *constructor_name = NULL;
+    int arity = 0;
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    int brace_depth = 0;
+    const char *scan = *line_end == '\n' ? line_end + 1 : line_end;
+    while (*scan) {
+      const char *scan_end = strchr(scan, '\n');
+      if (!scan_end)
+        scan_end = scan + strlen(scan);
+      const char *entry = scan;
+      while (entry < scan_end && (*entry == ' ' || *entry == '\t'))
+        entry++;
+      if (entry < scan_end && *entry != ';' &&
+          measure_indent(scan) <= header_indent)
+        break;
+
+      const char *name_start = entry;
+      if (name_start < scan_end && *name_start == '|') {
+        name_start++;
+        while (name_start < scan_end &&
+               (*name_start == ' ' || *name_start == '\t'))
+          name_start++;
+      }
+      const char *name_end = name_start;
+      if (name_start < scan_end &&
+          (isalpha((unsigned char)*name_start) || *name_start == '_')) {
+        while (name_end < scan_end && *name_end != ' ' && *name_end != '\t' &&
+               *name_end != ':')
+          name_end++;
+      }
+      const char *separator = name_end;
+      while (separator < scan_end && (*separator == ' ' || *separator == '\t'))
+        separator++;
+      bool starts_constructor =
+          name_end > name_start && separator < scan_end && *separator == ':' &&
+          (separator + 1 == scan_end || separator[1] != ':');
+
+      if (starts_constructor) {
+        if (active_constructor) {
+          arity_set(t, constructor_name, arity);
+          arity_mark_constructor(t, constructor_name);
+          free(constructor_name);
+        }
+        constructor_name = strndup(name_start, (size_t)(name_end - name_start));
+        if (!constructor_name) {
+          t->failed = true;
+          break;
+        }
+        active_constructor = true;
+        arity = 0;
+        paren_depth = 0;
+        bracket_depth = 0;
+        brace_depth = 0;
+        entry = separator + 1;
+      }
+
+      if (active_constructor) {
+        bool in_string = false;
+        for (const char *p = entry; p < scan_end; p++) {
+          if (in_string) {
+            if (*p == '\\' && p + 1 < scan_end)
+              p++;
+            else if (*p == '"')
+              in_string = false;
+            continue;
+          }
+          if (*p == '"') {
+            in_string = true;
+          } else if (*p == '(') {
+            paren_depth++;
+          } else if (*p == ')' && paren_depth > 0) {
+            paren_depth--;
+          } else if (*p == '[') {
+            bracket_depth++;
+          } else if (*p == ']' && bracket_depth > 0) {
+            bracket_depth--;
+          } else if (*p == '{') {
+            brace_depth++;
+          } else if (*p == '}' && brace_depth > 0) {
+            brace_depth--;
+          } else if (paren_depth == 0 && bracket_depth == 0 &&
+                     brace_depth == 0) {
+            size_t arrow_width = wisp_type_arrow_width(p, scan_end);
+            if (arrow_width) {
+              arity++;
+              p += arrow_width - 1;
+            }
+          }
+        }
+      }
+      scan = *scan_end == '\n' ? scan_end + 1 : scan_end;
+    }
+    if (active_constructor) {
+      arity_set(t, constructor_name, arity);
+      arity_mark_constructor(t, constructor_name);
+      free(constructor_name);
+    }
+    line = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+}
+
+static bool wisp_is_simple_identifier_text(const char *source);
 
 static void arity_prescan(ArityTable *t, const char *source) {
   Lexer lex;
@@ -804,6 +1166,7 @@ static void arity_prescan(ArityTable *t, const char *source) {
               free(tok.value);
             }
             arity_set(t, cname, arity);
+            arity_mark_constructor(t, cname);
             free(cname);
             if (data_done)
               break;
@@ -881,6 +1244,7 @@ static void arity_prescan(ArityTable *t, const char *source) {
                                        strcmp(tok.value, "class") == 0 ||
                                        strcmp(tok.value, "instance") == 0 ||
                                        strcmp(tok.value, "data") == 0 ||
+                                       strcmp(tok.value, "method") == 0 ||
                                        strcmp(tok.value, "layout") == 0)) {
           lex = saved;
           free(tok.value);
@@ -955,6 +1319,7 @@ static void arity_prescan(ArityTable *t, const char *source) {
                                            strcmp(tok.value, "class") == 0 ||
                                            strcmp(tok.value, "instance") == 0 ||
                                            strcmp(tok.value, "data") == 0 ||
+                                           strcmp(tok.value, "method") == 0 ||
                                            strcmp(tok.value, "layout") == 0 ||
                                            strcmp(tok.value, "type") == 0)) {
               lex = next_saved;
@@ -993,6 +1358,7 @@ static void arity_prescan(ArityTable *t, const char *source) {
     if (tok.type == TOK_SYMBOL &&
         (strcmp(tok.value, "define") == 0 || strcmp(tok.value, "def") == 0 ||
          strcmp(tok.value, "method") == 0)) {
+      bool is_method = strcmp(tok.value, "method") == 0;
       int def_line = tok.line;
       free(tok.value);
       tok = lexer_next_token(&lex);
@@ -1000,6 +1366,21 @@ static void arity_prescan(ArityTable *t, const char *source) {
         char *fname = strdup(tok.value);
         free(tok.value);
         tok = lexer_next_token(&lex);
+        char *method_alias = NULL;
+        if (is_method && tok.type == TOK_SYMBOL &&
+            strcmp(tok.value, "::") != 0) {
+          Lexer alias_peek = lex;
+          Token after_alias = lexer_next_token(&alias_peek);
+          bool has_alias_signature = after_alias.type == TOK_SYMBOL &&
+                                     after_alias.value &&
+                                     strcmp(after_alias.value, "::") == 0;
+          free(after_alias.value);
+          if (has_alias_signature) {
+            method_alias = strdup(tok.value);
+            free(tok.value);
+            tok = lexer_next_token(&lex);
+          }
+        }
         if (tok.type == TOK_SYMBOL && strcmp(tok.value, "::") == 0) {
           free(tok.value);
           int arity = 0;
@@ -1016,13 +1397,16 @@ static void arity_prescan(ArityTable *t, const char *source) {
           bool found_arrow = false;
           bool relation_signature = false;
           int brace_depth = 0;
+          int signature_line = def_line;
+          bool previous_signature_arrow = false;
+          int pending_group_extra_binders = 0;
 
           /* Parse full signature until newline or next top-level form */
           while (true) {
             /* Peek to check if we hit the next definition/form */
             Lexer peek = lex;
             Token ptok = lexer_next_token(&peek);
-            if (ptok.type == TOK_EOF || ptok.line > def_line ||
+            if (ptok.type == TOK_EOF ||
                 (ptok.type == TOK_SYMBOL && ptok.value &&
                  (strcmp(ptok.value, "define") == 0 ||
                   strcmp(ptok.value, "def") == 0 ||
@@ -1032,6 +1416,13 @@ static void arity_prescan(ArityTable *t, const char *source) {
                   strcmp(ptok.value, "instance") == 0))) {
               free(ptok.value);
               break;
+            }
+            if (ptok.line > signature_line) {
+              if (!previous_signature_arrow) {
+                free(ptok.value);
+                break;
+              }
+              signature_line = ptok.line;
             }
             free(ptok.value);
 
@@ -1043,33 +1434,48 @@ static void arity_prescan(ArityTable *t, const char *source) {
 
             if (tok.type == TOK_LBRACE) {
               brace_depth++;
+              previous_signature_arrow = false;
               free(tok.value);
               continue;
             }
             if (tok.type == TOK_RBRACE) {
               if (brace_depth > 0)
                 brace_depth--;
+              previous_signature_arrow = false;
               free(tok.value);
               continue;
             }
 
             if (tok.type == TOK_ARROW || tok.type == TOK_EFFECT_ARROW ||
-                (tok.type == TOK_SYMBOL && strcmp(tok.value, "->") == 0)) {
+                (tok.type == TOK_SYMBOL && (strcmp(tok.value, "->") == 0 ||
+                                            strcmp(tok.value, "-") == 0))) {
               free(tok.value);
               if (brace_depth > 0) {
                 relation_signature = true;
+                previous_signature_arrow = false;
                 continue;
               }
               found_arrow = true;
-              arity++; /* Every arrow means the previous chunk was a param */
+              int parameter_count = 1 + pending_group_extra_binders;
+              for (int i = 0; i < parameter_count; i++)
+                if (arity + i < WISP_MAX_PARAMS) {
+                  kinds[arity + i] = PARAM_VALUE;
+                  fn_arities[arity + i] = -1;
+                }
+              arity += parameter_count;
+              pending_group_extra_binders = 0;
+              previous_signature_arrow = true;
               continue;
             }
 
             /* bracketed type like (a -> b -> b) — count inner arrows */
             if (tok.type == TOK_LPAREN) {
+              previous_signature_arrow = false;
               free(tok.value);
               int inner_arrows = 0;
               bool is_fn = false;
+              int binder_name_count = 0;
+              bool binder_has_colon = false;
               int depth = 1;
               while (depth > 0) {
                 tok = lexer_next_token(&lex);
@@ -1094,16 +1500,34 @@ static void arity_prescan(ArityTable *t, const char *source) {
                   inner_arrows++;
                   is_fn = true;
                 }
+                if (depth == 1 && tok.type == TOK_SYMBOL && tok.value) {
+                  if (strcmp(tok.value, ":") == 0) {
+                    binder_has_colon = true;
+                  } else if (!binder_has_colon &&
+                             wisp_is_simple_identifier_text(tok.value)) {
+                    binder_name_count++;
+                  }
+                }
                 free(tok.value);
               }
-              if (arity < WISP_MAX_PARAMS) {
-                kinds[arity] = is_fn ? PARAM_FUNC : PARAM_VALUE;
-                fn_arities[arity] = is_fn ? inner_arrows : -1;
-              }
+              int group_parameter_count =
+                  !is_fn && binder_has_colon && binder_name_count > 1
+                      ? binder_name_count
+                      : 1;
+              pending_group_extra_binders = group_parameter_count - 1;
+              for (int i = 0; i < group_parameter_count; i++)
+                if (arity + i < WISP_MAX_PARAMS) {
+                  bool function_parameter = i == 0 && is_fn;
+                  kinds[arity + i] =
+                      function_parameter ? PARAM_FUNC : PARAM_VALUE;
+                  fn_arities[arity + i] =
+                      function_parameter ? inner_arrows : -1;
+                }
               continue;
             }
             /* bracketed param [x : T] or [x :: T] — extract param name */
             if (tok.type == TOK_LBRACKET) {
+              previous_signature_arrow = false;
               free(tok.value);
               tok = lexer_next_token(&lex);
               if (tok.type == TOK_SYMBOL && tok.value && tok.value[0] >= 'a' &&
@@ -1127,6 +1551,7 @@ static void arity_prescan(ArityTable *t, const char *source) {
               }
               continue;
             }
+            previous_signature_arrow = false;
             free(tok.value);
           }
           if (relation_signature && !found_arrow) {
@@ -1134,8 +1559,8 @@ static void arity_prescan(ArityTable *t, const char *source) {
           } else if (found_arrow) {
             arity_set_with_kinds(t, fname, arity, kinds);
             /* store per-param fn arities */
-            unsigned int h = arity_hash(fname);
-            for (ArityEntry *e = t->buckets[h]; e; e = e->next)
+            size_t h = arity_index(t, fname);
+            for (ArityEntry *e = arity_bucket_at(t, h); e; e = e->next)
               if (strcmp(e->name, fname) == 0) {
                 memcpy(e->param_fn_arities, fn_arities, sizeof(fn_arities));
                 break;
@@ -1155,6 +1580,16 @@ static void arity_prescan(ArityTable *t, const char *source) {
               arity_set(t, fname, 0);
               arity_mark_nullary_function(t, fname);
             }
+          }
+          int registered_arity = arity_get(t, fname);
+          if (method_alias && registered_arity != -2) {
+            arity_set_with_kinds(t, method_alias, registered_arity, kinds);
+            size_t alias_hash = arity_index(t, method_alias);
+            for (ArityEntry *e = arity_bucket_at(t, alias_hash); e; e = e->next)
+              if (strcmp(e->name, method_alias) == 0) {
+                memcpy(e->param_fn_arities, fn_arities, sizeof(fn_arities));
+                break;
+              }
           }
           /* no arrow, no hole = variable definition, not a function, skip */
         } else if (tok.type == TOK_ARROW || tok.type == TOK_EFFECT_ARROW ||
@@ -1201,6 +1636,7 @@ static void arity_prescan(ArityTable *t, const char *source) {
         } else {
           free(tok.value);
         }
+        free(method_alias);
         free(fname);
       } else {
         free(tok.value);
@@ -1288,6 +1724,93 @@ static void arity_prescan(ArityTable *t, const char *source) {
       continue;
     }
 
+    if (tok.type == TOK_SYMBOL && strcmp(tok.value, "method") == 0) {
+      free(tok.value);
+      tok = lexer_next_token(&lex);
+      if (tok.type != TOK_SYMBOL) {
+        free(tok.value);
+        continue;
+      }
+      char *method_name = strdup(tok.value);
+      free(tok.value);
+      tok = lexer_next_token(&lex);
+      char *method_alias = NULL;
+      if (tok.type == TOK_SYMBOL && strcmp(tok.value, "::") != 0) {
+        method_alias = strdup(tok.value);
+        free(tok.value);
+        tok = lexer_next_token(&lex);
+      }
+      if (tok.type != TOK_SYMBOL || strcmp(tok.value, "::") != 0) {
+        free(tok.value);
+        free(method_alias);
+        free(method_name);
+        continue;
+      }
+      free(tok.value);
+
+      int arity = 0;
+      int paren_depth = 0, bracket_depth = 0, brace_depth = 0;
+      bool in_signature = true;
+      while (true) {
+        Lexer token_start = lex;
+        tok = lexer_next_token(&lex);
+        if (tok.type == TOK_EOF) {
+          free(tok.value);
+          break;
+        }
+        if (tok.type == TOK_RPAREN && paren_depth == 0 && bracket_depth == 0 &&
+            brace_depth == 0) {
+          free(tok.value);
+          lex = token_start;
+          break;
+        }
+        if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
+            tok.type == TOK_SYMBOL && tok.value) {
+          if (strcmp(tok.value, ":clauses") == 0 ||
+              strcmp(tok.value, ":doc") == 0)
+            in_signature = false;
+          else if (strcmp(tok.value, ":alias") == 0) {
+            free(tok.value);
+            Token alias_token = lexer_next_token(&lex);
+            if (alias_token.type == TOK_SYMBOL && alias_token.value) {
+              free(method_alias);
+              method_alias = strdup(alias_token.value);
+            }
+            free(alias_token.value);
+            continue;
+          }
+        }
+        if (tok.type == TOK_LPAREN)
+          paren_depth++;
+        else if (tok.type == TOK_RPAREN && paren_depth > 0)
+          paren_depth--;
+        else if (tok.type == TOK_LBRACKET)
+          bracket_depth++;
+        else if (tok.type == TOK_RBRACKET && bracket_depth > 0)
+          bracket_depth--;
+        else if (tok.type == TOK_LBRACE)
+          brace_depth++;
+        else if (tok.type == TOK_RBRACE && brace_depth > 0)
+          brace_depth--;
+        else if (in_signature && paren_depth == 0 && bracket_depth == 0 &&
+                 brace_depth == 0 &&
+                 (tok.type == TOK_ARROW || tok.type == TOK_EFFECT_ARROW ||
+                  (tok.type == TOK_SYMBOL && tok.value &&
+                   (strcmp(tok.value, "->") == 0 ||
+                    strcmp(tok.value, "-") == 0))))
+          arity++;
+        free(tok.value);
+      }
+      if (arity > 0) {
+        arity_set(t, method_name, arity);
+        if (method_alias)
+          arity_set(t, method_alias, arity);
+      }
+      free(method_alias);
+      free(method_name);
+      continue;
+    }
+
     if (tok.type != TOK_SYMBOL ||
         (strcmp(tok.value, "define") != 0 && strcmp(tok.value, "def") != 0)) {
       free(tok.value);
@@ -1306,13 +1829,40 @@ static void arity_prescan(ArityTable *t, const char *source) {
       char *fname = strdup(tok.value);
       free(tok.value);
       int arity = 0;
+      bool in_return_type = false;
+      int return_type_depth = 0;
       ParamKind kinds[WISP_MAX_PARAMS];
       memset(kinds, PARAM_VALUE, sizeof(kinds));
       while (true) {
         tok = lexer_next_token(&lex);
-        if (tok.type == TOK_EOF || tok.type == TOK_RPAREN) {
+        if (tok.type == TOK_EOF) {
           free(tok.value);
           break;
+        }
+        if (tok.type == TOK_RPAREN &&
+            (!in_return_type || return_type_depth == 0)) {
+          free(tok.value);
+          break;
+        }
+        if (in_return_type) {
+          if (tok.type == TOK_LPAREN || tok.type == TOK_LBRACKET ||
+              tok.type == TOK_LBRACE || tok.type == TOK_HASH_LBRACE) {
+            return_type_depth++;
+          } else if ((tok.type == TOK_RPAREN || tok.type == TOK_RBRACKET ||
+                      tok.type == TOK_RBRACE) &&
+                     return_type_depth > 0) {
+            return_type_depth--;
+          }
+          free(tok.value);
+          continue;
+        }
+        if (tok.type == TOK_ARROW || (tok.type == TOK_SYMBOL && tok.value &&
+                                      strcmp(tok.value, "->") == 0)) {
+          /* The result type is not another argument. Skip its tokens while
+           * respecting nested types such as (a, b) and [a]. */
+          in_return_type = true;
+          free(tok.value);
+          continue;
         }
         if (tok.type == TOK_LBRACKET) {
           /* Peek inside bracket to detect Fn param:
@@ -1524,6 +2074,8 @@ static void arity_prescan(ArityTable *t, const char *source) {
     }
   }
 
+  arity_prescan_agda_infix_signatures(t, source);
+
   /* A relation annotation describes a binary callable value. Nested `->`
    * is type structure rather than a function signature, so record its
    * surface arity explicitly for expressions such as `show r x y`. */
@@ -1588,6 +2140,26 @@ static bool wisp_index_ident_char(char c) {
   return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') ||
          (u >= '0' && u <= '9') || u == '_' || u == '-' || u == '?' ||
          u == '!' || u == '.';
+}
+
+static bool wisp_is_shape_axis_name(const char *start, const char *end) {
+  if (!start || !end || start >= end || *start != 'x')
+    return false;
+
+  const char *p = start + 1;
+  int axes = 0;
+  while (p < end) {
+    if (*p < '0' || *p > '9')
+      return false;
+    while (p < end && *p >= '0' && *p <= '9')
+      p++;
+    axes++;
+    if (p == end)
+      return axes >= 1;
+    if (*p++ != 'x')
+      return false;
+  }
+  return false;
 }
 
 /* C-style pre-increment/decrement is an expression, including when it is
@@ -1665,6 +2237,162 @@ static const char *wisp_postfix_index_close(const char *open) {
   return NULL;
 }
 
+static bool wisp_parenthesized_group_has_infix(const char *start,
+                                               const char *end);
+static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text);
+
+static int wisp_append_postfix_index_arguments(SB *out, const char *start,
+                                               const char *end) {
+  const char *argument = start;
+  int argument_count = 0;
+  int paren_depth = 0;
+  int bracket_depth = 0;
+  int brace_depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+
+  for (const char *p = start; p <= end; p++) {
+    char c = p == end ? ',' : *p;
+    if (p < end) {
+      if (in_string || in_char) {
+        if (escape)
+          escape = false;
+        else if (c == '\\')
+          escape = true;
+        else if ((in_string && c == '"') || (in_char && c == '\''))
+          in_string = in_char = false;
+        continue;
+      }
+      if (c == '"') {
+        in_string = true;
+        continue;
+      }
+      if (c == '\'') {
+        in_char = true;
+        continue;
+      }
+      if (c == '(')
+        paren_depth++;
+      else if (c == ')')
+        paren_depth--;
+      else if (c == '[')
+        bracket_depth++;
+      else if (c == ']')
+        bracket_depth--;
+      else if (c == '{')
+        brace_depth++;
+      else if (c == '}')
+        brace_depth--;
+    }
+
+    if (c == ',' && paren_depth == 0 && bracket_depth == 0 &&
+        brace_depth == 0) {
+      const char *trimmed_start = argument;
+      const char *trimmed_end = p;
+      while (trimmed_start < trimmed_end &&
+             (*trimmed_start == ' ' || *trimmed_start == '\t'))
+        trimmed_start++;
+      while (trimmed_end > trimmed_start &&
+             (trimmed_end[-1] == ' ' || trimmed_end[-1] == '\t'))
+        trimmed_end--;
+      if (trimmed_start < trimmed_end) {
+        sb_putc(out, ' ');
+        bool needs_grouping =
+            wisp_parenthesized_group_has_infix(trimmed_start, trimmed_end);
+        if (needs_grouping)
+          sb_putc(out, '(');
+        for (const char *q = trimmed_start; q < trimmed_end; q++)
+          sb_putc(out, *q);
+        if (needs_grouping)
+          sb_putc(out, ')');
+        argument_count++;
+      }
+      argument = p + 1;
+    }
+  }
+  return argument_count;
+}
+
+static bool wisp_contains_lambda_form(const char *text) {
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+  for (const char *p = text; p && *p; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p != '(')
+      continue;
+
+    const char *name = p + 1;
+    while (*name == ' ' || *name == '\t')
+      name++;
+    if (strncmp(name, "lambda", 6) == 0 &&
+        (name[6] == ' ' || name[6] == '\t' || name[6] == '('))
+      return true;
+  }
+  return false;
+}
+
+static bool wisp_has_incomplete_lambda_form(const char *text) {
+  if (!text)
+    return false;
+  for (const char *start = text; (start = strchr(start, '(')) != NULL;
+       start++) {
+    const char *name = start + 1;
+    while (*name == ' ' || *name == '\t')
+      name++;
+    if (strncmp(name, "lambda", 6) != 0 ||
+        (name[6] != ' ' && name[6] != '\t' && name[6] != '('))
+      continue;
+    int depth = 0;
+    bool in_string = false;
+    bool escape = false;
+    for (const char *p = start; *p; p++) {
+      if (in_string) {
+        if (escape)
+          escape = false;
+        else if (*p == '\\')
+          escape = true;
+        else if (*p == '"')
+          in_string = false;
+        continue;
+      }
+      if (*p == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*p == ';') {
+        while (p[1] && p[1] != '\n')
+          p++;
+        continue;
+      }
+      if (*p == '(')
+        depth++;
+      else if (*p == ')' && --depth == 0)
+        break;
+    }
+    if (depth > 0)
+      return true;
+  }
+  return false;
+}
+
 static char *wisp_rewrite_postfix_index_token(const char *text) {
   if (!text)
     return strdup("");
@@ -1712,6 +2440,39 @@ static char *wisp_rewrite_postfix_index_token(const char *text) {
   const char *p = text;
 
   while (*p) {
+    /* Parameter brackets belong to the reader's binding grammar, not
+     * expression indexing. Preserve the complete signature, including
+     * nested type expressions, while still rewriting the function body. */
+    if (*p == '(') {
+      const char *head = p + 1;
+      while (isspace((unsigned char)*head))
+        head++;
+      size_t head_length = strcspn(head, " \t\r\n(");
+      bool binding_form =
+          (head_length == 6 && strncmp(head, "define", 6) == 0) ||
+          (head_length == 6 && strncmp(head, "lambda", 6) == 0);
+      const char *signature = head + head_length;
+      while (isspace((unsigned char)*signature))
+        signature++;
+      if (binding_form && *signature == '(') {
+        const char *end = signature;
+        int depth = 0;
+        do {
+          if (*end == '(')
+            depth++;
+          else if (*end == ')')
+            depth--;
+          end++;
+        } while (*end && depth > 0);
+        if (depth == 0) {
+          char *prefix = strndup(p, (size_t)(end - p));
+          sb_puts(&out, prefix);
+          free(prefix);
+          p = end;
+          continue;
+        }
+      }
+    }
     if (*p == '"') {
       const char *start = p++;
       while (*p) {
@@ -1759,20 +2520,34 @@ static char *wisp_rewrite_postfix_index_token(const char *text) {
       while (wisp_index_ident_char(*p))
         p++;
 
-      if (*p == '[') {
+      bool shape_axis = name_start > text &&
+                        isdigit((unsigned char)name_start[-1]) &&
+                        wisp_is_shape_axis_name(name_start, p);
+      if (*p == '[' && !shape_axis) {
         const char *idx_start = p + 1;
         const char *idx = wisp_postfix_index_close(p);
 
         if (idx && idx > idx_start) {
           char *name = strndup(name_start, (size_t)(p - name_start));
           char *index = strndup(idx_start, (size_t)(idx - idx_start));
+          SB arguments;
+          sb_init(&arguments);
+          int argument_count = wisp_append_postfix_index_arguments(
+              &arguments, index, index + strlen(index));
+          char *argument_text = sb_take(&arguments);
 
-          sb_putc(&out, '(');
+          if (argument_count > 1) {
+            sb_puts(&out, "(__index ");
+          } else {
+            sb_putc(&out, '(');
+          }
+          if (argument_count == 1)
+            sb_puts(&out, "nth ");
           sb_puts(&out, name);
-          sb_putc(&out, ' ');
-          sb_puts(&out, index);
+          sb_puts(&out, argument_text);
           sb_putc(&out, ')');
 
+          free(argument_text);
           free(name);
           free(index);
 
@@ -1821,7 +2596,12 @@ static void wts_push(WTokenStream *s, const char *text, int indent,
     s->cap = new_cap;
   }
 
-  s->tokens[s->count].text = wisp_rewrite_postfix_index_token(text);
+  bool signature = s->count > 0 &&
+                   (strcmp(s->tokens[s->count - 1].text, "define") == 0 ||
+                    strcmp(s->tokens[s->count - 1].text, "lambda") == 0) &&
+                   text[0] == '(';
+  s->tokens[s->count].text =
+      signature ? strdup(text) : wisp_rewrite_postfix_index_token(text);
   if (!s->tokens[s->count].text) {
     s->failed = true;
     return;
@@ -1851,12 +2631,19 @@ static void wts_free(WTokenStream *s) {
   s->pos = 0;
 }
 
+typedef struct {
+  char *placeholder;
+  char *literal;
+} WispProtectedBracket;
+
 typedef struct WispRecoveryScope {
   char *owned[3];
   WTokenStream stream;
   ArityTable arities;
   SB builder;
   int builder_active;
+  WispProtectedBracket *protected_matches;
+  size_t protected_match_count;
   ArityTable *saved_active_arities;
   int (*saved_param_kind)(const char *, int);
   int (*saved_known_function)(const char *);
@@ -1882,6 +2669,13 @@ static void wisp_recovery_scope_release(void *opaque) {
     free(scope->owned[i]);
     scope->owned[i] = NULL;
   }
+  for (size_t i = 0; i < scope->protected_match_count; i++) {
+    free(scope->protected_matches[i].placeholder);
+    free(scope->protected_matches[i].literal);
+  }
+  free(scope->protected_matches);
+  scope->protected_matches = NULL;
+  scope->protected_match_count = 0;
   g_active_wisp_arities = scope->saved_active_arities;
   g_param_kind_is_func = scope->saved_param_kind;
   g_is_known_function = scope->saved_known_function;
@@ -1900,7 +2694,8 @@ static void wisp_recovery_scope_release(void *opaque) {
 static void wisp_recovery_scope_finish(WispRecoveryScope *scope) {
   if (scope->deferred &&
       !reader_diagnostic_cleanup_cancel_current(&scope->cleanup))
-    abort();
+    reader_diagnostic_abort_invariant(
+        "could not remove Wisp recovery cleanup from reader context");
   scope->deferred = false;
   wisp_recovery_scope_release(scope);
 }
@@ -2039,6 +2834,151 @@ static char *wisp_trim_range_dup(const char *start, const char *end) {
   return strndup(start, (size_t)(end - start));
 }
 
+typedef struct {
+  const char *cursor;
+  bool saw_binary_operator;
+} WispIntegerPatternParser;
+
+static void wisp_integer_pattern_skip_space(WispIntegerPatternParser *parser) {
+  while (*parser->cursor == ' ' || *parser->cursor == '\t')
+    parser->cursor++;
+}
+
+static bool wisp_integer_pattern_parse_sum(WispIntegerPatternParser *parser,
+                                           long long *value);
+
+static bool wisp_integer_pattern_parse_primary(WispIntegerPatternParser *parser,
+                                               long long *value) {
+  wisp_integer_pattern_skip_space(parser);
+  if (*parser->cursor == '(') {
+    parser->cursor++;
+    if (!wisp_integer_pattern_parse_sum(parser, value))
+      return false;
+    wisp_integer_pattern_skip_space(parser);
+    if (*parser->cursor != ')')
+      return false;
+    parser->cursor++;
+    return true;
+  }
+
+  if (*parser->cursor < '0' || *parser->cursor > '9')
+    return false;
+  errno = 0;
+  char *end = NULL;
+  long long parsed = strtoll(parser->cursor, &end, 10);
+  if (end == parser->cursor || errno == ERANGE)
+    return false;
+  parser->cursor = end;
+  *value = parsed;
+  return true;
+}
+
+static bool wisp_integer_pattern_parse_unary(WispIntegerPatternParser *parser,
+                                             long long *value) {
+  wisp_integer_pattern_skip_space(parser);
+  if (*parser->cursor == '+' || *parser->cursor == '-') {
+    char op = *parser->cursor++;
+    if (!wisp_integer_pattern_parse_unary(parser, value))
+      return false;
+    if (op == '-') {
+      if (*value == LLONG_MIN)
+        return false;
+      *value = -*value;
+    }
+    return true;
+  }
+  return wisp_integer_pattern_parse_primary(parser, value);
+}
+
+static bool wisp_integer_pattern_multiply(long long left, long long right,
+                                          long long *result) {
+  if (left == 0 || right == 0) {
+    *result = 0;
+    return true;
+  }
+  if ((left == -1 && right == LLONG_MIN) || (right == -1 && left == LLONG_MIN))
+    return false;
+  if (left > 0) {
+    if ((right > 0 && left > LLONG_MAX / right) ||
+        (right < 0 && right < LLONG_MIN / left))
+      return false;
+  } else if ((right > 0 && left < LLONG_MIN / right) ||
+             (right < 0 && left < LLONG_MAX / right)) {
+    return false;
+  }
+  *result = left * right;
+  return true;
+}
+
+static bool wisp_integer_pattern_parse_product(WispIntegerPatternParser *parser,
+                                               long long *value) {
+  if (!wisp_integer_pattern_parse_unary(parser, value))
+    return false;
+
+  for (;;) {
+    wisp_integer_pattern_skip_space(parser);
+    char op = *parser->cursor;
+    if (op != '*')
+      return true;
+    parser->cursor++;
+    parser->saw_binary_operator = true;
+
+    long long right = 0;
+    if (!wisp_integer_pattern_parse_unary(parser, &right))
+      return false;
+    if (!wisp_integer_pattern_multiply(*value, right, value))
+      return false;
+  }
+}
+
+static bool wisp_integer_pattern_parse_sum(WispIntegerPatternParser *parser,
+                                           long long *value) {
+  if (!wisp_integer_pattern_parse_product(parser, value))
+    return false;
+
+  for (;;) {
+    wisp_integer_pattern_skip_space(parser);
+    char op = *parser->cursor;
+    if (op != '+' && op != '-')
+      return true;
+    parser->cursor++;
+    parser->saw_binary_operator = true;
+
+    long long right = 0;
+    if (!wisp_integer_pattern_parse_product(parser, &right))
+      return false;
+    if (op == '+') {
+      if ((right > 0 && *value > LLONG_MAX - right) ||
+          (right < 0 && *value < LLONG_MIN - right))
+        return false;
+      *value += right;
+    } else {
+      if ((right < 0 && *value > LLONG_MAX + right) ||
+          (right > 0 && *value < LLONG_MIN + right))
+        return false;
+      *value -= right;
+    }
+  }
+}
+
+/* Wisp pattern clauses accept constant integer arithmetic as literal-pattern
+ * sugar. Leave named, nonconstant, and overflowing expressions to the normal
+ * parser path rather than evaluating them here. */
+static char *wisp_fold_integer_pattern(const char *source) {
+  WispIntegerPatternParser parser = {.cursor = source,
+                                     .saw_binary_operator = false};
+  long long value = 0;
+  if (!wisp_integer_pattern_parse_sum(&parser, &value))
+    return NULL;
+  wisp_integer_pattern_skip_space(&parser);
+  if (*parser.cursor || !parser.saw_binary_operator)
+    return NULL;
+
+  char literal[64];
+  snprintf(literal, sizeof(literal), "%lld", value);
+  return strdup(literal);
+}
+
 static const char *wisp_skip_clause_function_name(WTokenStream *s,
                                                   const char *lscan) {
   if (!s || !lscan)
@@ -2165,7 +3105,344 @@ static const char *wisp_find_top_level_arrow(const char *s) {
   return NULL;
 }
 
-/* The Wisp define-header pass needs to recognise the type-level IO sugar as
+static void wisp_sb_putn(SB *out, const char *text, size_t length);
+
+static bool wisp_fold_integer_pattern_clauses(const char *source,
+                                              char **folded_source) {
+  SB out;
+  sb_init(&out);
+  const char *line = source ? source : "";
+  bool changed = false;
+  *folded_source = NULL;
+
+  while (*line) {
+    const char *line_end = line;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    const char *arrow =
+        text < line_end ? wisp_find_top_level_arrow(text) : NULL;
+    char *folded = NULL;
+    if (arrow && arrow < line_end) {
+      char *pattern = wisp_trim_range_dup(text, arrow);
+      folded = wisp_fold_integer_pattern(pattern);
+      free(pattern);
+    }
+
+    if (folded) {
+      changed = true;
+      const char *arrow_prefix = arrow;
+      while (arrow_prefix > text &&
+             (arrow_prefix[-1] == ' ' || arrow_prefix[-1] == '\t'))
+        arrow_prefix--;
+      wisp_sb_putn(&out, line, (size_t)(text - line));
+      sb_puts(&out, folded);
+      wisp_sb_putn(&out, arrow_prefix, (size_t)(line_end - arrow_prefix));
+      free(folded);
+    } else {
+      wisp_sb_putn(&out, line, (size_t)(line_end - line));
+    }
+    if (*line_end == '\n')
+      sb_putc(&out, '\n');
+    line = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+
+  if (out.failed) {
+    sb_free(&out);
+    return false;
+  }
+  if (!changed) {
+    sb_free(&out);
+    return true;
+  }
+  *folded_source = sb_take(&out);
+  return *folded_source != NULL;
+}
+
+static const char *wisp_type_expression_start(const char *start,
+                                              const char *end) {
+  int depth = 0;
+  const char *type_start = start;
+  for (const char *p = start; p + 1 < end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (depth == 0 && p[0] == '=' && p[1] == '>') {
+      type_start = p + 2;
+      p++;
+    } else if (*p == '|' && depth == 0) {
+      break;
+    }
+  }
+  return type_start;
+}
+
+static bool wisp_type_segment_has_top_level_union(const char *start,
+                                                  const char *end) {
+  const char *type_start = wisp_type_expression_start(start, end);
+  int depth = 0;
+  for (const char *p = type_start; p < end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*p == '|' && depth == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void wisp_sb_putn(SB *out, const char *text, size_t length) {
+  for (size_t i = 0; i < length; i++)
+    sb_putc(out, text[i]);
+}
+
+static const char *wisp_type_find_top_level_char(const char *start,
+                                                 const char *end,
+                                                 char character) {
+  int depth = 0;
+  for (const char *p = start; p < end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*p == character && depth == 0) {
+      return p;
+    }
+  }
+  return NULL;
+}
+
+static bool wisp_type_range_outer_parens(const char *start, const char *end,
+                                         const char **inner_start,
+                                         const char **inner_end) {
+  while (start < end && (*start == ' ' || *start == '\t'))
+    start++;
+  while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+    end--;
+  if (end - start < 2 || *start != '(' || end[-1] != ')')
+    return false;
+  int depth = 0;
+  for (const char *p = start; p < end; p++) {
+    if (*p == '(')
+      depth++;
+    else if (*p == ')') {
+      depth--;
+      if (depth == 0 && p + 1 < end)
+        return false;
+    }
+  }
+  if (depth != 0)
+    return false;
+  *inner_start = start + 1;
+  *inner_end = end - 1;
+  return true;
+}
+
+/* Signature lowering splits tuple fields before sums, preserving the intended
+ * product/sum precedence while leaving concrete unions unchanged. */
+static bool wisp_type_range_is_parametric(const char *start, const char *end) {
+  while (start < end && (*start == ' ' || *start == '\t'))
+    start++;
+  while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+    end--;
+  if (start >= end)
+    return false;
+
+  const char *inner_start = NULL;
+  const char *inner_end = NULL;
+  if (wisp_type_range_outer_parens(start, end, &inner_start, &inner_end))
+    return wisp_type_range_is_parametric(inner_start, inner_end);
+
+  const char *comma = wisp_type_find_top_level_char(start, end, ',');
+  if (comma) {
+    for (const char *part = start; part < end;) {
+      const char *part_end = wisp_type_find_top_level_char(part, end, ',');
+      if (!part_end)
+        part_end = end;
+      if (!wisp_type_range_is_parametric(part, part_end))
+        return false;
+      part = part_end < end ? part_end + 1 : end;
+    }
+    return true;
+  }
+
+  return end - start == 1 && *start >= 'a' && *start <= 'z';
+}
+
+static void wisp_rewrite_parametric_sum_type(const char *start, const char *end,
+                                             SB *out) {
+  const char *trimmed_start = start;
+  while (trimmed_start < end &&
+         (*trimmed_start == ' ' || *trimmed_start == '\t'))
+    trimmed_start++;
+  const char *trimmed_end = end;
+  while (trimmed_end > trimmed_start &&
+         (trimmed_end[-1] == ' ' || trimmed_end[-1] == '\t'))
+    trimmed_end--;
+  if (trimmed_start >= trimmed_end) {
+    wisp_sb_putn(out, start, (size_t)(end - start));
+    return;
+  }
+
+  const char *inner_start = NULL;
+  const char *inner_end = NULL;
+  if (wisp_type_range_outer_parens(trimmed_start, trimmed_end, &inner_start,
+                                   &inner_end)) {
+    wisp_sb_putn(out, start, (size_t)(inner_start - start));
+    wisp_rewrite_parametric_sum_type(inner_start, inner_end, out);
+    wisp_sb_putn(out, inner_end, (size_t)(end - inner_end));
+    return;
+  }
+
+  const char *comma =
+      wisp_type_find_top_level_char(trimmed_start, trimmed_end, ',');
+  if (comma) {
+    const char *part = start;
+    while (part < end) {
+      const char *part_end = wisp_type_find_top_level_char(part, end, ',');
+      if (!part_end)
+        part_end = end;
+      wisp_rewrite_parametric_sum_type(part, part_end, out);
+      if (part_end < end)
+        sb_putc(out, *part_end++);
+      part = part_end;
+    }
+    return;
+  }
+
+  const char *pipe =
+      wisp_type_find_top_level_char(trimmed_start, trimmed_end, '|');
+  if (pipe) {
+    const char *next_pipe =
+        wisp_type_find_top_level_char(pipe + 1, trimmed_end, '|');
+    if (!next_pipe && wisp_type_range_is_parametric(trimmed_start, pipe) &&
+        wisp_type_range_is_parametric(pipe + 1, trimmed_end)) {
+      wisp_sb_putn(out, start, (size_t)(trimmed_start - start));
+      sb_puts(out, "Either ");
+      wisp_rewrite_parametric_sum_type(trimmed_start, pipe, out);
+      sb_putc(out, ' ');
+      wisp_rewrite_parametric_sum_type(pipe + 1, trimmed_end, out);
+      wisp_sb_putn(out, trimmed_end, (size_t)(end - trimmed_end));
+      return;
+    }
+    wisp_rewrite_parametric_sum_type(start, pipe, out);
+    sb_putc(out, '|');
+    wisp_rewrite_parametric_sum_type(pipe + 1, end, out);
+    return;
+  }
+
+  wisp_sb_putn(out, start, (size_t)(end - start));
+}
+
+static char *wisp_group_union_signature_types(const char *source) {
+  SB out;
+  sb_init(&out);
+  if (out.failed)
+    return NULL;
+
+  for (const char *line = source; *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *head = line;
+    while (head < line_end && (*head == ' ' || *head == '\t'))
+      head++;
+    bool declaration =
+        (strncmp(head, "define", 6) == 0 &&
+         (head + 6 == line_end || head[6] == ' ' || head[6] == '\t')) ||
+        (strncmp(head, "method", 6) == 0 &&
+         (head + 6 == line_end || head[6] == ' ' || head[6] == '\t'));
+    const char *signature = declaration ? strstr(head, "::") : NULL;
+    if (signature && signature < line_end &&
+        memchr(signature + 2, '|', (size_t)(line_end - (signature + 2)))) {
+      wisp_sb_putn(&out, line, (size_t)(signature + 2 - line));
+      const char *segment = signature + 2;
+      while (segment < line_end) {
+        const char *arrow = wisp_find_top_level_arrow(segment);
+        const char *segment_end = arrow && arrow < line_end ? arrow : line_end;
+        if (wisp_type_segment_has_top_level_union(segment, segment_end)) {
+          const char *content_start =
+              wisp_type_expression_start(segment, segment_end);
+          const char *content_end = segment_end;
+          while (content_end > content_start &&
+                 (content_end[-1] == ' ' || content_end[-1] == '\t'))
+            content_end--;
+          wisp_sb_putn(&out, segment, (size_t)(content_start - segment));
+          sb_putc(&out, '(');
+          wisp_rewrite_parametric_sum_type(content_start, content_end, &out);
+          sb_putc(&out, ')');
+          wisp_sb_putn(&out, content_end, (size_t)(segment_end - content_end));
+        } else {
+          wisp_rewrite_parametric_sum_type(segment, segment_end, &out);
+        }
+        if (!arrow || arrow >= line_end)
+          break;
+        const char *arrow_end = wisp_labeled_arrow_end(arrow, NULL);
+        if (!arrow_end)
+          arrow_end = arrow + 2;
+        if (arrow_end > line_end)
+          arrow_end = line_end;
+        wisp_sb_putn(&out, arrow, (size_t)(arrow_end - arrow));
+        segment = arrow_end;
+      }
+    } else {
+      wisp_sb_putn(&out, line, (size_t)(line_end - line));
+    }
+    if (*line_end == '\n')
+      sb_putc(&out, '\n');
+    line = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+  if (out.failed) {
+    sb_free(&out);
+    return NULL;
+  }
+  return sb_take(&out);
+}
+
+static bool wisp_has_spaced_type_arrow(const char *s) {
+  int depth = 0;
+  bool in_str = false;
+  bool escape = false;
+  for (const char *q = s; *q && *q != '\n' && *q != ';'; q++) {
+    if (in_str) {
+      if (escape)
+        escape = false;
+      else if (*q == '\\')
+        escape = true;
+      else if (*q == '"')
+        in_str = false;
+      continue;
+    }
+    if (*q == '"') {
+      in_str = true;
+      continue;
+    }
+    if (*q == '(' || *q == '[' || *q == '{') {
+      depth++;
+      continue;
+    }
+    if (*q == ')' || *q == ']' || *q == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && *q == '-' && q > s && (q[-1] == ' ' || q[-1] == '\t') &&
+        (q[1] == ' ' || q[1] == '\t'))
+      return true;
+  }
+  return false;
+}
+
+/* The Wisp define-header pass needs to recognise the type-level IO sugar as a
  * a function signature before the reader sees it.  `type_from_name` performs
  * the semantic desugaring; this predicate only prevents the earlier typed
  * constant path from consuming the following clause body. */
@@ -2266,9 +3543,11 @@ static char *wisp_wrap_bare_range_expr(const char *expr, bool *wrapped) {
   return sb_take(&out);
 }
 
-static const char *wisp_find_top_level_assignment(const char *s) {
+static const char *
+wisp_find_top_level_assignment_with_direction(const char *s, bool from_right) {
   int depth = 0;
   bool in_str = false;
+  const char *assignment = NULL;
   for (const char *q = s; *q; q++) {
     if (in_str) {
       if (*q == '\\' && *(q + 1))
@@ -2308,15 +3587,27 @@ static const char *wisp_find_top_level_assignment(const char *s) {
       continue;
     }
 
-    if (depth == 0 && *q == '=' && *(q + 1) != '=' && *(q + 1) != '>') {
+    if (depth == 0 && *q == '=' && *(q + 1) != '=' && *(q + 1) != '>' &&
+        *(q + 1) != '?') {
       char prev = q > s ? *(q - 1) : '\0';
-      if (prev != '<' && prev != '>' && prev != '!' && prev != '=') {
-        return q;
+      if (prev != '<' && prev != '>' && prev != '!' && prev != '=' &&
+          prev != '/') {
+        if (!from_right)
+          return q;
+        assignment = q;
       }
     }
   }
 
-  return NULL;
+  return assignment;
+}
+
+static const char *wisp_find_top_level_assignment(const char *s) {
+  return wisp_find_top_level_assignment_with_direction(s, false);
+}
+
+static const char *wisp_find_top_level_assignment_from_right(const char *s) {
+  return wisp_find_top_level_assignment_with_direction(s, true);
 }
 
 static bool wisp_is_simple_identifier_text(const char *s) {
@@ -2325,15 +3616,104 @@ static bool wisp_is_simple_identifier_text(const char *s) {
   if (strcmp(s, "_") == 0)
     return false;
   unsigned char c = (unsigned char)s[0];
-  if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'))
+  if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' ||
+        c >= 0x80))
     return false;
   for (const unsigned char *p = (const unsigned char *)s + 1; *p; p++) {
+    if (*p == '=' && p[1] == '?' && p[2] == '\0')
+      return true;
     if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
           (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '?' ||
-          *p == '!'))
+          *p == '!' || *p >= 0x80))
       return false;
   }
   return true;
+}
+
+static bool wisp_is_binary_mixfix_name_span(const char *name, size_t length) {
+  if (!name || length < 3 || name[0] != '_')
+    return false;
+  if (name[length - 1] != '_' || memchr(name + 1, '_', length - 2) != NULL)
+    return false;
+  for (const unsigned char *p = (const unsigned char *)name + 1;
+       p < (const unsigned char *)name + length - 1; p++) {
+    if (isalnum(*p) || isspace(*p) || *p == '_')
+      return false;
+    if (*p < 0x80 && !ispunct(*p))
+      return false;
+  }
+  return true;
+}
+
+static bool wisp_is_binary_mixfix_name(const char *name) {
+  return name && wisp_is_binary_mixfix_name_span(name, strlen(name));
+}
+
+static char *wisp_normalize_mixfix_signature_name(const char *name) {
+  if (!name)
+    return NULL;
+  if (wisp_is_binary_mixfix_name(name))
+    return strdup(name);
+
+  const char *start = name;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  if (*start != '_')
+    return strdup(name);
+
+  const char *operator_start = start + 1;
+  while (*operator_start == ' ' || *operator_start == '\t')
+    operator_start++;
+  const char *operator_end = operator_start;
+  while (*operator_end && *operator_end != ' ' && *operator_end != '\t')
+    operator_end++;
+  if (operator_end == operator_start)
+    return strdup(name);
+
+  const char *last_hole = operator_end;
+  while (*last_hole == ' ' || *last_hole == '\t')
+    last_hole++;
+  if (*last_hole != '_')
+    return strdup(name);
+  last_hole++;
+  while (*last_hole == ' ' || *last_hole == '\t')
+    last_hole++;
+  if (*last_hole)
+    return strdup(name);
+
+  size_t operator_length = (size_t)(operator_end - operator_start);
+  char *normalized = malloc(operator_length + 3);
+  if (!normalized)
+    return NULL;
+  normalized[0] = '_';
+  memcpy(normalized + 1, operator_start, operator_length);
+  normalized[operator_length + 1] = '_';
+  normalized[operator_length + 2] = '\0';
+  if (wisp_is_binary_mixfix_name(normalized))
+    return normalized;
+  free(normalized);
+  return strdup(name);
+}
+
+static bool wisp_is_unary_mixfix_name(const char *name) {
+  if (!name)
+    return false;
+  size_t length = strlen(name);
+  if (length < 2)
+    return false;
+  if (name[0] == '_')
+    return name[length - 1] != '_' && memchr(name + 1, '_', length - 1) == NULL;
+  return name[length - 1] == '_' && memchr(name, '_', length - 1) == NULL;
+}
+
+static bool wisp_is_legacy_equation_name(const char *name) {
+  return wisp_is_simple_identifier_text(name) ||
+         wisp_is_binary_mixfix_name(name) || wisp_is_unary_mixfix_name(name);
+}
+
+static bool wisp_is_pattern_binding_name(const char *s) {
+  return wisp_is_simple_identifier_text(s) && s[0] >= 'a' && s[0] <= 'z' &&
+         strcmp(s, "nil") != 0;
 }
 
 static bool wisp_parse_simple_param_names(const char *left, int expected,
@@ -2348,7 +3728,7 @@ static bool wisp_parse_simple_param_names(const char *left, int expected,
       break;
     }
     if (tok.type != TOK_SYMBOL || !wisp_is_simple_identifier_text(tok.value) ||
-        count >= expected) {
+        wisp_name_is_constructor(tok.value) || count >= expected) {
       free(tok.value);
       for (int i = 0; i < count; i++) {
         free(names[i]);
@@ -2384,11 +3764,9 @@ static int wisp_parse_clause_header_names(const char *left, char **names,
       free(tok.value);
       return count;
     }
-    bool lower_name =
-        tok.value &&
-        ((tok.value[0] >= 'a' && tok.value[0] <= 'z') || tok.value[0] == '_');
+    bool lower_name = tok.value && tok.value[0] >= 'a' && tok.value[0] <= 'z';
     bool valid = tok.type == TOK_SYMBOL &&
-                 ((wisp_is_simple_identifier_text(tok.value) && lower_name) ||
+                 ((wisp_is_pattern_binding_name(tok.value) && lower_name) ||
                   (tok.value && strcmp(tok.value, "_") == 0));
     if (!valid || count >= max_names) {
       free(tok.value);
@@ -2413,6 +3791,62 @@ typedef struct {
 static const char *wisp_find_top_level_pipe_range(const char *start,
                                                   const char *end);
 
+static char *wisp_align_named_signature_clause(const char *lhs_start,
+                                               const char *lhs_end,
+                                               const bool *named_params,
+                                               int param_count) {
+  if (!lhs_start || !lhs_end || !named_params || param_count <= 0)
+    return NULL;
+
+  const char *pattern_end = wisp_find_top_level_pipe_range(lhs_start, lhs_end);
+  if (!pattern_end)
+    pattern_end = lhs_end;
+  while (pattern_end > lhs_start &&
+         (pattern_end[-1] == ' ' || pattern_end[-1] == '\t'))
+    pattern_end--;
+
+  char *pattern = wisp_trim_range_dup(lhs_start, pattern_end);
+  if (!pattern)
+    return NULL;
+  char *names[WISP_MAX_PARAMS] = {0};
+  int pattern_count =
+      wisp_parse_clause_header_names(pattern, names, WISP_MAX_PARAMS);
+  free(pattern);
+
+  int named_count = 0;
+  for (int i = 0; i < param_count; i++)
+    named_count += named_params[i] ? 1 : 0;
+  if (named_count == 0 || pattern_count <= 0 ||
+      pattern_count != param_count - named_count) {
+    for (int i = 0; i < pattern_count && i < WISP_MAX_PARAMS; i++)
+      free(names[i]);
+    return NULL;
+  }
+
+  SB aligned;
+  sb_init(&aligned);
+  int next_name = 0;
+  for (int i = 0; i < param_count; i++) {
+    if (i > 0)
+      sb_putc(&aligned, ' ');
+    if (named_params[i]) {
+      sb_putc(&aligned, '_');
+    } else if (next_name < pattern_count) {
+      sb_puts(&aligned, names[next_name]);
+      next_name++;
+    }
+  }
+  if (pattern_end < lhs_end) {
+    sb_putc(&aligned, ' ');
+    for (const char *c = pattern_end; c < lhs_end; c++)
+      sb_putc(&aligned, *c);
+  }
+
+  for (int i = 0; i < pattern_count; i++)
+    free(names[i]);
+  return sb_take(&aligned);
+}
+
 static int wisp_shadow_pattern_names(ArityTable *at, char **names, int count,
                                      WispArityShadow *shadows) {
   for (int i = 0; i < count; i++) {
@@ -2429,11 +3863,14 @@ static int wisp_shadow_pattern_names(ArityTable *at, char **names, int count,
   return count;
 }
 
+static int wisp_parse_pattern_binders(const char *pattern, char **names,
+                                      int max_names);
+
 static int wisp_shadow_clause_pattern(ArityTable *at, const char *pattern,
                                       WispArityShadow *shadows,
                                       int max_shadows) {
   char *names[WISP_MAX_PARAMS] = {0};
-  int count = wisp_parse_clause_header_names(pattern, names, max_shadows);
+  int count = wisp_parse_pattern_binders(pattern, names, max_shadows);
   if (count <= 0)
     return 0;
 
@@ -2441,6 +3878,54 @@ static int wisp_shadow_clause_pattern(ArityTable *at, const char *pattern,
   for (int i = 0; i < count; i++)
     free(names[i]);
   return shadow_count;
+}
+
+static int wisp_parse_pattern_binders(const char *pattern, char **names,
+                                      int max_names) {
+  if (!pattern || !names || max_names <= 0)
+    return 0;
+
+  Lexer lex;
+  lexer_init(&lex, pattern);
+  int count = 0;
+  while (true) {
+    Token tok = lexer_next_token(&lex);
+    if (tok.type == TOK_EOF) {
+      free(tok.value);
+      return count;
+    }
+
+    if (tok.type == TOK_SYMBOL && wisp_is_pattern_binding_name(tok.value)) {
+      bool already_seen = false;
+      for (int i = 0; i < count; i++) {
+        if (strcmp(names[i], tok.value) == 0) {
+          already_seen = true;
+          break;
+        }
+      }
+      if (!already_seen) {
+        if (count >= max_names) {
+          free(tok.value);
+          for (int i = 0; i < count; i++) {
+            free(names[i]);
+            names[i] = NULL;
+          }
+          return -1;
+        }
+        names[count] = strdup(tok.value);
+        if (!names[count]) {
+          free(tok.value);
+          for (int i = 0; i < count; i++) {
+            free(names[i]);
+            names[i] = NULL;
+          }
+          return -1;
+        }
+        count++;
+      }
+    }
+    free(tok.value);
+  }
 }
 
 static int wisp_shadow_method_clause_params(ArityTable *at, const char *pattern,
@@ -2474,12 +3959,19 @@ static int wisp_shadow_method_clause_params(ArityTable *at, const char *pattern,
   if (params >= end)
     return 0;
 
-  char *param_names = wisp_trim_range_dup(params, end);
-  if (!param_names)
+  char *param_patterns = wisp_trim_range_dup(params, end);
+  if (!param_patterns)
     return 0;
-  int shadow_count =
-      wisp_shadow_clause_pattern(at, param_names, shadows, max_shadows);
-  free(param_names);
+  char *names[WISP_MAX_PARAMS] = {0};
+  int name_count =
+      wisp_parse_pattern_binders(param_patterns, names, max_shadows);
+  free(param_patterns);
+  if (name_count <= 0)
+    return 0;
+
+  int shadow_count = wisp_shadow_pattern_names(at, names, name_count, shadows);
+  for (int i = 0; i < name_count; i++)
+    free(names[i]);
   return shadow_count;
 }
 
@@ -2495,8 +3987,10 @@ static void wisp_replace_clause_pattern_names(char ***current_names,
   char **names = calloc(WISP_MAX_PARAMS, sizeof(*names));
   if (!names)
     return;
-  int count = wisp_parse_clause_header_names(pattern, names, WISP_MAX_PARAMS);
+  int count = wisp_parse_pattern_binders(pattern, names, WISP_MAX_PARAMS);
   if (count <= 0) {
+    for (int i = 0; i < WISP_MAX_PARAMS; i++)
+      free(names[i]);
     free(names);
     return;
   }
@@ -2642,6 +4136,897 @@ static const char *wisp_find_top_level_double_colon_before(const char *start,
   }
 
   return NULL;
+}
+
+static const char *wisp_find_top_level_single_colon_before(const char *start,
+                                                           const char *end) {
+  int depth = 0;
+  bool in_str = false;
+  for (const char *q = start; q < end; q++) {
+    if (in_str) {
+      if (*q == '\\' && q + 1 < end)
+        q++;
+      else if (*q == '"')
+        in_str = false;
+      continue;
+    }
+    if (*q == '"') {
+      in_str = true;
+      continue;
+    }
+    if (*q == '(' || *q == '[' || *q == '{') {
+      depth++;
+      continue;
+    }
+    if (*q == ')' || *q == ']' || *q == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && *q == ':' && (q == start || q[-1] != ':') &&
+        (q + 1 == end || q[1] != ':'))
+      return q;
+  }
+  return NULL;
+}
+
+static char *wisp_expand_expr_snippet(ArityTable *at, const char *src);
+static char *wisp_expand_condition_snippet(ArityTable *at, const char *src);
+static char *wisp_wrap_expr(const char *src);
+static char *wisp_expand_case_layout(ArityTable *at, const char *source);
+static char *wisp_normalize_unicode_type_arrows(const char *type);
+
+static char *wisp_expand_nested_guard_value(ArityTable *at, const char *value,
+                                            const char *nested_start,
+                                            const char **after_nested_io,
+                                            int parent_indent) {
+  if (!at || !value || !nested_start || !after_nested_io)
+    return NULL;
+  const char *first = nested_start;
+  while (*first) {
+    const char *end = strchr(first, '\n');
+    if (!end)
+      end = first + strlen(first);
+    const char *text = first;
+    while (text < end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < end)
+      break;
+    first = *end ? end + 1 : end;
+  }
+  if (!*first || measure_indent(first) <= parent_indent)
+    return NULL;
+  const int clause_indent = measure_indent(first);
+
+  SB case_source;
+  sb_init(&case_source);
+  sb_puts(&case_source, "case ");
+  sb_puts(&case_source, value);
+  sb_puts(&case_source, " of\n");
+  size_t clause_count = 0;
+  const char *scan = first;
+  while (*scan) {
+    const char *end = strchr(scan, '\n');
+    if (!end)
+      end = scan + strlen(scan);
+    const char *text = scan;
+    while (text < end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == end || *text == ';') {
+      scan = *end ? end + 1 : end;
+      continue;
+    }
+    const int indent = measure_indent(scan);
+    if (indent < clause_indent)
+      break;
+    const char *assignment =
+        *text == '|' ? wisp_find_top_level_assignment_from_right(text) : NULL;
+    if (indent != clause_indent || *text != '|' || !assignment ||
+        assignment >= end) {
+      sb_free(&case_source);
+      return NULL;
+    }
+    const char *pattern_start = text + 1;
+    while (pattern_start < assignment &&
+           (*pattern_start == ' ' || *pattern_start == '\t'))
+      pattern_start++;
+    const char *pattern_end = assignment;
+    while (pattern_end > pattern_start &&
+           (pattern_end[-1] == ' ' || pattern_end[-1] == '\t'))
+      pattern_end--;
+    const char *body_start = assignment + 1;
+    while (body_start < end && (*body_start == ' ' || *body_start == '\t'))
+      body_start++;
+    if (pattern_start == pattern_end || body_start == end) {
+      sb_free(&case_source);
+      return NULL;
+    }
+    sb_puts(&case_source, "  ");
+    wisp_sb_putn(&case_source, pattern_start,
+                 (size_t)(pattern_end - pattern_start));
+    sb_puts(&case_source, " -> ");
+    wisp_sb_putn(&case_source, body_start, (size_t)(end - body_start));
+    sb_putc(&case_source, '\n');
+    if (case_source.failed) {
+      sb_free(&case_source);
+      return NULL;
+    }
+    clause_count++;
+    scan = *end ? end + 1 : end;
+  }
+  if (clause_count == 0) {
+    sb_free(&case_source);
+    return NULL;
+  }
+  char *source = sb_take(&case_source);
+  if (!source)
+    return NULL;
+  char *expanded = wisp_expand_case_layout(at, source);
+  if (getenv("MONAD_WISP_STAGE_DEBUG") && strstr(value, "rigid-level"))
+    fprintf(stderr, "[nested-guard-case] source=[%s] expanded=%s\n", source,
+            expanded ? "yes" : "no");
+  free(source);
+  if (!expanded)
+    return NULL;
+  *after_nested_io = scan;
+  return expanded;
+}
+
+static char *wisp_lower_guard_block(ArityTable *at, const char *source,
+                                    int equation_indent,
+                                    const char **after_block_io) {
+  char *conditions[WISP_MAX_PARAMS] = {0};
+  char *values[WISP_MAX_PARAMS] = {0};
+  int condition_count = 0;
+  char *fallback = NULL;
+  char **last_branch_value = NULL;
+  int last_guard_indent = -1;
+  const char *block_end = source;
+  bool valid = true;
+
+  for (const char *scan = source; *scan && valid;) {
+    const char *line_end = strchr(scan, '\n');
+    if (!line_end)
+      line_end = scan + strlen(scan);
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end || *text == ';') {
+      block_end = *line_end ? line_end + 1 : line_end;
+      scan = block_end;
+      continue;
+    }
+    const int guard_indent = measure_indent(scan);
+    if (getenv("MONAD_WISP_STAGE_DEBUG"))
+      fprintf(stderr,
+              "[guard-block] indent=%d eq=%d last=%d branch=%s text=%.*s\n",
+              guard_indent, equation_indent, last_guard_indent,
+              last_branch_value ? *last_branch_value : "<none>",
+              (int)(line_end - text), text);
+    if (guard_indent <= equation_indent)
+      break;
+    if (last_branch_value && guard_indent > last_guard_indent) {
+      const char *after_nested = NULL;
+      char *nested = wisp_expand_nested_guard_value(
+          at, *last_branch_value, scan, &after_nested, last_guard_indent);
+      if (getenv("MONAD_WISP_STAGE_DEBUG"))
+        fprintf(stderr, "[guard-block] nested=%s\n", nested ? "yes" : "no");
+      if (nested) {
+        free(*last_branch_value);
+        *last_branch_value = nested;
+        block_end = after_nested;
+        scan = after_nested;
+        continue;
+      }
+    }
+    const char *assignment =
+        *text == '|' ? wisp_find_top_level_assignment_from_right(text)
+                     : wisp_find_top_level_assignment(text);
+    if (!assignment || assignment >= line_end) {
+      valid = false;
+      break;
+    }
+    char *left = wisp_trim_range_dup(text, assignment);
+    char *right = wisp_trim_range_dup(assignment + 1, line_end);
+    if (!left || !right || !*right) {
+      free(left);
+      free(right);
+      valid = false;
+      break;
+    }
+    if (left[0] == '|') {
+      const char *guard = left + 1;
+      while (*guard == ' ' || *guard == '\t')
+        guard++;
+      if (strcmp(guard, "otherwise") == 0) {
+        if (fallback) {
+          free(left);
+          free(right);
+          valid = false;
+          break;
+        }
+        fallback = right;
+        last_branch_value = &fallback;
+        free(left);
+      } else {
+        if (!*guard || fallback || condition_count >= WISP_MAX_PARAMS) {
+          free(left);
+          free(right);
+          valid = false;
+          break;
+        }
+        conditions[condition_count] = strdup(guard);
+        values[condition_count] = right;
+        last_branch_value = &values[condition_count];
+        condition_count++;
+        free(left);
+        if (!conditions[condition_count - 1]) {
+          valid = false;
+          break;
+        }
+      }
+    } else if (strcmp(left, "_") == 0 || strcmp(left, "otherwise") == 0) {
+      if (fallback) {
+        free(left);
+        free(right);
+        valid = false;
+        break;
+      }
+      fallback = right;
+      last_branch_value = &fallback;
+      free(left);
+    } else {
+      free(left);
+      free(right);
+      valid = false;
+      break;
+    }
+    last_guard_indent = guard_indent;
+    block_end = *line_end ? line_end + 1 : line_end;
+    scan = block_end;
+  }
+  if (condition_count == 0 || !fallback)
+    valid = false;
+
+  char *body = valid ? wisp_expand_expr_snippet(at, fallback) : NULL;
+  if (getenv("MONAD_WISP_STAGE_DEBUG"))
+    fprintf(stderr, "[guard-block] expanded fallback=%s valid=%d\n",
+            body ? body : "<null>", valid);
+  if (body && strcmp(body, "false") == 0) {
+    free(body);
+    body = strdup("False");
+  } else if (body && strcmp(body, "true") == 0) {
+    free(body);
+    body = strdup("True");
+  }
+  if (!body)
+    valid = false;
+  for (int i = condition_count - 1; valid && i >= 0; i--) {
+    char *condition = wisp_expand_condition_snippet(at, conditions[i]);
+    char *value = wisp_expand_expr_snippet(at, values[i]);
+    if (getenv("MONAD_WISP_STAGE_DEBUG"))
+      fprintf(stderr, "[guard-block] condition=%s value=%s\n",
+              condition ? condition : "<null>", value ? value : "<null>");
+    if (value && strcmp(value, "false") == 0) {
+      free(value);
+      value = strdup("False");
+    } else if (value && strcmp(value, "true") == 0) {
+      free(value);
+      value = strdup("True");
+    }
+    if (!condition || !value) {
+      free(condition);
+      free(value);
+      free(body);
+      body = NULL;
+      valid = false;
+      break;
+    }
+    char *condition_form = wisp_wrap_expr(condition);
+    char *value_form = wisp_wrap_expr(value);
+    char *body_form = wisp_wrap_expr(body);
+    SB branch;
+    sb_init(&branch);
+    sb_puts(&branch, "(if ");
+    sb_puts(&branch, condition_form);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, value_form);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, body_form);
+    sb_putc(&branch, ')');
+    free(condition);
+    free(value);
+    free(condition_form);
+    free(value_form);
+    free(body_form);
+    free(body);
+    body = sb_take(&branch);
+    if (!body)
+      valid = false;
+  }
+  free(fallback);
+  for (int i = 0; i < condition_count; i++) {
+    free(conditions[i]);
+    free(values[i]);
+  }
+  if (!valid) {
+    free(body);
+    return NULL;
+  }
+  *after_block_io = block_end;
+  return body;
+}
+
+static bool wisp_promote_compound_guarded_signature(ArityTable *at,
+                                                    char **raw_io,
+                                                    const char **next_source_io,
+                                                    int indent,
+                                                    int *lineno_io) {
+  if (!at || !raw_io || !*raw_io || !next_source_io || !*next_source_io ||
+      !lineno_io)
+    return false;
+  char *raw = *raw_io;
+  const char *start = raw;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  const char *end = get_logical_line_end(start);
+  while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+    end--;
+  const char *colon = wisp_find_top_level_single_colon_before(start, end);
+  if (!colon || wisp_find_top_level_assignment(start))
+    return false;
+  char *name_source = wisp_trim_range_dup(start, colon);
+  char *type_source = wisp_trim_range_dup(colon + 1, end);
+  char *names[WISP_MAX_PARAMS] = {0};
+  int name_count = name_source ? wisp_parse_simple_names_any(name_source, names,
+                                                             WISP_MAX_PARAMS)
+                               : -1;
+  if (name_count != 1 || !type_source || !*type_source) {
+    for (int i = 0; i < name_count; i++)
+      free(names[i]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+  const char *name = names[0];
+  const char *source_begin = *next_source_io;
+  const char *equation = source_begin;
+  while (*equation) {
+    const char *line_end = strchr(equation, '\n');
+    if (!line_end)
+      line_end = equation + strlen(equation);
+    const char *text = equation;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    equation = *line_end ? line_end + 1 : line_end;
+  }
+  if (!*equation || measure_indent(equation) < indent) {
+    free(names[0]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+
+  const char *equation_end = strchr(equation, '\n');
+  if (!equation_end)
+    equation_end = equation + strlen(equation);
+  const char *text = equation;
+  while (text < equation_end && (*text == ' ' || *text == '\t'))
+    text++;
+  const char *name_end = text;
+  while (name_end < equation_end && !isspace((unsigned char)*name_end))
+    name_end++;
+  while (name_end < equation_end && isspace((unsigned char)*name_end))
+    name_end++;
+  if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+      strcmp(name, "decide-level-constraint") == 0)
+    fprintf(stderr, "[compound-promotion] equation=%.*s head=%.*s args=%.*s\n",
+            (int)(equation_end - text), text, (int)(name_end - text), text,
+            (int)(equation_end - name_end), name_end);
+  if ((size_t)(name_end - text) <= strlen(name) ||
+      memcmp(text, name, strlen(name)) != 0 ||
+      !isspace((unsigned char)text[strlen(name)]) || name_end == equation_end ||
+      wisp_find_top_level_arrow(text)) {
+    free(names[0]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+
+  char *normalized_type = wisp_normalize_unicode_type_arrows(type_source);
+  if (!normalized_type) {
+    free(names[0]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+  SB definition;
+  sb_init(&definition);
+  for (const char *p = raw; p < start; p++)
+    sb_putc(&definition, *p);
+  sb_puts(&definition, "define ");
+  sb_puts(&definition, name);
+  sb_puts(&definition, " :: ");
+  sb_puts(&definition, normalized_type);
+  sb_putc(&definition, '\n');
+
+  const char *block_end = equation;
+  size_t equation_count = 0;
+  bool saw_guarded_clause = false;
+  bool valid = true;
+  while (*equation && valid) {
+    const char *line_end = strchr(equation, '\n');
+    if (!line_end)
+      line_end = equation + strlen(equation);
+    text = equation;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    const char *head_end = text;
+    while (head_end < line_end && !isspace((unsigned char)*head_end))
+      head_end++;
+    if ((size_t)(head_end - text) != strlen(name) ||
+        memcmp(text, name, strlen(name)) != 0 || head_end == line_end ||
+        wisp_find_top_level_arrow(text)) {
+      break;
+    }
+    const char *pattern_start = head_end;
+    while (pattern_start < line_end && isspace((unsigned char)*pattern_start))
+      pattern_start++;
+    const char *assignment = wisp_find_top_level_assignment(text);
+    const char *pattern_end = assignment ? assignment : line_end;
+    while (pattern_end > pattern_start &&
+           isspace((unsigned char)pattern_end[-1]))
+      pattern_end--;
+    if (pattern_start == pattern_end) {
+      valid = false;
+      break;
+    }
+    const int equation_indent = measure_indent(equation);
+    const char *after_body =
+        line_end < equation + strlen(equation) ? line_end + 1 : line_end;
+    char *body = NULL;
+    if (assignment) {
+      const char *body_start = assignment + 1;
+      while (body_start < line_end &&
+             (*body_start == ' ' || *body_start == '\t'))
+        body_start++;
+      const char *body_end = after_body;
+      while (*body_end) {
+        const char *continuation_end = strchr(body_end, '\n');
+        if (!continuation_end)
+          continuation_end = body_end + strlen(body_end);
+        const char *continuation_text = body_end;
+        while (continuation_text < continuation_end &&
+               (*continuation_text == ' ' || *continuation_text == '\t'))
+          continuation_text++;
+        if (continuation_text < continuation_end &&
+            measure_indent(body_end) <= equation_indent)
+          break;
+        body_end = *continuation_end ? continuation_end + 1 : continuation_end;
+      }
+      SB body_source;
+      sb_init(&body_source);
+      if (body_start < line_end)
+        wisp_sb_putn(&body_source, body_start, (size_t)(line_end - body_start));
+      if (body_end > after_body) {
+        if (body_source.len > 0)
+          sb_putc(&body_source, '\n');
+        wisp_sb_putn(&body_source, after_body, (size_t)(body_end - after_body));
+      }
+      char *raw_body = sb_take(&body_source);
+      char *dedented_body =
+          raw_body ? wisp_dedent_layout_block(raw_body) : NULL;
+      if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+          strcmp(name, "rigid-level≤?") == 0)
+        fprintf(stderr, "[compound-body-debug] raw=[%s] dedented=[%s]\n",
+                raw_body ? raw_body : "<null>",
+                dedented_body ? dedented_body : "<null>");
+      if (dedented_body && *dedented_body)
+        body = wisp_expand_expr_snippet(at, dedented_body);
+      free(raw_body);
+      free(dedented_body);
+      block_end = body_end;
+    } else {
+      saw_guarded_clause = true;
+      body =
+          wisp_lower_guard_block(at, after_body, equation_indent, &block_end);
+    }
+    if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+        strcmp(name, "decide-level-constraint") == 0)
+      fprintf(stderr, "[compound-promotion] guard body %s, first=%.*s\n",
+              body ? "ok" : "failed", (int)(line_end - text), text);
+    if (!body) {
+      valid = false;
+      break;
+    }
+    for (int spaces = 0; spaces < equation_indent + 2; spaces++)
+      sb_putc(&definition, ' ');
+    wisp_sb_putn(&definition, pattern_start,
+                 (size_t)(pattern_end - pattern_start));
+    sb_puts(&definition, " -> ");
+    sb_puts(&definition, body);
+    sb_putc(&definition, '\n');
+    free(body);
+    if (definition.failed) {
+      valid = false;
+      break;
+    }
+    equation_count++;
+    equation = block_end;
+    while (*equation) {
+      const char *blank_end = strchr(equation, '\n');
+      if (!blank_end)
+        blank_end = equation + strlen(equation);
+      const char *blank_text = equation;
+      while (blank_text < blank_end &&
+             (*blank_text == ' ' || *blank_text == '\t'))
+        blank_text++;
+      if (blank_text < blank_end)
+        break;
+      equation = *blank_end ? blank_end + 1 : blank_end;
+    }
+    block_end = equation;
+  }
+  if (equation_count == 0 || !saw_guarded_clause)
+    valid = false;
+
+  char *promoted = valid ? sb_take(&definition) : NULL;
+  if (!valid)
+    sb_free(&definition);
+  if (!promoted) {
+    free(normalized_type);
+    free(names[0]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+  free(normalized_type);
+  free(names[0]);
+  free(name_source);
+  free(type_source);
+  free(raw);
+  *raw_io = promoted;
+  for (const char *p = source_begin; p < block_end; p++)
+    if (*p == '\n')
+      (*lineno_io)++;
+  *next_source_io = block_end;
+  return true;
+}
+
+static bool wisp_promote_agda_guarded_definition(ArityTable *at, char **raw_io,
+                                                 const char **next_source_io,
+                                                 int indent, int *lineno_io) {
+  if (!at || !raw_io || !*raw_io || !next_source_io || !*next_source_io ||
+      !lineno_io)
+    return false;
+
+  char *raw = *raw_io;
+  const char *start = raw;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  const char *end = get_logical_line_end(start);
+  while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+    end--;
+  const char *colon = wisp_find_top_level_single_colon_before(start, end);
+  if (!colon || wisp_find_top_level_assignment(start))
+    return false;
+
+  char *name_source = wisp_trim_range_dup(start, colon);
+  char *type_source = wisp_trim_range_dup(colon + 1, end);
+  char *signature_names[WISP_MAX_PARAMS] = {0};
+  int signature_name_count =
+      name_source ? wisp_parse_simple_names_any(name_source, signature_names,
+                                                WISP_MAX_PARAMS)
+                  : -1;
+  if (signature_name_count != 1 || !type_source || !*type_source) {
+    for (int i = 0; i < signature_name_count; i++)
+      free(signature_names[i]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+  const char *function_name = signature_names[0];
+
+  const char *source_begin = *next_source_io;
+  const char *equation_start = source_begin;
+  SB continued_type;
+  sb_init(&continued_type);
+  sb_puts(&continued_type, type_source);
+  bool appended_type_continuation = false;
+  while (*equation_start) {
+    const char *continuation_end = equation_start;
+    while (*continuation_end && *continuation_end != '\n')
+      continuation_end++;
+    const char *continuation_text = equation_start;
+    while (continuation_text < continuation_end &&
+           (*continuation_text == ' ' || *continuation_text == '\t'))
+      continuation_text++;
+    if (continuation_text == continuation_end || *continuation_text == ';') {
+      equation_start =
+          *continuation_end ? continuation_end + 1 : continuation_end;
+      continue;
+    }
+    if (measure_indent(equation_start) <= indent)
+      break;
+    size_t function_name_length = strlen(function_name);
+    bool function_clause =
+        (size_t)(continuation_end - continuation_text) > function_name_length &&
+        strncmp(continuation_text, function_name, function_name_length) == 0 &&
+        (continuation_text[function_name_length] == ' ' ||
+         continuation_text[function_name_length] == '\t');
+    if (function_clause)
+      break;
+    if (appended_type_continuation || *type_source)
+      sb_putc(&continued_type, ' ');
+    wisp_sb_putn(&continued_type, continuation_text,
+                 (size_t)(continuation_end - continuation_text));
+    appended_type_continuation = true;
+    equation_start =
+        *continuation_end ? continuation_end + 1 : continuation_end;
+  }
+  if (appended_type_continuation) {
+    free(type_source);
+    type_source = sb_take(&continued_type);
+  } else {
+    sb_free(&continued_type);
+  }
+  while (*equation_start) {
+    const char *line_end = equation_start;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = equation_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    equation_start = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+  if (!*equation_start || measure_indent(equation_start) < indent) {
+    free(signature_names[0]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+
+  const char *equation_end = equation_start;
+  while (*equation_end && *equation_end != '\n')
+    equation_end++;
+  const char *equation_text = equation_start;
+  while (equation_text < equation_end &&
+         (*equation_text == ' ' || *equation_text == '\t'))
+    equation_text++;
+  char *equation_source = wisp_trim_range_dup(equation_text, equation_end);
+  char *equation_names[WISP_MAX_PARAMS] = {0};
+  int equation_name_count =
+      equation_source ? wisp_parse_simple_names_any(
+                            equation_source, equation_names, WISP_MAX_PARAMS)
+                      : -1;
+  free(equation_source);
+  if (equation_name_count <= 1 ||
+      strcmp(equation_names[0], function_name) != 0 ||
+      wisp_find_top_level_arrow(equation_text) ||
+      wisp_find_top_level_assignment(equation_text)) {
+    for (int i = 0; i < equation_name_count; i++)
+      free(equation_names[i]);
+    free(signature_names[0]);
+    free(name_source);
+    free(type_source);
+    return false;
+  }
+
+  char *conditions[WISP_MAX_PARAMS] = {0};
+  char *values[WISP_MAX_PARAMS] = {0};
+  int condition_count = 0;
+  char *fallback = NULL;
+  char **last_branch_value = NULL;
+  int last_guard_indent = -1;
+  bool valid = true;
+  const char *block_end =
+      *equation_end == '\n' ? equation_end + 1 : equation_end;
+  for (const char *scan = block_end; *scan && valid;) {
+    const char *line_end = scan;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end) {
+      block_end = *line_end == '\n' ? line_end + 1 : line_end;
+      scan = block_end;
+      continue;
+    }
+    const int guard_indent = measure_indent(scan);
+    if (last_branch_value && guard_indent > last_guard_indent) {
+      const char *after_nested = NULL;
+      char *nested = wisp_expand_nested_guard_value(
+          at, *last_branch_value, scan, &after_nested, last_guard_indent);
+      if (nested) {
+        free(*last_branch_value);
+        *last_branch_value = nested;
+        block_end = after_nested;
+        scan = after_nested;
+        continue;
+      }
+    }
+    if (*text == ';' || measure_indent(scan) <= indent)
+      break;
+    const char *assignment =
+        text[0] == '|' ? wisp_find_top_level_assignment_from_right(text)
+                       : wisp_find_top_level_assignment(text);
+    if (!assignment || assignment >= line_end) {
+      valid = false;
+      break;
+    }
+    char *left = wisp_trim_range_dup(text, assignment);
+    char *right = wisp_trim_range_dup(assignment + 1, line_end);
+    if (!left || !right || !*right) {
+      free(left);
+      free(right);
+      valid = false;
+      break;
+    }
+    if (left[0] == '|') {
+      const char *guard = left + 1;
+      while (*guard == ' ' || *guard == '\t')
+        guard++;
+      if (!*guard || fallback || condition_count >= WISP_MAX_PARAMS) {
+        free(left);
+        free(right);
+        valid = false;
+        break;
+      }
+      conditions[condition_count] = strdup(guard);
+      values[condition_count] = right;
+      last_branch_value = &values[condition_count];
+      condition_count++;
+      free(left);
+      if (!conditions[condition_count - 1]) {
+        valid = false;
+        break;
+      }
+    } else if (strcmp(left, "_") == 0 || strcmp(left, "otherwise") == 0) {
+      if (fallback) {
+        free(left);
+        free(right);
+        valid = false;
+        break;
+      }
+      fallback = right;
+      last_branch_value = &fallback;
+      free(left);
+    } else {
+      free(left);
+      free(right);
+      valid = false;
+      break;
+    }
+    last_guard_indent = guard_indent;
+    block_end = *line_end == '\n' ? line_end + 1 : line_end;
+    scan = block_end;
+  }
+  if (condition_count == 0 || !fallback)
+    valid = false;
+
+  WispArityShadow parameter_shadows[WISP_MAX_PARAMS] = {0};
+  int parameter_count = equation_name_count - 1;
+  int shadow_count = 0;
+  arity_set(at, function_name, parameter_count);
+  for (int i = 0; i < parameter_count; i++)
+    if (!wisp_is_pattern_binding_name(equation_names[i + 1]))
+      valid = false;
+  if (valid)
+    shadow_count = wisp_shadow_pattern_names(
+        at, equation_names + 1, parameter_count, parameter_shadows);
+
+  char *body = valid ? wisp_expand_expr_snippet(at, fallback) : NULL;
+  if (body && strcmp(body, "false") == 0) {
+    free(body);
+    body = strdup("False");
+  } else if (body && strcmp(body, "true") == 0) {
+    free(body);
+    body = strdup("True");
+  }
+  if (!body)
+    valid = false;
+  for (int i = condition_count - 1; valid && i >= 0; i--) {
+    char *condition = wisp_expand_condition_snippet(at, conditions[i]);
+    char *value = wisp_expand_expr_snippet(at, values[i]);
+    if (value && strcmp(value, "false") == 0) {
+      free(value);
+      value = strdup("False");
+    } else if (value && strcmp(value, "true") == 0) {
+      free(value);
+      value = strdup("True");
+    }
+    if (!condition || !value) {
+      free(condition);
+      free(value);
+      free(body);
+      body = NULL;
+      valid = false;
+      break;
+    }
+    char *condition_form = wisp_wrap_expr(condition);
+    char *value_form = wisp_wrap_expr(value);
+    char *body_form = wisp_wrap_expr(body);
+    SB branch;
+    sb_init(&branch);
+    sb_puts(&branch, "(if ");
+    sb_puts(&branch, condition_form);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, value_form);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, body_form);
+    sb_putc(&branch, ')');
+    free(condition);
+    free(value);
+    free(condition_form);
+    free(value_form);
+    free(body_form);
+    free(body);
+    body = sb_take(&branch);
+    if (!body)
+      valid = false;
+  }
+  if (shadow_count)
+    wisp_restore_clause_pattern(at, parameter_shadows, shadow_count);
+
+  char *definition = NULL;
+  if (valid && body) {
+    SB lambda;
+    sb_init(&lambda);
+    sb_puts(&lambda, "(lambda (");
+    for (int i = 0; i < parameter_count; i++) {
+      if (i)
+        sb_putc(&lambda, ' ');
+      sb_puts(&lambda, equation_names[i + 1]);
+    }
+    sb_puts(&lambda, ") ");
+    sb_puts(&lambda, body);
+    sb_putc(&lambda, ')');
+    char *lambda_source = sb_take(&lambda);
+    if (lambda_source) {
+      SB form;
+      sb_init(&form);
+      for (const char *p = raw; p < start; p++)
+        sb_putc(&form, *p);
+      sb_puts(&form, "(define [");
+      sb_puts(&form, function_name);
+      sb_puts(&form, " :: ");
+      sb_puts(&form, type_source);
+      sb_puts(&form, "] ");
+      sb_puts(&form, lambda_source);
+      sb_putc(&form, ')');
+      definition = sb_take(&form);
+      free(lambda_source);
+    }
+  }
+
+  free(body);
+  free(fallback);
+  for (int i = 0; i < condition_count; i++) {
+    free(conditions[i]);
+    free(values[i]);
+  }
+  for (int i = 0; i < equation_name_count; i++)
+    free(equation_names[i]);
+  free(signature_names[0]);
+  free(name_source);
+  free(type_source);
+  if (!definition) {
+    free(definition);
+    return false;
+  }
+
+  free(raw);
+  *raw_io = definition;
+  for (const char *p = source_begin; p < block_end; p++)
+    if (*p == '\n')
+      (*lineno_io)++;
+  *next_source_io = block_end;
+  return true;
 }
 
 static bool wisp_try_store_standalone_type_decl(ArityTable *t, const char *line,
@@ -2823,11 +5208,15 @@ static bool wisp_next_line_is_arrow_clause(const char *source,
   return false;
 }
 
-static bool wisp_promote_define_free_signature(char **raw_io,
-                                               const char *next_source,
-                                               int indent) {
+static bool wisp_promote_define_free_signature(ArityTable *at, char **raw_io,
+                                               const char **next_source_io,
+                                               int indent, int *lineno_io) {
+  if (wisp_promote_agda_guarded_definition(at, raw_io, next_source_io, indent,
+                                           lineno_io))
+    return true;
   char *raw = *raw_io;
-  if (!wisp_is_standalone_type_decl(raw) ||
+  const char *next_source = next_source_io ? *next_source_io : NULL;
+  if (!wisp_is_standalone_type_decl(raw) || !next_source ||
       !wisp_next_line_is_arrow_clause(next_source, indent)) {
     return false;
   }
@@ -2837,8 +5226,12 @@ static bool wisp_promote_define_free_signature(char **raw_io,
   while (raw[prefix_len] == ' ' || raw[prefix_len] == '\t')
     prefix_len++;
   char *promoted = malloc(raw_len + 8);
-  if (!promoted)
+  if (!promoted) {
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0,
+                        0, 0, 0,
+                        "out of memory promoting a Wisp type signature");
     abort();
+  }
   memcpy(promoted, raw, prefix_len);
   memcpy(promoted + prefix_len, "define ", 7);
   memcpy(promoted + prefix_len + 7, raw + prefix_len, raw_len - prefix_len + 1);
@@ -2847,16 +5240,300 @@ static bool wisp_promote_define_free_signature(char **raw_io,
   return true;
 }
 
+static bool wisp_type_ends_with_arrow(const char *type) {
+  size_t length = strlen(type);
+  while (length > 0 && isspace((unsigned char)type[length - 1]))
+    length--;
+  if (length >= 2 && type[length - 2] == '-' && type[length - 1] == '>')
+    return true;
+  return length >= 3 && (unsigned char)type[length - 3] == 0xE2 &&
+         (unsigned char)type[length - 2] == 0x86 &&
+         (unsigned char)type[length - 1] == 0x92;
+}
+
+static int wisp_primitive_signature_arity(const char *type) {
+  const char *start = type;
+  while (start && isspace((unsigned char)*start))
+    start++;
+  if (!start)
+    return 0;
+  const char *end = start + strlen(start);
+  int arity = 0;
+
+  while (start < end) {
+    while (start < end && isspace((unsigned char)*start))
+      start++;
+    while (end > start && isspace((unsigned char)end[-1]))
+      end--;
+    if (start == end)
+      break;
+
+    if (*start == '(') {
+      int depth = 0;
+      const char *close = NULL;
+      for (const char *scan = start; scan < end; scan++) {
+        if (*scan == '(')
+          depth++;
+        else if (*scan == ')' && --depth == 0) {
+          close = scan;
+          break;
+        }
+      }
+      if (close == end - 1) {
+        start++;
+        end--;
+        continue;
+      }
+    }
+
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    const char *arrow = NULL;
+    size_t arrow_length = 0;
+    for (const char *scan = start; scan < end; scan++) {
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (*scan == '\\')
+          escaped = true;
+        else if (*scan == '"')
+          in_string = false;
+        continue;
+      }
+      if (*scan == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*scan == '(' || *scan == '[' || *scan == '{') {
+        depth++;
+        continue;
+      }
+      if (*scan == ')' || *scan == ']' || *scan == '}') {
+        if (depth > 0)
+          depth--;
+        continue;
+      }
+      if (depth != 0)
+        continue;
+      if (scan + 1 < end && scan[0] == '-' && scan[1] == '>') {
+        arrow = scan;
+        arrow_length = 2;
+        break;
+      }
+      if (scan + 2 < end && (unsigned char)scan[0] == 0xE2 &&
+          (unsigned char)scan[1] == 0x86 && (unsigned char)scan[2] == 0x92) {
+        arrow = scan;
+        arrow_length = 3;
+        break;
+      }
+    }
+    if (!arrow)
+      break;
+    arity++;
+    start = arrow + arrow_length;
+  }
+  return arity;
+}
+
+/* Primitive contracts use Agda's single-colon type syntax, not Wisp's
+ * repeated parameter annotations. Keep the complete type in one grouped
+ * annotation so arrows and dependent applications stay inside the claim. */
+static bool wisp_normalize_primitive_signature(ArityTable *at, char **raw_io,
+                                               const char **next_source_io,
+                                               int *lineno_io) {
+  char *raw = *raw_io;
+  const char *start = raw;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  if (strncmp(start, "primitive", 9) != 0 ||
+      (start[9] != ' ' && start[9] != '\t'))
+    return false;
+
+  const char *name_start = start + 9;
+  while (*name_start == ' ' || *name_start == '\t')
+    name_start++;
+  const char *name_end = name_start;
+  while (*name_end && *name_end != ' ' && *name_end != '\t' &&
+         *name_end != ':' && *name_end != '\n')
+    name_end++;
+  if (name_end == name_start)
+    return false;
+
+  const char *separator = name_end;
+  while (*separator == ' ' || *separator == '\t')
+    separator++;
+  if (*separator != ':' || separator[1] == ':')
+    return false;
+  const char *type_start = separator + 1;
+  while (*type_start == ' ' || *type_start == '\t')
+    type_start++;
+
+  const char *line_end = type_start + strlen(type_start);
+  while (line_end > type_start &&
+         (line_end[-1] == '\r' || line_end[-1] == ' ' || line_end[-1] == '\t'))
+    line_end--;
+
+  SB type;
+  sb_init(&type);
+  wisp_sb_putn(&type, type_start, (size_t)(line_end - type_start));
+  int base_indent = measure_indent(raw);
+  const char *next_source = *next_source_io;
+  int consumed_lines = 0;
+
+  while (wisp_type_ends_with_arrow(type.data) && *next_source) {
+    const char *next_line_end = strchr(next_source, '\n');
+    if (!next_line_end)
+      next_line_end = next_source + strlen(next_source);
+    const char *next_text = next_source;
+    while (next_text < next_line_end &&
+           (*next_text == ' ' || *next_text == '\t'))
+      next_text++;
+    if (next_text == next_line_end || *next_text == ';' ||
+        measure_indent(next_source) <= base_indent)
+      break;
+
+    const char *next_end = next_line_end;
+    while (
+        next_end > next_text &&
+        (next_end[-1] == '\r' || next_end[-1] == ' ' || next_end[-1] == '\t'))
+      next_end--;
+    sb_putc(&type, ' ');
+    wisp_sb_putn(&type, next_text, (size_t)(next_end - next_text));
+    next_source = *next_line_end == '\n' ? next_line_end + 1 : next_line_end;
+    consumed_lines++;
+  }
+
+  if (at) {
+    char *primitive_name = strndup(name_start, (size_t)(name_end - name_start));
+    if (primitive_name) {
+      arity_set(at, primitive_name, wisp_primitive_signature_arity(type.data));
+      free(primitive_name);
+    }
+  }
+
+  SB normalized;
+  sb_init(&normalized);
+  wisp_sb_putn(&normalized, raw, (size_t)(start - raw));
+  sb_puts(&normalized, "primitive [");
+  wisp_sb_putn(&normalized, name_start, (size_t)(name_end - name_start));
+  sb_puts(&normalized, " : (");
+  sb_puts(&normalized, type.data ? type.data : "");
+  sb_puts(&normalized, ")]");
+  sb_free(&type);
+
+  free(raw);
+  *raw_io = sb_take(&normalized);
+  *next_source_io = next_source;
+  *lineno_io += consumed_lines;
+  return true;
+}
+
+static bool wisp_type_variable_is_constructor(const char *type, char variable) {
+  for (const char *at = type; at && *at; at++) {
+    if (*at != variable || (isalnum((unsigned char)at[1]) || at[1] == '_'))
+      continue;
+    const char *position = at;
+    while (position > type && isspace((unsigned char)position[-1]))
+      position--;
+    bool type_head =
+        position == type || position[-1] == '(' || position[-1] == ',' ||
+        (position - type >= 2 && position[-1] == '>' && position[-2] == '-');
+    if (!type_head)
+      continue;
+    const char *next = at + 1;
+    if (!isspace((unsigned char)*next))
+      continue;
+    while (isspace((unsigned char)*next))
+      next++;
+    if (*next &&
+        (isalpha((unsigned char)*next) || *next == '(' || *next == '['))
+      return true;
+  }
+  return false;
+}
+
+static bool wisp_context_has_higher_kinded_variable(const char *context,
+                                                    char **param_types,
+                                                    int param_count,
+                                                    const char *return_type) {
+  for (const char *clause = context; clause && *clause;) {
+    const char *end = clause;
+    int depth = 0;
+    while (*end) {
+      if (*end == '(' || *end == '[' || *end == '{')
+        depth++;
+      else if (*end == ')' || *end == ']' || *end == '}') {
+        if (depth > 0)
+          depth--;
+      } else if (*end == ',' && depth == 0) {
+        break;
+      }
+      end++;
+    }
+    const char *argument = clause;
+    while (argument < end && !isspace((unsigned char)*argument))
+      argument++;
+    while (argument < end && isspace((unsigned char)*argument))
+      argument++;
+    if (end - argument == 1 && *argument >= 'a' && *argument <= 'z') {
+      char variable = *argument;
+      for (int i = 0; i < param_count; i++)
+        if (wisp_type_variable_is_constructor(param_types[i], variable))
+          return true;
+      if (wisp_type_variable_is_constructor(return_type, variable))
+        return true;
+    }
+    clause = *end == ',' ? end + 1 : NULL;
+  }
+  return false;
+}
+
+static const char *wisp_leading_implicit_binder_arrow(const char *type);
+static const char *wisp_implicit_binder_groups_end(const char *start,
+                                                   const char *limit);
+static bool wisp_is_implicit_binder_segment(const char *start, const char *end);
+
 static bool wisp_split_arrow_signature(const char *sig, int expected_params,
                                        char **param_types, char **effect_names,
-                                       char **ret_type) {
+                                       char **ret_type, char **class_context) {
+  if (class_context)
+    *class_context = NULL;
   const char *line_end = get_logical_line_end(sig);
+  char *continued_signature = NULL;
+  if (line_end > sig && line_end[-1] == '-' && *line_end == '\n') {
+    SB joined;
+    sb_init(&joined);
+    for (const char *c = sig; c < line_end; c++)
+      sb_putc(&joined, *c);
+    const char *scan = line_end;
+    while (*scan == '\n') {
+      scan++;
+      while (*scan == ' ' || *scan == '\t')
+        scan++;
+      if (!*scan || *scan == ';')
+        break;
+      const char *next_end = get_logical_line_end(scan);
+      if (next_end == scan)
+        break;
+      sb_putc(&joined, ' ');
+      for (const char *c = scan; c < next_end; c++)
+        sb_putc(&joined, *c);
+      line_end = next_end;
+      scan = line_end;
+      if (line_end == sig || line_end[-1] != '-')
+        break;
+    }
+    continued_signature = sb_take(&joined);
+    if (!continued_signature)
+      return false;
+    sig = continued_signature;
+    line_end = sig + strlen(sig);
+  }
 
   const char *seg_start = sig;
-  /* A class context qualifies the complete function type; it is not part
-   * of the first parameter type.  The reader-level typed header currently
-   * treats contexts as evidence requirements and deliberately skips them,
-   * so begin splitting immediately after a top-level `=>`. */
+  /* A class context qualifies the complete function type; preserve it
+   * separately for the generated reader header while splitting arrows. */
   {
     int context_depth = 0;
     bool context_in_str = false;
@@ -2878,6 +5555,16 @@ static bool wisp_split_arrow_signature(const char *sig, int expected_params,
         if (context_depth > 0)
           context_depth--;
       } else if (context_depth == 0 && q[0] == '=' && q[1] == '>') {
+        if (class_context) {
+          const char *context_end = q;
+          while (context_end > sig && isspace((unsigned char)context_end[-1]))
+            context_end--;
+          const char *context_start = sig;
+          while (context_start < context_end &&
+                 isspace((unsigned char)*context_start))
+            context_start++;
+          *class_context = wisp_trim_range_dup(context_start, context_end);
+        }
         seg_start = q + 2;
         while (seg_start < line_end &&
                (*seg_start == ' ' || *seg_start == '\t'))
@@ -2885,6 +5572,13 @@ static bool wisp_split_arrow_signature(const char *sig, int expected_params,
         break;
       }
     }
+  }
+  const char *implicit_arrow = wisp_leading_implicit_binder_arrow(seg_start);
+  if (implicit_arrow) {
+    seg_start = implicit_arrow + 2;
+    while (seg_start < line_end &&
+           (*seg_start == ' ' || *seg_start == '\t' || *seg_start == '\n'))
+      seg_start++;
   }
   int seg_count = 0;
   int depth = 0;
@@ -2917,25 +5611,38 @@ static bool wisp_split_arrow_signature(const char *sig, int expected_params,
     const char *labeled_end =
         !at_end && depth == 0 ? wisp_labeled_arrow_end(q, &effect_name) : NULL;
     bool ordinary_arrow = !at_end && depth == 0 && *q == '-' && *(q + 1) == '>';
-    if (at_end || ordinary_arrow || labeled_end) {
+    bool legacy_type_arrow = !at_end && depth == 0 && *q == '-' &&
+                             q > seg_start && (q[-1] == ' ' || q[-1] == '\t') &&
+                             (q[1] == ' ' || q[1] == '\t');
+    if (at_end || ordinary_arrow || legacy_type_arrow || labeled_end) {
       char *seg = wisp_trim_range_dup(seg_start, q);
-      if (seg_count < expected_params) {
-        param_types[seg_count] = seg;
-        effect_names[seg_count] = effect_name;
-        effect_name = NULL;
-      } else if (seg_count == expected_params)
-        *ret_type = seg;
-      else
+      bool implicit_binder =
+          *seg && wisp_is_implicit_binder_segment(seg_start, q);
+      if (*seg && !implicit_binder) {
+        if (seg_count < expected_params) {
+          param_types[seg_count] = seg;
+          effect_names[seg_count] = effect_name;
+          effect_name = NULL;
+        } else if (seg_count == expected_params)
+          *ret_type = seg;
+        else
+          free(seg);
+        seg_count++;
+      } else {
         free(seg);
+      }
       free(effect_name);
-      seg_count++;
       if (at_end)
         break;
-      q = labeled_end ? labeled_end - 1 : q + 1;
+      q = labeled_end ? labeled_end - 1 : q + (ordinary_arrow ? 1 : 0);
       seg_start = q + 1;
     }
   }
-  if (seg_count != expected_params + 1 || !*ret_type) {
+  const char *final_type = seg_start;
+  while (final_type < line_end && isspace((unsigned char)*final_type))
+    final_type++;
+  if (seg_count != expected_params + 1 || final_type == line_end ||
+      !*ret_type) {
     for (int i = 0; i < expected_params; i++) {
       free(param_types[i]);
       param_types[i] = NULL;
@@ -2944,6 +5651,11 @@ static bool wisp_split_arrow_signature(const char *sig, int expected_params,
     }
     free(*ret_type);
     *ret_type = NULL;
+    if (class_context) {
+      free(*class_context);
+      *class_context = NULL;
+    }
+    free(continued_signature);
     return false;
   }
 
@@ -2962,6 +5674,17 @@ static bool wisp_split_arrow_signature(const char *sig, int expected_params,
     if (!effect_names[expected_params - 1])
       effect_names[expected_params - 1] = strdup("io");
   }
+  /* Higher-kinded variables are encoded as TYPE_APP constructor strings in
+   * the current HM model, not as substitutable type variables. Keep the
+   * reader's historical behavior for those contexts instead of emitting a
+   * predicate that inference cannot attach to the function's type scheme. */
+  if (class_context &&
+      wisp_context_has_higher_kinded_variable(*class_context, param_types,
+                                              expected_params, *ret_type)) {
+    free(*class_context);
+    *class_context = NULL;
+  }
+  free(continued_signature);
   return true;
 }
 
@@ -2982,11 +5705,336 @@ static void wisp_validate_ignored_signature_names(char **param_types,
   for (int i = 0; i < count; i++) {
     if (wisp_type_segment_is_ignored(param_types[i]) &&
         (!names[i] || strcmp(names[i], "_") != 0)) {
-      READER_ERROR(
-          line, 1,
+      READER_ERROR_ID(
+          MON_DIAG_IGNORED_SIGNATURE_PARAMETER_NOT_WILDCARD, line, 1,
           "ignored signature parameter %d must use '_' in every clause", i + 1);
     }
   }
+}
+
+static const char *wisp_leading_implicit_binder_arrow(const char *type) {
+  if (!type)
+    return NULL;
+  const char *start = type;
+  int depth = 0;
+  bool in_string = false;
+  for (const char *p = type; *p; p++) {
+    if (in_string) {
+      if (*p == '\\' && p[1])
+        p++;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (depth == 0 && p[0] == '=' && p[1] == '>') {
+      start = p + 2;
+      break;
+    }
+  }
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+
+  bool found_binder = false;
+  while (*start == '{') {
+    const char *close = NULL;
+    int braces = 0;
+    int nested = 0;
+    in_string = false;
+    for (const char *p = start; *p; p++) {
+      if (in_string) {
+        if (*p == '\\' && p[1])
+          p++;
+        else if (*p == '"')
+          in_string = false;
+        continue;
+      }
+      if (*p == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*p == '{') {
+        braces++;
+        if (braces > 1)
+          nested++;
+      } else if (*p == '}') {
+        if (braces == 1) {
+          close = p;
+          break;
+        }
+        braces--;
+        if (nested > 0)
+          nested--;
+      }
+    }
+    if (!close)
+      break;
+
+    bool has_spaced_binder_colon = false;
+    nested = 0;
+    for (const char *p = start + 1; p < close; p++) {
+      if (*p == '(' || *p == '[' || *p == '{')
+        nested++;
+      else if (*p == ')' || *p == ']' || *p == '}') {
+        if (nested > 0)
+          nested--;
+      } else if (nested == 0 && *p == ':' && p[1] != ':' && p > start + 1 &&
+                 isspace((unsigned char)p[-1])) {
+        has_spaced_binder_colon = true;
+        break;
+      }
+    }
+    if (!has_spaced_binder_colon)
+      break;
+    found_binder = true;
+    start = close + 1;
+    while (*start == ' ' || *start == '\t' || *start == '\n')
+      start++;
+  }
+
+  return found_binder && start[0] == '-' && start[1] == '>' ? start : NULL;
+}
+
+static const char *wisp_implicit_binder_groups_end(const char *start,
+                                                   const char *limit) {
+  if (!start || *start != '{')
+    return NULL;
+  const char *p = start;
+  bool found_group = false;
+  while (!limit || p < limit) {
+    while ((!limit || p < limit) &&
+           (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+      p++;
+    if ((limit && p >= limit) || *p != '{')
+      break;
+
+    const char *close = NULL;
+    int depth = 0;
+    bool in_string = false;
+    for (const char *q = p; (!limit || q < limit) && *q; q++) {
+      if (in_string) {
+        if (*q == '\\' && (!limit || q + 1 < limit))
+          q++;
+        else if (*q == '"')
+          in_string = false;
+        continue;
+      }
+      if (*q == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*q == '{')
+        depth++;
+      else if (*q == '}') {
+        depth--;
+        if (depth == 0) {
+          close = q;
+          break;
+        }
+      }
+    }
+    if (!close)
+      return NULL;
+
+    bool has_binder_colon = false;
+    int nested = 0;
+    in_string = false;
+    for (const char *q = p + 1; q < close; q++) {
+      if (in_string) {
+        if (*q == '\\' && q + 1 < close)
+          q++;
+        else if (*q == '"')
+          in_string = false;
+        continue;
+      }
+      if (*q == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*q == '(' || *q == '[' || *q == '{')
+        nested++;
+      else if (*q == ')' || *q == ']' || *q == '}') {
+        if (nested > 0)
+          nested--;
+      } else if (nested == 0 && *q == ':' && q[1] != ':' && q > p + 1 &&
+                 isspace((unsigned char)q[-1])) {
+        has_binder_colon = true;
+        break;
+      }
+    }
+    if (!has_binder_colon)
+      return NULL;
+    found_group = true;
+    p = close + 1;
+    const char *after_group = p;
+    while ((!limit || after_group < limit) &&
+           (*after_group == ' ' || *after_group == '\t' ||
+            *after_group == '\n' || *after_group == '\r'))
+      after_group++;
+    if ((limit && after_group >= limit) || *after_group != '{')
+      return found_group ? p : NULL;
+    p = after_group;
+  }
+  return found_group ? p : NULL;
+}
+
+static bool wisp_is_implicit_binder_segment(const char *start,
+                                            const char *end) {
+  while (start < end && isspace((unsigned char)*start))
+    start++;
+  while (end > start && isspace((unsigned char)end[-1]))
+    end--;
+  if (start == end || *start != '{')
+    return false;
+  const char *groups_end = wisp_implicit_binder_groups_end(start, end);
+  if (!groups_end)
+    return false;
+  while (groups_end < end && isspace((unsigned char)*groups_end))
+    groups_end++;
+  return groups_end == end;
+}
+
+typedef struct {
+  int before_param;
+  char *text;
+} WispImplicitBinder;
+
+static int wisp_collect_implicit_binders(const char *signature,
+                                         WispImplicitBinder *binders,
+                                         int capacity) {
+  if (!signature || !binders || capacity <= 0)
+    return 0;
+  const char *line_end = get_logical_line_end(signature);
+  while (*line_end == '\n')
+    line_end++;
+  const char *start = signature;
+  int context_depth = 0;
+  bool in_string = false;
+  for (const char *q = signature; q + 1 < line_end; q++) {
+    if (in_string) {
+      if (*q == '\\' && q + 1 < line_end)
+        q++;
+      else if (*q == '"')
+        in_string = false;
+      continue;
+    }
+    if (*q == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*q == '(' || *q == '[' || *q == '{')
+      context_depth++;
+    else if (*q == ')' || *q == ']' || *q == '}') {
+      if (context_depth > 0)
+        context_depth--;
+    } else if (context_depth == 0 && q[0] == '=' && q[1] == '>') {
+      start = q + 2;
+      break;
+    }
+  }
+  int explicit_params = 0;
+  int count = 0;
+  int depth = 0;
+  in_string = false;
+  for (const char *q = start; q <= line_end; q++) {
+    bool at_end = q == line_end || *q == '\0' || *q == ';';
+    if (!at_end && in_string) {
+      if (*q == '\\' && q + 1 < line_end)
+        q++;
+      else if (*q == '"')
+        in_string = false;
+      continue;
+    }
+    if (!at_end) {
+      if (*q == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*q == '(' || *q == '[' || *q == '{') {
+        depth++;
+        continue;
+      }
+      if (*q == ')' || *q == ']' || *q == '}') {
+        if (depth > 0)
+          depth--;
+        continue;
+      }
+    }
+    char *effect_name = NULL;
+    const char *labeled_end =
+        !at_end && depth == 0 ? wisp_labeled_arrow_end(q, &effect_name) : NULL;
+    bool ordinary_arrow = !at_end && depth == 0 && q[0] == '-' && q[1] == '>';
+    bool legacy_type_arrow = !at_end && depth == 0 && q[0] == '-' &&
+                             q > start && isspace((unsigned char)q[-1]) &&
+                             isspace((unsigned char)q[1]);
+    if (at_end || ordinary_arrow || legacy_type_arrow || labeled_end) {
+      if (!at_end && wisp_is_implicit_binder_segment(start, q)) {
+        if (count < capacity) {
+          binders[count].before_param = explicit_params;
+          binders[count].text = wisp_trim_range_dup(start, q);
+          if (binders[count].text)
+            count++;
+        }
+      } else if (!at_end) {
+        explicit_params++;
+      }
+      free(effect_name);
+      if (at_end)
+        break;
+      q = labeled_end ? labeled_end - 1 : q + (ordinary_arrow ? 1 : 0);
+      start = q + 1;
+    }
+  }
+  return count;
+}
+
+static void wisp_append_implicit_binders(SB *out, WispImplicitBinder *binders,
+                                         int count, int before_param) {
+  for (int i = 0; i < count; i++) {
+    if (binders[i].before_param != before_param || !binders[i].text)
+      continue;
+    sb_putc(out, ' ');
+    sb_puts(out, binders[i].text);
+  }
+}
+
+static void wisp_free_implicit_binders(WispImplicitBinder *binders, int count) {
+  for (int i = 0; i < count; i++) {
+    free(binders[i].text);
+    binders[i].text = NULL;
+  }
+}
+
+static int wisp_explicit_domain_arity(const char *start, const char *end) {
+  /* A shared binder annotation introduces one domain per bound name. */
+  while (start < end && isspace((unsigned char)*start))
+    start++;
+  while (end > start && isspace((unsigned char)end[-1]))
+    end--;
+  if (end - start < 2 || *start != '(' || end[-1] != ')' ||
+      skip_balanced_chars(start) != end)
+    return 1;
+  const char *colon =
+      wisp_find_top_level_single_colon_before(start + 1, end - 1);
+  if (!colon)
+    return 1;
+  char *binders = wisp_trim_range_dup(start + 1, colon);
+  char *names[WISP_MAX_PARAMS] = {0};
+  int count = binders
+                  ? wisp_parse_simple_names_any(binders, names, WISP_MAX_PARAMS)
+                  : -1;
+  free(binders);
+  for (int i = 0; i < count; i++)
+    free(names[i]);
+  return count > 0 ? count : 1;
 }
 
 static int wisp_function_type_arity(const char *type) {
@@ -2995,6 +6043,8 @@ static int wisp_function_type_arity(const char *type) {
   int arity = 0;
   int depth = 0;
   bool in_str = false;
+  const char *segment_start = type;
+  const char *implicit_arrow = wisp_leading_implicit_binder_arrow(type);
   for (const char *p = type; *p; p++) {
     if (in_str) {
       if (*p == '\\' && *(p + 1))
@@ -3017,11 +6067,64 @@ static int wisp_function_type_arity(const char *type) {
       continue;
     }
     if (*p == '-' && *(p + 1) == '>') {
-      arity++;
+      if (p != implicit_arrow &&
+          !wisp_is_implicit_binder_segment(segment_start, p))
+        arity += wisp_explicit_domain_arity(segment_start, p);
+      segment_start = p + 2;
       p++;
     }
   }
   return arity > 0 ? arity : -1;
+}
+
+static int wisp_top_level_function_type_arity(const char *type) {
+  if (!type || !strstr(type, "->"))
+    return -1;
+  int arity = 0;
+  const char *segment_start = type;
+  const char *implicit_arrow = wisp_leading_implicit_binder_arrow(type);
+  const char *arrow;
+  while ((arrow = wisp_find_top_level_arrow(segment_start))) {
+    if (arrow != implicit_arrow &&
+        !wisp_is_implicit_binder_segment(segment_start, arrow))
+      arity += wisp_explicit_domain_arity(segment_start, arrow);
+    segment_start = arrow + 2;
+  }
+  return arity > 0 ? arity : -1;
+}
+
+static bool wisp_incomplete_indexed_type_application(ArityTable *at,
+                                                     const char *declaration) {
+  if (!at || !declaration)
+    return false;
+  const char *end = strchr(declaration, '\n');
+  if (!end)
+    end = declaration + strlen(declaration);
+  const char *separator =
+      wisp_find_top_level_double_colon_before(declaration, end);
+  if (!separator)
+    return false;
+
+  const char *type = separator + 2;
+  while (type < end && (*type == ' ' || *type == '\t'))
+    type++;
+  const char *head_end = type;
+  while (head_end < end && !isspace((unsigned char)*head_end) &&
+         *head_end != '(' && *head_end != '[' && *head_end != '{')
+    head_end++;
+  if (head_end == type)
+    return false;
+
+  char *head = strndup(type, (size_t)(head_end - type));
+  if (!head)
+    return false;
+  int arity = wisp_lookup_arity(at, head);
+  free(head);
+  if (arity <= 1)
+    return false;
+
+  int supplied = wisp_count_line_operands(head_end);
+  return supplied > 0 && supplied < arity;
 }
 
 static bool wisp_error_token_is_stop(const char *text) {
@@ -3311,17 +6414,30 @@ static char *wisp_rewrite_postfix_indices(const char *src) {
         p++;
 
       const char *open = p;
-      if (*open == '[') {
+      bool shape_axis = name > src && isdigit((unsigned char)name[-1]) &&
+                        wisp_is_shape_axis_name(name, open);
+      if (*open == '[' && !shape_axis) {
         const char *index = open + 1;
         const char *end = wisp_postfix_index_close(open);
         if (end && end > index) {
-          sb_puts(&out, "(nth ");
+          SB arguments;
+          sb_init(&arguments);
+          int argument_count =
+              wisp_append_postfix_index_arguments(&arguments, index, end);
+          char *argument_text = sb_take(&arguments);
+
+          if (argument_count > 1) {
+            sb_puts(&out, "(__index ");
+          } else {
+            sb_putc(&out, '(');
+          }
+          if (argument_count == 1)
+            sb_puts(&out, "nth ");
           for (const char *q = name; q < open; q++)
             sb_putc(&out, *q);
-          sb_putc(&out, ' ');
-          for (const char *q = index; q < end; q++)
-            sb_putc(&out, *q);
+          sb_puts(&out, argument_text);
           sb_putc(&out, ')');
+          free(argument_text);
           p = end + 1;
           continue;
         }
@@ -3345,7 +6461,47 @@ static char *wisp_rewrite_postfix_indices(const char *src) {
 static bool wisp_is_single_grouped_form(const char *src);
 static bool wisp_is_single_token_form(const char *src);
 static char *wisp_expand_condition_snippet(ArityTable *at, const char *src);
+static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
+                                         char **subjects, int subject_count);
+static bool wisp_guard_is_binary_op(const char *s);
 static char *wisp_expand_layout_sequence(ArityTable *at, const char *src);
+static char *wisp_expand_guarded_layout_sequence(ArityTable *at,
+                                                 const char *src);
+static bool wisp_result_match_pattern_candidate(const char *pattern);
+static char *wisp_expand_expr_snippet(ArityTable *at, const char *src);
+static char *wisp_expand_result_pattern_match(ArityTable *at,
+                                              const char *source);
+static char *wisp_expand_nested_case_layout(ArityTable *at, const char *source,
+                                            bool include_explicit_case);
+static bool wisp_source_has_case_keyword(const char *source);
+static char *wisp_expand_case_layouts_in_snippet(ArityTable *at,
+                                                 const char *source);
+static char *desugar_scrutinee_clauses(ArityTable *at, char *source);
+static char *wisp_expand_parenthesized_lambda_expression(ArityTable *at,
+                                                         const char *source);
+static char *wisp_expand_nested_tuple_pattern_lambdas(ArityTable *at,
+                                                      const char *source);
+static char *wisp_expand_inline_local_guard_continuation(ArityTable *at,
+                                                         const char *source);
+static char *wisp_expand_inline_local_definition_sequence(ArityTable *at,
+                                                          const char *source);
+static const char *wisp_find_top_level_binary_guard_op(const char *start,
+                                                       const char *end,
+                                                       size_t *op_len);
+static void wisp_append_guard_operator(SB *out, const char *operator_start,
+                                       size_t operator_length);
+static const char *wisp_find_top_level_condition_equal(const char *start,
+                                                       const char *end);
+static const char *wisp_find_top_level_boolean_operator(const char *start,
+                                                        const char *end,
+                                                        const char *name);
+static bool wisp_line_has_complete_fixed_call(ArityTable *at, const char *line,
+                                              const char *line_end);
+static bool wisp_line_ends_with_infix_operator(const char *line,
+                                               const char *line_end);
+static bool wisp_pipe_line_has_multiline_clause_arrow(const char *line_start,
+                                                      const char *line_end,
+                                                      const char *source_end);
 static int measure_indent(const char *s);
 
 static char *wisp_wrap_expr(const char *src) {
@@ -3360,7 +6516,6423 @@ static char *wisp_wrap_expr(const char *src) {
   return wrapped;
 }
 
+static bool wisp_parenthesized_group_has_infix(const char *start,
+                                               const char *end) {
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  const char *first = start;
+  while (first < end && isspace((unsigned char)*first))
+    first++;
+  if (end - first >= 3 && memcmp(first, "asm", 3) == 0 &&
+      (first + 3 == end || isspace((unsigned char)first[3])))
+    return false;
+  if (first < end &&
+      (strncmp(first, "if ", 3) == 0 || strncmp(first, "lambda ", 7) == 0 ||
+       strncmp(first, "begin ", 6) == 0))
+    return false;
+
+  for (const char *p = start; p < end; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0)
+      continue;
+    if ((*p == '+' || *p == '*' || *p == '/') && p != first)
+      return true;
+    if (*p == '-' && p != first &&
+        (isspace((unsigned char)p[-1]) ||
+         (p + 1 < end && isspace((unsigned char)p[1]))))
+      return true;
+  }
+  return false;
+}
+
+static char *wisp_expand_parenthesized_infix_groups(ArityTable *at,
+                                                    const char *source) {
+  if (!source)
+    return NULL;
+  SB out;
+  sb_init(&out);
+  const char *p = source;
+  while (*p) {
+    if (*p != '"' && *p != '\'' && *p != '(') {
+      sb_putc(&out, *p++);
+      continue;
+    }
+    if (*p == '"' || *p == '\'') {
+      char quote = *p;
+      sb_putc(&out, *p++);
+      bool escaped = false;
+      while (*p) {
+        char c = *p++;
+        sb_putc(&out, c);
+        if (escaped)
+          escaped = false;
+        else if (c == '\\')
+          escaped = true;
+        else if (c == quote)
+          break;
+      }
+      continue;
+    }
+
+    const char *open = p;
+    int parens = 0;
+    int brackets = 0;
+    int braces = 0;
+    bool in_string = false;
+    bool in_char = false;
+    bool escaped = false;
+    const char *close = NULL;
+    for (const char *q = open; *q; q++) {
+      if (in_string || in_char) {
+        if (escaped)
+          escaped = false;
+        else if (*q == '\\')
+          escaped = true;
+        else if ((in_string && *q == '"') || (in_char && *q == '\''))
+          in_string = in_char = false;
+        continue;
+      }
+      if (*q == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*q == '\'') {
+        in_char = true;
+        continue;
+      }
+      if (*q == '(')
+        parens++;
+      else if (*q == ')') {
+        if (--parens == 0) {
+          close = q;
+          break;
+        }
+      } else if (*q == '[')
+        brackets++;
+      else if (*q == ']' && brackets > 0)
+        brackets--;
+      else if (*q == '{')
+        braces++;
+      else if (*q == '}' && braces > 0)
+        braces--;
+    }
+    if (!close || brackets != 0 || braces != 0) {
+      sb_putc(&out, *p++);
+      continue;
+    }
+    const char *inner = open + 1;
+    char *nested = strndup(inner, (size_t)(close - inner));
+    char *rewritten_nested =
+        nested ? wisp_expand_parenthesized_infix_groups(at, nested) : NULL;
+    free(nested);
+    if (!rewritten_nested) {
+      sb_free(&out);
+      return NULL;
+    }
+    if (wisp_parenthesized_group_has_infix(
+            rewritten_nested, rewritten_nested + strlen(rewritten_nested))) {
+      char *grouped_nested = wisp_wrap_expr(rewritten_nested);
+      char *expanded = grouped_nested
+                           ? wisp_rewrite_grouped_infix(at, grouped_nested)
+                           : NULL;
+      free(grouped_nested);
+      if (!expanded) {
+        free(rewritten_nested);
+        sb_free(&out);
+        return NULL;
+      }
+      sb_puts(&out, expanded);
+      free(expanded);
+    } else {
+      sb_putc(&out, '(');
+      sb_puts(&out, rewritten_nested);
+      sb_putc(&out, ')');
+    }
+    free(rewritten_nested);
+    p = close + 1;
+  }
+  return sb_take(&out);
+}
+
+static char *wisp_protect_multiline_brackets(ArityTable *at, const char *source,
+                                             WispProtectedBracket **protected,
+                                             size_t *count) {
+  *protected = NULL;
+  *count = 0;
+  size_t capacity = 0;
+  SB rewritten;
+  sb_init(&rewritten);
+  const char *segment = source;
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+
+  for (const char *p = source; *p; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p != '[')
+      continue;
+
+    if (p > source &&
+        (wisp_index_ident_char(p[-1]) || p[-1] == ')' || p[-1] == ']'))
+      continue;
+
+    const char *end = wisp_postfix_index_close(p);
+    if (!end || !memchr(p, '\n', (size_t)(end - p)))
+      continue;
+
+    if (*count == capacity) {
+      size_t next_capacity = capacity ? capacity * 2 : 4;
+      WispProtectedBracket *next =
+          realloc(*protected, next_capacity * sizeof(**protected));
+      if (!next) {
+        sb_free(&rewritten);
+        for (size_t i = 0; i < *count; i++) {
+          free((*protected)[i].placeholder);
+          free((*protected)[i].literal);
+        }
+        free(*protected);
+        *protected = NULL;
+        *count = 0;
+        return NULL;
+      }
+      *protected = next;
+      capacity = next_capacity;
+    }
+
+    char placeholder[64];
+    unsigned int ordinal = (unsigned int)*count;
+    do {
+      snprintf(placeholder, sizeof(placeholder), "__monad_matrix_literal_%u__",
+               ordinal++);
+    } while (strstr(source, placeholder));
+
+    WispProtectedBracket *entry = &(*protected)[(*count)++];
+    entry->placeholder = strdup(placeholder);
+    char *literal = strndup(p, (size_t)(end - p + 1));
+    entry->literal =
+        literal ? wisp_expand_parenthesized_infix_groups(at, literal) : NULL;
+    free(literal);
+    if (!entry->placeholder || !entry->literal) {
+      sb_free(&rewritten);
+      for (size_t i = 0; i < *count; i++) {
+        free((*protected)[i].placeholder);
+        free((*protected)[i].literal);
+      }
+      free(*protected);
+      *protected = NULL;
+      *count = 0;
+      return NULL;
+    }
+
+    for (const char *copy = segment; copy < p; copy++)
+      sb_putc(&rewritten, *copy);
+    sb_puts(&rewritten, entry->placeholder);
+    segment = end + 1;
+    p = end;
+  }
+
+  if (*count == 0) {
+    sb_free(&rewritten);
+    return NULL;
+  }
+  sb_puts(&rewritten, segment);
+  return sb_take(&rewritten);
+}
+
+static char *wisp_restore_multiline_brackets(const char *expanded,
+                                             WispProtectedBracket *protected,
+                                             size_t count) {
+  SB restored;
+  sb_init(&restored);
+  const char *p = expanded;
+  while (*p) {
+    bool matched = false;
+    for (size_t i = 0; i < count; i++) {
+      size_t length = strlen(protected[i].placeholder);
+      if (strncmp(p, protected[i].placeholder, length) == 0) {
+        sb_puts(&restored, protected[i].literal);
+        p += length;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched)
+      sb_putc(&restored, *p++);
+  }
+  return sb_take(&restored);
+}
+
+static const char *wisp_matching_group_end(const char *start);
+
+static char *wisp_protect_multiline_parenthesized_matches(
+    const char *source, WispProtectedBracket **protected, size_t *count) {
+  *protected = NULL;
+  *count = 0;
+  size_t capacity = 0;
+  SB rewritten;
+  sb_init(&rewritten);
+  const char *segment = source;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+
+  for (const char *p = source; *p; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p != '(')
+      continue;
+
+    const char *end = wisp_matching_group_end(p);
+    if (!end || !memchr(p, '\n', (size_t)(end - p)))
+      continue;
+    const char *head = p + 1;
+    while (head < end && isspace((unsigned char)*head))
+      head++;
+    if (end - head < 5 || strncmp(head, "match", 5) != 0 ||
+        (head + 5 < end && !isspace((unsigned char)head[5])))
+      continue;
+
+    if (*count == capacity) {
+      size_t next_capacity = capacity ? capacity * 2 : 4;
+      WispProtectedBracket *next =
+          realloc(*protected, next_capacity * sizeof(**protected));
+      if (!next) {
+        sb_free(&rewritten);
+        for (size_t i = 0; i < *count; i++) {
+          free((*protected)[i].placeholder);
+          free((*protected)[i].literal);
+        }
+        free(*protected);
+        *protected = NULL;
+        *count = 0;
+        return NULL;
+      }
+      *protected = next;
+      capacity = next_capacity;
+    }
+
+    char placeholder[64];
+    unsigned int ordinal = (unsigned int)*count;
+    do {
+      snprintf(placeholder, sizeof(placeholder), "__monad_match_form_%u__",
+               ordinal++);
+    } while (strstr(source, placeholder));
+
+    WispProtectedBracket *entry = &(*protected)[(*count)++];
+    entry->placeholder = strdup(placeholder);
+    entry->literal = strndup(p, (size_t)(end - p + 1));
+    if (!entry->placeholder || !entry->literal) {
+      sb_free(&rewritten);
+      for (size_t i = 0; i < *count; i++) {
+        free((*protected)[i].placeholder);
+        free((*protected)[i].literal);
+      }
+      free(*protected);
+      *protected = NULL;
+      *count = 0;
+      return NULL;
+    }
+
+    for (const char *copy = segment; copy < p; copy++)
+      sb_putc(&rewritten, *copy);
+    sb_puts(&rewritten, entry->placeholder);
+    segment = end + 1;
+    p = end;
+  }
+
+  if (*count == 0) {
+    sb_free(&rewritten);
+    return NULL;
+  }
+  sb_puts(&rewritten, segment);
+  if (rewritten.failed) {
+    sb_free(&rewritten);
+    for (size_t i = 0; i < *count; i++) {
+      free((*protected)[i].placeholder);
+      free((*protected)[i].literal);
+    }
+    free(*protected);
+    *protected = NULL;
+    *count = 0;
+    return NULL;
+  }
+  return sb_take(&rewritten);
+}
+
+static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
+                                                 const char *src);
+
+static char *wisp_expand_parenthesized_guard_clauses(ArityTable *at,
+                                                     const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  const char *end = start + strlen(start);
+  const char *first_pipe = wisp_find_top_level_pipe_range(start, end);
+  if (!first_pipe)
+    return NULL;
+
+  char *parameter_source = wisp_trim_range_dup(start, first_pipe);
+  char *parameters[WISP_MAX_PARAMS] = {0};
+  int parameter_count = parameter_source
+                            ? wisp_parse_simple_names_any(
+                                  parameter_source, parameters, WISP_MAX_PARAMS)
+                            : -1;
+  free(parameter_source);
+  if (parameter_count <= 0)
+    return NULL;
+
+  char **conditions = NULL;
+  char **values = NULL;
+  size_t clause_count = 0;
+  size_t clause_capacity = 0;
+  char *fallback = NULL;
+  const char *clause_start = first_pipe + 1;
+  while (clause_start < end) {
+    while (clause_start < end && isspace((unsigned char)*clause_start))
+      clause_start++;
+    if (clause_start == end)
+      break;
+
+    const char *next_pipe = wisp_find_top_level_pipe_range(clause_start, end);
+    const char *part_end = next_pipe ? next_pipe : end;
+    char *part = wisp_trim_range_dup(clause_start, part_end);
+    const char *arrow = part ? wisp_find_top_level_arrow(part) : NULL;
+    if (!part || !arrow) {
+      free(part);
+      goto guard_clauses_fail;
+    }
+
+    char *pattern = wisp_trim_range_dup(part, arrow);
+    if (!pattern) {
+      free(part);
+      goto guard_clauses_fail;
+    }
+    if (strcmp(pattern, "_") == 0 || strcmp(pattern, "otherwise") == 0) {
+      fallback = wisp_trim_range_dup(arrow + 2, part + strlen(part));
+      free(pattern);
+      free(part);
+      if (!fallback || !*fallback || next_pipe)
+        goto guard_clauses_fail;
+      break;
+    }
+    free(pattern);
+
+    const char *value_start = arrow + 2;
+    const char *fallback_arrow = wisp_find_top_level_arrow(value_start);
+    char *clause_value = NULL;
+    if (fallback_arrow) {
+      const char *fallback_pattern_start = fallback_arrow;
+      while (fallback_pattern_start > value_start &&
+             isspace((unsigned char)fallback_pattern_start[-1]))
+        fallback_pattern_start--;
+      while (fallback_pattern_start > value_start &&
+             !isspace((unsigned char)fallback_pattern_start[-1]))
+        fallback_pattern_start--;
+      char *fallback_pattern =
+          wisp_trim_range_dup(fallback_pattern_start, fallback_arrow);
+      bool is_fallback =
+          fallback_pattern && (strcmp(fallback_pattern, "_") == 0 ||
+                               strcmp(fallback_pattern, "otherwise") == 0);
+      free(fallback_pattern);
+      if (is_fallback) {
+        clause_value = wisp_trim_range_dup(value_start, fallback_pattern_start);
+        fallback = wisp_trim_range_dup(fallback_arrow + 2, part + strlen(part));
+        if (!clause_value || !*clause_value || !fallback || !*fallback ||
+            next_pipe) {
+          free(clause_value);
+          free(part);
+          goto guard_clauses_fail;
+        }
+      }
+    }
+    if (!clause_value)
+      clause_value = wisp_trim_range_dup(value_start, part + strlen(part));
+    char *condition = wisp_trim_range_dup(part, arrow);
+    if (!condition || !*condition || !clause_value || !*clause_value) {
+      free(condition);
+      free(clause_value);
+      free(part);
+      goto guard_clauses_fail;
+    }
+
+    if (clause_count == clause_capacity) {
+      size_t capacity = clause_capacity ? clause_capacity * 2 : 4;
+      char **grown_conditions =
+          realloc(conditions, capacity * sizeof(*conditions));
+      if (!grown_conditions) {
+        free(condition);
+        free(clause_value);
+        free(part);
+        goto guard_clauses_fail;
+      }
+      conditions = grown_conditions;
+      char **grown_values = realloc(values, capacity * sizeof(*values));
+      if (!grown_values) {
+        free(condition);
+        free(clause_value);
+        free(part);
+        goto guard_clauses_fail;
+      }
+      values = grown_values;
+      clause_capacity = capacity;
+    }
+    conditions[clause_count] = condition;
+    values[clause_count] = clause_value;
+    clause_count++;
+    free(part);
+
+    if (fallback)
+      break;
+    if (!next_pipe)
+      goto guard_clauses_fail;
+    clause_start = next_pipe + 1;
+  }
+
+  if (clause_count == 0 || !fallback)
+    goto guard_clauses_fail;
+  char *branch = wisp_expand_expr_snippet(at, fallback);
+  if (!branch)
+    goto guard_clauses_fail;
+  char *grouped_branch = wisp_wrap_expr(branch);
+  free(branch);
+  branch = grouped_branch;
+  if (!branch)
+    goto guard_clauses_fail;
+  for (size_t i = clause_count; i > 0; i--) {
+    char *condition = wisp_expand_condition_snippet(at, conditions[i - 1]);
+    char *value = wisp_expand_expr_snippet(at, values[i - 1]);
+    if (!condition || !value) {
+      free(condition);
+      free(value);
+      free(branch);
+      goto guard_clauses_fail;
+    }
+    char *grouped_value = wisp_wrap_expr(value);
+    free(value);
+    value = grouped_value;
+    if (!value) {
+      free(condition);
+      free(branch);
+      goto guard_clauses_fail;
+    }
+    SB nested;
+    sb_init(&nested);
+    sb_puts(&nested, "(if ");
+    sb_puts(&nested, condition);
+    sb_putc(&nested, ' ');
+    sb_puts(&nested, value);
+    sb_putc(&nested, ' ');
+    sb_puts(&nested, branch);
+    sb_putc(&nested, ')');
+    free(condition);
+    free(value);
+    free(branch);
+    branch = sb_take(&nested);
+    if (!branch)
+      goto guard_clauses_fail;
+  }
+
+  SB lambda;
+  sb_init(&lambda);
+  sb_puts(&lambda, "(lambda (");
+  for (int i = 0; i < parameter_count; i++) {
+    if (i)
+      sb_putc(&lambda, ' ');
+    sb_puts(&lambda, parameters[i]);
+  }
+  sb_puts(&lambda, ") ");
+  sb_puts(&lambda, branch);
+  sb_putc(&lambda, ')');
+  free(branch);
+  for (int i = 0; i < parameter_count; i++)
+    free(parameters[i]);
+  for (size_t i = 0; i < clause_count; i++) {
+    free(conditions[i]);
+    free(values[i]);
+  }
+  free(conditions);
+  free(values);
+  free(fallback);
+  return sb_take(&lambda);
+
+guard_clauses_fail:
+  for (int i = 0; i < parameter_count; i++)
+    free(parameters[i]);
+  for (size_t i = 0; i < clause_count; i++) {
+    free(conditions[i]);
+    free(values[i]);
+  }
+  free(conditions);
+  free(values);
+  free(fallback);
+  return NULL;
+}
+
+static char *wisp_expand_parenthesized_lambda_literal_body(ArityTable *at,
+                                                           const char *source) {
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+  const char *lambda = NULL;
+  for (const char *p = source; p && *p; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' && (unsigned char)p[1] == 0xCE &&
+        (unsigned char)p[2] == 0xBB) {
+      lambda = p;
+      break;
+    }
+  }
+  if (!lambda)
+    return NULL;
+
+  int depth = 1;
+  in_string = in_char = escape = false;
+  const char *lambda_end = NULL;
+  for (const char *p = lambda + 3; *p; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(')
+      depth++;
+    else if (*p == ')' && --depth == 0) {
+      lambda_end = p;
+      break;
+    }
+  }
+  if (!lambda_end)
+    return NULL;
+
+  int parameter_depth = 0;
+  const char *arrow = NULL;
+  for (const char *p = lambda + 3; p + 1 < lambda_end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{') {
+      parameter_depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (parameter_depth > 0)
+        parameter_depth--;
+      continue;
+    }
+    if (parameter_depth == 0 && p[0] == '-' && p[1] == '>') {
+      arrow = p;
+      break;
+    }
+  }
+  if (!arrow)
+    return NULL;
+
+  const char *body_start = arrow + 2;
+  while (body_start < lambda_end &&
+         (*body_start == ' ' || *body_start == '\t' || *body_start == '\n'))
+    body_start++;
+  const char *body_end = lambda_end;
+  while (body_end > body_start &&
+         (body_end[-1] == ' ' || body_end[-1] == '\t' || body_end[-1] == '\n'))
+    body_end--;
+  if (body_start == body_end)
+    return NULL;
+
+  char *body = strndup(body_start, (size_t)(body_end - body_start));
+  bool grouped_body =
+      body && (body[0] == '(' || body[0] == '[' || body[0] == '{') &&
+      !wisp_parenthesized_group_has_infix(body, body + strlen(body));
+  if (!body || grouped_body || wisp_is_single_token_form(body)) {
+    free(body);
+    return NULL;
+  }
+
+  char *expanded = wisp_expand_expr_snippet(at, body);
+  free(body);
+  if (!expanded)
+    return NULL;
+  char *body_form = wisp_wrap_expr(expanded);
+  free(expanded);
+  if (!body_form)
+    return NULL;
+
+  SB rewritten;
+  sb_init(&rewritten);
+  for (const char *p = source; p < body_start; p++)
+    sb_putc(&rewritten, *p);
+  sb_puts(&rewritten, body_form);
+  sb_puts(&rewritten, lambda_end);
+  free(body_form);
+  return sb_take(&rewritten);
+}
+
+static char *wisp_expand_nested_lambda_body(ArityTable *at, const char *source,
+                                            bool guards_only) {
+  if (!guards_only) {
+    char *lambda_literal =
+        wisp_expand_parenthesized_lambda_literal_body(at, source);
+    if (lambda_literal)
+      return lambda_literal;
+  }
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+  const char *lambda = NULL;
+  for (const char *p = source; p && *p; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' && strncmp(p + 1, "lambda", 6) == 0 &&
+        (p[7] == ' ' || p[7] == '\t' || p[7] == '(')) {
+      lambda = p;
+      break;
+    }
+  }
+  if (!lambda)
+    return NULL;
+  const char *params = lambda + 1 + 6;
+  while (*params == ' ' || *params == '\t')
+    params++;
+  if (*params != '(')
+    return NULL;
+
+  int params_depth = 0;
+  const char *params_end = params;
+  for (; *params_end; params_end++) {
+    if (*params_end == '(')
+      params_depth++;
+    else if (*params_end == ')' && --params_depth == 0) {
+      params_end++;
+      break;
+    }
+  }
+  if (params_depth != 0)
+    return NULL;
+
+  const char *body_start = params_end;
+  while (*body_start == ' ' || *body_start == '\t' || *body_start == '\n')
+    body_start++;
+  int paren_depth = 1;
+  in_string = in_char = escape = false;
+  const char *lambda_end = NULL;
+  for (const char *p = body_start; *p; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(')
+      paren_depth++;
+    else if (*p == ')' && --paren_depth == 0) {
+      lambda_end = p;
+      break;
+    }
+  }
+  if (!lambda_end || body_start == lambda_end)
+    return NULL;
+
+  const char *trimmed_start = body_start;
+  const char *trimmed_end = lambda_end;
+  while (trimmed_start < trimmed_end &&
+         (*trimmed_start == ' ' || *trimmed_start == '\t' ||
+          *trimmed_start == '\n'))
+    trimmed_start++;
+  while (trimmed_end > trimmed_start &&
+         (trimmed_end[-1] == ' ' || trimmed_end[-1] == '\t' ||
+          trimmed_end[-1] == '\n'))
+    trimmed_end--;
+  char *body_trimmed =
+      strndup(trimmed_start, (size_t)(trimmed_end - trimmed_start));
+  if (body_trimmed && body_trimmed[0] == '|') {
+    SB clauses;
+    sb_init(&clauses);
+    for (const char *p = params + 1; p < params_end - 1; p++)
+      sb_putc(&clauses, *p);
+    sb_putc(&clauses, '\n');
+    sb_puts(&clauses, body_trimmed);
+    char *clause_source = sb_take(&clauses);
+    char *guarded = wisp_try_expand_simple_where_lambda(at, clause_source);
+    free(clause_source);
+    free(body_trimmed);
+    if (!guarded)
+      return NULL;
+    SB rewritten;
+    sb_init(&rewritten);
+    for (const char *p = source; p < lambda; p++)
+      sb_putc(&rewritten, *p);
+    sb_puts(&rewritten, guarded);
+    sb_puts(&rewritten, lambda_end + 1);
+    free(guarded);
+    return sb_take(&rewritten);
+  }
+  bool grouped_body = body_trimmed &&
+                      (body_trimmed[0] == '(' || body_trimmed[0] == '[' ||
+                       body_trimmed[0] == '{') &&
+                      !wisp_parenthesized_group_has_infix(
+                          body_trimmed, body_trimmed + strlen(body_trimmed));
+  if (guards_only || !body_trimmed || grouped_body ||
+      wisp_is_single_token_form(body_trimmed)) {
+    free(body_trimmed);
+    char *rest =
+        wisp_expand_nested_lambda_body(at, lambda_end + 1, guards_only);
+    if (!rest)
+      return NULL;
+    size_t prefix_len = (size_t)(lambda_end + 1 - source);
+    SB rewritten;
+    sb_init(&rewritten);
+    for (size_t i = 0; i < prefix_len; i++)
+      sb_putc(&rewritten, source[i]);
+    sb_puts(&rewritten, rest);
+    free(rest);
+    return sb_take(&rewritten);
+  }
+
+  char *body_expanded = wisp_expand_expr_snippet(at, body_trimmed);
+  free(body_trimmed);
+  if (!body_expanded)
+    return NULL;
+  char *body_form = wisp_wrap_expr(body_expanded);
+  free(body_expanded);
+  if (!body_form)
+    return NULL;
+
+  SB rewritten;
+  sb_init(&rewritten);
+  for (const char *p = source; p < body_start; p++)
+    sb_putc(&rewritten, *p);
+  sb_puts(&rewritten, body_form);
+  sb_puts(&rewritten, lambda_end);
+  free(body_form);
+  return sb_take(&rewritten);
+}
+
+static const char *wisp_guard_expr_end(const char *p, const char *end);
+
+static bool wisp_is_binary_operator_section(const char *start,
+                                            const char *end) {
+  static const char *const operators[] = {
+      "+", "-", "*", "/", "%", "=", "!=", "<", ">", "<=", ">=", "and", "or"};
+  size_t length = (size_t)(end - start);
+  for (size_t i = 0; i < sizeof(operators) / sizeof(*operators); i++)
+    if (strlen(operators[i]) == length &&
+        memcmp(start, operators[i], length) == 0)
+      return true;
+  return false;
+}
+
+static char *wisp_expand_operator_sections(const char *source) {
+  SB output;
+  sb_init(&output);
+  bool changed = false;
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = source; *p;) {
+    if (in_string) {
+      sb_putc(&output, *p);
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      p++;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      sb_putc(&output, *p++);
+      continue;
+    }
+    if (*p == '(') {
+      const char *operator_start = p + 1;
+      while (*operator_start == ' ' || *operator_start == '\t')
+        operator_start++;
+      const char *operator_end = operator_start;
+      while (*operator_end && *operator_end != ')' && *operator_end != ' ' &&
+             *operator_end != '\t' && *operator_end != '\n')
+        operator_end++;
+      const char *close = operator_end;
+      while (*close == ' ' || *close == '\t')
+        close++;
+      const char *after_close = close + 1;
+      while (*after_close == ' ' || *after_close == '\t' ||
+             *after_close == '\n')
+        after_close++;
+      bool is_type_signature =
+          after_close[0] == ':' && after_close[1] == ':';
+      if (*close == ')' && !is_type_signature &&
+          wisp_is_binary_operator_section(operator_start, operator_end)) {
+        sb_puts(&output, "(lambda (section_x section_y) (");
+        for (const char *c = operator_start; c < operator_end; c++)
+          sb_putc(&output, *c);
+        sb_puts(&output, " section_x section_y))");
+        p = close + 1;
+        changed = true;
+        continue;
+      }
+    }
+    sb_putc(&output, *p++);
+  }
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  if (!changed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static char *wisp_expand_two_axis_matrix_guard(ArityTable *at,
+                                               const char *source);
+static const char *wisp_matching_group_end(const char *start);
+static char *wisp_expand_two_axis_matrix_guard(ArityTable *at,
+                                               const char *source) {
+  const char *start = source;
+  const char *line_end = NULL;
+  const char *bar = NULL;
+  const char *arrow = NULL;
+  while (*start) {
+    line_end = strchr(start, '\n');
+    if (!line_end)
+      line_end = start + strlen(start);
+    const char *text = start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    const char *candidate_bar = memchr(text, '|', (size_t)(line_end - text));
+    if (candidate_bar) {
+      char *line = strndup(text, (size_t)(line_end - text));
+      const char *line_arrow = line ? wisp_find_top_level_arrow(line) : NULL;
+      if (line_arrow) {
+        const char *candidate_arrow = text + (line_arrow - line);
+        char *candidate_axes = wisp_trim_range_dup(text, candidate_bar);
+        int count = 0;
+        for (const char *p = candidate_axes; p && *p;) {
+          while (*p == ' ' || *p == '\t')
+            p++;
+          if (!*p)
+            break;
+          count++;
+          while (*p && *p != ' ' && *p != '\t')
+            p++;
+        }
+        if (candidate_axes && count == 2 && candidate_arrow < line_end) {
+          start = text;
+          bar = candidate_bar;
+          arrow = candidate_arrow;
+          free(candidate_axes);
+          free(line);
+          break;
+        }
+        free(candidate_axes);
+      }
+      free(line);
+    }
+    start = *line_end ? line_end + 1 : line_end;
+  }
+  if (!bar || !arrow || !line_end)
+    return NULL;
+  const char *explicit_generator = strstr(source, "generate [");
+  if (explicit_generator && explicit_generator < start)
+    return NULL;
+
+  char *coordinates = wisp_trim_range_dup(start, bar);
+  char *guard = wisp_trim_range_dup(bar + 1, arrow);
+  char *value = wisp_trim_range_dup(arrow + 2, line_end);
+  if (!coordinates || !guard || !*guard || !value || !*value) {
+    free(coordinates);
+    free(guard);
+    free(value);
+    return NULL;
+  }
+
+  char *axis[2] = {0};
+  int axis_count = 0;
+  const char *cursor = coordinates;
+  while (*cursor) {
+    while (*cursor == ' ' || *cursor == '\t')
+      cursor++;
+    if (!*cursor)
+      break;
+    const char *end = cursor;
+    while (*end && *end != ' ' && *end != '\t')
+      end++;
+    if (axis_count == 2) {
+      axis_count++;
+      break;
+    }
+    axis[axis_count] = strndup(cursor, (size_t)(end - cursor));
+    if (!axis[axis_count] ||
+        !wisp_is_simple_identifier_text(axis[axis_count])) {
+      axis_count = 0;
+      break;
+    }
+    axis_count++;
+    cursor = end;
+  }
+  free(coordinates);
+  if (axis_count != 2) {
+    free(axis[0]);
+    free(axis[1]);
+    free(guard);
+    free(value);
+    return NULL;
+  }
+
+  const char *fallback_start = line_end + 1;
+  while (*fallback_start == ' ' || *fallback_start == '\t' ||
+         *fallback_start == '\n')
+    fallback_start++;
+  const char *fallback_end = strchr(fallback_start, '\n');
+  if (!fallback_end)
+    fallback_end = fallback_start + strlen(fallback_start);
+  const char *fallback_arrow = strstr(fallback_start, "->");
+  if (!fallback_arrow || fallback_arrow >= fallback_end) {
+    free(axis[0]);
+    free(axis[1]);
+    free(guard);
+    free(value);
+    return NULL;
+  }
+  char *fallback_pattern = wisp_trim_range_dup(fallback_start, fallback_arrow);
+  char *fallback = wisp_trim_range_dup(fallback_arrow + 2, fallback_end);
+  if (!fallback_pattern || strcmp(fallback_pattern, "_") != 0 || !fallback ||
+      !*fallback) {
+    free(fallback_pattern);
+    free(fallback);
+    free(axis[0]);
+    free(axis[1]);
+    free(guard);
+    free(value);
+    return NULL;
+  }
+  free(fallback_pattern);
+
+  char *guard_form = NULL;
+  if (strcmp(guard, "=") == 0) {
+    SB equality;
+    sb_init(&equality);
+    sb_puts(&equality, "(= ");
+    sb_puts(&equality, axis[0]);
+    sb_putc(&equality, ' ');
+    sb_puts(&equality, axis[1]);
+    sb_putc(&equality, ')');
+    guard_form = sb_take(&equality);
+  } else {
+    guard_form = wisp_wrap_expr(guard);
+  }
+  char *value_form = wisp_wrap_expr(value);
+  char *fallback_form = wisp_wrap_expr(fallback);
+  if (!guard_form || !value_form || !fallback_form) {
+    free(guard_form);
+    free(value_form);
+    free(fallback_form);
+    free(guard);
+    free(axis[0]);
+    free(axis[1]);
+    free(value);
+    free(fallback);
+    return NULL;
+  }
+
+  SB expression;
+  sb_init(&expression);
+  sb_puts(&expression, "(generate (lambda (");
+  sb_puts(&expression, axis[0]);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, axis[1]);
+  sb_puts(&expression, ") (if ");
+  sb_puts(&expression, guard_form);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, value_form);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, fallback_form);
+  sb_puts(&expression, ")))");
+  char *expression_form = sb_take(&expression);
+  const char *suffix_start = *fallback_end ? fallback_end + 1 : fallback_end;
+  char *prefix_raw = strndup(source, (size_t)(start - source));
+  char *suffix_raw = strdup(suffix_start);
+  char *prefix_form = prefix_raw && *prefix_raw
+                          ? wisp_expand_layout_sequence(at, prefix_raw)
+                          : NULL;
+  char *suffix_form = suffix_raw && *suffix_raw
+                          ? wisp_expand_layout_sequence(at, suffix_raw)
+                          : NULL;
+  free(prefix_raw);
+  free(suffix_raw);
+  if (!expression_form || (start > source && !prefix_form) ||
+      (*suffix_start && !suffix_form)) {
+    free(expression_form);
+    free(prefix_form);
+    free(suffix_form);
+    free(guard_form);
+    free(value_form);
+    free(fallback_form);
+    free(guard);
+    free(axis[0]);
+    free(axis[1]);
+    free(value);
+    free(fallback);
+    return NULL;
+  }
+  SB output;
+  sb_init(&output);
+  bool has_sequence = prefix_form || suffix_form;
+  if (has_sequence)
+    sb_puts(&output, "(begin ");
+  if (prefix_form) {
+    sb_puts(&output, prefix_form);
+    sb_putc(&output, ' ');
+  }
+  sb_puts(&output, expression_form);
+  if (suffix_form) {
+    sb_putc(&output, ' ');
+    sb_puts(&output, suffix_form);
+  }
+  if (has_sequence)
+    sb_putc(&output, ')');
+  free(expression_form);
+  free(prefix_form);
+  free(suffix_form);
+  free(guard_form);
+  free(value_form);
+  free(fallback_form);
+  free(guard);
+  free(axis[0]);
+  free(axis[1]);
+  free(value);
+  free(fallback);
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static char *wisp_expand_matrix_guard_call(ArityTable *at, const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  if (strncmp(start, "matrix", 6) != 0 ||
+      (start[6] != ' ' && start[6] != '\t' && start[6] != '('))
+    return NULL;
+  const char *open = start + 6;
+  while (*open == ' ' || *open == '\t')
+    open++;
+  if (*open != '(')
+    return NULL;
+  const char *group_end = wisp_matching_group_end(open);
+  if (!group_end)
+    return NULL;
+  const char *suffix = group_end + 1;
+  while (*suffix == ' ' || *suffix == '\t' || *suffix == '\n')
+    suffix++;
+  if (*suffix)
+    return NULL;
+
+  const char *content = open + 1;
+  const char *first_end = content;
+  while (first_end < group_end && *first_end != '\n')
+    first_end++;
+  const char *first_text = content;
+  while (first_text < first_end && (*first_text == ' ' || *first_text == '\t'))
+    first_text++;
+  const char *bar = memchr(first_text, '|', (size_t)(first_end - first_text));
+  const char *axes_end = bar ? bar : first_end;
+  char *axes_source = wisp_trim_range_dup(first_text, axes_end);
+  char *axes[2] = {0};
+  int axis_count =
+      axes_source ? wisp_parse_simple_names_any(axes_source, axes, 2) : -1;
+  free(axes_source);
+  if (axis_count != 2) {
+    for (int i = 0; i < 2; i++)
+      free(axes[i]);
+    return NULL;
+  }
+
+  const char *guard_line_start = bar ? first_text : first_end;
+  if (!bar && guard_line_start < group_end && *guard_line_start == '\n')
+    guard_line_start++;
+  while (guard_line_start < group_end) {
+    const char *line_end = guard_line_start;
+    while (line_end < group_end && *line_end != '\n')
+      line_end++;
+    const char *text = guard_line_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    guard_line_start = line_end < group_end ? line_end + 1 : line_end;
+  }
+  const char *guard_line_end = guard_line_start;
+  while (guard_line_end < group_end && *guard_line_end != '\n')
+    guard_line_end++;
+  const char *guard_text = bar ? bar : guard_line_start;
+  while (guard_text < guard_line_end &&
+         (*guard_text == ' ' || *guard_text == '\t'))
+    guard_text++;
+  if (guard_text == guard_line_end || *guard_text != '|') {
+    for (int i = 0; i < 2; i++)
+      free(axes[i]);
+    return NULL;
+  }
+  char *guard_line = strndup(guard_text, (size_t)(guard_line_end - guard_text));
+  const char *guard_arrow =
+      guard_line ? wisp_find_top_level_arrow(guard_line) : NULL;
+  char *condition_source =
+      guard_arrow ? wisp_trim_range_dup(guard_line + 1, guard_arrow) : NULL;
+  char *then_source = guard_arrow
+                          ? wisp_trim_range_dup(guard_arrow + 2,
+                                                guard_line + strlen(guard_line))
+                          : NULL;
+  if (!guard_arrow || !condition_source || !*condition_source || !then_source ||
+      !*then_source) {
+    for (int i = 0; i < 2; i++)
+      free(axes[i]);
+    free(guard_line);
+    free(condition_source);
+    free(then_source);
+    return NULL;
+  }
+
+  const char *fallback_start =
+      guard_line_end < group_end && *guard_line_end == '\n' ? guard_line_end + 1
+                                                            : guard_line_end;
+  while (fallback_start < group_end) {
+    const char *line_end = fallback_start;
+    while (line_end < group_end && *line_end != '\n')
+      line_end++;
+    const char *text = fallback_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    fallback_start = line_end < group_end ? line_end + 1 : line_end;
+  }
+  const char *fallback_end = fallback_start;
+  while (fallback_end < group_end && *fallback_end != '\n')
+    fallback_end++;
+  const char *fallback_text = fallback_start;
+  while (fallback_text < fallback_end &&
+         (*fallback_text == ' ' || *fallback_text == '\t'))
+    fallback_text++;
+  char *fallback_line =
+      strndup(fallback_text, (size_t)(fallback_end - fallback_text));
+  const char *fallback_arrow =
+      fallback_line ? wisp_find_top_level_arrow(fallback_line) : NULL;
+  char *fallback_head = fallback_arrow
+                            ? wisp_trim_range_dup(fallback_line, fallback_arrow)
+                            : NULL;
+  char *else_source =
+      fallback_arrow
+          ? wisp_trim_range_dup(
+                fallback_text + (fallback_arrow - fallback_line) + 2, group_end)
+          : NULL;
+  if (!fallback_arrow || !fallback_head ||
+      (strcmp(fallback_head, "_") != 0 &&
+       strcmp(fallback_head, "otherwise") != 0) ||
+      !else_source || !*else_source) {
+    for (int i = 0; i < 2; i++)
+      free(axes[i]);
+    free(guard_line);
+    free(condition_source);
+    free(then_source);
+    free(fallback_line);
+    free(fallback_head);
+    free(else_source);
+    return NULL;
+  }
+  char *condition = wisp_expand_condition_snippet(at, condition_source);
+  char *then_value = wisp_expand_expr_snippet(at, then_source);
+  char *else_value = wisp_expand_expr_snippet(at, else_source);
+  free(guard_line);
+  free(condition_source);
+  free(then_source);
+  free(fallback_line);
+  free(fallback_head);
+  free(else_source);
+  if (!condition || !then_value || !else_value) {
+    for (int i = 0; i < 2; i++)
+      free(axes[i]);
+    free(condition);
+    free(then_value);
+    free(else_value);
+    return NULL;
+  }
+  SB expression;
+  sb_init(&expression);
+  sb_puts(&expression, "(matrix (lambda (");
+  sb_puts(&expression, axes[0]);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, axes[1]);
+  sb_puts(&expression, ") (if ");
+  sb_puts(&expression, condition);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, then_value);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, else_value);
+  sb_puts(&expression, ")))");
+  free(condition);
+  free(then_value);
+  free(else_value);
+  for (int i = 0; i < 2; i++)
+    free(axes[i]);
+  if (expression.failed) {
+    sb_free(&expression);
+    return NULL;
+  }
+  return sb_take(&expression);
+}
+
+static char *wisp_rewrite_matrix_guard_clauses(const char *source) {
+  typedef struct {
+    char *condition;
+    char *value;
+  } MatrixGuard;
+  MatrixGuard *clauses = NULL;
+  size_t clause_count = 0;
+  size_t clause_capacity = 0;
+  char *axis[2] = {0};
+  char *fallback = NULL;
+  char *branch = NULL;
+  const char *clause_start = NULL;
+  const char *line_end = NULL;
+  const char *pipe = NULL;
+  const char *arrow = NULL;
+  const char *fallback_end = NULL;
+
+  for (const char *line = source; *line;) {
+    line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    pipe = memchr(text, '|', (size_t)(line_end - text));
+    if (pipe) {
+      char *line_copy = strndup(text, (size_t)(line_end - text));
+      const char *line_arrow =
+          line_copy ? wisp_find_top_level_arrow(line_copy) : NULL;
+      if (line_arrow) {
+        arrow = text + (line_arrow - line_copy);
+        char *names = wisp_trim_range_dup(text, pipe);
+        const char *cursor = names;
+        int count = 0;
+        while (cursor && *cursor) {
+          while (*cursor == ' ' || *cursor == '\t')
+            cursor++;
+          if (!*cursor)
+            break;
+          const char *end = cursor;
+          while (*end && *end != ' ' && *end != '\t')
+            end++;
+          if (count < 2)
+            axis[count] = strndup(cursor, (size_t)(end - cursor));
+          count++;
+          cursor = end;
+        }
+        bool valid_axes = count == 2 && axis[0] && axis[1] &&
+                          wisp_is_simple_identifier_text(axis[0]) &&
+                          wisp_is_simple_identifier_text(axis[1]);
+        free(names);
+        free(line_copy);
+        if (valid_axes) {
+          clause_start = text;
+          break;
+        }
+        free(axis[0]);
+        free(axis[1]);
+        axis[0] = NULL;
+        axis[1] = NULL;
+      } else {
+        free(line_copy);
+      }
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  if (!clause_start)
+    goto matrix_clauses_fail;
+  const char *explicit_generator = strstr(source, "generate [");
+  if (explicit_generator && explicit_generator < clause_start)
+    goto matrix_clauses_fail;
+
+  for (;;) {
+    char *condition = wisp_trim_range_dup(pipe + 1, arrow);
+    char *value = wisp_trim_range_dup(arrow + 2, line_end);
+    if (!condition || !*condition || !value || !*value) {
+      free(condition);
+      free(value);
+      goto matrix_clauses_fail;
+    }
+    if (clause_count == clause_capacity) {
+      size_t capacity = clause_capacity ? clause_capacity * 2 : 4;
+      MatrixGuard *grown = realloc(clauses, capacity * sizeof(*clauses));
+      if (!grown) {
+        free(condition);
+        free(value);
+        goto matrix_clauses_fail;
+      }
+      clauses = grown;
+      clause_capacity = capacity;
+    }
+    clauses[clause_count].condition = condition;
+    clauses[clause_count].value = value;
+    clause_count++;
+
+    const char *next = *line_end ? line_end + 1 : line_end;
+    while (*next == ' ' || *next == '\t' || *next == '\n')
+      next++;
+    if (!*next)
+      goto matrix_clauses_fail;
+    const char *next_end = strchr(next, '\n');
+    if (!next_end)
+      next_end = next + strlen(next);
+    const char *text = next;
+    while (text < next_end && (*text == ' ' || *text == '\t'))
+      text++;
+    char *line_copy = strndup(text, (size_t)(next_end - text));
+    const char *line_arrow =
+        line_copy ? wisp_find_top_level_arrow(line_copy) : NULL;
+    if (!line_arrow) {
+      free(line_copy);
+      goto matrix_clauses_fail;
+    }
+    const char *actual_arrow = text + (line_arrow - line_copy);
+    if (*text == '|') {
+      pipe = text;
+      arrow = actual_arrow;
+      line_end = next_end;
+      free(line_copy);
+      continue;
+    }
+    char *pattern = wisp_trim_range_dup(text, actual_arrow);
+    fallback = wisp_trim_range_dup(actual_arrow + 2, next_end);
+    free(line_copy);
+    if (!pattern || strcmp(pattern, "_") != 0 || !fallback || !*fallback) {
+      free(pattern);
+      goto matrix_clauses_fail;
+    }
+    free(pattern);
+    fallback_end = next_end;
+    break;
+  }
+
+  branch = wisp_wrap_expr(fallback);
+  if (!branch)
+    goto matrix_clauses_fail;
+  for (size_t i = clause_count; i > 0; i--) {
+    char *condition = NULL;
+    if (strcmp(clauses[i - 1].condition, "=") == 0) {
+      SB equality;
+      sb_init(&equality);
+      sb_puts(&equality, "(= ");
+      sb_puts(&equality, axis[0]);
+      sb_putc(&equality, ' ');
+      sb_puts(&equality, axis[1]);
+      sb_putc(&equality, ')');
+      condition = sb_take(&equality);
+    } else {
+      condition = wisp_wrap_expr(clauses[i - 1].condition);
+    }
+    char *value = wisp_wrap_expr(clauses[i - 1].value);
+    if (!condition || !value) {
+      free(condition);
+      free(value);
+      goto matrix_clauses_fail;
+    }
+    SB nested;
+    sb_init(&nested);
+    sb_puts(&nested, "(if ");
+    sb_puts(&nested, condition);
+    sb_putc(&nested, ' ');
+    sb_puts(&nested, value);
+    sb_putc(&nested, ' ');
+    sb_puts(&nested, branch);
+    sb_putc(&nested, ')');
+    free(condition);
+    free(value);
+    free(branch);
+    branch = sb_take(&nested);
+    if (!branch)
+      goto matrix_clauses_fail;
+  }
+
+  SB output;
+  sb_init(&output);
+  for (const char *p = source; p < clause_start; p++)
+    sb_putc(&output, *p);
+  sb_puts(&output, "(generate (lambda (");
+  sb_puts(&output, axis[0]);
+  sb_putc(&output, ' ');
+  sb_puts(&output, axis[1]);
+  sb_puts(&output, ") ");
+  sb_puts(&output, branch);
+  sb_puts(&output, "))");
+  const char *suffix_start = *fallback_end ? fallback_end + 1 : fallback_end;
+  for (const char *p = suffix_start; *p; p++)
+    sb_putc(&output, *p);
+  if (output.failed) {
+    sb_free(&output);
+    goto matrix_clauses_fail;
+  }
+  for (size_t i = 0; i < clause_count; i++) {
+    free(clauses[i].condition);
+    free(clauses[i].value);
+  }
+  free(clauses);
+  free(axis[0]);
+  free(axis[1]);
+  free(fallback);
+  free(branch);
+  return sb_take(&output);
+
+matrix_clauses_fail:
+  for (size_t i = 0; i < clause_count; i++) {
+    free(clauses[i].condition);
+    free(clauses[i].value);
+  }
+  free(clauses);
+  free(axis[0]);
+  free(axis[1]);
+  free(fallback);
+  free(branch);
+  return NULL;
+}
+
+static bool wisp_has_two_axis_guard(const char *source) {
+  for (const char *line = source; *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *bar = memchr(line, '|', (size_t)(line_end - line));
+    const char *arrow = bar ? strstr(bar, "->") : NULL;
+    if (bar && arrow && arrow < line_end) {
+      int names = 0;
+      for (const char *p = line; p < bar;) {
+        while (p < bar && (*p == ' ' || *p == '\t'))
+          p++;
+        if (p == bar)
+          break;
+        const char *end = p;
+        while (end < bar && *end != ' ' && *end != '\t')
+          end++;
+        char *name = strndup(p, (size_t)(end - p));
+        bool identifier = name && wisp_is_simple_identifier_text(name);
+        free(name);
+        if (identifier)
+          names++;
+        p = end;
+      }
+      if (names == 2)
+        return true;
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  return false;
+}
+
+static bool wisp_has_compact_matrix_guard(const char *source) {
+  if (!strstr(source, "generate ["))
+    return false;
+  for (const char *line = source; *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    const char *pipe = memchr(text, '|', (size_t)(line_end - text));
+    if (pipe) {
+      char *axes = wisp_trim_range_dup(text, pipe);
+      bool compact = axes && strcmp(axes, "rc") == 0;
+      free(axes);
+      if (compact)
+        return true;
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  return false;
+}
+
+static bool wisp_is_continued_local_binding(const char *text,
+                                            const char *line_end);
+
+static char *wisp_strip_local_binding_surplus_close(const char *source) {
+  if (!source)
+    return NULL;
+  const char *first_line = source;
+  while (*first_line) {
+    const char *line_end = strchr(first_line, '\n');
+    if (!line_end)
+      line_end = first_line + strlen(first_line);
+    const char *text = first_line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';')
+      break;
+    first_line = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+  if (!*first_line)
+    return NULL;
+
+  const char *line_end = strchr(first_line, '\n');
+  if (!line_end)
+    line_end = first_line + strlen(first_line);
+  const char *text = first_line;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  if (strncmp(text, "def ", 4) != 0)
+    return NULL;
+
+  const char *last = line_end;
+  while (last > text && (last[-1] == ' ' || last[-1] == '\t'))
+    last--;
+  if (last == text || last[-1] != ')')
+    return NULL;
+
+  const char *next_line = *line_end == '\n' ? line_end + 1 : line_end;
+  while (*next_line) {
+    const char *next_end = strchr(next_line, '\n');
+    if (!next_end)
+      next_end = next_line + strlen(next_line);
+    const char *next_text = next_line;
+    while (next_text < next_end && (*next_text == ' ' || *next_text == '\t'))
+      next_text++;
+    if (next_text < next_end && *next_text != ';') {
+      if (measure_indent(next_line) <= measure_indent(first_line) ||
+          !wisp_is_continued_local_binding(next_text, next_end))
+        return NULL;
+      break;
+    }
+    next_line = *next_end == '\n' ? next_end + 1 : next_end;
+  }
+  if (!*next_line)
+    return NULL;
+
+  int paren_depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  bool final_close_is_surplus = false;
+  for (const char *p = text; p < last; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(') {
+      paren_depth++;
+    } else if (*p == ')') {
+      if (paren_depth > 0)
+        paren_depth--;
+      else if (p == last - 1)
+        final_close_is_surplus = true;
+    }
+  }
+  if (!final_close_is_surplus)
+    return NULL;
+
+  SB normalized;
+  sb_init(&normalized);
+  for (const char *p = source; *p; p++) {
+    if (p == last - 1)
+      continue;
+    sb_putc(&normalized, *p);
+  }
+  return sb_take(&normalized);
+}
+
+static char *wisp_expand_two_axis_arrow_generator(const char *source) {
+  for (const char *line = source; *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    const char *arrow = wisp_find_top_level_arrow(text);
+    if (arrow && arrow < line_end && *text != '|') {
+      char *parameters = wisp_trim_range_dup(text, arrow);
+      if (!parameters)
+        return NULL;
+      if (strncmp(parameters, "generate ", 9) != 0 &&
+          !strstr(source, "generate ")) {
+        char *axis[2] = {0};
+        int count = 0;
+        const char *p = parameters;
+        while (*p) {
+          while (*p == ' ' || *p == '\t')
+            p++;
+          if (!*p)
+            break;
+          const char *end = p;
+          while (*end && *end != ' ' && *end != '\t')
+            end++;
+          if (count < 2)
+            axis[count] = strndup(p, (size_t)(end - p));
+          count++;
+          p = end;
+        }
+        bool two_axes = count == 2 && axis[0] && axis[1] &&
+                        wisp_is_simple_identifier_text(axis[0]) &&
+                        wisp_is_simple_identifier_text(axis[1]);
+        if (two_axes) {
+          const char *source_end = source + strlen(source);
+          const char *body = arrow + 2;
+          while (*body == ' ' || *body == '\t')
+            body++;
+          char *expression = wisp_trim_range_dup(body, source_end);
+          SB rewritten;
+          sb_init(&rewritten);
+          for (const char *p = source; p < text; p++)
+            sb_putc(&rewritten, *p);
+          sb_puts(&rewritten, "(generate (lambda (");
+          sb_puts(&rewritten, axis[0]);
+          sb_putc(&rewritten, ' ');
+          sb_puts(&rewritten, axis[1]);
+          sb_puts(&rewritten, ") ");
+          sb_puts(&rewritten, expression ? expression : "(undefined)");
+          sb_puts(&rewritten, "))");
+          free(expression);
+          free(axis[0]);
+          free(axis[1]);
+          free(parameters);
+          return sb_take(&rewritten);
+        }
+        free(axis[0]);
+        free(axis[1]);
+      }
+      free(parameters);
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  return NULL;
+}
+
+static char *wisp_expand_explicit_matrix_guard_generator(const char *source) {
+  typedef struct {
+    char *condition;
+    char *value;
+  } GuardClause;
+
+  for (const char *start = source; (start = strstr(start, "generate"));) {
+    bool left_boundary =
+        start == source || !(isalnum((unsigned char)start[-1]) ||
+                             start[-1] == '_' || start[-1] == '-');
+    bool right_boundary = !(isalnum((unsigned char)start[8]) ||
+                            start[8] == '_' || start[8] == '-');
+    if (!left_boundary || !right_boundary) {
+      start += 8;
+      continue;
+    }
+
+    const char *shape = start + 8;
+    while (*shape == ' ' || *shape == '\t')
+      shape++;
+    if (*shape != '[') {
+      start += 8;
+      continue;
+    }
+    int bracket_depth = 0;
+    const char *shape_end = shape;
+    for (; *shape_end; shape_end++) {
+      if (*shape_end == '[')
+        bracket_depth++;
+      else if (*shape_end == ']' && --bracket_depth == 0) {
+        shape_end++;
+        break;
+      }
+    }
+    if (bracket_depth != 0) {
+      start += 8;
+      continue;
+    }
+
+    const char *first = shape_end;
+    while (*first == ' ' || *first == '\t' || *first == '\n')
+      first++;
+    const char *first_end = strchr(first, '\n');
+    if (!first_end)
+      first_end = first + strlen(first);
+    char *first_line = strndup(first, (size_t)(first_end - first));
+    const char *arrow_in_first =
+        first_line ? wisp_find_top_level_arrow(first_line) : NULL;
+    const char *first_pipe =
+        arrow_in_first
+            ? memchr(first, '|', (size_t)(arrow_in_first - first_line))
+            : NULL;
+    const char *axes_start = first;
+    const char *axes_end = first_pipe;
+    const char *first_arrow = NULL;
+    if (arrow_in_first && first_pipe) {
+      first_arrow = first + (arrow_in_first - first_line);
+    } else if (!arrow_in_first) {
+      axes_end = first_end;
+      const char *guard_line = *first_end ? first_end + 1 : first_end;
+      while (*guard_line) {
+        const char *guard_end = strchr(guard_line, '\n');
+        if (!guard_end)
+          guard_end = guard_line + strlen(guard_line);
+        const char *guard_text = guard_line;
+        while (guard_text < guard_end &&
+               (*guard_text == ' ' || *guard_text == '\t'))
+          guard_text++;
+        if (guard_text < guard_end)
+          break;
+        guard_line = *guard_end ? guard_end + 1 : guard_end;
+      }
+      const char *guard_end = strchr(guard_line, '\n');
+      if (!guard_end)
+        guard_end = guard_line + strlen(guard_line);
+      char *guard_source =
+          strndup(guard_line, (size_t)(guard_end - guard_line));
+      const char *arrow_in_guard =
+          guard_source ? wisp_find_top_level_arrow(guard_source) : NULL;
+      const char *guard_text = guard_line;
+      while (guard_text < guard_end &&
+             (*guard_text == ' ' || *guard_text == '\t'))
+        guard_text++;
+      if (guard_source && arrow_in_guard && guard_text < guard_end &&
+          *guard_text == '|') {
+        first = guard_line;
+        first_end = guard_end;
+        first_arrow = guard_line + (arrow_in_guard - guard_source);
+        first_pipe = guard_text;
+      }
+      free(guard_source);
+    }
+    if (!first_line || !first_arrow || !first_pipe || !axes_end) {
+      free(first_line);
+      start += 8;
+      continue;
+    }
+    free(first_line);
+
+    char *axes = wisp_trim_range_dup(axes_start, axes_end);
+    char *axis[2] = {0};
+    int axis_count = 0;
+    if (axes && strcmp(axes, "rc") == 0) {
+      axis[0] = strdup("r");
+      axis[1] = strdup("c");
+      axis_count = 2;
+    } else if (axes) {
+      const char *cursor = axes;
+      int count = 0;
+      while (*cursor) {
+        while (*cursor == ' ' || *cursor == '\t')
+          cursor++;
+        if (!*cursor)
+          break;
+        const char *end = cursor;
+        while (*end && *end != ' ' && *end != '\t')
+          end++;
+        if (count < 2)
+          axis[count] = strndup(cursor, (size_t)(end - cursor));
+        count++;
+        cursor = end;
+      }
+      if ((count != 1 && count != 2) || !axis[0] ||
+          !wisp_is_simple_identifier_text(axis[0]) ||
+          (count == 2 &&
+           (!axis[1] || !wisp_is_simple_identifier_text(axis[1])))) {
+        free(axis[0]);
+        free(axis[1]);
+        axis[0] = NULL;
+        axis[1] = NULL;
+      } else {
+        axis_count = count;
+      }
+    }
+    free(axes);
+    if (!axis[0] || axis_count == 0) {
+      free(axis[0]);
+      free(axis[1]);
+      start += 8;
+      continue;
+    }
+
+    const char *generator_line = start;
+    while (generator_line > source && generator_line[-1] != '\n')
+      generator_line--;
+    int generator_indent = measure_indent(generator_line);
+    int outer_paren_depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char *p = source; p < start; p++) {
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (*p == '\\')
+          escaped = true;
+        else if (*p == '"')
+          in_string = false;
+      } else if (*p == '"') {
+        in_string = true;
+      } else if (*p == '(') {
+        outer_paren_depth++;
+      } else if (*p == ')' && outer_paren_depth > 0) {
+        outer_paren_depth--;
+      }
+    }
+    GuardClause *clauses = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    char *fallback = NULL;
+    const char *suffix_start = NULL;
+    const char *line_start = first;
+    const char *line_end = first_end;
+    bool failed = false;
+    for (;;) {
+      char *line = strndup(line_start, (size_t)(line_end - line_start));
+      const char *arrow_in_line = line ? wisp_find_top_level_arrow(line) : NULL;
+      if (!line || !arrow_in_line) {
+        free(line);
+        failed = true;
+        break;
+      }
+      const char *arrow = line_start + (arrow_in_line - line);
+      const char *text = line_start;
+      while (text < line_end && (*text == ' ' || *text == '\t'))
+        text++;
+      const char *clause_line_start = line_start;
+      while (clause_line_start > source && clause_line_start[-1] != '\n')
+        clause_line_start--;
+      int clause_indent = measure_indent(clause_line_start);
+      const char *pipe = memchr(text, '|', (size_t)(arrow - text));
+      if (pipe) {
+        const char *clause_axes_end = pipe;
+        const char *condition_start = pipe + 1;
+        while (condition_start < arrow &&
+               (*condition_start == ' ' || *condition_start == '\t'))
+          condition_start++;
+        if (count != 0 && text == pipe)
+          clause_axes_end = text;
+        else if (count != 0) {
+          char *repeated_axes = wisp_trim_range_dup(text, clause_axes_end);
+          bool same_axes = repeated_axes && axis_count == 1 &&
+                           strcmp(repeated_axes, axis[0]) == 0;
+          if (repeated_axes && axis_count == 2) {
+            char *axis_pair = NULL;
+            if (asprintf(&axis_pair, "%s %s", axis[0], axis[1]) >= 0) {
+              same_axes = strcmp(repeated_axes, "rc") == 0 ||
+                          strcmp(repeated_axes, axis_pair) == 0;
+            }
+            free(axis_pair);
+          }
+          free(repeated_axes);
+          if (!same_axes) {
+            free(line);
+            failed = true;
+            break;
+          }
+        }
+        char *condition = wisp_trim_range_dup(condition_start, arrow);
+        char *value = wisp_trim_range_dup(arrow + 2, line_end);
+        if (value && !*value) {
+          free(value);
+          value = NULL;
+          const char *body_line = *line_end ? line_end + 1 : line_end;
+          SB body;
+          sb_init(&body);
+          bool has_body = false;
+          const char *last_body_end = NULL;
+          while (*body_line) {
+            const char *body_end = strchr(body_line, '\n');
+            if (!body_end)
+              body_end = body_line + strlen(body_line);
+            const char *body_text = body_line;
+            while (body_text < body_end &&
+                   (*body_text == ' ' || *body_text == '\t'))
+              body_text++;
+            if (body_text == body_end) {
+              body_line = *body_end ? body_end + 1 : body_end;
+              continue;
+            }
+            if (measure_indent(body_line) <= clause_indent)
+              break;
+            if (has_body)
+              sb_putc(&body, ' ');
+            for (const char *p = body_text; p < body_end; p++)
+              sb_putc(&body, *p);
+            has_body = true;
+            last_body_end = body_end;
+            body_line = *body_end ? body_end + 1 : body_end;
+          }
+          if (has_body) {
+            value = sb_take(&body);
+            line_end = last_body_end;
+          } else {
+            sb_free(&body);
+          }
+        }
+        if (!condition || !*condition || !value || !*value) {
+          free(condition);
+          free(value);
+          free(line);
+          failed = true;
+          break;
+        }
+        if (count == capacity) {
+          size_t next_capacity = capacity ? capacity * 2 : 4;
+          GuardClause *grown =
+              realloc(clauses, next_capacity * sizeof(*clauses));
+          if (!grown) {
+            free(condition);
+            free(value);
+            free(line);
+            failed = true;
+            break;
+          }
+          clauses = grown;
+          capacity = next_capacity;
+        }
+        clauses[count++] = (GuardClause){condition, value};
+      } else {
+        char *pattern = wisp_trim_range_dup(text, arrow);
+        int line_paren_depth = 0;
+        bool value_in_string = false;
+        bool value_escaped = false;
+        for (const char *p = text; p < line_end; p++) {
+          if (value_in_string) {
+            if (value_escaped)
+              value_escaped = false;
+            else if (*p == '\\')
+              value_escaped = true;
+            else if (*p == '"')
+              value_in_string = false;
+          } else if (*p == '"') {
+            value_in_string = true;
+          } else if (*p == '(') {
+            line_paren_depth++;
+          } else if (*p == ')') {
+            line_paren_depth--;
+          }
+        }
+        int unmatched_closers = -line_paren_depth;
+        if (unmatched_closers > outer_paren_depth)
+          unmatched_closers = outer_paren_depth;
+        const char *value_end = line_end;
+        const char *trimmed_end = line_end;
+        while (trimmed_end > arrow + 2 &&
+               (trimmed_end[-1] == ' ' || trimmed_end[-1] == '\t'))
+          trimmed_end--;
+        int trailing_closers = 0;
+        while (trimmed_end > arrow + 2 && trimmed_end[-1] == ')') {
+          trailing_closers++;
+          trimmed_end--;
+        }
+        if (unmatched_closers > trailing_closers)
+          unmatched_closers = trailing_closers;
+        if (unmatched_closers > 0) {
+          value_end = line_end - unmatched_closers;
+          suffix_start = value_end;
+        } else {
+          suffix_start = *line_end ? line_end + 1 : line_end;
+        }
+        fallback = wisp_trim_range_dup(arrow + 2, value_end);
+        if (!pattern || strcmp(pattern, "_") != 0 || !fallback || !*fallback) {
+          free(pattern);
+          free(line);
+          failed = true;
+          break;
+        }
+        free(pattern);
+        free(line);
+        break;
+      }
+      free(line);
+
+      const char *next = *line_end ? line_end + 1 : line_end;
+      while (*next) {
+        const char *next_end = strchr(next, '\n');
+        if (!next_end)
+          next_end = next + strlen(next);
+        const char *next_text = next;
+        while (next_text < next_end &&
+               (*next_text == ' ' || *next_text == '\t'))
+          next_text++;
+        if (next_text < next_end)
+          break;
+        next = *next_end ? next_end + 1 : next_end;
+      }
+      if (!*next || measure_indent(next) <= generator_indent) {
+        failed = true;
+        break;
+      }
+      line_start = next;
+      line_end = strchr(next, '\n');
+      if (!line_end)
+        line_end = next + strlen(next);
+    }
+    if (failed || !count || !fallback || !suffix_start) {
+      for (size_t i = 0; i < count; i++) {
+        free(clauses[i].condition);
+        free(clauses[i].value);
+      }
+      free(clauses);
+      free(axis[0]);
+      free(axis[1]);
+      free(fallback);
+      start += 8;
+      continue;
+    }
+    char *branch = wisp_wrap_expr(fallback);
+    for (size_t i = count; branch && i > 0; i--) {
+      char *condition = wisp_wrap_expr(clauses[i - 1].condition);
+      char *value = wisp_wrap_expr(clauses[i - 1].value);
+      if (!condition || !value) {
+        free(condition);
+        free(value);
+        free(branch);
+        branch = NULL;
+        break;
+      }
+      SB nested;
+      sb_init(&nested);
+      sb_puts(&nested, "(if ");
+      sb_puts(&nested, condition);
+      sb_putc(&nested, ' ');
+      sb_puts(&nested, value);
+      sb_putc(&nested, ' ');
+      sb_puts(&nested, branch);
+      sb_putc(&nested, ')');
+      free(condition);
+      free(value);
+      free(branch);
+      branch = sb_take(&nested);
+    }
+    SB rewritten;
+    sb_init(&rewritten);
+    if (branch) {
+      bool has_generator_open = start > source && start[-1] == '(';
+      for (const char *p = source; p < start; p++)
+        sb_putc(&rewritten, *p);
+      sb_puts(&rewritten, has_generator_open ? "generate " : "(generate ");
+      for (const char *p = shape; p < shape_end; p++)
+        sb_putc(&rewritten, *p);
+      sb_putc(&rewritten, ' ');
+      sb_puts(&rewritten, "(lambda (");
+      sb_puts(&rewritten, axis[0]);
+      if (axis_count == 2) {
+        sb_putc(&rewritten, ' ');
+        sb_puts(&rewritten, axis[1]);
+      }
+      sb_puts(&rewritten, ") ");
+      sb_puts(&rewritten, branch);
+      sb_puts(&rewritten, has_generator_open ? ")" : "))");
+      sb_puts(&rewritten, suffix_start);
+    }
+    for (size_t i = 0; i < count; i++) {
+      free(clauses[i].condition);
+      free(clauses[i].value);
+    }
+    free(clauses);
+    free(axis[0]);
+    free(axis[1]);
+    free(fallback);
+    free(branch);
+    if (rewritten.failed) {
+      sb_free(&rewritten);
+      return NULL;
+    }
+    if (rewritten.data) {
+      char *partial = sb_take(&rewritten);
+      char *expanded = wisp_expand_explicit_matrix_guard_generator(partial);
+      if (expanded) {
+        free(partial);
+        return expanded;
+      }
+      return partial;
+    }
+    sb_free(&rewritten);
+    return NULL;
+  }
+  return NULL;
+}
+
+static bool wisp_is_continued_local_binding(const char *text,
+                                            const char *line_end) {
+  if (text >= line_end || *text == '|' || *text == '_')
+    return false;
+  if (*text == '(') {
+    int depth = 0;
+    int other_depth = 0;
+    bool in_string = false;
+    bool has_tuple_comma = false;
+    const char *pattern_end = NULL;
+    for (const char *p = text; p < line_end; p++) {
+      if (in_string) {
+        if (*p == '\\' && p + 1 < line_end)
+          p++;
+        else if (*p == '"')
+          in_string = false;
+        continue;
+      }
+      if (*p == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*p == '(') {
+        depth++;
+      } else if (*p == '[' || *p == '{') {
+        other_depth++;
+      } else if (*p == ']' || *p == '}') {
+        if (other_depth > 0)
+          other_depth--;
+      } else if (*p == ')') {
+        if (depth == 0)
+          return false;
+        depth--;
+        if (depth == 0) {
+          pattern_end = p + 1;
+          break;
+        }
+      } else if (*p == ',' && depth == 1 && other_depth == 0) {
+        has_tuple_comma = true;
+      }
+    }
+    if (!pattern_end || !has_tuple_comma)
+      return false;
+    const char *rhs = pattern_end;
+    while (rhs < line_end && (*rhs == ' ' || *rhs == '\t'))
+      rhs++;
+    return rhs < line_end && (*rhs == '(' || *rhs == '|');
+  }
+  const char *name_end = text;
+  while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  if (name_end == text || name_end == line_end)
+    return false;
+  char *name = strndup(text, (size_t)(name_end - text));
+  bool valid_name = name && wisp_is_simple_identifier_text(name);
+  free(name);
+  if (!valid_name)
+    return false;
+  const char *rhs = name_end;
+  while (rhs < line_end && (*rhs == ' ' || *rhs == '\t'))
+    rhs++;
+  return rhs < line_end && (*rhs == '(' || *rhs == '|');
+}
+
+static bool wisp_is_local_definition_continuation(const char *text,
+                                                  const char *line_end) {
+  if (!wisp_is_continued_local_binding(text, line_end))
+    return false;
+  const char *name_end = text;
+  while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  while (name_end < line_end && (*name_end == ' ' || *name_end == '\t'))
+    name_end++;
+  return name_end < line_end && *name_end == '(';
+}
+
+static const char *wisp_local_binding_expr_end(const char *start,
+                                               const char *end);
+
+static char *wisp_desugar_local_binding_continuations(const char *source) {
+  SB output;
+  sb_init(&output);
+  int base_indent = -1;
+  int binding_indent = -1;
+  bool binding_group_active = false;
+  const char *binding_rhs_end = NULL;
+  const char *source_end = source + strlen(source);
+
+  for (const char *line_start = source; *line_start;) {
+    const char *line_end = strchr(line_start, '\n');
+    if (!line_end)
+      line_end = line_start + strlen(line_start);
+    const char *text = line_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    int indent = measure_indent(line_start);
+    bool continuation = false;
+    bool inside_binding_rhs =
+        binding_group_active && binding_rhs_end && line_start < binding_rhs_end;
+
+    if (binding_group_active && text < line_end && !inside_binding_rhs) {
+      if (indent <= base_indent) {
+        binding_group_active = false;
+        binding_rhs_end = NULL;
+      } else if (indent == binding_indent &&
+                 wisp_is_local_definition_continuation(text, line_end) &&
+                 strncmp(text, "def ", 4) != 0) {
+        continuation = true;
+      } else if (indent <= binding_indent) {
+        binding_group_active = false;
+        binding_rhs_end = NULL;
+      }
+    }
+
+    if (continuation) {
+      for (int spaces = 0; spaces < base_indent; spaces++)
+        sb_putc(&output, ' ');
+      sb_puts(&output, "def ");
+    } else {
+      for (const char *p = line_start; p < text; p++)
+        sb_putc(&output, *p);
+    }
+    for (const char *p = text; p < line_end; p++)
+      sb_putc(&output, *p);
+    if (*line_end == '\n')
+      sb_putc(&output, '\n');
+
+    if (continuation) {
+      const char *name_end = text;
+      while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+        name_end++;
+      const char *rhs = name_end;
+      while (rhs < line_end && (*rhs == ' ' || *rhs == '\t'))
+        rhs++;
+      binding_rhs_end = wisp_local_binding_expr_end(rhs, source_end);
+      if (binding_rhs_end == rhs)
+        binding_rhs_end = line_end;
+    }
+
+    if (!inside_binding_rhs && !continuation && strncmp(text, "def ", 4) == 0) {
+      const char *name = text + 4;
+      while (name < line_end && (*name == ' ' || *name == '\t'))
+        name++;
+      const char *name_end = name;
+      while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+        name_end++;
+      const char *rhs = name_end;
+      while (rhs < line_end && (*rhs == ' ' || *rhs == '\t'))
+        rhs++;
+      const char *rhs_end = rhs < line_end && *rhs == '('
+                                ? wisp_local_binding_expr_end(rhs, source_end)
+                                : rhs;
+      if (name_end > name && rhs_end != rhs && rhs_end > line_end) {
+        const char *next = rhs_end;
+        while (*next) {
+          const char *next_end = strchr(next, '\n');
+          if (!next_end)
+            next_end = next + strlen(next);
+          const char *next_text = next;
+          while (next_text < next_end &&
+                 (*next_text == ' ' || *next_text == '\t'))
+            next_text++;
+          if (next_text < next_end)
+            break;
+          next = *next_end ? next_end + 1 : next_end;
+        }
+        if (*next) {
+          const char *next_end = strchr(next, '\n');
+          if (!next_end)
+            next_end = next + strlen(next);
+          const char *next_text = next;
+          while (next_text < next_end &&
+                 (*next_text == ' ' || *next_text == '\t'))
+            next_text++;
+          int next_indent = measure_indent(next);
+          if (next_indent > indent &&
+              wisp_is_local_definition_continuation(next_text, next_end)) {
+            base_indent = indent;
+            binding_indent = next_indent;
+            binding_group_active = true;
+            binding_rhs_end = rhs_end != rhs ? rhs_end : NULL;
+          }
+        }
+      }
+    }
+
+    line_start = *line_end ? line_end + 1 : line_end;
+  }
+
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static const char *wisp_local_binding_expr_end(const char *start,
+                                               const char *end) {
+  if (start >= end)
+    return start;
+  char close = 0;
+  if (*start == '(')
+    close = ')';
+  else if (*start == '[')
+    close = ']';
+  else if (*start == '{')
+    close = '}';
+  if (!close) {
+    const char *token_end = start;
+    while (token_end < end && *token_end != ' ' && *token_end != '\t')
+      token_end++;
+    return token_end;
+  }
+
+  char stack[128];
+  size_t depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = start; p < end; p++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+    } else if (*p == '(' || *p == '[' || *p == '{') {
+      if (depth == sizeof(stack))
+        return start;
+      stack[depth++] = *p == '(' ? ')' : (*p == '[' ? ']' : '}');
+    } else if (*p == ')' || *p == ']' || *p == '}') {
+      if (!depth || stack[depth - 1] != *p)
+        return start;
+      if (--depth == 0)
+        return p + 1;
+    }
+  }
+  return start;
+}
+
+static bool wisp_line_starts_multiline_generator(const char *text,
+                                                 const char *line_end) {
+  const char *header = strstr(text, "generate [");
+  if (!header || header >= line_end)
+    return false;
+  const char *shape_end = wisp_local_binding_expr_end(header + 9, line_end);
+  if (shape_end == header + 9)
+    return false;
+  while (shape_end < line_end && (*shape_end == ' ' || *shape_end == '\t'))
+    shape_end++;
+  return shape_end == line_end;
+}
+
+static char *wisp_desugar_guarded_local_bindings(const char *source) {
+  SB output;
+  sb_init(&output);
+  int generator_indents[128];
+  size_t generator_depth = 0;
+  int binding_base_indent = -1;
+  int binding_indent = -1;
+  bool binding_group_active = false;
+  const char *previous_line_start = NULL;
+  const char *previous_text = NULL;
+
+  for (const char *line_start = source; *line_start;) {
+    const char *line_end = strchr(line_start, '\n');
+    if (!line_end)
+      line_end = line_start + strlen(line_start);
+    const char *physical_line_end = line_end;
+    const char *text = line_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    int indent = measure_indent(line_start);
+    while (generator_depth && indent <= generator_indents[generator_depth - 1])
+      generator_depth--;
+    bool inside_generator = generator_depth != 0;
+    bool starts_generator =
+        wisp_line_starts_multiline_generator(text, physical_line_end);
+    bool continuation = false;
+    if (binding_group_active && text < line_end && !inside_generator) {
+      if (indent <= binding_base_indent) {
+        binding_group_active = false;
+      } else if (indent == binding_indent &&
+                 wisp_is_continued_local_binding(text, line_end) &&
+                 strncmp(text, "def ", 4) != 0) {
+        continuation = true;
+      } else {
+        binding_group_active = false;
+      }
+    }
+
+    const char *binder = text;
+    bool has_def = strncmp(binder, "def ", 4) == 0;
+    if (has_def) {
+      binder += 4;
+      while (binder < line_end && (*binder == ' ' || *binder == '\t'))
+        binder++;
+    }
+    const char *name_end = binder;
+    while (name_end < line_end && *name_end != ' ' && *name_end != '\t' &&
+           *name_end != '|')
+      name_end++;
+    const char *bar = name_end;
+    while (bar < line_end && (*bar == ' ' || *bar == '\t'))
+      bar++;
+    bool rewrite = !inside_generator && !starts_generator &&
+                   name_end > binder && bar < line_end && *bar == '|';
+    char *name = rewrite ? strndup(binder, (size_t)(name_end - binder)) : NULL;
+    rewrite = rewrite && name && wisp_is_simple_identifier_text(name);
+
+    const char *arrow = rewrite ? strstr(bar, "->") : NULL;
+    if (arrow && arrow < line_end)
+      rewrite = false;
+
+    const char *guard = bar + 1;
+    while (guard < line_end && (*guard == ' ' || *guard == '\t'))
+      guard++;
+    const char *guard_end =
+        rewrite ? wisp_local_binding_expr_end(guard, line_end) : guard;
+    const char *then_value = guard_end;
+    while (then_value < line_end && (*then_value == ' ' || *then_value == '\t'))
+      then_value++;
+    const char *then_end =
+        rewrite ? wisp_local_binding_expr_end(then_value, line_end)
+                : then_value;
+    const char *else_value = then_end;
+    while (else_value < line_end && (*else_value == ' ' || *else_value == '\t'))
+      else_value++;
+    while (line_end > else_value &&
+           (line_end[-1] == ' ' || line_end[-1] == '\t'))
+      line_end--;
+    rewrite = rewrite && guard < guard_end && guard_end < then_value &&
+              then_value < then_end && then_end < else_value &&
+              else_value < line_end;
+
+    if (rewrite) {
+      bool sibling_definition = continuation && previous_text &&
+                                strncmp(previous_text, "def ", 4) == 0 &&
+                                indent > measure_indent(previous_line_start);
+      const char *prefix_start =
+          sibling_definition ? previous_line_start : line_start;
+      const char *prefix_end = sibling_definition ? previous_text : text;
+      for (const char *p = prefix_start; p < prefix_end; p++)
+        sb_putc(&output, *p);
+      if (sibling_definition)
+        sb_puts(&output, "(def ");
+      else if (has_def)
+        sb_puts(&output, "def ");
+      sb_puts(&output, name);
+      sb_puts(&output, " (if ");
+      for (const char *p = guard; p < guard_end; p++)
+        sb_putc(&output, *p);
+      sb_putc(&output, ' ');
+      for (const char *p = then_value; p < then_end; p++)
+        sb_putc(&output, *p);
+      sb_putc(&output, ' ');
+      for (const char *p = else_value; p < line_end; p++)
+        sb_putc(&output, *p);
+      sb_puts(&output, sibling_definition ? "))" : ")");
+    } else {
+      for (const char *p = line_start; p < physical_line_end; p++)
+        sb_putc(&output, *p);
+    }
+    free(name);
+    const char *original_end =
+        *physical_line_end == '\n' ? physical_line_end : NULL;
+    if (original_end)
+      sb_putc(&output, '\n');
+    if (text < physical_line_end) {
+      previous_line_start = line_start;
+      previous_text = text;
+    }
+    if (starts_generator && generator_depth < 128)
+      generator_indents[generator_depth++] = indent;
+    if (!inside_generator && !continuation && strncmp(text, "def ", 4) == 0) {
+      const char *name_end = text + 4;
+      while (name_end < physical_line_end && *name_end != ' ' &&
+             *name_end != '\t')
+        name_end++;
+      const char *rhs = name_end;
+      while (rhs < physical_line_end && (*rhs == ' ' || *rhs == '\t'))
+        rhs++;
+      if (name_end > text + 4 && rhs < physical_line_end && *rhs == '(') {
+        const char *next = *physical_line_end == '\n' ? physical_line_end + 1
+                                                      : physical_line_end;
+        while (*next) {
+          const char *next_end = strchr(next, '\n');
+          if (!next_end)
+            next_end = next + strlen(next);
+          const char *next_text = next;
+          while (next_text < next_end &&
+                 (*next_text == ' ' || *next_text == '\t'))
+            next_text++;
+          if (next_text < next_end) {
+            int next_indent = measure_indent(next);
+            if (next_indent > indent &&
+                wisp_is_continued_local_binding(next_text, next_end)) {
+              binding_base_indent = indent;
+              binding_indent = next_indent;
+              binding_group_active = true;
+            }
+            break;
+          }
+          next = *next_end == '\n' ? next_end + 1 : next_end;
+        }
+      }
+    }
+    line_start = original_end ? original_end + 1 : physical_line_end;
+  }
+
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static char *wisp_expand_inline_generate_arrow(const char *source) {
+  const size_t generate_length = sizeof("generate") - 1;
+  for (const char *generate = source;
+       (generate = strstr(generate, "generate"));) {
+    if ((generate > source &&
+         (isalnum((unsigned char)generate[-1]) || generate[-1] == '_')) ||
+        (isalnum((unsigned char)generate[generate_length]) ||
+         generate[generate_length] == '_')) {
+      generate += generate_length;
+      continue;
+    }
+    const char *shape = generate + generate_length;
+    while (*shape == ' ' || *shape == '\t')
+      shape++;
+    if (*shape != '[') {
+      generate += generate_length;
+      continue;
+    }
+    int bracket_depth = 0;
+    const char *shape_end = shape;
+    for (; *shape_end; shape_end++) {
+      if (*shape_end == '[')
+        bracket_depth++;
+      else if (*shape_end == ']' && --bracket_depth == 0) {
+        shape_end++;
+        break;
+      }
+    }
+    if (bracket_depth != 0) {
+      generate += generate_length;
+      continue;
+    }
+    const char *parameters_start = shape_end;
+    while (*parameters_start == ' ' || *parameters_start == '\t')
+      parameters_start++;
+    if (*parameters_start == '\n') {
+      parameters_start++;
+      while (*parameters_start == ' ' || *parameters_start == '\t' ||
+             *parameters_start == '\n')
+        parameters_start++;
+    }
+    const char *arrow = wisp_find_top_level_arrow(parameters_start);
+    const char *parameter_line_end = strchr(parameters_start, '\n');
+    if (!arrow || (parameter_line_end && parameter_line_end < arrow)) {
+      generate += generate_length;
+      continue;
+    }
+    char *parameters = wisp_trim_range_dup(parameters_start, arrow);
+    if (parameters && strcmp(parameters, "λ") == 0) {
+      free(parameters);
+      parameters = strdup("i");
+    }
+    bool simple_parameters =
+        parameters && *parameters && strcmp(parameters, "lambda") != 0;
+    for (const char *p = parameters; simple_parameters && *p;) {
+      while (*p == ' ' || *p == '\t')
+        p++;
+      if (!*p)
+        break;
+      const char *end = p;
+      while (*end && *end != ' ' && *end != '\t')
+        end++;
+      char *name = strndup(p, (size_t)(end - p));
+      bool valid = name && strcmp(name, "_") != 0 &&
+                   wisp_is_simple_identifier_text(name);
+      free(name);
+      if (!valid)
+        simple_parameters = false;
+      p = end;
+    }
+    if (!simple_parameters || strstr(parameters, "->") ||
+        strchr(parameters, '|')) {
+      free(parameters);
+      generate += generate_length;
+      continue;
+    }
+    const char *body_start = arrow + 2;
+    while (*body_start == ' ' || *body_start == '\t')
+      body_start++;
+    int paren_depth = 0;
+    int square_depth = 0;
+    int brace_depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    const char *body_end = body_start;
+    for (; *body_end; body_end++) {
+      char ch = *body_end;
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (ch == '\\')
+          escaped = true;
+        else if (ch == '"')
+          in_string = false;
+        continue;
+      }
+      if (ch == '"') {
+        in_string = true;
+        continue;
+      }
+      if (ch == '\n' && paren_depth == 0 && square_depth == 0 &&
+          brace_depth == 0)
+        break;
+      if (ch == '(')
+        paren_depth++;
+      else if (ch == ')') {
+        if (paren_depth == 0 && square_depth == 0 && brace_depth == 0)
+          break;
+        paren_depth--;
+      } else if (ch == '[')
+        square_depth++;
+      else if (ch == ']')
+        square_depth--;
+      else if (ch == '{')
+        brace_depth++;
+      else if (ch == '}')
+        brace_depth--;
+    }
+    char *body = wisp_trim_range_dup(body_start, body_end);
+    if (!body || !*body) {
+      free(parameters);
+      free(body);
+      generate += generate_length;
+      continue;
+    }
+
+    SB rewritten;
+    sb_init(&rewritten);
+    for (const char *p = source; p < generate; p++)
+      sb_putc(&rewritten, *p);
+    sb_puts(&rewritten, "generate ");
+    for (const char *p = shape; p < shape_end; p++)
+      sb_putc(&rewritten, *p);
+    sb_puts(&rewritten, " (lambda (");
+    sb_puts(&rewritten, parameters);
+    sb_puts(&rewritten, ") ");
+    sb_puts(&rewritten, body);
+    sb_putc(&rewritten, ')');
+    sb_puts(&rewritten, body_end);
+    free(parameters);
+    free(body);
+    if (rewritten.failed) {
+      sb_free(&rewritten);
+      return NULL;
+    }
+    char *partial = sb_take(&rewritten);
+    char *expanded = wisp_expand_inline_generate_arrow(partial);
+    if (expanded) {
+      free(partial);
+      return expanded;
+    }
+    return partial;
+  }
+  return NULL;
+}
+
+static char *wisp_expand_compact_matrix_guard_generator(const char *source) {
+  const char *start = source;
+  while ((start = strstr(start, "generate")) != NULL) {
+    bool left_boundary =
+        start == source || !(isalnum((unsigned char)start[-1]) ||
+                             start[-1] == '_' || start[-1] == '-');
+    bool right_boundary = !(isalnum((unsigned char)start[8]) ||
+                            start[8] == '_' || start[8] == '-');
+    if (left_boundary && right_boundary)
+      break;
+    start += 8;
+  }
+  if (!start || (start[8] != ' ' && start[8] != '\t')) {
+    return NULL;
+  }
+
+  const char *shape = start + 8;
+  while (*shape == ' ' || *shape == '\t')
+    shape++;
+  if (*shape != '[') {
+    return NULL;
+  }
+  int depth = 0;
+  const char *shape_end = shape;
+  for (; *shape_end; shape_end++) {
+    if (*shape_end == '[')
+      depth++;
+    else if (*shape_end == ']' && --depth == 0) {
+      shape_end++;
+      break;
+    }
+  }
+  if (depth != 0) {
+    return NULL;
+  }
+
+  const char *clause = shape_end;
+  while (*clause == ' ' || *clause == '\t' || *clause == '\n')
+    clause++;
+  const char *arrow = wisp_find_top_level_arrow(clause);
+  if (!arrow) {
+    return NULL;
+  }
+  const char *pipe = memchr(clause, '|', (size_t)(arrow - clause));
+  if (!pipe)
+    return NULL;
+  char *axes = wisp_trim_range_dup(clause, pipe);
+  char *guard = wisp_trim_range_dup(pipe + 1, arrow);
+  if (!axes || strcmp(axes, "rc") != 0 || !guard || !*guard) {
+    free(axes);
+    free(guard);
+    return NULL;
+  }
+  free(axes);
+
+  const char *body_start = arrow + 2;
+  while (*body_start == ' ' || *body_start == '\t' || *body_start == '\n')
+    body_start++;
+  const char *body_end = strchr(body_start, '\n');
+  if (!body_end)
+    body_end = body_start + strlen(body_start);
+  char *body = wisp_trim_range_dup(body_start, body_end);
+  const char *fallback_start = *body_end == '\n' ? body_end + 1 : body_end;
+  while (*fallback_start == ' ' || *fallback_start == '\t' ||
+         *fallback_start == '\n')
+    fallback_start++;
+  const char *fallback_end = strchr(fallback_start, '\n');
+  if (!fallback_end)
+    fallback_end = fallback_start + strlen(fallback_start);
+  const char *fallback_arrow = wisp_find_top_level_arrow(fallback_start);
+  if (!body || !*body || !fallback_arrow || fallback_arrow >= fallback_end) {
+    free(guard);
+    free(body);
+    return NULL;
+  }
+  char *fallback_pattern = wisp_trim_range_dup(fallback_start, fallback_arrow);
+  char *fallback = wisp_trim_range_dup(fallback_arrow + 2, fallback_end);
+  if (!fallback_pattern || strcmp(fallback_pattern, "_") != 0 || !fallback ||
+      !*fallback) {
+    free(guard);
+    free(body);
+    free(fallback_pattern);
+    free(fallback);
+    return NULL;
+  }
+  free(fallback_pattern);
+
+  char *guard_form = wisp_wrap_expr(guard);
+  char *body_form = wisp_wrap_expr(body);
+  char *fallback_form = wisp_wrap_expr(fallback);
+  if (!guard_form || !body_form || !fallback_form) {
+    free(guard);
+    free(body);
+    free(fallback);
+    free(guard_form);
+    free(body_form);
+    free(fallback_form);
+    return NULL;
+  }
+  SB rewritten;
+  sb_init(&rewritten);
+  for (const char *p = source; p < start; p++)
+    sb_putc(&rewritten, *p);
+  sb_puts(&rewritten, "(generate ");
+  for (const char *p = shape; p < shape_end; p++)
+    sb_putc(&rewritten, *p);
+  sb_puts(&rewritten, " (lambda (r c) (if ");
+  sb_puts(&rewritten, guard_form);
+  sb_putc(&rewritten, ' ');
+  sb_puts(&rewritten, body_form);
+  sb_putc(&rewritten, ' ');
+  sb_puts(&rewritten, fallback_form);
+  sb_puts(&rewritten, ")))");
+  for (const char *p = *fallback_end ? fallback_end + 1 : fallback_end; *p; p++)
+    sb_putc(&rewritten, *p);
+  free(guard);
+  free(body);
+  free(fallback);
+  free(guard_form);
+  free(body_form);
+  free(fallback_form);
+  if (rewritten.failed) {
+    sb_free(&rewritten);
+    return NULL;
+  }
+  return sb_take(&rewritten);
+}
+
+static char *wisp_expand_inline_local_guard_continuation(ArityTable *at,
+                                                         const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  if (strncmp(start, "def ", 4) != 0)
+    return NULL;
+
+  const char *name_start = start + 4;
+  while (*name_start == ' ' || *name_start == '\t')
+    name_start++;
+  const char *name_end = name_start;
+  while (*name_end && *name_end != ' ' && *name_end != '\t' &&
+         *name_end != '\n')
+    name_end++;
+  if (name_end == name_start)
+    return NULL;
+  char *name = strndup(name_start, (size_t)(name_end - name_start));
+  if (!name || !wisp_is_simple_identifier_text(name)) {
+    free(name);
+    return NULL;
+  }
+
+  const char *rhs_start = name_end;
+  while (*rhs_start == ' ' || *rhs_start == '\t' || *rhs_start == '\n')
+    rhs_start++;
+  const char *end = source + strlen(source);
+  const char *rhs_end = wisp_local_binding_expr_end(rhs_start, end);
+  if (rhs_end == rhs_start) {
+    free(name);
+    return NULL;
+  }
+  const char *continuation = rhs_end;
+  while (continuation < end && (*continuation == ' ' || *continuation == '\t' ||
+                                *continuation == '\n'))
+    continuation++;
+
+  size_t name_length = (size_t)(name_end - name_start);
+  if (strncmp(continuation, name, name_length) != 0 ||
+      (isalnum((unsigned char)continuation[name_length]) &&
+       continuation[name_length] != '_')) {
+    free(name);
+    return NULL;
+  }
+  const char *pipe = continuation + name_length;
+  while (*pipe == ' ' || *pipe == '\t')
+    pipe++;
+  if (*pipe != '|') {
+    free(name);
+    return NULL;
+  }
+
+  const char *guard_start = pipe + 1;
+  while (*guard_start == ' ' || *guard_start == '\t')
+    guard_start++;
+  const char *first_arrow = wisp_find_top_level_arrow(guard_start);
+  if (!first_arrow) {
+    free(name);
+    return NULL;
+  }
+  const char *then_start = first_arrow + 2;
+  while (*then_start == ' ' || *then_start == '\t')
+    then_start++;
+  const char *fallback_arrow = wisp_find_top_level_arrow(then_start);
+  if (!fallback_arrow) {
+    free(name);
+    return NULL;
+  }
+  const char *fallback_pattern_start = fallback_arrow;
+  while (fallback_pattern_start > then_start &&
+         isspace((unsigned char)fallback_pattern_start[-1]))
+    fallback_pattern_start--;
+  while (fallback_pattern_start > then_start &&
+         !isspace((unsigned char)fallback_pattern_start[-1]))
+    fallback_pattern_start--;
+  char *fallback_pattern =
+      wisp_trim_range_dup(fallback_pattern_start, fallback_arrow);
+  bool supported_fallback =
+      fallback_pattern && (strcmp(fallback_pattern, "_") == 0 ||
+                           strcmp(fallback_pattern, "otherwise") == 0);
+  free(fallback_pattern);
+  if (!supported_fallback) {
+    free(name);
+    return NULL;
+  }
+
+  char *rhs_source = wisp_trim_range_dup(rhs_start, rhs_end);
+  char *guard_source = wisp_trim_range_dup(guard_start, first_arrow);
+  char *then_source = wisp_trim_range_dup(then_start, fallback_pattern_start);
+  char *else_source = wisp_trim_range_dup(fallback_arrow + 2, end);
+  if (!rhs_source || !guard_source || !*guard_source || !then_source ||
+      !*then_source || !else_source || !*else_source) {
+    free(rhs_source);
+    free(guard_source);
+    free(then_source);
+    free(else_source);
+    free(name);
+    return NULL;
+  }
+
+  char *rhs = wisp_expand_expr_snippet(at, rhs_source);
+  char *subjects[] = {name};
+  char *condition = wisp_expand_pointfree_guard(at, guard_source, subjects, 1);
+  char *then_value = wisp_expand_expr_snippet(at, then_source);
+  char *else_value = wisp_expand_expr_snippet(at, else_source);
+  free(rhs_source);
+  free(guard_source);
+  free(then_source);
+  free(else_source);
+  if (!rhs || !condition || !then_value || !else_value) {
+    free(rhs);
+    free(condition);
+    free(then_value);
+    free(else_value);
+    free(name);
+    return NULL;
+  }
+
+  SB expanded;
+  sb_init(&expanded);
+  sb_puts(&expanded, "(begin (def ");
+  sb_puts(&expanded, name);
+  sb_putc(&expanded, ' ');
+  sb_puts(&expanded, rhs);
+  sb_puts(&expanded, ") (if ");
+  sb_puts(&expanded, condition);
+  sb_putc(&expanded, ' ');
+  sb_puts(&expanded, then_value);
+  sb_putc(&expanded, ' ');
+  sb_puts(&expanded, else_value);
+  sb_puts(&expanded, "))");
+  free(rhs);
+  free(condition);
+  free(then_value);
+  free(else_value);
+  free(name);
+  return sb_take(&expanded);
+}
+
+static char *wisp_expand_single_guard_block(ArityTable *at,
+                                            const char *source) {
+  const char *first_end = strchr(source, '\n');
+  if (!first_end) {
+    first_end = source + strlen(source);
+    const char *first = source;
+    while (first < first_end && (*first == ' ' || *first == '\t'))
+      first++;
+    if (first == first_end || *first != '|')
+      return NULL;
+    const char *arrow = wisp_find_top_level_arrow(first);
+    const char *then_start = arrow ? arrow + 2 : NULL;
+    if (!arrow || then_start >= first_end)
+      return NULL;
+    while (then_start < first_end &&
+           (*then_start == ' ' || *then_start == '\t'))
+      then_start++;
+    const char *fallback_arrow = wisp_find_top_level_arrow(then_start);
+    if (!fallback_arrow)
+      return NULL;
+    const char *fallback_start = fallback_arrow;
+    while (fallback_start > then_start &&
+           isspace((unsigned char)fallback_start[-1]))
+      fallback_start--;
+    while (fallback_start > then_start &&
+           !isspace((unsigned char)fallback_start[-1]))
+      fallback_start--;
+    char *fallback_pattern =
+        wisp_trim_range_dup(fallback_start, fallback_arrow);
+    bool supported_fallback =
+        fallback_pattern && (strcmp(fallback_pattern, "_") == 0 ||
+                             strcmp(fallback_pattern, "otherwise") == 0);
+    free(fallback_pattern);
+    if (!supported_fallback)
+      return NULL;
+    char *condition_source = wisp_trim_range_dup(first + 1, arrow);
+    char *then_source = wisp_trim_range_dup(then_start, fallback_start);
+    char *else_source = wisp_trim_range_dup(fallback_arrow + 2, first_end);
+    if (!condition_source || !*condition_source || !then_source ||
+        !*then_source || !else_source || !*else_source) {
+      free(condition_source);
+      free(then_source);
+      free(else_source);
+      return NULL;
+    }
+    char *condition = wisp_expand_condition_snippet(at, condition_source);
+    char *then_value = wisp_expand_expr_snippet(at, then_source);
+    char *else_value = wisp_expand_expr_snippet(at, else_source);
+    free(condition_source);
+    free(then_source);
+    free(else_source);
+    if (!condition || !then_value || !else_value) {
+      free(condition);
+      free(then_value);
+      free(else_value);
+      return NULL;
+    }
+    SB result;
+    sb_init(&result);
+    sb_puts(&result, "(if ");
+    sb_puts(&result, condition);
+    sb_putc(&result, ' ');
+    sb_puts(&result, then_value);
+    sb_putc(&result, ' ');
+    sb_puts(&result, else_value);
+    sb_putc(&result, ')');
+    free(condition);
+    free(then_value);
+    free(else_value);
+    if (result.failed) {
+      sb_free(&result);
+      return NULL;
+    }
+    return sb_take(&result);
+  }
+  const char *first = source;
+  while (first < first_end && (*first == ' ' || *first == '\t'))
+    first++;
+  if (first == first_end || *first != '|')
+    return NULL;
+  char *first_line = strndup(first, (size_t)(first_end - first));
+  const char *arrow = first_line ? wisp_find_top_level_arrow(first_line) : NULL;
+  char *condition_source =
+      arrow ? wisp_trim_range_dup(first_line + 1, arrow) : NULL;
+  char *then_source =
+      arrow ? wisp_trim_range_dup(arrow + 2, first_line + strlen(first_line))
+            : NULL;
+  if (!arrow || !condition_source || !*condition_source || !then_source ||
+      !*then_source) {
+    free(first_line);
+    free(condition_source);
+    free(then_source);
+    return NULL;
+  }
+
+  const char *fallback_start = first_end + 1;
+  while (*fallback_start) {
+    const char *line_end = strchr(fallback_start, '\n');
+    if (!line_end)
+      line_end = fallback_start + strlen(fallback_start);
+    const char *text = fallback_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    fallback_start = *line_end ? line_end + 1 : line_end;
+  }
+  const char *fallback_end = strchr(fallback_start, '\n');
+  if (!fallback_end)
+    fallback_end = fallback_start + strlen(fallback_start);
+  const char *fallback_text = fallback_start;
+  while (fallback_text < fallback_end &&
+         (*fallback_text == ' ' || *fallback_text == '\t'))
+    fallback_text++;
+  char *fallback_line =
+      strndup(fallback_text, (size_t)(fallback_end - fallback_text));
+  const char *fallback_arrow =
+      fallback_line ? wisp_find_top_level_arrow(fallback_line) : NULL;
+  char *fallback_head = fallback_arrow
+                            ? wisp_trim_range_dup(fallback_line, fallback_arrow)
+                            : NULL;
+  char *else_source =
+      fallback_arrow
+          ? wisp_trim_range_dup(fallback_arrow + 2,
+                                fallback_line + strlen(fallback_line))
+          : NULL;
+  if (!fallback_arrow || !fallback_head ||
+      (strcmp(fallback_head, "_") != 0 &&
+       strcmp(fallback_head, "otherwise") != 0) ||
+      !else_source || !*else_source) {
+    free(first_line);
+    free(condition_source);
+    free(then_source);
+    free(fallback_line);
+    free(fallback_head);
+    free(else_source);
+    return NULL;
+  }
+
+  char *condition = wisp_expand_condition_snippet(at, condition_source);
+  char *then_value = wisp_expand_expr_snippet(at, then_source);
+  char *else_value = wisp_expand_expr_snippet(at, else_source);
+  free(first_line);
+  free(condition_source);
+  free(then_source);
+  free(fallback_line);
+  free(fallback_head);
+  free(else_source);
+  if (!condition || !then_value || !else_value) {
+    free(condition);
+    free(then_value);
+    free(else_value);
+    return NULL;
+  }
+
+  SB result;
+  sb_init(&result);
+  sb_puts(&result, "(if ");
+  sb_puts(&result, condition);
+  sb_putc(&result, ' ');
+  sb_puts(&result, then_value);
+  sb_putc(&result, ' ');
+  sb_puts(&result, else_value);
+  sb_putc(&result, ')');
+  free(condition);
+  free(then_value);
+  free(else_value);
+  if (result.failed) {
+    sb_free(&result);
+    return NULL;
+  }
+  return sb_take(&result);
+}
+
+static char *wisp_expand_inline_local_definition_sequence(ArityTable *at,
+                                                          const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  if (strncmp(start, "def ", 4) != 0)
+    return NULL;
+
+  const char *name_start = start + 4;
+  while (*name_start == ' ' || *name_start == '\t')
+    name_start++;
+  const char *name_end = name_start;
+  while (*name_end && *name_end != ' ' && *name_end != '\t' &&
+         *name_end != '\n')
+    name_end++;
+  char *name = strndup(name_start, (size_t)(name_end - name_start));
+  if (!name || !wisp_is_simple_identifier_text(name)) {
+    free(name);
+    return NULL;
+  }
+
+  const char *rhs_start = name_end;
+  while (*rhs_start == ' ' || *rhs_start == '\t' || *rhs_start == '\n')
+    rhs_start++;
+  const char *end = source + strlen(source);
+  const char *rhs_end = wisp_local_binding_expr_end(rhs_start, end);
+  if (rhs_end == rhs_start) {
+    free(name);
+    return NULL;
+  }
+  const char *continuation = rhs_end;
+  while (continuation < end && (*continuation == ' ' || *continuation == '\t' ||
+                                *continuation == '\n'))
+    continuation++;
+  if (continuation == end) {
+    free(name);
+    return NULL;
+  }
+  const char *continuation_line_end = strchr(continuation, '\n');
+  if (!continuation_line_end)
+    continuation_line_end = end;
+  if (wisp_is_continued_local_binding(continuation, continuation_line_end)) {
+    free(name);
+    return NULL;
+  }
+
+  char *rhs_source = wisp_trim_range_dup(rhs_start, rhs_end);
+  char *continuation_source = wisp_trim_range_dup(continuation, end);
+  char *rhs = rhs_source ? wisp_expand_expr_snippet(at, rhs_source) : NULL;
+  char *body = continuation_source
+                   ? wisp_expand_single_guard_block(at, continuation_source)
+                   : NULL;
+  if (!body && continuation_source)
+    body = wisp_expand_expr_snippet(at, continuation_source);
+  free(rhs_source);
+  free(continuation_source);
+  if (!rhs || !body) {
+    free(rhs);
+    free(body);
+    free(name);
+    return NULL;
+  }
+
+  SB expanded;
+  sb_init(&expanded);
+  sb_puts(&expanded, "(begin (def ");
+  sb_puts(&expanded, name);
+  sb_putc(&expanded, ' ');
+  sb_puts(&expanded, rhs);
+  sb_puts(&expanded, ") ");
+  sb_puts(&expanded, body);
+  sb_putc(&expanded, ')');
+  free(rhs);
+  free(body);
+  free(name);
+  return sb_take(&expanded);
+}
+
+static char *wisp_expand_guarded_subject_lambda_body(ArityTable *at,
+                                                     const char *source) {
+  if (strncmp(source, "def ", 4) == 0)
+    return NULL;
+  const char *subject_end = strchr(source, '\n');
+  if (!subject_end)
+    return NULL;
+  char *subject_source = wisp_trim_range_dup(source, subject_end);
+  if (!subject_source || !*subject_source) {
+    free(subject_source);
+    return NULL;
+  }
+
+  const char *guard_start = subject_end + 1;
+  while (*guard_start) {
+    const char *line_end = strchr(guard_start, '\n');
+    if (!line_end)
+      line_end = guard_start + strlen(guard_start);
+    const char *text = guard_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    guard_start = *line_end ? line_end + 1 : line_end;
+  }
+  const char *guard_end = strchr(guard_start, '\n');
+  if (!guard_end)
+    guard_end = guard_start + strlen(guard_start);
+  const char *guard_text = guard_start;
+  while (guard_text < guard_end && (*guard_text == ' ' || *guard_text == '\t'))
+    guard_text++;
+  if (guard_text == guard_end ||
+      measure_indent(guard_start) <= measure_indent(source) ||
+      *guard_text != '|') {
+    free(subject_source);
+    return NULL;
+  }
+  char *guard_line = strndup(guard_text, (size_t)(guard_end - guard_text));
+  const char *guard_arrow =
+      guard_line ? wisp_find_top_level_arrow(guard_line) : NULL;
+  char *guard_source =
+      guard_arrow ? wisp_trim_range_dup(guard_line + 1, guard_arrow) : NULL;
+  char *then_source = guard_arrow
+                          ? wisp_trim_range_dup(guard_arrow + 2,
+                                                guard_line + strlen(guard_line))
+                          : NULL;
+  if (!guard_arrow || !guard_source || !*guard_source || !then_source ||
+      !*then_source) {
+    free(subject_source);
+    free(guard_line);
+    free(guard_source);
+    free(then_source);
+    return NULL;
+  }
+
+  const char *fallback_start = *guard_end == '\n' ? guard_end + 1 : guard_end;
+  while (*fallback_start) {
+    const char *line_end = strchr(fallback_start, '\n');
+    if (!line_end)
+      line_end = fallback_start + strlen(fallback_start);
+    const char *text = fallback_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    fallback_start = *line_end ? line_end + 1 : line_end;
+  }
+  const char *fallback_end = strchr(fallback_start, '\n');
+  if (!fallback_end)
+    fallback_end = fallback_start + strlen(fallback_start);
+  const char *fallback_text = fallback_start;
+  while (fallback_text < fallback_end &&
+         (*fallback_text == ' ' || *fallback_text == '\t'))
+    fallback_text++;
+  char *fallback_line =
+      strndup(fallback_text, (size_t)(fallback_end - fallback_text));
+  const char *fallback_arrow =
+      fallback_line ? wisp_find_top_level_arrow(fallback_line) : NULL;
+  char *fallback_head = fallback_arrow
+                            ? wisp_trim_range_dup(fallback_line, fallback_arrow)
+                            : NULL;
+  char *else_source =
+      fallback_arrow
+          ? wisp_trim_range_dup(fallback_arrow + 2,
+                                fallback_line + strlen(fallback_line))
+          : NULL;
+  if (!fallback_arrow ||
+      measure_indent(fallback_start) < measure_indent(guard_start) ||
+      !fallback_head ||
+      (strcmp(fallback_head, "_") != 0 &&
+       strcmp(fallback_head, "otherwise") != 0) ||
+      !else_source || !*else_source) {
+    free(subject_source);
+    free(guard_line);
+    free(guard_source);
+    free(then_source);
+    free(fallback_line);
+    free(fallback_head);
+    free(else_source);
+    return NULL;
+  }
+
+  char *guard_head = guard_source;
+  while (*guard_head == ' ' || *guard_head == '\t')
+    guard_head++;
+  const char *operator_end = guard_head;
+  while (*operator_end && *operator_end != ' ' && *operator_end != '\t')
+    operator_end++;
+  char *operator = strndup(guard_head, (size_t)(operator_end - guard_head));
+  char *subject = wisp_expand_expr_snippet(at, subject_source);
+  char *condition = NULL;
+  if (operator && wisp_guard_is_binary_op(operator) && *operator_end) {
+    char *rhs_source = strdup(operator_end);
+    char *rhs = rhs_source ? wisp_expand_expr_snippet(at, rhs_source) : NULL;
+    char *grouped_subject = subject ? wisp_wrap_expr(subject) : NULL;
+    SB comparison;
+    sb_init(&comparison);
+    if (rhs && grouped_subject) {
+      sb_putc(&comparison, '(');
+      sb_puts(&comparison, operator);
+      sb_putc(&comparison, ' ');
+      sb_puts(&comparison, grouped_subject);
+      sb_putc(&comparison, ' ');
+      sb_puts(&comparison, rhs);
+      sb_putc(&comparison, ')');
+      condition = sb_take(&comparison);
+    } else {
+      sb_free(&comparison);
+    }
+    free(rhs_source);
+    free(rhs);
+    free(grouped_subject);
+  } else {
+    condition = wisp_expand_condition_snippet(at, guard_source);
+  }
+  char *then_value = wisp_expand_expr_snippet(at, then_source);
+  char *else_value = wisp_expand_expr_snippet(at, else_source);
+  free(subject_source);
+  free(guard_line);
+  free(guard_source);
+  free(then_source);
+  free(fallback_line);
+  free(fallback_head);
+  free(else_source);
+  free(operator);
+  free(subject);
+  if (!condition || !then_value || !else_value) {
+    free(condition);
+    free(then_value);
+    free(else_value);
+    return NULL;
+  }
+
+  SB result;
+  sb_init(&result);
+  sb_puts(&result, "(if ");
+  sb_puts(&result, condition);
+  sb_putc(&result, ' ');
+  sb_puts(&result, then_value);
+  sb_putc(&result, ' ');
+  sb_puts(&result, else_value);
+  sb_putc(&result, ')');
+  free(condition);
+  free(then_value);
+  free(else_value);
+  if (result.failed) {
+    sb_free(&result);
+    return NULL;
+  }
+  return sb_take(&result);
+}
+
+static char *wisp_expand_bare_lambda_expression(ArityTable *at,
+                                                const char *source) {
+  const char *lambda_start = source;
+  while (*lambda_start == ' ' || *lambda_start == '\t' || *lambda_start == '\n')
+    lambda_start++;
+  if ((unsigned char)lambda_start[0] == 0xce &&
+      (unsigned char)lambda_start[1] == 0xbb) {
+    const char *arrow = strstr(lambda_start + strlen("λ"), "→");
+    if (!arrow)
+      return NULL;
+    SB normalized;
+    sb_init(&normalized);
+    for (const char *p = lambda_start + strlen("λ"); p < arrow; p++)
+      sb_putc(&normalized, *p);
+    sb_puts(&normalized, "->");
+    sb_puts(&normalized, arrow + strlen("→"));
+    char *normalized_source = sb_take(&normalized);
+    if (!normalized_source)
+      return NULL;
+    char *expanded = wisp_expand_bare_lambda_expression(at, normalized_source);
+    free(normalized_source);
+    return expanded;
+  }
+
+  char *matrix_guard = wisp_expand_matrix_guard_call(at, source);
+  if (matrix_guard)
+    return matrix_guard;
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  const char *arrow = wisp_find_top_level_arrow(start);
+  if (!arrow)
+    return NULL;
+
+  char *parameters = wisp_trim_range_dup(start, arrow);
+  if (!parameters || !*parameters || strchr(parameters, '|') ||
+      strstr(parameters, "::")) {
+    free(parameters);
+    return NULL;
+  }
+  char *names[WISP_MAX_PARAMS] = {0};
+  int count = 0;
+  const char *cursor = parameters;
+  while (*cursor) {
+    while (*cursor == ' ' || *cursor == '\t')
+      cursor++;
+    if (!*cursor)
+      break;
+    const char *end = cursor;
+    while (*end && *end != ' ' && *end != '\t')
+      end++;
+    char *name = strndup(cursor, (size_t)(end - cursor));
+    if (!name ||
+        (strcmp(name, "_") != 0 && !wisp_is_simple_identifier_text(name)) ||
+        count == WISP_MAX_PARAMS) {
+      free(name);
+      for (int i = 0; i < count; i++)
+        free(names[i]);
+      free(parameters);
+      return NULL;
+    }
+    if (strcmp(name, "_") == 0) {
+      char generated_name[64];
+      snprintf(generated_name, sizeof(generated_name), "__wisp_ignored_arg_%lu",
+               g_wisp_ignored_lambda_param_counter++);
+      free(name);
+      name = strdup(generated_name);
+      if (!name) {
+        for (int i = 0; i < count; i++)
+          free(names[i]);
+        free(parameters);
+        return NULL;
+      }
+    }
+    names[count++] = name;
+    cursor = end;
+  }
+  free(parameters);
+  if (!count)
+    return NULL;
+
+  const char *body = arrow + 2;
+  while (*body == ' ' || *body == '\t' || *body == '\n')
+    body++;
+  if (!*body) {
+    for (int i = 0; i < count; i++)
+      free(names[i]);
+    return NULL;
+  }
+  WispArityShadow param_shadows[WISP_MAX_PARAMS] = {0};
+  int param_shadow_count =
+      wisp_shadow_pattern_names(at, names, count, param_shadows);
+  char *coordinate_guard = NULL;
+  char *expanded_body = NULL;
+  const char *body_end = body + strlen(body);
+  const char *receiver_pipe = wisp_find_top_level_pipe_range(body, body_end);
+  if (receiver_pipe) {
+    const char *pattern = receiver_pipe + 1;
+    while (pattern < body_end && isspace((unsigned char)*pattern))
+      pattern++;
+    const char *pattern_end = pattern;
+    while (pattern_end < body_end && !isspace((unsigned char)*pattern_end) &&
+           *pattern_end != '-' && *pattern_end != '|')
+      pattern_end++;
+    bool receiver_pattern =
+        pattern < body_end &&
+        (*pattern == '_' || *pattern == '[' || *pattern == '(' ||
+         (*pattern >= 'A' && *pattern <= 'Z') ||
+         (pattern_end - pattern == 3 && memcmp(pattern, "nil", 3) == 0));
+    if (receiver_pattern) {
+      char *body_copy = strdup(body);
+      char *lowered_body =
+          body_copy ? desugar_scrutinee_clauses(at, body_copy) : NULL;
+      bool lowered_receiver = lowered_body && strcmp(lowered_body, body) != 0;
+      if (lowered_receiver) {
+        expanded_body = wisp_expand_expr_snippet(at, lowered_body);
+      }
+      free(lowered_body);
+    }
+  }
+  if (!expanded_body)
+    expanded_body = wisp_expand_matrix_guard_call(at, body);
+  if (!expanded_body)
+    expanded_body = wisp_expand_guarded_subject_lambda_body(at, body);
+  if (!expanded_body)
+    expanded_body = wisp_expand_inline_local_guard_continuation(at, body);
+  if (!expanded_body)
+    expanded_body = wisp_expand_inline_local_definition_sequence(at, body);
+  if (!expanded_body && strncmp(body, "def ", 4) == 0 && strchr(body, '\n')) {
+    char *local_bindings = wisp_desugar_local_binding_continuations(body);
+    expanded_body =
+        wisp_expand_layout_sequence(at, local_bindings ? local_bindings : body);
+    free(local_bindings);
+  }
+  if (!expanded_body) {
+    coordinate_guard = wisp_rewrite_matrix_guard_clauses(body);
+    expanded_body = coordinate_guard
+                        ? wisp_expand_expr_snippet(at, coordinate_guard)
+                        : NULL;
+  }
+  if (!expanded_body) {
+    free(coordinate_guard);
+    coordinate_guard = wisp_expand_two_axis_matrix_guard(at, body);
+    if (coordinate_guard) {
+      expanded_body = wisp_expand_expr_snippet(at, coordinate_guard);
+    } else if (strncmp(body, "def ", 4) == 0 && strchr(body, '\n')) {
+      char *local_bindings = wisp_desugar_local_binding_continuations(body);
+      expanded_body = wisp_expand_layout_sequence(
+          at, local_bindings ? local_bindings : body);
+      free(local_bindings);
+    } else {
+      expanded_body = wisp_expand_expr_snippet(at, body);
+    }
+  }
+  free(coordinate_guard);
+  if (expanded_body && !wisp_is_single_grouped_form(expanded_body) &&
+      !wisp_is_single_token_form(expanded_body)) {
+    char *grouped_body = wisp_wrap_expr(expanded_body);
+    free(expanded_body);
+    expanded_body = grouped_body;
+  }
+  wisp_restore_clause_pattern(at, param_shadows, param_shadow_count);
+  SB lambda;
+  sb_init(&lambda);
+  sb_puts(&lambda, "(lambda (");
+  for (int i = 0; i < count; i++) {
+    if (i)
+      sb_putc(&lambda, ' ');
+    sb_puts(&lambda, names[i]);
+    free(names[i]);
+  }
+  sb_puts(&lambda, ") ");
+  sb_puts(&lambda, expanded_body ? expanded_body : "(undefined)");
+  sb_putc(&lambda, ')');
+  free(expanded_body);
+  return sb_take(&lambda);
+}
+
+static bool wisp_parenthesized_type_arrow(const char *start, const char *end) {
+  while (start < end && isspace((unsigned char)*start))
+    start++;
+  while (end > start && isspace((unsigned char)end[-1]))
+    end--;
+  if (start == end)
+    return false;
+
+  const char *group_end = wisp_matching_group_end(start);
+  if (*start == '(' && group_end == end - 1)
+    return wisp_parenthesized_type_arrow(start + 1, end - 1);
+
+  int depth = 0;
+  const char *arrow = NULL;
+  size_t arrow_width = 0;
+  for (const char *p = start; p < end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0)
+      continue;
+    if (p + 1 < end && p[0] == '-' && p[1] == '>') {
+      arrow = p;
+      arrow_width = 2;
+      break;
+    }
+    if (p + 2 < end && (unsigned char)p[0] == 0xE2 &&
+        (unsigned char)p[1] == 0x86 && (unsigned char)p[2] == 0x92) {
+      arrow = p;
+      arrow_width = 3;
+      break;
+    }
+  }
+  if (arrow) {
+    const char *left_end = arrow;
+    while (left_end > start && isspace((unsigned char)left_end[-1]))
+      left_end--;
+    const char *left_start = start;
+    while (left_start < left_end && isspace((unsigned char)*left_start))
+      left_start++;
+    if (left_start == left_end)
+      return false;
+    for (const char *p = left_start; p < left_end; p++)
+      if (!(isalnum((unsigned char)*p) || *p == '_' ||
+            (unsigned char)*p >= 0x80))
+        return false;
+    return wisp_parenthesized_type_arrow(arrow + arrow_width, end);
+  }
+
+  if (*start < 'A' || *start > 'Z' || (size_t)(end - start) >= 256)
+    return false;
+  char name[256];
+  size_t length = (size_t)(end - start);
+  memcpy(name, start, length);
+  name[length] = '\0';
+  for (size_t i = 0; i < length; i++)
+    if (!(isalnum((unsigned char)name[i]) || name[i] == '_' ||
+          (unsigned char)name[i] >= 0x80))
+      return false;
+  return !wisp_name_is_constructor(name);
+}
+
+static char *wisp_expand_parenthesized_lambda_expression(ArityTable *at,
+                                                         const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  bool single_group = wisp_is_single_grouped_form(start);
+  if (*start != '(' || !single_group)
+    return NULL;
+
+  const char *end = start + strlen(start);
+  if (end <= start + 2 || end[-1] != ')')
+    return NULL;
+  const char *inner = start + 1;
+  while (inner < end - 1 && isspace((unsigned char)*inner))
+    inner++;
+  const char *inner_end = end - 1;
+  while (inner_end > inner && isspace((unsigned char)inner_end[-1]))
+    inner_end--;
+  const char *head = inner;
+  while (head < inner_end && isspace((unsigned char)*head))
+    head++;
+  if ((strncmp(head, "match", 5) == 0 &&
+       (head + 5 == inner_end || isspace((unsigned char)head[5]))) ||
+      (strncmp(head, "case", 4) == 0 &&
+       (head + 4 == inner_end || isspace((unsigned char)head[4]))) ||
+      (strncmp(head, "def", 3) == 0 && isspace((unsigned char)head[3])))
+    return NULL;
+  const char *arrow = wisp_find_top_level_arrow(inner);
+  if (!arrow && (unsigned char)head[0] == 0xce &&
+      (unsigned char)head[1] == 0xbb) {
+    arrow = strstr(head + strlen("λ"), "→");
+    if (arrow && arrow >= inner_end)
+      arrow = NULL;
+  }
+  if (!arrow)
+    return NULL;
+  if (wisp_parenthesized_type_arrow(inner, inner_end))
+    return NULL;
+
+  char *lambda_source = strndup(inner, (size_t)(inner_end - inner));
+  if (!lambda_source)
+    return NULL;
+  char *lambda = wisp_expand_bare_lambda_expression(at, lambda_source);
+  free(lambda_source);
+  return lambda;
+}
+
+static const char *wisp_matching_group_end(const char *start) {
+  if (!start || (*start != '(' && *start != '[' && *start != '{'))
+    return NULL;
+  char groups[256];
+  size_t depth = 0;
+  bool in_string = false;
+  for (const char *p = start; *p; p++) {
+    if (in_string) {
+      if (*p == '\\' && p[1])
+        p++;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      if (depth == sizeof(groups))
+        return NULL;
+      groups[depth++] = *p;
+      continue;
+    }
+    if (*p != ')' && *p != ']' && *p != '}')
+      continue;
+    if (depth == 0)
+      return NULL;
+    char expected = groups[depth - 1] == '('   ? ')'
+                    : groups[depth - 1] == '[' ? ']'
+                                               : '}';
+    if (*p != expected)
+      return NULL;
+    if (--depth == 0)
+      return p;
+  }
+  return NULL;
+}
+
+static bool wisp_has_multiline_parenthesized_match(const char *source) {
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = source; *p; p++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p != '(')
+      continue;
+
+    const char *end = wisp_matching_group_end(p);
+    if (!end)
+      continue;
+    const char *head = p + 1;
+    while (head < end && isspace((unsigned char)*head))
+      head++;
+    if (end - head >= 5 && strncmp(head, "match", 5) == 0 &&
+        (head + 5 == end || isspace((unsigned char)head[5])) &&
+        memchr(p, '\n', (size_t)(end - p)))
+      return true;
+  }
+  return false;
+}
+
+static bool wisp_source_is_data_constructor_syntax(const char *source) {
+  const char *head = source;
+  while (*head == ' ' || *head == '\t' || *head == '\n')
+    head++;
+  while (strncmp(head, "(#line", 6) == 0) {
+    const char *line_end = strchr(head, ')');
+    if (!line_end)
+      return false;
+    head = line_end + 1;
+    while (*head == ' ' || *head == '\t' || *head == '\n')
+      head++;
+  }
+  if (*head == '(') {
+    head++;
+    while (*head == ' ' || *head == '\t' || *head == '\n')
+      head++;
+  }
+  if (strncmp(head, "data", 4) == 0 &&
+      (head[4] == ' ' || head[4] == '\t' || head[4] == '\n' || head[4] == '('))
+    return true;
+
+  if (*head < 'A' || *head > 'Z')
+    return false;
+  const char *line_end = strchr(head, '\n');
+  if (!line_end)
+    line_end = head + strlen(head);
+  int depth = 0;
+  for (const char *p = head; p < line_end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (depth == 0 && *p == ':') {
+      return true;
+    } else if (depth == 0 && p + 1 < line_end && p[0] == '-' && p[1] == '>') {
+      return false;
+    }
+  }
+  return false;
+}
+
+static char *wisp_expand_nested_parenthesized_lambdas_impl(
+    ArityTable *at, const char *source, bool tuple_patterns_only,
+    bool inside_data_syntax) {
+  if (!source)
+    return NULL;
+  inside_data_syntax =
+      inside_data_syntax || wisp_source_is_data_constructor_syntax(source);
+  SB out;
+  sb_init(&out);
+  bool in_string = false;
+  for (const char *p = source; *p;) {
+    if (in_string) {
+      sb_putc(&out, *p);
+      if (*p == '\\' && p[1]) {
+        sb_putc(&out, p[1]);
+        p += 2;
+      } else {
+        if (*p == '"')
+          in_string = false;
+        p++;
+      }
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      sb_putc(&out, *p++);
+      continue;
+    }
+    if (*p != '(' && *p != '[' && *p != '{') {
+      sb_putc(&out, *p++);
+      continue;
+    }
+
+    const char *group_end = wisp_matching_group_end(p);
+    if (!group_end) {
+      sb_free(&out);
+      return NULL;
+    }
+    char *inner = strndup(p + 1, (size_t)(group_end - p - 1));
+    char *expanded_inner =
+        inner ? wisp_expand_nested_parenthesized_lambdas_impl(
+                    at, inner, tuple_patterns_only, inside_data_syntax)
+              : NULL;
+    free(inner);
+    if (!expanded_inner) {
+      sb_free(&out);
+      return NULL;
+    }
+    SB group;
+    sb_init(&group);
+    sb_putc(&group, *p);
+    sb_puts(&group, expanded_inner);
+    sb_putc(&group, *group_end);
+    free(expanded_inner);
+    char *group_text = sb_take(&group);
+
+    char *lambda = NULL;
+    if (*p == '(') {
+      const char *head = group_text + 1;
+      while (*head == ' ' || *head == '\t' || *head == '\n')
+        head++;
+      const char *after_group = group_end + 1;
+      while (*after_group == ' ' || *after_group == '\t' ||
+             *after_group == '\n')
+        after_group++;
+      bool followed_by_function_arrow =
+          (after_group[0] == '-' && after_group[1] == '>') ||
+          ((unsigned char)after_group[0] == 0xE2 &&
+           (unsigned char)after_group[1] == 0x86 &&
+           (unsigned char)after_group[2] == 0x92);
+      bool is_def_form =
+          strncmp(head, "def", 3) == 0 && isspace((unsigned char)head[3]);
+      bool has_tuple_pattern_definition = strstr(group_text, "def (") != NULL;
+      if (!inside_data_syntax && strncmp(head, "match", 5) != 0 &&
+          strncmp(head, "case", 4) != 0 && !is_def_form &&
+          !followed_by_function_arrow &&
+          (!tuple_patterns_only || has_tuple_pattern_definition))
+        lambda = wisp_expand_parenthesized_lambda_expression(at, group_text);
+    }
+    if (lambda) {
+      sb_puts(&out, lambda);
+      free(lambda);
+    } else {
+      sb_puts(&out, group_text);
+    }
+    free(group_text);
+    p = group_end + 1;
+  }
+  return sb_take(&out);
+}
+
+static char *wisp_expand_nested_parenthesized_lambdas(ArityTable *at,
+                                                      const char *source) {
+  return wisp_expand_nested_parenthesized_lambdas_impl(at, source, false,
+                                                       false);
+}
+
+static char *wisp_expand_nested_tuple_pattern_lambdas(ArityTable *at,
+                                                      const char *source) {
+  return wisp_expand_nested_parenthesized_lambdas_impl(at, source, true, false);
+}
+
+static bool wisp_compact_arithmetic_atom_char(char c) {
+  return isalnum((unsigned char)c) || c == '_' || c == '?' || c == '!' ||
+         c == '.';
+}
+
+static bool wisp_compact_arithmetic_mixfix_name(const char *position,
+                                                const char **name_end) {
+  if (!position || *position != '_')
+    return false;
+  const char *end = position;
+  while (*end && !isspace((unsigned char)*end) && !strchr("()[]{};\"'", *end))
+    end++;
+  if (!wisp_is_binary_mixfix_name_span(position, (size_t)(end - position)))
+    return false;
+  *name_end = end;
+  return true;
+}
+
+static char *wisp_expand_compact_arithmetic(const char *source) {
+  if (!source)
+    return NULL;
+
+  SB output;
+  sb_init(&output);
+  bool changed = false;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+
+  for (const char *p = source; *p;) {
+    if (in_string || in_char) {
+      char c = *p++;
+      sb_putc(&output, c);
+      if (escaped)
+        escaped = false;
+      else if (c == '\\')
+        escaped = true;
+      else if ((in_string && c == '"') || (in_char && c == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      sb_putc(&output, *p++);
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      sb_putc(&output, *p++);
+      continue;
+    }
+    if (*p == ';') {
+      do {
+        sb_putc(&output, *p);
+      } while (*p && *p++ != '\n');
+      continue;
+    }
+    const char *mixfix_name_end = NULL;
+    if (wisp_compact_arithmetic_mixfix_name(p, &mixfix_name_end)) {
+      wisp_sb_putn(&output, p, (size_t)(mixfix_name_end - p));
+      p = mixfix_name_end;
+      continue;
+    }
+    const char *effect_arrow_end = wisp_labeled_arrow_end(p, NULL);
+    if (effect_arrow_end) {
+      wisp_sb_putn(&output, p, (size_t)(effect_arrow_end - p));
+      p = effect_arrow_end;
+      continue;
+    }
+    if (*p == '-' && isalpha((unsigned char)p[1]) &&
+        (p == source ||
+         (!wisp_compact_arithmetic_atom_char(p[-1]) && p[-1] != '-'))) {
+      const char *operand_end = p + 1;
+      while (wisp_compact_arithmetic_atom_char(*operand_end))
+        operand_end++;
+      sb_puts(&output, "(0.0 - ");
+      wisp_sb_putn(&output, p + 1, (size_t)(operand_end - (p + 1)));
+      sb_putc(&output, ')');
+      p = operand_end;
+      changed = true;
+      continue;
+    }
+    if (!wisp_compact_arithmetic_atom_char(*p)) {
+      sb_putc(&output, *p++);
+      continue;
+    }
+
+    const char *first_end = p;
+    while (wisp_compact_arithmetic_atom_char(*first_end))
+      first_end++;
+    if (*first_end != '*' || !wisp_compact_arithmetic_atom_char(first_end[1])) {
+      wisp_sb_putn(&output, p, (size_t)(first_end - p));
+      p = first_end;
+      continue;
+    }
+
+    char *product = strndup(p, (size_t)(first_end - p));
+    if (!product) {
+      sb_free(&output);
+      return NULL;
+    }
+    const char *end = first_end;
+    while (*end == '*' && wisp_compact_arithmetic_atom_char(end[1])) {
+      const char *right_start = end + 1;
+      const char *right_end = right_start;
+      while (wisp_compact_arithmetic_atom_char(*right_end))
+        right_end++;
+
+      SB nested;
+      sb_init(&nested);
+      sb_puts(&nested, "(* ");
+      sb_puts(&nested, product);
+      sb_putc(&nested, ' ');
+      wisp_sb_putn(&nested, right_start, (size_t)(right_end - right_start));
+      sb_putc(&nested, ')');
+      free(product);
+      product = sb_take(&nested);
+      if (!product) {
+        sb_free(&output);
+        return NULL;
+      }
+      end = right_end;
+    }
+    sb_puts(&output, product);
+    free(product);
+    p = end;
+    changed = true;
+  }
+
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  if (!changed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static const char *wisp_find_case_delimiter(const char *source,
+                                            const char *delimiter) {
+  int depth = 0;
+  bool in_string = false;
+  size_t delimiter_length = strlen(delimiter);
+  for (const char *p = source; *p; p++) {
+    if (in_string) {
+      if (*p == '\\' && p[1])
+        p++;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && strncmp(p, delimiter, delimiter_length) == 0 &&
+        (p == source || isspace((unsigned char)p[-1])) &&
+        (p[delimiter_length] == '\0' ||
+         isspace((unsigned char)p[delimiter_length]))) {
+      return p;
+    }
+  }
+  return NULL;
+}
+
+static char *wisp_join_layout_expression_lines(const char *source) {
+  SB joined;
+  sb_init(&joined);
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *p = source; *p; p++) {
+    if (in_string || in_char) {
+      sb_putc(&joined, *p);
+      if (escaped) {
+        escaped = false;
+      } else if (*p == '\\') {
+        escaped = true;
+      } else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      sb_putc(&joined, *p);
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      sb_putc(&joined, *p);
+      continue;
+    }
+    if (*p == '\n' || *p == '\r') {
+      sb_putc(&joined, ' ');
+      while (p[1] == '\n' || p[1] == '\r')
+        p++;
+      while (p[1] == ' ' || p[1] == '\t')
+        p++;
+      continue;
+    }
+    sb_putc(&joined, *p);
+  }
+  return sb_take(&joined);
+}
+
+static char *wisp_case_group_pattern(const char *pattern) {
+  const char *start = pattern;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  const char *end = start + strlen(start);
+  while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+    end--;
+
+  if (start < end && (*start == '(' || *start == '[')) {
+    char *group = strndup(start, (size_t)(end - start));
+    bool already_grouped = wisp_is_single_grouped_form(group);
+    free(group);
+    if (already_grouped)
+      return strndup(start, (size_t)(end - start));
+  }
+
+  int depth = 0;
+  bool has_top_level_space = false;
+  for (const char *p = start; p < end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if ((*p == ')' || *p == ']' || *p == '}') && depth > 0)
+      depth--;
+    else if (depth == 0 && (*p == ' ' || *p == '\t'))
+      has_top_level_space = true;
+  }
+
+  SB grouped;
+  sb_init(&grouped);
+  if (has_top_level_space)
+    sb_putc(&grouped, '(');
+  for (const char *p = start; p < end; p++)
+    sb_putc(&grouped, *p);
+  if (has_top_level_space)
+    sb_putc(&grouped, ')');
+  return sb_take(&grouped);
+}
+
+static bool wisp_is_constructor_application_pattern(const char *pattern) {
+  const char *head = pattern;
+  while (*head == ' ' || *head == '\t' || *head == '\n')
+    head++;
+  if (*head == '(') {
+    head++;
+    while (*head == ' ' || *head == '\t' || *head == '\n')
+      head++;
+  }
+  if (*head < 'A' || *head > 'Z')
+    return false;
+
+  const char *after_head = head;
+  while (isalnum((unsigned char)*after_head) || *after_head == '_' ||
+         *after_head == '-' || *after_head == '?' || *after_head == '!')
+    after_head++;
+  while (*after_head == ' ' || *after_head == '\t' || *after_head == '\n')
+    after_head++;
+  return after_head > head && *after_head != '\0' && *after_head != ')';
+}
+
+static bool wisp_match_subject_needs_grouping(const char *start,
+                                              const char *end) {
+  while (start < end && (*start == ' ' || *start == '\t'))
+    start++;
+  if (start == end || *start == '(' || *start == '[' || *start == '{')
+    return false;
+  for (const char *p = start; p < end; p++)
+    if (*p == ' ' || *p == '\t')
+      return true;
+  return false;
+}
+
+static char *wisp_expand_case_layout(ArityTable *at, const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  bool explicit_case =
+      strncmp(start, "case", 4) == 0 &&
+      (start[4] == ' ' || start[4] == '\t' || start[4] == '\n');
+  bool explicit_match =
+      strncmp(start, "match", 5) == 0 &&
+      (start[5] == ' ' || start[5] == '\t' || start[5] == '\n');
+  if (!explicit_case && !explicit_match && wisp_source_has_case_keyword(start))
+    return NULL;
+
+  const char *subject_start = explicit_case    ? start + 4
+                              : explicit_match ? start + 5
+                                               : start;
+  const char *delimiter =
+      wisp_find_case_delimiter(subject_start, explicit_match ? "with" : "of");
+  if (!delimiter)
+    return NULL;
+
+  while (subject_start < delimiter &&
+         (*subject_start == ' ' || *subject_start == '\t'))
+    subject_start++;
+  const char *subject_end = delimiter;
+  while (subject_end > subject_start &&
+         (subject_end[-1] == ' ' || subject_end[-1] == '\t'))
+    subject_end--;
+  if (subject_start == subject_end)
+    return NULL;
+
+  char *subject_source_raw =
+      strndup(subject_start, (size_t)(subject_end - subject_start));
+  char *subject_source = wisp_join_layout_expression_lines(subject_source_raw);
+  free(subject_source_raw);
+  char *subject = wisp_expand_expr_snippet(at, subject_source);
+  free(subject_source);
+  if (!subject)
+    return NULL;
+
+  SB form;
+  sb_init(&form);
+  sb_puts(&form, "(match ");
+  if (wisp_match_subject_needs_grouping(subject, subject + strlen(subject))) {
+    sb_putc(&form, '(');
+    sb_puts(&form, subject);
+    sb_putc(&form, ')');
+  } else {
+    sb_puts(&form, subject);
+  }
+  sb_puts(&form, " with ");
+  free(subject);
+
+  const char *source_end = source + strlen(source);
+  const char *after_delimiter =
+      delimiter + (explicit_match ? strlen("with") : strlen("of"));
+  const char *line_end = after_delimiter;
+  while (line_end < source_end && *line_end != '\n')
+    line_end++;
+  const char *inline_clause = after_delimiter;
+  while (inline_clause < line_end &&
+         (*inline_clause == ' ' || *inline_clause == '\t'))
+    inline_clause++;
+  bool use_inline_clause = inline_clause < line_end;
+  const char *scan = line_end < source_end ? line_end + 1 : source_end;
+  int root_indent = measure_indent(source);
+  int clause_count = 0;
+
+  while (use_inline_clause || scan < source_end) {
+    const char *clause_line = NULL;
+    const char *clause_text = NULL;
+    const char *clause_end = NULL;
+    const char *next_inline_clause = NULL;
+    int clause_indent = root_indent;
+    bool inline_line = use_inline_clause;
+    if (inline_line) {
+      clause_line = inline_clause;
+      clause_text = inline_clause;
+      clause_end = line_end;
+      use_inline_clause = false;
+    } else {
+      while (scan < source_end) {
+        const char *end = scan;
+        while (end < source_end && *end != '\n')
+          end++;
+        const char *text = scan;
+        while (text < end && (*text == ' ' || *text == '\t'))
+          text++;
+        if (text == end || *text == ';') {
+          scan = end < source_end ? end + 1 : end;
+          continue;
+        }
+        clause_indent = measure_indent(scan);
+        if (clause_indent <= root_indent) {
+          scan = source_end;
+          break;
+        }
+        clause_line = scan;
+        clause_text = text;
+        clause_end = end;
+        break;
+      }
+      if (!clause_text)
+        break;
+    }
+
+    const char *arrow = wisp_find_top_level_arrow(clause_text);
+    if (!arrow || arrow >= clause_end)
+      break;
+    if (inline_line) {
+      const char *fallback_arrow = wisp_find_top_level_arrow(arrow + 2);
+      if (fallback_arrow && fallback_arrow < clause_end) {
+        const char *fallback_start = fallback_arrow;
+        while (fallback_start > arrow + 2 &&
+               isspace((unsigned char)fallback_start[-1]))
+          fallback_start--;
+        while (fallback_start > arrow + 2 &&
+               !isspace((unsigned char)fallback_start[-1]))
+          fallback_start--;
+        char *fallback_pattern =
+            wisp_trim_range_dup(fallback_start, fallback_arrow);
+        bool is_fallback =
+            fallback_pattern && (strcmp(fallback_pattern, "_") == 0 ||
+                                 strcmp(fallback_pattern, "otherwise") == 0);
+        free(fallback_pattern);
+        if (is_fallback) {
+          clause_end = fallback_start;
+          next_inline_clause = fallback_start;
+        }
+      }
+    }
+    char *pattern_source = wisp_trim_range_dup(clause_text, arrow);
+    char *pattern = wisp_case_group_pattern(pattern_source);
+    free(pattern_source);
+    const char *body_start = arrow + 2;
+    while (body_start < clause_end &&
+           (*body_start == ' ' || *body_start == '\t'))
+      body_start++;
+    const char *body_end = clause_end;
+    while (body_end > body_start &&
+           (body_end[-1] == ' ' || body_end[-1] == '\t'))
+      body_end--;
+
+    SB body_source;
+    sb_init(&body_source);
+    for (const char *p = body_start; p < body_end; p++)
+      sb_putc(&body_source, *p);
+    const char *continuation =
+        inline_line
+            ? (line_end < source_end ? line_end + 1 : source_end)
+            : (memchr(clause_line, '\n', (size_t)(source_end - clause_line))
+                   ? memchr(clause_line, '\n',
+                            (size_t)(source_end - clause_line)) +
+                         1
+                   : source_end);
+    while (continuation < source_end) {
+      const char *end = continuation;
+      while (end < source_end && *end != '\n')
+        end++;
+      const char *text = continuation;
+      while (text < end && (*text == ' ' || *text == '\t'))
+        text++;
+      if (text == end || *text == ';') {
+        continuation = end < source_end ? end + 1 : end;
+        continue;
+      }
+      int indent = measure_indent(continuation);
+      if (indent <= clause_indent)
+        break;
+      if (body_source.len > 0)
+        sb_putc(&body_source, '\n');
+      for (int i = clause_indent; i < indent; i++)
+        sb_putc(&body_source, ' ');
+      for (const char *p = text; p < end; p++)
+        sb_putc(&body_source, *p);
+      continuation = end < source_end ? end + 1 : end;
+    }
+    scan = continuation;
+    if (next_inline_clause) {
+      inline_clause = next_inline_clause;
+      use_inline_clause = true;
+    }
+
+    char *body_raw = sb_take(&body_source);
+    char *normalized_body = wisp_strip_local_binding_surplus_close(body_raw);
+    if (normalized_body) {
+      free(body_raw);
+      body_raw = normalized_body;
+    }
+    char *body = NULL;
+    char *prepared_body = NULL;
+    if (body_raw[0]) {
+      prepared_body = wisp_expand_case_layouts_in_snippet(at, body_raw);
+      if (prepared_body) {
+        char *expanded_lambdas =
+            wisp_expand_nested_parenthesized_lambdas(at, prepared_body);
+        const char *expression_source =
+            expanded_lambdas ? expanded_lambdas : prepared_body;
+        body = strchr(expression_source, '\n')
+                   ? wisp_expand_layout_sequence(at, expression_source)
+                   : wisp_expand_expr_snippet(at, expression_source);
+        free(expanded_lambdas);
+      }
+    } else {
+      body = strdup("(undefined)");
+    }
+    free(prepared_body);
+    free(body_raw);
+    if (!pattern || !body) {
+      free(pattern);
+      free(body);
+      sb_free(&form);
+      return NULL;
+    }
+
+    if (clause_count > 0)
+      sb_puts(&form, " | ");
+    sb_puts(&form, pattern);
+    sb_puts(&form, " -> ");
+    if (body[0] != '(' && body[0] != '[' && body[0] != '{' &&
+        strchr(body, ' ')) {
+      sb_putc(&form, '(');
+      sb_puts(&form, body);
+      sb_putc(&form, ')');
+    } else {
+      sb_puts(&form, body);
+    }
+    free(pattern);
+    free(body);
+    clause_count++;
+  }
+
+  if (clause_count == 0) {
+    sb_free(&form);
+    return NULL;
+  }
+  sb_putc(&form, ')');
+  return sb_take(&form);
+}
+
+static int wisp_case_delimiter_depth(const char *start, const char *end,
+                                     int depth) {
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = start; p < end; p++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{')
+      depth++;
+    else if ((*p == ')' || *p == ']' || *p == '}') && depth > 0)
+      depth--;
+  }
+  return depth;
+}
+
+static bool wisp_case_identifier_char(char c) {
+  return isalnum((unsigned char)c) || c == '_' || c == '-' || c == '?' ||
+         c == '!';
+}
+
+static bool wisp_source_has_keyword(const char *source, const char *keyword) {
+  const size_t keyword_length = strlen(keyword);
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = source; *p;) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      p++;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      p++;
+      continue;
+    }
+    if (*p == ';') {
+      while (*p && *p != '\n')
+        p++;
+      continue;
+    }
+    if (isalpha((unsigned char)*p) || *p == '_') {
+      const char *word_end = p + 1;
+      while (wisp_case_identifier_char(*word_end))
+        word_end++;
+      if ((size_t)(word_end - p) == keyword_length &&
+          strncmp(p, keyword, keyword_length) == 0)
+        return true;
+      p = word_end;
+      continue;
+    }
+    p++;
+  }
+  return false;
+}
+
+static bool wisp_source_has_case_keyword(const char *source) {
+  return wisp_source_has_keyword(source, "case");
+}
+
+static bool wisp_source_has_match_keyword(const char *source) {
+  return wisp_source_has_keyword(source, "match");
+}
+
+static bool wisp_source_contains_identifier(const char *source,
+                                            const char *identifier) {
+  size_t length = strlen(identifier);
+  for (const char *p = source; p && *p;) {
+    const char *match = strstr(p, identifier);
+    if (!match)
+      return false;
+    bool left_boundary =
+        match == source || !wisp_case_identifier_char(match[-1]);
+    bool right_boundary = !wisp_case_identifier_char(match[length]);
+    if (left_boundary && right_boundary)
+      return true;
+    p = match + length;
+  }
+  return false;
+}
+
+static bool wisp_parse_nat_index_refinement(const char *pattern,
+                                            char **index_name,
+                                            char **nat_pattern,
+                                            char **value_pattern) {
+  *index_name = NULL;
+  *nat_pattern = NULL;
+  *value_pattern = NULL;
+  const char *start = pattern;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  if (*start != '(')
+    return false;
+
+  int depth = 0;
+  const char *close = NULL;
+  for (const char *p = start; *p; p++) {
+    if (*p == '(')
+      depth++;
+    else if (*p == ')' && --depth == 0) {
+      close = p;
+      break;
+    }
+  }
+  if (!close)
+    return false;
+
+  char *refinement = wisp_trim_range_dup(start + 1, close);
+  size_t equality_length = 0;
+  const char *equality =
+      refinement
+          ? wisp_find_top_level_binary_guard_op(
+                refinement, refinement + strlen(refinement), &equality_length)
+          : NULL;
+  if (!equality || equality_length != 1 || *equality != '=') {
+    free(refinement);
+    return false;
+  }
+
+  char *name = wisp_trim_range_dup(refinement, equality);
+  char *constructor = wisp_trim_range_dup(equality + equality_length,
+                                          refinement + strlen(refinement));
+  free(refinement);
+  if (!name || !constructor || !wisp_is_simple_identifier_text(name)) {
+    free(name);
+    free(constructor);
+    return false;
+  }
+
+  bool zero_index = strcmp(constructor, "Z") == 0;
+  bool successor_index = strncmp(constructor, "S ", 2) == 0;
+  if (successor_index) {
+    char *successor =
+        wisp_trim_range_dup(constructor + 2, constructor + strlen(constructor));
+    successor_index = successor && wisp_is_simple_identifier_text(successor);
+    free(successor);
+  }
+  if (!zero_index && !successor_index) {
+    free(name);
+    free(constructor);
+    return false;
+  }
+
+  const char *value = close + 1;
+  while (*value == ' ' || *value == '\t')
+    value++;
+  const char *value_end = value + strlen(value);
+  while (value_end > value && (value_end[-1] == ' ' || value_end[-1] == '\t'))
+    value_end--;
+  char *value_name = wisp_trim_range_dup(value, value_end);
+  if (!value_name || (strcmp(value_name, "_") != 0 &&
+                      !wisp_is_simple_identifier_text(value_name))) {
+    free(name);
+    free(constructor);
+    free(value_name);
+    return false;
+  }
+
+  *index_name = name;
+  *nat_pattern = constructor;
+  *value_pattern = value_name;
+  return true;
+}
+
+static char *wisp_find_nat_index_method_binder(const char *body,
+                                               int parent_indent,
+                                               const char *signature) {
+  for (const char *scan = body; scan && *scan;) {
+    const char *line_end = scan;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';') {
+      if (measure_indent(scan) <= parent_indent)
+        break;
+      const char *arrow = wisp_find_top_level_arrow(text);
+      if (arrow && arrow < line_end) {
+        char *pattern = wisp_trim_range_dup(text, arrow);
+        char *name = NULL;
+        char *nat_pattern = NULL;
+        char *value_pattern = NULL;
+        bool refinement =
+            pattern && wisp_parse_nat_index_refinement(
+                           pattern, &name, &nat_pattern, &value_pattern);
+        free(pattern);
+        free(nat_pattern);
+        free(value_pattern);
+        if (refinement && wisp_source_contains_identifier(signature, name))
+          return name;
+        free(name);
+      }
+    }
+    scan = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+  return NULL;
+}
+
+static char *wisp_rewrite_nat_index_method_pattern(const char *pattern,
+                                                   const char *index_name) {
+  char *found_name = NULL;
+  char *nat_pattern = NULL;
+  char *value_pattern = NULL;
+  if (!wisp_parse_nat_index_refinement(pattern, &found_name, &nat_pattern,
+                                       &value_pattern))
+    return NULL;
+  bool matches = strcmp(found_name, index_name) == 0;
+  free(found_name);
+  if (!matches) {
+    free(nat_pattern);
+    free(value_pattern);
+    return NULL;
+  }
+
+  SB rewritten;
+  sb_init(&rewritten);
+  if (strcmp(nat_pattern, "Z") == 0) {
+    sb_puts(&rewritten, "Z ");
+  } else {
+    sb_putc(&rewritten, '(');
+    sb_puts(&rewritten, nat_pattern);
+    sb_puts(&rewritten, ") ");
+  }
+  sb_puts(&rewritten, value_pattern);
+  free(nat_pattern);
+  free(value_pattern);
+  return sb_take(&rewritten);
+}
+
+static const char *wisp_find_of_subject_start(const char *source,
+                                              const char *of) {
+  int target_depth = wisp_case_delimiter_depth(source, of, 0);
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  const char *boundary = source;
+  for (const char *p = source; p < of; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      if (depth + 1 == target_depth)
+        boundary = p + 1;
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != target_depth)
+      continue;
+    if (*p == '-' && p + 1 < of && p[1] == '>') {
+      boundary = p + 2;
+      p++;
+      continue;
+    }
+    if (isalpha((unsigned char)*p) || *p == '_') {
+      const char *word_end = p + 1;
+      while (word_end < of && wisp_case_identifier_char(*word_end))
+        word_end++;
+      size_t word_length = (size_t)(word_end - p);
+      if ((word_length == 4 && strncmp(p, "then", 4) == 0) ||
+          (word_length == 4 && strncmp(p, "else", 4) == 0) ||
+          (word_length == 3 && strncmp(p, "and", 3) == 0) ||
+          (word_length == 2 && strncmp(p, "or", 2) == 0) ||
+          (word_length == 5 && strncmp(p, "begin", 5) == 0)) {
+        boundary = word_end;
+      } else if (word_length == 3 && strncmp(p, "def", 3) == 0) {
+        const char *name = word_end;
+        while (name < of && isspace((unsigned char)*name))
+          name++;
+        while (name < of && wisp_case_identifier_char(*name))
+          name++;
+        if (name > word_end)
+          boundary = name;
+      }
+      p = word_end - 1;
+    }
+  }
+  while (boundary < of && isspace((unsigned char)*boundary))
+    boundary++;
+  return boundary;
+}
+
+static char *wisp_expand_nested_case_layout(ArityTable *at, const char *source,
+                                            bool include_explicit_case) {
+  const char *end = source + strlen(source);
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *candidate = source; candidate < end; candidate++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*candidate == '\\')
+        escaped = true;
+      else if (*candidate == '"')
+        in_string = false;
+      continue;
+    }
+    if (*candidate == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*candidate == ';') {
+      while (candidate < end && *candidate != '\n')
+        candidate++;
+      if (candidate == end)
+        break;
+      continue;
+    }
+    bool explicit_case =
+        (size_t)(end - candidate) >= 4 && strncmp(candidate, "case", 4) == 0 &&
+        (candidate == source || !wisp_case_identifier_char(candidate[-1])) &&
+        (candidate + 4 == end || !wisp_case_identifier_char(candidate[4]));
+    bool explicit_match =
+        (size_t)(end - candidate) >= 5 && strncmp(candidate, "match", 5) == 0 &&
+        (candidate == source || !wisp_case_identifier_char(candidate[-1])) &&
+        (candidate + 5 == end || !wisp_case_identifier_char(candidate[5]));
+    if (explicit_match) {
+      const char *form_start = candidate;
+      while (form_start > source && isspace((unsigned char)form_start[-1]))
+        form_start--;
+      if (form_start > source && form_start[-1] == '(') {
+        continue;
+      }
+    }
+    bool bare_of =
+        (size_t)(end - candidate) >= 2 && strncmp(candidate, "of", 2) == 0 &&
+        (candidate == source || !wisp_case_identifier_char(candidate[-1])) &&
+        (candidate + 2 == end || !wisp_case_identifier_char(candidate[2]));
+    if ((explicit_case || explicit_match) && !include_explicit_case)
+      continue;
+    if (!explicit_case && !explicit_match && !bare_of)
+      continue;
+
+    const char *of_context = source;
+    if (bare_of) {
+      of_context = candidate;
+      while (of_context > source && of_context[-1] != '\n')
+        of_context--;
+      int context_indent = measure_indent(of_context);
+      while (of_context > source) {
+        const char *previous_end = of_context - 1;
+        const char *previous_start = previous_end;
+        while (previous_start > source && previous_start[-1] != '\n')
+          previous_start--;
+        const char *previous_text = previous_start;
+        while (previous_text < previous_end &&
+               (*previous_text == ' ' || *previous_text == '\t'))
+          previous_text++;
+        if (previous_text == previous_end || *previous_text == ';')
+          break;
+        char *previous_line =
+            strndup(previous_text, (size_t)(previous_end - previous_text));
+        bool previous_has_arrow =
+            previous_line && wisp_find_top_level_arrow(previous_line);
+        free(previous_line);
+        int previous_indent = measure_indent(previous_start);
+        if (previous_indent >= context_indent || previous_has_arrow)
+          break;
+        of_context = previous_start;
+        context_indent = previous_indent;
+      }
+    }
+    const char *expression_start =
+        (explicit_case || explicit_match)
+            ? candidate
+            : wisp_find_of_subject_start(of_context, candidate);
+    const char *subject_start = expression_start;
+    while (subject_start < candidate && isspace((unsigned char)*subject_start))
+      subject_start++;
+    if (bare_of && (((size_t)(candidate - subject_start) >= 4 &&
+                     strncmp(subject_start, "case", 4) == 0 &&
+                     (subject_start + 4 == candidate ||
+                      isspace((unsigned char)subject_start[4]))))) {
+      continue;
+    }
+    const char *line_start = expression_start;
+    while (line_start > source && line_start[-1] != '\n')
+      line_start--;
+    const char *indent_end = line_start;
+    while (indent_end < expression_start &&
+           (*indent_end == ' ' || *indent_end == '\t'))
+      indent_end++;
+    int root_indent = measure_indent(line_start);
+    const char *line_end = expression_start;
+    while (line_end < end && *line_end != '\n')
+      line_end++;
+
+    const char *scan = line_end < end ? line_end + 1 : end;
+    const char *last_clause_end = line_end;
+    bool has_clause = false;
+    while (scan < end) {
+      const char *next_end = scan;
+      while (next_end < end && *next_end != '\n')
+        next_end++;
+      const char *text = scan;
+      while (text < next_end && (*text == ' ' || *text == '\t'))
+        text++;
+      if (text == next_end || *text == ';') {
+        scan = next_end < end ? next_end + 1 : next_end;
+        continue;
+      }
+      if (measure_indent(scan) <= root_indent) {
+        break;
+      }
+      has_clause = true;
+      last_clause_end = next_end;
+      scan = next_end < end ? next_end + 1 : next_end;
+    }
+    if (!has_clause)
+      continue;
+
+    int outer_depth = wisp_case_delimiter_depth(source, expression_start, 0);
+    int clause_depth = wisp_case_delimiter_depth(expression_start,
+                                                 last_clause_end, outer_depth);
+    size_t suffix_closers =
+        clause_depth < outer_depth ? (size_t)(outer_depth - clause_depth) : 0;
+    const char *case_text_end = last_clause_end;
+    if (suffix_closers > 0) {
+      const char *cursor = last_clause_end;
+      while (cursor > expression_start &&
+             (cursor[-1] == ' ' || cursor[-1] == '\t'))
+        cursor--;
+      const char *suffix_start = cursor;
+      while (suffix_closers > 0 && cursor > expression_start &&
+             (cursor[-1] == ')' || cursor[-1] == ']' || cursor[-1] == '}')) {
+        cursor--;
+        suffix_closers--;
+        suffix_start = cursor;
+        while (cursor > expression_start &&
+               (cursor[-1] == ' ' || cursor[-1] == '\t'))
+          cursor--;
+      }
+      if (suffix_closers == 0)
+        case_text_end = suffix_start;
+    }
+
+    const char *rewrite_start = expression_start;
+    bool join_arrow_body = false;
+    if (line_start > source) {
+      const char *previous_line_start = line_start - 1;
+      while (previous_line_start > source && previous_line_start[-1] != '\n')
+        previous_line_start--;
+      const char *previous_line_end = line_start - 1;
+      while (previous_line_end > previous_line_start &&
+             (previous_line_end[-1] == ' ' || previous_line_end[-1] == '\t'))
+        previous_line_end--;
+      if (previous_line_end - previous_line_start >= 2 &&
+          previous_line_end[-2] == '-' && previous_line_end[-1] == '>') {
+        rewrite_start = previous_line_end;
+        join_arrow_body = true;
+      }
+    }
+
+    SB case_source;
+    sb_init(&case_source);
+    for (const char *p = line_start; p < indent_end; p++)
+      sb_putc(&case_source, *p);
+    for (const char *p = expression_start; p < case_text_end; p++)
+      sb_putc(&case_source, *p);
+    char *case_text = sb_take(&case_source);
+    char *expanded_case = wisp_expand_case_layout(at, case_text);
+    free(case_text);
+    if (!expanded_case)
+      continue;
+
+    SB rewritten;
+    sb_init(&rewritten);
+    for (const char *p = source; p < rewrite_start; p++)
+      sb_putc(&rewritten, *p);
+    if (join_arrow_body)
+      sb_putc(&rewritten, ' ');
+    sb_puts(&rewritten, expanded_case);
+    for (const char *p = case_text_end; p < end; p++)
+      sb_putc(&rewritten, *p);
+    free(expanded_case);
+    if (rewritten.failed) {
+      sb_free(&rewritten);
+      return NULL;
+    }
+    return sb_take(&rewritten);
+  }
+  return NULL;
+}
+
+static char *wisp_expand_case_layouts_in_snippet(ArityTable *at,
+                                                 const char *source) {
+  char *current = strdup(source);
+  if (!current)
+    return NULL;
+  char *next;
+  while ((next = wisp_expand_nested_case_layout(at, current, true)) != NULL) {
+    free(current);
+    current = next;
+  }
+  return current;
+}
+
+static bool wisp_clone_arity_table(ArityTable *destination,
+                                   const ArityTable *source) {
+  memset(destination, 0, sizeof(*destination));
+  for (size_t i = 0; i < arity_bucket_count(source); i++) {
+    for (ArityEntry *entry = arity_bucket_at(source, i); entry;
+         entry = entry->next) {
+      arity_set_with_kinds(destination, entry->name, entry->arity,
+                           entry->param_kinds);
+      ArityEntry *copy = arity_get_entry(destination, entry->name);
+      if (!copy || destination->failed) {
+        arity_free(destination);
+        return false;
+      }
+      copy->nullary_function = entry->nullary_function;
+      copy->constructor = entry->constructor;
+      memcpy(copy->param_fn_arities, entry->param_fn_arities,
+             sizeof(copy->param_fn_arities));
+    }
+  }
+  return !destination->failed;
+}
+
+static bool wisp_group_follows_local_definition(const char *source,
+                                                const char *group) {
+  const char *name_end = group;
+  while (name_end > source && (name_end[-1] == ' ' || name_end[-1] == '\t'))
+    name_end--;
+  const char *name_start = name_end;
+  while (name_start > source && !isspace((unsigned char)name_start[-1]) &&
+         name_start[-1] != '(' && name_start[-1] != ')')
+    name_start--;
+  if (name_start == name_end)
+    return false;
+
+  const char *def_end = name_start;
+  while (def_end > source && (def_end[-1] == ' ' || def_end[-1] == '\t'))
+    def_end--;
+  if (def_end - source < 3 || memcmp(def_end - 3, "def", 3) != 0 ||
+      (def_end - 3 > source && (isalnum((unsigned char)def_end[-4]) ||
+                                def_end[-4] == '_' || def_end[-4] == '?')))
+    return false;
+
+  const char *line_start = def_end - 3;
+  while (line_start > source && line_start[-1] != '\n')
+    line_start--;
+  for (const char *p = line_start; p < def_end - 3; p++)
+    if (*p != ' ' && *p != '\t')
+      return false;
+  return true;
+}
+
+static char *wisp_expand_parenthesized_guard_lambda(ArityTable *at,
+                                                    const char *source) {
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *group = source; *group; group++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*group == '\\')
+        escaped = true;
+      else if ((in_string && *group == '"') || (in_char && *group == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*group == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*group == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*group != '(')
+      continue;
+
+    const char *close = group + 1;
+    int depth = 1;
+    bool nested_string = false;
+    bool nested_char = false;
+    bool nested_escape = false;
+    for (; *close; close++) {
+      if (nested_string || nested_char) {
+        if (nested_escape)
+          nested_escape = false;
+        else if (*close == '\\')
+          nested_escape = true;
+        else if ((nested_string && *close == '"') ||
+                 (nested_char && *close == '\''))
+          nested_string = nested_char = false;
+        continue;
+      }
+      if (*close == '"') {
+        nested_string = true;
+        continue;
+      }
+      if (*close == '\'') {
+        nested_char = true;
+        continue;
+      }
+      if (*close == '(')
+        depth++;
+      else if (*close == ')' && --depth == 0)
+        break;
+    }
+    if (*close != ')')
+      continue;
+
+    char *inner = strndup(group + 1, (size_t)(close - group - 1));
+    const char *inner_start = inner;
+    while (inner_start && (*inner_start == ' ' || *inner_start == '\t' ||
+                           *inner_start == '\n'))
+      inner_start++;
+    if (inner_start && strncmp(inner_start, "match", 5) == 0 &&
+        isspace((unsigned char)inner_start[5])) {
+      free(inner);
+      group = close;
+      continue;
+    }
+    const char *group_end = inner ? inner + strlen(inner) : NULL;
+    if (inner && strchr(inner, '\n') &&
+        wisp_group_follows_local_definition(source, group) &&
+        wisp_find_top_level_pipe_range(inner, group_end)) {
+      char *group_copy = strdup(inner);
+      char *lowered_group =
+          group_copy ? desugar_scrutinee_clauses(at, group_copy) : NULL;
+      if (lowered_group && strcmp(lowered_group, inner) != 0) {
+        SB rewritten;
+        sb_init(&rewritten);
+        for (const char *p = source; p < group; p++)
+          sb_putc(&rewritten, *p);
+        sb_puts(&rewritten, lowered_group);
+        sb_puts(&rewritten, close + 1);
+        free(lowered_group);
+        free(inner);
+        return sb_take(&rewritten);
+      }
+      free(lowered_group);
+    }
+    const char *first_arrow = inner ? wisp_find_top_level_arrow(inner) : NULL;
+    const char *pipe =
+        first_arrow ? wisp_find_top_level_pipe_range(inner, first_arrow) : NULL;
+    if (!pipe) {
+      free(inner);
+      continue;
+    }
+    char *guarded_lambda = wisp_expand_parenthesized_guard_clauses(at, inner);
+    if (guarded_lambda) {
+      SB rewritten;
+      sb_init(&rewritten);
+      for (const char *p = source; p < group; p++)
+        sb_putc(&rewritten, *p);
+      sb_puts(&rewritten, guarded_lambda);
+      sb_puts(&rewritten, close + 1);
+      free(guarded_lambda);
+      free(inner);
+      return sb_take(&rewritten);
+    }
+
+    const char *second_arrow = wisp_find_top_level_arrow(first_arrow + 2);
+    if (!second_arrow) {
+      free(inner);
+      continue;
+    }
+
+    const char *body_end = second_arrow;
+    while (body_end > first_arrow + 2 &&
+           (body_end[-1] == ' ' || body_end[-1] == '\t'))
+      body_end--;
+    const char *fallback_start = body_end;
+    while (fallback_start > first_arrow + 2 && fallback_start[-1] != ' ' &&
+           fallback_start[-1] != '\t')
+      fallback_start--;
+    const char *first_body_end = fallback_start;
+    while (first_body_end > first_arrow + 2 &&
+           (first_body_end[-1] == ' ' || first_body_end[-1] == '\t'))
+      first_body_end--;
+
+    char *fallback_pattern = wisp_trim_range_dup(fallback_start, body_end);
+    bool supported_fallback =
+        fallback_pattern && (strcmp(fallback_pattern, "_") == 0 ||
+                             strcmp(fallback_pattern, "otherwise") == 0);
+    if (!supported_fallback || first_body_end <= first_arrow + 2) {
+      free(fallback_pattern);
+      free(inner);
+      continue;
+    }
+
+    SB clauses;
+    sb_init(&clauses);
+    for (const char *p = inner; p < first_arrow + 2; p++)
+      sb_putc(&clauses, *p);
+    for (const char *p = first_arrow + 2; p < first_body_end; p++)
+      sb_putc(&clauses, *p);
+    sb_putc(&clauses, '\n');
+    sb_puts(&clauses, fallback_pattern);
+    sb_puts(&clauses, " -> ");
+    const char *fallback_body = second_arrow + 2;
+    while (*fallback_body == ' ' || *fallback_body == '\t')
+      fallback_body++;
+    for (const char *p = fallback_body; p < inner + strlen(inner); p++)
+      sb_putc(&clauses, *p);
+    char *clause_source = sb_take(&clauses);
+    char *lambda = wisp_try_expand_simple_where_lambda(at, clause_source);
+    free(clause_source);
+    free(fallback_pattern);
+    free(inner);
+    if (!lambda) {
+      continue;
+    }
+
+    SB rewritten;
+    sb_init(&rewritten);
+    for (const char *p = source; p < group; p++)
+      sb_putc(&rewritten, *p);
+    sb_puts(&rewritten, lambda);
+    sb_puts(&rewritten, close + 1);
+    free(lambda);
+    return sb_take(&rewritten);
+  }
+  return NULL;
+}
+
+static char *
+wisp_expand_parenthesized_type_ascription_group(ArityTable *at,
+                                                const char *source) {
+  if (!source)
+    return NULL;
+  const char *start = source;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  if (*start != '(' || !wisp_is_single_grouped_form(start))
+    return NULL;
+
+  const char *end = start + strlen(start) - 1;
+  const char *separator = NULL;
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *p = start + 1; p < end; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && p + 1 < end && p[0] == ':' && p[1] == ':') {
+      separator = p;
+      break;
+    }
+  }
+  if (!separator)
+    return NULL;
+
+  char *term_source = wisp_trim_range_dup(start + 1, separator);
+  char *type_source = wisp_trim_range_dup(separator + 2, end);
+  if (!term_source || !type_source || !*term_source || !*type_source) {
+    free(term_source);
+    free(type_source);
+    return NULL;
+  }
+  char *term = wisp_expand_expr_snippet(at, term_source);
+  free(term_source);
+  if (!term) {
+    free(type_source);
+    return NULL;
+  }
+
+  bool type_is_grouped = wisp_is_single_grouped_form(type_source);
+  bool type_is_atomic = true;
+  for (const char *p = type_source; *p; p++) {
+    if (isspace((unsigned char)*p)) {
+      type_is_atomic = false;
+      break;
+    }
+  }
+  SB ascription;
+  sb_init(&ascription);
+  sb_puts(&ascription, "(:: ");
+  sb_puts(&ascription, term);
+  sb_putc(&ascription, ' ');
+  if (!type_is_grouped && !type_is_atomic)
+    sb_putc(&ascription, '(');
+  sb_puts(&ascription, type_source);
+  if (!type_is_grouped && !type_is_atomic)
+    sb_putc(&ascription, ')');
+  sb_putc(&ascription, ')');
+  free(term);
+  free(type_source);
+  return sb_take(&ascription);
+}
+
+static char *wisp_expand_parenthesized_type_ascription(ArityTable *at,
+                                                       const char *source) {
+  if (!source)
+    return NULL;
+  SB rewritten;
+  sb_init(&rewritten);
+  bool changed = false;
+  const char *p = source;
+  while (*p) {
+    if (*p == '"' || *p == '\'') {
+      char quote = *p;
+      sb_putc(&rewritten, *p++);
+      bool escaped = false;
+      while (*p) {
+        char c = *p++;
+        sb_putc(&rewritten, c);
+        if (escaped)
+          escaped = false;
+        else if (c == '\\')
+          escaped = true;
+        else if (c == quote)
+          break;
+      }
+      continue;
+    }
+    if (*p != '(') {
+      sb_putc(&rewritten, *p++);
+      continue;
+    }
+
+    const char *group_start = p;
+    int paren_depth = 0;
+    bool in_string = false;
+    bool in_char = false;
+    bool escaped = false;
+    const char *close = NULL;
+    for (const char *q = p; *q; q++) {
+      if (in_string || in_char) {
+        if (escaped)
+          escaped = false;
+        else if (*q == '\\')
+          escaped = true;
+        else if ((in_string && *q == '"') || (in_char && *q == '\''))
+          in_string = in_char = false;
+        continue;
+      }
+      if (*q == '"') {
+        in_string = true;
+        continue;
+      }
+      if (*q == '\'') {
+        in_char = true;
+        continue;
+      }
+      if (*q == '(') {
+        paren_depth++;
+      } else if (*q == ')' && --paren_depth == 0) {
+        close = q;
+        break;
+      }
+    }
+    if (!close) {
+      sb_putc(&rewritten, *p++);
+      continue;
+    }
+
+    char *group = strndup(group_start, (size_t)(close + 1 - group_start));
+    char *ascription =
+        wisp_expand_parenthesized_type_ascription_group(at, group);
+    if (ascription) {
+      sb_puts(&rewritten, ascription);
+      changed = true;
+      free(ascription);
+    } else {
+      char *inner = strndup(group_start + 1, (size_t)(close - group_start - 1));
+      char *nested = wisp_expand_parenthesized_type_ascription(at, inner);
+      if (nested && strcmp(nested, inner) != 0) {
+        sb_putc(&rewritten, '(');
+        sb_puts(&rewritten, nested);
+        sb_putc(&rewritten, ')');
+        changed = true;
+      } else {
+        sb_puts(&rewritten, group);
+      }
+      free(inner);
+      free(nested);
+    }
+    free(group);
+    p = close + 1;
+  }
+
+  if (rewritten.failed) {
+    sb_free(&rewritten);
+    return NULL;
+  }
+  if (!changed) {
+    sb_free(&rewritten);
+    return NULL;
+  }
+  return sb_take(&rewritten);
+}
+
+static bool wisp_starts_asm_form(const char *src) {
+  return src && strncmp(src, "asm", 3) == 0 &&
+         (src[3] == '\0' || isspace((unsigned char)src[3]));
+}
+
+static bool wisp_is_asm_expression_group(const char *src) {
+  const char *start = src;
+  while (start && isspace((unsigned char)*start))
+    start++;
+  if (!start || *start != '(' || !wisp_is_single_grouped_form(start))
+    return false;
+
+  const char *head = start + 1;
+  while (isspace((unsigned char)*head))
+    head++;
+  return wisp_starts_asm_form(head);
+}
+
+static const char *wisp_find_pattern_clause_arrow(const char *line,
+                                                  const char *line_end,
+                                                  size_t *arrow_length) {
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+
+  for (const char *p = line; p < line_end && *p; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0)
+      continue;
+    if (p[0] == '-' && p + 1 < line_end && p[1] == '>') {
+      *arrow_length = 2;
+      return p;
+    }
+    if ((size_t)(line_end - p) >= strlen("→") &&
+        strncmp(p, "→", strlen("→")) == 0) {
+      *arrow_length = strlen("→");
+      return p;
+    }
+  }
+  return NULL;
+}
+
+static const char *
+wisp_find_scrutinee_clause_separator(const char *line, const char *line_end,
+                                     size_t *separator_length) {
+  const char *arrow =
+      wisp_find_pattern_clause_arrow(line, line_end, separator_length);
+  if (arrow)
+    return arrow;
+
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *p = line; p < line_end && *p; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0 || *p != '=')
+      continue;
+    if ((p > line &&
+         (p[-1] == '=' || p[-1] == '<' || p[-1] == '>' || p[-1] == '!')) ||
+        (p + 1 < line_end && p[1] == '='))
+      continue;
+    *separator_length = 1;
+    return p;
+  }
+  return NULL;
+}
+
+static bool wisp_pattern_starts_with_alias(const char *head,
+                                          const char *end) {
+  while (head < end && (isspace((unsigned char)*head) || *head == '('))
+    head++;
+  const char *name_end = head;
+  while (name_end < end && !isspace((unsigned char)*name_end) &&
+         !strchr("()[]{}", *name_end))
+    name_end++;
+  char *name = strndup(head, (size_t)(name_end - head));
+  bool alias = name && pmatch_is_pattern_alias(name);
+  free(name);
+  return alias;
+}
+
+static bool wisp_result_match_pattern_candidate(const char *pattern) {
+  const char *head = pattern;
+  while (head && (*head == ' ' || *head == '\t'))
+    head++;
+  if (!head)
+    return false;
+  if (*head == '[')
+    return wisp_is_single_grouped_form(head);
+  const char *identifier = head;
+  if (*head == '(') {
+    head++;
+    while (*head == ' ' || *head == '\t')
+      head++;
+    identifier = head;
+  }
+  if ((*head >= 'A' && *head <= 'Z') || *head == '_')
+    return true;
+  if (wisp_pattern_starts_with_alias(head, head + strlen(head)))
+    return true;
+  if (!wisp_is_simple_identifier_text(identifier))
+    return false;
+  return true;
+}
+
+static char *wisp_expand_result_pattern_match(ArityTable *at,
+                                              const char *source) {
+  if (!at || !source)
+    return NULL;
+  if (getenv("MONAD_WISP_STAGE_DEBUG") && strstr(source, "normalize-rigid? ℓ"))
+    fprintf(stderr, "[result-match-input] %s\n", source);
+
+  const char *first = source;
+  const char *source_end = source + strlen(source);
+  while (first < source_end) {
+    const char *line_end = first;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = first;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';')
+      break;
+    first = line_end < source_end ? line_end + 1 : line_end;
+  }
+  if (first >= source_end)
+    return NULL;
+
+  const char *scrutinee_end = first;
+  while (scrutinee_end < source_end && *scrutinee_end != '\n')
+    scrutinee_end++;
+  const char *scrutinee_start = first;
+  while (scrutinee_start < scrutinee_end &&
+         (*scrutinee_start == ' ' || *scrutinee_start == '\t'))
+    scrutinee_start++;
+  char *scrutinee_source = wisp_trim_range_dup(scrutinee_start, scrutinee_end);
+  if (!scrutinee_source || !*scrutinee_source ||
+      wisp_find_top_level_arrow(scrutinee_source) ||
+      strncmp(scrutinee_source, "def ", 4) == 0 ||
+      strncmp(scrutinee_source, "case ", 5) == 0 ||
+      strncmp(scrutinee_source, "(match ", 7) == 0 ||
+      wisp_source_has_match_keyword(scrutinee_source)) {
+    free(scrutinee_source);
+    return NULL;
+  }
+
+  int base_indent = measure_indent(first);
+  const char *scan =
+      scrutinee_end < source_end ? scrutinee_end + 1 : scrutinee_end;
+  while (scan < source_end) {
+    const char *line_end = scan;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';')
+      break;
+    scan = line_end < source_end ? line_end + 1 : line_end;
+  }
+  if (scan >= source_end || measure_indent(scan) <= base_indent) {
+    free(scrutinee_source);
+    return NULL;
+  }
+
+  int clause_indent = measure_indent(scan);
+  typedef struct {
+    char *pattern;
+    char *body;
+  } ResultMatchClause;
+  ResultMatchClause *clauses = NULL;
+  size_t clause_count = 0;
+  size_t clause_capacity = 0;
+  const char *suffix = NULL;
+  bool invalid = false;
+
+  while (scan < source_end) {
+    const char *line_end = scan;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end || *text == ';') {
+      scan = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+    if (measure_indent(scan) != clause_indent || *text != '|') {
+      suffix = scan;
+      break;
+    }
+
+    char *line = strndup(text + 1, (size_t)(line_end - text - 1));
+    size_t separator_length = 0;
+    const char *separator =
+        line ? wisp_find_scrutinee_clause_separator(line, line + strlen(line),
+                                                    &separator_length)
+             : NULL;
+    bool guarded_pattern_clause = separator == NULL;
+    char *pattern =
+        line ? wisp_trim_range_dup(line,
+                                   separator ? separator : line + strlen(line))
+             : NULL;
+    const char *pattern_head = pattern;
+    while (pattern_head && (*pattern_head == ' ' || *pattern_head == '\t'))
+      pattern_head++;
+    bool constructor_pattern =
+        wisp_result_match_pattern_candidate(pattern_head);
+    if (!pattern || !*pattern || !constructor_pattern) {
+      free(line);
+      free(pattern);
+      invalid = true;
+      break;
+    }
+    WispArityShadow clause_shadows[WISP_MAX_PARAMS] = {0};
+    int clause_shadow_count = wisp_shadow_clause_pattern(
+        at, pattern, clause_shadows, WISP_MAX_PARAMS);
+
+    const char *body_start =
+        separator ? separator + separator_length : line + strlen(line);
+    while (*body_start == ' ' || *body_start == '\t')
+      body_start++;
+    const char *body_lines = line_end < source_end ? line_end + 1 : line_end;
+    const char *body_end = body_lines;
+    while (body_end < source_end) {
+      const char *next_end = body_end;
+      while (next_end < source_end && *next_end != '\n')
+        next_end++;
+      const char *next_text = body_end;
+      while (next_text < next_end && (*next_text == ' ' || *next_text == '\t'))
+        next_text++;
+      if (next_text < next_end && *next_text != ';') {
+        int indent = measure_indent(body_end);
+        if (indent <= base_indent) {
+          suffix = body_end;
+          break;
+        }
+        if (indent == clause_indent && *next_text == '|')
+          break;
+        if (indent <= clause_indent) {
+          suffix = body_end;
+          break;
+        }
+      }
+      body_end = next_end < source_end ? next_end + 1 : next_end;
+    }
+
+    SB body_source;
+    sb_init(&body_source);
+    const char *inline_end = line + strlen(line);
+    while (inline_end > body_start &&
+           (inline_end[-1] == ' ' || inline_end[-1] == '\t'))
+      inline_end--;
+    if (body_start < inline_end)
+      for (const char *p = body_start; p < inline_end; p++)
+        sb_putc(&body_source, *p);
+    if (body_end > body_lines) {
+      if (body_start < inline_end)
+        sb_putc(&body_source, '\n');
+      for (const char *p = body_lines; p < body_end; p++)
+        sb_putc(&body_source, *p);
+    }
+    char *body_raw = sb_take(&body_source);
+    char *dedented_body = body_raw ? wisp_dedent_layout_block(body_raw) : NULL;
+    const char *body_first = dedented_body;
+    while (body_first &&
+           (*body_first == ' ' || *body_first == '\t' || *body_first == '\n'))
+      body_first++;
+    const char *body_first_end = body_first ? strchr(body_first, '\n') : NULL;
+    if (body_first && !body_first_end)
+      body_first_end = body_first + strlen(body_first);
+    char *body_first_line =
+        body_first && *body_first == '|'
+            ? strndup(body_first, (size_t)(body_first_end - body_first))
+            : NULL;
+    bool starts_guard_clauses =
+        body_first_line && (wisp_find_top_level_arrow(body_first_line) ||
+                            wisp_pipe_line_has_multiline_clause_arrow(
+                                body_first, body_first_end,
+                                dedented_body + strlen(dedented_body)));
+    free(body_first_line);
+    const char *dedented_start = dedented_body;
+    while (dedented_start &&
+           (*dedented_start == ' ' || *dedented_start == '\t' ||
+            *dedented_start == '\n'))
+      dedented_start++;
+    bool starts_let_body =
+        dedented_start && strncmp(dedented_start, "let", 3) == 0 &&
+        (dedented_start[3] == ' ' || dedented_start[3] == '\t' ||
+         dedented_start[3] == '\n');
+    char *scrutinee_body =
+        dedented_body ? (starts_guard_clauses || starts_let_body
+                             ? strdup(dedented_body)
+                             : desugar_scrutinee_clauses(at, dedented_body))
+                      : NULL;
+    if (getenv("MONAD_WISP_STAGE_DEBUG") && body_raw &&
+        strstr(body_raw, "expand-level fuel [] env κ"))
+      fprintf(stderr,
+              "[wisp-result-body] raw=[%s] dedented=[%s] clauses=[%s]\n",
+              body_raw, dedented_body ? dedented_body : "<null>",
+              scrutinee_body ? scrutinee_body : "<null>");
+    char *prepared_body =
+        scrutinee_body ? wisp_expand_case_layouts_in_snippet(at, scrutinee_body)
+                       : NULL;
+    char *expanded_lambdas =
+        prepared_body
+            ? wisp_expand_nested_parenthesized_lambdas(at, prepared_body)
+            : NULL;
+    const char *expression_source =
+        expanded_lambdas ? expanded_lambdas : prepared_body;
+    char *tuple_pattern_body =
+        expression_source
+            ? wisp_expand_nested_tuple_pattern_lambdas(at, expression_source)
+            : NULL;
+    if (tuple_pattern_body)
+      expression_source = tuple_pattern_body;
+    char *body =
+        expression_source
+            ? (starts_let_body || !strchr(expression_source, '\n')
+                   ? wisp_expand_expr_snippet(at, expression_source)
+                   : wisp_expand_layout_sequence(at, expression_source))
+            : NULL;
+    if (guarded_pattern_clause && !starts_guard_clauses) {
+      free(body);
+      body = NULL;
+    }
+    wisp_restore_clause_pattern(at, clause_shadows, clause_shadow_count);
+    free(body_raw);
+    free(dedented_body);
+    free(scrutinee_body);
+    free(prepared_body);
+    free(expanded_lambdas);
+    free(tuple_pattern_body);
+    free(line);
+    if (!body || !*body) {
+      free(pattern);
+      free(body);
+      invalid = true;
+      break;
+    }
+
+    if (clause_count == clause_capacity) {
+      size_t next_capacity = clause_capacity ? clause_capacity * 2 : 4;
+      ResultMatchClause *grown =
+          realloc(clauses, next_capacity * sizeof(*clauses));
+      if (!grown) {
+        free(pattern);
+        free(body);
+        invalid = true;
+        break;
+      }
+      clauses = grown;
+      clause_capacity = next_capacity;
+    }
+    clauses[clause_count++] = (ResultMatchClause){pattern, body};
+    if (suffix)
+      break;
+    scan = body_end;
+    while (scan < source_end) {
+      const char *next_end = scan;
+      while (next_end < source_end && *next_end != '\n')
+        next_end++;
+      const char *next_text = scan;
+      while (next_text < next_end && (*next_text == ' ' || *next_text == '\t'))
+        next_text++;
+      if (next_text < next_end && *next_text != ';')
+        break;
+      scan = next_end < source_end ? next_end + 1 : next_end;
+    }
+    if (scan < source_end && measure_indent(scan) <= base_indent)
+      suffix = scan;
+  }
+
+  char *scrutinee = clause_count && !invalid
+                        ? wisp_expand_expr_snippet(at, scrutinee_source)
+                        : NULL;
+  free(scrutinee_source);
+  if (!clause_count || !scrutinee) {
+    for (size_t i = 0; i < clause_count; i++) {
+      free(clauses[i].pattern);
+      free(clauses[i].body);
+    }
+    free(clauses);
+    free(scrutinee);
+    return NULL;
+  }
+
+  SB match;
+  sb_init(&match);
+  sb_puts(&match, "(match ");
+  size_t scrutinee_length = strlen(scrutinee);
+  bool group_scrutinee = wisp_match_subject_needs_grouping(
+      scrutinee, scrutinee + scrutinee_length);
+  if (group_scrutinee)
+    sb_putc(&match, '(');
+  sb_puts(&match, scrutinee);
+  if (group_scrutinee)
+    sb_putc(&match, ')');
+  sb_puts(&match, " with");
+  free(scrutinee);
+  for (size_t i = 0; i < clause_count; i++) {
+    char *body_form = wisp_wrap_expr(clauses[i].body);
+    const char *pattern_head = clauses[i].pattern;
+    while (*pattern_head == ' ' || *pattern_head == '\t')
+      pattern_head++;
+    bool grouped_constructor = (*pattern_head >= 'A' && *pattern_head <= 'Z') ||
+                               wisp_name_is_constructor(pattern_head) ||
+                               wisp_pattern_starts_with_alias(
+                                   pattern_head, pattern_head + strlen(pattern_head));
+    sb_puts(&match, " | ");
+    if (grouped_constructor)
+      sb_putc(&match, '(');
+    sb_puts(&match, pattern_head);
+    if (grouped_constructor)
+      sb_putc(&match, ')');
+    sb_puts(&match, " -> ");
+    sb_puts(&match, body_form ? body_form : "(undefined)");
+    free(body_form);
+    free(clauses[i].pattern);
+    free(clauses[i].body);
+  }
+  free(clauses);
+  sb_putc(&match, ')');
+  char *match_source = sb_take(&match);
+  if (!match_source)
+    return NULL;
+  if (!suffix)
+    return match_source;
+
+  const char *suffix_start = suffix;
+  while (*suffix_start == '\n')
+    suffix_start++;
+  if (!*suffix_start)
+    return match_source;
+  char *suffix_form = wisp_expand_layout_sequence(at, suffix_start);
+  if (!suffix_form) {
+    free(match_source);
+    return NULL;
+  }
+  SB sequence;
+  sb_init(&sequence);
+  sb_puts(&sequence, "(begin ");
+  sb_puts(&sequence, match_source);
+  sb_putc(&sequence, ' ');
+  sb_puts(&sequence, suffix_form);
+  sb_putc(&sequence, ')');
+  free(match_source);
+  free(suffix_form);
+  return sb_take(&sequence);
+}
+
+static char *wisp_desugar_result_pattern_matches(ArityTable *at,
+                                                 const char *source) {
+  if (!at || !source)
+    return NULL;
+  const char *source_end = source + strlen(source);
+  const char *scan = source;
+  const char *copied = source;
+  SB output;
+  sb_init(&output);
+  bool changed = false;
+
+  while (scan < source_end) {
+    const char *line_end = scan;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end || *text == ';') {
+      scan = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+    size_t source_arrow_length = 0;
+    bool has_source_arrow = wisp_find_pattern_clause_arrow(
+                                text, line_end, &source_arrow_length) != NULL;
+    if (*text == '(' || *text == '|' || strncmp(text, "define ", 7) == 0 ||
+        strncmp(text, "case ", 5) == 0 || strncmp(text, "if ", 3) == 0 ||
+        has_source_arrow) {
+      scan = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    int base_indent = measure_indent(scan);
+    const char *first_clause = line_end < source_end ? line_end + 1 : line_end;
+    while (first_clause < source_end) {
+      const char *candidate_end = first_clause;
+      while (candidate_end < source_end && *candidate_end != '\n')
+        candidate_end++;
+      const char *candidate_text = first_clause;
+      while (candidate_text < candidate_end &&
+             (*candidate_text == ' ' || *candidate_text == '\t'))
+        candidate_text++;
+      if (candidate_text < candidate_end && *candidate_text != ';')
+        break;
+      first_clause =
+          candidate_end < source_end ? candidate_end + 1 : candidate_end;
+    }
+    const char *first_clause_text = first_clause;
+    while (first_clause_text < source_end &&
+           (*first_clause_text == ' ' || *first_clause_text == '\t'))
+      first_clause_text++;
+    if (first_clause >= source_end ||
+        measure_indent(first_clause) <= base_indent ||
+        first_clause_text >= source_end || *first_clause_text != '|') {
+      scan = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const char *first_clause_end = first_clause;
+    while (first_clause_end < source_end && *first_clause_end != '\n')
+      first_clause_end++;
+    const char *first_pattern = first_clause_text + 1;
+    while (first_pattern < first_clause_end &&
+           (*first_pattern == ' ' || *first_pattern == '\t'))
+      first_pattern++;
+    if (!wisp_result_match_pattern_candidate(first_pattern)) {
+      scan = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const char *block_end = first_clause;
+    while (block_end < source_end) {
+      const char *candidate_end = block_end;
+      while (candidate_end < source_end && *candidate_end != '\n')
+        candidate_end++;
+      const char *candidate_text = block_end;
+      while (candidate_text < candidate_end &&
+             (*candidate_text == ' ' || *candidate_text == '\t'))
+        candidate_text++;
+      if (candidate_text < candidate_end && *candidate_text != ';' &&
+          measure_indent(block_end) <= base_indent)
+        break;
+      block_end =
+          candidate_end < source_end ? candidate_end + 1 : candidate_end;
+    }
+
+    char *block = strndup(scan, (size_t)(block_end - scan));
+    char *match = block ? wisp_expand_result_pattern_match(at, block) : NULL;
+    if (getenv("MONAD_WISP_STAGE_DEBUG") && block &&
+        strstr(block, "normalize-rigid? ℓ"))
+      fprintf(stderr, "[result-pattern-debug] block=[%s] result=[%s]\n", block,
+              match ? match : "<null>");
+    free(block);
+    if (!match) {
+      scan = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    if (!changed) {
+      changed = true;
+    }
+    for (const char *p = copied; p < text; p++)
+      sb_putc(&output, *p);
+    sb_puts(&output, match);
+    for (const char *p = scan; p < block_end; p++)
+      if (*p == '\n')
+        sb_putc(&output, '\n');
+    free(match);
+    scan = block_end;
+    copied = block_end;
+  }
+
+  if (!changed) {
+    sb_free(&output);
+    return strdup(source);
+  }
+  for (const char *p = copied; p < source_end; p++)
+    sb_putc(&output, *p);
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static char *wisp_expand_let_expression(ArityTable *at, const char *src) {
+  const char *start = src;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  if (strncmp(start, "let", 3) != 0 || !isspace((unsigned char)start[3]))
+    return NULL;
+
+  const char *end = start + strlen(start);
+  while (end > start && isspace((unsigned char)end[-1]))
+    end--;
+
+  const char *binding_start = start + 3;
+  while (binding_start < end && isspace((unsigned char)*binding_start))
+    binding_start++;
+  const char *equal = wisp_find_top_level_condition_equal(binding_start, end);
+  if (!equal)
+    return NULL;
+  const char *binding_end = equal;
+  while (binding_end > binding_start && isspace((unsigned char)binding_end[-1]))
+    binding_end--;
+  char *name = strndup(binding_start, (size_t)(binding_end - binding_start));
+  if (!name || !wisp_is_simple_identifier_text(name)) {
+    free(name);
+    return NULL;
+  }
+
+  const char *in = wisp_find_top_level_boolean_operator(equal + 1, end, "in");
+  if (!in) {
+    free(name);
+    return NULL;
+  }
+  const char *value_start = equal + 1;
+  while (value_start < in && isspace((unsigned char)*value_start))
+    value_start++;
+  const char *value_end = in;
+  while (value_end > value_start && isspace((unsigned char)value_end[-1]))
+    value_end--;
+  const char *body_start = in + 2;
+  while (body_start < end && isspace((unsigned char)*body_start))
+    body_start++;
+  if (value_start == value_end || body_start == end) {
+    free(name);
+    return NULL;
+  }
+
+  char *value_source = strndup(value_start, (size_t)(value_end - value_start));
+  char *body_source = strndup(body_start, (size_t)(end - body_start));
+  char *value =
+      value_source ? wisp_expand_expr_snippet(at, value_source) : NULL;
+  char *body = body_source ? (strchr(body_source, '\n')
+                                  ? wisp_expand_layout_sequence(at, body_source)
+                                  : wisp_expand_expr_snippet(at, body_source))
+                           : NULL;
+  free(value_source);
+  free(body_source);
+  if (!value || !body) {
+    free(name);
+    free(value);
+    free(body);
+    return NULL;
+  }
+
+  SB expression;
+  sb_init(&expression);
+  sb_puts(&expression, "(let ([");
+  sb_puts(&expression, name);
+  sb_putc(&expression, ' ');
+  sb_puts(&expression, value);
+  sb_puts(&expression, "]) ");
+  sb_puts(&expression, body);
+  sb_putc(&expression, ')');
+  free(name);
+  free(value);
+  free(body);
+  return sb_take(&expression);
+}
+
 static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
+  const char *source_start = src;
+  while (*source_start == ' ' || *source_start == '\t' || *source_start == '\n')
+    source_start++;
+  char *result_match = wisp_expand_result_pattern_match(at, src);
+  if (result_match)
+    return result_match;
+
+  if (wisp_starts_asm_form(source_start)) {
+    SB assembly;
+    sb_init(&assembly);
+    sb_putc(&assembly, '(');
+    sb_puts(&assembly, source_start);
+    sb_putc(&assembly, ')');
+    return sb_take(&assembly);
+  }
+  if (*source_start == '(') {
+    const char *form_head = source_start + 1;
+    while (*form_head == ' ' || *form_head == '\t' || *form_head == '\n')
+      form_head++;
+    if (strncmp(form_head, "data", 4) == 0 &&
+        (form_head[4] == ' ' || form_head[4] == '\t' || form_head[4] == '\n' ||
+         form_head[4] == ')'))
+      return strdup(src);
+  }
+  if (wisp_source_is_data_constructor_syntax(source_start))
+    return strdup(src);
+  /* Assembly operands are raw tokens; boolean infix rewriting would turn
+   * mnemonics such as `and` and `or` into ordinary expression operators. */
+  if (wisp_is_asm_expression_group(source_start))
+    return strdup(src);
+
+  char *let_expression = wisp_expand_let_expression(at, src);
+  if (let_expression)
+    return let_expression;
+
+  if (strncmp(source_start, "def ", 4) == 0 && strchr(source_start, '\n')) {
+    char *local_bindings = wisp_desugar_local_binding_continuations(src);
+    if (local_bindings && strcmp(local_bindings, src) != 0) {
+      char *expanded = wisp_expand_layout_sequence(at, local_bindings);
+      free(local_bindings);
+      return expanded;
+    }
+    free(local_bindings);
+  }
+
+  char *matrix_guard = wisp_expand_matrix_guard_call(at, src);
+  if (matrix_guard)
+    return matrix_guard;
+  char *local_guard = wisp_expand_inline_local_guard_continuation(at, src);
+  if (local_guard)
+    return local_guard;
+  char *local_definition =
+      wisp_expand_inline_local_definition_sequence(at, src);
+  if (local_definition)
+    return local_definition;
+  char *case_form = wisp_expand_case_layout(at, src);
+  if (case_form)
+    return case_form;
+
+  char *nested_case = wisp_expand_nested_case_layout(at, src, true);
+  if (nested_case) {
+    char *expanded = wisp_expand_expr_snippet(at, nested_case);
+    free(nested_case);
+    return expanded;
+  }
+
+  char *ascription = wisp_expand_parenthesized_type_ascription(at, src);
+  if (ascription) {
+    char *expanded = wisp_expand_expr_snippet(at, ascription);
+    free(ascription);
+    return expanded;
+  }
+
+  char *infix_groups = wisp_expand_parenthesized_infix_groups(at, src);
+  if (infix_groups && strcmp(infix_groups, src) != 0) {
+    char *result = wisp_expand_expr_snippet(at, infix_groups);
+    free(infix_groups);
+    return result;
+  }
+  free(infix_groups);
+
+  char *nested_lambdas = wisp_expand_nested_parenthesized_lambdas(at, src);
+  if (nested_lambdas && strcmp(nested_lambdas, src) != 0) {
+    char *expanded = wisp_expand_expr_snippet(at, nested_lambdas);
+    free(nested_lambdas);
+    return expanded;
+  }
+  free(nested_lambdas);
+
+  char *guard_lambda = wisp_expand_parenthesized_guard_lambda(at, src);
+  if (guard_lambda) {
+    char *expanded = wisp_expand_expr_snippet(at, guard_lambda);
+    free(guard_lambda);
+    return expanded;
+  }
+
+  char *compact_arithmetic = wisp_expand_compact_arithmetic(src);
+  if (compact_arithmetic) {
+    char *expanded = wisp_expand_expr_snippet(at, compact_arithmetic);
+    free(compact_arithmetic);
+    return expanded;
+  }
+
+  char *parenthesized_lambda =
+      wisp_expand_parenthesized_lambda_expression(at, src);
+  if (parenthesized_lambda)
+    return parenthesized_lambda;
+
+  char *bare_lambda = wisp_expand_bare_lambda_expression(at, src);
+  if (bare_lambda)
+    return bare_lambda;
+
+  char *operator_sections = wisp_expand_operator_sections(src);
+  if (operator_sections) {
+    char *expanded = wisp_expand_expr_snippet(at, operator_sections);
+    free(operator_sections);
+    return expanded;
+  }
+
+  const char *binding = src;
+  while (*binding == ' ' || *binding == '\t')
+    binding++;
+  if (strncmp(binding, "def ", 4) == 0) {
+    const char *name = binding + 4;
+    while (*name == ' ' || *name == '\t')
+      name++;
+    const char *name_end = name;
+    while (*name_end && *name_end != ' ' && *name_end != '\t')
+      name_end++;
+    const char *bar = name_end;
+    while (*bar == ' ' || *bar == '\t')
+      bar++;
+    if (*bar == '|' && bar[1] != '>') {
+      const char *end = src + strlen(src);
+      const char *operand = bar + 1;
+      char *values[3] = {0};
+      bool complete = true;
+      for (int i = 0; i < 3; i++) {
+        while (operand < end && isspace((unsigned char)*operand))
+          operand++;
+        const char *next = wisp_guard_expr_end(operand, end);
+        if (next == operand) {
+          complete = false;
+          break;
+        }
+        char *raw = strndup(operand, (size_t)(next - operand));
+        values[i] = wisp_expand_expr_snippet(at, raw);
+        free(raw);
+        operand = next;
+      }
+      while (operand < end && isspace((unsigned char)*operand))
+        operand++;
+      complete = complete && operand == end;
+      if (complete) {
+        SB expression;
+        sb_init(&expression);
+        sb_puts(&expression, "(def ");
+        for (const char *p = name; p < name_end; p++)
+          sb_putc(&expression, *p);
+        sb_puts(&expression, " (if ");
+        for (int i = 0; i < 3; i++) {
+          if (i)
+            sb_putc(&expression, ' ');
+          sb_puts(&expression, values[i]);
+        }
+        sb_puts(&expression, "))");
+        for (int i = 0; i < 3; i++)
+          free(values[i]);
+        return sb_take(&expression);
+      }
+      for (int i = 0; i < 3; i++)
+        free(values[i]);
+    }
+  }
+
+  char *lambda_expanded = wisp_expand_nested_lambda_body(at, src, false);
+  if (lambda_expanded) {
+    char *result = wisp_expand_expr_snippet(at, lambda_expanded);
+    free(lambda_expanded);
+    return result;
+  }
+
+  WispProtectedBracket *protected = NULL;
+  size_t protected_count = 0;
+  char *protected_source =
+      wisp_protect_multiline_brackets(at, src, &protected, &protected_count);
+  if (protected_source) {
+    char *expanded = wisp_expand_expr_snippet(at, protected_source);
+    char *restored = expanded ? wisp_restore_multiline_brackets(
+                                    expanded, protected, protected_count)
+                              : NULL;
+    free(expanded);
+    free(protected_source);
+    for (size_t i = 0; i < protected_count; i++) {
+      free(protected[i].placeholder);
+      free(protected[i].literal);
+    }
+    free(protected);
+    return restored;
+  }
+
   char *error_message = wisp_try_expand_bare_error_message(src);
   if (error_message)
     return error_message;
@@ -3368,6 +12940,9 @@ static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
   const char *group_start = src;
   while (*group_start == ' ' || *group_start == '\t')
     group_start++;
+  if (*group_start == '[' && strchr(group_start, '\n') &&
+      wisp_is_single_grouped_form(group_start))
+    return strdup(src);
   if (*group_start == '(') {
     const char *inner = group_start + 1;
     while (*inner == ' ' || *inner == '\t' || *inner == '\n')
@@ -3491,6 +13066,44 @@ static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
     }
   }
 
+  const char *expression_end = src + strlen(src);
+  if (wisp_find_top_level_boolean_operator(src, expression_end, "and") ||
+      wisp_find_top_level_boolean_operator(src, expression_end, "or"))
+    return wisp_expand_condition_snippet(at, src);
+
+  size_t comparison_len = 0;
+  const char *comparison = wisp_find_top_level_binary_guard_op(
+      src, src + strlen(src), &comparison_len);
+  bool simple_assignment = false;
+  if (comparison && comparison_len == 1 && *comparison == '=') {
+    char *lhs_candidate = wisp_trim_range_dup(src, comparison);
+    simple_assignment =
+        lhs_candidate && wisp_is_simple_identifier_text(lhs_candidate);
+    free(lhs_candidate);
+  }
+  if (strncmp(if_start, "if ", 3) != 0 && comparison && comparison_len > 0 &&
+      !simple_assignment) {
+    char *lhs_src = wisp_trim_range_dup(src, comparison);
+    char *rhs_src =
+        wisp_trim_range_dup(comparison + comparison_len, src + strlen(src));
+    char *lhs = wisp_expand_expr_snippet(at, lhs_src);
+    char *rhs = wisp_expand_expr_snippet(at, rhs_src);
+    SB expression;
+    sb_init(&expression);
+    sb_putc(&expression, '(');
+    wisp_append_guard_operator(&expression, comparison, comparison_len);
+    sb_putc(&expression, ' ');
+    sb_puts(&expression, lhs);
+    sb_putc(&expression, ' ');
+    sb_puts(&expression, rhs);
+    sb_putc(&expression, ')');
+    free(lhs_src);
+    free(rhs_src);
+    free(lhs);
+    free(rhs);
+    return sb_take(&expression);
+  }
+
   /* A quote owns the complete grouped datum following it.  Feeding this
    * through the ordinary arity expander can classify the datum as a call
    * and, in a value binding, erase it entirely (`define xs '(1 2 3)`).
@@ -3537,14 +13150,6 @@ static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
   }
   if ((quote[0] == '"' || quote[0] == '\'') && wisp_is_single_token_form(quote))
     return strdup(quote);
-  if (strncmp(quote, "asm ", 4) == 0) {
-    SB assembly;
-    sb_init(&assembly);
-    sb_putc(&assembly, '(');
-    sb_puts(&assembly, quote);
-    sb_putc(&assembly, ')');
-    return sb_take(&assembly);
-  }
   if (quote[0] == '\'' &&
       ((quote[1] == '(' || quote[1] == '[' || quote[1] == '{') ||
        (quote[1] != '\0' && quote[strlen(quote) - 1] != '\'')))
@@ -3576,10 +13181,437 @@ static char *wisp_expand_expr_snippet(ArityTable *at, const char *src) {
   return sb_take(&sb);
 }
 
+static char *wisp_expand_guarded_local_value(ArityTable *at, const char *text,
+                                             const char *line_end,
+                                             int line_indent,
+                                             const char **statement_end) {
+  if (line_indent <= 0)
+    return NULL;
+  char *line = strndup(text, (size_t)(line_end - text));
+  if (!line)
+    return NULL;
+  const char *pipe = wisp_find_top_level_pipe_range(line, line + strlen(line));
+  const char *arrow = pipe ? wisp_find_top_level_arrow(pipe + 1) : NULL;
+  if (!pipe || !arrow) {
+    free(line);
+    return NULL;
+  }
+  char *name = wisp_trim_range_dup(line, pipe);
+  char *guard = wisp_trim_range_dup(pipe + 1, arrow);
+  char *then_source = wisp_trim_range_dup(arrow + 2, line + strlen(line));
+  if (!name || !guard || !*guard || !then_source || !*then_source ||
+      !wisp_is_simple_identifier_text(name)) {
+    free(line);
+    free(name);
+    free(guard);
+    free(then_source);
+    return NULL;
+  }
+
+  const char *fallback_line_start = *line_end == '\n' ? line_end + 1 : line_end;
+  const char *fallback_line_end = fallback_line_start;
+  while (*fallback_line_end && *fallback_line_end != '\n')
+    fallback_line_end++;
+  const char *fallback_text = fallback_line_start;
+  while (fallback_text < fallback_line_end &&
+         (*fallback_text == ' ' || *fallback_text == '\t'))
+    fallback_text++;
+  if (fallback_text == fallback_line_end ||
+      measure_indent(fallback_line_start) <= line_indent) {
+    free(line);
+    free(name);
+    free(guard);
+    free(then_source);
+    return NULL;
+  }
+  char *fallback_line =
+      strndup(fallback_text, (size_t)(fallback_line_end - fallback_text));
+  const char *fallback_arrow =
+      fallback_line ? wisp_find_top_level_arrow(fallback_line) : NULL;
+  char *fallback_head = fallback_arrow
+                            ? wisp_trim_range_dup(fallback_line, fallback_arrow)
+                            : NULL;
+  char *else_source =
+      fallback_arrow
+          ? wisp_trim_range_dup(fallback_arrow + 2,
+                                fallback_line + strlen(fallback_line))
+          : NULL;
+  if (!fallback_arrow || !fallback_head ||
+      (strcmp(fallback_head, "_") != 0 &&
+       strcmp(fallback_head, "otherwise") != 0) ||
+      !else_source || !*else_source) {
+    free(line);
+    free(name);
+    free(guard);
+    free(then_source);
+    free(fallback_line);
+    free(fallback_head);
+    free(else_source);
+    return NULL;
+  }
+
+  const char *guard_head_end = guard;
+  while (*guard_head_end && *guard_head_end != ' ' && *guard_head_end != '\t')
+    guard_head_end++;
+  char *guard_head = strndup(guard, (size_t)(guard_head_end - guard));
+  char *subjects[] = {name};
+  char *condition = guard_head && wisp_guard_is_binary_op(guard_head)
+                        ? wisp_expand_pointfree_guard(at, guard, subjects, 1)
+                        : wisp_expand_condition_snippet(at, guard);
+  char *then_value = wisp_expand_expr_snippet(at, then_source);
+  char *else_value = wisp_expand_expr_snippet(at, else_source);
+  free(guard_head);
+  free(line);
+  free(guard);
+  free(then_source);
+  free(fallback_line);
+  free(fallback_head);
+  free(else_source);
+  if (!condition || !then_value || !else_value) {
+    free(name);
+    free(condition);
+    free(then_value);
+    free(else_value);
+    return NULL;
+  }
+
+  SB definition;
+  sb_init(&definition);
+  sb_puts(&definition, "(def ");
+  sb_puts(&definition, name);
+  sb_puts(&definition, " (if ");
+  sb_puts(&definition, condition);
+  sb_putc(&definition, ' ');
+  sb_puts(&definition, then_value);
+  sb_putc(&definition, ' ');
+  sb_puts(&definition, else_value);
+  sb_puts(&definition, "))");
+  free(name);
+  free(condition);
+  free(then_value);
+  free(else_value);
+  if (definition.failed) {
+    sb_free(&definition);
+    return NULL;
+  }
+  *statement_end =
+      *fallback_line_end == '\n' ? fallback_line_end + 1 : fallback_line_end;
+  return sb_take(&definition);
+}
+
+static char *wisp_expand_guarded_subject_layout(ArityTable *at,
+                                                const char *line_start,
+                                                const char *source_end,
+                                                const char **statement_end) {
+  const char *subject_end = line_start;
+  while (subject_end < source_end && *subject_end != '\n')
+    subject_end++;
+  const char *subject_text = line_start;
+  while (subject_text < subject_end &&
+         (*subject_text == ' ' || *subject_text == '\t'))
+    subject_text++;
+  if (subject_text == subject_end || strncmp(subject_text, "def ", 4) == 0 ||
+      strncmp(subject_text, "case ", 5) == 0 ||
+      strncmp(subject_text, "if ", 3) == 0)
+    return NULL;
+  char *subject_source = wisp_trim_range_dup(subject_text, subject_end);
+  if (!subject_source || !*subject_source ||
+      wisp_find_top_level_arrow(subject_source)) {
+    free(subject_source);
+    return NULL;
+  }
+  if (strncmp(subject_source, "matrix", 6) == 0 &&
+      (subject_source[6] == ' ' || subject_source[6] == '\t' ||
+       subject_source[6] == '(')) {
+    const char *open = subject_text + 6;
+    while (open < source_end && (*open == ' ' || *open == '\t'))
+      open++;
+    const char *group_end = open < source_end && *open == '('
+                                ? wisp_matching_group_end(open)
+                                : NULL;
+    if (group_end && group_end < source_end) {
+      char *matrix_source =
+          strndup(subject_text, (size_t)(group_end + 1 - subject_text));
+      char *matrix_form = matrix_source
+                              ? wisp_expand_matrix_guard_call(at, matrix_source)
+                              : NULL;
+      free(matrix_source);
+      if (matrix_form) {
+        free(subject_source);
+        *statement_end = group_end + 1;
+        return matrix_form;
+      }
+    }
+  }
+
+  const char *guard_start = subject_end < source_end && *subject_end == '\n'
+                                ? subject_end + 1
+                                : subject_end;
+  while (guard_start < source_end) {
+    const char *line_end = guard_start;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = guard_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    guard_start = line_end < source_end ? line_end + 1 : line_end;
+  }
+  const char *guard_end = guard_start;
+  while (guard_end < source_end && *guard_end != '\n')
+    guard_end++;
+  const char *guard_text = guard_start;
+  while (guard_text < guard_end && (*guard_text == ' ' || *guard_text == '\t'))
+    guard_text++;
+  int subject_indent = measure_indent(line_start);
+  int guard_indent = measure_indent(guard_start);
+  if (guard_text == guard_end || guard_indent <= subject_indent ||
+      *guard_text != '|') {
+    free(subject_source);
+    return NULL;
+  }
+  char *guard_line = strndup(guard_text, (size_t)(guard_end - guard_text));
+  const char *guard_arrow =
+      guard_line ? wisp_find_top_level_arrow(guard_line) : NULL;
+  char *guard_source =
+      guard_arrow ? wisp_trim_range_dup(guard_line + 1, guard_arrow) : NULL;
+  char *then_source = guard_arrow
+                          ? wisp_trim_range_dup(guard_arrow + 2,
+                                                guard_line + strlen(guard_line))
+                          : NULL;
+  if (!guard_arrow || !guard_source || !*guard_source || !then_source ||
+      !*then_source) {
+    free(subject_source);
+    free(guard_line);
+    free(guard_source);
+    free(then_source);
+    return NULL;
+  }
+
+  const char *fallback_start =
+      guard_end < source_end && *guard_end == '\n' ? guard_end + 1 : guard_end;
+  while (fallback_start < source_end) {
+    const char *line_end = fallback_start;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = fallback_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    fallback_start = line_end < source_end ? line_end + 1 : line_end;
+  }
+  const char *fallback_end = fallback_start;
+  while (fallback_end < source_end && *fallback_end != '\n')
+    fallback_end++;
+  const char *fallback_text = fallback_start;
+  while (fallback_text < fallback_end &&
+         (*fallback_text == ' ' || *fallback_text == '\t'))
+    fallback_text++;
+  char *fallback_line =
+      strndup(fallback_text, (size_t)(fallback_end - fallback_text));
+  const char *fallback_arrow =
+      fallback_line ? wisp_find_top_level_arrow(fallback_line) : NULL;
+  char *fallback_head = fallback_arrow
+                            ? wisp_trim_range_dup(fallback_line, fallback_arrow)
+                            : NULL;
+  char *else_inline =
+      fallback_arrow
+          ? wisp_trim_range_dup(fallback_arrow + 2,
+                                fallback_line + strlen(fallback_line))
+          : NULL;
+  if (!fallback_arrow || measure_indent(fallback_start) < guard_indent ||
+      !fallback_head ||
+      (strcmp(fallback_head, "_") != 0 &&
+       strcmp(fallback_head, "otherwise") != 0) ||
+      !else_inline) {
+    free(subject_source);
+    free(guard_line);
+    free(guard_source);
+    free(then_source);
+    free(fallback_line);
+    free(fallback_head);
+    free(else_inline);
+    return NULL;
+  }
+
+  const char *fallback_body_start =
+      fallback_end < source_end && *fallback_end == '\n' ? fallback_end + 1
+                                                         : fallback_end;
+  const char *block_end = fallback_body_start;
+  while (block_end < source_end) {
+    const char *line_end = block_end;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *text = block_end;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';' &&
+        measure_indent(block_end) <= measure_indent(fallback_start))
+      break;
+    block_end = line_end < source_end ? line_end + 1 : line_end;
+  }
+  char *else_source = NULL;
+  if (fallback_body_start < block_end) {
+    char *nested_body =
+        strndup(fallback_body_start, (size_t)(block_end - fallback_body_start));
+    char *dedented = nested_body ? wisp_dedent_layout_block(nested_body) : NULL;
+    free(nested_body);
+    else_source = dedented ? wisp_expand_layout_sequence(at, dedented) : NULL;
+    free(dedented);
+  } else if (*else_inline) {
+    else_source = strdup(else_inline);
+  }
+
+  char *subject = wisp_expand_expr_snippet(at, subject_source);
+  char *then_value = wisp_expand_expr_snippet(at, then_source);
+  char *else_value =
+      else_source ? wisp_expand_expr_snippet(at, else_source) : NULL;
+  const char *guard_head = guard_source;
+  while (*guard_head == ' ' || *guard_head == '\t')
+    guard_head++;
+  const char *operator_end = guard_head;
+  while (*operator_end && *operator_end != ' ' && *operator_end != '\t')
+    operator_end++;
+  char *operator = strndup(guard_head, (size_t)(operator_end - guard_head));
+  char *condition = NULL;
+  if (operator && wisp_guard_is_binary_op(operator) && *operator_end) {
+    char *rhs_source = strdup(operator_end);
+    char *rhs = rhs_source ? wisp_expand_expr_snippet(at, rhs_source) : NULL;
+    char *grouped_subject = subject ? wisp_wrap_expr(subject) : NULL;
+    SB comparison;
+    sb_init(&comparison);
+    if (rhs && grouped_subject) {
+      sb_putc(&comparison, '(');
+      sb_puts(&comparison, operator);
+      sb_putc(&comparison, ' ');
+      sb_puts(&comparison, grouped_subject);
+      sb_putc(&comparison, ' ');
+      sb_puts(&comparison, rhs);
+      sb_putc(&comparison, ')');
+      condition = sb_take(&comparison);
+    } else {
+      sb_free(&comparison);
+    }
+    free(rhs_source);
+    free(rhs);
+    free(grouped_subject);
+  } else {
+    condition = wisp_expand_condition_snippet(at, guard_source);
+  }
+  free(subject_source);
+  free(guard_line);
+  free(guard_source);
+  free(then_source);
+  free(fallback_line);
+  free(fallback_head);
+  free(else_inline);
+  free(else_source);
+  free(subject);
+  free(operator);
+  if (!condition || !then_value || !else_value) {
+    free(condition);
+    free(then_value);
+    free(else_value);
+    return NULL;
+  }
+
+  SB result;
+  sb_init(&result);
+  sb_puts(&result, "(if ");
+  sb_puts(&result, condition);
+  sb_putc(&result, ' ');
+  sb_puts(&result, then_value);
+  sb_putc(&result, ' ');
+  sb_puts(&result, else_value);
+  sb_putc(&result, ')');
+  free(condition);
+  free(then_value);
+  free(else_value);
+  if (result.failed) {
+    sb_free(&result);
+    return NULL;
+  }
+  *statement_end = block_end;
+  return sb_take(&result);
+}
+
 static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
+  WispProtectedBracket *protected_matches = NULL;
+  size_t protected_match_count = 0;
+  char *protected_match_source = wisp_protect_multiline_parenthesized_matches(
+      src, &protected_matches, &protected_match_count);
+  if (protected_match_source) {
+    char *expanded = wisp_expand_layout_sequence(at, protected_match_source);
+    char *restored =
+        expanded ? wisp_restore_multiline_brackets(expanded, protected_matches,
+                                                   protected_match_count)
+                 : NULL;
+    free(expanded);
+    free(protected_match_source);
+    for (size_t i = 0; i < protected_match_count; i++) {
+      free(protected_matches[i].placeholder);
+      free(protected_matches[i].literal);
+    }
+    free(protected_matches);
+    return restored;
+  }
+
+  const char *source_start = src;
+  while (*source_start == ' ' || *source_start == '\t' || *source_start == '\n')
+    source_start++;
+  char *let_expression = wisp_expand_let_expression(at, source_start);
+  if (let_expression)
+    return let_expression;
+  char *result_match = wisp_expand_result_pattern_match(at, source_start);
+  if (result_match)
+    return result_match;
+
+  if (strncmp(source_start, "def ", 4) == 0 && strchr(source_start, '\n')) {
+    char *local_bindings = wisp_desugar_local_binding_continuations(src);
+    if (local_bindings && strcmp(local_bindings, src) != 0) {
+      char *expanded = wisp_expand_layout_sequence(at, local_bindings);
+      free(local_bindings);
+      return expanded;
+    }
+    free(local_bindings);
+  }
+  char *guarded_sequence = wisp_expand_guarded_layout_sequence(at, src);
+  if (guarded_sequence)
+    return guarded_sequence;
+
+  char *guarded_generator = wisp_expand_compact_matrix_guard_generator(src);
+  if (guarded_generator) {
+    char *expanded = wisp_expand_layout_sequence(at, guarded_generator);
+    free(guarded_generator);
+    return expanded;
+  }
+
+  WispProtectedBracket *protected = NULL;
+  size_t protected_count = 0;
+  char *protected_source =
+      wisp_protect_multiline_brackets(at, src, &protected, &protected_count);
+  if (protected_source) {
+    char *expanded = wisp_expand_layout_sequence(at, protected_source);
+    char *restored = expanded ? wisp_restore_multiline_brackets(
+                                    expanded, protected, protected_count)
+                              : NULL;
+    free(expanded);
+    free(protected_source);
+    for (size_t i = 0; i < protected_count; i++) {
+      free(protected[i].placeholder);
+      free(protected[i].literal);
+    }
+    free(protected);
+    return restored;
+  }
+
   SB body;
   sb_init(&body);
   int count = 0;
+  bool binding_continuation = false;
+  int binding_indent = -1;
   const char *scan = src;
   const char *source_end = src + strlen(src);
   while (*scan) {
@@ -3597,14 +13629,93 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
 
     const char *statement_end = *line_end == '\n' ? line_end + 1 : line_end;
     char *statement = NULL;
+    int line_indent = measure_indent(line_start);
+    if (binding_continuation && line_indent < binding_indent)
+      binding_continuation = false;
+    if (binding_continuation && line_indent >= binding_indent) {
+      const char *name_end = text;
+      while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+        name_end++;
+      const char *tail = name_end;
+      while (tail < line_end && (*tail == ' ' || *tail == '\t'))
+        tail++;
+      if (name_end > text && tail < line_end &&
+          !memchr(text, '|', (size_t)(line_end - text)) && *tail != '-') {
+        SB rhs_source;
+        sb_init(&rhs_source);
+        for (const char *c = tail; c < line_end; c++)
+          sb_putc(&rhs_source, *c);
+        const char *rhs_scan = *line_end == '\n' ? line_end + 1 : line_end;
+        while (rhs_scan < source_end &&
+               wisp_text_ends_inside_group(rhs_source.data ? rhs_source.data
+                                                           : "")) {
+          const char *rhs_line_end = rhs_scan;
+          while (rhs_line_end < source_end && *rhs_line_end != '\n')
+            rhs_line_end++;
+          sb_putc(&rhs_source, '\n');
+          for (const char *c = rhs_scan; c < rhs_line_end; c++)
+            sb_putc(&rhs_source, *c);
+          rhs_scan = *rhs_line_end == '\n' ? rhs_line_end + 1 : rhs_line_end;
+        }
+        char *rhs_raw = sb_take(&rhs_source);
+        char *rhs = wisp_expand_expr_snippet(at, rhs_raw);
+        free(rhs_raw);
+        statement_end = rhs_scan;
+        SB definition;
+        sb_init(&definition);
+        sb_puts(&definition, "(def ");
+        for (const char *c = text; c < name_end; c++)
+          sb_putc(&definition, *c);
+        sb_putc(&definition, ' ');
+        sb_puts(&definition, rhs ? rhs : "(undefined)");
+        sb_putc(&definition, ')');
+        statement = sb_take(&definition);
+        free(rhs);
+      } else {
+        binding_continuation = false;
+      }
+    }
+
     if (strncmp(text, "def ", 4) == 0) {
       const char *name_start = text + 4;
       while (name_start < line_end &&
              (*name_start == ' ' || *name_start == '\t'))
         name_start++;
       const char *name_end = name_start;
-      while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
-        name_end++;
+      if (name_end < line_end && *name_end == '(') {
+        int pattern_depth = 0;
+        bool pattern_in_string = false;
+        bool tuple_pattern = false;
+        for (const char *p = name_end; p < line_end; p++) {
+          if (pattern_in_string) {
+            if (*p == '\\' && p + 1 < line_end)
+              p++;
+            else if (*p == '"')
+              pattern_in_string = false;
+            continue;
+          }
+          if (*p == '"') {
+            pattern_in_string = true;
+            continue;
+          }
+          if (*p == '(') {
+            pattern_depth++;
+          } else if (*p == ')' && --pattern_depth == 0) {
+            name_end = p + 1;
+            break;
+          } else if (*p == ',' && pattern_depth == 1) {
+            tuple_pattern = true;
+          }
+        }
+        if (!tuple_pattern || pattern_depth != 0) {
+          name_end = name_start;
+          while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+            name_end++;
+        }
+      } else {
+        while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+          name_end++;
+      }
       const char *tail = name_end;
       while (tail < line_end && (*tail == ' ' || *tail == '\t'))
         tail++;
@@ -3671,6 +13782,44 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
         char *initial_rhs = strndup(tail, (size_t)(line_end - tail));
         bool needs_continuation = wisp_text_ends_inside_group(initial_rhs);
         free(initial_rhs);
+        if (!needs_continuation) {
+          if (!wisp_find_top_level_pipe_range(tail, line_end)) {
+            char *rhs_raw = strndup(tail, (size_t)(line_end - tail));
+            char *rhs = wisp_expand_expr_snippet(at, rhs_raw);
+            free(rhs_raw);
+            SB definition;
+            sb_init(&definition);
+            sb_puts(&definition, "(def ");
+            for (const char *c = name_start; c < name_end; c++)
+              sb_putc(&definition, *c);
+            sb_putc(&definition, ' ');
+            sb_puts(&definition, rhs ? rhs : "(undefined)");
+            sb_putc(&definition, ')');
+            statement = sb_take(&definition);
+            free(rhs);
+          }
+          const char *continuation_line =
+              *line_end == '\n' ? line_end + 1 : line_end;
+          while (*continuation_line) {
+            const char *continuation_end = continuation_line;
+            while (*continuation_end && *continuation_end != '\n')
+              continuation_end++;
+            const char *continuation_text = continuation_line;
+            while (continuation_text < continuation_end &&
+                   (*continuation_text == ' ' || *continuation_text == '\t'))
+              continuation_text++;
+            if (continuation_text < continuation_end &&
+                *continuation_text != ';') {
+              binding_indent = measure_indent(continuation_line);
+              binding_continuation = binding_indent > line_indent &&
+                                     wisp_is_continued_local_binding(
+                                         continuation_text, continuation_end);
+              break;
+            }
+            continuation_line = *continuation_end == '\n' ? continuation_end + 1
+                                                          : continuation_end;
+          }
+        }
         if (needs_continuation) {
           const char *rhs_scan = *line_end == '\n' ? line_end + 1 : line_end;
           SB rhs_source;
@@ -3701,13 +13850,64 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
           statement = sb_take(&definition);
           free(rhs);
           statement_end = rhs_scan;
+          const char *continuation_line = rhs_scan;
+          while (continuation_line < source_end) {
+            const char *continuation_end = continuation_line;
+            while (continuation_end < source_end && *continuation_end != '\n')
+              continuation_end++;
+            const char *continuation_text = continuation_line;
+            while (continuation_text < continuation_end &&
+                   (*continuation_text == ' ' || *continuation_text == '\t'))
+              continuation_text++;
+            if (continuation_text < continuation_end &&
+                *continuation_text != ';') {
+              binding_indent = measure_indent(continuation_line);
+              binding_continuation = binding_indent > line_indent &&
+                                     wisp_is_continued_local_binding(
+                                         continuation_text, continuation_end);
+              break;
+            }
+            continuation_line = continuation_end < source_end
+                                    ? continuation_end + 1
+                                    : continuation_end;
+          }
         }
       }
     }
 
+    if (!statement)
+      statement = wisp_expand_guarded_subject_layout(at, line_start, source_end,
+                                                     &statement_end);
+    if (!statement)
+      statement = wisp_expand_guarded_local_value(at, text, line_end,
+                                                  line_indent, &statement_end);
     if (statement)
       goto layout_statement_ready;
-    if (strncmp(text, "if ", 3) == 0) {
+    if (strncmp(text, "case ", 5) == 0) {
+      int case_indent = measure_indent(line_start);
+      const char *nested = statement_end;
+      while (*nested) {
+        const char *nested_end = nested;
+        while (*nested_end && *nested_end != '\n')
+          nested_end++;
+        const char *nested_text = nested;
+        while (nested_text < nested_end &&
+               (*nested_text == ' ' || *nested_text == '\t'))
+          nested_text++;
+        if (nested_text == nested_end || *nested_text == ';') {
+          statement_end = *nested_end == '\n' ? nested_end + 1 : nested_end;
+          nested = statement_end;
+          continue;
+        }
+        if (measure_indent(nested) <= case_indent)
+          break;
+        statement_end = *nested_end == '\n' ? nested_end + 1 : nested_end;
+        nested = statement_end;
+      }
+      char *raw = strndup(line_start, (size_t)(statement_end - line_start));
+      statement = raw ? wisp_expand_expr_snippet(at, raw) : NULL;
+      free(raw);
+    } else if (strncmp(text, "if ", 3) == 0) {
       int if_indent = measure_indent(line_start);
       const char *then_kw = NULL;
       int depth = 0;
@@ -3748,7 +13948,13 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
       while (then_value < line_end &&
              (*then_value == ' ' || *then_value == '\t'))
         then_value++;
-      if (then_kw) {
+      const char *inline_else = then_kw ? wisp_find_top_level_boolean_operator(
+                                              then_kw + 4, line_end, "else")
+                                        : NULL;
+      if (inline_else) {
+        statement = wisp_expand_expr_snippet(at, text);
+        statement_end = *line_end == '\n' ? line_end + 1 : line_end;
+      } else if (then_kw) {
         const char *else_line = NULL;
         const char *else_text = NULL;
         const char *nested = statement_end;
@@ -3944,6 +14150,186 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
       if (statement)
         goto layout_statement_ready;
 
+      if (!then_kw) {
+        const char *then_line = statement_end;
+        const char *then_text = NULL;
+        const char *then_line_end = NULL;
+        while (then_line < source_end) {
+          then_line_end = then_line;
+          while (then_line_end < source_end && *then_line_end != '\n')
+            then_line_end++;
+          then_text = then_line;
+          while (then_text < then_line_end &&
+                 (*then_text == ' ' || *then_text == '\t'))
+            then_text++;
+          if (then_text < then_line_end && *then_text != ';')
+            break;
+          then_line =
+              then_line_end < source_end ? then_line_end + 1 : then_line_end;
+        }
+
+        bool standalone_then = then_line < source_end &&
+                               then_text < then_line_end &&
+                               measure_indent(then_line) >= if_indent &&
+                               then_line_end - then_text >= 4 &&
+                               strncmp(then_text, "then", 4) == 0 &&
+                               (then_text + 4 == then_line_end ||
+                                isspace((unsigned char)then_text[4]));
+        if (standalone_then) {
+          int then_indent = measure_indent(then_line);
+          const char *else_line =
+              then_line_end < source_end ? then_line_end + 1 : then_line_end;
+          const char *else_text = NULL;
+          const char *else_line_end = NULL;
+          while (else_line < source_end) {
+            else_line_end = else_line;
+            while (else_line_end < source_end && *else_line_end != '\n')
+              else_line_end++;
+            else_text = else_line;
+            while (else_text < else_line_end &&
+                   (*else_text == ' ' || *else_text == '\t'))
+              else_text++;
+            if (else_text == else_line_end || *else_text == ';') {
+              else_line = else_line_end < source_end ? else_line_end + 1
+                                                     : else_line_end;
+              continue;
+            }
+            int else_indent = measure_indent(else_line);
+            bool aligned_else =
+                (else_indent == if_indent || else_indent == then_indent) &&
+                else_line_end - else_text >= 4 &&
+                strncmp(else_text, "else", 4) == 0 &&
+                (else_text + 4 == else_line_end ||
+                 isspace((unsigned char)else_text[4]));
+            if (aligned_else)
+              break;
+            if (else_indent < if_indent || else_indent == if_indent)
+              break;
+            else_line =
+                else_line_end < source_end ? else_line_end + 1 : else_line_end;
+          }
+
+          if (else_line < source_end && else_text < else_line_end &&
+              strncmp(else_text, "else", 4) == 0) {
+            const char *branch_end =
+                else_line_end < source_end ? else_line_end + 1 : else_line_end;
+            const char *branch_scan = branch_end;
+            while (branch_scan < source_end) {
+              const char *branch_line_end = branch_scan;
+              while (branch_line_end < source_end && *branch_line_end != '\n')
+                branch_line_end++;
+              const char *branch_text = branch_scan;
+              while (branch_text < branch_line_end &&
+                     (*branch_text == ' ' || *branch_text == '\t'))
+                branch_text++;
+              if (branch_text == branch_line_end || *branch_text == ';') {
+                branch_end = branch_line_end < source_end ? branch_line_end + 1
+                                                          : branch_line_end;
+                branch_scan = branch_end;
+                continue;
+              }
+              if (measure_indent(branch_scan) <= if_indent)
+                break;
+              branch_end = branch_line_end < source_end ? branch_line_end + 1
+                                                        : branch_line_end;
+              branch_scan = branch_end;
+            }
+
+            const char *then_value = then_text + 4;
+            while (then_value < then_line_end &&
+                   (*then_value == ' ' || *then_value == '\t'))
+              then_value++;
+            SB then_source_sb;
+            sb_init(&then_source_sb);
+            if (then_value < then_line_end)
+              wisp_sb_putn(&then_source_sb, then_value,
+                           (size_t)(then_line_end - then_value));
+            const char *then_body_start =
+                then_line_end < source_end ? then_line_end + 1 : then_line_end;
+            if (then_body_start < else_line) {
+              if (then_value < then_line_end)
+                sb_putc(&then_source_sb, '\n');
+              wisp_sb_putn(&then_source_sb, then_body_start,
+                           (size_t)(else_line - then_body_start));
+            }
+            char *then_source_raw = sb_take(&then_source_sb);
+            char *then_source = then_source_raw
+                                    ? wisp_dedent_layout_block(then_source_raw)
+                                    : NULL;
+            free(then_source_raw);
+            char *then_expr =
+                then_source
+                    ? (strchr(then_source, '\n')
+                           ? wisp_expand_layout_sequence(at, then_source)
+                           : wisp_expand_expr_snippet(at, then_source))
+                    : NULL;
+            free(then_source);
+
+            const char *else_value = else_text + 4;
+            while (else_value < else_line_end &&
+                   (*else_value == ' ' || *else_value == '\t'))
+              else_value++;
+            SB else_source_sb;
+            sb_init(&else_source_sb);
+            if (else_value < else_line_end)
+              wisp_sb_putn(&else_source_sb, else_value,
+                           (size_t)(else_line_end - else_value));
+            const char *else_body_start =
+                else_line_end < source_end ? else_line_end + 1 : else_line_end;
+            if (else_body_start < branch_end) {
+              if (else_value < else_line_end)
+                sb_putc(&else_source_sb, '\n');
+              wisp_sb_putn(&else_source_sb, else_body_start,
+                           (size_t)(branch_end - else_body_start));
+            }
+            char *else_source_raw = sb_take(&else_source_sb);
+            char *else_source = else_source_raw
+                                    ? wisp_dedent_layout_block(else_source_raw)
+                                    : NULL;
+            free(else_source_raw);
+            char *else_expr =
+                else_source && *else_source
+                    ? (strchr(else_source, '\n')
+                           ? wisp_expand_layout_sequence(at, else_source)
+                           : wisp_expand_expr_snippet(at, else_source))
+                    : strdup("()");
+            free(else_source);
+
+            char *condition_source = wisp_trim_range_dup(text + 3, line_end);
+            char *condition =
+                condition_source
+                    ? wisp_expand_condition_snippet(at, condition_source)
+                    : NULL;
+            free(condition_source);
+            char *condition_form = condition ? wisp_wrap_expr(condition) : NULL;
+            char *then_form = then_expr ? wisp_wrap_expr(then_expr) : NULL;
+            char *else_form = else_expr ? wisp_wrap_expr(else_expr) : NULL;
+            if (condition_form && then_form && else_form) {
+              SB conditional;
+              sb_init(&conditional);
+              sb_puts(&conditional, "(if ");
+              sb_puts(&conditional, condition_form);
+              sb_putc(&conditional, ' ');
+              sb_puts(&conditional, then_form);
+              sb_putc(&conditional, ' ');
+              sb_puts(&conditional, else_form);
+              sb_putc(&conditional, ')');
+              statement = sb_take(&conditional);
+            }
+            free(condition);
+            free(condition_form);
+            free(then_expr);
+            free(then_form);
+            free(else_expr);
+            free(else_form);
+            statement_end = branch_end;
+          }
+        }
+      }
+
+      if (statement)
+        goto layout_statement_ready;
+
       const char *nested = statement_end;
       while (*nested) {
         const char *nested_end = nested;
@@ -3981,7 +14367,8 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
        * as one expression instead of emitting the head as a value by itself. */
       char *head = strndup(text, (size_t)(line_end - text));
       if (!head)
-        READER_ERROR(1, 1, "out of memory copying layout call head");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                        "out of memory copying layout call head");
       bool bare_head = wisp_is_single_token_form(head);
       free(head);
       if (bare_head) {
@@ -4010,15 +14397,286 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
           multiline_call = true;
         }
       }
-      char *raw = strndup(line_start, (size_t)(statement_end - line_start));
-      if (multiline_call) {
-        char *call_form = wisp_wrap_expr(raw);
-        statement = wisp_expand_expr_snippet(at, call_form);
-        free(call_form);
-      } else {
-        statement = wisp_expand_expr_snippet(at, raw);
+      const char *call_head_end = text;
+      while (call_head_end < line_end && *call_head_end != ' ' &&
+             *call_head_end != '\t' && *call_head_end != '\n' &&
+             *call_head_end != '\r')
+        call_head_end++;
+      size_t call_head_length = (size_t)(call_head_end - text);
+      char call_head[256];
+      bool has_fixed_call_head = false;
+      bool constructor_call_head =
+          call_head_length > 0 && text[0] >= 'A' && text[0] <= 'Z';
+      if (call_head_length > 0 && call_head_length < sizeof(call_head) &&
+          (((text[0] >= 'a' && text[0] <= 'z') || text[0] == '_') ||
+           constructor_call_head)) {
+        memcpy(call_head, text, call_head_length);
+        call_head[call_head_length] = '\0';
+        has_fixed_call_head = wisp_lookup_arity(at, call_head) > 0;
       }
-      free(raw);
+      /* A known, under-applied call owns its indented arguments regardless
+       * of whether the next argument starts with a parenthesis. Splitting
+       * a plain identifier continuation into statements silently returns
+       * the last argument instead of the call's result. */
+      if (!multiline_call && has_fixed_call_head &&
+          !wisp_line_has_complete_fixed_call(at, text, line_end)) {
+        int statement_indent = measure_indent(line_start);
+        SB call_source;
+        sb_init(&call_source);
+        for (const char *c = line_start; c < line_end; c++)
+          sb_putc(&call_source, *c);
+        const char *continuation = statement_end;
+        while (!wisp_line_has_complete_fixed_call(
+                   at, call_source.data,
+                   call_source.data + strlen(call_source.data)) &&
+               *continuation) {
+          const char *continuation_end = continuation;
+          while (*continuation_end && *continuation_end != '\n')
+            continuation_end++;
+          const char *continuation_text = continuation;
+          while (continuation_text < continuation_end &&
+                 (*continuation_text == ' ' || *continuation_text == '\t'))
+            continuation_text++;
+          if (continuation_text == continuation_end ||
+              *continuation_text == ';') {
+            statement_end = *continuation_end == '\n' ? continuation_end + 1
+                                                      : continuation_end;
+            continuation = statement_end;
+            continue;
+          }
+          if (measure_indent(continuation) <= statement_indent)
+            break;
+          sb_putc(&call_source, '\n');
+          for (const char *c = continuation; c < continuation_end; c++)
+            sb_putc(&call_source, *c);
+          statement_end = *continuation_end == '\n' ? continuation_end + 1
+                                                    : continuation_end;
+          continuation = statement_end;
+          multiline_call = true;
+        }
+        sb_free(&call_source);
+      }
+      bool generate_with_layout_lambda =
+          !multiline_call && strncmp(text, "generate ", 9) == 0;
+      if (generate_with_layout_lambda) {
+        int statement_indent = measure_indent(line_start);
+        const char *continuation = statement_end;
+        while (*continuation) {
+          const char *continuation_end = continuation;
+          while (*continuation_end && *continuation_end != '\n')
+            continuation_end++;
+          const char *continuation_text = continuation;
+          while (continuation_text < continuation_end &&
+                 (*continuation_text == ' ' || *continuation_text == '\t'))
+            continuation_text++;
+          if (continuation_text == continuation_end ||
+              *continuation_text == ';') {
+            statement_end = *continuation_end == '\n' ? continuation_end + 1
+                                                      : continuation_end;
+            continuation = statement_end;
+            continue;
+          }
+          if (measure_indent(continuation) <= statement_indent)
+            break;
+          char *continuation_form =
+              strndup(continuation_text,
+                      (size_t)(continuation_end - continuation_text));
+          if (!continuation_form)
+            break;
+          bool explicit_lambda =
+              strncmp(continuation_form, "(lambda", 7) == 0 ||
+              strncmp(continuation_form, "lambda", 6) == 0;
+          const char *arrow = wisp_find_top_level_arrow(continuation_form);
+          bool arrow_lambda = arrow != NULL;
+          if (arrow_lambda) {
+            const char *parameter = continuation_form;
+            while (parameter < arrow &&
+                   (*parameter == ' ' || *parameter == '\t'))
+              parameter++;
+            size_t parameter_count = 0;
+            while (parameter < arrow) {
+              const char *end = parameter;
+              while (end < arrow && *end != ' ' && *end != '\t')
+                end++;
+              char *name = strndup(parameter, (size_t)(end - parameter));
+              bool valid = name && strcmp(name, "_") != 0 &&
+                           wisp_is_simple_identifier_text(name);
+              free(name);
+              if (!valid) {
+                arrow_lambda = false;
+                break;
+              }
+              parameter_count++;
+              parameter = end;
+              while (parameter < arrow &&
+                     (*parameter == ' ' || *parameter == '\t'))
+                parameter++;
+            }
+            arrow_lambda = arrow_lambda && parameter_count > 0;
+          }
+          free(continuation_form);
+          if (!explicit_lambda && !arrow_lambda)
+            break;
+          statement_end = *continuation_end == '\n' ? continuation_end + 1
+                                                    : continuation_end;
+          multiline_call = true;
+          break;
+        }
+      }
+      char *source_line = strndup(text, (size_t)(line_end - text));
+      bool source_line_is_grouped =
+          wisp_text_ends_inside_group(source_line) ||
+          wisp_has_incomplete_lambda_form(source_line);
+      if (!multiline_call && source_line_is_grouped) {
+        int statement_indent = measure_indent(line_start);
+        SB grouped_source;
+        sb_init(&grouped_source);
+        for (const char *c = line_start; c < line_end; c++)
+          sb_putc(&grouped_source, *c);
+        const char *continuation = statement_end;
+        while ((wisp_text_ends_inside_group(grouped_source.data) ||
+                wisp_has_incomplete_lambda_form(grouped_source.data)) &&
+               *continuation) {
+          const char *continuation_end = continuation;
+          while (*continuation_end && *continuation_end != '\n')
+            continuation_end++;
+          const char *continuation_text = continuation;
+          while (continuation_text < continuation_end &&
+                 (*continuation_text == ' ' || *continuation_text == '\t'))
+            continuation_text++;
+          if (continuation_text == continuation_end ||
+              *continuation_text == ';') {
+            sb_putc(&grouped_source, '\n');
+            for (const char *c = continuation; c < continuation_end; c++)
+              sb_putc(&grouped_source, *c);
+            statement_end = *continuation_end == '\n' ? continuation_end + 1
+                                                      : continuation_end;
+            continuation = statement_end;
+            continue;
+          }
+          if (measure_indent(continuation) <= statement_indent)
+            break;
+          sb_putc(&grouped_source, '\n');
+          for (const char *c = continuation; c < continuation_end; c++)
+            sb_putc(&grouped_source, *c);
+          statement_end = *continuation_end == '\n' ? continuation_end + 1
+                                                    : continuation_end;
+          continuation = statement_end;
+          multiline_call = true;
+        }
+        sb_free(&grouped_source);
+      }
+      free(source_line);
+      bool trailing_infix_operator =
+          wisp_line_ends_with_infix_operator(text, line_end);
+      if (trailing_infix_operator) {
+        int statement_indent = measure_indent(line_start);
+        SB continued;
+        sb_init(&continued);
+        for (const char *c = line_start; c < line_end; c++)
+          sb_putc(&continued, *c);
+        const char *continuation = statement_end;
+        while (continuation < source_end && trailing_infix_operator) {
+          const char *continuation_end = continuation;
+          while (continuation_end < source_end && *continuation_end != '\n')
+            continuation_end++;
+          const char *continuation_text = continuation;
+          while (continuation_text < continuation_end &&
+                 (*continuation_text == ' ' || *continuation_text == '\t'))
+            continuation_text++;
+          if (continuation_text == continuation_end ||
+              *continuation_text == ';') {
+            continuation = continuation_end < source_end ? continuation_end + 1
+                                                         : continuation_end;
+            statement_end = continuation;
+            continue;
+          }
+          if (measure_indent(continuation) < statement_indent)
+            break;
+          sb_putc(&continued, '\n');
+          for (const char *c = continuation; c < continuation_end; c++)
+            sb_putc(&continued, *c);
+          continuation = continuation_end < source_end ? continuation_end + 1
+                                                       : continuation_end;
+          statement_end = continuation;
+          const char *last_text = continuation_text;
+          const char *last_end = continuation_end;
+          char *head = strndup(continuation_text,
+                               (size_t)(continuation_end - continuation_text));
+          bool bare_head = head && wisp_is_single_token_form(head);
+          int head_arity = head ? wisp_lookup_arity(at, head) : -2;
+          free(head);
+          if (bare_head) {
+            int head_indent = measure_indent(continuation);
+            SB call_source;
+            sb_init(&call_source);
+            if (head_arity > 0)
+              for (const char *c = continuation; c < continuation_end; c++)
+                sb_putc(&call_source, *c);
+            while (continuation < source_end) {
+              if (head_arity > 0 &&
+                  wisp_line_has_complete_fixed_call(
+                      at, call_source.data,
+                      call_source.data + strlen(call_source.data)))
+                break;
+              const char *argument_end = continuation;
+              while (argument_end < source_end && *argument_end != '\n')
+                argument_end++;
+              const char *argument_text = continuation;
+              while (argument_text < argument_end &&
+                     (*argument_text == ' ' || *argument_text == '\t'))
+                argument_text++;
+              if (argument_text == argument_end || *argument_text == ';') {
+                statement_end =
+                    argument_end < source_end ? argument_end + 1 : argument_end;
+                continuation = statement_end;
+                continue;
+              }
+              int argument_indent = measure_indent(continuation);
+              if (argument_indent <
+                  (head_arity > 0 ? head_indent : head_indent + 1)) {
+                break;
+              }
+              sb_putc(&continued, '\n');
+              for (const char *c = continuation; c < argument_end; c++)
+                sb_putc(&continued, *c);
+              if (head_arity > 0) {
+                sb_putc(&call_source, '\n');
+                for (const char *c = continuation; c < argument_end; c++)
+                  sb_putc(&call_source, *c);
+              }
+              last_text = argument_text;
+              last_end = argument_end;
+              statement_end =
+                  argument_end < source_end ? argument_end + 1 : argument_end;
+              continuation = statement_end;
+            }
+            sb_free(&call_source);
+          }
+          trailing_infix_operator =
+              wisp_line_ends_with_infix_operator(last_text, last_end);
+        }
+        char *raw = sb_take(&continued);
+        statement = raw ? wisp_expand_expr_snippet(at, raw) : NULL;
+        free(raw);
+      } else {
+        char *raw = strndup(line_start, (size_t)(statement_end - line_start));
+        if (generate_with_layout_lambda && multiline_call && raw) {
+          char *callback_form = wisp_expand_inline_generate_arrow(raw);
+          if (callback_form) {
+            free(raw);
+            raw = callback_form;
+          }
+        }
+        if (multiline_call) {
+          char *call_form = wisp_wrap_expr(raw);
+          statement = wisp_expand_expr_snippet(at, call_form);
+          free(call_form);
+        } else {
+          statement = wisp_expand_expr_snippet(at, raw);
+        }
+        free(raw);
+      }
     }
 
   layout_statement_ready:
@@ -4227,8 +14885,9 @@ static const char *wisp_find_top_level_condition_equal(const char *start,
     }
 
     if (depth == 0 && *p == '=' && !(p + 1 < end && p[1] == '=') &&
-        !(p + 1 < end && p[1] == '>') && !(p > start && p[-1] == '<') &&
-        !(p > start && p[-1] == '>') && !(p > start && p[-1] == '!')) {
+        !(p + 1 < end && p[1] == '>') && !(p + 1 < end && p[1] == '?') &&
+        !(p > start && p[-1] == '<') && !(p > start && p[-1] == '>') &&
+        !(p > start && p[-1] == '!') && !(p > start && p[-1] == '/')) {
       return p;
     }
   }
@@ -4236,19 +14895,503 @@ static const char *wisp_find_top_level_condition_equal(const char *start,
   return NULL;
 }
 
+static char *wisp_lower_named_instance_header(const char *line,
+                                              char **instance_name) {
+  if (!line || strncmp(line, "instance", 8) != 0 ||
+      (line[8] != ' ' && line[8] != '\t'))
+    return NULL;
+
+  const char *name_start = line + 8;
+  while (*name_start == ' ' || *name_start == '\t')
+    name_start++;
+  const char *name_end = name_start;
+  while (*name_end && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  if (name_end == name_start)
+    return NULL;
+
+  const char *class_start = name_end;
+  while (*class_start == ' ' || *class_start == '\t')
+    class_start++;
+  if (*class_start != ':')
+    return NULL;
+  class_start++;
+  while (*class_start == ' ' || *class_start == '\t')
+    class_start++;
+
+  const char *class_end = class_start;
+  while (*class_end && *class_end != ' ' && *class_end != '\t')
+    class_end++;
+  if (class_end == class_start)
+    return NULL;
+
+  const char *type_start = class_end;
+  while (*type_start == ' ' || *type_start == '\t')
+    type_start++;
+  const char *type_end = line + strlen(line);
+  while (type_end > type_start && (type_end[-1] == ' ' || type_end[-1] == '\t'))
+    type_end--;
+  if (type_end == type_start)
+    return NULL;
+
+  *instance_name = strndup(name_start, (size_t)(name_end - name_start));
+  size_t class_length = (size_t)(class_end - class_start);
+  size_t type_length = (size_t)(type_end - type_start);
+  size_t prefix_length = sizeof("instance ") - 1 + class_length + 1;
+  char *lowered = malloc(prefix_length + type_length + 1);
+  if (!lowered) {
+    free(*instance_name);
+    *instance_name = NULL;
+    return NULL;
+  }
+  memcpy(lowered, "instance ", sizeof("instance ") - 1);
+  memcpy(lowered + sizeof("instance ") - 1, class_start, class_length);
+  lowered[prefix_length - 1] = ' ';
+  memcpy(lowered + prefix_length, type_start, type_length);
+  lowered[prefix_length + type_length] = '\0';
+  return lowered;
+}
+
+static char *wisp_strip_instance_argument_braces(const char *start,
+                                                 const char *end) {
+  SB result;
+  sb_init(&result);
+  for (const char *cursor = start; cursor < end;) {
+    if (cursor + 1 < end && cursor[0] == '{' && cursor[1] == '{') {
+      const char *close = cursor + 2;
+      while (close + 1 < end && !(close[0] == '}' && close[1] == '}'))
+        close++;
+      if (close + 1 < end) {
+        for (const char *inside = cursor + 2; inside < close; inside++)
+          sb_putc(&result, *inside);
+        cursor = close + 2;
+        continue;
+      }
+    }
+    sb_putc(&result, *cursor++);
+  }
+  return sb_take(&result);
+}
+
+static char *wisp_lower_named_instance_clause(const char *line,
+                                              const char *instance_name) {
+  if (!line || !instance_name)
+    return NULL;
+  size_t name_length = strlen(instance_name);
+  if (strncmp(line, instance_name, name_length) != 0 ||
+      (line[name_length] != ' ' && line[name_length] != '\t'))
+    return NULL;
+
+  const char *member_start = line + name_length;
+  while (*member_start == ' ' || *member_start == '\t')
+    member_start++;
+  if (*member_start != '.')
+    return NULL;
+  member_start++;
+  const char *member_end = member_start;
+  while (*member_end && *member_end != ' ' && *member_end != '\t')
+    member_end++;
+  if (member_end == member_start)
+    return NULL;
+
+  const char *line_end = line + strlen(line);
+  const char *equals =
+      wisp_find_top_level_condition_equal(member_end, line_end);
+  size_t member_length = (size_t)(member_end - member_start);
+  const unsigned char *member_name = (const unsigned char *)member_start;
+  bool associated_type = isupper(*member_name);
+  if (equals && associated_type) {
+    char *equation_args =
+        wisp_strip_instance_argument_braces(member_end, equals);
+    const char *rhs = equals + 1;
+    while (rhs < line_end && (*rhs == ' ' || *rhs == '\t'))
+      rhs++;
+    size_t rhs_length = (size_t)(line_end - rhs);
+    SB lowered;
+    sb_init(&lowered);
+    sb_puts(&lowered, "type ");
+    for (size_t i = 0; i < member_length; i++)
+      sb_putc(&lowered, member_start[i]);
+    sb_puts(&lowered, equation_args);
+    sb_puts(&lowered, " = ");
+    for (size_t i = 0; i < rhs_length; i++)
+      sb_putc(&lowered, rhs[i]);
+    free(equation_args);
+    return sb_take(&lowered);
+  }
+
+  const char *pattern_end = equals ? equals : line_end;
+  char *pattern_args =
+      wisp_strip_instance_argument_braces(member_end, pattern_end);
+  const char *body = equals ? equals + 1 : NULL;
+  while (body && body < line_end && (*body == ' ' || *body == '\t'))
+    body++;
+  size_t body_length = body ? (size_t)(line_end - body) : 0;
+  SB lowered;
+  sb_init(&lowered);
+  for (size_t i = 0; i < member_length; i++)
+    sb_putc(&lowered, member_start[i]);
+  sb_puts(&lowered, pattern_args);
+  if (!equals) {
+    free(pattern_args);
+    return sb_take(&lowered);
+  }
+  sb_puts(&lowered, " -> ");
+  wisp_sb_putn(&lowered, body, body_length);
+  free(pattern_args);
+  return sb_take(&lowered);
+}
+
+static char *wisp_lower_record_header(const char *line) {
+  if (!line || strncmp(line, "record", 6) != 0 ||
+      (line[6] != ' ' && line[6] != '\t'))
+    return NULL;
+
+  const char *name_start = line + 6;
+  while (*name_start == ' ' || *name_start == '\t')
+    name_start++;
+  const char *name_end = name_start;
+  while (*name_end && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  if (name_end == name_start)
+    return NULL;
+
+  const char *type_var_start = NULL;
+  const char *type_var_end = NULL;
+  for (const char *cursor = name_end; *cursor; cursor++) {
+    if (*cursor != '(')
+      continue;
+    const char *group_end = cursor + 1;
+    int depth = 1;
+    while (*group_end && depth > 0) {
+      if (*group_end == '(')
+        depth++;
+      else if (*group_end == ')')
+        depth--;
+      if (depth > 0)
+        group_end++;
+    }
+    if (depth != 0)
+      break;
+    const char *colon =
+        memchr(cursor + 1, ':', (size_t)(group_end - cursor - 1));
+    if (colon) {
+      const char *start = cursor + 1;
+      while (start < colon && (*start == ' ' || *start == '\t'))
+        start++;
+      const char *end = start;
+      while (end < colon && *end != ' ' && *end != '\t')
+        end++;
+      if (end > start && isupper((unsigned char)*start)) {
+        type_var_start = start;
+        type_var_end = end;
+        break;
+      }
+    }
+    cursor = group_end;
+  }
+  if (!type_var_start)
+    return NULL;
+
+  size_t name_length = (size_t)(name_end - name_start);
+  size_t type_var_length = (size_t)(type_var_end - type_var_start);
+  size_t length = sizeof("class  ") - 1 + name_length + type_var_length;
+  char *lowered = malloc(length + 1);
+  if (!lowered)
+    return NULL;
+  size_t offset = 0;
+  memcpy(lowered + offset, "class ", sizeof("class ") - 1);
+  offset += sizeof("class ") - 1;
+  memcpy(lowered + offset, name_start, name_length);
+  offset += name_length;
+  lowered[offset++] = ' ';
+  memcpy(lowered + offset, type_var_start, type_var_length);
+  offset += type_var_length;
+  lowered[offset] = '\0';
+  return lowered;
+}
+
+static char *wisp_lower_record_field(const char *line) {
+  if (!line)
+    return NULL;
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+  const char *colon = NULL;
+  for (const char *cursor = line; *cursor; cursor++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*cursor == '\\')
+        escape = true;
+      else if ((in_string && *cursor == '"') || (in_char && *cursor == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*cursor == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*cursor == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*cursor == '(' || *cursor == '[' || *cursor == '{') {
+      depth++;
+      continue;
+    }
+    if (*cursor == ')' || *cursor == ']' || *cursor == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && *cursor == ':' && (cursor == line || cursor[-1] != ':') &&
+        cursor[1] != ':') {
+      colon = cursor;
+      break;
+    }
+  }
+  if (!colon)
+    return NULL;
+
+  size_t prefix_length = (size_t)(colon - line);
+  size_t suffix_length = strlen(colon + 1);
+  const unsigned char *field_name = (const unsigned char *)line;
+  while (*field_name == ' ' || *field_name == '\t')
+    field_name++;
+  size_t associated_prefix_length =
+      isupper(*field_name) ? sizeof("type ") - 1 : 0;
+  char *lowered =
+      malloc(associated_prefix_length + prefix_length + suffix_length + 3);
+  if (!lowered)
+    return NULL;
+  if (associated_prefix_length)
+    memcpy(lowered, "type ", associated_prefix_length);
+  memcpy(lowered + associated_prefix_length, line, prefix_length);
+  size_t offset = associated_prefix_length + prefix_length;
+  lowered[offset++] = ':';
+  lowered[offset++] = ':';
+  memcpy(lowered + offset, colon + 1, suffix_length + 1);
+  return lowered;
+}
+
+static const char *wisp_find_top_level_binary_guard_op(const char *start,
+                                                       const char *end,
+                                                       size_t *op_len);
+
+static const char *wisp_find_top_level_boolean_operator(const char *start,
+                                                        const char *end,
+                                                        const char *name) {
+  size_t length = strlen(name);
+  int depth = 0;
+  bool in_str = false;
+  bool in_char = false;
+  bool escape = false;
+
+  for (const char *p = start; p + length <= end; p++) {
+    if (in_str) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if (*p == '"')
+        in_str = false;
+      continue;
+    }
+    if (in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if (*p == '\'')
+        in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_str = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0 || (p > start && !isspace((unsigned char)p[-1])) ||
+        (p + length < end && !isspace((unsigned char)p[length])))
+      continue;
+    if (strncmp(p, name, length) == 0)
+      return p;
+  }
+  return NULL;
+}
+
+static char *wisp_expand_condition_operand(ArityTable *at, const char *source) {
+  const char *start = source;
+  while (*start == ' ' || *start == '\t' || *start == '\n')
+    start++;
+  const char *line_end = strchr(start, '\n');
+  const char *end = start + strlen(start);
+  bool has_boolean_operator =
+      wisp_find_top_level_boolean_operator(start, end, "and") ||
+      wisp_find_top_level_boolean_operator(start, end, "or");
+  if (line_end && !has_boolean_operator) {
+    char *head = wisp_trim_range_dup(start, line_end);
+    bool multiline_call = head && wisp_is_single_token_form(head) &&
+                          wisp_lookup_arity(at, head) > 0;
+    free(head);
+    if (multiline_call)
+      return wisp_expand_layout_sequence(at, source);
+  }
+  return wisp_expand_condition_snippet(at, source);
+}
+
 static char *wisp_expand_condition_snippet(ArityTable *at, const char *src) {
   const char *start = src;
   while (*start == ' ' || *start == '\t')
     start++;
 
-  const char *end = get_logical_line_end(start);
+  const char *end = start + strlen(start);
   while (end > start && (*(end - 1) == ' ' || *(end - 1) == '\t'))
     end--;
 
+  /* Preserve Boolean precedence while expanding the comparison atoms.  If
+   * the whole condition is sent through the equality expander, e.g.
+   * `r = i and k = i`, the first equality incorrectly absorbs the second. */
+  const char *logic = wisp_find_top_level_boolean_operator(start, end, "or");
+  const char *operator_name = "or";
+  if (!logic) {
+    logic = wisp_find_top_level_boolean_operator(start, end, "and");
+    operator_name = "and";
+  }
+  if (logic) {
+    const char *right_start = logic + strlen(operator_name);
+    char *left_src = wisp_trim_range_dup(start, logic);
+    char *right_src = wisp_trim_range_dup(right_start, end);
+    char *left = wisp_expand_condition_operand(at, left_src);
+    char *right = wisp_expand_condition_operand(at, right_src);
+    SB out;
+    sb_init(&out);
+    sb_putc(&out, '(');
+    sb_puts(&out, operator_name);
+    sb_putc(&out, ' ');
+    sb_puts(&out, left);
+    sb_putc(&out, ' ');
+    sb_puts(&out, right);
+    sb_putc(&out, ')');
+    free(left_src);
+    free(right_src);
+    free(left);
+    free(right);
+    return sb_take(&out);
+  }
+
+  size_t comparison_len = 0;
+  const char *comparison =
+      wisp_find_top_level_binary_guard_op(start, end, &comparison_len);
+  if (comparison) {
+    char *lhs_src = wisp_trim_range_dup(start, comparison);
+    char *rhs_src = wisp_trim_range_dup(comparison + comparison_len, end);
+    char *lhs = wisp_expand_expr_snippet(at, lhs_src);
+    char *rhs = wisp_expand_expr_snippet(at, rhs_src);
+    SB out;
+    sb_init(&out);
+    sb_putc(&out, '(');
+    wisp_append_guard_operator(&out, comparison, comparison_len);
+    sb_putc(&out, ' ');
+    sb_puts(&out, lhs);
+    sb_putc(&out, ' ');
+    sb_puts(&out, rhs);
+    sb_putc(&out, ')');
+    free(lhs_src);
+    free(rhs_src);
+    free(lhs);
+    free(rhs);
+    return sb_take(&out);
+  }
+
   const char *eq = wisp_find_top_level_condition_equal(start, end);
 
-  if (!eq)
+  if (!eq) {
+    SB nested;
+    sb_init(&nested);
+    bool changed = false;
+    bool in_string = false;
+    for (const char *p = start; p < end;) {
+      if (in_string) {
+        sb_putc(&nested, *p);
+        if (*p == '\\' && p + 1 < end) {
+          sb_putc(&nested, p[1]);
+          p += 2;
+        } else {
+          if (*p == '"')
+            in_string = false;
+          p++;
+        }
+        continue;
+      }
+      if (*p == '"') {
+        in_string = true;
+        sb_putc(&nested, *p++);
+        continue;
+      }
+      if (*p == '(') {
+        const char *group_end = wisp_matching_group_end(p);
+        const char *call_name_end = p;
+        while (call_name_end > start &&
+               isspace((unsigned char)call_name_end[-1]))
+          call_name_end--;
+        const char *call_name_start = call_name_end;
+        while (call_name_start > start &&
+               (isalnum((unsigned char)call_name_start[-1]) ||
+                call_name_start[-1] == '_' || call_name_start[-1] == '-' ||
+                call_name_start[-1] == '?' || call_name_start[-1] == '!'))
+          call_name_start--;
+        bool predicate_argument =
+            call_name_end > call_name_start && call_name_end[-1] == '?';
+        bool complete_group = p == start && group_end && group_end + 1 == end;
+        if (group_end && group_end < end &&
+            (predicate_argument || complete_group)) {
+          char *inner = strndup(p + 1, (size_t)(group_end - p - 1));
+          size_t comparison_len = 0;
+          const char *inner_end = inner ? inner + strlen(inner) : NULL;
+          bool has_condition =
+              inner &&
+              (wisp_find_top_level_boolean_operator(inner, inner_end, "and") ||
+               wisp_find_top_level_boolean_operator(inner, inner_end, "or") ||
+               wisp_find_top_level_binary_guard_op(inner, inner_end,
+                                                   &comparison_len) ||
+               wisp_find_top_level_condition_equal(inner, inner_end));
+          char *expanded =
+              has_condition ? wisp_expand_condition_snippet(at, inner) : NULL;
+          free(inner);
+          if (expanded) {
+            sb_putc(&nested, '(');
+            sb_puts(&nested, expanded);
+            sb_putc(&nested, ')');
+            free(expanded);
+            p = group_end + 1;
+            changed = true;
+            continue;
+          }
+        }
+      }
+      sb_putc(&nested, *p++);
+    }
+    if (changed) {
+      return sb_take(&nested);
+    }
+    sb_free(&nested);
     return wisp_expand_expr_snippet(at, src);
+  }
 
   char *lhs_src = wisp_trim_range_dup(start, eq);
   char *rhs_src = wisp_trim_range_dup(eq + 1, end);
@@ -4271,10 +15414,6 @@ static char *wisp_expand_condition_snippet(ArityTable *at, const char *src) {
 
   return sb_take(&out);
 }
-
-static const char *wisp_find_top_level_binary_guard_op(const char *start,
-                                                       const char *end,
-                                                       size_t *op_len);
 
 static char *wisp_expand_guard_without_subjects(ArityTable *at,
                                                 const char *src) {
@@ -4300,8 +15439,7 @@ static char *wisp_expand_guard_without_subjects(ArityTable *at,
       SB out;
       sb_init(&out);
       sb_putc(&out, '(');
-      for (size_t i = 0; i < op_len; i++)
-        sb_putc(&out, op[i]);
+      wisp_append_guard_operator(&out, op, op_len);
       sb_putc(&out, ' ');
       sb_puts(&out, lhs);
       sb_putc(&out, ' ');
@@ -4334,8 +15472,89 @@ static char *wisp_try_expand_simple_where_letrec(ArityTable *at,
                                                  const char *body_src);
 static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
                                          char **subjects, int subject_count);
+static bool wisp_guard_has_top_level_logic(const char *source);
 static bool wisp_name_looks_unary_predicate(const char *name);
 static int measure_indent(const char *s);
+
+static char *wisp_make_submethod_form(ArityTable *at, const char *method_header,
+                                      const char *pattern,
+                                      const char *inherited_body,
+                                      const char *sub_name,
+                                      const char *sub_body) {
+  if (!at || !method_header || !pattern || !sub_name || !sub_body)
+    return NULL;
+
+  const char *name = method_header + 6;
+  while (*name == ' ' || *name == '\t')
+    name++;
+  const char *name_end = name;
+  while (*name_end && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  const char *type = strstr(name_end, "::");
+  if (!type)
+    return NULL;
+  type += 2;
+  while (*type == ' ' || *type == '\t')
+    type++;
+  const char *type_end = get_logical_line_end(type);
+  while (type_end > type && (type_end[-1] == ' ' || type_end[-1] == '\t'))
+    type_end--;
+
+  SB body_source;
+  sb_init(&body_source);
+  if (inherited_body) {
+    const char *prefix = inherited_body;
+    while (*prefix == ' ' || *prefix == '\t' || *prefix == '\n')
+      prefix++;
+    if (*prefix) {
+      sb_puts(&body_source, prefix);
+      sb_putc(&body_source, '\n');
+    }
+  }
+  sb_puts(&body_source, sub_body);
+  char *raw_body = sb_take(&body_source);
+
+  WispArityShadow shadows[WISP_MAX_PARAMS] = {0};
+  int shadow_count =
+      wisp_shadow_method_clause_params(at, pattern, shadows, WISP_MAX_PARAMS);
+  char *expanded = strchr(raw_body, '\n')
+                       ? wisp_expand_layout_sequence(at, raw_body)
+                       : wisp_expand_expr_snippet(at, raw_body);
+  wisp_restore_clause_pattern(at, shadows, shadow_count);
+  free(raw_body);
+  if (!expanded)
+    return NULL;
+  char *body = wisp_wrap_expr(expanded);
+  free(expanded);
+  if (!body)
+    return NULL;
+
+  char *name_copy = strndup(name, (size_t)(name_end - name));
+  char *type_copy = strndup(type, (size_t)(type_end - type));
+  if (!name_copy || !type_copy) {
+    free(name_copy);
+    free(type_copy);
+    free(body);
+    return NULL;
+  }
+  SB form;
+  sb_init(&form);
+  sb_puts(&form, "(method ");
+  sb_puts(&form, name_copy);
+  sb_putc(&form, '.');
+  sb_puts(&form, sub_name);
+  sb_puts(&form, " :: ");
+  sb_puts(&form, type_copy);
+  sb_puts(&form, " :clauses ");
+  sb_puts(&form, pattern);
+  sb_puts(&form, " -> ");
+  sb_puts(&form, body);
+  sb_putc(&form, ')');
+  free(name_copy);
+  free(type_copy);
+  free(body);
+  return sb_take(&form);
+}
 static void wisp_append_expanded_statement(ArityTable *at, SB *out,
                                            const char *start, const char *end,
                                            int *expr_count);
@@ -4382,12 +15601,12 @@ static bool wisp_line_has_complete_fixed_call(ArityTable *at, const char *line,
     return false;
   }
 
-  /* Constructor/value forms such as `Yield value` may deliberately place
-   * constructor arguments on deeper lines even when the current arity table
-   * has only a partial constructor entry.  This statement-boundary rule is
-   * for ordinary lower-case function calls (the source form that exposed
-   * `shift-body snake-length--`). */
-  if (!((head[0] >= 'a' && head[0] <= 'z') || head[0] == '_'))
+  /* Known constructors can continue their remaining fields on deeper lines.
+   * Unknown uppercase values remain statement heads, since their arity is
+   * unavailable to distinguish fields from the next layout expression. */
+  bool lower_call = (head[0] >= 'a' && head[0] <= 'z') || head[0] == '_';
+  bool known_constructor = head[0] >= 'A' && head[0] <= 'Z';
+  if (!lower_call && !known_constructor)
     return false;
 
   int arity = wisp_lookup_arity(at, head);
@@ -4413,6 +15632,8 @@ static bool wisp_line_has_complete_fixed_call(ArityTable *at, const char *line,
           depth--;
         p++;
       } while (p < line_end && depth > 0);
+      if (depth > 0)
+        return false;
     } else {
       while (p < line_end && *p != ' ' && *p != '\t' && *p != '\n' &&
              *p != '\r')
@@ -4420,6 +15641,73 @@ static bool wisp_line_has_complete_fixed_call(ArityTable *at, const char *line,
     }
   }
   return arguments >= arity;
+}
+
+static bool wisp_line_ends_with_infix_operator(const char *line,
+                                               const char *line_end) {
+  static const char *const operators[] = {
+      "<-", "|>", "&&", "++", "<=", ">=", "!=", "≠", "and", "or", "mod", "+",
+      "-",  "*",  "/",  "%",  "=",  "<",  ">",  "&", ".",   "∪",  "$"};
+  if (!line || !line_end || line_end < line)
+    return false;
+
+  const char *end = line_end;
+  while (end > line && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+    end--;
+  if (end == line)
+    return false;
+
+  const char *operator_start = NULL;
+  for (size_t i = 0; i < sizeof(operators) / sizeof(*operators); i++) {
+    size_t length = strlen(operators[i]);
+    if ((size_t)(end - line) < length ||
+        memcmp(end - length, operators[i], length) != 0)
+      continue;
+    const char *candidate = end - length;
+    if ((strcmp(operators[i], "and") == 0 || strcmp(operators[i], "or") == 0 ||
+         strcmp(operators[i], "mod") == 0) &&
+        candidate > line &&
+        (isalnum((unsigned char)candidate[-1]) || candidate[-1] == '_' ||
+         candidate[-1] == '-' || candidate[-1] == '?' || candidate[-1] == '!'))
+      continue;
+    if (candidate > line && strchr("!<>=+-*/%&.$", candidate[-1]) != NULL)
+      continue;
+    operator_start = candidate;
+    break;
+  }
+  if (!operator_start)
+    return false;
+
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *p = line; p < operator_start; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if ((*p == ')' || *p == ']' || *p == '}') && depth > 0)
+      depth--;
+  }
+  return depth == 0 && !in_string && !in_char;
 }
 
 static const char *wisp_find_top_level_pipe_range(const char *start,
@@ -4541,9 +15829,44 @@ static const char *wisp_find_top_level_binary_guard_op(const char *start,
     if (depth != 0)
       continue;
 
+    /* `=?` is the suffix of ordinary predicate identifiers such as
+     * `interference=?`, not an equality operator followed by a question mark.
+     */
+    if (*p == '=' && p + 1 < end && p[1] == '?')
+      continue;
+
+    /* A registered operator may extend an ASCII comparison glyph with a
+     * Unicode modifier, for example `<ᵇ`. Do not let the comparison shortcut
+     * consume only the ASCII prefix before the normal fixity parser sees the
+     * complete operator token. */
+    if ((*p == '<' || *p == '>' || *p == '=') && p + 1 < end &&
+        (unsigned char)p[1] >= 0x80) {
+      char operator_token[128];
+      const char *operator_end = p;
+      while (operator_end < end && !isspace((unsigned char)*operator_end) &&
+             *operator_end != '(' && *operator_end != ')' &&
+             *operator_end != '[' && *operator_end != ']' &&
+             *operator_end != '{' && *operator_end != '}')
+        operator_end++;
+      size_t operator_length = (size_t)(operator_end - p);
+      if (operator_length > 1 && operator_length < sizeof(operator_token)) {
+        memcpy(operator_token, p, operator_length);
+        operator_token[operator_length] = '\0';
+        if (wisp_syntax_is_infix_operator(operator_token))
+          continue;
+      }
+    }
+
+    /* Some core identifiers encode a conversion with an embedded arrow,
+     * e.g. `int->text`.  The `>` in that name is not a comparison operator. */
+    if (*p == '>' && p > start && p[-1] == '-' && p + 1 < end &&
+        wisp_case_identifier_char(p[1]))
+      continue;
+
     if (p + 1 < end &&
         ((p[0] == '<' && p[1] == '=') || (p[0] == '>' && p[1] == '=') ||
-         (p[0] == '!' && p[1] == '='))) {
+         (p[0] == '!' && p[1] == '=') || (p[0] == '/' && p[1] == '=') ||
+         (p[0] == '=' && p[1] == '='))) {
       *op_len = 2;
       return p;
     }
@@ -4555,6 +15878,22 @@ static const char *wisp_find_top_level_binary_guard_op(const char *start,
   }
 
   return NULL;
+}
+
+static void wisp_append_guard_operator(SB *out, const char *operator_start,
+                                       size_t operator_length) {
+  if (operator_length == 2 && operator_start[0] == '/' &&
+      operator_start[1] == '=') {
+    sb_puts(out, "!=");
+    return;
+  }
+  if (operator_length == 2 && operator_start[0] == '=' &&
+      operator_start[1] == '=') {
+    sb_putc(out, '=');
+    return;
+  }
+  for (size_t i = 0; i < operator_length; i++)
+    sb_putc(out, operator_start[i]);
 }
 
 static char *wisp_expand_simple_guard_condition(ArityTable *at,
@@ -4591,8 +15930,7 @@ static char *wisp_expand_simple_guard_condition(ArityTable *at,
   SB out;
   sb_init(&out);
   sb_putc(&out, '(');
-  for (size_t i = 0; i < op_len; i++)
-    sb_putc(&out, op[i]);
+  wisp_append_guard_operator(&out, op, op_len);
   sb_putc(&out, ' ');
   sb_puts(&out, lhs);
   sb_putc(&out, ' ');
@@ -4769,13 +16107,673 @@ static char *wisp_expand_local_def_guards(ArityTable *at,
   return sb_take(&out);
 }
 
+typedef struct {
+  char *text;
+  const char *arrow;
+  const char *after_line;
+  bool otherwise;
+} WispLayoutGuardHeader;
+
+static bool wisp_read_layout_guard_header(const char *line_start,
+                                          const char *source_end,
+                                          int base_indent,
+                                          WispLayoutGuardHeader *header) {
+  memset(header, 0, sizeof(*header));
+  const char *first_end = line_start;
+  while (first_end < source_end && *first_end != '\n')
+    first_end++;
+  const char *first_text = line_start;
+  while (first_text < first_end && (*first_text == ' ' || *first_text == '\t'))
+    first_text++;
+  if (first_text == first_end || (*first_text != '|' && *first_text != '_'))
+    return false;
+
+  SB joined;
+  sb_init(&joined);
+  const char *scan = line_start;
+  while (scan < source_end) {
+    const char *line_end = scan;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *physical_end = line_end;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';') {
+      if (scan != line_start && measure_indent(scan) <= base_indent)
+        break;
+      while (line_end > text && (line_end[-1] == ' ' || line_end[-1] == '\t' ||
+                                 line_end[-1] == '\r'))
+        line_end--;
+      if (joined.len > 0)
+        sb_putc(&joined, ' ');
+      for (const char *c = text; c < line_end; c++)
+        sb_putc(&joined, *c);
+      const char *arrow = wisp_find_top_level_arrow(joined.data);
+      if (arrow) {
+        const char *left_end = arrow;
+        while (left_end > joined.data &&
+               (left_end[-1] == ' ' || left_end[-1] == '\t'))
+          left_end--;
+        bool is_pipe = joined.data[0] == '|';
+        const char *condition = joined.data + (is_pipe ? 1 : 0);
+        while (condition < left_end &&
+               (*condition == ' ' || *condition == '\t'))
+          condition++;
+        const char *condition_end = left_end;
+        while (condition_end > condition &&
+               (condition_end[-1] == ' ' || condition_end[-1] == '\t'))
+          condition_end--;
+        bool is_otherwise =
+            left_end - joined.data == 1 && joined.data[0] == '_';
+        bool keyword_otherwise =
+            is_pipe &&
+            (size_t)(condition_end - condition) == strlen("otherwise") &&
+            memcmp(condition, "otherwise", strlen("otherwise")) == 0;
+        if (!is_pipe && !is_otherwise)
+          break;
+        size_t arrow_offset = (size_t)(arrow - joined.data);
+        header->text = sb_take(&joined);
+        if (!header->text)
+          return false;
+        header->arrow = header->text + arrow_offset;
+        header->after_line = physical_end < source_end && *physical_end == '\n'
+                                 ? physical_end + 1
+                                 : physical_end;
+        header->otherwise = is_otherwise || keyword_otherwise;
+        return true;
+      }
+    }
+    scan = physical_end < source_end && *physical_end == '\n' ? physical_end + 1
+                                                              : physical_end;
+  }
+  sb_free(&joined);
+  return false;
+}
+
+static char *wisp_dedent_layout_block(const char *source) {
+  int common_indent = INT_MAX;
+  for (const char *line = source; *line;) {
+    const char *line_end = line;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end) {
+      int indent = measure_indent(line);
+      if (indent < common_indent)
+        common_indent = indent;
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  if (common_indent <= 0 || common_indent == INT_MAX)
+    return strdup(source);
+
+  SB dedented;
+  sb_init(&dedented);
+  for (const char *line = source; *line;) {
+    const char *line_end = line;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    int removed = 0;
+    const char *text = line;
+    while (text < line_end && removed < common_indent &&
+           (*text == ' ' || *text == '\t')) {
+      removed += *text == '\t' ? 4 : 1;
+      text++;
+    }
+    for (const char *c = text; c < line_end; c++)
+      sb_putc(&dedented, *c);
+    if (*line_end == '\n')
+      sb_putc(&dedented, '\n');
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  return sb_take(&dedented);
+}
+
+static char *wisp_last_local_definition_name(const char *source) {
+  int base_indent = -1;
+  char *name = NULL;
+  for (const char *line = source; *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';') {
+      int indent = measure_indent(line);
+      if (base_indent < 0)
+        base_indent = indent;
+      if (indent == base_indent) {
+        free(name);
+        name = NULL;
+        if (line_end - text >= 4 && strncmp(text, "def ", 4) == 0) {
+          const char *start = text + 4;
+          while (start < line_end && (*start == ' ' || *start == '\t'))
+            start++;
+          const char *end = start;
+          while (end < line_end && *end != ' ' && *end != '\t')
+            end++;
+          char *candidate = strndup(start, (size_t)(end - start));
+          if (candidate && wisp_is_simple_identifier_text(candidate))
+            name = candidate;
+          else
+            free(candidate);
+        }
+      }
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  return name;
+}
+
+static char *wisp_expand_guarded_branch_body(ArityTable *at,
+                                             const char *source) {
+  const char *text = source;
+  while (*text == ' ' || *text == '\t' || *text == '\n')
+    text++;
+  if (!*text)
+    return strdup("(undefined)");
+  if (strchr(text, '\n')) {
+    char *guarded = wisp_expand_guarded_layout_sequence(at, text);
+    if (guarded)
+      return guarded;
+    return wisp_expand_layout_sequence(at, text);
+  }
+  return wisp_expand_expr_snippet(at, text);
+}
+
+static char *wisp_expand_guarded_layout_sequence(ArityTable *at,
+                                                 const char *source) {
+  if (!source || !at)
+    return NULL;
+
+  const char *first = source;
+  while (*first) {
+    const char *line_end = first;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = first;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';')
+      break;
+    first = *line_end ? line_end + 1 : line_end;
+  }
+  if (!*first)
+    return NULL;
+
+  int base_indent = measure_indent(first);
+  const char *source_end = source + strlen(source);
+  const char *guard_start = NULL;
+  for (const char *scan = first; *scan;) {
+    const char *line_end = scan;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && *text != ';') {
+      int indent = measure_indent(scan);
+      if (indent < base_indent)
+        break;
+      if (indent == base_indent) {
+        WispLayoutGuardHeader candidate;
+        if (wisp_read_layout_guard_header(scan, source_end, base_indent,
+                                          &candidate)) {
+          guard_start = scan;
+          free(candidate.text);
+          break;
+        }
+      }
+    }
+    scan = *line_end ? line_end + 1 : line_end;
+  }
+  if (!guard_start) {
+    return NULL;
+  }
+
+  char *prefix_raw = guard_start > first
+                         ? strndup(first, (size_t)(guard_start - first))
+                         : NULL;
+  char *prefix_guard_subject =
+      prefix_raw ? wisp_last_local_definition_name(prefix_raw) : NULL;
+  char *prefix =
+      prefix_raw ? wisp_expand_layout_sequence(at, prefix_raw) : NULL;
+  free(prefix_raw);
+
+  WispGuardClause *clauses = NULL;
+  size_t clause_count = 0;
+  size_t clause_capacity = 0;
+  const char *scan = guard_start;
+  const char *chain_end = guard_start;
+  while (*scan) {
+    const char *line_end = scan;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end || *text == ';') {
+      scan = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+    WispLayoutGuardHeader header;
+    if (measure_indent(scan) != base_indent ||
+        !wisp_read_layout_guard_header(scan, source_end, base_indent, &header))
+      break;
+
+    char *line = header.text;
+    const char *arrow = header.arrow;
+    const char *left_end = arrow;
+    while (left_end > line && (left_end[-1] == ' ' || left_end[-1] == '\t'))
+      left_end--;
+    bool otherwise = header.otherwise;
+    const char *guard_start_text = line;
+    if (!otherwise) {
+      guard_start_text++;
+      while (guard_start_text < arrow &&
+             (*guard_start_text == ' ' || *guard_start_text == '\t'))
+        guard_start_text++;
+    }
+    char *guard_source =
+        otherwise ? NULL : wisp_trim_range_dup(guard_start_text, arrow);
+    const char *body_inline = arrow + 2;
+    while (*body_inline == ' ' || *body_inline == '\t')
+      body_inline++;
+
+    const char *body_lines = header.after_line;
+    const char *body_end = body_lines;
+    const char *next_guard = NULL;
+    while (*body_end) {
+      const char *next_end = body_end;
+      while (*next_end && *next_end != '\n')
+        next_end++;
+      const char *next_text = body_end;
+      while (next_text < next_end && (*next_text == ' ' || *next_text == '\t'))
+        next_text++;
+      if (next_text < next_end && *next_text != ';') {
+        int indent = measure_indent(body_end);
+        if (indent == base_indent) {
+          WispLayoutGuardHeader candidate;
+          if (wisp_read_layout_guard_header(body_end, source_end, base_indent,
+                                            &candidate)) {
+            next_guard = body_end;
+            free(candidate.text);
+            break;
+          }
+        }
+        if (indent <= base_indent)
+          break;
+      }
+      body_end = *next_end ? next_end + 1 : next_end;
+    }
+
+    SB body_source;
+    sb_init(&body_source);
+    if (body_inline < line + strlen(line)) {
+      const char *line_body_end = line + strlen(line);
+      while (line_body_end > body_inline &&
+             (line_body_end[-1] == ' ' || line_body_end[-1] == '\t'))
+        line_body_end--;
+      for (const char *c = body_inline; c < line_body_end; c++)
+        sb_putc(&body_source, *c);
+      if (body_end > body_lines) {
+        sb_putc(&body_source, '\n');
+        for (const char *c = body_lines; c < body_end; c++)
+          sb_putc(&body_source, *c);
+      }
+    } else if (body_end > body_lines) {
+      for (const char *c = body_lines; c < body_end; c++)
+        sb_putc(&body_source, *c);
+    }
+    char *body_raw = sb_take(&body_source);
+    char *dedented_body = body_inline < line + strlen(line)
+                              ? body_raw
+                              : wisp_dedent_layout_block(body_raw);
+    if (dedented_body != body_raw)
+      free(body_raw);
+    char *condition = NULL;
+    if (otherwise) {
+      condition = strdup("True");
+    } else {
+      const char *guard_head_end = guard_source;
+      while (*guard_head_end && *guard_head_end != ' ' &&
+             *guard_head_end != '\t')
+        guard_head_end++;
+      char *guard_head =
+          strndup(guard_source, (size_t)(guard_head_end - guard_source));
+      if (prefix_guard_subject && guard_head &&
+          wisp_guard_is_binary_op(guard_head)) {
+        char *subjects[] = {prefix_guard_subject};
+        condition = wisp_expand_pointfree_guard(at, guard_source, subjects, 1);
+      } else {
+        condition = wisp_expand_condition_snippet(at, guard_source);
+      }
+      free(guard_head);
+    }
+    char *body = wisp_expand_guarded_branch_body(at, dedented_body);
+    free(guard_source);
+    free(dedented_body);
+    free(line);
+    if (!condition || !body) {
+      free(condition);
+      free(body);
+      break;
+    }
+    if (clause_count == clause_capacity) {
+      size_t next_capacity = clause_capacity ? clause_capacity * 2 : 4;
+      WispGuardClause *grown =
+          realloc(clauses, next_capacity * sizeof(*clauses));
+      if (!grown) {
+        free(condition);
+        free(body);
+        break;
+      }
+      clauses = grown;
+      clause_capacity = next_capacity;
+    }
+    clauses[clause_count++] =
+        (WispGuardClause){condition, body, otherwise, false};
+    chain_end = next_guard ? next_guard : body_end;
+    scan = next_guard ? next_guard : body_end;
+    if (!next_guard)
+      break;
+  }
+
+  if (clause_count == 0) {
+    free(prefix);
+    free(prefix_guard_subject);
+    free(clauses);
+    return NULL;
+  }
+
+  char *result = strdup("(undefined)");
+  for (size_t i = clause_count; result && i > 0; i--) {
+    if (clauses[i - 1].otherwise) {
+      free(result);
+      result = strdup(clauses[i - 1].body);
+      continue;
+    }
+    char *condition = wisp_wrap_expr(clauses[i - 1].cond);
+    char *body = wisp_wrap_expr(clauses[i - 1].body);
+    char *otherwise = wisp_wrap_expr(result);
+    SB branch;
+    sb_init(&branch);
+    sb_puts(&branch, "(if ");
+    sb_puts(&branch, condition);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, body);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, otherwise);
+    sb_putc(&branch, ')');
+    free(condition);
+    free(body);
+    free(otherwise);
+    free(result);
+    result = sb_take(&branch);
+  }
+
+  const char *suffix_start = chain_end;
+  char *suffix = NULL;
+  if (suffix_start && *suffix_start) {
+    while (*suffix_start == '\n')
+      suffix_start++;
+    if (*suffix_start)
+      suffix = wisp_expand_layout_sequence(at, suffix_start);
+  }
+
+  SB output;
+  sb_init(&output);
+  if (prefix || suffix) {
+    sb_puts(&output, "(begin ");
+    if (prefix) {
+      const char *prefix_text = prefix;
+      while (*prefix_text == ' ' || *prefix_text == '\t' ||
+             *prefix_text == '\n')
+        prefix_text++;
+      size_t prefix_length = strlen(prefix_text);
+      bool flatten_prefix = wisp_is_single_grouped_form(prefix_text) &&
+                            prefix_length > 8 &&
+                            strncmp(prefix_text, "(begin ", 7) == 0;
+      if (flatten_prefix) {
+        for (const char *p = prefix_text + 7;
+             p < prefix_text + prefix_length - 1; p++)
+          sb_putc(&output, *p);
+      } else {
+        sb_puts(&output, wisp_wrap_expr(prefix));
+      }
+      sb_putc(&output, ' ');
+    }
+    sb_puts(&output, wisp_wrap_expr(result ? result : "(undefined)"));
+    if (suffix) {
+      sb_putc(&output, ' ');
+      sb_puts(&output, wisp_wrap_expr(suffix));
+    }
+    sb_putc(&output, ')');
+  } else {
+    sb_puts(&output, result ? result : "(undefined)");
+  }
+
+  free(prefix);
+  free(prefix_guard_subject);
+  free(suffix);
+  free(result);
+  for (size_t i = 0; i < clause_count; i++) {
+    free(clauses[i].cond);
+    free(clauses[i].body);
+  }
+  free(clauses);
+  return sb_take(&output);
+}
+
+static bool wisp_has_local_guarded_lambda(const char *source) {
+  if (!source)
+    return false;
+  const char *line_end = strchr(source, '\n');
+  if (!line_end)
+    line_end = source + strlen(source);
+  const char *text = source;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  const char *arrow = wisp_find_top_level_arrow(text);
+  const char *pipe = arrow ? wisp_find_top_level_pipe_range(text, arrow) : NULL;
+  if (!pipe)
+    return false;
+  char *parameter = wisp_trim_range_dup(text, pipe);
+  bool is_local_lambda = parameter && wisp_is_simple_identifier_text(parameter);
+  free(parameter);
+  return is_local_lambda;
+}
+
+static char *wisp_expand_local_guarded_lambda(ArityTable *at,
+                                              const char *source) {
+  if (!at || !wisp_has_local_guarded_lambda(source))
+    return NULL;
+
+  const char *line_start = source;
+  while (*line_start) {
+    const char *line_end = strchr(line_start, '\n');
+    if (!line_end)
+      line_end = line_start + strlen(line_start);
+    const char *text = line_start;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end)
+      break;
+    line_start = *line_end ? line_end + 1 : line_end;
+  }
+  if (!*line_start)
+    return NULL;
+
+  const char *first_end = strchr(line_start, '\n');
+  if (!first_end)
+    first_end = line_start + strlen(line_start);
+  const char *first_text = line_start;
+  while (first_text < first_end && (*first_text == ' ' || *first_text == '\t'))
+    first_text++;
+  char *first_line = strndup(first_text, (size_t)(first_end - first_text));
+  const char *first_arrow =
+      first_line ? wisp_find_top_level_arrow(first_line) : NULL;
+  const char *first_pipe =
+      first_arrow ? wisp_find_top_level_pipe_range(first_line, first_arrow)
+                  : NULL;
+  if (!first_line || !first_arrow || !first_pipe) {
+    free(first_line);
+    return NULL;
+  }
+  char *parameter = wisp_trim_range_dup(first_line, first_pipe);
+  if (!parameter || !wisp_is_simple_identifier_text(parameter)) {
+    free(parameter);
+    free(first_line);
+    return NULL;
+  }
+
+  WispGuardClause *clauses = NULL;
+  size_t clause_count = 0;
+  size_t clause_capacity = 0;
+  const char *line = line_start;
+  bool valid = true;
+  for (;;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end) {
+      line = *line_end ? line_end + 1 : line_end;
+      if (!*line)
+        break;
+      continue;
+    }
+    char *line_copy = strndup(text, (size_t)(line_end - text));
+    const char *arrow_in_line =
+        line_copy ? wisp_find_top_level_arrow(line_copy) : NULL;
+    const char *arrow =
+        arrow_in_line ? text + (arrow_in_line - line_copy) : NULL;
+    const char *pipe =
+        arrow ? wisp_find_top_level_pipe_range(text, arrow) : NULL;
+    bool otherwise = !pipe && arrow && wisp_line_is_otherwise(text, arrow);
+    const char *condition_start = pipe ? pipe + 1 : text;
+    while (condition_start < arrow &&
+           (*condition_start == ' ' || *condition_start == '\t'))
+      condition_start++;
+    const char *condition_end = arrow;
+    while (condition_end > condition_start &&
+           (condition_end[-1] == ' ' || condition_end[-1] == '\t'))
+      condition_end--;
+    const char *body_start = arrow ? arrow + 2 : line_end;
+    while (body_start < line_end && (*body_start == ' ' || *body_start == '\t'))
+      body_start++;
+    if (!line_copy || !arrow ||
+        (clause_count == 0 ? !pipe : (!pipe && !otherwise)) ||
+        (clause_count > 0 && pipe && text != pipe)) {
+      free(line_copy);
+      valid = false;
+      break;
+    }
+
+    char *guard = otherwise
+                      ? NULL
+                      : strndup(condition_start,
+                                (size_t)(condition_end - condition_start));
+    char *body_source =
+        body_start < line_end
+            ? strndup(body_start, (size_t)(line_end - body_start))
+            : NULL;
+    char *subjects[] = {parameter};
+    char *condition = otherwise
+                          ? strdup("True")
+                          : wisp_expand_pointfree_guard(at, guard, subjects, 1);
+    char *body = body_source ? wisp_expand_expr_snippet(at, body_source) : NULL;
+    free(guard);
+    free(body_source);
+    free(line_copy);
+    if (!condition || !body || !*body) {
+      free(condition);
+      free(body);
+      valid = false;
+      break;
+    }
+    if (clause_count == clause_capacity) {
+      size_t next_capacity = clause_capacity ? clause_capacity * 2 : 4;
+      WispGuardClause *grown =
+          realloc(clauses, next_capacity * sizeof(*clauses));
+      if (!grown) {
+        free(condition);
+        free(body);
+        valid = false;
+        break;
+      }
+      clauses = grown;
+      clause_capacity = next_capacity;
+    }
+    clauses[clause_count++] =
+        (WispGuardClause){condition, body, otherwise, false};
+    line = *line_end ? line_end + 1 : line_end;
+    if (!*line)
+      break;
+  }
+  free(first_line);
+  if (!valid || clause_count == 0) {
+    for (size_t i = 0; i < clause_count; i++) {
+      free(clauses[i].cond);
+      free(clauses[i].body);
+    }
+    free(clauses);
+    free(parameter);
+    return NULL;
+  }
+
+  char *result = strdup("(undefined)");
+  for (size_t i = clause_count; result && i > 0; i--) {
+    if (clauses[i - 1].otherwise) {
+      free(result);
+      result = strdup(clauses[i - 1].body);
+      continue;
+    }
+    SB branch;
+    sb_init(&branch);
+    sb_puts(&branch, "(if ");
+    sb_puts(&branch, clauses[i - 1].cond);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, clauses[i - 1].body);
+    sb_putc(&branch, ' ');
+    sb_puts(&branch, result);
+    sb_putc(&branch, ')');
+    free(result);
+    result = sb_take(&branch);
+  }
+  SB output;
+  sb_init(&output);
+  if (result) {
+    sb_puts(&output, "(lambda (");
+    sb_puts(&output, parameter);
+    sb_puts(&output, ") ");
+    sb_puts(&output, result);
+    sb_putc(&output, ')');
+  }
+  for (size_t i = 0; i < clause_count; i++) {
+    free(clauses[i].cond);
+    free(clauses[i].body);
+  }
+  free(clauses);
+  free(parameter);
+  free(result);
+  return sb_take(&output);
+}
+
 static char *wisp_desugar_local_guard_continuations(ArityTable *at,
                                                     const char *source) {
   SB output;
   sb_init(&output);
   if (output.failed)
-    READER_ERROR(1, 1,
-                 "out of memory initializing local guard continuation buffer");
+    READER_ERROR_ID(
+        MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+        "out of memory initializing local guard continuation buffer");
   const char *scan = source;
   while (*scan) {
     const char *line_start = scan;
@@ -4786,7 +16784,8 @@ static char *wisp_desugar_local_guard_continuations(ArityTable *at,
     char *line = strndup(line_start, (size_t)(line_end - line_start));
     if (!line) {
       sb_free(&output);
-      READER_ERROR(1, 1, "out of memory copying local guard continuation line");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory copying local guard continuation line");
     }
     const char *trimmed = line;
     while (*trimmed == ' ' || *trimmed == '\t')
@@ -4819,12 +16818,14 @@ static char *wisp_desugar_local_guard_continuations(ArityTable *at,
     free(line);
     if (output.failed) {
       sb_free(&output);
-      READER_ERROR(1, 1, "out of memory desugaring local guard continuations");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory desugaring local guard continuations");
     }
   }
   char *result = sb_take(&output);
   if (!result)
-    READER_ERROR(1, 1, "out of memory completing local guard desugaring");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory completing local guard desugaring");
   return result;
 }
 
@@ -5206,7 +17207,7 @@ static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
           sb_puts(&cond, gt);
           sb_puts(&cond, "] -> True | _ -> False)");
           clauses[clause_count].cond = sb_take(&cond);
-        } else if (pointfree_guard) {
+        } else if (pointfree_guard || wisp_guard_has_top_level_logic(gt)) {
           clauses[clause_count].cond =
               wisp_expand_pointfree_guard(at, gt, params, param_count);
         } else {
@@ -5541,6 +17542,578 @@ static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
   return sb_take(&out);
 }
 
+
+static int wisp_equation_pattern_arity(const char *pattern) {
+  if (!pattern)
+    return 0;
+  int depth = 0;
+  int arity = 1;
+  bool in_str = false;
+  for (const char *q = pattern; *q; q++) {
+    if (in_str) {
+      if (*q == '\\' && q[1])
+        q++;
+      else if (*q == '"')
+        in_str = false;
+      continue;
+    }
+    if (*q == '"') {
+      in_str = true;
+      continue;
+    }
+    if (*q == '(' || *q == '[' || *q == '{')
+      depth++;
+    else if (*q == ')' || *q == ']' || *q == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*q == ',' && depth == 0) {
+      arity++;
+    }
+  }
+  return arity;
+}
+
+static char *wisp_equation_pattern_component(const char *pattern, int index) {
+  if (!pattern || index < 0)
+    return NULL;
+  int depth = 0;
+  bool in_str = false;
+  const char *start = pattern;
+  int current = 0;
+  for (const char *q = pattern;; q++) {
+    if (*q == '\0')
+      return current == index ? wisp_trim_range_dup(start, q) : NULL;
+    if (in_str) {
+      if (*q == '\\' && q[1])
+        q++;
+      else if (*q == '"')
+        in_str = false;
+      continue;
+    }
+    if (*q == '"') {
+      in_str = true;
+      continue;
+    }
+    if (*q == '(' || *q == '[' || *q == '{')
+      depth++;
+    else if (*q == ')' || *q == ']' || *q == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*q == ',' && depth == 0) {
+      if (current == index)
+        return wisp_trim_range_dup(start, q);
+      current++;
+      start = q + 1;
+    }
+  }
+}
+
+static char *wisp_equation_pattern_key(const char *pattern) {
+  if (!pattern)
+    return NULL;
+  while (*pattern == ' ' || *pattern == '\t')
+    pattern++;
+  const char *end = pattern;
+  while (*end && !isspace((unsigned char)*end) && *end != '(' && *end != ',' &&
+         *end != ')')
+    end++;
+  if (end == pattern)
+    return strdup("__compound_pattern");
+  if (islower((unsigned char)*pattern) || *pattern == '_')
+    return strdup("__variable_pattern");
+  return wisp_trim_range_dup(pattern, end);
+}
+
+static int wisp_equation_pattern_specificity(const char *pattern) {
+  if (!pattern)
+    return 0;
+  int score = 0;
+  bool skipped_head = false;
+  for (const char *q = pattern; *q;) {
+    if (isalpha((unsigned char)*q) || *q == '_') {
+      const char *start = q++;
+      while (isalnum((unsigned char)*q) || *q == '_' || *q == '?' || *q == '\'')
+        q++;
+      if (!skipped_head) {
+        skipped_head = true;
+      } else if (q - start != 1 || *start != '_') {
+        score++;
+      }
+    } else {
+      q++;
+    }
+  }
+  return score;
+}
+
+static char *wisp_equation_signature_param_name(const char *type) {
+  if (!type)
+    return NULL;
+  while (*type == ' ' || *type == '\t')
+    type++;
+  if (*type == '_' && (type[1] == '\0' || isspace((unsigned char)type[1])))
+    return strdup("_");
+  if (*type != '(' && *type != '[')
+    return NULL;
+  const char *end = skip_balanced_chars(type);
+  if (!end || end <= type + 1)
+    return NULL;
+  const char *colon = NULL;
+  int depth = 0;
+  for (const char *scan = type + 1; scan < end - 1; scan++) {
+    if (*scan == '(' || *scan == '[' || *scan == '{')
+      depth++;
+    else if (*scan == ')' || *scan == ']' || *scan == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*scan == ':' && depth == 0 &&
+               (scan + 1 >= end || scan[1] != ':')) {
+      colon = scan;
+      break;
+    }
+  }
+  if (!colon)
+    return NULL;
+  char *name = wisp_trim_range_dup(type + 1, colon);
+  if (!name || !wisp_is_simple_identifier_text(name)) {
+    free(name);
+    return NULL;
+  }
+  return name;
+}
+
+static char *wisp_equation_signature_param_type(const char *type) {
+  if (!type)
+    return NULL;
+  while (*type == ' ' || *type == '\t')
+    type++;
+  if (*type != '(' && *type != '[')
+    return NULL;
+  const char *end = skip_balanced_chars(type);
+  if (!end || end <= type + 1)
+    return NULL;
+  const char *colon = NULL;
+  int depth = 0;
+  for (const char *scan = type + 1; scan < end - 1; scan++) {
+    if (*scan == '(' || *scan == '[' || *scan == '{')
+      depth++;
+    else if (*scan == ')' || *scan == ']' || *scan == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*scan == ':' && depth == 0 &&
+               (scan + 1 >= end || scan[1] != ':')) {
+      colon = scan;
+      break;
+    }
+  }
+  if (!colon)
+    return NULL;
+  const char *name_start = type + 1;
+  while (name_start < colon && isspace((unsigned char)*name_start))
+    name_start++;
+  const char *name_end = name_start;
+  while (name_end < colon && !isspace((unsigned char)*name_end))
+    name_end++;
+  const char *between = name_end;
+  while (between < colon && isspace((unsigned char)*between))
+    between++;
+  if (name_end == name_start || between != colon)
+    return NULL;
+  const char *type_start = colon + 1;
+  if (type_start < end - 1 && *type_start == ':')
+    type_start++;
+  return wisp_trim_range_dup(type_start, end - 1);
+}
+
+static char *wisp_try_expand_indexed_equation_lambda(ArityTable *at,
+                                                     const char *signature,
+                                                     int arity,
+                                                     const char *block,
+                                                     char **parameter_names) {
+  if (!at || !signature || !block || !parameter_names || arity < 1 ||
+      arity >= WISP_MAX_PARAMS)
+    return NULL;
+
+  const char *first = block;
+  while (*first == ' ' || *first == '\t' || *first == '\n')
+    first++;
+  const char *first_end = first;
+  while (*first_end && *first_end != '\n')
+    first_end++;
+  const char *equals = first_end;
+  while (equals > first && (equals[-1] == ' ' || equals[-1] == '\t'))
+    equals--;
+  if (equals == first || equals[-1] != '=' ||
+      (equals - first >= 2 && (equals[-2] == '=' || equals[-2] == '>' ||
+                               equals[-2] == '<' || equals[-2] == '!')))
+    return NULL;
+
+  char *bound_names[WISP_MAX_PARAMS] = {0};
+  char *param_types[WISP_MAX_PARAMS] = {0};
+  char *effect_names[WISP_MAX_PARAMS] = {0};
+  char *ret_type = NULL;
+  char *bound_source = wisp_trim_range_dup(first, equals - 1);
+  int bound_count = bound_source && *bound_source
+                        ? wisp_parse_simple_names_any(bound_source, bound_names,
+                                                      WISP_MAX_PARAMS)
+                        : 0;
+  free(bound_source);
+  if (bound_count < 0 || bound_count > arity)
+    goto fail_names;
+  for (int i = 0; i < bound_count; i++) {
+    ArityEntry *entry = arity_get_entry(at, bound_names[i]);
+    if (entry && entry->constructor)
+      goto fail_names;
+  }
+
+  if (!wisp_split_arrow_signature(signature, arity, param_types, effect_names,
+                                  &ret_type, NULL))
+    goto fail_names;
+  for (int i = 0; i < arity; i++) {
+    parameter_names[i] = wisp_equation_signature_param_name(param_types[i]);
+    if (!parameter_names[i]) {
+      char generated[48];
+      snprintf(generated, sizeof(generated), "__wisp_equation_arg_%d", i);
+      parameter_names[i] = strdup(generated);
+    }
+    free(param_types[i]);
+    param_types[i] = NULL;
+    free(effect_names[i]);
+    effect_names[i] = NULL;
+  }
+  free(ret_type);
+  ret_type = NULL;
+
+  if (bound_count > 0) {
+    int first_bound = arity - bound_count;
+    for (int i = 0; i < bound_count; i++) {
+      free(parameter_names[first_bound + i]);
+      parameter_names[first_bound + i] = bound_names[i];
+      bound_names[i] = NULL;
+    }
+  }
+
+  WispArityShadow shadows[WISP_MAX_PARAMS] = {0};
+  int shadow_count =
+      wisp_shadow_pattern_names(at, parameter_names, arity, shadows);
+  SB match_source;
+  sb_init(&match_source);
+  int pattern_arity = 0;
+  int matched_args[WISP_MAX_PARAMS] = {0};
+  bool matched_prefix = false;
+  const char *first_clause_text = first_end;
+  while (*first_clause_text == '\n' || *first_clause_text == ' ' ||
+         *first_clause_text == '\t')
+    first_clause_text++;
+  const char *first_clause_end = first_clause_text;
+  while (*first_clause_end && *first_clause_end != '\n')
+    first_clause_end++;
+  char *first_clause_line = strndup(
+      first_clause_text, (size_t)(first_clause_end - first_clause_text));
+  const char *first_clause_arrow =
+      first_clause_line ? wisp_find_top_level_arrow(first_clause_line) : NULL;
+  char *first_clause_pattern =
+      first_clause_arrow
+          ? wisp_trim_range_dup(first_clause_line, first_clause_arrow)
+          : NULL;
+  pattern_arity = wisp_equation_pattern_arity(first_clause_pattern);
+  free(first_clause_line);
+  free(first_clause_pattern);
+  if (pattern_arity < 1 || pattern_arity > arity)
+    goto fail_match;
+  matched_prefix = pattern_arity > 1 && bound_count == pattern_arity &&
+                   arity == pattern_arity + 1;
+  int matched_count = 0;
+  if (pattern_arity == 1) {
+    matched_args[matched_count++] = 0;
+  } else if (matched_prefix) {
+    for (int i = 0; i < pattern_arity; i++)
+      matched_args[matched_count++] = i;
+  } else {
+    for (int i = 0; i < pattern_arity - 1; i++)
+      matched_args[matched_count++] = i;
+    matched_args[matched_count++] = arity - 1;
+  }
+  if (pattern_arity == 2) {
+    sb_puts(&match_source, "case ");
+    sb_puts(&match_source, parameter_names[matched_args[0]]);
+    sb_puts(&match_source, " of\n");
+  } else {
+    sb_puts(&match_source, "(match ");
+    if (matched_count == 1) {
+      sb_puts(&match_source, parameter_names[matched_args[0]]);
+    } else {
+      sb_putc(&match_source, '(');
+      for (int i = 0; i < matched_count; i++) {
+        if (i)
+          sb_puts(&match_source, ", ");
+        sb_puts(&match_source, parameter_names[matched_args[i]]);
+      }
+      sb_putc(&match_source, ')');
+    }
+    sb_puts(&match_source, " with");
+  }
+
+  const char *scan = *first_end == '\n' ? first_end + 1 : first_end;
+  int definition_indent = measure_indent(block);
+  int clause_indent = -1;
+  int clause_count = 0;
+  bool valid = true;
+  typedef struct {
+    char *first_pattern;
+    char *second_pattern;
+    char *pattern_key;
+    char *body;
+  } EquationClause;
+  EquationClause *equation_clauses = NULL;
+  int equation_clause_count = 0;
+  int equation_clause_capacity = 0;
+  while (*scan) {
+    const char *line_end = scan;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end || *text == ';') {
+      scan = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+    int indent = measure_indent(scan);
+    if (indent <= definition_indent)
+      break;
+    if (clause_indent < 0)
+      clause_indent = indent;
+    if (indent != clause_indent) {
+      valid = false;
+      break;
+    }
+
+    char *line = strndup(text, (size_t)(line_end - text));
+    const char *arrow = line ? wisp_find_top_level_arrow(line) : NULL;
+    if (!arrow) {
+      free(line);
+      valid = false;
+      break;
+    }
+    char *pattern = wisp_trim_range_dup(line, arrow);
+    const char *body_start = arrow + 2;
+    while (*body_start == ' ' || *body_start == '\t')
+      body_start++;
+    SB body_source;
+    sb_init(&body_source);
+    for (const char *p = body_start; p < line + strlen(line); p++)
+      sb_putc(&body_source, *p);
+    const char *next = *line_end == '\n' ? line_end + 1 : line_end;
+    while (*next) {
+      const char *next_end = next;
+      while (*next_end && *next_end != '\n')
+        next_end++;
+      const char *next_text = next;
+      while (next_text < next_end && (*next_text == ' ' || *next_text == '\t'))
+        next_text++;
+      if (next_text == next_end || *next_text == ';') {
+        next = *next_end ? next_end + 1 : next_end;
+        continue;
+      }
+      int next_indent = measure_indent(next);
+      char *next_line = strndup(next_text, (size_t)(next_end - next_text));
+      const char *next_arrow =
+          next_line ? wisp_find_top_level_arrow(next_line) : NULL;
+      free(next_line);
+      if (next_indent <= clause_indent ||
+          (next_indent == clause_indent && next_arrow))
+        break;
+      sb_putc(&body_source, '\n');
+      for (const char *p = next; p < next_end; p++)
+        sb_putc(&body_source, *p);
+      next = *next_end ? next_end + 1 : next_end;
+    }
+
+    char *body_raw = sb_take(&body_source);
+    char *body = body_raw && strchr(body_raw, '\n')
+                     ? wisp_expand_layout_sequence(at, body_raw)
+                     : wisp_expand_expr_snippet(at, body_raw ? body_raw : "");
+    free(body_raw);
+    char *grouped_body = body ? wisp_wrap_expr(body) : NULL;
+    free(body);
+    if (grouped_body && pattern_arity == 2) {
+      SB body_form;
+      sb_init(&body_form);
+      sb_puts(&body_form, "(begin ");
+      sb_puts(&body_form, grouped_body);
+      sb_putc(&body_form, ')');
+      free(grouped_body);
+      grouped_body = sb_take(&body_form);
+    }
+    if (!pattern || !*pattern || !grouped_body) {
+      free(line);
+      free(pattern);
+      free(grouped_body);
+      valid = false;
+      break;
+    }
+    if (wisp_equation_pattern_arity(pattern) != pattern_arity) {
+      free(line);
+      free(pattern);
+      free(grouped_body);
+      valid = false;
+      break;
+    }
+    if (pattern_arity == 2) {
+      if (equation_clause_count == equation_clause_capacity) {
+        int next_capacity =
+            equation_clause_capacity ? equation_clause_capacity * 2 : 8;
+        EquationClause *next_clauses = realloc(
+            equation_clauses, (size_t)next_capacity * sizeof(*next_clauses));
+        if (!next_clauses) {
+          free(line);
+          free(pattern);
+          free(grouped_body);
+          valid = false;
+          break;
+        }
+        equation_clauses = next_clauses;
+        equation_clause_capacity = next_capacity;
+      }
+      EquationClause *clause = &equation_clauses[equation_clause_count];
+      clause->first_pattern = wisp_equation_pattern_component(pattern, 0);
+      clause->second_pattern = wisp_equation_pattern_component(pattern, 1);
+      clause->pattern_key = wisp_equation_pattern_key(clause->first_pattern);
+      clause->body = grouped_body;
+      if (!clause->first_pattern || !clause->second_pattern ||
+          !clause->pattern_key) {
+        free(line);
+        free(pattern);
+        free(clause->first_pattern);
+        free(clause->second_pattern);
+        free(clause->pattern_key);
+        free(clause->body);
+        valid = false;
+        break;
+      }
+      equation_clause_count++;
+    } else {
+      sb_puts(&match_source, " | ");
+      if (pattern_arity > 1) {
+        sb_putc(&match_source, '(');
+        sb_puts(&match_source, pattern);
+        sb_putc(&match_source, ')');
+      } else {
+        sb_puts(&match_source, pattern);
+      }
+      sb_puts(&match_source, " -> ");
+      sb_puts(&match_source, grouped_body);
+      free(grouped_body);
+    }
+    free(line);
+    free(pattern);
+    clause_count++;
+    scan = next;
+  }
+
+  if (valid && pattern_arity == 2 && equation_clause_count > 0) {
+    char *second_subject = strdup(parameter_names[matched_args[1]]);
+    if (!second_subject)
+      valid = false;
+    for (int i = 0; valid && i < equation_clause_count; i++) {
+      bool already_emitted = false;
+      for (int prior = 0; prior < i; prior++)
+        if (strcmp(equation_clauses[prior].pattern_key,
+                   equation_clauses[i].pattern_key) == 0) {
+          already_emitted = true;
+          break;
+        }
+      if (already_emitted)
+        continue;
+      int outer_clause = i;
+      int best_specificity =
+          wisp_equation_pattern_specificity(equation_clauses[i].first_pattern);
+      for (int candidate = i + 1; candidate < equation_clause_count;
+           candidate++) {
+        if (strcmp(equation_clauses[candidate].pattern_key,
+                   equation_clauses[i].pattern_key) != 0)
+          continue;
+        int specificity = wisp_equation_pattern_specificity(
+            equation_clauses[candidate].first_pattern);
+        if (specificity > best_specificity) {
+          best_specificity = specificity;
+          outer_clause = candidate;
+        }
+      }
+      sb_puts(&match_source, "  ");
+      sb_puts(&match_source, equation_clauses[outer_clause].first_pattern);
+      sb_puts(&match_source, " ->\n    case ");
+      sb_puts(&match_source, second_subject);
+      sb_puts(&match_source, " of\n");
+      for (int j = i; j < equation_clause_count; j++) {
+        if (strcmp(equation_clauses[j].pattern_key,
+                   equation_clauses[i].pattern_key) != 0)
+          continue;
+        sb_puts(&match_source, "      ");
+        sb_puts(&match_source, equation_clauses[j].second_pattern);
+        sb_puts(&match_source, " -> ");
+        sb_puts(&match_source, equation_clauses[j].body);
+        sb_putc(&match_source, '\n');
+      }
+    }
+    free(second_subject);
+  }
+
+  char *match = valid && clause_count > 0 ? sb_take(&match_source) : NULL;
+  if (!match)
+    sb_free(&match_source);
+  for (int i = 0; i < equation_clause_count; i++) {
+    free(equation_clauses[i].first_pattern);
+    free(equation_clauses[i].second_pattern);
+    free(equation_clauses[i].pattern_key);
+    free(equation_clauses[i].body);
+  }
+  free(equation_clauses);
+  char *expanded_match = match ? wisp_expand_expr_snippet(at, match) : NULL;
+  free(match);
+  if (expanded_match) {
+    SB lambda;
+    sb_init(&lambda);
+    sb_puts(&lambda, "(lambda (");
+    for (int i = 0; i < arity; i++) {
+      if (i)
+        sb_putc(&lambda, ' ');
+      sb_puts(&lambda, parameter_names[i]);
+    }
+    sb_puts(&lambda, ") ");
+    sb_puts(&lambda, expanded_match);
+    sb_putc(&lambda, ')');
+    free(expanded_match);
+    wisp_restore_clause_pattern(at, shadows, shadow_count);
+    return sb_take(&lambda);
+  }
+
+  wisp_restore_clause_pattern(at, shadows, shadow_count);
+  for (int i = 0; i < arity; i++) {
+    free(parameter_names[i]);
+    parameter_names[i] = NULL;
+  }
+  goto fail_names;
+
+fail_match:
+  sb_free(&match_source);
+  wisp_restore_clause_pattern(at, shadows, shadow_count);
+  for (int i = 0; i < arity; i++) {
+    free(parameter_names[i]);
+    parameter_names[i] = NULL;
+  }
+fail_names:
+  for (int i = 0; i < arity; i++) {
+    free(param_types[i]);
+    free(effect_names[i]);
+  }
+  free(ret_type);
+  for (int i = 0; i < WISP_MAX_PARAMS; i++)
+    free(bound_names[i]);
+  return NULL;
+}
+
 typedef struct WispSimpleWhereBind {
   char *name;
   char *rest;
@@ -5795,6 +18368,14 @@ static char *wisp_expand_instance_method_body(ArityTable *at, const char *src) {
       free(clauses[i].body);
     }
     free(clauses);
+    const char *body_start = src;
+    while (*body_start == ' ' || *body_start == '\t' || *body_start == '\n')
+      body_start++;
+    if (strchr(src, '\n') && (strncmp(body_start, "def ", 4) == 0 ||
+                              strncmp(body_start, "case ", 5) == 0)) {
+      char *expanded = wisp_expand_layout_sequence(at, src);
+      return expanded;
+    }
     return wisp_expand_expr_snippet(at, src);
   }
 
@@ -5907,12 +18488,146 @@ static const char *wisp_find_top_level_assignment_range(const char *start,
     }
 
     if (depth == 0 && *p == '=' && !(p + 1 < end && p[1] == '=') &&
-        !(p + 1 < end && p[1] == '>')) {
+        !(p + 1 < end && p[1] == '>') && !(p + 1 < end && p[1] == '?')) {
       return p;
     }
   }
 
   return NULL;
+}
+
+static bool wisp_is_comma_separated_binding(const char *start,
+                                            const char *end) {
+  char *source = wisp_trim_range_dup(start, end);
+  if (!source)
+    return false;
+
+  Lexer lex;
+  lexer_init(&lex, source);
+  bool expect_name = true;
+  bool valid = true;
+  int count = 0;
+  while (true) {
+    Token tok = lexer_next_token(&lex);
+    if (tok.type == TOK_EOF) {
+      free(tok.value);
+      break;
+    }
+
+    if (expect_name) {
+      valid =
+          tok.type == TOK_SYMBOL && wisp_is_simple_identifier_text(tok.value);
+      if (valid)
+        count++;
+    } else {
+      valid =
+          tok.type == TOK_SYMBOL && tok.value && strcmp(tok.value, ",") == 0;
+    }
+    free(tok.value);
+    if (!valid)
+      break;
+    expect_name = !expect_name;
+  }
+  free(source);
+  return valid && !expect_name && count >= 2;
+}
+
+static bool wisp_has_top_level_comma(const char *start, const char *end) {
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = start; p < end; p++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'' && p + 3 < end && p[1] == '\\' && p[3] == '\'') {
+      p += 3;
+      continue;
+    }
+    if (*p == '\'' && p + 2 < end && p[2] == '\'') {
+      p += 2;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && *p == ',')
+      return true;
+  }
+  return false;
+}
+
+static bool wisp_emit_tuple_assignment(ArityTable *at, WTokenStream *s,
+                                       const char *line_start,
+                                       const char *assign, const char *line_end,
+                                       int indent, int lineno) {
+  if (!wisp_is_comma_separated_binding(line_start, assign))
+    return false;
+
+  char *lhs = wisp_trim_range_dup(line_start, assign);
+  const char *value_start = assign + 1;
+  while (value_start < line_end &&
+         (*value_start == ' ' || *value_start == '\t'))
+    value_start++;
+  char *value_source = wisp_trim_range_dup(value_start, line_end);
+  if (!lhs || !value_source || !*value_source) {
+    free(lhs);
+    free(value_source);
+    return false;
+  }
+
+  char *value = wisp_expand_expr_snippet(at, value_source);
+  if (!value) {
+    free(lhs);
+    free(value_source);
+    s->failed = true;
+    return true;
+  }
+
+  SB form;
+  sb_init(&form);
+  sb_puts(&form, "(def (");
+  sb_puts(&form, lhs);
+  sb_puts(&form, ") ");
+  if (wisp_has_top_level_comma(value_source,
+                               value_source + strlen(value_source))) {
+    sb_putc(&form, '(');
+    sb_puts(&form, value);
+    sb_putc(&form, ')');
+  } else {
+    sb_puts(&form, value);
+  }
+  sb_putc(&form, ')');
+
+  char *form_text = sb_take(&form);
+  if (!form_text) {
+    s->failed = true;
+  } else {
+    wts_push(s, form_text, indent, lineno);
+  }
+
+  free(form_text);
+  free(lhs);
+  free(value_source);
+  free(value);
+  return true;
 }
 
 static const char *wisp_find_next_grid_assignment_start(const char *start,
@@ -6738,9 +19453,6 @@ static char *wisp_expand_relative_guard_fields(const char *source,
   }
 
   char *result = sb_take(&out);
-  if (wisp_debug_enabled() && strcmp(source, result) != 0) {
-    fprintf(stderr, "[wisp-guard-field] '%s' -> '%s'\n", source, result);
-  }
   return result;
 }
 
@@ -6750,6 +19462,21 @@ static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
       wisp_expand_relative_guard_fields(guard_src, subjects, subject_count);
   guard_src = relative_guard;
   const char *guard_end = guard_src + strlen(guard_src);
+  if (wisp_is_single_grouped_form(guard_src)) {
+    const char *group_start = guard_src + 1;
+    const char *group_end = guard_end - 1;
+    size_t comparison_len = 0;
+    size_t group_logic_len = 0;
+    if (wisp_parenthesized_group_has_infix(group_start, group_end) ||
+        wisp_find_top_level_binary_guard_op(group_start, group_end,
+                                            &comparison_len) ||
+        wisp_guard_find_top_level_logic(group_start, group_end,
+                                        &group_logic_len)) {
+      char *expanded = wisp_expand_expr_snippet(at, guard_src);
+      free(relative_guard);
+      return expanded;
+    }
+  }
 
   const char *bare_end = guard_src;
   while (*bare_end && *bare_end != ' ' && *bare_end != '\t')
@@ -6801,52 +19528,6 @@ static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
     }
   }
 
-  /* A complete binary comparison in guard position is an expression, never
-   * a mutable binding. Without handling it before the generic token stream,
-   * `item = 0` is lowered as `(var item 0)` because guard snippets begin at
-   * column zero. Point-free `= 0` deliberately has no left operand and
-   * continues through the implicit-subject path below. */
-  size_t comparison_len = 0;
-  const char *comparison = wisp_find_top_level_binary_guard_op(
-      guard_src, guard_end, &comparison_len);
-  if (comparison) {
-    const char *lhs_end = comparison;
-    while (lhs_end > guard_src && (lhs_end[-1] == ' ' || lhs_end[-1] == '\t'))
-      lhs_end--;
-    if (lhs_end > guard_src) {
-      char *lhs_token = wisp_trim_range_dup(guard_src, lhs_end);
-      if (wisp_guard_is_binary_op(lhs_token) && subject_count > 0) {
-        char *rhs_src =
-            wisp_trim_range_dup(comparison + comparison_len, guard_end);
-        char *rhs = wisp_expand_expr_snippet(at, rhs_src);
-        SB result;
-        sb_init(&result);
-        sb_putc(&result, '(');
-        for (size_t i = 0; i < comparison_len; i++)
-          sb_putc(&result, comparison[i]);
-        sb_puts(&result, " (");
-        sb_puts(&result, lhs_token);
-        for (int i = 0; i < subject_count; i++) {
-          sb_putc(&result, ' ');
-          sb_puts(&result, subjects[i]);
-        }
-        sb_puts(&result, ") ");
-        sb_puts(&result, rhs);
-        sb_putc(&result, ')');
-        free(lhs_token);
-        free(rhs_src);
-        free(rhs);
-        free(relative_guard);
-        return sb_take(&result);
-      }
-      free(lhs_token);
-      char *result =
-          wisp_expand_simple_guard_condition(at, guard_src, guard_end);
-      free(relative_guard);
-      return result;
-    }
-  }
-
   size_t logic_len = 0;
   const char *logic =
       wisp_guard_find_top_level_logic(guard_src, guard_end, &logic_len);
@@ -6875,6 +19556,51 @@ static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
     char *result = sb_take(&combined);
     free(relative_guard);
     return result;
+  }
+
+  /* A complete binary comparison in guard position is an expression, never
+   * a mutable binding. Without handling it before the generic token stream,
+   * `item = 0` is lowered as `(var item 0)` because guard snippets begin at
+   * column zero. Point-free `= 0` deliberately has no left operand and
+   * continues through the implicit-subject path below. */
+  size_t comparison_len = 0;
+  const char *comparison = wisp_find_top_level_binary_guard_op(
+      guard_src, guard_end, &comparison_len);
+  if (comparison) {
+    const char *lhs_end = comparison;
+    while (lhs_end > guard_src && (lhs_end[-1] == ' ' || lhs_end[-1] == '\t'))
+      lhs_end--;
+    if (lhs_end > guard_src) {
+      char *lhs_token = wisp_trim_range_dup(guard_src, lhs_end);
+      if (wisp_guard_is_binary_op(lhs_token) && subject_count > 0) {
+        char *rhs_src =
+            wisp_trim_range_dup(comparison + comparison_len, guard_end);
+        char *rhs = wisp_expand_expr_snippet(at, rhs_src);
+        SB result;
+        sb_init(&result);
+        sb_putc(&result, '(');
+        wisp_append_guard_operator(&result, comparison, comparison_len);
+        sb_puts(&result, " (");
+        sb_puts(&result, lhs_token);
+        for (int i = 0; i < subject_count; i++) {
+          sb_putc(&result, ' ');
+          sb_puts(&result, subjects[i]);
+        }
+        sb_puts(&result, ") ");
+        sb_puts(&result, rhs);
+        sb_putc(&result, ')');
+        free(lhs_token);
+        free(rhs_src);
+        free(rhs);
+        free(relative_guard);
+        return sb_take(&result);
+      }
+      free(lhs_token);
+      char *result =
+          wisp_expand_simple_guard_condition(at, guard_src, guard_end);
+      free(relative_guard);
+      return result;
+    }
   }
 
   WTokenStream ts = build_token_stream(guard_src, at);
@@ -6912,12 +19638,14 @@ static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
         bool *explicit_subject = calloc((size_t)subject_count, sizeof(bool));
         SB operands;
         sb_init(&operands);
+        int operand_count = 0;
 
         while (ts.pos < ts.count) {
           SB operand_out;
           sb_init(&operand_out);
           wisp_parse_expr(at, &ts, &operand_out, -1, 1, 0);
           char *operand = sb_take(&operand_out);
+          operand_count++;
           for (int i = 0; i < subject_count; i++) {
             if (strcmp(operand, subjects[i]) == 0)
               explicit_subject[i] = true;
@@ -6931,8 +19659,14 @@ static char *wisp_expand_pointfree_guard(ArityTable *at, const char *guard_src,
         sb_init(&e);
         sb_putc(&e, '(');
         sb_puts(&e, op);
+        bool has_explicit_subject = false;
+        for (int i = 0; i < subject_count; i++)
+          has_explicit_subject = has_explicit_subject || explicit_subject[i];
         for (int i = 0; i < subject_count; i++) {
-          if (!explicit_subject[i]) {
+          bool include_subject = operand_count > 0 && !has_explicit_subject
+                                     ? i == subject_count - 1
+                                     : !explicit_subject[i];
+          if (include_subject) {
             sb_putc(&e, ' ');
             sb_puts(&e, subjects[i]);
           }
@@ -7181,6 +19915,23 @@ static const char *get_logical_line_end(const char *start) {
   return p;
 }
 
+static const char *get_logical_expression_end(const char *start) {
+  const char *line_end = get_logical_line_end(start);
+  const char *group_start = start;
+  while (*group_start == ' ' || *group_start == '\t')
+    group_start++;
+  if (*group_start != '(' && *group_start != '[' && *group_start != '{')
+    return line_end;
+
+  const char *group_end = wisp_matching_group_end(group_start);
+  if (!group_end)
+    return line_end;
+
+  const char *after_group = group_end + 1;
+  const char *trailing_end = get_logical_line_end(after_group);
+  return trailing_end > after_group ? trailing_end : after_group;
+}
+
 static const char *wisp_find_top_level_left_arrow_before(const char *start,
                                                          const char *end) {
   int depth = 0;
@@ -7389,7 +20140,6 @@ static void wisp_append_expanded_statement(ArityTable *at, SB *out,
                                            const char *start, const char *end,
                                            int *expr_count) {
   char *expanded = wisp_expand_statement_range(at, start, end);
-
   if (*expr_count > 0)
     sb_putc(out, ' ');
 
@@ -7448,6 +20198,15 @@ wisp_try_build_inferred_define_form(ArityTable *at, const char *fname,
       for (int i = 0; i < WISP_MAX_PARAMS; i++)
         free(first_names[i]);
       return NULL;
+    }
+
+    for (int i = 0; i < first_name_count; i++) {
+      if (!wisp_is_pattern_binding_name(first_names[i])) {
+        char generated_name[48];
+        snprintf(generated_name, sizeof(generated_name), "__wisp_arg_%d", i);
+        free(first_names[i]);
+        first_names[i] = strdup(generated_name);
+      }
     }
 
     first_clause_indent = clause_indent;
@@ -7799,8 +20558,15 @@ wisp_try_build_inferred_define_form(ArityTable *at, const char *fname,
       }
 
       /* With an empty inline RHS, the first continuation line is the
-       * expression head.  Any lines nested beneath that head are its
-       * arguments, not additional expressions in the clause body. */
+       * expression head. Any lines nested beneath that head are its
+       * arguments, not additional expressions in the clause body:
+       *
+       *   value ->
+       *     branch value
+       *       (lambda (_) left)
+       *       (lambda (_) right)
+       *
+       * Preserve that layout as one snippet. */
       if (!has_inline_expression && strncmp(cont_line, "asm ", 4) != 0 &&
           !wisp_line_has_complete_fixed_call(at, cont_line,
                                              cont_line + strlen(cont_line))) {
@@ -7857,8 +20623,6 @@ wisp_try_build_inferred_define_form(ArityTable *at, const char *fname,
 
     if (has_inline_expression) {
       char *inline_source = sb_take(&inline_expression);
-      if (wisp_debug_enabled())
-        fprintf(stderr, "[wisp-inline-body] '%s'\n", inline_source);
       char *inline_expr = wisp_expand_expr_snippet(at, inline_source);
       sb_puts(&body, inline_expr);
       expr_count++;
@@ -8207,6 +20971,9 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
   const char *peek = *p_ptr;
   while (*peek == ' ' || *peek == '\t')
     peek++;
+  const char *line_end = peek;
+  while (*line_end && *line_end != ';' && *line_end != '\n')
+    line_end++;
 
   bool _double_colon = (strncmp(peek, "::", 2) == 0 &&
                         (peek[2] == ' ' || peek[2] == '\t' || peek[2] == '\0'));
@@ -8214,6 +20981,37 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
                         (peek[1] == ' ' || peek[1] == '\t' || peek[1] == '\0'));
   if (!_double_colon && !_single_colon) {
     return false;
+  }
+
+  if (_single_colon) {
+    const char *type_start = peek + 1;
+    while (*type_start == ' ' || *type_start == '\t')
+      type_start++;
+    bool has_function_arrow = false;
+    for (const char *cursor = type_start; cursor < line_end; cursor++) {
+      if (wisp_type_arrow_width(cursor, line_end)) {
+        has_function_arrow = true;
+        break;
+      }
+    }
+    if (has_function_arrow) {
+      const char *type_end = line_end;
+      while (type_end > type_start &&
+             (type_end[-1] == ' ' || type_end[-1] == '\t'))
+        type_end--;
+      SB annotation;
+      sb_init(&annotation);
+      sb_putc(&annotation, '[');
+      sb_puts(&annotation, tok);
+      sb_puts(&annotation, " : (");
+      wisp_sb_putn(&annotation, type_start, (size_t)(type_end - type_start));
+      sb_puts(&annotation, ")]");
+      char *bracketed = sb_take(&annotation);
+      wts_push(s, bracketed, indent, lineno);
+      free(bracketed);
+      *p_ptr = line_end;
+      return true;
+    }
   }
 
   SB ann;
@@ -8226,8 +21024,8 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
           (q[2] == ' ' || q[2] == '\t' || q[2] == '\0')) ||
          (q[0] == ':' && q[1] != ':' &&
           (q[1] == ' ' || q[1] == '\t' || q[1] == '\0'))) {
-    int _skip = (q[0] == ':' && q[1] != ':') ? 1 : 2;
-    q += _skip;
+    bool single_colon = q[0] == ':' && q[1] != ':';
+    q += single_colon ? 1 : 2;
     while (*q == ' ' || *q == '\t')
       q++;
 
@@ -8254,11 +21052,8 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
     while (*q == ' ' || *q == '\t')
       q++;
 
-    /* IO T is a type-level alias for -io-> T.  Keep its payload in the
-     * same annotation token so type_from_name can perform that canonical
-     * desugaring after Wisp has grouped the declaration. */
     if (seg_is_io && *q && *q != ';' && *q != '\n' &&
-        !(q[0] == '-' && q[1] == '>')) {
+        !wisp_type_arrow_width(q, line_end)) {
       const char *payload_start = q;
       const char *payload_end;
       if (*q == '[' || *q == '(' || *q == '{') {
@@ -8281,11 +21076,14 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
       }
     }
 
-    /* consume -> chains */
-    while (*q == '-' && *(q + 1) == '>' &&
-           (q[2] == ' ' || q[2] == '\t' || q[2] == '\0')) {
-      sb_puts(&ann, " : ->");
-      q += 2;
+    while (true) {
+      size_t arrow_width = wisp_type_arrow_width(q, line_end);
+      const char *arrow_end = q + arrow_width;
+      if (!arrow_width ||
+          (arrow_end < line_end && *arrow_end != ' ' && *arrow_end != '\t'))
+        break;
+      sb_puts(&ann, single_colon ? " : ->" : " : ->");
+      q = arrow_end;
       while (*q == ' ' || *q == '\t')
         q++;
 
@@ -8307,11 +21105,9 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
       bool seg2_is_io = strcmp(seg2, "IO") == 0;
       free(seg2);
       q = seg_end;
-      while (*q == ' ' || *q == '\t')
-        q++;
 
       if (seg2_is_io && *q && *q != ';' && *q != '\n' &&
-          !(q[0] == '-' && q[1] == '>')) {
+          !wisp_type_arrow_width(q, line_end)) {
         const char *payload_start = q;
         const char *payload_end;
         if (*q == '[' || *q == '(' || *q == '{') {
@@ -8333,8 +21129,32 @@ static bool try_consume_type_annotation(WTokenStream *s, const char **p_ptr,
             q++;
         }
       }
+      while (*q == ' ' || *q == '\t')
+        q++;
     }
   }
+
+  const char *application_start = q;
+  while (*application_start == ' ' || *application_start == '\t')
+    application_start++;
+  const char *application_end =
+      wisp_find_top_level_assignment_range(application_start, line_end);
+  if (!application_end)
+    application_end = line_end;
+  const char *metadata = wisp_find_top_level_single_colon_before(
+      application_start, application_end);
+  if (metadata)
+    application_end = metadata;
+  while (application_end > application_start &&
+         (application_end[-1] == ' ' || application_end[-1] == '\t'))
+    application_end--;
+  if (application_end > application_start) {
+    sb_putc(&ann, ' ');
+    wisp_sb_putn(&ann, application_start,
+                 (size_t)(application_end - application_start));
+    q = application_end;
+  }
+
   sb_putc(&ann, ']');
   char *bracketed = sb_take(&ann);
   wts_push(s, bracketed, indent, lineno);
@@ -8350,11 +21170,104 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
                             int parent_indent, int parent_remaining,
                             int caller_prec);
 
+static char *wisp_infix_operator_binding(ArityTable *table,
+                                         const char *operator_name) {
+  const char *canonical = wisp_syntax_canonical_operator(operator_name);
+  size_t length = strlen(canonical);
+  char *binding = malloc(length + 3);
+  if (!binding)
+    return NULL;
+  binding[0] = '_';
+  memcpy(binding + 1, canonical, length);
+  binding[length + 1] = '_';
+  binding[length + 2] = '\0';
+  int binding_arity = wisp_lookup_arity(table, binding);
+  if (binding_arity != -2)
+    return binding;
+  free(binding);
+  return strdup(canonical);
+}
+
 static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
   size_t len = strlen(text);
   if (len < 2 || text[0] != '(' || text[len - 1] != ')')
     return strdup(text);
 
+  int group_depth = 0;
+  bool has_function_arrow = false;
+  bool has_other_operator = false;
+  bool arrow_in_string = false;
+  bool arrow_in_char = false;
+  bool arrow_escape = false;
+  for (const char *p = text + 1; p < text + len - 1; p++) {
+    if (arrow_in_string || arrow_in_char) {
+      if (arrow_escape)
+        arrow_escape = false;
+      else if (*p == '\\')
+        arrow_escape = true;
+      else if ((arrow_in_string && *p == '"') || (arrow_in_char && *p == '\''))
+        arrow_in_string = arrow_in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      arrow_in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      arrow_in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      group_depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (group_depth > 0)
+        group_depth--;
+      continue;
+    }
+    if (group_depth == 0 && p + 1 < text + len - 1 && p[0] == '-' &&
+        p[1] == '>') {
+      has_function_arrow = true;
+      p++;
+      continue;
+    }
+    if (group_depth == 0 && p + 2 < text + len - 1 &&
+        (unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x86 &&
+        (unsigned char)p[2] == 0x92) {
+      has_function_arrow = true;
+      p += 2;
+      continue;
+    }
+    if (group_depth == 0 && strchr("+-*/%=<>|&", *p))
+      has_other_operator = true;
+  }
+  if (has_function_arrow && !has_other_operator)
+    return strdup(text);
+
+  const char *asm_head = text + 1;
+  while (*asm_head == ' ' || *asm_head == '\t' || *asm_head == '\n')
+    asm_head++;
+  if (wisp_starts_asm_form(asm_head))
+    return strdup(text);
+  const char *form_head_end = asm_head;
+  while (*form_head_end && *form_head_end != ' ' && *form_head_end != '\t' &&
+         *form_head_end != '\n' && *form_head_end != '\r' &&
+         *form_head_end != ')')
+    form_head_end++;
+  if ((size_t)(form_head_end - asm_head) == 4 &&
+      memcmp(asm_head, "data", 4) == 0)
+    return strdup(text);
+
+  char *lambda_expanded = wisp_expand_nested_lambda_body(t, text, false);
+  if (lambda_expanded) {
+    char *rewritten = wisp_rewrite_grouped_infix(t, lambda_expanded);
+    free(lambda_expanded);
+    return rewritten;
+  }
+
+  const char *inner_start = text + 1;
+  const char *inner_end = text + len - 1;
   char **items = NULL;
   int count = 0;
   int cap = 0;
@@ -8467,6 +21380,34 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
     }
   }
 
+  bool structural_form =
+      strcmp(items[0], "method") == 0 || strcmp(items[0], "define") == 0 ||
+      strcmp(items[0], "def") == 0 || strcmp(items[0], "class") == 0 ||
+      strcmp(items[0], "instance") == 0 || strcmp(items[0], "data") == 0 ||
+      strcmp(items[0], "type") == 0 || strcmp(items[0], "module") == 0 ||
+      strcmp(items[0], "import") == 0 || strcmp(items[0], "match") == 0 ||
+      strcmp(items[0], "begin") == 0 || strcmp(items[0], "lambda") == 0 ||
+      strcmp(items[0], "let") == 0 || strcmp(items[0], "with") == 0;
+  bool prefix_boolean_form =
+      strcmp(items[0], "and") == 0 || strcmp(items[0], "or") == 0;
+  if (!structural_form && !prefix_boolean_form &&
+      (wisp_find_top_level_boolean_operator(inner_start, inner_end, "or") ||
+       wisp_find_top_level_boolean_operator(inner_start, inner_end, "and"))) {
+    char *condition = strndup(inner_start, (size_t)(inner_end - inner_start));
+    if (!condition) {
+      for (int i = 0; i < count; i++)
+        free(items[i]);
+      free(items);
+      return NULL;
+    }
+    char *rewritten = wisp_expand_condition_snippet(t, condition);
+    free(condition);
+    for (int i = 0; i < count; i++)
+      free(items[i]);
+    free(items);
+    return rewritten;
+  }
+
   char **rewritten = calloc((size_t)count, sizeof(char *));
   if (!rewritten) {
     for (int i = 0; i < count; i++)
@@ -8568,39 +21509,104 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
     }
   }
 
-  int op_arity = count == 3 ? wisp_lookup_arity(t, items[1]) : -2;
-  bool can_rewrite = count == 3 && wisp_syntax_is_infix_operator(items[1]) &&
-                     (op_arity >= 2 || op_arity == -1 ||
-                      strcmp(items[1], "&") == 0 || strcmp(items[1], "$") == 0);
+  int infix_position = -1;
+  for (int i = 1; i + 1 < count; i++) {
+    if (!wisp_syntax_is_infix_operator(items[i]))
+      continue;
+    if (infix_position >= 0) {
+      infix_position = -2;
+      break;
+    }
+    infix_position = i;
+  }
 
-  /* Reader infix promotion deliberately avoids a known callable as the
-   * leftmost item.  Wisp must still lower a grouped chain in that case:
-   * `(f $ x + 1)` and `(f $ g $ x)` are ordinary Haskell-style infix
-   * expressions, not prefix applications whose operator-looking tokens
-   * happen to be arguments. */
+  if (infix_position > 0) {
+    int left_arity = wisp_lookup_arity(t, items[0]);
+    int right_arity = wisp_lookup_arity(t, items[infix_position + 1]);
+    int left_operand_count = infix_position;
+    int right_operand_count = count - infix_position - 1;
+    bool left_is_complete =
+        left_operand_count == 1 ||
+        (left_arity > 0 && left_operand_count == left_arity + 1);
+    bool right_is_complete =
+        right_operand_count == 1 ||
+        (right_arity > 0 && right_operand_count == right_arity + 1);
+    if (!left_is_complete || !right_is_complete)
+      infix_position = -1;
+  }
+  if (infix_position > 0) {
+    SB lhs_source;
+    SB rhs_source;
+    sb_init(&lhs_source);
+    sb_init(&rhs_source);
+    for (int i = 0; i < infix_position; i++) {
+      if (i)
+        sb_putc(&lhs_source, ' ');
+      sb_puts(&lhs_source, rewritten[i]);
+    }
+    for (int i = infix_position + 1; i < count; i++) {
+      if (i > infix_position + 1)
+        sb_putc(&rhs_source, ' ');
+      sb_puts(&rhs_source, rewritten[i]);
+    }
+    char *lhs_text = sb_take(&lhs_source);
+    char *rhs_text = sb_take(&rhs_source);
+    char *lhs = wisp_expand_expr_snippet(t, lhs_text);
+    char *rhs = wisp_expand_expr_snippet(t, rhs_text);
+    char *operator_binding =
+        wisp_infix_operator_binding(t, items[infix_position]);
+    SB result;
+    sb_init(&result);
+    sb_putc(&result, '(');
+    sb_puts(&result, operator_binding ? operator_binding : "");
+    sb_putc(&result, ' ');
+    sb_puts(&result, lhs);
+    sb_putc(&result, ' ');
+    sb_puts(&result, rhs);
+    sb_putc(&result, ')');
+    char *expanded = sb_take(&result);
+    free(lhs_text);
+    free(rhs_text);
+    free(operator_binding);
+    free(lhs);
+    free(rhs);
+    for (int i = 0; i < count; i++) {
+      free(items[i]);
+      free(rewritten[i]);
+    }
+    free(items);
+    free(rewritten);
+    return expanded;
+  }
+
+  int op_arity = count == 3 ? wisp_lookup_arity(t, items[1]) : -2;
+  bool can_rewrite =
+      count == 3 && wisp_syntax_is_infix_operator(items[1]) &&
+      (op_arity >= 2 || op_arity == -1 || strcmp(items[1], "&") == 0 ||
+       strcmp(items[1], "$") == 0 || strcmp(items[1], "-") == 0 ||
+       strcmp(items[1], "*") == 0 || strcmp(items[1], "/") == 0);
+
+  /* A parenthesized, alternating operand/operator chain is explicit infix
+   * syntax even when the reader knows the left operand as a callable. */
   bool can_rewrite_chain = count >= 3 && (count % 2) == 1;
-  bool chain_has_dollar = false;
   if (can_rewrite_chain) {
     for (int i = 1; i < count; i += 2) {
       int chain_arity = wisp_lookup_arity(t, items[i]);
-      if (strcmp(items[i], "$") == 0)
-        chain_has_dollar = true;
       bool accepted =
           wisp_syntax_is_infix_operator(items[i]) &&
           (chain_arity >= 2 || chain_arity == -1 ||
-           strcmp(items[i], "&") == 0 || strcmp(items[i], "$") == 0);
+           strcmp(items[i], "&") == 0 || strcmp(items[i], "$") == 0 ||
+           strcmp(items[i], "-") == 0 || strcmp(items[i], "*") == 0 ||
+           strcmp(items[i], "/") == 0);
       if (!accepted) {
         can_rewrite_chain = false;
         break;
       }
     }
-    if (!chain_has_dollar)
-      can_rewrite_chain = false;
   }
 
   SB out;
   sb_init(&out);
-  sb_putc(&out, '(');
   char **operands = NULL;
   char **operators = NULL;
   int operand_count = 0;
@@ -8629,7 +21635,9 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
       for (int i = 1; i < operator_count; i++) {
         int prec = wisp_syntax_operator_precedence(operators[i]);
         if (prec > best_prec ||
-            (prec == best_prec && strcmp(operators[i], "$") == 0)) {
+            (prec == best_prec &&
+             (strcmp(operators[i], "$") == 0 ||
+              wisp_syntax_is_right_associative(operators[i])))) {
           best = i;
           best_prec = prec;
         }
@@ -8637,8 +21645,9 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
 
       SB reduced;
       sb_init(&reduced);
+      char *operator_binding = wisp_infix_operator_binding(t, operators[best]);
       sb_putc(&reduced, '(');
-      sb_puts(&reduced, wisp_syntax_canonical_operator(operators[best]));
+      sb_puts(&reduced, operator_binding ? operator_binding : "");
       sb_putc(&reduced, ' ');
       sb_puts(&reduced, operands[best]);
       sb_putc(&reduced, ' ');
@@ -8647,13 +21656,16 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
 
       if (reduced.failed) {
         sb_free(&reduced);
+        free(operator_binding);
         goto grouped_infix_oom;
       }
       char *reduced_text = sb_take(&reduced);
       if (!reduced_text) {
         sb_free(&reduced);
+        free(operator_binding);
         goto grouped_infix_oom;
       }
+      free(operator_binding);
 
       free(operands[best]);
       free(operands[best + 1]);
@@ -8671,19 +21683,22 @@ static char *wisp_rewrite_grouped_infix(ArityTable *t, const char *text) {
 
     sb_puts(&out, operands[0]);
   } else if (can_rewrite) {
-    sb_puts(&out, wisp_syntax_canonical_operator(items[1]));
+    char *operator_binding = wisp_infix_operator_binding(t, items[1]);
+    sb_puts(&out, operator_binding ? operator_binding : "");
+    free(operator_binding);
     sb_putc(&out, ' ');
     sb_puts(&out, rewritten[0]);
     sb_putc(&out, ' ');
     sb_puts(&out, rewritten[2]);
   } else {
+    sb_putc(&out, '(');
     for (int i = 0; i < count; i++) {
       if (i)
         sb_putc(&out, ' ');
       sb_puts(&out, rewritten[i]);
     }
+    sb_putc(&out, ')');
   }
-  sb_putc(&out, ')');
 
   if (out.failed)
     goto grouped_infix_oom;
@@ -8726,38 +21741,10 @@ grouped_infix_oom:
 static MONAD_THREAD_LOCAL int g_infix_fence =
     -1; /* stream pos: infix promotion stops before this */
 
-static void wisp_syntax_error(int line, int column, const char *message,
-                              const char *hint) {
-  snprintf(g_reader_error_msg, sizeof(g_reader_error_msg), "%s", message);
-  reader_diagnostic_raise(current_filename, line, column, column, message,
-                          hint);
-  fprintf(stderr, "%s:%d:%d: error: %s\n",
-          current_filename ? current_filename : "<input>", line, column,
-          message);
-
-  const char *src = original_source ? original_source : current_source;
-  if (src) {
-    const char *line_start = src;
-    int current_line = 1;
-    while (current_line < line && *line_start) {
-      if (*line_start == '\n')
-        current_line++;
-      line_start++;
-    }
-    const char *line_end = line_start;
-    while (*line_end && *line_end != '\n')
-      line_end++;
-    fprintf(stderr, "%5d | %.*s\n", line, (int)(line_end - line_start),
-            line_start);
-    fprintf(stderr, "      | ");
-    for (int i = 1; i < column; i++)
-      fprintf(stderr, " ");
-    fprintf(stderr, "^\n");
-  }
-
-  if (hint && hint[0])
-    fprintf(stderr, "  - Hint: %s\n", hint);
-
+static void wisp_syntax_error(MonDiagnosticId id, int line, int column,
+                              const char *message, const char *hint) {
+  reader_emit_diagnostic_at_id(id, current_filename, line, column, column,
+                               message, hint);
   if (g_reader_escape_set) {
     g_reader_escape_set = false;
     longjmp(g_reader_escape, 1);
@@ -8909,8 +21896,8 @@ static void tokenise_into(ArityTable *t, WTokenStream *s, const char *line,
       free(tok);
       if (*p == '"') {
         wisp_syntax_error(
-            lineno, (int)(p - line) + 1,
-            "adjacent string literals are not supported",
+            MON_DIAG_ADJACENT_STRING_LITERALS_UNSUPPORTED, lineno,
+            (int)(p - line) + 1, "adjacent string literals are not supported",
             "write one string literal, for example \"helloworld\"; strings "
             "may "
             "already span multiple lines inside one pair of quotes");
@@ -8981,8 +21968,11 @@ static void tokenise_into(ArityTable *t, WTokenStream *s, const char *line,
       continue;
     }
 
-    /* quote prefix: '(...) — treat as single token */
-    if (*p == '\'' && (*(p + 1) == '(' || *(p + 1) == '[' || *(p + 1) == '{')) {
+    /* Quote and evaluated-list prefixes own the complete following datum.
+     * Keep either grouped form atomic so Wisp arity/infix rewriting cannot
+     * split reader syntax such as `((+ 1 2) value) into separate arguments. */
+    if ((*p == '\'' || *p == '`') &&
+        (*(p + 1) == '(' || *(p + 1) == '[' || *(p + 1) == '{')) {
       const char *start = p++;
       char open = *p;
       char close = open == '(' ? ')' : open == '[' ? ']' : '}';
@@ -9407,6 +22397,13 @@ static void tokenise_into(ArityTable *t, WTokenStream *s, const char *line,
           continue;
         }
 
+        if (wisp_emit_tuple_assignment(t, s, line_start, assign,
+                                       line_end_for_grid, indent, lineno)) {
+          free(tok);
+          p = line_end_for_grid;
+          continue;
+        }
+
         const char *type_mark = NULL;
         int depth = 0;
         bool in_str = false;
@@ -9456,6 +22453,33 @@ static void tokenise_into(ArityTable *t, WTokenStream *s, const char *line,
           while (*val_start == ' ' || *val_start == '\t')
             val_start++;
           const char *val_end = get_logical_line_end(val_start);
+          if (val_start == val_end && *val_end == '\n') {
+            const char *scan = val_end + 1;
+            const char *body_end = val_end;
+            bool found_body_line = false;
+            while (*scan) {
+              const char *physical_end = strchr(scan, '\n');
+              if (!physical_end)
+                physical_end = scan + strlen(scan);
+              const char *line_end = get_logical_line_end(scan);
+              if (line_end > physical_end)
+                line_end = physical_end;
+              const char *text = scan;
+              while (text < line_end && (*text == ' ' || *text == '\t'))
+                text++;
+              if (text == line_end || *text == ';') {
+                scan = *physical_end ? physical_end + 1 : physical_end;
+                continue;
+              }
+              if (measure_indent(scan) <= indent)
+                break;
+              body_end = line_end;
+              found_body_line = true;
+              scan = *physical_end ? physical_end + 1 : physical_end;
+            }
+            if (found_body_line)
+              val_end = body_end;
+          }
 
           char *val_src = strndup(val_start, (size_t)(val_end - val_start));
           char *val_tok = wisp_expand_expr_snippet(t, val_src);
@@ -9520,6 +22544,8 @@ static void tokenise_into(ArityTable *t, WTokenStream *s, const char *line,
 
           free(tok);
           p = val_end;
+          if (*p == '\n')
+            p++;
           continue;
         }
 
@@ -9594,8 +22620,6 @@ static bool wisp_relation_declared_before(const char *source, const char *limit,
 static WTokenStream build_token_stream(const char *source, ArityTable *at) {
   WTokenStream s = {0};
 
-  if (wisp_debug_enabled() && source && strstr(source, "apply-one"))
-    fprintf(stderr, "[wisp-build-source] '%s'\n", source);
   const char *p = source;
   int lineno = 1;
   int pending_alias_doc_indent = -1;
@@ -9658,10 +22682,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       char *acc = malloc(acc_cap);
 
       if (!acc) {
-        fprintf(stderr,
-                "[wisp] out of memory joining multiline string at line %d\n",
-                lineno);
-        abort();
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                        "out of memory joining multiline string");
       }
 
       memcpy(acc, raw, acc_len);
@@ -9683,12 +22705,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           acc_cap *= 2;
           char *grown = realloc(acc, acc_cap);
           if (!grown) {
-            fprintf(
-                stderr,
-                "[wisp] out of memory growing multiline string at line %d\n",
-                lineno);
             free(acc);
-            abort();
+            READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                            "out of memory growing multiline string");
           }
           acc = grown;
         }
@@ -9702,7 +22721,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       }
 
       if (wisp_text_ends_inside_string(acc)) {
-        wisp_syntax_error(lineno, 1, "unterminated string literal",
+        wisp_syntax_error(MON_DIAG_UNTERMINATED_STRING_LITERAL, lineno, 1,
+                          "unterminated string literal",
                           "close the string with a double quote before the "
                           "end of the file");
       }
@@ -9721,7 +22741,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       char *acc = malloc(acc_cap);
       if (!acc) {
         free(raw);
-        READER_ERROR(1, 1, "out of memory joining grouped Wisp expression");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                        "out of memory joining grouped Wisp expression");
       }
       memcpy(acc, raw, acc_len + 1);
       free(raw);
@@ -9739,7 +22760,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           char *grown = realloc(acc, acc_cap);
           if (!grown) {
             free(acc);
-            READER_ERROR(1, 1, "out of memory growing grouped Wisp expression");
+            READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                            "out of memory growing grouped Wisp expression");
           }
           acc = grown;
         }
@@ -9751,6 +22773,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       }
       raw = acc;
     }
+
+    wisp_normalize_primitive_signature(at, &raw, &p, &lineno);
 
     /* Normalize ↦ (U+21A6, UTF-8: E2 86 A6) to -> before any scanning.
      * This runs on the raw line so all downstream code sees only '->'. */
@@ -9792,7 +22816,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
      * define-free function declaration.  Feed it through the mature
      * typed-define path by inserting the optional surface keyword here;
      * ordinary standalone value signatures remain unchanged. */
-    wisp_promote_define_free_signature(&raw, p, measure_indent(raw));
+    wisp_promote_define_free_signature(at, &raw, &p, measure_indent(raw),
+                                       &lineno);
 
     const char *t = raw;
     while (*t == ' ' || *t == '\t')
@@ -9826,10 +22851,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
      * define elaboration, while leaving the first pattern clause (which
      * has the same indentation) untouched. */
     {
+      bool multiline_value_type = false;
       bool is_define =
           (strncmp(t, "define", 6) == 0 && (t[6] == ' ' || t[6] == '\t')) ||
           (strncmp(t, "def", 3) == 0 && (t[3] == ' ' || t[3] == '\t'));
       int define_indent = measure_indent(raw);
+      int type_segment_indent = define_indent;
 
       while (is_define && strstr(t, "::") && *p) {
         size_t t_len = strlen(t);
@@ -9840,6 +22867,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             (t_len >= 2 && t[t_len - 2] == ':' && t[t_len - 1] == ':') ||
             (t_len >= 2 && t[t_len - 2] == '=' && t[t_len - 1] == '>') ||
             (t_len >= 2 && t[t_len - 2] == '-' && t[t_len - 1] == '>');
+        bool starts_type =
+            t_len >= 2 && t[t_len - 2] == ':' && t[t_len - 1] == ':';
 
         const char *next_start = p;
         const char *next_end = next_start;
@@ -9850,22 +22879,52 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         while (*next_text == ' ' || *next_text == '\t')
           next_text++;
         bool begins_return_arrow = next_text[0] == '-' && next_text[1] == '>';
+        const char *arrow_result = begins_return_arrow ? next_text + 2 : NULL;
+        while (arrow_result && (*arrow_result == ' ' || *arrow_result == '\t'))
+          arrow_result++;
+        bool return_arrow_starts_case =
+            arrow_result && strncmp(arrow_result, "case", 4) == 0 &&
+            (arrow_result[4] == ' ' || arrow_result[4] == '\t' ||
+             arrow_result[4] == '(');
+        bool legacy_type_continuation =
+            !needs_segment && wisp_has_spaced_type_arrow(t) &&
+            (*next_text == '(' || *next_text == '[' ||
+             (*next_text >= 'A' && *next_text <= 'Z')) &&
+            wisp_has_spaced_type_arrow(next_text);
+        bool continues_type_application =
+            multiline_value_type &&
+            measure_indent(next_raw) > type_segment_indent &&
+            !wisp_find_top_level_arrow(t) &&
+            wisp_incomplete_indexed_type_application(at, t);
 
-        if ((needs_segment || begins_return_arrow) && *next_text &&
-            *next_text != ';' && measure_indent(next_raw) > define_indent) {
+        if ((((needs_segment || begins_return_arrow) &&
+              !return_arrow_starts_case) ||
+             legacy_type_continuation || continues_type_application) &&
+            *next_text && *next_text != ';' &&
+            measure_indent(next_raw) > define_indent) {
           size_t raw_len = strlen(raw);
           size_t continuation_len = strlen(next_text);
-          char *joined = malloc(raw_len + continuation_len + 2);
+          size_t separator_len = legacy_type_continuation ? 3 : 1;
+          char *joined = malloc(raw_len + continuation_len + separator_len + 1);
           if (!joined) {
             free(next_raw);
             free(raw);
-            abort();
+            READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                            "out of memory joining typed definition");
           }
           memcpy(joined, raw, raw_len);
-          joined[raw_len] = ' ';
-          memcpy(joined + raw_len + 1, next_text, continuation_len + 1);
+          if (legacy_type_continuation) {
+            memcpy(joined + raw_len, " - ", separator_len);
+          } else {
+            joined[raw_len] = ' ';
+          }
+          memcpy(joined + raw_len + separator_len, next_text,
+                 continuation_len + 1);
           free(raw);
           raw = joined;
+          if (starts_type)
+            multiline_value_type = true;
+          type_segment_indent = measure_indent(next_raw);
           t = raw;
           while (*t == ' ' || *t == '\t')
             t++;
@@ -9914,13 +22973,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           size_t where_len = strlen(next_text);
           char *joined = malloc(raw_len + where_len + 2);
           if (!joined) {
-            fprintf(stderr,
-                    "[wisp] out of memory joining effect qualification at line "
-                    "%d\n",
-                    lineno);
             free(next_raw);
             free(raw);
-            abort();
+            READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                            "out of memory joining effect qualification");
           }
           memcpy(joined, raw, raw_len);
           joined[raw_len] = ' ';
@@ -9950,8 +23006,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
     /* Strip | end-of-line comments on define lines only.
      * Rule: if this line starts with 'define' or 'def', scan for
      * ' | ' at depth 0 outside strings and wipe from there to EOL.
-     * This does NOT apply to guard clauses, bit-or, or [x|xs] patterns
-     * because those never appear on a bare define header line. */
+     * A parenthesized inline local-guard table is syntax, not a comment.
+     * Bit-or and [x|xs] are protected by nesting depth. */
     {
       int _def_check_len =
           (strncmp(t, "define", 6) == 0 && (t[6] == ' ' || t[6] == '\t')) ? 6
@@ -9977,6 +23033,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               _pd--;
           }
           if (_pd == 0 && *q == ' ' && *(q + 1) == '|' && *(q + 2) != '>') {
+            char *guard_start = q + 2;
+            while (*guard_start == ' ' || *guard_start == '\t')
+              guard_start++;
+            if (*guard_start == '(')
+              continue;
             char *wipe = q;
             while (*wipe)
               *wipe++ = ' ';
@@ -10318,9 +23379,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               }
             }
             if (found_def) {
-              unsigned int _h = arity_hash(def_name);
+              size_t _h = arity_index(at, def_name);
               ArityEntry *_de = NULL;
-              for (ArityEntry *_e = at->buckets[_h]; _e; _e = _e->next)
+              for (ArityEntry *_e = arity_bucket_at(at, _h); _e; _e = _e->next)
                 if (strcmp(_e->name, def_name) == 0) {
                   _de = _e;
                   break;
@@ -10343,8 +23404,29 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       _ps++;
                     continue;
                   }
-                  /* skip grouped pattern like [] or [x|xs] */
+                  /* Constructor/list fields bind local values too. Their
+                   * names must shadow imported functions such as head and
+                   * tail while the clause body is expanded. */
                   if (*_ps == '[' || *_ps == '(') {
+                    Lexer bindings;
+                    lexer_init(&bindings, _ps);
+                    int binding_depth = 0;
+                    do {
+                      Token binding = lexer_next_token(&bindings);
+                      if (binding.type == TOK_LPAREN ||
+                          binding.type == TOK_LBRACKET)
+                        binding_depth++;
+                      else if (binding.type == TOK_RPAREN ||
+                               binding.type == TOK_RBRACKET)
+                        binding_depth--;
+                      else if (binding.type == TOK_SYMBOL && binding.value &&
+                               wisp_is_pattern_binding_name(binding.value))
+                        arity_set(at, binding.value, 0);
+                      bool finished = binding.type == TOK_EOF;
+                      free(binding.value);
+                      if (finished)
+                        break;
+                    } while (binding_depth > 0);
                     char _oc = *_ps;
                     char _cc = _oc == '[' ? ']' : ')';
                     int _d = 0;
@@ -10395,12 +23477,16 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                  (*(right_end - 1) == ' ' || *(right_end - 1) == '\t'))
             right_end--;
 
-          size_t body_acc_cap = 256;
-          char *body_acc = malloc(body_acc_cap);
           size_t body_acc_len = right_end - right_start;
+          size_t body_acc_cap = body_acc_len + 1;
+          if (body_acc_cap < 256)
+            body_acc_cap = 256;
+          char *body_acc = malloc(body_acc_cap);
           memcpy(body_acc, right_start, body_acc_len);
           body_acc[body_acc_len] = '\0';
           int bare_def_indent = -1;
+          int completed_local_def_indent = -1;
+          int nested_clause_indent = -1;
 
           /* Every line deeper than the pattern clause belongs to
            * its body, even when the inline head is balanced.  Join
@@ -10435,6 +23521,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             }
 
             size_t clt_len = strlen(clt);
+            bool local_def_has_value = false;
             if (body_acc_len == 0 && clt_len > 4 &&
                 strncmp(clt, "def ", 4) == 0) {
               const char *name_end = clt + 4;
@@ -10446,10 +23533,36 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               if (name_end > clt + 4 && !*tail)
                 bare_def_indent = continuation_indent;
             }
+            if (clt_len > 4 && strncmp(clt, "def ", 4) == 0 &&
+                !wisp_text_ends_inside_group(clt)) {
+              const char *name_end = clt + 4;
+              while (*name_end && *name_end != ' ' && *name_end != '\t')
+                name_end++;
+              const char *rhs = name_end;
+              while (*rhs == ' ' || *rhs == '\t')
+                rhs++;
+              local_def_has_value =
+                  name_end > clt + 4 && *rhs &&
+                  !wisp_find_top_level_pipe_range(rhs, clt + clt_len);
+            }
+            bool begins_next_statement =
+                body_acc_len > 0 && completed_local_def_indent >= 0 &&
+                continuation_indent == completed_local_def_indent;
+            const char *nested_arrow = wisp_find_top_level_arrow(clt);
+            const char *nested_body =
+                nested_arrow ? nested_arrow + 2 : clt + clt_len;
+            while (*nested_body == ' ' || *nested_body == '\t')
+              nested_body++;
+            bool starts_nested_clause = nested_arrow != NULL;
+            bool opens_nested_clause_body =
+                nested_arrow && nested_body == clt + clt_len;
             size_t relative_indent =
                 body_acc_len > 0 && bare_def_indent >= 0 &&
                         continuation_indent > bare_def_indent
                     ? (size_t)(continuation_indent - bare_def_indent)
+                : body_acc_len > 0 && nested_clause_indent >= 0 &&
+                        continuation_indent > nested_clause_indent
+                    ? (size_t)(continuation_indent - nested_clause_indent)
                     : 0;
             while (body_acc_len + clt_len + relative_indent + 3 >=
                    body_acc_cap) {
@@ -10461,6 +23574,21 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 body_acc[body_acc_len++] = '\n';
                 for (size_t spaces = 0; spaces < relative_indent; spaces++)
                   body_acc[body_acc_len++] = ' ';
+              } else if (nested_clause_indent >= 0 &&
+                         continuation_indent > nested_clause_indent) {
+                body_acc[body_acc_len++] = '\n';
+                for (size_t spaces = 0; spaces < relative_indent; spaces++)
+                  body_acc[body_acc_len++] = ' ';
+              } else if (begins_next_statement) {
+                body_acc[body_acc_len++] = '\n';
+              } else if (starts_nested_clause) {
+                /* Keep sibling pattern clauses on separate logical lines.
+                 * Flattening `Left -> ...` and `Right -> ...` into one
+                 * token makes the second pattern look like part of the
+                 * first branch's expression. */
+                body_acc[body_acc_len++] = '\n';
+                for (size_t spaces = 0; spaces < relative_indent; spaces++)
+                  body_acc[body_acc_len++] = ' ';
               } else {
                 body_acc[body_acc_len++] = ' ';
               }
@@ -10468,6 +23596,14 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             memcpy(body_acc + body_acc_len, clt, clt_len);
             body_acc_len += clt_len;
             body_acc[body_acc_len] = '\0';
+            completed_local_def_indent =
+                local_def_has_value ? continuation_indent : -1;
+            if (opens_nested_clause_body) {
+              nested_clause_indent = continuation_indent;
+            } else if (nested_clause_indent >= 0 &&
+                       continuation_indent <= nested_clause_indent) {
+              nested_clause_indent = -1;
+            }
             free(clraw);
             lineno++;
           }
@@ -10956,12 +24092,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           /* --- end where desugaring --- */
 
           char *body_raw = body_acc;
-          if (wisp_debug_enabled())
-            fprintf(stderr, "[wisp-arrow-body] '%s'\n", body_raw);
           WTokenStream body_ts = build_token_stream(body_raw, at);
           SB body_sb;
           sb_init(&body_sb);
           bool first_tok = true;
+          int body_expression_count = 0;
 
           while (body_ts.pos < body_ts.count) {
             if (!first_tok)
@@ -10977,14 +24112,15 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             bool is_keyword =
                 (strcmp(head_txt, "if") == 0 || strcmp(head_txt, "let") == 0 ||
                  strcmp(head_txt, "match") == 0 ||
-                 strcmp(head_txt, "cond") == 0);
+                 strcmp(head_txt, "cond") == 0 ||
+                 strcmp(head_txt, "case") == 0);
             int infix_op_scan = body_ts.pos + 1;
             while (!is_keyword && infix_op_scan < body_ts.count) {
               WToken *scan_tok = &body_ts.tokens[infix_op_scan];
               bool is_atom =
                   (scan_tok->text[0] != '(' && scan_tok->text[0] != '[' &&
                    scan_tok->text[0] != '{');
-              int scan_arity = arity_get(at, scan_tok->text);
+              int scan_arity = wisp_lookup_arity(at, scan_tok->text);
               if (is_atom && (scan_arity >= 2 || scan_arity == -1)) {
                 /* Check if this operator is actually being passed as a
                  * function argument */
@@ -11034,15 +24170,17 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                   if (op_tok2->text[0] == '(' || op_tok2->text[0] == '[' ||
                       op_tok2->text[0] == '{')
                     break;
-                  int oa = arity_get(at, op_tok2->text);
+                  int oa = wisp_lookup_arity(at, op_tok2->text);
                   if (oa == -2)
                     break;
                   if (oa < 2 && oa != -1)
                     break;
 
+                  const char *canonical_op =
+                      wisp_syntax_canonical_operator(op_tok2->text);
                   char *op_name =
-                      strdup(wisp_syntax_canonical_operator(op_tok2->text));
-                  int op_prec = wisp_syntax_operator_precedence(op_name);
+                      wisp_infix_operator_binding(at, op_tok2->text);
+                  int op_prec = wisp_syntax_operator_precedence(canonical_op);
                   body_ts.pos++;
 
                   SB next_acc;
@@ -11082,9 +24220,19 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             if (!promoted) {
               wisp_parse_expr(at, &body_ts, &body_sb, -1, 1, 0);
             }
+            body_expression_count++;
           }
 
           char *body_expanded = sb_take(&body_sb);
+          if (body_expression_count > 1) {
+            SB sequence;
+            sb_init(&sequence);
+            sb_puts(&sequence, "(begin ");
+            sb_puts(&sequence, body_expanded);
+            sb_putc(&sequence, ')');
+            free(body_expanded);
+            body_expanded = sb_take(&sequence);
+          }
           wts_free(&body_ts);
           free(body_raw);
 
@@ -11585,7 +24733,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         continue;
       }
     }
-    if (*t == '(' || *t == '[' || *t == '{' || (*t == '#' && *(t + 1) == '{')) {
+    bool starts_group =
+        *t == '(' || *t == '[' || *t == '{' || (*t == '#' && *(t + 1) == '{');
+    bool continues_lambda_group =
+        wisp_contains_lambda_form(t) && wisp_text_ends_inside_group(t);
+    if (starts_group || continues_lambda_group) {
       /* Count balance — if unbalanced, accumulate more lines */
       int depth = 0;
       bool in_str = false;
@@ -11621,6 +24773,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       sb_init(&acc);
       bool multiline_lambda = strncmp(t, "(lambda", 7) == 0 &&
                               (t[7] == ' ' || t[7] == '\t' || t[7] == '(');
+      bool contains_lambda = wisp_contains_lambda_form(t);
       bool preserve_bracket_layout = *t == '[';
 
       /* copy first line, stripping inline comment */
@@ -11672,7 +24825,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
            * lines as grouping syntax. Keep those bytes for the reader rather
            * than flattening them or inserting #line tokens between cells. */
           sb_putc(&acc, '\n');
-        } else if (!multiline_lambda) {
+        } else if (!contains_lambda) {
           char _ld[48];
           snprintf(_ld, sizeof(_ld), " (#line %d 1) ", lineno);
           sb_puts(&acc, _ld);
@@ -11883,6 +25036,232 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       bool is_method_block = (strncmp(t, "method", 6) == 0 &&
                               (t[6] == ' ' || t[6] == '\t' || t[6] == '\0'));
       bool method_clauses_started = false;
+      char *extended_method_header = NULL;
+      const char *header_source = t;
+      const char *method_signature = is_method_block ? strstr(t, "::") : NULL;
+      if (method_signature) {
+        const char *signature_end = get_logical_line_end(method_signature + 2);
+        while (signature_end > method_signature + 2 &&
+               (signature_end[-1] == ' ' || signature_end[-1] == '\t'))
+          signature_end--;
+        const char *signature_start = method_signature + 2;
+        while (signature_start < signature_end &&
+               (*signature_start == ' ' || *signature_start == '\t'))
+          signature_start++;
+        const char *context_arrow = strstr(method_signature + 2, "=>");
+        bool continue_signature = false;
+        if (signature_start == signature_end)
+          continue_signature = true;
+        if (context_arrow && context_arrow < signature_end) {
+          const char *after_context = context_arrow + 2;
+          while (after_context < signature_end &&
+                 (*after_context == ' ' || *after_context == '\t'))
+            after_context++;
+          continue_signature = after_context == signature_end;
+        }
+        if (!continue_signature && signature_end > method_signature + 2 &&
+            signature_end[-1] == '-') {
+          continue_signature = true;
+        } else if (!continue_signature &&
+                   signature_end - (method_signature + 2) >= 2 &&
+                   signature_end[-2] == '-' && signature_end[-1] == '>') {
+          continue_signature = true;
+        }
+
+        if (continue_signature) {
+          SB extended;
+          sb_init(&extended);
+          const char *header_end = get_logical_line_end(t);
+          for (const char *q = t; q < header_end; q++)
+            sb_putc(&extended, *q);
+          const char *continuation = p;
+          int consumed_lines = 0;
+          bool appended = false;
+          while (*continuation) {
+            int signature_line_indent = measure_indent(continuation);
+            const char *line_end = continuation;
+            while (*line_end && *line_end != '\n')
+              line_end++;
+            const char *text = continuation;
+            while (text < line_end && (*text == ' ' || *text == '\t'))
+              text++;
+            if (text == line_end || *text == ';') {
+              continuation = *line_end ? line_end + 1 : line_end;
+              consumed_lines++;
+              continue;
+            }
+            if (measure_indent(continuation) <= indent)
+              break;
+
+            const char *text_end = text;
+            bool in_string = false;
+            while (text_end < line_end) {
+              if (in_string) {
+                if (*text_end == '\\' && text_end + 1 < line_end)
+                  text_end++;
+                else if (*text_end == '"')
+                  in_string = false;
+              } else if (*text_end == '"') {
+                in_string = true;
+              } else if (*text_end == ';') {
+                break;
+              }
+              text_end++;
+            }
+            while (text_end > text &&
+                   (text_end[-1] == ' ' || text_end[-1] == '\t'))
+              text_end--;
+            if (text_end == text)
+              break;
+
+            sb_putc(&extended, ' ');
+            for (const char *q = text; q < text_end; q++)
+              sb_putc(&extended, *q);
+            appended = true;
+            continuation = *line_end ? line_end + 1 : line_end;
+            consumed_lines++;
+
+            while (text_end > text &&
+                   (text_end[-1] == ' ' || text_end[-1] == '\t'))
+              text_end--;
+            continue_signature = (text_end > text && text_end[-1] == '-') ||
+                                 (text_end - text >= 2 && text_end[-2] == '-' &&
+                                  text_end[-1] == '>');
+            if (!continue_signature) {
+              /* A wrapped return type can continue beneath its first line
+               * without ending in another arrow. Keep only deeper-indented
+               * type continuations; a method clause at the signature's
+               * indentation starts the body. */
+              const char *next_type_line = continuation;
+              while (*next_type_line) {
+                const char *next_line_end = next_type_line;
+                while (*next_line_end && *next_line_end != '\n')
+                  next_line_end++;
+                const char *next_text = next_type_line;
+                while (next_text < next_line_end &&
+                       (*next_text == ' ' || *next_text == '\t'))
+                  next_text++;
+                if (next_text < next_line_end && *next_text != ';') {
+                  bool method_metadata = (next_line_end - next_text >= 4 &&
+                                          strncmp(next_text, ":doc", 4) == 0) ||
+                                         (next_line_end - next_text >= 6 &&
+                                          strncmp(next_text, ":alias", 6) == 0);
+                  continue_signature =
+                      !method_metadata &&
+                      measure_indent(next_type_line) > signature_line_indent;
+                  break;
+                }
+                next_type_line =
+                    *next_line_end ? next_line_end + 1 : next_line_end;
+              }
+            }
+            if (!continue_signature)
+              break;
+          }
+          if (appended) {
+            extended_method_header = sb_take(&extended);
+            if (extended_method_header) {
+              header_source = extended_method_header;
+              p = continuation;
+              lineno += consumed_lines;
+              method_signature = strstr(header_source, "::");
+            } else {
+              sb_free(&extended);
+            }
+          } else {
+            sb_free(&extended);
+          }
+        }
+      }
+      bool method_has_named_parameter = false;
+      if (method_signature) {
+        const char *parameter = method_signature + 2;
+        const char *context_arrow = strstr(parameter, "=>");
+        if (context_arrow)
+          parameter = context_arrow + 2;
+        while (*parameter == ' ' || *parameter == '\t')
+          parameter++;
+        for (const char *scan = parameter; *scan && !method_has_named_parameter;
+             scan++) {
+          if (*scan != '(')
+            continue;
+          int depth = 1;
+          const char *close = scan + 1;
+          for (; *close; close++) {
+            if (*close == '(')
+              depth++;
+            else if (*close == ')' && --depth == 0)
+              break;
+          }
+          const char *colon =
+              *close == ')' ? memchr(scan + 1, ':', (size_t)(close - scan - 1))
+                            : NULL;
+          if (!colon || colon + 1 >= close || colon[1] == ':')
+            continue;
+          const char *name_start = scan + 1;
+          while (name_start < colon &&
+                 (*name_start == ' ' || *name_start == '\t'))
+            name_start++;
+          method_has_named_parameter =
+              name_start < colon &&
+              (isalpha((unsigned char)*name_start) || *name_start == '_');
+        }
+      }
+      char *indexed_method_index =
+          is_method_block && method_signature
+              ? wisp_find_nat_index_method_binder(
+                    p, indent,
+                    strstr(method_signature + 2, "=>")
+                        ? strstr(method_signature + 2, "=>") + 2
+                        : method_signature + 2)
+              : NULL;
+      char *indexed_method_header = NULL;
+      if (indexed_method_index) {
+        const char *signature_start = method_signature + 2;
+        const char *context_arrow = strstr(signature_start, "=>");
+        const char *binder_start =
+            context_arrow ? context_arrow + 2 : signature_start;
+        while (*binder_start == ' ' || *binder_start == '\t')
+          binder_start++;
+        const char *binder_end = binder_start;
+        if (*binder_start == '{') {
+          binder_end = strchr(binder_start, '}');
+          if (binder_end) {
+            const char *colon = memchr(binder_start + 1, ':',
+                                       (size_t)(binder_end - binder_start - 1));
+            if (colon) {
+              char *existing_name =
+                  wisp_trim_range_dup(binder_start + 1, colon);
+              bool already_bound =
+                  existing_name &&
+                  strcmp(existing_name, indexed_method_index) == 0;
+              free(existing_name);
+              if (already_bound)
+                binder_start = NULL;
+            }
+          }
+        }
+        if (binder_start) {
+          SB header;
+          sb_init(&header);
+          for (const char *c = header_source; c < binder_start; c++)
+            sb_putc(&header, *c);
+          sb_putc(&header, ' ');
+          sb_putc(&header, '{');
+          sb_puts(&header, indexed_method_index);
+          sb_puts(&header, " : Nat} -> ");
+          sb_puts(&header, binder_start);
+          indexed_method_header = sb_take(&header);
+          if (indexed_method_header) {
+            header_source = indexed_method_header;
+            method_signature = strstr(header_source, "::");
+          }
+        }
+      }
+      bool nullary_value_method =
+          method_signature &&
+          (method_has_named_parameter ||
+           !wisp_find_top_level_arrow(method_signature + 2));
 
       size_t method_meta_cap = 128;
       size_t method_meta_len = 0;
@@ -11894,11 +25273,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
        * `method head hd :: [a] -> a` becomes a canonical `head` method
        * plus `:alias hd`. */
       char *normalized_method_header = NULL;
-      const char *header_source = t;
       if (is_method_block) {
-        const char *signature = strstr(t, "::");
+        const char *signature = strstr(header_source, "::");
         if (signature) {
-          const char *name_start = t + 6;
+          const char *name_start = header_source + 6;
           while (*name_start == ' ' || *name_start == '\t')
             name_start++;
 
@@ -11962,6 +25340,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       char *acc = malloc(acc_cap);
       size_t acc_len = 0;
       acc[0] = '\0';
+      char *nested_method_header =
+          is_method_block ? strdup(header_source) : NULL;
+      char **nested_submethods = NULL;
+      size_t nested_submethod_count = 0;
+      size_t nested_submethod_capacity = 0;
 
       acc[acc_len++] = '(';
       const char *t_end = get_logical_line_end(header_source);
@@ -11973,12 +25356,18 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       memcpy(acc + acc_len, header_source, tlen);
       acc_len += tlen;
       acc[acc_len] = '\0';
+      size_t method_clause_insert_at = acc_len;
+      int method_clause_prefix_indent = -1;
       free(normalized_method_header);
+      free(extended_method_header);
+      free(indexed_method_header);
       free(raw);
       lineno++;
 
       char **block_guard_subjects = NULL;
       int block_guard_subject_count = 0;
+      char *block_guard_pattern = NULL;
+      char *block_pending_pattern = NULL;
       char **block_pattern_names = NULL;
       int block_pattern_name_count = 0;
 
@@ -12033,6 +25422,42 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         while (lt_end > lt && (*(lt_end - 1) == ' ' || *(lt_end - 1) == '\t'))
           lt_end--;
 
+        char *combined_method_clause = NULL;
+        if (is_method_block && block_pending_pattern &&
+            wisp_text_ends_inside_group(block_pending_pattern)) {
+          SB combined;
+          sb_init(&combined);
+          sb_puts(&combined, block_pending_pattern);
+          sb_putc(&combined, ' ');
+          for (const char *q = lt; q < lt_end; q++)
+            sb_putc(&combined, *q);
+          char *candidate = sb_take(&combined);
+          if (candidate && wisp_find_top_level_arrow(candidate)) {
+            combined_method_clause = candidate;
+            lt = combined_method_clause;
+            lt_end = lt + strlen(lt);
+            if (method_clause_prefix_indent >= 0)
+              l_indent = method_clause_prefix_indent;
+            size_t pending_len = strlen(block_pending_pattern);
+            while (acc_len > 0 &&
+                   (acc[acc_len - 1] == ' ' || acc[acc_len - 1] == '\t'))
+              acc_len--;
+            if (pending_len <= acc_len &&
+                memcmp(acc + acc_len - pending_len, block_pending_pattern,
+                       pending_len) == 0) {
+              acc_len -= pending_len;
+              while (acc_len > 0 &&
+                     (acc[acc_len - 1] == ' ' || acc[acc_len - 1] == '\t'))
+                acc_len--;
+              acc[acc_len] = '\0';
+            }
+            free(block_pending_pattern);
+            block_pending_pattern = NULL;
+          } else {
+            free(candidate);
+          }
+        }
+
         char _ld2[48];
         int _ld2len = snprintf(_ld2, sizeof(_ld2), " (#line %d 1) ", lineno);
 
@@ -12059,6 +25484,221 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
           free(lraw);
           lineno++;
+          continue;
+        }
+
+        if (nullary_value_method && !method_clauses_started &&
+            !wisp_find_top_level_arrow(lt)) {
+          SB body;
+          sb_init(&body);
+          char *body_line = strndup(lt, (size_t)(lt_end - lt));
+          sb_puts(&body, body_line);
+          free(body_line);
+          free(lraw);
+          lineno++;
+
+          while (*p) {
+            const char *continuation_start = p;
+            const char *continuation_end = p;
+            while (*continuation_end && *continuation_end != '\n')
+              continuation_end++;
+            const char *continuation_text = continuation_start;
+            while (continuation_text < continuation_end &&
+                   (*continuation_text == ' ' || *continuation_text == '\t'))
+              continuation_text++;
+            if (continuation_text == continuation_end ||
+                *continuation_text == ';') {
+              p = *continuation_end == '\n' ? continuation_end + 1
+                                            : continuation_end;
+              lineno++;
+              continue;
+            }
+            if (measure_indent(continuation_start) <= indent)
+              break;
+            const char *continuation_logical_end =
+                get_logical_line_end(continuation_text);
+            while (continuation_logical_end > continuation_text &&
+                   (continuation_logical_end[-1] == ' ' ||
+                    continuation_logical_end[-1] == '\t'))
+              continuation_logical_end--;
+            sb_putc(&body, '\n');
+            for (int space = indent; space < measure_indent(continuation_start);
+                 space++)
+              sb_putc(&body, ' ');
+            char *continuation_line =
+                strndup(continuation_text,
+                        (size_t)(continuation_logical_end - continuation_text));
+            sb_puts(&body, continuation_line);
+            free(continuation_line);
+            p = *continuation_end == '\n' ? continuation_end + 1
+                                          : continuation_end;
+            lineno++;
+          }
+
+          char *body_source = sb_take(&body);
+          char *scrutinee_lowered =
+              body_source ? desugar_scrutinee_clauses(at, body_source) : NULL;
+          if (scrutinee_lowered &&
+              strcmp(scrutinee_lowered, body_source) != 0) {
+            free(body_source);
+            body_source = scrutinee_lowered;
+          } else {
+            free(scrutinee_lowered);
+          }
+          char *body_expression = NULL;
+          if (strncmp(body_source, "def ", 4) == 0) {
+            char *name_start = body_source + 4;
+            char *name_end = name_start;
+            while (isalnum((unsigned char)*name_end) || *name_end == '_' ||
+                   *name_end == '?')
+              name_end++;
+            char *guard = strchr(name_end, '|');
+            char *arrow = guard ? strstr(guard, "->") : NULL;
+            char *fallback = NULL;
+            char *fallback_arrow = NULL;
+            if (guard && arrow) {
+              for (char *cursor = arrow + 2; *cursor; cursor++) {
+                if (*cursor != '_' ||
+                    (cursor > body_source &&
+                     (isalnum((unsigned char)cursor[-1]) ||
+                      cursor[-1] == '_')) ||
+                    isalnum((unsigned char)cursor[1]) || cursor[1] == '_')
+                  continue;
+                char *candidate_arrow = cursor + 1;
+                while (*candidate_arrow == ' ' || *candidate_arrow == '\t')
+                  candidate_arrow++;
+                if (candidate_arrow[0] == '-' && candidate_arrow[1] == '>') {
+                  fallback = cursor;
+                  fallback_arrow = candidate_arrow;
+                  break;
+                }
+              }
+            }
+            if (name_end > name_start && guard && arrow && fallback) {
+              char *name = strndup(name_start, (size_t)(name_end - name_start));
+              char *value_start = name_end;
+              while (*value_start == ' ' || *value_start == '\t')
+                value_start++;
+              char *value_end = guard;
+              while (value_end > value_start &&
+                     (value_end[-1] == ' ' || value_end[-1] == '\t'))
+                value_end--;
+              char *pattern = guard + 1;
+              while (*pattern == ' ' || *pattern == '\t')
+                pattern++;
+              if (*pattern == '=')
+                pattern++;
+              while (*pattern == ' ' || *pattern == '\t')
+                pattern++;
+              char *pattern_end = arrow;
+              while (pattern_end > pattern &&
+                     (pattern_end[-1] == ' ' || pattern_end[-1] == '\t'))
+                pattern_end--;
+              char *zero_body_start = arrow + 2;
+              while (*zero_body_start == ' ' || *zero_body_start == '\t')
+                zero_body_start++;
+              char *zero_body_end = fallback;
+              while (zero_body_end > zero_body_start &&
+                     (zero_body_end[-1] == ' ' || zero_body_end[-1] == '\t'))
+                zero_body_end--;
+              char *fallback_body = fallback_arrow + 2;
+              while (*fallback_body == ' ' || *fallback_body == '\t')
+                fallback_body++;
+              SB rewrite;
+              sb_init(&rewrite);
+              sb_puts(&rewrite, "(begin (define ");
+              sb_puts(&rewrite, name);
+              sb_putc(&rewrite, ' ');
+              char *value_source =
+                  strndup(value_start, (size_t)(value_end - value_start));
+              char *value = wisp_expand_expr_snippet(at, value_source);
+              sb_puts(&rewrite, value);
+              free(value);
+              free(value_source);
+              sb_puts(&rewrite, ") (if (= ");
+              sb_puts(&rewrite, name);
+              sb_putc(&rewrite, ' ');
+              char *condition =
+                  strndup(pattern, (size_t)(pattern_end - pattern));
+              sb_puts(&rewrite, condition);
+              free(condition);
+              sb_puts(&rewrite, ") ");
+              char *zero_body = strndup(
+                  zero_body_start, (size_t)(zero_body_end - zero_body_start));
+              char *zero_expression =
+                  wisp_is_single_token_form(zero_body)
+                      ? strdup(zero_body)
+                      : wisp_expand_expr_snippet(at, zero_body);
+              sb_puts(&rewrite, zero_expression);
+              sb_putc(&rewrite, ' ');
+              SB fallback_source;
+              sb_init(&fallback_source);
+              for (const char *cursor = fallback_body; *cursor; cursor++) {
+                bool placeholder =
+                    *cursor == '_' &&
+                    (cursor == fallback_body ||
+                     !(isalnum((unsigned char)cursor[-1]) ||
+                       cursor[-1] == '_')) &&
+                    !(isalnum((unsigned char)cursor[1]) || cursor[1] == '_');
+                if (placeholder)
+                  sb_puts(&fallback_source, name);
+                else
+                  sb_putc(&fallback_source, *cursor);
+              }
+              char *fallback_raw = sb_take(&fallback_source);
+              char *fallback_wrapped = wisp_wrap_expr(fallback_raw);
+              char *fallback_expression =
+                  wisp_expand_expr_snippet(at, fallback_wrapped);
+              if (wisp_is_single_grouped_form(fallback_expression) &&
+                  fallback_expression[1] == '(') {
+                size_t expression_len = strlen(fallback_expression);
+                char *unwrapped =
+                    strndup(fallback_expression + 1, expression_len - 2);
+                sb_puts(&rewrite, unwrapped);
+                free(unwrapped);
+              } else {
+                sb_puts(&rewrite, fallback_expression);
+              }
+              sb_puts(&rewrite, "))");
+              body_expression = sb_take(&rewrite);
+              free(fallback_expression);
+              free(fallback_wrapped);
+              free(fallback_raw);
+              free(zero_expression);
+              free(zero_body);
+              free(name);
+            }
+          }
+          if (!body_expression)
+            body_expression = wisp_expand_expr_snippet(at, body_source);
+          char *nested_lambdas =
+              wisp_expand_nested_parenthesized_lambdas(at, body_expression);
+          if (nested_lambdas) {
+            free(body_expression);
+            body_expression = nested_lambdas;
+          }
+          char *body_wrapped = body_expression;
+          if (body_expression[0] != '(' && body_expression[0] != '[' &&
+              body_expression[0] != '{' &&
+              !wisp_is_single_token_form(body_expression)) {
+            size_t wrapped_size = strlen(body_expression) + 3;
+            body_wrapped = malloc(wrapped_size);
+            snprintf(body_wrapped, wrapped_size, "(%s)", body_expression);
+          }
+          const char *clause_marker =
+              method_has_named_parameter ? " :clauses " : " :clauses -> ";
+          size_t clause_len = strlen(clause_marker) + strlen(body_wrapped) + 1;
+          while (acc_len + clause_len + 1 >= acc_cap) {
+            acc_cap *= 2;
+            acc = realloc(acc, acc_cap);
+          }
+          acc_len += (size_t)snprintf(acc + acc_len, acc_cap - acc_len, "%s%s",
+                                      clause_marker, body_wrapped);
+          method_clauses_started = true;
+          if (body_wrapped != body_expression)
+            free(body_wrapped);
+          free(body_expression);
+          free(body_source);
           continue;
         }
 
@@ -12104,15 +25744,49 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               name_start++;
             int constructor_arity = 0;
             int type_depth = 0;
-            for (const char *q = colon + 1; q + 1 < lt_end; q++) {
+            for (const char *q = colon + 1; q < lt_end; q++) {
               if (*q == '(' || *q == '[' || *q == '{')
                 type_depth++;
               else if (*q == ')' || *q == ']' || *q == '}')
                 type_depth--;
-              else if (type_depth == 0 && *q == '-' && q[1] == '>') {
-                constructor_arity++;
-                q++;
+              else if (type_depth == 0) {
+                size_t arrow_width = wisp_type_arrow_width(q, lt_end);
+                if (arrow_width) {
+                  constructor_arity++;
+                  q += arrow_width - 1;
+                }
               }
+            }
+            const char *continuation = p;
+            while (*continuation) {
+              const char *continuation_end = continuation;
+              while (*continuation_end && *continuation_end != '\n')
+                continuation_end++;
+              const char *continuation_text = continuation;
+              while (continuation_text < continuation_end &&
+                     (*continuation_text == ' ' || *continuation_text == '\t'))
+                continuation_text++;
+              if (continuation_text == continuation_end ||
+                  *continuation_text == ';' ||
+                  measure_indent(continuation) <= l_indent)
+                break;
+              for (const char *q = continuation_text; q < continuation_end;
+                   q++) {
+                if (*q == '(' || *q == '[' || *q == '{')
+                  type_depth++;
+                else if (*q == ')' || *q == ']' || *q == '}')
+                  type_depth--;
+                else if (type_depth == 0) {
+                  size_t arrow_width =
+                      wisp_type_arrow_width(q, continuation_end);
+                  if (arrow_width) {
+                    constructor_arity++;
+                    q += arrow_width - 1;
+                  }
+                }
+              }
+              continuation = *continuation_end == '\n' ? continuation_end + 1
+                                                       : continuation_end;
             }
             if (name_end > name_start) {
               char *constructor_name =
@@ -12123,7 +25797,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           }
         }
 
-        if (fat_arrow && !strstr(lt, "::") && !is_indexed_data) {
+        const char *top_level_type_separator =
+            wisp_find_top_level_double_colon_before(lt, lt_end);
+        if (fat_arrow &&
+            (!top_level_type_separator ||
+             top_level_type_separator > fat_arrow) &&
+            !is_indexed_data) {
           char arrow_char = *fat_arrow;
           /* Split at arrow: keep pattern verbatim, process body.
            * In class/instance blocks we also support visual layout:
@@ -12278,6 +25957,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 free(body_wrapped);
                 free(body_expanded);
                 free(pat_str);
+                free(combined_method_clause);
                 free(lraw);
                 lineno++;
                 continue;
@@ -12286,6 +25966,37 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           }
 
           char *pat_str = strndup(lt, pat_len);
+          if (is_method_block && indexed_method_index) {
+            char *rewritten = wisp_rewrite_nat_index_method_pattern(
+                pat_str, indexed_method_index);
+            if (rewritten) {
+              free(pat_str);
+              pat_str = rewritten;
+            }
+          }
+          if (is_method_block && strcmp(pat_str, "_") == 0 &&
+              block_guard_pattern) {
+            char *inherited_pattern = strdup(block_guard_pattern);
+            if (!inherited_pattern)
+              READER_ERROR_ID(
+                  MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                  "out of memory preserving guarded method pattern");
+            free(pat_str);
+            pat_str = inherited_pattern;
+            free(block_guard_pattern);
+            block_guard_pattern = NULL;
+          } else if (is_method_block && strcmp(pat_str, "_") == 0 &&
+                     block_guard_subject_count > 0) {
+            SB inherited;
+            sb_init(&inherited);
+            for (int i = 0; i < block_guard_subject_count; i++) {
+              if (i)
+                sb_putc(&inherited, ' ');
+              sb_puts(&inherited, block_guard_subjects[i]);
+            }
+            free(pat_str);
+            pat_str = sb_take(&inherited);
+          }
 
           /* Body part: everything after => on this line */
           const char *body_start = fat_arrow + 2;
@@ -12298,6 +26009,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           char *body_acc = malloc(body_acc_cap);
           size_t body_acc_len = 0;
           int body_base_indent = body_inline_len > 0 ? l_indent : -1;
+          bool body_has_submethod = false;
           body_acc[0] = '\0';
 
           if (body_inline_len > 0) {
@@ -12328,21 +26040,46 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             while (*nlt == ' ' || *nlt == '\t')
               nlt++;
 
-            if (!*nlt || *nlt == ';') {
+            if (!*nlt || *nlt == '\n' || *nlt == '\r' || *nlt == ';') {
               free(nlraw);
               lineno++;
               continue;
             }
 
             int nl_indent = measure_indent(nlraw);
-            if (nl_indent <= l_indent) {
+            bool inside_body_group = wisp_text_ends_inside_group(body_acc);
+            bool nested_submethod_line =
+                is_method_block && strncmp(nlt, "sub ", 4) == 0;
+            if (nl_indent <= l_indent && !nested_submethod_line &&
+                !inside_body_group) {
               p = nls;
               free(nlraw);
               break;
             }
 
-            if (*nlt == '|' && (nlt[1] == ' ' || nlt[1] == '\t' ||
-                                nlt[1] == '\0' || nlt[1] == ';')) {
+            bool fallback_clause = nlt[0] == '_' &&
+                                   (nlt[1] == ' ' || nlt[1] == '\t') &&
+                                   wisp_find_top_level_arrow(nlt);
+            bool case_body = wisp_source_has_case_keyword(body_acc);
+            bool coordinate_guard = wisp_has_two_axis_guard(body_acc);
+            bool local_guarded_lambda = wisp_has_local_guarded_lambda(body_acc);
+            const char *body_head = body_acc;
+            while (*body_head == ' ' || *body_head == '\t' ||
+                   *body_head == '\n')
+              body_head++;
+            bool local_definition_body = strncmp(body_head, "def ", 4) == 0;
+            bool coordinate_fallback =
+                fallback_clause && (wisp_has_two_axis_guard(body_acc) ||
+                                    wisp_has_compact_matrix_guard(body_acc));
+            if (!inside_body_group &&
+                ((nlt[0] == '|' &&
+                  (nlt[1] == ' ' || nlt[1] == '\t' || nlt[1] == '\0' ||
+                   nlt[1] == ';') &&
+                  !coordinate_guard && !local_guarded_lambda &&
+                  !local_definition_body) ||
+                 (fallback_clause && !coordinate_fallback &&
+                  !local_guarded_lambda && !local_definition_body &&
+                  !case_body))) {
               p = nls;
               free(nlraw);
               break;
@@ -12355,6 +26092,126 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             while (nlt_end > nlt &&
                    (*(nlt_end - 1) == ' ' || *(nlt_end - 1) == '\t'))
               nlt_end--;
+
+            const char *sub_arrow =
+                is_method_block && strncmp(nlt, "sub ", 4) == 0
+                    ? wisp_find_top_level_arrow(nlt)
+                    : NULL;
+            if (sub_arrow && sub_arrow < nlt_end) {
+              const char *sub_name = nlt + 4;
+              while (sub_name < sub_arrow &&
+                     (*sub_name == ' ' || *sub_name == '\t'))
+                sub_name++;
+              const char *sub_name_end = sub_name;
+              while (sub_name_end < sub_arrow && *sub_name_end != ' ' &&
+                     *sub_name_end != '\t')
+                sub_name_end++;
+              const char *sub_name_tail = sub_name_end;
+              while (sub_name_tail < sub_arrow &&
+                     (*sub_name_tail == ' ' || *sub_name_tail == '\t'))
+                sub_name_tail++;
+
+              if (sub_name == sub_name_end || sub_name_tail != sub_arrow) {
+                free(nlraw);
+                p = nls;
+                break;
+              }
+
+              SB sub_body_builder;
+              sb_init(&sub_body_builder);
+              const char *inline_body = sub_arrow + 2;
+              while (inline_body < nlt_end &&
+                     (*inline_body == ' ' || *inline_body == '\t'))
+                inline_body++;
+              for (const char *q = inline_body; q < nlt_end; q++)
+                sb_putc(&sub_body_builder, *q);
+
+              int sub_indent = nl_indent;
+              while (*p) {
+                const char *continuation_start = p;
+                const char *continuation_end = p;
+                while (*continuation_end && *continuation_end != '\n')
+                  continuation_end++;
+                const char *continuation_text = continuation_start;
+                while (
+                    continuation_text < continuation_end &&
+                    (*continuation_text == ' ' || *continuation_text == '\t'))
+                  continuation_text++;
+                if (continuation_text == continuation_end ||
+                    *continuation_text == ';') {
+                  p = *continuation_end == '\n' ? continuation_end + 1
+                                                : continuation_end;
+                  lineno++;
+                  continue;
+                }
+
+                int continuation_indent = measure_indent(continuation_start);
+                if (continuation_indent <= sub_indent) {
+                  p = continuation_start;
+                  break;
+                }
+
+                const char *continuation_logical_end =
+                    get_logical_line_end(continuation_text);
+                while (continuation_logical_end > continuation_text &&
+                       (continuation_logical_end[-1] == ' ' ||
+                        continuation_logical_end[-1] == '\t'))
+                  continuation_logical_end--;
+                if (sub_body_builder.len > 0)
+                  sb_putc(&sub_body_builder, '\n');
+                for (int space = sub_indent; space < continuation_indent;
+                     space++)
+                  sb_putc(&sub_body_builder, ' ');
+                for (const char *q = continuation_text;
+                     q < continuation_logical_end; q++)
+                  sb_putc(&sub_body_builder, *q);
+                p = *continuation_end == '\n' ? continuation_end + 1
+                                              : continuation_end;
+                lineno++;
+              }
+
+              char *sub_name_copy =
+                  strndup(sub_name, (size_t)(sub_name_end - sub_name));
+              char *sub_body = sb_take(&sub_body_builder);
+              char *inherited_body = strndup(body_acc, body_acc_len);
+              char *sub_form =
+                  sub_name_copy && sub_body && inherited_body
+                      ? wisp_make_submethod_form(at, nested_method_header,
+                                                 pat_str, inherited_body,
+                                                 sub_name_copy, sub_body)
+                      : NULL;
+              free(sub_name_copy);
+              free(sub_body);
+              free(inherited_body);
+              free(nlraw);
+              if (!sub_form) {
+                free(body_acc);
+                free(pat_str);
+                READER_ERROR_ID(MON_DIAG_NESTED_SUBMETHOD_LOWERING_FAILED,
+                                lineno, 1,
+                                "could not lower nested submethod declaration");
+              }
+              if (nested_submethod_count == nested_submethod_capacity) {
+                size_t capacity = nested_submethod_capacity
+                                      ? nested_submethod_capacity * 2
+                                      : 4;
+                char **grown =
+                    realloc(nested_submethods, capacity * sizeof(*grown));
+                if (!grown) {
+                  free(sub_form);
+                  free(body_acc);
+                  free(pat_str);
+                  READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                                  "out of memory collecting nested methods");
+                }
+                nested_submethods = grown;
+                nested_submethod_capacity = capacity;
+              }
+              nested_submethods[nested_submethod_count++] = sub_form;
+              body_has_submethod = true;
+              continue;
+            }
+
             size_t nlt_len = nlt_end - nlt;
 
             if (body_base_indent < 0)
@@ -12380,6 +26237,14 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             lineno++;
           }
 
+          if (body_has_submethod) {
+            free(body_acc);
+            free(pat_str);
+            free(lraw);
+            lineno++;
+            continue;
+          }
+
           /* Trim leading whitespace */
           const char *body_acc_trim = body_acc;
           while (*body_acc_trim == ' ' || *body_acc_trim == '\t')
@@ -12388,7 +26253,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
            * infix operators like = inside method bodies are promoted.
            * e.g. "and s.r = o.r s.g = o.g" becomes
            *      "(and (= s.r o.r) (= s.g o.g))" correctly. */
-          char *body_expanded;
+          char *body_expanded = NULL;
           if (body_acc_len == 0 || body_acc_trim[0] == '\0') {
             body_expanded = strdup("(undefined)");
             free(body_acc);
@@ -12397,9 +26262,128 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             WispArityShadow body_shadows[WISP_MAX_PARAMS] = {0};
             int body_shadow_count = wisp_shadow_method_clause_params(
                 at, pat_str, body_shadows, WISP_MAX_PARAMS);
-            body_expanded = strchr(body_acc_trim, '\n')
-                                ? wisp_expand_layout_sequence(at, body_acc_trim)
-                                : wisp_expand_expr_snippet(at, body_acc_trim);
+            char *preexpanded_lambdas =
+                wisp_expand_nested_parenthesized_lambdas(at, body_acc_trim);
+            const char *body_source =
+                preexpanded_lambdas &&
+                        strcmp(preexpanded_lambdas, body_acc_trim) != 0
+                    ? preexpanded_lambdas
+                    : body_acc_trim;
+            char *scrutinee_source = strdup(body_source);
+            char *scrutinee_lowered =
+                scrutinee_source
+                    ? desugar_scrutinee_clauses(at, scrutinee_source)
+                    : NULL;
+            free(scrutinee_source);
+            if (scrutinee_lowered &&
+                strcmp(scrutinee_lowered, body_source) != 0) {
+              body_source = scrutinee_lowered;
+            } else {
+              free(scrutinee_lowered);
+              scrutinee_lowered = NULL;
+            }
+            const char *body_first_line_end = strchr(body_source, '\n');
+            bool grouped_continuation = false;
+            if (body_first_line_end) {
+              char *first_line = strndup(
+                  body_source, (size_t)(body_first_line_end - body_source));
+              grouped_continuation = wisp_text_ends_inside_group(first_line);
+              free(first_line);
+              for (const char *line = body_first_line_end + 1;
+                   !grouped_continuation && *line;) {
+                const char *line_end = strchr(line, '\n');
+                if (!line_end)
+                  line_end = line + strlen(line);
+                char *line_text = strndup(line, (size_t)(line_end - line));
+                grouped_continuation = wisp_contains_lambda_form(line_text) &&
+                                       wisp_text_ends_inside_group(line_text);
+                free(line_text);
+                line = *line_end ? line_end + 1 : line_end;
+              }
+            }
+            const char *body_end = body_source + strlen(body_source);
+            bool control_or_binding = strncmp(body_source, "def ", 4) == 0 ||
+                                      strncmp(body_source, "if ", 3) == 0;
+            bool boolean_expression =
+                !control_or_binding && (wisp_find_top_level_boolean_operator(
+                                            body_source, body_end, "and") ||
+                                        wisp_find_top_level_boolean_operator(
+                                            body_source, body_end, "or"));
+            bool case_expression = wisp_source_has_case_keyword(body_source) ||
+                                   wisp_source_has_match_keyword(body_source);
+            char *coordinate_source =
+                wisp_rewrite_matrix_guard_clauses(body_source);
+            if (coordinate_source) {
+              char *local_bindings =
+                  wisp_desugar_local_binding_continuations(coordinate_source);
+              if (local_bindings) {
+                free(coordinate_source);
+                coordinate_source = local_bindings;
+              }
+              body_expanded =
+                  wisp_expand_layout_sequence(at, coordinate_source);
+              free(coordinate_source);
+            }
+            if (!body_expanded && case_expression) {
+              char *case_layout =
+                  wisp_expand_case_layouts_in_snippet(at, body_source);
+              if (case_layout && strcmp(case_layout, body_source) != 0) {
+                char *nested_lambdas =
+                    wisp_expand_nested_parenthesized_lambdas(at, case_layout);
+                const char *case_source =
+                    nested_lambdas ? nested_lambdas : case_layout;
+                body_expanded =
+                    strchr(case_source, '\n')
+                        ? wisp_expand_layout_sequence(at, case_source)
+                        : strdup(case_source);
+                free(nested_lambdas);
+              }
+              free(case_layout);
+            }
+            if (!body_expanded) {
+              char *guarded_lambda =
+                  wisp_expand_local_guarded_lambda(at, body_source);
+              if (guarded_lambda) {
+                body_expanded = wisp_expand_expr_snippet(at, guarded_lambda);
+                free(guarded_lambda);
+              }
+            }
+            if (!body_expanded)
+              body_expanded =
+                  wisp_expand_two_axis_matrix_guard(at, body_source);
+            if (!body_expanded)
+              body_expanded =
+                  wisp_expand_bare_lambda_expression(at, body_source);
+            char *generated_source =
+                wisp_expand_explicit_matrix_guard_generator(body_source);
+            if (!generated_source)
+              generated_source =
+                  wisp_expand_compact_matrix_guard_generator(body_source);
+            if (!generated_source)
+              generated_source =
+                  wisp_expand_two_axis_arrow_generator(body_source);
+            if (!body_expanded) {
+              if (generated_source) {
+                body_expanded =
+                    wisp_expand_layout_sequence(at, generated_source);
+              } else if (body_first_line_end && !boolean_expression &&
+                         !case_expression &&
+                         (!grouped_continuation ||
+                          strncmp(body_source, "def ", 4) == 0)) {
+                body_expanded = wisp_expand_layout_sequence(at, body_source);
+              } else {
+                body_expanded = wisp_expand_expr_snippet(at, body_source);
+              }
+            }
+            free(generated_source);
+            char *nested_lambdas =
+                wisp_expand_nested_parenthesized_lambdas(at, body_expanded);
+            if (nested_lambdas) {
+              free(body_expanded);
+              body_expanded = nested_lambdas;
+            }
+            free(scrutinee_lowered);
+            free(preexpanded_lambdas);
             wisp_restore_clause_pattern(at, body_shadows, body_shadow_count);
             /* If still multi-token and not grouped, wrap in parens */
             bool already_grouped =
@@ -12416,6 +26400,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               free(body_expanded);
               body_expanded = wrapped;
             }
+            free(body_acc);
           }
 
           /* Build: (#line N 1) pat arrow body.
@@ -12485,81 +26470,129 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               block_guard_subjects = NULL;
               block_guard_subject_count = wisp_extract_guard_subjects(
                   pat_str, pat_str + pat_part_len, &block_guard_subjects);
+              free(block_guard_pattern);
+              block_guard_pattern = strndup(pat_str, pat_part_len);
+              if (!block_guard_pattern)
+                READER_ERROR_ID(
+                    MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                    "out of memory preserving guarded method pattern");
+              free(block_pending_pattern);
+              block_pending_pattern = NULL;
               char *pattern = strndup(pat_str, pat_part_len);
               if (pattern) {
                 wisp_replace_clause_pattern_names(
                     &block_pattern_names, &block_pattern_name_count, pattern);
                 free(pattern);
               }
+            } else if (is_method_block && block_pending_pattern) {
+              free(block_guard_pattern);
+              block_guard_pattern = strdup(block_pending_pattern);
+              if (!block_guard_pattern)
+                READER_ERROR_ID(
+                    MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                    "out of memory preserving guarded method pattern");
+              free(block_pending_pattern);
+              block_pending_pattern = NULL;
             }
 
             const char *gstart = inline_pipe + 1;
             while (*gstart == ' ' || *gstart == '\t')
               gstart++;
 
-            WispArityShadow guard_shadows[WISP_MAX_PARAMS] = {0};
-            int guard_shadow_count = wisp_shadow_pattern_names(
-                at, block_pattern_names, block_pattern_name_count,
-                guard_shadows);
-            char *guard_expanded = NULL;
-            if (*gstart == '\0') {
-              guard_expanded = strdup("True");
-            } else if (block_guard_subject_count == 1 ||
-                       (block_guard_subject_count > 1 &&
-                        (wisp_guard_starts_binary_op(gstart) ||
-                         wisp_guard_has_top_level_logic(gstart)))) {
-              guard_expanded = wisp_expand_pointfree_guard(
-                  at, gstart, block_guard_subjects, block_guard_subject_count);
+            bool constructor_pattern =
+                pat_part_len == 0 && is_method_block && block_guard_pattern &&
+                block_guard_subject_count > 0 &&
+                wisp_is_constructor_application_pattern(gstart);
+            if (constructor_pattern) {
+              char *grouped_pattern = wisp_case_group_pattern(gstart);
+              const char *subject =
+                  block_guard_subjects[block_guard_subject_count - 1];
+              char *wrapped_body = wisp_wrap_expr(body_expanded);
+              SB match_body;
+              sb_init(&match_body);
+              sb_puts(&match_body, "(match ");
+              sb_puts(&match_body, subject);
+              sb_puts(&match_body, " with | ");
+              sb_puts(&match_body, grouped_pattern);
+              sb_puts(&match_body, " -> ");
+              sb_puts(&match_body, wrapped_body);
+              sb_puts(&match_body, " | _ -> undefined)");
+              free(grouped_pattern);
+              free(wrapped_body);
+              free(body_expanded);
+              body_expanded = sb_take(&match_body);
+              pat_emit = strdup(block_guard_pattern);
             } else {
-              guard_expanded = wisp_expand_guard_without_subjects(at, gstart);
-            }
-            wisp_restore_clause_pattern(at, guard_shadows, guard_shadow_count);
-
-            bool guard_grouped =
-                (guard_expanded[0] == '(' || guard_expanded[0] == '[' ||
-                 guard_expanded[0] == '{');
-            bool guard_single = (strchr(guard_expanded, ' ') == NULL);
-
-            char *guard_emit = guard_expanded;
-            if (!guard_grouped && !guard_single) {
-              size_t glen = strlen(guard_expanded);
-              guard_emit = malloc(glen + 3);
-              guard_emit[0] = '(';
-              memcpy(guard_emit + 1, guard_expanded, glen);
-              guard_emit[glen + 1] = ')';
-              guard_emit[glen + 2] = '\0';
-              free(guard_expanded);
-            }
-
-            size_t emit_len = pat_part_len + strlen(guard_emit) + 5;
-            if (pat_part_len == 0) {
-              for (int i = 0; i < block_guard_subject_count; i++)
-                emit_len += strlen(block_guard_subjects[i]) + 1;
-            }
-            pat_emit = malloc(emit_len);
-
-            if (pat_part_len > 0) {
-              snprintf(pat_emit, emit_len, "%.*s | %s", (int)pat_part_len,
-                       pat_str, guard_emit);
-            } else if (block_guard_subject_count > 0) {
-              SB inherited;
-              sb_init(&inherited);
-              for (int i = 0; i < block_guard_subject_count; i++) {
-                if (i)
-                  sb_putc(&inherited, ' ');
-                sb_puts(&inherited, block_guard_subjects[i]);
+              WispArityShadow guard_shadows[WISP_MAX_PARAMS] = {0};
+              int guard_shadow_count = wisp_shadow_pattern_names(
+                  at, block_pattern_names, block_pattern_name_count,
+                  guard_shadows);
+              char *guard_expanded = NULL;
+              if (*gstart == '\0') {
+                guard_expanded = strdup("True");
+              } else if (block_guard_subject_count == 1 ||
+                         (block_guard_subject_count > 1 &&
+                          (wisp_guard_starts_binary_op(gstart) ||
+                           wisp_guard_has_top_level_logic(gstart)))) {
+                guard_expanded = wisp_expand_pointfree_guard(
+                    at, gstart, block_guard_subjects,
+                    block_guard_subject_count);
+              } else {
+                guard_expanded = wisp_expand_guard_without_subjects(at, gstart);
               }
-              sb_puts(&inherited, " | ");
-              sb_puts(&inherited, guard_emit);
-              char *inherited_text = sb_take(&inherited);
-              snprintf(pat_emit, emit_len, "%s", inherited_text);
-              free(inherited_text);
-            } else {
-              snprintf(pat_emit, emit_len, "| %s", guard_emit);
-            }
+              wisp_restore_clause_pattern(at, guard_shadows,
+                                          guard_shadow_count);
 
-            free(guard_emit);
+              bool guard_grouped =
+                  (guard_expanded[0] == '(' || guard_expanded[0] == '[' ||
+                   guard_expanded[0] == '{');
+              bool guard_single = (strchr(guard_expanded, ' ') == NULL);
+
+              char *guard_emit = guard_expanded;
+              if (!guard_grouped && !guard_single) {
+                size_t glen = strlen(guard_expanded);
+                guard_emit = malloc(glen + 3);
+                guard_emit[0] = '(';
+                memcpy(guard_emit + 1, guard_expanded, glen);
+                guard_emit[glen + 1] = ')';
+                guard_emit[glen + 2] = '\0';
+                free(guard_expanded);
+              }
+
+              size_t emit_len = pat_part_len + strlen(guard_emit) + 5;
+              if (pat_part_len == 0) {
+                for (int i = 0; i < block_guard_subject_count; i++)
+                  emit_len += strlen(block_guard_subjects[i]) + 1;
+              }
+              pat_emit = malloc(emit_len);
+
+              if (pat_part_len > 0) {
+                snprintf(pat_emit, emit_len, "%.*s | %s", (int)pat_part_len,
+                         pat_str, guard_emit);
+              } else if (block_guard_subject_count > 0) {
+                SB inherited;
+                sb_init(&inherited);
+                for (int i = 0; i < block_guard_subject_count; i++) {
+                  if (i)
+                    sb_putc(&inherited, ' ');
+                  sb_puts(&inherited, block_guard_subjects[i]);
+                }
+                sb_puts(&inherited, " | ");
+                sb_puts(&inherited, guard_emit);
+                char *inherited_text = sb_take(&inherited);
+                snprintf(pat_emit, emit_len, "%s", inherited_text);
+                free(inherited_text);
+              } else {
+                snprintf(pat_emit, emit_len, "| %s", guard_emit);
+              }
+
+              free(guard_emit);
+            }
           } else {
+            if (is_method_block && *pat_str && pat_str[0] != '|') {
+              free(block_guard_pattern);
+              block_guard_pattern = NULL;
+            }
             if (*pat_str) {
               wisp_replace_clause_pattern_names(
                   &block_pattern_names, &block_pattern_name_count, pat_str);
@@ -12567,15 +26600,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             char **new_subjects = NULL;
             int new_subject_count = wisp_extract_guard_subjects(
                 pat_str, pat_str + strlen(pat_str), &new_subjects);
-
-            if (new_subject_count > 0) {
-              wisp_free_guard_subjects(block_guard_subjects,
-                                       block_guard_subject_count);
-              block_guard_subjects = new_subjects;
-              block_guard_subject_count = new_subject_count;
-            } else {
-              wisp_free_guard_subjects(new_subjects, new_subject_count);
-            }
+            wisp_free_guard_subjects(block_guard_subjects,
+                                     block_guard_subject_count);
+            block_guard_subjects = new_subjects;
+            block_guard_subject_count = new_subject_count;
 
             pat_emit = strdup(pat_str);
           }
@@ -12591,13 +26619,25 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
           if (is_method_block) {
             if (!method_clauses_started) {
+              if (method_clause_prefix_indent < 0)
+                method_clause_prefix_indent = l_indent;
               const char *boundary = " :clauses ";
               size_t boundary_len = strlen(boundary);
-              while (acc_len + boundary_len + 2 >= acc_cap) {
+              size_t clause_insert_at = method_clause_insert_at;
+              if (method_clause_prefix_indent >= 0 &&
+                  l_indent != method_clause_prefix_indent)
+                clause_insert_at = acc_len;
+              while (acc_len + boundary_len + pat_emit_len +
+                         strlen(body_expanded) + 12 >=
+                     acc_cap) {
                 acc_cap *= 2;
                 acc = realloc(acc, acc_cap);
               }
-              memcpy(acc + acc_len, boundary, boundary_len);
+              if (clause_insert_at > acc_len)
+                clause_insert_at = acc_len;
+              memmove(acc + clause_insert_at + boundary_len,
+                      acc + clause_insert_at, acc_len - clause_insert_at);
+              memcpy(acc + clause_insert_at, boundary, boundary_len);
               acc_len += boundary_len;
               method_clauses_started = true;
             }
@@ -12605,13 +26645,6 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           } else {
             memcpy(acc + acc_len, _ld2, _ld2len);
             acc_len += _ld2len;
-          }
-
-          if (wisp_debug_enabled()) {
-            fprintf(stderr,
-                    "[wisp-method] append clause line=%d pat='%s' body='%s' "
-                    "before_len=%zu\n",
-                    lineno, pat_emit, body_expanded, acc_len);
           }
 
           memcpy(acc + acc_len, pat_emit, pat_emit_len);
@@ -12630,11 +26663,35 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           acc_len += bel;
           acc[acc_len] = '\0';
 
+          free(block_pending_pattern);
+          block_pending_pattern = NULL;
           free(pat_emit);
           free(body_expanded);
           free(pat_str);
         } else {
           /* :: signature line or other -- keep verbatim */
+          if (is_method_block && !method_clauses_started &&
+              method_clause_prefix_indent < 0 && !strstr(lt, "::"))
+            method_clause_prefix_indent = l_indent;
+          if (is_method_block && method_clause_prefix_indent >= 0 &&
+              l_indent >= method_clause_prefix_indent && !strstr(lt, "::") &&
+              *lt != '|' && *lt != ':') {
+            if (block_pending_pattern) {
+              SB pending;
+              sb_init(&pending);
+              sb_puts(&pending, block_pending_pattern);
+              sb_putc(&pending, ' ');
+              sb_puts(&pending, lt);
+              free(block_pending_pattern);
+              block_pending_pattern = sb_take(&pending);
+            } else {
+              block_pending_pattern = strdup(lt);
+            }
+            if (!block_pending_pattern)
+              READER_ERROR_ID(
+                  MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                  "out of memory preserving method pattern continuation");
+          }
           bool grouped_guard_head = false;
           if (is_method_block && !strstr(lt, "::")) {
             const char *next = p;
@@ -12660,25 +26717,38 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           if (grouped_guard_head) {
             wisp_replace_clause_pattern_names(&block_pattern_names,
                                               &block_pattern_name_count, lt);
+            free(block_guard_pattern);
+            block_guard_pattern =
+                strdup(block_pending_pattern ? block_pending_pattern : lt);
+            if (!block_guard_pattern)
+              READER_ERROR_ID(
+                  MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                  "out of memory preserving guarded method pattern");
+            free(block_pending_pattern);
+            block_pending_pattern = NULL;
             char **new_subjects = NULL;
             int new_subject_count =
                 wisp_extract_guard_subjects(lt, lt_end, &new_subjects);
+            wisp_free_guard_subjects(block_guard_subjects,
+                                     block_guard_subject_count);
+            block_guard_subjects = new_subjects;
+            block_guard_subject_count = new_subject_count;
             if (new_subject_count > 0) {
-              wisp_free_guard_subjects(block_guard_subjects,
-                                       block_guard_subject_count);
-              block_guard_subjects = new_subjects;
-              block_guard_subject_count = new_subject_count;
               free(lraw);
               lineno++;
               continue;
             }
-            wisp_free_guard_subjects(new_subjects, new_subject_count);
           }
 
-          size_t ltlen = lt_end - lt;
+          size_t ltlen = (size_t)(lt_end - lt);
           bool bare_layout_field =
               is_layout_block && *lt != '[' && strstr(lt, "::") != NULL;
-          size_t line_len = is_method_block ? 1 : (size_t)_ld2len;
+          bool indexed_constructor_continuation =
+              is_indexed_data && acc_len >= 2 && acc[acc_len - 2] == '-' &&
+              acc[acc_len - 1] == '>';
+          size_t line_len = is_method_block || indexed_constructor_continuation
+                                ? 1
+                                : (size_t)_ld2len;
           while (acc_len + line_len + ltlen + (bare_layout_field ? 2 : 0) + 4 >=
                  acc_cap) {
             acc_cap *= 2;
@@ -12687,16 +26757,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
           if (is_method_block) {
             acc[acc_len++] = ' ';
+          } else if (indexed_constructor_continuation) {
+            acc[acc_len++] = ' ';
           } else {
             memcpy(acc + acc_len, _ld2, _ld2len);
             acc_len += _ld2len;
-          }
-
-          if (wisp_debug_enabled()) {
-            fprintf(stderr,
-                    "[wisp-method] append raw line=%d text='%.*s' "
-                    "before_len=%zu\n",
-                    lineno, (int)ltlen, lt, acc_len);
           }
 
           if (bare_layout_field)
@@ -12707,6 +26772,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             acc[acc_len++] = ']';
           acc[acc_len] = '\0';
         }
+        free(combined_method_clause);
         free(lraw);
         lineno++;
       }
@@ -12730,16 +26796,20 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       acc[acc_len] = '\0';
 
       wisp_free_guard_subjects(block_guard_subjects, block_guard_subject_count);
+      free(block_guard_pattern);
+      free(block_pending_pattern);
       for (int i = 0; i < block_pattern_name_count; i++)
         free(block_pattern_names[i]);
       free(block_pattern_names);
 
-      if (wisp_debug_enabled()) {
-        fprintf(stderr, "[wisp-block] final token line=%d text='%s'\n",
-                lineno - 1, acc);
-      }
-
       wts_push(&s, acc, indent, lineno - 1);
+      for (size_t i = 0; i < nested_submethod_count; i++) {
+        wts_push(&s, nested_submethods[i], indent, lineno - 1);
+        free(nested_submethods[i]);
+      }
+      free(nested_submethods);
+      free(nested_method_header);
+      free(indexed_method_index);
       free(acc);
       free(method_meta);
       continue;
@@ -12753,10 +26823,19 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
      *
      * Wisp owns the visual layout, so it must keep associated types and
      * method implementations inside the same emitted form. */
-    if ((strncmp(t, "class", 5) == 0 &&
-         (t[5] == ' ' || t[5] == '\t' || t[5] == '\0')) ||
-        (strncmp(t, "instance", 8) == 0 &&
-         (t[8] == ' ' || t[8] == '\t' || t[8] == '\0'))) {
+    bool is_class_block = strncmp(t, "class", 5) == 0 &&
+                          (t[5] == ' ' || t[5] == '\t' || t[5] == '\0');
+    bool is_instance_block = strncmp(t, "instance", 8) == 0 &&
+                             (t[8] == ' ' || t[8] == '\t' || t[8] == '\0');
+    bool is_record_block = strncmp(t, "record", 6) == 0 &&
+                           (t[6] == ' ' || t[6] == '\t' || t[6] == '\0');
+    if (is_class_block || is_instance_block || is_record_block) {
+      char *instance_name = NULL;
+      char *lowered_header =
+          is_instance_block
+              ? wisp_lower_named_instance_header(t, &instance_name)
+              : (is_record_block ? wisp_lower_record_header(t) : NULL);
+      const char *header = lowered_header ? lowered_header : t;
 
       size_t acc_cap = 256;
       char *acc = malloc(acc_cap);
@@ -12766,20 +26845,21 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       acc[acc_len++] = '(';
       acc[acc_len] = '\0';
 
-      const char *t_end = get_logical_line_end(t);
-      while (t_end > t && (*(t_end - 1) == ' ' || *(t_end - 1) == '\t')) {
+      const char *t_end = get_logical_line_end(header);
+      while (t_end > header && (*(t_end - 1) == ' ' || *(t_end - 1) == '\t')) {
         t_end--;
       }
 
-      size_t tlen = (size_t)(t_end - t);
+      size_t tlen = (size_t)(t_end - header);
       while (acc_len + tlen + 4 >= acc_cap) {
         acc_cap *= 2;
         acc = realloc(acc, acc_cap);
       }
 
-      memcpy(acc + acc_len, t, tlen);
+      memcpy(acc + acc_len, header, tlen);
       acc_len += tlen;
       acc[acc_len] = '\0';
+      free(lowered_header);
 
       free(raw);
       lineno++;
@@ -12787,6 +26867,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       char *pending_pattern = NULL;
       int pending_pattern_line = 0;
       char *pending_law_header = NULL;
+      char *inline_default_method = NULL;
+      int inline_default_indent = -1;
 
       while (*p) {
         const char *ls = p;
@@ -12808,7 +26890,44 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         }
 
         int l_indent = measure_indent(lraw);
-        if (l_indent <= indent) {
+        bool named_instance_member = false;
+        if (instance_name) {
+          size_t leading = (size_t)(lt - lraw);
+          char *lowered_clause =
+              wisp_lower_named_instance_clause(lt, instance_name);
+          if (lowered_clause) {
+            named_instance_member = true;
+            size_t clause_length = strlen(lowered_clause);
+            char *replacement = malloc(leading + clause_length + 1);
+            memcpy(replacement, lraw, leading);
+            memcpy(replacement + leading, lowered_clause, clause_length + 1);
+            free(lowered_clause);
+            free(lraw);
+            lraw = replacement;
+            lt = lraw + leading;
+          }
+        }
+        if (is_record_block && strcmp(lt, "field") == 0) {
+          free(lraw);
+          lineno++;
+          continue;
+        }
+        if (is_record_block) {
+          size_t leading = (size_t)(lt - lraw);
+          char *lowered_field = wisp_lower_record_field(lt);
+          if (lowered_field) {
+            size_t field_length = strlen(lowered_field);
+            char *replacement = malloc(leading + field_length + 1);
+            memcpy(replacement, lraw, leading);
+            memcpy(replacement + leading, lowered_field, field_length + 1);
+            free(lowered_field);
+            free(lraw);
+            lraw = replacement;
+            lt = lraw + leading;
+          }
+        }
+        if (l_indent < indent ||
+            (l_indent == indent && !named_instance_member)) {
           p = ls;
           free(lraw);
           break;
@@ -12842,9 +26961,81 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         int line_tag_len =
             snprintf(line_tag, sizeof(line_tag), " (#line %d 1) ", lineno);
 
-        const char *fat_arrow =
-            strstr(lt, "::") ? NULL
-                             : wisp_find_top_level_fat_arrow_range(lt, lt_end);
+        const char *fat_arrow = wisp_find_top_level_fat_arrow_range(lt, lt_end);
+        const char *type_separator =
+            wisp_find_top_level_double_colon_before(lt, lt_end);
+        if (type_separator && !pending_law_header) {
+          free(inline_default_method);
+          inline_default_method = wisp_trim_range_dup(lt, type_separator);
+          inline_default_indent = l_indent;
+        }
+        if (type_separator && (!fat_arrow || type_separator < fat_arrow))
+          fat_arrow = NULL;
+        bool pending_law_signature_needs_continuation = false;
+        if (pending_law_header) {
+          const char *signature = strstr(pending_law_header, "::");
+          const char *signature_type = signature ? signature + 2 : NULL;
+          while (signature_type &&
+                 (*signature_type == ' ' || *signature_type == '\t'))
+            signature_type++;
+          const char *signature_end =
+              signature_type ? signature_type + strlen(signature_type) : NULL;
+          while (signature_end && signature_end > signature_type &&
+                 (signature_end[-1] == ' ' || signature_end[-1] == '\t'))
+            signature_end--;
+          size_t signature_length =
+              signature_type ? (size_t)(signature_end - signature_type) : 0;
+          pending_law_signature_needs_continuation =
+              signature_length == 0 ||
+              (signature_length >= 2 &&
+               ((signature_end[-2] == '-' && signature_end[-1] == '>') ||
+                (signature_end[-2] == '=' && signature_end[-1] == '>')));
+        }
+        bool zero_arg_law_clause =
+            pending_law_header && !fat_arrow && !type_separator &&
+            !wisp_find_top_level_arrow(pending_law_header);
+        /* Law signatures may wrap dependent binders across layout lines:
+         *
+         *   law nonnegative-product ::
+         *     (x : S){x >= zero} -> (y : S){y >= zero} -> Bool
+         *     -> product x y >= zero
+         *
+         * The arrows on a typed-binder line belong to the signature, not
+         * to the property clause. Keep that line in the pending signature;
+         * the empty-pattern arrow then starts the actual clause. */
+        if (pending_law_header && fat_arrow && fat_arrow > lt && *lt == '(' &&
+            memchr(lt, ':', (size_t)(fat_arrow - lt))) {
+          size_t header_len = strlen(pending_law_header);
+          size_t continuation_len = (size_t)(lt_end - lt);
+          char *extended_header = malloc(header_len + continuation_len + 2);
+          memcpy(extended_header, pending_law_header, header_len);
+          extended_header[header_len] = ' ';
+          memcpy(extended_header + header_len + 1, lt, continuation_len);
+          extended_header[header_len + continuation_len + 1] = '\0';
+          free(pending_law_header);
+          pending_law_header = extended_header;
+          free(lraw);
+          lineno++;
+          continue;
+        }
+        if (pending_law_header && fat_arrow && fat_arrow > lt &&
+            pending_law_signature_needs_continuation) {
+          size_t header_len = strlen(pending_law_header);
+          size_t continuation_len = (size_t)(lt_end - lt);
+          char *extended_header = malloc(header_len + continuation_len + 2);
+          if (!extended_header)
+            READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                            "out of memory extending class law signature");
+          memcpy(extended_header, pending_law_header, header_len);
+          extended_header[header_len] = ' ';
+          memcpy(extended_header + header_len + 1, lt, continuation_len);
+          extended_header[header_len + continuation_len + 1] = '\0';
+          free(pending_law_header);
+          pending_law_header = extended_header;
+          free(lraw);
+          lineno++;
+          continue;
+        }
 
         /* An empty method arrow may introduce a visual guard table:
          *
@@ -12887,13 +27078,17 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         }
 
         if ((fat_arrow && !arrow_guard_header && !inline_guard_table) ||
-            pending_pattern) {
+            pending_pattern || zero_arg_law_clause) {
           char *pattern = NULL;
           int pattern_line = lineno;
           bool is_law_clause = pending_law_header != NULL;
 
           if (fat_arrow && fat_arrow > lt) {
             pattern = wisp_trim_range_dup(lt, fat_arrow);
+          } else if (fat_arrow && fat_arrow == lt && pending_law_header) {
+            pattern = strdup("");
+          } else if (zero_arg_law_clause) {
+            pattern = strdup("");
           } else if (pending_pattern) {
             pattern = pending_pattern;
             pending_pattern = NULL;
@@ -12902,6 +27097,21 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             free(lraw);
             lineno++;
             continue;
+          }
+
+          /* A clause nested under a method signature supplies only its
+           * arguments. Retain the signature's method identity so the reader
+           * receives `(method args) => body`, as for named defaults. */
+          if (!is_law_clause && inline_default_method &&
+              l_indent > inline_default_indent) {
+            size_t method_len = strlen(inline_default_method);
+            size_t pattern_len = strlen(pattern);
+            char *owned_pattern = malloc(method_len + pattern_len + 2);
+            memcpy(owned_pattern, inline_default_method, method_len);
+            owned_pattern[method_len] = ' ';
+            memcpy(owned_pattern + method_len + 1, pattern, pattern_len + 1);
+            free(pattern);
+            pattern = owned_pattern;
           }
 
           /* Regular Wisp writes method clauses as `method args ->`.
@@ -12997,7 +27207,16 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               at, pattern_names, body_shadows, WISP_MAX_PARAMS);
           if (pattern_names != pattern)
             free((char *)pattern_names);
-          char *body_core = wisp_expand_instance_method_body(at, body_src_text);
+          const char *law_body_start = body_src_text;
+          while (*law_body_start == ' ' || *law_body_start == '\t' ||
+                 *law_body_start == '\n')
+            law_body_start++;
+          bool law_layout_body = strncmp(law_body_start, "def ", 4) == 0 ||
+                                 strncmp(law_body_start, "case ", 5) == 0;
+          char *body_core =
+              is_law_clause && strchr(body_src_text, '\n') && law_layout_body
+                  ? wisp_expand_layout_sequence(at, body_src_text)
+                  : wisp_expand_instance_method_body(at, body_src_text);
           wisp_restore_clause_pattern(at, body_shadows, body_shadow_count);
           free(body_src_text);
 
@@ -13027,7 +27246,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
           size_t need = acc_len + (size_t)method_tag_len + strlen(pattern) +
                         strlen(body_expanded) +
-                        (is_law_clause ? strlen(pending_law_header) + 10 : 8);
+                        (is_law_clause ? strlen(pending_law_header) + 14 : 8);
 
           while (need >= acc_cap) {
             acc_cap *= 2;
@@ -13161,7 +27380,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             char *guarded_text = sb_take(&guarded_src);
             char *lambda =
                 wisp_try_expand_simple_where_lambda(at, guarded_text);
-            if (getenv("MONAD_DEBUG_WISP"))
+            if (wisp_debug_env_enabled("MONAD_DEBUG_WISP"))
               fprintf(stderr, "WDBG guarded src=[%s] lambda=%s\n", guarded_text,
                       lambda ? lambda : "NULL");
             free(guarded_text);
@@ -13251,14 +27470,15 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         const char *name_end = pending_law_header;
         while (*name_end && *name_end != ' ' && *name_end != '\t')
           name_end++;
-        READER_ERROR(
-            lineno - 1, 1,
+        READER_ERROR_ID(
+            MON_DIAG_LAW_PROPERTY_CLAUSE_REQUIRED, lineno - 1, 1,
             "law '%.*s' requires a property clause on the next indented line",
             (int)(name_end - pending_law_header), pending_law_header);
       }
 
       free(pending_pattern);
       free(pending_law_header);
+      free(inline_default_method);
 
       while (acc_len + 2 >= acc_cap) {
         acc_cap *= 2;
@@ -13269,6 +27489,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       acc[acc_len] = '\0';
 
       wts_push(&s, acc, indent, lineno - 1);
+      free(instance_name);
       free(acc);
       continue;
     }
@@ -13326,12 +27547,39 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             after_name = signature_sep;
           }
         }
+        bool tuple_binding_header = false;
+        if (_def_len == 3 && *after_define == '(') {
+          int pattern_depth = 0;
+          bool pattern_in_string = false;
+          for (const char *q = after_define; *q; q++) {
+            if (pattern_in_string) {
+              if (*q == '\\' && q[1])
+                q++;
+              else if (*q == '"')
+                pattern_in_string = false;
+              continue;
+            }
+            if (*q == '"') {
+              pattern_in_string = true;
+              continue;
+            }
+            if (*q == '(') {
+              pattern_depth++;
+            } else if (*q == ')') {
+              pattern_depth--;
+              if (pattern_depth == 0)
+                break;
+            } else if (*q == ',' && pattern_depth == 1) {
+              tuple_binding_header = true;
+            }
+          }
+        }
         /* Case -1: define (name [p : T] ... -> R)
          * Bare Wisp accepts the same parenthesized function header that
          * the reader accepts inside (define ...). Keep the header as one
          * grouped token and let the indented body supply the function
          * body/pattern clauses. Do not append a dummy [] clause. */
-        if (*after_define == '(') {
+        if (*after_define == '(' && !tuple_binding_header) {
           const char *line_end = get_logical_line_end(after_define);
           char *header = strndup(after_define, line_end - after_define);
 
@@ -13516,8 +27764,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 unsigned long long _total_bytes = _elem_count * _elem_size;
                 if (_total_bytes >= MONAD_STATIC_ARR_MAX) {
 
-                  READER_ERROR(
-                      lineno, 0,
+                  READER_ERROR_ID(
+                      MON_DIAG_STATIC_ARRAY_STACK_LIMIT_EXCEEDED, lineno, 0,
                       "\n"
                       "    • Static array '%.*s' is too large to allocate on "
                       "%s\n"
@@ -13604,20 +27852,46 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         /* Case 0a: define [name :: Type] value :attr val ...
          * The name is a full bracketed annotation. after_name points
          * directly at the value (and any trailing :alias etc).
-         * Collect the entire rest of the line as one token so the
-         * reader sees: (define [name :: Type] value :alias sym)     */
+         * Collect the complete grouped value, including physical
+         * continuation lines, so the reader sees one define form. */
         if (*after_define == '[' && name_end > after_define) {
           const char *rest = after_name;
-          const char *rest_end = get_logical_line_end(rest);
-          const char *physical_end = strchr(rest, '\n');
-          if (physical_end && physical_end < rest_end)
-            rest_end = physical_end;
+          char *joined_rest = NULL;
+          int value_continuation_lines = 0;
+          if (wisp_text_ends_inside_group(rest)) {
+            SB value_source;
+            sb_init(&value_source);
+            sb_puts(&value_source, rest);
+            const char *continuation = p;
+            while (*continuation &&
+                   wisp_text_ends_inside_group(
+                       value_source.data ? value_source.data : "")) {
+              const char *continuation_end = strchr(continuation, '\n');
+              if (!continuation_end)
+                continuation_end = continuation + strlen(continuation);
+              sb_putc(&value_source, '\n');
+              wisp_sb_putn(&value_source, continuation,
+                           (size_t)(continuation_end - continuation));
+              continuation =
+                  *continuation_end ? continuation_end + 1 : continuation_end;
+              value_continuation_lines++;
+            }
+            if (value_source.failed) {
+              sb_free(&value_source);
+              free(raw);
+              READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                              "out of memory joining multiline define value");
+            }
+            joined_rest = sb_take(&value_source);
+            rest = joined_rest;
+            p = continuation;
+          }
+          const char *rest_end = get_logical_expression_end(rest);
           while (rest_end > rest &&
                  (*(rest_end - 1) == ' ' || *(rest_end - 1) == '\t'))
             rest_end--;
           if (rest < rest_end) {
             char *bracket = strndup(after_define, name_end - after_define);
-            char *rest_src = strndup(rest, rest_end - rest);
             /* expand the whole value expression through wisp.
              * Only split trailing metadata when a top-level
              * :keyword appears after whitespace. This keeps:
@@ -13747,11 +28021,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 size_t mlen = strlen(mraw);
                 char *joined = malloc(mcap);
                 if (!joined) {
-                  fprintf(stderr,
-                          "[wisp] out of memory joining multiline metadata at "
-                          "line %d\n",
-                          lineno);
-                  abort();
+                  free(mraw);
+                  READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                                  "out of memory joining multiline metadata");
                 }
 
                 memcpy(joined, mraw, mlen);
@@ -13770,12 +28042,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     mcap *= 2;
                     char *grown = realloc(joined, mcap);
                     if (!grown) {
-                      fprintf(stderr,
-                              "[wisp] out of memory growing multiline metadata "
-                              "at line %d\n",
-                              lineno);
                       free(joined);
-                      abort();
+                      READER_ERROR_ID(
+                          MON_DIAG_FRONTEND_OUT_OF_MEMORY, lineno, 1,
+                          "out of memory growing multiline metadata");
                     }
                     joined = grown;
                   }
@@ -13789,7 +28059,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
 
                 if (wisp_text_ends_inside_string(joined)) {
                   free(joined);
-                  wisp_syntax_error(lineno, 1, "unterminated string literal",
+                  wisp_syntax_error(MON_DIAG_UNTERMINATED_STRING_LITERAL,
+                                    lineno, 1, "unterminated string literal",
                                     "close the string with a double quote "
                                     "before the end of the file");
                 }
@@ -13860,11 +28131,12 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             free(form_str);
             free(bracket);
             free(full_val_str);
-            free(rest_src);
+            free(joined_rest);
             free(raw);
-            lineno++;
+            lineno += 1 + value_continuation_lines;
             goto next_line;
           }
+          free(joined_rest);
         }
         /* An indented value makes the declaration line
          * unambiguous: everything after `::` is the type, including
@@ -14233,29 +28505,67 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           ParamKind sig_kinds[WISP_MAX_PARAMS];
           memset(sig_kinds, PARAM_VALUE, sizeof(sig_kinds));
           int sig_param = 0;
-          /* Walk the type signature tracking each param type.
+          bool signature_segment_has_type = false;
+          /* Walk the type signature, tracking each param type.
            * A param whose type contains '->' (inside parens/brackets)
            * or is literally (a -> b) is a function param. */
           const char *sp = sig_rest;
           bool nullary_io_signature = wisp_is_io_sugar_signature(sig_rest);
+          const char *implicit_arrow =
+              wisp_leading_implicit_binder_arrow(sig_rest);
+          if (implicit_arrow)
+            sp = implicit_arrow + 2;
           while (*sp && *sp != ';' && !nullary_io_signature) {
             /* skip spaces */
-            while (*sp == ' ' || *sp == '\t')
+            while (*sp && isspace((unsigned char)*sp))
               sp++;
             if (!*sp || *sp == ';')
               break;
+            const char *implicit_group_end =
+                wisp_implicit_binder_groups_end(sp, NULL);
+            if (implicit_group_end) {
+              const char *after_group = implicit_group_end;
+              while (*after_group && isspace((unsigned char)*after_group))
+                after_group++;
+              const char *group_labeled_arrow =
+                  wisp_labeled_arrow_end(after_group, NULL);
+              if (after_group[0] == '-' && after_group[1] == '>') {
+                sp = after_group + 2;
+                continue;
+              }
+              if (group_labeled_arrow) {
+                sp = group_labeled_arrow;
+                continue;
+              }
+            }
             /* detect top-level '->' separator */
             const char *labeled_arrow = wisp_labeled_arrow_end(sp, NULL);
             if (labeled_arrow) {
-              arr_count++;
+              if (signature_segment_has_type) {
+                arr_count++;
+                sig_param++;
+                signature_segment_has_type = false;
+              }
               sp = labeled_arrow;
-              sig_param++;
               continue;
             }
             if (*sp == '-' && *(sp + 1) == '>') {
-              arr_count++;
+              if (signature_segment_has_type) {
+                arr_count++;
+                sig_param++;
+                signature_segment_has_type = false;
+              }
               sp += 2;
-              sig_param++;
+              continue;
+            }
+            if (*sp == '-' && sp > sig_rest && isspace((unsigned char)sp[-1]) &&
+                isspace((unsigned char)sp[1])) {
+              if (signature_segment_has_type) {
+                arr_count++;
+                sig_param++;
+                signature_segment_has_type = false;
+              }
+              sp++;
               continue;
             }
             /* consume one type token (may be bracketed) */
@@ -14284,11 +28594,13 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               (void)tstart;
               if (has_arrow_inside && sig_param < WISP_MAX_PARAMS)
                 sig_kinds[sig_param] = PARAM_FUNC;
+              signature_segment_has_type = true;
             } else {
               /* plain word type */
-              while (*sp && *sp != ' ' && *sp != '\t' && *sp != ';' &&
+              while (*sp && !isspace((unsigned char)*sp) && *sp != ';' &&
                      !(*sp == '-' && *(sp + 1) == '>'))
                 sp++;
+              signature_segment_has_type = true;
             }
           }
           arity_set_with_kinds(at, fname, arr_count, sig_kinds);
@@ -14419,8 +28731,37 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     arr_count < WISP_MAX_PARAMS) {
                   char *guard_params = wisp_trim_range_dup(
                       bt, guard_pipe ? guard_pipe : left_end);
-                  if (wisp_parse_simple_param_names(guard_params, arr_count,
-                                                    names)) {
+                  const char *block_end = line_start;
+                  const char *scan_clause = line_start;
+                  while (*scan_clause) {
+                    const char *cls = scan_clause;
+                    while (*scan_clause && *scan_clause != '\n')
+                      scan_clause++;
+                    const char *cle = scan_clause;
+                    const char *clt = cls;
+                    while (clt < cle && (*clt == ' ' || *clt == '\t'))
+                      clt++;
+                    if (clt < cle && *clt != ';') {
+                      int cl_indent = measure_indent(cls);
+                      if (cl_indent <= indent || *clt == ':')
+                        break;
+                    }
+                    block_end =
+                        (*scan_clause == '\n') ? scan_clause + 1 : scan_clause;
+                    if (*scan_clause == '\n')
+                      scan_clause++;
+                  }
+                  char *block_src =
+                      strndup(line_start, (size_t)(block_end - line_start));
+                  char *lambda =
+                      subject_only
+                          ? wisp_try_expand_indexed_equation_lambda(
+                                at, sig_rest, arr_count, block_src, names)
+                          : NULL;
+                  bool have_parameter_names =
+                      lambda != NULL || wisp_parse_simple_param_names(
+                                            guard_params, arr_count, names);
+                  if (have_parameter_names) {
                     /* Clause bodies are expanded before the
                      * final typed header is emitted.  Mark
                      * parameters as values now so a body
@@ -14430,40 +28771,18 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                      * call. */
                     for (int i = 0; i < arr_count; i++)
                       arity_set(at, names[i], 0);
-                    const char *block_end = line_start;
-                    const char *scan_clause = line_start;
-                    while (*scan_clause) {
-                      const char *cls = scan_clause;
-                      while (*scan_clause && *scan_clause != '\n')
-                        scan_clause++;
-                      const char *cle = scan_clause;
-                      const char *clt = cls;
-                      while (clt < cle && (*clt == ' ' || *clt == '\t'))
-                        clt++;
-                      if (clt < cle && *clt != ';') {
-                        int cl_indent = measure_indent(cls);
-                        if (cl_indent <= indent || *clt == ':')
-                          break;
-                      }
-                      block_end = (*scan_clause == '\n') ? scan_clause + 1
-                                                         : scan_clause;
-                      if (*scan_clause == '\n')
-                        scan_clause++;
-                    }
-
-                    char *block_src =
-                        strndup(line_start, (size_t)(block_end - line_start));
-                    char *lambda =
-                        wisp_try_expand_simple_where_lambda(at, block_src);
-                    free(block_src);
+                    if (!lambda)
+                      lambda =
+                          wisp_try_expand_simple_where_lambda(at, block_src);
 
                     if (lambda) {
                       char *param_types[WISP_MAX_PARAMS] = {0};
                       char *effect_names[WISP_MAX_PARAMS] = {0};
                       char *ret_type = NULL;
-                      if (wisp_split_arrow_signature(sig_rest, arr_count,
-                                                     param_types, effect_names,
-                                                     &ret_type)) {
+                      char *class_context = NULL;
+                      if (wisp_split_arrow_signature(
+                              sig_rest, arr_count, param_types, effect_names,
+                              &ret_type, &class_context)) {
                         wisp_validate_ignored_signature_names(
                             param_types, names, arr_count, lineno);
                         for (int i = 0; i < arr_count; i++)
@@ -14473,15 +28792,44 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         sb_init(&hdr);
                         sb_putc(&hdr, '(');
                         sb_puts(&hdr, fname);
+                        if (class_context) {
+                          sb_putc(&hdr, ' ');
+                          sb_puts(&hdr, class_context);
+                          sb_puts(&hdr, " =>");
+                        }
+                        WispImplicitBinder implicit_binders[WISP_MAX_PARAMS] = {
+                            0};
+                        int implicit_binder_count =
+                            wisp_collect_implicit_binders(
+                                sig_rest, implicit_binders, WISP_MAX_PARAMS);
+                        wisp_append_implicit_binders(&hdr, implicit_binders,
+                                                     implicit_binder_count, 0);
                         for (int i = 0; i < arr_count; i++) {
-                          const char *ptype = param_types[i];
+                          char *signature_param_name =
+                              wisp_equation_signature_param_name(
+                                  param_types[i]);
+                          char *signature_param_type =
+                              wisp_equation_signature_param_type(
+                                  param_types[i]);
+                          const char *ptype = signature_param_type
+                                                  ? signature_param_type
+                                                  : param_types[i];
                           while (*ptype == ' ' || *ptype == '\t')
                             ptype++;
                           sb_puts(&hdr, " [");
-                          sb_puts(&hdr, names[i]);
+                          sb_puts(&hdr,
+                                  signature_param_name &&
+                                          strcmp(signature_param_name, "_") != 0
+                                      ? signature_param_name
+                                      : names[i]);
                           sb_puts(&hdr, " : ");
                           sb_puts(&hdr, ptype);
                           sb_putc(&hdr, ']');
+                          wisp_append_implicit_binders(&hdr, implicit_binders,
+                                                       implicit_binder_count,
+                                                       i + 1);
+                          free(signature_param_name);
+                          free(signature_param_type);
                           if (effect_names[i]) {
                             sb_puts(&hdr, " -");
                             sb_puts(&hdr, effect_names[i]);
@@ -14501,7 +28849,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                           rtype++;
                         sb_puts(&hdr, rtype);
                         sb_putc(&hdr, ')');
+                        wisp_free_implicit_binders(implicit_binders,
+                                                   implicit_binder_count);
                         char *header = sb_take(&hdr);
+                        free(class_context);
 
                         SB call;
                         sb_init(&call);
@@ -14614,6 +28965,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     free(names[i]);
                     names[i] = NULL;
                   }
+                  free(block_src);
                   free(guard_params);
                 }
 
@@ -14627,9 +28979,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                   char *param_types[WISP_MAX_PARAMS] = {0};
                   char *effect_names[WISP_MAX_PARAMS] = {0};
                   char *ret_type = NULL;
+                  char *class_context = NULL;
                   if (wisp_split_arrow_signature(sig_rest, arr_count,
                                                  param_types, effect_names,
-                                                 &ret_type)) {
+                                                 &ret_type, &class_context)) {
                     wisp_validate_ignored_signature_names(param_types, names,
                                                           arr_count, lineno);
                     for (int i = 0; i < arr_count; i++) {
@@ -14822,19 +29175,17 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       consume_end = asm_scan;
                     }
 
-                    /* With an empty inline clause body, the first
-                     * indented line starts the expression.  Lines
-                     * deeper than that first line are its hanging
-                     * arguments, not sibling expressions:
+                    /* With an empty inline clause body, gather the
+                     * complete clause block. The sequence expander
+                     * distinguishes nested arguments, guards and
+                     * local definitions by indentation:
                      *
                      *   value ->
                      *     branch value
                      *       (lambda (_) left)
                      *       (lambda (_) right)
                      *
-                     * Preserve that layout as one snippet.  A later
-                     * line at the first body's indentation remains
-                     * a genuine sequential expression. */
+                     * Preserve the block as one snippet. */
                     int rhs_body_indent = body_indent;
                     if (rhs_src[0] == '\0' && *next_line) {
                       const char *first_start = next_line;
@@ -14866,15 +29217,15 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                             scan = group_end;
                             continue;
                           }
-                          if (measure_indent(scan) <= first_indent)
+                          if (measure_indent(scan) <= body_indent)
                             break;
                           group_end =
                               *line_end == '\n' ? line_end + 1 : line_end;
                           scan = group_end;
                         }
                         free(rhs_src);
-                        rhs_src = strndup(first_text,
-                                          (size_t)(group_end - first_text));
+                        rhs_src = strndup(first_start,
+                                          (size_t)(group_end - first_start));
                         next_line = group_end;
                         consume_end = group_end;
                       }
@@ -15006,16 +29357,34 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         sb_init(&seq_body);
                         have_seq_body = true;
                         if (rhs_src[0] != '\0') {
-                          const char *rhs_stmt_end =
-                              get_logical_line_end(rhs_src);
-                          if (strncmp(rhs_src, "if ", 3) == 0 &&
+                          const char *rhs_start = rhs_src;
+                          while (*rhs_start == ' ' || *rhs_start == '\t' ||
+                                 *rhs_start == '\n')
+                            rhs_start++;
+                          bool multiline_local_definition =
                               strchr(rhs_src, '\n') &&
-                              strstr(rhs_src, " then") &&
-                              strstr(rhs_src, "else"))
-                            rhs_stmt_end = rhs_src + strlen(rhs_src);
-                          wisp_append_expanded_statement(at, &seq_body, rhs_src,
-                                                         rhs_stmt_end,
-                                                         &seq_expr_count);
+                              strncmp(rhs_start, "def ", 4) == 0;
+                          if (multiline_local_definition) {
+                            char *expanded =
+                                wisp_expand_layout_sequence(at, rhs_src);
+                            if (seq_expr_count > 0)
+                              sb_putc(&seq_body, ' ');
+                            sb_puts(&seq_body,
+                                    expanded ? expanded : "(undefined)");
+                            seq_expr_count++;
+                            free(expanded);
+                          } else {
+                            const char *rhs_stmt_end =
+                                get_logical_line_end(rhs_src);
+                            if (strncmp(rhs_src, "if ", 3) == 0 &&
+                                strchr(rhs_src, '\n') &&
+                                strstr(rhs_src, " then") &&
+                                strstr(rhs_src, "else"))
+                              rhs_stmt_end = rhs_src + strlen(rhs_src);
+                            wisp_append_expanded_statement(
+                                at, &seq_body, rhs_src, rhs_stmt_end,
+                                &seq_expr_count);
+                          }
                         }
                       }
 
@@ -15182,7 +29551,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                     (size_t)(block_end - bindings_start));
                         rhs_tok = wisp_try_expand_simple_where_letrec(
                             at, bindings, rhs_src);
-                        if (getenv("MONAD_DEBUG_WISP"))
+                        if (wisp_debug_env_enabled("MONAD_DEBUG_WISP"))
                           fprintf(
                               stderr, "WDBG bindings=[%s] rhs=[%s] result=%s\n",
                               bindings, rhs_src, rhs_tok ? rhs_tok : "NULL");
@@ -15192,8 +29561,18 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       }
                     }
 
-                    if (!rhs_tok)
-                      rhs_tok = wisp_expand_expr_snippet(at, rhs_src);
+                    if (!rhs_tok) {
+                      const char *rhs_start = rhs_src;
+                      while (*rhs_start == ' ' || *rhs_start == '\t' ||
+                             *rhs_start == '\n')
+                        rhs_start++;
+                      bool local_definition_sequence =
+                          strchr(rhs_src, '\n') &&
+                          strncmp(rhs_start, "def ", 4) == 0;
+                      rhs_tok = local_definition_sequence
+                                    ? wisp_expand_layout_sequence(at, rhs_src)
+                                    : wisp_expand_expr_snippet(at, rhs_src);
+                    }
                     if (!rhs_tok)
                       s.failed = true;
                     free(rhs_src);
@@ -15244,8 +29623,24 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     sb_init(&hdr);
                     sb_putc(&hdr, '(');
                     sb_puts(&hdr, fname);
+                    if (class_context) {
+                      sb_putc(&hdr, ' ');
+                      sb_puts(&hdr, class_context);
+                      sb_puts(&hdr, " =>");
+                    }
+                    WispImplicitBinder implicit_binders[WISP_MAX_PARAMS] = {0};
+                    int implicit_binder_count = wisp_collect_implicit_binders(
+                        sig_rest, implicit_binders, WISP_MAX_PARAMS);
+                    wisp_append_implicit_binders(&hdr, implicit_binders,
+                                                 implicit_binder_count, 0);
                     for (int i = 0; i < arr_count; i++) {
-                      const char *ptype = param_types[i];
+                      char *signature_param_name =
+                          wisp_equation_signature_param_name(param_types[i]);
+                      char *signature_param_type =
+                          wisp_equation_signature_param_type(param_types[i]);
+                      const char *ptype = signature_param_type
+                                              ? signature_param_type
+                                              : param_types[i];
                       while (*ptype == ' ' || *ptype == '\t')
                         ptype++;
                       if (ptype[0] == '.') {
@@ -15254,13 +29649,23 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                           rest_type++;
                         sb_puts(&hdr, " . ");
                         sb_puts(&hdr, rest_type);
+                        free(signature_param_name);
+                        free(signature_param_type);
                         continue;
                       }
                       sb_puts(&hdr, " [");
-                      sb_puts(&hdr, names[i]);
+                      sb_puts(&hdr,
+                              signature_param_name &&
+                                      strcmp(signature_param_name, "_") != 0
+                                  ? signature_param_name
+                                  : names[i]);
                       sb_puts(&hdr, " : ");
                       sb_puts(&hdr, ptype);
                       sb_putc(&hdr, ']');
+                      free(signature_param_name);
+                      free(signature_param_type);
+                      wisp_append_implicit_binders(
+                          &hdr, implicit_binders, implicit_binder_count, i + 1);
                       if (effect_names[i]) {
                         sb_puts(&hdr, " -");
                         sb_puts(&hdr, effect_names[i]);
@@ -15276,6 +29681,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       rtype++;
                     sb_puts(&hdr, rtype);
                     sb_putc(&hdr, ')');
+                    wisp_free_implicit_binders(implicit_binders,
+                                               implicit_binder_count);
                     bool form_failed = hdr.failed || metadata.failed;
                     char *header = NULL;
                     char *metadata_str = NULL;
@@ -15324,8 +29731,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     }
                     if (form_failed)
                       s.failed = true;
-                    else
+                    else {
                       wts_push(&s, form_str, indent, lineno);
+                    }
                     free(form_str);
                     free(metadata_str);
 
@@ -15337,6 +29745,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       free(effect_names[i]);
                     }
                     free(ret_type);
+                    free(class_context);
                     free(left);
                     free(body_raw);
                     free(fname);
@@ -15354,6 +29763,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     free(effect_names[i]);
                   }
                   free(ret_type);
+                  free(class_context);
                 }
                 for (int i = 0; i < arr_count; i++)
                   free(names[i]);
@@ -15494,14 +29904,17 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             continue;
           }
 
+          bool signature_named_params[WISP_MAX_PARAMS] = {0};
           char *header = NULL;
           if (arr_count > 0) {
             char *param_types[WISP_MAX_PARAMS] = {0};
             char *effect_names[WISP_MAX_PARAMS] = {0};
             char *ret_type = NULL;
+            char *class_context = NULL;
             if (arr_count < WISP_MAX_PARAMS &&
                 wisp_split_arrow_signature(sig_rest, arr_count, param_types,
-                                           effect_names, &ret_type)) {
+                                           effect_names, &ret_type,
+                                           &class_context)) {
               char *body_param_names[WISP_MAX_PARAMS] = {0};
               bool have_body_param_names = false;
               const char *body_peek = p;
@@ -15611,6 +30024,16 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
               sb_init(&hdr);
               sb_putc(&hdr, '(');
               sb_puts(&hdr, fname);
+              if (class_context) {
+                sb_putc(&hdr, ' ');
+                sb_puts(&hdr, class_context);
+                sb_puts(&hdr, " =>");
+              }
+              WispImplicitBinder implicit_binders[WISP_MAX_PARAMS] = {0};
+              int implicit_binder_count = wisp_collect_implicit_binders(
+                  sig_rest, implicit_binders, WISP_MAX_PARAMS);
+              wisp_append_implicit_binders(&hdr, implicit_binders,
+                                           implicit_binder_count, 0);
               if (have_body_param_names) {
                 wisp_validate_ignored_signature_names(
                     param_types, body_param_names, arr_count, lineno);
@@ -15639,9 +30062,50 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                         wisp_trim_range_dup(type_start, ptype + ptype_len - 1);
                     ptype = signature_param_type;
                   }
+                } else if (ptype_len >= 5 && ptype[0] == '(' &&
+                           ptype[ptype_len - 1] == ')') {
+                  int binder_depth = 0;
+                  const char *colon = NULL;
+                  for (const char *c = ptype + 1; c < ptype + ptype_len - 1;
+                       c++) {
+                    if (*c == '(' || *c == '[' || *c == '{')
+                      binder_depth++;
+                    else if (*c == ')' || *c == ']' || *c == '}') {
+                      if (binder_depth > 0)
+                        binder_depth--;
+                    } else if (*c == ':' && binder_depth == 0) {
+                      colon = c;
+                      break;
+                    }
+                  }
+                  if (colon) {
+                    const char *name_start = ptype + 1;
+                    while (name_start < colon &&
+                           (*name_start == ' ' || *name_start == '\t'))
+                      name_start++;
+                    const char *name_end = name_start;
+                    while (name_end < colon && *name_end != ' ' &&
+                           *name_end != '\t')
+                      name_end++;
+                    const char *between = name_end;
+                    while (between < colon &&
+                           (*between == ' ' || *between == '\t'))
+                      between++;
+                    if (name_end > name_start && between == colon) {
+                      signature_param_name =
+                          wisp_trim_range_dup(name_start, name_end);
+                      const char *type_start = colon + 1;
+                      if (*type_start == ':')
+                        type_start++;
+                      signature_param_type = wisp_trim_range_dup(
+                          type_start, ptype + ptype_len - 1);
+                      ptype = signature_param_type;
+                    }
+                  }
                 }
                 const char *body_param_name =
                     have_body_param_names ? body_param_names[i] : NULL;
+                signature_named_params[i] = signature_param_name != NULL;
                 const char *param_name =
                     signature_param_name
                         ? signature_param_name
@@ -15654,6 +30118,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     rest_type++;
                   sb_puts(&hdr, " . ");
                   sb_puts(&hdr, rest_type);
+                  wisp_append_implicit_binders(&hdr, implicit_binders,
+                                               implicit_binder_count, i + 1);
                   free(param_types[i]);
                   free(effect_names[i]);
                   free(signature_param_name);
@@ -15665,6 +30131,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 sb_puts(&hdr, " : ");
                 sb_puts(&hdr, ptype);
                 sb_putc(&hdr, ']');
+                wisp_append_implicit_binders(&hdr, implicit_binders,
+                                             implicit_binder_count, i + 1);
                 free(param_types[i]);
                 if (effect_names[i]) {
                   sb_puts(&hdr, " -");
@@ -15691,7 +30159,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                 rtype++;
               sb_puts(&hdr, rtype);
               sb_putc(&hdr, ')');
+              wisp_free_implicit_binders(implicit_binders,
+                                         implicit_binder_count);
               free(ret_type);
+              free(class_context);
               header = sb_take(&hdr);
             }
           }
@@ -15716,6 +30187,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
             snprintf(header, hlen, "(%s %s)", fname, sig_rest);
           }
           free(fname);
+          bool all_signature_params_named = arr_count > 0;
+          for (int i = 0; i < arr_count; i++)
+            if (!signature_named_params[i])
+              all_signature_params_named = false;
           const char *block_start = p;
           const char *block_end = p;
           const char *scan_clause = p;
@@ -15924,12 +30399,19 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                   q = statement_scan;
                   continue;
                 }
+                char *aligned_lhs = NULL;
                 if (arrow) {
                   const char *lhs_start = clause_line;
                   const char *lhs_end = arrow;
                   while (lhs_end > lhs_start &&
                          (lhs_end[-1] == ' ' || lhs_end[-1] == '\t'))
                     lhs_end--;
+                  aligned_lhs = wisp_align_named_signature_clause(
+                      lhs_start, lhs_end, signature_named_params, arr_count);
+                  if (aligned_lhs) {
+                    lhs_start = aligned_lhs;
+                    lhs_end = aligned_lhs + strlen(aligned_lhs);
+                  }
 
                   const char *body_start = arrow + 2;
                   while (*body_start == ' ' || *body_start == '\t')
@@ -15982,6 +30464,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     SB body;
                     sb_init(&body);
                     int body_count = 0;
+                    bool raw_layout_body = false;
 
                     while (body_scan < block_end) {
                       const char *body_line_start = body_scan;
@@ -15996,6 +30479,44 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       if (body_text < body_line_end && *body_text != ';' &&
                           measure_indent(body_line_start) <= clause_indent) {
                         body_scan = body_line_start;
+                        break;
+                      }
+
+                      if (body_count == 0 && body_text < body_line_end &&
+                          strncmp(body_text, "def ", 4) == 0) {
+                        const char *definition_scan =
+                            (body_scan < block_end && *body_scan == '\n')
+                                ? body_scan + 1
+                                : body_scan;
+                        while (definition_scan < block_end) {
+                          const char *definition_start = definition_scan;
+                          while (definition_scan < block_end &&
+                                 *definition_scan != '\n')
+                            definition_scan++;
+                          const char *definition_end = definition_scan;
+                          const char *definition_text = definition_start;
+                          while (definition_text < definition_end &&
+                                 (*definition_text == ' ' ||
+                                  *definition_text == '\t'))
+                            definition_text++;
+                          if (definition_text < definition_end &&
+                              *definition_text != ';' &&
+                              measure_indent(definition_start) <=
+                                  clause_indent) {
+                            definition_scan = definition_start;
+                            break;
+                          }
+                          if (definition_scan < block_end &&
+                              *definition_scan == '\n')
+                            definition_scan++;
+                        }
+                        free(body_src);
+                        body_src =
+                            strndup(body_line_start, (size_t)(definition_scan -
+                                                              body_line_start));
+                        body_scan = definition_scan;
+                        q = definition_scan;
+                        raw_layout_body = true;
                         break;
                       }
 
@@ -16410,12 +30931,15 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                           bool complete_fixed_call =
                               wisp_line_has_complete_fixed_call(at, body_text,
                                                                 body_line_end);
+                          bool trailing_infix_operator =
+                              wisp_line_ends_with_infix_operator(body_text,
+                                                                 body_line_end);
                           SB statement;
                           sb_init(&statement);
                           for (const char *c = body_text; c < body_line_end;
                                c++)
                             sb_putc(&statement, *c);
-                          if (!complete_fixed_call)
+                          if (!complete_fixed_call || trailing_infix_operator)
                             while (nested_scan < block_end) {
                               const char *nls = nested_scan;
                               while (nested_scan < block_end &&
@@ -16425,8 +30949,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                               const char *nlt = nls;
                               while (nlt < nle && (*nlt == ' ' || *nlt == '\t'))
                                 nlt++;
+                              int nested_indent = measure_indent(nls);
                               if (nlt < nle && *nlt != ';' &&
-                                  measure_indent(nls) <= head_indent) {
+                                  (nested_indent < head_indent ||
+                                   (nested_indent == head_indent &&
+                                    !trailing_infix_operator))) {
                                 nested_scan = nls;
                                 break;
                               }
@@ -16434,6 +30961,9 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                                 sb_putc(&statement, '\n');
                                 for (const char *c = nls; c < nle; c++)
                                   sb_putc(&statement, *c);
+                                trailing_infix_operator =
+                                    wisp_line_ends_with_infix_operator(nlt,
+                                                                       nle);
                               }
                               if (nested_scan < block_end &&
                                   *nested_scan == '\n')
@@ -16469,7 +30999,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                       free(body_src);
                       body_src = sb_take(&sequence);
                       q = body_scan;
-                    } else {
+                    } else if (!raw_layout_body) {
                       free(sb_take(&body));
                       /* In a zero-argument effect
                        * definition, an empty guarded
@@ -16550,16 +31080,28 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                   }
                   char *body_expanded = NULL;
                   bool multiline_body = strchr(bt, '\n') != NULL;
-                  if (body_needs_expand || multiline_body) {
+                  if (multiline_body) {
+                    char *case_expanded =
+                        wisp_expand_case_layouts_in_snippet(at, body_src);
+                    bool complete_case_expression =
+                        case_expanded &&
+                        strncmp(case_expanded, "(match", 6) == 0 &&
+                        wisp_is_single_grouped_form(case_expanded);
+                    char *case_with_lambdas =
+                        complete_case_expression
+                            ? wisp_expand_nested_parenthesized_lambdas(
+                                  at, case_expanded)
+                            : NULL;
+                    body_expanded =
+                        complete_case_expression
+                            ? (case_with_lambdas ? case_with_lambdas
+                                                 : strdup(case_expanded))
+                            : (case_expanded ? wisp_expand_layout_sequence(
+                                                   at, case_expanded)
+                                             : NULL);
+                    free(case_expanded);
+                  } else if (body_needs_expand) {
                     body_expanded = wisp_expand_expr_snippet(at, body_src);
-                    if (multiline_body) {
-                      size_t expanded_len = strlen(body_expanded);
-                      char *sequenced = malloc(expanded_len + 9);
-                      snprintf(sequenced, expanded_len + 9, "(begin %s)",
-                               body_expanded);
-                      free(body_expanded);
-                      body_expanded = sequenced;
-                    }
                   } else if (body_src[0] != '(' && body_src[0] != '[' &&
                              body_src[0] != '{' &&
                              !wisp_is_single_token_form(body_src)) {
@@ -16572,6 +31114,22 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                   } else {
                     body_expanded = strdup(body_src);
                   }
+                  if (body_expanded) {
+                    char *with_nested_lambdas =
+                        wisp_expand_nested_parenthesized_lambdas(at,
+                                                                 body_expanded);
+                    if (with_nested_lambdas &&
+                        strcmp(with_nested_lambdas, body_expanded) != 0) {
+                      free(body_expanded);
+                      body_expanded = with_nested_lambdas;
+                    } else {
+                      free(with_nested_lambdas);
+                    }
+                  }
+                  if (wisp_debug_enabled() && strstr(body_src, "alpha (i ->"))
+                    fprintf(stderr,
+                            "[wisp-local-def-body] source=%s\nexpanded=%s\n",
+                            body_src, body_expanded ? body_expanded : "NULL");
                   free(body_src);
 
                   const char *pipe =
@@ -16669,14 +31227,10 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     char **new_subjects = NULL;
                     int new_subject_count = wisp_extract_guard_subjects(
                         lhs_start, lhs_end, &new_subjects);
-                    if (new_subject_count > 0) {
-                      wisp_free_guard_subjects(block_guard_subjects,
-                                               block_guard_subject_count);
-                      block_guard_subjects = new_subjects;
-                      block_guard_subject_count = new_subject_count;
-                    } else {
-                      wisp_free_guard_subjects(new_subjects, new_subject_count);
-                    }
+                    wisp_free_guard_subjects(block_guard_subjects,
+                                             block_guard_subject_count);
+                    block_guard_subjects = new_subjects;
+                    block_guard_subject_count = new_subject_count;
                     const char *plain_lhs = lhs_start;
                     while (plain_lhs < lhs_end &&
                            (*plain_lhs == ' ' || *plain_lhs == '\t'))
@@ -16685,8 +31239,11 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     while (plain_end > plain_lhs &&
                            (plain_end[-1] == ' ' || plain_end[-1] == '\t'))
                       plain_end--;
-                    if (nullary_io_signature && plain_end - plain_lhs == 1 &&
-                        plain_lhs[0] == '_') {
+                    if (plain_lhs == plain_end && all_signature_params_named) {
+                      sb_puts(&form, body_expanded);
+                    } else if (nullary_io_signature &&
+                               plain_end - plain_lhs == 1 &&
+                               plain_lhs[0] == '_') {
                       sb_puts(&form, "| True -> ");
                     } else {
                       for (const char *c = lhs_start; c < lhs_end; c++)
@@ -16715,17 +31272,14 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
                     int new_subject_count = wisp_extract_guard_subjects(
                         subject_start, subject_start + strlen(subject_start),
                         &new_subjects);
-                    if (new_subject_count > 0) {
-                      wisp_free_guard_subjects(block_guard_subjects,
-                                               block_guard_subject_count);
-                      block_guard_subjects = new_subjects;
-                      block_guard_subject_count = new_subject_count;
-                    } else {
-                      wisp_free_guard_subjects(new_subjects, new_subject_count);
-                    }
+                    wisp_free_guard_subjects(block_guard_subjects,
+                                             block_guard_subject_count);
+                    block_guard_subjects = new_subjects;
+                    block_guard_subject_count = new_subject_count;
                   }
                   sb_puts(&form, clause_line);
                 }
+                free(aligned_lhs);
                 free(clause_line);
               }
               if (q < block_end && *q == '\n')
@@ -17716,10 +32270,32 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       const char *c_action = c_cond_end;
       while (c_action < if_line_end && (*c_action == ' ' || *c_action == '\t'))
         c_action++;
-      bool c_compact_bang = c_cond_start[0] == '!' && c_cond_start[1] != '=';
-      bool c_grouped_bang = c_cond_start[0] == '(' &&
-                            c_cond_start + 1 < c_cond_end &&
-                            c_cond_start[1] == '!';
+      size_t c_condition_token_length = (size_t)(c_cond_end - c_cond_start);
+      const char *c_prefix_source = c_cond_start;
+      size_t c_prefix_source_length = c_condition_token_length;
+      bool c_grouped_condition = c_cond_start < c_cond_end &&
+                                 *c_cond_start == '(' && c_cond_end[-1] == ')';
+      if (c_grouped_condition) {
+        c_prefix_source++;
+        c_prefix_source_length -= 2;
+        while (c_prefix_source_length &&
+               isspace((unsigned char)*c_prefix_source)) {
+          c_prefix_source++;
+          c_prefix_source_length--;
+        }
+        while (
+            c_prefix_source_length &&
+            isspace((unsigned char)c_prefix_source[c_prefix_source_length - 1]))
+          c_prefix_source_length--;
+      }
+      char *c_condition_token =
+          strndup(c_prefix_source, c_prefix_source_length);
+      bool c_declared_prefix =
+          c_condition_token &&
+          !wisp_syntax_is_infix_operator(c_condition_token) &&
+          reader_prefix_syntax_lookup("Wisp", c_condition_token, NULL, NULL) ==
+              1;
+      free(c_condition_token);
       bool c_explicit_then = (size_t)(if_line_end - c_action) >= 4 &&
                              strncmp(c_action, "then", 4) == 0 &&
                              (c_action + 4 == if_line_end ||
@@ -17733,12 +32309,13 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       bool c_continues_infix = wisp_syntax_is_infix_operator(c_action_token);
       free(c_action_token);
       if (c_action < if_line_end && !c_explicit_then && !c_continues_infix &&
-          (c_compact_bang || c_grouped_bang)) {
-        const char *bang_start =
-            c_grouped_bang ? c_cond_start + 1 : c_cond_start;
-        const char *bang_end = c_grouped_bang ? c_cond_end - 1 : c_cond_end;
-        char *condition_source =
-            strndup(bang_start, (size_t)(bang_end - bang_start));
+          c_declared_prefix) {
+        const char *condition_start =
+            c_grouped_condition ? c_prefix_source : c_cond_start;
+        size_t condition_length = c_grouped_condition
+                                      ? c_prefix_source_length
+                                      : c_condition_token_length;
+        char *condition_source = strndup(condition_start, condition_length);
         char *action_source =
             strndup(c_action, (size_t)(if_line_end - c_action));
         char *condition = wisp_expand_expr_snippet(at, condition_source);
@@ -18164,13 +32741,33 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           break;
         }
 
+        /* A grouped condition followed by exactly two complete direct
+         * expressions is the compact true/false layout form. Keep this
+         * recognition narrow: one body line remains a statement-form
+         * one-arm conditional, while nested layout belongs to recursive
+         * Wisp expansion. */
+        bool split_implicit_else =
+            !layout_then && !in_else && else_count == 0 && then_count == 2 &&
+            wisp_is_single_grouped_form(cond_str) && then_lines[0] &&
+            then_lines[1] && then_lines[0][0] != ' ' &&
+            then_lines[0][0] != '\t' && then_lines[1][0] != ' ' &&
+            then_lines[1][0] != '\t' &&
+            !wisp_text_ends_inside_group(then_lines[0]) &&
+            !wisp_text_ends_inside_group(then_lines[1]);
         /* A branch beginning with `if` owns its following layout
          * lines.  Expanding those lines separately turns `then` and
          * `else` into ordinary identifiers and changes association.
          * Re-run the complete branch through Wisp so nested
          * conditionals are lowered recursively. */
-        if (then_count > 1 && strncmp(then_lines[0], "if", 2) == 0 &&
-            (then_lines[0][2] == ' ' || then_lines[0][2] == '\t')) {
+        if (split_implicit_else) {
+          char *then_expanded = wisp_expand_expr_snippet(at, then_lines[0]);
+          char *else_expanded = wisp_expand_expr_snippet(at, then_lines[1]);
+          WRAP(then_expanded, then_body);
+          WRAP(else_expanded, else_body);
+          free(then_expanded);
+          free(else_expanded);
+        } else if (then_count > 1 && strncmp(then_lines[0], "if", 2) == 0 &&
+                   (then_lines[0][2] == ' ' || then_lines[0][2] == '\t')) {
           SB nested;
           sb_init(&nested);
           for (int i = 0; i < then_count; i++) {
@@ -18185,7 +32782,8 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           BUILD_BODY(then_lines, then_count, then_body);
         }
 
-        if (else_count > 1 && strncmp(else_lines[0], "if", 2) == 0 &&
+        if (!split_implicit_else && else_count > 1 &&
+            strncmp(else_lines[0], "if", 2) == 0 &&
             (else_lines[0][2] == ' ' || else_lines[0][2] == '\t')) {
           SB nested;
           sb_init(&nested);
@@ -18197,7 +32795,7 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
           char *nested_src = sb_take(&nested);
           else_body = wisp_expand_expr_snippet(at, nested_src);
           free(nested_src);
-        } else {
+        } else if (!split_implicit_else) {
           BUILD_BODY(else_lines, else_count, else_body);
         }
 
@@ -18214,9 +32812,31 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
       const char *condition = cond_str;
       while (*condition == ' ' || *condition == '\t')
         condition++;
-      if (condition[0] == '!' && condition[1] != '=') {
+      size_t source_prefix_length = 0;
+      bool source_has_attached_prefix =
+          reader_prefix_syntax_lookup("Wisp", condition, NULL,
+                                      &source_prefix_length) == 1 &&
+          source_prefix_length > 0 && condition[source_prefix_length] != '\0' &&
+          !isspace((unsigned char)condition[source_prefix_length]);
+      if ((condition[0] == '!' && condition[1] != '=') ||
+          source_has_attached_prefix) {
         char *expanded_cond = wisp_expand_expr_snippet(at, cond_str);
-        WRAP(expanded_cond, wrap_cond);
+        size_t prefix_length = 0;
+        bool attached_prefix =
+            reader_prefix_syntax_lookup("Wisp", expanded_cond, NULL,
+                                        &prefix_length) == 1 &&
+            prefix_length > 0 && expanded_cond[prefix_length] != '\0' &&
+            !isspace((unsigned char)expanded_cond[prefix_length]);
+        if (attached_prefix) {
+          SB grouped;
+          sb_init(&grouped);
+          sb_putc(&grouped, '(');
+          sb_puts(&grouped, expanded_cond);
+          sb_putc(&grouped, ')');
+          wrap_cond = sb_take(&grouped);
+        } else {
+          WRAP(expanded_cond, wrap_cond);
+        }
         free(expanded_cond);
       } else {
         WRAP(cond_str, wrap_cond);
@@ -18316,7 +32936,60 @@ static WTokenStream build_token_stream(const char *source, ArityTable *at) {
         wts_push(&s, quoted, indent, lineno);
         free(quoted);
       } else {
-        tokenise_into(at, &s, t, indent, lineno);
+        const char *assignment = wisp_find_top_level_assignment(t);
+        const char *line_end = get_logical_line_end(t);
+        char *binding_name =
+            assignment ? wisp_trim_range_dup(t, assignment) : NULL;
+        const char *value_start = assignment ? assignment + 1 : NULL;
+        while (value_start && value_start < line_end &&
+               (*value_start == ' ' || *value_start == '\t'))
+          value_start++;
+        bool empty_value_binding =
+            binding_name && wisp_is_simple_identifier_text(binding_name) &&
+            value_start == line_end;
+        free(binding_name);
+
+        if (empty_value_binding && *p) {
+          SB continuation;
+          sb_init(&continuation);
+          sb_puts(&continuation, t);
+          const char *scan = p;
+          int consumed_lines = 0;
+          bool found_body = false;
+          while (*scan) {
+            const char *physical_end = strchr(scan, '\n');
+            if (!physical_end)
+              physical_end = scan + strlen(scan);
+            const char *text = scan;
+            while (text < physical_end && (*text == ' ' || *text == '\t'))
+              text++;
+            if (text == physical_end || *text == ';') {
+              scan = *physical_end ? physical_end + 1 : physical_end;
+              consumed_lines++;
+              continue;
+            }
+            if (measure_indent(scan) <= indent)
+              break;
+            sb_putc(&continuation, '\n');
+            wisp_sb_putn(&continuation, scan, (size_t)(physical_end - scan));
+            found_body = true;
+            scan = *physical_end ? physical_end + 1 : physical_end;
+            consumed_lines++;
+          }
+
+          if (found_body) {
+            char *combined = sb_take(&continuation);
+            tokenise_into(at, &s, combined, indent, lineno);
+            free(combined);
+            p = scan;
+            lineno += consumed_lines;
+          } else {
+            sb_free(&continuation);
+            tokenise_into(at, &s, t, indent, lineno);
+          }
+        } else {
+          tokenise_into(at, &s, t, indent, lineno);
+        }
       }
 
       pending_alias_doc_indent = (strncmp(t, ":alias", 6) == 0 &&
@@ -18457,11 +33130,88 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
                      (text[0] == '~' && text[1] == '[') ||
                      (text[0] == '#' && text[1] == '{'));
 
+  if (!is_grouped && strcmp(text, "asm") == 0) {
+    sb_puts(&prefix_sb, "(asm");
+    s->pos++;
+    while (s->pos < s->count) {
+      WToken *operand = &s->tokens[s->pos];
+      if (operand->lineno != my_lineno && operand->indent <= my_indent)
+        break;
+      sb_putc(&prefix_sb, ' ');
+      sb_puts(&prefix_sb, operand->text);
+      s->pos++;
+    }
+    sb_putc(&prefix_sb, ')');
+    if (prefix_sb.failed) {
+      sb_free(&prefix_sb);
+      out->failed = true;
+      return;
+    }
+    char *assembly = sb_take(&prefix_sb);
+    if (!assembly) {
+      out->failed = true;
+      return;
+    }
+    sb_puts(out, assembly);
+    free(assembly);
+    return;
+  }
+
   int arity = is_grouped ? 0 : wisp_lookup_arity(t, text);
+  ArityEntry *token_entry = is_grouped ? NULL : arity_get_entry(t, text);
+  bool inferred_unary_predicate =
+      !is_grouped && arity == -2 && strncmp(text, "__rt_", 5) != 0 &&
+      strlen(text) > 1 && text[strlen(text) - 1] == '?' &&
+      s->pos + 1 < s->count && s->tokens[s->pos + 1].lineno == my_lineno &&
+      s->tokens[s->pos + 1].text[0] != '(' &&
+      !wisp_syntax_is_infix_operator(s->tokens[s->pos + 1].text) &&
+      strcmp(s->tokens[s->pos + 1].text, "then") != 0 &&
+      strcmp(s->tokens[s->pos + 1].text, "else") != 0 &&
+      strcmp(s->tokens[s->pos + 1].text, "with") != 0 &&
+      strcmp(s->tokens[s->pos + 1].text, "in") != 0;
+  if (inferred_unary_predicate)
+    arity = 1;
   if (!is_grouped && strcmp(text, "show") == 0)
     arity = 1;
-  if (!is_grouped && strcmp(text, "type") == 0)
+  if (!is_grouped && strcmp(text, "show-value") == 0)
+    arity = 1;
+  if (!is_grouped && (strcmp(text, "type") == 0 || strcmp(text, "data") == 0))
     arity = -1;
+
+  int layout_then_index = s->count;
+  if (!is_grouped && strcmp(text, "if") == 0) {
+    bool has_signature_annotation =
+        s->pos + 1 < s->count && s->tokens[s->pos + 1].lineno == my_lineno &&
+        strncmp(s->tokens[s->pos + 1].text, "(:", 2) == 0;
+    if (!has_signature_annotation) {
+      for (int i = s->pos; i < s->count; i++) {
+        WToken *candidate = &s->tokens[i];
+        if (strcmp(candidate->text, "then") == 0) {
+          layout_then_index = i;
+          break;
+        }
+        if (candidate->lineno > my_lineno && candidate->indent <= my_indent)
+          break;
+      }
+    }
+  }
+
+  int let_equal_index = -1;
+  int let_in_index = -1;
+  if (!is_grouped && strcmp(text, "let") == 0) {
+    for (int i = s->pos + 1; i < s->count; i++) {
+      if (let_equal_index < 0 && strcmp(s->tokens[i].text, "=") == 0) {
+        let_equal_index = i;
+      } else if (let_equal_index >= 0 && strcmp(s->tokens[i].text, "in") == 0) {
+        let_in_index = i;
+        break;
+      }
+    }
+  }
+  bool layout_let = let_equal_index == s->pos + 2 &&
+                    let_in_index > let_equal_index &&
+                    let_in_index + 1 < s->count &&
+                    wisp_is_simple_identifier_text(s->tokens[s->pos + 1].text);
 
   if (!is_grouped) {
   }
@@ -18521,20 +33271,53 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
     sb_puts(&prefix_sb, target);
     sb_puts(&prefix_sb, "))");
     free(target);
-  } else if (!is_grouped && strcmp(text, "error") == 0) {
+  } else if (!is_grouped && strcmp(text, "error") == 0 &&
+             !(token_entry && arity == 0 && !token_entry->nullary_function)) {
     wisp_emit_error_from_stream(s, &prefix_sb, my_indent, my_lineno);
-  } else if (!is_grouped && text[0] == '!' && text[1] != '=') {
-    /* C-style boolean negation is surface sugar only.  Accept both the
-     * compact `!condition` spelling and the spaced `! condition` form,
-     * while leaving the existing `!=` infix operator untouched. */
-    sb_puts(&prefix_sb, "(not ");
-    if (text[1] != '\0') {
-      sb_puts(&prefix_sb, text + 1);
-    } else {
-      wisp_parse_expr(t, s, &prefix_sb, parent_indent, 1, 0);
+  } else if (layout_let) {
+    const char *name = s->tokens[let_equal_index - 1].text;
+    SB value_source;
+    sb_init(&value_source);
+    for (int i = let_equal_index + 1; i < let_in_index; i++) {
+      if (i > let_equal_index + 1)
+        sb_putc(&value_source, ' ');
+      sb_puts(&value_source, s->tokens[i].text);
     }
-    sb_putc(&prefix_sb, ')');
-  } else if (!is_grouped && strcmp(text, "if") == 0) {
+    char *value_text = sb_take(&value_source);
+    char *value = value_text ? wisp_expand_expr_snippet(t, value_text) : NULL;
+    free(value_text);
+    if (!value) {
+      prefix_sb.failed = true;
+    } else {
+      SB body;
+      sb_init(&body);
+      int body_count = 0;
+      s->pos = let_in_index + 1;
+      while (s->pos < s->count) {
+        if (body_count > 0)
+          sb_putc(&body, ' ');
+        wisp_parse_expr(t, s, &body, my_indent, 1, 0);
+        body_count++;
+      }
+      char *body_text = sb_take(&body);
+      sb_puts(&prefix_sb, "(let ([");
+      sb_puts(&prefix_sb, name);
+      sb_putc(&prefix_sb, ' ');
+      sb_puts(&prefix_sb, value);
+      sb_puts(&prefix_sb, "]) ");
+      if (body_count > 1) {
+        sb_puts(&prefix_sb, "(begin ");
+        sb_puts(&prefix_sb, body_text ? body_text : "");
+        sb_puts(&prefix_sb, "))");
+      } else {
+        sb_puts(&prefix_sb, body_text ? body_text : "");
+        sb_putc(&prefix_sb, ')');
+      }
+      free(value);
+      free(body_text);
+    }
+  } else if (!is_grouped && strcmp(text, "if") == 0 &&
+             layout_then_index < s->count) {
     sb_putc(&prefix_sb, '(');
     sb_puts(&prefix_sb, "if");
     sb_putc(&prefix_sb, ' ');
@@ -18545,14 +33328,12 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
      * when the condition ends in an application such as
      * `allocation-failed? buffer`.
      */
-    size_t saved_count = s->count;
-    size_t then_index = s->pos;
-    while (then_index < saved_count &&
-           strcmp(s->tokens[then_index].text, "then") != 0)
-      then_index++;
-    bool fenced_then = then_index < saved_count;
+    size_t then_index = layout_then_index;
+    bool fenced_then = true;
+    int branch_lineno = my_lineno;
     char *condition = NULL;
     if (fenced_then) {
+      branch_lineno = s->tokens[then_index].lineno;
       SB condition_source;
       sb_init(&condition_source);
       for (size_t i = (size_t)s->pos; i < then_index; i++) {
@@ -18573,7 +33354,13 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
     }
     bool condition_grouped =
         condition[0] == '(' || condition[0] == '[' || condition[0] == '{';
-    if (!condition_grouped && strchr(condition, ' ')) {
+    size_t condition_prefix_length = 0;
+    bool condition_has_attached_prefix =
+        reader_prefix_syntax_lookup("Wisp", condition, NULL,
+                                    &condition_prefix_length) == 1 &&
+        condition[condition_prefix_length] != '\0';
+    if (!condition_grouped &&
+        (strchr(condition, ' ') || condition_has_attached_prefix)) {
       sb_putc(&prefix_sb, '(');
       sb_puts(&prefix_sb, condition);
       sb_putc(&prefix_sb, ')');
@@ -18586,17 +33373,14 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
     else if (s->pos < s->count && strcmp(s->tokens[s->pos].text, "then") == 0)
       s->pos++;
     sb_putc(&prefix_sb, ' ');
-    wisp_parse_if_branch(t, s, &prefix_sb, my_indent, my_lineno, parent_indent);
+    wisp_parse_if_branch(t, s, &prefix_sb, my_indent, branch_lineno,
+                         parent_indent);
     bool has_else_keyword =
         s->pos < s->count && strcmp(s->tokens[s->pos].text, "else") == 0;
-    bool has_inline_else =
-        s->pos < s->count && s->tokens[s->pos].lineno == my_lineno;
-    if (has_else_keyword || has_inline_else) {
-      if (has_else_keyword)
-        s->pos++;
+    if (has_else_keyword) {
+      int else_lineno = s->tokens[s->pos].lineno;
+      s->pos++;
       sb_putc(&prefix_sb, ' ');
-      int else_lineno =
-          s->pos < s->count ? s->tokens[s->pos - 1].lineno : my_lineno;
       wisp_parse_if_branch(t, s, &prefix_sb, my_indent, else_lineno,
                            parent_indent);
     } else {
@@ -18703,7 +33487,7 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
       bool _define_is_func = false;
       if (strcmp(text, "define") == 0 && s->pos < s->count) {
         const char *first_arg = s->tokens[s->pos].text;
-        _define_is_func = (first_arg[0] == '(');
+        _define_is_func = (first_arg[0] == '(' || first_arg[0] == '[');
       }
       bool args_are_bare =
           (strcmp(text, "import") == 0 || strcmp(text, "module") == 0);
@@ -18743,6 +33527,9 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
         }
         if (s->pos >= s->count)
           break;
+        if (!args_are_bare && i > 0 &&
+            wisp_syntax_is_infix_operator(s->tokens[s->pos].text))
+          break;
         /* `$` is an infix application operator, not an operand of
          * the fixed-arity call to its left.  Stop argument
          * collection here so the Pratt loop can apply Haskell's
@@ -18754,6 +33541,9 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
         ParamKind kind = (entry && i < WISP_MAX_PARAMS) ? entry->param_kinds[i]
                                                         : PARAM_VALUE;
         bool preserve_later_fixed_slots = false;
+        bool preserve_define_head = strcmp(text, "define") == 0 && i == 0 &&
+                                    s->pos < s->count &&
+                                    s->tokens[s->pos].text[0] != '(';
         if (!args_are_bare && kind == PARAM_VALUE && i < surface_arity - 1) {
           WToken *arg = &s->tokens[s->pos];
           bool arg_is_atom = arg->text[0] != '(' && arg->text[0] != '[' &&
@@ -18763,16 +33553,26 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
           int arg_arity = arg_is_atom ? wisp_lookup_arity(t, arg->text) : -2;
           preserve_later_fixed_slots = arg_is_atom && arg_arity > 0;
         }
-        if (kind == PARAM_FUNC || args_are_bare || preserve_later_fixed_slots) {
+        if (kind == PARAM_FUNC || args_are_bare || preserve_later_fixed_slots ||
+            preserve_define_head) {
           WToken *arg = &s->tokens[s->pos];
           sb_puts(&prefix_sb, arg->text);
           s->pos++;
         } else {
-          /* The final value slot owns the remaining infix
-           * expression on its line: `show 3 + 4` is
-           * `(show (+ 3 4))`, not `(+ (show 3) 4)`. Earlier slots
-           * stay tight so fixed-arity calls retain their boundary. */
-          int argument_precedence = i == surface_arity - 1 ? 0 : 6;
+          /* Ordinary application binds tighter than infix operators, also
+           * for unary functions (`project item ∷ rest`). The display forms
+           * retain their statement convenience: `show 3 + 4` displays the
+           * complete expression. */
+          bool display_expression =
+              strcmp(text, "show") == 0 || strcmp(text, "show-value") == 0;
+          int argument_precedence =
+              i == surface_arity - 1 && surface_arity == 1 &&
+                      caller_prec == 0 &&
+                      (display_expression || inferred_unary_predicate)
+                  ? (inferred_unary_predicate
+                         ? wisp_syntax_operator_precedence("and")
+                         : 0)
+                  : 6;
           wisp_parse_expr(t, s, &prefix_sb, my_indent, 1, argument_precedence);
         }
       }
@@ -18787,7 +33587,9 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
       /* Variadic (-1) */
       bool is_for_or_while =
           (strcmp(text, "for") == 0 || strcmp(text, "while") == 0);
-      bool declaration_args_are_bare = strcmp(text, "type") == 0;
+      bool data_declaration = strcmp(text, "data") == 0;
+      bool declaration_args_are_bare =
+          strcmp(text, "type") == 0 || data_declaration;
       bool module_name_is_bare = strcmp(text, "module") == 0;
       bool first_arg_done = false;
       while (s->pos < s->count) {
@@ -18796,7 +33598,7 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
         bool deeper = (next->indent > my_indent && next->lineno != my_lineno);
         if (!same_line && !deeper)
           break;
-        if (same_line &&
+        if (same_line && !data_declaration &&
             (strcmp(next->text, "->") == 0 || strcmp(next->text, "=>") == 0 ||
              strcmp(next->text, "then") == 0 ||
              strcmp(next->text, "else") == 0))
@@ -18853,11 +33655,11 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
     if (op_prec <= caller_prec && !dollar_at_top_level)
       break;
 
-    char *op_name = strdup(wisp_syntax_canonical_operator(op_tok->text));
-    bool is_assignment = strcmp(op_name, "<-") == 0;
+    const char *canonical_op = wisp_syntax_canonical_operator(op_tok->text);
+    char *op_name = wisp_infix_operator_binding(t, op_tok->text);
+    bool is_assignment = strcmp(canonical_op, "<-") == 0;
     bool op_is_right_associative =
-        is_assignment || strcmp(op_name, "++") == 0 ||
-        strcmp(op_name, ".") == 0 || strcmp(op_name, "$") == 0;
+        is_assignment || wisp_syntax_is_right_associative(canonical_op);
     s->pos++;
 
     if (is_pipe) {
@@ -18913,12 +33715,23 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
     free(accum);
 
     int rhs_slots = (op_ar > 0) ? (op_ar - 1) : 1;
+    int rhs_line = -1;
+    int rhs_indent = my_indent;
+    if (s->pos < s->count && s->tokens[s->pos].lineno != op_tok->lineno &&
+        s->tokens[s->pos].indent >= op_tok->indent) {
+      rhs_line = s->tokens[s->pos].lineno;
+      rhs_indent = s->tokens[s->pos].indent;
+    }
     for (int r = 0; r < rhs_slots && s->pos < s->count; r++) {
-      if (s->tokens[s->pos].lineno != my_lineno)
+      bool on_operator_line = s->tokens[s->pos].lineno == op_tok->lineno;
+      bool on_continuation_line = rhs_line >= 0 &&
+                                  s->tokens[s->pos].lineno == rhs_line &&
+                                  s->tokens[s->pos].indent >= op_tok->indent;
+      if (!on_operator_line && !on_continuation_line)
         break;
       sb_putc(&next_acc, ' ');
       int rhs_prec = op_is_right_associative ? op_prec - 1 : op_prec;
-      wisp_parse_expr(t, s, &next_acc, my_indent, 1, rhs_prec);
+      wisp_parse_expr(t, s, &next_acc, rhs_indent, 1, rhs_prec);
     }
     sb_putc(&next_acc, ')');
     accum = sb_take(&next_acc);
@@ -19011,6 +33824,7 @@ void wisp_register_arities_from_source(const char *source) {
   if (!stripped)
     return;
   strip_toplevel_module_metadata_in_place(stripped);
+  wisp_register_pattern_aliases_from_source(stripped);
   strip_arity_irrelevant_lines(stripped);
 
   ReaderDiagnosticContext diagnostic;
@@ -19023,7 +33837,8 @@ void wisp_register_arities_from_source(const char *source) {
   reader_diagnostic_context_arm(&diagnostic);
   arity_prescan(&g_ffi_arities, stripped);
   if (!reader_diagnostic_context_pop(&diagnostic))
-    abort();
+    reader_diagnostic_abort_invariant(
+        "could not restore reader context after Wisp arity prescan");
   free(stripped);
 }
 
@@ -19047,6 +33862,488 @@ static int wisp_line_comment_marker_len_at(const char *s) {
 static bool wisp_line_comment_marker_erases_left_at(const char *s) {
   const unsigned char *p = (const unsigned char *)s;
   return p[0] == 0xE2 && p[1] == 0x95 && (p[2] == 0xAE || p[2] == 0xAF);
+}
+
+static bool
+wisp_pattern_declaration_parts(const char *line, const char *line_end,
+                               char **name_out, char ***parameters_out,
+                               size_t *parameter_count_out, char **target_out) {
+  if (!line || !line_end || !name_out || !parameters_out ||
+      !parameter_count_out || !target_out)
+    return false;
+  *name_out = NULL;
+  *parameters_out = NULL;
+  *parameter_count_out = 0;
+  *target_out = NULL;
+  const char *content = line;
+  while (content < line_end && (*content == ' ' || *content == '\t'))
+    content++;
+  if ((size_t)(line_end - content) < 8 || memcmp(content, "pattern ", 8) != 0)
+    return false;
+
+  const char *equals = NULL;
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *at = content + 8; at < line_end; at++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*at == '\\')
+        escaped = true;
+      else if (*at == '"')
+        in_string = false;
+      continue;
+    }
+    if (*at == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*at == '(' || *at == '[' || *at == '{')
+      depth++;
+    else if (*at == ')' || *at == ']' || *at == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (*at == '=' && depth == 0) {
+      equals = at;
+      break;
+    }
+  }
+  if (!equals)
+    return false;
+
+  const char *lhs_end = equals;
+  while (lhs_end > content && isspace((unsigned char)lhs_end[-1]))
+    lhs_end--;
+  const char *cursor = content + 8;
+  while (cursor < lhs_end && isspace((unsigned char)*cursor))
+    cursor++;
+  const char *name_end = cursor;
+  while (name_end < lhs_end && !isspace((unsigned char)*name_end))
+    name_end++;
+  if (name_end == cursor)
+    return false;
+  *name_out = strndup(cursor, (size_t)(name_end - cursor));
+  cursor = name_end;
+
+  while (cursor < lhs_end) {
+    while (cursor < lhs_end && isspace((unsigned char)*cursor))
+      cursor++;
+    if (cursor == lhs_end)
+      break;
+    const char *parameter_end = cursor;
+    while (parameter_end < lhs_end && !isspace((unsigned char)*parameter_end))
+      parameter_end++;
+    if (*parameter_count_out >= WISP_MAX_PARAMS) {
+      for (size_t i = 0; i < *parameter_count_out; i++)
+        free((*parameters_out)[i]);
+      free(*parameters_out);
+      *parameters_out = NULL;
+      *parameter_count_out = 0;
+      free(*name_out);
+      *name_out = NULL;
+      return false;
+    }
+    char *parameter = strndup(cursor, (size_t)(parameter_end - cursor));
+    char **grown = realloc(*parameters_out, sizeof(**parameters_out) *
+                                                (*parameter_count_out + 1));
+    if (!parameter || !grown) {
+      free(parameter);
+      for (size_t i = 0; i < *parameter_count_out; i++)
+        free((*parameters_out)[i]);
+      free(*parameters_out);
+      free(*name_out);
+      *parameters_out = NULL;
+      *parameter_count_out = 0;
+      *name_out = NULL;
+      return false;
+    }
+    *parameters_out = grown;
+    (*parameters_out)[(*parameter_count_out)++] = parameter;
+    cursor = parameter_end;
+  }
+  const char *target = equals + 1;
+  while (target < line_end && isspace((unsigned char)*target))
+    target++;
+  while (line_end > target && isspace((unsigned char)line_end[-1]))
+    line_end--;
+  *target_out = strndup(target, (size_t)(line_end - target));
+  if (!*name_out || !*target_out) {
+    free(*name_out);
+    *name_out = NULL;
+    free(*target_out);
+    *target_out = NULL;
+    for (size_t i = 0; i < *parameter_count_out; i++)
+      free((*parameters_out)[i]);
+    free(*parameters_out);
+    *parameters_out = NULL;
+    *parameter_count_out = 0;
+    return false;
+  }
+  return true;
+}
+
+static bool wisp_pattern_alias_target_is_nullary_constructor(
+    const char *target, char *const *parameters, size_t parameter_count) {
+  if (!target)
+    return false;
+  while (*target == ' ' || *target == '\t')
+    target++;
+  for (size_t i = 0; i < parameter_count; i++)
+    if (strcmp(target, parameters[i]) == 0)
+      return false;
+  unsigned char first = (unsigned char)*target;
+  if (!isupper(first) && first < 0x80)
+    return false;
+  const char *end = target;
+  while (*end && (isalnum((unsigned char)*end) || *end == '_' || *end == '.' ||
+                  (unsigned char)*end >= 0x80))
+    end++;
+  while (*end == ' ' || *end == '\t')
+    end++;
+  return end > target && *end == '\0';
+}
+
+static void wisp_register_pattern_aliases_from_source(const char *source) {
+  static const char *list_parameters[] = {"head", "tail"};
+  (void)pmatch_register_pattern_alias("_∷_", list_parameters, 2, "[head|tail]");
+
+  const char *line = source;
+  while (line && *line) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    char *name = NULL;
+    char **parameters = NULL;
+    size_t parameter_count = 0;
+    char *target = NULL;
+    if (wisp_pattern_declaration_parts(line, line_end, &name, &parameters,
+                                       &parameter_count, &target)) {
+      if (parameter_count > 0 &&
+          wisp_pattern_alias_target_is_nullary_constructor(target, parameters,
+                                                           parameter_count)) {
+        (void)pmatch_register_pattern_alias(name, NULL, 0, target);
+        if (g_ffi_arities_init)
+          arity_set(&g_ffi_arities, name, 0);
+        for (size_t i = 0; i < parameter_count; i++) {
+          if (!wisp_is_pattern_binding_name(parameters[i]))
+            continue;
+          (void)pmatch_register_pattern_alias(parameters[i], NULL, 0, target);
+          if (g_ffi_arities_init)
+            arity_set(&g_ffi_arities, parameters[i], 0);
+        }
+      } else {
+        (void)pmatch_register_pattern_alias(
+            name, (const char *const *)parameters, parameter_count, target);
+        if (g_ffi_arities_init)
+          arity_set(&g_ffi_arities, name, (int)parameter_count);
+      }
+    }
+    free(name);
+    for (size_t i = 0; i < parameter_count; i++)
+      free(parameters[i]);
+    free(parameters);
+    free(target);
+    line = *line_end ? line_end + 1 : line_end;
+  }
+}
+
+static bool wisp_pipe_line_has_multiline_clause_arrow(const char *line_start,
+                                                      const char *line_end,
+                                                      const char *source_end) {
+  const char *pipe = line_start;
+  while (pipe < line_end && (*pipe == ' ' || *pipe == '\t'))
+    pipe++;
+  if (pipe == line_end || *pipe != '|')
+    return false;
+
+  char *first_line = strndup(pipe, (size_t)(line_end - pipe));
+  if (!first_line)
+    return false;
+  bool continued = wisp_text_ends_inside_group(first_line) ||
+                   wisp_line_ends_with_infix_operator(
+                       first_line, first_line + strlen(first_line));
+  if (!continued) {
+    free(first_line);
+    return false;
+  }
+
+  SB candidate;
+  sb_init(&candidate);
+  sb_puts(&candidate, first_line);
+  free(first_line);
+  int base_indent = measure_indent(line_start);
+  const char *scan = *line_end == '\n' ? line_end + 1 : line_end;
+  bool has_clause_arrow = false;
+  while (scan < source_end && *scan) {
+    const char *next_end = scan;
+    while (next_end < source_end && *next_end != '\n')
+      next_end++;
+    const char *text = scan;
+    while (text < next_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < next_end && *text != ';') {
+      if (measure_indent(scan) <= base_indent)
+        break;
+      sb_putc(&candidate, ' ');
+      for (const char *p = text; p < next_end; p++)
+        sb_putc(&candidate, *p);
+      if (wisp_find_top_level_arrow(candidate.data)) {
+        has_clause_arrow = true;
+        break;
+      }
+    }
+    scan = *next_end == '\n' ? next_end + 1 : next_end;
+  }
+  sb_free(&candidate);
+  return has_clause_arrow;
+}
+
+static bool wisp_pipe_line_has_documentation_label(const char *line_start,
+                                                   const char *line_end) {
+  const char *pipe = line_start;
+  while (pipe < line_end && (*pipe == ' ' || *pipe == '\t'))
+    pipe++;
+  if (pipe == line_end || *pipe != '|')
+    return false;
+
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  bool has_label = false;
+  for (const char *p = pipe + 1; p < line_end; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0)
+      continue;
+    if ((*p == '-' && p + 1 < line_end && p[1] == '>') ||
+        strncmp(p, "→", strlen("→")) == 0)
+      return has_label;
+    if (*p == ':' && (p == pipe + 1 || p[-1] != ':') &&
+        (p + 1 == line_end || p[1] != ':'))
+      has_label = true;
+  }
+  return false;
+}
+
+static bool wisp_line_has_top_level_assignment(const char *line_start,
+                                               const char *line_end) {
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *p = line_start; p < line_end; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && *p == '=' && (p + 1 == line_end || p[1] != '=') &&
+        (p + 1 == line_end || p[1] != '?') &&
+        (p == line_start ||
+         (p[-1] != '=' && p[-1] != '<' && p[-1] != '>' && p[-1] != '!')))
+      return true;
+  }
+  return false;
+}
+
+static bool wisp_pipe_line_has_label_prefix(const char *pipe,
+                                            const char *line_end) {
+  int depth = 0;
+  for (const char *p = pipe + 1; p < line_end; p++) {
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth != 0)
+      continue;
+    if (*p == '=')
+      return false;
+    if (*p == ':' && (p == pipe + 1 || p[-1] != ':') &&
+        (p + 1 == line_end || p[1] != ':'))
+      return true;
+  }
+  return false;
+}
+
+static bool wisp_pipe_line_has_guard_assignment(const char *line_start,
+                                                const char *line_end,
+                                                const char *source_start,
+                                                const char *source_end) {
+  const char *pipe = line_start;
+  while (pipe < line_end && (*pipe == ' ' || *pipe == '\t'))
+    pipe++;
+  if (pipe == line_end || *pipe != '|' ||
+      wisp_pipe_line_has_label_prefix(pipe, line_end) ||
+      !wisp_line_has_top_level_assignment(pipe + 1, line_end))
+    return false;
+
+  int indent = measure_indent(line_start);
+  const char *assignment = wisp_find_top_level_assignment_from_right(pipe + 1);
+  if (assignment && assignment < line_end) {
+    const char *rhs = assignment + 1;
+    while (rhs < line_end && (*rhs == ' ' || *rhs == '\t'))
+      rhs++;
+    if (rhs == line_end) {
+      const char *body = line_end;
+      while (body < source_end) {
+        if (*body == '\n')
+          body++;
+        const char *body_end = body;
+        while (body_end < source_end && *body_end != '\n')
+          body_end++;
+        const char *body_text = body;
+        while (body_text < body_end &&
+               (*body_text == ' ' || *body_text == '\t'))
+          body_text++;
+        if (body_text == body_end || *body_text == ';') {
+          body = body_end;
+          continue;
+        }
+        return measure_indent(body) > indent;
+      }
+    }
+  }
+
+  const char *previous_start = NULL;
+  const char *previous_end = line_start;
+  if (previous_end > source_start && previous_end[-1] == '\n') {
+    previous_end--;
+    previous_start = previous_end;
+    while (previous_start > source_start && previous_start[-1] != '\n')
+      previous_start--;
+  }
+  if (previous_start) {
+    const char *previous_text = previous_start;
+    while (previous_text < previous_end &&
+           (*previous_text == ' ' || *previous_text == '\t'))
+      previous_text++;
+    if (measure_indent(previous_start) == indent &&
+        previous_text < previous_end && *previous_text == '|' &&
+        (wisp_line_has_top_level_assignment(previous_text + 1, previous_end) ||
+         wisp_find_pattern_clause_arrow(previous_text + 1, previous_end,
+                                        &(size_t){0}) != NULL))
+      return true;
+  }
+
+  const char *next_start = line_end;
+  if (next_start < source_end && *next_start == '\n')
+    next_start++;
+  if (next_start < source_end) {
+    const char *next_end = next_start;
+    while (next_end < source_end && *next_end != '\n')
+      next_end++;
+    const char *next_text = next_start;
+    while (next_text < next_end && (*next_text == ' ' || *next_text == '\t'))
+      next_text++;
+    if (measure_indent(next_start) == indent && next_text < next_end) {
+      if (*next_text == '|' &&
+          (wisp_line_has_top_level_assignment(next_text + 1, next_end) ||
+           wisp_find_pattern_clause_arrow(next_text + 1, next_end,
+                                          &(size_t){0}) != NULL))
+        return true;
+      if (*next_text == '_' &&
+          (next_text + 1 == next_end || next_text[1] == ' ' ||
+           next_text[1] == '\t') &&
+          wisp_line_has_top_level_assignment(next_text, next_end))
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool wisp_pipe_line_has_nested_pattern_guard(const char *line_start,
+                                                    const char *line_end,
+                                                    const char *source_end) {
+  const char *pipe = line_start;
+  while (pipe < line_end && (*pipe == ' ' || *pipe == '\t'))
+    pipe++;
+  if (pipe == line_end || *pipe != '|')
+    return false;
+  const char *pattern = pipe + 1;
+  while (pattern < line_end && (*pattern == ' ' || *pattern == '\t'))
+    pattern++;
+  char *pattern_text = strndup(pattern, (size_t)(line_end - pattern));
+  bool valid_pattern =
+      pattern_text && wisp_result_match_pattern_candidate(pattern_text);
+  free(pattern_text);
+  if (!valid_pattern)
+    return false;
+
+  int base_indent = measure_indent(line_start);
+  const char *scan = *line_end == '\n' ? line_end + 1 : line_end;
+  while (scan < source_end && *scan) {
+    const char *next_end = scan;
+    while (next_end < source_end && *next_end != '\n')
+      next_end++;
+    const char *text = scan;
+    while (text < next_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < next_end && *text != ';') {
+      if (measure_indent(scan) <= base_indent)
+        return false;
+      if (*text != '|')
+        return false;
+      size_t arrow_length = 0;
+      return wisp_find_pattern_clause_arrow(text + 1, next_end,
+                                            &arrow_length) != NULL ||
+             wisp_pipe_line_has_multiline_clause_arrow(scan, next_end,
+                                                       source_end);
+    }
+    scan = *next_end == '\n' ? next_end + 1 : next_end;
+  }
+  return false;
 }
 
 /* Strip -| ... |-, paragraph comments, and line comments from source,
@@ -19073,6 +34370,14 @@ static char *strip_comments(const char *source) {
   bool in_string = false;
   bool in_char = false;
   bool escape = false;
+  int data_indent = -1;
+  int class_indent = -1;
+  bool in_class_body = false;
+  char group_stack[256];
+  bool match_group_stack[256];
+  size_t group_depth = 0;
+  size_t match_group_depth = 0;
+  size_t untracked_group_depth = 0;
   for (int i = 0; i < len; i++) {
     unsigned char c = (unsigned char)out[i];
 
@@ -19100,6 +34405,33 @@ static char *strip_comments(const char *source) {
       continue;
     }
 
+    if (i == 0 || out[i - 1] == '\n') {
+      const char *line_start = out + i;
+      const char *line_end = line_start;
+      while (line_end < out + len && *line_end != '\n')
+        line_end++;
+      const char *first = line_start;
+      while (first < line_end && (*first == ' ' || *first == '\t'))
+        first++;
+      int indentation = (int)(first - line_start);
+      bool blank_line = first == line_end;
+      bool semicolon_comment = first < line_end && *first == ';';
+      in_class_body = class_indent >= 0 && indentation > class_indent;
+      if (!blank_line && !semicolon_comment) {
+        if (class_indent >= 0 && indentation <= class_indent)
+          class_indent = -1;
+        if (line_end - first >= 5 && strncmp(first, "class", 5) == 0 &&
+            (first[5] == ' ' || first[5] == '\t'))
+          class_indent = indentation;
+        in_class_body = class_indent >= 0 && indentation > class_indent;
+        if (data_indent >= 0 && indentation <= data_indent)
+          data_indent = -1;
+        if (line_end - first >= 5 && strncmp(first, "data", 4) == 0 &&
+            (first[4] == ' ' || first[4] == '\t'))
+          data_indent = indentation;
+      }
+    }
+
     if (c == '"') {
       in_string = true;
       continue;
@@ -19110,10 +34442,49 @@ static char *strip_comments(const char *source) {
       continue;
     }
 
-    /* `| prose` is a documentation line at column one.  Indented pipes
-     * introduce guards unless the line has the explicit prose separator
-     * (`:`) and no clause arrow.  Preserve those docs as source text while
-     * keeping them out of the expression/guard grammar. */
+    if (c == '(' || c == '[' || c == '{') {
+      if (untracked_group_depth > 0 || group_depth == sizeof(group_stack)) {
+        untracked_group_depth++;
+        continue;
+      }
+      bool is_match = false;
+      if (c == '(') {
+        const char *head = out + i + 1;
+        const char *source_end = out + len;
+        while (head < source_end && isspace((unsigned char)*head))
+          head++;
+        is_match = (size_t)(source_end - head) >= 5 &&
+                   strncmp(head, "match", 5) == 0 &&
+                   (head + 5 == source_end || isspace((unsigned char)head[5]));
+      }
+      group_stack[group_depth] = (char)c;
+      match_group_stack[group_depth++] = is_match;
+      if (is_match)
+        match_group_depth++;
+      continue;
+    }
+
+    if (c == ')' || c == ']' || c == '}') {
+      if (untracked_group_depth > 0) {
+        untracked_group_depth--;
+        continue;
+      }
+      if (group_depth > 0) {
+        char expected = group_stack[group_depth - 1] == '('   ? ')'
+                        : group_stack[group_depth - 1] == '[' ? ']'
+                                                              : '}';
+        if ((char)c == expected) {
+          if (match_group_stack[group_depth - 1])
+            match_group_depth--;
+          group_depth--;
+        }
+      }
+      continue;
+    }
+
+    /* Column-one `| prose` is a comment. An indented pipe without a clause
+     * arrow is prose outside a data body; arrow-bearing lines and data
+     * alternatives remain syntax for the enclosing Wisp parser. */
     if (c == '|') {
       const char *line_start = out + i;
       while (line_start > out && line_start[-1] != '\n')
@@ -19124,24 +34495,60 @@ static char *strip_comments(const char *source) {
       const char *line_end = out + i;
       while (line_end < out + len && *line_end != '\n')
         line_end++;
-      bool prose_separator = false;
+      bool inside_parenthesized_match = match_group_depth > 0;
       bool clause_arrow = false;
       for (const char *q = out + i + 1; q < line_end; q++) {
-        if (*q == ':')
-          prose_separator = true;
         if (*q == '-' && q + 1 < line_end && q[1] == '>') {
           clause_arrow = true;
           break;
         }
+        if (strncmp(q, "→", strlen("→")) == 0) {
+          clause_arrow =
+              !wisp_pipe_line_has_documentation_label(line_start, line_end);
+          break;
+        }
       }
+      if (!clause_arrow && pipe == out + i)
+        clause_arrow = wisp_pipe_line_has_multiline_clause_arrow(
+            line_start, line_end, out + len);
+      if (!clause_arrow && line_start < out + i && pipe + 1 < line_end) {
+        const char *pattern = pipe + 1;
+        while (pattern < line_end && (*pattern == ' ' || *pattern == '\t'))
+          pattern++;
+        if (*pattern == '(') {
+          pattern++;
+          while (pattern < line_end && (*pattern == ' ' || *pattern == '\t'))
+            pattern++;
+        }
+        bool constructor_pattern =
+            pattern < line_end && ((*pattern >= 'A' && *pattern <= 'Z') ||
+                                  wisp_pattern_starts_with_alias(pattern, line_end));
+        if ((constructor_pattern &&
+             wisp_line_has_top_level_assignment(pipe + 1, line_end)) ||
+            wisp_pipe_line_has_nested_pattern_guard(line_start, line_end,
+                                                    out + len))
+          clause_arrow = true;
+      }
+      if (!clause_arrow)
+        clause_arrow = wisp_pipe_line_has_guard_assignment(line_start, line_end,
+                                                           out, out + len);
+      if (inside_parenthesized_match)
+        clause_arrow = true;
       bool column_one_prose =
           pipe == out + i && line_start == out + i &&
           (out[i + 1] == ' ' || out[i + 1] == '\t' || out[i + 1] == '\r' ||
-           out[i + 1] == '\n' || out[i + 1] == '\0');
+           out[i + 1] == '\n' || out[i + 1] == '\0') &&
+          !inside_parenthesized_match;
+      bool inside_data_body =
+          data_indent >= 0 && (int)(pipe - line_start) > data_indent;
       bool indented_prose = pipe == out + i && line_start < out + i &&
                             (out[i + 1] == ' ' || out[i + 1] == '\t') &&
-                            prose_separator && !clause_arrow;
-      if (column_one_prose || indented_prose) {
+                            !clause_arrow && !inside_data_body;
+      bool labeled_class_documentation =
+          in_class_body && clause_arrow &&
+          wisp_pipe_line_has_documentation_label(line_start, line_end) &&
+          !inside_parenthesized_match;
+      if (column_one_prose || indented_prose || labeled_class_documentation) {
         while (i < len && out[i] != '\n')
           out[i++] = ' ';
         continue;
@@ -19220,6 +34627,12 @@ static void strip_define_pipe_comments_in_place(char *source) {
         }
         if (depth == 0 && *q == ' ' && q + 2 < line_end && q[1] == '|' &&
             q[2] != '>') {
+          char *guard_start = q + 2;
+          while (guard_start < line_end &&
+                 (*guard_start == ' ' || *guard_start == '\t'))
+            guard_start++;
+          if (guard_start < line_end && *guard_start == '(')
+            continue;
           for (char *wipe = q; wipe < line_end; wipe++)
             *wipe = ' ';
           break;
@@ -19238,7 +34651,9 @@ static bool wisp_metadata_key_char(unsigned char c) {
 }
 
 static bool wisp_drawer_name_char(unsigned char c) {
-  return wisp_metadata_key_char(c) || c == ' ';
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ' ' ||
+         c == '\t';
 }
 
 static bool wisp_drawer_marker_line(const char *line, const char *line_end,
@@ -19251,6 +34666,8 @@ static bool wisp_drawer_marker_line(const char *line, const char *line_end,
     return false;
 
   const char *name_start = p + 1;
+  if (name_start >= line_end || name_start[0] < 'A' || name_start[0] > 'Z')
+    return false;
   const char *q = name_start;
   while (q < line_end && *q != ':') {
     if (!wisp_drawer_name_char((unsigned char)*q))
@@ -19271,6 +34688,31 @@ static bool wisp_drawer_marker_line(const char *line, const char *line_end,
   return *name_out != NULL;
 }
 
+static bool wisp_section_marker_line(const char *line, const char *line_end) {
+  const char *p = line;
+  while (p < line_end && (*p == ' ' || *p == '\t'))
+    p++;
+  if (p >= line_end || *p++ != ':' || p >= line_end ||
+      !islower((unsigned char)*p))
+    return false;
+
+  const char *name_start = p;
+  while (p < line_end && *p != ':') {
+    unsigned char c = (unsigned char)*p;
+    if (!(isalnum(c) || c == '_' || c == '-' || c == '/' || c == '?' ||
+          c == '!' || c > 127))
+      return false;
+    p++;
+  }
+  if (p == name_start || p >= line_end)
+    return false;
+
+  p++;
+  while (p < line_end && (*p == ' ' || *p == '\t'))
+    p++;
+  return p == line_end;
+}
+
 static void strip_org_drawers_in_place(char *source) {
   char *line = source;
 
@@ -19278,6 +34720,13 @@ static void strip_org_drawers_in_place(char *source) {
     char *line_end = strchr(line, '\n');
     if (!line_end)
       line_end = line + strlen(line);
+
+    if (wisp_section_marker_line(line, line_end)) {
+      for (char *p = line; p < line_end; p++)
+        *p = ' ';
+      line = (*line_end == '\n') ? line_end + 1 : line_end;
+      continue;
+    }
 
     char *name = NULL;
     if (!wisp_drawer_marker_line(line, line_end, &name)) {
@@ -19606,12 +35055,50 @@ static char *wisp_fraction_group_operand(const char *src) {
   return grouped;
 }
 
+static bool line_contains_code_glyph(const char *line, const char *glyph) {
+  const char *first = line;
+  while (*first == ' ' || *first == '\t')
+    first++;
+  if (*first == '|')
+    return false;
+
+  size_t glyph_len = strlen(glyph);
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *p = line; *p; p++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == ';')
+      break;
+    if (strncmp(p, glyph, glyph_len) == 0)
+      return true;
+  }
+  return false;
+}
+
 static char *desugar_fractions(char *source) {
   int line_count = 0;
   int cap = 16;
   char **lines = malloc(sizeof(char *) * cap);
   if (!lines)
-    READER_ERROR(1, 1, "out of memory preparing fraction desugaring");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory preparing fraction desugaring");
   const char *p = source;
   while (*p) {
     const char *s = p;
@@ -19624,7 +35111,8 @@ static char *desugar_fractions(char *source) {
         for (int i = 0; i < line_count; i++)
           free(lines[i]);
         free(lines);
-        READER_ERROR(1, 1, "out of memory growing fraction desugaring lines");
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                        "out of memory growing fraction desugaring lines");
       }
       lines = grown;
       cap = next_cap;
@@ -19634,7 +35122,8 @@ static char *desugar_fractions(char *source) {
       for (int i = 0; i < line_count; i++)
         free(lines[i]);
       free(lines);
-      READER_ERROR(1, 1, "out of memory copying fraction desugaring line");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory copying fraction desugaring line");
     }
     line_count++;
     if (*p == '\n')
@@ -19642,7 +35131,8 @@ static char *desugar_fractions(char *source) {
   }
 
   for (int i = 1; i < line_count - 1; i++) {
-    if (strstr(lines[i], "\xE2\x94\x80")) { /* UTF-8 encoding of U+2500 '─' */
+    if (line_contains_code_glyph(lines[i], "\xE2\x94\x80")) {
+      /* UTF-8 encoding of U+2500 '─'; quoted text and comments are opaque. */
       VLine L_prev = parse_vline(lines[i - 1]);
       VLine L_curr = parse_vline(lines[i]);
       VLine L_next = parse_vline(lines[i + 1]);
@@ -19740,7 +35230,8 @@ static char *desugar_fractions(char *source) {
     for (int i = 0; i < line_count; i++)
       free(lines[i]);
     free(lines);
-    READER_ERROR(1, 1, "out of memory assembling fraction desugaring");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory assembling fraction desugaring");
   }
   for (int i = 0; i < line_count; i++) {
     sb_puts(&final_sb, lines[i]);
@@ -19753,7 +35244,8 @@ static char *desugar_fractions(char *source) {
 
   if (final_sb.failed) {
     sb_free(&final_sb);
-    READER_ERROR(1, 1, "out of memory assembling fraction desugaring");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory assembling fraction desugaring");
   }
 
   char *ret = sb_take(&final_sb);
@@ -20201,12 +35693,1133 @@ static char *wisp_desugar_type_where(char *source) {
   return result;
 }
 
-static char *wisp_desugar_colon_definitions(const char *source) {
+static const char *wisp_find_top_level_single_colon(const char *start,
+                                                    const char *end) {
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = start; p < end; p++) {
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (depth == 0 && *p == ':' && (p == start || p[-1] != ':') &&
+        (p + 1 == end || p[1] != ':'))
+      return p;
+  }
+  return NULL;
+}
+
+static char *wisp_normalize_unicode_type_arrows(const char *type) {
+  SB normalized;
+  sb_init(&normalized);
+  bool in_string = false;
+  bool escaped = false;
+  for (const char *p = type; *p;) {
+    if (!in_string && *p == '(') {
+      const char *end = skip_balanced_chars(p);
+      const char *after = end;
+      while (*after && isspace((unsigned char)*after))
+        after++;
+      bool domain = strncmp(after, "->", 2) == 0 ||
+                    strncmp(after, "→", strlen("→")) == 0;
+      if (domain && wisp_explicit_domain_arity(p, end) > 1) {
+        const char *colon =
+            wisp_find_top_level_single_colon_before(p + 1, end - 1);
+        char *binders = wisp_trim_range_dup(p + 1, colon);
+        char *names[WISP_MAX_PARAMS] = {0};
+        int count = binders
+                        ? wisp_parse_simple_names_any(binders, names, WISP_MAX_PARAMS)
+                        : -1;
+        free(binders);
+        char *domain_type = wisp_trim_range_dup(colon + 1, end - 1);
+        char *normalized_domain = domain_type
+                                      ? wisp_normalize_unicode_type_arrows(domain_type)
+                                      : NULL;
+        free(domain_type);
+        if (!normalized_domain || count < 1) {
+          for (int i = 0; i < count; i++)
+            free(names[i]);
+          free(normalized_domain);
+          sb_free(&normalized);
+          return NULL;
+        }
+        for (int i = 0; i < count; i++) {
+          if (i)
+            sb_puts(&normalized, " -> ");
+          sb_putc(&normalized, '(');
+          sb_puts(&normalized, names[i]);
+          sb_puts(&normalized, " : ");
+          sb_puts(&normalized, normalized_domain);
+          sb_putc(&normalized, ')');
+          free(names[i]);
+        }
+        free(normalized_domain);
+        p = end;
+        continue;
+      }
+    }
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if (*p == '"')
+        in_string = false;
+    } else if (*p == '"') {
+      in_string = true;
+    }
+    if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x86 &&
+        (unsigned char)p[2] == 0x92) {
+      sb_puts(&normalized, "->");
+      p += 3;
+    } else {
+      sb_putc(&normalized, *p++);
+    }
+  }
+  return sb_take(&normalized);
+}
+
+static bool wisp_legacy_equation_parts(const char *line, const char *line_end,
+                                       const char *name, char **pattern,
+                                       char **body) {
+  char *copy = strndup(line, (size_t)(line_end - line));
+  if (!copy)
+    return false;
+  const char *assignment = wisp_find_top_level_assignment(copy);
+  if (!assignment) {
+    free(copy);
+    return false;
+  }
+  const char *lhs = copy;
+  while (*lhs == ' ' || *lhs == '\t')
+    lhs++;
+  size_t name_len = strlen(name);
+  if (strncmp(lhs, name, name_len) != 0 ||
+      !(lhs[name_len] == ' ' || lhs[name_len] == '\t' ||
+        lhs[name_len] == '=')) {
+    if (wisp_is_unary_mixfix_name(name)) {
+      bool prefix = name[0] != '_';
+      const char *operator_start = prefix ? name : name + 1;
+      size_t operator_length = name_len - 1;
+      if (prefix) {
+        const char *argument = lhs;
+        while (argument < assignment && !isspace((unsigned char)*argument))
+          argument++;
+        if ((size_t)(argument - lhs) == operator_length &&
+            strncmp(lhs, operator_start, operator_length) == 0 &&
+            argument < assignment) {
+          while (argument < assignment && isspace((unsigned char)*argument))
+            argument++;
+          *pattern = wisp_trim_range_dup(argument, assignment);
+          *body = wisp_trim_range_dup(assignment + 1, copy + strlen(copy));
+          free(copy);
+          return *pattern && *body && **pattern && **body;
+        }
+      } else {
+        const char *operator_at = NULL;
+        int depth = 0;
+        for (const char *cursor = lhs; cursor < assignment; cursor++) {
+          if (*cursor == '(' || *cursor == '[' || *cursor == '{')
+            depth++;
+          else if (*cursor == ')' || *cursor == ']' || *cursor == '}')
+            depth--;
+          if (depth == 0 && cursor > lhs &&
+              isspace((unsigned char)cursor[-1]) &&
+              (size_t)(assignment - cursor) >= operator_length &&
+              strncmp(cursor, operator_start, operator_length) == 0 &&
+              (cursor + operator_length == assignment ||
+               isspace((unsigned char)cursor[operator_length]))) {
+            operator_at = cursor;
+            break;
+          }
+        }
+        if (operator_at) {
+          *pattern = wisp_trim_range_dup(lhs, operator_at);
+          *body = wisp_trim_range_dup(assignment + 1, copy + strlen(copy));
+          free(copy);
+          return *pattern && *body && **pattern && **body;
+        }
+      }
+    }
+    /* A binary mixfix declaration `_op_` owns equations written
+     * `left op right = body`. Search only outside pattern groups: an
+     * occurrence inside `(constructor ... op ...)` is not the clause head.
+     * Argument order follows the underscore holes, as documented at
+     * https://agda.readthedocs.io/en/v2.8.0.1/language/mixfix-operators.html
+     */
+    if (wisp_is_binary_mixfix_name(name) &&
+        !memchr(name + 1, '_', name_len - 2)) {
+      size_t operator_length = name_len - 2;
+      int depth = 0;
+      for (const char *cursor = lhs; cursor < assignment; cursor++) {
+        if (*cursor == '(' || *cursor == '[' || *cursor == '{')
+          depth++;
+        else if (*cursor == ')' || *cursor == ']' || *cursor == '}')
+          depth--;
+        if (depth != 0 || cursor == lhs ||
+            !isspace((unsigned char)cursor[-1]) ||
+            (size_t)(assignment - cursor) <= operator_length ||
+            strncmp(cursor, name + 1, operator_length) != 0 ||
+            !isspace((unsigned char)cursor[operator_length]))
+          continue;
+        char *left = wisp_trim_range_dup(lhs, cursor);
+        char *right = wisp_trim_range_dup(cursor + operator_length, assignment);
+        if (!left || !right || !*left || !*right) {
+          free(left);
+          free(right);
+          break;
+        }
+        SB arguments;
+        sb_init(&arguments);
+        bool group_left = strchr(left, ' ') && left[0] != '(' &&
+                          left[0] != '[' && left[0] != '{';
+        bool group_right = strchr(right, ' ') && right[0] != '(' &&
+                           right[0] != '[' && right[0] != '{';
+        if (group_left)
+          sb_putc(&arguments, '(');
+        sb_puts(&arguments, left);
+        if (group_left)
+          sb_putc(&arguments, ')');
+        sb_putc(&arguments, ' ');
+        if (group_right)
+          sb_putc(&arguments, '(');
+        sb_puts(&arguments, right);
+        if (group_right)
+          sb_putc(&arguments, ')');
+        free(left);
+        free(right);
+        *pattern = sb_take(&arguments);
+        *body = wisp_trim_range_dup(assignment + 1, copy + strlen(copy));
+        free(copy);
+        return *pattern && *body;
+      }
+    }
+    free(copy);
+    return false;
+  }
+  const char *pattern_start = lhs + name_len;
+  while (*pattern_start == ' ' || *pattern_start == '\t')
+    pattern_start++;
+  *pattern = wisp_trim_range_dup(pattern_start, assignment);
+  *body = wisp_trim_range_dup(assignment + 1, copy + strlen(copy));
+  free(copy);
+  if (!*pattern || !*body) {
+    free(*pattern);
+    free(*body);
+    *pattern = NULL;
+    *body = NULL;
+    return false;
+  }
+  return true;
+}
+
+static char *wisp_legacy_join_parenthesized_call_arguments(
+    ArityTable *at, const char *body, const char *continuation,
+    int equation_indent, const char **after_continuations) {
+  if (after_continuations)
+    *after_continuations = NULL;
+  if (!at || !body || !continuation || !after_continuations)
+    return NULL;
+
+  const char *head = body;
+  while (*head == ' ' || *head == '\t')
+    head++;
+  const char *head_end = head;
+  while (*head_end && *head_end != ' ' && *head_end != '\t' &&
+         *head_end != '\n' && *head_end != '\r')
+    head_end++;
+  size_t head_length = (size_t)(head_end - head);
+  if (head_length == 0 || head_length >= 256)
+    return NULL;
+  char call_head[256];
+  memcpy(call_head, head, head_length);
+  call_head[head_length] = '\0';
+  if (wisp_lookup_arity(at, call_head) <= 0 ||
+      wisp_line_has_complete_fixed_call(at, body, body + strlen(body)))
+    return NULL;
+
+  SB joined;
+  sb_init(&joined);
+  sb_puts(&joined, body);
+  bool appended = false;
+  const char *scan = continuation;
+  while (*scan) {
+    const char *line_end = strchr(scan, '\n');
+    if (!line_end)
+      line_end = scan + strlen(scan);
+    const char *text = scan;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == line_end || *text == ';') {
+      scan = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+    if (measure_indent(scan) <= equation_indent ||
+        (*text != '(' && *text != '[' && *text != '{'))
+      break;
+
+    sb_putc(&joined, ' ');
+    for (const char *p = text; p < line_end; p++)
+      sb_putc(&joined, *p);
+    appended = true;
+    scan = *line_end ? line_end + 1 : line_end;
+    if (wisp_line_has_complete_fixed_call(at, joined.data,
+                                          joined.data + strlen(joined.data)))
+      break;
+  }
+
+  if (!appended) {
+    sb_free(&joined);
+    return NULL;
+  }
+  *after_continuations = scan;
+  return sb_take(&joined);
+}
+
+static bool wisp_legacy_if_branch_parts(const char *line, const char *line_end,
+                                        const char *marker, char **pattern,
+                                        char **body) {
+  *pattern = NULL;
+  *body = NULL;
+  char *copy = strndup(line, (size_t)(line_end - line));
+  if (!copy)
+    return false;
+  const char *assignment = wisp_find_top_level_assignment(copy);
+  const char *lhs = copy;
+  while (*lhs == ' ' || *lhs == '\t')
+    lhs++;
+  size_t marker_length = strlen(marker);
+  bool matches = assignment && strncmp(lhs, marker, marker_length) == 0 &&
+                 isspace((unsigned char)lhs[marker_length]);
+  if (matches) {
+    const char *pattern_start = lhs + marker_length;
+    while (pattern_start < assignment && isspace((unsigned char)*pattern_start))
+      pattern_start++;
+    *pattern = wisp_trim_range_dup(pattern_start, assignment);
+    *body = wisp_trim_range_dup(assignment + 1, copy + strlen(copy));
+    matches = *pattern && **pattern && *body && **body;
+  }
+  free(copy);
+  if (!matches) {
+    free(*pattern);
+    free(*body);
+    *pattern = NULL;
+    *body = NULL;
+  }
+  return matches;
+}
+
+static bool wisp_legacy_equation_has_only_bindings(const char *pattern) {
+  char *names[WISP_MAX_PARAMS] = {0};
+  int count = wisp_parse_simple_names_any(pattern, names, WISP_MAX_PARAMS);
+  bool only_bindings = count > 0;
+  for (int i = 0; i < count; i++) {
+    if (!wisp_is_pattern_binding_name(names[i]))
+      only_bindings = false;
+    free(names[i]);
+  }
+  return only_bindings;
+}
+
+static bool wisp_legacy_equation_head(const char *line, const char *line_end,
+                                      const char *name, char **pattern) {
+  *pattern = NULL;
+  const char *start = line;
+  while (start < line_end && (*start == ' ' || *start == '\t'))
+    start++;
+  size_t name_length = strlen(name);
+  if ((size_t)(line_end - start) <= name_length ||
+      strncmp(start, name, name_length) != 0 ||
+      (start[name_length] != ' ' && start[name_length] != '\t'))
+    return false;
+  char *copy = strndup(start, (size_t)(line_end - start));
+  if (!copy)
+    return false;
+  bool head_only =
+      !wisp_find_top_level_assignment(copy) && !wisp_find_top_level_arrow(copy);
+  free(copy);
+  if (!head_only)
+    return false;
+  const char *pattern_start = start + name_length;
+  while (pattern_start < line_end &&
+         (*pattern_start == ' ' || *pattern_start == '\t'))
+    pattern_start++;
+  *pattern = wisp_trim_range_dup(pattern_start, line_end);
+  return *pattern && **pattern;
+}
+
+static char *
+wisp_legacy_join_multiline_equation_head(const char *line, const char *line_end,
+                                         const char *name, int base_indent,
+                                         const char **after_equation_io) {
+  if (after_equation_io)
+    *after_equation_io = NULL;
+  char *head_pattern = NULL;
+  bool head_only =
+      wisp_legacy_equation_head(line, line_end, name, &head_pattern);
+  free(head_pattern);
+  if (!head_only || !after_equation_io)
+    return NULL;
+
+  SB joined;
+  sb_init(&joined);
+  wisp_sb_putn(&joined, line, (size_t)(line_end - line));
+  if (joined.failed) {
+    sb_free(&joined);
+    return NULL;
+  }
+
+  const char *scan = *line_end == '\n' ? line_end + 1 : line_end;
+  while (*scan) {
+    const char *next_end = strchr(scan, '\n');
+    if (!next_end)
+      next_end = scan + strlen(scan);
+    const char *text = scan;
+    while (text < next_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text == next_end || *text == ';') {
+      scan = *next_end == '\n' ? next_end + 1 : next_end;
+      continue;
+    }
+    if (measure_indent(scan) <= base_indent || *text == '|' ||
+        strncmp(text, "otherwise", 9) == 0)
+      break;
+
+    sb_putc(&joined, ' ');
+    wisp_sb_putn(&joined, text, (size_t)(next_end - text));
+    if (joined.failed)
+      break;
+    const char *after = *next_end == '\n' ? next_end + 1 : next_end;
+    if (wisp_find_top_level_assignment(joined.data)) {
+      *after_equation_io = after;
+      return sb_take(&joined);
+    }
+    scan = after;
+  }
+
+  sb_free(&joined);
+  return NULL;
+}
+
+static char *wisp_lower_legacy_guard_clauses(ArityTable *at,
+                                             const char *source) {
+  if (!at || !source)
+    return NULL;
+  int guard_indent = measure_indent(source);
+  SB converted;
+  sb_init(&converted);
+  for (const char *line = source; *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *text = line;
+    while (text < line_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < line_end && measure_indent(line) == guard_indent &&
+        (*text == '|' || *text == '_')) {
+      char *copy = strndup(text, (size_t)(line_end - text));
+      const char *assignment =
+          copy ? wisp_find_top_level_assignment_from_right(copy) : NULL;
+      if (assignment) {
+        for (const char *p = line; p < text; p++)
+          sb_putc(&converted, *p);
+        for (const char *p = text; p < text + (assignment - copy); p++)
+          sb_putc(&converted, *p);
+        sb_puts(&converted, " -> ");
+        for (const char *p = assignment + 1; *p; p++)
+          sb_putc(&converted, *p);
+      } else {
+        for (const char *p = line; p < line_end; p++)
+          sb_putc(&converted, *p);
+      }
+      free(copy);
+    } else {
+      for (const char *p = line; p < line_end; p++)
+        sb_putc(&converted, *p);
+    }
+    if (*line_end == '\n')
+      sb_putc(&converted, '\n');
+    line = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+  char *converted_source = sb_take(&converted);
+  char *dedented =
+      converted_source ? wisp_dedent_layout_block(converted_source) : NULL;
+  char *result =
+      dedented ? wisp_expand_guarded_layout_sequence(at, dedented) : NULL;
+  if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+      (strstr(source, "valid-universe-name?") ||
+       strstr(source, "unicode-before?")))
+    fprintf(stderr,
+            "[wisp-guard-lower] converted=[%s] dedented=[%s] result=[%s]\n",
+            converted_source ? converted_source : "<null>",
+            dedented ? dedented : "<null>", result ? result : "<null>");
+  free(converted_source);
+  free(dedented);
+  return result;
+}
+
+static char *wisp_legacy_unwrap_binding_group(const char *source) {
+  size_t length = strlen(source);
+  if (length < 3 || source[0] != '(' || source[length - 1] != ')')
+    return strdup(source);
+  char *inside = wisp_trim_range_dup(source + 1, source + length - 1);
+  if (wisp_legacy_equation_has_only_bindings(inside))
+    return inside;
+  free(inside);
+  return strdup(source);
+}
+
+static char *wisp_pattern_alias_value(const char *target) {
+  if (!target)
+    return NULL;
+  const char *start = target;
+  while (*start == ' ' || *start == '\t')
+    start++;
+  size_t length = strlen(start);
+  while (length > 0 && (start[length - 1] == ' ' || start[length - 1] == '\t'))
+    length--;
+  if (!length)
+    return strdup("");
+
+  int depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  bool application = false;
+  for (size_t i = 0; i < length; i++) {
+    char ch = start[i];
+    if (in_string) {
+      if (escaped)
+        escaped = false;
+      else if (ch == '\\')
+        escaped = true;
+      else if (ch == '"')
+        in_string = false;
+      continue;
+    }
+    if (ch == '"') {
+      in_string = true;
+    } else if (ch == '(' || ch == '[' || ch == '{') {
+      depth++;
+    } else if (ch == ')' || ch == ']' || ch == '}') {
+      if (depth > 0)
+        depth--;
+    } else if (depth == 0 && isspace((unsigned char)ch)) {
+      application = true;
+      break;
+    }
+  }
+  if (!application)
+    return strndup(start, length);
+  char *value = malloc(length + 3);
+  if (!value)
+    return NULL;
+  value[0] = '(';
+  memcpy(value + 1, start, length);
+  value[length + 1] = ')';
+  value[length + 2] = '\0';
+  return value;
+}
+
+static bool wisp_pattern_alias_identifier_byte(unsigned char ch) {
+  return isalnum(ch) || ch == '_' || ch >= 0x80;
+}
+
+static char *wisp_pattern_alias_rewrite_target(const char *target,
+                                               char *const *parameters,
+                                               char *const *lambda_parameters,
+                                               size_t parameter_count) {
+  if (!target)
+    return NULL;
+  SB rewritten;
+  sb_init(&rewritten);
+  bool in_string = false;
+  bool escaped = false;
+  const char *cursor = target;
+  while (*cursor) {
+    if (in_string) {
+      char ch = *cursor++;
+      sb_putc(&rewritten, ch);
+      if (escaped)
+        escaped = false;
+      else if (ch == '\\')
+        escaped = true;
+      else if (ch == '"')
+        in_string = false;
+      continue;
+    }
+    if (*cursor == '"') {
+      in_string = true;
+      sb_putc(&rewritten, *cursor++);
+      continue;
+    }
+    if (!wisp_pattern_alias_identifier_byte((unsigned char)*cursor)) {
+      sb_putc(&rewritten, *cursor++);
+      continue;
+    }
+
+    const char *token_end = cursor + 1;
+    while (*token_end &&
+           wisp_pattern_alias_identifier_byte((unsigned char)*token_end))
+      token_end++;
+    size_t token_length = (size_t)(token_end - cursor);
+    bool replaced = false;
+    for (size_t i = 0; i < parameter_count; i++) {
+      if (strlen(parameters[i]) == token_length &&
+          memcmp(cursor, parameters[i], token_length) == 0) {
+        sb_puts(&rewritten, lambda_parameters[i]);
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced)
+      wisp_sb_putn(&rewritten, cursor, token_length);
+    cursor = token_end;
+  }
+  return sb_take(&rewritten);
+}
+
+static char *wisp_desugar_pattern_declarations(const char *source) {
+  if (!source || !strstr(source, "pattern"))
+    return source ? strdup(source) : NULL;
+  SB output;
+  sb_init(&output);
+  const char *line = source;
+  while (*line) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    char *name = NULL;
+    char **parameters = NULL;
+    size_t parameter_count = 0;
+    char *target = NULL;
+    if (wisp_pattern_declaration_parts(line, line_end, &name, &parameters,
+                                       &parameter_count, &target)) {
+      const char *content = line;
+      while (content < line_end && (*content == ' ' || *content == '\t'))
+        content++;
+      for (const char *at = line; at < content; at++)
+        sb_putc(&output, *at);
+      if (parameter_count > 0 &&
+          wisp_pattern_alias_target_is_nullary_constructor(target, parameters,
+                                                           parameter_count)) {
+        char *value = wisp_pattern_alias_value(target);
+        if (!value) {
+          sb_free(&output);
+          free(name);
+          for (size_t i = 0; i < parameter_count; i++)
+            free(parameters[i]);
+          free(parameters);
+          free(target);
+          return NULL;
+        }
+        for (size_t i = 0; i <= parameter_count; i++) {
+          const char *alias = i == 0 ? name : parameters[i - 1];
+          if (i > 0 && !wisp_is_pattern_binding_name(alias))
+            continue;
+          if (i > 0) {
+            sb_putc(&output, '\n');
+            for (const char *at = line; at < content; at++)
+              sb_putc(&output, *at);
+          }
+          sb_puts(&output, "(define ");
+          sb_puts(&output, alias);
+          sb_putc(&output, ' ');
+          sb_puts(&output, value);
+          sb_putc(&output, ')');
+        }
+        free(value);
+        free(name);
+        for (size_t i = 0; i < parameter_count; i++)
+          free(parameters[i]);
+        free(parameters);
+        free(target);
+        if (*line_end == '\n')
+          sb_putc(&output, '\n');
+        line = *line_end ? line_end + 1 : line_end;
+        continue;
+      }
+      char **lambda_parameters =
+          parameter_count ? calloc(parameter_count, sizeof(*lambda_parameters))
+                          : NULL;
+      bool parameters_ready = parameter_count == 0 || lambda_parameters;
+      for (size_t i = 0; parameters_ready && i < parameter_count; i++) {
+        if (wisp_is_pattern_binding_name(parameters[i])) {
+          lambda_parameters[i] = strdup(parameters[i]);
+        } else {
+          char generated_name[48];
+          snprintf(generated_name, sizeof(generated_name),
+                   "wisp_pattern_arg_%zu", i);
+          lambda_parameters[i] = strdup(generated_name);
+        }
+        parameters_ready = lambda_parameters[i] != NULL;
+      }
+      char *rewritten_target =
+          parameters_ready
+              ? wisp_pattern_alias_rewrite_target(
+                    target, parameters, lambda_parameters, parameter_count)
+              : NULL;
+      char *value =
+          rewritten_target ? wisp_pattern_alias_value(rewritten_target) : NULL;
+      if (!value) {
+        sb_free(&output);
+        free(name);
+        for (size_t i = 0; i < parameter_count; i++)
+          free(parameters[i]);
+        free(parameters);
+        for (size_t i = 0; i < parameter_count; i++)
+          free(lambda_parameters ? lambda_parameters[i] : NULL);
+        free(lambda_parameters);
+        free(rewritten_target);
+        free(target);
+        return NULL;
+      }
+      sb_puts(&output, "(define ");
+      sb_puts(&output, name);
+      sb_putc(&output, ' ');
+      if (parameter_count > 0) {
+        sb_puts(&output, "(lambda (");
+        for (size_t i = 0; i < parameter_count; i++) {
+          if (i)
+            sb_putc(&output, ' ');
+          sb_puts(&output, lambda_parameters[i]);
+        }
+        sb_puts(&output, ") ");
+        sb_puts(&output, value);
+        sb_puts(&output, "))");
+      } else {
+        sb_puts(&output, value);
+        sb_putc(&output, ')');
+      }
+      free(value);
+      free(rewritten_target);
+      free(name);
+      for (size_t i = 0; i < parameter_count; i++)
+        free(parameters[i]);
+      free(parameters);
+      for (size_t i = 0; i < parameter_count; i++)
+        free(lambda_parameters[i]);
+      free(lambda_parameters);
+      free(target);
+    } else {
+      for (const char *at = line; at < line_end; at++)
+        sb_putc(&output, *at);
+    }
+    if (*line_end == '\n')
+      sb_putc(&output, '\n');
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static bool wisp_source_has_agda_guarded_definition(const char *source) {
+  for (const char *line = source; line && *line;) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    const char *name_start = line;
+    while (name_start < line_end && (*name_start == ' ' || *name_start == '\t'))
+      name_start++;
+    const char *colon =
+        wisp_find_top_level_single_colon_before(name_start, line_end);
+    if (!colon || wisp_line_has_top_level_assignment(name_start, line_end)) {
+      line = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+    const char *name_end = name_start;
+    while (name_end < colon && *name_end != ' ' && *name_end != '\t')
+      name_end++;
+    const char *name_tail = name_end;
+    while (name_tail < colon && (*name_tail == ' ' || *name_tail == '\t'))
+      name_tail++;
+    if (name_end == name_start || name_tail != colon) {
+      line = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const int signature_indent = measure_indent(line);
+    const char *equation = *line_end ? line_end + 1 : line_end;
+    while (*equation) {
+      const char *equation_end = strchr(equation, '\n');
+      if (!equation_end)
+        equation_end = equation + strlen(equation);
+      const char *equation_text = equation;
+      while (equation_text < equation_end &&
+             (*equation_text == ' ' || *equation_text == '\t'))
+        equation_text++;
+      if (equation_text == equation_end || *equation_text == ';') {
+        equation = *equation_end ? equation_end + 1 : equation_end;
+        continue;
+      }
+      if (measure_indent(equation) <= signature_indent)
+        break;
+      size_t signature_name_length = (size_t)(name_end - name_start);
+      bool function_clause =
+          (size_t)(equation_end - equation_text) > signature_name_length &&
+          strncmp(equation_text, name_start, signature_name_length) == 0 &&
+          (equation_text[signature_name_length] == ' ' ||
+           equation_text[signature_name_length] == '\t');
+      if (function_clause)
+        break;
+      equation = *equation_end ? equation_end + 1 : equation_end;
+    }
+    if (!*equation || measure_indent(equation) < measure_indent(line)) {
+      line = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+    const char *equation_end = strchr(equation, '\n');
+    if (!equation_end)
+      equation_end = equation + strlen(equation);
+    const char *equation_text = equation;
+    while (equation_text < equation_end &&
+           (*equation_text == ' ' || *equation_text == '\t'))
+      equation_text++;
+    const char *equation_name_end = equation_text;
+    while (equation_name_end < equation_end && *equation_name_end != ' ' &&
+           *equation_name_end != '\t')
+      equation_name_end++;
+    if ((size_t)(equation_name_end - equation_text) !=
+            (size_t)(name_end - name_start) ||
+        memcmp(equation_text, name_start, (size_t)(name_end - name_start)) !=
+            0 ||
+        equation_name_end == equation_end ||
+        wisp_line_has_top_level_assignment(equation_text, equation_end) ||
+        wisp_find_top_level_arrow(equation_text)) {
+      line = *line_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    const int base_indent = measure_indent(line);
+    const char *body = *equation_end ? equation_end + 1 : equation_end;
+    while (*body) {
+      const char *body_end = strchr(body, '\n');
+      if (!body_end)
+        body_end = body + strlen(body);
+      const char *body_text = body;
+      while (body_text < body_end && (*body_text == ' ' || *body_text == '\t'))
+        body_text++;
+      if (body_text < body_end && measure_indent(body) <= base_indent)
+        break;
+      if (body_text < body_end && *body_text == '|' &&
+          wisp_line_has_top_level_assignment(body_text + 1, body_end))
+        return true;
+      body = *body_end ? body_end + 1 : body_end;
+    }
+    line = *line_end ? line_end + 1 : line_end;
+  }
+  return false;
+}
+
+static bool wisp_initialize_source_arities(ArityTable *arities,
+                                           const char *source) {
+  if (!arities || !source)
+    return false;
+  if (g_ffi_arities_init) {
+    for (size_t i = 0; i < arity_bucket_count(&g_ffi_arities); i++) {
+      for (ArityEntry *entry = arity_bucket_at(&g_ffi_arities, i); entry;
+           entry = entry->next)
+        arity_set_with_kinds(arities, entry->name, entry->arity,
+                             entry->param_kinds);
+    }
+  }
+  arity_set(arities, "if", 3);
+  arity_set(arities, "not", 1);
+  arity_set(arities, "!", 1);
+  arity_set(arities, "and", 2);
+  arity_set(arities, "or", 2);
+  arity_set(arities, "=", 2);
+  arity_set(arities, "!=", 2);
+  arity_set(arities, "<", 2);
+  arity_set(arities, ">", 2);
+  arity_set(arities, "<=", 2);
+  arity_set(arities, ">=", 2);
+  arity_set(arities, "+", -1);
+  arity_set(arities, "-", -1);
+  arity_set(arities, "*", -1);
+  arity_set(arities, "/", -1);
+  arity_prescan(arities, source);
+  for (const char *signature = source; *signature;) {
+    const char *line_end = strchr(signature, '\n');
+    if (!line_end)
+      line_end = signature + strlen(signature);
+    const char *start = signature;
+    while (start < line_end && (*start == ' ' || *start == '\t'))
+      start++;
+    if (line_end - start >= 9 && strncmp(start, "primitive", 9) == 0 &&
+        (start[9] == ' ' || start[9] == '\t')) {
+      start += 9;
+      while (start < line_end && (*start == ' ' || *start == '\t'))
+        start++;
+    }
+    const char *colon =
+        wisp_find_top_level_single_colon_before(start, line_end);
+    if (colon) {
+      char *name_source = wisp_trim_range_dup(start, colon);
+      const char *type_start = colon + 1;
+      while (type_start < line_end &&
+             (*type_start == ' ' || *type_start == '\t'))
+        type_start++;
+      SB full_type;
+      sb_init(&full_type);
+      wisp_sb_putn(&full_type, type_start, (size_t)(line_end - type_start));
+      char *names[WISP_MAX_PARAMS] = {0};
+      int name_count =
+          name_source
+              ? wisp_parse_simple_names_any(name_source, names, WISP_MAX_PARAMS)
+              : -1;
+      const char *continuation = *line_end == '\n' ? line_end + 1 : line_end;
+      while (name_count == 1 && *continuation) {
+        const char *continuation_end = strchr(continuation, '\n');
+        if (!continuation_end)
+          continuation_end = continuation + strlen(continuation);
+        const char *continuation_text = continuation;
+        while (continuation_text < continuation_end &&
+               (*continuation_text == ' ' || *continuation_text == '\t'))
+          continuation_text++;
+        if (continuation_text == continuation_end ||
+            *continuation_text == ';') {
+          continuation =
+              *continuation_end ? continuation_end + 1 : continuation_end;
+          continue;
+        }
+        if (measure_indent(continuation) <= measure_indent(signature))
+          break;
+        char *equation_pattern = NULL;
+        char *equation_body = NULL;
+        bool is_equation =
+            wisp_legacy_equation_parts(continuation, continuation_end, names[0],
+                                       &equation_pattern, &equation_body);
+        free(equation_pattern);
+        free(equation_body);
+        if (is_equation)
+          break;
+        sb_putc(&full_type, ' ');
+        wisp_sb_putn(&full_type, continuation_text,
+                     (size_t)(continuation_end - continuation_text));
+        continuation =
+            *continuation_end ? continuation_end + 1 : continuation_end;
+      }
+      char *type_source = sb_take(&full_type);
+      if (!type_source)
+        arities->failed = true;
+      char *normalized_type =
+          type_source ? wisp_normalize_unicode_type_arrows(type_source) : NULL;
+      int arity =
+          normalized_type ? wisp_function_type_arity(normalized_type) : -1;
+      if (name_count == 1 && arity >= 0)
+        arity_set(arities, names[0], arity);
+      for (int i = 0; i < name_count; i++)
+        free(names[i]);
+      free(name_source);
+      free(type_source);
+      free(normalized_type);
+    }
+    signature = *line_end ? line_end + 1 : line_end;
+  }
+  return !arities->failed;
+}
+
+static char *wisp_desugar_agda_guarded_definitions(char *source) {
+  if (!wisp_source_has_agda_guarded_definition(source))
+    return source;
+
+  ArityTable arities = {0};
+  if (!wisp_initialize_source_arities(&arities, source)) {
+    arity_free(&arities);
+    return NULL;
+  }
+
+  ArityTable *previous_arities = g_active_wisp_arities;
+  g_active_wisp_arities = &arities;
+  SB output;
+  sb_init(&output);
+  int lineno = 1;
+  const char *line = source;
+  while (*line) {
+    const char *line_end = strchr(line, '\n');
+    if (!line_end)
+      line_end = line + strlen(line);
+    char *raw = strndup(line, (size_t)(line_end - line));
+    if (!raw) {
+      output.failed = true;
+      break;
+    }
+    bool has_newline = *line_end == '\n';
+    const char *next = has_newline ? line_end + 1 : line_end;
+    if (wisp_promote_compound_guarded_signature(&arities, &raw, &next,
+                                                measure_indent(raw), &lineno) ||
+        wisp_promote_agda_guarded_definition(&arities, &raw, &next,
+                                             measure_indent(raw), &lineno)) {
+      sb_puts(&output, raw);
+      if (has_newline)
+        sb_putc(&output, '\n');
+      line = next;
+    } else {
+      sb_puts(&output, raw);
+      if (has_newline)
+        sb_putc(&output, '\n');
+      if (has_newline)
+        lineno++;
+      line = next;
+    }
+    free(raw);
+  }
+  g_active_wisp_arities = previous_arities;
+  arity_free(&arities);
+  return sb_take(&output);
+}
+
+static bool wisp_is_mutual_marker_line(const char *line, const char *end) {
+  const char *text = line;
+  while (text < end && (*text == ' ' || *text == '\t'))
+    text++;
+  if (end - text < 6 || memcmp(text, "mutual", 6) != 0)
+    return false;
+  text += 6;
+  while (text < end && (*text == ' ' || *text == '\t' || *text == '\r'))
+    text++;
+  return text == end;
+}
+
+static int wisp_mutual_child_indent(const char *source, int parent_indent) {
+  const char *line = source;
+  while (*line) {
+    const char *end = strchr(line, '\n');
+    if (!end)
+      end = line + strlen(line);
+    const char *text = line;
+    while (text < end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < end && *text != ';' && *text != '|') {
+      int indent = measure_indent(line);
+      return indent > parent_indent ? indent - parent_indent : 0;
+    }
+    line = *end ? end + 1 : end;
+  }
+  return 0;
+}
+
+static char *wisp_desugar_mutual_blocks(const char *source, bool *changed) {
+  *changed = false;
+  for (const char *line = source; *line;) {
+    const char *end = strchr(line, '\n');
+    if (!end)
+      end = line + strlen(line);
+    if (wisp_is_mutual_marker_line(line, end)) {
+      *changed = true;
+      break;
+    }
+    line = *end ? end + 1 : end;
+  }
+  if (!*changed)
+    return NULL;
+
   SB out;
   sb_init(&out);
   if (out.failed)
-    READER_ERROR(1, 1, "out of memory while desugaring typed definitions");
+    return NULL;
+  int mutual_indent = -1;
+  int mutual_shift = 0;
+  for (const char *line = source; *line;) {
+    const char *end = strchr(line, '\n');
+    if (!end)
+      end = line + strlen(line);
+    const char *text = line;
+    while (text < end && (*text == ' ' || *text == '\t'))
+      text++;
+    int indent = measure_indent(line);
+    if (mutual_indent < 0 && wisp_is_mutual_marker_line(line, end)) {
+      mutual_indent = indent;
+      const char *body = *end ? end + 1 : end;
+      mutual_shift = wisp_mutual_child_indent(body, mutual_indent);
+      if (*end)
+        sb_putc(&out, '\n');
+      if (out.failed)
+        break;
+      line = *end ? end + 1 : end;
+      continue;
+    } else if (mutual_indent >= 0) {
+      bool blank = text == end || (text + 1 == end && *text == '\r');
+      bool comment = text < end && (*text == ';' || *text == '|');
+      if (!blank && (!comment || indent <= mutual_indent) &&
+          indent <= mutual_indent) {
+        mutual_indent = -1;
+      } else if (!blank && indent > mutual_indent) {
+        int shifted_indent = indent - mutual_shift;
+        if (shifted_indent < mutual_indent)
+          shifted_indent = mutual_indent;
+        for (int spaces = mutual_indent; spaces < shifted_indent; spaces++)
+          sb_putc(&out, ' ');
+        wisp_sb_putn(&out, text, (size_t)(end - text));
+        if (*end)
+          sb_putc(&out, '\n');
+        if (out.failed)
+          break;
+        line = *end ? end + 1 : end;
+        continue;
+      } else if (blank) {
+        if (*end)
+          sb_putc(&out, '\n');
+        if (out.failed)
+          break;
+        line = *end ? end + 1 : end;
+        continue;
+      }
+    }
+
+    wisp_sb_putn(&out, line, (size_t)(end - line));
+    if (*end)
+      sb_putc(&out, '\n');
+    if (out.failed)
+      break;
+    line = *end ? end + 1 : end;
+  }
+
+  if (out.failed) {
+    sb_free(&out);
+    return NULL;
+  }
+  return sb_take(&out);
+}
+
+static char *wisp_desugar_colon_definitions(const char *source) {
+  ArityTable arities = {0};
+  if (!wisp_initialize_source_arities(&arities, source)) {
+    arity_free(&arities);
+    return NULL;
+  }
+  ArityTable *previous_arities = g_active_wisp_arities;
+  g_active_wisp_arities = &arities;
+  SB out;
+  sb_init(&out);
+  if (out.failed)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring typed definitions");
   const char *line = source;
+  bool inside_data_definition = false;
+  int data_definition_indent = -1;
   while (*line) {
     const char *end = strchr(line, '\n');
     if (!end)
@@ -20214,6 +36827,746 @@ static char *wisp_desugar_colon_definitions(const char *source) {
     const char *p = line;
     while (p < end && (*p == ' ' || *p == '\t'))
       p++;
+    int current_indent = measure_indent(line);
+    if (p < end && strncmp(p, "data ", 5) == 0) {
+      inside_data_definition = true;
+      data_definition_indent = current_indent;
+    } else if (inside_data_definition && p < end && *p != ';' &&
+               current_indent <= data_definition_indent) {
+      inside_data_definition = false;
+      data_definition_indent = -1;
+    }
+    const char *type_colon = wisp_find_top_level_single_colon(p, end);
+    char *signature_line = strndup(p, (size_t)(end - p));
+    bool signature_has_assignment =
+        signature_line && wisp_find_top_level_assignment(signature_line);
+    free(signature_line);
+    if (p < end && *p != ';' && *p != '|' && type_colon &&
+        !signature_has_assignment) {
+      char *surface_name = wisp_trim_range_dup(p, type_colon);
+      char *name = wisp_normalize_mixfix_signature_name(surface_name);
+      free(surface_name);
+      if (!name)
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                        "out of memory while normalizing a mixfix signature");
+      const char *type_start = type_colon + 1;
+      while (type_start < end && (*type_start == ' ' || *type_start == '\t'))
+        type_start++;
+      char *type = wisp_trim_range_dup(type_start, end);
+      const char *after_signature = *end == '\n' ? end + 1 : end;
+      bool valid_name = name && wisp_is_legacy_equation_name(name);
+      bool appended_continuation = false;
+      if (valid_name && !inside_data_definition) {
+        SB continued_type;
+        sb_init(&continued_type);
+        sb_puts(&continued_type, type ? type : "");
+        const char *continuation = after_signature;
+        while (*continuation) {
+          const char *continuation_end = strchr(continuation, '\n');
+          if (!continuation_end)
+            continuation_end = continuation + strlen(continuation);
+          const char *continuation_text = continuation;
+          while (continuation_text < continuation_end &&
+                 (*continuation_text == ' ' || *continuation_text == '\t'))
+            continuation_text++;
+          if (continuation_text == continuation_end ||
+              *continuation_text == ';') {
+            continuation =
+                *continuation_end ? continuation_end + 1 : continuation_end;
+            continue;
+          }
+          if (measure_indent(continuation) <= current_indent)
+            break;
+          char *equation_pattern = NULL;
+          char *equation_body = NULL;
+          bool is_equation =
+              valid_name &&
+              wisp_legacy_equation_parts(continuation, continuation_end, name,
+                                         &equation_pattern, &equation_body);
+          free(equation_pattern);
+          free(equation_body);
+          if (is_equation)
+            break;
+          if (appended_continuation || (type && *type))
+            sb_putc(&continued_type, ' ');
+          wisp_sb_putn(&continued_type, continuation_text,
+                       (size_t)(continuation_end - continuation_text));
+          appended_continuation = true;
+          continuation =
+              *continuation_end ? continuation_end + 1 : continuation_end;
+        }
+        if (appended_continuation) {
+          free(type);
+          type = sb_take(&continued_type);
+          after_signature = continuation;
+        } else {
+          sb_free(&continued_type);
+        }
+      }
+      char *normalized_type = wisp_normalize_unicode_type_arrows(type);
+      if (!inside_data_definition && strcmp(name, "if") == 0 &&
+          normalized_type && wisp_function_type_arity(normalized_type) == 3) {
+        const char *then_line = after_signature;
+        const char *then_end = then_line;
+        while (*then_line) {
+          then_end = strchr(then_line, '\n');
+          if (!then_end)
+            then_end = then_line + strlen(then_line);
+          const char *text = then_line;
+          while (text < then_end && (*text == ' ' || *text == '\t'))
+            text++;
+          if (text < then_end && *text != ';')
+            break;
+          then_line = *then_end ? then_end + 1 : then_end;
+        }
+
+        const char *else_line = *then_end == '\n' ? then_end + 1 : then_end;
+        const char *else_end = else_line;
+        while (*else_line) {
+          else_end = strchr(else_line, '\n');
+          if (!else_end)
+            else_end = else_line + strlen(else_line);
+          const char *text = else_line;
+          while (text < else_end && (*text == ' ' || *text == '\t'))
+            text++;
+          if (text < else_end && *text != ';')
+            break;
+          else_line = *else_end ? else_end + 1 : else_end;
+        }
+
+        char *then_pattern = NULL;
+        char *then_body = NULL;
+        char *else_pattern = NULL;
+        char *else_body = NULL;
+        bool if_branches =
+            then_line < then_end && else_line < else_end &&
+            wisp_legacy_if_branch_parts(then_line, then_end, "_then",
+                                        &then_pattern, &then_body) &&
+            wisp_legacy_if_branch_parts(else_line, else_end, "_else_",
+                                        &else_pattern, &else_body);
+        if (if_branches) {
+          for (const char *q = line; q < p; q++)
+            sb_putc(&out, *q);
+          sb_puts(&out, "define if :: ");
+          sb_puts(&out, normalized_type);
+          sb_putc(&out, '\n');
+          for (int spaces = 0; spaces < current_indent + 2; spaces++)
+            sb_putc(&out, ' ');
+          sb_puts(&out, then_pattern);
+          sb_puts(&out, " -> ");
+          sb_puts(&out, then_body);
+          sb_putc(&out, '\n');
+          for (int spaces = 0; spaces < current_indent + 2; spaces++)
+            sb_putc(&out, ' ');
+          sb_puts(&out, else_pattern);
+          sb_puts(&out, " -> ");
+          sb_puts(&out, else_body);
+          sb_putc(&out, '\n');
+          line = *else_end == '\n' ? else_end + 1 : else_end;
+          free(then_pattern);
+          free(then_body);
+          free(else_pattern);
+          free(else_body);
+          free(name);
+          free(type);
+          free(normalized_type);
+          continue;
+        }
+        free(then_pattern);
+        free(then_body);
+        free(else_pattern);
+        free(else_body);
+      }
+      const char *first_equation = NULL;
+      const char *candidate = after_signature;
+      while (valid_name && *candidate) {
+        const char *candidate_end = strchr(candidate, '\n');
+        if (!candidate_end)
+          candidate_end = candidate + strlen(candidate);
+        const char *candidate_text = candidate;
+        while (candidate_text < candidate_end &&
+               (*candidate_text == ' ' || *candidate_text == '\t'))
+          candidate_text++;
+        if (candidate_text == candidate_end || *candidate_text == ';') {
+          candidate = *candidate_end ? candidate_end + 1 : candidate_end;
+          continue;
+        }
+        char *candidate_pattern = NULL;
+        char *candidate_body = NULL;
+        bool candidate_at_definition_indent =
+            measure_indent(candidate) >= current_indent;
+        bool matching_equation =
+            candidate_at_definition_indent &&
+            wisp_legacy_equation_parts(candidate, candidate_end, name,
+                                       &candidate_pattern, &candidate_body);
+        free(candidate_pattern);
+        free(candidate_body);
+        char *candidate_guard_pattern = NULL;
+        bool matching_guard_head =
+            candidate_at_definition_indent &&
+            wisp_legacy_equation_head(candidate, candidate_end, name,
+                                      &candidate_guard_pattern);
+        free(candidate_guard_pattern);
+        matching_equation = matching_equation || matching_guard_head;
+        if (matching_equation)
+          first_equation = candidate;
+        break;
+      }
+      int signature_arity =
+          normalized_type ? wisp_function_type_arity(normalized_type) : 0;
+      int forwarding_arity =
+          normalized_type ? wisp_top_level_function_type_arity(normalized_type)
+                          : 0;
+      bool legacy_function = valid_name && type && normalized_type &&
+                             signature_arity > 0 && first_equation != NULL;
+      bool legacy_value = valid_name && type && normalized_type &&
+                          signature_arity <= 0 && first_equation != NULL;
+      if (appended_continuation && valid_name && normalized_type &&
+          !legacy_function && !legacy_value) {
+        for (const char *q = line; q < p; q++)
+          sb_putc(&out, *q);
+        sb_puts(&out, name);
+        sb_puts(&out, " : ");
+        sb_puts(&out, type);
+        sb_putc(&out, '\n');
+        line = after_signature;
+        free(name);
+        free(type);
+        free(normalized_type);
+        continue;
+      }
+      if (legacy_value) {
+        const char *equation_end = strchr(first_equation, '\n');
+        if (!equation_end)
+          equation_end = first_equation + strlen(first_equation);
+        char *pattern = NULL;
+        char *body = NULL;
+        if (wisp_legacy_equation_parts(first_equation, equation_end, name,
+                                       &pattern, &body) &&
+            !*pattern && *body) {
+          const char *after_value =
+              *equation_end == '\n' ? equation_end + 1 : equation_end;
+          if (wisp_text_ends_inside_group(body)) {
+            SB value_source;
+            sb_init(&value_source);
+            sb_puts(&value_source, body);
+            while (*after_value &&
+                   wisp_text_ends_inside_group(
+                       value_source.data ? value_source.data : "")) {
+              const char *continuation_end = strchr(after_value, '\n');
+              if (!continuation_end)
+                continuation_end = after_value + strlen(after_value);
+              sb_putc(&value_source, '\n');
+              wisp_sb_putn(&value_source, after_value,
+                           (size_t)(continuation_end - after_value));
+              after_value =
+                  *continuation_end ? continuation_end + 1 : continuation_end;
+            }
+            free(body);
+            body = sb_take(&value_source);
+          }
+          for (const char *q = line; q < p; q++)
+            sb_putc(&out, *q);
+          sb_puts(&out, "define [");
+          sb_puts(&out, name);
+          sb_puts(&out, " :: ");
+          sb_puts(&out, normalized_type);
+          sb_puts(&out, "] ");
+          sb_puts(&out, body);
+          if (*equation_end == '\n')
+            sb_putc(&out, '\n');
+          line = after_value;
+          free(pattern);
+          free(body);
+          free(name);
+          free(type);
+          free(normalized_type);
+          continue;
+        }
+        free(pattern);
+        free(body);
+      }
+      if (legacy_function) {
+        const char *equation_end = strchr(first_equation, '\n');
+        if (!equation_end)
+          equation_end = first_equation + strlen(first_equation);
+        char *alias_pattern = NULL;
+        char *alias_body = NULL;
+        if (wisp_legacy_equation_parts(first_equation, equation_end, name,
+                                       &alias_pattern, &alias_body) &&
+            !*alias_pattern && *alias_body &&
+            wisp_is_simple_identifier_text(alias_body) &&
+            forwarding_arity > 0) {
+          char *param_types[WISP_MAX_PARAMS] = {0};
+          char *effects[WISP_MAX_PARAMS] = {0};
+          char *return_type = NULL;
+          char *class_context = NULL;
+          char *arguments[WISP_MAX_PARAMS] = {0};
+          bool split = forwarding_arity <= WISP_MAX_PARAMS &&
+                       wisp_split_arrow_signature(
+                           normalized_type, forwarding_arity, param_types,
+                           effects, &return_type, &class_context);
+          if (forwarding_arity > WISP_MAX_PARAMS) {
+            free(alias_pattern);
+            free(alias_body);
+            free(name);
+            free(type);
+            free(normalized_type);
+            sb_free(&out);
+            return NULL;
+          }
+          for (int i = 0; i < forwarding_arity; i++) {
+            if (split)
+              arguments[i] = wisp_equation_signature_param_name(param_types[i]);
+            if (!arguments[i]) {
+              char generated[64];
+              snprintf(generated, sizeof(generated), "__wisp_alias_arg_%d", i);
+              arguments[i] = strdup(generated);
+            }
+            if (!arguments[i])
+              out.failed = true;
+          }
+          for (const char *q = line; q < p; q++)
+            sb_putc(&out, *q);
+          sb_puts(&out, "define ");
+          sb_puts(&out, name);
+          sb_puts(&out, " :: ");
+          sb_puts(&out, normalized_type);
+          sb_putc(&out, '\n');
+          for (const char *q = after_signature; q < first_equation; q++)
+            sb_putc(&out, *q);
+          for (int spaces = 0; spaces < current_indent + 2; spaces++)
+            sb_putc(&out, ' ');
+          for (int i = 0; i < forwarding_arity; i++) {
+            if (i > 0)
+              sb_putc(&out, ' ');
+            sb_puts(&out, arguments[i]);
+          }
+          sb_puts(&out, " -> (");
+          sb_puts(&out, alias_body);
+          for (int i = 0; i < forwarding_arity; i++) {
+            sb_putc(&out, ' ');
+            sb_puts(&out, arguments[i]);
+          }
+          for (int i = 0; i < forwarding_arity; i++) {
+            free(arguments[i]);
+            free(param_types[i]);
+            free(effects[i]);
+          }
+          free(return_type);
+          free(class_context);
+          sb_putc(&out, ')');
+          if (*equation_end == '\n')
+            sb_putc(&out, '\n');
+          line = *equation_end ? equation_end + 1 : equation_end;
+          free(alias_pattern);
+          free(alias_body);
+          free(name);
+          free(type);
+          free(normalized_type);
+          continue;
+        }
+        free(alias_pattern);
+        free(alias_body);
+        int declaration_indent = measure_indent(line);
+        int equation_indent = measure_indent(first_equation);
+        for (const char *q = line; q < p; q++)
+          sb_putc(&out, *q);
+        sb_puts(&out, "define ");
+        sb_puts(&out, name);
+        sb_puts(&out, " :: ");
+        sb_puts(&out, normalized_type);
+        if (*end == '\n')
+          sb_putc(&out, '\n');
+
+        const char *cursor = after_signature;
+        while (cursor && *cursor) {
+          const char *cursor_end = strchr(cursor, '\n');
+          if (!cursor_end)
+            cursor_end = cursor + strlen(cursor);
+          const char *cursor_text = cursor;
+          while (cursor_text < cursor_end &&
+                 (*cursor_text == ' ' || *cursor_text == '\t'))
+            cursor_text++;
+          if (cursor_text == cursor_end || *cursor_text == ';') {
+            for (const char *q = cursor; q < cursor_end; q++)
+              sb_putc(&out, *q);
+            if (*cursor_end == '\n')
+              sb_putc(&out, '\n');
+            cursor = *cursor_end ? cursor_end + 1 : cursor_end;
+            continue;
+          }
+          char *multiline_equation = NULL;
+          const char *after_multiline_equation = NULL;
+          const char *equation_line = cursor;
+          const char *equation_line_end = cursor_end;
+          if (measure_indent(cursor) == equation_indent) {
+            multiline_equation = wisp_legacy_join_multiline_equation_head(
+                cursor, cursor_end, name, equation_indent,
+                &after_multiline_equation);
+            if (multiline_equation) {
+              equation_line = multiline_equation;
+              equation_line_end =
+                  multiline_equation + strlen(multiline_equation);
+            }
+          }
+          const char *equation_continuation =
+              after_multiline_equation
+                  ? after_multiline_equation
+                  : (*cursor_end ? cursor_end + 1 : cursor_end);
+          if (measure_indent(cursor) == equation_indent) {
+            char *guard_pattern = NULL;
+            bool guard_head = !multiline_equation &&
+                              wisp_legacy_equation_head(cursor, cursor_end,
+                                                        name, &guard_pattern);
+            if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+                (strcmp(name, "normalize-rigid?") == 0 ||
+                 strcmp(name, "add-offset") == 0))
+              fprintf(stderr,
+                      "[wisp-guard-head] indent=%d equation=%d matched=%d "
+                      "pattern=%s\n",
+                      measure_indent(cursor), equation_indent,
+                      guard_head ? 1 : 0, guard_pattern ? guard_pattern : "_");
+            if (guard_head) {
+              const char *guard_start =
+                  *cursor_end ? cursor_end + 1 : cursor_end;
+              while (*guard_start) {
+                const char *blank_end = strchr(guard_start, '\n');
+                if (!blank_end)
+                  blank_end = guard_start + strlen(guard_start);
+                const char *blank_text = guard_start;
+                while (blank_text < blank_end &&
+                       (*blank_text == ' ' || *blank_text == '\t'))
+                  blank_text++;
+                if (blank_text < blank_end && *blank_text != ';')
+                  break;
+                guard_start = *blank_end ? blank_end + 1 : blank_end;
+              }
+              const char *guard_text = guard_start;
+              while (*guard_text == ' ' || *guard_text == '\t')
+                guard_text++;
+              const char *guard_line_end = strchr(guard_start, '\n');
+              if (!guard_line_end)
+                guard_line_end = guard_start + strlen(guard_start);
+              const char *guard_separator =
+                  guard_text < guard_line_end &&
+                          (*guard_text == '|' || *guard_text == '_')
+                      ? wisp_find_top_level_assignment_from_right(guard_text)
+                      : NULL;
+              const char *guard_arrow =
+                  guard_text < guard_line_end &&
+                          (*guard_text == '|' || *guard_text == '_')
+                      ? wisp_find_top_level_arrow(guard_text)
+                      : NULL;
+              if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+                  (strcmp(name, "normalize-rigid?") == 0 ||
+                   strcmp(name, "add-offset") == 0))
+                fprintf(
+                    stderr,
+                    "[wisp-guard-lines] indent=%d separator=%d first=%.*s\n",
+                    measure_indent(guard_start), guard_separator ? 1 : 0,
+                    (int)(guard_line_end - guard_text), guard_text);
+              if ((guard_separator || guard_arrow) &&
+                  measure_indent(guard_start) > equation_indent) {
+                const char *guard_end = guard_start;
+                while (*guard_end) {
+                  const char *scan_end = strchr(guard_end, '\n');
+                  if (!scan_end)
+                    scan_end = guard_end + strlen(guard_end);
+                  const char *scan_text = guard_end;
+                  while (scan_text < scan_end &&
+                         (*scan_text == ' ' || *scan_text == '\t'))
+                    scan_text++;
+                  if (scan_text < scan_end && *scan_text != ';' &&
+                      measure_indent(guard_end) <= equation_indent)
+                    break;
+                  guard_end = *scan_end ? scan_end + 1 : scan_end;
+                }
+                char *raw_guards =
+                    strndup(guard_start, (size_t)(guard_end - guard_start));
+                char *guard_body = raw_guards
+                                       ? wisp_lower_legacy_guard_clauses(
+                                             g_active_wisp_arities, raw_guards)
+                                       : NULL;
+                free(raw_guards);
+                if (guard_body) {
+                  for (int spaces = 0; spaces < declaration_indent + 2;
+                       spaces++)
+                    sb_putc(&out, ' ');
+                  sb_puts(&out, guard_pattern);
+                  sb_puts(&out, " -> ");
+                  for (const char *q = guard_body; *q; q++) {
+                    sb_putc(&out, *q);
+                    if (*q == '\n' && q[1]) {
+                      for (int spaces = 0; spaces < declaration_indent + 4;
+                           spaces++)
+                        sb_putc(&out, ' ');
+                    }
+                  }
+                  sb_putc(&out, '\n');
+                  for (const char *q = guard_start; q < guard_end; q++)
+                    if (*q == '\n')
+                      sb_putc(&out, '\n');
+                  free(guard_body);
+                  free(guard_pattern);
+                  cursor = guard_end;
+                  continue;
+                }
+              }
+              free(guard_pattern);
+            }
+          }
+          char *pattern = NULL;
+          char *body = NULL;
+          if (measure_indent(cursor) != equation_indent ||
+              !wisp_legacy_equation_parts(equation_line, equation_line_end,
+                                          name, &pattern, &body)) {
+            free(pattern);
+            free(body);
+            free(multiline_equation);
+            break;
+          }
+          bool indexed_equation =
+              !*pattern ||
+              (!*body && wisp_legacy_equation_has_only_bindings(pattern));
+          if (indexed_equation && *pattern && !*body) {
+            const char *continuation =
+                *cursor_end ? cursor_end + 1 : cursor_end;
+            while (*continuation) {
+              const char *continuation_end = strchr(continuation, '\n');
+              if (!continuation_end)
+                continuation_end = continuation + strlen(continuation);
+              const char *continuation_text = continuation;
+              while (continuation_text < continuation_end &&
+                     (*continuation_text == ' ' || *continuation_text == '\t'))
+                continuation_text++;
+              if (continuation_text < continuation_end &&
+                  *continuation_text != ';') {
+                indexed_equation =
+                    measure_indent(continuation) <= declaration_indent;
+                break;
+              }
+              continuation =
+                  *continuation_end ? continuation_end + 1 : continuation_end;
+            }
+          }
+          const char *joined_body_end = NULL;
+          if (!indexed_equation && *body) {
+            char *joined_body = wisp_legacy_join_parenthesized_call_arguments(
+                g_active_wisp_arities, body, equation_continuation,
+                equation_indent, &joined_body_end);
+            if (joined_body) {
+              free(body);
+              body = joined_body;
+            }
+          }
+          const char *layout_body_end = NULL;
+          const char *body_tail = body + strlen(body);
+          while (body_tail > body && isspace((unsigned char)body_tail[-1]))
+            body_tail--;
+          const char *body_head = body;
+          while (*body_head == ' ' || *body_head == '\t' || *body_head == '\n')
+            body_head++;
+          bool body_starts_let = strncmp(body_head, "let", 3) == 0 &&
+                                 isspace((unsigned char)body_head[3]);
+          bool body_starts_if = strncmp(body_head, "if", 2) == 0 &&
+                                isspace((unsigned char)body_head[2]);
+          bool pending_layout_body =
+              !indexed_equation && body_starts_let && body_tail - body >= 2 &&
+              body_tail[-2] == 'i' && body_tail[-1] == 'n' &&
+              body_tail - body >= 3 && isspace((unsigned char)body_tail[-3]);
+          bool layout_body_is_if = body_starts_if;
+          const char *first_body_line = equation_continuation;
+          while (*first_body_line) {
+            const char *first_line_end = strchr(first_body_line, '\n');
+            if (!first_line_end)
+              first_line_end = first_body_line + strlen(first_body_line);
+            const char *first_text = first_body_line;
+            while (first_text < first_line_end &&
+                   (*first_text == ' ' || *first_text == '\t'))
+              first_text++;
+            if (first_text < first_line_end && *first_text != ';') {
+              const char *first_tail = first_line_end;
+              while (first_tail > first_text &&
+                     isspace((unsigned char)first_tail[-1]))
+                first_tail--;
+              bool continuation_starts_if =
+                  first_line_end - first_text >= 3 &&
+                  strncmp(first_text, "if", 2) == 0 &&
+                  isspace((unsigned char)first_text[2]);
+              bool continuation_starts_let =
+                  first_line_end - first_text >= 4 &&
+                  strncmp(first_text, "let", 3) == 0 &&
+                  isspace((unsigned char)first_text[3]);
+              if (!indexed_equation && !*body &&
+                  (continuation_starts_if || continuation_starts_let)) {
+                pending_layout_body = true;
+                layout_body_is_if = continuation_starts_if;
+              } else if (!indexed_equation && *body && body_starts_if) {
+                pending_layout_body = true;
+              }
+              break;
+            }
+            first_body_line =
+                *first_line_end ? first_line_end + 1 : first_line_end;
+          }
+          if (pending_layout_body) {
+            SB layout_body;
+            sb_init(&layout_body);
+            sb_puts(&layout_body, body);
+            const char *scan_body = equation_continuation;
+            bool has_body_line = false;
+            while (*scan_body) {
+              const char *scan_end = strchr(scan_body, '\n');
+              if (!scan_end)
+                scan_end = scan_body + strlen(scan_body);
+              const char *scan_text = scan_body;
+              while (scan_text < scan_end &&
+                     (*scan_text == ' ' || *scan_text == '\t'))
+                scan_text++;
+              if (scan_text == scan_end || *scan_text == ';') {
+                scan_body = *scan_end ? scan_end + 1 : scan_end;
+                continue;
+              }
+              if (measure_indent(scan_body) <= equation_indent)
+                break;
+              sb_putc(&layout_body, '\n');
+              for (const char *q = scan_body; q < scan_end; q++)
+                sb_putc(&layout_body, *q);
+              has_body_line = true;
+              scan_body = *scan_end ? scan_end + 1 : scan_end;
+            }
+            if (has_body_line) {
+              char *layout_source = sb_take(&layout_body);
+              char *expanded_layout =
+                  layout_source
+                      ? (layout_body_is_if
+                             ? wisp_expand_layout_sequence(
+                                   g_active_wisp_arities, layout_source)
+                             : wisp_expand_expr_snippet(g_active_wisp_arities,
+                                                        layout_source))
+                      : NULL;
+              free(layout_source);
+              if (expanded_layout) {
+                free(body);
+                body = expanded_layout;
+                layout_body_end = scan_body;
+              }
+            } else {
+              sb_free(&layout_body);
+            }
+          }
+          char *normalized_body =
+              indexed_equation ? wisp_legacy_unwrap_binding_group(body) : NULL;
+          const char *body_start = body;
+          while (*body_start == ' ' || *body_start == '\t' ||
+                 *body_start == '\n')
+            body_start++;
+          /* Multiline parenthesized expressions keep their closing delimiter
+           * in the indented continuation lines below. Wrapping the first-line
+           * fragment closes the group before its clauses/body are emitted. */
+          bool body_continues_open_group =
+              (*body_start == '(' || *body_start == '[' ||
+               *body_start == '{') &&
+              !wisp_matching_group_end(body_start);
+          char *grouped_body =
+              !indexed_equation && *body && !body_continues_open_group
+                  ? wisp_wrap_expr(body)
+                  : NULL;
+          for (int spaces = 0; spaces < declaration_indent + 2; spaces++)
+            sb_putc(&out, ' ');
+          if (indexed_equation) {
+            if (*pattern) {
+              sb_puts(&out, pattern);
+              if (*normalized_body)
+                sb_putc(&out, ' ');
+            }
+            if (*normalized_body) {
+              sb_puts(&out, normalized_body);
+            } else {
+              sb_putc(&out, '=');
+            }
+          } else {
+            sb_puts(&out, pattern);
+            sb_puts(&out, " ->");
+            const char *equation_body = grouped_body ? grouped_body : body;
+            if (*equation_body) {
+              sb_putc(&out, ' ');
+              sb_puts(&out, equation_body);
+            }
+          }
+          sb_putc(&out, '\n');
+          free(pattern);
+          free(body);
+          free(normalized_body);
+          free(grouped_body);
+          cursor = layout_body_end ? layout_body_end
+                                   : (joined_body_end ? joined_body_end
+                                                      : equation_continuation);
+          free(multiline_equation);
+
+          while (*cursor) {
+            const char *body_end = strchr(cursor, '\n');
+            if (!body_end)
+              body_end = cursor + strlen(cursor);
+            const char *body_text = cursor;
+            while (body_text < body_end &&
+                   (*body_text == ' ' || *body_text == '\t'))
+              body_text++;
+            if (body_text == body_end || *body_text == ';') {
+              for (const char *q = cursor; q < body_end; q++)
+                sb_putc(&out, *q);
+              if (*body_end == '\n')
+                sb_putc(&out, '\n');
+              cursor = *body_end ? body_end + 1 : body_end;
+              continue;
+            }
+            if (measure_indent(cursor) <= equation_indent)
+              break;
+            sb_puts(&out, "  ");
+            for (const char *q = cursor; q < body_end; q++)
+              sb_putc(&out, *q);
+            if (*body_end == '\n')
+              sb_putc(&out, '\n');
+            cursor = *body_end ? body_end + 1 : body_end;
+          }
+        }
+        free(name);
+        free(type);
+        free(normalized_type);
+        line = cursor;
+        continue;
+      }
+      free(name);
+      free(type);
+      free(normalized_type);
+    }
+    if (inside_data_definition && type_colon && !signature_has_assignment) {
+      char *constructor_name = wisp_trim_range_dup(p, type_colon);
+      bool is_constructor = wisp_is_simple_identifier_text(constructor_name) &&
+                            constructor_name[0] >= 'A' &&
+                            constructor_name[0] <= 'Z';
+      free(constructor_name);
+      if (is_constructor) {
+        const char *field_type_start = type_colon + 1;
+        while (field_type_start < end &&
+               (*field_type_start == ' ' || *field_type_start == '\t'))
+          field_type_start++;
+        char *field_type = wisp_trim_range_dup(field_type_start, end);
+        char *normalized_field_type =
+            wisp_normalize_unicode_type_arrows(field_type);
+        for (const char *q = line; q < type_colon + 1; q++)
+          sb_putc(&out, *q);
+        sb_putc(&out, ' ');
+        sb_puts(&out, normalized_field_type);
+        if (*end == '\n')
+          sb_putc(&out, '\n');
+        free(field_type);
+        free(normalized_field_type);
+        line = *end ? end + 1 : end;
+        continue;
+      }
+    }
     const char *colon = memchr(p, ':', (size_t)(end - p));
     const char *equal = memchr(p, '=', (size_t)(end - p));
     bool identifier = p < end && ((*p >= 'A' && *p <= 'Z') ||
@@ -20259,19 +37612,47 @@ static char *wisp_desugar_colon_definitions(const char *source) {
   }
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring typed definitions");
+    g_active_wisp_arities = previous_arities;
+    arity_free(&arities);
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring typed definitions");
   }
-  return sb_take(&out);
+  char *result = sb_take(&out);
+  g_active_wisp_arities = previous_arities;
+  arity_free(&arities);
+  return result;
 }
 
 static char *wisp_desugar_typed_lambda_literals(const char *source) {
   SB out;
   sb_init(&out);
   if (out.failed)
-    READER_ERROR(1, 1, "out of memory while desugaring typed lambda literals");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring typed lambda literals");
   const char *p = source;
   while (*p) {
-    const char *lambda = strstr(p, "λ");
+    const char *lambda = NULL;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char *scan = p; *scan; scan++) {
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (*scan == '\\')
+          escaped = true;
+        else if (*scan == '"')
+          in_string = false;
+        continue;
+      }
+      if (*scan == '"') {
+        in_string = true;
+        continue;
+      }
+      if ((unsigned char)scan[0] == 0xce && (unsigned char)scan[1] == 0xbb) {
+        lambda = scan;
+        break;
+      }
+    }
     if (!lambda) {
       sb_puts(&out, p);
       break;
@@ -20336,7 +37717,8 @@ static char *wisp_desugar_typed_lambda_literals(const char *source) {
   }
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring typed lambda literals");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring typed lambda literals");
   }
   return sb_take(&out);
 }
@@ -20402,6 +37784,76 @@ static const char *wisp_find_code_glyph(const char *line, const char *end,
   return NULL;
 }
 
+/* Constructor aliases apply only in prefix positions; infix `→` stays an
+ * arrow in function/type syntax. */
+static bool wisp_constructor_glyph_prefix_position(const char *line,
+                                                   const char *glyph) {
+  const char *previous = glyph;
+  while (previous > line && isspace((unsigned char)previous[-1]))
+    previous--;
+  if (previous == line)
+    return true;
+  if (strchr("([{,=|", previous[-1]) != NULL)
+    return true;
+  return previous - line >= 2 && previous[-1] == '>' &&
+         (previous[-2] == '-' || previous[-2] == '=');
+}
+
+static void wisp_append_constructor_glyph_aliases(SB *out,
+                                                  const char *line_start,
+                                                  const char *start,
+                                                  const char *end) {
+  static const char *left_glyph = "←";
+  static const char *right_glyph = "→";
+  size_t left_length = strlen(left_glyph);
+  size_t right_length = strlen(right_glyph);
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+
+  for (const char *p = start; p < end;) {
+    if (in_string || in_char) {
+      sb_putc(out, *p);
+      if (escaped)
+        escaped = false;
+      else if (*p == '\\')
+        escaped = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      p++;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      sb_putc(out, *p++);
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      sb_putc(out, *p++);
+      continue;
+    }
+    if (*p == ';') {
+      for (; p < end; p++)
+        sb_putc(out, *p);
+      break;
+    }
+    if (p + left_length <= end && memcmp(p, left_glyph, left_length) == 0 &&
+        wisp_constructor_glyph_prefix_position(line_start, p)) {
+      sb_puts(out, "Left");
+      p += left_length;
+      continue;
+    }
+    if (p + right_length <= end && memcmp(p, right_glyph, right_length) == 0 &&
+        wisp_constructor_glyph_prefix_position(line_start, p)) {
+      sb_puts(out, "Right");
+      p += right_length;
+      continue;
+    }
+    sb_putc(out, *p++);
+  }
+}
+
 static char *desugar_glyph_control_flow(char *source) {
   static const char *branch = "├─";
   static const char *last = "╰─";
@@ -20411,7 +37863,8 @@ static char *desugar_glyph_control_flow(char *source) {
   SB out;
   sb_init(&out);
   if (out.failed)
-    READER_ERROR(1, 1, "out of memory while desugaring glyph control flow");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring glyph control flow");
   const char *cursor = source;
   int lineno = 1;
 
@@ -20431,13 +37884,12 @@ static char *desugar_glyph_control_flow(char *source) {
         rhs++;
       const char *arrow = strstr(rhs, "->");
       if (!arrow || arrow >= end)
-        READER_ERROR(lineno, (int)(b - line) + 1,
-                     "glyph control flow branch requires guarded leaf '->'");
-      for (const char *p = line; p < b; p++)
-        sb_putc(&out, *p);
+        READER_ERROR_ID(MON_DIAG_GLYPH_BRANCH_GUARD_REQUIRED, lineno,
+                        (int)(b - line) + 1,
+                        "glyph control flow branch requires guarded leaf '->'");
+      wisp_append_constructor_glyph_aliases(&out, line, line, b);
       sb_puts(&out, "| ");
-      for (const char *p = rhs; p < end; p++)
-        sb_putc(&out, *p);
+      wisp_append_constructor_glyph_aliases(&out, line, rhs, end);
     } else if (l) {
       const char *p = l + strlen(last);
       while (p + strlen(dash) <= end && memcmp(p, dash, strlen(dash)) == 0)
@@ -20452,18 +37904,18 @@ static char *desugar_glyph_control_flow(char *source) {
         while (p < end && (*p == ' ' || *p == '\t'))
           p++;
         if (p == end)
-          READER_ERROR(
-              lineno, (int)(l - line) + 1,
+          READER_ERROR_ID(
+              MON_DIAG_GLYPH_CATCHALL_EXPRESSION_REQUIRED, lineno,
+              (int)(l - line) + 1,
               "glyph control flow catch-all requires a leaf expression");
-        for (const char *q = line; q < l; q++)
-          sb_putc(&out, *q);
+        wisp_append_constructor_glyph_aliases(&out, line, line, l);
         sb_puts(&out, "| otherwise -> ");
-        for (; p < end; p++)
-          sb_putc(&out, *p);
+        wisp_append_constructor_glyph_aliases(&out, line, p, end);
       } else {
-        READER_ERROR(lineno, (int)(l - line) + 1,
-                     "glyph control flow final arm must descend with '╮' or "
-                     "terminate with '▶'");
+        READER_ERROR_ID(MON_DIAG_GLYPH_FINAL_ARM_TERMINATOR_REQUIRED, lineno,
+                        (int)(l - line) + 1,
+                        "glyph control flow final arm must descend with '╮' or "
+                        "terminate with '▶'");
       }
     } else if (t) {
       const char *p = t;
@@ -20474,17 +37926,17 @@ static char *desugar_glyph_control_flow(char *source) {
       while (after < end && (*after == ' ' || *after == '\t'))
         after++;
       if (p == t || after != end)
-        READER_ERROR(lineno, (int)(t - line) + 1,
-                     "glyph control flow opener must end with '─╮'");
-      for (const char *q = line; q < p; q++)
-        sb_putc(&out, *q);
+        READER_ERROR_ID(MON_DIAG_GLYPH_OPENER_MALFORMED, lineno,
+                        (int)(t - line) + 1,
+                        "glyph control flow opener must end with '─╮'");
+      wisp_append_constructor_glyph_aliases(&out, line, line, p);
     } else {
       if (v)
-        READER_ERROR(
-            lineno, (int)(v - line) + 1,
+        READER_ERROR_ID(
+            MON_DIAG_GLYPH_TERMINATOR_MUST_BE_UNGUARDED, lineno,
+            (int)(v - line) + 1,
             "glyph control flow uses '▶' only for an unguarded catch-all");
-      for (const char *p = line; p < end; p++)
-        sb_putc(&out, *p);
+      wisp_append_constructor_glyph_aliases(&out, line, line, end);
     }
     if (*cursor == '\n') {
       sb_putc(&out, '\n');
@@ -20494,7 +37946,8 @@ static char *desugar_glyph_control_flow(char *source) {
   }
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring glyph control flow");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring glyph control flow");
   }
   char *result = sb_take(&out);
   free(source);
@@ -20513,13 +37966,75 @@ static char *desugar_glyph_control_flow(char *source) {
  * scrutinee.  Function clauses and data alternatives therefore remain
  * unambiguous.
  */
-static char *desugar_scrutinee_clauses(char *source) {
+static bool wisp_is_tuple_pattern(const char *pattern) {
+  if (!pattern)
+    return false;
+  size_t length = strlen(pattern);
+  if (length < 3 || pattern[0] != '(' || pattern[length - 1] != ')')
+    return false;
+
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escape = false;
+  for (const char *p = pattern + 1; p < pattern + length - 1; p++) {
+    if (in_string || in_char) {
+      if (escape)
+        escape = false;
+      else if (*p == '\\')
+        escape = true;
+      else if ((in_string && *p == '"') || (in_char && *p == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*p == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*p == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*p == '(' || *p == '[' || *p == '{') {
+      depth++;
+      continue;
+    }
+    if (*p == ')' || *p == ']' || *p == '}') {
+      if (depth > 0)
+        depth--;
+      continue;
+    }
+    if (*p == ',' && depth == 0)
+      return true;
+  }
+  return false;
+}
+
+static char *desugar_scrutinee_clauses(ArityTable *at, char *source) {
+  const char *trimmed_source = source;
+  if (getenv("MONAD_WISP_STAGE_DEBUG") && source &&
+      strstr(source, "normalize-rigid? ℓ")) {
+    const char *focus = strstr(source, "normalize-rigid? ℓ");
+    const char *start = focus - source > 100 ? focus - 100 : source;
+    fprintf(stderr, "[scrutinee-input-debug] %.*s\n",
+            (int)(strlen(start) > 300 ? 300 : strlen(start)), start);
+  }
+  while (*trimmed_source == ' ' || *trimmed_source == '\t' ||
+         *trimmed_source == '\n')
+    trimmed_source++;
+  if (strncmp(trimmed_source, "(match ", 7) == 0 &&
+      wisp_is_single_grouped_form(trimmed_source))
+    return strdup(source);
+
   SB out;
   sb_init(&out);
   if (out.failed)
-    READER_ERROR(1, 1, "out of memory while desugaring scrutinee clauses");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring scrutinee clauses");
   const char *cursor = source;
   int function_clause_indent = -1;
+  int member_header_indent = -1;
+  int member_clause_indent = -1;
 
   while (*cursor) {
     const char *line_start = cursor;
@@ -20532,7 +38047,35 @@ static char *desugar_scrutinee_clauses(char *source) {
     const char *content = line_start;
     while (content < line_end && (*content == ' ' || *content == '\t'))
       content++;
+    const char *expression_content = content;
+    if (line_end - content > 5 && strncmp(content, "else ", 5) == 0)
+      expression_content = content + 5;
+    else if (line_end - content > 5 && strncmp(content, "then ", 5) == 0)
+      expression_content = content + 5;
+    while (expression_content < line_end &&
+           (*expression_content == ' ' || *expression_content == '\t'))
+      expression_content++;
     int indent = measure_indent(line_start);
+    bool is_class_header =
+        content < line_end && strncmp(content, "class", 5) == 0 &&
+        (content + 5 == line_end || content[5] == ' ' || content[5] == '\t');
+    bool is_instance_header =
+        content < line_end && strncmp(content, "instance", 8) == 0 &&
+        (content + 8 == line_end || content[8] == ' ' || content[8] == '\t');
+    if (content < line_end && *content != ';') {
+      bool is_member_header = is_class_header || is_instance_header;
+      if (member_header_indent >= 0 && indent <= member_header_indent &&
+          !is_member_header) {
+        member_header_indent = -1;
+        member_clause_indent = -1;
+      }
+      if (is_member_header) {
+        member_header_indent = indent;
+        member_clause_indent = indent + 2;
+      }
+    }
+    bool member_clause_head =
+        member_clause_indent >= 0 && indent == member_clause_indent;
 
     const char *next_end = next_start;
     while (*next_end && *next_end != '\n')
@@ -20542,12 +38085,116 @@ static char *desugar_scrutinee_clauses(char *source) {
            (*next_content == ' ' || *next_content == '\t'))
       next_content++;
     int next_indent = *next_start ? measure_indent(next_start) : -1;
+    const char *subject_end = line_end;
+    const char *clause_start = next_start;
+    const char *clause_end = next_end;
+    const char *clause_content = next_content;
+    int clause_indent = next_indent;
+    bool multiline_subject = false;
+
+    bool starts_explicit_match =
+        content < line_end && strncmp(content, "(match ", 7) == 0;
+    bool is_data_header =
+        content < line_end && strncmp(content, "data", 4) == 0 &&
+        (content + 4 == line_end || content[4] == ' ' || content[4] == '\t');
+    const char *line_tail = line_end;
+    while (line_tail > content &&
+           (line_tail[-1] == ' ' || line_tail[-1] == '\t'))
+      line_tail--;
+    bool ends_equation_head = line_tail > content && line_tail[-1] == '=' &&
+                              (line_tail - 1 == content ||
+                               (line_tail[-2] != '=' && line_tail[-2] != '<' &&
+                                line_tail[-2] != '>' && line_tail[-2] != '!'));
+    if (!starts_explicit_match && !is_class_header && !is_data_header &&
+        !is_instance_header && !ends_equation_head &&
+        (next_content >= next_end || *next_content != '|')) {
+      int depth = wisp_case_delimiter_depth(content, line_end, 0);
+      const char *scan = next_start;
+      while (*scan) {
+        const char *scan_end = scan;
+        while (*scan_end && *scan_end != '\n')
+          scan_end++;
+        depth = wisp_case_delimiter_depth(scan, scan_end, depth);
+        const char *scan_content = scan;
+        while (scan_content < scan_end &&
+               (*scan_content == ' ' || *scan_content == '\t'))
+          scan_content++;
+        bool layout_branch_boundary =
+            (scan_end - scan_content >= 4 &&
+             strncmp(scan_content, "then", 4) == 0 &&
+             (scan_content + 4 == scan_end ||
+              isspace((unsigned char)scan_content[4]))) ||
+            (scan_end - scan_content >= 4 &&
+             strncmp(scan_content, "else", 4) == 0 &&
+             (scan_content + 4 == scan_end ||
+              isspace((unsigned char)scan_content[4])));
+        if (depth == 0 && layout_branch_boundary)
+          break;
+        const char *after_scan = *scan_end == '\n' ? scan_end + 1 : scan_end;
+        if (depth == 0) {
+          if (scan_content < scan_end && *scan_content != ';' &&
+              measure_indent(scan) <= indent)
+            break;
+          const char *candidate_start = after_scan;
+          bool continue_expression = false;
+          while (*candidate_start) {
+            const char *candidate_end = candidate_start;
+            while (*candidate_end && *candidate_end != '\n')
+              candidate_end++;
+            const char *candidate_content = candidate_start;
+            while (candidate_content < candidate_end &&
+                   (*candidate_content == ' ' || *candidate_content == '\t'))
+              candidate_content++;
+            if (candidate_content == candidate_end ||
+                *candidate_content == ';') {
+              candidate_start =
+                  *candidate_end == '\n' ? candidate_end + 1 : candidate_end;
+              continue;
+            }
+            int candidate_indent = measure_indent(candidate_start);
+            if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+                strstr(content, "normalize-rigid? ℓ"))
+              fprintf(
+                  stderr, "[scrutinee-candidate-start] indent=%d line=%.*s\n",
+                  candidate_indent, (int)(candidate_end - candidate_content),
+                  candidate_content);
+            if (*candidate_content == '|' && candidate_content[1] != '>' &&
+                candidate_indent > indent) {
+              subject_end = scan_end;
+              clause_start = candidate_start;
+              clause_end = candidate_end;
+              clause_content = candidate_content;
+              clause_indent = candidate_indent;
+              multiline_subject = true;
+            } else if (candidate_indent > indent) {
+              scan = candidate_start;
+              continue_expression = true;
+            }
+            break;
+          }
+          if (multiline_subject)
+            break;
+          if (continue_expression)
+            continue;
+          break;
+        }
+        if (after_scan == scan)
+          break;
+        scan = after_scan;
+      }
+    }
 
     bool expression_punctuation = false;
     bool existing_clause = false;
+    int expression_depth = 0;
     for (const char *p = content; p < line_end; p++) {
       unsigned char c = (unsigned char)*p;
-      if (c == '|' || (c == '-' && p + 1 < line_end && p[1] == '>')) {
+      if (c == ')' || c == ']' || c == '}') {
+        if (expression_depth > 0)
+          expression_depth--;
+      }
+      if (expression_depth == 0 &&
+          (c == '|' || (c == '-' && p + 1 < line_end && p[1] == '>'))) {
         existing_clause = true;
         break;
       }
@@ -20555,9 +38202,24 @@ static char *desugar_scrutinee_clauses(char *source) {
             c == ' ' || c == '\t' || c >= 0x80)) {
         expression_punctuation = true;
       }
+      if (c == '(' || c == '[' || c == '{')
+        expression_depth++;
     }
     bool pattern_brackets =
-        memchr(content, '[', (size_t)(line_end - content)) != NULL;
+        expression_content < line_end && *expression_content == '[';
+    bool guarded_clause = false;
+    if (clause_content < clause_end && *clause_content == '|') {
+      const char *guard = clause_content + 1;
+      while (guard < clause_end && (*guard == ' ' || *guard == '\t'))
+        guard++;
+      const char *guard_end = guard;
+      while (guard_end < clause_end && *guard_end != ' ' && *guard_end != '\t')
+        guard_end++;
+      char *guard_head = strndup(guard, (size_t)(guard_end - guard));
+      guarded_clause = guard_head && (wisp_guard_is_binary_op(guard_head) ||
+                                      strchr(guard_head, '?'));
+      free(guard_head);
+    }
     int top_level_parens = 0;
     int paren_depth = 0;
     for (const char *p = content; p < line_end; p++) {
@@ -20569,9 +38231,13 @@ static char *desugar_scrutinee_clauses(char *source) {
         paren_depth--;
       }
     }
-    bool tuple_pattern_clause = top_level_parens > 1;
+    bool tuple_pattern_clause = expression_content < line_end &&
+                                *expression_content == '(' &&
+                                top_level_parens > 1;
     bool explicit_match =
         content < line_end && strncmp(content, "(match ", 7) == 0;
+    bool complete_explicit_match =
+        explicit_match && wisp_matching_group_end(content) != NULL;
     /* A guarded `define` is handled by the Wisp definition pass below.
      * Treating its header as a scrutinee here produces the malformed
      * `(match define ... with ...)`, which is especially visible for
@@ -20579,21 +38245,106 @@ static char *desugar_scrutinee_clauses(char *source) {
     bool is_define_header =
         content < line_end && strncmp(content, "define", 6) == 0 &&
         (content + 6 == line_end || content[6] == ' ' || content[6] == '\t');
-    if (content < line_end && indent == 0)
-      function_clause_indent = is_define_header ? indent + 2 : -1;
+    bool is_local_def_header =
+        content < line_end && strncmp(content, "def", 3) == 0 &&
+        (content + 3 == line_end || content[3] == ' ' || content[3] == '\t');
+    bool is_method_header =
+        content < line_end && strncmp(content, "method", 6) == 0 &&
+        (content + 6 == line_end || content[6] == ' ' || content[6] == '\t');
+    if (content < line_end && indent == 0) {
+      bool method_has_arguments =
+          is_method_header && wisp_find_top_level_arrow(content);
+      function_clause_indent =
+          (is_define_header || method_has_arguments) ? indent + 2 : -1;
+    }
+    const char *inline_pipe = wisp_find_top_level_pipe_range(content, line_end);
+    size_t inline_arrow_length = 0;
+    const char *inline_arrow =
+        inline_pipe ? wisp_find_pattern_clause_arrow(inline_pipe + 1, line_end,
+                                                     &inline_arrow_length)
+                    : NULL;
+    if (function_clause_indent >= 0 && indent > function_clause_indent &&
+        inline_pipe && inline_arrow && inline_arrow < line_end) {
+      char *subject = wisp_trim_range_dup(content, inline_pipe);
+      char *pattern = wisp_trim_range_dup(inline_pipe + 1, inline_arrow);
+      char *body =
+          wisp_trim_range_dup(inline_arrow + inline_arrow_length, line_end);
+      if (subject && *subject && wisp_is_tuple_pattern(pattern) && body &&
+          *body) {
+        for (const char *p = line_start; p < content; p++)
+          sb_putc(&out, *p);
+        sb_puts(&out, "(match ");
+        sb_puts(&out, subject);
+        sb_puts(&out, " with | ");
+        sb_puts(&out, pattern);
+        sb_puts(&out, " -> ");
+        sb_puts(&out, body);
+        sb_putc(&out, ')');
+        if (had_newline)
+          sb_putc(&out, '\n');
+        free(subject);
+        free(pattern);
+        free(body);
+        cursor = next_start;
+        continue;
+      }
+      free(subject);
+      free(pattern);
+      free(body);
+    }
     bool plain_identifier = content < line_end;
     for (const char *p = content; p < line_end && plain_identifier; p++)
       if (!(isalnum((unsigned char)*p) || *p == '_' || *p == '-' || *p == '?' ||
             *p == '!'))
         plain_identifier = false;
-    bool candidate = content < line_end && *content != '|' &&
-                     !is_define_header && !existing_clause &&
-                     !pattern_brackets && !tuple_pattern_clause &&
-                     (expression_punctuation || plain_identifier) &&
-                     !(plain_identifier && function_clause_indent >= 0 &&
-                       indent <= function_clause_indent) &&
-                     next_content < next_end && *next_content == '|' &&
-                     next_content[1] != '>' && next_indent > indent;
+    const char *first_token_end = expression_content;
+    while (first_token_end < line_end &&
+           (isalnum((unsigned char)*first_token_end) ||
+            *first_token_end == '_' || *first_token_end == '-' ||
+            *first_token_end == '?' || *first_token_end == '!' ||
+            (unsigned char)*first_token_end >= 0x80))
+      first_token_end++;
+    const char *next_token = first_token_end;
+    while (next_token < line_end && (*next_token == ' ' || *next_token == '\t'))
+      next_token++;
+    bool starts_layout_if = line_end - expression_content > 3 &&
+                            strncmp(expression_content, "if ", 3) == 0;
+    bool application_subject =
+        !starts_layout_if && first_token_end > expression_content &&
+        next_token > first_token_end && next_token < line_end &&
+        (isalnum((unsigned char)*next_token) || *next_token == '_' ||
+         *next_token == '(' || *next_token == '[' ||
+         (unsigned char)*next_token >= 0x80);
+    bool candidate =
+        content < line_end && *content != '|' && !starts_layout_if &&
+        !is_define_header && !is_local_def_header && !is_class_header &&
+        !is_data_header && !is_instance_header && !ends_equation_head &&
+        !member_clause_head && !existing_clause && !complete_explicit_match &&
+        !pattern_brackets && !tuple_pattern_clause &&
+        (paren_depth == 0 || explicit_match || multiline_subject) &&
+        (expression_punctuation || plain_identifier || application_subject) &&
+        !guarded_clause &&
+        !((plain_identifier || application_subject) &&
+          function_clause_indent >= 0 && indent <= function_clause_indent) &&
+        clause_content < clause_end && *clause_content == '|' &&
+        clause_content[1] != '>' && clause_indent > indent;
+    if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+        (strstr(content, "normalize-rigid? ℓ") ||
+         strstr(content, "normalize-rigid? κ") ||
+         strstr(content, "expand-level fuel [] env κ")))
+      fprintf(
+          stderr,
+          "[wisp-scrutinee-candidate] line=[%.*s] indent=%d clause_indent=%d "
+          "pipe=%d subject=%d existing=%d guard=%d parens=%d "
+          "punct=%d plain=%d explicit=%d complete=%d tuple=%d "
+          "fn_indent=%d pattern_brackets=%d starts_if=%d "
+          "multiline=%d candidate=%d\n",
+          (int)(line_end - content), content, indent, clause_indent,
+          clause_content < clause_end && *clause_content == '|',
+          application_subject, existing_clause, guarded_clause, paren_depth,
+          expression_punctuation, plain_identifier, explicit_match,
+          complete_explicit_match, tuple_pattern_clause, function_clause_indent,
+          pattern_brackets, starts_layout_if, multiline_subject, candidate);
     if (!candidate) {
       for (const char *p = line_start; p < line_end; p++)
         sb_putc(&out, *p);
@@ -20613,13 +38364,46 @@ static char *desugar_scrutinee_clauses(char *source) {
       for (const char *p = content; p < line_end; p++)
         sb_putc(&out, *p);
     } else {
-      sb_puts(&out, "(match ");
-      for (const char *p = content; p < line_end; p++)
+      for (const char *p = content; p < expression_content; p++)
         sb_putc(&out, *p);
+      sb_puts(&out, "(match ");
+      char *raw_subject = strndup(expression_content,
+                                  (size_t)(subject_end - expression_content));
+      if (!raw_subject) {
+        out.failed = true;
+        break;
+      }
+      char *desugared_subject =
+          multiline_subject ? desugar_scrutinee_clauses(at, raw_subject) : NULL;
+      char *expanded_subject =
+          multiline_subject
+              ? wisp_expand_expr_snippet(
+                    at, desugared_subject ? desugared_subject : raw_subject)
+              : NULL;
+      const char *subject =
+          expanded_subject
+              ? expanded_subject
+              : (desugared_subject ? desugared_subject : raw_subject);
+      size_t subject_length = strlen(subject);
+      bool group_subject =
+          wisp_match_subject_needs_grouping(subject, subject + subject_length);
+      if (group_subject)
+        sb_putc(&out, '(');
+      for (const char *p = subject; p < subject + subject_length; p++)
+        sb_putc(&out, *p);
+      if (group_subject)
+        sb_putc(&out, ')');
       sb_puts(&out, " with");
+      free(desugared_subject);
+      free(expanded_subject);
+      free(raw_subject);
     }
 
-    const char *scan = next_start;
+    if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+        strstr(source, "normalize-rigid? ℓ"))
+      fprintf(stderr, "[scrutinee-clauses-start] indent=%d start=%.*s\n",
+              clause_indent, (int)(clause_end - clause_start), clause_start);
+    const char *scan = clause_start;
     int consumed = 0;
     while (*scan) {
       const char *clause_end = scan;
@@ -20628,18 +38412,210 @@ static char *desugar_scrutinee_clauses(char *source) {
       const char *clause = scan;
       while (clause < clause_end && (*clause == ' ' || *clause == '\t'))
         clause++;
-      if (measure_indent(scan) != next_indent || clause >= clause_end ||
-          *clause != '|' || clause[1] == '>')
+      if (measure_indent(scan) != clause_indent || clause >= clause_end ||
+          (*clause != '|' && *clause != '_') ||
+          (*clause == '|' && clause[1] == '>'))
         break;
+      size_t clause_arrow_length = 0;
+      const char *clause_arrow = wisp_find_scrutinee_clause_separator(
+          clause, clause_end, &clause_arrow_length);
+      if (clause_arrow && clause_arrow >= clause_end)
+        break;
+      bool guarded_pattern_clause = clause_arrow == NULL;
+      const char *body_start =
+          clause_arrow ? clause_arrow + clause_arrow_length : clause_end;
+      if (clause_arrow) {
+        while (body_start < clause_end &&
+               (*body_start == ' ' || *body_start == '\t'))
+          body_start++;
+      }
+      const char *pattern_limit = clause_arrow ? clause_arrow : clause_end;
+      const char *pattern_start = clause;
+      if (*pattern_start == '|')
+        pattern_start++;
+      while (pattern_start < pattern_limit &&
+             (*pattern_start == ' ' || *pattern_start == '\t'))
+        pattern_start++;
+      const char *guard_pipe =
+          clause_arrow
+              ? wisp_find_top_level_pipe_range(pattern_start, clause_arrow)
+              : NULL;
+      const char *pattern_end = guard_pipe ? guard_pipe : pattern_limit;
+      char *pattern_source = wisp_trim_range_dup(pattern_start, pattern_end);
+      char *guard_source =
+          guard_pipe ? wisp_trim_range_dup(guard_pipe + 1, clause_arrow) : NULL;
+      char *guard_form = guard_pipe && guard_source && *guard_source
+                             ? wisp_expand_condition_snippet(at, guard_source)
+                             : NULL;
+      free(guard_source);
+      bool valid_pattern =
+          pattern_source &&
+          (!guarded_pattern_clause ||
+           wisp_result_match_pattern_candidate(pattern_source));
+      char *grouped_pattern =
+          valid_pattern ? wisp_case_group_pattern(pattern_source) : NULL;
+      free(pattern_source);
+      if (!grouped_pattern || (guard_pipe && !guard_form)) {
+        free(grouped_pattern);
+        free(guard_form);
+        out.failed = true;
+        break;
+      }
+
+      const char *body_scan = *clause_end == '\n' ? clause_end + 1 : clause_end;
+      const char *body_first = body_scan;
+      while (*body_first) {
+        const char *body_line_end = body_first;
+        while (*body_line_end && *body_line_end != '\n')
+          body_line_end++;
+        const char *body_text = body_first;
+        while (body_text < body_line_end &&
+               (*body_text == ' ' || *body_text == '\t'))
+          body_text++;
+        if (body_text < body_line_end && *body_text != ';')
+          break;
+        body_first = *body_line_end == '\n' ? body_line_end + 1 : body_line_end;
+      }
+      bool has_continuation =
+          *body_first && measure_indent(body_first) > clause_indent;
+      if (getenv("MONAD_WISP_STAGE_DEBUG") &&
+          strstr(source, "normalize-rigid? ℓ"))
+        fprintf(stderr,
+                "[scrutinee-clause-debug] clause=%.*s pattern=%s "
+                "body=%.*s continuation=%d\n",
+                (int)(clause_end - clause), clause,
+                grouped_pattern ? grouped_pattern : "<null>",
+                (int)(clause_end - body_start), body_start, has_continuation);
+
       sb_putc(&out, ' ');
-      for (const char *p = clause; p < clause_end; p++)
-        sb_putc(&out, *p);
-      consumed++;
-      scan = *clause_end == '\n' ? clause_end + 1 : clause_end;
+      sb_puts(&out, "| ");
+      if (body_start < clause_end && !has_continuation) {
+        sb_puts(&out, grouped_pattern);
+        if (guard_form) {
+          sb_puts(&out, " | ");
+          sb_puts(&out, guard_form);
+        }
+        sb_puts(&out, " -> ");
+        char *raw_body = strndup(body_start, (size_t)(clause_end - body_start));
+        char *wrapped_body = raw_body ? wisp_wrap_expr(raw_body) : NULL;
+        free(raw_body);
+        if (wrapped_body) {
+          sb_puts(&out, wrapped_body);
+          free(wrapped_body);
+        } else {
+          out.failed = true;
+        }
+        free(grouped_pattern);
+        free(guard_form);
+        consumed++;
+        scan = *clause_end == '\n' ? clause_end + 1 : clause_end;
+        continue;
+      }
+
+      if ((!*body_first || measure_indent(body_first) <= clause_indent) &&
+          body_start == clause_end) {
+        free(grouped_pattern);
+        free(guard_form);
+        out.failed = true;
+        break;
+      }
+      int body_indent =
+          body_start < clause_end ? clause_indent : measure_indent(body_first);
+      const char *body_end = body_first;
+      while (*body_end) {
+        const char *body_line_end = body_end;
+        while (*body_line_end && *body_line_end != '\n')
+          body_line_end++;
+        const char *body_text = body_end;
+        while (body_text < body_line_end &&
+               (*body_text == ' ' || *body_text == '\t'))
+          body_text++;
+        if (body_text < body_line_end && *body_text != ';' &&
+            measure_indent(body_end) <= clause_indent)
+          break;
+        body_end = *body_line_end == '\n' ? body_line_end + 1 : body_line_end;
+      }
+
+      SB body_source;
+      sb_init(&body_source);
+      if (body_start < clause_end) {
+        for (const char *p = body_start; p < clause_end; p++)
+          sb_putc(&body_source, *p);
+      }
+      const char *body_line = body_first;
+      int body_lines = 0;
+      while (body_line < body_end) {
+        const char *body_line_end = body_line;
+        while (body_line_end < body_end && *body_line_end != '\n')
+          body_line_end++;
+        const char *body_text = body_line;
+        while (body_text < body_line_end &&
+               (*body_text == ' ' || *body_text == '\t'))
+          body_text++;
+        if (body_start < clause_end || body_line != body_first)
+          sb_putc(&body_source, '\n');
+        if (body_text == body_line_end || *body_text == ';') {
+          /* Keep blank/comment-only layout lines without making them the
+           * indentation anchor for the branch expression. */
+        } else {
+          int line_indent = measure_indent(body_line);
+          int relative_indent =
+              line_indent > body_indent ? line_indent - body_indent : 0;
+          for (int spaces = 0; spaces < relative_indent; spaces++)
+            sb_putc(&body_source, ' ');
+          for (const char *p = body_text; p < body_line_end; p++)
+            sb_putc(&body_source, *p);
+        }
+        body_lines++;
+        body_line =
+            body_line_end < body_end ? body_line_end + 1 : body_line_end;
+      }
+      char *body_raw = sb_take(&body_source);
+      char *body_clauses = desugar_scrutinee_clauses(at, body_raw);
+      if (getenv("MONAD_WISP_STAGE_DEBUG") && body_raw &&
+          (strstr(body_raw, "expand-level fuel [] env κ") ||
+           strstr(body_raw, "normalize-rigid? κ")))
+        fprintf(stderr, "[wisp-nested-match] raw=[%s] clauses=[%s]\n", body_raw,
+                body_clauses ? body_clauses : "<null>");
+      char *tuple_pattern_body = wisp_expand_nested_tuple_pattern_lambdas(
+          at, body_clauses ? body_clauses : body_raw);
+      const char *body_expression_source =
+          tuple_pattern_body ? tuple_pattern_body
+                             : (body_clauses ? body_clauses : body_raw);
+      const char *body_form = body_expression_source;
+      while (*body_form == ' ' || *body_form == '\t' || *body_form == '\n')
+        body_form++;
+      bool grouped_scrutinee_match = strncmp(body_form, "(match ", 7) == 0 &&
+                                     wisp_is_single_grouped_form(body_form);
+      char *body_expr =
+          grouped_scrutinee_match
+              ? wisp_expand_expr_snippet(at, body_expression_source)
+              : wisp_expand_layout_sequence(at, body_expression_source);
+      free(body_raw);
+      free(body_clauses);
+      free(tuple_pattern_body);
+      if (!body_expr) {
+        free(grouped_pattern);
+        free(guard_form);
+        out.failed = true;
+        break;
+      }
+      sb_puts(&out, grouped_pattern);
+      if (guard_form) {
+        sb_puts(&out, " | ");
+        sb_puts(&out, guard_form);
+      }
+      sb_puts(&out, " -> ");
+      char *wrapped_body = wisp_wrap_expr(body_expr);
+      sb_puts(&out, wrapped_body ? wrapped_body : body_expr);
+      free(wrapped_body);
+      free(body_expr);
+      free(grouped_pattern);
+      free(guard_form);
+      consumed += 1 + body_lines;
+      scan = body_end;
     }
-    if (!explicit_match) {
-      sb_putc(&out, ')');
-    }
+    sb_putc(&out, ')');
     if (had_newline)
       sb_putc(&out, '\n');
     for (int i = 0; i < consumed; i++)
@@ -20649,9 +38625,9 @@ static char *desugar_scrutinee_clauses(char *source) {
 
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring scrutinee clauses");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring scrutinee clauses");
   }
-  free(source);
   return sb_take(&out);
 }
 
@@ -20672,7 +38648,8 @@ static char *desugar_contextual_law_checks(char *source) {
   SB out;
   sb_init(&out);
   if (out.failed)
-    READER_ERROR(1, 1, "out of memory while desugaring contextual law checks");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring contextual law checks");
   const char *cursor = source;
   int laws_indent = -1;
 
@@ -20734,7 +38711,8 @@ static char *desugar_contextual_law_checks(char *source) {
 
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring contextual law checks");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring contextual law checks");
   }
   char *result = sb_take(&out);
   free(source);
@@ -20755,7 +38733,8 @@ static char *desugar_haskell_operator_aliases(char *source) {
   SB out;
   sb_init(&out);
   if (out.failed)
-    READER_ERROR(1, 1, "out of memory while desugaring operator aliases");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring operator aliases");
 
   const char *cursor = source;
   while (*cursor) {
@@ -20825,7 +38804,8 @@ static char *desugar_haskell_operator_aliases(char *source) {
 
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring operator aliases");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring operator aliases");
   }
   free(source);
   return sb_take(&out);
@@ -20906,9 +38886,683 @@ static char *desugar_double_colon_initializers(char *source) {
 
   if (out.failed) {
     sb_free(&out);
-    READER_ERROR(1, 1, "out of memory while desugaring `::` initializers");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring `::` initializers");
   }
   free(source);
+  return sb_take(&out);
+}
+
+static const char *wisp_skip_inline_space(const char *cursor, const char *end) {
+  while (cursor < end && (*cursor == ' ' || *cursor == '\t'))
+    cursor++;
+  return cursor;
+}
+
+static const char *wisp_inline_pattern_end(const char *start, const char *end) {
+  if (!start || start >= end)
+    return NULL;
+  if (*start == '(') {
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char *cursor = start; cursor < end; cursor++) {
+      if (in_string) {
+        if (escaped)
+          escaped = false;
+        else if (*cursor == '\\')
+          escaped = true;
+        else if (*cursor == '"')
+          in_string = false;
+        continue;
+      }
+      if (*cursor == '"') {
+        in_string = true;
+      } else if (*cursor == '(') {
+        depth++;
+      } else if (*cursor == ')' && --depth == 0) {
+        return cursor + 1;
+      }
+    }
+    return NULL;
+  }
+  if (*start == '"') {
+    bool escaped = false;
+    for (const char *cursor = start + 1; cursor < end; cursor++) {
+      if (escaped)
+        escaped = false;
+      else if (*cursor == '\\')
+        escaped = true;
+      else if (*cursor == '"')
+        return cursor + 1;
+    }
+    return NULL;
+  }
+  if (isdigit((unsigned char)*start) ||
+      (*start == '-' && start + 1 < end && isdigit((unsigned char)start[1]))) {
+    const char *cursor = start + (*start == '-');
+    while (cursor < end && (isalnum((unsigned char)*cursor) || *cursor == '_' ||
+                            *cursor == '.'))
+      cursor++;
+    return cursor;
+  }
+  return NULL;
+}
+
+static const char *wisp_inline_pattern_arrow(const char *start,
+                                             const char *end) {
+  const char *pattern_end = wisp_inline_pattern_end(start, end);
+  if (!pattern_end)
+    return NULL;
+  const char *arrow = wisp_skip_inline_space(pattern_end, end);
+  return arrow + 1 < end && arrow[0] == '-' && arrow[1] == '>' ? arrow : NULL;
+}
+
+static const char *wisp_find_inline_clause_pattern(const char *start,
+                                                   const char *end) {
+  for (const char *cursor = start; cursor < end; cursor++) {
+    if (cursor > start && cursor[-1] != ' ' && cursor[-1] != '\t')
+      continue;
+    if (*cursor != '(' && *cursor != '"' && !isdigit((unsigned char)*cursor) &&
+        *cursor != '-')
+      continue;
+    if (wisp_inline_pattern_arrow(cursor, end))
+      return cursor;
+  }
+  return NULL;
+}
+
+static char *wisp_expand_inline_typed_clause_line(const char *line,
+                                                  const char *content,
+                                                  const char *line_end) {
+  if (strncmp(content, "define", 6) != 0 ||
+      (content[6] != ' ' && content[6] != '\t'))
+    return NULL;
+  const char *name_start = content + 6;
+  name_start = wisp_skip_inline_space(name_start, line_end);
+  const char *name_end = name_start;
+  while (name_end < line_end && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  if (name_end == name_start)
+    return NULL;
+  char *name = strndup(name_start, (size_t)(name_end - name_start));
+  if (!name)
+    return NULL;
+  if (!wisp_is_simple_identifier_text(name)) {
+    free(name);
+    return NULL;
+  }
+  const char *mark = wisp_skip_inline_space(name_end, line_end);
+  if (mark + 1 >= line_end || mark[0] != ':' || mark[1] != ':') {
+    free(name);
+    return NULL;
+  }
+  const char *signature_start = wisp_skip_inline_space(mark + 2, line_end);
+
+  const char *first_pattern = NULL;
+  char *parameter_type = NULL;
+  char *return_type = NULL;
+  for (const char *candidate = signature_start; candidate < line_end;
+       candidate++) {
+    if (candidate != signature_start && candidate[-1] != ' ' &&
+        candidate[-1] != '\t')
+      continue;
+    if (*candidate != '(' && *candidate != '"' &&
+        !isdigit((unsigned char)*candidate) &&
+        !(*candidate == '-' && isdigit((unsigned char)candidate[1])))
+      continue;
+    if (!wisp_inline_pattern_arrow(candidate, line_end))
+      continue;
+
+    char *signature = wisp_trim_range_dup(signature_start, candidate);
+    char *param_types[WISP_MAX_PARAMS] = {0};
+    char *effect_names[WISP_MAX_PARAMS] = {0};
+    char *ret_type = NULL;
+    bool valid = wisp_split_arrow_signature(signature, 1, param_types,
+                                            effect_names, &ret_type, NULL);
+    free(signature);
+    if (valid && param_types[0] && ret_type) {
+      first_pattern = candidate;
+      parameter_type = param_types[0];
+      return_type = ret_type;
+      for (int i = 1; i < WISP_MAX_PARAMS; i++)
+        free(param_types[i]);
+      for (int i = 0; i < WISP_MAX_PARAMS; i++)
+        free(effect_names[i]);
+      break;
+    }
+    for (int i = 0; i < WISP_MAX_PARAMS; i++)
+      free(param_types[i]);
+    for (int i = 0; i < WISP_MAX_PARAMS; i++)
+      free(effect_names[i]);
+    free(ret_type);
+  }
+  if (!first_pattern) {
+    free(name);
+    return NULL;
+  }
+
+  SB form;
+  sb_init(&form);
+  sb_puts(&form, "(define (");
+  sb_puts(&form, name);
+  sb_puts(&form, " [__p_0 : ");
+  sb_puts(&form, parameter_type);
+  sb_puts(&form, "] -> ");
+  sb_puts(&form, return_type);
+  sb_puts(&form, ") ");
+
+  const char *clause = first_pattern;
+  bool valid_clauses = true;
+  while (clause < line_end) {
+    const char *arrow = wisp_inline_pattern_arrow(clause, line_end);
+    if (!arrow) {
+      valid_clauses = false;
+      break;
+    }
+    const char *body_start = wisp_skip_inline_space(arrow + 2, line_end);
+    const char *next_clause =
+        wisp_find_inline_clause_pattern(body_start, line_end);
+    const char *body_end = next_clause ? next_clause : line_end;
+    while (body_end > body_start &&
+           (body_end[-1] == ' ' || body_end[-1] == '\t'))
+      body_end--;
+    if (body_start == body_end) {
+      valid_clauses = false;
+      break;
+    }
+    if (clause != first_pattern)
+      sb_putc(&form, ' ');
+    const char *pattern_end = wisp_inline_pattern_end(clause, line_end);
+    for (const char *cursor = clause; cursor < pattern_end; cursor++)
+      sb_putc(&form, *cursor);
+    sb_puts(&form, " -> ");
+    for (const char *cursor = body_start; cursor < body_end; cursor++)
+      sb_putc(&form, *cursor);
+    if (!next_clause)
+      break;
+    clause = next_clause;
+  }
+  sb_putc(&form, ')');
+  free(name);
+  free(parameter_type);
+  free(return_type);
+  if (!valid_clauses || form.failed) {
+    sb_free(&form);
+    return NULL;
+  }
+  (void)line;
+  return sb_take(&form);
+}
+
+static const char *wisp_matching_parenthesis(const char *open,
+                                             const char *end) {
+  int depth = 0;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  for (const char *cursor = open; cursor < end; cursor++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*cursor == '\\')
+        escaped = true;
+      else if ((in_string && *cursor == '"') || (in_char && *cursor == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*cursor == '"') {
+      in_string = true;
+    } else if (*cursor == '\'') {
+      in_char = true;
+    } else if (*cursor == '(') {
+      depth++;
+    } else if (*cursor == ')' && --depth == 0) {
+      return cursor;
+    }
+  }
+  return NULL;
+}
+
+static bool wisp_is_typed_clause_wrapper(const char *open, const char *close) {
+  const char *content = wisp_skip_inline_space(open + 1, close);
+  if (strncmp(content, "define", 6) != 0 ||
+      (content[6] != ' ' && content[6] != '\t'))
+    return false;
+  const char *name_start = wisp_skip_inline_space(content + 6, close);
+  const char *name_end = name_start;
+  while (name_end < close && *name_end != ' ' && *name_end != '\t')
+    name_end++;
+  const char *mark = wisp_skip_inline_space(name_end, close);
+  if (mark + 1 >= close || mark[0] != ':' || mark[1] != ':')
+    return false;
+  const char *signature_start = wisp_skip_inline_space(mark + 2, close);
+  const char *signature_arrow = wisp_find_top_level_arrow(signature_start);
+  if (!signature_arrow || signature_arrow >= close)
+    return false;
+  const char *clause_arrow = wisp_find_top_level_arrow(signature_arrow + 2);
+  return clause_arrow && clause_arrow < close;
+}
+
+static char *wisp_unwrap_typed_clause_definitions(const char *source) {
+  SB out;
+  sb_init(&out);
+  const char *end = source + strlen(source);
+  const char *copied = source;
+  bool in_string = false;
+  bool in_char = false;
+  bool escaped = false;
+  int depth = 0;
+  for (const char *cursor = source; cursor < end; cursor++) {
+    if (in_string || in_char) {
+      if (escaped)
+        escaped = false;
+      else if (*cursor == '\\')
+        escaped = true;
+      else if ((in_string && *cursor == '"') || (in_char && *cursor == '\''))
+        in_string = in_char = false;
+      continue;
+    }
+    if (*cursor == '"') {
+      in_string = true;
+      continue;
+    }
+    if (*cursor == '\'') {
+      in_char = true;
+      continue;
+    }
+    if (*cursor == '(' && depth == 0) {
+      const char *line_start = cursor;
+      while (line_start > source && line_start[-1] != '\n')
+        line_start--;
+      bool only_indent = true;
+      for (const char *scan = line_start; scan < cursor; scan++)
+        if (*scan != ' ' && *scan != '\t')
+          only_indent = false;
+      const char *close =
+          only_indent ? wisp_matching_parenthesis(cursor, end) : NULL;
+      if (close && wisp_is_typed_clause_wrapper(cursor, close)) {
+        for (const char *scan = copied; scan < cursor; scan++)
+          sb_putc(&out, *scan);
+        for (const char *scan = cursor + 1; scan < close; scan++)
+          sb_putc(&out, *scan);
+        copied = close + 1;
+        cursor = close;
+        continue;
+      }
+    }
+    if (*cursor == '(')
+      depth++;
+    else if (*cursor == ')' && depth > 0)
+      depth--;
+  }
+  for (const char *scan = copied; scan < end; scan++)
+    sb_putc(&out, *scan);
+  if (out.failed) {
+    sb_free(&out);
+    return NULL;
+  }
+  return sb_take(&out);
+}
+
+static bool wisp_typed_definition_has_layout_body(const char *next,
+                                                  int indent) {
+  while (*next) {
+    const char *line_end = next;
+    while (*line_end && *line_end != '\n')
+      line_end++;
+    const char *content = next;
+    while (content < line_end && (*content == ' ' || *content == '\t'))
+      content++;
+    if (content == line_end || *content == ';') {
+      next = *line_end == '\n' ? line_end + 1 : line_end;
+      continue;
+    }
+    if (measure_indent(next) <= indent)
+      return false;
+    if ((strncmp(content, ":doc", 4) == 0 &&
+         (content + 4 == line_end || content[4] == ' ' ||
+          content[4] == '\t')) ||
+        (strncmp(content, ":alias", 6) == 0 &&
+         (content + 6 == line_end || content[6] == ' ' ||
+          content[6] == '\t'))) {
+      next = *line_end == '\n' ? line_end + 1 : line_end;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+static char *wisp_normalize_typed_clause_source(const char *source) {
+  char *unwrapped = wisp_unwrap_typed_clause_definitions(source);
+  if (!unwrapped)
+    return NULL;
+
+  SB out;
+  sb_init(&out);
+  const char *cursor = unwrapped;
+  int typed_define_indent = -1;
+  while (*cursor) {
+    const char *line_start = cursor;
+    while (*cursor && *cursor != '\n')
+      cursor++;
+    const char *line_end = cursor;
+    const char *content = line_start;
+    while (content < line_end && (*content == ' ' || *content == '\t'))
+      content++;
+    int indent = measure_indent(line_start);
+    const char *typed_mark =
+        wisp_find_top_level_double_colon_before(content, line_end);
+    bool typed_header = strncmp(content, "define", 6) == 0 &&
+                        (content[6] == ' ' || content[6] == '\t') &&
+                        typed_mark != NULL;
+    if (typed_header) {
+      const char *signature_arrow = wisp_find_top_level_arrow(typed_mark + 2);
+      typed_header = signature_arrow && signature_arrow < line_end;
+    }
+    const char *next_line = *line_end == '\n' ? line_end + 1 : line_end;
+    bool has_layout_body =
+        typed_header &&
+        wisp_typed_definition_has_layout_body(next_line, indent);
+    char *inline_form = has_layout_body ? NULL
+                                        : wisp_expand_inline_typed_clause_line(
+                                              line_start, content, line_end);
+    if (inline_form) {
+      for (const char *scan = line_start; scan < content; scan++)
+        sb_putc(&out, *scan);
+      sb_puts(&out, inline_form);
+      free(inline_form);
+      typed_define_indent = -1;
+    } else {
+      if (typed_header) {
+        typed_define_indent = indent;
+        for (const char *scan = line_start; scan < line_end; scan++)
+          sb_putc(&out, *scan);
+      } else {
+        if (content < line_end && indent <= typed_define_indent)
+          typed_define_indent = -1;
+        const char *arrow =
+            content < line_end ? wisp_find_top_level_arrow(content) : NULL;
+        const char *lhs_end = arrow;
+        while (lhs_end && lhs_end > content &&
+               (lhs_end[-1] == ' ' || lhs_end[-1] == '\t'))
+          lhs_end--;
+        bool operator_value_pattern =
+            typed_define_indent >= 0 && indent > typed_define_indent && arrow &&
+            lhs_end > content + 1 && strchr("+*/%^", content[0]) != NULL &&
+            (content[1] == ' ' || content[1] == '\t');
+        if (operator_value_pattern) {
+          for (const char *scan = line_start; scan < content; scan++)
+            sb_putc(&out, *scan);
+          sb_putc(&out, '(');
+          for (const char *scan = content; scan < lhs_end; scan++)
+            sb_putc(&out, *scan);
+          sb_putc(&out, ')');
+          for (const char *scan = lhs_end; scan < line_end; scan++)
+            sb_putc(&out, *scan);
+        } else {
+          for (const char *scan = line_start; scan < line_end; scan++)
+            sb_putc(&out, *scan);
+        }
+      }
+    }
+    if (*line_end == '\n')
+      sb_putc(&out, '\n');
+    cursor = *line_end == '\n' ? line_end + 1 : line_end;
+  }
+  free(unwrapped);
+  if (out.failed) {
+    sb_free(&out);
+    return NULL;
+  }
+  return sb_take(&out);
+}
+
+static bool wisp_data_identifier_range(const char *start, const char *end) {
+  if (!start || !end || start >= end)
+    return false;
+  unsigned char first = (unsigned char)*start;
+  if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') ||
+        first == '_'))
+    return false;
+  for (const unsigned char *p = (const unsigned char *)start + 1;
+       p < (const unsigned char *)end; p++) {
+    if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+          (*p >= '0' && *p <= '9') || *p == '_' || *p == '-' || *p == '?' ||
+          *p == '!'))
+      return false;
+  }
+  return end - start != 1 || *start != '_';
+}
+
+static bool wisp_data_layout_header(const char *line_start,
+                                    const char *line_end,
+                                    const char **name_start,
+                                    const char **name_end) {
+  const char *text = line_start;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  if (line_end - text < 5 || memcmp(text, "data", 4) != 0 ||
+      (text[4] != ' ' && text[4] != '\t'))
+    return false;
+
+  text += 4;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  const char *name = text;
+  while (text < line_end && *text != ' ' && *text != '\t')
+    text++;
+  if (!wisp_data_identifier_range(name, text) || *name < 'A' || *name > 'Z')
+    return false;
+  const char *tail = text;
+  while (tail < line_end && (*tail == ' ' || *tail == '\t'))
+    tail++;
+  if (tail != line_end)
+    return false;
+
+  *name_start = name;
+  *name_end = text;
+  return true;
+}
+
+static bool wisp_data_layout_field(const char *line_start, const char *line_end,
+                                   const char **field_start,
+                                   const char **field_end,
+                                   const char **type_start,
+                                   const char **type_end) {
+  const char *text = line_start;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  const char *field = text;
+  while (text < line_end && *text != ' ' && *text != '\t' && *text != ':')
+    text++;
+  if (!wisp_data_identifier_range(field, text) || *field < 'a' || *field > 'z')
+    return false;
+  const char *field_limit = text;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  if (text >= line_end || *text != ':' ||
+      (text + 1 < line_end && text[1] == ':'))
+    return false;
+  text++;
+  while (text < line_end && (*text == ' ' || *text == '\t'))
+    text++;
+  const char *type = text;
+  const char *type_limit = line_end;
+  while (type_limit > type && (type_limit[-1] == ' ' || type_limit[-1] == '\t'))
+    type_limit--;
+  if (type >= type_limit)
+    return false;
+
+  *field_start = field;
+  *field_end = field_limit;
+  *type_start = type;
+  *type_end = type_limit;
+  return true;
+}
+
+static void wisp_data_append_range(SB *output, const char *start,
+                                   const char *end) {
+  for (const char *p = start; p < end; p++)
+    sb_putc(output, *p);
+}
+
+static char *wisp_desugar_data_layout_blocks(char *source) {
+  const char *source_end = source + strlen(source);
+  const char *cursor = source;
+  const char *copied_through = source;
+  SB output;
+  bool changed = false;
+
+  while (cursor < source_end) {
+    const char *line_end = cursor;
+    while (line_end < source_end && *line_end != '\n')
+      line_end++;
+    const char *name_start = NULL;
+    const char *name_end = NULL;
+    if (!wisp_data_layout_header(cursor, line_end, &name_start, &name_end)) {
+      cursor = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    int header_indent = measure_indent(cursor);
+    const char *block_start = line_end < source_end ? line_end + 1 : line_end;
+    const char *block_end = block_start;
+    int field_count = 0;
+    bool valid_block = true;
+    for (const char *line = block_start; line < source_end;) {
+      const char *child_end = line;
+      while (child_end < source_end && *child_end != '\n')
+        child_end++;
+      const char *text = line;
+      while (text < child_end && (*text == ' ' || *text == '\t'))
+        text++;
+      if (text == child_end) {
+        block_end = child_end < source_end ? child_end + 1 : child_end;
+        line = block_end;
+        continue;
+      }
+      if (measure_indent(line) <= header_indent)
+        break;
+
+      const char *field_start = NULL;
+      const char *field_end = NULL;
+      const char *type_start = NULL;
+      const char *type_end = NULL;
+      if (!wisp_data_layout_field(line, child_end, &field_start, &field_end,
+                                  &type_start, &type_end)) {
+        valid_block = false;
+        break;
+      }
+      field_count++;
+      block_end = child_end < source_end ? child_end + 1 : child_end;
+      line = block_end;
+    }
+
+    if (!valid_block || field_count == 0) {
+      cursor = line_end < source_end ? line_end + 1 : line_end;
+      continue;
+    }
+
+    if (!changed) {
+      sb_init(&output);
+      changed = true;
+    }
+    wisp_data_append_range(&output, copied_through, cursor);
+    const char *header_content = cursor;
+    while (*header_content == ' ' || *header_content == '\t')
+      header_content++;
+    wisp_data_append_range(&output, cursor, header_content);
+    sb_puts(&output, "layout ");
+    wisp_data_append_range(&output, name_start, name_end);
+    if (line_end < source_end)
+      sb_putc(&output, '\n');
+
+    for (const char *line = block_start; line < block_end;) {
+      const char *child_end = line;
+      while (child_end < block_end && *child_end != '\n')
+        child_end++;
+      const char *text = line;
+      while (text < child_end && (*text == ' ' || *text == '\t'))
+        text++;
+      if (text == child_end) {
+        wisp_data_append_range(&output, line, child_end);
+      } else {
+        const char *field_start = NULL;
+        const char *field_end = NULL;
+        const char *type_start = NULL;
+        const char *type_end = NULL;
+        (void)wisp_data_layout_field(line, child_end, &field_start, &field_end,
+                                     &type_start, &type_end);
+        wisp_data_append_range(&output, line, field_start);
+        sb_putc(&output, '[');
+        wisp_data_append_range(&output, field_start, field_end);
+        sb_puts(&output, " :: ");
+        wisp_data_append_range(&output, type_start, type_end);
+        sb_putc(&output, ']');
+      }
+      if (child_end < source_end)
+        sb_putc(&output, '\n');
+      line = child_end < block_end ? child_end + 1 : child_end;
+    }
+    copied_through = block_end;
+    cursor = block_end;
+  }
+
+  if (!changed)
+    return source;
+  wisp_data_append_range(&output, copied_through, source_end);
+  if (output.failed) {
+    sb_free(&output);
+    return NULL;
+  }
+  return sb_take(&output);
+}
+
+static void wisp_debug_level_constraint_stage(const char *filename,
+                                              const char *stage,
+                                              const char *source) {
+  if (!getenv("MONAD_WISP_STAGE_DEBUG") || !filename || !source ||
+      !strstr(filename, "LevelConstraints.mon"))
+    return;
+  const char *start = strstr(source, "add-offset :: String");
+  if (!start)
+    start = strstr(source, "add-offset : String");
+  const char *end = start ? start : NULL;
+  if (!start)
+    return;
+  while (start > source && start[-1] != '\n')
+    start--;
+  end = start;
+  for (int lines = 0; end < source + strlen(source) && lines < 14; lines++) {
+    const char *newline = strchr(end, '\n');
+    end = newline ? newline + 1 : source + strlen(source);
+  }
+  fprintf(stderr, "\n=== Wisp stage %s ===\n%.*s\n=== end stage ===\n", stage,
+          (int)(end - start), start);
+}
+
+static char *wisp_strip_test_metadata(const char *source) {
+  SB out;
+  sb_init(&out);
+  const char *p = source ? source : "";
+  while (*p) {
+    const char *line_end = strchr(p, '\n');
+    size_t len = line_end ? (size_t)(line_end - p) : strlen(p);
+    const char *text = p;
+    while (text < p + len && (*text == ' ' || *text == '\t'))
+      text++;
+    bool metadata = (size_t)(p + len - text) >= 6 &&
+                    strncmp(text, ":TEST-", 6) == 0;
+    if (!metadata) {
+      for (const char *q = p; q < p + len; q++)
+        sb_putc(&out, *q);
+    }
+    if (line_end)
+      sb_putc(&out, '\n');
+    p = line_end ? line_end + 1 : p + len;
+  }
   return sb_take(&out);
 }
 
@@ -20938,14 +39592,22 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
    * lexer; otherwise an English line beginning with a registered block name
    * (for example "configuration value") is misclassified as executable DSL
    * syntax. */
-  char *reader_input = strdup(source ? source : "");
+  char *reader_input = wisp_strip_test_metadata(source);
   scope.owned[0] = reader_input;
   if (!reader_input) {
-    READER_ERROR(1, 1, "out of memory preparing commentary-free source");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory preparing commentary-free source");
   }
   wisp_normalize_newlines_in_place(reader_input);
   strip_commentary_sections_in_place(reader_input);
   reader_input = desugar_glyph_control_flow(reader_input);
+  scope.owned[0] = reader_input;
+  char *comment_stripped = strip_comments(reader_input);
+  if (!comment_stripped)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while stripping source comments");
+  free(reader_input);
+  reader_input = comment_stripped;
   scope.owned[0] = reader_input;
   char *reader_expanded = reader_syntax_expand(reader_input, filename);
   free(reader_input);
@@ -20958,8 +39620,8 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
       }
       exit(1);
     }
-    READER_ERROR(1, 1,
-                 "out of memory during reader syntax declaration expansion");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory during reader syntax declaration expansion");
   }
   reader_expanded = desugar_double_colon_initializers(reader_expanded);
   scope.owned[0] = reader_expanded;
@@ -20969,19 +39631,50 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
    * ;;; Commentary: and ;;; Code: never reach the lexer. */
   char *section_stripped = reader_expanded;
   wisp_normalize_newlines_in_place(section_stripped);
-  section_stripped = desugar_scrutinee_clauses(section_stripped);
-  scope.owned[0] = section_stripped;
   strip_commentary_sections_in_place(section_stripped);
 
   /* Strip comments first, preserving line structure */
   char *stripped = strip_comments(section_stripped);
+  wisp_debug_level_constraint_stage(filename, "comments-stripped", stripped);
   if (!stripped)
-    READER_ERROR(1, 1, "out of memory while stripping source comments");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while stripping source comments");
   free(section_stripped);
   scope.owned[0] = NULL;
   scope.owned[1] = stripped;
+  char *protected_match_source = wisp_protect_multiline_parenthesized_matches(
+      stripped, &scope.protected_matches, &scope.protected_match_count);
+  if (!protected_match_source &&
+      wisp_has_multiline_parenthesized_match(stripped))
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory protecting nested multiline matches");
+  if (protected_match_source) {
+    free(stripped);
+    stripped = protected_match_source;
+    scope.owned[1] = stripped;
+  }
+  char *typed_clause_source = wisp_normalize_typed_clause_source(stripped);
+  if (!typed_clause_source)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory normalizing typed match clauses");
+  free(stripped);
+  stripped = typed_clause_source;
+  scope.owned[1] = stripped;
+  char *grouped_union_signatures = wisp_group_union_signature_types(stripped);
+  if (!grouped_union_signatures)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while grouping union type signatures");
+  free(stripped);
+  stripped = grouped_union_signatures;
+  scope.owned[1] = stripped;
   strip_define_pipe_comments_in_place(stripped);
   strip_org_drawers_in_place(stripped);
+  char *operator_sections = wisp_expand_operator_sections(stripped);
+  if (operator_sections) {
+    free(stripped);
+    stripped = operator_sections;
+    scope.owned[1] = stripped;
+  }
 
   /* 2D Fraction Desugaring */
   stripped = desugar_fractions(stripped);
@@ -20990,25 +39683,96 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   scope.owned[1] = stripped;
   stripped = desugar_haskell_operator_aliases(stripped);
   scope.owned[1] = stripped;
+  {
+    char *constant_patterns = NULL;
+    if (!wisp_fold_integer_pattern_clauses(stripped, &constant_patterns))
+      READER_ERROR_ID(
+          MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+          "out of memory while folding integer pattern expressions");
+    if (constant_patterns) {
+      free(stripped);
+      stripped = constant_patterns;
+      scope.owned[1] = stripped;
+    }
+  }
 
   /* Top-level :Keyword lines are module metadata, not executable code.
    * Blank them before Wisp detection, arity prescan, and token lowering so
    * arbitrary payloads like 0.0.1, names, tags, URLs, or prose never reach
    * the reader as expressions. Newlines are preserved for diagnostics. */
   strip_toplevel_module_metadata_in_place(stripped);
+  parser_set_context(filename, stripped);
+  parser_set_original_source(source);
+  wisp_register_fixities_from_source(stripped);
+  char *data_layout_source = wisp_desugar_data_layout_blocks(stripped);
+  if (!data_layout_source)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while normalizing data layout fields");
+  if (data_layout_source != stripped) {
+    free(stripped);
+    stripped = data_layout_source;
+    scope.owned[1] = stripped;
+  }
   stripped = wisp_desugar_type_where(stripped);
   wisp_normalize_type_definition_equals(stripped);
   {
+    char *pattern_source = wisp_desugar_pattern_declarations(stripped);
+    if (!pattern_source)
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while lowering pattern synonyms");
+    free(stripped);
+    stripped = pattern_source;
+    scope.owned[1] = stripped;
+  }
+  {
+    bool mutual_blocks_changed = false;
+    char *mutual_blocks =
+        wisp_desugar_mutual_blocks(stripped, &mutual_blocks_changed);
+    if (mutual_blocks_changed) {
+      if (!mutual_blocks)
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                        "out of memory while expanding mutual declarations");
+      free(stripped);
+      stripped = mutual_blocks;
+      scope.owned[1] = stripped;
+    }
+    wisp_debug_level_constraint_stage(filename, "pre-guarded-definitions",
+                                      stripped);
+    char *guarded_definitions = wisp_desugar_agda_guarded_definitions(stripped);
+    if (!guarded_definitions)
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while lowering guarded definitions");
+    if (guarded_definitions != stripped) {
+      free(stripped);
+      stripped = guarded_definitions;
+      scope.owned[1] = stripped;
+    }
+    wisp_debug_level_constraint_stage(filename, "guarded-definitions",
+                                      stripped);
     char *typed_definitions = wisp_desugar_colon_definitions(stripped);
     if (!typed_definitions)
-      READER_ERROR(1, 1, "out of memory while desugaring typed definitions");
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory while desugaring typed definitions");
     free(stripped);
     stripped = typed_definitions;
     scope.owned[1] = stripped;
+    wisp_debug_level_constraint_stage(filename, "typed-definitions", stripped);
     char *typed_lambdas = wisp_desugar_typed_lambda_literals(stripped);
     free(stripped);
     stripped = typed_lambdas;
     scope.owned[1] = stripped;
+    wisp_debug_level_constraint_stage(filename, "typed-lambdas", stripped);
+  }
+  {
+    char *local_bindings = wisp_desugar_local_binding_continuations(stripped);
+    if (!local_bindings)
+      READER_ERROR_ID(
+          MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+          "out of memory while expanding local binding continuations");
+    free(stripped);
+    stripped = local_bindings;
+    scope.owned[1] = stripped;
+    wisp_debug_level_constraint_stage(filename, "local-bindings", stripped);
   }
 
   /* Check if file has any wisp-style lines at all */
@@ -21039,7 +39803,9 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   if (!has_wisp) {
     g_is_known_function = pure_is_known_function;
     parser_set_context(filename, stripped);
-    ASTList result = parse_all(stripped);
+    char *inline_generator = wisp_expand_inline_generate_arrow(stripped);
+    ASTList result = parse_all(inline_generator ? inline_generator : stripped);
+    free(inline_generator);
     result = macro_expand_all(result.exprs, result.count);
     scope.owned[1] = NULL;
     free(stripped);
@@ -21050,8 +39816,8 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   /* Build arity table */
   ArityTable *t = &scope.arities;
   if (g_ffi_arities_init)
-    for (int i = 0; i < ARITY_BUCKETS; i++)
-      for (ArityEntry *e = g_ffi_arities.buckets[i]; e; e = e->next)
+    for (size_t i = 0; i < arity_bucket_count(&g_ffi_arities); i++)
+      for (ArityEntry *e = arity_bucket_at(&g_ffi_arities, i); e; e = e->next)
         arity_set_with_kinds(t, e->name, e->arity, e->param_kinds);
 
   arity_set(t, "match", -1);
@@ -21069,6 +39835,14 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   arity_set(t, "assert-eq", 3);
   arity_set(t, "check-laws", 2);
   arity_set(t, "check-laws-seeded", 4);
+  /* Compiler-owned shaped-array primitives. `generate` accepts either an
+   * inferred-shape callback or explicit dimensions plus a callback. */
+  arity_set(t, "generate", -1);
+  arity_set(t, "extent", 2);
+  /* Lambda is a two-operand form in layout calls too: parameter list, body.
+   * Without this arity, `generate dims (lambda (r c) body)` is split into
+   * separate expressions when it appears inside a Wisp method body. */
+  arity_set(t, "lambda", 2);
   arity_set(t, "method", -1);
   arity_set(t, "type", -1);
   /* def inside a function body must NOT be given arity 2 by wisp —
@@ -21100,22 +39874,183 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   arity_set(t, "or", 2);
 
   if (t->failed)
-    READER_ERROR(1, 1, "out of memory while building Wisp arity table");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while building Wisp arity table");
 
   arity_prescan(t, stripped);
+  arity_prescan_indexed_data(t, source);
+  arity_prescan_indexed_data(t, stripped);
+  arity_prescan_method_headers(t, stripped);
   if (t->failed)
-    READER_ERROR(1, 1, "out of memory while prescanning Wisp arities");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while prescanning Wisp arities");
+  /* Pattern lowering and scoped expression expansion consult the active
+   * table, not just the explicit `at` argument. Publish the completed
+   * source-local view before those passes classify constructor names. */
+  g_active_wisp_arities = t;
+  wisp_debug_level_constraint_stage(filename, "before-result-pattern-matches",
+                                    stripped);
+  char *result_pattern_matches =
+      wisp_desugar_result_pattern_matches(t, stripped);
+  if (!result_pattern_matches)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while lowering result pattern matches");
+  free(stripped);
+  stripped = result_pattern_matches;
+  scope.owned[1] = stripped;
+  /* This lowering can create multiline parenthesized matches that did not
+   * exist during the initial protection pass. Keep them atomic through the
+   * remaining Wisp tokenization and restore them before reader parsing. */
+  WispProtectedBracket *generated_matches = NULL;
+  size_t generated_match_count = 0;
+  char *protected_generated_matches =
+      wisp_protect_multiline_parenthesized_matches(stripped, &generated_matches,
+                                                   &generated_match_count);
+  if (!protected_generated_matches &&
+      wisp_has_multiline_parenthesized_match(stripped))
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory protecting generated multiline matches");
+  if (protected_generated_matches) {
+    size_t total_matches = scope.protected_match_count + generated_match_count;
+    WispProtectedBracket *combined_matches =
+        realloc(scope.protected_matches,
+                total_matches * sizeof(*scope.protected_matches));
+    if (!combined_matches) {
+      free(protected_generated_matches);
+      for (size_t i = 0; i < generated_match_count; i++) {
+        free(generated_matches[i].placeholder);
+        free(generated_matches[i].literal);
+      }
+      free(generated_matches);
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory retaining generated multiline matches");
+    }
+    memcpy(combined_matches + scope.protected_match_count, generated_matches,
+           generated_match_count * sizeof(*generated_matches));
+    free(generated_matches);
+    scope.protected_matches = combined_matches;
+    scope.protected_match_count = total_matches;
+    free(stripped);
+    stripped = protected_generated_matches;
+    scope.owned[1] = stripped;
+  }
+  wisp_debug_level_constraint_stage(filename, "result-pattern-matches",
+                                    stripped);
 
+  /* Explicit layout matches can occur inside a clause body, where the
+   * ordinary line collector sees only the `match ... with` header and leaves
+   * its clauses as sibling expressions. Normalize nested matches against the
+   * complete source before those lines are split into Wisp tokens. */
+  char *layout_matches;
+  while ((layout_matches = wisp_expand_nested_case_layout(t, stripped, true)) !=
+         NULL) {
+    free(stripped);
+    stripped = layout_matches;
+    scope.owned[1] = stripped;
+  }
+
+  /* Surface cons patterns also contain `.`. Prescanning those tokens can
+   * overwrite the builtin's callable arity, so restore it before lowering
+   * expression bodies. */
+  arity_set(t, ".", 2);
+
+  /* Guard bars inside an explicit lambda belong to that lambda, never to an
+   * enclosing method or local binding. Lower them before layout collectors
+   * inspect individual physical lines. */
+  char *guarded_lambdas;
+  while ((guarded_lambdas =
+              wisp_expand_nested_lambda_body(t, stripped, true)) != NULL) {
+    free(stripped);
+    stripped = guarded_lambdas;
+    scope.owned[1] = stripped;
+  }
+  char *parenthesized_guards;
+  while ((parenthesized_guards =
+              wisp_expand_parenthesized_guard_lambda(t, stripped)) != NULL) {
+    free(stripped);
+    stripped = parenthesized_guards;
+    scope.owned[1] = stripped;
+  }
+  char *guarded_generator =
+      wisp_expand_explicit_matrix_guard_generator(stripped);
+  if (guarded_generator) {
+    free(stripped);
+    stripped = guarded_generator;
+    scope.owned[1] = stripped;
+  }
+  char *guarded_local_bindings = wisp_desugar_guarded_local_bindings(stripped);
+  if (!guarded_local_bindings)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring guarded local bindings");
+  free(stripped);
+  stripped = guarded_local_bindings;
+  scope.owned[1] = stripped;
   char *guard_continuations =
       wisp_desugar_local_guard_continuations(t, stripped);
   free(stripped);
   stripped = guard_continuations;
   scope.owned[1] = stripped;
-
+  wisp_debug_level_constraint_stage(filename, "guard-continuations", stripped);
+  char *scrutinee_clauses = desugar_scrutinee_clauses(t, stripped);
+  if (!scrutinee_clauses)
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while desugaring scrutinee clauses");
+  free(stripped);
+  stripped = scrutinee_clauses;
+  scope.owned[1] = stripped;
+  wisp_debug_level_constraint_stage(filename, "scrutinee-clauses", stripped);
+  char *inline_generator = wisp_expand_inline_generate_arrow(stripped);
+  if (inline_generator) {
+    free(stripped);
+    stripped = inline_generator;
+    scope.owned[1] = stripped;
+  }
+  char *compact_arithmetic = wisp_expand_compact_arithmetic(stripped);
+  if (compact_arithmetic) {
+    free(stripped);
+    stripped = compact_arithmetic;
+    scope.owned[1] = stripped;
+  }
+  char *layout_cases;
+  while (true) {
+    ArityTable case_arities;
+    if (!wisp_clone_arity_table(&case_arities, t))
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory preparing case-layout arities");
+    layout_cases =
+        wisp_expand_nested_case_layout(&case_arities, stripped, false);
+    arity_free(&case_arities);
+    if (!layout_cases)
+      break;
+    free(stripped);
+    stripped = layout_cases;
+    scope.owned[1] = stripped;
+  }
+  if (strstr(stripped, "def (")) {
+    char *tuple_pattern_lambdas =
+        wisp_expand_nested_tuple_pattern_lambdas(t, stripped);
+    if (tuple_pattern_lambdas && strcmp(tuple_pattern_lambdas, stripped) != 0) {
+      free(stripped);
+      stripped = tuple_pattern_lambdas;
+      scope.owned[1] = stripped;
+    } else {
+      free(tuple_pattern_lambdas);
+    }
+  }
+  if (getenv("MONAD_WISP_DUMP") && filename &&
+      (strstr(filename, "Target/X64/Select.mon") ||
+       strstr(filename, "Semantics/X64.mon") ||
+       strstr(filename, "Alloc/Color.mon") ||
+       strstr(filename, "Bootstrap/GraphCheck.mon")))
+    fprintf(stderr,
+            "\n=== transformed %s source ===\n%s\n"
+            "=== end transformed %s source ===\n",
+            filename, stripped, filename);
   /* Build flat token stream */
   scope.stream = build_token_stream(stripped, t);
   if (scope.stream.failed)
-    READER_ERROR(1, 1, "out of memory while building Wisp token stream");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory while building Wisp token stream");
   WTokenStream *s = &scope.stream;
 
   /* Parse all top-level expressions */
@@ -21123,7 +40058,8 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   sb_init(out);
   scope.builder_active = true;
   if (out->failed)
-    READER_ERROR(1, 1, "out of memory initializing Wisp output builder");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory initializing Wisp output builder");
   bool first = true;
   while (s->pos < s->count) {
     if (!first)
@@ -21133,11 +40069,36 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   }
 
   if (out->failed)
-    READER_ERROR(1, 1, "out of memory expanding Wisp syntax");
+    READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                    "out of memory expanding Wisp syntax");
 
   char *transformed = sb_take(out);
   scope.builder_active = false;
   scope.owned[2] = transformed;
+
+  if (scope.protected_matches) {
+    char *restored = wisp_restore_multiline_brackets(
+        transformed, scope.protected_matches, scope.protected_match_count);
+    if (!restored)
+      READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, 1, 1,
+                      "out of memory restoring nested multiline matches");
+    free(transformed);
+    transformed = restored;
+    scope.owned[2] = transformed;
+    for (size_t i = 0; i < scope.protected_match_count; i++) {
+      free(scope.protected_matches[i].placeholder);
+      free(scope.protected_matches[i].literal);
+    }
+    free(scope.protected_matches);
+    scope.protected_matches = NULL;
+    scope.protected_match_count = 0;
+  }
+
+  if (getenv("MONAD_WISP_EXPANDED_DEBUG") && filename &&
+      (strstr(filename, "LevelConstraints.mon") ||
+       strstr(filename, "wisp_unicode_context.mon")))
+    fprintf(stderr, "\n=== focused Wisp source ===\n%s\n=== end ===\n",
+            transformed);
 
   if (g_wisp_trace_enabled) {
     fprintf(stderr, "\n=== wisp expanded (%s) ===\n%s\n=== end ===\n\n",
@@ -21156,7 +40117,6 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
   }
 
   /* Install param-kind hook so reader.c can do automatic infix detection */
-  g_active_wisp_arities = t;
   g_param_kind_is_func = wisp_param_kind_is_func;
   g_is_known_function = wisp_is_known_function;
 
@@ -21198,7 +40158,6 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
       form->list.items[2] = judgment;
     }
   }
-
   scope.owned[2] = NULL;
   free(transformed);
   scope.owned[1] = NULL;
@@ -21212,8 +40171,8 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
     memset(&g_ffi_arities, 0, sizeof(g_ffi_arities));
     g_ffi_arities_init = true;
   }
-  for (int i = 0; i < ARITY_BUCKETS; i++)
-    for (ArityEntry *e = t->buckets[i]; e; e = e->next)
+  for (size_t i = 0; i < arity_bucket_count(t); i++)
+    for (ArityEntry *e = arity_bucket_at(t, i); e; e = e->next)
       arity_set_with_kinds(&g_ffi_arities, e->name, e->arity, e->param_kinds);
 
   arity_free(t);

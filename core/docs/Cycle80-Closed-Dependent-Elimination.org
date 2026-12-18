@@ -1,0 +1,80 @@
+#+TITLE: Cycle 80 — Closed Dependent Elimination & Constructive No-Confusion
+#+AUTHOR: Laluxx
+#+PROPERTY: header-args :eval never
+
+* Research sources
+- Jesper Cockx et al., Building a Correct-by-Construction Type Checker,
+  https://jesper.cx/files/building-a-cbc-type-checker.pdf
+- Agda Core upstream src/Agda/Core/{Rules/Typing,Checkers/TypeCheck,Reduce}:
+  https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- Cockx, Devriese, Piessens, Eliminating Dependent Pattern Matching Without K:
+  https://doi.org/10.1017/S0956796816000174
+- Jesper Cockx, Dependent pattern matching and proof-relevant unification,
+  https://www.cs.tufts.edu/~nr/cs257/archive/jesper-cockx/thesis-final-digital.pdf
+
+* Exact implementation boundary
+This cycle builds a *restricted nonrecursive case eliminator* on the
+canonical SCExpr and existing CheckedSignature/KernelSignature. It does NOT
+add another AST, an oracle registry, or a conversion-by-evaluation axiom.
+
+** Certified closed case
+Rules/ClosedCaseElimination.mon:
+- Resolved family member and CertifiedInductive from ONE KernelSignature.
+- Scrutinee evidence: ordinary HasType or checked canonical constructor.
+- Motive typed in the context extended by the family value.
+- Original constructor list, structurally lifted to the current context.
+- Proof-producing checks on *every* dependent branch Pi telescope.
+- An exact source inventory; missing, extra and repeated arms are rejected.
+- Result type is motive instantiated at the ORIGINAL scrutinee.
+
+Rules/KernelCaseTyping.mon extends the existing HasType, rather than
+fabricating TyCase in the older global-only signature. A new rule accepts
+exactly the checked premises above. It is a candidate trusted object-logic
+rule for the closed, nonrecursive eliminator fragment.
+
+** Computation
+Reduce/KernelIota.mon selects a branch from checked alternatives and
+constructs source and target without allowing a caller to choose them.
+It cannot certify dependent subject reduction until the branch application
+lemma and substitution theorem have been mechanically established.
+
+Rules/CaseSpineFusion.mon gives total application, renaming, substitution
+and head evaluation over the canonical term grammar. The implementation
+remains first-order and total.
+
+** Constructive no-confusion, without K
+Rules/NoConfusionElimination.mon constructs the equality-elimination
+candidate using J. The logical refutation is only authorized if the
+kernel checks a function from the identity type to a separately admitted
+empty family. In particular, a numeric constructor-tag inequality cannot
+be used as the conclusion (Con c xs = Con d ys) -> Empty.
+
+The Agda proof candidate Cycle80/FiniteNoConfusion.agda demonstrates the
+standard finite datatype Code/transport argument; *it is unchecked in
+this environment*. It does not assert a general theorem for indexed GADTs.
+
+* Explicitly unfulfilled kernel requirements
+1. A single signature judgment supporting interleaved ordinary globals,
+   data and record families. The existing global prefix restriction remains.
+2. Termination/positivity certificates for mutual recursive families.
+3. Dependent substitution preservation, especially the two binders of J.
+4. The branch-application typing lemma; subject reduction for iota.
+5. Full proof-producing constructor/case infer/check in monadc.
+6. Universe-polymorphic inductive and indexed GADT elimination with
+   higher-dimensional equality transports and without axiom K.
+7. Mechanical proof checking with Agda and native compilation with monadc.
+
+* Cycle 81 — implementation dependencies
+- Prove that a checked constructor argument telescope yields a typed
+  application of the original branch function at the same motive type.
+- Construct a KernelConverts step for iota *only from that proof*.
+- Implement J-based no-confusion for admitted closed families, including a
+  certified empty-family eliminator. No arbitrary tag proof constructors.
+- Generalize to dependent fields, preserving equality transports.
+- Regression-gate rejected recursors, malformed family indices, and
+  partial source transactions. Then work toward actual monadc acceptance.
+
+* Release honesty
+The Python tests are source contracts and independent finite-model
+oracles. They do not execute Monad .mon modules. No monadc or Agda binary
+was found; no trusted native acceptance or mechanical proof is claimed.

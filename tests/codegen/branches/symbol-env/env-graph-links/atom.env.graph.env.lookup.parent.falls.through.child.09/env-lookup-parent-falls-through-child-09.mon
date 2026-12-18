@@ -27,6 +27,6 @@
 :TEST-EXPECT-STDOUT-B64 MTQK
 
 (module Main)
-(define x 12)
+(define x (Int 12))
 (define (f [y : Int] -> Int) (+ x y))
 (show (f 2))

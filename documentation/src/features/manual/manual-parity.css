@@ -1,0 +1,24 @@
+/* Cycle 36 · semantic Nytrix color vocabulary and combined chapter collections.
+   Inherits the global color tokens: every tone remains legible in dark mode. */
+.manual-agda-app .manual-library__page .manual-library__chapter-icon{
+  flex:0 0 15px;width:15px;height:15px;opacity:.96;
+}
+.manual-agda-app .manual-library__chapter-icon--theory{color:var(--manual-code-keyword,var(--ui-accent))}
+.manual-agda-app .manual-library__chapter-icon--syntax{color:var(--manual-code-string,var(--ui-accent))}
+.manual-agda-app .manual-library__chapter-icon--runtime{color:var(--manual-code-number,var(--ui-accent))}
+.manual-agda-app .manual-library__chapter-icon--tools{color:var(--ui-accent)}
+.manual-agda-app .manual-library__chapter-icon--guide{color:var(--ui-strong)}
+.manual-agda-app .manual-library__chapter-icon--meta{color:var(--ui-muted)}
+.manual-agda-app .manual-library__page.is-active .manual-library__chapter-icon{color:var(--ui-accent)}
+.manual-agda-app .manual-library__group--generated .manual-library__group-header{border-top:1px solid var(--ui-line);padding-top:14px}
+.manual-agda-app .manual-library__page:focus-visible,.manual-agda-app .manual-library__group-header:focus-visible{
+  outline:2px solid var(--ui-accent);outline-offset:2px
+}
+.manual-agda-app .manual-paper__document .manual-original-credit{font-family:var(--ui-text,system-ui);font-size:.78em;line-height:1.65;color:var(--ui-muted)}
+.manual-agda-app .manual-paper__document .manual-original-credit a{color:var(--ui-accent)}
+
+.manual-agda-app .manual-paper__upstream{display:inline-flex;align-items:center;gap:6px;border:0;background:transparent;
+ color:var(--ui-muted);font:600 11px/1.4 var(--ui-text,system-ui);text-decoration:none;padding:8px;white-space:nowrap}
+.manual-agda-app .manual-paper__upstream:hover{color:var(--ui-accent)}
+.manual-agda-app .manual-paper__upstream .nytrix{width:13px;height:13px;flex:0 0 13px}
+@container reading-host (max-width:760px){.manual-agda-app .manual-paper__upstream span:not(.nytrix){display:none}}

@@ -95,6 +95,9 @@ define barcan-sexp :: Formula
 define barcan-math :: Formula
   ∀x. □Fx -> □∀x. Fx
 
+| The formula reader is scoped by the explicit Formula result type above.
+| An unannotated assignment does not supply enough context to choose this
+| mathematical syntax, so keep such definitions typed at their declaration.
 
 show render-formula barcan-sexp
 show render-formula barcan-math

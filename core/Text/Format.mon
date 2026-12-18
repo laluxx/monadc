@@ -35,21 +35,21 @@ define int-digit-text :: Int -> String
   9 -> "9"
 
 
-define positive-int->text :: Int -> String
+define positive-int-to-text :: Int -> String
   value | < 10      -> (int-digit-text value)
-        | otherwise -> ((positive-int->text (value / 10)) ++ (int-digit-text (value % 10)))
+        | otherwise -> ((positive-int-to-text (value / 10)) ++ (int-digit-text (value % 10)))
 
 
-define negative-int->text :: Int -> String
-  value | (> value -10) -> int-digit-text (0 - value)
+define negative-int-to-text :: Int -> String
+  value | > -10        -> int-digit-text (0 - value)
         | otherwise ->
-            (negative-int->text (value / 10)) ++ (int-digit-text (0 - (value % 10)))
+            (negative-int-to-text (value / 10)) ++ (int-digit-text (0 - (value % 10)))
 
 
 define int->text :: Int -> String
   value | = 0       -> "0"
-        | < 0       -> ("-" ++ (negative-int->text value))
-        | otherwise -> (positive-int->text value)
+        | < 0       -> ("-" ++ (negative-int-to-text value))
+        | otherwise -> (positive-int-to-text value)
 
 
 tests

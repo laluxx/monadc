@@ -1,12 +1,38 @@
 /// emit_io.c — writer, errors, profiles, and tracing
 //// Implementation
 /* Text writer, bounded error reporting, and trace hook for the emit layer. */
-#include "emit_internal.h"
 #include "emit_compat.h"
+#include "emit_internal.h"
+
+#include "../compat.h"
+#include "../compiler_diagnostic.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+
+static MONAD_THREAD_LOCAL const MonDiagnosticPolicy *active_diagnostic_policy;
+
+const MonDiagnosticPolicy *
+emit_set_diagnostic_policy(const MonDiagnosticPolicy *policy) {
+  const MonDiagnosticPolicy *previous = active_diagnostic_policy;
+  active_diagnostic_policy = policy;
+  return previous;
+}
+
+const MonDiagnosticPolicy *emit_active_diagnostic_policy(void) {
+  return active_diagnostic_policy;
+}
+
+bool emit_json_diagnostics_active(void) {
+  const MonDiagnosticPolicy *policy = active_diagnostic_policy;
+  return policy && policy->format == MON_DIAGNOSTIC_FORMAT_JSON;
+}
+
+bool emit_debug_env_enabled(const char *name) {
+  return !emit_json_diagnostics_active() && name &&
+         emit_env_truthy(getenv(name));
+}
 
 bool native_writer_reserve(native_writer_t *w, size_t extra) {
   if (!w || extra == 0)
@@ -88,6 +114,8 @@ void native_set_err(char *err, size_t err_len, const char *fmt, ...) {
  * environment spelling is normalized to MONAD_EMIT_TRACE_FOO.
  */
 bool trace_enabled(const char *channel) {
+  if (emit_json_diagnostics_active())
+    return false;
   if (emit_env_truthy(getenv("MONAD_EMIT_TRACE")))
     return true;
   if (!channel || !channel[0])

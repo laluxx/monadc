@@ -1,0 +1,170 @@
+:TEST-ID tests.type-system.first-class-union-parameter
+:TEST-CONTEXT monadc.context.types.typekind-enum
+:TEST-PURPOSE Union, top, bottom, optional types, Any predicates, safe true- and false-branch narrowing, and mixed-branch joins preserve their type and runtime behavior.
+:TEST-ATOM Union and Any functions preserve runtime tags; Int? and Bool? predicates distinguish them; nil tests narrow optional tuple values; true branches safely narrow Int | Bool, Int?, and Any values, while false branches narrow Int | Bool to Bool and Int? to Nil; mixed Int | Bool branches return the selected value; Never and Int? obey bottom/nullable algebra.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-EXPECT-STDOUT-B64 b2sKNDIKdHJ1ZQpUcnVlCkZhbHNlCkZhbHNlClRydWUKVHJ1ZQpGYWxzZQpGYWxzZQpGYWxzZQpUcnVlCkZhbHNlCjQzCjAKNDMKMApUcnVlCkZhbHNlClRydWUKRmFsc2UKNDIKbmlsCjQyCm5pbAo0MgpmYWxzZQo0MgpmYWxzZQo0Mgp0cnVlCjQyCm5pbAp0cnVlCjQyCm9rCm9rCm9rCm9rCm9rCm9rCm9rCm9rCm9rCm9rCjQyCnRydWUKNDIKdHJ1ZQo0Mgp0cnVlCjQyCm5pbApuaWwKdHJ1ZQo0Mgo=
+import Data.Tuple
+module Main
+
+type Scalar = Int | Bool
+type OptionalInt = Int?
+type MaybeScalar = Int? | Bool
+
+define describe :: (Int | Bool) -> String
+  _ -> "ok"
+
+define preserve :: (Int | Bool) -> (Int | Bool)
+  value -> value
+
+define preserve-reversed :: (Bool | Int) -> (Bool | Int)
+  value -> value
+
+define preserve-unparenthesized :: Int | Bool -> Int | Bool
+  value -> value
+
+define reorder-union :: ((Bool | Int) | Bool) -> (Int | Bool)
+  value -> value
+
+define make-union :: Bool -> (Int | Bool)
+  True -> 42
+  False -> True
+
+define preserve-optional :: Int? -> Int?
+  value -> value
+
+define preserve-optional-alias :: OptionalInt -> OptionalInt
+  value -> value
+
+define make-nil-optional-alias :: () -> OptionalInt
+  _ -> nil
+
+define preserve-maybe-scalar :: MaybeScalar -> MaybeScalar
+  value -> value
+
+define preserve-any :: Any -> Any
+  value -> value
+
+define is-int-member :: (Int | Bool) -> Bool
+  value -> Int? value
+
+define is-bool-member :: (Int | Bool) -> Bool
+  value -> Bool? value
+
+define is-int-any :: Any -> Bool
+  value -> Int? value
+
+define is-bool-any :: Any -> Bool
+  value -> Bool? value
+
+define increment-union-if-int :: (Int | Bool) -> Int
+  value -> if (Int? value) then value + 1 else 0
+
+define increment-optional-if-int :: Int? -> Int
+  value -> if (Int? value) then value + 1 else 0
+
+define truth-if-bool :: Any -> Bool
+  value -> if (Bool? value) then value else False
+
+define bool-if-not-int :: (Int | Bool) -> Bool
+  value -> if (Int? value) then False else value
+
+define return-nil-if-not-int :: Int? -> Int?
+  value -> if (Int? value) then 42 else value
+
+define first-optional-tuple-item :: (Int, Bool)? -> Int?
+  pair -> if (__is-nil pair) then nil else fst pair
+
+define join-union-branches :: Bool -> (Int | Bool)
+  condition -> if condition then 42 else False
+
+define choose-union-int-branch :: () -> (Int | Bool)
+  _ -> if True then 42 else False
+
+define choose-union-bool-branch :: () -> (Int | Bool)
+  _ -> if False then 42 else False
+
+define describe-alias :: Scalar -> String
+  _ -> "ok"
+
+define describe-bottom :: (Int | Never) -> String
+  _ -> "ok"
+
+define describe-top :: (Int | Any) -> String
+  _ -> "ok"
+
+define describe-reversed :: (Bool | Int) -> String
+  _ -> "ok"
+
+define describe-duplicate :: (Int | Int) -> String
+  _ -> "ok"
+
+define describe-optional :: (Int | Nil) -> String
+  nil -> "ok"
+  _ -> "ok"
+
+define describe-postfix-optional :: Int? -> String
+  nil -> "ok"
+  _ -> "ok"
+
+define describe-absorbed-optional :: (Int | Int?) -> String
+  nil -> "ok"
+  _ -> "ok"
+
+show (describe 42)
+show (preserve 42)
+show (preserve True)
+show (is-int-member 42)
+show (is-int-member True)
+show (is-bool-member 42)
+show (is-bool-member True)
+show (is-int-any 42)
+show (is-int-any True)
+show (is-int-any nil)
+show (is-bool-any 42)
+show (is-bool-any True)
+show (is-bool-any nil)
+show (increment-union-if-int 42)
+show (increment-union-if-int True)
+show (increment-optional-if-int 42)
+show (increment-optional-if-int nil)
+show (truth-if-bool True)
+show (truth-if-bool 42)
+show (bool-if-not-int True)
+show (bool-if-not-int 42)
+show (return-nil-if-not-int 42)
+show (return-nil-if-not-int nil)
+show (first-optional-tuple-item (42, True))
+show (first-optional-tuple-item nil)
+show (choose-union-int-branch ())
+show (choose-union-bool-branch ())
+show (join-union-branches True)
+show (join-union-branches False)
+show (make-union True)
+show (make-union False)
+show (preserve-optional 42)
+show (preserve-optional nil)
+show (preserve-any True)
+show (preserve-any 42)
+show (describe-alias 42)
+show (describe-bottom 42)
+show (describe-top "top")
+show (describe-reversed True)
+show (describe-duplicate 42)
+show (describe-optional nil)
+show (describe-postfix-optional nil)
+show (describe-postfix-optional 42)
+show (describe-absorbed-optional nil)
+show (describe-absorbed-optional 42)
+show (preserve-reversed 42)
+show (preserve-reversed True)
+show (preserve-unparenthesized 42)
+show (preserve-unparenthesized True)
+show (reorder-union 42)
+show (reorder-union True)
+show (preserve-optional-alias 42)
+show (make-nil-optional-alias ())
+show (preserve-maybe-scalar nil)
+show (preserve-maybe-scalar True)
+show (preserve-maybe-scalar 42)

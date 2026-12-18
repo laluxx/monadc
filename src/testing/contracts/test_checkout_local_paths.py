@@ -356,6 +356,181 @@ class CheckoutLocalPathTests(unittest.TestCase):
             self.assertEqual(run_result.returncode, 0, run_result.stdout)
             self.assertTrue(run_result.stdout.endswith("42\n"), run_result.stdout)
 
+    def test_wisp_module_where_without_export_list_exports_all(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-implicit-module-exports-") as td:
+            project = Path(td)
+            src = project / "src"
+            home = project / "home"
+            core = project / "core"
+            src.mkdir()
+            home.mkdir()
+            core.mkdir()
+            (src / "Provider.mon").write_text(
+                "module Provider where\n\ndefine exported-value 42\n",
+                encoding="utf-8",
+            )
+            main = src / "Main.mon"
+            main.write_text(
+                "module Main []\nimport Provider\nshow exported-value\n",
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["MONAD_CORE"] = str(core)
+            env["MONAD_MODULE_PATH"] = str(src)
+            env["MONAD_RUNTIME_LIB"] = str(ROOT / "build" / "lib" / "libmonad.a")
+            output = project / "implicit-exports"
+            compiled = subprocess.run(
+                [str(MONAD), str(main), "-o", str(output)],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stdout)
+
+            run = subprocess.run(
+                [str(generated_executable(output))],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout)
+            self.assertEqual(run.stdout, "42\n")
+
+    def test_package_build_rebuilds_a_shared_module_in_a_diamond_graph(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-package-diamond-") as td:
+            project = Path(td)
+            home = project / "home"
+            src = project / "src"
+            home.mkdir()
+            src.mkdir()
+
+            (project / "package.yaml").write_text(textwrap.dedent("""
+                name: diamond-smoke
+                executables:
+                  diamond-smoke:
+                    main: Main.mon
+                    source-dirs: src
+            """).strip() + "\n", encoding="utf-8")
+            sources = {
+                "Main.mon": """
+                    (module Main)
+                    (import Left)
+                    (import Right)
+                    (define result (+ left-value right-value))
+                    (show result)
+                """,
+                "Left.mon": """
+                    (import Shared)
+                    (module Left [left-value])
+                    (define left-value (+ shared-value 1))
+                """,
+                "Right.mon": """
+                    (import Shared)
+                    (module Right [right-value])
+                    (define right-value (+ shared-value 2))
+                """,
+                "Shared.mon": """
+                    (module Shared [shared-value])
+                    (define shared-value 39)
+                """,
+            }
+            for name, source in sources.items():
+                (src / name).write_text(
+                    textwrap.dedent(source).strip() + "\n", encoding="utf-8"
+                )
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_MODULE_PATH"] = str(src)
+            env["MONAD_RUNTIME_LIB"] = str(ROOT / "build" / "lib" / "libmonad.a")
+
+            build_result = subprocess.run(
+                [str(MONAD), "build"],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(build_result.returncode, 0, build_result.stdout)
+
+            exe = generated_executable(project / "build" / "diamond-smoke")
+            run_result = subprocess.run(
+                [str(exe)],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(run_result.returncode, 0, run_result.stdout)
+            self.assertEqual(run_result.stdout, "81\n")
+
+            (src / "Shared.mon").write_text(
+                "(module Shared [shared-value])\n"
+                "(define shared-value 40)\n",
+                encoding="utf-8",
+            )
+            rebuild_result = subprocess.run(
+                [str(MONAD), "build"],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(rebuild_result.returncode, 0, rebuild_result.stdout)
+
+            rebuilt_run = subprocess.run(
+                [str(exe)],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(rebuilt_run.returncode, 0, rebuilt_run.stdout)
+            self.assertEqual(rebuilt_run.stdout, "83\n")
+
+            (src / "Left.mon").write_text(
+                "(import Main)\n"
+                "(module Left [left-value])\n"
+                "(define left-value 41)\n",
+                encoding="utf-8",
+            )
+            cycle_result = subprocess.run(
+                [str(MONAD), "build"],
+                cwd=project,
+                env=env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=False,
+                timeout=30,
+            )
+            self.assertNotEqual(cycle_result.returncode, 0, cycle_result.stdout)
+            self.assertIn("error[MON-00129]", cycle_result.stdout)
+            self.assertIn("dependency cycle detected", cycle_result.stdout)
+
     def test_compiler_bootstraps_a_crlf_core_checkout(self):
         with tempfile.TemporaryDirectory(prefix="monadc-crlf-core-") as td:
             temp = Path(td)

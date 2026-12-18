@@ -1,0 +1,18 @@
+Upstream documentation attribution
+==================================
+
+Adapted material, if imported by import_agda_manual.py, originates from:
+  Agda: https://github.com/agda/agda
+  Manual: https://agda.readthedocs.io/en/v2.9.0-rc3/
+  Original copyright: 2005–2026 Agda authors and contributors.
+
+Agda is distributed under an MIT-style license. When distributing a
+substantial portion of imported Agda documentation you must preserve the
+complete original copyright and permission notice, supplied in the upstream
+Agda LICENSE file. This file is an attribution notice, not a substitute for
+the required original LICENSE file.
+
+The source prose and examples remain the work of their credited authors.
+Use of the Monad name in the adapted manual does not imply that the behavior
+has been verified against the Monad compiler. The author must review those
+technical statements and examples before claiming implementation support.

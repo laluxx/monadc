@@ -1,0 +1,33 @@
+Monad Core — Cycle 101 strict incremental delta
+
+Declared previous cycle: 100 (per accompanying Cycle 100 release report)
+Actual local source used for compatibility inspection: Cycle 98 archive
+All files in this delta are ADDITIONS relative to that inspected archive.
+No inherited module is overwritten, including Cycle 99–100 modified modules.
+
+Theme: certified dependent-domain compatibility, Pi/Sigma formation,
+       independent codomain reclassification, atomic raw-source replay.
+
+Install over a complete Cycle 100 core tree:
+  tar -xzf core-cycle101-certified-dependent-domain-bridge-delta-over100.tar.gz
+
+Source-level tests:
+  python3 -B -m unittest discover -s core/tests -p 'test_cycle101*.py' -v
+
+Production compiler gate (BLOCKED without a real driver):
+  bash core/tests/run_cycle101_monadc.sh
+
+IMPORTANT:
+  Cycle 99 and 100 are NOT reconstructed by this archive.
+  This is not a full checkout and cannot be applied to an absent core/ tree.
+  No native compiler acceptance is claimed.
+
+Included content:
+  core/Syntax/Agda/Core/Rules/KernelDomainTransport.mon
+  core/Syntax/Agda/Core/Checkers/KernelDomainTransportChecking.mon
+  core/Syntax/Agda/Core/Checkers/KernelBinderProgram.mon
+  core/Syntax/Agda/Core/Checkers/KernelDomainTransportExamples.mon
+  core/docs/Cycle101-Certified-Dependent-Domain-Transport.org
+  core/tests/test_cycle101_domain_transport.py
+  core/tests/run_cycle101_monadc.sh
+  core/releases/Cycle101-delta-manifest.txt

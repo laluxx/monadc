@@ -26,12 +26,20 @@ int main(void) {
     Type fixed_array = {.kind = TYPE_ARR, .arr_is_heap = false};
     Type heap_array = {.kind = TYPE_ARR, .arr_is_heap = true};
     Type unknown = {.kind = TYPE_UNKNOWN};
+    Type union_type = {.kind = TYPE_UNION};
+    Type intersection_type = {.kind = TYPE_INTERSECTION};
+    Type any_type = {.kind = TYPE_ANY};
+    Type never_type = {.kind = TYPE_NEVER};
     assert(qtt_resource_classify_type(&integer) == QTT_REP_IMMEDIATE);
     assert(qtt_resource_classify_type(&string) == QTT_REP_OWNED_HEAP);
     assert(qtt_resource_classify_type(&pointer) == QTT_REP_FOREIGN);
     assert(qtt_resource_classify_type(&fixed_array) == QTT_REP_INLINE);
     assert(qtt_resource_classify_type(&heap_array) == QTT_REP_OWNED_HEAP);
     assert(qtt_resource_classify_type(&unknown) == QTT_REP_UNKNOWN);
+    assert(qtt_resource_classify_type(&union_type) == QTT_REP_UNKNOWN);
+    assert(qtt_resource_classify_type(&intersection_type) == QTT_REP_UNKNOWN);
+    assert(qtt_resource_classify_type(&any_type) == QTT_REP_UNKNOWN);
+    assert(qtt_resource_classify_type(&never_type) == QTT_REP_UNKNOWN);
 
     QttResourceOp then_ops[] = {qtt_resource_drop(var(1))};
     QttResourceOp else_ops[] = {qtt_resource_drop(var(1))};

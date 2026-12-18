@@ -4,11 +4,12 @@
  * The inliner owns only Emit IR-to-IR transformations.  It does not infer QTT
  * authority: callees are already lowered and verified before registration.
  */
-#include "opt_util.h"
-#include "opt_loop.h"
-#include "ir_internal.h"
+#include "../compiler_diagnostic.h"
 #include "emit_compat.h"
 #include "emit_internal.h"
+#include "ir_internal.h"
+#include "opt_loop.h"
+#include "opt_util.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -20,17 +21,13 @@
  * Small pure-function inliner: replace CALL to a known callee with a copy of
  * its straight-line body when body is tiny and pure.
  */
-static const ir_inline_callee_t *ir_inline_callees;
-static size_t ir_inline_callee_count;
-
-void ir_set_inline_callees(const ir_inline_callee_t *callees,
-                             size_t count) {
-  ir_inline_callees = callees;
-  ir_inline_callee_count = count;
+void ir_set_inline_callees(const ir_inline_callee_t *callees, size_t count) {
+  ir_opt_context_set_inline_callees(ir_opt_context_current(), callees, count);
 }
+#define ir_inline_callees (ir_opt_context_current()->inline_callees)
+#define ir_inline_callee_count (ir_opt_context_current()->inline_callee_count)
 
-static const ir_inline_callee_t *
-ir_find_inline_callee_entry(const char *name) {
+static const ir_inline_callee_t *ir_find_inline_callee_entry(const char *name) {
   if (!name)
     return NULL;
   for (size_t i = 0; i < ir_inline_callee_count; ++i) {
@@ -129,8 +126,8 @@ static bool ir_ipa_i64_binop(ir_op_t op) {
          op == IR_SHL_I64 || op == IR_SAR_I64 || op == IR_ROR32_I64;
 }
 
-static bool ir_ipa_const_eval(ir_op_t op, int64_t a, int64_t b,
-                                ir_cmp_t cmp, int64_t *out) {
+static bool ir_ipa_const_eval(ir_op_t op, int64_t a, int64_t b, ir_cmp_t cmp,
+                              int64_t *out) {
   uint64_t ua = (uint64_t)a;
   uint64_t ub = (uint64_t)b;
   if (!out)
@@ -208,8 +205,8 @@ static bool ir_ipa_body_is_scalar_pure(const ir_func_t *callee) {
     const ir_inst_t *in = &callee->data[i];
     unsigned effects = in->effects | ir_inst_effects(in);
     const unsigned forbidden =
-        IR_EFFECT_READ_MEMORY | IR_EFFECT_WRITE_MEMORY |
-        IR_EFFECT_VOLATILE | IR_EFFECT_MAY_TRAP | IR_EFFECT_ALLOCATION |
+        IR_EFFECT_READ_MEMORY | IR_EFFECT_WRITE_MEMORY | IR_EFFECT_VOLATILE |
+        IR_EFFECT_MAY_TRAP | IR_EFFECT_ALLOCATION |
         IR_EFFECT_UNKNOWN_SIDE_EFFECT | IR_EFFECT_IO | IR_EFFECT_THREAD |
         IR_EFFECT_FFI | IR_EFFECT_FENV;
     if ((effects & forbidden) != 0)
@@ -244,7 +241,7 @@ static bool ir_ipa_body_is_scalar_pure(const ir_func_t *callee) {
 }
 
 static bool ir_ipa_eval_callee(const ir_func_t *callee, const int64_t *args,
-                                 size_t arg_count, int64_t *result) {
+                               size_t arg_count, int64_t *result) {
   if (!callee || !args || !result || arg_count != callee->param_count ||
       !ir_ipa_body_is_scalar_pure(callee))
     return false;
@@ -252,8 +249,8 @@ static bool ir_ipa_eval_callee(const ir_func_t *callee, const int64_t *args,
   size_t local_count = callee->param_count;
   for (size_t i = 0; i < callee->len; ++i) {
     const ir_inst_t *in = &callee->data[i];
-    if ((in->op == IR_LOAD_LOCAL || in->op == IR_STORE_LOCAL) &&
-        in->imm >= 0 && (size_t)in->imm + 1 > local_count)
+    if ((in->op == IR_LOAD_LOCAL || in->op == IR_STORE_LOCAL) && in->imm >= 0 &&
+        (size_t)in->imm + 1 > local_count)
       local_count = (size_t)in->imm + 1;
   }
   ir_ipa_const_fact_t *facts = calloc(value_count, sizeof(*facts));
@@ -324,7 +321,7 @@ static bool ir_ipa_eval_callee(const ir_func_t *callee, const int64_t *args,
             (size_t)in->b >= value_count || !facts[in->a].known ||
             !facts[in->b].known ||
             !ir_ipa_const_eval(in->op, facts[in->a].value, facts[in->b].value,
-                                 in->cmp, &value)) {
+                               in->cmp, &value)) {
           ok = false;
           break;
         }
@@ -344,7 +341,7 @@ static bool ir_ipa_eval_callee(const ir_func_t *callee, const int64_t *args,
 }
 
 static bool ir_ipa_collect_constants(const ir_func_t *caller,
-                                       ir_ipa_const_fact_t *facts) {
+                                     ir_ipa_const_fact_t *facts) {
   if (!caller || !facts)
     return false;
   for (size_t i = 0; i < caller->len; ++i) {
@@ -363,8 +360,8 @@ static bool ir_ipa_collect_constants(const ir_func_t *caller,
                (size_t)in->a < (size_t)caller->next_value &&
                (size_t)in->b < (size_t)caller->next_value &&
                facts[in->a].known && facts[in->b].known &&
-               ir_ipa_const_eval(in->op, facts[in->a].value,
-                                   facts[in->b].value, in->cmp, &value)) {
+               ir_ipa_const_eval(in->op, facts[in->a].value, facts[in->b].value,
+                                 in->cmp, &value)) {
       facts[in->dst] = (ir_ipa_const_fact_t){true, value};
     }
   }
@@ -385,10 +382,10 @@ bool ir_ipa_constprop(ir_func_t *f) {
       continue;
     unsigned effects = ir_effective_effects(in);
     if ((effects &
-         (IR_EFFECT_READ_MEMORY | IR_EFFECT_WRITE_MEMORY |
-          IR_EFFECT_VOLATILE | IR_EFFECT_MAY_TRAP | IR_EFFECT_ALLOCATION |
-          IR_EFFECT_UNKNOWN_SIDE_EFFECT | IR_EFFECT_IO |
-          IR_EFFECT_THREAD | IR_EFFECT_FFI | IR_EFFECT_FENV)) != 0)
+         (IR_EFFECT_READ_MEMORY | IR_EFFECT_WRITE_MEMORY | IR_EFFECT_VOLATILE |
+          IR_EFFECT_MAY_TRAP | IR_EFFECT_ALLOCATION |
+          IR_EFFECT_UNKNOWN_SIDE_EFFECT | IR_EFFECT_IO | IR_EFFECT_THREAD |
+          IR_EFFECT_FFI | IR_EFFECT_FENV)) != 0)
       continue;
     const ir_func_t *callee = ir_find_inline_callee(in->symbol);
     if (!callee || callee == f || in->imm < 0 ||
@@ -396,8 +393,8 @@ bool ir_ipa_constprop(ir_func_t *f) {
       continue;
     int args[IR_CALL_MAX_ARGS];
     int argc = 0;
-    if (!ir_call_args(in, f->next_value, args, IR_CALL_MAX_ARGS, &argc,
-                        NULL, 0) ||
+    if (!ir_call_args(in, f->next_value, args, IR_CALL_MAX_ARGS, &argc, NULL,
+                      0) ||
         argc != in->imm)
       continue;
     int64_t arg_values[IR_CALL_MAX_ARGS];
@@ -506,12 +503,12 @@ bool ir_inline_small(ir_func_t *f) {
     }
     if (ret_const && saw_ret && in->dst >= 0) {
       *in = (ir_inst_t){.op = IR_CONST_I64,
-                          .dst = in->dst,
-                          .imm = ret_imm,
-                          .range = {.has_min = true,
-                                    .has_max = true,
-                                    .min = ret_imm,
-                                    .max = ret_imm}};
+                        .dst = in->dst,
+                        .imm = ret_imm,
+                        .range = {.has_min = true,
+                                  .has_max = true,
+                                  .min = ret_imm,
+                                  .max = ret_imm}};
       continue;
     }
 
@@ -630,10 +627,10 @@ bool ir_inline_small(ir_func_t *f) {
       int arg1 = b_p1 < 6 ? call_args[b_p1] : -1;
       if (arg0 >= 0 && arg1 >= 0) {
         *in = (ir_inst_t){.op = (ir_op_t)b_op,
-                            .dst = in->dst,
-                            .a = arg0,
-                            .b = arg1,
-                            .cmp = b_cmp};
+                          .dst = in->dst,
+                          .a = arg0,
+                          .b = arg1,
+                          .cmp = b_cmp};
         continue;
       }
     }
@@ -661,8 +658,7 @@ bool ir_inline_small(ir_func_t *f) {
           .dst = cdst,
           .imm = imm,
           .range = {.has_min = true, .has_max = true, .min = imm, .max = imm}};
-      f->data[i + 1] =
-          (ir_inst_t){.op = oop, .dst = adst, .a = arg, .b = cdst};
+      f->data[i + 1] = (ir_inst_t){.op = oop, .dst = adst, .a = arg, .b = cdst};
       i++;
       continue;
     }
@@ -695,9 +691,8 @@ bool ir_inline_small(ir_func_t *f) {
           break;
         }
         if (c->op == IR_CONST_I64 || c->op == IR_CONST_F64 ||
-            c->op == IR_COPY || ir_is_i64_binop(c->op) ||
-            c->op == IR_ADD_F64 || c->op == IR_SUB_F64 ||
-            c->op == IR_MUL_F64 || c->op == IR_DIV_F64 ||
+            c->op == IR_COPY || ir_is_i64_binop(c->op) || c->op == IR_ADD_F64 ||
+            c->op == IR_SUB_F64 || c->op == IR_MUL_F64 || c->op == IR_DIV_F64 ||
             c->op == IR_CMP_I64 || c->op == IR_CMP_F64)
           continue;
         ok_s = false;
@@ -706,8 +701,7 @@ bool ir_inline_small(ir_func_t *f) {
       if (ok_s && max_loc < arity) {
         size_t body_n = 0;
         for (size_t k = 0; k < callee->len; ++k)
-          if (callee->data[k].op != IR_RET &&
-              callee->data[k].op != IR_NOP &&
+          if (callee->data[k].op != IR_RET && callee->data[k].op != IR_NOP &&
               callee->data[k].op != IR_LABEL)
             body_n++;
         if (body_n > 0 && body_n <= 12) {
@@ -741,8 +735,7 @@ bool ir_inline_small(ir_func_t *f) {
                     .op = IR_COPY, .dst = call_dst, .a = src, .b = -1};
               continue;
             }
-            if (c->op == IR_LOAD_LOCAL && c->imm >= 0 &&
-                (int)c->imm < arity) {
+            if (c->op == IR_LOAD_LOCAL && c->imm >= 0 && (int)c->imm < arity) {
               int nd = f->next_value++;
               if (vmap && c->dst >= 0 && c->dst < callee->next_value)
                 vmap[c->dst] = nd;
@@ -766,8 +759,7 @@ bool ir_inline_small(ir_func_t *f) {
             f->data[w++] = ni;
           }
           for (size_t z = w; z <= i + body_n && z < f->len; ++z)
-            f->data[z] =
-                (ir_inst_t){.op = IR_NOP, .dst = -1, .a = -1, .b = -1};
+            f->data[z] = (ir_inst_t){.op = IR_NOP, .dst = -1, .a = -1, .b = -1};
           free(vmap);
           i = w > 0 ? w - 1 : i;
           continue;
@@ -788,8 +780,8 @@ static bool ir_inline_trace_enabled(void) {
 }
 
 static void ir_inline_trace(const ir_func_t *caller, size_t call_idx,
-                              const char *callee, const char *status,
-                              const char *reason) {
+                            const char *callee, const char *status,
+                            const char *reason) {
   if (!ir_inline_trace_enabled())
     return;
   const ir_inst_t *call =
@@ -797,13 +789,17 @@ static void ir_inline_trace(const ir_func_t *caller, size_t call_idx,
   const char *file = call && call->debug.file ? call->debug.file : "<unknown>";
   unsigned line = call ? call->debug.line : 0;
   unsigned column = call ? call->debug.column : 0;
-  fprintf(stderr, "ir inline: %s pc=%zu callee=%s at %s:%u:%u reason=%s\n",
-          status ? status : "remark", call_idx, callee ? callee : "<unknown>",
-          file, line, column, reason ? reason : "none");
+  char message[1024];
+  snprintf(message, sizeof(message),
+           "inlining %s at instruction %zu for '%s': %s",
+           status ? status : "remark", call_idx, callee ? callee : "<unknown>",
+           reason ? reason : "none");
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_NATIVE_OPTIMIZER_REMARK, file,
+                      line, column, 0, 0, message);
 }
 
 static bool ir_inline_value_is_const(const ir_func_t *f, size_t before,
-                                       int value) {
+                                     int value) {
   if (!f || value < 0)
     return false;
   if (before > f->len)
@@ -825,8 +821,7 @@ static bool ir_inline_value_is_const(const ir_func_t *f, size_t before,
  * and correctness never depend on the estimate, and deeply nested credit is
  * capped by the caller below.
  */
-static size_t ir_inline_static_loop_depth(const ir_func_t *f,
-                                            size_t call_idx) {
+static size_t ir_inline_static_loop_depth(const ir_func_t *f, size_t call_idx) {
   if (!f || call_idx >= f->len)
     return 0;
   size_t depth = 0;
@@ -871,8 +866,8 @@ typedef struct {
 } ir_inline_chain_t;
 
 static bool ir_inline_expansion_allows(const ir_inline_chain_t *chain,
-                                         ir_inline_expansion_t expansion,
-                                         const char *callee_symbol) {
+                                       ir_inline_expansion_t expansion,
+                                       const char *callee_symbol) {
   if (!chain || !callee_symbol)
     return false;
   for (size_t at = expansion; at != SIZE_MAX;) {
@@ -887,9 +882,9 @@ static bool ir_inline_expansion_allows(const ir_inline_chain_t *chain,
 }
 
 static bool ir_inline_chain_push(ir_inline_chain_t *chain,
-                                   ir_inline_expansion_t parent,
-                                   const char *symbol,
-                                   ir_inline_expansion_t *out) {
+                                 ir_inline_expansion_t parent,
+                                 const char *symbol,
+                                 ir_inline_expansion_t *out) {
   if (!chain || !symbol || !out)
     return false;
   if (chain->len == chain->cap) {
@@ -910,7 +905,7 @@ static bool ir_inline_chain_push(ir_inline_chain_t *chain,
 }
 
 static bool ir_inline_expansion_reserve(ir_inline_expansion_t **expansions,
-                                          size_t *capacity, size_t needed) {
+                                        size_t *capacity, size_t needed) {
   if (needed <= *capacity)
     return true;
   size_t next_capacity = *capacity ? *capacity : 16;
@@ -931,9 +926,9 @@ static bool ir_inline_expansion_reserve(ir_inline_expansion_t **expansions,
 }
 
 static void ir_inline_expansion_splice(ir_inline_expansion_t *expansions,
-                                         size_t old_len, size_t call_idx,
-                                         size_t inserted,
-                                         ir_inline_expansion_t child) {
+                                       size_t old_len, size_t call_idx,
+                                       size_t inserted,
+                                       ir_inline_expansion_t child) {
   memmove(&expansions[call_idx + inserted], &expansions[call_idx + 1],
           (old_len - call_idx - 1) * sizeof(*expansions));
   for (size_t i = 0; i < inserted; ++i)
@@ -946,24 +941,23 @@ static void ir_inline_expansion_splice(ir_inline_expansion_t *expansions,
  * temporary-value count approximates post-inline register-pressure growth.
  */
 static bool ir_should_inline_general(const ir_func_t *caller,
-                                       const ir_inst_t *call,
-                                       const ir_func_t *callee,
-                                       size_t call_idx,
-                                       const ir_inline_chain_t *chain,
-                                       ir_inline_expansion_t expansion,
-                                       const char *callee_symbol) {
+                                     const ir_inst_t *call,
+                                     const ir_func_t *callee, size_t call_idx,
+                                     const ir_inline_chain_t *chain,
+                                     ir_inline_expansion_t expansion,
+                                     const char *callee_symbol) {
   const char *symbol = call ? call->symbol : NULL;
   if (!caller || !call || !callee || callee == caller || callee->len == 0 ||
       call->imm < 0 || call->imm > IR_CALL_MAX_ARGS ||
       (call->flags & (IR_INST_F_SRET | IR_INST_F_EXTERN))) {
     ir_inline_trace(caller, call_idx, symbol, "reject",
-                      "unsupported call shape or recursive/sret callee");
+                    "unsupported call shape or recursive/sret callee");
     return false;
   }
 
   if (!ir_inline_expansion_allows(chain, expansion, callee_symbol)) {
     ir_inline_trace(caller, call_idx, symbol, "reject",
-                      "symbol-recursive inline expansion");
+                    "symbol-recursive inline expansion");
     return false;
   }
 
@@ -977,7 +971,7 @@ static bool ir_should_inline_general(const ir_func_t *caller,
    */
   if (symbol && strchr(symbol, '.') && ir_func_has_control_flow(callee)) {
     ir_inline_trace(caller, call_idx, symbol, "reject",
-                      "qualified control-flow callee remains out of line");
+                    "qualified control-flow callee remains out of line");
     return false;
   }
 
@@ -991,10 +985,10 @@ static bool ir_should_inline_general(const ir_func_t *caller,
 
   int args[IR_CALL_MAX_ARGS];
   int arity = 0;
-  if (!ir_call_args(call, caller->next_value, args, IR_CALL_MAX_ARGS,
-                      &arity, NULL, 0)) {
+  if (!ir_call_args(call, caller->next_value, args, IR_CALL_MAX_ARGS, &arity,
+                    NULL, 0)) {
     ir_inline_trace(caller, call_idx, symbol, "reject",
-                      "malformed call argument vector");
+                    "malformed call argument vector");
     return false;
   }
 
@@ -1032,7 +1026,7 @@ static bool ir_should_inline_general(const ir_func_t *caller,
          in->op == IR_ADDR_LOCAL) &&
         (in->imm < 0 || in->imm >= INT_MAX)) {
       ir_inline_trace(caller, call_idx, symbol, "reject",
-                        "callee has an invalid local-slot reference");
+                      "callee has an invalid local-slot reference");
       return false;
     }
     if (in->op == IR_ALLOCA)
@@ -1063,9 +1057,8 @@ static bool ir_should_inline_general(const ir_func_t *caller,
     budget += optimization_credit;
 
   if (effective_size > budget) {
-    ir_inline_trace(
-        caller, call_idx, symbol, "reject",
-        "code-size/register-pressure cost exceeds benefit budget");
+    ir_inline_trace(caller, call_idx, symbol, "reject",
+                    "code-size/register-pressure cost exceeds benefit budget");
     return false;
   }
 
@@ -1156,9 +1149,9 @@ static int ir_inline_local_count(const ir_func_t *f) {
  * continuation PHI, and nested calls retain deep-copied owned metadata.
  */
 static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
-                                     const ir_func_t *callee,
-                                     const int *arg_values, int arity,
-                                     int call_dst, int *out_ret_dst) {
+                                   const ir_func_t *callee,
+                                   const int *arg_values, int arity,
+                                   int call_dst, int *out_ret_dst) {
   if (!caller || !callee || callee->len == 0 || call_idx >= caller->len ||
       arity < 0 || arity > IR_CALL_MAX_ARGS)
     return 0;
@@ -1178,9 +1171,8 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
   int64_t old_pred_label = -1;
   bool ok = false;
 
-  if (!ir_func_clone(callee, &clone) ||
-      !ir_cfg_build_topology(&clone, &fcfg) || fcfg.block_count == 0 ||
-      !ir_cfg_build_topology(caller, &ccfg))
+  if (!ir_func_clone(callee, &clone) || !ir_cfg_build_topology(&clone, &fcfg) ||
+      fcfg.block_count == 0 || !ir_cfg_build_topology(caller, &ccfg))
     goto done;
   caller_local_count = ir_inline_local_count(caller);
   callee_local_count = ir_inline_local_count(&clone);
@@ -1188,8 +1180,8 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
     formal_local[p] = -1;
   for (size_t i = 0; i < clone.len; ++i) {
     const ir_inst_t *in = &clone.data[i];
-    if ((in->op != IR_STORE_LOCAL && in->op != IR_ADDR_LOCAL) ||
-        in->imm < 0 || in->imm >= arity)
+    if ((in->op != IR_STORE_LOCAL && in->op != IR_ADDR_LOCAL) || in->imm < 0 ||
+        in->imm >= arity)
       continue;
     if (!materialized_formal[in->imm]) {
       materialized_formal[in->imm] = true;
@@ -1231,8 +1223,8 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
     while (end > 0 && (clone.data[end - 1].op == IR_NOP ||
                        clone.data[end - 1].op == IR_LABEL))
       --end;
-    if (end == 0 || (clone.data[end - 1].op != IR_RET &&
-                     clone.data[end - 1].op != IR_BR))
+    if (end == 0 ||
+        (clone.data[end - 1].op != IR_RET && clone.data[end - 1].op != IR_BR))
       goto done;
   }
 
@@ -1297,14 +1289,14 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
 
   for (size_t b = 0; b < fcfg.block_count; ++b) {
     if (!ir_inline_push(&body, (ir_inst_t){.op = IR_LABEL,
-                                               .dst = -1,
-                                               .a = -1,
-                                               .b = -1,
-                                               .c = -1,
-                                               .d = -1,
-                                               .e = -1,
-                                               .f = -1,
-                                               .imm = labels[b]}))
+                                           .dst = -1,
+                                           .a = -1,
+                                           .b = -1,
+                                           .c = -1,
+                                           .d = -1,
+                                           .e = -1,
+                                           .f = -1,
+                                           .imm = labels[b]}))
       goto done;
 
     if (b == 0) {
@@ -1314,17 +1306,17 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
         int actual = arg_values ? arg_values[p] : -1;
         if (actual < 0 || actual >= caller->next_value || formal_local[p] < 0)
           goto done;
-        if (!ir_inline_push(
-                &body, (ir_inst_t){.op = IR_STORE_LOCAL,
-                                     .dst = -1,
-                                     .a = actual,
-                                     .b = -1,
-                                     .c = -1,
-                                     .d = -1,
-                                     .e = -1,
-                                     .f = -1,
-                                     .imm = formal_local[p],
-                                     .effects = IR_EFFECT_WRITE_LOCAL}))
+        if (!ir_inline_push(&body,
+                            (ir_inst_t){.op = IR_STORE_LOCAL,
+                                        .dst = -1,
+                                        .a = actual,
+                                        .b = -1,
+                                        .c = -1,
+                                        .d = -1,
+                                        .e = -1,
+                                        .f = -1,
+                                        .imm = formal_local[p],
+                                        .effects = IR_EFFECT_WRITE_LOCAL}))
           goto done;
       }
     }
@@ -1344,25 +1336,25 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
             goto done;
           ret_values[ret_at] = next_value;
           if (!ir_inline_push(&body, (ir_inst_t){.op = IR_COPY,
-                                                     .dst = next_value++,
-                                                     .a = value,
-                                                     .b = -1,
-                                                     .c = -1,
-                                                     .d = -1,
-                                                     .e = -1,
-                                                     .f = -1}))
+                                                 .dst = next_value++,
+                                                 .a = value,
+                                                 .b = -1,
+                                                 .c = -1,
+                                                 .d = -1,
+                                                 .e = -1,
+                                                 .f = -1}))
             goto done;
         }
         ++ret_at;
         if (!ir_inline_push(&body, (ir_inst_t){.op = IR_BR,
-                                                   .dst = -1,
-                                                   .a = -1,
-                                                   .b = -1,
-                                                   .c = -1,
-                                                   .d = -1,
-                                                   .e = -1,
-                                                   .f = -1,
-                                                   .imm = continuation}))
+                                               .dst = -1,
+                                               .a = -1,
+                                               .b = -1,
+                                               .c = -1,
+                                               .d = -1,
+                                               .e = -1,
+                                               .f = -1,
+                                               .imm = continuation}))
           goto done;
         continue;
       }
@@ -1383,7 +1375,7 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
           int pred = ir_inline_block_for_label(
               &fcfg, in->phi_incoming[p].predecessor_label);
           int value = ir_inline_value(vmap, clone.next_value,
-                                        in->phi_incoming[p].value);
+                                      in->phi_incoming[p].value);
           if (pred < 0 || value < 0)
             goto done;
           in->phi_incoming[p].predecessor_label = labels[pred];
@@ -1410,12 +1402,12 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
           goto done;
         int *ops[] = {&in->a, &in->b, &in->c, &in->d, &in->e, &in->f};
         for (size_t p = 0; p < sizeof(ops) / sizeof(ops[0]); ++p)
-          if (*ops[p] >= 0 && (*ops[p] = ir_inline_value(
-                                   vmap, clone.next_value, *ops[p])) < 0)
+          if (*ops[p] >= 0 &&
+              (*ops[p] = ir_inline_value(vmap, clone.next_value, *ops[p])) < 0)
             goto done;
         for (size_t p = 0; p < in->extra_args_len; ++p)
           if ((in->extra_args[p] = ir_inline_value(vmap, clone.next_value,
-                                                     in->extra_args[p])) < 0)
+                                                   in->extra_args[p])) < 0)
             goto done;
       }
 
@@ -1425,14 +1417,14 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
   }
 
   if (!ir_inline_push(&body, (ir_inst_t){.op = IR_LABEL,
-                                             .dst = -1,
-                                             .a = -1,
-                                             .b = -1,
-                                             .c = -1,
-                                             .d = -1,
-                                             .e = -1,
-                                             .f = -1,
-                                             .imm = continuation}))
+                                         .dst = -1,
+                                         .a = -1,
+                                         .b = -1,
+                                         .c = -1,
+                                         .d = -1,
+                                         .e = -1,
+                                         .f = -1,
+                                         .imm = continuation}))
     goto done;
   if (call_dst >= 0) {
     ir_phi_incoming_t *incoming =
@@ -1441,17 +1433,16 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
       goto done;
     for (size_t r = 0; r < ret_count; ++r)
       incoming[r] = (ir_phi_incoming_t){ret_labels[r], ret_values[r]};
-    if (!ir_inline_push(&body,
-                          (ir_inst_t){.op = IR_PHI,
-                                        .dst = call_dst,
-                                        .a = -1,
-                                        .b = -1,
-                                        .c = -1,
-                                        .d = -1,
-                                        .e = -1,
-                                        .f = -1,
-                                        .phi_incoming = incoming,
-                                        .phi_incoming_len = ret_count})) {
+    if (!ir_inline_push(&body, (ir_inst_t){.op = IR_PHI,
+                                           .dst = call_dst,
+                                           .a = -1,
+                                           .b = -1,
+                                           .c = -1,
+                                           .d = -1,
+                                           .e = -1,
+                                           .f = -1,
+                                           .phi_incoming = incoming,
+                                           .phi_incoming_len = ret_count})) {
       free(incoming);
       goto done;
     }
@@ -1461,7 +1452,8 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
     goto done;
   size_t new_len = caller->len - 1 + body.len;
   if (new_len > caller->cap) {
-    ir_inst_t *data = native_realloc_array(caller->data, new_len, sizeof(*data));
+    ir_inst_t *data =
+        native_realloc_array(caller->data, new_len, sizeof(*data));
     if (!data)
       goto done;
     caller->data = data;
@@ -1501,8 +1493,8 @@ static size_t ir_inline_clone_body(ir_func_t *caller, size_t call_idx,
       at += delta;
     if (at < caller->len && caller->data[at].op == IR_LABEL)
       ++at;
-    while (at < caller->len && (caller->data[at].op == IR_NOP ||
-                                caller->data[at].op == IR_PHI)) {
+    while (at < caller->len &&
+           (caller->data[at].op == IR_NOP || caller->data[at].op == IR_PHI)) {
       if (caller->data[at].op == IR_PHI)
         for (size_t p = 0; p < caller->data[at].phi_incoming_len; ++p)
           if (caller->data[at].phi_incoming[p].predecessor_label ==
@@ -1581,17 +1573,17 @@ bool ir_inline_general(ir_func_t *f) {
       const ir_func_t *callee = entry ? entry->func : NULL;
       if (!callee) {
         ir_inline_trace(f, i, call->symbol, "reject",
-                          "no registered monomorphic IR callee body");
+                        "no registered monomorphic IR callee body");
         continue;
       }
       const ir_inline_expansion_t expansion = expansions[i];
       if (!ir_should_inline_general(f, call, callee, i, &chain, expansion,
-                                      entry->name))
+                                    entry->name))
         continue;
       int args[IR_CALL_MAX_ARGS];
       int arity = 0;
       if (!ir_call_args(call, f->next_value, args, IR_CALL_MAX_ARGS, &arity,
-                          NULL, 0))
+                        NULL, 0))
         continue;
 
       /*
@@ -1608,7 +1600,7 @@ bool ir_inline_general(ir_func_t *f) {
       if (callee->len > (SIZE_MAX - 8u) / 2u ||
           f->len - 1 > SIZE_MAX - (callee->len * 2u + 8u) ||
           !ir_inline_expansion_reserve(&expansions, &expansion_capacity,
-                                         f->len - 1 + callee->len * 2u + 8u)) {
+                                       f->len - 1 + callee->len * 2u + 8u)) {
         free(expansions);
         free(chain.data);
         return false;
@@ -1640,7 +1632,7 @@ bool ir_inline_general(ir_func_t *f) {
         i += inserted - 1;
       } else {
         ir_inline_trace(f, i, symbol, "reject",
-                          "callee clone/CFG splice legality check failed");
+                        "callee clone/CFG splice legality check failed");
       }
     }
     if (!changed)
@@ -1650,5 +1642,3 @@ bool ir_inline_general(ir_func_t *f) {
   free(chain.data);
   return true;
 }
-
-

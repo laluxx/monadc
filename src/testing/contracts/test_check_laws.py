@@ -153,16 +153,20 @@ tests
             """\
 import Data.Eq
 
-module LawCheck []
+module LawCheck [Wrapped Wrap]
+
+(data Wrapped Wrap Int)
+(instance Eq Wrapped where (_ = _) => True)
 
 tests
-  check-laws Eq Int
+  check-laws Eq Wrapped
 """
         )
 
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[MON-00506]", result.stdout)
         self.assertIn(
-            "cannot check laws for infinite or opaque type 'Int' without Arbitrary evidence",
+            "cannot check laws for infinite or opaque type 'Wrapped' without Arbitrary evidence",
             result.stdout,
         )
 
@@ -261,10 +265,20 @@ tests
 """
         )
         self.assertNotEqual(float_result.returncode, 0)
-        self.assertIn(
-            "check-laws requires instance 'Ring Float'",
-            float_result.stdout,
+        self.assertIn("MON-00508", float_result.stdout)
+
+    def test_unknown_class_in_law_check_has_specific_diagnostic(self):
+        result = self.run_laws(
+            """\
+module LawCheck []
+
+tests
+  check-laws Missing Int
+"""
         )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("[MON-00543]", result.stdout)
+
     def test_seeded_form_controls_case_count_and_replay_seed(self):
         result = self.run_laws(
             """\

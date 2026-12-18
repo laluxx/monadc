@@ -14,7 +14,7 @@ These commands pass the frontend's CPU/RAM job cap to the standalone gate.
 edges on a 128-KiB host thread stack with balanced allocator ownership.
 
 The embedding runtime now has a self-contained build/test gate modeled after
-=glyph/Makefile=.  From =src/embed=:
+=src/HIR/Makefile=. From =src/embed=:
 
 #+begin_src sh
 make

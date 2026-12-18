@@ -1,0 +1,250 @@
+#+TITLE: Cycle 123 — Original-Telescope Guards and Recursive Publication
+#+AUTHOR: Monad Core
+#+STARTUP: overview
+
+* Status and concrete result
+
+SOURCE_READY, not NATIVE_VERIFIED. Cycle 123 adds a restricted structural
+recursion admission rule to the ORIGINAL KernelSignature and an explicitly
+constructor-gated recursive δ rule. It does not add a second term grammar,
+signature spine, evaluator, Boolean-to-proof coercion or compiler implementation.
+
+The request =DeclareGuardedRecursor r D P methods policy= checks an original
+admitted closed/linked family, its motive, all original method goals and bodies,
+and the whole generated ordinary one-step functional. It publishes the
+canonical recursive definition through the existing =KernelDefine= transaction.
+Failures retain no successor transaction. The ordinary =DeclareDefinition=
+path remains nonrecursive and cannot admit self/forward references.
+
+This is an actual change to the authoritative admission/conversion judgments,
+not a claim that a Python model or a source hash grants kernel authority.
+GuardedDefinitionFormed and KCGuardedDefinitionDelta are new trusted rule
+constructors whose implementation/metatheoretic refinement is not mechanically
+verified. The local Agda model proves supporting theory only.
+
+* I. The object language remains the original scoped syntax
+
+Let the checked predecessor be K, the admitted family D and its ORIGINAL
+constructor inventory c⃗. Let P be checked in the context x:D, and write
+
+#+begin_example
+  R       ≔ Π x : D. P x
+  step    : R → R
+  body(r) ≔ step r
+#+end_example
+
+The step is the original λ/case term from Cycle 122, not a fixed-point AST.
+The only binding of the recursive function during its construction is a local
+variable. Closed methods are embedded beneath that binder and cannot capture it.
+The proposed whole term must be propositionally identical to the guarded
+construction, including every annotation, case motive and arm.
+
+=Rules/RecursorGuard.mon= contains the source judgments and proof-producing
+algorithm. Its restricted grammar deliberately rejects harmless alternative
+terms too; this cycle implements canonical recursors, not a general termination
+checker or equality-invariant guard analysis.
+
+* II. Descent comes from the original constructor telescope
+
+For each original =Takes p rest=, the field enters as the newest local variable.
+The complete GuardedBranch derivation retains the original telescope and all
+pending constructor arguments and induction hypotheses. There are three rules:
+
+- GuardReturn checks that the original return is exactly Global D and applies
+  the closed method to the accumulated original fields, then its hypotheses.
+- GuardAbsent retains a NoSelf derivation for a nonrecursive field and inserts
+  no recursive call.
+- GuardRecursive retains the pointwise RecursorHypothesis graph, rooted at
+  precisely that newly bound field. Its witness is the only generated call.
+
+For a direct original field child:D, the generated witness is r child.
+For children:Π a:A.D, it is λ a:A.r(children a). Repeated positive Π binders
+produce the corresponding full pointwise spine. A supplied same-typed foreign
+variable, the original parent, a rebuilt parent or an unapplied function field
+cannot substitute for that root. Every negative domain is rejected by the
+existing positivity/field formation boundary.
+
+This evidence is not a list of observed decreasing calls. The whole branch
+term is the INDEX of its derivation, so an additional bad call, recursive
+function escape or call hidden in an annotation changes the index and rejects.
+The top-level GuardedBranches judgment fixes closed methods, the recursive
+variable, empty initial accumulators, exact original constructor count/order,
+and the exact generated outer λ/case term.
+
+The motive's own scrutinee binder stays protected by weaken-motive throughout.
+No numerical depth estimate substitutes for structural descent.
+
+* III. Guarded declaration formation in the original signature
+
+The signature syntax cannot import the full native typing checker without a
+module cycle. Cycle 120 already solved the nonrecursive part of that dependency
+with DefinitionDerivation, a finite proof fragment over the SAME original Term.
+Cycle 123 extends that established storage boundary rather than creating a
+parallel kernel environment.
+
+StoredRecursorOwner retains actual original DataMember/LinkedDataMember and
+formation evidence. StoredRecursorMethods retains, for each original method,
+the generated goal equation plus prefix-indexed goal formation and body typing.
+Motive formation and formation of R are also stored as DefinitionDerivation.
+Quotation traverses genuine proof constructors; unsupported cases return an
+explicit error. Interpretation of each stored finite typing derivation is
+already total in KernelDefinitionAdmission. Owner/method receipts have explicit
+native reconstruction functions in KernelRecursorPublication.
+
+The authoritative new formation rule is, schematically:
+
+#+begin_example
+  owner(K,D,c⃗)       K,x:D ⊢ P : Uℓ       K ⊢ R : Uk
+  ∀ original cᵢ. K ⊢ methodᵢ : methodGoal(cᵢ,P)
+  recursor-step(D,c⃗,P,methods) ≡ Right step
+  GuardedStep D c⃗ P methods step
+  ───────────────────────────────────────────────────────────
+  K ⊢formation Define r R (step (Global r)) guardedPolicy
+#+end_example
+
+KernelDefine separately requires freshness against the ordinary root AND all
+occupied keys, so the recursive name is absent from every method's predecessor.
+The executable certifier additionally invokes the real native checker for the
+whole generated step:R→R before it can construct this formation certificate.
+The rule is a structural induction admission rule; it does NOT claim that the
+recursive body is nonrecursive or already typed in the predecessor.
+
+The currently quotable method fragment excludes native constructor/case
+proofs and nonordinary conversion derivations. The authored positive publication
+examples are Unit-valued direct/functional folds. A well-typed method outside
+the storage fragment rejects instead of dropping its proof. This is narrower
+than Cycle 122's checked finite unfolding fragment, which can retain arbitrary
+supported native method proofs in memory.
+
+* IV. Recursive transparency is constructor gated
+
+Unrestricted δ on a recursive function would unfold beneath neutral scrutinees
+and could repeatedly expand the same suspended recursion. Therefore the policy
+is explicit and cannot inhabit the ordinary Transparent premise:
+
+#+begin_example
+  guarded-transparency Transparent        = GuardedTransparent
+  guarded-transparency GuardedTransparent = GuardedTransparent
+  guarded-transparency Opaque             = Opaque
+#+end_example
+
+The old ordinary unfold and GoalDefinitionDelta operations refuse a guarded
+entry. Global typing still uses existing DefinitionMember and KDefinedGlobal.
+Opaque recursive definitions have checked implementations and no unfolding
+permission. No opaque axiom is created.
+
+The new conversion rule requires a syntactic constructor argument AND its
+actual native typing in the declared family, with both endpoints independently
+checked at the original dependent fibre:
+
+#+begin_example
+  member(K,Define r (Π x:D.P x) body GuardedTransparent)
+  K;Γ ⊢ Con c args : D
+  K;Γ ⊢ r (Con c args) : P[Con c args]
+  K;Γ ⊢ body (Con c args) : P[Con c args]
+  ─────────────────────────────────────────────────────────────
+  K;Γ ⊢ r (Con c args) ≡ body (Con c args)
+#+end_example
+
+The actual member chooses the body, policy and motive. A caller-supplied target
+must be exactly that body applied to that constructor. Neutral inputs, foreign
+constructors, forged targets/fibres and opaque declarations provide no such
+receipt. GoalGuardedDefinitionDelta reaches the existing compiler goal checker
+and exports original HasTypedConversion evidence.
+
+This adds an explicit checked unfolding operation. It does not automatically
+teach the existing weak-head driver to interleave recursive δ with β/ι, nor
+establish native execution of a recursively published fold. Code generation
+must also preserve the object calculus's guarded unfolding discipline; no
+runtime implementation claim follows from storing the term step r.
+
+* V. Research correspondence
+
+The pinned upstream reference remains
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][jespercockx/agda-core at 0c2d2cf]]. Local inspection confirms
+=Rules/Typing.agda:94–97= obtains a global's type from its actual signature and
+=Syntax/Signature.agda:125= stores a closed FunctionDef body. Monad preserves
+that single signature/type lookup boundary. This cycle's guard certificates,
+ordered recursive admission and guarded policy are explicit Monad extensions;
+they are not attributed to those upstream definitions.
+
+[[https://agda.readthedocs.io/en/latest/language/termination-checking.html][Agda's termination documentation]] motivates descent through original
+constructor arguments and distinguishes richer structural/lexicographic
+criteria. This implementation supports the canonical single-family schema;
+it does not claim mutual size-change closure, lexicographic recursion,
+termination under arbitrary higher-order combinators or Agda parity.
+
+[[https://jmchapman.io/papers/levitation.pdf][Chapman, Dagand, McBride and Morris, The Gentle Art of Levitation (2010)]],
+Figure 4, supplies the pointwise All pattern for functional children. We use
+that pattern, not the paper's SET:SET presentation. The source families remain
+predicative and subject to Cycles 121's explicit universe bounds.
+
+The safe Agda model =proofs/Cycle123/StructuralDescent.agda= proves every Tree A
+accessible for the immediate relation f a ≺ node f, constructs dependent
+induction by eliminating accessibility, and proves absence of self-edges.
+There is no finite-height or finite-branching premise. This matters for genuine
+functional children: a bounded uniform unfolding depth is not a termination
+proof for arbitrary W-style trees. The model neither executes nor refines the
+Monad guard builder or its compiler.
+
+* VI. Observed gates
+
+Generated manifests, snapshots and logs are under =build/test/cycle123/=.
+The source/trust contracts were first run failing before guard implementation,
+publication implementation, the new request projection, and the guarded-δ fix.
+
+- 39/39 new host/model/Agda tests pass. The independent named-variable oracle
+  checks 1,000 generated pointwise spines and rejects provenance, arity and
+  hidden-call mutations. Twelve independent publication experiments check
+  original inventories, predecessor checking, collisions, method storage,
+  opacity, guarded unfolding and exact declared types using existing NbE.
+- Actual Agda checks the safe accessibility/dependent-induction model. Three
+  nondecreasing parent/foreign/rebuilt-parent programs reject with actual
+  termination-checking diagnostics. The registered proof submission gate passes.
+- Selected older suites pass 370/370 after signature changes: Cycle 71 (25),
+  Cycles 116–119 (119), Cycles 120–122 (95), and Cycles 107–111 (131).
+  Legacy contracts run unchanged on a temporary source snapshot using their
+  own original manifest generators; generated files stay under build.
+- The publication/old recursor dependency closures contain 172 real acyclic
+  modules; the focused guard closure contains 52. Source hashes are checked,
+  not treated as native acceptance.
+- There are 30 new authored Monad assertions: 14 guard adversaries and 16
+  publication/policy examples. The normal publication native gate discovers
+  its 16 assertions but stops at unrelated source-role inventory failures.
+  Earlier in this turn there were five SSA failures; concurrent backend source
+  additions increased the observed inventory failures to 38 across SSA,
+  allocation, lowering and x64. These files were not changed by this cycle.
+- A diagnostic-only temporary core snapshot omits exactly those observed
+  inventory failures, none in the 172-module dependency closure. Every closure
+  module remains byte-identical. Inventory passes there; compilation then
+  fails in Parameters.mon with MON-90027, unknown ADT constructor A. Zero new
+  Monad assertions execute. This is not a passing full-tree gate.
+- Full import audit still lacks Syntax.Agda.ScopeGraph. Global context
+  validation still reports 1,692 source/category errors, predominantly stale
+  source markers. Historical missing provenance/audit artifacts remain open.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle123*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+MONAD_CORE_TEST_FILTER=RecursorGuardCanaries ./make --no-color core
+MONAD_CORE_TEST_FILTER=KernelRecursorPublicationCanaries ./make --no-color core
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelRecursorPublicationCanaries \
+  --manifest build/test/cycle123/publication-closure.json --check
+#+end_src
+
+* VII. Next bounded cycle and dashboard
+
+Cycle 124 targets original indexed-family/constructor admission. Its first gate
+must preserve the guarded declaration/policy regression suite. Index and
+parameter telescopes, original constructor returns and universe constraints
+must produce evidence over the existing SCExpr and KernelSignature; formation
+must not silently grant indexed elimination, injectivity or no-confusion.
+Use original-source positives/adversaries, an independent binding-sensitive
+reference and the actual native gate. Do not count model success as production
+integration. Further method proof storage and automatic guarded δ/β/ι replay
+remain explicit unfinished recursion work.
+
+All 20 coarse maturity estimates hold; native compilation, production compiler
+integration and end-to-end self-hosting remain unestablished. The complete
+Cycle 111 → Cycle 123 dashboard is maintained in [[file:../README.org][core/README.org]].

@@ -1,0 +1,230 @@
+#+TITLE: Monad Cycle 51 — Transactional Dependent Elaboration and Hygienic TC
+#+AUTHOR: Monad Core / Laluxx
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Status and mission
+
+Cycle 51 implements a coherent *reference executable* transactional slice and
+specifies the corresponding *compiler-owned* Monad primitives. It extends the
+Cycle 48--50 contextual modality without weakening the independent checker.
+The production native compiler and Agda proof checker were not available for
+this cycle. Source syntax is normative for future monadc implementation.
+
+There are three DISTINCT judgments:
+
+  Γ ⊢ t : A          object-language derivation (kernel checks)
+  Γ ⊢ q ⇑ □[Γ ⊢ A] quotation/elaboration observation (TC effects)
+  Σ ⊢ τ ⇓ Σ′        typechecking-state transition (not a theorem)
+
+No equality between the latter two and a theorem-admission judgment exists.
+
+* Research foundations and source references
+
+- Agda 2.2 upstream =Agda.Builtin.Reflection=:
+  https://agda.github.io/agda-stdlib/v2.2/Agda.Builtin.Reflection.html
+- Agda language reflection, transactional TC primitive descriptions:
+  https://agda.readthedocs.io/en/v2.6.4/language/reflection.html
+- Lean 4 =Lean.Meta.Basic=, saved state, rollback, metavariables:
+  https://github.com/leanprover/lean4/blob/master/src/Lean/Meta/Basic.lean
+- Lean 4 environment checked declaration path:
+  https://github.com/leanprover/lean4/blob/master/src/Lean/Environment.lean
+- Liesnikov and Cockx (2024), derivation-producing type checking:
+  https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf
+- Hu and Pientka, dependent layered modal type theory:
+  https://arxiv.org/abs/2404.17065
+
+These works are research references, not a claim of upstream source equivalence.
+
+* The intended executable mathematical interface
+
+#+begin_src monad
+;;; I. Contextual rechecking as a compiler-owned computation
+
+quote-contextᴰ : (Γ : SCTelescope n) → (t A : SCExpr n) →
+                 TC (□[ Γ ⊢ t ∶ A ])
+quote-contextᴰ Γ t A =
+  bindTC (check-dependent-judgment Γ t A)
+    (λ checked → returnTC (boxᴰ checked))
+
+;;; II. Speculation never manufactures proof evidence
+
+speculate-discard : TC A → TC A
+speculate-discard action =
+  runSpeculative (bindTC action (λ result → returnTC (result , False)))
+
+;;; III. The publication boundary is owned by monadc
+
+publish-definitions : List DeclarationDraft → TC ⊤
+publish-definitions drafts =
+  transactionTC
+    (bindTC (stage-all drafts)
+      (λ _ → bindTC verifyStagedTC
+        (λ _ → publishStagedTC)))
+#+end_src
+
+The precise Agda surface is intentionally kept where it is appropriate. There
+is *no* public =runTC : TC A → A= and no =eval : Reflection.Term → A=.
+
+* State model and atomicity
+
+A production =TCState= is not merely a list of terms. It must snapshot and
+restore, at one transaction boundary:
+
+- declaration signatures, bodies, mutual-block metadata and visibility;
+- ordinary and universe metavariable assignments and postponed constraints;
+- instance search state, scoped local context, implicit instantiation;
+- fresh-name identity, binder provenance and hygiene mark validity;
+- HIR construction, coverage / termination obligations and diagnostics;
+- caches that depend on environment revisions (including synth-instance cache).
+
+If a nested speculation fails, no state mutation from the branch survives.
+Fresh-id counters MUST NOT rewind: another hygienic identity may not reuse a
+stale name, even when its spelling matches. A rolled-back scope mark becomes
+invalid independently of whether its numeric identifier is ever reused.
+
+The reference model implements a smaller but genuinely executable subset:
+atomic signature/body staging, constraints, name freshness, binder marks,
+rollback of all modeled state, catch, speculative keep/discard and rechecking.
+It does not model the compiler's actual HIR, real memory allocator or instance
+cache; the complete snapshot obligation above is *not yet implemented*.
+
+* The three rollback operations are not interchangeable
+
+** =runSpeculative : TC (Σ A (λ _ → Bool)) → TC A=
+
+=runSpeculative t= keeps changes on =True= and restores old TC state on =False=.
+It returns the FIRST pair component even when state is discarded. The return
+value is not evidence that its referenced generated names are still valid.
+
+** =catchTC : TC A → TC A → TC A=
+
+The fallback handles ordinary type errors after restoring changes made by the
+failed branch. An unresolved metavariable blocker is *not* silently converted
+into successful fallback elaboration. The compiler must implement Agda's precise
+error categorization; the reference simulation conservatively suspends.
+
+** =commitTC : TC ⊤=
+
+Agda defines this as preserving current metavariable solutions when blocked,
+not as permission to publish a declaration or make a postulate. Monad's
+=transactionTC= adds a stricter all-or-nothing publication boundary.
+The Python model records a commit request but does NOT implement Agda's nuanced
+meta-assignment persistence; it publishes nothing when blocked. This deviation
+is intentional, explicitly visible, and must be addressed at native integration.
+
+* Hygiene and scoped quotation
+
+A displayed binder name is not a variable identity. A quote stores:
+
+  q = ⟨ Γ ; t ; A ; [mark₀ : A₀, …, markₙ : Aₙ] ⟩
+
+The true scoped term uses de Bruijn indices, with the newest variable =#0=.
+Quoting =λ x → x= twice produces alpha-equivalent raw syntax but different
+scoped marks. Renaming displayed text cannot capture a variable. =unquoteTC=
+checks scope provenance and expected type with independent dependent checkers.
+
+Under proof-relevant identity elimination, the motive still lives in:
+
+  Γ, y : A, p : Id A a y ⊢ C(y,p) : Set ℓ
+
+Both binders must survive quotation, splicing, substitutions, and HIR lowering.
+No unquote may bypass the two-binder scoping discipline.
+
+* Universe constraints
+
+Metavariables and rigid parameters are different categories. Unresolved
+universe metavariables suspend; contradictory constraints reject. Rigid
+universe comparisons use Cycle 40's exact max-plus comparison, not finite
+sampling. No assignment of =?ℓ= to =0= merely to avoid a constraint.
+
+  Solved   = all required constraints rigidly valid after explicit closing
+  Rejected = known impossible or malformed
+  Unknown  = unresolved, cyclic or resource bounded
+
+Successful =Solved= is a checker observation, not an unconditional theorem.
+
+* Checked declaration publication and trusted boundary
+
+The name/source syntax and pending signature are candidate state only. A
+publication transaction MUST reject: duplicate qualified names, signature
+without a body, universe failure, unresolved metavariables, source scope
+escape, ill-typed bodies, partial coverage, nontermination, positivity failure,
+forbidden axioms, unsafe external effects, or independent kernel disagreement.
+
+A production implementation shall:
+1. Elaborate the complete mutually recursive declaration group.
+2. Solve constraints without inserting unsound default assumptions.
+3. Run positivity, termination, coverage and axiom-policy checks.
+4. Re-run the independent kernel over declarations in a private environment.
+5. Publish all checked members atomically or publish none.
+6. Generate HIR only after retaining typed provenance (binder identity,
+   universe constraints, erased proof dependencies and source locations).
+
+The reference model only implements the closed Π/Σ/Id/J *term recheck* and
+finite transaction portion of this list. It is not native compiler acceptance.
+In particular, arbitrary mutual definitions and global-name references are
+left for the production implementation. There is no fallback to unchecked
+=declarePostulate= in the axiom-free theorem profile.
+
+* Native compiler integration requirements
+
+- Parse Unicode-first, keyword-free top-level equations and inferred domains.
+- Preserve GADT ownership and dependent motive indices in typed HIR.
+- Provide compiler-owned =transactionTC=, =stageDeclarationTC=,
+  =verifyStagedTC=, =publishStagedTC= and =newScopeMarkTC=.
+- Implement scope provenance so stale marks cannot escape rollback.
+- Support Agda =runSpeculative= / =catchTC= / =commitTC= distinctly.
+- Separate ordinary IO from TC effects; external calls remain untrusted.
+- Maintain irreducible independent kernel checking: elaboration cannot
+  fabricate =DMTyping= or =KernelAdmission= and cannot trust observations.
+- Ensure type-directed =eval-dependent= remains distinct from =unquoteTC=.
+
+* Acceptance matrix (adversarial and positive)
+
+| Case | Reference expected | Native requirement |
+|------+--------------------+--------------------|
+| unit term under closed quotation | accepted | kernel recheck |
+| dependent λ and Π | accepted | types and binders kept |
+| two-binder J witness | accepted | recheck motive dependency |
+| signature+valid body | accepted | publish atomically |
+| signature without body | BLOCKED | never partially publish |
+| wrong body type | REJECTED | rollback all state |
+| duplicate names | REJECTED | namespace integrity |
+| speculate false after staged changes | accepted, discarded | rollback constraints too |
+| catchTC ordinary error | fallback | restore failed state |
+| blocker | BLOCKED | no success-by-catch |
+| speculative stale binder | REJECTED | invalidate mark |
+| same printed name / different mark | REJECTED | hygiene identity distinct |
+| forged quotation with escaped index | REJECTED | scope check |
+| unresolved rigid/metavariable level | BLOCKED | no defaulting |
+| inconsistent universe | REJECTED | no inconsistent publish |
+| commitTC followed by blocker | BLOCKED | no forged certificate |
+| forbidden postulate | REJECTED | axiom policy |
+| independent checker disagreement | BLOCKED | fail closed |
+| resource exhaustion | BLOCKED | never report accepted |
+
+Native acceptance gate returns exit =2= until the production compiler provides
+and passes the independently executed transaction/kernel conformance runner.
+
+* Proof obligations
+
+The Agda model in =proofs/Cycle51/Transactional.agda= establishes *candidate*
+structural rollback equations for a tiny, total snapshot machine. Agda is
+unavailable in this environment so mechanical checking remains outstanding.
+It does not prove preservation of real typechecking environments. Open lemmas:
+
+- weakening and substitution under dependent quoted-context transport;
+- transaction atomicity with complete environment and HIR state;
+- independently checked elaboration preserves Γ ⊢ t : A;
+- semantic invariance under fresh renaming and rollback;
+- finite fuel cannot be mistaken for a normalization certificate;
+- result-state consistency across errors, blockers and resource exhaustion.
+
+* Stop/go criterion for Cycle 52
+
+Stop adding new modal or TC syntax after the complete vertical slice is
+supported in native monadc: parse → elaborate → stage → independently recheck
+→ atomically publish → typed HIR → evaluate, with all negative cases rejecting.
+If that gate cannot run, stop *specifying* new features and focus entirely on
+implementation. No additional speculative trusted layer is justified.

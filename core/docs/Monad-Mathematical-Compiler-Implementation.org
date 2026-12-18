@@ -1,0 +1,304 @@
+#+title: Monad Mathematical Source Language — Compiler Implementation Obligations
+#+subtitle: Cycle 41 · normative target for compiler, HIR, editor and proof kernel
+#+author: Laluxx · Monad core
+#+property: header-args :results none
+#+options: toc:3 num:t
+
+* I. Status and scope
+
+This document specifies the =source language the compiler must implement=.
+It is not evidence that the current compiler already parses, elaborates,
+normalizes, checks or emits these constructs. In particular, current Python
+reference checks and formatted .mon files do not establish kernel soundness.
+
+The source is authoritative for the *desired surface language* and its
+semantics. The compiler MUST NOT demand an ASCII rewrite, a mandatory
+=method= or =define= keyword, duplicate equality evidence, a Boolean proxy
+for a proof, or a downgraded universe hierarchy merely to accept the core.
+
+Source compatibility and meaningful diagnostic messages are required; a
+construct that is not yet implemented must be rejected explicitly with a
+stable diagnostic, never accepted with weakened typing or an implicit axiom.
+
+* II. Mathematical typography and layout — normative
+
+** II.1 Unicode is native source text
+
+Source uses Unicode mathematical identifiers and connectives normally:
+=Γ=, =Δ=, =ℓ=, =Π=, =Σ=, =λ=, =𝒰=, =⊢=, =∈=, =≡=, =↝=, =↣=, =→=, =∀=, =⊔=, =≤=,
+=↑=, =≈=, subscript and prime characters. A Unicode lexer is REQUIRED; none
+of these require an ASCII prefix macro or custom preprocessor.
+
+The reader and editor MUST keep UTF-8 source offsets, byte offsets, display
+columns, and grapheme-cluster positions distinct. In particular the colon
+column of a GADT constructor is a *display/source layout convention*, not
+part of a constructor's identity or definitional equality. Source may use
+combining marks and non-BMP characters. Identifier normalization is specified
+at a central lexical boundary (prefer NFC) and collisions must be diagnosed;
+confusables are lint information, not silent identifier substitution.
+
+** II.2 Constructor colon alignment across one data declaration
+
+Inside each typed =data= block, align all constructor's declaration colon
+characters to the maximum constructor-name width, counting the two-space
+constructor margin. Wrapped type expressions are aligned under the first
+type column (the first character after =: =). The alignment is purely
+presentational and MUST NOT change overload resolution, fixity, GADT index
+refinement, or constructor visibility. Alignment is LOCAL to the enclosing
+=data= declaration; never align independent types together.
+
+#+begin_src monad
+  data CMLawQuestion :: Set
+    CMRenamingIdentityQuestion        : SCExpr n → CMLawQuestion
+    CMRenamingCompositionQuestion     : SCExpr n → CMRenaming n m →
+                                        CMRenaming m k → CMLawQuestion
+    CMSubstitutionIdentityQuestion    : SCExpr n → CMLawQuestion
+    CMSubstitutionCompositionQuestion : SCExpr n → CMSubstitution n m →
+                                        CMSubstitution m k → CMLawQuestion
+    CMRenamingSubstitutionQuestion    : SCExpr n → CMRenaming n m → CMLawQuestion
+#+end_src
+
+A constructor with its type on following lines uses an aligned continuation:
+
+#+begin_src monad
+  data Equivalence {ℓₐ ℓᵣ : Level} (A : Set ℓₐ)
+                   (_≈_ : A → A → Set ℓᵣ) :: Set (ℓₐ ⊔ ℓᵣ)
+    MkEquivalence :
+                    ((x : A) → x ≈ x) →
+                    ((x y : A) → x ≈ y → y ≈ x) →
+                    ((x y z : A) → x ≈ y → y ≈ z → x ≈ z) →
+                    Equivalence A _≈_
+#+end_src
+
+Preserve nested indentation *relative to the continuation* when a constructor
+has further grouped binders. Do not align colons in =class= bodies, type
+annotations inside binders, module directives, =:types= declarations,
+ordinary functions or textual diagrams as if they were GADT constructors.
+
+The canonical implementation is =core/tools/align_gadt_constructors.py=.
+It accepts =--check= (read-only, nonzero exit on deviation) and =--write=
+(whitespace-only correction). It must be stable on a second run. Legacy
+=data X = ...= ADTs are not silently migrated into GADTs by this formatter.
+
+** II.3 Top-level mathematical equations
+
+Type theory and mathematics use Agda-style declarations followed by
+executable top-level clauses; the compiler infers domain ownership from the
+nominal type and typed declaration. =method= and =define= remain optional
+compatibility syntaxes, NOT a precondition for ordinary domain functions.
+
+#+begin_src monad
+  apply-embedding : a ↝ b → a → b
+  apply-embedding (AsEmbedding injection) x = apply-injection injection x
+
+  identity-embedding : a ↝ a
+  identity-embedding = AsEmbedding IdentityInjection
+
+  compose-embedding : a ↝ b → b ↝ c → a ↝ c
+  compose-embedding (AsEmbedding first) (AsEmbedding second) =
+    AsEmbedding (ComposeInjection first second)
+#+end_src
+
+Consecutive clauses of one function belong to a single binding. Clauses
+with different arities, incompatible telescope parameters or ambiguous
+ownership require a diagnostic. Coverage, termination and dependent
+pattern refinement apply to the collected binding, not each clause in
+isolation. Mutual recursion must have an explicit, auditable dependency
+representation; the reader must not invent evaluation order.
+
+* III. Nominal types, mixfix type presentation and ownership
+
+** III.1 One type, two presentations
+
+#+begin_src monad
+  data Embedding 4 _↝_ :: Set → Set → Set
+    AsEmbedding : Injection a b → a ↝ b
+#+end_src
+
+=Embedding= is the ONE nominal type constructor. =_↝_= is its infix
+presentation at precedence 4. The compiler must not generate a distinct
+unification identity for =Embedding a b= versus =a ↝ b=. Fixity, arity,
+sectioning, associativity and precedence conflicts must be resolved by the
+parser with explicit diagnostics. Mixfix is only used where its mathematical
+meaning improves source clarity. Identifiers with underscores encode holes;
+operand scopes must be hygienic and stable under elaboration.
+
+** III.2 Inferred domain membership
+
+An operation is an ordinary top-level equation. Its ownership/domain is
+inferred using explicit type constructors and module declarations, not a
+syntactic =method= marker. This applies to GADTs, ordinary ADTs, module-owned
+languages and other nominal domains. A signature mentioning multiple types
+may legitimately be associated with multiple domains: ownership is a
+reference/lookup property, not an implicit dispatch choice or proof of a
+unique principal owner. Conflicting open namespaces and ambiguous methods
+must require qualification or explicit disambiguation, not guessing.
+
+** III.3 Proof-carrying constructors
+
+=Injection a b= is constructed only from injection-preserving constructors.
+=Embedding a b= wraps the SAME =Injection= witness. Neither finite Boolean
+checks nor arbitrary functions alone may inhabit those GADTs. General
+function embeddings need explicit equality/injectivity evidence whose
+proof terms are kernel checked; no exposed proof-from-Bool constructor.
+
+* IV. Set universes and implicit arguments
+
+** IV.1 Predicativity
+
+In mathematical libraries write =Set ℓ=, =Set (lsuc ℓ)=, =Set (ℓ ⊔ κ)= and
+=Level=. =Set ℓ : Set (lsuc ℓ)=; =Set : Set= is disallowed. =Set= without
+an explicit level may be a well-scoped abbreviation for =Set 0= only when the
+surface standard and elaboration context permit it. The core may use the
+short =Set= spelling for concrete first-level examples, NEVER silently
+instantiate a polymorphic theorem's universe variables to zero.
+
+** IV.2 Rigid variables and metavariables
+
+Rigid parameters (=ℓ=, =κ=) are universally quantified. Elaboration holes
+(=?α=) are existential unknowns tracked by a constraint solver. The
+compiler must implement =0=, successor, supremum and canonical level
+comparison. An unknown level is not a successful equality conversion; an
+exhausted computation is =Unknown=, not =Solved=. Conversion must use
+independent rechecking at the kernel boundary. No implicit impredicative
+=Prop=, =Setω=, or Lean's =imax= is introduced by this source standard.
+
+** IV.3 Implicit and instance arguments
+
+The intended source permits implicit parameters such as ={ℓ : Level}= and
+explicit dependent parameters =(A : Set ℓ)=; naming, visibility, erasure,
+argument insertion and unification must be specified separately. An omitted
+argument is not a hidden postulate. The elaborator must emit all arguments
+required for independent checking, with scope-correct binder identities.
+
+* V. Dependent GADTs, contexts, Π, Σ, Id and J
+
+** V.1 Index refinement and impossible patterns
+
+GADT constructors refine result indices. Pattern matching on =Fin 0= is
+impossible; =Vec n A= lookup is total only when supplied a corresponding
+=Fin n=. Inaccessible/impossible patterns and absurd branches are justified
+by index unification and conversion, never by a runtime fallback.
+
+** V.2 Scoped versus typed syntax
+
+=SCExpr n= is scope indexed; it is NOT a proof of typing. =SCTelescope n=
+encodes shape, not well-formedness. A typed context morphism must check each
+component against the transported type. Separately, a kernel value must
+be created only by checking a closed, fully elaborated proof object.
+
+** V.3 Proof-relevant equality elimination
+
+The =J= motive is in a scope extended by BOTH the endpoint =y= and the
+proof variable =p=. Substitution, renaming, weakening, NbE, syntactic
+conversion and code emission must lift twice for that motive. Do not
+collapse the motive to a single-binder, proof-irrelevant version. Do not
+install axiom K, unrestricted equality reflection, or proof-irrelevant
+identity unless explicitly defined by a separate reviewed theory.
+
+** V.4 Definitional equality, normalization and termination
+
+A definitional equality result must be based on the trusted calculus
+(β / ζ / Σ projections / J-refl and declared definitional reductions) and
+on checked universe constraints. Source code may present ordinary and
+dependent pattern equations; the core evaluator must independently decide
+their admissible reduction. Structural recursion needs a well-founded
+termination witness or an explicitly effectful partial-computation type;
+a syntactically total proof term cannot hide an unbounded search.
+
+* VI. GADT-defined executable languages
+
+A GADT language is a typed syntax family. Its constructors form the
+object-language grammar; separately declared interpreter/elaborator/normalizer
+and backend equations give its intended behavior. A language's source syntax
+may be executed or compiled only after elaboration assigns constructors,
+indices, scopes, effects, resource permissions and evaluation strategy.
+
+The reader must support typed quotation and hygienic antiquotation without
+binding capture. User macros/tactics/elaborators are not part of the
+trusted kernel. An extension cannot inject a raw =Proof=, install an axiom,
+forge a constructor, silently reassign a universe metavariable, or bypass
+normalization checks. Language syntax is data until checked at the
+appropriate stage. Compiled output must preserve the resolved GADT indices.
+
+* VII. HIR, diagnostics and editor obligations
+
+** VII.1 One representation for source meaning
+
+The compiler shall lower both Agda-style multiclause surface syntax and
+explicit =case ... of= into the same typed/HIR semantic structure, retaining:
+- original Unicode lexemes and normalized identifier identity;
+- type-operator nominal identity, precedence and operand positions;
+- binder scopes, implicit arguments, explicit arguments, GADT indices;
+- telescope and mutually recursive declaration boundaries;
+- pattern guards, inaccessible patterns and coverage decisions;
+- universe constraints, effects, proof boundaries and source spans.
+
+Future language frontends, including C, may lower to the same language-neutral
+HIR without forcing Monad's richer constructs into C's surface syntax.
+
+** VII.2 Diagnostics
+
+Every parser, elaborator, universe, termination, positivity, conversion,
+pattern-coverage, ownership and kernel error must have a stable diagnostic
+ID. No source rewrite may silently discard mathematical structure. Error
+spans should point to Unicode source graphemes correctly and include the
+original and elaborated forms where useful. Native compiler capability
+must be tested rather than inferred from formatted source files.
+
+** VII.3 Editor and printer
+
+The printer shall preserve intentional constructor alignment, comments,
+mathematical operators, GADT blocks and top-level multiclause grouping.
+Formatter output must be idempotent. Source ↔ HIR ↔ readable AST projections
+must retain enough information to display the mathematical program without
+artificial =method=/=define= wrappers. The editor may visualize explicit
+proof trees and scope indices but may not assert unverified proof status.
+
+* VIII. Verification and research status
+
+| Requirement | Current evidence | Native status |
+|-------------+------------------+---------------|
+| GADT colon formatting | Reproducible Python source gate | No compiler dependence |
+| Unicode equation style | Source specification and contract tests | Native acceptance open |
+| Mixfix nominal aliases | Source examples and normative contract | Parser/elaborator open |
+| Set universe normalization | Independent bounded/reference tests | Native kernel open |
+| Structural Injection | Constructor-level definitions and finite tests | Native GADT check open |
+| Π, Σ, Id, J | Scoped models, dual reference checkers | Kernel soundness open |
+| Agda structural theorems | Agda source submissions | Not typechecked here |
+| Language GADTs and hygiene | Normative pipeline specification | Implementation open |
+
+A clean formatter run is NOT a typecheck; a reference test is NOT a
+universal theorem; an Agda file containing a proof is NOT a verified proof
+until Agda checks it. The absence of native support remains a tracked blocker,
+not permission to weaken the mathematics.
+
+* IX. Suggested compiler implementation order
+
+1. Unicode-aware lexer, lexical layout, typed constructor blocks and fixity.
+2. Keyword-free signatures, clause grouping, ownership and name resolution.
+3. Nominal mixfix presentation that lowers to the original nominal type.
+4. GADT pattern refinement, scope-safe telescope representation and coverage.
+5. Predicative =Set ℓ=, implicit argument elaboration and level constraints.
+6. Typed language quotation/elaboration with explicit hygiene and effects.
+7. Independent definitional conversion and terminating proof evaluation.
+8. Canonical closed proof artifacts and independent kernel admission.
+9. HIR/source-printer round trips, stable diagnostics and editor integration.
+
+Each step must have parser fixtures, positive and negative elaboration tests,
+metamorphic tests, and end-to-end native acceptance criteria. It is
+explicitly forbidden to change expert-level mathematical source back to
+ASCII or keyword-mandatory syntax merely to pass an incomplete compiler.
+
+* X. Cycle 41 acceptance criteria
+
+- Every typed =data= block in all =core/**/*.mon= files uses one colon column
+  per constructor group; wrapped types preserve their relative indentation.
+- =python core/tools/align_gadt_constructors.py --check= succeeds.
+- =--write= is idempotent and changes whitespace only, not language tokens.
+- Traditional ADTs, class bodies, comments and ordinary equations are not
+  reinterpreted as GADT constructors by the formatter.
+- Contract tests preserve both an exact user-provided alignment sample and
+  representative dependent constructors with multiline binder signatures.
+- The deliverable is a *Cycle-41-only delta*, whose top-level folder is
+  =core/=, relative to the previously issued Cycle 40 source baseline.

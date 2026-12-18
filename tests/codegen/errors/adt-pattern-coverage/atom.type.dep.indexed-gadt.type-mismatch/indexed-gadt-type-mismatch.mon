@@ -1,0 +1,32 @@
+:TEST-ID tests.codegen.type.dep.indexed-gadt.type-mismatch
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION codegen
+:TEST-CATEGORY dependent-types
+:TEST-SUBSET indexed-gadts
+:TEST-QUALITY diagnostic-contract-regression
+:TEST-CONTEXT monadc.context.type-theory.indexed-gadt-refinement
+:TEST-PURPOSE Reject a constructor whose concrete result index differs from the declared family index.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC Couldn't match expected type
+:TEST-MENU errors/codegen/adt-pattern-coverage/atom.type.dep.indexed-gadt.type-mismatch
+:TEST-MENU-PATH codegen/errors/adt-pattern-coverage/atom.type.dep.indexed-gadt.type-mismatch
+:TEST-ATOM-LEAF atom.type.dep.indexed-gadt.type-mismatch
+:TEST-CLI-TARGET codegen errors adt-pattern-coverage
+
+(module Main)
+
+data Scope :: Type
+  Empty : Scope
+  Push : Ty -> Scope -> Scope
+
+data Ty :: Type
+  TInt : Ty
+  Arrow : Ty -> Ty -> Ty
+
+data Typed :: Scope -> Ty -> Type
+  Literal : Int -> Typed gamma TInt
+  Abstraction : (domain : Ty) -> Typed (Push domain gamma) codomain -> Typed gamma (Arrow domain codomain)
+
+define rejected :: Typed Empty TInt
+  Abstraction TInt (Literal 3)

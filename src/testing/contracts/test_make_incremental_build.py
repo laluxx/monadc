@@ -11,10 +11,7 @@ import tempfile
 import textwrap
 import time
 import unittest
-from contextlib import redirect_stdout
-from io import StringIO
-
-from src.testing.monad_binary import find_test_asset
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -51,91 +48,27 @@ class MakeIncrementalBuildTests(unittest.TestCase):
         api = self.make._object_path(source, "compiler-api", "debug")
         self.assertEqual(compiler, api)
 
-    def test_benchmark_is_a_first_class_build_command(self):
+    def test_benchmark_command_uses_build_group(self):
         spec = self.make.COMMANDS["benchmark"]
         self.assertEqual(spec.group, "Build")
-        self.assertIn("latency", spec.summary)
-        self.assertIn("memory pressure", spec.summary)
 
-    def test_benchmark_report_surfaces_derived_build_limits(self):
+    def test_auto_jobs_obey_cpu_and_available_memory_limits(self):
         make = self.make
-        make.UI.color = False
-        source = ROOT / "src" / "qtt" / "place.c"
+        with patch.dict(os.environ, {"MAKE_JOBS": "", "MAKE_JOB_MEMORY_MB": "1024"}):
+            with (
+                patch.object(make.os, "cpu_count", return_value=8),
+                patch.object(make, "total_memory_bytes", return_value=64 * 1024**3),
+                patch.object(make, "available_memory_bytes", return_value=64 * 1024**3),
+            ):
+                self.assertEqual(make.resolve_jobs(0)[0], 6)
 
-        cold = make.BuildProfile("debug", 4)
-        cold.total_units = 100
-        cold.compiled_units = 100
-        cold.compile_wall_seconds = 2.0
-        cold.compiler_seconds = 6.0
-        cold.action_seconds = 0.8
-        cold.actions_run = 6
-        cold.wall_seconds = 3.0
-        cold.peak_rss_bytes = 512 * 1024 * 1024
-        cold.peak_processes = 5
-        cold.compile_records = [("src/codegen.c", 1.0), ("src/reader.c", 0.5)]
-
-        noop = make.BuildProfile("debug", 4)
-        noop.total_units = 100
-        noop.cache_hits = 100
-        noop.actions_cached = 6
-        noop.wall_seconds = 0.1
-
-        incremental = make.BuildProfile("debug", 4)
-        incremental.total_units = 100
-        incremental.compiled_units = 1
-        incremental.cache_hits = 99
-        incremental.compile_wall_seconds = 0.02
-        incremental.compiler_seconds = 0.02
-        incremental.action_seconds = 0.4
-        incremental.actions_run = 1
-        incremental.actions_cached = 5
-        incremental.action_records = [("link compiler", 0.4)]
-        incremental.wall_seconds = 0.5
-        incremental.peak_rss_bytes = 128 * 1024 * 1024
-        incremental.peak_processes = 2
-
-        output = StringIO()
-        with redirect_stdout(output):
-            make._print_native_benchmark(
-                [("cold", cold), ("no-op", noop), ("one-TU", incremental)],
-                mode="debug",
-                incremental_source=source,
-            )
-        report = output.getvalue()
-        for heading in (
-            "Build graph", "Latency", "Cold build", "Incremental path",
-            "Native compile hotspots", "Observed limits",
-        ):
-            self.assertIn(heading, report)
-        self.assertIn("average occupancy", report)
-        self.assertIn("graph reuse", report)
-        self.assertIn("edit share", report)
-        self.assertIn("link compiler dominates", report)
-        self.assertIn("peak RSS", report)
-        self.assertIn("throughput / work", report)
-        self.assertIn("scenario", report)
-        self.assertIn("relative", report)
-
-    def test_benchmark_cards_have_a_narrow_terminal_table_fallback(self):
-        make = self.make
-        make.UI.color = False
-        original_width = make.UI.width
-        make.UI.width = lambda: 60
-        try:
-            output = StringIO()
-            with redirect_stdout(output):
-                make._benchmark_cards([
-                    ("user CPU", "800ms", "89.9% of resource wall"),
-                    ("kernel CPU", "80ms", "9.0% of resource wall"),
-                    ("slack / wait", "10ms", "1.1% of resource wall"),
-                ])
-        finally:
-            make.UI.width = original_width
-        report = output.getvalue()
-        self.assertIn("metric", report)
-        self.assertIn("context", report)
-        self.assertIn("user CPU", report)
-        self.assertNotIn("╭", report)
+            with (
+                patch.object(make.os, "cpu_count", return_value=16),
+                patch.object(make, "total_memory_bytes", return_value=64 * 1024**3),
+                patch.object(make, "available_memory_bytes", return_value=5 * 1024**3),
+            ):
+                self.assertEqual(make.resolve_jobs(0)[0], 5)
+    
 
 
     def test_compiler_profile_parses_native_timings_and_sampling_tree(self):
@@ -204,7 +137,7 @@ CPU
         self.assertEqual(syscalls.total_errors, 10)
         self.assertEqual([row.name for row in syscalls.records], ["readlink", "openat", "madvise"])
 
-        counters = make._parse_perf_stat("""
+        counters, running_percent, event_runtime = make._parse_perf_stat("""
 1000000;;cycles:u;100.00;100.00;;;;
 750000;;instructions:u;100.00;100.00;;;;
 50000;;branches:u;100.00;100.00;;;;
@@ -215,6 +148,8 @@ CPU
         self.assertEqual(counters["instructions"], 750_000)
         self.assertEqual(counters["branch_misses"], 2_500)
         self.assertNotIn("LLC_loads", counters)
+        self.assertEqual(running_percent["cycles"], 100.0)
+        self.assertEqual(event_runtime["cycles"], 100.0)
 
     @unittest.skipUnless(os.name == "posix", "POSIX resource accounting is unavailable")
     def test_posix_resource_fallback_keeps_cpu_kernel_panel_available(self):
@@ -232,85 +167,26 @@ CPU
         self.assertGreaterEqual(profile.user_seconds, 0.0)
         self.assertGreaterEqual(profile.system_seconds, 0.0)
 
-    def test_compiler_profile_report_has_pipeline_functions_tree_and_analysis(self):
+    def test_depfile_reader_handles_continuations_and_escaped_spaces(self):
         make = self.make
-        make.UI.color = False
-        workload = find_test_asset("core_data_list_algorithms.mon")
-        profile = make.CompilerRuntimeProfile(
-            workload=workload,
-            wall_seconds=1.0,
-            timing_collection_seconds=1.1,
-            resource_usage=make.ProcessResourceProfile(
-                "GNU time", 1.0, 0.78, 0.12, 64 * 1024 * 1024,
-                1, 1200, 9, 14, 8, 16,
-            ),
-            syscalls=make.SyscallProfile(
-                "strace -f -c",
-                records=[
-                    make.SyscallRecord("readlink", 0.02, 50.0, 200, 0, 100),
-                    make.SyscallRecord("madvise", 0.01, 25.0, 50, 0, 200),
-                ],
-                total_seconds=0.04, total_calls=400, total_errors=0,
-            ),
-            perf_counters=make.PerfCounterProfile(
-                "perf stat",
-                counters={
-                    "cycles": 1_000_000.0, "instructions": 800_000.0,
-                    "branches": 100_000.0, "branch_misses": 5_000.0,
-                    "L1_dcache_loads": 200_000.0, "L1_dcache_load_misses": 4_000.0,
-                    "context_switches": 23.0,
-                },
-            ),
-            static_code=make.StaticCodeProfile(
-                integer_divide_sites=3,
-                hot_function_alignments=[make.FunctionAlignment("infer_expr", 0x1040, 64)],
-            ),
-            timings=[
-                make.CompilerTimingRecord(str(workload), "wisp+parse", 600_000_000),
-                make.CompilerTimingRecord(str(workload), "codegen", 100_000_000),
-            ],
-            profiler_backend="gprofng clock sampling",
-            profiler_collection_seconds=1.2,
-            sampled_cpu_seconds=0.5,
-            hot_functions=[
-                make.HotFunction("infer_expr", 0.2, 40.0, 0.4, 80.0),
-                make.HotFunction("free", 0.05, 10.0, 0.05, 10.0),
-                make.HotFunction("madvise", 0.025, 5.0, 0.025, 5.0),
-                make.HotFunction("memcpy", 0.01, 2.0, 0.01, 2.0),
-            ],
-            call_tree=make.HotTreeNode(
-                "compile", 0.5, 100.0,
-                [make.HotTreeNode("compile_one", 0.4, 80.0,
-                                  [make.HotTreeNode("infer_expr", 0.2, 40.0)])],
-            ),
-        )
-        output = StringIO()
-        with redirect_stdout(output):
-            make._print_compiler_runtime_profile(profile)
-        report = output.getvalue()
-        for heading in (
-            "Compiler workload", "Diagnostic coverage", "Timing integrity",
-            "CPU · kernel · wait", "System calls", "Hardware counters",
-            "Compiler pipeline", "Hot functions", "Hot call tree",
-            "Allocation · VM pressure", "Bulk memory movement", "Integer division",
-            "Hot function alignment", "Optimization leads",
-        ):
-            self.assertIn(heading, report)
-        self.assertIn("other / uninstrumented", report)
-        self.assertIn("infer_expr", report)
-        self.assertIn("diagnostics never alter headline wall", report)
-        self.assertIn("headline wall", report)
-        self.assertIn("--timings delta", report)
-        self.assertIn("readlink", report)
-        self.assertIn("IPC", report)
-        self.assertIn("static div/idiv sites", report)
-        self.assertIn("Memory hierarchy", report)
-        self.assertIn("not counted", report)
-        self.assertIn("aggregate sampled self CPU", report)
-        self.assertIn("Resource pressure", report)
-        self.assertIn("context switches", report)
-        self.assertIn("memcpy", report)
-        self.assertNotIn("Performance analysis", report)
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory) / "workspace with spaces"
+            workspace.mkdir()
+            source = workspace / "unit file.c"
+            header = workspace / "unit header.h"
+            output = workspace / "unit file.o"
+            depfile = workspace / "unit file.d"
+
+            def escape_make_path(path: Path) -> str:
+                return str(path).replace(" ", "\\ ")
+
+            depfile.write_text(
+                f"{escape_make_path(output)}: \\\n"
+                f" {escape_make_path(source)} \\\n"
+                f" {escape_make_path(header)}\n"
+                f"{escape_make_path(header)}:\n"
+            )
+            self.assertEqual(make._read_depfile(depfile), [str(source), str(header)])
 
     def test_depfiles_and_command_signatures_drive_precise_rebuilds(self):
         make = self.make

@@ -1,0 +1,37 @@
+/* Monad REPL: a self-hosted, keyboard-first frontend contract.
+ * Compositing is restricted to surface movement, never rendered code text. */
+.monad-repl-dialog {
+  width:min(960px,calc(100vw - 28px));max-height:min(88dvh,950px);
+  border:1px solid color-mix(in srgb,var(--pine,#607d65) 32%,#728071);
+  padding:0;color:var(--ink,#e3ebe5);background:var(--paper-raised,#121d17);
+  box-shadow:0 40px 100px rgba(0,0,0,.32);overflow:hidden;
+}
+.monad-repl-dialog::backdrop{background:rgba(3,12,9,.63);backdrop-filter:blur(5px);}
+.monad-repl-dialog:focus{outline:none;}
+.repl-heading{display:flex;justify-content:space-between;align-items:center;padding:18px 24px;border-bottom:1px solid color-mix(in srgb,currentColor 14%,transparent);}
+.repl-brand{display:flex;align-items:center;gap:14px;}
+.repl-identity{display:grid;place-items:center;width:46px;height:46px;font:30px Georgia,serif;color:var(--pine-deep,#a9cdb5);border:1px solid currentColor;}
+.repl-mode-title{font:clamp(23px,2.3vw,32px) Georgia,serif;letter-spacing:-.025em;}
+.repl-close{font-size:27px;color:inherit;background:none;border:0;min-width:40px;min-height:40px;cursor:pointer;}
+.repl-modes{display:flex;align-items:center;gap:6px;padding:12px 24px;overflow-x:auto;}
+.repl-mode-button{border:0;border-bottom:2px solid transparent;background:none;color:var(--muted,#899e8b);padding:11px 15px;font:600 11px var(--mono,monospace);letter-spacing:.12em;text-transform:uppercase;cursor:pointer;white-space:nowrap;}
+.repl-mode-button[aria-selected="true"]{color:var(--ink,#e3ebe5);border-color:var(--pine,#7ba483);}
+.repl-runtime-status{padding:10px 24px;margin:0;background:color-mix(in srgb,var(--pine,#607d65) 8%,transparent);font:12px var(--mono,monospace);color:var(--muted,#a0b1a1);}
+.repl-transcript{min-height:170px;max-height:calc(78dvh - 350px);overflow-y:auto;padding:24px;display:flex;flex-direction:column;gap:10px;scrollbar-color:color-mix(in srgb,currentColor 24%,transparent) transparent;}
+.repl-log-entry{display:grid;grid-template-columns:30px minmax(0,1fr);align-items:start;gap:12px;line-height:1.7;font:14px var(--mono,monospace);}
+.repl-log-entry pre{margin:0;overflow-x:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;}
+.repl-log-glyph{color:var(--pine-deep,#9cba9e);font-weight:600;}
+.repl-log-error .repl-log-glyph{color:var(--clay,#c47e63);}
+.repl-form{padding:18px 24px 16px;border-top:1px solid color-mix(in srgb,currentColor 13%,transparent);display:grid;gap:12px;}
+.repl-input-label{font:600 10px var(--mono,monospace);letter-spacing:.13em;text-transform:uppercase;color:var(--muted,#a0b1a1);}
+.repl-input{width:100%;min-height:96px;resize:vertical;background:color-mix(in srgb,var(--paper,#0b1711) 88%,var(--paper-raised,#122118) 12%);color:var(--ink,#e3ebe5);border:1px solid color-mix(in srgb,currentColor 18%,transparent);padding:13px 16px;font:15px/1.7 var(--mono,monospace);outline-offset:2px;}
+.repl-actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap;}
+.repl-hint{flex:1;color:var(--muted,#a0b1a1);font:11px var(--mono,monospace);margin:0;}
+.repl-clear,.repl-submit{min-height:36px;padding:7px 14px;border:1px solid color-mix(in srgb,currentColor 24%,transparent);background:transparent;color:inherit;cursor:pointer;font:12px var(--mono,monospace);}
+.repl-submit{background:var(--pine,#446b4f);color:var(--paper-raised,#fafafa);border-color:transparent;}
+.repl-submit:disabled{opacity:.55;cursor:wait;}
+.repl-contract-note{margin:0;padding:12px 24px;color:var(--muted,#a0b1a1);font:11px/1.6 var(--mono,monospace);border-top:1px solid color-mix(in srgb,currentColor 12%,transparent);}
+.info-repl-button{border:0;background:none;color:inherit;font:inherit;cursor:pointer;}
+.monad-icon{display:inline-block;flex:none;vertical-align:middle;}
+@media(max-width:640px){.monad-repl-dialog{max-height:96dvh}.repl-heading,.repl-modes,.repl-runtime-status,.repl-transcript,.repl-form,.repl-contract-note{padding-left:16px;padding-right:16px}.repl-transcript{max-height:35dvh}}
+@media(prefers-reduced-motion:reduce){.monad-repl-dialog::backdrop{backdrop-filter:none}}

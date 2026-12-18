@@ -1,0 +1,23 @@
+:TEST-ID tests.wisp.indented-unicode-mixfix-equations
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Indented equations below a Unicode mixfix signature elaborate as one function.
+:TEST-ATOM More-indented equations remain attached to their typed declaration and execute in source order.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+import Primitive
+import Data.Bool
+
+module Main [_∨_ answer tests]
+
+_∨_ : Bool → Bool → Bool
+  True ∨ right = True
+  False ∨ right = right
+
+answer : Bool
+answer = _∨_ False True
+
+tests
+  assert-eq (_∨_ True False) True "first indented mixfix equation"
+  assert-eq answer True "second indented mixfix equation"

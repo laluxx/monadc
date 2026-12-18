@@ -36,10 +36,10 @@ What work may start next, what invariant does it establish, and what evidence
 proves that Monad moved closer to one compiler-owned semantic authority?
 #+end_quote
 
-Durable semantic theory belongs in =context/= and the normative subsystem
-READMEs. Historical cycle narratives belong in those READMEs or an archive.
-This queue may state laws and acceptance criteria, but it must not become a
-second incompatible specification.
+Durable semantic summaries belong in the Mark-authored manual and normative
+subsystem READMEs. Historical cycle narratives belong in those READMEs or an
+archive. This queue may state laws and acceptance criteria, but it must not
+become a second incompatible specification.
 
 ** Agent selection algorithm
 
@@ -1178,7 +1178,7 @@ Completion contract:
 ** TODO Implement dependent Pi/relevance checking [0/12] :qtt:types:proof:research:
 :PROPERTIES:
 :CUSTOM_ID: work-qtti-dependent
-:CONTEXT: src/qtt/kind.* :: core type/elaboration :: context/type-theory.org
+:CONTEXT: src/qtt/kind.* :: core type/elaboration :: mark/docs/language.mark
 :DEPENDS: work-qtti-phase-b
 :END:
 
@@ -1318,7 +1318,7 @@ Completion contract:
 ** TODO Mechanize the trusted metatheory [0/10] :qtt:proof:research:docs:
 :PROPERTIES:
 :CUSTOM_ID: work-qtti-metatheory
-:CONTEXT: context/type-theory.org :: Semantic IR semantics :: ownership ANF semantics
+:CONTEXT: mark/docs/language.mark :: Semantic IR semantics :: ownership ANF semantics
 :DEPENDS: work-qtti-dependent :: work-qtti-production-reclamation
 :END:
 
@@ -1591,7 +1591,7 @@ QTT status vocabulary and capability/generation evidence remain open.
 ** TODO Specify the compiler-owned language-personality kernel [0/10] :compiler:semantics:scheme:elisp:qtt:docs:
 :PROPERTIES:
 :CUSTOM_ID: work-language-personality-kernel
-:CONTEXT: context/embedding-language-kernel.org :: compiler frontend :: src/embed public/runtime primitives
+:CONTEXT: mark/docs/embedding.mark :: compiler frontend :: src/embed public/runtime primitives
 :END:
 
 Goal: define the minimal generic semantic kernel that can host Scheme and Elisp
@@ -2016,7 +2016,7 @@ Completion contract:
 ** TODO Split normative architecture from historical cycle ledgers [0/6] :docs:architecture:
 :PROPERTIES:
 :CUSTOM_ID: work-doc-structure
-:CONTEXT: src/embed/README.org :: src/qtt/README.org :: context/
+:CONTEXT: src/embed/README.org :: src/qtt/README.org :: mark/docs/
 :END:
 
 Goal: keep rich cycle history without making contributors infer the current law

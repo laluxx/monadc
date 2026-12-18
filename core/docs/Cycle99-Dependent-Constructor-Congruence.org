@@ -1,0 +1,233 @@
+#+TITLE: Cycle 99 — Type-Directed Congruence for Dependent Σ and Identity Constructors
+#+AUTHOR: Laluxx
+#+VERSION: 0.1.0
+#+KEYWORDS: Monad Agda.Core dependent conversion Σ identity typed congruence
+
+* I. Abstract
+
+A conversion checker that knows only weak-head reduction and neutral
+application congruence cannot compare two dependent type formers even when
+all their primitive components have a valid conversion. Cycle 98 completed
+a proof-producing common-head and neutral comparison for a fixed finite
+reduction calculus, but left dependent sums, annotated pairs, identity
+families, reflexivity, and ascriptions outside its congruence recursion.
+
+Cycle 99 extends THAT calculus. It does not introduce another SCExpr,
+KernelSignature, KernelHasType, KernelConverts, evaluation semantics, or
+parallel comparison relation. Instead, it adds five congruence formation
+rules to KernelConverts, proof-indexed constructors to the existing
+KernelDefinitionalEquality, and five recursive branches to the original
+KernelDefinitionalChecking algorithm.
+
+The user-facing atomic GoalDefinitionalEquality is unchanged. The compiler
+worklist still receives only typed source and target proofs plus the original
+kernel conversion. No caller can submit a fabricated congruence certificate.
+
+* II. Trust and notation
+
+Fix the original admitted signature K and one kernel-valid context Γ.
+Let A, B, C denote original intrinsically scoped SCExpr terms; B and C
+may reside under one binder. The judgment
+
+                      K; Γ ⊢ t ≡ u : T
+
+includes two independently checked typing derivations
+
+               K; Γ ⊢ t : T       K; Γ ⊢ u : T
+
+and erases to the existing KernelConverts K Γ t u. A successful comparison
+is not a Boolean observation that two objects print the same. Head
+joinability is certified by typed computation; the non-head cases use
+congruence premises recursively checked at smaller terms.
+
+No eta extensionality, equality reflection, axiom K, UIP, or proof
+irrelevance is introduced. The new rules do not assert that every two
+well-typed terms can be compared by this bounded algorithm.
+
+* III. Dependent Σ with a fixed domain
+
+Let Γ ⊢ D : U_l. Formation takes place under the actual extension Γ,x:D:
+
+                    K; Γ,x:D ⊢ B ≡ C : U_k
+                K; Γ ⊢ Σ(x:D).B : U_m
+                K; Γ ⊢ Σ(x:D).C : U_m
+             ----------------------------------
+               K; Γ ⊢ Σ(x:D).B ≡ Σ(x:D).C : U_m
+
+where m is the universe level synthesized from the source and target
+formation derivations. The algorithm does not simplify symbolic levels
+without a certified equality. It accepts only literal equality of the two
+D terms, checks D is a type, synthesizes a universe for B, and then checks
+C at precisely that universe under exactly the same binder extension.
+
+The proof constructor is KDFixedSigmaCodomain, projected by KCSigmaCodomain.
+An attempted comparison between Σ(x:D).B and Σ(x:E).C with different
+D and E is rejected. Converting D to E alone is not sufficient to reuse a
+proof in Γ,x:D as a proof in Γ,x:E. Such context transport remains an
+explicit missing piece of the more general dependent conversion theorem.
+
+* IV. Canonical pair congruence in one dependent fibre
+
+Consider two annotated pairs of the same Σ family. Their first component
+is the SAME source term a, not merely an independently convertible term:
+
+                      K; Γ ⊢ b ≡ c : B[a/x]
+              K; Γ ⊢ (a,b) : Σ(x:D).B
+              K; Γ ⊢ (a,c) : Σ(x:D).B
+          -------------------------------------
+          K; Γ ⊢ (a,b) ≡ (a,c) : Σ(x:D).B
+
+The trusted rule is KCPairFixedFirst; the elaborator constructs
+KDPairFixedFirst. It tests the original full Σ annotations for equality,
+then tests a on both sides for literal scoped identity. This is a
+mathematical restriction, not a shortcut hidden behind a coercion.
+
+The second component of each pair is checked at B[a/x], using the original
+capture-avoiding instantiate function. Only then is their typed comparison
+performed recursively. The checker refuses the different-first-field case
+
+                     (a,b)   versus   (a',c)
+
+when a ≠ a' syntactically, even when a and a' normalize to the same term.
+The general rule would need an explicit conversion B[a/x] ≡ B[a'/x]
+and a proof of transport or a sound, type-directed heterogenous second
+field comparison. That extension is deliberately not postulated.
+
+* V. Why a dependent proof fibre is a material example
+
+Take the admitted nominal type Shade, its canonical element dark, and the
+family
+
+                   F(x) = Id Shade x x.
+
+The Σ type is Σ(x : Shade).F(x). Its second argument is therefore a
+proof, and the original program uses the computation
+
+              (λ(p : Id Shade dark dark).p) (refl dark)
+                          →β  refl dark.
+
+Both annotated pairs use dark as their first field. The second components
+are independently typed in the instantiated fibre Id Shade dark dark and
+compared by the same kernel-native β checker. The new pair rule then lifts
+that result to equality of the complete dependent values.
+
+By contrast replacing the first field with (λx.x) dark requires the
+unimplemented pair fibre-transport rule even when the first arguments
+happen to be convertible. Rejecting it is the intended conservative result.
+
+* VI. Congruence of identity TYPES at a fixed carrier
+
+For the original fixed carrier D with both pairs of endpoints checked at D:
+
+                    K; Γ ⊢ x ≡ u : D
+                    K; Γ ⊢ y ≡ v : D
+                K; Γ ⊢ Id D x y : U_l
+                K; Γ ⊢ Id D u v : U_l
+             ----------------------------------
+                K; Γ ⊢ Id D x y ≡ Id D u v : U_l
+
+The rule is KCIdentityEndpoints, constructed through
+KDIdentityFixedCarrier. The two comparisons are separate. Proving only
+x ≡ u does not justify silently changing the second endpoint y.
+
+The carrier D itself must be the same original term on both sides.
+Carrier conversion across distinct D and E would require type transport
+of all four endpoint typings and is intentionally not an admissible rule
+of Cycle 99. The construction is about definitional equality of identity
+*types*, not equality reflection from a proof of Id.
+
+* VII. Reflexivity and ascriptions
+
+There is an additional restricted rule for reflexivity terms:
+
+                    K; Γ ⊢ x ≡ y : D
+                 K; Γ ⊢ refl_D(x) : T
+                 K; Γ ⊢ refl_D(y) : T
+              ------------------------------
+                K; Γ ⊢ refl_D(x) ≡ refl_D(y) : T
+
+Both complete proof terms must already be checked at exactly the same
+requested T. This can be considerably more restrictive than the abstract
+mathematical congruence law because a type comparison between
+Id D x x and Id D y y must be established elsewhere. It does not grant
+arbitrary identity proofs equality, proof irrelevance, or UIP.
+
+An ascription (t : A) carries no new semantic authority. Congruence
+requires identical annotations, two endpoint typings at A and a recursively
+established K;Γ ⊢ t ≡ u : A. It never relies solely on a successful
+surface annotation parse. KCAscriptionCongruence and KDAscription keep this
+operation in the original kernel judgment.
+
+* VIII. The original algorithm and exact premises
+
+The public check-kernel-definitional still performs these operations in
+order:
+
+1. Independently validate Γ under the admitted immutable signature.
+2. Independently check both input terms at the caller's requested type.
+3. Boundedly compute both well-typed weak-head terms using Cycle 97 rules.
+4. If their heads coincide structurally, use the original joinability.
+5. Otherwise recursively compare precisely supported congruent shapes.
+6. Return a proof-indexed certificate with original endpoints and type.
+
+Cycle 99 extends only step 5. Each new branch separately checks the
+relevant component proofs and preserves the outer source and target
+typing. An unmatched constructor form yields DefinitionNoCommonHead;
+a malformed binder or dependent fibre gets a distinct diagnostic.
+
+There is no fallback of the form "if normalized text equal, accept".
+The finite budget for head computations and the independent recursion
+depth remain logically orthogonal. Fuel exhaustion cannot be treated as
+successful normalization or as a proof of a non-reduction statement.
+
+* IX. Testing and adversarial specifications
+
+The source programs in KernelDependentCongruenceExamples exercise:
+
+- β-convertible Σ codomains under one fixed dependent binder;
+- a β-convertible second field of an annotated pair;
+- a genuinely dependent Σ with identity-proof-valued second field;
+- two independently converted endpoints of one identity type;
+- ascriptions of convertible values at one original common type;
+- mismatched pair first components and annotations;
+- different Σ binder domains and different nominal carriers;
+- identity endpoints that are distinct canonical constructors;
+- insufficient comparison budget and atomic late rejection.
+
+The independent Python model checks a finite typed language with the same
+relevant binder, pair-fibre and endpoint disciplines; randomized inputs
+exercise both acceptance and rejection. It is NOT an interpreter of Monad
+source, a proof kernel, or a mechanical theorem checker.
+
+* X. What is still missing before 100% Agda parity
+
+The completed fragment is bounded definitional congruence for explicitly
+supported fixed-carrier constructors, subject to the independently checked
+endpoint typings. Not implemented by this cycle:
+
+- full conversion of Π/Σ domains with transport between dependent contexts;
+- dependent pair congruence when the first fields differ by conversion;
+- general congruence for constructor spines and indexed families;
+- general congruence of J motives, branch telescopes, records and fields;
+- η laws, unrestricted unfolding, meta constraints and universe solving;
+- a proof of confluence, termination or completeness of global conversion;
+- native monadc parsing, typechecking or execution of these Monad modules;
+- mechanically checked metatheory and a production trusted bootstrap.
+
+Thus the fragment is a source implementation and proof-producing candidate.
+No 100% subsystem score is warranted until native execution and its formal
+obligations are actually demonstrated.
+
+* XI. Engineering consequence and the next vertical slice
+
+The module count is not the measure of progress. This cycle connects real
+conversion rules directly to the original atomic compiler interface and
+covers several previously unsupported type formers without a second AST.
+
+The next vertical slice should carry a certified domain conversion through
+context extension and dependent telescope substitution, *or* prioritize
+compiling a representative slice with the production Monad toolchain.
+
+Every future release should retain the strict top-level core/ delta,
+reconstructed-baseline integrity checks, negative tests, and an explicit
+native execution status. An import-clean source tree is not a native test.

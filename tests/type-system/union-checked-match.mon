@@ -1,0 +1,15 @@
+:TEST-ID tests.type-system.union-checked-match
+:TEST-CONTEXT monadc.context.types.inclusive-unions
+:TEST-PURPOSE Recognized type guards make every alternative of a union match reachable and exhaustive.
+:TEST-ATOM An Int | Bool function with Int? and Bool? clauses narrows each branch, rejects missing alternatives, and runs with the correct runtime tag.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-EXPECT-STDOUT-B64 NDMKMQo=
+module Main
+
+(define (classify-union [value : (Int | Bool)] -> Int)
+  value | Int? value -> (+ value 1)
+  value | Bool? value -> (if value 1 0))
+
+show (classify-union 42)
+show (classify-union True)

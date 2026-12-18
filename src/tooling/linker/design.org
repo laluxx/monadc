@@ -216,7 +216,7 @@ The initial binary state contains:
 - file-space extent;
 - ordered atom records;
 - exact identity strings;
-- content fingerprints;
+- content fingerprints (XXH64 over input bytes; cache identity only);
 - a checksum over the serialized payload.
 
 The free list is not persisted because it is derivable.
@@ -227,6 +227,10 @@ correct program fail to compile.
 
 The format is little-endian and explicitly versioned so future migrations are
 intentional.
+
+The current format version is 2. It records XXH64 input fingerprints; version 1
+stored FNV-1a fingerprints and is rejected so old and new cache identities are
+never mixed.
 
 * Transaction model
 
@@ -536,3 +540,19 @@ minimum affected neighborhood.
   (test_prelude_method_shadows_imported_function): an imported, exported
   `double` does not override the prelude's Num.Int method — an owner
   decision on import-vs-prelude precedence is recorded in TODO.org.
+
+[OBS id=obs.linker.fast-input-fingerprint-2026-10-23 date=2026-10-23 by=codex src=src/tooling/fast_hash64.c,src/tooling/linker/monad_linker.c,src/tooling/linker/link_state.h,src/testing/contracts/test_linker_state_of_the_art.py conf=high]
+  CPU sampling of file-form =monad test= showed =mld_file_fingerprint= at
+  40.15% self-sample share while it hashed each input with FNV-1a. The linker
+  now streams XXH64 through a fixed 64KiB read buffer and stack-only hash
+  state. State format version 2 rejects version-1 FNV cache identities.
+  Behavior coverage checks content changes, mtime-only touches, stream/tail
+  boundaries, the known empty-input vector, and old-version rejection.
+
+  On =core/prelude/Data/Bool.mon=, three-run mean elapsed time fell from
+  200.6ms on the prior installed compiler to 141.6ms on the final compiler;
+  cycles fell from 626.6M to 414.2M. Final useful heap peak was 2,533,606
+  bytes (Massif, stack excluded). The sampled hot path shifted to LLVM/LLD;
+  further hash tuning has lower leverage than reducing target/codegen or
+  linker work per test. The performance target of 100 modules in 3 seconds
+  remains open.

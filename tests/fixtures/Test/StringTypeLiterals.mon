@@ -1,0 +1,10 @@
+;;; StringTypeLiterals.mon --- Quoted string type-literal module ABI provider
+
+module Test.StringTypeLiterals
+  [identity-by-type-literal int-only-by-type-literal]
+
+define identity-by-type-literal :: "a" -> "a"
+  value -> value
+
+define int-only-by-type-literal :: "Int" -> "Int"
+  value -> value

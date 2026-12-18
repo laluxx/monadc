@@ -9,7 +9,7 @@
 #include "emit_internal.h"
 #include "objbuf.h"
 
-
+#include "../compiler_diagnostic.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -17,11 +17,11 @@
 
 /*
  * Session-local C-string pool for the pure native path. Strings are interned
- * during IR lower as STR_SYMBOL_TEMPLATE symbols and emitted into the code blob after
- * functions so LEA/PC32 can resolve them without a separate .rodata section.
- * Each symbol points at the bytes, preceded by the standard 16-byte runtime
- * string header.  This keeps the same address usable by C-string helpers and
- * by runtime diagnostics/type inspection.
+ * during IR lower as STR_SYMBOL_TEMPLATE symbols and emitted into the code blob
+ * after functions so LEA/PC32 can resolve them without a separate .rodata
+ * section. Each symbol points at the bytes, preceded by the standard 16-byte
+ * runtime string header.  This keeps the same address usable by C-string
+ * helpers and by runtime diagnostics/type inspection.
  *
  * Lookup is indexed by an open-addressing hash table keyed on (len, hash) so a
  * dedup hit is O(1) average instead of a linear scan over all prior entries.
@@ -79,9 +79,9 @@ static bool strtab_rehash(size_t want_cap) {
     return false;
   for (size_t i = 0; i < strtab_len; ++i) {
     uint64_t h = native_hash64(strtab_state[i].bytes, strtab_state[i].len);
-    size_t slot = (size_t)((h ^ ((uint64_t)strtab_state[i].len *
-                                 0x9E3779B97F4A7C15ULL)) &
-                           (cap - 1u));
+    size_t slot =
+        (size_t)((h ^ ((uint64_t)strtab_state[i].len * 0x9E3779B97F4A7C15ULL)) &
+                 (cap - 1u));
     while (hash[slot])
       slot = (slot + 1u) & (cap - 1u);
     hash[slot] = (uint32_t)(i + 1u);
@@ -109,7 +109,7 @@ void native_strtab_clear(void) {
 }
 
 const char *native_strtab_intern(const char *s, size_t len, char *name_out,
-                                    size_t name_cap) {
+                                 size_t name_cap) {
   if (!s)
     s = "";
   if (len == (size_t)-1)
@@ -162,7 +162,7 @@ const char *native_strtab_get(const char *name, size_t *len_out) {
 }
 
 bool native_strtab_append_defs(obj_buf_t *code, x64_obj_symbol_def_t *defs,
-                                  size_t *def_count, char *err, size_t err_len) {
+                               size_t *def_count, char *err, size_t err_len) {
   if (!code || !defs || !def_count)
     return false;
   for (size_t i = 0; i < strtab_len; ++i) {
@@ -246,8 +246,11 @@ bool native_consttab_add(const char *name, int64_t value) {
   if (!name || !name[0])
     return false;
   if (strlen(name) >= CONSTTAB_NAME) {
-    fprintf(stderr, "native consttab: symbol name exceeds %u bytes: %s\n",
-            CONSTTAB_NAME - 1u, name);
+    char message[512];
+    snprintf(message, sizeof(message), "symbol name exceeds %u bytes: %s",
+             CONSTTAB_NAME - 1u, name);
+    (void)mon_diag_emit(stderr, NULL, MON_DIAG_NATIVE_SYMBOL_NAME_TOO_LONG,
+                        NULL, 0, 0, 0, 0, message);
     return false;
   }
   for (size_t i = 0; i < consttab_len; ++i) {
@@ -306,10 +309,8 @@ bool native_consttab_get_tail(const char *name, int64_t *value) {
   return true;
 }
 
-bool native_consttab_append_defs(obj_buf_t *code,
-                                    x64_obj_symbol_def_t *defs,
-                                    size_t *def_count, char *err,
-                                    size_t err_len) {
+bool native_consttab_append_defs(obj_buf_t *code, x64_obj_symbol_def_t *defs,
+                                 size_t *def_count, char *err, size_t err_len) {
   if (!code || !defs || !def_count)
     return false;
   for (size_t i = 0; i < consttab_len; ++i) {
@@ -346,8 +347,6 @@ bool native_consttab_append_defs(obj_buf_t *code,
   }
   return true;
 }
-
-
 
 typedef struct {
   char name[CONSTTAB_NAME];
@@ -410,14 +409,12 @@ const char *native_globaltab_name_tail(const char *name) {
   return match;
 }
 
-
 bool native_globaltab_has(const char *name) {
   return native_globaltab_name(name) != NULL;
 }
-bool native_globaltab_append_defs(obj_buf_t *code,
-                                     x64_obj_symbol_def_t *defs,
-                                     size_t *def_count, char *err,
-                                     size_t err_len) {
+bool native_globaltab_append_defs(obj_buf_t *code, x64_obj_symbol_def_t *defs,
+                                  size_t *def_count, char *err,
+                                  size_t err_len) {
   if (!code || !defs || !def_count)
     return false;
   for (size_t i = 0; i < globaltab_len; ++i) {
@@ -434,13 +431,13 @@ bool native_globaltab_append_defs(obj_buf_t *code,
     }
     while (code->len & 7u)
       if (!obj_u8(code, 0))
-        return native_set_err(err, err_len,
-                                 "native globaltab: out of memory"), false;
+        return native_set_err(err, err_len, "native globaltab: out of memory"),
+               false;
     size_t off = code->len;
     for (int b = 0; b < 8; ++b)
       if (!obj_u8(code, 0))
-        return native_set_err(err, err_len,
-                                 "native globaltab: out of memory"), false;
+        return native_set_err(err, err_len, "native globaltab: out of memory"),
+               false;
     snprintf(defs[*def_count].name, sizeof(defs[*def_count].name), "%s",
              globaltab_state[i].name);
     defs[*def_count].off = off;
@@ -450,7 +447,6 @@ bool native_globaltab_append_defs(obj_buf_t *code,
   }
   return true;
 }
-
 
 /*
  * Session-local pool of constant arrays (list literals with all-constant
@@ -485,8 +481,7 @@ static bool arraytab_reserve(size_t want) {
       native_realloc_array(arraytab_state, cap, sizeof(*entries));
   if (!entries)
     return false;
-  memset(entries + arraytab_cap, 0,
-         (cap - arraytab_cap) * sizeof(*entries));
+  memset(entries + arraytab_cap, 0, (cap - arraytab_cap) * sizeof(*entries));
   arraytab_state = entries;
   arraytab_cap = cap;
   return true;
@@ -506,20 +501,20 @@ void native_arraytab_clear(void) {
   arraytab_cap = 0;
 }
 
-const char *native_arraytab_intern(const native_array_elem_t *v,
-                                      size_t n, size_t stride, char *out,
-                                      size_t cap) {
-  if (!v || !n || n > ARRAYTAB_MAX_ELEMS ||
-      (stride != 8 && stride != 24))
+const char *native_arraytab_intern(const native_array_elem_t *v, size_t n,
+                                   size_t stride, char *out, size_t cap) {
+  if (!v || !n || n > ARRAYTAB_MAX_ELEMS || (stride != 8 && stride != 24))
     return NULL;
   for (size_t i = 0; i < arraytab_len; ++i) {
-    bool equal = arraytab_state[i].count == n && arraytab_state[i].stride == stride;
+    bool equal =
+        arraytab_state[i].count == n && arraytab_state[i].stride == stride;
     for (size_t k = 0; equal && k < n; ++k) {
       equal = arraytab_state[i].values[k].value == v[k].value &&
               arraytab_state[i].values[k].tag == v[k].tag &&
               arraytab_state[i].values[k].str_len == v[k].str_len;
       if (equal && v[k].str_len)
-        equal = memcmp(arraytab_state[i].strings[k], v[k].str, v[k].str_len) == 0;
+        equal =
+            memcmp(arraytab_state[i].strings[k], v[k].str, v[k].str_len) == 0;
     }
     if (equal) {
       if (out && cap)
@@ -539,7 +534,8 @@ const char *native_arraytab_intern(const native_array_elem_t *v,
     return NULL;
   }
   memcpy(e->values, v, n * sizeof(*e->values));
-  snprintf(e->name, sizeof(e->name), NATIVE_SYM_ARRAY_PREFIX "%zu", arraytab_len);
+  snprintf(e->name, sizeof(e->name), NATIVE_SYM_ARRAY_PREFIX "%zu",
+           arraytab_len);
   e->count = n;
   e->stride = stride;
   for (size_t k = 0; k < n; ++k) {
@@ -573,8 +569,8 @@ const char *native_arraytab_intern(const native_array_elem_t *v,
 }
 
 bool native_arraytab_get(const char *name,
-                            const native_array_elem_t **elems_out,
-                            size_t *count_out, size_t *stride_out) {
+                         const native_array_elem_t **elems_out,
+                         size_t *count_out, size_t *stride_out) {
   if (!name)
     return false;
   for (size_t i = 0; i < arraytab_len; ++i) {
@@ -626,10 +622,8 @@ void *native_arraytab_data(const char *name) {
   return NULL;
 }
 
-bool native_arraytab_append_defs(obj_buf_t *code,
-                                    x64_obj_symbol_def_t *defs,
-                                    size_t *def_count, char *err,
-                                    size_t err_len) {
+bool native_arraytab_append_defs(obj_buf_t *code, x64_obj_symbol_def_t *defs,
+                                 size_t *def_count, char *err, size_t err_len) {
   if (!code || !defs || !def_count)
     return false;
   for (size_t i = 0; i < arraytab_len; ++i) {
@@ -649,7 +643,8 @@ bool native_arraytab_append_defs(obj_buf_t *code,
       if (!obj_u8(code, (unsigned char)(((uint64_t)e->count >> (b * 8)) & 255)))
         goto oom;
     for (int b = 0; b < 8; ++b)
-      if (!obj_u8(code, (unsigned char)(((uint64_t)e->stride >> (b * 8)) & 255)))
+      if (!obj_u8(code,
+                  (unsigned char)(((uint64_t)e->stride >> (b * 8)) & 255)))
         goto oom;
     for (int b = 0; b < 8; ++b)
       if (!obj_u8(code, (unsigned char)(((uint64_t)e->count >> (b * 8)) & 255)))
@@ -695,19 +690,18 @@ oom:
   return false;
 }
 
-bool native_strtab_append_asm(native_writer_t *w, char *err,
-                                 size_t err_len) {
+bool native_strtab_append_asm(native_writer_t *w, char *err, size_t err_len) {
   if (!w)
     return false;
   if (!native_put(w, "\t.section\t.rodata\n\t.p2align\t2\n"))
     return false;
   for (size_t i = 0; i < strtab_len; ++i) {
     if (!native_printf(w, "\t.globl\t%s\n%s:\n", strtab_state[i].name,
-                          strtab_state[i].name))
+                       strtab_state[i].name))
       return false;
     for (size_t j = 0; j < strtab_state[i].len + 1; ++j)
       if (!native_printf(w, "\t.byte\t%u\n",
-                            (unsigned char)strtab_state[i].bytes[j]))
+                         (unsigned char)strtab_state[i].bytes[j]))
         return false;
   }
   if (!native_put(w, "\t.text\n"))
@@ -717,8 +711,7 @@ bool native_strtab_append_asm(native_writer_t *w, char *err,
   return true;
 }
 
-bool native_arraytab_append_asm(native_writer_t *w, char *err,
-                                   size_t err_len) {
+bool native_arraytab_append_asm(native_writer_t *w, char *err, size_t err_len) {
   if (!w)
     return false;
   /*
@@ -730,11 +723,11 @@ bool native_arraytab_append_asm(native_writer_t *w, char *err,
     return false;
   for (size_t i = 0; i < arraytab_len; ++i) {
     arraytab_ent_t *e = &arraytab_state[i];
-    if (!native_printf(
-            w,
-            "\t.quad\t%" PRIu64 "\n\t.quad\t%zu\n\t.quad\t%zu\n\t.quad\t%zu\n%s:\n",
-            (uint64_t)NATIVE_TBUF_MAGIC, e->count, e->stride, e->count,
-            e->name))
+    if (!native_printf(w,
+                       "\t.quad\t%" PRIu64
+                       "\n\t.quad\t%zu\n\t.quad\t%zu\n\t.quad\t%zu\n%s:\n",
+                       (uint64_t)NATIVE_TBUF_MAGIC, e->count, e->stride,
+                       e->count, e->name))
       return false;
     size_t so = e->count * e->stride;
     size_t sc = 0;
@@ -761,7 +754,7 @@ bool native_arraytab_append_asm(native_writer_t *w, char *err,
           continue;
         for (size_t j = 0; j < e->values[k].str_len + 1; ++j)
           if (!native_printf(w, "\t.byte\t%u\n",
-                                (unsigned char)e->strings[k][j]))
+                             (unsigned char)e->strings[k][j]))
             return false;
       }
     }
@@ -797,4 +790,3 @@ bool obj_reloc_symbol(char *out, size_t out_len, const char *prefix,
   int n = snprintf(out, out_len, NATIVE_FMT_FN, prefix ? prefix : "", symbol);
   return n > 0 && (size_t)n < out_len;
 }
-

@@ -1,0 +1,45 @@
+:TEST-ID tests.parser.singleton-cons-pattern
+:TEST-CONTEXT monadc.context.core-libs.text-parser
+:TEST-PURPOSE Parenthesized cons patterns bind values and preserve nested constructor heads.
+:TEST-EXPECT compile, run, exact empty-tail and nested constructor-headed list patterns
+:TEST-TIER regression
+
+module Parser.SingletonConsPattern []
+
+
+singleton-value : List Int -> Int
+singleton-value [] = -1
+singleton-value (candidate ∷ []) = candidate
+singleton-value _ = -2
+
+data PatternCell :: Set
+  PatternCell : Int → PatternCell
+
+first-cell : List PatternCell → Int
+first-cell (PatternCell value ∷ _) = value
+first-cell _ = -2
+
+data PatternLeaf :: Set
+  PatternLeaf : Int → PatternLeaf
+
+data PatternTree :: Set
+  PatternTree : PatternLeaf → PatternTree
+
+first-leaf : List PatternTree → Int
+first-leaf (PatternTree (PatternLeaf value) ∷ _) = value
+first-leaf _ = -2
+
+sum-first-two-leaves : List PatternTree → Int
+sum-first-two-leaves (PatternTree (PatternLeaf first) ∷ PatternTree (PatternLeaf second) ∷ _) =
+  first + second
+sum-first-two-leaves _ = -2
+
+
+tests
+  assert-eq (singleton-value []) (-1) "empty list does not match singleton"
+  assert-eq (singleton-value [7]) 7 "singleton cons pattern binds its element"
+  assert-eq (singleton-value [7, 8]) (-2) "non-singleton list misses singleton pattern"
+  assert-eq (first-cell [PatternCell 9]) 9 "constructor-headed cons pattern binds a nested head"
+  assert-eq (first-cell [PatternCell 9, PatternCell 10]) 9 "constructor-headed cons pattern accepts its tail"
+  assert-eq (first-leaf [PatternTree (PatternLeaf 11)]) 11 "cons patterns bind through nested constructor fields"
+  assert-eq (sum-first-two-leaves [PatternTree (PatternLeaf 2), PatternTree (PatternLeaf 5)]) 7 "right-associated cons patterns bind nested constructors in the tail"

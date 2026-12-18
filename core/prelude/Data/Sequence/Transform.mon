@@ -125,6 +125,7 @@ import Control.Evaluation
 import Data.Bool
 import Data.Functor
 import Data.Sequence.Producer
+import Data.Tuple
 import Sequence
 
 module Data.Sequence.Transform
@@ -221,7 +222,7 @@ instance (FiniteSequence l, FiniteSequence r) =>
   FiniteSequence (View AppendTransform (l, r) (Strategy l) b)
 
 
-;; An infinite left append never reaches the right source.
+| An infinite left append never reaches the right source.
 instance InfiniteSequence l =>
   InfiniteSequence (View AppendTransform (l, r) (Strategy l) b)
 
@@ -350,9 +351,9 @@ define sequence-zip-with-lowered :: Sequence l =>
   combine left right -> zip-with-producer combine (lower left) right
 
 
-define sequence-flat-map-lowered :: Sequence outer =>
-  (Element outer -> Producer (Strategy outer) b) -> outer
-  -> Producer (Strategy outer) b
+define sequence-flat-map-lowered :: Sequence o =>
+  (Element o -> Producer (Strategy o) b) -> o
+  -> Producer (Strategy o) b
   expand values -> flat-map-producer expand (lower values)
 
 
@@ -380,9 +381,9 @@ define sequence-zip-with ::
 
 
 define sequence-flat-map ::
-  (Sequence outer, Sequence inner) =>
-  (Element outer -> inner) -> outer
-  -> View FlatMapTransform (outer, inner) (Strategy outer) (Element inner)
+  (Sequence o, Sequence i) =>
+  (Element o -> i) -> o
+  -> View FlatMapTransform (o, i) (Strategy o) (Element i)
   expand values ->
     ViewValue
       (sequence-flat-map-lowered

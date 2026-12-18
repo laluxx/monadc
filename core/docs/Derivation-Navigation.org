@@ -1,0 +1,71 @@
+#+TITLE: Monad · Structural Navigation of Indexed Proof States
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-30
+#+OPTIONS: toc:2 num:nil
+
+* Purpose and authority
+
+=Logic.Derivation.Navigation= provides a structural address space for open
+=Refinement Π Γ e A= trees. Navigation is an /untrusted editor facility/;
+it is not part of the trusted derivation kernel. No path, focus, or edit is
+an ambient =Proof= or an object-language =Derives= judgment.
+
+=GoalPath= has six constructors:
+
+- =ThisGoal= identifies a root hole.
+- =LeftOperand= and =RightOperand= descend through =RefinePlus=.
+- =LambdaBody= descends into the extended binder scope.
+- =FunctionTerm= and =ArgumentTerm= descend through =RefineApplication=.
+
+Paths enumerate only =OpenGoal= leaves in deterministic left-to-right order.
+An =ExactGoal= has no open descendants; a path that addresses an internal
+node or a closed node is invalid as a focus.
+
+* Operations
+
+- =goal-paths= enumerates all current holes. Its result length should equal
+  =pending-goals= for every finite refinement.
+- =select-goal state path= returns =Focused Γ e A= exactly when =path=
+  points to a hole. It returns =nil= for stale, ill-shaped, and non-hole
+  addresses. The focus carries no evidence for the displayed judgment.
+- =solve-at state path fuel= searches *only* at a selected hole. A positive
+  result must be an indexed =RulePlan Π Γ e A= from =discover-plan=. A missing
+  path, non-hole path, exhausted search, or nonpositive fuel leaves the input
+  refinement unchanged. No implicit introduction rule or unchecked admission
+  is added by navigation.
+
+Successful local reconstruction preserves all non-targeted subtrees and the
+outer refinement indices. Even a fully closed tree cannot be used as proof
+until =certify-refinement= checks the plan independently.
+
+* Snapshot identity and stable sessions
+
+A structural =GoalPath= is valid only relative to the refinement snapshot
+that produced it. When a parent is edited, its descendant paths may change.
+=Logic.Derivation.Session= supplies session-local =GoalKey= identities,
+revalidates its hole registry against =goal-paths=, consumes edited keys,
+and assigns fresh IDs to newly introduced holes. It never converts the
+printed path into a proof certificate.
+
+* Execution evidence
+
+Cycle 15 includes =tests/test_cycle15_navigation_reference.py=: it checks
+an independent finite-tree model, root/stale/closed paths, exact focus,
+zero fuel, unsuccessful search, non-target sibling preservation, randomized
+traversal/edit isolation, and the source-level trust boundary. These Python
+checks do not execute the .mon functions and are not native acceptance.
+
+Native acceptance requires a full Monad checkout with =build/bin/monad= and
+=./make=, followed by:
+
+#+begin_src sh
+build/bin/monad check core/Logic/Derivation/Navigation.mon
+build/bin/monad test core/Logic/Derivation/Navigation.mon
+build/bin/monad check core/Logic/Derivation/Session.mon
+build/bin/monad test core/Logic/Derivation/Session.mon
+bash core/tests/run_derivation_cycle14_native.sh
+#+end_src
+
+The dependent =Focused= projection, pattern refinement and type preservation
+are not proven by the offline model. Do not record native =PASS= without
+successful compiler runs and recorded results.

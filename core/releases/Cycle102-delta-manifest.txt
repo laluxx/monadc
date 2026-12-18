@@ -1,0 +1,24 @@
+Monad — Cycle 102 strict incremental delta
+Requires: previously installed Cycle 101 (which itself applies over Cycle 100)
+Archive layout: every member is contained beneath top-level core/
+Contents: only added files; no inherited/unchanged file has been packaged.
+Source baseline: user-supplied Cycle 98 snapshot plus verified Cycle 101 delta.
+NOTE: complete Cycle 100 content is not in the uploaded sources; integration over that exact baseline cannot be certified.
+New Monad .mon source: 1678 lines across 8 modules.
+Source-contract and finite-model tests: 17/17 passing.
+Cycle 101 source and finite-model regressions: 12/12 passing.
+Native monadc acceptance: unverified; compiler absent.
+Mechanized substitution/subject-reduction: not proved.
+
+PAYLOAD SHA-256 (excluding this manifest):
+091062948e09180cd15ad93f96ad539400848b1ce0f52629be1509255ac35116  core/Syntax/Agda/Core/Rules/KernelTelescopeAlignment.mon
+328519fbfc1f306a5730ec6ad9328122b2174b896eef0a463215ebf6f95d8ef1  core/Syntax/Agda/Core/Checkers/KernelTelescopeAlignmentChecking.mon
+10294ec2b94dd72330a798670ae50a5ffd7dcd03b2fd7032922bd85b2d6002fc  core/Syntax/Agda/Core/Checkers/KernelTelescopeProgram.mon
+1e5968b35c83dbf9bf57352f65bf30f488200077486e71c90b26fe7bb70be717  core/Syntax/Agda/Core/Checkers/KernelTelescopeExamples.mon
+fe478efe9d62c185179d8288c046f3253a24003cc5364b7646c6bfa11d9c014a  core/Syntax/Agda/Core/Rules/KernelTelescopeInstantiation.mon
+ed3f5b5114cee2ac239ef3c96d66d400186d2e2874d65ff43571b3a3295ba87c  core/Syntax/Agda/Core/Checkers/KernelTelescopeInstantiationChecking.mon
+75a72e066fea63164818422a4955cd038eaac2e6ac7ea5316c0a070a81dab005  core/Syntax/Agda/Core/Checkers/KernelTelescopeInstantiationProgram.mon
+cc83d5116f6d958aba79461c3a1434b4b1f2be4eff5b69ba9cbbdb8d00370c10  core/Syntax/Agda/Core/Checkers/KernelTelescopeInstantiationExamples.mon
+fa83e77e5a5e6e1446f1c6860cf3566c8770b47a5a50c9f483381decad07c1a3  core/docs/Cycle102-Dependent-Telescope-Alignment-and-Instantiation.org
+525c23babf438481eb102f6e04a6b2cef6228b074a16a8ff58ac372b4115adab  core/tests/test_cycle102_telescope.py
+8ee31033e9927e516a3a9a5ed96aa2ac7cb1d2b7c0919a767aa09c57284a556e  core/tests/run_cycle102_monadc.sh

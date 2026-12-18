@@ -1,0 +1,72 @@
+#+TITLE: Monad · Cycle 16 Source-Closure and Native-Gate Preflight
+#+DATE: 2026-10-30
+#+OPTIONS: toc:2 num:nil
+
+* Scope
+
+Cycle 16 repairs missing contents of the Core source distribution and adds a
+*source-only* precondition to native Derivation integration. It restores
+=docs/Derivation-Admissibility.org=, which the admissibility Python reference
+suite imports as a real paper, and supplies
+=tests/check_core_snapshot.py=.
+
+* Proof obligations of the preflight
+
+The preflight checks the following before permitting the native release gate
+to proceed:
+
+1. Every explicitly required Derivation module, paper, and native fixture
+   exists as a regular file.
+2. Every required module declares the module name corresponding to its
+   canonical path.
+3. Its direct imports resolve to sources in =core/= or =core/prelude/=.
+4. The selected proof source dependency graph is acyclic.
+5. The strict native gate names every required proof module and retains the
+   whole-Core test stage.
+
+A known historical duplicate =prelude/Data/old-Tuple.mon= is a visible
+warning, not a silent file deletion. A compiler build must exclude it or
+otherwise demonstrate nonambiguous module resolution; source inventory alone
+cannot prove that behavior.
+
+* Exit codes and non-claims
+
+=check_core_snapshot.py= returns 0 if it sees a complete static source graph,
+and 1 on missing dependencies, naming mismatches, or cycles. It reports
+=NO native compilation= explicitly. The Derivation native runner invokes it
+*before* attempting compilation. The native runner keeps its existing
+contract: exit 2 for missing compiler and/or make, exit 1 for an actual
+source or native-stage failure, exit 0 only after full native acceptance.
+
+This is not a parser for all Monad syntax. It cannot establish type-system
+soundness, proof-kernel correctness, full source coverage, successful OS I/O,
+or native test results. Some previous source contract tests are known to be
+out of date and are *not* silently changed to make the gate green.
+
+* How to reproduce
+
+From the repository root:
+
+#+begin_src sh
+python3 -B core/tests/check_core_snapshot.py
+python3 -B -m unittest discover -s core/tests -p 'test_cycle16_snapshot_integrity.py' -v
+bash core/tests/run_derivation_cycle14_native.sh
+#+end_src
+
+The Python integrity suite creates isolated temporary snapshots and verifies
+that missing files, broken imports, mismatched modules and dependency cycles
+are correctly classified as blockers. It checks that the historical duplicate
+is surfaced without touching user files. All these checks are *offline*
+evidence; only the final command exercises native Monad when the full
+compiler checkout is present.
+
+* Next steps
+
+- Compile Navigation/Session/Elaboration with the production dependent
+  typechecker and correct compiler errors at their owning subsystem.
+- Audit discrepancies between old style/fingerprint tests and current
+  authored Monad code rather than erasing user-designed language constructs.
+- Run native counterfeit-admissibility rejection, Unicode reader acceptance,
+  complete module laws, and whole-Core test suite.
+- Preserve exact native logs and explicit PASS/FAIL/BLOCKED status in
+  =TODO.org=; only then consider promotion to DONE.

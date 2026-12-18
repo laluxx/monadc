@@ -1,0 +1,251 @@
+#+TITLE: Cycle 124 — Bounded Indexed Formation and Checked Parameter Specialization
+#+AUTHOR: Monad Core
+#+STARTUP: overview
+
+* Status and scope
+
+SOURCE_READY, not NATIVE_VERIFIED. This cycle strengthens the original indexed
+formation judgment with mandatory predicative constructor bounds and introduces
+proof-producing closed specialization of parameterized indexed families.
+The existing KernelIndexed spine entry remains the publication object. No
+parallel term grammar, evaluator, signature registry or trusted elimination
+rule is introduced.
+
+The new source implementation is:
+
+- =Rules/IndexedUniverseBounds.mon=: sort reconstruction and constructor bounds
+  indexed by the ORIGINAL field/constructor/inventory proofs.
+- =Checkers/IndexedParameters.mon=: checked dependent parameter application,
+  retaining the source family, actual arguments and exact specialized result.
+- =Checkers/KernelIndexedAdmissionCanaries.mon=: 28 authored source assertions
+  covering admission, dependent scopes, universe escapes and publication.
+
+FormedIndexed now requires its original inventory's bound certificate. Every
+legacy and kernel path using form-indexed therefore receives the same stronger
+obligation; an alternate admission entry cannot quietly omit it. Existing
+pattern-splitting consumers retain the additional premise when unpacking a
+formed inventory.
+
+* I. Parameters, indices and fields are different telescopes
+
+The original family syntax distinguishes
+
+#+begin_example
+  IndexedBind parameter rest
+  IndexedBody D module name level indices constructors
+#+end_example
+
+Parameters are fixed by specialization. Index arguments vary across original
+constructor returns. Constructor fields extend the context before those return
+indices are checked. Cycle 74 already supplied actual dependent index typing
+and original constructor formation. Cycle 124 preserves those judgments rather
+than inferring that a raw application spine is well typed.
+
+For an index telescope (A:U₀),(value:A), checking the second argument uses the
+actual first argument. For a constructor with fields A,value,previous, its
+return indices must refer to the original A and value beneath ALL three field
+binders. Renaming the telescope under each field remains mandatory. Neither
+permuting arguments nor confusing the newest field with A is accepted.
+
+* II. A sort derivation alone does not establish storage safety
+
+Previously an indexed field could have a valid sort derivation yet exceed the
+family's declared universe. An important concrete counterexample is
+
+#+begin_example
+  D : U₀ → U₀
+  pack : (A : U₀) → D A
+#+end_example
+
+The stored A has actual sort U₁. Its occurrence in the return index does not
+make that stored field fit in a family at level zero. Raising the family level
+to one admits the same constructor in the supported fragment.
+
+The new IndexedFieldLevel judgment reconstructs a sort from the ORIGINAL
+IndexedFieldFormation proof:
+
+#+begin_example
+  OrdinaryIndexedField absent (typed : Γ ⊢ A : U actual)
+       ↦ actual
+  DirectIndexedField head checkedIndices exactApplication
+       ↦ declaredFamilyLevel
+#+end_example
+
+A fully applied recursive family instance has the family's result level, not
+the maximum level of its entire index-function signature. Index typing remains
+in the original field receipt; this reconstruction erases neither arguments
+nor their typing evidence.
+
+Each stored field then requires ClosedLevelBelow actual declared. The original
+sort proof remains unchanged. This is a storage bound, not an implicit
+cumulativity rule or a coercion from one HasType judgment to another.
+Closed maxima are evaluated by the existing closed-level machinery; unresolved
+actual or declared levels cannot supply the required comparison.
+
+BoundedIndexedConstructor follows every IndexedTakes and preserves the field
+quantity equation Many. BoundedIndexedInventory follows every InventoryCons,
+including empty inventories, retaining exact order and membership. The public
+IndexedWellFormed constructor now REQUIRES this receipt; successful executable
+checking is not the only place that remembers the bound.
+
+Only stored constructor fields are bounded here. Parameter domains are checked
+separately and are not falsely inserted into constructor storage. An external
+parameter A:U₀ can be specialized to Unit while the payload field has type Unit
+at level zero. Bounding the parameter's domain as if it were a stored U₀ field
+would wrongly reject that valid specialization. Index-telescope formation is
+also distinct from constructor storage; no large-forced-field exemption exists.
+
+* III. Checked parameter application
+
+The raw apply-indexed-parameter operation is syntax substitution and remains
+incapable of proving formation. The new application graph is indexed by the
+original source, complete actual argument list and exact AppliedIndexedFamily.
+At every original binder it requires:
+
+#+begin_example
+  quantity(p) ≡ Many
+  Σ;Γ ⊢ parameterType(p) : Uℓ
+  Σ;Γ ⊢ argument : parameterType(p)
+  CheckedIndexedApplication Σ Γ
+    (substitute-indexed-family (single argument) rest) arguments applied
+  ─────────────────────────────────────────────────────────────────────────
+  CheckedIndexedApplication Σ Γ (IndexedBind p rest)
+    (argument ∷ arguments) applied
+#+end_example
+
+The next parameter's domain therefore sees actual preceding arguments.
+Substitution traverses the original index and constructor telescopes with their
+binder lifting; a function field's own bound variable cannot be captured by
+substituting an outer parameter. New canaries and independent named models
+cover function domains and equality codomains under extra constructor fields.
+
+Too few/many actuals, non-type domains, ill-typed actuals, unsupported quantities
+and exhausted inference fuel reject. Hidden and instance visibility does not
+invent actual arguments; this interface requires the complete explicit list.
+No instance resolution or quantitative usage theorem is claimed.
+
+ParameterizedIndexedFormed combines the application graph with full
+FormedIndexed of the resulting specialization, including universe bounds,
+original index/return typing, uniqueness and ordinary-root freshness.
+
+* IV. Publication and limitations
+
+DeclareParameterizedIndexed travels through the original KernelRequest and
+atomic admit-kernel-batch interfaces. It calls certify-indexed-application
+against kernel-globals of the actual predecessor, then checks the specialized
+family's keys against the entire occupied kernel inventory. Only the resulting
+original FormedIndexed enters KernelIndexed.
+
+The application receipt is returned by the specialization API; the signature
+stores the resulting original specialized declaration/formation, while a
+verified program retains its requests for replay. Parameter substitution does
+not invent nominal IDs. Publishing a second specialization under the same
+family/module/constructor keys therefore collides. Signature lookup exposes
+the actual specialized constructor domain, not a caller-supplied replacement.
+
+This is CLOSED SPECIALIZATION, not admission of a universally quantified
+family constant. It does not manufacture fresh module identities. Parameter,
+index and ordinary field typing still use the checked ordinary root, so native
+kernel-owned datatypes or interleaved definitions are not automatically
+available to this bounded checker. General native-prefix indexed typing,
+higher functional indexed recursion, mutual families and erased/linear fields
+remain unfinished.
+
+Formation still supplies no indexed elimination, injectivity, disjointness,
+no-confusion, impossible-case evidence or recursor authority. Those obligations
+cannot be discharged by the additional universe receipt or a successful source
+preview. No new KernelHasType or KernelConverts rule is added this cycle.
+
+* V. Research correspondence
+
+Pinned source inspection uses
+[[https://github.com/jespercockx/agda-core/tree/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core][jespercockx/agda-core at 0c2d2cf]]. Its =Syntax/Signature.agda=
+keeps dataParTel, dataIxTel, conIndTel and conIx separate. instConIndTel and
+instDataIxTel substitute actual parameters through original telescopes;
+instConIx additionally substitutes constructor fields into the original return
+indices. Rules/Typing.agda's TyData checks parameters and indices separately;
+TyDataCon recovers its result from the actual constructor declaration.
+
+Monad preserves the original telescope/nominal ownership discipline. This
+cycle's closed-specialization interface and explicit formation/bound receipts
+are Monad extensions, not a claim to port upstream declaration admission or
+full TyDataCon into the production checker.
+
+[[https://agda.readthedocs.io/en/latest/language/data-types.html][Agda's datatype documentation]] distinguishes fixed parameters, varying
+indices and stored constructor arguments. The default constructor-universe
+policy and its explicit optional forced-argument exception are documented under
+[[https://agda.readthedocs.io/en/latest/tools/command-line-options.html#cmdoption-large-indices][large-indices]]. Monad implements the conservative storage bound and no such
+exception. It does not infer that an argument forced by a return index may
+ignore predicativity.
+
+The local safe Agda model checks actual dependent indexed declarations,
+external dependent parameters, original recursive fibres and specialization
+laws. Its arithmetic receipts prove that a successor-level stored field cannot
+fit below its own predecessor. This is supporting theory, not a refinement
+proof of IndexedUniverseBounds, IndexedParameters or the native compiler.
+
+* VI. Verification and observed boundaries
+
+Generated manifests, logs and temporary source snapshots live under
+=build/test/cycle124/=. All 29 new tests pass: eight source/trust/lexical contracts, nineteen independent
+model tests and two actual Agda gates. Selected older suites pass 338/338:
+Cycles 74–77 (85), 116–119 (119), and 120–123 (134). The registered proof
+submission gate also passes. Source contracts first failed before implementation.
+A delimiter regression was also recorded failing before fixing an authored
+canary; the lexical check is explicitly weaker than a Monad parser/typecheck.
+
+The independent reference checks complete original constructor types using
+existing closure NbE under a temporary neutral indexed type constructor. It
+infers actual field universes independently of Monad's proof reconstruction.
+A separate named parameter model checks dependent actuals and substitution:
+1,000 varied specializations retain exact argument fibres, nominal origins
+and local function binders. Every instance also undergoes full NbE indexed
+admission/constructor checks. These references grant no production proof
+authority. The generator memoizes successful validation of immutable complete
+contexts, invoking the unchanged reference checker on each first encounter;
+exceptions are not cached. Interrupted exploratory runs are not acceptance.
+
+Actual Agda checks the safe local model and rejects four malformed declarations:
+a large forced field, a wrong index type, swapped dependent indices and a wrong
+dependent parameter actual. Failures must be type/universe diagnostics, not
+parser errors. The model is registered in the repository proof submission gate.
+
+The real native gate finds 28 authored assertions but stops on the unrelated
+source-role inventory failures. A diagnostic-only temporary snapshot omits
+exactly the observed failing inventory files, none from the 116-module canary
+closure. Every dependency remains byte-identical. Inventory passes there, then
+Parameters.mon fails with MON-90027, unknown ADT constructor A. Zero new Monad
+assertions execute; neither path establishes native acceptance.
+
+Full-core import audit still lacks Syntax.Agda.ScopeGraph. Historical missing
+provenance/audit artifacts and 1,692 global context source/category errors
+remain open. Coarse maturity estimates hold.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle124*.py' -v
+python3 -B src/testing/contracts/test_agda_proof_submissions.py
+MONAD_CORE_TEST_FILTER=KernelIndexedAdmissionCanaries ./make --no-color core
+python3 -B core/tools/cycle101_bootstrap_closure.py \
+  --entry Syntax.Agda.Core.Checkers.KernelIndexedAdmissionCanaries \
+  --manifest build/test/cycle124/indexed-closure.json --check
+#+end_src
+
+* What should be done next
+
+Cycle 125: typed proof-producing dependent index equation solving. It is the
+next bounded step because well-formed constructor returns now expose genuine
+dependent equations that coverage/refinement must solve without discarding
+typing, scope or original-family authority.
+
+Build on original IndexUnification and equation telescopes. Retain every solved
+substitution and its typing/transport receipts; reject occurs/scope escapes and
+leave unsupported equations explicitly blocked. Constructor injectivity and
+no-confusion require their own authority, never merely FormedIndexed.
+Preserve all current guarded-publication and indexed-admission regressions.
+Completion requires new failing-then-passing behavioral cases, independent
+binding-sensitive checks, appropriate local mechanical laws and the REAL native
+canary gate. An exhausted budget or model agreement is not an equality proof.
+
+The complete 20-row Cycle 111 → Cycle 124 dashboard is in [[file:../README.org][core/README.org]].
+Production integration and end-to-end self-hosting remain at zero until the
+actual supported source closure compiles and executes through the required gates.

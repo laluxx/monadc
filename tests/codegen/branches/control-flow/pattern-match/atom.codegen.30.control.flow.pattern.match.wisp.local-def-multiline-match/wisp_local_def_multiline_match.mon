@@ -1,0 +1,34 @@
+:TEST-ID tests.codegen.wisp-local-def-multiline-match
+:TEST-TIER regression
+:TEST-STATUS active-2026-10-22
+:TEST-CODEGEN-ATOM atom.codegen.30.control.flow.pattern.match.wisp.local-def-multiline-match
+:TEST-QUALITY branch-regression
+:TEST-SUBSET pattern-match
+:TEST-CATEGORY 30-control-flow
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A local definition followed by an explicit multiline match remains one function body.
+:TEST-ATOM A Wisp function body can sequence a local definition and a parenthesized multiline match.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 MTIKMjIK
+
+:TEST-COVERAGE codegen.c:30-control-flow/pattern-match branch family
+:TEST-USES-ATOM atom.codegen.category.30.control.flow
+:TEST-MENU branches/control-flow/pattern-match/atom.codegen.30.control.flow.pattern.match.wisp.local-def-multiline-match
+:TEST-MENU-PATH codegen/branches/control-flow/pattern-match/atom.codegen.30.control.flow.pattern.match.wisp.local-def-multiline-match
+:TEST-ATOM-LEAF atom.codegen.30.control.flow.pattern.match.wisp.local-def-multiline-match
+:TEST-CLI-TARGET codegen branches control-flow pattern-match
+(module Main)
+
+define plus :: Int -> Int -> Int
+  a b -> a + b
+
+define select :: Int -> String -> Int
+  descriptor text ->
+    def body descriptor
+    (match text with
+     | "a" -> (plus body 10)
+     | _ -> (plus body 20))
+
+(show (select 2 "a"))
+(show (select 2 "other"))

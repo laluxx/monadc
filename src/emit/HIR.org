@@ -1,0 +1,262 @@
+#+TITLE: Monad HIR — Unified Executable Intermediate Representation
+#+DATE: 2026-10-23
+#+LANGUAGE: en
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:hir:ir:compiler:backend:verified:
+
+* Status and authority
+
+HIR is the public name of Monad's compiler IR and the authority for verified
+executable operations entering Emit.  The existing =ir_*= C API and =IR_*= opcode
+numbers are *compatibility internals* retained to avoid breaking the machine
+encoder and previously serialized function artifacts.  New module API users
+include =hir.h= and use =HIR_*= symbolic opcode names from =hir_ops.h=.
+
+Cycles 03--07 establish the HIR *executable core* and Emit's independent
+high-level typed semantic equation graph (=hir_semantic.h=). That equation
+graph has lexical definitions, nested lazy guards, exhaustive Option/Result
+matches, named regions, type checking, may-trap effect inference, a mathematical
+UTF-8 tree printer and verified SSA lowering. It does not grant QTT proof
+authority or reinterpret QTT quantities.
+
+The sealed typed graph HIR lives separately in =src/HIR/=. It has a native QTT
+adapter and Emit owns its verified graph-to-operational lowering. The root
+compiler does not yet publish graph-HIR artifacts from its QTT pipeline.
+Resource/effect/quote runtime projection remains fail-closed in the Emit
+adapter.
+
+#+begin_example
+QTT semantic IR -> sealed graph HIR (src/HIR) -> Emit graph adapter --+
+                                                                      |
+Emit equation graph (hir_semantic) -> verified SSA ------------------+
+                                                                      v
+                HIR module -> optimized HIR -> machine IR -> object bytes
+                                                               |
+                                                               v
+                                                        ELF/COFF/Mach-O
+#+end_example
+
+* C API contract
+
+| Element | Ownership and invariant |
+|---------+-------------------------|
+| =hir_func_t= | Instruction-level verified SSA body; temporary compatibility alias of =ir_func_t= |
+| =hir_inst_t= | Instruction and operand metadata; same numeric opcode ABI |
+| =hir_module_t= | Deep-owns name/body pairs and an optional entry-point name |
+| =hir_module_add= | Verifies and deep-clones; rejects duplicate/invalid names; leaves module intact on failure |
+| =hir_module_clone= | Deep clone into an empty destination; input never consumed |
+| =hir_module_verify= | Checks each SSA function and every symbol/entry invariant |
+| =hir_module_optimize= | Clone-then-commit O0--O3 over all bodies; discarded on failure |
+| =hir_callgraph_build= | Exact internal calls and canonical =mdfn_= symbols, plus external/indirect counts |
+| =hir_callgraph_scc= | Iterative Kosaraju over a bounded module; no recursive C stack growth |
+| =hir_module_write/read= | Atomic ownership import of a canonical, bounded multi-function envelope |
+| =hir_cache_key= | SHA-256 over canonical HIR, compiler revision, target triple, and flags |
+| =hir_cache_store/load= | Private temporary file + atomic rename; key/content validation; no semantic proof authority |
+| =hir_module_emit_object= | Read-only HIR object emission: x86-64 ELF/COFF/Mach-O and AArch64 ELF scalar/edge-PHI subset (Cycles 07–08) |
+
+An imported file contains no QTT authority or optimization permission.  The
+per-function MDIR decoder erases proof-minting flags and reestablishes semantic
+opcode effects.  The new MHIR envelope cannot turn those facts into proof.
+
+* Canonical multi-function MHIR v1
+
+The MHIR wire format is little-endian and independent of insertion order.
+
+#+begin_example
+byte 0..7     magic "MHIR", format byte 1, CR LF NUL
+byte 8..11    uint32 format_version (=1)
+byte 12..15   uint32 definition_count (<=4096)
+byte 16..19   uint32 entry_index (canonical sorted index or UINT32_MAX)
+byte 20..23   uint32 reserved (=0)
+byte 24..55   SHA-256(header[0:24] || all definition records)
+for each function sorted by strcmp(name):
+  uint16       ASCII name_length (1..255)
+  uint16       reserved (=0)
+  uint32       MDIR function blob length (1..32 MiB)
+  name_length  named function symbol bytes
+  blob length  existing trusted-transport MDIR v13 encoding
+#+end_example
+
+Entire body is bounded to 128 MiB.  Decoder rejects unknown version, reserved
+flags, duplicate names, entry mismatch, truncation, excess trailing bytes,
+invalid checksums and unverified function bodies.  It builds a private module
+and commits only after every record passes.  Encoding sorts a private pointer
+view; original function/body insertion order is untouched.
+
+** Why retain MDIR?
+
+Replacing existing per-function MDIR immediately would lose backward decoding
+of older artifacts, enlarge the trust boundary, and destabilize native tests.
+MDIR is therefore a *private compatibility codec* inside MHIR; the public
+multi-function interchange name is MHIR. An eventual HIR-native instruction
+format must be versioned and verified separately rather than renamed in place.
+
+* Cache key and artifact protocol
+
+Key = SHA256(domain || MHIR-file-SHA256 || length-prefixed compiler_revision ||
+length-prefixed target_triple || length-prefixed compile_options).
+
+All policy fields must capture real behavior-affecting options.  This does not
+attempt to infer a compiler-build fingerprint: the caller must supply an exact
+revision (or reproducible build identifier).  Never reuse a stale revision
+when compiler semantics change.
+
+Cache record: 8-byte =HIRCACH\x01= magic, little-endian version 1, little-endian
+64-bit byte count, 32-byte key, 32-byte SHA-256 of artifact, and artifact
+bytes. Loading validates regular-file status, exact size, key, content digest,
+and the 256-MiB ceiling before returning an allocation. Cache entries confer
+*no optimization proof*; their semantic validity still depends on the key.
+
+The cache writer uses a private =mkstemp= and =rename= after =fflush/fsync=. It
+does not yet fsync the parent directory, provide multi-process directory
+locking, or cryptographically authenticate a hostile cache directory.
+
+* Compiler-to-HIR adapter sketch
+
+#+BEGIN_SRC c
+hir_module_t module = {0};
+char err[256] = {0};
+/* body has already been lowered and verified through the QTT gate. */
+if (!hir_module_add(&module, "main", &body, err, sizeof(err)))
+  /* report */;
+if (!hir_module_set_entry(&module, "main", err, sizeof(err)))
+  /* report */;
+/* Each invocation owns an isolated optimizer context through the wrapper. */
+if (!hir_module_optimize(&module, 2, err, sizeof(err)))
+  /* report */;
+if (!hir_module_emit_object(&module, &target, "out.o", err, sizeof(err)))
+  /* report */;
+hir_module_free(&module);
+#+END_SRC
+
+* Sealed graph HIR to Emit
+
+=src/emit/integration/hir_graph_emit.c= implements the graph-to-SSA adapter;
+=hir_graph_emit_artifact.c= adds the QTT dialect-verification gate. Both
+translation units are included in the normal =libmonad_emit.a= build. The
+graph kernel is built separately under =$(BUILD)/hir_graph/= and must follow
+=libmonad_emit.a= on a static link line. QTT-artifact consumers place the
+QTT bridge between them: =libmonad_emit.a libmonad_hir_qtt_bridge.a
+libmonad_hir_graph.a=.
+
+The authorized path is:
+
+#+begin_example
+QttSemanticFunction
+  -> hir_qtt_native_lower (sealed graph + QTT metadata)
+  -> hir_emit_lower_artifact (replay QTT dialect verification)
+  -> hir_emit_lower (generic graph verification + runtime projection)
+  -> hir_module_add / hir_module_verify
+  -> hir_module_optimize
+  -> hir_module_emit_object
+#+end_example
+
+=hir_emit_lower= remains available for graph producers that already own their
+authorization boundary. It independently reruns generic graph verification
+and rejects unsupported protocol nodes; it is not a substitute for
+=hir_emit_lower_artifact= when the source is QTT. The projection supports the
+currently implemented value subset only. It rejects resource/effect/resumption
+operations, handlers, and quotes rather than erasing their semantics.
+
+=make check= includes =hir-graph-acceptance=. Its QTT-shaped graph fixture
+crosses the real Emit module/optimization/object APIs, is linked with a native
+C driver, and executes at O0 and O2. The artifact-gate test uses the HIR
+subsystem's QTT mock to exercise the real dialect verifier. These tests prove
+the Emit integration boundary; they do not establish that the root compiler
+currently constructs or submits graph-HIR artifacts.
+
+* Current limitations
+
+- The core IR op vocabulary has scalar/vector SSA, effects, calls, local/memory,
+  bounds guards, branches and PHIs; the high-level semantic graph represents
+  exhaustive Option/Result patterns and named regions separately.
+- The high-level projection handles def, guards, sum matches, and regions but
+  not arbitrary ADT destructuring or user source-parser syntax.
+- Optimizer pass policy/inliner state and loaded PGO profiles are isolated
+  per explicit compilation context / calling thread. Other backend and JIT
+  process-global state has not been certified thread-safe.
+- Object emission currently dispatches to x86-64 ELF, COFF and Mach-O only.
+  Stated target enums for other architectures are not proof of working encoders.
+- Imported MHIR has no external symbol-resolution contract; unresolved calls
+  remain unresolved until compilation/linking.
+- The cache API handles artifacts, not automatic compilation scheduling.
+
+* Executable acceptance
+
+#+BEGIN_SRC sh
+cd emit
+make check
+make hir-native-acceptance
+#+END_SRC
+
+The native acceptance builds a verified, linked multi-function object, links
+an external C caller to it, and checks a return value of 42 both before and
+after O2 module optimization. No skipped backend or VM route is counted as
+x86-64 native execution.
+
+* Cycle 04 high-level equations
+
+See =CYCLE4.org= and =contrats/README.org= for API/contracts. Semantic
+nodes are typed =Int=/=Bool= and use lexical =def=, explicit =guard= true/false
+branches and SSA PHIs. The executable module/MDIR wire format is unchanged.
+The semantic graph does not carry proof certificates or imported optimizer
+flags. This stage cannot yet parse general Monad source patterns or resources.
+
+* Cycle 05 — lossless tagged matches and lexical regions
+
+See =CYCLE5.org= and =contrats/test_hir_patterns.py= for observable tests.
+Typed Option and Result values use separate tag/payload SSA registers. Each
+match has two exhaustive arms, lexical payload bindings and lazy execution.
+Tagged branch results join both payload and tag via independent SSA PHIs.
+Named regions preserve type and infer conservative may-trap effects.
+The native entry/return ABI remains scalar Int/Bool; this does NOT claim
+aggregate ABI, generic sum types, resource ownership, or a source parser.
+
+* Cycle 06 — Lisp structural HIR and compilation contexts
+
+See =CYCLE6.org=. The =hir_sexp.h= reader/writer defines bounded, canonical
+structural Lisp notation for exactly the same typed equation graph whose
+UTF-8 mathematical projection is printed by =hir_sem_print=. It does not
+create a second AST or execute macros. The parser verifies scopes and types
+before publishing. O0/O2 evaluator and Python =contrats/= suites verify the
+identical semantic lowering. Explicit caller-owned optimizer contexts replace
+the old inliner registry and pass-policy global state, with thread-local
+profile state and compatibility wrappers for legacy source callers.
+
+* Cycle 07–08 AArch64 output boundary
+
+=hir_module_emit_object= emits AArch64 little-endian ELF64 objects via
+=a64_object.h= for verified scalar integer HIR, <=8 integer args, and direct
+CALL26 relocations. Cycle 08 adds edge-specific PHI copies and trapping signed
+division/modulo; unsupported shapes still fail closed rather than falling back
+to the host. FP/SIMD, aggregate ABI, stack-passed arguments, register
+allocation and Apple Mach-O remain unsupported. See =CYCLE7.org= and
+=CYCLE8.org=.
+
+* Cycle 08: C is an equal future frontend of the same HIR
+
+Read =C_FRONTEND.org= for the language-neutral SSA, source semantics and
+C self-hosting strategy. A typed C expression AST currently elaborates using
+the same verified semantic constructors and SSA native targets as Monad and
+Lisp. This bounded integration seam is not a C parser or ISO C compiler.
+Native target semantics must not be inferred from C host =sizeof= values.
+The AArch64 O0/O2 shared-HIR corpus executed under QEMU; physical hardware is
+unverified.
+
+* Cycle 10: typed module metadata is not typed executable SSA
+
+=hir_typed.h= owns a typed signature for every definition in a verified
+=hir_module_t= and serializes that wrapper as canonical MHTY v1 around the
+unchanged MHIR payload. The target ABI participates in the digest. Import
+re-verifies MHIR, checks each signature against function arity and current
+integer/FP parameter and return register classes, and publishes only after
+the entire bounded stream succeeds. Source widths, signedness and pointer
+declarations remain metadata; they do not prove that executable SSA values
+are normalized or safe for narrow native calls.
+
+=hir_abi_classify= returns a scalar location plan for SysV AMD64, Win64 and
+AAPCS64; it is not call emission, frame construction, aggregate classification
+or native ABI conformance. =hir_bitvector.h= supplies an independent exact
+width 1..64 oracle and explicit C undefined/implementation-defined statuses.
+That oracle does not yet legalize or replace backend operations. See
+=HIR_TYPED.org= for the wire layout, status rules and limitations.

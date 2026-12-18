@@ -1,9 +1,10 @@
 """The compiler CLI turns a shader into an ordinary typed Monad module."""
 
-from pathlib import Path
+import json
 import re
 import struct
 import subprocess
+from pathlib import Path
 
 
 from src.testing.monad_binary import resolve_monad_binary
@@ -66,6 +67,7 @@ def test_spirv_command_reports_missing_shader(tmp_path: Path) -> None:
     result = subprocess.run(
         [
             str(resolve_monad_binary()),
+            "--diagnostic-format=json",
             "spirv",
             str(tmp_path / "does-not-exist.frag"),
             "-o",
@@ -78,7 +80,9 @@ def test_spirv_command_reports_missing_shader(tmp_path: Path) -> None:
         text=True,
     )
     assert result.returncode != 0
-    assert "does-not-exist.frag" in result.stderr
+    diagnostic = json.loads(result.stderr)
+    assert diagnostic["code"] == "MON-00132"
+    assert "does-not-exist.frag" in diagnostic["message"]
 
 
 def test_spirv_command_requires_a_monad_output(tmp_path: Path) -> None:

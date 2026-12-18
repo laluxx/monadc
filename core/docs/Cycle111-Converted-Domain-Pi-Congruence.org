@@ -1,0 +1,170 @@
+#+TITLE: Cycle 111 — Converted-Domain Pi Congruence
+#+SUBTITLE: Upstream CPi, typed context maps and codomain formation replay
+#+STARTUP: overview
+
+* Reimplementation target and primary sources
+
+The target is =jespercockx/agda-core=, pinned at
+=0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc=.
+
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Conversion.agda#L77-L81][CPi]] requires conversion of the domains and conversion of the codomains
+  after scope alignment beneath the binder. It is an untyped structural
+  conversion rule; the binder contexts are not claimed syntactically equal.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Checkers/Converter.agda#L258-L267][convPis]] checks those two components and constructs CPi. Monad already
+  represents the aligned lexical scopes by the same de Bruijn indices.
+- [[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Rules/Typing.agda#L201-L205][TyPi]] forms the product from the domain and codomain sort derivations.
+
+The typed maps and codomain preservation packages below are Monad's
+additional evidence, not upstream APIs. They are concrete replay instances,
+not a proof of the general context-conversion or substitution theorem.
+For the distinction between the specified core rules, derivation-producing
+checking and verified metatheory, see [[https://jesper.sikanda.be/posts/agda-core.html][Agda Core: The Dream and the Reality]].
+
+* Mathematical judgment
+
+The new authoritative rule is the typed counterpart of CPi:
+
+  K;Γ ⊢ A : Uℓ                 K;Γ ⊢ D : Uℓ
+  K;Γ ⊢ A ≡ D
+  K;Γ,x:A ⊢ B : Uk             K;Γ,x:D ⊢ C : Uk
+  K;Γ,x:A ⊢ C : Uk             K;Γ,x:A ⊢ B ≡ C
+  ---------------------------------------------------------- KCPiDomains
+              K;Γ ⊢ Π(x:A).B ≡ Π(x:D).C
+
+Both whole products are formed at U(max ℓ k) using the original
+KPiFormation rule. Neither endpoint is formed by pretending the two
+contexts are equal. This is a specified congruence rule reimplemented
+from upstream, not a claimed derived theorem of the previous kernel.
+Subject congruence, reduction compatibility and substitution compatibility
+for the extended judgment remain metatheoretic obligations.
+
+* Reuse and context transport
+
+The existing =check-pi-domains= produces a KernelPiDomainAgreement by
+checking the domain equality, comparing B and C under Γ,A, and independently
+checking C under Γ,D at the same codomain universe. Cycle 111 keeps that
+interface as a formation-only component and consumes it at the new boundary.
+
+It then checks BOTH maps over the original CMSubstitution grammar:
+
+  id : Γ,A -> Γ,D              id : Γ,D -> Γ,A
+
+These are scope-identity substitutions, not type-identity assumptions.
+Each variable image must check at its actual prefix-instantiated source
+type. The two newest variables have convertible, potentially different
+syntactic types. Older variables retain their original lexical indices.
+
+The target codomain C is replayed through the second map using the existing
+check-preserved-formation-with. Its package retains source and destination
+formation derivations. A checked scoped equality verifies that C[id] is
+exactly C before the complete Pi equality package can be returned.
+The generic preservation theorem is not invoked or added as an axiom.
+
+* Supporting native source change
+
+Before this cycle, native-sort delegated every type application to the
+ordinary signature checker. That could not form (λX:U0.X) Shade when Shade
+was admitted only by KernelSignature. The new App arm invokes the existing
+synth-native with smaller fuel and accepts ONLY a synthesized Uℓ result.
+All application, argument and lambda typing premises remain those of the
+original checker. A synthesized non-universe fails with NativeTypeMismatch.
+
+check-domain-bridge now validates Γ and uses native-sort for A before
+comparison. This makes type-level applications over admitted families
+reachable without a host compiler patch or another typechecker.
+
+* Public source slice
+
+- [[file:../Syntax/Agda/Core/Rules/KernelPiDomainConversion.mon][KernelPiDomainConversion.mon]] retains formation agreement, bidirectional
+  typed maps and the exact codomain transport. It projects both product
+  typings and KCPiDomains evidence.
+- [[file:../Syntax/Agda/Core/Checkers/KernelPiDomainConversionChecking.mon][KernelPiDomainConversionChecking.mon]] accepts raw products and reconstructs
+  all evidence, with distinct shape, budget, map and transport failures.
+- [[file:../Syntax/Agda/Core/Checkers/KernelPiDomainConversionCanaries.mon][KernelPiDomainConversionCanaries.mon]] contains fourteen original programs.
+
+The common product universe is inferred and remains available through
+pi-equality-sort. No caller-supplied sort, success flag or derivation is
+accepted as authority. This isolated entrypoint does not yet replace the
+fixed-domain Pi arm inside KernelDefinitionalChecking; that integration
+needs a mutual checker arrangement to avoid import cycles.
+
+* Programs and verification boundary
+
+Examples include A = (λX:U0.X) Shade and D = Shade, with codomain
+Id Shade x x; the reverse domain direction; beta-computed codomain endpoints;
+an outer Γ variable; and a codomain with an inner Pi binder. The capture
+negative uses Id Shade y y versus Id Shade x x under Γ=(y:Shade),x:A.
+Both types are well formed, but the variables differ and equality must fail.
+
+The remaining negatives distinguish foreign nominal domains, zero comparison
+fuel, zero head budget, zero checking fuel and non-product raw endpoints.
+Two application negatives reject a well-typed value used as a type and a
+type-level identity function applied to a value instead of a type.
+Budget errors do not count as successful semantic rejection canaries.
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle111*.py' -v
+python3 -B core/tools/cycle111_pi_conversion.py --check
+bash core/tests/run_pi_domain_conversion_monadc.sh
+MONAD_CORE_TEST_FILTER=KernelPiDomainConversion ./make --jobs 2 core
+#+end_src
+
+Source-contract tests inspect this boundary. An independent finite dependent
+lambda-calculus model checks type-level beta computation, product formation,
+identity-map images, codomain comparison, capture and invalid type applications.
+It does not parse or execute the Monad modules and is not a soundness proof.
+The fourteen Monad canaries are authored execution candidates until a real driver
+compiles their actual dependency closure and executes the suite.
+
+The inherited closure still lacks Syntax.Parameters and other pre-existing
+modules. The audit refuses that closure; no replacement stubs or fabricated
+source-hash snapshots are introduced. Native results and any observed test
+counts must be reported separately from the mathematical source change.
+
+* What should be done next
+
+Integrate converted-domain Pi comparison into the original bounded
+KernelDefinitionalChecking mutual algorithm. Factor only the lower-level
+context-map/formation replay dependencies needed to avoid a converter import
+cycle. The public definitional-equality entrypoint must return this congruence
+inside existing KernelDefinitionalEquality rather than requiring callers to
+select a separate product checker.
+
+Exit gates: a raw general equality request for Pi with beta-convertible domains
+and dependent codomains produces both endpoint typings and conversion; use it
+inside a motive or constructor-method type; preserve all current capture,
+nominal and budget rejection cases; run source/model regressions and the
+separate native gate without claiming native success while closure is blocked.
+
+* Observed verification in this checkout
+
+- Cycle 111: 18 Python source-contract/model tests pass.
+- Cycles 110–111 together: 34 tests pass; the existing Cycle 101 domain
+  transport suite also passes all 12 tests.
+- Cycles 85/88: 46 tests, 2 errors; Cycle 97: 16 tests, 1 error. All three
+  errors are the inherited missing Python =cycle81_core_audit= helper.
+- Focused =./make core=: three selected modules, zero passes, all stopped
+  by inherited =Syntax.Agda.Core.Syntax.Parameters= (MON-00056).
+- Dependency audit and native driver gate report BLOCKED. Fourteen Monad
+  canaries are authored; none has been observed executing.
+
+Generated logs are under =build/test/cycle111/=. No maturity increase is
+inferred from source contracts or finite-model success.
+
+
+* Subsequent integration
+
+[[file:Cycle112-General-Converted-Pi-Integration.org][Cycle 112]] adds converted-domain Pi comparison to the original general
+definitional-equality checker through a decreasing mutual helper. Its
+lower context-replay layer avoids importing this standalone checker. The
+previous general-converter restriction described above is superseded.
+The workspace's newer Cycle 110 baseline is preserved; current motive
+callers use =replay-raw-motive=.
+
+
+* Gate naming after the applied case-cube delta
+
+The externally supplied Cycle 111 case-cube delta owns
+=run_cycle111_monadc.sh=. This standalone product slice uses
+=run_pi_domain_conversion_monadc.sh= with =MONAD_PI_DOMAIN_NATIVE_DRIVER=
+and a distinct fourteen-case receipt. The applied cube gate is preserved.

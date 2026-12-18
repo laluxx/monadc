@@ -1,0 +1,3 @@
+[submodule "documentation/vendor/array-box"]
+	path = documentation/vendor/array-box
+	url = https://github.com/codereport/array-box.git

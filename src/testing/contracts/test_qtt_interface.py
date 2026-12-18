@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
     qtt_interface_set_artifact_fingerprint(
         written, UINT64_C(0x123456789abcdef0));
     assert(qtt_interface_add(written, "fresh-prefix", &signature));
+    assert(qtt_interface_set_opaque(written, "fresh-prefix", true));
     const char *effects =
         "monad-callable-contract-v1|0123456789abcdef|1|abc|";
     assert(qtt_interface_set_callable_contract(
@@ -122,15 +123,29 @@ int main(int argc, char **argv) {
         .kind = TYPE_OPTIONAL,
         .element_type = &string_type,
     };
-    LayoutField box_fields[] = {{
-        .name = "value", .type = &optional_type, .offset = 0, .size = 8,
-    }};
+    Type *union_members[] = {&int_type, &string_type};
+    Type union_type = {
+        .kind = TYPE_UNION,
+        .list_types = union_members,
+        .list_count = 2,
+    };
+    Type *intersection_members[] = {&int_type, &string_type};
+    Type intersection_type = {
+        .kind = TYPE_INTERSECTION,
+        .list_types = intersection_members,
+        .list_count = 2,
+    };
+    LayoutField box_fields[] = {
+        {.name = "value", .type = &optional_type, .offset = 0, .size = 8},
+        {.name = "either", .type = &union_type, .offset = 8, .size = 8},
+        {.name = "both", .type = &intersection_type, .offset = 16, .size = 8},
+    };
     Type box_type = {
         .kind = TYPE_LAYOUT,
         .layout_name = "Box",
         .layout_fields = box_fields,
-        .layout_field_count = 1,
-        .layout_total_size = 8,
+        .layout_field_count = 3,
+        .layout_total_size = 24,
         .layout_align = 8,
         .layout_is_inline = true,
     };
@@ -190,6 +205,7 @@ int main(int argc, char **argv) {
         qtt_interface_contract(read, 0);
     assert(contract);
     assert(strcmp(contract->name, "fresh-prefix") == 0);
+    assert(contract->is_opaque);
     assert(contract->signature.parameter_count == 1);
     assert(contract->signature.parameters[0].type->kind == TYPE_STRING);
     assert(contract->signature.result.type->kind == TYPE_STRING);
@@ -230,9 +246,21 @@ int main(int argc, char **argv) {
                ->map_value_type->app_constructor, "Maybe") == 0);
     assert(structural->signature.result.type->kind == TYPE_LAYOUT);
     assert(strcmp(structural->signature.result.type->layout_name, "Box") == 0);
-    assert(structural->signature.result.type->layout_field_count == 1);
+    assert(structural->signature.result.type->layout_field_count == 3);
     assert(structural->signature.result.type->layout_fields[0].type->kind ==
            TYPE_OPTIONAL);
+    const Type *round_tripped_union =
+        structural->signature.result.type->layout_fields[1].type;
+    assert(round_tripped_union->kind == TYPE_UNION);
+    assert(round_tripped_union->list_count == 2);
+    assert(round_tripped_union->list_types[0]->kind == TYPE_INT);
+    assert(round_tripped_union->list_types[1]->kind == TYPE_STRING);
+    const Type *round_tripped_intersection =
+        structural->signature.result.type->layout_fields[2].type;
+    assert(round_tripped_intersection->kind == TYPE_INTERSECTION);
+    assert(round_tripped_intersection->list_count == 2);
+    assert(round_tripped_intersection->list_types[0]->kind == TYPE_INT);
+    assert(round_tripped_intersection->list_types[1]->kind == TYPE_STRING);
     assert(structural->stable_fingerprint ==
            qtt_interface_signature_fingerprint(&structural->signature));
     const QttInterfaceContract *polymorphic =
@@ -338,7 +366,8 @@ int main(int argc, char **argv) {
             harness.write_text(source)
             compile_result = subprocess.run(
                 [
-                    "cc", "-std=c99", "-Wall", "-Wextra", "-Werror",
+                    "cc", "-std=c99", "-D_GNU_SOURCE", "-Wall", "-Wextra",
+                    "-Werror",
                     "-iquote", str(ROOT / "src"), str(harness),
                     str(ROOT / "src" / "qtt" / "interface.c"),
                     str(ROOT / "src" / "effects" / "effect.c"),

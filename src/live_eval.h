@@ -37,6 +37,8 @@ typedef struct MonadLiveDefinitionInfo {
 } MonadLiveDefinitionInfo;
 
 MonadLiveEvaluator *monad_live_evaluator_create(void);
+/* Create an evaluator for a host that must start without Monad core modules. */
+MonadLiveEvaluator *monad_live_evaluator_create_without_core(void);
 void monad_live_evaluator_destroy(MonadLiveEvaluator *evaluator);
 bool monad_live_evaluator_run(MonadLiveEvaluator *evaluator,
                               const char *source);

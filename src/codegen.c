@@ -1,7 +1,9 @@
 #include "codegen.h"
-#include "compat.h"
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <stdbool.h>
 #include "reader.h"
@@ -44,6 +46,9 @@ static void emit_runtime_error(CodegenContext *ctx, AST *ast, const char *msg);
 
 static void emit_profile_function_hook(CodegenContext *ctx, bool entering,
                                        const char *name) {
+    /* Optimized output is the release profile: omit the debugger/control
+     * surface, including call-stack profiling. */
+    if (!ctx->live_debug) return;
     LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
     LLVMValueRef active = LLVMGetNamedGlobal(
         ctx->module, "rt_profile_call_stack_enabled");
@@ -118,11 +123,49 @@ static void emit_live_checkpoint(CodegenContext *ctx) {
 
 static bool g_codegen_trace_enabled = false;
 
+static void codegen_emit_deriving_warning(CodegenContext *ctx, AST *ast,
+                                          MonDiagnosticId id,
+                                          const char *message,
+                                          bool trace_override) {
+    const MonDiagnosticPolicy *policy = &ctx->diagnostic_policy;
+    MonDiagnosticPolicy trace_policy;
+    const MonDiagnosticDescriptor *descriptor = mon_diag_lookup(id);
+    if (trace_override && g_codegen_trace_enabled && descriptor) {
+        uint32_t category = (uint32_t)descriptor->warning_category;
+        if (!(policy->categories_disabled & category)) {
+            trace_policy = *policy;
+            trace_policy.categories_enabled |= category;
+            policy = &trace_policy;
+        }
+    }
+    if (mon_diag_emit(stderr, policy, id, parser_get_filename(),
+                      ast ? (uint32_t)ast->line : 0,
+                      ast ? (uint32_t)ast->column : 0,
+                      ast ? (uint32_t)ast->line : 0,
+                      ast ? (uint32_t)ast->end_column : 0, message) &&
+        ctx->diagnostic_failed)
+        *ctx->diagnostic_failed = true;
+}
+
 static bool source_name_is_type_variable(const char *name) {
-    if (!name || !name[0] || !islower((unsigned char)name[0])) return false;
+    if (!name || !name[0]) return false;
+    if (name[1] == '\0' && isupper((unsigned char)name[0]))
+        return !type_nominal_is_registered(name);
+    if (!islower((unsigned char)name[0])) return false;
     for (const unsigned char *p = (const unsigned char *)name + 1; *p; p++)
         if (!isalnum(*p) && *p != '_' && *p != '\'') return false;
     return true;
+}
+
+static bool codegen_name_is_current_type_variable(CodegenContext *ctx,
+                                                  const char *name) {
+    if (source_name_is_type_variable(name))
+        return true;
+    if (!ctx || !ctx->current_function_polymorphic || !name || !name[0] ||
+        name[1] != '\0' || !isupper((unsigned char)name[0]))
+        return false;
+    EnvEntry *entry = env_lookup(ctx->env, name);
+    return !entry || entry->kind != ENV_LAYOUT;
 }
 
 void codegen_set_trace(bool enabled) {
@@ -144,8 +187,11 @@ void monad_repl_global_getter_name(const char *global_name, char *buf, size_t bu
     buf[buf_size - 1] = '\0';
 }
 
-static bool codegen_import_debug_enabled(void) {
-    const char *v = getenv("MONAD_IMPORT_DEBUG");
+static bool codegen_debug_enabled(const CodegenContext *ctx,
+                                  const char *environment_variable) {
+    if (ctx && ctx->diagnostic_policy.format == MON_DIAGNOSTIC_FORMAT_JSON)
+        return false;
+    const char *v = getenv(environment_variable);
     return v && v[0] && strcmp(v, "0") != 0;
 }
 
@@ -244,41 +290,141 @@ static LLVMValueRef emit_semantic_type_cast(CodegenContext *ctx,
     return emit_type_cast(ctx, val, dst_t);
 }
 
-/* Replace all exit(1) calls in codegen.
- * If a recovery point is set (we're inside repl_eval_line), longjmp back.
- * Otherwise fall back to real exit so the standalone compiler still works. */
-#define CODEGEN_ERROR(ctx, fmt, ...) \
-    do { \
-        snprintf((ctx)->error_msg, sizeof((ctx)->error_msg), fmt, ##__VA_ARGS__); \
-        fprintf(stderr, "%s\n", (ctx)->error_msg); \
-        if ((ctx)->error_jmp_set) { \
-            (ctx)->error_jmp_set = false; \
-            longjmp((ctx)->error_jmp, 1); \
-        } \
-        exit(1); \
-    } while(0)
+/* Replace direct exits in codegen with recovery-aware, registry-backed errors. */
+#define CODEGEN_ERROR_AT(ctx, id, ast, fmt, ...) \
+    codegen_errorf_at_with_id((ctx), (id), (ast), fmt, ##__VA_ARGS__)
+
+static __attribute__((noreturn)) void codegen_error_with_id(
+    CodegenContext *ctx, MonDiagnosticId id, const char *filename, int line,
+    int column, int end_column, const char *message) {
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
+             message ? message : "code generation failed");
+    ctx->last_diagnostic_id = id;
+    ctx->last_diagnostic_line = line;
+    ctx->last_diagnostic_column = column;
+    ctx->last_diagnostic_end_column = end_column;
+    const char *source_text = original_source ? original_source : current_source;
+    if (mon_diag_emit_source(
+            stderr, &ctx->diagnostic_policy, id,
+            filename ? filename : "<input>",
+            line > 0 ? (uint32_t)line : 0,
+            column > 0 ? (uint32_t)column : 0,
+            line > 0 ? (uint32_t)line : 0,
+            end_column > 0 ? (uint32_t)end_column : 0, ctx->error_msg,
+            source_text) &&
+        ctx->diagnostic_failed)
+        *ctx->diagnostic_failed = true;
+    if (ctx->error_jmp_set) {
+        ctx->error_jmp_set = false;
+        ctx->implicit_shape_call = NULL;
+        longjmp(ctx->error_jmp, 1);
+    }
+    exit(1);
+}
+
+static __attribute__((noreturn)) void codegen_errorf_at_with_id(
+    CodegenContext *ctx, MonDiagnosticId id, const AST *ast,
+    const char *format, ...) {
+    char message[sizeof(ctx->error_msg)];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+
+    int line = ast && ast->line > 0 ? ast->line : 0;
+    int column = ast && ast->column > 0 ? ast->column : 0;
+    int end_column = ast && ast->end_column > 0 ? ast->end_column : 0;
+    codegen_error_with_id(ctx, id, parser_get_filename(), line, column,
+                          end_column, message);
+}
+
+static __attribute__((noreturn)) void codegen_generated_binding_error(
+    CodegenContext *ctx, const AST *ast, QttBindingSummary summary,
+    const char *subject) {
+    MonDiagnosticId id =
+        summary.error == QTT_BINDINGS_OUT_OF_MEMORY
+            ? MON_DIAG_COMPILER_OUT_OF_MEMORY
+            : MON_DIAG_INTERNAL_INVALID_BINDING_TELESCOPE;
+    codegen_errorf_at_with_id(
+        ctx, id, ast, "failed resolving generated refinement %s bindings "
+                     "(status %d)",
+        subject, (int)summary.error);
+}
+
+static __attribute__((noreturn)) void codegen_dependent_judgment_error(
+    CodegenContext *ctx, const AST *ast, MonDiagnosticId id, uint32_t line,
+    uint32_t column, const char *message) {
+    if (id == MON_DIAG_NONE) {
+        id = MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING;
+        message = "the dependent checker failed without producing a diagnostic";
+    }
+    if (line == 0 && ast && ast->line > 0)
+        line = (uint32_t)ast->line;
+    if (column == 0 && ast && ast->column > 0)
+        column = (uint32_t)ast->column;
+    uint32_t end_column =
+        ast && line == (uint32_t)ast->line && ast->end_column > 0
+            ? (uint32_t)ast->end_column
+            : 0;
+    codegen_error_with_id(
+        ctx, id, parser_get_filename(), (int)line, (int)column,
+        (int)end_column,
+        message && *message ? message
+                            : "explicit dependent judgment is not derivable");
+}
+
+static __attribute__((noreturn)) void codegen_abort_after_diagnostic(
+    CodegenContext *ctx, const char *message) {
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
+             message ? message : "compilation stopped after a reported error");
+    if (ctx->diagnostic_failed)
+        *ctx->diagnostic_failed = true;
+    if (ctx->error_jmp_set) {
+        ctx->error_jmp_set = false;
+        ctx->implicit_shape_call = NULL;
+        longjmp(ctx->error_jmp, 1);
+    }
+    exit(1);
+}
 
 
 static void codegen_init_diagnostic(
     void *context, const ReaderDiagnostic *diagnostic) {
     CodegenContext *ctx = context;
+    ctx->initialization_failure_id =
+        diagnostic && diagnostic->id
+            ? diagnostic->id
+            : MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING;
+    ctx->initialization_failure_line =
+        diagnostic ? diagnostic->line : 0;
+    ctx->initialization_failure_column =
+        diagnostic ? diagnostic->column : 0;
+    ctx->initialization_failure_end_column =
+        diagnostic ? diagnostic->end_column : 0;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s",
              diagnostic && diagnostic->message
                  ? diagnostic->message : "inference environment initialization failed");
 }
 
-bool codegen_init_checked(CodegenContext *ctx, const char *module_name) {
+bool codegen_init_checked(
+    CodegenContext *ctx, const char *module_name,
+    const MonDiagnosticPolicy *diagnostic_policy) {
     memset(ctx, 0, sizeof(*ctx));
+    mon_diag_policy_init(&ctx->diagnostic_policy);
+    if (diagnostic_policy)
+        ctx->diagnostic_policy = *diagnostic_policy;
     ctx->context = LLVMContextCreate();
     ctx->module = LLVMModuleCreateWithNameInContext(module_name, ctx->context);
     ctx->builder = LLVMCreateBuilderInContext(ctx->context);
     ctx->env = env_create();
     if (!ctx->context || !ctx->module || !ctx->builder || !ctx->env) {
+        ctx->initialization_failure_id = MON_DIAG_COMPILER_OUT_OF_MEMORY;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                  "out of memory initializing code generation");
         codegen_dispose(ctx);
         return false;
     }
+    env_set_diagnostic_format(ctx->env, ctx->diagnostic_policy.format);
     ReaderDiagnosticContext diagnostic;
     reader_diagnostic_context_push(
         &diagnostic, codegen_init_diagnostic, ctx);
@@ -288,14 +434,17 @@ bool codegen_init_checked(CodegenContext *ctx, const char *module_name) {
     }
     reader_diagnostic_context_arm(&diagnostic);
     if (!env_init_infer(ctx->env)) {
+        ctx->initialization_failure_id = MON_DIAG_COMPILER_OUT_OF_MEMORY;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                  "out of memory initializing inference environment");
         codegen_dispose(ctx);
         return false;
     }
     if (!reader_diagnostic_context_pop(&diagnostic)) {
+        ctx->initialization_failure_id =
+            MON_DIAG_INTERNAL_READER_RECOVERY_STATE_INVALID;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
-                 "could not restore diagnostic context after inference bootstrap");
+                 "could not restore reader context after inference bootstrap");
         codegen_dispose(ctx);
         return false;
     }
@@ -328,6 +477,7 @@ bool codegen_init_checked(CodegenContext *ctx, const char *module_name) {
     memset(ctx->error_msg, 0, sizeof(ctx->error_msg));
     ctx->tc_registry = tc_registry_create();
     if (!ctx->tc_registry) {
+        ctx->initialization_failure_id = MON_DIAG_COMPILER_OUT_OF_MEMORY;
         snprintf(ctx->error_msg, sizeof(ctx->error_msg),
                  "out of memory initializing typeclass registry");
         codegen_dispose(ctx);
@@ -337,19 +487,16 @@ bool codegen_init_checked(CodegenContext *ctx, const char *module_name) {
     return true;
 }
 
-void codegen_init(CodegenContext *ctx, const char *module_name) {
-    if (codegen_init_checked(ctx, module_name)) return;
-    fprintf(stderr, "%s\n", ctx->error_msg[0]
-        ? ctx->error_msg : "code generation initialization failed");
-    exit(1);
-}
-
 /// Monomorphization
 
 static bool mono_types_match(Type **a, Type **b, int count) {
     for (int i = 0; i < count; i++) {
         if (!a[i] || !b[i]) return false;
-        if (!types_equal(a[i], b[i])) return false;
+        char *left = strdup(type_to_string(a[i]));
+        bool equal = left &&
+            strcmp(left, type_to_string(b[i])) == 0;
+        free(left);
+        if (!equal) return false;
     }
     return true;
 }
@@ -379,7 +526,7 @@ void mono_cache_insert(MonoCache *cache, const char *fn_name,
     e->key.type_arg_count = type_arg_count;
     e->key.type_args     = malloc(sizeof(Type*) * (type_arg_count ? type_arg_count : 1));
     for (int i = 0; i < type_arg_count; i++)
-        e->key.type_args[i] = type_args[i];
+        e->key.type_args[i] = type_clone(type_args[i]);
     e->fn                = fn;
     e->specialized_name  = strdup(specialized_name);
 }
@@ -388,6 +535,8 @@ void mono_cache_free(MonoCache *cache) {
     for (int i = 0; i < cache->count; i++) {
         MonoCacheEntry *e = &cache->entries[i];
         free(e->key.fn_name);
+        for (int j = 0; j < e->key.type_arg_count; j++)
+            type_free(e->key.type_args[j]);
         free(e->key.type_args);
         free(e->specialized_name);
     }
@@ -437,7 +586,9 @@ static Type *mono_apply_subst(Type *t, TypeSubst *ts) {
             ? strdup(t->arrow_effect_name) : NULL;
         return arrow;
     }
-    case TYPE_LIST: {
+    case TYPE_LIST:
+    case TYPE_UNION:
+    case TYPE_INTERSECTION: {
         Type **new_types = NULL;
         if (t->list_count > 0) {
             new_types = malloc(t->list_count * sizeof(Type*));
@@ -445,7 +596,11 @@ static Type *mono_apply_subst(Type *t, TypeSubst *ts) {
                 new_types[i] = mono_apply_subst(t->list_types[i], ts);
             }
         }
-        Type *ret = type_list(new_types, t->list_count);
+        Type *ret = t->kind == TYPE_UNION
+                        ? type_union(new_types, t->list_count)
+                    : t->kind == TYPE_INTERSECTION
+                        ? type_intersection(new_types, t->list_count)
+                        : type_list(new_types, t->list_count);
         free(new_types);
         return ret;
     }
@@ -498,6 +653,8 @@ static bool mono_type_has_unresolved_part(Type *t) {
             if (mono_type_has_unresolved_part(t->params[i].type)) return true;
         return mono_type_has_unresolved_part(t->return_type);
     case TYPE_LIST:
+    case TYPE_UNION:
+    case TYPE_INTERSECTION:
         for (int i = 0; i < t->list_count; i++)
             if (mono_type_has_unresolved_part(t->list_types[i])) return true;
         return false;
@@ -614,13 +771,40 @@ static Type *mono_fn_return_as_arrow(Type *t) {
     return t;
 }
 
+static void mono_replace_type_var_alias(TypeSubst *ts, int var_id,
+                                        Type *replacement) {
+    if (!ts || !replacement)
+        return;
+    Type *alias_replacement = type_clone(replacement);
+    int alias_from = var_id;
+    for (int i = 0; i < ts->count; i++) {
+        if (!ts->to[i])
+            continue;
+        Type *resolved = infer_substitute_type_vars(
+            ts->to[i], &alias_from, &alias_replacement, 1);
+        if (resolved) {
+            type_free(ts->to[i]);
+            ts->to[i] = resolved;
+        }
+    }
+    type_free(alias_replacement);
+}
+
 static void mono_bind_type_var(TypeSubst *ts, int var_id, Type *actual) {
-    if (!ts || !mono_type_is_concrete_arg(actual))
+    if (!ts || !actual || actual->kind == TYPE_UNKNOWN)
         return;
 
     for (int i = 0; i < ts->count; i++) {
         if (ts->from[i] != var_id)
             continue;
+        if (actual->kind == TYPE_VAR) {
+            if (!mono_type_is_concrete_arg(ts->to[i]))
+                ts->to[i] = type_clone(actual);
+            return;
+        }
+        if (actual->kind != TYPE_VAR && ts->to[i] &&
+            ts->to[i]->kind == TYPE_VAR)
+            mono_replace_type_var_alias(ts, ts->to[i]->var_id, actual);
         if (!mono_type_is_concrete_arg(ts->to[i]) ||
             ts->to[i]->kind == TYPE_FN ||
             ts->to[i]->kind == TYPE_ARROW) {
@@ -657,6 +841,26 @@ static void mono_unify_formal_actual(Type *formal, Type *actual, TypeSubst *ts) 
         }
         mono_unify_formal_actual(formal->return_type,
                                  mono_fn_return_as_arrow(actual), ts);
+        return;
+    }
+
+    if (formal->kind == TYPE_APP && actual->kind == TYPE_SET &&
+        formal->app_constructor &&
+        strcmp(formal->app_constructor, "Set") == 0) {
+        mono_unify_formal_actual(formal->app_arg, actual->element_type, ts);
+        return;
+    }
+
+    if (formal->kind == TYPE_SET && actual->kind == TYPE_APP &&
+        actual->app_constructor &&
+        strcmp(actual->app_constructor, "Set") == 0) {
+        mono_unify_formal_actual(formal->element_type, actual->app_arg, ts);
+        return;
+    }
+
+    if (formal->kind == TYPE_SET && actual->kind == TYPE_SET) {
+        mono_unify_formal_actual(formal->element_type, actual->element_type,
+                                 ts);
         return;
     }
 
@@ -697,9 +901,16 @@ static void mono_unify_formal_actual(Type *formal, Type *actual, TypeSubst *ts) 
 
     if (formal->kind == TYPE_LIST && actual->kind == TYPE_LIST &&
         formal->list_count > 0 && actual->list_count > 0) {
-        /* A source annotation such as [a] stores one homogeneous element
-         * shape. A list literal may retain one or more observed element
-         * types; the first has already been unified with the rest by HM. */
+        if (formal->list_count > 1) {
+            if (formal->list_count != actual->list_count)
+                return;
+            for (int i = 0; i < formal->list_count; i++)
+                mono_unify_formal_actual(formal->list_types[i],
+                                         actual->list_types[i], ts);
+            return;
+        }
+        /* A homogeneous list type stores one element shape; a tuple stores
+         * one type per position. */
         mono_unify_formal_actual(formal->list_types[0],
                                  actual->list_types[0], ts);
         return;
@@ -711,9 +922,85 @@ static void mono_unify_formal_actual(Type *formal, Type *actual, TypeSubst *ts) 
 
 static Type *codegen_instantiated_call_result(
     CodegenContext *ctx, EnvEntry *entry, AST *call);
+static Type *codegen_class_method_call_result_type(CodegenContext *ctx,
+                                                    AST *call);
+static Type *codegen_type_from_annotation_soft(CodegenContext *ctx,
+                                               const char *type_name);
+static bool ast_list_is_tuple_expr(AST *ast);
+static bool codegen_entry_shadows_class_method(CodegenContext *ctx,
+                                                EnvEntry *entry,
+                                                const char *method_name);
+
+static bool codegen_is_materialized_sequence_slice(CodegenContext *ctx,
+                                                    AST *call) {
+    if (!ctx || !ctx->tc_registry || !call || call->type != AST_LIST ||
+        call->list.count != 3 || !call->list.items[0] ||
+        call->list.items[0]->type != AST_SYMBOL)
+        return false;
+
+    const char *method_name = call->list.items[0]->symbol;
+    if (strcmp(method_name, "take") != 0 &&
+        strcmp(method_name, "drop") != 0)
+        return false;
+    if (!tc_is_method(ctx->tc_registry, method_name))
+        return false;
+
+    const char *class_name =
+        tc_method_class(ctx->tc_registry, method_name);
+    if (!class_name ||
+        strcmp(class_name, "MaterializedSequence") != 0)
+        return false;
+
+    EnvEntry *entry = env_lookup(ctx->env, method_name);
+    if (entry && entry->source_ast && !entry->module_name)
+        return false;
+
+    /* Sequence owns the default method bodies for MaterializedSequence.
+     * Their imported names are Sequence__take/drop, not
+     * MaterializedSequence__take/drop, so the generic shadow check would
+     * otherwise hide these class methods from representation-aware lowering. */
+    char default_symbol[128];
+    snprintf(default_symbol, sizeof(default_symbol), "Sequence__%s",
+             method_name);
+    bool sequence_default =
+        entry && entry->module_name &&
+        strcmp(entry->module_name, "Sequence") == 0 &&
+        entry->llvm_name &&
+        strcmp(entry->llvm_name, default_symbol) == 0;
+    return sequence_default ||
+           !codegen_entry_shadows_class_method(ctx, entry, method_name);
+}
 
 static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
     if (!arg_ast) return type_unknown();
+
+    /* MaterializedSequence slicing preserves its receiver representation.
+     * HM can erase a String receiver to Coll at a nested take/drop call, but
+     * codegen must keep the native byte-string ABI across the whole slice. */
+    if (codegen_is_materialized_sequence_slice(ctx, arg_ast)) {
+        Type *sequence_type =
+            codegen_call_arg_static_type(ctx, arg_ast->list.items[2]);
+        bool string_sequence =
+            sequence_type && sequence_type->kind == TYPE_STRING;
+        type_free(sequence_type);
+        if (string_sequence)
+            return type_string();
+    }
+
+    /* A constructor's runtime layout erases its type arguments. Keep HM's
+     * concrete application here: Payload Int and Payload Bool share storage
+     * but select different scalar dictionaries and monomorphic bodies. */
+    if (arg_ast->inferred_type &&
+        arg_ast->inferred_type->kind == TYPE_APP &&
+        !mono_type_has_unresolved_part(arg_ast->inferred_type)) {
+        if (codegen_debug_enabled(ctx, "MONAD_MONO_DEBUG"))
+            fprintf(stderr, "[dbg-argtype] ast=%d sym=%s branch=inferred-app type=%s\n",
+                    (int)arg_ast->type,
+                    (arg_ast->type == AST_SYMBOL && arg_ast->symbol)
+                        ? arg_ast->symbol : "-",
+                    type_to_string(arg_ast->inferred_type));
+        return type_clone(arg_ast->inferred_type);
+    }
 
     /* Bracket syntax is shared by collection literals and fixed arrays. HM
      * has already resolved that ambiguity from the call contract, so retain
@@ -723,8 +1010,29 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
      * supplies =Coll t=. */
     if (arg_ast->inferred_type &&
         (arg_ast->inferred_type->kind == TYPE_COLL ||
-         arg_ast->inferred_type->kind == TYPE_LIST))
-        return arg_ast->inferred_type;
+         arg_ast->inferred_type->kind == TYPE_LIST) &&
+        !mono_type_has_unresolved_part(arg_ast->inferred_type))
+        return type_clone(arg_ast->inferred_type);
+
+    if (ast_list_is_tuple_expr(arg_ast)) {
+        Type **elements = malloc(sizeof(*elements) * arg_ast->list.count);
+        if (!elements)
+            return type_unknown();
+        int element_count = 0;
+        for (size_t i = 0; i < arg_ast->list.count; i++) {
+            AST *element = arg_ast->list.items[i];
+            if (element && element->type == AST_SYMBOL &&
+                element->symbol && strcmp(element->symbol, ",") == 0)
+                continue;
+            elements[element_count++] =
+                codegen_call_arg_static_type(ctx, element);
+        }
+        Type *tuple_type = type_list(elements, element_count);
+        for (int i = 0; i < element_count; i++)
+            type_free(elements[i]);
+        free(elements);
+        return tuple_type;
+    }
 
     if (arg_ast->type == AST_NUMBER) {
         bool is_float = false;
@@ -751,6 +1059,27 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
             return type_unknown();
         return type_arr(NULL, -1);
     }
+    if (arg_ast->type == AST_SET) {
+        if (arg_ast->inferred_type &&
+            arg_ast->inferred_type->kind == TYPE_SET)
+            return type_set_of(
+                arg_ast->inferred_type->element_type
+                    ? type_clone(arg_ast->inferred_type->element_type)
+                    : type_unknown());
+        Type *element_type = type_unknown();
+        for (size_t i = 0; i < arg_ast->set.element_count; i++) {
+            Type *candidate =
+                codegen_call_arg_static_type(ctx, arg_ast->set.elements[i]);
+            if (candidate && candidate->kind != TYPE_UNKNOWN &&
+                candidate->kind != TYPE_VAR) {
+                type_free(element_type);
+                element_type = candidate;
+                break;
+            }
+            type_free(candidate);
+        }
+        return type_set_of(element_type);
+    }
 
     if (arg_ast->type == AST_SYMBOL) {
         /* A lexical/global binding may intentionally shadow the language's
@@ -760,7 +1089,7 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
         EnvEntry *bound = env_lookup(ctx->env, arg_ast->symbol);
         if (bound && bound->kind == ENV_FUNC && bound->scheme &&
             bound->scheme->type)
-            return bound->scheme->type;
+            return type_clone(bound->scheme->type);
         /* Bool literals are nullary constructors, not integer variables.
          * Preserve their source-level type when selecting a polymorphic ABI;
          * falling through to the generic closure path returns an i1 through
@@ -777,16 +1106,27 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
                 Type *method_result = tc_method_result_type(
                     ctx->tc_registry, class_name, arg_ast->symbol);
                 if (method_result)
-                    return method_result;
+                    return type_clone(method_result);
             }
         }
         if (ae && ae->kind == ENV_FUNC && ae->scheme && ae->scheme->type)
             return ae->scheme->type;
         if (ae && ae->type && ae->type->kind != TYPE_UNKNOWN &&
             ae->type->kind != TYPE_VAR)
-            return ae->type;
+            return type_clone(ae->type);
         if (ae && ae->scheme && ae->scheme->type)
-            return ae->scheme->type;
+            return type_clone(ae->scheme->type);
+    }
+
+    Type *class_method_result =
+        codegen_class_method_call_result_type(ctx, arg_ast);
+    if (class_method_result) {
+        bool resolved = class_method_result->kind != TYPE_UNKNOWN &&
+                        class_method_result->kind != TYPE_VAR &&
+                        !mono_type_has_unresolved_part(class_method_result);
+        if (resolved)
+            return class_method_result;
+        type_free(class_method_result);
     }
 
     /* Application nodes frequently carry only a dependent-checker placeholder
@@ -801,32 +1141,187 @@ static Type *codegen_call_arg_static_type(CodegenContext *ctx, AST *arg_ast) {
             env_lookup(ctx->env, arg_ast->list.items[0]->symbol);
         Type *layout = env_lookup_layout(
             ctx->env, arg_ast->list.items[0]->symbol);
-        if (layout)
-            return layout;
         if (callee) {
             Type *instantiated =
                 codegen_instantiated_call_result(ctx, callee, arg_ast);
-            if (instantiated && instantiated->kind != TYPE_UNKNOWN &&
-                instantiated->kind != TYPE_VAR)
-                return instantiated;
-            type_free(instantiated);
+            if (instantiated) {
+                bool resolved = instantiated->kind != TYPE_UNKNOWN &&
+                                instantiated->kind != TYPE_VAR &&
+                                !mono_type_has_unresolved_part(instantiated);
+                if (resolved)
+                    return instantiated;
+                type_free(instantiated);
+            }
+        }
+        if (layout)
+            return type_clone(layout);
+        if (callee) {
             if (callee->return_type &&
                 callee->return_type->kind != TYPE_UNKNOWN &&
                 callee->return_type->kind != TYPE_VAR)
-                return callee->return_type;
+                return type_clone(callee->return_type);
         }
     }
 
-    return arg_ast->inferred_type ? arg_ast->inferred_type : type_unknown();
+    return arg_ast->inferred_type ? type_clone(arg_ast->inferred_type)
+                                  : type_unknown();
+}
+
+static Type *codegen_lambda_body_static_type(
+    CodegenContext *ctx, const AST *expression, const AST *lambda,
+    Type **parameter_types) {
+    if (!expression)
+        return type_unknown();
+    if (expression->type == AST_SYMBOL && expression->symbol) {
+        for (int i = 0; i < lambda->lambda.param_count; i++) {
+            const char *name = lambda->lambda.params[i].name;
+            if (name && strcmp(name, expression->symbol) == 0)
+                return type_clone(parameter_types[i]);
+        }
+    }
+    if (ast_list_is_tuple_expr((AST *)expression)) {
+        Type **elements = malloc(sizeof(*elements) * expression->list.count);
+        if (!elements)
+            return type_unknown();
+        int element_count = 0;
+        for (size_t i = 0; i < expression->list.count; i++) {
+            AST *element = expression->list.items[i];
+            if (element && element->type == AST_SYMBOL &&
+                element->symbol && strcmp(element->symbol, ",") == 0)
+                continue;
+            elements[element_count++] = codegen_lambda_body_static_type(
+                ctx, element, lambda, parameter_types);
+        }
+        Type *tuple_type = type_list(elements, element_count);
+        for (int i = 0; i < element_count; i++)
+            type_free(elements[i]);
+        free(elements);
+        return tuple_type;
+    }
+    return codegen_call_arg_static_type(ctx, (AST *)expression);
+}
+
+static Type *codegen_lambda_static_type(CodegenContext *ctx, AST *lambda,
+                                        Type *expected_type) {
+    if (!ctx || !lambda || lambda->type != AST_LAMBDA ||
+        !expected_type || lambda->lambda.param_count <= 0)
+        return NULL;
+    int parameter_count = lambda->lambda.param_count;
+    Type **parameter_types = calloc(
+        (size_t)parameter_count, sizeof(*parameter_types));
+    if (!parameter_types)
+        return NULL;
+    bool complete = true;
+    for (int i = 0; i < parameter_count; i++) {
+        parameter_types[i] = mono_fn_param_as_arrow(expected_type, i);
+        if (parameter_types[i])
+            parameter_types[i] = type_clone(parameter_types[i]);
+        else if (lambda->lambda.params[i].type_name)
+            parameter_types[i] = codegen_type_from_annotation_soft(
+                ctx, lambda->lambda.params[i].type_name);
+        else
+            complete = false;
+        if (!parameter_types[i] ||
+            parameter_types[i]->kind == TYPE_UNKNOWN)
+            complete = false;
+    }
+
+    AST *body = lambda->lambda.body;
+    if (lambda->lambda.body_count > 0 && lambda->lambda.body_exprs)
+        body = lambda->lambda.body_exprs[lambda->lambda.body_count - 1];
+    Type *body_type = complete
+        ? codegen_lambda_body_static_type(
+              ctx, body, lambda, parameter_types)
+        : NULL;
+    if (!body_type || body_type->kind == TYPE_UNKNOWN) {
+        type_free(body_type);
+        for (int i = 0; i < parameter_count; i++)
+            type_free(parameter_types[i]);
+        free(parameter_types);
+        return NULL;
+    }
+
+    Type *function_type = body_type;
+    for (int i = parameter_count - 1; i >= 0; i--) {
+        Type *parameter_type = type_clone(parameter_types[i]);
+        function_type = type_arrow(parameter_type, function_type);
+        type_free(parameter_types[i]);
+    }
+    free(parameter_types);
+    return function_type;
+}
+
+/* Constructor entries carry their data application shape without an HM
+ * scheme.  Instantiate it directly: (Payload 2) must reach an outer
+ * polymorphic callee as Payload Int, not as the field-erased layout. */
+static Type *codegen_constructor_instantiated_result(
+    CodegenContext *ctx, EnvEntry *entry, AST *call) {
+    if (!entry || !call || call->type != AST_LIST || call->list.count < 1 ||
+        entry->kind != ENV_ADT_CTOR || !entry->type ||
+        entry->type->kind != TYPE_APP)
+        return NULL;
+
+    int ids[64];
+    int var_count = 0;
+    Type *app_args = entry->type->app_arg;
+    if (app_args && app_args->kind == TYPE_LIST) {
+        for (int i = 0; i < app_args->list_count && var_count < 64; i++) {
+            if (app_args->list_types[i] &&
+                app_args->list_types[i]->kind == TYPE_VAR)
+                ids[var_count++] = app_args->list_types[i]->var_id;
+        }
+    } else if (app_args && app_args->kind == TYPE_VAR) {
+        ids[var_count++] = app_args->var_id;
+    }
+    if (var_count == 0)
+        return NULL;
+
+    TypeSubst substitution = {
+        .count = var_count,
+        .from = malloc(sizeof(int) * var_count),
+        .to = malloc(sizeof(Type *) * var_count),
+    };
+    if (!substitution.from || !substitution.to) {
+        free(substitution.from);
+        free(substitution.to);
+        return NULL;
+    }
+    for (int i = 0; i < var_count; i++) {
+        substitution.from[i] = ids[i];
+        substitution.to[i] = type_unknown();
+    }
+
+    size_t supplied = call->list.count - 1;
+    for (int i = 0; i < entry->param_count && i < (int)supplied; i++) {
+        Type *formal = entry->params ? entry->params[i].type : NULL;
+        if (!formal)
+            continue;
+        Type *actual = codegen_call_arg_static_type(
+            ctx, call->list.items[i + 1]);
+        mono_unify_formal_actual(formal, actual, &substitution);
+        type_free(actual);
+    }
+
+    Type *result = infer_substitute_type_vars(
+        entry->type, substitution.from, substitution.to, substitution.count);
+    for (int i = 0; i < var_count; i++) type_free(substitution.to[i]);
+    free(substitution.from);
+    free(substitution.to);
+    return result;
 }
 
 static Type *codegen_instantiated_call_result(
     CodegenContext *ctx, EnvEntry *entry, AST *call) {
-    if (!ctx || !entry || !entry->scheme || !entry->scheme->type ||
-        !call || call->type != AST_LIST || call->list.count < 1 ||
+    if (!ctx || !entry || !call || call->type != AST_LIST ||
+        call->list.count < 1)
+        return NULL;
+    bool has_scheme = entry->scheme && entry->scheme->type &&
+                      entry->scheme->quantified_count > 0;
+    if (!has_scheme && entry->kind == ENV_ADT_CTOR)
+        return codegen_constructor_instantiated_result(ctx, entry, call);
+    if (!entry->scheme || !entry->scheme->type ||
         entry->scheme->quantified_count <= 0)
         return NULL;
-
     int count = entry->scheme->quantified_count;
     TypeSubst substitution = {
         .count = count,
@@ -847,9 +1342,28 @@ static Type *codegen_instantiated_call_result(
     Type *cursor = entry->scheme->type;
     for (size_t i = 0; i < supplied && cursor &&
          cursor->kind == TYPE_ARROW; i++) {
-        Type *actual = codegen_call_arg_static_type(
-            ctx, call->list.items[i + 1]);
+        AST *argument = call->list.items[i + 1];
+        Type *actual = codegen_call_arg_static_type(ctx, argument);
+        if ((!actual || actual->kind == TYPE_UNKNOWN ||
+             actual->kind == TYPE_VAR) &&
+            argument && argument->type == AST_LAMBDA) {
+            Type *lambda_type = codegen_lambda_static_type(
+                ctx, argument, cursor->arrow_param);
+            if (lambda_type) {
+                type_free(actual);
+                actual = lambda_type;
+            }
+        }
+        if (actual && ctx->current_type_substitution &&
+            ctx->current_type_substitution->count > 0) {
+            TypeSubst *current = ctx->current_type_substitution;
+            Type *specialized_actual = infer_substitute_type_vars(
+                actual, current->from, current->to, current->count);
+            type_free(actual);
+            actual = specialized_actual;
+        }
         mono_unify_formal_actual(cursor->arrow_param, actual, &substitution);
+        type_free(actual);
         cursor = cursor->arrow_ret;
     }
 
@@ -901,12 +1415,32 @@ static Type *arrow_param_at(Type *t, int index) {
     return (t && t->kind == TYPE_ARROW) ? t->arrow_param : NULL;
 }
 
+static int lambda_visible_param_index(AST *lambda, int index) {
+    if (!lambda || lambda->type != AST_LAMBDA || index < 0)
+        return -1;
+    int hidden = lambda->lambda.hidden_index_count;
+    if (hidden < 0)
+        hidden = 0;
+    if (hidden > lambda->lambda.param_count)
+        hidden = lambda->lambda.param_count;
+    return index < hidden ? -1 : index - hidden;
+}
+
+static Type *lambda_scheme_param_at(AST *lambda, TypeScheme *scheme,
+                                    int index) {
+    int visible_index = lambda_visible_param_index(lambda, index);
+    return visible_index >= 0 && scheme
+               ? arrow_param_at(scheme->type, visible_index)
+               : NULL;
+}
+
 static Type *lambda_inferred_param_at(AST *lambda, int index) {
     if (!lambda || lambda->type != AST_LAMBDA)
         return NULL;
 
     Type *t = lambda->inferred_type;
-    Type *p = arrow_param_at(t, index);
+    int visible_index = lambda_visible_param_index(lambda, index);
+    Type *p = visible_index >= 0 ? arrow_param_at(t, visible_index) : NULL;
     if (!p || p->kind == TYPE_UNKNOWN || p->kind == TYPE_VAR ||
         p->kind == TYPE_ARROW || p->kind == TYPE_FN) {
         return NULL;
@@ -1124,10 +1658,33 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx,
                                              const char *symbol_name,
                                              AST *ast);
 static EnvEntry *codegen_lookup_type_method(CodegenContext *ctx,
-                                            const char *receiver_type,
+                                            const char *type_name,
                                             const char *method_name,
                                             char *resolved_name,
                                             size_t resolved_name_size);
+
+static Type *codegen_family_layout_with_field(CodegenContext *ctx,
+                                              const char *base_name,
+                                              const char *field_name) {
+    Type *match = NULL;
+    for (size_t i = 0; ; i++) {
+        const char *member_name = type_family_member_at(base_name, i);
+        if (!member_name)
+            break;
+        Type *member = env_lookup_layout(ctx->env, member_name);
+        if (!member)
+            continue;
+        for (int j = 0; j < member->layout_field_count; j++) {
+            if (strcmp(member->layout_fields[j].name, field_name) == 0) {
+                if (match)
+                    return NULL;
+                match = member;
+                break;
+            }
+        }
+    }
+    return match;
+}
 
 static CodegenResult codegen_project_field_value(CodegenContext *ctx,
                                                  LLVMValueRef base_value,
@@ -1153,6 +1710,9 @@ static CodegenResult codegen_project_field_value(CodegenContext *ctx,
     if (layout_type->kind == TYPE_LAYOUT &&
         layout_type->layout_field_count == 0 && layout_type->layout_name) {
         Type *resolved = env_lookup_layout(ctx->env, layout_type->layout_name);
+        if (!resolved)
+            resolved = codegen_family_layout_with_field(
+                ctx, layout_type->layout_name, field_name);
         if (resolved) layout_type = resolved;
     }
     if (layout_type->kind == TYPE_PTR && layout_type->element_type) {
@@ -1168,10 +1728,10 @@ static CodegenResult codegen_project_field_value(CodegenContext *ctx,
 
     if (layout_type->kind != TYPE_LAYOUT ||
         layout_type->layout_field_count <= 0) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot project field '%s' from non-layout expression of type '%s'",
-                      parser_get_filename(), ast ? ast->line : 0,
-                      ast ? ast->column : 0, field_name,
-                      type_to_string(base_type));
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INVALID_FIELD_ACCESS, ast,
+            "cannot project field '%s' from non-layout expression of type '%s'",
+            field_name, type_to_string(base_type));
         return out;
     }
 
@@ -1183,11 +1743,11 @@ static CodegenResult codegen_project_field_value(CodegenContext *ctx,
         }
     }
     if (field_idx < 0) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: layout '%s' has no field '%s'",
-                      parser_get_filename(), ast ? ast->line : 0,
-                      ast ? ast->column : 0,
-                      layout_type->layout_name ? layout_type->layout_name : "?",
-                      field_name);
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_UNKNOWN_LAYOUT_FIELD, ast,
+            "layout '%s' has no field '%s'",
+            layout_type->layout_name ? layout_type->layout_name : "?",
+            field_name);
         return out;
     }
 
@@ -1207,17 +1767,17 @@ static CodegenResult codegen_project_field_value(CodegenContext *ctx,
         struct_llvm = LLVMGetTypeByName2(ctx->context, sname);
     }
     if (!struct_llvm) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: LLVM struct type for '%s' not found",
-                      parser_get_filename(), ast ? ast->line : 0,
-                      ast ? ast->column : 0,
-                      layout_type->layout_name ? layout_type->layout_name : "?");
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CODEGEN_LAYOUT_TYPE_MISSING, ast,
+            "LLVM struct type for '%s' not found",
+            layout_type->layout_name ? layout_type->layout_name : "?");
         return out;
     }
 
     if (LLVMGetTypeKind(LLVMTypeOf(base_value)) != LLVMPointerTypeKind) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: field projection base is not addressable",
-                      parser_get_filename(), ast ? ast->line : 0,
-                      ast ? ast->column : 0);
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CODEGEN_FIELD_BASE_UNADDRESSABLE, ast,
+            "field projection base is not addressable");
         return out;
     }
 
@@ -1230,8 +1790,17 @@ static CodegenResult codegen_project_field_value(CodegenContext *ctx,
                                            "expr_fld_ptr");
     Type *field_type = layout_type->layout_fields[field_idx].type;
     out.type = type_clone(field_type);
-    out.value = LLVMBuildLoad2(ctx->builder, type_to_llvm(ctx, field_type),
-                               field_ptr, "expr_fld");
+    /* Nested layouts are stored inline in their parent struct.  Returning
+     * the field address preserves that inline representation; loading it as
+     * a pointer would reinterpret the first bytes of the nested struct as an
+     * address (for example VkRect2D.extent). */
+    if (field_type && field_type->kind == TYPE_LAYOUT &&
+        !field_type->layout_is_scalar) {
+        out.value = field_ptr;
+    } else {
+        out.value = LLVMBuildLoad2(ctx->builder, type_to_llvm(ctx, field_type),
+                                   field_ptr, "expr_fld");
+    }
     return out;
 }
 
@@ -1254,6 +1823,9 @@ static bool codegen_type_has_field(CodegenContext *ctx, Type *base_type,
     if (layout_type->kind == TYPE_LAYOUT &&
         layout_type->layout_field_count == 0 && layout_type->layout_name) {
         Type *resolved = env_lookup_layout(ctx->env, layout_type->layout_name);
+        if (!resolved)
+            resolved = codegen_family_layout_with_field(
+                ctx, layout_type->layout_name, field_name);
         if (resolved) layout_type = resolved;
     }
     if (layout_type->kind == TYPE_PTR && layout_type->element_type) {
@@ -1277,6 +1849,21 @@ static bool codegen_type_has_field(CodegenContext *ctx, Type *base_type,
     return false;
 }
 
+static bool codegen_type_is_nat(const Type *type);
+
+/* Give result literals the declared structural representation without
+ * applying the return type to operands inside calls or conditions. */
+static CodegenResult codegen_result_expr(CodegenContext *ctx, AST *expr) {
+    if (ctx->tail_position &&
+        codegen_type_is_nat(ctx->current_function_return_type) &&
+        infer_nat_literal_value(expr, NULL)) {
+        AST literal = *expr;
+        literal.inferred_type = ctx->current_function_return_type;
+        return codegen_expr(ctx, &literal);
+    }
+    return codegen_expr(ctx, expr);
+}
+
 static CodegenResult codegen_body_expr_after(CodegenContext *ctx,
                                              CodegenResult previous,
                                              AST *expr) {
@@ -1295,7 +1882,18 @@ static CodegenResult codegen_body_expr_after(CodegenContext *ctx,
         return codegen_project_field_value(ctx, previous.value, previous.type,
                                            expr->list.items[0]->symbol, expr);
     }
-    return codegen_expr(ctx, expr);
+    return codegen_result_expr(ctx, expr);
+}
+
+static CodegenResult codegen_non_tail_expr(CodegenContext *ctx, AST *expr) {
+    bool saved_tail_position = ctx->tail_position;
+    bool saved_tail_branch_returns = ctx->tail_branch_returns;
+    ctx->tail_position = false;
+    ctx->tail_branch_returns = false;
+    CodegenResult result = codegen_expr(ctx, expr);
+    ctx->tail_position = saved_tail_position;
+    ctx->tail_branch_returns = saved_tail_branch_returns;
+    return result;
 }
 
 static bool codegen_is_straight_closure_tail_site(CodegenContext *ctx,
@@ -1308,7 +1906,10 @@ static bool codegen_is_straight_closure_tail_site(CodegenContext *ctx,
      * closure body; both sites retain the same closure ABI and tail safety. */
     if (!block_name ||
         (strcmp(block_name, "entry") != 0 &&
-         strcmp(block_name, "profile_enter_done") != 0))
+         strcmp(block_name, "profile_enter_done") != 0 &&
+         !(ctx->tail_branch_returns &&
+           (strcmp(block_name, "then") == 0 ||
+            strcmp(block_name, "else") == 0))))
         return false;
     if (LLVMCountParams(fn) != 3)
         return false;
@@ -1376,7 +1977,36 @@ static Type *codegen_static_result_type(CodegenContext *ctx, AST *expr) {
     if (!ctx || !expr)
         return NULL;
 
-    if (expr->inferred_type && expr->inferred_type->kind != TYPE_UNKNOWN)
+    /* A Mat family parameter has an existential runtime shape but retains
+     * its scalar type. A transformed Wisp node can lose its HM annotation;
+     * do not then mistake the whole Mat binding for the selected element. */
+    if (expr->type == AST_LIST && expr->list.count > 1 &&
+        expr->list.items[0] &&
+        expr->list.items[0]->type == AST_SYMBOL) {
+        EnvEntry *entry = resolve_symbol_with_modules(
+            ctx, expr->list.items[0]->symbol, expr->list.items[0]);
+        Type *base_type =
+            entry && entry->kind == ENV_VAR ? entry->type : NULL;
+        bool intrinsic_mat =
+            base_type &&
+            ((base_type->kind == TYPE_LAYOUT && base_type->layout_name &&
+              strcmp(base_type->layout_name, "Mat") == 0) ||
+             (base_type->kind == TYPE_APP && base_type->app_constructor &&
+              strcmp(base_type->app_constructor, "Mat") == 0));
+        bool has_range = false;
+        for (size_t i = 1; i < expr->list.count; i++)
+            has_range = has_range ||
+                        (expr->list.items[i] &&
+                         expr->list.items[i]->type == AST_RANGE);
+        if (intrinsic_mat && !has_range) {
+            if (base_type->kind == TYPE_LAYOUT)
+                return base_type->element_type;
+            return base_type->app_arg;
+        }
+    }
+
+    if (expr->inferred_type && expr->inferred_type->kind != TYPE_UNKNOWN &&
+        expr->inferred_type->kind != TYPE_VAR)
         return expr->inferred_type;
 
     if (expr->type == AST_SYMBOL) {
@@ -1385,6 +2015,41 @@ static Type *codegen_static_result_type(CodegenContext *ctx, AST *expr) {
             if (entry->return_type)
                 return entry->return_type;
             return entry->type;
+        }
+    }
+
+    if (expr->type == AST_LIST && expr->list.count > 1) {
+        Type *current = codegen_static_result_type(ctx, expr->list.items[0]);
+        bool matrix = current &&
+            ((current->kind == TYPE_ARR && current->arr_is_matrix) ||
+             (current->kind == TYPE_APP && current->app_constructor &&
+              strcmp(current->app_constructor, "Matrix") == 0));
+        if (matrix) {
+            for (size_t i = 1; current && i < expr->list.count; i++) {
+                AST *index = expr->list.items[i];
+                if (!index || index->type == AST_RANGE)
+                    return NULL;
+                if (current->kind == TYPE_ARR && current->arr_is_matrix) {
+                    current = current->arr_element_type;
+                } else if (current->kind == TYPE_APP &&
+                           current->app_constructor &&
+                           strcmp(current->app_constructor, "Matrix") == 0 &&
+                           current->app_arg &&
+                           current->app_arg->kind == TYPE_LIST &&
+                           index->type == AST_NUMBER) {
+                    Type *slots = current->app_arg;
+                    double raw = index->number;
+                    if (raw == 0 || raw < -slots->list_count ||
+                        raw > slots->list_count || raw != (int64_t)raw)
+                        return NULL;
+                    int slot = raw < 0 ? slots->list_count + (int)raw
+                                       : (int)raw - 1;
+                    current = slots->list_types[slot];
+                } else {
+                    return NULL;
+                }
+            }
+            return current;
         }
     }
 
@@ -1441,7 +2106,39 @@ static void codegen_preserve_callable_metadata(
     destination->func_ref = source->func_ref;
     destination->is_closure_abi = source->is_closure_abi;
     destination->closure_env = source->closure_env;
+    memcpy(destination->closure_env_key, source->closure_env_key,
+           sizeof(destination->closure_env_key));
+    destination->closure_env_key_valid = source->closure_env_key_valid;
     destination->param_count = source->param_count;
+}
+
+static LLVMValueRef codegen_closure_env_ptr(CodegenContext *ctx,
+                                             EnvEntry *entry) {
+    LLVMTypeRef ptr_t =
+        LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+    if (!entry || !entry->closure_env)
+        return LLVMConstPointerNull(ptr_t);
+    if (entry->closure_env_key_valid) {
+        static const char hex[] = "0123456789abcdef";
+        char symbol[96] = "__monad_closure_env_";
+        size_t prefix = strlen(symbol);
+        for (size_t i = 0; i < sizeof(entry->closure_env_key); ++i) {
+            symbol[prefix + i * 2] = hex[entry->closure_env_key[i] >> 4];
+            symbol[prefix + i * 2 + 1] =
+                hex[entry->closure_env_key[i] & 0x0f];
+        }
+        symbol[prefix + sizeof(entry->closure_env_key) * 2] = '\0';
+        LLVMValueRef global = LLVMGetNamedGlobal(ctx->module, symbol);
+        if (!global) {
+            global = LLVMAddGlobal(ctx->module, ptr_t, symbol);
+            LLVMSetLinkage(global, LLVMExternalLinkage);
+        }
+        return LLVMBuildLoad2(ctx->builder, ptr_t, global, "host_closure_env");
+    }
+    return LLVMConstIntToPtr(
+        LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
+                     (uint64_t)(uintptr_t)entry->closure_env, 0),
+        ptr_t);
 }
 
 static const char *codegen_projection_symbol(AST *expr) {
@@ -1547,7 +2244,6 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
         free(concrete);
         return NULL;
     }
-
     // Build concrete param types by substituting type vars
     int total_params = lambda->lambda.param_count;
     LLVMTypeRef *param_types = malloc(sizeof(LLVMTypeRef) * (total_params ? total_params : 1));
@@ -1556,18 +2252,38 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     for (int i = 0; i < total_params; i++) {
         ASTParam *param = &lambda->lambda.params[i];
         Type *param_type = NULL;
-        Type *scheme_param = entry->scheme ? arrow_param_at(entry->scheme->type, i) : NULL;
+        size_t hidden_prefix =
+            lambda->lambda.hidden_index_count > 0
+                ? (size_t)lambda->lambda.hidden_index_count
+                : 0;
+        Type *scheme_param =
+            entry->scheme && (size_t)i >= hidden_prefix
+                ? arrow_param_at(entry->scheme->type,
+                                 (size_t)i - hidden_prefix)
+                : NULL;
         if (scheme_param)
             param_type = mono_apply_subst(scheme_param, ts);
 
         if (param->type_name) {
             Type *annotated_type = type_from_name(param->type_name);
-            if (annotated_type && annotated_type->kind != TYPE_UNKNOWN &&
-                annotated_type->kind != TYPE_VAR)
-                param_type = annotated_type;
-            else
+            if (annotated_type) {
+                if (!mono_type_has_unresolved_part(annotated_type)) {
+                    param_type = annotated_type;
+                } else {
+                    Type *specialized_annotation =
+                        mono_apply_subst(annotated_type, ts);
+                    if (specialized_annotation &&
+                        !mono_type_has_unresolved_part(
+                            specialized_annotation))
+                        param_type = specialized_annotation;
+                    else
+                        repair_type_app_constructor_from_annotation(
+                            param_type, param->type_name);
+                }
+            } else {
                 repair_type_app_constructor_from_annotation(param_type,
                                                             param->type_name);
+            }
         }
 
         if (!param_type || param_type->kind == TYPE_UNKNOWN ||
@@ -1612,6 +2328,13 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
         : NULL;
     Type *ret_type = mono_apply_subst(
         local_native && scheme_return ? scheme_return : entry->return_type, ts);
+    if (!local_native && scheme_return &&
+        mono_type_has_unresolved_part(ret_type)) {
+        Type *specialized_scheme_return =
+            mono_apply_subst(scheme_return, ts);
+        if (!mono_type_has_unresolved_part(specialized_scheme_return))
+            ret_type = specialized_scheme_return;
+    }
     if (!local_native && mono_is_associated_family(ctx, ret_type) &&
         scheme_return)
         ret_type = mono_apply_subst(scheme_return, ts);
@@ -1658,7 +2381,7 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     ret_type = mono_reduce_associated_family(ctx, ret_type);
     LLVMTypeRef ret_llvm  = type_to_llvm(ctx, ret_type);
 
-    if (getenv("MONAD_MONO_DEBUG")) {
+    if (codegen_debug_enabled(ctx, "MONAD_MONO_DEBUG")) {
         fprintf(stderr, "[mono] %s specialized as %s returning %s\n",
                 fn_name,
                 spec_name,
@@ -1709,6 +2432,23 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
         shadow_entry->scheme         = NULL;
     }
 
+    /* Imported source uses its original unqualified name for recursion.
+     * Bind that spelling to this body as well as the caller's qualified
+     * spelling. Otherwise Builtin.List._++_ can recurse through the caller's
+     * unrelated Builtin.String._++_ import while specializing list append. */
+    const char *source_self = entry->module_name ? strrchr(fn_name, '.') : NULL;
+    if (source_self && source_self[1]) {
+        source_self++;
+        env_insert_func(ctx->env, source_self,
+                        clone_params(env_params, total_params), total_params,
+                        type_clone(ret_type), func, NULL, NULL);
+        EnvEntry *self_entry = env_lookup(ctx->env, source_self);
+        if (self_entry) {
+            self_entry->lifted_count = 0;
+            self_entry->is_closure_abi = false;
+        }
+    }
+
 
     // Compile the body
     LLVMBasicBlockRef entry_block = LLVMAppendBasicBlockInContext(
@@ -1737,17 +2477,27 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     CodegenResult body = {NULL, NULL};
     const char *prev = ctx->current_function_name;
     bool prev_closure_abi = ctx->current_closure_abi;
+    bool prev_tail_branch_returns = ctx->tail_branch_returns;
     bool prev_tail_position = ctx->tail_position;
     bool prev_polymorphic = ctx->current_function_polymorphic;
+    Type *prev_function_return_type = ctx->current_function_return_type;
+    struct TypeSubst *prev_type_substitution =
+        ctx->current_type_substitution;
+    struct TypeScheme *prev_function_scheme = ctx->current_function_scheme;
     int prev_closure_param_count = ctx->current_closure_param_count;
     bool prev_tail_profile_closed = ctx->tail_profile_closed;
     ctx->tail_profile_closed = false;
-    if (local_native) {
-        ctx->current_closure_abi = false;
-        ctx->current_closure_param_count = 0;
-        ctx->current_function_polymorphic = false;
-        ctx->tail_position = false;
-    }
+    /* Every specialization emitted here has a typed native ABI, including
+     * linkonce polymorphic instances. Do not inherit closure-return behavior
+     * from the function whose body triggered specialization. */
+    ctx->current_closure_abi = false;
+    ctx->current_closure_param_count = 0;
+    ctx->current_function_polymorphic = false;
+    ctx->current_function_return_type = ret_type;
+    ctx->current_type_substitution = ts;
+    ctx->current_function_scheme = entry->scheme;
+    ctx->tail_position = false;
+    ctx->tail_branch_returns = false;
     char *owned_current_function_name = strdup(spec_name);
     ctx->current_function_name = owned_current_function_name;
     if (lambda->lambda.body->type == AST_ASM) {
@@ -1773,10 +2523,18 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
         free(param_values);
         free_asm_instructions(asm_instructions, asm_inst_count);
     } else {
+        size_t last_body_index = lambda->lambda.body_count;
+        if (lambda->lambda.body_count > 1) {
+            while (last_body_index > 0 &&
+                   codegen_ast_is_undefined_expr(
+                       lambda->lambda.body_exprs[last_body_index - 1]))
+                last_body_index--;
+        }
         for (int i = 0; i < lambda->lambda.body_count; i++) {
             if (lambda->lambda.body_count > 1 &&
                 codegen_ast_is_undefined_expr(lambda->lambda.body_exprs[i]))
                 continue;
+            ctx->tail_position = (size_t)i + 1 == last_body_index;
             body = codegen_body_expr_after(ctx, body,
                                            lambda->lambda.body_exprs[i]);
         }
@@ -1784,7 +2542,11 @@ static LLVMValueRef codegen_specialize(CodegenContext *ctx,
     ctx->current_function_name = prev;
     ctx->current_closure_abi = prev_closure_abi;
     ctx->current_closure_param_count = prev_closure_param_count;
+    ctx->tail_branch_returns = prev_tail_branch_returns;
     ctx->current_function_polymorphic = prev_polymorphic;
+    ctx->current_function_return_type = prev_function_return_type;
+    ctx->current_type_substitution = prev_type_substitution;
+    ctx->current_function_scheme = prev_function_scheme;
     ctx->tail_position = prev_tail_position;
     ctx->tail_profile_closed = prev_tail_profile_closed;
     free(owned_current_function_name);
@@ -2074,6 +2836,14 @@ static bool type_arr_runtime_sized(Type *t) {
            (t->arr_is_fat || t->arr_is_heap || t->arr_size < 0);
 }
 
+static bool codegen_type_is_nat(const Type *type) {
+    return type &&
+           ((type->kind == TYPE_LAYOUT && type->layout_name &&
+             type_name_is_subtype(type->layout_name, "Nat")) ||
+            (type->kind == TYPE_APP && type->app_constructor &&
+             strcmp(type->app_constructor, "Nat") == 0));
+}
+
 LLVMTypeRef type_to_llvm(CodegenContext *ctx, Type *t) {
     if (!t) return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
     switch (t->kind) {
@@ -2098,6 +2868,8 @@ LLVMTypeRef type_to_llvm(CodegenContext *ctx, Type *t) {
     case TYPE_RATIO:
         return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0); // RuntimeValue* for Ratio
     case TYPE_ARR: {
+        if (t->arr_is_matrix)
+            return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
         /* Fat pointer struct: { T* data, i64 size }
          * Used when arr_is_fat=true OR arr_size is unknown.
          * Known-size stack arrays keep their [N x T] type for
@@ -2144,7 +2916,8 @@ LLVMTypeRef type_to_llvm(CodegenContext *ctx, Type *t) {
     case TYPE_ARROW:
         return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
     case TYPE_APP: {
-        if (t->app_constructor) {
+        if (t->app_constructor &&
+            (uintptr_t)t->app_constructor >= 4096) {
             char struct_name[256];
             snprintf(struct_name, sizeof(struct_name), "layout.%s", t->app_constructor);
             LLVMTypeRef existing = LLVMGetTypeByName2(ctx->context, struct_name);
@@ -2221,6 +2994,12 @@ LLVMTypeRef type_to_llvm(CodegenContext *ctx, Type *t) {
     case TYPE_NIL:
         /* Typed pointer / Optionals — represented as i8* in LLVM, inner type is
          * tracked in the type system only for user-facing display/safety */
+        return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+    case TYPE_UNION:
+    case TYPE_INTERSECTION:
+    case TYPE_ANY:
+    case TYPE_NEVER:
+        /* General unions and the top/bottom ABI use boxed RuntimeValue*s. */
         return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
     case TYPE_UNKNOWN:
     case TYPE_VAR:
@@ -2332,6 +3111,89 @@ static LLVMValueRef arr_make_fat_dynamic(CodegenContext *ctx,
     return fat;
 }
 
+static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val,
+                                Type *type);
+
+/* List cons consumes RuntimeValue-backed collections, while strict array
+ * literals use arr.fat storage. Materialize the array as a RuntimeList at
+ * this representation boundary before applying the generic cons operation. */
+static LLVMValueRef codegen_array_to_runtime_list(CodegenContext *ctx,
+                                                   LLVMValueRef array,
+                                                   Type *array_type) {
+    Type *element_type = array_type->arr_element_type;
+    Type *fallback_type = NULL;
+    if (!element_type) {
+        fallback_type = type_unknown();
+        element_type = fallback_type;
+    }
+    LLVMTypeRef element_llvm = type_to_llvm(ctx, element_type);
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+    LLVMValueRef length;
+    LLVMValueRef data;
+
+    if (type_arr_runtime_sized(array_type)) {
+        length = arr_fat_size(ctx, array);
+        data = arr_fat_data(ctx, array, element_type);
+    } else {
+        LLVMTypeRef array_llvm = type_to_llvm(ctx, array_type);
+        length = LLVMConstInt(i64, (uint64_t)array_type->arr_size, 0);
+        LLVMValueRef storage = array;
+        if (LLVMGetTypeKind(LLVMTypeOf(storage)) == LLVMArrayTypeKind) {
+            storage = LLVMBuildAlloca(ctx->builder, array_llvm,
+                                      "collection_array_storage");
+            LLVMBuildStore(ctx->builder, array, storage);
+        }
+        LLVMValueRef zero = LLVMConstInt(
+            LLVMInt32TypeInContext(ctx->context), 0, 0);
+        LLVMValueRef indices[] = {zero, zero};
+        data = LLVMBuildGEP2(ctx->builder, array_llvm, storage, indices, 2,
+                             "collection_array_data");
+    }
+
+    LLVMTypeRef ptr = LLVMPointerType(
+        LLVMInt8TypeInContext(ctx->context), 0);
+    LLVMValueRef list = emit_call_0(ctx, get_rt_list_new(ctx), ptr,
+                                    "array_runtime_list");
+    LLVMTypeRef void_type = LLVMVoidTypeInContext(ctx->context);
+    LLVMValueRef function = LLVMGetBasicBlockParent(
+        LLVMGetInsertBlock(ctx->builder));
+    LLVMBasicBlockRef preheader = LLVMGetInsertBlock(ctx->builder);
+    LLVMBasicBlockRef loop = LLVMAppendBasicBlockInContext(
+        ctx->context, function, "array_list_loop");
+    LLVMBasicBlockRef body = LLVMAppendBasicBlockInContext(
+        ctx->context, function, "array_list_body");
+    LLVMBasicBlockRef done = LLVMAppendBasicBlockInContext(
+        ctx->context, function, "array_list_done");
+    LLVMBuildBr(ctx->builder, loop);
+
+    LLVMPositionBuilderAtEnd(ctx->builder, loop);
+    LLVMValueRef index = LLVMBuildPhi(ctx->builder, i64, "array_list_index");
+    LLVMValueRef zero = LLVMConstInt(i64, 0, 0);
+    LLVMAddIncoming(index, &zero, &preheader, 1);
+    LLVMValueRef more = LLVMBuildICmp(ctx->builder, LLVMIntSLT, index, length,
+                                      "array_list_more");
+    LLVMBuildCondBr(ctx->builder, more, body, done);
+
+    LLVMPositionBuilderAtEnd(ctx->builder, body);
+    LLVMValueRef slot = LLVMBuildGEP2(ctx->builder, element_llvm, data, &index,
+                                      1, "array_list_slot");
+    LLVMValueRef value = LLVMBuildLoad2(ctx->builder, element_llvm, slot,
+                                        "array_list_value");
+    LLVMValueRef boxed = codegen_box(ctx, value, element_type);
+    emit_call_2(ctx, get_rt_list_append(ctx), void_type, list, boxed, "");
+    LLVMValueRef next = LLVMBuildAdd(
+        ctx->builder, index, LLVMConstInt(i64, 1, 0), "array_list_next");
+    LLVMBasicBlockRef body_end = LLVMGetInsertBlock(ctx->builder);
+    LLVMAddIncoming(index, &next, &body_end, 1);
+    LLVMBuildBr(ctx->builder, loop);
+
+    LLVMPositionBuilderAtEnd(ctx->builder, done);
+    LLVMValueRef boxed_list = emit_call_1(
+        ctx, get_rt_value_list(ctx), ptr, list, "boxed_array_collection");
+    type_free(fallback_type);
+    return boxed_list;
+}
+
 /* Materialize a runtime collection as native storage for an annotated
  * runtime-sized array. Collection literals and list combinators use boxed
  * RuntimeValue pointers to RuntimeList storage; TYPE_ARR consumers use
@@ -2437,6 +3299,8 @@ static LLVMValueRef codegen_range_integer(CodegenContext *ctx, AST *ast,
     LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
     if (type_is_float(value.type))
         return LLVMBuildFPToSI(ctx->builder, value.value, i64, name);
+    if (LLVMGetTypeKind(LLVMTypeOf(value.value)) == LLVMPointerTypeKind)
+        return emit_call_1(ctx, get_rt_unbox_int(ctx), i64, value.value, name);
     if (LLVMTypeOf(value.value) != i64)
         return LLVMBuildIntCast2(ctx->builder, value.value, i64, 1, name);
     return value.value;
@@ -2465,7 +3329,8 @@ static CodegenResult codegen_array_slice(CodegenContext *ctx, AST *receiver,
                                          bool negative_indices) {
     CodegenResult result = {0};
     if (!receiver || !range || range->type != AST_RANGE || !element_type)
-        CODEGEN_ERROR(ctx, "invalid array slice");
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INTERNAL_CODEGEN_AST_INVALID, range,
+                         "array slicing received an invalid typed range");
 
     CodegenResult array = codegen_expr(ctx, receiver);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
@@ -2654,13 +3519,39 @@ static const char *tc_instance_type_name_from_type(Type *t) {
     if (type_is_integer(t)) return "Int";
     if (type_is_float(t)) return "Float";
     switch (t->kind) {
+    case TYPE_LIST:  return type_to_string(t);
     case TYPE_COLL:
-    case TYPE_LIST:
     case TYPE_ARR:    return "Coll";
-    case TYPE_LAYOUT: return t->layout_name;
+    case TYPE_SET:    return "Set";
+    case TYPE_FINITE_SET:
+        return t->finite_name;
+    case TYPE_LAYOUT:
+        return source_name_is_type_variable(t->layout_name)
+                   ? NULL
+                   : t->layout_name;
     case TYPE_APP:    return t->app_constructor;
     default:          return NULL;
     }
+}
+
+static const char *tc_specialized_instance_type_name(
+    CodegenContext *ctx, Type *type, char *storage, size_t storage_size) {
+    if (!type)
+        return NULL;
+    if (!ctx || !ctx->current_type_substitution ||
+        ctx->current_type_substitution->count <= 0)
+        return tc_instance_type_name_from_type(type);
+
+    TypeSubst *substitution = ctx->current_type_substitution;
+    Type *specialized = infer_substitute_type_vars(
+        type, substitution->from, substitution->to, substitution->count);
+    const char *type_name = tc_instance_type_name_from_type(specialized);
+    if (type_name && storage && storage_size > 0) {
+        snprintf(storage, storage_size, "%s", type_name);
+        type_name = storage;
+    }
+    type_free(specialized);
+    return type_name && type_name != storage ? NULL : type_name;
 }
 
 static const char *tc_instance_type_name_from_ast(CodegenContext *ctx, AST *ast) {
@@ -2718,9 +3609,36 @@ static const char *tc_instance_type_name_from_ast(CodegenContext *ctx, AST *ast)
     return NULL;
 }
 
+/* A specialized polymorphic body re-emits its method calls with concrete
+ * constructor applications such as the formal `Payload Int`, while the
+ * class constraint named only the type variable.  Descend the application
+ * spine until some applied argument carries a registered instance. */
+static const char *tc_instance_type_name_unwrap_app(
+    CodegenContext *ctx, const char *cls, Type *t) {
+    if (!ctx || !cls || !t)
+        return NULL;
+    Type *cursor = t;
+    while (cursor && cursor->kind == TYPE_APP && cursor->app_arg) {
+        Type *inner = cursor->app_arg;
+        if (inner && inner->kind == TYPE_LIST) {
+            for (int i = 0; i < inner->list_count; i++) {
+                const char *name =
+                    tc_instance_type_name_from_type(inner->list_types[i]);
+                if (name && tc_find_instance(ctx->tc_registry, cls, name))
+                    return name;
+            }
+            return NULL;
+        }
+        const char *name = tc_instance_type_name_from_type(inner);
+        if (name && tc_find_instance(ctx->tc_registry, cls, name))
+            return name;
+        cursor = inner;
+    }
+    return NULL;
+}
+
 static const char *tc_enclosing_instance_type(CodegenContext *ctx,
-                                               const char *class_name) {
-    if (!ctx || !class_name || !ctx->current_function_name ||
+                                               const char *class_name) {    if (!ctx || !class_name || !ctx->current_function_name ||
         strncmp(ctx->current_function_name, "__impl_", 7) != 0)
         return NULL;
 
@@ -2765,7 +3683,7 @@ static bool codegen_is_cast_target_name(const char *name, Type **out_type) {
     if (!name || !*name) return false;
 
     const char *types[] = {
-        "Int", "Float", "Char", "Byte", "String", "Hex", "Bin", "Oct",
+        "Int", "Float", "Char", "Byte", "String", "Ratio", "Hex", "Bin", "Oct",
         "Path", "F32", "I8", "U8", "I16", "U16", "I32", "U32",
         "I64", "U64", "I128", "U128",
         "U8Wrap", "U8Sat", "U8Check", NULL
@@ -2841,6 +3759,20 @@ static TCInstance *tc_unique_instance_for_method(TypeClassRegistry *reg,
     return found;
 }
 
+static void codegen_module_symbol_prefix(CodegenContext *ctx, char *buffer,
+                                         size_t capacity) {
+    buffer[0] = '\0';
+    const char *name = (ctx && ctx->module_ctx && ctx->module_ctx->decl)
+                           ? ctx->module_ctx->decl->name
+                           : NULL;
+    if (!name)
+        return;
+    size_t at = 0;
+    for (const char *p = name; *p && at + 1 < capacity; p++)
+        buffer[at++] = *p == '.' ? '_' : *p;
+    buffer[at] = '\0';
+}
+
 char *mangle_unicode_name(const char *name) {
     /* Check if name needs mangling — any non-ASCII char OR any ASCII
      * char that is invalid in an LLVM/system symbol name.            */
@@ -2859,15 +3791,16 @@ char *mangle_unicode_name(const char *name) {
     return mangled;
 }
 
-// Helper: are we currently emitting into a top-level main function?
+// Helper: are we currently emitting into the top-level initialization function?
 // If yes, `define` should produce globals rather than stack allocas.
 static bool is_at_top_level(CodegenContext *ctx) {
     LLVMBasicBlockRef bb = LLVMGetInsertBlock(ctx->builder);
     if (!bb) return false;
-    // ctx->init_fn is set by main.c before calling codegen_expr for top-level
-    if (!ctx->init_fn) return false;
+    // init_fn tracks the function currently being emitted; top_level_fn remains
+    // the enclosing module/REPL initializer while function bodies are compiled.
+    if (!ctx->top_level_fn) return false;
     LLVMValueRef parent = LLVMGetBasicBlockParent(bb);
-    return parent == ctx->init_fn;
+    return parent == ctx->top_level_fn;
 }
 
 
@@ -2989,8 +3922,9 @@ static bool codegen_ast_was_postfix_index(AST *call, AST *receiver) {
     if (!call || !receiver)
         return false;
 
-    return call->line == receiver->line &&
-           call->column == receiver->end_column;
+    return (call->type == AST_LIST && call->list.is_postfix_index) ||
+           (call->line == receiver->line &&
+            call->column == receiver->end_column);
 }
 
 static LLVMValueRef ast_to_runtime_value(CodegenContext *ctx, AST *ast_elem) {
@@ -3087,6 +4021,17 @@ bool should_export_symbol(ModuleContext *ctx, const char *symbol_name) {
 }
 
 static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *symbol_name, AST *ast) {
+    /* Generated field accessors for the infix `.` constructor resolve to
+     * the ADT's binary cons constructor when `.` is not declared. */
+    if (symbol_name && strncmp(symbol_name, "__field__x2e_", 13) == 0 &&
+        !env_lookup_adt_ctor(ctx->env, ".") &&
+        env_lookup_adt_ctor(ctx->env, "VCons")) {
+        char mapped[256];
+        snprintf(mapped, sizeof(mapped), "__field_VCons_%s",
+                 symbol_name + 13);
+        EnvEntry *mapped_entry = env_lookup(ctx->env, mapped);
+        if (mapped_entry) return mapped_entry;
+    }
     /* For non-ASCII names, try the mangled name first to get the entry
      * — the entry's func_ref still points to the real function         */
     {
@@ -3100,6 +4045,28 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
 
     // Check if it's a qualified symbol (contains '.' like "M.phi")
     const char *dot = strchr(symbol_name, '.');
+    const char *current_module =
+        (ctx->module_ctx && ctx->module_ctx->decl)
+            ? ctx->module_ctx->decl->name : NULL;
+
+    /* A dotted method below the current module's exported namespace, such as
+     * `rotation.x` in Mat.mon, is stored as `Mat.rotation.x`.  Resolve that
+     * exact local binding before interpreting the first segment as an import
+     * name (`rotation`). */
+    if (dot && current_module && *current_module) {
+        size_t module_len = strlen(current_module);
+        size_t symbol_len = strlen(symbol_name);
+        char *local_qualified =
+            malloc(module_len + symbol_len + 2);
+        if (local_qualified) {
+            snprintf(local_qualified, module_len + symbol_len + 2, "%s.%s",
+                     current_module, symbol_name);
+            EnvEntry *local_entry = env_lookup(ctx->env, local_qualified);
+            free(local_qualified);
+            if (local_entry)
+                return local_entry;
+        }
+    }
 
     /* A dot is a module separator only when both sides are non-empty.
      * The standalone `.` collection constructor is an ordinary symbol. */
@@ -3109,9 +4076,6 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
          * qualified name (for example Probe.identity).  Resolve that entry
          * before interpreting the prefix as an imported module or a value
          * participating in layout/method dot access. */
-        const char *current_module =
-            (ctx->module_ctx && ctx->module_ctx->decl)
-                ? ctx->module_ctx->decl->name : NULL;
         const char *short_module = current_module
             ? strrchr(current_module, '.') : NULL;
         short_module = short_module ? short_module + 1 : current_module;
@@ -3147,12 +4111,38 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
 
         if (!ctx->module_ctx) {
             free(module_prefix);
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: qualified symbol ‘%s’ used but no module context",
-                    parser_get_filename(), ast->line, ast->column, symbol_name);
+            char message[512];
+            snprintf(message, sizeof(message),
+                     "qualified symbol '%s' used without a module context",
+                     symbol_name);
+            codegen_error_with_id(
+                ctx, MON_DIAG_QUALIFIED_SYMBOL_WITHOUT_MODULE_CONTEXT,
+                parser_get_filename(), ast->line, ast->column,
+                ast->end_column, message);
         }
 
-        // Find the import with this prefix
-        ImportDecl *import = module_context_find_import(ctx->module_ctx, module_prefix);
+        // Prefer the longest directly imported module path. The surface
+        // spelling may use the complete module name (A.B.member), while the
+        // environment stores imported declarations under their short prefix
+        // (B.member). Fall back to the existing alias/short-prefix spelling.
+        ImportDecl *import = NULL;
+        size_t matched_module_length = 0;
+        for (size_t i = 0; i < ctx->module_ctx->import_count; i++) {
+            ImportDecl *candidate = ctx->module_ctx->imports[i];
+            if (!candidate || candidate->alias || !candidate->module_name)
+                continue;
+            size_t candidate_length = strlen(candidate->module_name);
+            if (candidate_length <= matched_module_length ||
+                strncmp(symbol_name, candidate->module_name,
+                        candidate_length) != 0 ||
+                symbol_name[candidate_length] != '.')
+                continue;
+            import = candidate;
+            matched_module_length = candidate_length;
+            local_symbol = symbol_name + candidate_length + 1;
+        }
+        if (!import)
+            import = module_context_find_import(ctx->module_ctx, module_prefix);
         if (!import) {
             EnvEntry *base = env_lookup(ctx->env, module_prefix);
             if (base) {
@@ -3163,23 +4153,39 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
             strncpy(_mp_copy, module_prefix, sizeof(_mp_copy) - 1);
             _mp_copy[sizeof(_mp_copy)-1] = '\0';
             free(module_prefix);
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown module prefix '%s'",
-                    parser_get_filename(), ast->line, ast->column, _mp_copy);
+            char message[512];
+            snprintf(message, sizeof(message), "unknown module prefix '%s'",
+                     _mp_copy);
+            codegen_error_with_id(ctx, MON_DIAG_UNKNOWN_MODULE_PREFIX,
+                                  parser_get_filename(), ast->line,
+                                  ast->column, ast->end_column, message);
         }
 
         // Check if this symbol is included in the import
         if (!import_decl_includes_symbol(import, local_symbol)) {
             free(module_prefix);
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: symbol ‘%s’ not imported from module ‘%s’",
-                    parser_get_filename(), ast->line, ast->column,
-                    local_symbol, import->module_name);
+            char message[512];
+            snprintf(message, sizeof(message),
+                     "symbol '%s' not imported from module '%s'",
+                     local_symbol, import->module_name);
+            codegen_error_with_id(ctx, MON_DIAG_UNIMPORTED_QUALIFIED_SYMBOL,
+                                  parser_get_filename(), ast->line,
+                                  ast->column, ast->end_column, message);
         }
 
         // Look up the symbol in the environment
         // For now, we look up the fully qualified name
         entry = env_lookup(ctx->env, symbol_name);
         if (!entry) {
-            // Try looking up just the local symbol name
+            // Imported declarations use the declared short prefix or alias.
+            char imported_name[512];
+            snprintf(imported_name, sizeof(imported_name), "%s.%s",
+                     import_decl_prefix(import), local_symbol);
+            entry = env_lookup(ctx->env, imported_name);
+        }
+        if (!entry) {
+            // Preserve unqualified lookup for modules whose exports are stored
+            // under their local name only.
             entry = env_lookup(ctx->env, local_symbol);
         }
 
@@ -3193,9 +4199,7 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
         // registry entry remains the public typeclass dispatch point outside
         // the module.
         EnvEntry *entry = env_lookup(ctx->env, symbol_name);
-        bool public_class_method =
-            entry && tc_is_method(ctx->tc_registry, symbol_name);
-        if (entry && !public_class_method) {
+        if (entry && entry->kind == ENV_VAR) {
             return entry;
         }
 
@@ -3213,31 +4217,24 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
         if (ctx->module_ctx && ctx->module_ctx->decl &&
             ctx->module_ctx->decl->name) {
             const char *mod_name = ctx->module_ctx->decl->name;
-
+            EnvEntry *module_entry = NULL;
             char qualified_name[512];
 
             snprintf(qualified_name, sizeof(qualified_name), "%s.%s",
                      mod_name, symbol_name);
-            entry = env_lookup(ctx->env, qualified_name);
-            if (entry) {
-                return entry;
-            }
+            module_entry = env_lookup(ctx->env, qualified_name);
 
             const char *short_name = strrchr(mod_name, '.');
-            if (short_name && short_name[1]) {
+            if (!module_entry && short_name && short_name[1]) {
                 short_name++;
                 snprintf(qualified_name, sizeof(qualified_name), "%s.%s",
                          short_name, symbol_name);
-                entry = env_lookup(ctx->env, qualified_name);
-                if (entry) {
-                    return entry;
-                }
+                module_entry = env_lookup(ctx->env, qualified_name);
             }
+            if (module_entry) return module_entry;
         }
 
-        if (entry) {
-            return entry;
-        }
+        if (entry) return entry;
 
         // If not found locally and we have a module context, check imports.
         if (ctx->module_ctx) {
@@ -3250,16 +4247,10 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
                     continue;
                 }
 
-                // Check if this import includes the symbol.
-                // For HIDING imports: symbol is available if NOT in the hide list.
-                // For SELECTIVE imports: symbol is available if IN the list.
-                // For UNQUALIFIED: always available.
-                bool sym_available;
-                if (import->mode == IMPORT_HIDING) {
-                    sym_available = !import_decl_includes_symbol(import, symbol_name);
-                } else {
-                    sym_available = import_decl_includes_symbol(import, symbol_name);
-                }
+                // The import predicate already accounts for each mode,
+                // including symbols excluded by a HIDING declaration.
+                bool sym_available =
+                    import_decl_includes_symbol(import, symbol_name);
 
                 if (sym_available) {
                     // First try alias prefix if alias exists.
@@ -3324,12 +4315,85 @@ static EnvEntry *resolve_symbol_with_modules(CodegenContext *ctx, const char *sy
     }
 }
 
+static bool codegen_imported_type_name(CodegenContext *ctx,
+                                       const char *qualified_name) {
+    if (!ctx || !ctx->module_ctx || !qualified_name)
+        return false;
+    const char *separator = strrchr(qualified_name, '.');
+    if (!separator || separator == qualified_name || !separator[1])
+        return false;
+    Type *imported_type = type_from_name(separator + 1);
+    bool known_type =
+        (imported_type && imported_type->kind != TYPE_UNKNOWN &&
+         imported_type->kind != TYPE_VAR) ||
+        type_nominal_is_registered(separator + 1);
+    type_free(imported_type);
+    if (!known_type)
+        return false;
+
+    size_t module_length = (size_t)(separator - qualified_name);
+    for (size_t i = 0; i < ctx->module_ctx->import_count; i++) {
+        ImportDecl *import = ctx->module_ctx->imports[i];
+        if (!import || !import_decl_includes_symbol(import, separator + 1))
+            continue;
+
+        if (import->module_name &&
+            strlen(import->module_name) == module_length &&
+            strncmp(import->module_name, qualified_name, module_length) == 0)
+            return true;
+        if (import->alias &&
+            strlen(import->alias) == module_length &&
+            strncmp(import->alias, qualified_name, module_length) == 0)
+            return true;
+    }
+    return false;
+}
+
+static bool codegen_entry_shadows_class_method(CodegenContext *ctx,
+                                              EnvEntry *entry,
+                                              const char *method_name) {
+    if (!ctx || !entry || !entry->module_name || !method_name ||
+        !tc_is_method(ctx->tc_registry, method_name))
+        return false;
+
+    const char *class_name = tc_method_class(ctx->tc_registry, method_name);
+    if (!class_name || !*class_name)
+        return false;
+
+    if (entry->llvm_name) {
+        char implementation_prefix[256];
+        int prefix_length = snprintf(implementation_prefix,
+                                     sizeof(implementation_prefix),
+                                     "__impl_%s_", class_name);
+        const char *implementation_method =
+            strrchr(entry->llvm_name, '_');
+        if (prefix_length > 0 &&
+            (size_t)prefix_length < sizeof(implementation_prefix) &&
+            strncmp(entry->llvm_name, implementation_prefix,
+                    (size_t)prefix_length) == 0 &&
+            implementation_method &&
+            strcmp(implementation_method + 1, method_name) == 0)
+            return false;
+    }
+
+    char class_method_name[512];
+    snprintf(class_method_name, sizeof(class_method_name), "%s.%s",
+             class_name, method_name);
+    EnvEntry *class_method = env_lookup(ctx->env, class_method_name);
+    if (class_method && class_method->llvm_name && entry->llvm_name)
+        return strcmp(class_method->llvm_name, entry->llvm_name) != 0;
+
+    const char *module_tail = strrchr(entry->module_name, '.');
+    module_tail = module_tail ? module_tail + 1 : entry->module_name;
+    return strcmp(module_tail, class_name) != 0;
+}
+
 // declare_externals — inject dep's exports into the current codegen context
 EnvParam *clone_params(EnvParam *src, int count) {
     if (count == 0 || !src) return NULL;
     EnvParam *p = malloc(sizeof(EnvParam) * count);
     if (!p)
-        READER_ERROR(0, 0, "out of memory while cloning codegen parameters");
+        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, 0, 0, "out of memory while cloning codegen parameters");
     for (int i = 0; i < count; i++) {
         p[i].name = strdup(src[i].name ? src[i].name : "_");
         p[i].type = NULL;
@@ -3339,7 +4403,7 @@ EnvParam *clone_params(EnvParam *src, int count) {
                 type_free(p[j].type);
             }
             free(p);
-            READER_ERROR(0, 0,
+            READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, 0, 0,
                          "out of memory while cloning codegen parameter name");
         }
         p[i].type = type_clone(src[i].type);
@@ -3350,7 +4414,7 @@ EnvParam *clone_params(EnvParam *src, int count) {
                 type_free(p[j].type);
             }
             free(p);
-            READER_ERROR(0, 0,
+            READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, 0, 0,
                          "out of memory while cloning codegen parameter type");
         }
     }
@@ -3363,13 +4427,22 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
     LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx->context);
     LLVMValueRef nl_str = LLVMBuildGlobalStringPtr(ctx->builder, "\n", "nl");
 
-    if (type->kind == TYPE_APP && type->app_constructor &&
+    if (type_is_bindings(type)) {
+        emit_call_1(ctx, get_rt_print_value(ctx), void_t, val, "");
+        if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
+    }
+    else if (type->kind == TYPE_APP && type->app_constructor &&
         strcmp(type->app_constructor, "Proof") == 0) {
         emit_call_1(ctx, get_rt_print_value(ctx), void_t, val, "");
         if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
     }
     else if (type->kind == TYPE_APP && type->app_constructor &&
              strcmp(type->app_constructor, "Matrix") == 0) {
+        emit_call_1(ctx, get_rt_print_value(ctx), void_t, val, "");
+        if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
+    }
+    else if (type->kind == TYPE_LAYOUT && type->layout_name &&
+             strcmp(type->layout_name, "Mat") == 0) {
         emit_call_1(ctx, get_rt_print_value(ctx), void_t, val, "");
         if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
     }
@@ -3393,12 +4466,30 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
         emit_call_1(ctx, get_or_declare_print_binary(ctx), LLVMInt64TypeInContext(ctx->context), val, "");
         if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
     } else if (type_is_integer(type) && !type_is_unsigned(type)) {
-        LLVMValueRef ext = LLVMTypeOf(val) != LLVMInt64TypeInContext(ctx->context) ? LLVMBuildSExt(ctx->builder, val, LLVMInt64TypeInContext(ctx->context), "ext") : val;
-        emit_call_2(ctx, get_rt_print_int_grouped(ctx), void_t, ext,
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+        LLVMValueRef integer = val;
+        LLVMTypeRef value_type = LLVMTypeOf(val);
+        if (LLVMGetTypeKind(value_type) == LLVMPointerTypeKind) {
+            integer = emit_call_1(ctx, get_rt_unbox_int(ctx), i64, val,
+                                  "show_int_unbox");
+        } else if (LLVMGetTypeKind(value_type) == LLVMIntegerTypeKind &&
+                   value_type != i64) {
+            integer = LLVMBuildSExt(ctx->builder, val, i64, "show_int_ext");
+        }
+        emit_call_2(ctx, get_rt_print_int_grouped(ctx), void_t, integer,
                     LLVMConstInt(i32, newline ? 1 : 0, 0), "");
     } else if (type_is_unsigned(type)) {
-        LLVMValueRef ext = LLVMTypeOf(val) != LLVMInt64TypeInContext(ctx->context) ? LLVMBuildZExt(ctx->builder, val, LLVMInt64TypeInContext(ctx->context), "ext") : val;
-        emit_call_2(ctx, get_rt_print_uint_grouped(ctx), void_t, ext,
+        LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+        LLVMValueRef integer = val;
+        LLVMTypeRef value_type = LLVMTypeOf(val);
+        if (LLVMGetTypeKind(value_type) == LLVMPointerTypeKind) {
+            integer = emit_call_1(ctx, get_rt_unbox_int(ctx), i64, val,
+                                  "show_uint_unbox");
+        } else if (LLVMGetTypeKind(value_type) == LLVMIntegerTypeKind &&
+                   value_type != i64) {
+            integer = LLVMBuildZExt(ctx->builder, val, i64, "show_uint_ext");
+        }
+        emit_call_2(ctx, get_rt_print_uint_grouped(ctx), void_t, integer,
                     LLVMConstInt(i32, newline ? 1 : 0, 0), "");
     } else if (type->kind == TYPE_F32) {
         emit_call_2(ctx, printf_fn, i32, newline ? get_fmt_float(ctx) : get_fmt_float_no_newline(ctx), LLVMBuildFPExt(ctx->builder, val, LLVMDoubleTypeInContext(ctx->context), "fext"), "");
@@ -3406,8 +4497,11 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
         emit_call_2(ctx, printf_fn, i32,
                     LLVMBuildGlobalStringPtr(ctx->builder,
                         newline ? "%p\n" : "%p", "fmt_pointer"), val, "");
-    } else if (type->kind == TYPE_SET || type->kind == TYPE_MAP) {
-        /* Sets and maps are already boxed RuntimeValue objects. */
+    } else if (type->kind == TYPE_SET || type->kind == TYPE_MAP ||
+               type->kind == TYPE_UNION ||
+               type->kind == TYPE_INTERSECTION || type->kind == TYPE_ANY) {
+        /* Sets, maps, unions, intersections, and Any values use boxed
+         * RuntimeValue objects. */
         emit_call_1(ctx, get_rt_print_value(ctx), void_t, val, "");
         if (newline) emit_call_1(ctx, printf_fn, i32, nl_str, "");
     } else if (type->kind == TYPE_LIST) {
@@ -3441,8 +4535,11 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
                                      LLVMConstNull(val_t),
                                      "bool_pred");
             } else {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot print Bool value with non-integer/non-pointer LLVM type",
-                              parser_get_filename(), 0, 0);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_CODEGEN_BOOL_STORAGE_TYPE_INVALID,
+                    NULL,
+                    "Boolean rendering received a non-integer, non-pointer "
+                    "LLVM value");
             }
         }
 
@@ -3454,9 +4551,10 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
     } else if (type->kind == TYPE_FINITE_SET) {
         const FiniteTypeSetEntry *finite = finite_type_set_lookup(type->finite_name);
         if (!finite || finite->member_count == 0)
-            CODEGEN_ERROR(ctx, "%s: error: finite type '%s' has no registered members",
-                          parser_get_filename(),
-                          type->finite_name ? type->finite_name : "?");
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INTERNAL_CODEGEN_FINITE_MEMBERS_MISSING, NULL,
+                "finite type '%s' has no registered members",
+                type->finite_name ? type->finite_name : "?");
 
         LLVMTypeRef tag_type = LLVMTypeOf(val);
         LLVMValueRef rendered = LLVMBuildGlobalStringPtr(
@@ -3705,6 +4803,9 @@ static void codegen_show_value(CodegenContext *ctx, LLVMValueRef val, Type *type
     }
 }
 
+static void codegen_show_array_value(CodegenContext *ctx, LLVMValueRef value,
+                                     Type *type, bool newline);
+
 static void codegen_show_array_fat(CodegenContext *ctx,
                                    LLVMValueRef fat,
                                    Type *elem_type,
@@ -3757,7 +4858,7 @@ static void codegen_show_array_fat(CodegenContext *ctx,
     LLVMValueRef i_elem = LLVMBuildLoad2(ctx->builder, i64, iptr, "arr_show_i_elem");
     LLVMValueRef elem_ptr = LLVMBuildGEP2(ctx->builder, elem_llvm, data, &i_elem, 1, "arr_show_elem_ptr");
     LLVMValueRef elem = LLVMBuildLoad2(ctx->builder, elem_llvm, elem_ptr, "arr_show_elem");
-    codegen_show_value(ctx, elem, et, false);
+    codegen_show_array_value(ctx, elem, et, false);
     LLVMValueRef next = LLVMBuildAdd(ctx->builder, i_elem, LLVMConstInt(i64, 1, 0), "arr_show_next");
     LLVMBuildStore(ctx->builder, next, iptr);
     LLVMBuildBr(ctx->builder, cond_bb);
@@ -3767,6 +4868,38 @@ static void codegen_show_array_fat(CodegenContext *ctx,
     LLVMValueRef close_args[] = {close};
     LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(printf_fn),
                    printf_fn, close_args, 1, "");
+}
+
+static void codegen_show_array_value(CodegenContext *ctx, LLVMValueRef value,
+                                     Type *type, bool newline) {
+    if (!type || type->kind != TYPE_ARR) {
+        codegen_show_value(ctx, value, type, newline);
+        return;
+    }
+    if (type_arr_runtime_sized(type)) {
+        codegen_show_array_fat(ctx, value, type->arr_element_type, newline);
+        return;
+    }
+
+    LLVMValueRef printf_fn = get_or_declare_printf(ctx);
+    LLVMValueRef open = LLVMBuildGlobalStringPtr(ctx->builder, "[", "tensor_open");
+    LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(printf_fn), printf_fn,
+                   &open, 1, "");
+    for (int64_t i = 0; i < type->arr_size; i++) {
+        if (i) {
+            LLVMValueRef space = LLVMBuildGlobalStringPtr(
+                ctx->builder, " ", "tensor_space");
+            LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(printf_fn),
+                           printf_fn, &space, 1, "");
+        }
+        LLVMValueRef element = LLVMBuildExtractValue(
+            ctx->builder, value, (unsigned)i, "tensor_element");
+        codegen_show_array_value(ctx, element, type->arr_element_type, false);
+    }
+    LLVMValueRef close = LLVMBuildGlobalStringPtr(
+        ctx->builder, newline ? "]\n" : "]", "tensor_close");
+    LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(printf_fn), printf_fn,
+                   &close, 1, "");
 }
 
 static LLVMValueRef get_or_declare_strdup(CodegenContext *ctx) {
@@ -3948,6 +5081,21 @@ static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val, Type *typ
         // already a pointer — assume boxed
         return val;
     }
+    /* HM can retain a nominal application for a canonical collection (for
+     * example Set a). Its marker constructor does not change the existing
+     * tagged collection ABI, so do not add an opaque layout box. */
+    const char *nominal_name = type->kind == TYPE_LAYOUT
+        ? type->layout_name
+        : type->kind == TYPE_APP ? type->app_constructor : NULL;
+    if (nominal_name) {
+        Type *canonical = type_from_name(nominal_name);
+        bool boxed_collection = canonical &&
+            (canonical->kind == TYPE_SET || canonical->kind == TYPE_MAP ||
+             canonical->kind == TYPE_COLL);
+        type_free(canonical);
+        if (boxed_collection)
+            return val;
+    }
     /* Bool is represented as a finite-set type (`Bool = {True, False}`) in
      * source inference, but it must retain its distinct runtime tag when it
      * crosses the erased closure ABI. */
@@ -3975,13 +5123,17 @@ static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val, Type *typ
         case TYPE_U8: case TYPE_U16: case TYPE_U32: case TYPE_U64:
         case TYPE_I128: case TYPE_U128:
         case TYPE_INT_ARBITRARY:
+            /* A scalar may arrive boxed through an erased closure result.
+             * Preserve that RuntimeValue* here; callers that consume it as a
+             * native integer must unbox at the ABI boundary first. */
+            if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind)
+                return val;
+            LLVMValueRef boxed_integer = val;
+            if (LLVMTypeOf(val) != i64)
+                boxed_integer = LLVMBuildIntCast2(
+                    ctx->builder, val, i64, !type_is_unsigned(type), "box_int");
             return emit_call_1(ctx, get_rt_value_int(ctx), ptr,
-                LLVMTypeOf(val) != i64
-                    ? (type_is_unsigned(type)
-                        ? LLVMBuildZExtOrBitCast(ctx->builder, val, i64, "box_int")
-                        : LLVMBuildSExtOrBitCast(ctx->builder, val, i64, "box_int"))
-                    : val,
-                "boxed_int");
+                               boxed_integer, "boxed_int");
         case TYPE_FLOAT:
             return emit_call_1(ctx, get_rt_value_float(ctx), ptr, val, "boxed_float");
         case TYPE_CHAR:
@@ -4002,9 +5154,30 @@ static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val, Type *typ
         case TYPE_LAYOUT:
             return emit_call_1(ctx, get_rt_value_opaque(ctx), ptr, val,
                                "boxed_layout");
+        case TYPE_APP:
+            /* Applied user ADTs use native layout pointers too.  Erased
+             * collections require an unambiguous RuntimeValue tag; otherwise
+             * an ADT's constructor tag is mistaken for a runtime value tag
+             * when the array is normalized to a RuntimeList. */
+            if (type_has_adt_constructors(ctx, type) &&
+                LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind)
+                return emit_call_1(ctx, get_rt_value_opaque(ctx), ptr, val,
+                                   "boxed_adt");
+            if (LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMIntegerTypeKind) {
+                LLVMValueRef widened = LLVMTypeOf(val) == i64
+                    ? val
+                    : LLVMBuildZExtOrBitCast(ctx->builder, val, i64,
+                                             "box_nominal_tag");
+                return emit_call_1(ctx, get_rt_value_int(ctx), ptr, widened,
+                                   "boxed_nominal_tag");
+            }
+            return val;
         case TYPE_ARR: {
             LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
             LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+            if (type->arr_is_matrix &&
+                LLVMGetTypeKind(LLVMTypeOf(val)) == LLVMPointerTypeKind)
+                return val;
             bool fixed_storage = LLVMGetTypeKind(LLVMTypeOf(val)) ==
                                  LLVMArrayTypeKind;
             LLVMValueRef len = fixed_storage
@@ -4114,6 +5287,10 @@ static LLVMValueRef codegen_box(CodegenContext *ctx, LLVMValueRef val, Type *typ
     }
 }
 
+static LLVMValueRef codegen_box_abi_value(CodegenContext *ctx,
+                                           LLVMValueRef value,
+                                           Type *source_type);
+
 static LLVMValueRef codegen_box_closure_argument(CodegenContext *ctx,
                                                  AST *argument,
                                                  CodegenResult result,
@@ -4134,7 +5311,7 @@ static LLVMValueRef codegen_box_closure_argument(CodegenContext *ctx,
         return emit_call_1(ctx, get_rt_value_list(ctx), ptr, raw_list,
                            "boxed_string_collection");
     }
-    return codegen_box(ctx, result.value, result.type);
+    return codegen_box_abi_value(ctx, result.value, result.type);
 }
 
 static LLVMValueRef codegen_box_abi_value(CodegenContext *ctx,
@@ -4208,6 +5385,25 @@ static LLVMValueRef codegen_unbox_abi_argument(CodegenContext *ctx,
     return boxed;
 }
 
+static void codegen_refine_symbol_load(CodegenContext *ctx, AST *ast,
+                                       EnvEntry *entry,
+                                       CodegenResult *result) {
+    if (!ctx || !ast || !entry || !entry->type || !ast->inferred_type ||
+        !result || !result->value)
+        return;
+    Type *source = entry->type;
+    Type *target = ast->inferred_type;
+    bool erased_source =
+        source->kind == TYPE_UNION || source->kind == TYPE_OPTIONAL ||
+        source->kind == TYPE_ANY || source->kind == TYPE_INTERSECTION;
+    if (!erased_source || !type_is_subtype(target, source) ||
+        type_is_subtype(source, target))
+        return;
+    if (LLVMGetTypeKind(LLVMTypeOf(result->value)) == LLVMPointerTypeKind)
+        result->value = codegen_unbox_abi_argument(ctx, result->value, target);
+    result->type = type_clone(target);
+}
+
 /* Closure-ABI calls (including embedded host primitives) return through the
  * erased pointer ABI. Normalize boxed scalar and opaque-layout results before
  * typed Monad code consumes them. */
@@ -4234,8 +5430,11 @@ static void codegen_unbox_abi_return(CodegenContext *ctx,
         return;
     result->value = codegen_unbox_abi_argument(ctx, result->value,
                                                return_type);
+    Type *unboxed_type = type_clone(return_type);
+    if (!unboxed_type)
+        return;
     type_free(result->type);
-    result->type = type_clone(return_type);
+    result->type = unboxed_type;
 }
 
 static Type *codegen_closure_call_result_type(EnvEntry *entry, AST *call,
@@ -4244,8 +5443,15 @@ static Type *codegen_closure_call_result_type(EnvEntry *entry, AST *call,
         entry->return_type->kind != TYPE_UNKNOWN)
         return entry->return_type;
     if (call && call->inferred_type &&
-        call->inferred_type->kind != TYPE_UNKNOWN)
+        call->inferred_type->kind != TYPE_UNKNOWN) {
+        /* Higher-kinded applications can reach codegen with a non-string
+         * application head. The runtime closure ABI is boxed, so preserve
+         * that dynamic result instead of cloning it as a nominal type. */
+        if (call->inferred_type->kind == TYPE_APP &&
+            (uintptr_t)call->inferred_type->app_constructor < 4096)
+            return NULL;
         return call->inferred_type;
+    }
     Type *callable_type = entry ? entry->type : NULL;
     if (callable_type && callable_type->kind == TYPE_FN)
         return callable_type->return_type;
@@ -4282,6 +5488,33 @@ static void emit_runtime_error(CodegenContext *ctx, AST *ast, const char *msg) {
 }
 
 // Collect free variables in `ast` that are not in `bound_params`.
+static void collect_free_var_name(const char *name,
+                                  const char **bound_params, int bound_count,
+                                  const char **inner_names, int inner_count,
+                                  char ***free_vars, int *free_count,
+                                  Env *outer_env) {
+    if (!name)
+        return;
+
+    for (int i = 0; i < bound_count; i++)
+        if (bound_params[i] && strcmp(bound_params[i], name) == 0)
+            return;
+    for (int i = 0; i < inner_count; i++)
+        if (inner_names[i] && strcmp(inner_names[i], name) == 0)
+            return;
+    for (int i = 0; i < *free_count; i++)
+        if (strcmp((*free_vars)[i], name) == 0)
+            return;
+
+    EnvEntry *entry = env_lookup(outer_env, name);
+    if (!entry || entry->kind != ENV_VAR || !entry->value ||
+        LLVMGetValueKind(entry->value) == LLVMGlobalVariableValueKind)
+        return;
+
+    *free_vars = realloc(*free_vars, sizeof(char *) * (*free_count + 1));
+    (*free_vars)[(*free_count)++] = strdup(name);
+}
+
 // Results are appended to `free_vars`/`free_count` (realloc'd).
 // Only collects variables that actually exist in `outer_env` as locals
 // (i.e. have an alloca value, not globals or functions).
@@ -4296,34 +5529,28 @@ static void collect_free_vars(AST *ast,
 
     case AST_SYMBOL: {
         const char *name = ast->symbol;
-
-        // Skip if bound by inner function's own params
-        for (int i = 0; i < bound_count; i++)
-            if (strcmp(bound_params[i], name) == 0) return;
-
-        // Skip if it's the inner function's own name (recursive call)
-        for (int i = 0; i < inner_count; i++)
-            if (strcmp(inner_names[i], name) == 0) return;
-
-        // Skip if already in free_vars
-        for (int i = 0; i < *free_count; i++)
-            if (strcmp((*free_vars)[i], name) == 0) return;
-
-        // Check if it exists in outer env as a local (alloca)
-        EnvEntry *e = env_lookup(outer_env, name);
-        if (!e) return;
-        if (e->kind != ENV_VAR) return;  // skip functions and builtins
-        if (!e->value) return;
-        // Only capture locals (allocas), not globals
-        if (LLVMGetValueKind(e->value) == LLVMGlobalVariableValueKind) return;
-
-        // It's a captured local — add it
-        *free_vars = realloc(*free_vars, sizeof(char*) * (*free_count + 1));
-        (*free_vars)[(*free_count)++] = strdup(name);
+        collect_free_var_name(name, bound_params, bound_count, inner_names,
+                              inner_count, free_vars, free_count, outer_env);
         return;
     }
 
     case AST_LIST:
+        if (ast->list.count > 0 && ast->list.items[0] &&
+            ast->list.items[0]->type == AST_SYMBOL) {
+            EnvEntry *callee =
+                env_lookup(outer_env, ast->list.items[0]->symbol);
+            AST *callee_ast = callee ? callee->source_ast : NULL;
+            if (callee_ast && callee_ast->type == AST_LAMBDA) {
+                int hidden_count = callee_ast->lambda.hidden_index_count;
+                if (hidden_count > callee_ast->lambda.param_count)
+                    hidden_count = 0;
+                for (int i = 0; i < hidden_count; i++)
+                    collect_free_var_name(
+                        callee_ast->lambda.params[i].name, bound_params,
+                        bound_count, inner_names, inner_count, free_vars,
+                        free_count, outer_env);
+            }
+        }
         for (size_t i = 0; i < ast->list.count; i++)
             collect_free_vars(ast->list.items[i],
                               bound_params, bound_count,
@@ -4438,6 +5665,7 @@ static AST *derive_show_nullary_lambda(AST *data_ast, const char *type_name,
         pats[0].tail = NULL;
         pats[0].ctor_fields = NULL;
         pats[0].ctor_field_count = 0;
+        pats[0].value_expr = NULL;
 
         clauses[ci].patterns = pats;
         clauses[ci].pattern_count = 1;
@@ -4481,6 +5709,7 @@ static AST *derive_eq_nullary_lambda(AST *data_ast, const char *type_name,
         pats[0].elements = NULL;
         pats[0].element_count = 0;
         pats[0].tail = NULL;
+        pats[0].value_expr = NULL;
         pats[1] = pats[0];
         pats[1].var_name = strdup(cname);
 
@@ -4501,6 +5730,7 @@ static AST *derive_eq_nullary_lambda(AST *data_ast, const char *type_name,
     wild_pats[0].tail = NULL;
     wild_pats[0].ctor_fields = NULL;
     wild_pats[0].ctor_field_count = 0;
+    wild_pats[0].value_expr = NULL;
     wild_pats[1] = wild_pats[0];
     clauses[nctors].patterns = wild_pats;
     clauses[nctors].pattern_count = 2;
@@ -4509,7 +5739,7 @@ static AST *derive_eq_nullary_lambda(AST *data_ast, const char *type_name,
     clauses[nctors].guard_bodies = NULL;
     clauses[nctors].guard_count = 0;
 
-    ASTParam *params = malloc(sizeof(ASTParam) * 2);
+    ASTParam *params = calloc(2, sizeof(ASTParam));
     params[0].name = strdup("__p0");
     params[0].type_name = strdup(type_name);
     params[0].is_rest = false;
@@ -4529,6 +5759,62 @@ static AST *derive_eq_nullary_lambda(AST *data_ast, const char *type_name,
                           desugared, body_exprs, 1);
 }
 
+static Type *codegen_data_field_type(CodegenContext *ctx,
+                                     const char *field_type_name) {
+    Type *field_type = type_from_name(field_type_name);
+    bool unresolved_collection_element =
+        field_type && field_type->kind == TYPE_COLL &&
+        (!field_type->element_type ||
+         field_type->element_type->kind == TYPE_UNKNOWN);
+    if (field_type && field_type->kind != TYPE_UNKNOWN &&
+        !unresolved_collection_element)
+        return field_type;
+    const char *element_name = NULL;
+    char *owned_element_name = NULL;
+    if (field_type_name && strncmp(field_type_name, "List ", 5) == 0)
+        element_name = field_type_name + 5;
+    else if (field_type_name &&
+             strncmp(field_type_name, "Coll ", 5) == 0)
+        element_name = field_type_name + 5;
+    else if (field_type_name && field_type_name[0] == '[') {
+        size_t length = strlen(field_type_name);
+        if (length >= 2 && field_type_name[length - 1] == ']') {
+            size_t start = 1;
+            size_t end = length - 1;
+            while (start < end &&
+                   isspace((unsigned char)field_type_name[start]))
+                start++;
+            while (end > start &&
+                   isspace((unsigned char)field_type_name[end - 1]))
+                end--;
+            size_t element_length = end - start;
+            owned_element_name = malloc(element_length + 1);
+            if (owned_element_name) {
+                memcpy(owned_element_name, field_type_name + start,
+                       element_length);
+                owned_element_name[element_length] = '\0';
+                element_name = owned_element_name;
+            }
+        }
+    }
+    if (field_type && field_type->kind == TYPE_COLL && element_name) {
+        Type *element_type =
+            codegen_data_field_type(ctx, element_name);
+        free(owned_element_name);
+        if (element_type) {
+            type_free(field_type->element_type);
+            field_type->element_type = element_type;
+            return field_type;
+        }
+    }
+
+    free(owned_element_name);
+    type_free(field_type);
+
+    Type *layout = env_lookup_layout(ctx->env, field_type_name);
+    return layout ? type_clone(layout) : NULL;
+}
+
 void codegen_data(CodegenContext *ctx, AST *ast) {
     // Each data type becomes a tagged union:
     // struct { i32 tag; [max-payload fields as i64] }
@@ -4536,6 +5822,25 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
 
     const char *type_name = ast->data.name;
     int nctors = ast->data.constructor_count;
+
+    /* Constructors of an exported data type are part of that type's public
+     * surface even when the module declaration lists only the family name. */
+    if (ctx->module_ctx && ctx->module_ctx->decl &&
+        module_decl_is_exported(ctx->module_ctx->decl, type_name)) {
+        for (int ci = 0; ci < nctors; ci++)
+            if (ast->data.constructors[ci].name)
+                module_decl_add_export(ctx->module_ctx->decl,
+                                       ast->data.constructors[ci].name);
+    }
+
+    if (nctors == 0) {
+        char struct_name[256];
+        snprintf(struct_name, sizeof(struct_name), "data.%s", type_name);
+        if (!LLVMGetTypeByName2(ctx->context, struct_name))
+            LLVMStructCreateNamed(ctx->context, struct_name);
+        env_insert_layout(ctx->env, type_name, type_layout_ref(type_name), NULL);
+        return;
+    }
 
     // 1. Find max payload field count across all constructors
     int max_fields = 0;
@@ -4558,6 +5863,8 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
     LLVMTypeRef struct_t;
     if (existing) {
         struct_t = existing;
+        if (LLVMIsOpaqueStruct(struct_t))
+            LLVMStructSetBody(struct_t, field_types, struct_field_count, 0);
     } else {
         struct_t = LLVMStructCreateNamed(ctx->context, struct_name);
         LLVMStructSetBody(struct_t, field_types, struct_field_count, 0);
@@ -4585,6 +5892,7 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
     int total_size = 4 + max_fields * 8;
     Type *data_layout_type = type_layout(type_name, lay_fields, struct_field_count,
                                           total_size, false, 0);
+    Type *constructor_data_type = type_clone(data_layout_type);
     env_insert_layout(ctx->env, type_name, data_layout_type, NULL);
 
     // 3. For each constructor, emit a function
@@ -4596,9 +5904,28 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
         LLVMTypeRef *param_types = malloc(sizeof(LLVMTypeRef) * (nfields ? nfields : 1));
         EnvParam    *env_params  = malloc(sizeof(EnvParam)    * (nfields ? nfields : 1));
         Type       **field_type_objs = malloc(sizeof(Type*)   * (nfields ? nfields : 1));
+        Type       **inferred_field_types =
+            calloc((size_t)(nfields ? nfields : 1), sizeof(Type *));
+        Type *inferred_constructor_result = NULL;
+        bool has_inferred_constructor_type = inferred_field_types &&
+            env_hm_instantiate_call(ctx->env, ctor->name, inferred_field_types,
+                                    nfields, &inferred_constructor_result);
 
         for (int fi = 0; fi < nfields; fi++) {
-            Type *ft = type_from_name(ctor->field_types[fi]);
+            Type *declared_ft =
+                codegen_data_field_type(ctx, ctor->field_types[fi]);
+            Type *ft = NULL;
+            if (declared_ft && declared_ft->kind != TYPE_UNKNOWN &&
+                declared_ft->kind != TYPE_VAR) {
+                ft = declared_ft;
+            } else {
+                type_free(declared_ft);
+                ft = has_inferred_constructor_type &&
+                             inferred_field_types[fi] &&
+                             inferred_field_types[fi]->kind != TYPE_UNKNOWN
+                         ? type_clone(inferred_field_types[fi])
+                         : codegen_data_field_type(ctx, ctor->field_types[fi]);
+            }
             bool quantified_payload =
                 ctor->field_types[fi] &&
                 strlen(ctor->field_types[fi]) == 1 &&
@@ -4698,15 +6025,48 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
             LLVMPositionBuilderAtEnd(ctx->builder, saved_block);
 
         // Register in env as a function returning ptr (data type)
-        Type *ret_type = type_clone(data_layout_type);
+        Type *ret_type = type_clone(constructor_data_type);
         env_insert_func(ctx->env, ctor->name,
                         clone_params(env_params, nfields),
                         nfields, ret_type, func, NULL, NULL);
         env_insert_adt_ctor(ctx->env, ctor->name, ci,
-                            type_clone(data_layout_type), func);
-        if (ctor->type_signature)
+                            type_clone(constructor_data_type), func);
+        EnvEntry *ctor_entry = env_lookup(ctx->env, ctor->name);
+        if (ctor_entry)
+            env_entry_set_source_ast(ctor_entry, ast_clone(ast), true);
+        if (ctor->type_signature) {
             env_hm_register_type(ctx->env, ctor->name,
                                  type_from_name(ctor->type_signature));
+        } else if (ast->data.type_param_count >= 0 && ctor->field_types) {
+            /* Plain data constructors derive their HM scheme from the
+             * declared field types and the data head application so a call
+             * site can pass (Payload 2) to an outer polymorphic callee as
+             * Payload Int instead of the field-erased runtime layout. */
+            size_t sig_len = strlen(type_name) + 2;
+            for (int pi = 0; pi < ast->data.type_param_count; pi++)
+                sig_len += strlen(ast->data.type_params[pi]) + 2;
+            for (int fi = 0; fi < nfields; fi++)
+                sig_len += (ctor->field_types[fi]
+                                ? strlen(ctor->field_types[fi])
+                                : 0) + 6;
+            char *sig = malloc(sig_len + 2);
+            if (sig) {
+                sig[0] = '\0';
+                for (int fi = 0; fi < nfields; fi++) {
+                    strcat(sig, ctor->field_types[fi] ? ctor->field_types[fi] : ".");
+                    strcat(sig, " -> ");
+                }
+                strcat(sig, type_name);
+                for (int pi = 0; pi < ast->data.type_param_count; pi++) {
+                    strcat(sig, " ");
+                    strcat(sig, ast->data.type_params[pi]);
+                }
+                Type *ctor_shape = type_from_name(sig);
+                free(sig);
+                if (ctor_shape)
+                    env_hm_register_type(ctx->env, ctor->name, ctor_shape);
+            }
+        }
         EnvEntry *ctor_e = env_lookup(ctx->env, ctor->name);
         if (ctor_e) {
             ctor_e->is_closure_abi = false;
@@ -4749,7 +6109,7 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
             // so `Red` resolves as a value, not just a 0-arg function call
             if (gvar) {
                 env_insert_adt_ctor(ctx->env, ctor->name, ci,
-                                    type_clone(data_layout_type), func);
+                                    type_clone(constructor_data_type), func);
                 EnvEntry *ve = env_lookup(ctx->env, ctor->name);
                 if (ve) ve->llvm_name = strdup(gname);
             }
@@ -4813,7 +6173,8 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
             if (acc_saved) LLVMPositionBuilderAtEnd(ctx->builder, acc_saved);
 
             /* Register accessor in env with correct type */
-            EnvParam acc_eparam = {strdup("__self"), type_clone(data_layout_type)};
+            EnvParam acc_eparam = {strdup("__self"),
+                                   type_clone(constructor_data_type)};
             env_insert_func(ctx->env, acc_name,
                             clone_params(&acc_eparam, 1), 1,
                             type_clone(ft), acc_fn, NULL, NULL);
@@ -4822,6 +6183,41 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 acc_e->is_closure_abi = false;
                 acc_e->lifted_count   = 0;
             }
+            /* The accessor also keeps the constructor's declared field shape
+             * as an HM scheme (for example Payload a -> a).  A specialized
+             * body then recovers concrete field evidence from its receiver:
+             * (Payload Int) carries an Int payload across dictionary
+             * dispatch. */
+            if (ctor->field_types && ctor->field_types[fi]) {
+                size_t acc_sig_len = strlen(type_name) + 6;
+                for (int pi = 0; pi < ast->data.type_param_count; pi++)
+                    acc_sig_len += strlen(ast->data.type_params[pi]) + 2;
+                acc_sig_len += strlen(ctor->field_types[fi]) + 8;
+                char *acc_sig = malloc(acc_sig_len);
+                if (acc_sig) {
+                    acc_sig[0] = '\0';
+                    strcat(acc_sig, type_name);
+                    for (int pi = 0; pi < ast->data.type_param_count; pi++) {
+                        strcat(acc_sig, " ");
+                        strcat(acc_sig, ast->data.type_params[pi]);
+                    }
+                    strcat(acc_sig, " -> ");
+                    strcat(acc_sig, ctor->field_types[fi]);
+                    Type *acc_scheme_type = type_from_name(acc_sig);
+                    if ((!acc_scheme_type ||
+                         mono_type_has_unresolved_part(acc_scheme_type)) &&
+                        ft && ft->kind != TYPE_UNKNOWN &&
+                        ft->kind != TYPE_VAR) {
+                        type_free(acc_scheme_type);
+                        acc_scheme_type =
+                            type_arrow(type_clone(constructor_data_type),
+                                       type_clone(ft));
+                    }
+                    free(acc_sig);
+                    if (acc_scheme_type)
+                        env_hm_register_type(ctx->env, acc_name, acc_scheme_type);
+                }
+            }
             free(acc_eparam.name);
         }
 
@@ -4829,8 +6225,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
         for (int fi = 0; fi < nfields; fi++) free(env_params[fi].name);
         free(env_params);
         free(field_type_objs);
+        if (inferred_field_types) {
+            for (int fi = 0; fi < nfields; fi++)
+                type_free(inferred_field_types[fi]);
+            free(inferred_field_types);
+        }
+        type_free(inferred_constructor_result);
 
-        if (getenv("MONAD_DATA_DEBUG")) {
+        if (codegen_debug_enabled(ctx, "MONAD_DATA_DEBUG")) {
             printf("Constructor: %s", ctor->name);
             for (int fi = 0; fi < nfields; fi++)
                 printf(" %s", ctor->field_types[fi]);
@@ -4838,7 +6240,9 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
         }
     }
 
-    if (getenv("MONAD_DATA_DEBUG"))
+    type_free(constructor_data_type);
+
+    if (codegen_debug_enabled(ctx, "MONAD_DATA_DEBUG"))
         printf("Data type: %s (%d constructors)\n", type_name, nctors);
 
     /* Auto-derive requested typeclasses */
@@ -4849,8 +6253,12 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
             /* Check class is registered */
             TCClass *cls = tc_find_class(ctx->tc_registry, "Eq");
             if (!cls) {
-                fprintf(stderr, "warning: deriving Eq for ‘%s’ but Eq class not defined\n",
-                        type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Eq for '%s' but Eq class is not defined",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_EQ_CLASS_MISSING, message, false);
                 continue;
             }
             /* Check instance not already defined */
@@ -4864,14 +6272,21 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 }
             }
             if (!all_nullary) {
-                /* This is a deliberately unsupported auto-derivation case,
-                 * not a source error.  Keep normal compiler output clean;
-                 * expose the limitation when codegen tracing is requested. */
-                if (!g_codegen_trace_enabled)
+                /* Preserve trace-mode visibility while allowing the warning
+                 * category to expose this unsupported derivation normally. */
+                if (!g_codegen_trace_enabled &&
+                    !mon_diag_warning_enabled(
+                        &ctx->diagnostic_policy,
+                        MON_DIAG_DERIVE_EQ_UNSUPPORTED_FIELDS))
                     continue;
-                fprintf(stderr,
-                        "warning: deriving Eq for '%s' currently supports nullary constructors only\n",
-                        type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Eq for '%s' currently supports nullary "
+                         "constructors only",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_EQ_UNSUPPORTED_FIELDS, message,
+                    true);
                 continue;
             }
 
@@ -4884,9 +6299,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 }
             }
             if (method_count == 0) {
-                fprintf(stderr,
-                        "warning: deriving Eq for '%s' found no binary equality method\n",
-                        type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Eq for '%s' found no binary equality "
+                         "method",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_EQ_METHOD_MISSING, message,
+                    false);
                 continue;
             }
 
@@ -4914,7 +6334,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
         } else if (strcmp(derive_name, "Show") == 0) {
             TCClass *cls = tc_find_class(ctx->tc_registry, "Show");
             if (!cls) {
-                fprintf(stderr, "warning: deriving Show for '%s' but Show class not defined\n", type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Show for '%s' but Show class is not "
+                         "defined",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_SHOW_CLASS_MISSING, message,
+                    false);
                 continue;
             }
             if (tc_find_instance(ctx->tc_registry, "Show", type_name)) continue;
@@ -4927,9 +6354,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 }
             }
             if (!all_nullary) {
-                fprintf(stderr,
-                        "warning: deriving Show for '%s' currently supports nullary constructors only\n",
-                        type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Show for '%s' currently supports nullary "
+                         "constructors only",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_SHOW_UNSUPPORTED_FIELDS, message,
+                    false);
                 continue;
             }
 
@@ -4940,9 +6372,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 }
             }
             if (method_count == 0) {
-                fprintf(stderr,
-                        "warning: deriving Show for '%s' found no unary '%s -> String' method\n",
-                        type_name, cls->type_var ? cls->type_var : type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Show for '%s' found no unary '%s -> "
+                         "String' method",
+                         type_name, cls->type_var ? cls->type_var : type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_SHOW_METHOD_MISSING, message,
+                    false);
                 continue;
             }
 
@@ -4966,7 +6403,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
         } else if (strcmp(derive_name, "Enum") == 0) {
             TCClass *cls = tc_find_class(ctx->tc_registry, "Enum");
             if (!cls) {
-                fprintf(stderr, "warning: deriving Enum for '%s' but Enum class not defined\n", type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Enum for '%s' but Enum class is not "
+                         "defined",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_ENUM_CLASS_MISSING, message,
+                    false);
                 continue;
             }
             if (tc_find_instance(ctx->tc_registry, "Enum", type_name)) continue;
@@ -4979,9 +6423,14 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
                 }
             }
             if (!all_nullary) {
-                fprintf(stderr,
-                        "warning: deriving Enum for '%s' currently supports nullary constructors only\n",
-                        type_name);
+                char message[256];
+                snprintf(message, sizeof(message),
+                         "deriving Enum for '%s' currently supports nullary "
+                         "constructors only",
+                         type_name);
+                codegen_emit_deriving_warning(
+                    ctx, ast, MON_DIAG_DERIVE_ENUM_UNSUPPORTED_FIELDS, message,
+                    false);
                 continue;
             }
 
@@ -4991,7 +6440,7 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
             method_names[1] = strdup("toEnum");
 
             /* fromEnum body: (lambda ([__p0 :: Type]) __p0.__tag) */
-            ASTParam *from_params = malloc(sizeof(ASTParam) * 1);
+            ASTParam *from_params = calloc(1, sizeof(ASTParam));
             from_params[0].name = strdup("__p0");
             from_params[0].type_name = strdup(type_name);
             from_params[0].is_rest = false;
@@ -5004,7 +6453,7 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
             method_bodies[0] = ast_new_lambda(from_params, 1, "Int", NULL, NULL, false, from_tag_call, from_exprs, 1);
 
             /* toEnum body: (lambda ([__p0 :: Int]) (if (= __p0 0) ... (error ...))) */
-            ASTParam *to_params = malloc(sizeof(ASTParam) * 1);
+            ASTParam *to_params = calloc(1, sizeof(ASTParam));
             to_params[0].name = strdup("__p0");
             to_params[0].type_name = strdup("Int");
             to_params[0].is_rest = false;
@@ -5046,9 +6495,10 @@ void codegen_data(CodegenContext *ctx, AST *ast) {
 void codegen_layout(CodegenContext *ctx, AST *ast) {
     const char *name = ast->layout.name;
     if (!name || !isupper((unsigned char)name[0])) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: layout name ‘%s’ must start with an uppercase letter",
-                      parser_get_filename(), ast->line, ast->column,
-                      name ? name : "");
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_LOWERCASE_LAYOUT_NAME, ast,
+            "layout name '%s' must start with an uppercase letter",
+            name ? name : "");
     }
 
     // ast->type == AST_LAYOUT
@@ -5068,9 +6518,10 @@ void codegen_layout(CodegenContext *ctx, AST *ast) {
                 if (elem) elem = type_clone(elem);
             }
             if (!elem) {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown array element type ‘%s’ in layout ‘%s’",
-                              parser_get_filename(), ast->line, ast->column,
-                              af->array_elem, ast->layout.name);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_UNKNOWN_TYPE_NAME, ast,
+                    "unknown array element type '%s' in layout '%s'",
+                    af->array_elem, ast->layout.name);
             }
             ft = type_arr(elem, af->array_size);
         } else {
@@ -5083,10 +6534,25 @@ void codegen_layout(CodegenContext *ctx, AST *ast) {
                     if (!af->is_ptr) ft->layout_is_inline = true;
                 }
             }
+            if (!ft && af->type_name) {
+                /* Wisp layouts may spell a field with a literal initializer
+                 * (`length :: 4`, `alive :: True`) instead of a type name.
+                 * Those fields have the literal's ordinary scalar type. */
+                if (strcmp(af->type_name, "True") == 0 ||
+                    strcmp(af->type_name, "False") == 0) {
+                    ft = type_bool();
+                } else {
+                    char *end = NULL;
+                    (void)strtod(af->type_name, &end);
+                    if (end && end != af->type_name && *end == '\0')
+                        ft = type_int();
+                }
+            }
             if (!ft) {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown type ‘%s’ for field ‘%s’ in layout ‘%s’",
-                              parser_get_filename(), ast->line, ast->column,
-                              af->type_name, af->name, ast->layout.name);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_UNKNOWN_TYPE_NAME, ast,
+                    "unknown type '%s' for field '%s' in layout '%s'",
+                    af->type_name, af->name, ast->layout.name);
             }
         }
 
@@ -5142,16 +6608,15 @@ static CodegenResult codegen_set_op(CodegenContext *ctx, AST *ast,
                                     const char *op_name) {
     CodegenResult result = {NULL, NULL};
     if (ast->list.count != 3) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ requires 2 arguments (set val)",
-                      parser_get_filename(), ast->line, ast->column, op_name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                         "‘%s’ requires 2 arguments (set val)", op_name);
     }
     LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
     CodegenResult set_r = codegen_expr(ctx, ast->list.items[1]);
     CodegenResult val_r = codegen_expr(ctx, ast->list.items[2]);
     LLVMValueRef boxed = codegen_box(ctx, val_r.value, val_r.type);
-    LLVMValueRef raw_set = set_r.value;
-    if (set_r.type && set_r.type->kind == TYPE_SET)
-        raw_set = emit_call_1(ctx, get_rt_unbox_set(ctx), ptr, raw_set, "rawset");
+    LLVMValueRef raw_set =
+        emit_call_1(ctx, get_rt_unbox_set(ctx), ptr, set_r.value, "rawset");
 
     LLVMValueRef new_set = emit_call_2(ctx, fn_getter(ctx), ptr, raw_set, boxed, op_name);
     result.value = emit_call_1(ctx, get_rt_value_set(ctx), ptr, new_set, "setval");
@@ -5164,9 +6629,9 @@ static CodegenResult codegen_map_op(CodegenContext *ctx, AST *ast,
                                     const char *op_name, int expect_args) {
     CodegenResult result = {NULL, NULL};
     if ((int)ast->list.count != expect_args + 1) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ requires %d argument%s",
-                      parser_get_filename(), ast->line, ast->column,
-                      op_name, expect_args, expect_args == 1 ? "" : "s");
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                         "‘%s’ requires %d argument%s", op_name, expect_args,
+                         expect_args == 1 ? "" : "s");
     }
     LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
     CodegenResult map_r = codegen_expr(ctx, ast->list.items[1]);
@@ -5240,10 +6705,7 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
                 ctx->builder, e->name ? e->name : "?", "fn_name");
             LLVMValueRef cargs[] = {
                 fn_ptr,
-                LLVMConstIntToPtr(
-                    LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
-                                 (uint64_t)(uintptr_t)e->closure_env, 0),
-                    ptr_t),
+                codegen_closure_env_ptr(ctx, e),
                 LLVMConstInt(i32, declared, 0),
                 name_str
             };
@@ -5258,11 +6720,7 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
         LLVMValueRef name_str = LLVMBuildGlobalStringPtr(ctx->builder, fn_name, "fn_name");
         LLVMValueRef cargs[] = {
             fn_ptr,
-            e->closure_env
-                ? LLVMConstIntToPtr(LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
-                                                  (uint64_t)(uintptr_t)e->closure_env,
-                                                  0), ptr_t)
-                : LLVMConstPointerNull(ptr_t),
+            codegen_closure_env_ptr(ctx, e),
             LLVMConstInt(i32, 0, 0),
             LLVMConstInt(i32, declared, 0),
             name_str
@@ -5294,14 +6752,21 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
         LLVMValueRef args_param  = LLVMGetParam(tramp, 2);
         LLVMValueRef *real_args  = malloc(sizeof(LLVMValueRef) * (declared ? declared : 1));
         LLVMTypeRef  *real_types = malloc(sizeof(LLVMTypeRef)  * (declared ? declared : 1));
+        LLVMTypeRef real_ft = LLVMGlobalGetValueType(fn_to_wrap);
+        if ((int)LLVMCountParamTypes(real_ft) != declared)
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_FUNCTION_REFLECTION_UNSUPPORTED_LIFTED_PARAMETERS,
+                e->source_ast,
+                "cannot reflect function '%s' with uncaptured lifted parameters",
+                e->name ? e->name : "?");
+        LLVMGetParamTypes(real_ft, real_types);
         for (int i = 0; i < declared; i++) {
             LLVMValueRef idx   = LLVMConstInt(LLVMInt32TypeInContext(ctx->context), i, 0);
             LLVMValueRef slot  = LLVMBuildGEP2(ctx->builder, ptr_t,
                                                args_param, &idx, 1, "arg_slot");
             LLVMValueRef boxed = LLVMBuildLoad2(ctx->builder, ptr_t, slot, "boxed");
             Type *pt = (e->params && i < e->param_count) ? e->params[i].type : NULL;
-            LLVMTypeRef native = pt ? type_to_llvm(ctx, pt) : ptr_t;
-            real_types[i] = native;
+            LLVMTypeRef native = real_types[i];
             if (native == i64) {
                 LLVMTypeRef uft = LLVMFunctionType(i64, &ptr_t, 1, 0);
                 real_args[i] = LLVMBuildCall2(ctx->builder, uft,
@@ -5310,6 +6775,13 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
                 LLVMTypeRef uft = LLVMFunctionType(dbl, &ptr_t, 1, 0);
                 real_args[i] = LLVMBuildCall2(ctx->builder, uft,
                                    get_rt_unbox_float(ctx), &boxed, 1, "ua");
+            } else if (LLVMGetTypeKind(native) == LLVMFloatTypeKind ||
+                       LLVMGetTypeKind(native) == LLVMX86_FP80TypeKind) {
+                LLVMValueRef floating = emit_call_1(
+                    ctx, get_rt_unbox_float(ctx), dbl, boxed, "ua_float");
+                real_args[i] = native == LLVMFloatTypeInContext(ctx->context)
+                    ? LLVMBuildFPTrunc(ctx->builder, floating, native, "ua_f32")
+                    : LLVMBuildFPExt(ctx->builder, floating, native, "ua_f80");
             } else if (native == i1) {
                 LLVMTypeRef uft = LLVMFunctionType(i64, &ptr_t, 1, 0);
                 LLVMValueRef unboxed = LLVMBuildCall2(ctx->builder, uft,
@@ -5347,16 +6819,27 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
 
         /* Call the real typed function */
         Type *rt = e->return_type;
-        LLVMTypeRef native_ret = rt ? type_to_llvm(ctx, rt) : ptr_t;
-        LLVMTypeRef real_ft = LLVMFunctionType(native_ret, real_types, declared, 0);
+        LLVMTypeRef native_ret = LLVMGetReturnType(real_ft);
         LLVMValueRef raw = LLVMBuildCall2(ctx->builder, real_ft,
-                                           fn_to_wrap, real_args, declared, "raw");
+                                           fn_to_wrap, real_args, declared,
+                                           native_ret == LLVMVoidTypeInContext(ctx->context)
+                                               ? "" : "raw");
         free(real_args);
         free(real_types);
 
         /* Box result */
         LLVMValueRef boxed_ret;
-        if (native_ret == i64) {
+        if (LLVMGetTypeKind(native_ret) == LLVMVoidTypeKind) {
+            boxed_ret = emit_call_0(ctx, get_rt_value_nil(ctx), ptr_t, "br_nil");
+        } else if (LLVMGetTypeKind(native_ret) == LLVMFloatTypeKind ||
+                   LLVMGetTypeKind(native_ret) == LLVMX86_FP80TypeKind) {
+            LLVMValueRef floating =
+                LLVMGetTypeKind(native_ret) == LLVMFloatTypeKind
+                    ? LLVMBuildFPExt(ctx->builder, raw, dbl, "br_f32")
+                    : LLVMBuildFPTrunc(ctx->builder, raw, dbl, "br_f80");
+            boxed_ret = emit_call_1(ctx, get_rt_value_float(ctx), ptr_t,
+                                    floating, "br");
+        } else if (native_ret == i64) {
             LLVMTypeRef bft = LLVMFunctionType(ptr_t, &i64, 1, 0);
             boxed_ret = LLVMBuildCall2(ctx->builder, bft,
                                        get_rt_value_int(ctx), &raw, 1, "br");
@@ -5382,7 +6865,7 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
                                            get_rt_value_int(ctx), &ext, 1, "br");
             }
         } else {
-            boxed_ret = raw;
+            boxed_ret = codegen_box_abi_value(ctx, raw, rt);
         }
 
         LLVMBuildRet(ctx->builder, boxed_ret);
@@ -5400,11 +6883,7 @@ static LLVMValueRef wrap_func_as_closure(CodegenContext *ctx, EnvEntry *e) {
     LLVMValueRef name_str = LLVMBuildGlobalStringPtr(ctx->builder, fn_name, "fn_name");
     LLVMValueRef cargs[] = {
         fn_ptr,
-        e->closure_env
-            ? LLVMConstIntToPtr(LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
-                                              (uint64_t)(uintptr_t)e->closure_env,
-                                              0), ptr_t)
-            : LLVMConstPointerNull(ptr_t),
+        codegen_closure_env_ptr(ctx, e),
         LLVMConstInt(i32, 0, 0),
         LLVMConstInt(i32, declared, 0),
         name_str
@@ -5494,10 +6973,18 @@ static void print_defined(const char *var_name, Type *fallback_type,
 
 static unsigned int g_jit_pred_seq = 0;
 
-static void codegen_report_llvm_error(const char *prefix, LLVMErrorRef err) {
+static void codegen_report_llvm_error(CodegenContext *ctx, const char *prefix,
+                                      LLVMErrorRef err) {
     if (!err) return;
     char *msg = LLVMGetErrorMessage(err);
-    fprintf(stderr, "%s: %s\n", prefix, msg ? msg : "unknown LLVM error");
+    char message[2048];
+    snprintf(message, sizeof(message), "%s: %.1900s", prefix,
+             msg ? msg : "unknown LLVM error");
+    if (mon_diag_emit(stderr, &ctx->diagnostic_policy,
+                      MON_DIAG_INTERNAL_LLVM_ORC_FAILURE, NULL, 0, 0, 0, 0,
+                      message) &&
+        ctx->diagnostic_failed)
+        *ctx->diagnostic_failed = true;
     LLVMDisposeErrorMessage(msg);
 }
 
@@ -5555,7 +7042,8 @@ static void codegen_orc_configure_module(LLVMModuleRef mod,
     LLVMDisposeTargetData(data);
 }
 
-static bool codegen_orc_run_pass_pipeline(LLVMModuleRef mod,
+static bool codegen_orc_run_pass_pipeline(CodegenContext *ctx,
+                                          LLVMModuleRef mod,
                                           LLVMTargetMachineRef tm,
                                           const char *label) {
     LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();
@@ -5565,13 +7053,14 @@ static bool codegen_orc_run_pass_pipeline(LLVMModuleRef mod,
     LLVMErrorRef err = LLVMRunPasses(mod, "default<O0>", tm, opts);
     LLVMDisposePassBuilderOptions(opts);
     if (err) {
-        codegen_report_llvm_error(label, err);
+        codegen_report_llvm_error(ctx, label, err);
         return false;
     }
     return true;
 }
 
-static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
+static bool codegen_orc_add_module_and_lookup(CodegenContext *ctx,
+                                              LLVMContextRef *ctx_ref,
                                               LLVMModuleRef *mod_ref,
                                               const char *symbol,
                                               LLVMOrcLLJITRef *jit_out,
@@ -5584,7 +7073,7 @@ static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
     LLVMOrcLLJITRef jit = NULL;
     LLVMErrorRef err = LLVMOrcCreateLLJIT(&jit, NULL);
     if (err) {
-        codegen_report_llvm_error("ORC: LLJIT creation failed", err);
+        codegen_report_llvm_error(ctx, "ORC: LLJIT creation failed", err);
         return false;
     }
 
@@ -5592,7 +7081,8 @@ static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
     err = LLVMOrcCreateDynamicLibrarySearchGeneratorForProcess(
         &process_gen, LLVMOrcLLJITGetGlobalPrefix(jit), NULL, NULL);
     if (err) {
-        codegen_report_llvm_error("ORC: process symbol generator failed", err);
+        codegen_report_llvm_error(ctx, "ORC: process symbol generator failed",
+                                  err);
         LLVMOrcDisposeLLJIT(jit);
         return false;
     }
@@ -5602,7 +7092,7 @@ static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
     LLVMTargetMachineRef tm =
         codegen_orc_create_target_machine(LLVMCodeGenLevelNone);
     codegen_orc_configure_module(*mod_ref, tm);
-    if (!codegen_orc_run_pass_pipeline(*mod_ref, tm,
+    if (!codegen_orc_run_pass_pipeline(ctx, *mod_ref, tm,
                                        "ORC: pass pipeline failed")) {
         if (tm) LLVMDisposeTargetMachine(tm);
         LLVMOrcDisposeLLJIT(jit);
@@ -5628,7 +7118,7 @@ static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
 
     err = LLVMOrcLLJITAddLLVMIRModule(jit, jd, tsm);
     if (err) {
-        codegen_report_llvm_error("ORC: add module failed", err);
+        codegen_report_llvm_error(ctx, "ORC: add module failed", err);
         LLVMOrcDisposeLLJIT(jit);
         LLVMOrcDisposeThreadSafeContext(tsc);
         return false;
@@ -5636,7 +7126,7 @@ static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
 
     err = LLVMOrcLLJITLookup(jit, addr_out, symbol);
     if (err) {
-        codegen_report_llvm_error("ORC: symbol lookup failed", err);
+        codegen_report_llvm_error(ctx, "ORC: symbol lookup failed", err);
         LLVMOrcDisposeLLJIT(jit);
         LLVMOrcDisposeThreadSafeContext(tsc);
         return false;
@@ -5647,11 +7137,12 @@ static bool codegen_orc_add_module_and_lookup(LLVMContextRef *ctx_ref,
     return *addr_out != 0;
 }
 
-static void codegen_orc_dispose(LLVMOrcLLJITRef jit,
+static void codegen_orc_dispose(CodegenContext *ctx, LLVMOrcLLJITRef jit,
                                 LLVMOrcThreadSafeContextRef tsc) {
     if (jit) {
         LLVMErrorRef err = LLVMOrcDisposeLLJIT(jit);
-        if (err) codegen_report_llvm_error("ORC: LLJIT disposal failed", err);
+        if (err)
+            codegen_report_llvm_error(ctx, "ORC: LLJIT disposal failed", err);
     }
     if (tsc)
         LLVMOrcDisposeThreadSafeContext(tsc);
@@ -5757,6 +7248,9 @@ static int jit_eval_refinement(CodegenContext *ctx,
             if (je) {
                 je->is_closure_abi = e->is_closure_abi;
                 je->closure_env   = e->closure_env;
+                memcpy(je->closure_env_key, e->closure_env_key,
+                       sizeof(je->closure_env_key));
+                je->closure_env_key_valid = e->closure_env_key_valid;
                 je->lifted_count   = e->lifted_count;
                 env_entry_set_source_ast(je, e->source_ast, false);
             }
@@ -5781,7 +7275,6 @@ static int jit_eval_refinement(CodegenContext *ctx,
                               &refs, &ref_count, ctx->env);
             for (int ri = 0; ri < ref_count; ri++) {
                 EnvEntry *ue = env_lookup(ctx->env, refs[ri]);
-                free(refs[ri]);
                 if (!ue || ue->kind != ENV_FUNC || !ue->source_ast) continue;
                 if (LLVMGetNamedFunction(tmp_mod, refs[ri])) continue;
                 /* Recompile this function into the JIT module */
@@ -5834,6 +7327,8 @@ static int jit_eval_refinement(CodegenContext *ctx,
                 }
                 if (usaved) LLVMPositionBuilderAtEnd(tmp_bld, usaved);
             }
+            for (int ri = 0; ri < ref_count; ri++)
+                free(refs[ri]);
             free(refs);
         }
 
@@ -5922,7 +7417,7 @@ static int jit_eval_refinement(CodegenContext *ctx,
                 LLVMValueRef f = LLVMGetFirstFunction(tmp_mod);
                 while (f) {
                     LLVMValueRef next = LLVMGetNextFunction(f);
-                    if (LLVMCountBasicBlocks(f) == 0) {
+                    if (LLVMCountBasicBlocks(f) == 0 && LLVMGetFirstUse(f)) {
                         const char *fname = LLVMGetValueName(f);
                         if (strncmp(fname, "rt_", 3) != 0 &&
                             strncmp(fname, "__monad_", 8) != 0) {
@@ -6006,7 +7501,7 @@ static int jit_eval_refinement(CodegenContext *ctx,
         LLVMOrcLLJITRef eval_jit = NULL;
         LLVMOrcThreadSafeContextRef eval_tsc = NULL;
         LLVMOrcExecutorAddress fn_addr = 0;
-        if (!codegen_orc_add_module_and_lookup(&eval_ctx, &tmp_mod, wrap_name,
+        if (!codegen_orc_add_module_and_lookup(ctx, &eval_ctx, &tmp_mod, wrap_name,
                                                &eval_jit, &eval_tsc, &fn_addr)) {
             goto cleanup;
         }
@@ -6024,7 +7519,7 @@ static int jit_eval_refinement(CodegenContext *ctx,
         }
         LLVMDisposeBuilder(tmp_bld);
         tmp_bld = NULL;
-        codegen_orc_dispose(eval_jit, eval_tsc);
+        codegen_orc_dispose(ctx, eval_jit, eval_tsc);
 
     } else {
         LLVMBuildRet(tmp_bld, LLVMConstInt(i1, 1, 0));
@@ -6043,6 +7538,11 @@ cleanup:
 static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, Type **out_type, AST *ast, bool *out_is_method, LLVMValueRef *out_self) {
     const char *first_dot = strchr(symbol, '.');
     if (!first_dot || first_dot == symbol) return NULL; // Not a dot-chain
+    /* A dotted spelling can name a module-qualified function as well as a
+     * value-field chain. Prefer an exact binding and let ordinary symbol
+     * resolution handle it before interpreting the prefix as a value. */
+    if (env_lookup(ctx->env, symbol))
+        return NULL;
 
     char var_name[256];
     size_t vlen = first_dot - symbol;
@@ -6173,11 +7673,12 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
         }
 
         if (!type_name_str) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot use dot-access on "
-                          "'%s' of type '%s' (no type name resolvable)",
-                          parser_get_filename(), ast->line, ast->column,
-                          var_name,
-                          current_lay ? type_to_string(current_lay) : "<none>");
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INVALID_FIELD_ACCESS, ast,
+                "cannot use dot-access on '%s' of type '%s' "
+                "(no type name resolvable)",
+                var_name,
+                current_lay ? type_to_string(current_lay) : "<none>");
             return NULL;
         }
 
@@ -6195,22 +7696,22 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
 
             EnvEntry *predicate_entry = env_lookup(ctx->env, predicate_key);
             if (predicate_entry && predicate_entry->func_ref) {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: type '%s' has no method '%s'; did you mean '%s?'?",
-                              parser_get_filename(), ast->line, ast->column,
-                              type_name_str, rest_of_chain, rest_of_chain);
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_NO_METHOD_FOR_TYPE, ast,
+                                 "type '%s' has no method '%s'; did you mean '%s?'?",
+                                 type_name_str, rest_of_chain, rest_of_chain);
             }
 
             if (current_lay->kind == TYPE_APP && type_name_str[0] >= 'A' &&
                 type_name_str[0] <= 'Z') {
-                CODEGEN_ERROR(ctx,
-                    "%s:%d:%d: error: type '%s' has no method '%s' in scope\n"
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_NO_METHOD_FOR_TYPE, ast,
+                    "type '%s' has no method '%s' in scope\n"
                     "    Hint: the type name in an annotation does not import its module; try `import Data.%s`",
-                    parser_get_filename(), ast->line, ast->column,
                     type_name_str, rest_of_chain, type_name_str);
             }
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: type '%s' has no method '%s'",
-                          parser_get_filename(), ast->line, ast->column,
-                          type_name_str, rest_of_chain);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_NO_METHOD_FOR_TYPE, ast,
+                             "type '%s' has no method '%s'",
+                             type_name_str, rest_of_chain);
             return NULL;
         }
 
@@ -6271,8 +7772,8 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
     LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
 
     if (!base_entry->value) {
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: unbound variable or null value: %s",
-                      parser_get_filename(), ast->line, ast->column, var_name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_UNRESOLVED_NAME, ast,
+                         "unbound variable or null value: %s", var_name);
         return NULL;
     }
 
@@ -6296,6 +7797,15 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
         } else {
             strncpy(field_name, p, sizeof(field_name) - 1);
             field_name[sizeof(field_name) - 1] = '\0';
+        }
+
+        if (current_lay->kind == TYPE_LAYOUT &&
+            current_lay->layout_field_count == 0 &&
+            current_lay->layout_name) {
+            Type *member = codegen_family_layout_with_field(
+                ctx, current_lay->layout_name, field_name);
+            if (member)
+                current_lay = member;
         }
 
         int field_idx = -1;
@@ -6338,9 +7848,9 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
                 }
                 return mentry->func_ref;
             }
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: layout '%s' has no field '%s'",
-                          parser_get_filename(), ast->line, ast->column,
-                          current_lay->layout_name, field_name);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_UNKNOWN_LAYOUT_FIELD, ast,
+                             "layout '%s' has no field '%s'",
+                             current_lay->layout_name, field_name);
             return NULL;
         }
 
@@ -6357,8 +7867,10 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
             struct_llvm = LLVMGetTypeByName2(ctx->context, sname);
         }
         if (!struct_llvm) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: LLVM struct type for '%s' not found",
-                          parser_get_filename(), ast->line, ast->column, current_lay->layout_name);
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INTERNAL_CODEGEN_LAYOUT_TYPE_MISSING, ast,
+                "LLVM struct type for '%s' not found",
+                current_lay->layout_name ? current_lay->layout_name : "?");
             return NULL;
         }
 
@@ -6372,8 +7884,10 @@ static LLVMValueRef codegen_dot_chain(CodegenContext *ctx, const char *symbol, T
         // If this isn't the last field, continue chaining the GEP
         if (next_dot) {
             if (current_lay->kind != TYPE_LAYOUT) {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: field '%s' is not a layout type, cannot access nested fields",
-                              parser_get_filename(), ast->line, ast->column, field_name);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INVALID_FIELD_ACCESS, ast,
+                    "field '%s' is not a layout type, cannot access nested fields",
+                    field_name);
                 return NULL;
             }
             // DO NOT LOAD! current_ptr is already the pointer to the nested struct.
@@ -6448,7 +7962,7 @@ static LLVMValueRef codegen_lvalue(CodegenContext *ctx, AST *ast, Type **out_typ
             LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
             LLVMTypeRef arr_llvm = type_to_llvm(ctx, arr_type);
 
-            if (arr_type->arr_is_fat) {
+            if (type_arr_runtime_sized(arr_type)) {
                 LLVMTypeRef fat_ptr_t = arr_llvm;
                 LLVMValueRef fat = LLVMBuildLoad2(ctx->builder, fat_ptr_t, arr_ptr, "fat_ptr");
                 Type *et = arr_type->arr_element_type;
@@ -6503,14 +8017,20 @@ static LLVMValueRef codegen_lvalue(CodegenContext *ctx, AST *ast, Type **out_typ
 
         EnvEntry *entry = env_lookup(ctx->env, ast->symbol);
         if (!entry) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: unbound variable: %s", parser_get_filename(), ast->line, ast->column, ast->symbol);
-            return NULL;
+            char message[512];
+            snprintf(message, sizeof(message), "unbound variable: %s",
+                     ast->symbol);
+            codegen_error_with_id(ctx, MON_DIAG_UNRESOLVED_NAME,
+                                  parser_get_filename(), ast->line,
+                                  ast->column, ast->end_column, message);
         }
         if (out_type) *out_type = entry->type;
 
         if (entry->kind == ENV_FUNC) return entry->func_ref;
         if (entry->kind == ENV_BUILTIN) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot take address of builtin '%s'", parser_get_filename(), ast->line, ast->column, ast->symbol);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_VALUE_NOT_ADDRESSABLE, ast,
+                             "cannot take address of built-in '%s'",
+                             ast->symbol);
             return NULL;
         }
 
@@ -6531,17 +8051,22 @@ static LLVMValueRef codegen_lvalue(CodegenContext *ctx, AST *ast, Type **out_typ
         return target;
     }
 
-    CODEGEN_ERROR(ctx, "%s:%d:%d: error: expression is not an lvalue", parser_get_filename(), ast->line, ast->column);
+    CODEGEN_ERROR_AT(ctx, MON_DIAG_NON_LVALUE_ASSIGNMENT_TARGET, ast,
+                     "expression is not an lvalue");
     return NULL;
 }
 
 #define REQUIRE_ARGS(expected) \
     if (ast->list.count != (expected) + 1) \
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: '%s' requires %d argument(s)", parser_get_filename(), ast->line, ast->column, head->symbol, (expected))
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast, \
+                         "'%s' requires %d argument(s)", head->symbol, \
+                         (expected))
 
 #define REQUIRE_MIN_ARGS(expected) \
     if (ast->list.count < (expected) + 1) \
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: '%s' requires at least %d argument(s)", parser_get_filename(), ast->line, ast->column, head->symbol, (expected))
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast, \
+                         "'%s' requires at least %d argument(s)", \
+                         head->symbol, (expected))
 
 LLVMValueRef codegen_current_fn_zero_value(CodegenContext *ctx) {
     LLVMValueRef cur_fn = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
@@ -6652,6 +8177,277 @@ static bool codegen_define_lambda_parts(AST *ast, const char **out_name,
     return true;
 }
 
+static bool codegen_module_exports(const AST *module_decl,
+                                   const char *member_name) {
+    if (!module_decl || module_decl->type != AST_LIST ||
+        module_decl->list.count < 3 || !member_name)
+        return false;
+    const AST *head = module_decl->list.items[0];
+    const AST *exports = module_decl->list.items[2];
+    if (!head || head->type != AST_SYMBOL ||
+        strcmp(head->symbol, "module") != 0 ||
+        !exports || exports->type != AST_ARRAY)
+        return false;
+    for (size_t i = 0; i < exports->array.element_count; i++) {
+        const AST *item = exports->array.elements[i];
+        if (item && item->type == AST_SYMBOL && item->symbol &&
+            strcmp(item->symbol, member_name) == 0)
+            return true;
+    }
+    return false;
+}
+
+static TypeScheme *codegen_annotated_lambda_scheme(InferCtx *infer,
+                                                    InferEnv *environment,
+                                                    const AST *lambda) {
+    if (!infer || !environment || !lambda || lambda->type != AST_LAMBDA ||
+        !lambda->lambda.return_type)
+        return NULL;
+
+    Type *type = type_from_name(lambda->lambda.return_type);
+    if (!type)
+        return NULL;
+    for (int i = lambda->lambda.param_count - 1; i >= 0; i--) {
+        const ASTParam *parameter = &lambda->lambda.params[i];
+        if (parameter->is_rest || !parameter->type_name) {
+            type_free(type);
+            return NULL;
+        }
+        Type *parameter_type = type_from_name(parameter->type_name);
+        if (!parameter_type) {
+            type_free(type);
+            return NULL;
+        }
+        type = type_arrow(parameter_type, type);
+    }
+    return infer_generalise(infer, type, environment);
+}
+
+static bool codegen_ast_mentions_symbol(const AST *ast, const char *name) {
+    if (!ast || !name)
+        return false;
+    switch (ast->type) {
+    case AST_SYMBOL:
+        return ast->symbol && strcmp(ast->symbol, name) == 0;
+    case AST_LIST:
+        for (size_t i = 0; i < ast->list.count; i++)
+            if (codegen_ast_mentions_symbol(ast->list.items[i], name))
+                return true;
+        return false;
+    case AST_LAMBDA:
+        if (codegen_ast_mentions_symbol(ast->lambda.pattern_match, name))
+            return true;
+        for (int i = 0; i < ast->lambda.body_count; i++)
+            if (codegen_ast_mentions_symbol(ast->lambda.body_exprs[i], name))
+                return true;
+        return false;
+    case AST_ARRAY:
+        for (size_t i = 0; i < ast->array.element_count; i++)
+            if (codegen_ast_mentions_symbol(ast->array.elements[i], name))
+                return true;
+        return false;
+    case AST_RANGE:
+        return codegen_ast_mentions_symbol(ast->range.start, name) ||
+               codegen_ast_mentions_symbol(ast->range.step, name) ||
+               codegen_ast_mentions_symbol(ast->range.end, name);
+    case AST_SET:
+        for (size_t i = 0; i < ast->set.element_count; i++)
+            if (codegen_ast_mentions_symbol(ast->set.elements[i], name))
+                return true;
+        return false;
+    case AST_MAP:
+        for (size_t i = 0; i < ast->map.count; i++)
+            if (codegen_ast_mentions_symbol(ast->map.keys[i], name) ||
+                codegen_ast_mentions_symbol(ast->map.vals[i], name))
+                return true;
+        return false;
+    case AST_PMATCH:
+        for (int i = 0; i < ast->pmatch.clause_count; i++) {
+            ASTPMatchClause *clause = &ast->pmatch.clauses[i];
+            if (codegen_ast_mentions_symbol(clause->body, name))
+                return true;
+            for (int j = 0; j < clause->guard_count; j++)
+                if (codegen_ast_mentions_symbol(clause->guard_conds[j], name) ||
+                    codegen_ast_mentions_symbol(clause->guard_bodies[j], name))
+                    return true;
+        }
+        return false;
+    case AST_JUDGMENT:
+        return codegen_ast_mentions_symbol(ast->judgment.context, name) ||
+               codegen_ast_mentions_symbol(ast->judgment.expression, name) ||
+               codegen_ast_mentions_symbol(ast->judgment.equal_to, name) ||
+               codegen_ast_mentions_symbol(ast->judgment.claimed_type, name);
+    case AST_TESTS:
+        for (int i = 0; i < ast->tests.count; i++)
+            if (codegen_ast_mentions_symbol(ast->tests.assertions[i], name))
+                return true;
+        return false;
+    default:
+        return false;
+    }
+}
+
+static bool codegen_class_default_mentions_symbol(
+    const TypeClassRegistry *registry, const char *name) {
+    if (!registry || !name)
+        return false;
+    for (int i = 0; i < registry->class_count; i++) {
+        const TCClass *class_decl = &registry->classes[i];
+        for (int j = 0; j < class_decl->default_count; j++)
+            if (codegen_ast_mentions_symbol(class_decl->default_bodies[j], name))
+                return true;
+    }
+    return false;
+}
+
+static void codegen_register_primitive_value(CodegenContext *ctx,
+                                            const char *name,
+                                            const Type *signature,
+                                            TypeScheme *scheme,
+                                            AST *source_ast) {
+    if (!ctx || !name || !signature)
+        return;
+
+    int parameter_count = 0;
+    for (const Type *part = signature; part && part->kind == TYPE_ARROW;
+         part = part->arrow_ret)
+        parameter_count++;
+    if (parameter_count == 0)
+        return;
+
+    LLVMTypeRef *llvm_parameters =
+        malloc(sizeof(*llvm_parameters) * (size_t)parameter_count);
+    EnvParam *parameters = calloc((size_t)parameter_count, sizeof(*parameters));
+    if (!llvm_parameters || !parameters) {
+        free(llvm_parameters);
+        free(parameters);
+        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, 1, 1,
+                        "out of memory while registering primitive '%s'",
+                        name);
+    }
+
+    const Type *part = signature;
+    for (int i = 0; i < parameter_count; i++, part = part->arrow_ret) {
+        Type *parameter_type = type_clone(part->arrow_param);
+        llvm_parameters[i] = type_to_llvm(ctx, parameter_type);
+        parameters[i].name = malloc(24);
+        if (!parameters[i].name)
+            READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, 1, 1,
+                            "out of memory while registering primitive '%s'",
+                            name);
+        snprintf(parameters[i].name, 24, "arg%d", i);
+        parameters[i].type = parameter_type;
+    }
+
+    Type *return_type = type_clone((Type *)part);
+    LLVMTypeRef llvm_return = type_to_llvm(ctx, return_type);
+    LLVMTypeRef function_type =
+        LLVMFunctionType(llvm_return, llvm_parameters, parameter_count, 0);
+    free(llvm_parameters);
+
+    LLVMValueRef function = LLVMGetNamedFunction(ctx->module, name);
+    if (!function) {
+        function = LLVMAddFunction(ctx->module, name, function_type);
+        LLVMSetLinkage(function, LLVMExternalLinkage);
+    }
+    env_insert_func(ctx->env, name, parameters, parameter_count, return_type,
+                    function, NULL, NULL);
+    EnvEntry *entry = env_lookup(ctx->env, name);
+    if (entry) {
+        entry->is_closure_abi = false;
+        entry->lifted_count = 0;
+        entry->is_primitive = true;
+        env_entry_set_source_ast(entry, ast_clone(source_ast), true);
+        if (scheme)
+            env_set_scheme(ctx->env, name, scheme);
+    }
+}
+
+static void codegen_predeclare_module_signatures(CodegenContext *ctx,
+                                                 AST **exprs, size_t count,
+                                                 size_t first_code) {
+    if (!ctx || !exprs)
+        return;
+    const AST *module_decl = NULL;
+    const char *module_name = NULL;
+    for (size_t i = 0; i < count; i++) {
+        AST *expression = exprs[i];
+        if (!expression || expression->type != AST_LIST ||
+            expression->list.count < 2)
+            continue;
+        AST *head = expression->list.items[0];
+        AST *name = expression->list.items[1];
+        if (head && head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "module") == 0 && name &&
+            name->type == AST_SYMBOL) {
+            module_decl = expression;
+            module_name = name->symbol;
+            break;
+        }
+    }
+    if (!module_name)
+        return;
+
+    InferEnv *environment = env_get_infer(ctx->env);
+    InferCtx *infer = environment
+                          ? infer_ctx_create(environment, ctx->env->dep_ctx,
+                                             parser_get_filename())
+                          : NULL;
+    infer_ctx_set_diagnostic_format(infer, ctx->diagnostic_policy.format);
+    if (!infer)
+        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, 1, 1,
+                     "out of memory while predeclaring module signatures");
+
+    for (size_t i = first_code; i < count; i++) {
+        AST *expression = exprs[i];
+        if (expression && expression->type == AST_JUDGMENT &&
+            expression->is_primitive) {
+            (void)infer_toplevel(infer, expression);
+            AST *name = expression->judgment.expression;
+            TypeScheme *scheme =
+                name && name->type == AST_SYMBOL
+                    ? infer_env_lookup(infer, name->symbol)
+                    : NULL;
+            if (scheme && scheme->type)
+                codegen_register_primitive_value(ctx, name->symbol,
+                                                 scheme->type, scheme,
+                                                 expression);
+        }
+    }
+
+    size_t module_name_length = strlen(module_name);
+    for (size_t i = first_code; i < count; i++) {
+        const char *name = NULL;
+        AST *lambda = NULL;
+        if (!codegen_define_lambda_parts(exprs[i], &name, &lambda))
+            continue;
+        if (strncmp(name, module_name, module_name_length) != 0 ||
+            name[module_name_length] != '.')
+            continue;
+        const char *member_name = name + module_name_length + 1;
+        if (!member_name[0])
+            continue;
+
+        TypeScheme *scheme = codegen_annotated_lambda_scheme(
+            infer, environment, lambda);
+        if (!scheme)
+            continue;
+        if (!infer_env_lookup(infer, name))
+            infer_env_insert(environment, name, scheme);
+        else
+            scheme_free(scheme);
+
+        if (codegen_module_exports(module_decl, member_name) &&
+            !infer_env_lookup(infer, member_name)) {
+            TypeScheme *alias_scheme = infer_env_lookup(infer, name);
+            if (alias_scheme)
+                infer_env_insert(environment, member_name,
+                                 scheme_clone(alias_scheme));
+        }
+    }
+    infer_ctx_free(infer);
+}
+
 static Type *codegen_type_from_annotation_soft(CodegenContext *ctx,
                                                const char *type_name) {
     if (!type_name)
@@ -6692,6 +8488,807 @@ static Type *codegen_type_from_annotation_soft(CodegenContext *ctx,
     return type_unknown();
 }
 
+static Type *codegen_class_type_variable_projection(const Type *signature_type,
+                                                    const Type *actual_type,
+                                                    int variable_id) {
+    if (!signature_type || !actual_type)
+        return NULL;
+    if (signature_type->kind == TYPE_VAR &&
+        signature_type->var_id == variable_id)
+        return type_clone((Type *)actual_type);
+    if (signature_type->kind != actual_type->kind)
+        return NULL;
+
+    switch (signature_type->kind) {
+    case TYPE_COLL:
+    case TYPE_VARIADIC:
+    case TYPE_PTR:
+    case TYPE_OPTIONAL:
+      return codegen_class_type_variable_projection(
+          signature_type->element_type, actual_type->element_type, variable_id);
+    case TYPE_APP:
+      if (!signature_type->app_constructor || !actual_type->app_constructor ||
+          strcmp(signature_type->app_constructor,
+                 actual_type->app_constructor) != 0)
+        return NULL;
+      return codegen_class_type_variable_projection(
+          signature_type->app_arg, actual_type->app_arg, variable_id);
+    case TYPE_ARR:
+      return codegen_class_type_variable_projection(
+          signature_type->arr_element_type, actual_type->arr_element_type,
+          variable_id);
+    case TYPE_LIST: {
+      int count = signature_type->list_count < actual_type->list_count
+                      ? signature_type->list_count
+                      : actual_type->list_count;
+      for (int i = 0; i < count; i++) {
+        Type *projected = codegen_class_type_variable_projection(
+            signature_type->list_types[i], actual_type->list_types[i],
+            variable_id);
+        if (projected)
+          return projected;
+      }
+      return NULL;
+    }
+    case TYPE_MAP: {
+      Type *projected = codegen_class_type_variable_projection(
+          signature_type->map_key_type, actual_type->map_key_type, variable_id);
+      return projected ? projected
+                       : codegen_class_type_variable_projection(
+                             signature_type->map_value_type,
+                             actual_type->map_value_type, variable_id);
+    }
+    case TYPE_ARROW: {
+      Type *projected = codegen_class_type_variable_projection(
+          signature_type->arrow_param, actual_type->arrow_param, variable_id);
+      return projected ? projected
+                       : codegen_class_type_variable_projection(
+                             signature_type->arrow_ret, actual_type->arrow_ret,
+                             variable_id);
+    }
+    default:
+      return NULL;
+    }
+}
+
+static Type *codegen_collection_element_type_from_ast(CodegenContext *ctx,
+                                                      AST *argument) {
+    Type *actual_type = codegen_call_arg_static_type(ctx, argument);
+    if (actual_type) {
+        if ((actual_type->kind == TYPE_COLL ||
+             actual_type->kind == TYPE_VARIADIC ||
+             actual_type->kind == TYPE_PTR ||
+             actual_type->kind == TYPE_OPTIONAL) &&
+            actual_type->element_type) {
+            Type *element_type = type_clone(actual_type->element_type);
+            type_free(actual_type);
+            return element_type;
+        }
+        if (actual_type->kind == TYPE_LAYOUT && actual_type->layout_name) {
+            const char *element_name = NULL;
+            if (strncmp(actual_type->layout_name, "Coll :: ", 8) == 0)
+                element_name = actual_type->layout_name + 8;
+            else if (strncmp(actual_type->layout_name, "Coll ", 5) == 0)
+                element_name = actual_type->layout_name + 5;
+            if (element_name) {
+                Type *element_type = type_from_name(element_name);
+                type_free(actual_type);
+                return element_type;
+            }
+        }
+        type_free(actual_type);
+    }
+
+    if (argument && argument->type == AST_LIST && argument->list.count > 1 &&
+        argument->list.items[0] &&
+        argument->list.items[0]->type == AST_SYMBOL &&
+        strcmp(argument->list.items[0]->symbol, "list") == 0)
+        return codegen_call_arg_static_type(ctx, argument->list.items[1]);
+    if (argument && argument->type == AST_ARRAY &&
+        argument->array.element_count > 0)
+        return codegen_call_arg_static_type(ctx, argument->array.elements[0]);
+    return NULL;
+}
+
+static Type *codegen_method_class_argument_type(
+    TypeClassRegistry *registry, const char *class_name,
+    const char *method_name, int argument_index, CodegenContext *ctx,
+    AST *actual_argument) {
+    TCClass *class_decl = tc_find_class(registry, class_name);
+    if (!class_decl || !class_decl->type_var || argument_index < 0 ||
+        !actual_argument)
+        return NULL;
+
+    TCMethod *method = NULL;
+    for (int i = 0; i < class_decl->method_count; i++) {
+      if (class_decl->methods[i].name &&
+          class_decl->methods[i].type_str &&
+          strcmp(class_decl->methods[i].name, method_name) == 0) {
+        method = &class_decl->methods[i];
+        break;
+      }
+    }
+    if (!method)
+      return NULL;
+
+    Type *class_variable = type_from_name(class_decl->type_var);
+    if (!class_variable || class_variable->kind != TYPE_VAR) {
+      type_free(class_variable);
+      return NULL;
+    }
+    size_t signature_length = strlen(method->type_str);
+    char *signature_text = malloc(signature_length + sizeof("Fn :: "));
+    if (!signature_text) {
+      type_free(class_variable);
+      return NULL;
+    }
+    snprintf(signature_text, signature_length + sizeof("Fn :: "), "Fn :: %s",
+             method->type_str);
+    Type *signature = type_parse_fn_arrow(signature_text);
+    free(signature_text);
+    Type *parameter = signature;
+    for (int i = 0; parameter && i < argument_index; i++) {
+      if (parameter->kind != TYPE_ARROW) {
+        parameter = NULL;
+        break;
+      }
+      parameter = parameter->arrow_ret;
+    }
+    if (!parameter || parameter->kind != TYPE_ARROW) {
+      type_free(signature);
+      type_free(class_variable);
+      return NULL;
+    }
+
+    Type *actual_type = codegen_call_arg_static_type(ctx, actual_argument);
+    if (actual_type && ctx->current_type_substitution &&
+        ctx->current_type_substitution->count > 0) {
+        TypeSubst *substitution = ctx->current_type_substitution;
+        Type *specialized_type = infer_substitute_type_vars(
+            actual_type, substitution->from, substitution->to,
+            substitution->count);
+        type_free(actual_type);
+        actual_type = specialized_type;
+    }
+    Type *projection = codegen_class_type_variable_projection(
+        parameter->arrow_param, actual_type, class_variable->var_id);
+    if (!projection && parameter->arrow_param &&
+        (parameter->arrow_param->kind == TYPE_COLL ||
+         (parameter->arrow_param->kind == TYPE_LAYOUT &&
+          parameter->arrow_param->layout_name &&
+          (strncmp(parameter->arrow_param->layout_name, "Coll :: ", 8) == 0 ||
+           strncmp(parameter->arrow_param->layout_name, "Coll ", 5) == 0)))) {
+        Type *signature_element =
+            parameter->arrow_param->kind == TYPE_COLL
+                ? type_clone(parameter->arrow_param->element_type)
+                : type_from_name(
+                      parameter->arrow_param->layout_name +
+                      (strncmp(parameter->arrow_param->layout_name,
+                               "Coll :: ", 8) == 0
+                           ? 8
+                           : 5));
+        Type *actual_element =
+            codegen_collection_element_type_from_ast(ctx, actual_argument);
+        projection = codegen_class_type_variable_projection(
+            signature_element, actual_element, class_variable->var_id);
+        type_free(signature_element);
+        type_free(actual_element);
+    }
+    type_free(actual_type);
+    type_free(signature);
+    type_free(class_variable);
+    return projection;
+}
+
+static TCInstance *codegen_find_exact_instance(TypeClassRegistry *registry,
+                                               const char *class_name,
+                                               const char *type_name) {
+    if (!registry || !class_name || !type_name)
+        return NULL;
+    for (int i = 0; i < registry->instance_count; i++) {
+        TCInstance *instance = &registry->instances[i];
+        if (!instance->is_template &&
+            strcmp(instance->class_name, class_name) == 0 &&
+            strcmp(instance->type_name, type_name) == 0)
+            return instance;
+    }
+    return NULL;
+}
+
+static void codegen_clear_inferred_types(AST *ast);
+
+static void codegen_clear_pattern_inferred_types(ASTPattern *pattern) {
+    if (!pattern)
+        return;
+    for (int i = 0; i < pattern->element_count; i++)
+        codegen_clear_pattern_inferred_types(&pattern->elements[i]);
+    for (int i = 0; i < pattern->ctor_field_count; i++)
+        codegen_clear_pattern_inferred_types(&pattern->ctor_fields[i]);
+    codegen_clear_pattern_inferred_types(pattern->tail);
+    if (pattern->kind == PAT_VALUE_EXPR)
+        codegen_clear_inferred_types(pattern->value_expr);
+}
+
+static void codegen_clear_inferred_types(AST *ast) {
+    if (!ast)
+        return;
+    type_free(ast->inferred_type);
+    ast->inferred_type = NULL;
+
+    switch (ast->type) {
+    case AST_LIST:
+    case AST_ADDRESS_OF:
+        for (size_t i = 0; i < ast->list.count; i++)
+            codegen_clear_inferred_types(ast->list.items[i]);
+        break;
+    case AST_ARRAY:
+        for (size_t i = 0; i < ast->array.element_count; i++)
+            codegen_clear_inferred_types(ast->array.elements[i]);
+        break;
+    case AST_LAMBDA:
+        for (int i = 0; i < ast->lambda.body_count; i++)
+            codegen_clear_inferred_types(ast->lambda.body_exprs[i]);
+        codegen_clear_inferred_types(ast->lambda.pattern_match);
+        break;
+    case AST_REFINEMENT:
+        codegen_clear_inferred_types(ast->refinement.predicate);
+        break;
+    case AST_TESTS:
+        for (int i = 0; i < ast->tests.count; i++)
+            codegen_clear_inferred_types(ast->tests.assertions[i]);
+        break;
+    case AST_RANGE:
+        codegen_clear_inferred_types(ast->range.start);
+        codegen_clear_inferred_types(ast->range.step);
+        codegen_clear_inferred_types(ast->range.end);
+        break;
+    case AST_SET:
+        for (size_t i = 0; i < ast->set.element_count; i++)
+            codegen_clear_inferred_types(ast->set.elements[i]);
+        break;
+    case AST_MAP:
+        for (size_t i = 0; i < ast->map.count; i++) {
+            codegen_clear_inferred_types(ast->map.keys[i]);
+            codegen_clear_inferred_types(ast->map.vals[i]);
+        }
+        break;
+    case AST_PMATCH:
+        for (int i = 0; i < ast->pmatch.clause_count; i++) {
+            ASTPMatchClause *clause = &ast->pmatch.clauses[i];
+            for (int j = 0; j < clause->pattern_count; j++)
+                codegen_clear_pattern_inferred_types(&clause->patterns[j]);
+            codegen_clear_inferred_types(clause->body);
+            for (int j = 0; j < clause->guard_count; j++) {
+                codegen_clear_inferred_types(clause->guard_conds[j]);
+                codegen_clear_inferred_types(clause->guard_bodies[j]);
+            }
+        }
+        break;
+    case AST_TYPE_SET:
+        for (size_t i = 0; i < ast->type_set.member_count; i++)
+            codegen_clear_inferred_types(ast->type_set.members[i]);
+        break;
+    case AST_JUDGMENT:
+        codegen_clear_inferred_types(ast->judgment.context);
+        codegen_clear_inferred_types(ast->judgment.expression);
+        codegen_clear_inferred_types(ast->judgment.equal_to);
+        codegen_clear_inferred_types(ast->judgment.claimed_type);
+        break;
+    default:
+        break;
+    }
+}
+
+static void codegen_substitute_inferred_types(
+    AST *ast, const TypeSubst *substitution);
+
+static void codegen_substitute_pattern_inferred_types(
+    ASTPattern *pattern, const TypeSubst *substitution) {
+    if (!pattern)
+        return;
+    for (int i = 0; i < pattern->element_count; i++)
+        codegen_substitute_pattern_inferred_types(
+            &pattern->elements[i], substitution);
+    for (int i = 0; i < pattern->ctor_field_count; i++)
+        codegen_substitute_pattern_inferred_types(
+            &pattern->ctor_fields[i], substitution);
+    codegen_substitute_pattern_inferred_types(pattern->tail, substitution);
+    if (pattern->kind == PAT_VALUE_EXPR)
+        codegen_substitute_inferred_types(pattern->value_expr, substitution);
+}
+
+static void codegen_substitute_inferred_types(
+    AST *ast, const TypeSubst *substitution) {
+    if (!ast || !substitution || substitution->count <= 0)
+        return;
+    if (ast->inferred_type) {
+        Type *specialized = infer_substitute_type_vars(
+            ast->inferred_type, substitution->from, substitution->to,
+            (size_t)substitution->count);
+        if (specialized) {
+            type_free(ast->inferred_type);
+            ast->inferred_type = specialized;
+        }
+    }
+
+    switch (ast->type) {
+    case AST_LIST:
+    case AST_ADDRESS_OF:
+        for (size_t i = 0; i < ast->list.count; i++)
+            codegen_substitute_inferred_types(ast->list.items[i],
+                                              substitution);
+        break;
+    case AST_ARRAY:
+        for (size_t i = 0; i < ast->array.element_count; i++)
+            codegen_substitute_inferred_types(ast->array.elements[i],
+                                              substitution);
+        break;
+    case AST_LAMBDA:
+        for (int i = 0; i < ast->lambda.body_count; i++)
+            codegen_substitute_inferred_types(ast->lambda.body_exprs[i],
+                                              substitution);
+        codegen_substitute_inferred_types(ast->lambda.pattern_match,
+                                          substitution);
+        break;
+    case AST_REFINEMENT:
+        codegen_substitute_inferred_types(ast->refinement.predicate,
+                                          substitution);
+        break;
+    case AST_TESTS:
+        for (int i = 0; i < ast->tests.count; i++)
+            codegen_substitute_inferred_types(ast->tests.assertions[i],
+                                              substitution);
+        break;
+    case AST_RANGE:
+        codegen_substitute_inferred_types(ast->range.start, substitution);
+        codegen_substitute_inferred_types(ast->range.step, substitution);
+        codegen_substitute_inferred_types(ast->range.end, substitution);
+        break;
+    case AST_SET:
+        for (size_t i = 0; i < ast->set.element_count; i++)
+            codegen_substitute_inferred_types(ast->set.elements[i],
+                                              substitution);
+        break;
+    case AST_MAP:
+        for (size_t i = 0; i < ast->map.count; i++) {
+            codegen_substitute_inferred_types(ast->map.keys[i],
+                                              substitution);
+            codegen_substitute_inferred_types(ast->map.vals[i],
+                                              substitution);
+        }
+        break;
+    case AST_PMATCH:
+        for (int i = 0; i < ast->pmatch.clause_count; i++) {
+            ASTPMatchClause *clause = &ast->pmatch.clauses[i];
+            for (int j = 0; j < clause->pattern_count; j++)
+                codegen_substitute_pattern_inferred_types(
+                    &clause->patterns[j], substitution);
+            codegen_substitute_inferred_types(clause->body, substitution);
+            for (int j = 0; j < clause->guard_count; j++) {
+                codegen_substitute_inferred_types(clause->guard_conds[j],
+                                                  substitution);
+                codegen_substitute_inferred_types(clause->guard_bodies[j],
+                                                  substitution);
+            }
+        }
+        break;
+    case AST_TYPE_SET:
+        for (size_t i = 0; i < ast->type_set.member_count; i++)
+            codegen_substitute_inferred_types(ast->type_set.members[i],
+                                              substitution);
+        break;
+    case AST_JUDGMENT:
+        codegen_substitute_inferred_types(ast->judgment.context,
+                                          substitution);
+        codegen_substitute_inferred_types(ast->judgment.expression,
+                                          substitution);
+        codegen_substitute_inferred_types(ast->judgment.equal_to,
+                                          substitution);
+        codegen_substitute_inferred_types(ast->judgment.claimed_type,
+                                          substitution);
+        break;
+    default:
+        break;
+    }
+}
+
+static TCInstance *codegen_materialize_instance_template(
+    CodegenContext *ctx, TCInstance *template_instance,
+    const Type *concrete_type) {
+    if (!ctx || !ctx->tc_registry || !template_instance ||
+        !template_instance->is_template || !template_instance->source_ast ||
+        !concrete_type)
+        return NULL;
+
+    char *concrete_type_name = strdup(type_to_string((Type *)concrete_type));
+    if (!concrete_type_name)
+        return NULL;
+    TCInstance *existing = codegen_find_exact_instance(
+        ctx->tc_registry, template_instance->class_name, concrete_type_name);
+    if (existing) {
+        free(concrete_type_name);
+        return existing;
+    }
+
+    AST *source = template_instance->source_ast;
+    int constraint_count = source->instance_decl.constraint_count;
+    Type *template_type =
+        type_from_name(source->instance_decl.type_name);
+    if (!template_type) {
+        free(concrete_type_name);
+        return NULL;
+    }
+    size_t substitution_capacity =
+        strlen(source->instance_decl.type_name) +
+        (size_t)constraint_count + 1;
+    if (substitution_capacity > INT_MAX) {
+        type_free(template_type);
+        free(concrete_type_name);
+        return NULL;
+    }
+    TypeSubst substitution = {
+        .count = 0,
+        .from = malloc(sizeof(*substitution.from) * substitution_capacity),
+        .to = calloc(substitution_capacity, sizeof(*substitution.to)),
+    };
+    if (!substitution.from || !substitution.to) {
+        type_free(template_type);
+        free(substitution.from);
+        free(substitution.to);
+        free(concrete_type_name);
+        return NULL;
+    }
+
+    bool supported = true;
+    for (int i = 0; i < constraint_count; i++) {
+        Type *variable =
+            type_from_name(source->instance_decl.constraint_type_vars[i]);
+        if (!variable || variable->kind != TYPE_VAR) {
+            type_free(variable);
+            supported = false;
+            break;
+        }
+        bool already_present = false;
+        for (int j = 0; j < substitution.count; j++)
+            already_present |=
+                substitution.from[j] == variable->var_id;
+        if (!already_present)
+            substitution.from[substitution.count++] = variable->var_id;
+        type_free(variable);
+    }
+
+    if (supported) {
+        Substitution *empty_substitution = subst_create();
+        if (!empty_substitution) {
+            supported = false;
+        } else {
+            infer_free_vars_type(
+                empty_substitution, template_type, substitution.from,
+                &substitution.count, (int)substitution_capacity);
+            subst_free(empty_substitution);
+        }
+    }
+    if (supported) {
+        for (int i = 0; i < substitution.count; i++)
+            substitution.to[i] = type_unknown();
+        mono_unify_formal_actual(template_type, (Type *)concrete_type,
+                                 &substitution);
+        for (int i = 0; i < substitution.count; i++)
+            supported &= substitution.to[i] &&
+                         !mono_type_has_unresolved_part(substitution.to[i]);
+    }
+    type_free(template_type);
+
+    for (int i = 0; supported && i < constraint_count; i++) {
+        Type *constraint_type =
+            type_from_name(source->instance_decl.constraint_type_vars[i]);
+        Type *concrete_constraint_type =
+            constraint_type
+                ? infer_substitute_type_vars(
+                      constraint_type, substitution.from, substitution.to,
+                      (size_t)substitution.count)
+                : NULL;
+        type_free(constraint_type);
+        const char *constraint_type_name =
+            concrete_constraint_type
+                ? tc_instance_type_name_from_type(concrete_constraint_type)
+                : NULL;
+        char *owned_constraint_type_name = NULL;
+        if (!constraint_type_name && concrete_constraint_type) {
+            const char *printed_type =
+                type_to_string(concrete_constraint_type);
+            if (printed_type)
+                owned_constraint_type_name = strdup(printed_type);
+            constraint_type_name = owned_constraint_type_name;
+        }
+        TCInstance *constraint_instance =
+            constraint_type_name
+                ? tc_find_instance(ctx->tc_registry,
+                                   source->instance_decl.constraint_names[i],
+                                   constraint_type_name)
+                : NULL;
+        free(owned_constraint_type_name);
+        supported = constraint_instance && !constraint_instance->is_template;
+        type_free(concrete_constraint_type);
+    }
+
+    for (int i = 0; i < substitution.count; i++)
+        type_free(substitution.to[i]);
+    free(substitution.from);
+    free(substitution.to);
+    if (!supported) {
+        free(concrete_type_name);
+        return NULL;
+    }
+
+    AST *concrete_ast = ast_clone(source);
+    if (!concrete_ast) {
+        free(concrete_type_name);
+        return NULL;
+    }
+    free(concrete_ast->instance_decl.type_name);
+    concrete_ast->instance_decl.type_name = concrete_type_name;
+    for (int i = 0; i < concrete_ast->instance_decl.constraint_count; i++) {
+        free(concrete_ast->instance_decl.constraint_names[i]);
+        free(concrete_ast->instance_decl.constraint_type_vars[i]);
+    }
+    free(concrete_ast->instance_decl.constraint_names);
+    free(concrete_ast->instance_decl.constraint_type_vars);
+    concrete_ast->instance_decl.constraint_names = NULL;
+    concrete_ast->instance_decl.constraint_type_vars = NULL;
+    concrete_ast->instance_decl.constraint_count = 0;
+    for (int i = 0; i < concrete_ast->instance_decl.method_count; i++)
+        codegen_clear_inferred_types(
+            concrete_ast->instance_decl.method_bodies[i]);
+
+    char *class_name = strdup(template_instance->class_name);
+    char *lookup_type_name = strdup(concrete_type_name);
+    if (!class_name || !lookup_type_name) {
+        free(class_name);
+        free(lookup_type_name);
+        ast_free(concrete_ast);
+        return NULL;
+    }
+    tc_register_instance(ctx->tc_registry, concrete_ast, ctx);
+    ast_free(concrete_ast);
+    TCInstance *concrete_instance = codegen_find_exact_instance(
+        ctx->tc_registry, class_name, lookup_type_name);
+    free(class_name);
+    free(lookup_type_name);
+    return concrete_instance;
+}
+
+static TCInstance *codegen_current_constraint_instance(
+    CodegenContext *ctx, const char *class_name,
+    const Type *requested_type) {
+    TypeScheme *scheme =
+        ctx ? (TypeScheme *)ctx->current_function_scheme : NULL;
+    if (!ctx || !class_name || !scheme ||
+        !scheme->class_predicates)
+        return NULL;
+
+    TypeSubst *substitution = ctx->current_type_substitution;
+    Type *resolved_requested = requested_type
+        ? (substitution && substitution->count > 0
+               ? infer_substitute_type_vars(
+                     (Type *)requested_type, substitution->from,
+                     substitution->to, substitution->count)
+               : type_clone((Type *)requested_type))
+        : NULL;
+    TCInstance *matched_instance = NULL;
+    for (size_t i = 0; i < scheme->class_predicate_count; i++) {
+        InferClassPredicate *predicate = &scheme->class_predicates[i];
+        if (!predicate->class_name ||
+            strcmp(predicate->class_name, class_name) != 0 ||
+            !predicate->type)
+            continue;
+        if (!resolved_requested &&
+            (requested_type || scheme->class_predicate_count != 1))
+            continue;
+
+        Type *constraint_type =
+            substitution && substitution->count > 0
+                ? infer_substitute_type_vars(
+                      predicate->type, substitution->from, substitution->to,
+                      substitution->count)
+                : type_clone(predicate->type);
+        bool matches = !resolved_requested ||
+                       types_equal(constraint_type, resolved_requested);
+        if (!matches || !constraint_type ||
+            mono_type_has_unresolved_part(constraint_type)) {
+            type_free(constraint_type);
+            continue;
+        }
+
+        const char *constraint_type_name =
+            tc_instance_type_name_from_type(constraint_type);
+        TCInstance *instance =
+            constraint_type_name
+                ? tc_find_instance(ctx->tc_registry, class_name,
+                                   constraint_type_name)
+                : NULL;
+        if (instance && instance->is_template)
+            instance = codegen_materialize_instance_template(
+                ctx, instance, constraint_type);
+        type_free(constraint_type);
+        if (instance) {
+            matched_instance = instance;
+            break;
+        }
+    }
+    type_free(resolved_requested);
+    return matched_instance;
+}
+
+static Type *codegen_class_method_call_result_type(CodegenContext *ctx,
+                                                    AST *call) {
+    if (!ctx || !ctx->tc_registry || !call || call->type != AST_LIST ||
+        call->list.count == 0 || !call->list.items[0] ||
+        call->list.items[0]->type != AST_SYMBOL)
+        return NULL;
+
+    const char *method_name = call->list.items[0]->symbol;
+    if (!tc_is_method(ctx->tc_registry, method_name))
+        return NULL;
+    EnvEntry *entry = env_lookup(ctx->env, method_name);
+    if ((entry && entry->kind != ENV_FUNC) ||
+        codegen_entry_shadows_class_method(ctx, entry, method_name))
+        return NULL;
+
+    const char *class_name =
+        tc_method_class(ctx->tc_registry, method_name);
+    if (!class_name)
+        return NULL;
+    int class_argument_index = tc_method_class_argument_index(
+        ctx->tc_registry, class_name, method_name);
+    const char *instance_type = NULL;
+    Type *context_argument_type = NULL;
+
+    for (size_t i = 1; i < call->list.count && !instance_type; i++) {
+        AST *argument = call->list.items[i];
+        Type *class_argument_type = NULL;
+        if (class_argument_index < 0 ||
+            (int)(i - 1) == class_argument_index)
+            class_argument_type = codegen_method_class_argument_type(
+                ctx->tc_registry, class_name, method_name, (int)(i - 1), ctx,
+                argument);
+        if (class_argument_type && !context_argument_type)
+            context_argument_type = type_clone(class_argument_type);
+        const char *candidate =
+            class_argument_type
+                ? tc_instance_type_name_from_type(class_argument_type)
+                : NULL;
+        TCInstance *instance =
+            candidate ? tc_find_instance(ctx->tc_registry, class_name,
+                                         candidate)
+                      : NULL;
+        if (instance && instance->is_template && class_argument_type)
+            instance = codegen_materialize_instance_template(
+                ctx, instance, class_argument_type);
+        if (instance)
+            instance_type = instance->type_name;
+        type_free(class_argument_type);
+
+        if (instance_type)
+            break;
+        candidate = tc_instance_type_name_from_ast(ctx, argument);
+        instance = candidate ? tc_find_instance(ctx->tc_registry, class_name,
+                                                candidate)
+                            : NULL;
+        if (instance)
+            instance_type = instance->type_name;
+    }
+
+    if (!instance_type && call->inferred_type) {
+        const char *candidate =
+            tc_instance_type_name_from_type(call->inferred_type);
+        TCInstance *instance =
+            candidate ? tc_find_instance(ctx->tc_registry, class_name,
+                                         candidate)
+                      : NULL;
+        if (instance)
+            instance_type = instance->type_name;
+    }
+    if (!instance_type) {
+        TCInstance *context_instance =
+            codegen_current_constraint_instance(
+                ctx, class_name, context_argument_type);
+        if (context_instance)
+            instance_type = context_instance->type_name;
+    }
+    type_free(context_argument_type);
+    if (!instance_type)
+        return NULL;
+
+    Type *signature = tc_instance_method_type(
+        ctx->tc_registry, class_name, instance_type, method_name);
+    Type *result = signature;
+    for (size_t i = 1; result && i < call->list.count; i++) {
+        if (result->kind != TYPE_ARROW) {
+            result = NULL;
+            break;
+        }
+        result = result->arrow_ret;
+    }
+    Type *owned_result = result ? type_clone(result) : NULL;
+    type_free(signature);
+    return owned_result;
+}
+
+static void codegen_predeclare_toplevel_values(CodegenContext *ctx,
+                                                AST **exprs, size_t count,
+                                                size_t first_code) {
+    if (!ctx || !exprs)
+        return;
+
+    for (size_t i = first_code; i < count; i++) {
+        AST *definition = exprs[i];
+        if (!definition || definition->type != AST_LIST ||
+            definition->list.count < 3)
+            continue;
+        AST *head = definition->list.items[0];
+        AST *binding = definition->list.items[1];
+        AST *value = definition->list.items[2];
+        if (!head || head->type != AST_SYMBOL ||
+            (strcmp(head->symbol, "define") != 0 &&
+             strcmp(head->symbol, "def") != 0) ||
+            !binding || binding->type != AST_LIST ||
+            binding->list.count != 3 || !value ||
+            value->type == AST_LAMBDA)
+            continue;
+
+        AST *name = binding->list.items[0];
+        AST *separator = binding->list.items[1];
+        if (!name || name->type != AST_SYMBOL || !name->symbol ||
+            !separator || separator->type != AST_SYMBOL ||
+            !separator->symbol ||
+            (strcmp(separator->symbol, "::") != 0 &&
+             strcmp(separator->symbol, ":") != 0))
+            continue;
+
+        const char *name_text = name->symbol;
+        if (env_lookup(ctx->env, name_text) ||
+            LLVMGetNamedFunction(ctx->module, name_text))
+            continue;
+
+        Type *type = parse_type_annotation(binding);
+        if (!type || type->kind == TYPE_UNKNOWN) {
+            type_free(type);
+            continue;
+        }
+        LLVMTypeRef llvm_type = type_to_llvm(ctx, type);
+        if (!llvm_type || LLVMGetTypeKind(llvm_type) == LLVMVoidTypeKind) {
+            type_free(type);
+            continue;
+        }
+
+        LLVMValueRef global = LLVMGetNamedGlobal(ctx->module, name_text);
+        if (!global) {
+            global = LLVMAddGlobal(ctx->module, llvm_type, name_text);
+            if (!global) {
+                type_free(type);
+                READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY,
+                                definition->line, definition->column,
+                                "out of memory while predeclaring global '%s'",
+                                name_text);
+            }
+            if (!ctx->repl_host_globals)
+                LLVMSetInitializer(global, LLVMConstNull(llvm_type));
+            LLVMLinkage linkage = LLVMExternalLinkage;
+            if (!ctx->repl_host_globals && ctx->module_ctx &&
+                !should_export_symbol(ctx->module_ctx, name_text))
+                linkage = LLVMInternalLinkage;
+            LLVMSetLinkage(global, linkage);
+        }
+
+        env_insert(ctx->env, name_text, type, global);
+        EnvEntry *entry = env_lookup(ctx->env, name_text);
+        if (entry && ctx->module_ctx)
+            entry->is_exported =
+                should_export_symbol(ctx->module_ctx, name_text);
+    }
+}
+
 void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
                                            size_t count, size_t first_code) {
     if (!ctx || !exprs)
@@ -6699,6 +9296,8 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
 
     tc_predeclare_source_metadata(ctx->tc_registry, ctx, exprs, count,
                                   first_code);
+    codegen_predeclare_module_signatures(ctx, exprs, count, first_code);
+    codegen_predeclare_toplevel_values(ctx, exprs, count, first_code);
 
     for (size_t i = first_code; i < count; i++) {
         const char *name = NULL;
@@ -6707,7 +9306,12 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
             continue;
 
         EnvEntry *existing = env_lookup(ctx->env, name);
-        if (existing && existing->module_name == NULL) {
+        const char *source_name = parser_get_filename();
+        bool existing_from_current_source =
+            existing && existing->module_name == NULL &&
+            existing->source_name && source_name &&
+            strcmp(existing->source_name, source_name) == 0;
+        if (existing_from_current_source) {
             /*
              * A dependency/type-discovery pass may already have installed a
              * local entry even though this unused polymorphic definition will
@@ -6741,7 +9345,7 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
         if (!param_types || !env_params) {
             free(param_types);
             free(env_params);
-            READER_ERROR(lambda->line, lambda->column,
+            READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                          "out of memory while predeclaring function parameters");
         }
 
@@ -6751,6 +9355,8 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
             Type *ptype = NULL;
             if (param->is_rest) {
                 ptype = type_list(NULL, 0);
+            } else if (param->is_implicit) {
+                ptype = type_unknown();
             } else if (param->type_name) {
                 ptype = codegen_type_from_annotation_soft(ctx,
                                                           param->type_name);
@@ -6758,20 +9364,17 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
                 ptype = type_unknown();
             }
             if (!ptype)
-                READER_ERROR(lambda->line, lambda->column,
+                READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                              "out of memory while inferring parameter type");
 
             if (ptype && ptype->kind != TYPE_VAR &&
                 codegen_param_type_needs_usage(ptype) && hm_scheme) {
-                Type *t = hm_scheme->type;
-                for (int j = 0; j < p && t && t->kind == TYPE_ARROW; j++)
-                    t = t->arrow_ret;
-                if (t && t->kind == TYPE_ARROW && t->arrow_param &&
-                    codegen_type_is_concrete_value(t->arrow_param)) {
+                Type *hm_param = lambda_scheme_param_at(lambda, hm_scheme, p);
+                if (hm_param && codegen_type_is_concrete_value(hm_param)) {
                     type_free(ptype);
-                    ptype = type_clone(t->arrow_param);
+                    ptype = type_clone(hm_param);
                     if (!ptype)
-                        READER_ERROR(lambda->line, lambda->column,
+                        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                                      "out of memory while cloning inferred parameter type");
                 }
             }
@@ -6790,7 +9393,7 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
             ? codegen_type_from_annotation_soft(ctx, lambda->lambda.return_type)
             : type_unknown();
         if (!ret_type)
-            READER_ERROR(lambda->line, lambda->column,
+            READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                          "out of memory while inferring function result type");
         bool ret_was_explicit_var =
             lambda->lambda.return_type &&
@@ -6839,32 +9442,8 @@ void codegen_predeclare_toplevel_functions(CodegenContext *ctx, AST **exprs,
 
 static char *codegen_imported_call_name(CodegenContext *ctx,
                                         const char *symbol_name) {
-    bool dbg = codegen_import_debug_enabled();
-
-    if (dbg) {
-        fprintf(stderr,
-                "[import-debug] imported-call request symbol=%s ctx=%p module_ctx=%p\n",
-                symbol_name ? symbol_name : "(null)",
-                (void *)ctx,
-                ctx ? (void *)ctx->module_ctx : NULL);
-    }
-
-    if (!ctx || !ctx->module_ctx || !symbol_name) {
-        if (dbg) {
-            fprintf(stderr,
-                    "[import-debug] imported-call reject: missing ctx/module_ctx/symbol\n");
-        }
+    if (!ctx || !ctx->module_ctx || !symbol_name)
         return NULL;
-    }
-
-    if (dbg) {
-        fprintf(stderr,
-                "[import-debug] imported-call imports=%zu current-module=%s\n",
-                ctx->module_ctx->import_count,
-                (ctx->module_ctx->decl && ctx->module_ctx->decl->name)
-                    ? ctx->module_ctx->decl->name
-                    : "(none)");
-    }
 
     const char *dot = strchr(symbol_name, '.');
 
@@ -6872,28 +9451,10 @@ static char *codegen_imported_call_name(CodegenContext *ctx,
         char *prefix = strndup(symbol_name, (size_t)(dot - symbol_name));
         const char *local_symbol = dot + 1;
 
-        if (dbg) {
-            fprintf(stderr,
-                    "[import-debug] imported-call qualified prefix=%s local=%s\n",
-                    prefix,
-                    local_symbol);
-        }
-
         for (size_t i = 0; i < ctx->module_ctx->import_count; i++) {
             ImportDecl *import = ctx->module_ctx->imports[i];
             bool prefix_ok = codegen_import_prefix_matches(import, prefix);
             bool symbol_ok = import_decl_includes_symbol(import, local_symbol);
-
-            if (dbg) {
-                fprintf(stderr,
-                        "[import-debug] import[%zu] module=%s alias=%s mode=%d prefix_ok=%d symbol_ok=%d\n",
-                        i,
-                        import && import->module_name ? import->module_name : "(null)",
-                        import && import->alias ? import->alias : "(none)",
-                        import ? (int)import->mode : -1,
-                        prefix_ok ? 1 : 0,
-                        symbol_ok ? 1 : 0);
-            }
 
             if (!prefix_ok)
                 continue;
@@ -6901,30 +9462,13 @@ static char *codegen_imported_call_name(CodegenContext *ctx,
             if (!symbol_ok)
                 continue;
 
-            if (dbg) {
-                fprintf(stderr,
-                        "[import-debug] imported-call result=%s\n",
-                        symbol_name);
-            }
-
             if (!env_lookup(ctx->env, symbol_name)) {
-                if (dbg) {
-                    fprintf(stderr,
-                            "[import-debug] imported-call reject: %s not declared by manifest\n",
-                            symbol_name);
-                }
                 free(prefix);
                 return NULL;
             }
 
             free(prefix);
             return strdup(symbol_name);
-        }
-
-        if (dbg) {
-            fprintf(stderr,
-                    "[import-debug] imported-call result=NULL for qualified %s\n",
-                    symbol_name);
         }
 
         free(prefix);
@@ -6934,33 +9478,10 @@ static char *codegen_imported_call_name(CodegenContext *ctx,
     for (size_t i = 0; i < ctx->module_ctx->import_count; i++) {
         ImportDecl *import = ctx->module_ctx->imports[i];
 
-        if (import->mode == IMPORT_QUALIFIED) {
-            if (dbg) {
-                fprintf(stderr,
-                        "[import-debug] import[%zu] skipped qualified module=%s alias=%s\n",
-                        i,
-                        import && import->module_name ? import->module_name : "(null)",
-                        import && import->alias ? import->alias : "(none)");
-            }
+        if (import->mode == IMPORT_QUALIFIED)
             continue;
-        }
 
-        bool sym_available;
-        if (import->mode == IMPORT_HIDING) {
-            sym_available = !import_decl_includes_symbol(import, symbol_name);
-        } else {
-            sym_available = import_decl_includes_symbol(import, symbol_name);
-        }
-
-        if (dbg) {
-            fprintf(stderr,
-                    "[import-debug] import[%zu] module=%s alias=%s mode=%d sym_available=%d\n",
-                    i,
-                    import && import->module_name ? import->module_name : "(null)",
-                    import && import->alias ? import->alias : "(none)",
-                    import ? (int)import->mode : -1,
-                    sym_available ? 1 : 0);
-        }
+        bool sym_available = import_decl_includes_symbol(import, symbol_name);
 
         if (!sym_available)
             continue;
@@ -6969,41 +9490,18 @@ static char *codegen_imported_call_name(CodegenContext *ctx,
                            ? import->alias
                            : codegen_module_tail_name(import->module_name);
 
-        if (!prefix || !*prefix) {
-            if (dbg) {
-                fprintf(stderr,
-                        "[import-debug] import[%zu] no prefix\n",
-                        i);
-            }
+        if (!prefix || !*prefix)
             continue;
-        }
 
         char qualified_name[512];
         snprintf(qualified_name, sizeof(qualified_name), "%s.%s",
                  prefix, symbol_name);
 
-        if (dbg) {
-            fprintf(stderr,
-                    "[import-debug] imported-call result=%s\n",
-                    qualified_name);
-        }
-
         if (!env_lookup(ctx->env, qualified_name)) {
-            if (dbg) {
-                fprintf(stderr,
-                        "[import-debug] imported-call reject: %s not declared by manifest\n",
-                        qualified_name);
-            }
             continue;
         }
 
         return strdup(qualified_name);
-    }
-
-    if (dbg) {
-        fprintf(stderr,
-                "[import-debug] imported-call result=NULL for unqualified %s\n",
-                symbol_name);
     }
 
     return NULL;
@@ -7073,6 +9571,20 @@ static const char *codegen_type_method_receiver_name_from_ast(CodegenContext *ct
 
     if (type && type->kind != TYPE_UNKNOWN && type->kind != TYPE_VAR)
         return codegen_type_method_receiver_name(type);
+
+    if (receiver->type == AST_LIST && receiver->list.count > 0 &&
+        receiver->list.items[0] &&
+        receiver->list.items[0]->type == AST_SYMBOL &&
+        receiver->list.items[0]->symbol) {
+        EnvEntry *constructor = resolve_symbol_with_modules(
+            ctx, receiver->list.items[0]->symbol, receiver->list.items[0]);
+        if (constructor && constructor->kind == ENV_ADT_CTOR &&
+            constructor->return_type &&
+            constructor->return_type->kind != TYPE_UNKNOWN &&
+            constructor->return_type->kind != TYPE_VAR)
+            return codegen_type_method_receiver_name(
+                constructor->return_type);
+    }
 
     switch (receiver->type) {
     case AST_CHAR:
@@ -7147,8 +9659,23 @@ static char *codegen_type_method_call_name(CodegenContext *ctx,
     if (ast->list.count < 2)
         return NULL;
 
+    AST *receiver = ast->list.items[1];
+    if (ctx->tc_registry &&
+        tc_is_method(ctx->tc_registry, method_name)) {
+        const char *class_name =
+            tc_method_class(ctx->tc_registry, method_name);
+        int class_argument_index = class_name
+            ? tc_method_class_argument_index(ctx->tc_registry, class_name,
+                                             method_name)
+            : -1;
+        if (class_argument_index < 0 ||
+            (size_t)class_argument_index + 1 >= ast->list.count)
+            return NULL;
+        receiver = ast->list.items[class_argument_index + 1];
+    }
+
     const char *type_name =
-        codegen_type_method_receiver_name_from_ast(ctx, ast->list.items[1]);
+        codegen_type_method_receiver_name_from_ast(ctx, receiver);
 
     if (!type_name || !*type_name)
         return NULL;
@@ -7177,6 +9704,66 @@ static char *codegen_type_method_call_name(CodegenContext *ctx,
         return strdup(resolved);
 
     return codegen_imported_call_name(ctx, candidate);
+}
+
+static bool codegen_type_is_scalar_class_abi(Type *type) {
+    return type &&
+           (type_is_integer(type) || type_is_float(type) ||
+            type_is_bool(type) || type->kind == TYPE_CHAR);
+}
+
+static Type *codegen_imported_instance_signature(
+    CodegenContext *ctx, const char *name, int argc) {
+    if (!ctx || !ctx->tc_registry || !name || argc <= 0)
+        return NULL;
+
+    for (int ii = 0; ii < ctx->tc_registry->instance_count; ii++) {
+        TCInstance *instance = &ctx->tc_registry->instances[ii];
+        for (int mi = 0; mi < instance->method_count; mi++) {
+            if (!instance->method_symbols || !instance->method_symbols[mi] ||
+                strcmp(instance->method_symbols[mi], name) != 0)
+                continue;
+
+            Type *signature = tc_instance_method_type(
+                ctx->tc_registry, instance->class_name, instance->type_name,
+                instance->method_names[mi]);
+            Type *cursor = signature;
+            bool supported = signature != NULL;
+            for (int ai = 0; supported && ai < argc; ai++) {
+                if (!cursor || cursor->kind != TYPE_ARROW) {
+                    supported = false;
+                    break;
+                }
+                cursor = cursor->arrow_ret;
+            }
+            if (!supported || !cursor || cursor->kind == TYPE_ARROW) {
+                type_free(signature);
+                return NULL;
+            }
+            return signature;
+        }
+    }
+
+    return NULL;
+}
+
+static bool codegen_imported_instance_uses_scalar_abi(Type *signature,
+                                                       int argc) {
+    Type *cursor = signature;
+    if (!cursor || argc <= 0)
+        return false;
+
+    for (int ai = 0; ai < argc; ai++) {
+        if (!cursor || cursor->kind != TYPE_ARROW ||
+            !codegen_type_is_scalar_class_abi(cursor->arrow_param) ||
+            mono_type_has_unresolved_part(cursor->arrow_param))
+            return false;
+        cursor = cursor->arrow_ret;
+    }
+
+    return cursor && cursor->kind != TYPE_ARROW &&
+           codegen_type_is_scalar_class_abi(cursor) &&
+           !mono_type_has_unresolved_part(cursor);
 }
 
 static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast, const char *name) {
@@ -7216,30 +9803,20 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
         }
     }
 
-    if (codegen_import_debug_enabled()) {
-        fprintf(stderr,
-                "[import-debug] forward-declared-call name=%s argc=%zu line=%d col=%d current-module=%s\n",
-                name ? name : "(null)",
-                ast && ast->type == AST_LIST && ast->list.count > 0
-                    ? ast->list.count - 1
-                    : 0,
-                ast ? ast->line : -1,
-                ast ? ast->column : -1,
-                (ctx && ctx->module_ctx && ctx->module_ctx->decl &&
-                 ctx->module_ctx->decl->name)
-                    ? ctx->module_ctx->decl->name
-                    : "(none)");
-    }
-
     int argc = (int)ast->list.count - 1;
+    Type *instance_signature =
+        codegen_imported_instance_signature(ctx, name, argc);
+    bool scalar_instance_signature =
+        codegen_imported_instance_uses_scalar_abi(instance_signature, argc);
     LLVMTypeRef *arg_types = argc > 0 ? malloc(sizeof(LLVMTypeRef) * argc) : NULL;
     LLVMValueRef *args = argc > 0 ? malloc(sizeof(LLVMValueRef) * argc) : NULL;
     EnvParam *params = argc > 0 ? malloc(sizeof(EnvParam) * argc) : NULL;
     if (argc > 0 && (!arg_types || !args || !params)) {
+        type_free(instance_signature);
         free(arg_types);
         free(args);
         free(params);
-        READER_ERROR(ast->line, ast->column,
+        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, ast->line, ast->column,
                      "out of memory while preparing imported call arguments");
     }
 
@@ -7259,8 +9836,10 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
             free(arg_types);
             free(args);
             free(params);
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot forward-declare call to %s with empty argument %d",
-                          parser_get_filename(), ast->line, ast->column, name, i);
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INTERNAL_CODEGEN_FORWARD_ARGUMENT_NO_VALUE, ast,
+                "forward-declared call to '%s' produced no value for argument %d",
+                name ? name : "<unknown>", i);
         }
 
         args[i] = arg.value;
@@ -7301,7 +9880,14 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
     }
 
     Type *ret_type = NULL;
-    if (method_result) {
+    if (scalar_instance_signature) {
+        Type *cursor = instance_signature;
+        for (int i = 0; i < argc; i++)
+            cursor = cursor->arrow_ret;
+        ret_type = type_clone(cursor);
+        type_free(method_result);
+        method_result = NULL;
+    } else if (method_result) {
         ret_type = method_result;
         method_result = NULL;
     } else if (ast->inferred_type && ast->inferred_type->kind != TYPE_UNKNOWN) {
@@ -7341,12 +9927,61 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
      * argument (for example, the i8 sentinel for ()) creates an invalid call
      * once the real definition is emitted later. */
     EnvEntry *known_signature = env_lookup(ctx->env, name);
-    if (known_signature && known_signature->params &&
-        known_signature->param_count == argc) {
+    if (scalar_instance_signature) {
+        Type *cursor = instance_signature;
         for (int i = 0; i < argc; i++) {
-            Type *parameter_type = known_signature->params[i].type;
+            Type *parameter_type = cursor->arrow_param;
             LLVMTypeRef parameter_llvm = type_to_llvm(ctx, parameter_type);
-            if (parameter_type &&
+            LLVMTypeRef actual_type = LLVMTypeOf(args[i]);
+            LLVMTypeKind actual_kind = LLVMGetTypeKind(actual_type);
+            bool boxed_integer =
+                actual_kind == LLVMIntegerTypeKind &&
+                LLVMGetIntTypeWidth(actual_type) == 64 &&
+                !codegen_type_is_scalar_class_abi(params[i].type);
+            if (actual_kind == LLVMPointerTypeKind || boxed_integer) {
+                LLVMValueRef boxed = args[i];
+                if (boxed_integer)
+                    boxed = LLVMBuildIntToPtr(
+                        ctx->builder, boxed,
+                        LLVMPointerType(
+                            LLVMInt8TypeInContext(ctx->context), 0),
+                        "boxed_scalar_arg");
+                args[i] = codegen_unbox_abi_argument(
+                    ctx, boxed, parameter_type);
+            } else {
+                args[i] = emit_semantic_type_cast(
+                    ctx, args[i], params[i].type, parameter_llvm);
+            }
+            arg_types[i] = parameter_llvm;
+            type_free(params[i].type);
+            params[i].type = type_clone(parameter_type);
+            cursor = cursor->arrow_ret;
+        }
+    } else if ((known_signature && known_signature->params &&
+                known_signature->param_count == argc) ||
+               (instance_signature && !scalar_instance_signature)) {
+        Type *instance_cursor = instance_signature;
+        for (int i = 0; i < argc; i++) {
+            Type *parameter_type =
+                instance_cursor && instance_cursor->kind == TYPE_ARROW
+                    ? instance_cursor->arrow_param
+                    : known_signature->params[i].type;
+            LLVMTypeRef parameter_llvm = type_to_llvm(ctx, parameter_type);
+            bool erased_instance_parameter =
+                name && strncmp(name, "__impl_", 7) == 0 &&
+                parameter_type &&
+                mono_type_has_unresolved_part(parameter_type) &&
+                params[i].type &&
+                params[i].type->kind != TYPE_ARR &&
+                !mono_type_has_unresolved_part(params[i].type) &&
+                LLVMGetTypeKind(LLVMTypeOf(args[i])) == LLVMPointerTypeKind;
+            if (erased_instance_parameter) {
+                /* Generic instance implementations consume RuntimeValue*
+                 * parameters. Pointer-backed source values still need boxing;
+                 * matching LLVM pointer types alone does not make a nominal value
+                 * ABI-compatible with its erased instance parameter. */
+                args[i] = codegen_box_abi_value(ctx, args[i], params[i].type);
+            } else if (parameter_type &&
                 (parameter_type->kind == TYPE_COLL ||
                  parameter_type->kind == TYPE_LIST) &&
                 params[i].type && params[i].type->kind == TYPE_ARR &&
@@ -7361,6 +9996,8 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
                     ctx, args[i], params[i].type, parameter_llvm);
             }
             arg_types[i] = parameter_llvm;
+            if (instance_cursor && instance_cursor->kind == TYPE_ARROW)
+                instance_cursor = instance_cursor->arrow_ret;
         }
     } else if (ast->list.items[0]->inferred_type) {
         Type *signature = ast->list.items[0]->inferred_type;
@@ -7477,6 +10114,7 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
         free(params[i].name);
         type_free(params[i].type);
     }
+    type_free(instance_signature);
     free(params);
     free(args);
     free(arg_types);
@@ -7487,7 +10125,19 @@ static CodegenResult codegen_forward_declared_call(CodegenContext *ctx, AST *ast
 typedef struct SwitchCaseAST {
     long long value;
     AST *body;
+    size_t source_order;
+    uint64_t switch_value;
 } SwitchCaseAST;
+
+static int switch_case_compare(const void *left, const void *right) {
+    const SwitchCaseAST *a = left;
+    const SwitchCaseAST *b = right;
+    if (a->switch_value < b->switch_value) return -1;
+    if (a->switch_value > b->switch_value) return 1;
+    if (a->source_order < b->source_order) return -1;
+    if (a->source_order > b->source_order) return 1;
+    return 0;
+}
 
 static bool ast_same_expr(AST *a, AST *b) {
     if (!a || !b || a->type != b->type) return false;
@@ -7519,11 +10169,25 @@ static bool ast_number_to_i64(AST *ast, long long *out) {
     return true;
 }
 
+/* Infix cons patterns (`[. x xs]`) lower to the constructor spelling `.`.
+ * When the scrutinee ADT does not declare a constructor named `.` (for
+ * example imported Data.Vec, whose cons constructor is VCons), resolve the
+ * generated pattern symbols against that binary constructor. */
+static const char *codegen_resolve_dot_ctor_name(CodegenContext *ctx,
+                                                 const char *ctor_name) {
+    if (ctor_name && strcmp(ctor_name, ".") == 0 &&
+        !env_lookup_adt_ctor(ctx->env, ".") &&
+        env_lookup_adt_ctor(ctx->env, "VCons"))
+        return "VCons";
+    return ctor_name;
+}
+
 static bool ast_tag_symbol_to_i64(CodegenContext *ctx, AST *ast, long long *out) {
     if (!ast || ast->type != AST_SYMBOL || strncmp(ast->symbol, "__adt_tag_", 10) != 0)
         return false;
     const char *ctor_name = ast->symbol + 10;
-    EnvEntry *ce = env_lookup_adt_ctor(ctx->env, ctor_name);
+    EnvEntry *ce = env_lookup_adt_ctor(
+        ctx->env, codegen_resolve_dot_ctor_name(ctx, ctor_name));
     if (!ce) return false;
     *out = ce->adt_tag;
     return true;
@@ -7575,6 +10239,7 @@ static bool collect_if_switch(CodegenContext *ctx,
         *cases = grown;
         (*cases)[*case_count].value = value;
         (*cases)[*case_count].body = cursor->list.items[2];
+        (*cases)[*case_count].source_order = *case_count;
         (*case_count)++;
         cursor = cursor->list.items[3];
     }
@@ -7611,7 +10276,7 @@ static CodegenResult codegen_if_switch(CodegenContext *ctx, AST *ast, bool *hand
         return result;
     }
 
-    CodegenResult sel = codegen_expr(ctx, selector_ast);
+    CodegenResult sel = codegen_non_tail_expr(ctx, selector_ast);
     if (!sel.value || !switch_selector_supported(sel.type)) {
         free(cases);
         return result;
@@ -7627,10 +10292,37 @@ static CodegenResult codegen_if_switch(CodegenContext *ctx, AST *ast, bool *hand
                                       &switch_value, 1, "switch_unbox");
     }
     LLVMTypeRef switch_type = LLVMTypeOf(switch_value);
+    /* ADT tags are i32 in the runtime layout.  Keep the switch at that
+     * width instead of widening the tag to i64 first. */
+    if (selector_ast && selector_ast->type == AST_LIST &&
+        selector_ast->list.count == 2 &&
+        selector_ast->list.items[0]->type == AST_SYMBOL &&
+        selector_ast->list.items[0]->symbol &&
+        strcmp(selector_ast->list.items[0]->symbol, "__adt_tag") == 0 &&
+        LLVMGetTypeKind(switch_type) == LLVMIntegerTypeKind &&
+        LLVMGetIntTypeWidth(switch_type) > 32) {
+        switch_value = LLVMBuildTrunc(
+            ctx->builder, switch_value,
+            LLVMInt32TypeInContext(ctx->context), "switch_tag");
+        switch_type = LLVMTypeOf(switch_value);
+    }
     if (LLVMGetTypeKind(switch_type) != LLVMIntegerTypeKind) {
         free(cases);
         return result;
     }
+    unsigned switch_width = LLVMGetIntTypeWidth(switch_type);
+    uint64_t switch_mask =
+        switch_width < 64 ? (UINT64_C(1) << switch_width) - 1 : UINT64_MAX;
+    for (size_t i = 0; i < case_count; i++)
+        cases[i].switch_value = (uint64_t)cases[i].value & switch_mask;
+    qsort(cases, case_count, sizeof(*cases), switch_case_compare);
+    size_t unique_count = 0;
+    for (size_t i = 0; i < case_count; i++) {
+        if (unique_count == 0 ||
+            cases[i].switch_value != cases[unique_count - 1].switch_value)
+            cases[unique_count++] = cases[i];
+    }
+    case_count = unique_count;
     LLVMValueRef func = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
     LLVMBasicBlockRef default_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "switch.default");
     LLVMBasicBlockRef merge_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "switch.merge");
@@ -7661,7 +10353,7 @@ static CodegenResult codegen_if_switch(CodegenContext *ctx, AST *ast, bool *hand
 
     for (size_t i = 0; i < case_count; i++) {
         LLVMPositionBuilderAtEnd(ctx->builder, case_bbs[i]);
-        case_results[i] = codegen_expr(ctx, cases[i].body);
+        case_results[i] = codegen_result_expr(ctx, cases[i].body);
         if (!switch_result_supported(case_results[i])) {
             free(case_results); free(incoming_bbs); free(incoming_vals);
             free(case_bbs); free(cases);
@@ -7679,7 +10371,7 @@ static CodegenResult codegen_if_switch(CodegenContext *ctx, AST *ast, bool *hand
     }
 
     LLVMPositionBuilderAtEnd(ctx->builder, default_bb);
-    CodegenResult def = codegen_expr(ctx, default_body);
+    CodegenResult def = codegen_result_expr(ctx, default_body);
     if (!switch_result_supported(def)) {
         free(case_results); free(incoming_bbs); free(incoming_vals);
         free(case_bbs); free(cases);
@@ -7732,20 +10424,65 @@ static bool codegen_finite_literal(CodegenContext *ctx, AST *ast,
     return codegen_finite_literal_as(ctx, ast, ast->inferred_type, out);
 }
 
-/* Inline an imported core definition through the language's ordinary lambda
- * application path.  Exported source is optimization metadata, not a second
- * implementation: semantics remain owned by the defining .mon module. */
-static bool codegen_inline_imported(CodegenContext *ctx, AST *call,
-                                    EnvEntry *entry, CodegenResult *out) {
-    if (ctx->optimization_level <= 0 || ctx->core_inline_depth >= 8 ||
-        !entry || !entry->module_name || entry->is_ffi ||
-        entry->is_closure_abi || !entry->source_ast)
+static bool codegen_imported_constructor_wrapper(CodegenContext *ctx, AST *call,
+                                                EnvEntry *entry) {
+    if (!ctx || !call || !entry || !entry->source_ast ||
+        call->type != AST_LIST || call->list.count < 1)
         return false;
 
     AST *lambda = entry->source_ast;
     if (lambda->type == AST_LIST && lambda->list.count >= 3)
         lambda = lambda->list.items[2];
     if (!lambda || lambda->type != AST_LAMBDA ||
+        lambda->lambda.pattern_match ||
+        lambda->lambda.param_count != (int)call->list.count - 1 ||
+        lambda->lambda.body_count != 1)
+        return false;
+
+    AST *body = lambda->lambda.body_exprs
+                    ? lambda->lambda.body_exprs[0]
+                    : lambda->lambda.body;
+    if (!body || body->type != AST_LIST ||
+        body->list.count != (size_t)lambda->lambda.param_count + 1 ||
+        !body->list.items[0] ||
+        body->list.items[0]->type != AST_SYMBOL)
+        return false;
+
+    EnvEntry *constructor =
+        env_lookup(ctx->env, body->list.items[0]->symbol);
+    if (!constructor || constructor->kind != ENV_ADT_CTOR)
+        return false;
+
+    for (int i = 0; i < lambda->lambda.param_count; i++) {
+        AST *forwarded = body->list.items[i + 1];
+        const char *parameter = lambda->lambda.params[i].name;
+        if (!forwarded || forwarded->type != AST_SYMBOL ||
+            !parameter || strcmp(forwarded->symbol, parameter) != 0)
+            return false;
+    }
+    return true;
+}
+
+/* Inline an imported core definition through the language's ordinary lambda
+ * application path.  Exported source is optimization metadata, not a second
+ * implementation: semantics remain owned by the defining .mon module. */
+static bool codegen_inline_imported(CodegenContext *ctx, AST *call,
+                                    EnvEntry *entry, CodegenResult *out) {
+    bool constructor_wrapper =
+        codegen_imported_constructor_wrapper(ctx, call, entry);
+    if ((!constructor_wrapper && ctx->optimization_level <= 0) ||
+        ctx->core_inline_depth >= 8 ||
+        !entry || !entry->module_name || entry->is_ffi ||
+        entry->is_closure_abi || !entry->source_ast ||
+        (entry->scheme && entry->scheme->quantified_count > 0 &&
+         !constructor_wrapper))
+        return false;
+
+    AST *lambda = entry->source_ast;
+    if (lambda->type == AST_LIST && lambda->list.count >= 3)
+        lambda = lambda->list.items[2];
+    if (!lambda || lambda->type != AST_LAMBDA ||
+        lambda->lambda.pattern_match ||
         lambda->lambda.param_count != (int)call->list.count - 1 ||
         lambda->lambda.has_effect_arrows)
         return false;
@@ -7811,26 +10548,367 @@ static AST *finite_member_to_ast(const FiniteTypeMember *member,
     return value;
 }
 
+static char *codegen_trimmed_copy(const char *start, const char *end) {
+    while (start < end && isspace((unsigned char)*start))
+        start++;
+    while (end > start && isspace((unsigned char)end[-1]))
+        end--;
+    return strndup(start, (size_t)(end - start));
+}
+
+static const char *codegen_law_unconstrained_type(const char *signature) {
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    int brace_depth = 0;
+    for (const char *p = signature; p && *p; p++) {
+        if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
+            p[0] == '=' && p[1] == '>')
+            return p + 2;
+        if (*p == '(')
+            paren_depth++;
+        else if (*p == ')' && paren_depth > 0)
+            paren_depth--;
+        else if (*p == '[')
+            bracket_depth++;
+        else if (*p == ']' && bracket_depth > 0)
+            bracket_depth--;
+        else if (*p == '{')
+            brace_depth++;
+        else if (*p == '}' && brace_depth > 0)
+            brace_depth--;
+    }
+    return signature;
+}
+
+static char *codegen_law_parameter_type(const char *signature,
+                                        int parameter_index) {
+    const char *segment = codegen_law_unconstrained_type(signature);
+    if (!segment || parameter_index < 0)
+        return NULL;
+    int paren_depth = 0;
+    int bracket_depth = 0;
+    int brace_depth = 0;
+    int current_index = 0;
+    for (const char *p = segment; *p; p++) {
+        if (paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 &&
+            p[0] == '-' && p[1] == '>') {
+            if (current_index == parameter_index)
+                return codegen_trimmed_copy(segment, p);
+            current_index++;
+            p++;
+            segment = p + 1;
+            continue;
+        }
+        if (*p == '(')
+            paren_depth++;
+        else if (*p == ')' && paren_depth > 0)
+            paren_depth--;
+        else if (*p == '[')
+            bracket_depth++;
+        else if (*p == ']' && bracket_depth > 0)
+            bracket_depth--;
+        else if (*p == '{')
+            brace_depth++;
+        else if (*p == '}' && brace_depth > 0)
+            brace_depth--;
+    }
+    return NULL;
+}
+
+typedef struct {
+    int arity;
+    char **type_names;
+    Type **types;
+    const FiniteTypeSetEntry **finite_sets;
+    const char **generator_names;
+    const char **shrinker_names;
+} CodegenLawArgumentPlan;
+
+static bool codegen_type_name_char(unsigned char c) {
+    return isalnum(c) || c == '_' || c == '?' || c == '!' || c == '\'';
+}
+
+static char *codegen_specialize_law_type(const char *type_expression,
+                                         const char *type_variable,
+                                         const char *type_name) {
+    if (!type_expression || !type_variable || !type_variable[0] ||
+        !type_name)
+        return NULL;
+    size_t expression_length = strlen(type_expression);
+    size_t variable_length = strlen(type_variable);
+    size_t type_name_length = strlen(type_name);
+    if (variable_length == 0)
+        return strdup(type_expression);
+    if (expression_length > SIZE_MAX - type_name_length - 1)
+        return NULL;
+    size_t capacity = expression_length + type_name_length + 1;
+    char *specialized = malloc(capacity);
+    if (!specialized)
+        return NULL;
+    size_t used = 0;
+    for (size_t i = 0; i < expression_length;) {
+        bool matches =
+            i + variable_length <= expression_length &&
+            memcmp(type_expression + i, type_variable, variable_length) == 0 &&
+            (i == 0 ||
+             !codegen_type_name_char((unsigned char)type_expression[i - 1])) &&
+            (i + variable_length == expression_length ||
+             !codegen_type_name_char(
+                 (unsigned char)type_expression[i + variable_length]));
+        if (matches) {
+            if (used + type_name_length + 1 > capacity) {
+                size_t next = capacity * 2;
+                if (next < used + type_name_length + 1)
+                    next = used + type_name_length + 1;
+                char *grown = realloc(specialized, next);
+                if (!grown) {
+                    free(specialized);
+                    return NULL;
+                }
+                specialized = grown;
+                capacity = next;
+            }
+            memcpy(specialized + used, type_name, type_name_length);
+            used += type_name_length;
+            i += variable_length;
+        } else {
+            if (used + 2 > capacity) {
+                size_t next = capacity * 2;
+                char *grown = realloc(specialized, next);
+                if (!grown) {
+                    free(specialized);
+                    return NULL;
+                }
+                specialized = grown;
+                capacity = next;
+            }
+            specialized[used++] = type_expression[i++];
+        }
+    }
+    specialized[used] = '\0';
+    return specialized;
+}
+
+static Type *codegen_law_argument_type(CodegenContext *ctx,
+                                       const char *type_name) {
+    Type *type = type_from_name(type_name);
+    if (!type) {
+        Type *layout = env_lookup_layout(ctx->env, type_name);
+        type = layout ? type_clone(layout) : type_layout_ref(type_name);
+    }
+    return type;
+}
+
+static CodegenLawArgumentPlan *codegen_law_argument_plans(
+    CodegenContext *ctx, const TCClass *class_decl, const char *type_name,
+    bool *all_finite_out) {
+    CodegenLawArgumentPlan *plans = calloc(
+        (size_t)class_decl->law_count, sizeof(*plans));
+    if (class_decl->law_count > 0 && !plans)
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL,
+                         "cannot allocate class law argument plans");
+    bool all_finite = true;
+    for (int law_index = 0; law_index < class_decl->law_count; law_index++) {
+        AST *law = class_decl->law_bodies[law_index];
+        CodegenLawArgumentPlan *plan = &plans[law_index];
+        plan->arity = law && law->type == AST_LAMBDA
+            ? law->lambda.param_count : 0;
+        if (plan->arity == 0)
+            continue;
+        size_t arity = (size_t)plan->arity;
+        plan->type_names = calloc(arity, sizeof(*plan->type_names));
+        plan->types = calloc(arity, sizeof(*plan->types));
+        plan->finite_sets = calloc(arity, sizeof(*plan->finite_sets));
+        plan->generator_names = calloc(arity, sizeof(*plan->generator_names));
+        plan->shrinker_names = calloc(arity, sizeof(*plan->shrinker_names));
+        if (!plan->type_names || !plan->types || !plan->finite_sets ||
+            !plan->generator_names || !plan->shrinker_names)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, law,
+                             "cannot allocate argument plan for law '%s'",
+                             class_decl->law_names[law_index]);
+        for (int parameter_index = 0; parameter_index < plan->arity;
+             parameter_index++) {
+            char *parameter_type = codegen_law_parameter_type(
+                class_decl->law_types[law_index], parameter_index);
+            if (!parameter_type)
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_CLASS_LAW_BODY_INVALID, law,
+                    "cannot determine argument %d type for law '%s'",
+                    parameter_index + 1, class_decl->law_names[law_index]);
+            plan->type_names[parameter_index] = codegen_specialize_law_type(
+                parameter_type, class_decl->type_var, type_name);
+            free(parameter_type);
+            if (!plan->type_names[parameter_index])
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, law,
+                    "cannot specialize argument %d type for law '%s'",
+                    parameter_index + 1, class_decl->law_names[law_index]);
+            plan->types[parameter_index] = codegen_law_argument_type(
+                ctx, plan->type_names[parameter_index]);
+            if (!plan->types[parameter_index])
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, law,
+                    "cannot allocate argument type for law '%s'",
+                    class_decl->law_names[law_index]);
+            plan->finite_sets[parameter_index] = finite_type_set_lookup(
+                plan->type_names[parameter_index]);
+            if (plan->finite_sets[parameter_index])
+                continue;
+            all_finite = false;
+            TCInstance *arbitrary = tc_find_instance(
+                ctx->tc_registry, "Arbitrary",
+                plan->type_names[parameter_index]);
+            TCInstance *arbitrary1 = tc_find_instance(
+                ctx->tc_registry, "Arbitrary1",
+                plan->type_names[parameter_index]);
+            if (!arbitrary && !arbitrary1)
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_LAW_CHECK_GENERATION_EVIDENCE_MISSING, law,
+                    "cannot generate argument %d of law '%s' with type '%s' "
+                    "without Arbitrary evidence (or Arbitrary1 evidence for "
+                    "type constructors)",
+                    parameter_index + 1, class_decl->law_names[law_index],
+                    plan->type_names[parameter_index]);
+            plan->generator_names[parameter_index] =
+                arbitrary ? "arbitrary" : "arbitrary1";
+            plan->shrinker_names[parameter_index] =
+                arbitrary ? "shrink" : "shrink1";
+        }
+    }
+    *all_finite_out = all_finite;
+    return plans;
+}
+
+static void codegen_free_law_argument_plans(
+    CodegenLawArgumentPlan *plans, int law_count) {
+    if (!plans)
+        return;
+    for (int law_index = 0; law_index < law_count; law_index++) {
+        CodegenLawArgumentPlan *plan = &plans[law_index];
+        for (int parameter_index = 0; parameter_index < plan->arity;
+             parameter_index++) {
+            free(plan->type_names[parameter_index]);
+            type_free(plan->types[parameter_index]);
+        }
+        free(plan->type_names);
+        free(plan->types);
+        free(plan->finite_sets);
+        free(plan->generator_names);
+        free(plan->shrinker_names);
+    }
+    free(plans);
+}
+
+static void codegen_specialize_law_inferred_types(
+    CodegenContext *ctx, AST *law_lambda, const char *law_type,
+    const CodegenLawArgumentPlan *plan, AST *specialized) {
+    if (!ctx || !law_lambda || !law_type || !plan || !specialized)
+        return;
+    const char *signature_body = strstr(law_type, "=>");
+    signature_body = signature_body ? signature_body + 2 : law_type;
+    while (*signature_body == ' ' || *signature_body == '\t')
+        signature_body++;
+
+    size_t signature_length = strlen(signature_body);
+    char *signature_text = malloc(signature_length + sizeof("Fn :: "));
+    if (!signature_text)
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, law_lambda,
+            "could not specialize class law signature");
+    snprintf(signature_text, signature_length + sizeof("Fn :: "),
+             "Fn :: %s", signature_body);
+    Type *signature = type_parse_fn_arrow(signature_text);
+    free(signature_text);
+    if (!signature)
+        return;
+
+    const char *signature_name = type_to_string(signature);
+    size_t variable_capacity = strlen(signature_name) + 1;
+    if (variable_capacity > INT_MAX) {
+        type_free(signature);
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CLASS_LAW_BODY_INVALID, law_lambda,
+            "class law signature has too many type variables");
+    }
+    TypeSubst substitution = {
+        .count = 0,
+        .from = malloc(sizeof(*substitution.from) * variable_capacity),
+        .to = calloc(variable_capacity, sizeof(*substitution.to)),
+    };
+    Substitution *analysis_substitution = subst_create();
+    if (!substitution.from || !substitution.to ||
+        !analysis_substitution) {
+        free(substitution.from);
+        free(substitution.to);
+        subst_free(analysis_substitution);
+        type_free(signature);
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, law_lambda,
+            "could not allocate class law type substitutions");
+    }
+    infer_free_vars_type(
+        analysis_substitution, signature, substitution.from,
+        &substitution.count, (int)variable_capacity);
+    subst_free(analysis_substitution);
+    for (int i = 0; i < substitution.count; i++)
+        substitution.to[i] = type_unknown();
+    for (int i = 0; i < plan->arity; i++)
+        mono_unify_formal_actual(
+            mono_fn_param_as_arrow(signature, i), plan->types[i],
+            &substitution);
+
+    int concrete_count = 0;
+    for (int i = 0; i < substitution.count; i++) {
+        if (!substitution.to[i] ||
+            mono_type_has_unresolved_part(substitution.to[i])) {
+            type_free(substitution.to[i]);
+            continue;
+        }
+        substitution.from[concrete_count] = substitution.from[i];
+        substitution.to[concrete_count++] = substitution.to[i];
+    }
+    substitution.count = concrete_count;
+    codegen_substitute_inferred_types(specialized, &substitution);
+
+    for (int i = 0; i < substitution.count; i++)
+        type_free(substitution.to[i]);
+    free(substitution.from);
+    free(substitution.to);
+    type_free(signature);
+}
+
 static LLVMValueRef codegen_law_condition(CodegenContext *ctx,
                                           AST *law_lambda,
-                                          const FiniteTypeSetEntry *finite,
+                                          const char *law_type,
+                                          const CodegenLawArgumentPlan *plan,
                                           size_t case_index) {
     AST *specialized = ast_clone(law_lambda);
     if (!specialized || specialized->type != AST_LAMBDA)
-        CODEGEN_ERROR(ctx, "internal error: class law body is not a property lambda");
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CLASS_LAW_BODY_INVALID, law_lambda,
+            "class law body is not a property lambda");
 
     specialized->lambda.return_type = strdup("Bool");
+    codegen_specialize_law_inferred_types(
+        ctx, law_lambda, law_type, plan, specialized);
     AST *call = ast_new_list();
     ast_list_append(call, specialized);
 
     size_t ordinal_product = case_index;
     for (int i = 0; i < specialized->lambda.param_count; i++) {
+        const FiniteTypeSetEntry *finite = plan->finite_sets[i];
+        if (!finite)
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INTERNAL_CLASS_LAW_BODY_INVALID, law_lambda,
+                "exhaustive law argument %d has no finite domain", i + 1);
         free(specialized->lambda.params[i].type_name);
-        specialized->lambda.params[i].type_name = strdup(finite->name);
+        specialized->lambda.params[i].type_name =
+            strdup(plan->type_names[i]);
         size_t ordinal = ordinal_product % finite->member_count;
         ordinal_product /= finite->member_count;
         ast_list_append(call,
-            finite_member_to_ast(&finite->members[ordinal], finite->name,
+            finite_member_to_ast(&finite->members[ordinal],
+                                 plan->type_names[i],
                                  finite->member_count));
     }
 
@@ -7869,10 +10947,48 @@ static AST *quickcheck_i64_literal(long long value) {
     return literal;
 }
 
+static AST *codegen_finite_argument_expr(
+    const FiniteTypeSetEntry *finite, const char *type_name,
+    const char *case_name) {
+    if (!finite || finite->member_count == 0)
+        return NULL;
+    AST *value = finite_member_to_ast(
+        &finite->members[finite->member_count - 1], type_name,
+        finite->member_count);
+    Type *value_type = type_from_name(type_name);
+    if (!value_type)
+        value_type = type_layout_ref(type_name);
+    for (size_t ordinal = finite->member_count - 1; ordinal > 0; ordinal--) {
+        AST *case_term = ast_new_symbol(case_name);
+        case_term->inferred_type = type_int();
+        AST *remainder = quickcheck_binary_expr(
+            "%", case_term,
+            ast_new_number((double)finite->member_count, NULL));
+        AST *condition = quickcheck_binary_expr(
+            "=", remainder,
+            ast_new_number((double)(ordinal - 1), NULL));
+        type_free(condition->inferred_type);
+        condition->inferred_type = type_bool();
+
+        AST *selection = ast_new_list();
+        ast_list_append(selection, ast_new_symbol("if"));
+        ast_list_append(selection, condition);
+        ast_list_append(
+            selection,
+            finite_member_to_ast(&finite->members[ordinal - 1], type_name,
+                                 finite->member_count));
+        ast_list_append(selection, value);
+        selection->inferred_type = type_clone(value_type);
+        value = selection;
+    }
+    type_free(value_type);
+    return value;
+}
+
 static LLVMValueRef codegen_looped_law_condition(CodegenContext *ctx,
                                                  AST *law_lambda,
-                                                 const char *type_name,
-                                                 const char *generator_name,
+                                                 const char *law_type,
+                                                 const CodegenLawArgumentPlan *plan,
                                                  const char *case_name,
                                                  long long base_seed,
                                                  char (*arg_names)[96],
@@ -7880,59 +10996,64 @@ static LLVMValueRef codegen_looped_law_condition(CodegenContext *ctx,
                                                  bool generate_arguments) {
     AST *specialized = ast_clone(law_lambda);
     if (!specialized || specialized->type != AST_LAMBDA)
-        CODEGEN_ERROR(ctx, "internal error: class law body is not a property lambda");
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CLASS_LAW_BODY_INVALID, law_lambda,
+            "class law body is not a property lambda");
 
     specialized->lambda.return_type = strdup("Bool");
+    codegen_specialize_law_inferred_types(
+        ctx, law_lambda, law_type, plan, specialized);
     AST *call = ast_new_list();
     ast_list_append(call, specialized);
     int arity = specialized->lambda.param_count;
 
     for (int i = 0; i < arity; i++) {
+        const char *type_name = plan->type_names[i];
         free(specialized->lambda.params[i].type_name);
         specialized->lambda.params[i].type_name = strdup(type_name);
 
         if (generate_arguments) {
-            AST *case_term = ast_new_symbol(case_name);
-            case_term->inferred_type = type_int();
-            AST *offset = quickcheck_binary_expr(
-                "*", case_term,
-                ast_new_number((double)(arity ? arity : 1), NULL));
-            if (i)
-                offset = quickcheck_binary_expr(
-                    "+", offset, ast_new_number((double)i, NULL));
-            AST *seed_expr = quickcheck_binary_expr(
-                "+", quickcheck_i64_literal(base_seed), offset);
+            AST *generated_value = NULL;
+            if (plan->generator_names[i]) {
+                AST *case_term = ast_new_symbol(case_name);
+                case_term->inferred_type = type_int();
+                AST *offset = quickcheck_binary_expr(
+                    "*", case_term,
+                    ast_new_number((double)(arity ? arity : 1), NULL));
+                if (i)
+                    offset = quickcheck_binary_expr(
+                        "+", offset, ast_new_number((double)i, NULL));
+                AST *seed_expr = quickcheck_binary_expr(
+                    "+", quickcheck_i64_literal(base_seed), offset);
 
-            AST *size_case = ast_new_symbol(case_name);
-            size_case->inferred_type = type_int();
-            AST *size_expr = quickcheck_binary_expr(
-                "%", size_case, ast_new_number(100.0, "100"));
+                AST *size_case = ast_new_symbol(case_name);
+                size_case->inferred_type = type_int();
+                AST *size_expr = quickcheck_binary_expr(
+                    "%", size_case, ast_new_number(100.0, "100"));
 
-            AST *generate = ast_new_list();
-            ast_list_append(generate, ast_new_symbol(generator_name));
-            ast_list_append(generate, seed_expr);
-            ast_list_append(generate, size_expr);
-            Type *generated_type = type_from_name(type_name);
-            if (!generated_type) {
-                Type *layout = env_lookup_layout(ctx->env, type_name);
-                generated_type = layout
-                    ? type_clone(layout)
-                    : type_layout_ref(type_name);
+                AST *generate = ast_new_list();
+                ast_list_append(
+                    generate, ast_new_symbol(plan->generator_names[i]));
+                ast_list_append(generate, seed_expr);
+                ast_list_append(generate, size_expr);
+                generate->inferred_type = type_clone(plan->types[i]);
+                generated_value = generate;
+            } else {
+                generated_value = codegen_finite_argument_expr(
+                    plan->finite_sets[i], type_name, case_name);
             }
-            generate->inferred_type = generated_type;
-            CodegenResult generated = codegen_expr(ctx, generate);
+            if (!generated_value)
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_CLASS_LAW_BODY_INVALID,
+                    law_lambda,
+                    "cannot generate law argument %d with type '%s'",
+                    i + 1, type_name);
+            CodegenResult generated = codegen_expr(ctx, generated_value);
             LLVMBuildStore(ctx->builder, generated.value, arg_slots[i]);
         }
 
         AST *argument = ast_new_symbol(arg_names[i]);
-        Type *argument_type = type_from_name(type_name);
-        if (!argument_type) {
-            Type *layout = env_lookup_layout(ctx->env, type_name);
-            argument_type = layout
-                ? type_clone(layout)
-                : type_layout_ref(type_name);
-        }
-        argument->inferred_type = argument_type;
+        argument->inferred_type = type_clone(plan->types[i]);
         ast_list_append(call, argument);
     }
 
@@ -7951,58 +11072,107 @@ static LLVMValueRef codegen_looped_law_condition(CodegenContext *ctx,
     return condition;
 }
 
-static const char *check_laws_name(AST *operand) {
-    if (!operand) return NULL;
-    if (operand->type == AST_SYMBOL)
-        return operand->symbol;
-    if (operand->type == AST_LIST &&
-        operand->list.count == 1 &&
-        operand->list.items[0]->type == AST_SYMBOL)
-        return operand->list.items[0]->symbol;
-    return NULL;
+static bool check_laws_name_length(AST *operand, size_t *length) {
+    if (!operand || !length)
+        return false;
+    if (operand->type == AST_SYMBOL && operand->symbol) {
+        size_t name_length = strlen(operand->symbol);
+        if (name_length > SIZE_MAX - *length)
+            return false;
+        *length += name_length;
+        return true;
+    }
+    if (operand->type == AST_LIST && operand->list.count == 1)
+        return check_laws_name_length(operand->list.items[0], length);
+    if (operand->type == AST_SET && operand->set.element_count == 1) {
+        if (*length > SIZE_MAX - 2)
+            return false;
+        (*length)++;
+        if (!check_laws_name_length(operand->set.elements[0], length))
+            return false;
+        (*length)++;
+        return true;
+    }
+    return false;
+}
+
+static bool check_laws_name_append(AST *operand, char *buffer,
+                                   size_t capacity, size_t *length) {
+    if (!operand || !buffer || !length || *length >= capacity)
+        return false;
+    if (operand->type == AST_SYMBOL && operand->symbol) {
+        size_t name_length = strlen(operand->symbol);
+        if (name_length >= capacity - *length)
+            return false;
+        memcpy(buffer + *length, operand->symbol, name_length);
+        *length += name_length;
+        buffer[*length] = '\0';
+        return true;
+    }
+    if (operand->type == AST_LIST && operand->list.count == 1)
+        return check_laws_name_append(operand->list.items[0], buffer,
+                                      capacity, length);
+    if (operand->type == AST_SET && operand->set.element_count == 1) {
+        if (*length + 1 >= capacity)
+            return false;
+        buffer[(*length)++] = '{';
+        if (!check_laws_name_append(operand->set.elements[0], buffer,
+                                    capacity, length))
+            return false;
+        if (*length + 1 >= capacity)
+            return false;
+        buffer[(*length)++] = '}';
+        buffer[*length] = '\0';
+        return true;
+    }
+    return false;
 }
 
 static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
     bool seeded_form =
         ast->list.items[0]->type == AST_SYMBOL &&
         strcmp(ast->list.items[0]->symbol, "check-laws-seeded") == 0;
-    const char *class_name = ast->list.count > 1
-        ? check_laws_name(ast->list.items[1]) : NULL;
-    const char *type_name = ast->list.count > 2
-        ? check_laws_name(ast->list.items[2]) : NULL;
+    const char *class_name = ast->list.count > 1 &&
+            ast->list.items[1]->type == AST_SYMBOL
+        ? ast->list.items[1]->symbol
+        : NULL;
+    size_t type_name_length = 0;
+    bool type_name_valid =
+        ast->list.count > 2 &&
+        check_laws_name_length(ast->list.items[2], &type_name_length) &&
+        type_name_length < SIZE_MAX;
+    char type_name_buffer[type_name_length + 1];
+    size_t type_name_written = 0;
+    if (type_name_valid)
+        type_name_valid = check_laws_name_append(
+            ast->list.items[2], type_name_buffer, type_name_length + 1,
+            &type_name_written);
+    const char *type_name = type_name_valid ? type_name_buffer : NULL;
     size_t expected_items = seeded_form ? 5 : 3;
     if (ast->list.count != expected_items || !class_name || !type_name ||
         (seeded_form &&
-         (ast->list.items[3]->type != AST_NUMBER ||
+         (!ast->list.items[3] || !ast->list.items[4] ||
+          ast->list.items[3]->type != AST_NUMBER ||
           ast->list.items[4]->type != AST_NUMBER)))
-        CODEGEN_ERROR(ctx,
-                      "%s:%d:%d: error: %s expects a class name, a type name%s",
-                      parser_get_filename(), ast->line, ast->column,
-                      seeded_form ? "check-laws-seeded" : "check-laws",
-                      seeded_form ? ", a positive case count, and a seed" : "");
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INVALID_LAW_CHECK_INVOCATION, ast,
+            "%s expects class and type names%s",
+            seeded_form ? "check-laws-seeded" : "check-laws",
+            seeded_form ? ", a positive case count, and a seed" : "");
 
     TCClass *class_decl = tc_find_class(ctx->tc_registry, class_name);
     if (!class_decl)
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: check-laws references unknown class '%s'",
-                      parser_get_filename(), ast->line, ast->column, class_name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_LAW_CHECK_UNKNOWN_CLASS, ast,
+                         "check-laws references unknown class '%s'",
+                         class_name);
     if (!tc_find_instance(ctx->tc_registry, class_name, type_name))
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: check-laws requires instance '%s %s'",
-                      parser_get_filename(), ast->line, ast->column,
-                      class_name, type_name);
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_TYPECLASS_INSTANCE_NOT_FOUND, ast,
+            "check-laws requires instance '%s %s'", class_name, type_name);
 
-    const FiniteTypeSetEntry *finite = finite_type_set_lookup(type_name);
-    TCInstance *arbitrary_instance =
-        tc_find_instance(ctx->tc_registry, "Arbitrary", type_name);
-    TCInstance *arbitrary1_instance =
-        tc_find_instance(ctx->tc_registry, "Arbitrary1", type_name);
-    if (!finite && !arbitrary_instance && !arbitrary1_instance)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: cannot check laws for infinite or opaque type '%s' without Arbitrary evidence (or Arbitrary1 evidence for type constructors)",
-            parser_get_filename(), ast->line, ast->column, type_name);
-    const char *generator_name =
-        arbitrary_instance ? "arbitrary" : "arbitrary1";
-    const char *shrinker_name =
-        arbitrary_instance ? "shrink" : "shrink1";
+    bool all_finite = true;
+    CodegenLawArgumentPlan *law_plans = codegen_law_argument_plans(
+        ctx, class_decl, type_name, &all_finite);
 
     const size_t max_exhaustive_cases = 65536;
     long long parsed_case_count = 100;
@@ -8010,14 +11180,14 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
     if (seeded_form &&
         (!ast_number_to_i64(ast->list.items[3], &parsed_case_count) ||
          !ast_number_to_i64(ast->list.items[4], &generated_seed)))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: check-laws-seeded count and seed must be exact Int literals",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_LAW_CHECK_SEEDED_ARGUMENTS, ast,
+                         "check-laws-seeded count and seed must be exact Int "
+                         "literals");
     int generated_case_count = (int)parsed_case_count;
     if (generated_case_count <= 0 || generated_case_count > 1000000)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: check-laws-seeded case count must be between 1 and 1000000",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_LAW_CHECK_CASE_COUNT_OUT_OF_RANGE, ast,
+                         "check-laws-seeded case count must be between 1 and "
+                         "1000000");
     LLVMValueRef printf_fn = get_or_declare_printf(ctx);
     size_t total_case_count = 0;
     int law_name_width = 3;
@@ -8028,19 +11198,19 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
             ? calloc((size_t)class_decl->law_count, sizeof(*law_case_counts))
             : NULL;
     for (int law_index = 0; law_index < class_decl->law_count; law_index++) {
-        AST *law = class_decl->law_bodies[law_index];
-        int arity = law && law->type == AST_LAMBDA
-            ? law->lambda.param_count : 0;
-        size_t law_case_count = finite ? 1 : (size_t)generated_case_count;
-        if (finite) {
-            for (int i = 0; i < arity; i++) {
-                if (law_case_count > max_exhaustive_cases / finite->member_count)
-                    CODEGEN_ERROR(ctx,
-                        "%s:%d:%d: error: exhaustive law domain for '%s %s.%s' exceeds %zu cases",
-                        parser_get_filename(), ast->line, ast->column,
-                        class_name, type_name, class_decl->law_names[law_index],
-                        max_exhaustive_cases);
-                law_case_count *= finite->member_count;
+        CodegenLawArgumentPlan *plan = &law_plans[law_index];
+        size_t law_case_count =
+            all_finite ? 1 : (size_t)generated_case_count;
+        if (all_finite) {
+            for (int i = 0; i < plan->arity; i++) {
+                size_t member_count = plan->finite_sets[i]->member_count;
+                if (law_case_count > max_exhaustive_cases / member_count)
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_LAW_CHECK_DOMAIN_TOO_LARGE, ast,
+                        "exhaustive law domain for '%s %s.%s' exceeds %zu cases",
+                        class_name, type_name,
+                        class_decl->law_names[law_index], max_exhaustive_cases);
+                law_case_count *= member_count;
             }
         }
         law_case_counts[law_index] = law_case_count;
@@ -8059,7 +11229,7 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
     }
 
     char header_message[1024];
-    if (finite)
+    if (all_finite)
         snprintf(header_message, sizeof(header_message),
                  "\n"
                  "  \x1b[36;1mQuickCheck\x1b[0m  %s %s\n"
@@ -8074,11 +11244,10 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
                  "\n"
                  "  \x1b[36;1mQuickCheck\x1b[0m  %s %s\n"
                  "  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                 "  randomized  •  %s %s  •  %d %s/property  •  sizes 0…99\n"
+                 "  randomized  •  per-argument Arbitrary evidence  •  %d %s/property  •  sizes 0…99\n"
                  "  seed %lld  •  deterministic replay  •  greedy shrinking\n"
                  "\n",
                  class_name, type_name,
-                 arbitrary_instance ? "Arbitrary" : "Arbitrary1", type_name,
                  generated_case_count,
                  generated_case_count == 1 ? "case" : "cases",
                  generated_seed);
@@ -8091,11 +11260,12 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
 
     for (int law_index = 0; law_index < class_decl->law_count; law_index++) {
         AST *law = class_decl->law_bodies[law_index];
+        CodegenLawArgumentPlan *plan = &law_plans[law_index];
         int arity = law && law->type == AST_LAMBDA
             ? law->lambda.param_count : 0;
         size_t case_count = law_case_counts[law_index];
 
-        if (!finite) {
+        if (!all_finite) {
             LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
             LLVMValueRef function =
                 LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
@@ -8109,21 +11279,18 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
                 arity > 0 ? calloc((size_t)arity, sizeof(*arg_names)) : NULL;
             LLVMValueRef *arg_slots =
                 arity > 0 ? calloc((size_t)arity, sizeof(*arg_slots)) : NULL;
-            Type *argument_type = type_from_name(type_name);
-            if (!argument_type) {
-                Type *layout = env_lookup_layout(ctx->env, type_name);
-                argument_type = layout
-                    ? type_clone(layout)
-                    : type_layout_ref(type_name);
-            }
-            LLVMTypeRef argument_llvm = type_to_llvm(ctx, argument_type);
+            LLVMTypeRef *argument_llvm_types =
+                arity > 0 ? calloc((size_t)arity,
+                                   sizeof(*argument_llvm_types)) : NULL;
             for (int i = 0; i < arity; i++) {
                 snprintf(arg_names[i], sizeof(arg_names[i]),
                          "__qc_arg_%d_%d", law_index, i);
+                argument_llvm_types[i] =
+                    type_to_llvm(ctx, plan->types[i]);
                 arg_slots[i] = LLVMBuildAlloca(
-                    ctx->builder, argument_llvm, arg_names[i]);
+                    ctx->builder, argument_llvm_types[i], arg_names[i]);
                 env_insert(ctx->env, arg_names[i],
-                           type_clone(argument_type), arg_slots[i]);
+                           type_clone(plan->types[i]), arg_slots[i]);
             }
 
             LLVMBasicBlockRef cond_bb =
@@ -8154,7 +11321,8 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
 
             LLVMPositionBuilderAtEnd(ctx->builder, body_bb);
             LLVMValueRef condition = codegen_looped_law_condition(
-                ctx, law, type_name, generator_name, case_name, generated_seed,
+                ctx, law, class_decl->law_types[law_index], plan,
+                case_name, generated_seed,
                 arg_names, arg_slots, true);
             LLVMBuildCondBr(ctx->builder, condition, next_bb, fail_bb);
 
@@ -8184,6 +11352,11 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
             const uint64_t max_shrinks = 10000;
 
             for (int shrink_arg = 0; shrink_arg < arity; shrink_arg++) {
+                if (!plan->shrinker_names[shrink_arg])
+                    continue;
+                Type *argument_type = plan->types[shrink_arg];
+                LLVMTypeRef argument_llvm =
+                    argument_llvm_types[shrink_arg];
                 LLVMValueRef candidates_slot = LLVMBuildAlloca(
                     ctx->builder, ptr, "law_shrink_candidates");
                 LLVMValueRef previous_slot = LLVMBuildAlloca(
@@ -8213,7 +11386,9 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
 
                 LLVMPositionBuilderAtEnd(ctx->builder, restart_bb);
                 AST *shrink_call = ast_new_list();
-                ast_list_append(shrink_call, ast_new_symbol(shrinker_name));
+                ast_list_append(
+                    shrink_call,
+                    ast_new_symbol(plan->shrinker_names[shrink_arg]));
                 AST *current_arg = ast_new_symbol(arg_names[shrink_arg]);
                 current_arg->inferred_type = type_clone(argument_type);
                 ast_list_append(shrink_call, current_arg);
@@ -8291,7 +11466,7 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
                                shrink_count_slot);
                 LLVMValueRef candidate_passes =
                     codegen_looped_law_condition(
-                        ctx, law, type_name, generator_name,
+                        ctx, law, class_decl->law_types[law_index], plan,
                         case_name, generated_seed,
                         arg_names, arg_slots, false);
                 LLVMBuildCondBr(ctx->builder, candidate_passes,
@@ -8342,10 +11517,10 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
                         printf_fn, separator_args, 1, "");
                 }
                 LLVMValueRef minimized = LLVMBuildLoad2(
-                    ctx->builder, argument_llvm, arg_slots[i],
+                    ctx->builder, argument_llvm_types[i], arg_slots[i],
                     "law_minimized_argument");
                 LLVMValueRef boxed_minimized =
-                    codegen_box(ctx, minimized, argument_type);
+                    codegen_box(ctx, minimized, plan->types[i]);
                 emit_call_1(ctx, get_rt_print_value(ctx),
                             LLVMVoidTypeInContext(ctx->context),
                             boxed_minimized, "");
@@ -8443,13 +11618,16 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
             for (int i = 0; i < arity; i++)
                 env_remove(ctx->env, arg_names[i]);
             free(arg_slots);
+            free(argument_llvm_types);
             free(arg_names);
             continue;
         }
 
         for (size_t case_index = 0; case_index < case_count; case_index++) {
             LLVMValueRef condition =
-                codegen_law_condition(ctx, law, finite, case_index);
+                codegen_law_condition(
+                    ctx, law, class_decl->law_types[law_index], plan,
+                    case_index);
             LLVMValueRef function =
                 LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
             LLVMBasicBlockRef next_bb =
@@ -8465,6 +11643,8 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
             size_t values_len = 1;
             size_t ordinal_product = case_index;
             for (int arg_index = 0; arg_index < arity; arg_index++) {
+                const FiniteTypeSetEntry *finite =
+                    plan->finite_sets[arg_index];
                 size_t ordinal = ordinal_product % finite->member_count;
                 ordinal_product /= finite->member_count;
                 const char *spelling = finite->members[ordinal].spelling;
@@ -8499,7 +11679,7 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
         }
 
         char pass_message[1024];
-        if (finite)
+        if (all_finite)
             snprintf(pass_message, sizeof(pass_message),
                      "  \x1b[32m✓\x1b[0m  %-*s  %-*s  %*zu %s\n",
                      law_name_width, class_decl->law_names[law_index],
@@ -8521,7 +11701,7 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
     }
 
     char summary_message[512];
-    if (finite)
+    if (all_finite)
         snprintf(summary_message, sizeof(summary_message),
                  "\n"
                  "  \x1b[32;1mPASS\x1b[0m  %d properties · %zu %s checked · exhaustive\n",
@@ -8541,6 +11721,7 @@ static CodegenResult codegen_check_laws(CodegenContext *ctx, AST *ast) {
     LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(printf_fn),
                    printf_fn, summary_args, 1, "");
     free(law_case_counts);
+    codegen_free_law_argument_plans(law_plans, class_decl->law_count);
 
     CodegenResult result = {
         .value = LLVMConstInt(LLVMInt64TypeInContext(ctx->context), 0, 0),
@@ -8583,11 +11764,10 @@ static bool effect_declaration_kind(
 static CodegenResult codegen_effect_declaration(
     CodegenContext *ctx, AST *ast) {
     if (ast->list.count != 6 && ast->list.count != 8)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: effect declaration requires name, trait, "
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_DECLARATION_ARITY_MISMATCH, ast,
+            "effect declaration requires name, trait, "
             "operation, resumption, scoped flag, and optional payload/result "
-            "types",
-            parser_get_filename(), ast->line, ast->column);
+            "types");
     const char *name = effect_declaration_text(ast->list.items[1]);
     const char *kind_name = effect_declaration_text(ast->list.items[2]);
     const char *operation = effect_declaration_text(ast->list.items[3]);
@@ -8608,9 +11788,8 @@ static CodegenResult codegen_effect_declaration(
         (ast->list.count == 8 &&
          (!payload_type || !result_type || !type_from_name(payload_type) ||
           !type_from_name(result_type))))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: malformed effect declaration",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_DECLARATION, ast,
+                         "malformed effect declaration");
     if (resumption_ast->type == AST_SYMBOL &&
         strcmp(resumption_ast->symbol, "omega") == 0) {
         resumption = qtt_quantity_omega();
@@ -8621,17 +11800,14 @@ static CodegenResult codegen_effect_declaration(
         resumption = qtt_quantity_finite(
             (uint64_t)resumption_ast->number);
     } else {
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: effect resumption must be a natural number "
-            "or omega",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_RESUMPTION, ast,
+                         "effect resumption must be a natural number or omega");
     }
     char *operation_scheme = payload_type && result_type
         ? infer_operation_scheme_serialize(payload_type, result_type) : NULL;
     if (payload_type && !operation_scheme)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: cannot canonicalize effect operation scheme",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_OPERATION_SIGNATURE, ast,
+                         "cannot canonicalize effect operation scheme");
     QttEffectDeclaration declaration = {
         .name = name,
         .traits = kind_name,
@@ -8644,17 +11820,15 @@ static CodegenResult codegen_effect_declaration(
         .scoped = scoped,
     };
     if (!qtt_effect_declaration_register(&declaration))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: conflicting effect declaration '%s'",
-            parser_get_filename(), ast->line, ast->column, name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_CONFLICTING_EFFECT_DECLARATION, ast,
+                         "conflicting effect declaration '%s'", name);
     free(operation_scheme);
     const QttEffectDeclaration *registered =
         qtt_effect_declaration_lookup(name);
     if (!registered || !qtt_compiler_register_effect_declaration(
             parser_get_filename(), registered))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: cannot export effect declaration '%s'",
-            parser_get_filename(), ast->line, ast->column, name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_DECLARATION_EXPORT_FAILED, ast,
+                         "cannot export effect declaration '%s'", name);
     return (CodegenResult){
         .type = type_unit(),
         .value = LLVMConstInt(
@@ -8672,9 +11846,8 @@ static CodegenResult codegen_effect_trait_implication(
         !qtt_effect_trait_implication_register(premise, consequence) ||
         !qtt_compiler_register_trait_implication(
             parser_get_filename(), premise, consequence))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: malformed effect-trait implication",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_TRAIT_IMPLICATION, ast,
+                         "malformed effect-trait implication");
     return (CodegenResult){
         .type = type_unit(),
         .value = LLVMConstInt(
@@ -8685,10 +11858,9 @@ static CodegenResult codegen_effect_trait_implication(
 static CodegenResult codegen_effect_handler_profile(
     CodegenContext *ctx, AST *ast) {
     if (ast->list.count != 5)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: effect-handler requires name, handled effect, "
-            "continuation usage, and deep flag",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_PROFILE_ARITY_MISMATCH,
+                         ast, "effect-handler requires name, handled effect, "
+                         "continuation usage, and deep flag");
     const char *name = effect_declaration_text(ast->list.items[1]);
     const char *effect_name = effect_declaration_text(ast->list.items[2]);
     AST *usage_ast = ast->list.items[3];
@@ -8696,10 +11868,9 @@ static CodegenResult codegen_effect_handler_profile(
     const QttEffectDeclaration *effect = effect_name
         ? qtt_effect_declaration_lookup(effect_name) : NULL;
     if (!effect)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: unknown handled effect '%s'",
-            parser_get_filename(), ast->line, ast->column,
-            effect_name ? effect_name : "<invalid>");
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_UNKNOWN_HANDLED_EFFECT, ast,
+                         "unknown handled effect '%s'",
+                         effect_name ? effect_name : "<invalid>");
     QttQuantity usage;
     if (usage_ast->type == AST_SYMBOL &&
         strcmp(usage_ast->symbol, "omega") == 0) {
@@ -8708,21 +11879,20 @@ static CodegenResult codegen_effect_handler_profile(
                usage_ast->number == (double)(uint64_t)usage_ast->number) {
         usage = qtt_quantity_finite((uint64_t)usage_ast->number);
     } else {
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: handler continuation usage must be a natural "
-            "number or omega",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_CONTINUATION_USAGE, ast,
+                         "handler continuation usage must be a natural number "
+                         "or omega");
     }
     if (!qtt_quantity_leq(usage, effect->resumption))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: handler continuation usage exceeds operation "
-            "resumption for '%s'",
-            parser_get_filename(), ast->line, ast->column, effect_name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_USAGE_EXCEEDS_RESUMPTION,
+                         ast,
+                         "handler continuation usage exceeds operation "
+                         "resumption for '%s'",
+                         effect_name);
     bool deep = deep_name && strcmp(deep_name, "True") == 0;
     if (!deep_name || (!deep && strcmp(deep_name, "False") != 0))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: effect-handler deep flag must be True or False",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_HANDLER_DEEP_FLAG, ast,
+                         "effect-handler deep flag must be True or False");
     QttEffectHandlerProfile profile = {
         .name = name,
         .effect_name = effect_name,
@@ -8730,17 +11900,15 @@ static CodegenResult codegen_effect_handler_profile(
         .deep = deep,
     };
     if (!qtt_effect_handler_profile_register(&profile))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: conflicting effect-handler profile '%s'",
-            parser_get_filename(), ast->line, ast->column,
-            name ? name : "<invalid>");
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_CONFLICTING_EFFECT_HANDLER_PROFILE, ast,
+                         "conflicting effect-handler profile '%s'",
+                         name ? name : "<invalid>");
     const QttEffectHandlerProfile *registered =
         qtt_effect_handler_profile_lookup(name);
     if (!registered || !qtt_compiler_register_handler_profile(
             parser_get_filename(), registered))
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: cannot export effect-handler profile '%s'",
-            parser_get_filename(), ast->line, ast->column, name);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_PROFILE_EXPORT_FAILED,
+                         ast, "cannot export effect-handler profile '%s'", name);
     return (CodegenResult){
         .type = type_unit(),
         .value = LLVMConstInt(
@@ -8751,17 +11919,16 @@ static CodegenResult codegen_effect_handler_profile(
 static CodegenResult codegen_abortive_handle(
     CodegenContext *ctx, AST *ast) {
     if (ast->list.count != 4 ||
+        !ast->list.items[1] ||
         ast->list.items[1]->type != AST_SYMBOL)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: handle expects a profile, computation, and clause",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_EFFECT_HANDLER_FORM, ast,
+                         "handle expects a profile, computation, and clause");
     QttCoreError core_error = QTT_CORE_OK;
     QttCoreNode *core = qtt_core_lower(
         ast, qtt_compiler_module_id(parser_get_filename()), &core_error);
     if (!core || core_error != QTT_CORE_OK)
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: cannot elaborate handler into typed Core",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_CORE_LOWERING_FAILED,
+                         ast, "cannot elaborate handler into typed Core");
     QttCoreEffectResult effects = qtt_core_effect_elaborate(
         core, qtt_quantity_finite(0));
     if (effects.status != QTT_CORE_EFFECT_OK) {
@@ -8769,28 +11936,62 @@ static CodegenResult codegen_abortive_handle(
         qtt_core_effect_result_free(&effects);
         qtt_core_free(core);
         if (status == QTT_CORE_EFFECT_GRADE_VIOLATION)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: one-shot handler lowering is not implemented; "
-                "this backend accepts only abortive profiles",
-                parser_get_filename(), ast->line, ast->column);
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_UNSUPPORTED_EFFECT_HANDLER_LOWERING, ast,
+                "one-shot handler lowering is not implemented; "
+                "this backend accepts only abortive profiles");
+        if (status == QTT_CORE_EFFECT_OUT_OF_MEMORY)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, ast,
+                             "out of memory elaborating effect handler");
+        if (status == QTT_CORE_EFFECT_UNKNOWN_EFFECT)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_UNKNOWN_PERFORMED_EFFECT, ast,
+                             "handler computation performs an unknown effect");
+        if (status == QTT_CORE_EFFECT_UNKNOWN_PROFILE)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_UNKNOWN_EFFECT_HANDLER_PROFILE, ast,
+                             "unknown effect-handler profile");
+        if (status == QTT_CORE_EFFECT_PROFILE_MISMATCH)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_PROFILE_MISMATCH, ast,
+                             "effect-handler profile references an unavailable "
+                             "effect");
+        if (status == QTT_CORE_EFFECT_OPERATION_ABSENT)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_OPERATION_ABSENT, ast,
+                             "handled computation does not contain the "
+                             "selected operation");
         if (status == QTT_CORE_EFFECT_OPERATION_TYPE_MISMATCH)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: handler clause does not match the "
-                "Core-owned operation payload/result signature",
-                parser_get_filename(), ast->line, ast->column);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_OPERATION_TYPE_MISMATCH,
+                             ast,
+                             "handler clause does not match the operation "
+                             "payload/result signature");
         if (status == QTT_CORE_EFFECT_MULTIPLE_OPERATIONS)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: abortive handler contains multiple "
-                "matching operations; this context is not uniquely reducible",
-                parser_get_filename(), ast->line, ast->column);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_ABORTIVE_HANDLER_MULTIPLE_OPERATIONS,
+                             ast,
+                             "abortive handler contains multiple matching "
+                             "operations; this context is not uniquely "
+                             "reducible");
         if (status == QTT_CORE_EFFECT_UNSUPPORTED_CONTEXT)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: abortive operation occurs in a conditional "
-                "handler context; branch-sensitive lowering is not implemented",
-                parser_get_filename(), ast->line, ast->column);
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: handler effect elaboration failed (%d)",
-            parser_get_filename(), ast->line, ast->column, (int)status);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_ABORTIVE_HANDLER_UNSUPPORTED_CONTEXT,
+                             ast,
+                             "abortive operation occurs in a conditional "
+                             "handler context; branch-sensitive lowering is "
+                             "not implemented");
+        if (status == QTT_CORE_EFFECT_SCOPED_ESCAPE)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_SCOPED_ESCAPE, ast,
+                             "handled operation escapes its scoped effect "
+                             "capability");
+        if (status == QTT_CORE_EFFECT_UNSUPPORTED_SHALLOW)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_UNSUPPORTED_SHALLOW_EFFECT_HANDLER,
+                             ast, "shallow effect-handler profiles are not "
+                             "supported");
+        if (status == QTT_CORE_EFFECT_INVALID_CALL_EFFECT)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_INTERNAL_INVALID_QTT_CALL_EFFECT,
+                             ast, "effect analysis rejected call-effect "
+                             "metadata");
+        if (status == QTT_CORE_EFFECT_INVALID_CORE)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_INTERNAL_INVALID_QTT_CORE, ast,
+                             "effect analysis rejected malformed typed Core");
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_EFFECT_HANDLER_CORE_LOWERING_FAILED, ast,
+                         "handler effect elaboration failed (%d)",
+                         (int)status);
     }
     QttBackendAbortiveHandlerPlan plan = {0};
     QttBackendEffectStatus backend = qtt_backend_certify_abortive_handler(
@@ -8799,18 +12000,22 @@ static CodegenResult codegen_abortive_handle(
         qtt_core_effect_result_free(&effects);
         qtt_core_free(core);
         if (backend == QTT_BACKEND_EFFECT_UNSUPPORTED_POLICY)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: one-shot handler lowering is not implemented; "
-                "this backend accepts only abortive profiles",
-                parser_get_filename(), ast->line, ast->column);
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_UNSUPPORTED_EFFECT_HANDLER_LOWERING, ast,
+                "one-shot handler lowering is not implemented; "
+                "this backend accepts only abortive profiles");
         if (backend == QTT_BACKEND_EFFECT_EFFECTFUL_CONTEXT)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: abortive direct lowering cannot discard a "
-                "residual effectful context",
-                parser_get_filename(), ast->line, ast->column);
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: abortive handler proof was rejected",
-            parser_get_filename(), ast->line, ast->column);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_ABORTIVE_HANDLER_EFFECTFUL_CONTEXT,
+                             ast, "abortive direct lowering cannot discard a "
+                             "residual effectful context");
+        if (backend == QTT_BACKEND_EFFECT_INVALID_PROOF)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_ABORTIVE_HANDLER_PROOF_REJECTED,
+                             ast, "abortive handler certificate was rejected");
+        if (backend == QTT_BACKEND_EFFECT_INVALID_CORE)
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_INTERNAL_INVALID_QTT_CORE, ast,
+                             "backend received malformed typed Core");
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_ABORTIVE_HANDLER_PROOF_REJECTED,
+                         ast, "unknown abortive-handler verification failure");
     }
 
     /* q=0 means there is no continuation. For the initial homogeneous ABI,
@@ -8821,10 +12026,9 @@ static CodegenResult codegen_abortive_handle(
     if (!payload) {
         qtt_core_effect_result_free(&effects);
         qtt_core_free(core);
-        CODEGEN_ERROR(ctx,
-            "%s:%d:%d: error: certified abortive operation lost its source "
-            "payload during lowering",
-            parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_ABORTIVE_HANDLER_PAYLOAD_MISSING, ast,
+                         "certified abortive operation lost its source payload "
+                         "during lowering");
     }
     AST *call_items[] = {ast->list.items[3], (AST *)payload};
     AST direct = {0};
@@ -8984,14 +12188,140 @@ static LLVMValueRef codegen_matrix_slice_boxed(CodegenContext *ctx,
                        "matrix_slice_value");
 }
 
+static AST *codegen_expand_implicit_shape_call(CodegenContext *ctx, AST *call) {
+    if (!ctx || !call || call->type != AST_LIST ||
+        call->list.count < 2 || call == ctx->implicit_shape_call)
+        return NULL;
+    AST *head = call->list.items[0];
+    if (!head || head->type != AST_SYMBOL || !head->symbol)
+        return NULL;
+    EnvEntry *entry = env_lookup(ctx->env, head->symbol);
+    AST *callee = entry ? entry->source_ast : NULL;
+    if (!callee || callee->type != AST_LAMBDA ||
+        callee->lambda.hidden_index_count <= 0)
+        return NULL;
+
+    int hidden_count = callee->lambda.hidden_index_count;
+    if (hidden_count > callee->lambda.param_count)
+        return NULL;
+
+    for (int i = 0; i < hidden_count; i++) {
+        ASTParam *shape_param = &callee->lambda.params[i];
+        if (!shape_param->name)
+            return NULL;
+        if (i < callee->lambda.erased_hidden_index_count)
+            continue;
+        EnvEntry *shape_value = env_lookup(ctx->env, shape_param->name);
+        if (!shape_value || shape_value->kind != ENV_VAR)
+            return NULL;
+    }
+
+    AST *expanded = ast_new_list();
+    if (!expanded)
+        return NULL;
+    expanded->line = call->line;
+    expanded->column = call->column;
+    expanded->end_column = call->end_column;
+    expanded->inferred_type = type_clone(call->inferred_type);
+    ast_list_append(expanded, ast_clone(call->list.items[0]));
+    for (int i = 0; i < hidden_count; i++) {
+        ASTParam *shape_param = &callee->lambda.params[i];
+        bool erased_index = i < callee->lambda.erased_hidden_index_count;
+        AST *implicit_arg =
+            ast_new_symbol(erased_index ? "Z" : shape_param->name);
+        if (implicit_arg) {
+            implicit_arg->line = call->line;
+            implicit_arg->column = call->column;
+            implicit_arg->end_column = call->end_column;
+        }
+        ast_list_append(expanded, implicit_arg);
+    }
+    for (size_t i = 1; i < call->list.count; i++)
+        ast_list_append(expanded, ast_clone(call->list.items[i]));
+    if (expanded->list.count !=
+        call->list.count + (size_t)hidden_count) {
+        ast_free(expanded);
+        return NULL;
+    }
+    return expanded;
+}
+
 CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
+    /* Boolean negation is a single-bit operation.  Keep the core method
+     * call-free so optimized code has no runtime dispatch for `not?`. */
+    if (ast && ast->type == AST_LIST && ast->list.count == 2 &&
+        ast->list.items[0] && ast->list.items[0]->type == AST_SYMBOL &&
+        (strcmp(ast->list.items[0]->symbol, "not?") == 0 ||
+         strcmp(ast->list.items[0]->symbol, "Data_Bool__not?") == 0) &&
+        ast->list.items[1]) {
+        EnvEntry *not_entry = resolve_symbol_with_modules(
+            ctx, ast->list.items[0]->symbol, ast);
+        if (not_entry && not_entry->param_count == 1 && not_entry->params &&
+            not_entry->params[0].type &&
+            type_is_bool(not_entry->params[0].type)) {
+            CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+            LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+            LLVMValueRef value = arg.value;
+            if (LLVMTypeOf(value) != i1) {
+                if (LLVMGetTypeKind(LLVMTypeOf(value)) == LLVMIntegerTypeKind)
+                    value = LLVMBuildTrunc(ctx->builder, value, i1, "not_arg");
+                else
+                    value = LLVMBuildICmp(ctx->builder, LLVMIntNE, value,
+                                          LLVMConstNull(LLVMTypeOf(value)),
+                                          "not_arg");
+            }
+            CodegenResult result;
+            result.type = type_bool();
+            result.value = LLVMBuildXor(ctx->builder, value,
+                                        LLVMConstInt(i1, 1, 0), "not");
+            return result;
+        }
+    }
     CodegenResult result = {NULL, NULL};
 
     /* setenv("REPL_DUMP_IR", "1", 1); */
 
     if (!ast) {
-        CODEGEN_ERROR(ctx, "%s: error: internal compiler error: attempted to codegen a null AST node",
-                      parser_get_filename());
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CODEGEN_NULL_AST, ast,
+            "attempted to codegen a null AST node");
+    }
+    if (getenv("MONAD_AND_DEBUG") && ast->type == AST_LIST &&
+        ast->list.count > 0 && ast->list.items[0] &&
+        ast->list.items[0]->type == AST_SYMBOL &&
+        ast->list.items[0]->symbol &&
+        strcmp(ast->list.items[0]->symbol, "and") == 0)
+        fprintf(stderr, "[and-ast] %d:%d count=%zu function=%s\n",
+                ast->line, ast->column, ast->list.count,
+                ctx->current_function_name
+                    ? ctx->current_function_name : "?");
+    if (getenv("MONAD_AND_DEBUG") && ast->type == AST_LIST &&
+        ast->list.count == 2 && ast->list.items[0] &&
+        ast->list.items[0]->type == AST_SYMBOL &&
+        ast->list.items[0]->symbol &&
+        strcmp(ast->list.items[0]->symbol, "and") == 0) {
+        char *json = ast_to_json(ast);
+        fprintf(stderr, "[and-unary] %s\n", json ? json : "(null)");
+        free(json);
+    }
+    if (codegen_debug_enabled(ctx, "MONAD_IMPORT_DEBUG") &&
+        ast->type == AST_LIST && ast->list.count > 0 &&
+        ast->list.items[0] && ast->list.items[0]->type == AST_SYMBOL &&
+        ast->list.items[0]->symbol) {
+        fprintf(stderr,
+                "[import-debug] call-site head=%s argc=%zu line=%d col=%d\n",
+                ast->list.items[0]->symbol, ast->list.count - 1,
+                ast->line, ast->column);
+    }
+    AST *implicit_call =
+        codegen_expand_implicit_shape_call(ctx, ast);
+    if (implicit_call) {
+        AST *previous_implicit_shape_call = ctx->implicit_shape_call;
+        ctx->implicit_shape_call = implicit_call;
+        CodegenResult expanded_result = codegen_expr(ctx, implicit_call);
+        ctx->implicit_shape_call = previous_implicit_shape_call;
+        ast_free(implicit_call);
+        return expanded_result;
     }
 
     switch (ast->type) {
@@ -9000,7 +12330,11 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         /* fprintf(stderr, ">>> CODEGEN NUMBER: literal_str=‘%s’, number=%g\n", */
         /*         ast->literal_str ? ast->literal_str : "NULL", ast->number); */
 
-        Type *num_type = infer_literal_type(ast->number, ast->literal_str);
+        Type *num_type =
+            ast->inferred_type && ast->inferred_type->kind != TYPE_UNKNOWN &&
+                    ast->inferred_type->kind != TYPE_VAR
+                ? type_clone(ast->inferred_type)
+                : infer_literal_type(ast->number, ast->literal_str);
 
         /* fprintf(stderr, ">>> INFERRED TYPE: %s\n", type_to_string(num_type)); */
 
@@ -9009,6 +12343,34 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         if (type_is_float(num_type)) {
             result.value = LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), ast->number);
         } else {
+            if (codegen_type_is_nat(num_type)) {
+                int64_t nat_value = (int64_t)(
+                    ast->has_raw_int ? ast->raw_int
+                                     : (uint64_t)ast->number);
+                LLVMTypeRef i64 =
+                    LLVMInt64TypeInContext(ctx->context);
+                LLVMTypeRef ptr =
+                    LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+                LLVMTypeRef params[] = {i64};
+                LLVMTypeRef fn_type =
+                    LLVMFunctionType(ptr, params, 1, 0);
+                LLVMValueRef fn =
+                    LLVMGetNamedFunction(ctx->module, "rt_nat_from_int");
+                if (!fn)
+                    fn = LLVMAddFunction(ctx->module, "rt_nat_from_int",
+                                         fn_type);
+                LLVMValueRef args[] = {
+                    LLVMConstInt(i64, (uint64_t)nat_value, 1)};
+                result.value = LLVMBuildCall2(
+                    ctx->builder, fn_type, fn, args, 1, "nat_literal");
+                LLVMTypeRef expected_type = type_to_llvm(ctx, num_type);
+                if (LLVMTypeOf(result.value) != expected_type &&
+                    LLVMGetTypeKind(expected_type) == LLVMPointerTypeKind)
+                    result.value = LLVMBuildBitCast(
+                        ctx->builder, result.value, expected_type,
+                        "nat_literal_typed");
+                return result;
+            }
             LLVMTypeRef num_llvm = type_to_llvm(ctx, num_type);
             uint64_t raw_value = ast->has_raw_int
                 ? (uint64_t)ast->raw_int
@@ -9021,10 +12383,6 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 result.value = LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
                                             raw_value, 0);
             }
-        }
-        if (ast->has_raw_int) {
-            char *val_str = LLVMPrintValueToString(result.value);
-            LLVMDisposeMessage(val_str);
         }
         return result;
     }
@@ -9055,7 +12413,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             entry->name[0] == '_' ||
                             strcmp(entry->name, "*context*") == 0 ||
                             (entry->kind != ENV_VAR && entry->kind != ENV_FUNC) ||
-                            (!live_program &&
+                            (!live_program && !scope->parent &&
                              (!entry->source_ast || entry->source_ast->line <= 0 ||
                               entry->source_ast->line > ast->line)) ||
                             env_lookup(ctx->env, entry->name) != entry)
@@ -9063,14 +12421,28 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         Type *binding_type = entry->type
                             ? entry->type : entry->return_type;
                         if (!binding_type) continue;
-                        char declaration[768];
-                        snprintf(declaration, sizeof(declaration), "%s : %s",
-                                 entry->name, type_to_string(binding_type));
-                        LLVMValueRef text = LLVMBuildGlobalStringPtr(
-                            ctx->builder, declaration, "context_judgment");
-                        LLVMValueRef judgment = emit_call_1(
-                            ctx, get_rt_value_symbol(ctx), ptr, text,
-                            "judgment");
+                        AST reference = {0};
+                        reference.type = AST_SYMBOL;
+                        reference.symbol = entry->name;
+                        reference.line = ast->line;
+                        reference.column = ast->column;
+                        LLVMValueRef boxed;
+                        if (entry->kind == ENV_FUNC) {
+                            boxed = codegen_function_value(ctx, entry);
+                            if (entry->scheme && entry->scheme->type)
+                                binding_type = entry->scheme->type;
+                        } else {
+                            CodegenResult value = codegen_expr(ctx, &reference);
+                            boxed = codegen_box_abi_value(
+                                ctx, value.value, value.type);
+                        }
+                        LLVMValueRef judgment = emit_call_3(
+                            ctx, get_rt_value_binding(ctx), ptr,
+                            LLVMBuildGlobalStringPtr(
+                                ctx->builder, entry->name, "context_name"),
+                            LLVMBuildGlobalStringPtr(ctx->builder,
+                                type_to_string(binding_type), "context_type"),
+                            boxed, "judgment");
                         set = emit_call_2(ctx, get_rt_set_conj(ctx), ptr,
                                           set, judgment, "context_extend");
                     }
@@ -9079,19 +12451,19 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             for (FiniteTypeSetEntry *finite = g_finite_type_sets;
                  finite; finite = finite->next) {
                 if (!finite->name || finite->name[0] == '_') continue;
-                char declaration[768];
-                snprintf(declaration, sizeof(declaration), "%s : Type",
-                         finite->name);
-                LLVMValueRef text = LLVMBuildGlobalStringPtr(
-                    ctx->builder, declaration, "context_type_judgment");
-                LLVMValueRef judgment = emit_call_1(
-                    ctx, get_rt_value_symbol(ctx), ptr, text, "type_judgment");
+                LLVMValueRef judgment = emit_call_3(
+                    ctx, get_rt_value_binding(ctx), ptr,
+                    LLVMBuildGlobalStringPtr(
+                        ctx->builder, finite->name, "context_type_name"),
+                    LLVMBuildGlobalStringPtr(
+                        ctx->builder, "Type", "context_type"),
+                    LLVMConstNull(ptr), "type_judgment");
                 set = emit_call_2(ctx, get_rt_set_conj(ctx), ptr,
                                   set, judgment, "context_type_extend");
             }
             result.value = emit_call_1(ctx, get_rt_value_set(ctx), ptr,
                                        set, "context_set");
-            result.type = type_set();
+            result.type = type_app("Bindings", type_unknown());
             return result;
         }
         const FiniteTypeSetEntry *named_finite =
@@ -9138,6 +12510,15 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 named_finite->name, named_finite->member_count));
             return result;
         }
+        if (!env_lookup(ctx->env, ast->symbol) &&
+            (strcmp(ast->symbol, "true") == 0 ||
+             strcmp(ast->symbol, "false") == 0)) {
+            result.type = type_bool();
+            result.value = LLVMConstInt(
+                type_to_llvm(ctx, result.type),
+                strcmp(ast->symbol, "true") == 0, 0);
+            return result;
+        }
         if (strcmp(ast->symbol, "nil") == 0) {
             LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
             result.value    = LLVMConstPointerNull(ptr);
@@ -9175,10 +12556,13 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         // __adt_tag_CtorName — resolve to the integer tag index for that constructor
         if (strncmp(ast->symbol, "__adt_tag_", 10) == 0) {
             const char *ctor_name = ast->symbol + 10;
-            EnvEntry *ce = env_lookup_adt_ctor(ctx->env, ctor_name);
+            EnvEntry *ce = env_lookup_adt_ctor(
+                ctx->env, codegen_resolve_dot_ctor_name(ctx, ctor_name));
             if (!ce) {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown ADT constructor ‘%s’",
-                              parser_get_filename(), ast->line, ast->column, ctor_name);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_CODEGEN_ADT_TAG_MISSING, ast,
+                    "generated ADT tag symbol refers to unknown constructor '%s'",
+                    ctor_name);
             }
             result.value = LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
                                         (uint64_t)ce->adt_tag, 0);
@@ -9257,12 +12641,15 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
              * constructor or fixed-array element. Loading type_to_llvm here
              * reinterprets the first fields (for example width/height) as a
              * pointer. Scalar typedef fields still load their native value. */
+            LLVMTypeRef dot_llvm = type_to_llvm(ctx, dot_type);
+            LLVMTypeRef dot_storage =
+                LLVMGetElementType(LLVMTypeOf(dot_ptr));
             if (dot_type && dot_type->kind == TYPE_LAYOUT &&
-                !dot_type->layout_is_scalar) {
+                LLVMGetTypeKind(dot_storage) != LLVMPointerTypeKind) {
                 result.value = dot_ptr;
             } else {
-                result.value = LLVMBuildLoad2(ctx->builder,
-                    type_to_llvm(ctx, dot_type), dot_ptr, "dot_val");
+                result.value = LLVMBuildLoad2(ctx->builder, dot_llvm, dot_ptr,
+                                              "dot_val");
             }
             result.type  = type_clone(dot_type);
             return result;
@@ -9281,9 +12668,15 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
         EnvEntry *entry = resolve_symbol_with_modules(ctx, ast->symbol, ast);
         if (!entry) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: unbound variable: %s (in %s)",
-                          parser_get_filename(), ast->line, ast->column, ast->symbol,
-                          ctx->current_function_name ? ctx->current_function_name : "<top>");
+            char message[512];
+            snprintf(message, sizeof(message),
+                     "unbound variable: %s (in %s)", ast->symbol,
+                     ctx->current_function_name
+                         ? ctx->current_function_name
+                         : "<top>");
+            codegen_error_with_id(ctx, MON_DIAG_UNRESOLVED_NAME,
+                                  parser_get_filename(), ast->line,
+                                  ast->column, ast->end_column, message);
         }
 
         if (entry->kind == ENV_FUNC && entry->func_ref == NULL) {
@@ -9354,11 +12747,16 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         type_to_llvm(ctx, result.type));
                     return result;
                 }
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot use generic typeclass method '%s' as a bare value. It must be called directly with arguments so the compiler can resolve the instance.",
-                              parser_get_filename(), ast->line, ast->column, ast->symbol);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_GENERIC_TYPECLASS_METHOD_USED_AS_VALUE, ast,
+                    "cannot use generic typeclass method '%s' as a bare value; "
+                    "call it directly so the compiler can resolve the instance",
+                    ast->symbol);
             } else {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: compiler bug: function '%s' has no LLVM reference",
-                              parser_get_filename(), ast->line, ast->column, ast->symbol);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_CODEGEN_FUNCTION_REFERENCE_MISSING,
+                    ast, "compiler invariant failed: function '%s' has no LLVM reference",
+                    ast->symbol);
             }
         }
 
@@ -9384,8 +12782,10 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 }
                 result.type = type_clone(entry->type);
             } else {
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: ADT constructor ‘%s’ has no function ref",
-                              parser_get_filename(), ast->line, ast->column, ast->symbol);
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_CODEGEN_FUNCTION_REFERENCE_MISSING,
+                    ast, "ADT constructor '%s' has no LLVM function reference",
+                    ast->symbol);
             }
             return result;
         }
@@ -9418,16 +12818,62 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             bool live_native_import = entry->module_name &&
                 strcmp(entry->module_name, "<live-program>") == 0 &&
                 !entry->source_ast;
+            bool interactive_zero_arg_value = false;
+            if (entry->param_count == 0 && entry->source_ast &&
+                entry->source_ast->type == AST_LAMBDA) {
+                for (int i = 0;
+                     i < entry->source_ast->lambda.body_count; i++) {
+                    AST *body_expr =
+                        entry->source_ast->lambda.body_exprs[i];
+                    if (body_expr && body_expr->type == AST_LIST &&
+                        body_expr->list.count > 0 &&
+                        body_expr->list.items[0]->type == AST_SYMBOL &&
+                        strcmp(body_expr->list.items[0]->symbol,
+                               "interactive") == 0) {
+                        interactive_zero_arg_value = true;
+                        break;
+                    }
+                }
+            }
             if (entry->param_count == 0 && entry->func_ref &&
-                !entry->is_closure_abi && !live_native_import) {
-                LLVMTypeRef fn_t = LLVMGlobalGetValueType(entry->func_ref);
-                bool is_void = LLVMGetTypeKind(LLVMGetReturnType(fn_t)) ==
-                               LLVMVoidTypeKind;
-                result.value = LLVMBuildCall2(ctx->builder, fn_t,
-                                               entry->func_ref, NULL, 0,
-                                               is_void ? "" : ast->symbol);
-                result.type = is_void ? NULL : entry->return_type
-                    ? type_clone(entry->return_type) : type_unknown();
+                !live_native_import && !interactive_zero_arg_value) {
+                if (entry->is_closure_abi) {
+                    LLVMTypeRef ptr_t = LLVMPointerType(
+                        LLVMInt8TypeInContext(ctx->context), 0);
+                    LLVMTypeRef i32_t = LLVMInt32TypeInContext(ctx->context);
+                    LLVMTypeRef fn_t =
+                        LLVMGlobalGetValueType(entry->func_ref);
+                    LLVMValueRef closure_env =
+                        codegen_closure_env_ptr(ctx, entry);
+                    LLVMValueRef call_args[] = {
+                        closure_env,
+                        LLVMConstInt(i32_t, 0, 0),
+                        LLVMConstPointerNull(ptr_t)
+                    };
+                    result.value = LLVMBuildCall2(
+                        ctx->builder, fn_t, entry->func_ref, call_args, 3,
+                        ast->symbol);
+                    result.type = entry->return_type
+                        ? type_clone(entry->return_type) : type_unknown();
+                    codegen_unbox_abi_return(ctx, &result, result.type);
+                } else {
+                    LLVMTypeRef fn_t =
+                        LLVMGlobalGetValueType(entry->func_ref);
+                    bool is_void =
+                        LLVMGetTypeKind(LLVMGetReturnType(fn_t)) ==
+                        LLVMVoidTypeKind;
+                    result.value = LLVMBuildCall2(
+                        ctx->builder, fn_t, entry->func_ref, NULL, 0,
+                        is_void ? "" : ast->symbol);
+                    result.type = is_void ? NULL : entry->return_type
+                        ? type_clone(entry->return_type) : type_unknown();
+                    if (!is_void && result.type &&
+                        (type_is_integer(result.type) ||
+                         type_is_float(result.type) ||
+                         type_is_bool(result.type) ||
+                         result.type->kind == TYPE_CHAR))
+                        codegen_unbox_abi_return(ctx, &result, result.type);
+                }
                 return result;
             }
             result.value = wrap_func_as_closure(ctx, entry);
@@ -9579,16 +13025,18 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             }
         }
 
-        if (!entry->type) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ has no type information",
-                          parser_get_filename(), ast->line, ast->column, ast->symbol);
+        Type *symbol_type = entry->type ? entry->type : ast->inferred_type;
+        if (!symbol_type) {
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_INTERNAL_CODEGEN_SYMBOL_TYPE_MISSING,
+                             ast, "symbol '%s' has no inferred type information",
+                             ast->symbol);
         }
 
         /* fprintf(stderr, "[symbol load] name=‘%s’ entry=%p entry->value=%p is_global=%d\n", */
         /*         ast->symbol, (void*)entry, (void*)entry->value, */
         /*         entry->value ? (LLVMIsAGlobalVariable(entry->value) != NULL) : -1); */
 
-        result.type = type_clone(entry->type);
+        result.type = type_clone(symbol_type);
 
         /* For non-ASCII symbol names, resolve via mangled LLVM global name */
         LLVMValueRef load_target = entry->value;
@@ -9609,9 +13057,10 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         }
 
         if (!load_target) {
-            CODEGEN_ERROR(ctx,
-                          "%s:%d:%d: error: symbol ‘%s’ has type information but no generated storage",
-                          parser_get_filename(), ast->line, ast->column, ast->symbol);
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INTERNAL_CODEGEN_SYMBOL_STORAGE_MISSING, ast,
+                "symbol '%s' has inferred type information but no generated storage",
+                ast->symbol);
         }
 
         const char *global_name = LLVMGetValueName(load_target);
@@ -9623,12 +13072,14 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 result.value = LLVMBuildCall2(ctx->builder,
                                               LLVMGlobalGetValueType(getter),
                                               getter, NULL, 0, ast->symbol);
+                codegen_refine_symbol_load(ctx, ast, entry, &result);
                 return result;
             }
         }
 
-        result.value = LLVMBuildLoad2(ctx->builder, type_to_llvm(ctx, entry->type),
+        result.value = LLVMBuildLoad2(ctx->builder, type_to_llvm(ctx, symbol_type),
                                       load_target, ast->symbol);
+        codegen_refine_symbol_load(ctx, ast, entry, &result);
         return result;
     }
 
@@ -9649,8 +13100,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         // Inline assembly - should only appear as function body
         // We need to know the current function's parameters
 
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: inline asm can only be used as a function body",
-                parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INLINE_ASM_OUTSIDE_FUNCTION_BODY, ast,
+                         "inline assembly can only be used as a function body");
     }
 
     case AST_KEYWORD: {
@@ -9698,23 +13149,21 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         Type *target_type = NULL;
         LLVMValueRef target_ptr = codegen_lvalue(ctx, operand, &target_type);
         if (!target_ptr) return result;
-        /* Layout globals hold either a malloc'd struct ptr (non-scalar layouts)
-         * or a null handle slot (scalar typedefs like VkInstance).
-         * For malloc'd structs: load through to get the struct pointer.
-         * For handle slots: pass the global address so Vulkan can write into it. */
+        /* Multi-field layout bindings store a pointer to their native struct.
+         * A local parameter's lvalue is the alloca holding that pointer, so
+         * pass the loaded struct pointer rather than the address of the slot.
+         * Single-field handle slots remain output parameters and need the slot
+         * address itself. */
         if (target_type && target_type->kind == TYPE_LAYOUT &&
-            operand->type == AST_SYMBOL &&
-            LLVMGetValueKind(target_ptr) == LLVMGlobalVariableValueKind) {
+            operand->type == AST_SYMBOL) {
             Type *full = env_lookup_layout(ctx->env,
                              target_type->layout_name ? target_type->layout_name : "");
             if (full && full->layout_field_count > 1) {
-                /* Multi-field struct — global holds malloc'd ptr, load through */
                 LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 result.value = LLVMBuildLoad2(ctx->builder, ptr_t, target_ptr, "lay_addr");
                 result.type  = type_ptr(target_type);
                 return result;
             }
-            /* Single-field or unknown — scalar handle, pass global address directly */
         }
         result.value = target_ptr;
         result.type  = type_ptr(target_type ? target_type : type_unknown());
@@ -9722,10 +13171,22 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
     }
 
     case AST_ARRAY: {
+        Type *collection_type = ast->inferred_type;
+        Type *return_type = ctx->current_function_return_type;
+        bool returns_collection = ctx->tail_position && return_type &&
+            (return_type->kind == TYPE_COLL ||
+             return_type->kind == TYPE_LIST);
+        if (returns_collection)
+            collection_type = return_type;
+        else if ((!collection_type ||
+                  collection_type->kind == TYPE_UNKNOWN ||
+                  collection_type->kind == TYPE_VAR) &&
+                 return_type)
+            collection_type = ctx->current_function_return_type;
         if ((ast->array.is_matrix) ||
-            (ast->inferred_type &&
-            (ast->inferred_type->kind == TYPE_COLL ||
-             ast->inferred_type->kind == TYPE_LIST))) {
+            (collection_type &&
+             (collection_type->kind == TYPE_COLL ||
+              collection_type->kind == TYPE_LIST))) {
             LLVMTypeRef ptr = LLVMPointerType(
                 LLVMInt8TypeInContext(ctx->context), 0);
             LLVMTypeRef append_params[] = {ptr, ptr};
@@ -9733,8 +13194,19 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 LLVMVoidTypeInContext(ctx->context), append_params, 2, 0);
             LLVMValueRef raw = emit_call_0(
                 ctx, get_rt_list_new(ctx), ptr, "collection_literal");
+            Type **matrix_slots = ast->array.is_matrix &&
+                                          ast->array.element_count > 0
+                                      ? calloc(ast->array.element_count,
+                                               sizeof(*matrix_slots))
+                                      : NULL;
+            if (ast->array.is_matrix && ast->array.element_count > 0 &&
+                !matrix_slots)
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, ast,
+                                 "out of memory inferring matrix literal slots");
             for (size_t i = 0; i < ast->array.element_count; i++) {
                 CodegenResult item = codegen_expr(ctx, ast->array.elements[i]);
+                if (matrix_slots)
+                    matrix_slots[i] = item.type ? item.type : type_unknown();
                 LLVMValueRef boxed = codegen_box(ctx, item.value, item.type);
                 LLVMValueRef args[] = {raw, boxed};
                 LLVMBuildCall2(ctx->builder, append_type,
@@ -9742,13 +13214,31 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             }
             result.value = emit_call_1(
                 ctx, get_rt_value_list(ctx), ptr, raw, "boxed_collection");
-            result.type = type_clone(ast->inferred_type);
+            if (ast->array.is_matrix &&
+                (!ast->inferred_type ||
+                 ast->inferred_type->kind == TYPE_UNKNOWN)) {
+                Type *slots = type_list(matrix_slots,
+                                        (int)ast->array.element_count);
+                result.type = type_app("Matrix", slots);
+            } else {
+                result.type = collection_type
+                                  ? type_clone(collection_type)
+                                  : type_unknown();
+            }
+            free(matrix_slots);
             return result;
         }
 
         Type *elem_type = NULL;
-        if (ast->array.element_count > 0) {
-            CodegenResult first = codegen_expr(ctx, ast->array.elements[0]);
+        CodegenResult first = {0};
+        bool first_evaluated = false;
+        if (ast->inferred_type &&
+            ast->inferred_type->kind == TYPE_ARR &&
+            ast->inferred_type->arr_element_type) {
+            elem_type = type_clone(ast->inferred_type->arr_element_type);
+        } else if (ast->array.element_count > 0) {
+            first = codegen_expr(ctx, ast->array.elements[0]);
+            first_evaluated = true;
             elem_type = first.type ? type_clone(first.type) : type_int();
         } else elem_type = type_int();
 
@@ -9758,7 +13248,10 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         LLVMValueRef stack    = LLVMBuildAlloca(ctx->builder, arr_llvm, "arr_stack");
 
         for (int i = 0; i < n; i++) {
-            CodegenResult elem = codegen_expr(ctx, ast->array.elements[i]);
+            CodegenResult elem =
+                i == 0 && first_evaluated
+                    ? first
+                    : codegen_expr(ctx, ast->array.elements[i]);
             LLVMValueRef ev = elem.type && elem_type ? emit_type_cast(ctx, elem.value, elem_llvm) : elem.value;
             LLVMValueRef idxs[] = {LLVMConstInt(LLVMInt32TypeInContext(ctx->context), 0, 0), LLVMConstInt(LLVMInt32TypeInContext(ctx->context), i, 0)};
             LLVMBuildStore(ctx->builder, ev, LLVMBuildGEP2(ctx->builder, arr_llvm, stack, idxs, 2, "ep"));
@@ -9837,7 +13330,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         LLVMTypeRef  wrap_ft = LLVMFunctionType(ptr, &ptr, 1, 0);
         LLVMValueRef args[]  = {set};
         result.value = LLVMBuildCall2(ctx->builder, wrap_ft, wrap_fn, args, 1, "setval");
-        result.type  = type_set();
+        result.type  = codegen_call_arg_static_type(ctx, ast);
         return result;
     }
 
@@ -9884,9 +13377,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         // ----------------------------------------------------------------
         if (ast->range.is_array) {
             if (!ast->range.end) {
-                CODEGEN_ERROR(ctx,
-                    "%s:%d:%d: error: Can't do infinite arrays. Are you trying to blow up the stack?",
-                    parser_get_filename(), ast->line, ast->column);
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_UNBOUNDED_ARRAY_RANGE, ast,
+                                 "array range requires a finite end");
             }
             CodegenResult end_r = codegen_expr(ctx, ast->range.end);
             LLVMValueRef end_val = type_is_float(end_r.type)
@@ -10050,15 +13542,27 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
     }
 
     case AST_JUDGMENT: {
+        if (ast->is_primitive) {
+            result.type = type_unit();
+            result.value = LLVMConstInt(
+                LLVMInt8TypeInContext(ctx->context), 0, 0);
+            return result;
+        }
         char judgment_error[2048] = {0};
-        if (!env_check_judgment(ctx->env, ast, judgment_error,
-                                sizeof(judgment_error)))
-            CODEGEN_ERROR(ctx, "%s", judgment_error);
+        uint32_t error_line = 0, error_column = 0;
+        MonDiagnosticId diagnostic_id = env_check_judgment(
+            ctx->env, ast, judgment_error, sizeof(judgment_error),
+            &error_line, &error_column);
+        if (diagnostic_id != MON_DIAG_NONE)
+            codegen_dependent_judgment_error(
+                ctx, ast, diagnostic_id, error_line, error_column,
+                judgment_error);
         DepDerivation *derivation = env_take_judgment_derivation(ctx->env);
         const char *conclusion = dep_derivation_conclusion(derivation);
         if (!conclusion)
-            CODEGEN_ERROR(ctx,
-                "kernel accepted a judgment without issuing a derivation");
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_INTERNAL_DEPENDENT_DERIVATION_MISSING, ast,
+                "dependent checker accepted a judgment without a derivation");
         LLVMTypeRef ptr = LLVMPointerType(
             LLVMInt8TypeInContext(ctx->context), 0);
         LLVMValueRef text = LLVMBuildGlobalStringPtr(
@@ -10082,19 +13586,304 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         }
         AST *head = ast->list.items[0];
 
+        if (codegen_is_materialized_sequence_slice(ctx, ast)) {
+            Type *sequence_type =
+                codegen_call_arg_static_type(ctx, ast->list.items[2]);
+            bool string_slice =
+                sequence_type && sequence_type->kind == TYPE_STRING;
+            type_free(sequence_type);
+            if (string_slice) {
+                LLVMTypeRef ptr_t = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+                LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                CodegenResult count_r =
+                    codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult text_r =
+                    codegen_expr(ctx, ast->list.items[2]);
+                LLVMValueRef args[] = {
+                    text_r.value,
+                    emit_type_cast(ctx, count_r.value, i64_t)};
+                LLVMValueRef slice_fn =
+                    strcmp(head->symbol, "take") == 0
+                        ? get_rt_string_take(ctx)
+                        : get_rt_string_drop(ctx);
+                result.value = LLVMBuildCall2(
+                    ctx->builder,
+                    LLVMFunctionType(ptr_t,
+                                     (LLVMTypeRef[]){ptr_t, i64_t}, 2, 0),
+                    slice_fn, args, 2, "string_slice");
+                result.type = type_string();
+                type_free(count_r.type);
+                type_free(text_r.type);
+                return result;
+            }
+        }
+
+        if (head->type == AST_SYMBOL && head->symbol &&
+            strcmp(head->symbol, "::") == 0 && ast->list.count == 3) {
+            CodegenResult annotated = codegen_expr(ctx, ast->list.items[1]);
+            if (ast->inferred_type) {
+                type_free(annotated.type);
+                annotated.type = type_clone(ast->inferred_type);
+            }
+            return annotated;
+        }
+
+        if (head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "__binding_set") == 0) {
+            if (ast->list.count % 2 != 1)
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_BINDING_SET_SHAPE, ast,
+                                 "Invalid binding set");
+            LLVMTypeRef ptr = LLVMPointerType(
+                LLVMInt8TypeInContext(ctx->context), 0);
+            LLVMValueRef set = emit_call_0(
+                ctx, get_rt_set_new(ctx), ptr, "bindings");
+            int count = (int)((ast->list.count - 1) / 2);
+            FnParam *fields = calloc((size_t)count, sizeof(*fields));
+            if (count && !fields)
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, ast,
+                                 "out of memory compiling binding set");
+            for (int i = 0; i < count; i++) {
+                AST *name = ast->list.items[1 + 2 * i];
+                AST *value_ast = ast->list.items[2 + 2 * i];
+                if (!name || name->type != AST_STRING || !name->string)
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_BINDING_SET_NAME_NOT_STRING,
+                                     name ? name : ast,
+                                     "Binding name must be a string");
+                for (int j = 0; j < i; j++)
+                    if (strcmp(fields[j].name, name->string) == 0)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_DUPLICATE_BINDING_SET_NAME, name,
+                            "duplicate binder '%s' in binding set",
+                            name->string);
+                if (!value_ast)
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_BINDING_SET_SHAPE,
+                                     ast, "Invalid binding set");
+                CodegenResult value =
+                    codegen_expr(ctx, value_ast);
+                fields[i].name = name->string;
+                fields[i].type = value.type;
+                LLVMValueRef binding = emit_call_3(
+                    ctx, get_rt_value_binding(ctx), ptr,
+                    LLVMBuildGlobalStringPtr(ctx->builder, name->string,
+                                             "binding_name"),
+                    LLVMBuildGlobalStringPtr(ctx->builder,
+                                             type_to_string(value.type),
+                                             "binding_type"),
+                    codegen_box_abi_value(ctx, value.value, value.type),
+                    "binding");
+                set = emit_call_2(ctx, get_rt_set_conj(ctx), ptr, set,
+                                  binding, "context_extend");
+            }
+            result.value = emit_call_1(ctx, get_rt_value_set(ctx), ptr, set,
+                                       "binding_set");
+            result.type = ast->inferred_type
+                ? type_clone(ast->inferred_type) : type_bindings(fields, count);
+            free(fields);
+            return result;
+        }
+        if (head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "__binding_get") == 0) {
+            if (ast->list.count != 3 || !ast->list.items[1] ||
+                !ast->list.items[2] ||
+                ast->list.items[2]->type != AST_STRING ||
+                !ast->list.items[2]->string)
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_BINDING_PROJECTION, ast,
+                                 "Invalid binding projection");
+            CodegenResult context = codegen_expr(ctx, ast->list.items[1]);
+            Type *field = type_binding_field(
+                context.type, ast->list.items[2]->string);
+            if (!field)
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_UNKNOWN_BINDING_CONTEXT_FIELD,
+                                 ast->list.items[2],
+                                 "binding context does not declare '%s'",
+                                 ast->list.items[2]->string);
+            result.type = type_clone(field);
+            LLVMTypeRef ptr = LLVMPointerType(
+                LLVMInt8TypeInContext(ctx->context), 0);
+            LLVMValueRef boxed = emit_call_3(
+                ctx, get_rt_binding_get(ctx), ptr, context.value,
+                LLVMBuildGlobalStringPtr(ctx->builder,
+                    ast->list.items[2]->string, "binding_name"),
+                LLVMBuildGlobalStringPtr(ctx->builder,
+                    type_to_string(field), "binding_type"), "binding_value");
+            result.value = codegen_unbox_abi_argument(ctx, boxed, result.type);
+            return result;
+        }
+
+        if (head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "generate") == 0 &&
+            ast->list.count == 3 &&
+            ast->list.items[1]->type == AST_ARRAY &&
+            ast->list.items[2]->type == AST_LAMBDA) {
+            LLVMTypeRef ptr =
+                LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+            CodegenResult dimensions = codegen_expr(ctx, ast->list.items[1]);
+            LLVMValueRef boxed_dimensions =
+                codegen_box(ctx, dimensions.value, dimensions.type);
+            AST *generator = ast->list.items[2];
+            if ((size_t)generator->lambda.param_count !=
+                ast->list.items[1]->array.element_count)
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_GENERATE_CALLBACK_ARITY, ast,
+                                 "generate callback must bind one index per dimension");
+            for (int i = 0; i < generator->lambda.param_count; i++) {
+                ASTParam *parameter = &generator->lambda.params[i];
+                Type *annotation = parameter->type_name
+                                       ? type_from_name(parameter->type_name)
+                                       : NULL;
+                if (!annotation || annotation->kind == TYPE_VAR ||
+                    annotation->kind == TYPE_UNKNOWN) {
+                    free(parameter->type_name);
+                    parameter->type_name = strdup("Int");
+                } else if (annotation->kind != TYPE_INT) {
+                    type_free(annotation);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_GENERATE_CALLBACK_INDEX_TYPE,
+                        generator,
+                        "generate callback indices must be Int");
+                }
+                type_free(annotation);
+            }
+            CodegenResult callback = codegen_expr(ctx, ast->list.items[2]);
+            LLVMTypeRef parameters[] = {ptr, ptr};
+            LLVMTypeRef function_type =
+                LLVMFunctionType(ptr, parameters, 2, 0);
+            LLVMValueRef function =
+                LLVMGetNamedFunction(ctx->module, "rt_matrix_generate");
+            if (!function) {
+                function = LLVMAddFunction(ctx->module,
+                                           "rt_matrix_generate",
+                                           function_type);
+                LLVMSetLinkage(function, LLVMExternalLinkage);
+            }
+            LLVMValueRef arguments[] = {boxed_dimensions, callback.value};
+            result.value = LLVMBuildCall2(ctx->builder, function_type, function,
+                                          arguments, 2, "generated_matrix");
+            if (ast->inferred_type &&
+                ast->inferred_type->kind != TYPE_UNKNOWN) {
+                result.type = type_clone(ast->inferred_type);
+            } else {
+                Type *element = ast->list.items[2]->inferred_type;
+                for (int i = 0; element &&
+                     i < ast->list.items[2]->lambda.param_count &&
+                     element->kind == TYPE_ARROW; i++)
+                    element = element->arrow_ret;
+                result.type = element ? type_clone(element) : type_unknown();
+                AST *shape = ast->list.items[1];
+                for (size_t i = shape->array.element_count; i > 0; i--) {
+                    Type *axis = type_arr_fat(result.type);
+                    axis->arr_is_matrix = true;
+                    AST *extent = shape->array.elements[i - 1];
+                    if (extent->type == AST_NUMBER && extent->number >= 0.0 &&
+                        extent->number < 9223372036854775808.0 &&
+                        (double)(int64_t)extent->number == extent->number)
+                        axis->arr_size = (int64_t)extent->number;
+                    result.type = axis;
+                }
+            }
+            return result;
+        }
+
+        if (head->type == AST_SYMBOL &&
+            strcmp(head->symbol, "extent") == 0) {
+            AST *array = ast->list.count > 1 ? ast->list.items[1] : NULL;
+            AST *axis_ast = ast->list.count > 2 ? ast->list.items[2] : NULL;
+            if (ast->list.count != 3 || !array || !axis_ast ||
+                axis_ast->type != AST_NUMBER || axis_ast->number < 0.0 ||
+                axis_ast->number > (double)INT64_MAX ||
+                (double)(int64_t)axis_ast->number != axis_ast->number ||
+                (uint64_t)axis_ast->number > (uint64_t)SIZE_MAX)
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INVALID_EXTENT_FORM, ast,
+                    "extent requires an array and a nonnegative constant axis");
+
+            Type *array_type = ast->list.items[1]->inferred_type;
+            const char *expression_type = array_type
+                ? type_to_string(array_type) : "unknown";
+            if (ast->list.items[1]->type == AST_SYMBOL) {
+                EnvEntry *entry =
+                    env_lookup(ctx->env, ast->list.items[1]->symbol);
+                if (entry && entry->type)
+                    array_type = entry->type;
+            }
+            Type *shape_type = array_type;
+            while (shape_type && shape_type->kind == TYPE_OPTIONAL)
+                shape_type = shape_type->element_type;
+            size_t axis = (size_t)(uint64_t)axis_ast->number;
+            int64_t extent = 0;
+            if (type_array_extent(shape_type, axis, &extent)) {
+                result.value = LLVMConstInt(
+                    type_to_llvm(ctx, type_int()), (uint64_t)extent, 1);
+                result.type = type_int();
+                return result;
+            }
+            bool intrinsic_mat =
+                shape_type &&
+                ((shape_type->kind == TYPE_ARR && shape_type->arr_is_matrix) ||
+                 (shape_type->kind == TYPE_APP &&
+                  shape_type->app_constructor &&
+                  strcmp(shape_type->app_constructor, "Mat") == 0) ||
+                 (shape_type->kind == TYPE_LAYOUT &&
+                  shape_type->layout_name &&
+                  strcmp(shape_type->layout_name, "Mat") == 0) ||
+                 (shape_type->kind == TYPE_FINITE_SET &&
+                  shape_type->finite_name &&
+                  strcmp(shape_type->finite_name, "Mat") == 0));
+            if (intrinsic_mat) {
+                LLVMTypeRef ptr_t = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+                LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                CodegenResult mat =
+                    codegen_expr(ctx, ast->list.items[1]);
+                LLVMValueRef boxed =
+                    codegen_box(ctx, mat.value, mat.type);
+                for (size_t depth = 0; depth < axis; depth++) {
+                    LLVMValueRef list = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr_t, boxed,
+                        "matrix_extent_list");
+                    boxed = emit_call_1(
+                        ctx, get_rt_list_car(ctx), ptr_t, list,
+                        "matrix_extent_child");
+                }
+                LLVMValueRef list = emit_call_1(
+                    ctx, get_rt_unbox_list(ctx), ptr_t, boxed,
+                    "matrix_extent_list");
+                result.value = emit_call_1(
+                    ctx, get_rt_list_length(ctx), i64_t, list,
+                    "matrix_extent");
+                result.type = type_int();
+                return result;
+            }
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_EXTENT_AXIS_NOT_STATIC, ast,
+                "extent axis %zu has no static dimension for %s (%s, environment %s)",
+                axis,
+                ast->list.items[1]->type == AST_SYMBOL
+                    ? ast->list.items[1]->symbol : "<expression>",
+                expression_type,
+                array_type ? type_to_string(array_type) : "unknown");
+        }
+
         /* Explicit judgments are compile-time checks.  Their runtime
          * denotation is the checked left-hand expression. */
         if (head->type == AST_SYMBOL &&
             strcmp(head->symbol, "__judgment") == 0 &&
             (ast->list.count == 4 || ast->list.count == 5)) {
             char judgment_error[2048] = {0};
-            if (!env_check_judgment(ctx->env, ast, judgment_error,
-                                    sizeof(judgment_error)))
-                CODEGEN_ERROR(ctx, "%s", judgment_error);
+            uint32_t error_line = 0, error_column = 0;
+            MonDiagnosticId diagnostic_id = env_check_judgment(
+                ctx->env, ast, judgment_error, sizeof(judgment_error),
+                &error_line, &error_column);
+            if (diagnostic_id != MON_DIAG_NONE)
+                codegen_dependent_judgment_error(
+                    ctx, ast, diagnostic_id, error_line, error_column,
+                    judgment_error);
             DepDerivation *derivation = env_take_judgment_derivation(ctx->env);
             const char *conclusion = dep_derivation_conclusion(derivation);
             if (!conclusion)
-                CODEGEN_ERROR(ctx, "kernel accepted a judgment without issuing a derivation");
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INTERNAL_DEPENDENT_DERIVATION_MISSING, ast,
+                    "dependent checker accepted a judgment without a derivation");
             LLVMTypeRef ptr = LLVMPointerType(
                 LLVMInt8TypeInContext(ctx->context), 0);
             LLVMValueRef text = LLVMBuildGlobalStringPtr(
@@ -10134,11 +13923,28 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
          * polymorphic MaterializedSequence instance boxes and copies every
          * element on each read, which is catastrophic in buffer hot paths. */
         if (head->type == AST_SYMBOL && strcmp(head->symbol, "nth") == 0 &&
-            ast->list.count == 3 &&
-            ast->list.items[1]->type == AST_SYMBOL) {
+            ast->list.count == 3) {
+            AST *base = ast->list.items[1];
+            AST *index = ast->list.items[2];
+            if (index && index->type == AST_RANGE) {
+                AST *slice_items[] = {base, index};
+                AST slice = {0};
+                slice.type = AST_LIST;
+                slice.line = ast->line;
+                slice.column = ast->column;
+                slice.list.items = slice_items;
+                slice.list.count = 2;
+                return codegen_expr(ctx, &slice);
+            }
             EnvEntry *array_entry =
-                env_lookup(ctx->env, ast->list.items[1]->symbol);
-            Type *array_type = array_entry ? array_entry->type : NULL;
+                base && base->type == AST_SYMBOL
+                    ? env_lookup(ctx->env, base->symbol)
+                    : NULL;
+            Type *array_type =
+                base && base->inferred_type &&
+                        base->inferred_type->kind != TYPE_UNKNOWN
+                    ? base->inferred_type
+                    : array_entry ? array_entry->type : NULL;
             if (array_entry && array_entry->value && array_type &&
                 array_type->kind == TYPE_ARR && !array_type->arr_is_fat &&
                 array_type->arr_size >= 0 &&
@@ -10174,6 +13980,100 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 result.type = type_clone(element_type);
                 return result;
             }
+
+            /* Generated and shaped arrays use nested runtime lists even when
+             * their HM representation is TYPE_ARR. Intrinsic Mat values use
+             * the same runtime list spine behind an opaque ABI. Keep both
+             * paths typed here: erased Coll.nth loses scalar evidence and
+             * does not implement negative indexing. */
+            bool intrinsic_mat =
+                array_type &&
+                ((array_type->kind == TYPE_LAYOUT &&
+                  array_type->layout_name &&
+                  strcmp(array_type->layout_name, "Mat") == 0) ||
+                 (array_type->kind == TYPE_APP &&
+                  array_type->app_constructor &&
+                  strcmp(array_type->app_constructor, "Mat") == 0) ||
+                 (array_type->kind == TYPE_FINITE_SET &&
+                  array_type->finite_name &&
+                  strcmp(array_type->finite_name, "Mat") == 0));
+            Type *array_element =
+                array_type && array_type->kind == TYPE_ARR
+                    ? array_type->arr_element_type
+                    : intrinsic_mat
+                          ? (array_type->kind == TYPE_APP
+                                 ? array_type->app_arg
+                                 : array_type->element_type)
+                          : NULL;
+            if (array_type &&
+                ((array_type->kind == TYPE_ARR &&
+                  array_type->arr_is_matrix && array_element) ||
+                 (intrinsic_mat && array_element))) {
+                CodegenResult vector = codegen_expr(ctx, base);
+                LLVMTypeRef ptr = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+                LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
+                LLVMValueRef list_value =
+                    intrinsic_mat
+                        ? codegen_unbox_abi_argument(ctx, vector.value,
+                                                     array_type)
+                        : vector.value;
+                LLVMValueRef raw =
+                    emit_call_1(ctx, get_rt_unbox_list(ctx), ptr,
+                                list_value, "vector_index_list");
+                LLVMValueRef length =
+                    emit_call_1(ctx, get_rt_list_length(ctx), i64, raw,
+                                "vector_index_length");
+                CodegenResult index_result =
+                    codegen_expr(ctx, ast->list.items[2]);
+                LLVMValueRef index = index_result.value;
+                if (LLVMGetTypeKind(LLVMTypeOf(index)) ==
+                    LLVMPointerTypeKind) {
+                    index = codegen_unbox_abi_argument(ctx, index,
+                                                       type_int());
+                } else if (type_is_float(index_result.type)) {
+                    index = LLVMBuildFPToSI(ctx->builder, index, i64,
+                                            "vector_index_int");
+                } else if (LLVMTypeOf(index) != i64) {
+                    index = LLVMBuildIntCast2(ctx->builder, index, i64,
+                                              type_is_unsigned(index_result.type),
+                                              "vector_index_int");
+                }
+                LLVMValueRef zero = LLVMConstInt(i64, 0, 0);
+                LLVMValueRef negative =
+                    LLVMBuildICmp(ctx->builder, LLVMIntSLT, index, zero,
+                                  "vector_index_negative");
+                LLVMValueRef from_end =
+                    LLVMBuildAdd(ctx->builder, length, index,
+                                 "vector_index_from_end");
+                index = LLVMBuildSelect(ctx->builder, negative, from_end,
+                                        index, "vector_index_normalized");
+                emit_bounds_check(ctx, ast->list.items[2], index, length,
+                                  "vector index out of bounds");
+                LLVMValueRef boxed_element =
+                    emit_call_2(ctx, get_rt_list_nth(ctx), ptr, raw, index,
+                                "vector_index_value");
+                Type *element_type =
+                    ast->inferred_type &&
+                            ast->inferred_type->kind != TYPE_UNKNOWN
+                        ? ast->inferred_type
+                        : array_element;
+                result.type = type_clone(element_type);
+                bool selected_is_matrix =
+                    (result.type->kind == TYPE_ARR &&
+                     result.type->arr_is_matrix) ||
+                    (result.type->kind == TYPE_LAYOUT &&
+                     result.type->layout_name &&
+                     strcmp(result.type->layout_name, "Mat") == 0) ||
+                    (result.type->kind == TYPE_APP &&
+                     result.type->app_constructor &&
+                     strcmp(result.type->app_constructor, "Mat") == 0);
+                result.value = selected_is_matrix
+                    ? boxed_element
+                    : codegen_unbox_abi_argument(ctx, boxed_element,
+                                                 result.type);
+                return result;
+            }
         }
 
         if (head->type == AST_SYMBOL &&
@@ -10187,12 +14087,17 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             return codegen_effect_handler_profile(ctx, ast);
         if (head->type == AST_SYMBOL && strcmp(head->symbol, "handle") == 0)
             return codegen_abortive_handle(ctx, ast);
-        if (head->type == AST_SYMBOL && strcmp(head->symbol, "perform") == 0)
-            CODEGEN_ERROR(ctx,
-                "%s:%d:%d: error: unhandled effect operation '%s'",
-                parser_get_filename(), ast->line, ast->column,
-                ast->list.count > 1 && ast->list.items[1]->type == AST_SYMBOL
-                    ? ast->list.items[1]->symbol : "<invalid>");
+        if (head->type == AST_SYMBOL && strcmp(head->symbol, "perform") == 0) {
+            if (ast->list.count != 3 || !ast->list.items[1] ||
+                ast->list.items[1]->type != AST_SYMBOL ||
+                !ast->list.items[2])
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_PERFORM_FORM, ast,
+                                 "perform expects an effect name and one payload");
+            CODEGEN_ERROR_AT(
+                ctx, MON_DIAG_UNHANDLED_EFFECT_OPERATION, ast,
+                "unhandled effect operation '%s'",
+                ast->list.items[1]->symbol);
+        }
 
         /* Public collection operations are implemented by core modules and
          * lowered to private intrinsics only after their arguments have been
@@ -10200,7 +14105,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
          * through generic application, silently compiling instead of
          * reporting its source-level arity error.  Validate the recognized
          * public operation before generic application. */
-        if (head->type == AST_SYMBOL) {
+        if (!ast_list_is_tuple_expr(ast) && head->type == AST_SYMBOL) {
             EnvEntry *public_binding = env_lookup(ctx->env, head->symbol);
             bool locally_shadowed =
                 public_binding && public_binding->source_ast &&
@@ -10212,19 +14117,22 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 {NULL, 0}
             };
             for (int i = 0; public_arities[i].name; i++) {
-                if (!locally_shadowed &&
+                bool public_has_implicit =
+                    public_binding &&
+                    public_binding->param_count > public_arities[i].arity;
+                if (!locally_shadowed && !public_has_implicit &&
                     strcmp(head->symbol, public_arities[i].name) == 0 &&
                     ast->list.count != (size_t)public_arities[i].arity + 1) {
                     if (strcmp(head->symbol, "starts-with?") == 0 ||
                         strcmp(head->symbol, "ends-with?") == 0) {
-                        CODEGEN_ERROR(ctx,
-                            "%s:%d:%d: error: ‘%s’ requires %d arguments",
-                            parser_get_filename(), ast->line, ast->column,
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                            "‘%s’ requires %d arguments",
                             head->symbol, public_arities[i].arity);
                     }
-                    CODEGEN_ERROR(ctx,
-                        "%s:%d:%d: error: '%s' requires %d argument%s",
-                        parser_get_filename(), ast->line, ast->column,
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'%s' requires %d argument%s",
                         strcmp(head->symbol, "append") == 0
                             ? "++" : head->symbol,
                         public_arities[i].arity,
@@ -10235,9 +14143,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             if (!locally_shadowed && ast->list.count == 2 &&
                 strcmp(head->symbol, "count") == 0 &&
                 ast->list.items[1]->type == AST_NUMBER) {
-                CODEGEN_ERROR(ctx,
-                    "%s:%d:%d: error: 'count' not supported for type Int",
-                    parser_get_filename(), ast->line, ast->column);
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_NOT_A_COLLECTION, ast,
+                                 "'count' not supported for type Int");
             }
 
             if (!locally_shadowed && ast->list.count == 3 &&
@@ -10251,9 +14158,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                   ast->list.items[2]->list.items[0]->type == AST_SYMBOL &&
                   strcmp(ast->list.items[2]->list.items[0]->symbol,
                          "Char") == 0)) {
-                CODEGEN_ERROR(ctx,
-                    "%s:%d:%d: error: '%s' String suffix must be String or Char",
-                    parser_get_filename(), ast->line, ast->column,
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                    "'%s' String suffix must be String or Char",
                     head->symbol);
             }
         }
@@ -10339,7 +14246,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 }
             }
         }
-        if (getenv("MONAD_CODEGEN_AST_DEBUG")) {
+        if (codegen_debug_enabled(ctx, "MONAD_CODEGEN_AST_DEBUG")) {
             fprintf(stderr, "[codegen-ast] ");
             codegen_print_ast(ctx, ast);
             fprintf(stderr, "\n");
@@ -10432,31 +14339,81 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             return result;
         }
 
-        Type *matrix_head_type = head->inferred_type
-            ? head->inferred_type
-            : codegen_static_result_type(ctx, head);
+        EnvEntry *matrix_symbol_entry =
+            head->type == AST_SYMBOL
+                ? env_lookup(ctx->env, head->symbol)
+                : NULL;
+        bool matrix_symbol_is_value =
+            head->type != AST_SYMBOL || !matrix_symbol_entry ||
+            matrix_symbol_entry->kind == ENV_VAR;
+        Type *matrix_head_type = matrix_symbol_is_value
+            ? (head->inferred_type &&
+                       head->inferred_type->kind != TYPE_UNKNOWN
+                   ? head->inferred_type
+                   : codegen_static_result_type(ctx, head))
+            : NULL;
+        bool intrinsic_mat_head =
+            matrix_head_type &&
+            ((matrix_head_type->kind == TYPE_APP &&
+              matrix_head_type->app_constructor &&
+              strcmp(matrix_head_type->app_constructor, "Mat") == 0) ||
+             (matrix_head_type->kind == TYPE_LAYOUT &&
+              matrix_head_type->layout_name &&
+              strcmp(matrix_head_type->layout_name, "Mat") == 0) ||
+             (matrix_head_type->kind == TYPE_FINITE_SET &&
+              matrix_head_type->finite_name &&
+              strcmp(matrix_head_type->finite_name, "Mat") == 0));
         bool matrix_head_is_typed =
             matrix_head_type && matrix_head_type->kind == TYPE_APP &&
             matrix_head_type->app_constructor &&
             strcmp(matrix_head_type->app_constructor, "Matrix") == 0;
+        bool tensor_head_is_typed =
+            matrix_head_type && matrix_head_type->kind == TYPE_ARR &&
+            matrix_head_type->arr_is_matrix &&
+            !(matrix_head_type->arr_size >= 0 &&
+              !matrix_head_type->arr_is_fat);
         if (!matrix_head_is_typed && head->type == AST_SYMBOL) {
-            EnvEntry *matrix_entry = env_lookup(ctx->env, head->symbol);
-            if (matrix_entry && matrix_entry->type &&
+            EnvEntry *matrix_entry = matrix_symbol_entry;
+            if (matrix_entry && matrix_entry->kind == ENV_VAR &&
+                matrix_entry->type &&
+                ((matrix_entry->type->kind == TYPE_APP &&
+                  matrix_entry->type->app_constructor &&
+                  strcmp(matrix_entry->type->app_constructor, "Mat") == 0) ||
+                 (matrix_entry->type->kind == TYPE_LAYOUT &&
+                  matrix_entry->type->layout_name &&
+                  strcmp(matrix_entry->type->layout_name, "Mat") == 0) ||
+                 (matrix_entry->type->kind == TYPE_FINITE_SET &&
+                  matrix_entry->type->finite_name &&
+                  strcmp(matrix_entry->type->finite_name, "Mat") == 0))) {
+                matrix_head_type = matrix_entry->type;
+                intrinsic_mat_head = true;
+            } else if (matrix_entry && matrix_entry->kind == ENV_VAR &&
+                matrix_entry->type &&
                 matrix_entry->type->kind == TYPE_APP &&
                 matrix_entry->type->app_constructor &&
                 strcmp(matrix_entry->type->app_constructor, "Matrix") == 0) {
                 matrix_head_type = matrix_entry->type;
                 matrix_head_is_typed = true;
+            } else if (matrix_entry && matrix_entry->kind == ENV_VAR &&
+                       matrix_entry->type &&
+                       matrix_entry->type->kind == TYPE_ARR &&
+                       matrix_entry->type->arr_is_matrix) {
+                matrix_head_type = matrix_entry->type;
+                tensor_head_is_typed = true;
             }
         }
         bool direct_matrix_literal =
             head->type == AST_ARRAY && head->array.is_matrix;
         if (ast->list.count >= 2 &&
             (direct_matrix_literal ||
-             matrix_head_is_typed)) {
+             matrix_head_is_typed || tensor_head_is_typed ||
+             intrinsic_mat_head)) {
             LLVMTypeRef ptr_t = LLVMPointerType(
                 LLVMInt8TypeInContext(ctx->context), 0);
             LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+            bool one_based_callable =
+                !intrinsic_mat_head &&
+                !codegen_ast_was_postfix_index(ast, head);
             CodegenResult matrix = codegen_expr(ctx, head);
             LLVMValueRef boxed = matrix.value;
             for (size_t i = 1; i < ast->list.count; i++) {
@@ -10489,30 +14446,45 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         "matrix_index_int");
                 }
                 LLVMValueRef zero = LLVMConstInt(i64_t, 0, 0);
-                LLVMValueRef one = LLVMConstInt(i64_t, 1, 0);
                 LLVMValueRef negative =
                     LLVMBuildICmp(ctx->builder, LLVMIntSLT, index, zero,
                                   "matrix_index_negative");
-                LLVMValueRef from_start =
-                    LLVMBuildSub(ctx->builder, index, one,
-                                 "matrix_index_from_start");
                 LLVMValueRef from_end =
                     LLVMBuildAdd(ctx->builder, length, index,
                                  "matrix_index_from_end");
+                LLVMValueRef from_start = index;
+                if (one_based_callable) {
+                    LLVMValueRef one = LLVMConstInt(i64_t, 1, 0);
+                    from_start =
+                        LLVMBuildSub(ctx->builder, index, one,
+                                     "matrix_index_from_start");
+                }
                 index = LLVMBuildSelect(ctx->builder, negative, from_end,
-                                        from_start,
-                                        "matrix_index_normalized");
+                                        from_start, "matrix_index_normalized");
                 emit_bounds_check(ctx, ast->list.items[i], index, length,
                                   "matrix index out of bounds");
                 boxed = emit_call_2(ctx, get_rt_list_nth(ctx), ptr_t, raw,
                                     index, "matrix_index_value");
             }
-            result.type = ast->inferred_type
-                ? type_clone(ast->inferred_type)
-                : type_unknown();
-            if (!(result.type->kind == TYPE_APP &&
-                  result.type->app_constructor &&
-                  strcmp(result.type->app_constructor, "Matrix") == 0)) {
+            Type *selected_type = codegen_static_result_type(ctx, ast);
+            result.type = selected_type ? type_clone(selected_type)
+                                        : type_unknown();
+            bool result_is_matrix =
+                result.type->kind == TYPE_APP &&
+                result.type->app_constructor &&
+                (strcmp(result.type->app_constructor, "Matrix") == 0 ||
+                 strcmp(result.type->app_constructor, "Mat") == 0);
+            result_is_matrix =
+                result_is_matrix ||
+                (result.type->kind == TYPE_LAYOUT &&
+                 result.type->layout_name &&
+                 strcmp(result.type->layout_name, "Mat") == 0) ||
+                (result.type->kind == TYPE_FINITE_SET &&
+                 result.type->finite_name &&
+                 strcmp(result.type->finite_name, "Mat") == 0);
+            bool result_is_tensor =
+                result.type->kind == TYPE_ARR && result.type->arr_is_matrix;
+            if (!result_is_matrix && !result_is_tensor) {
                 result.value =
                     codegen_unbox_abi_argument(ctx, boxed, result.type);
             } else {
@@ -10531,7 +14503,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     : codegen_static_result_type(ctx, head);
                 if (!vector_type || vector_type->kind != TYPE_ARR ||
                     !vector_type->arr_element_type)
-                    CODEGEN_ERROR(ctx, "vector slice requires a typed vector");
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INTERNAL_CODEGEN_VECTOR_ELEMENT_TYPE_MISSING,
+                        ast, "vector slice requires a typed vector");
                 return codegen_array_slice(ctx, head, index_ast,
                                            vector_type->arr_element_type, true);
             }
@@ -10589,9 +14563,11 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 int list_len = (int)quoted_content->list.count;
                 int idx_val  = (int)idx_ast->number;
                 if (idx_val < 0 || idx_val >= list_len) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: index %d is out of bounds for literal list of length %d",
-                                  parser_get_filename(), idx_ast->line, idx_ast->column,
-                                  idx_val, list_len);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_ARRAY_LITERAL_INDEX_OUT_OF_BOUNDS,
+                        idx_ast,
+                        "index %d is out of bounds for literal list of length %d",
+                        idx_val, list_len);
                 }
             }
 
@@ -10635,12 +14611,41 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
         }
 
         if (head->type == AST_SYMBOL) {
+            /* A fixed array value is indexed as `(array index)`.  The
+             * generic call path would otherwise return the array pointer
+             * itself, which is wrong for layout elements and corrupts
+             * foreign buffers. */
+            if (ast->list.count == 2) {
+                EnvEntry *indexed_entry =
+                    env_lookup(ctx->env, head->symbol);
+                if (indexed_entry && indexed_entry->kind == ENV_VAR &&
+                    indexed_entry->type &&
+                    indexed_entry->type->kind == TYPE_ARR) {
+                    Type *elem_type = NULL;
+                    LLVMValueRef elem_ptr =
+                        codegen_lvalue(ctx, ast, &elem_type);
+                    if (elem_ptr && elem_type) {
+                        if (elem_type->kind == TYPE_LAYOUT &&
+                            !elem_type->layout_is_scalar) {
+                            result.value = elem_ptr;
+                        } else {
+                            result.value = LLVMBuildLoad2(
+                                ctx->builder,
+                                type_to_llvm(ctx, elem_type), elem_ptr,
+                                "elem");
+                        }
+                        result.type = type_clone(elem_type);
+                        return result;
+                    }
+                }
+            }
+
             if (strcmp(head->symbol, "__dot") == 0) {
                 if (ast->list.count != 3 ||
                     !ast->list.items[2] ||
                     ast->list.items[2]->type != AST_SYMBOL) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: __dot requires an expression and field name",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_DOT_ACCESS_FORM, ast,
+                                     "__dot requires an expression and field name");
                 }
                 CodegenResult base = codegen_expr(ctx, ast->list.items[1]);
                 return codegen_project_field_value(ctx, base.value, base.type,
@@ -10649,12 +14654,111 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             }
 
             if (strcmp(head->symbol, "__index") == 0) {
+                if (ast->list.count > 3) {
+                    AST *base_ast = ast->list.items[1];
+                    Type *base_type =
+                        base_ast && base_ast->inferred_type &&
+                                base_ast->inferred_type->kind != TYPE_UNKNOWN
+                            ? base_ast->inferred_type
+                            : base_ast && base_ast->type == AST_SYMBOL
+                                  ? (env_lookup(ctx->env, base_ast->symbol)
+                                         ? env_lookup(ctx->env,
+                                                      base_ast->symbol)->type
+                                         : NULL)
+                                  : NULL;
+                    bool matrix_type =
+                        (base_type && base_type->kind == TYPE_ARR &&
+                         base_type->arr_is_matrix) ||
+                        (base_type && base_type->kind == TYPE_APP &&
+                         base_type->app_constructor &&
+                         (strcmp(base_type->app_constructor, "Matrix") == 0 ||
+                          strcmp(base_type->app_constructor, "Mat") == 0)) ||
+                        (base_type && base_type->kind == TYPE_LAYOUT &&
+                         base_type->layout_name &&
+                         strcmp(base_type->layout_name, "Mat") == 0) ||
+                        (base_type && base_type->kind == TYPE_FINITE_SET &&
+                         base_type->finite_name &&
+                         strcmp(base_type->finite_name, "Mat") == 0);
+                    if (!matrix_type)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_MATRIX_INDEX_REQUIRES_SHAPE, ast,
+                            "multi-axis __index requires a shaped matrix");
+
+                    CodegenResult base = codegen_expr(ctx, base_ast);
+                    LLVMTypeRef ptr_t = LLVMPointerType(
+                        LLVMInt8TypeInContext(ctx->context), 0);
+                    LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
+                    LLVMValueRef boxed = base.value;
+                    if (LLVMGetTypeKind(LLVMTypeOf(boxed)) !=
+                        LLVMPointerTypeKind)
+                        boxed = codegen_box(ctx, boxed, base.type);
+
+                    for (size_t i = 2; i < ast->list.count; i++) {
+                        AST *index_ast = ast->list.items[i];
+                        LLVMValueRef raw_list = emit_call_1(
+                            ctx, get_rt_unbox_list(ctx), ptr_t, boxed,
+                            "matrix_index_list");
+                        LLVMValueRef length = emit_call_1(
+                            ctx, get_rt_list_length(ctx), i64_t, raw_list,
+                            "matrix_index_length");
+                        CodegenResult index_result =
+                            codegen_expr(ctx, index_ast);
+                        LLVMValueRef index = index_result.value;
+                        if (LLVMGetTypeKind(LLVMTypeOf(index)) ==
+                            LLVMPointerTypeKind) {
+                            index = codegen_unbox_abi_argument(
+                                ctx, index, type_int());
+                        } else if (type_is_float(index_result.type)) {
+                            index = LLVMBuildFPToSI(
+                                ctx->builder, index, i64_t,
+                                "matrix_index_int");
+                        } else if (LLVMTypeOf(index) != i64_t) {
+                            index = LLVMBuildIntCast2(
+                                ctx->builder, index, i64_t,
+                                type_is_unsigned(index_result.type),
+                                "matrix_index_int");
+                        }
+                        LLVMValueRef zero = LLVMConstInt(i64_t, 0, 0);
+                        LLVMValueRef negative = LLVMBuildICmp(
+                            ctx->builder, LLVMIntSLT, index, zero,
+                            "matrix_index_negative");
+                        LLVMValueRef from_end = LLVMBuildAdd(
+                            ctx->builder, length, index,
+                            "matrix_index_from_end");
+                        index = LLVMBuildSelect(
+                            ctx->builder, negative, from_end, index,
+                            "matrix_index_normalized");
+                        emit_bounds_check(ctx, index_ast, index, length,
+                                          "matrix index out of bounds");
+                        boxed = emit_call_2(
+                            ctx, get_rt_list_nth(ctx), ptr_t, raw_list, index,
+                            "matrix_index_value");
+                    }
+
+                    result.type = ast->inferred_type
+                                      ? type_clone(ast->inferred_type)
+                                      : type_unknown();
+                    bool result_is_matrix =
+                        (result.type->kind == TYPE_ARR &&
+                         result.type->arr_is_matrix) ||
+                        (result.type->kind == TYPE_APP &&
+                         result.type->app_constructor &&
+                         (strcmp(result.type->app_constructor, "Matrix") == 0 ||
+                          strcmp(result.type->app_constructor, "Mat") == 0)) ||
+                        (result.type->kind == TYPE_LAYOUT &&
+                         result.type->layout_name &&
+                         strcmp(result.type->layout_name, "Mat") == 0);
+                    result.value =
+                        result_is_matrix
+                            ? boxed
+                            : codegen_unbox_abi_argument(ctx, boxed,
+                                                         result.type);
+                    return result;
+                }
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx,
-                                  "%s:%d:%d: error: __index requires exactly 2 arguments",
-                                  parser_get_filename(),
-                                  ast->line,
-                                  ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "__index requires exactly 2 arguments");
                 }
 
                 int index_value = -1;
@@ -10730,8 +14834,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
             if (strcmp(head->symbol, "define") == 0 ||
                 strcmp(head->symbol, "def") == 0) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'define' requires at least 2 arguments",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'define' requires a binding name and value");
                 }
 
                 AST *name_expr  = ast->list.items[1];
@@ -10755,21 +14860,25 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         name_expr->list.items[0]->type == AST_SYMBOL) {
                         var_name = name_expr->list.items[0]->symbol;
                     } else {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'define' name must be symbol or type annotation",
-                                parser_get_filename(), ast->line, ast->column);
+                        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_DEFINE_BINDING_NAME,
+                                         name_expr,
+                                         "'define' name must be a symbol or "
+                                         "valid type annotation");
                     }
                 } else if (name_expr->type == AST_SYMBOL) {
                     var_name = name_expr->symbol;
                 } else {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'define' name must be symbol or type annotation",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_DEFINE_BINDING_NAME,
+                                     name_expr,
+                                     "'define' name must be a symbol or "
+                                     "valid type annotation");
                 }
 
                 if (!var_name) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'define' invalid name format",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_DEFINE_BINDING_NAME,
+                                     name_expr,
+                                     "'define' name has an invalid format");
                 }
-
                 if (value_expr->type == AST_LAMBDA) {
                     AST *lambda = value_expr;
 
@@ -10791,7 +14900,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         const char **bound = malloc(sizeof(char*) *
                                              (lambda->lambda.param_count ? lambda->lambda.param_count : 1));
                         if (!bound)
-                            READER_ERROR(lambda->line, lambda->column,
+                            READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                                          "out of memory while collecting lambda bindings");
                         for (int i = 0; i < lambda->lambda.param_count; i++)
                             bound[i] = lambda->lambda.params[i].name;
@@ -10836,7 +14945,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     EnvParam    *env_params  = malloc(sizeof(EnvParam) *
                                                       (total_params ? total_params : 1));
                     if (!param_types || !env_params)
-                        READER_ERROR(lambda->line, lambda->column,
+                        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                                      "out of memory while preparing lambda parameter types");
 
                     if (use_closure_abi) {
@@ -10862,9 +14971,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             if (param->type_name) {
                                 Type *elem = type_from_name(param->type_name);
                                 if (!elem)
-                                    CODEGEN_ERROR(ctx,
-                                        "%s:%d:%d: error: unknown type ‘%s’ for rest parameter ‘%s’",
-                                        parser_get_filename(), lambda->line, lambda->column,
+                                    CODEGEN_ERROR_AT(
+                                        ctx, MON_DIAG_UNKNOWN_TYPE_NAME, lambda,
+                                        "unknown type '%s' for rest parameter '%s'",
                                         param->type_name, param->name);
                                 env_params[i].type = type_list(&elem, 1);
                             } else {
@@ -10875,6 +14984,19 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 param_types[i] =
                                     LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                             all_params_unknown = false;
+                            continue;
+                        }
+                        if (param->is_implicit) {
+                            Type *param_type = type_unknown();
+                            if (!param_type)
+                                READER_ERROR_ID(
+                                    MON_DIAG_COMPILER_OUT_OF_MEMORY,
+                                    lambda->line, lambda->column,
+                                    "out of memory while inferring implicit parameter type");
+                            env_params[i].name = strdup(param->name);
+                            env_params[i].type = param_type;
+                            if (!use_closure_abi)
+                                param_types[i] = ptr_t;
                             continue;
                         }
                         Type *param_type = NULL;
@@ -10933,18 +15055,26 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                      * may be descriptive (`state`) as well as terse (`a`). */
                                     bool is_type_var =
                                         strcmp(param->type_name, "?") == 0 ||
-                                        source_name_is_type_variable(param->type_name);
+                                        source_name_is_type_variable(param->type_name) ||
+                                        (strcmp(param->type_name, "T") == 0 &&
+                                         strncmp(var_name, "Mat.", 4) == 0);
                                     if (is_type_var) {
                                         param_type = type_unknown();
+                                    } else if (lambda->lambda
+                                                   .dependent_signature_validated) {
+                                        /* The dependent kernel has already
+                                         * checked this domain. HM cannot
+                                         * represent a family application such
+                                         * as `motive x refl`; keep its boxed
+                                         * opaque ABI rather than rejecting
+                                         * the checked source type. */
+                                        param_type = type_unknown();
                                     } else {
-                                        CODEGEN_ERROR(ctx,
-                                            "%s:%d:%d: error: unknown input parameter type '%s' "
-                                            "for parameter '%s' — is '%s' defined as a data type, "
-                                            "layout, or type alias before this function?",
-                                            parser_get_filename(), lambda->line, lambda->column,
+                                        CODEGEN_ERROR_AT(
+                                            ctx, MON_DIAG_UNKNOWN_TYPE_NAME, lambda,
+                                            "unknown input parameter type '%s' for parameter '%s'",
                                             param->type_name,
-                                            param->name ? param->name : "?",
-                                            param->type_name);
+                                            param->name ? param->name : "?");
                                     }
                                 }                            }
                             all_params_unknown = false;
@@ -11001,16 +15131,13 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             // but only for simple ground types (Int, Float, Bool, Char).
                             // For function/arrow types, always use ptr since they
                             // are closures and must be passed as RuntimeValue*.
-                            Type *hm_param = NULL;
-                            Type *t = hm_scheme->type;
-                            for (int j = 0; j < i && t && t->kind == TYPE_ARROW; j++)
-                                t = t->arrow_ret;
-                            if (t && t->kind == TYPE_ARROW && t->arrow_param) {
-                                Type *hp = t->arrow_param;
-                                // Only use concrete scalar types — not arrows/vars/unknown
-                                if (codegen_type_is_concrete_value(hp))
-                                    hm_param = hp;
-                            }
+                            Type *hm_param =
+                                lambda_scheme_param_at(lambda, hm_scheme, i);
+                            // Only use concrete scalar types — not arrows,
+                            // vars, or unknowns.
+                            if (hm_param &&
+                                !codegen_type_is_concrete_value(hm_param))
+                                hm_param = NULL;
                             if (!hm_param && param_type->kind != TYPE_VAR)
                                 hm_param = lambda_inferred_param_at(lambda, i);
                             if (!hm_param && param_type->kind != TYPE_VAR)
@@ -11138,9 +15265,15 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         Type *rtn_type = type_from_name(rtn);
                         /* Lowercase source identifiers denote type variables. */
                         bool rtn_is_typevar = source_name_is_type_variable(rtn);
-                        bool rtn_known = rtn_is_typevar ||
+                        bool rtn_known =
+                                         lambda->lambda
+                                             .dependent_signature_validated ||
+                                         rtn_is_typevar ||
                                          (rtn_type && rtn_type->kind != TYPE_UNKNOWN &&
                                           rtn_type->kind != TYPE_VAR);
+                        if (!rtn_known && strcmp(rtn, "T") == 0 &&
+                            strncmp(var_name, "Mat.", 4) == 0)
+                            rtn_known = true;
                         if (!rtn_known) {
                             /* Check aliases */
                             for (TypeAlias *a = g_aliases; a && !rtn_known; a = a->next)
@@ -11153,9 +15286,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 rtn_known = true;
                         }
                         if (!rtn_known) {
-                            CODEGEN_ERROR(ctx,
-                                "%s:%d:%d: error: function ‘%s’ declares unknown return type ‘%s’",
-                                parser_get_filename(), ast->line, ast->column,
+                            CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_UNKNOWN_TYPE_NAME, ast,
+                                "function '%s' declares unknown return type '%s'",
                                 var_name, rtn);
                         }
                     }
@@ -11280,7 +15413,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 LLVMOrcLLJITRef ee = NULL;
                                 LLVMOrcThreadSafeContextRef ee_tsc = NULL;
                                 LLVMOrcExecutorAddress addr = 0;
-                                if (codegen_orc_add_module_and_lookup(&jit_ctx2, &jit_mod,
+                                if (codegen_orc_add_module_and_lookup(ctx, &jit_ctx2, &jit_mod,
                                                                        jfn_name, &ee,
                                                                        &ee_tsc, &addr)) {
                                     if (addr) {
@@ -11302,14 +15435,17 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                             if (ok == 0) {
                                                 LLVMDisposeBuilder(jit_bld);
                                                 jit_bld = NULL;
-                                                codegen_orc_dispose(ee, ee_tsc);
+                                                codegen_orc_dispose(ctx, ee, ee_tsc);
                                                 LLVMContextDispose(jit_ctx2);
                                                 jit_ctx2 = NULL;
                                                 env_free(jc.env);
-                                                CODEGEN_ERROR(ctx,
-                                                    "%s:%d:%d: error: function ‘%s’ declares return type "
-                                                    "‘%s’ but its return value does not satisfy the refinement",
-                                                    parser_get_filename(), ast->line, ast->column,
+                                                CODEGEN_ERROR_AT(
+                                                    ctx,
+                                                    MON_DIAG_REFINEMENT_CONSTRAINT_VIOLATION,
+                                                    ast,
+                                                    "function '%s' declares return type "
+                                                    "'%s' but its return value does not "
+                                                    "satisfy the refinement",
                                                     var_name, rtype_name);
                                             }
                                         }
@@ -11318,7 +15454,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                         LLVMDisposeBuilder(jit_bld);
                                         jit_bld = NULL;
                                     }
-                                    codegen_orc_dispose(ee, ee_tsc);
+                                    codegen_orc_dispose(ctx, ee, ee_tsc);
                                 }
                             } else {
                                 if (verr) LLVMDisposeMessage(verr);
@@ -11356,6 +15492,18 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             func = LLVMAddFunction(ctx->module, var_name, func_type);
                         }
                     }
+
+                    bool compiler_shared_symbol =
+                        strncmp(var_name, "__impl_", 7) == 0 ||
+                        strncmp(var_name, "__dict_", 7) == 0 ||
+                        strncmp(var_name, "__field_", 8) == 0 ||
+                        strncmp(var_name, "__init_", 7) == 0 ||
+                        codegen_class_default_mentions_symbol(
+                            ctx->tc_registry, var_name);
+                    if (!ctx->repl_host_globals && ctx->module_ctx &&
+                        !compiler_shared_symbol &&
+                        !should_export_symbol(ctx->module_ctx, var_name))
+                        LLVMSetLinkage(func, LLVMInternalLinkage);
 
                     if (lambda->lambda.naked) {
                         unsigned kind = LLVMGetEnumAttributeKindForName("naked", 5);
@@ -11444,7 +15592,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     Env *saved_env = ctx->env;
                     ctx->env = env_create_child(saved_env);
                     if (!ctx->env)
-                        READER_ERROR(lambda->line, lambda->column,
+                        READER_ERROR_ID(MON_DIAG_COMPILER_OUT_OF_MEMORY, lambda->line, lambda->column,
                                      "out of memory while creating lambda environment");
 
                     /* A fully-polymorphic function with no annotations and quantified
@@ -11585,12 +15733,11 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                              * e.g. "improve g -> ..." where g :: Float.          */
                             if (!live_image_function &&
                                 codegen_param_type_needs_usage(param_type) && hm_scheme) {
-                                Type *t = hm_scheme->type;
-                                for (int j = 0; j < i && t && t->kind == TYPE_ARROW; j++)
-                                    t = t->arrow_ret;
-                                if (t && t->kind == TYPE_ARROW && t->arrow_param &&
-                                    codegen_type_is_concrete_value(t->arrow_param)) {
-                                    param_type = t->arrow_param;
+                                Type *hm_param =
+                                    lambda_scheme_param_at(lambda, hm_scheme, i);
+                                if (hm_param &&
+                                    codegen_type_is_concrete_value(hm_param)) {
+                                    param_type = hm_param;
                                     env_params[i].type = type_clone(param_type);
                                 }
                             }
@@ -11711,25 +15858,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                                                 env_llvm_param, &idx, 1, "cap_ptr");
                             LLVMValueRef boxed = LLVMBuildLoad2(ctx->builder, ptr_t,
                                                                  gep, "cap_boxed");
-                            LLVMValueRef unboxed = boxed;
-                            if (type_is_integer(cap_type)) {
-                                LLVMTypeRef uft = LLVMFunctionType(
-                                    LLVMInt64TypeInContext(ctx->context), &ptr_t, 1, 0);
-                                unboxed = LLVMBuildCall2(ctx->builder, uft,
-                                              get_rt_unbox_int(ctx), &boxed, 1, "cap");
-                            } else if (type_is_float(cap_type)) {
-                                LLVMTypeRef uft = LLVMFunctionType(
-                                    LLVMDoubleTypeInContext(ctx->context), &ptr_t, 1, 0);
-                                unboxed = LLVMBuildCall2(ctx->builder, uft,
-                                              get_rt_unbox_float(ctx), &boxed, 1, "cap");
-                            } else if (cap_type->kind == TYPE_BOOL) {
-                                LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-                                LLVMTypeRef i1  = LLVMInt1TypeInContext(ctx->context);
-                                LLVMTypeRef uft = LLVMFunctionType(i64, &ptr_t, 1, 0);
-                                LLVMValueRef as_i64 = LLVMBuildCall2(ctx->builder, uft,
-                                                          get_rt_unbox_int(ctx), &boxed, 1, "ub");
-                                unboxed = LLVMBuildTrunc(ctx->builder, as_i64, i1, "cap");
-                            }
+                            LLVMValueRef unboxed =
+                                codegen_unbox_abi_argument(ctx, boxed, cap_type);
                             LLVMValueRef alloca = LLVMBuildAlloca(ctx->builder, cap_llvm,
                                                                    captured_vars[i]);
                             LLVMBuildStore(ctx->builder, unboxed, alloca);
@@ -11762,14 +15892,8 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             LLVMValueRef raw_param = LLVMGetParam(func, llvm_idx);
 
                             // Check HM-inferred type for this param
-                            Type *hm_pt = NULL;
-                            if (hm_scheme) {
-                                Type *t = hm_scheme->type;
-                                for (int j = 0; j < i && t && t->kind == TYPE_ARROW; j++)
-                                    t = t->arrow_ret;
-                                if (t && t->kind == TYPE_ARROW)
-                                    hm_pt = t->arrow_param;
-                            }
+                            Type *hm_pt =
+                                lambda_scheme_param_at(lambda, hm_scheme, i);
 
                             bool is_fn_param = hm_pt &&
                                 (hm_pt->kind == TYPE_ARROW ||
@@ -11874,6 +15998,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             free_asm_instructions(asm_instructions, asm_inst_count);
                         } else {
                             const char *prev_fn = ctx->current_function_name;
+                            AST *prev_lambda = ctx->current_function_lambda;
                             Type *prev_return_type =
                                 ctx->current_function_return_type;
                             bool prev_polymorphic = ctx->current_function_polymorphic;
@@ -11883,6 +16008,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             bool prev_tail_profile_closed = ctx->tail_profile_closed;
                             char *owned_fn = strdup(var_name);
                             ctx->current_function_name = owned_fn;
+                            ctx->current_function_lambda = lambda;
                             ctx->current_function_return_type = ret_type;
                             ctx->current_function_polymorphic =
                                 hm_scheme && hm_scheme->quantified_count > 0;
@@ -11901,7 +16027,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                 if (lambda->lambda.body_count > 1 &&
                                     codegen_ast_is_undefined_expr(lambda->lambda.body_exprs[i]))
                                     continue;
-                                ctx->tail_position = use_closure_abi && i == last_body_index;
+                                ctx->tail_position = i == last_body_index;
                                 body_result = codegen_body_expr_after(
                                     ctx, body_result, lambda->lambda.body_exprs[i]);
                             }
@@ -11911,6 +16037,7 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             ctx->current_closure_param_count = prev_closure_param_count;
                             ctx->tail_profile_closed = prev_tail_profile_closed;
                             ctx->current_function_name = prev_fn;
+                            ctx->current_function_lambda = prev_lambda;
                             ctx->current_function_return_type = prev_return_type;
                             ctx->current_function_polymorphic = prev_polymorphic;
                             free(owned_fn);
@@ -12042,7 +16169,12 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     if (self_alloca) {
                         if (hm_scheme) env_set_scheme(ctx->env, var_name, hm_scheme);
                         EnvEntry *efinal = env_lookup(ctx->env, var_name);
-                        if (efinal) env_entry_set_source_ast(efinal, ast_clone(lambda), true);
+                        if (efinal) {
+                            efinal->is_opaque = ast->is_opaque;
+                            env_entry_set_source_ast(efinal, ast_clone(lambda), true);
+                        }
+                        (void)qtt_compiler_set_opaque(
+                            parser_get_filename(), var_name, ast->is_opaque);
                     } else {
                         env_insert_func(ctx->env, var_name, env_params, total_params,
                                         ret_type, func, lambda->lambda.docstring, NULL);
@@ -12051,6 +16183,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         if (efinal) {
                             efinal->lifted_count   = 0;
                             efinal->is_closure_abi = use_closure_abi;
+                            efinal->is_opaque = ast->is_opaque;
+                            (void)qtt_compiler_set_opaque(
+                                parser_get_filename(), var_name, ast->is_opaque);
                             // Clone the lambda AFTER body desugaring so source_ast
                             // contains the expanded if-chain, not the raw AST_PMATCH.
                             env_entry_set_source_ast(efinal, ast_clone(lambda), true);
@@ -12066,7 +16201,13 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                         if (self_alloca) {
                             if (hm_scheme) env_set_scheme(ctx->env, alias_sym, hm_scheme);
                             EnvEntry *alias_e = env_lookup(ctx->env, alias_sym);
-                            if (alias_e) env_entry_set_source_ast(alias_e, ast_clone(lambda), true);
+                            if (alias_e) {
+                                alias_e->is_opaque = ast->is_opaque;
+                                env_entry_set_source_ast(alias_e, ast_clone(lambda), true);
+                            }
+                            (void)qtt_compiler_set_opaque(
+                                parser_get_filename(), alias_sym,
+                                ast->is_opaque);
                         } else {
                             env_insert_func(ctx->env, alias_sym,
                                             clone_params(env_params, total_params),
@@ -12078,10 +16219,79 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                             if (alias_e) {
                                 alias_e->is_closure_abi = use_closure_abi;
                                 alias_e->lifted_count   = 0;
+                                alias_e->is_opaque = ast->is_opaque;
+                                (void)qtt_compiler_set_opaque(
+                                    parser_get_filename(), alias_sym,
+                                    ast->is_opaque);
                                 env_entry_set_source_ast(alias_e, ast_clone(lambda), true);
                                 alias_e->func_ref       = func;
                                 alias_e->llvm_name      = strdup(LLVMGetValueName(func));
                             }
+                        }
+
+                        /* Emit real LLVM aliases for exported method
+                         * aliases such as Sequence.hd -> Sequence.head.
+                         * Imported callers resolve the qualified spelling,
+                         * so the module object must define it. */
+                        if (!self_alloca && alias_sym &&
+                            strcmp(alias_sym, var_name) != 0) {
+                            LLVMTypeRef alias_ft =
+                                LLVMGlobalGetValueType(func);
+                            if (!LLVMGetNamedFunction(ctx->module, alias_sym))
+                                LLVMAddAlias2(ctx->module, alias_ft, 0, func,
+                                              alias_sym);
+                            const char *module_sep = strstr(var_name, "__");
+                            if (!strstr(alias_sym, "__")) {
+                                char qualified_alias[512];
+                                if (module_sep) {
+                                    int prefix_len =
+                                        (int)(module_sep - var_name);
+                                    snprintf(qualified_alias,
+                                             sizeof(qualified_alias),
+                                             "%.*s__%s", prefix_len, var_name,
+                                             alias_sym);
+                                } else {
+                                    char module_prefix[256];
+                                    codegen_module_symbol_prefix(
+                                        ctx, module_prefix,
+                                        sizeof(module_prefix));
+                                    snprintf(qualified_alias,
+                                             sizeof(qualified_alias), "%s__%s",
+                                             module_prefix, alias_sym);
+                                }
+                                if (strcmp(qualified_alias, alias_sym) != 0 &&
+                                    !LLVMGetNamedFunction(ctx->module,
+                                                          qualified_alias))
+                                    LLVMAddAlias2(ctx->module, alias_ft, 0,
+                                                  func, qualified_alias);
+                            }
+                        }
+
+                        /* The canonical method spelling may differ from
+                         * the alias (Sequence.empty? vs is-empty?).  Emit
+                         * both qualified names so imported calls resolve. */
+                        const char *canonical_short =
+                            codegen_export_member_name(var_name);
+                        if (!self_alloca && canonical_short &&
+                            canonical_short[0] &&
+                            strcmp(canonical_short, alias_sym) != 0) {
+                            LLVMTypeRef canonical_ft =
+                                LLVMGlobalGetValueType(func);
+                            if (!LLVMGetNamedFunction(ctx->module,
+                                                      canonical_short))
+                                LLVMAddAlias2(ctx->module, canonical_ft, 0,
+                                              func, canonical_short);
+                            char module_prefix[256];
+                            codegen_module_symbol_prefix(
+                                ctx, module_prefix, sizeof(module_prefix));
+                            char qualified_canonical[512];
+                            snprintf(qualified_canonical,
+                                     sizeof(qualified_canonical), "%s__%s",
+                                     module_prefix, canonical_short);
+                            if (!LLVMGetNamedFunction(ctx->module,
+                                                      qualified_canonical))
+                                LLVMAddAlias2(ctx->module, canonical_ft, 0,
+                                              func, qualified_canonical);
                         }
 
                         /* For non-ASCII alias names, also register under
@@ -12101,6 +16311,20 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                                     LLVMSetLinkage(mfn, LLVMExternalLinkage);
                                 }
                             }
+                            /* Imported callers spell the mangled alias through
+                             * the module prefix (Function.$ -> Function____alias_24). */
+                            char module_prefix[256];
+                            codegen_module_symbol_prefix(
+                                ctx, module_prefix, sizeof(module_prefix));
+                            char qualified_mangled[512];
+                            snprintf(qualified_mangled,
+                                     sizeof(qualified_mangled), "%s__%s",
+                                     module_prefix, mangled);
+                            if (!LLVMGetNamedFunction(ctx->module,
+                                                      qualified_mangled))
+                                LLVMAddAlias2(ctx->module,
+                                              LLVMGlobalGetValueType(func), 0,
+                                              func, qualified_mangled);
                             env_insert_func(ctx->env, mangled,
                                             clone_params(env_params, total_params),
                                             total_params, type_clone(ret_type),
@@ -12129,6 +16353,39 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     bool is_private = ctx->module_ctx &&
                                       !should_export_symbol(ctx->module_ctx, var_name);
                     print_defined(var_name, ret_type, ctx->env, is_private);
+
+                    /* Qualified mangled aliases keep module exports such as
+                     * Function.$ linkable when the caller spells the symbol
+                     * through its module prefix. */
+                    {
+                        const char *module_sep = strstr(var_name, "__");
+                        const char *short_name =
+                            codegen_export_member_name(var_name);
+                        char *mangled_short = mangle_unicode_name(short_name);
+                        if (mangled_short) {
+                            char qualified_alias[512];
+                            if (module_sep)
+                                snprintf(qualified_alias,
+                                         sizeof(qualified_alias), "%.*s__%s",
+                                         (int)(module_sep - var_name), var_name,
+                                         mangled_short);
+                            else {
+                                char module_prefix[256];
+                                codegen_module_symbol_prefix(
+                                    ctx, module_prefix,
+                                    sizeof(module_prefix));
+                                snprintf(qualified_alias,
+                                         sizeof(qualified_alias), "%s__%s",
+                                         module_prefix, mangled_short);
+                            }
+                            if (!LLVMGetNamedFunction(ctx->module,
+                                                      qualified_alias))
+                                LLVMAddAlias2(ctx->module,
+                                              LLVMGlobalGetValueType(func), 0,
+                                              func, qualified_alias);
+                            free(mangled_short);
+                        }
+                    }
 
                     free(param_types);
 
@@ -12174,14 +16431,16 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                  * changed between executions. */
                 if (is_at_top_level(ctx) &&
                     explicit_type && explicit_type->kind == TYPE_ARR &&
+                    !explicit_type->arr_is_matrix &&
                     explicit_type->arr_size >= 0 &&
                     value_expr->type == AST_ARRAY &&
                     value_expr->array.element_count > 0) {
                     int declared_size = explicit_type->arr_size;
                     int actual_size = (int)value_expr->array.element_count;
                     if (actual_size != declared_size) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: array size mismatch — declared %d but got %d elements",
-                                parser_get_filename(), ast->line, ast->column,
+                        CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_ARRAY_LENGTH_OUT_OF_BOUNDS, ast,
+                                "array size mismatch — declared %d but got %d elements",
                                 declared_size, actual_size);
                     }
 
@@ -12231,12 +16490,20 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
 
                 CodegenResult value_result;
                 if (value_expr->type == AST_ARRAY && value_expr->array.element_count == 0) {
-                    if (!explicit_type || explicit_type->kind != TYPE_ARR) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot infer type of empty array — explicit type annotation required",
-                                parser_get_filename(), ast->line, ast->column);
+                    if (explicit_type && explicit_type->kind == TYPE_COLL &&
+                        value_expr->inferred_type &&
+                        value_expr->inferred_type->kind == TYPE_COLL) {
+                        value_result = codegen_expr(ctx, value_expr);
+                    } else if (explicit_type &&
+                               explicit_type->kind == TYPE_ARR) {
+                        value_result.type = explicit_type;
+                        value_result.value = NULL;
+                    } else {
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_EMPTY_ARRAY_NEEDS_TYPE, ast,
+                            "cannot infer the type of an empty array; an explicit "
+                            "array or collection type annotation is required");
                     }
-                    value_result.type  = explicit_type;
-                    value_result.value = NULL;
                 } else {
                     value_result = codegen_expr(ctx, value_expr);
                 }
@@ -12247,15 +16514,17 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     value_result.type->arr_size >= 0) {
                     int64_t actual_size = value_result.type->arr_size;
                     if (actual_size < explicit_type->arr_min_size) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: array length %lld is below the declared minimum %lld",
-                                parser_get_filename(), ast->line, ast->column,
+                        CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_ARRAY_LENGTH_OUT_OF_BOUNDS, ast,
+                                "array length %lld is below the declared minimum %lld",
                                 (long long)actual_size,
                                 (long long)explicit_type->arr_min_size);
                     }
                     if (explicit_type->arr_max_size >= 0 &&
                         actual_size > explicit_type->arr_max_size) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: array length %lld exceeds the declared maximum %lld",
-                                parser_get_filename(), ast->line, ast->column,
+                        CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_ARRAY_LENGTH_OUT_OF_BOUNDS, ast,
+                                "array length %lld exceeds the declared maximum %lld",
                                 (long long)actual_size,
                                 (long long)explicit_type->arr_max_size);
                     }
@@ -12267,8 +16536,9 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     int declared_size = explicit_type->arr_size;
                     int actual_size   = value_result.type->arr_size;
                     if (actual_size > 0 && actual_size != declared_size) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: array size mismatch — declared %d but got %d elements",
-                                parser_get_filename(), ast->line, ast->column,
+                        CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_ARRAY_LENGTH_OUT_OF_BOUNDS, ast,
+                                "array size mismatch — declared %d but got %d elements",
                                 declared_size, actual_size);
                     }
                 }
@@ -12629,14 +16899,20 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "include") == 0) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: malformed include",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_MALFORMED_INCLUDE_FORM, ast,
+                                     "include requires a header and bindings");
                 }
                 const char *header = ast->list.items[1]->string;
                 bool system_inc    = (strcmp(ast->list.items[2]->symbol,
                                              "system") == 0);
                 if (!ctx->ffi) {
                     ctx->ffi = ffi_context_create();
+                    if (!ctx->ffi)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_COMPILER_OUT_OF_MEMORY, ast,
+                            "out of memory creating the C header import context");
+                    ctx->ffi->diagnostic_policy = ctx->diagnostic_policy;
+                    ctx->ffi->diagnostic_failed = ctx->diagnostic_failed;
                 }
                 /* Load :unprefix prefixes (items 3+) onto the FFI context */
                 for (int i = 0; i < ctx->ffi->strip_prefix_count; i++)
@@ -12652,12 +16928,9 @@ if (ast->list.count >= 5) {
                     }
                 }
                 bool ok = ffi_parse_header(ctx->ffi, header, system_inc);
-                if (!ok) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: failed to parse "
-                                  "header '%s'",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  header);
-                }
+                if (!ok)
+                    codegen_abort_after_diagnostic(
+                        ctx, "C header import failed after reporting its diagnostic");
                 ffi_inject_into_env(ctx->ffi, ctx);
                 result.type  = type_int();
                 result.value = LLVMConstInt(
@@ -12668,7 +16941,7 @@ if (ast->list.count >= 5) {
             // Type predicates: Int?, Float?, Boolean?, ...
             {
                 struct { const char *pred; int tag; int tag2; } type_preds[] = {
-                    {"Int?", RT_INT, -1}, {"Float?", RT_FLOAT, -1}, {"Number?", RT_INT, RT_FLOAT}, {"Char?", RT_CHAR, -1}, {"Byte?", -4, -1}, {"String?", RT_STRING, -1}, {"Bool?", -3, -1}, {"Symbol?", RT_SYMBOL, -1}, {"Keyword?", RT_KEYWORD, -1}, {"List?", RT_LIST, -1}, {"Ratio?", RT_RATIO, -1}, {"Set?", RT_SET, -1}, {"Map?", RT_MAP, -1}, {"Fn?", RT_CLOSURE, -1}, {"Hex?", RT_INT, -1}, {"Bin?", RT_INT, -1}, {"Oct?", RT_INT, -1}, {"Arr?", -2, -1}, {"Path?", -5, -1}, {NULL, 0, 0}
+                    {"Int?", RT_INT, -1}, {"Float?", RT_FLOAT, -1}, {"Number?", RT_INT, RT_FLOAT}, {"Char?", RT_CHAR, -1}, {"Byte?", -4, -1}, {"String?", RT_STRING, -1}, {"Bool?", RT_BOOL, -1}, {"Symbol?", RT_SYMBOL, -1}, {"Keyword?", RT_KEYWORD, -1}, {"List?", RT_LIST, -1}, {"Ratio?", RT_RATIO, -1}, {"Set?", RT_SET, -1}, {"Map?", RT_MAP, -1}, {"Fn?", RT_CLOSURE, -1}, {"Hex?", RT_INT, -1}, {"Bin?", RT_INT, -1}, {"Oct?", RT_INT, -1}, {"Arr?", RT_ARRAY, -1}, {"Path?", -5, -1}, {NULL, 0, 0}
                 };
                 for (int _pi = 0; type_preds[_pi].pred; _pi++) {
                     if (strcmp(head->symbol, type_preds[_pi].pred) != 0) continue;
@@ -12680,9 +16953,13 @@ if (ast->list.count >= 5) {
                      * until specialization supplies that evidence. */
                     if (arg.type && arg.type->kind != TYPE_UNKNOWN &&
                         arg.type->kind != TYPE_VAR &&
-                        arg.type->kind != TYPE_COLL) {
+                        arg.type->kind != TYPE_COLL &&
+                        arg.type->kind != TYPE_UNION &&
+                        arg.type->kind != TYPE_INTERSECTION &&
+                        arg.type->kind != TYPE_OPTIONAL &&
+                        arg.type->kind != TYPE_ANY) {
                         bool m = false; int t = type_preds[_pi].tag, t2 = type_preds[_pi].tag2;
-                        if (t == RT_INT) m = type_is_integer(arg.type) || type_is_bool(arg.type) || (t2 == RT_FLOAT && type_is_float(arg.type));
+                        if (t == RT_INT) m = type_is_integer(arg.type) || (t2 == RT_FLOAT && type_is_float(arg.type));
                         else if (t == RT_FLOAT) m = type_is_float(arg.type);
                         else if (t == RT_CHAR) m = arg.type->kind == TYPE_CHAR;
                         else if (t == RT_STRING) m = arg.type->kind == TYPE_STRING;
@@ -12693,20 +16970,110 @@ if (ast->list.count >= 5) {
                         else if (t == RT_SET) m = arg.type->kind == TYPE_SET;
                         else if (t == RT_MAP) m = arg.type->kind == TYPE_MAP;
                         else if (t == RT_CLOSURE) m = arg.type->kind == TYPE_FN;
-                        else if (t == -2) m = arg.type->kind == TYPE_ARR;
-                        else if (t == -3) m = type_is_bool(arg.type);
+                        else if (t == RT_BOOL) m = type_is_bool(arg.type);
+                        else if (t == RT_ARRAY) m = arg.type->kind == TYPE_ARR;
                         else if (t == -4) m = arg.type->kind == TYPE_BYTE;
                         else if (t == -5) m = arg.type->kind == TYPE_PATH;
                         result.value = LLVMConstInt(i1, m, 0); result.type = type_bool(); return result;
                     }
                     if (type_preds[_pi].tag < 0) { result.value = LLVMConstInt(i1, 0, 0); result.type = type_bool(); return result; }
                     LLVMValueRef val = LLVMTypeOf(arg.value) != ptr ? LLVMBuildBitCast(ctx->builder, arg.value, ptr, "rv_ptr") : arg.value;
-                    LLVMValueRef tag_ptr = LLVMBuildGEP2(ctx->builder, LLVMInt8TypeInContext(ctx->context), val, (LLVMValueRef[]){LLVMConstInt(i32, 0, 0)}, 1, "tp");
-                    LLVMValueRef tag = LLVMBuildLoad2(ctx->builder, i32, LLVMBuildBitCast(ctx->builder, tag_ptr, LLVMPointerType(i32, 0), "tp32"), "tag");
-                    LLVMValueRef cmp = LLVMBuildICmp(ctx->builder, LLVMIntEQ, tag, LLVMConstInt(i32, type_preds[_pi].tag, 0), "eq");
-                    if (type_preds[_pi].tag2 >= 0) cmp = LLVMBuildOr(ctx->builder, cmp, LLVMBuildICmp(ctx->builder, LLVMIntEQ, tag, LLVMConstInt(i32, type_preds[_pi].tag2, 0), "eq2"), "or");
-                    result.value = cmp; result.type = type_bool(); return result;
+                    /* Nil is represented by a null pointer at erased
+                     * boundaries; branch before dereferencing its tag. */
+                    LLVMValueRef function =
+                        LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
+                    LLVMBasicBlockRef null_block =
+                        LLVMAppendBasicBlockInContext(ctx->context, function, "predicate_null");
+                    LLVMBasicBlockRef tag_block =
+                        LLVMAppendBasicBlockInContext(ctx->context, function, "predicate_tag");
+                    LLVMBasicBlockRef join_block =
+                        LLVMAppendBasicBlockInContext(ctx->context, function, "predicate_join");
+                    LLVMValueRef is_null = LLVMBuildICmp(
+                        ctx->builder, LLVMIntEQ, val,
+                        LLVMConstNull(ptr), "predicate_is_null");
+                    LLVMBuildCondBr(ctx->builder, is_null, null_block, tag_block);
+
+                    LLVMPositionBuilderAtEnd(ctx->builder, null_block);
+                    LLVMBuildBr(ctx->builder, join_block);
+
+                    LLVMPositionBuilderAtEnd(ctx->builder, tag_block);
+                    LLVMValueRef tag_ptr = LLVMBuildGEP2(
+                        ctx->builder, LLVMInt8TypeInContext(ctx->context), val,
+                        (LLVMValueRef[]){LLVMConstInt(i32, 0, 0)}, 1, "tp");
+                    LLVMValueRef tag = LLVMBuildLoad2(
+                        ctx->builder, i32,
+                        LLVMBuildBitCast(ctx->builder, tag_ptr,
+                                         LLVMPointerType(i32, 0), "tp32"),
+                        "tag");
+                    LLVMValueRef tagged = LLVMBuildICmp(
+                        ctx->builder, LLVMIntEQ, tag,
+                        LLVMConstInt(i32, type_preds[_pi].tag, 0), "eq");
+                    if (type_preds[_pi].tag2 >= 0)
+                        tagged = LLVMBuildOr(
+                            ctx->builder, tagged,
+                            LLVMBuildICmp(ctx->builder, LLVMIntEQ, tag,
+                                          LLVMConstInt(
+                                              i32, type_preds[_pi].tag2, 0),
+                                          "eq2"),
+                            "or");
+                    LLVMBasicBlockRef tag_exit =
+                        LLVMGetInsertBlock(ctx->builder);
+                    LLVMBuildBr(ctx->builder, join_block);
+
+                    LLVMPositionBuilderAtEnd(ctx->builder, join_block);
+                    LLVMValueRef cmp = LLVMBuildPhi(ctx->builder, i1,
+                                                    "predicate_result");
+                    LLVMValueRef incoming_values[] = {
+                        LLVMConstInt(i1, 0, 0), tagged};
+                    LLVMBasicBlockRef incoming_blocks[] = {
+                        null_block, tag_exit};
+                    LLVMAddIncoming(cmp, incoming_values, incoming_blocks, 2);
+                    result.value = cmp;
+                    result.type = type_bool();
+                    return result;
                 }
+            }
+
+            if (strcmp(head->symbol, "__is-nil") == 0) {
+                REQUIRE_ARGS(1);
+                CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                if (!arg.value)
+                    return result;
+
+                LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+                bool maybe_nil = !arg.type ||
+                    arg.type->kind == TYPE_OPTIONAL ||
+                    arg.type->kind == TYPE_NIL ||
+                    arg.type->kind == TYPE_VAR ||
+                    arg.type->kind == TYPE_UNKNOWN;
+                if (!maybe_nil) {
+                    result.value = LLVMConstInt(i1, 0, 0);
+                    result.type = type_bool();
+                    return result;
+                }
+
+                LLVMTypeRef ptr =
+                    LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
+                LLVMValueRef value = arg.value;
+                if (LLVMTypeOf(value) != ptr)
+                    value = LLVMBuildBitCast(ctx->builder, value, ptr,
+                                             "pattern_nil_value");
+                LLVMValueRef predicate = get_rt_value_is_nil(ctx);
+                if (arg.type && arg.type->kind == TYPE_LIST) {
+                    value = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, value,
+                        "pattern_nil_list");
+                    predicate = get_rt_list_is_empty_list(ctx);
+                }
+                LLVMValueRef check = emit_call_1(
+                    ctx, predicate, LLVMInt32TypeInContext(ctx->context),
+                    value, "pattern_is_nil");
+                result.value = LLVMBuildICmp(
+                    ctx->builder, LLVMIntNE, check,
+                    LLVMConstInt(LLVMInt32TypeInContext(ctx->context), 0, 0),
+                    "pattern_is_nil_result");
+                result.type = type_bool();
+                return result;
             }
 
             if (strcmp(head->symbol, "nil?") == 0) {
@@ -12754,8 +17121,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "quasiquote") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'quasiquote' requires 1 argument",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'quasiquote' requires 1 argument");
                 }
                 AST *quoted = ast->list.items[1];
                 if (quoted->type != AST_LIST) {
@@ -12831,8 +17199,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "quote") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'quote' requires 1 argument",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'quote' requires 1 argument");
                 }
 
                 AST *quoted = ast->list.items[1];
@@ -12893,8 +17262,9 @@ if (ast->list.count >= 5) {
             /* ---- null-coalescing (?? a b) -------------------------------- */
             if (strcmp(head->symbol, "??") == 0) {
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '?\?' requires exactly 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'?" "? requires exactly 2 arguments");
                 }
 
                 ctx->in_coalesce_depth++;
@@ -13174,6 +17544,11 @@ if (ast->list.count >= 5) {
                         finite_type_set_lookup(arg->symbol) != NULL) {
                         goto eval_as_expr_show;
                     }
+                    if (!env_lookup(ctx->env, arg->symbol) &&
+                        (strcmp(arg->symbol, "true") == 0 ||
+                         strcmp(arg->symbol, "false") == 0)) {
+                        goto eval_as_expr_show;
+                    }
                     // Handle dot-access: (show p.x)
                     if (strchr(arg->symbol, '.')) {
                         CodegenResult field_r = codegen_expr(ctx, arg);
@@ -13185,8 +17560,13 @@ if (ast->list.count >= 5) {
                     }
                     EnvEntry *entry = env_lookup(ctx->env, arg->symbol);
                     if (!entry) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: unbound variable: %s",
-                                parser_get_filename(), ast->line, ast->column, arg->symbol);
+                        char message[512];
+                        snprintf(message, sizeof(message), "unbound variable: %s",
+                                 arg->symbol);
+                        codegen_error_with_id(ctx, MON_DIAG_UNRESOLVED_NAME,
+                                              parser_get_filename(), ast->line,
+                                              ast->column, ast->end_column,
+                                              message);
                     }
 
                     if (entry->kind != ENV_VAR) {
@@ -13195,11 +17575,25 @@ if (ast->list.count >= 5) {
 
                     if (entry->type && entry->type->kind == TYPE_ARR) {
                         /* Runtime-sized arrays (fat, heap, or unknown-size) use arr.fat*. */
-                        if (type_arr_runtime_sized(entry->type)) {
+                        if (!entry->type->arr_is_matrix &&
+                            type_arr_runtime_sized(entry->type)) {
                             LLVMValueRef fat = codegen_load_arr_fat_entry(ctx, entry, "fat");
                             codegen_show_array_fat(ctx, fat, entry->type->arr_element_type, true);
                             result.type  = type_float();
                             result.value = LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0);
+                            return result;
+                        }
+                        if (entry->type->arr_is_matrix) {
+                            CodegenResult tensor = codegen_expr(ctx, arg);
+                            LLVMValueRef print_fn =
+                                get_rt_print_value_newline(ctx);
+                            LLVMBuildCall2(
+                                ctx->builder,
+                                LLVMGlobalGetValueType(print_fn), print_fn,
+                                &tensor.value, 1, "");
+                            result.type = type_float();
+                            result.value = LLVMConstReal(
+                                LLVMDoubleTypeInContext(ctx->context), 0.0);
                             return result;
                         }
                         LLVMTypeRef arr_type = type_to_llvm(ctx, entry->type);
@@ -13279,11 +17673,24 @@ if (ast->list.count >= 5) {
 
                 // Arrays from expressions like [1 2 3] or ~[1 2 3]
                 if (arg_result.type && arg_result.type->kind == TYPE_ARR) {
-                    if (type_arr_runtime_sized(arg_result.type)) {
+                    if (!arg_result.type->arr_is_matrix &&
+                        type_arr_runtime_sized(arg_result.type)) {
                         codegen_show_array_fat(ctx, arg_result.value,
                                                arg_result.type->arr_element_type, true);
                         result.type  = type_float();
                         result.value = LLVMConstReal(LLVMDoubleTypeInContext(ctx->context), 0.0);
+                        return result;
+                    }
+                    if (arg_result.type->arr_is_matrix) {
+                        LLVMValueRef print_fn =
+                            get_rt_print_value_newline(ctx);
+                        LLVMBuildCall2(
+                            ctx->builder,
+                            LLVMGlobalGetValueType(print_fn), print_fn,
+                            &arg_result.value, 1, "");
+                        result.type = type_float();
+                        result.value = LLVMConstReal(
+                            LLVMDoubleTypeInContext(ctx->context), 0.0);
                         return result;
                     }
 
@@ -13326,7 +17733,11 @@ if (ast->list.count >= 5) {
                         LLVMValueRef print_fn = get_rt_print_value_newline(ctx);
                         LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(print_fn), print_fn, &arg_result.value, 1, "");
                     } else if (arg_result.type->kind == TYPE_LAYOUT) {
-                        if (type_has_adt_constructors(ctx, arg_result.type)) {
+                        if (arg_result.type->layout_name &&
+                            strcmp(arg_result.type->layout_name, "Mat") == 0) {
+                            codegen_show_value(ctx, arg_result.value,
+                                               arg_result.type, true);
+                        } else if (type_has_adt_constructors(ctx, arg_result.type)) {
                             codegen_show_value(ctx, arg_result.value, arg_result.type, true);
                         } else {
                             layout_val = arg_result.value;
@@ -13554,8 +17965,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "doc") == 0) {
                 if (ast->list.count != 2 && ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'doc' requires 1 or 2 arguments",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'doc' requires 1 or 2 arguments");
                 }
 
                 if (ast->list.count == 3) {
@@ -13567,8 +17979,10 @@ if (ast->list.count >= 5) {
 
                     if (layout_arg->type != AST_SYMBOL ||
                         field_arg->type != AST_SYMBOL) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'doc' field form requires symbols",
-                                parser_get_filename(), ast->line, ast->column);
+                        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_DOC_ARGUMENT,
+                                         ast,
+                                         "'doc' field form requires symbol "
+                                         "layout and field names");
                     }
 
                     const char *docstring =
@@ -13587,8 +18001,8 @@ if (ast->list.count >= 5) {
 
                 AST *arg = ast->list.items[1];
                 if (arg->type != AST_SYMBOL) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'doc' argument must be a symbol",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_DOC_ARGUMENT, arg,
+                                     "'doc' argument must be a symbol");
                 }
 
                 char *dot = strchr(arg->symbol, '.');
@@ -13601,8 +18015,10 @@ if (ast->list.count >= 5) {
                     char field_name[256];
 
                     if (layout_len >= sizeof(layout_name)) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'doc' layout name is too long",
-                                parser_get_filename(), ast->line, ast->column);
+                        CODEGEN_ERROR_AT(ctx, MON_DIAG_DOC_LAYOUT_NAME_TOO_LONG,
+                                         arg,
+                                         "'doc' layout name exceeds the "
+                                         "supported length");
                     }
 
                     snprintf(layout_name, sizeof(layout_name), "%.*s",
@@ -13624,8 +18040,13 @@ if (ast->list.count >= 5) {
 
                 EnvEntry *entry = env_lookup(ctx->env, arg->symbol);
                 if (!entry) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'doc' unbound variable: %s",
-                            parser_get_filename(), ast->line, ast->column, arg->symbol);
+                    char message[512];
+                    snprintf(message, sizeof(message),
+                             "'doc' unbound variable: %s", arg->symbol);
+                    codegen_error_with_id(ctx, MON_DIAG_UNRESOLVED_NAME,
+                                          parser_get_filename(), ast->line,
+                                          ast->column, ast->end_column,
+                                          message);
                 }
 
                 const char *docstring = (entry->docstring && strlen(entry->docstring) > 0)
@@ -13640,15 +18061,21 @@ if (ast->list.count >= 5) {
             if (strcmp(head->symbol, "code") == 0) {
                 if (ast->list.count != 2 ||
                     ast->list.items[1]->type != AST_SYMBOL) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'code' requires a symbol name",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INVALID_CODE_INTROSPECTION_NAME, ast,
+                        "'code' requires exactly one symbol name");
                 }
                 const char *fn_name = ast->list.items[1]->symbol;
                 EnvEntry *e = env_lookup(ctx->env, fn_name);
                 if (!e) {
                     // Also check layout env
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: unbound symbol: %s",
-                                  parser_get_filename(), ast->line, ast->column, fn_name);
+                    char message[512];
+                    snprintf(message, sizeof(message), "unbound symbol: %s",
+                             fn_name);
+                    codegen_error_with_id(ctx, MON_DIAG_UNRESOLVED_NAME,
+                                          parser_get_filename(), ast->line,
+                                          ast->column, ast->end_column,
+                                          message);
                 }
                 AST *src_ast = NULL;
                 bool free_src_ast = false;
@@ -13656,14 +18083,18 @@ if (ast->list.count >= 5) {
                     src_ast = parse(e->source_text);
                     free_src_ast = true;
                     if (!src_ast) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: failed to parse source for ‘%s’",
-                                      parser_get_filename(), ast->line, ast->column, fn_name);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_CODE_INTROSPECTION_SOURCE_PARSE_FAILED,
+                            ast, "cannot parse retained source for '%s'",
+                            fn_name);
                     }
                 } else if (e->source_ast) {
                     src_ast = e->source_ast;
                 } else {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: no source available for ‘%s’",
-                                  parser_get_filename(), ast->line, ast->column, fn_name);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_CODE_INTROSPECTION_SOURCE_UNAVAILABLE,
+                        ast, "no retained source is available for '%s'",
+                        fn_name);
                 }
                 result.value = ast_to_runtime_value(ctx, src_ast);
                 result.type  = type_unknown();
@@ -13675,8 +18106,6 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "assert-eq") == 0) {
                 REQUIRE_ARGS(3);
-                CodegenResult actual   = codegen_expr(ctx, ast->list.items[1]);
-                CodegenResult expected = codegen_expr(ctx, ast->list.items[2]);
                 AST          *label_ast = ast->list.items[3];
 
                 LLVMValueRef printf_fn = get_or_declare_printf(ctx);
@@ -13701,6 +18130,73 @@ if (ast->list.count >= 5) {
                 //   3. ptr / structured values -> rt_equal_p
                 //   4. i1/i64/integer -> zext to i64, then icmp i64
 
+                LLVMValueRef cond = NULL;
+                bool assert_nat_equality =
+                    codegen_type_is_nat(
+                        codegen_static_result_type(ctx, ast->list.items[1])) ||
+                    codegen_type_is_nat(
+                        codegen_static_result_type(ctx, ast->list.items[2]));
+                if (assert_nat_equality) {
+                    const char *nat_equality_name = NULL;
+                    const char *nat_candidates[] = {
+                        "Nat.nat-equal?", "Data.Nat.nat-equal?", "nat-equal?"};
+                    for (size_t nci = 0;
+                         nci < sizeof(nat_candidates) / sizeof(nat_candidates[0]);
+                         nci++) {
+                        if (env_lookup(ctx->env, nat_candidates[nci])) {
+                            nat_equality_name = nat_candidates[nci];
+                            break;
+                        }
+                    }
+                    if (!nat_equality_name)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                            "structural Nat equality requires the "
+                            "Data.Nat nat-equal? implementation");
+                    AST nat_equality_head = {0};
+                    nat_equality_head.type = AST_SYMBOL;
+                    nat_equality_head.symbol = (char *)nat_equality_name;
+                    nat_equality_head.line = ast->line;
+                    nat_equality_head.column = ast->column;
+                    AST *nat_equality_items[] = {
+                        &nat_equality_head, ast->list.items[1],
+                        ast->list.items[2]};
+                    AST nat_equality_call = {0};
+                    nat_equality_call.type = AST_LIST;
+                    nat_equality_call.list.items = nat_equality_items;
+                    nat_equality_call.list.count = 3;
+                    nat_equality_call.line = ast->line;
+                    nat_equality_call.column = ast->column;
+                    CodegenResult equality =
+                        codegen_expr(ctx, &nat_equality_call);
+                    cond = equality.value;
+                    LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+                    if (LLVMTypeOf(cond) == ptr) {
+                        LLVMTypeRef unbox_ft =
+                            LLVMFunctionType(i64, &ptr, 1, 0);
+                        LLVMValueRef unboxed = LLVMBuildCall2(
+                            ctx->builder, unbox_ft, get_rt_unbox_int(ctx),
+                            &cond, 1, "nat_eq_unbox");
+                        cond = LLVMBuildICmp(
+                            ctx->builder, LLVMIntNE, unboxed,
+                            LLVMConstInt(i64, 0, 0), "nat_eq");
+                    } else if (LLVMTypeOf(cond) != i1) {
+                        if (LLVMGetTypeKind(LLVMTypeOf(cond)) ==
+                            LLVMIntegerTypeKind) {
+                            cond = LLVMBuildICmp(
+                                ctx->builder, LLVMIntNE, cond,
+                                LLVMConstInt(LLVMTypeOf(cond), 0, 0),
+                                "nat_eq");
+                        } else {
+                            CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                                "structural Nat equality returned a "
+                                "non-Boolean value");
+                        }
+                    }
+                } else {
+                CodegenResult actual = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult expected = codegen_expr(ctx, ast->list.items[2]);
                 LLVMValueRef lhs = actual.value;
                 LLVMValueRef rhs = expected.value;
 
@@ -13716,8 +18212,6 @@ if (ast->list.count >= 5) {
                                                "unboxed");              \
                     }                                                   \
                 } while(0)
-
-                LLVMValueRef cond = NULL;
 
                 if (actual.type && actual.type->kind == TYPE_STRING) {
                     // String comparison via strcmp
@@ -13831,6 +18325,7 @@ if (ast->list.count >= 5) {
 
                     cond = LLVMBuildICmp(ctx->builder, LLVMIntEQ, lhs, rhs, "eq");
                 }
+                }
 
 #undef UNBOX_TO_I64
 
@@ -13928,8 +18423,10 @@ if (ast->list.count >= 5) {
                  * user function. */
                 if (!cur_fn || (!ctx->current_function_name &&
                                 is_at_top_level(ctx) && ast->line > 0)) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'undefined' is only valid inside a function body",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_UNDEFINED_OUTSIDE_FUNCTION,
+                                     ast,
+                                     "'undefined' is only valid inside a "
+                                     "function body");
                 }
                 if (LLVMGetBasicBlockTerminator(LLVMGetInsertBlock(ctx->builder))) {
                     result.value = LLVMConstPointerNull(
@@ -13938,45 +18435,12 @@ if (ast->list.count >= 5) {
                     return result;
                 }
 
-                // Emit: fprintf(stderr, "<file>:<line>:<col>: error: called undefined\n")
-                LLVMValueRef stderr_fn = LLVMGetNamedFunction(ctx->module, "fprintf");
-                if (!stderr_fn) {
-                    LLVMTypeRef fprintf_params[] = {
-                        LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0),
-                        LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0)
-                    };
-                    LLVMTypeRef fprintf_type = LLVMFunctionType(
-                        LLVMInt32TypeInContext(ctx->context), fprintf_params, 2, true);
-                    stderr_fn = LLVMAddFunction(ctx->module, "fprintf", fprintf_type);
-                    LLVMSetLinkage(stderr_fn, LLVMExternalLinkage);
-                }
-
-                // Declare stderr via __acrt_iob_func or just use a format string to stdout
-                // Simplest portable approach: use printf to stderr via fd 2 — but easiest
-                // is just printf since we already use it everywhere for errors at runtime
-                LLVMValueRef printf_fn = get_or_declare_printf(ctx);
                 const char *fn_name = LLVMGetValueName(cur_fn);
-                char msg[512];
-                snprintf(msg, sizeof(msg),
-                         "%s:%d:%d: error: called undefined function ‘%s’\n",
-                         parser_get_filename(), ast->line, ast->column, fn_name);
-                LLVMValueRef msg_str = LLVMBuildGlobalStringPtr(ctx->builder, msg, "undef_msg");
-                LLVMValueRef msg_args[] = {msg_str};
-                LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(printf_fn),
-                               printf_fn, msg_args, 1, "");
-
-                // Call abort()
-                LLVMValueRef abort_fn = LLVMGetNamedFunction(ctx->module, "abort");
-                if (!abort_fn) {
-                    LLVMTypeRef abort_ft = LLVMFunctionType(
-                        LLVMVoidTypeInContext(ctx->context), NULL, 0, 0);
-                    abort_fn = LLVMAddFunction(ctx->module, "abort", abort_ft);
-                    LLVMSetLinkage(abort_fn, LLVMExternalLinkage);
-                }
-                LLVMTypeRef abort_ft = LLVMFunctionType(
-                    LLVMVoidTypeInContext(ctx->context), NULL, 0, 0);
-                LLVMBuildCall2(ctx->builder, abort_ft, abort_fn, NULL, 0, "");
-                LLVMBuildUnreachable(ctx->builder);
+                char message[512];
+                snprintf(message, sizeof(message),
+                         "called undefined function '%s'",
+                         fn_name ? fn_name : "<unknown>");
+                emit_runtime_error(ctx, ast, message);
 
                 // Move builder into a dead block so subsequent IR (e.g. ret)
                 // doesn't get emitted after the terminator
@@ -14237,9 +18701,9 @@ if (ast->list.count >= 5) {
                  (!dot_binding || dot_binding->kind != ENV_ADT_CTOR));
             if (builtin_cons_call) {
                 if (ast->list.count != 3 || !ast->list.items[1] || !ast->list.items[2]) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '%s' requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  head->symbol);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'%s' requires 2 arguments", head->symbol);
                 }
                 LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
@@ -14373,10 +18837,36 @@ if (ast->list.count >= 5) {
                 return result;
             }
 
+            if ((strcmp(head->symbol, "not?") == 0 ||
+                 strcmp(head->symbol, "Data_Bool__not?") == 0) &&
+                ast->list.count == 2) {
+                Type *arg_type = ast->list.items[1]->inferred_type;
+                if (arg_type && arg_type->kind == TYPE_BOOL) {
+                    CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
+                    LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+                    LLVMValueRef value = arg.value;
+                    if (LLVMTypeOf(value) != i1) {
+                        if (LLVMGetTypeKind(LLVMTypeOf(value)) ==
+                            LLVMIntegerTypeKind)
+                            value = LLVMBuildTrunc(ctx->builder, value, i1,
+                                                   "not_arg");
+                        else
+                            value = LLVMBuildICmp(
+                                ctx->builder, LLVMIntNE, value,
+                                LLVMConstNull(LLVMTypeOf(value)), "not_arg");
+                    }
+                    result.type = type_bool();
+                    result.value = LLVMBuildXor(
+                        ctx->builder, value, LLVMConstInt(i1, 1, 0), "not");
+                    return result;
+                }
+            }
+
             if (strcmp(head->symbol, "pair?") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'pair?' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'pair?' requires 1 argument");
                 }
                 CodegenResult val_r = codegen_expr(ctx, ast->list.items[1]);
                 LLVMValueRef boxed = codegen_box(ctx, val_r.value, val_r.type);
@@ -14472,7 +18962,8 @@ if (ast->list.count >= 5) {
                     ctx, get_rt_list_car(ctx), ptr_t, list,
                     "pattern_head");
                 if (ast->inferred_type &&
-                    ast->inferred_type->kind != TYPE_UNKNOWN)
+                    ast->inferred_type->kind != TYPE_UNKNOWN &&
+                    ast->inferred_type->kind != TYPE_VAR)
                     result.type = type_clone(ast->inferred_type);
                 else if (col_r.type && col_r.type->kind == TYPE_LIST &&
                          col_r.type->list_elem)
@@ -14486,12 +18977,13 @@ if (ast->list.count >= 5) {
                 else
                     result.type = type_unknown();
                 LLVMTypeRef native_type = type_to_llvm(ctx, result.type);
-                /* Imported collection element metadata may be conservative
-                 * (TYPE_UNKNOWN), even though the value has an ADT payload.
-                 * Peeling RT_OPAQUE is safe for every other RuntimeValue: the
-                 * helper returns non-opaque boxes unchanged. */
+                /* A quantified element stays in the erased RuntimeValue
+                 * ABI. Unboxing it here loses the information needed to box
+                 * it again when a generic traversal prepends it elsewhere. */
                 LLVMValueRef head_value;
-                if (result.type &&
+                if (result.type && result.type->kind == TYPE_VAR) {
+                    head_value = boxed_head;
+                } else if (result.type &&
                     (result.type->kind == TYPE_STRING ||
                      result.type->kind == TYPE_PATH)) {
                     head_value = emit_call_1(
@@ -14545,8 +19037,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "rt_coll_wrap") == 0) {
                 if (ast->list.count < 3 || !ast->list.items[1] || !ast->list.items[2]) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: malformed rt_coll_wrap generated by reader",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INTERNAL_CODEGEN_AST_INVALID, ast,
+                        "reader generated a malformed rt_coll_wrap node");
                 }
                 CodegenResult ref = codegen_expr(ctx, ast->list.items[1]), item = codegen_expr(ctx, ast->list.items[2]);
                 result.value = emit_call_2(ctx, get_rt_coll_wrap(ctx), LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0), ref.value, codegen_box(ctx, item.value, item.type), "wrapped_val");
@@ -14559,8 +19052,9 @@ if (ast->list.count >= 5) {
             }
             if (strcmp(head->symbol, "rt_coll_concat") == 0) {
                 if (ast->list.count < 3 || !ast->list.items[1] || !ast->list.items[2]) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: malformed rt_coll_concat generated by reader",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INTERNAL_CODEGEN_AST_INVALID, ast,
+                        "reader generated a malformed rt_coll_concat node");
                 }
                 CodegenResult left = codegen_expr(ctx, ast->list.items[1]);
                 CodegenResult right = codegen_expr(ctx, ast->list.items[2]);
@@ -14748,11 +19242,72 @@ if (ast->list.count >= 5) {
             }
 
             if (strcmp(head->symbol, "__rt_prepend") == 0 ||
-                strcmp(head->symbol, "__rt_concat") == 0) {
+                strcmp(head->symbol, "∷") == 0) {
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '%s' requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  head->symbol);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'%s' requires 2 arguments", head->symbol);
+                }
+
+                LLVMTypeRef ptr = LLVMPointerType(
+                    LLVMInt8TypeInContext(ctx->context), 0);
+                ctx->string_value_depth++;
+                CodegenResult item = codegen_expr(ctx, ast->list.items[1]);
+                CodegenResult collection =
+                    codegen_expr(ctx, ast->list.items[2]);
+                ctx->string_value_depth--;
+
+                LLVMValueRef item_box;
+                if (item.type && item.type->kind == TYPE_LIST) {
+                    LLVMValueRef raw_list = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, item.value,
+                        "prepend_item_list");
+                    item_box = emit_call_1(
+                        ctx, get_rt_value_list(ctx), ptr, raw_list,
+                        "prepend_item_box");
+                } else {
+                    item_box = codegen_box(ctx, item.value, item.type);
+                }
+
+                LLVMValueRef collection_box;
+                if (collection.type &&
+                    collection.type->kind == TYPE_ARR) {
+                    collection_box = codegen_array_to_runtime_list(
+                        ctx, collection.value, collection.type);
+                } else if (collection.type &&
+                    collection.type->kind == TYPE_LIST) {
+                    LLVMValueRef raw_list = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, collection.value,
+                        "prepend_collection_list");
+                    collection_box = emit_call_1(
+                        ctx, get_rt_value_list(ctx), ptr, raw_list,
+                        "prepend_collection_box");
+                } else {
+                    collection_box = codegen_box(
+                        ctx, collection.value, collection.type);
+                }
+
+                result.value = emit_call_2(
+                    ctx, get_rt_coll_prepend(ctx), ptr, item_box,
+                    collection_box, "prepend_collection");
+                result.type = type_coll();
+                if (collection.type &&
+                    (collection.type->kind == TYPE_STRING ||
+                     collection.type->kind == TYPE_LIST ||
+                     collection.type->kind == TYPE_COLL))
+                    result.type = type_clone(collection.type);
+                if (result.type && result.type->kind == TYPE_LIST)
+                    result.value = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, result.value,
+                        "prepend_list_result");
+                return result;
+            }
+
+            if (strcmp(head->symbol, "__rt_concat") == 0) {
+                if (ast->list.count != 3) {
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'%s' requires 2 arguments", head->symbol);
                 }
 
                 LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
@@ -14820,80 +19375,34 @@ if (ast->list.count >= 5) {
                     return result;
                 }
 
-                /* If HM proves that the left operand is a list/tuple value
-                 * being used as one element of the output collection, wrap it
-                 * before concat so tuple-like RT_LIST values are not flattened.
-                 *
-                 * Do not wrap TYPE_UNKNOWN or TYPE_VAR here. Polymorphic
-                 * collection indexing, including String indexing, reaches this
-                 * branch as TYPE_UNKNOWN but the value is already a boxed
-                 * RuntimeValue*. Wrapping that boxed char corrupts the
-                 * Char ++ String case used by filter/takeWhile.
-                 *
-                 * Also never re-codegen the RHS here. right_r was already
-                 * emitted above; re-emitting it duplicates recursive calls. */
-                bool should_wrap = false;
-
-                if (ast->inferred_type && left_r.type) {
-                    Type *elem_t = NULL;
-
-                    if (ast->inferred_type->kind == TYPE_COLL) {
-                        elem_t = ast->inferred_type->element_type;
-                    } else if (ast->inferred_type->kind == TYPE_LIST &&
-                               ast->inferred_type->list_count == 1) {
-                        elem_t = ast->inferred_type->list_types[0];
-                    }
-
-                    if (elem_t &&
-                        left_r.type->kind == TYPE_LIST &&
-                        types_equal(left_r.type, elem_t)) {
-                        should_wrap = true;
-                    }
+                /* Concatenation always joins collections; prepend has its own
+                 * runtime operation so a list-valued element stays nested. */
+                LLVMValueRef concat_left_box;
+                if (left_r.type && left_r.type->kind == TYPE_LIST) {
+                    LLVMValueRef raw_list = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, left_r.value,
+                        "concat_left_list");
+                    concat_left_box = emit_call_1(
+                        ctx, get_rt_value_list(ctx), ptr, raw_list,
+                        "concat_left_box");
+                } else {
+                    concat_left_box =
+                        codegen_box(ctx, left_r.value, left_r.type);
+                }
+                LLVMValueRef concat_right_box;
+                if (right_r.type && right_r.type->kind == TYPE_LIST) {
+                    LLVMValueRef raw_list = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, right_r.value,
+                        "concat_right_list");
+                    concat_right_box = emit_call_1(
+                        ctx, get_rt_value_list(ctx), ptr, raw_list,
+                        "concat_right_box");
+                } else {
+                    concat_right_box =
+                        codegen_box(ctx, right_r.value, right_r.type);
                 }
 
-                if (getenv("MONAD_COLL_DEBUG")) {
-                    fprintf(stderr,
-                            "[codegen ++] %s:%d:%d left=%s right=%s inferred=%s should_wrap=%d\n",
-                            parser_get_filename(),
-                            ast->line,
-                            ast->column,
-                            left_r.type ? type_to_string(left_r.type) : "<null>",
-                            right_r.type ? type_to_string(right_r.type) : "<null>",
-                            ast->inferred_type ? type_to_string(ast->inferred_type) : "<null>",
-                            should_wrap ? 1 : 0);
-                }
-
-                if (should_wrap) {
-                    if (getenv("MONAD_COLL_DEBUG")) {
-                        fprintf(stderr,
-                                "[codegen ++] %s:%d:%d wrapping-left\n",
-                                parser_get_filename(),
-                                ast->line,
-                                ast->column);
-                    }
-
-                    left_r.value = emit_call_2(ctx, get_rt_coll_wrap(ctx), ptr,
-                                               right_r.value,
-                                               codegen_box(ctx, left_r.value, left_r.type),
-                                               "wrapped_elem");
-                }
-
-                /* Generic collection concat/prepend.
-                 *
-                 * Do not lower this to rt_coll_lazy_cons here. This branch has
-                 * already emitted right_r eagerly above, so the old thunk path
-                 * duplicated the RHS and also forced every polymorphic
-                 * Char ++ String rebuild into a lazy-list shape.
-                 *
-                 * rt_coll_concat is the runtime-level shape-preserving
-                 * operation. It keeps String results as strings, list results
-                 * as lists, and array results as arrays where supported. */
-                LLVMValueRef concat_left_box =
-                    codegen_box(ctx, left_r.value, left_r.type);
-                LLVMValueRef concat_right_box =
-                    codegen_box(ctx, right_r.value, right_r.type);
-
-                if (getenv("MONAD_COLL_DEBUG")) {
+                if (codegen_debug_enabled(ctx, "MONAD_COLL_DEBUG")) {
                     LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx->context);
                     LLVMValueRef print_fn = get_rt_print_value_newline(ctx);
 
@@ -14922,7 +19431,7 @@ if (ast->list.count >= 5) {
                                            concat_right_box,
                                            "concat_coll");
 
-                if (getenv("MONAD_COLL_DEBUG")) {
+                if (codegen_debug_enabled(ctx, "MONAD_COLL_DEBUG")) {
                     LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx->context);
                     LLVMValueRef print_fn = get_rt_print_value_newline(ctx);
 
@@ -14945,6 +19454,11 @@ if (ast->list.count >= 5) {
                 else if (right_r.type && right_r.type->kind == TYPE_COLL)
                     result.type = type_clone(right_r.type);
 
+                if (result.type && result.type->kind == TYPE_LIST)
+                    result.value = emit_call_1(
+                        ctx, get_rt_unbox_list(ctx), ptr, result.value,
+                        "concat_list_result");
+
                 return result;
             }
 
@@ -14964,21 +19478,33 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "__adt_tag") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '__adt_tag' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'__adt_tag' requires 1 argument");
                 }
                 LLVMTypeRef  i32   = LLVMInt32TypeInContext(ctx->context);
                 LLVMTypeRef  i64   = LLVMInt64TypeInContext(ctx->context);
                 LLVMTypeRef  ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 CodegenResult arg  = codegen_expr(ctx, ast->list.items[1]);
                 if (!arg.value) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: __adt_tag got null value",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INTERNAL_CODEGEN_ADT_TAG_VALUE_NULL,
+                        ast, "__adt_tag received no value for its argument");
                 }
                 /* arg is always a ptr — typed accessors guarantee this.
                  * If we get i64, use inttoptr (not bitcast which is invalid). */
                 LLVMValueRef adt_ptr = arg.value;
                 LLVMTypeRef  arg_t   = LLVMTypeOf(adt_ptr);
+                if (LLVMGetTypeKind(arg_t) == LLVMPointerTypeKind &&
+                    arg.type &&
+                    (arg.type->kind == TYPE_UNKNOWN ||
+                     arg.type->kind == TYPE_VAR ||
+                     arg.type->kind == TYPE_ANY ||
+                     arg.type->kind == TYPE_OPTIONAL ||
+                     arg.type->kind == TYPE_UNION ||
+                     arg.type->kind == TYPE_INTERSECTION))
+                    adt_ptr = emit_call_1(ctx, get_rt_unbox_opaque(ctx), ptr_t,
+                                         adt_ptr, "adt_unbox");
                 if (LLVMGetTypeKind(arg_t) == LLVMIntegerTypeKind)
                     adt_ptr = LLVMBuildIntToPtr(ctx->builder, adt_ptr, ptr_t, "adt_ptr");
                 else if (LLVMGetTypeKind(arg_t) != LLVMPointerTypeKind)
@@ -15086,8 +19612,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "set!") == 0) {
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'set!' requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'set!' requires 2 arguments");
                 }
 
                 Type *target_type = NULL;
@@ -15191,8 +19718,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "~") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '~' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'~' requires 1 argument");
                 }
                 CodegenResult a = codegen_expr(ctx, ast->list.items[1]);
                 LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
@@ -15300,14 +19828,22 @@ if (ast->list.count >= 5) {
                     return result;
                 }
                 CodegenResult last = {0};
-                for (size_t i = 1; i < ast->list.count; i++)
+                bool saved_tail_position = ctx->tail_position;
+                for (size_t i = 1; i < ast->list.count; i++) {
+                    ctx->tail_position =
+                        saved_tail_position && i + 1 == ast->list.count;
                     last = codegen_body_expr_after(ctx, last, ast->list.items[i]);
+                }
+                ctx->tail_position = saved_tail_position;
                 return last;
             }
 
             if (strcmp(head->symbol, "if") == 0) {
                 bool switch_handled = false;
-                CodegenResult switch_result = codegen_if_switch(ctx, ast, &switch_handled);
+                CodegenResult switch_result = {NULL, NULL};
+                if (!(ctx->tail_position && ctx->current_closure_abi))
+                    switch_result =
+                        codegen_if_switch(ctx, ast, &switch_handled);
                 if (switch_handled)
                     return switch_result;
 
@@ -15318,8 +19854,9 @@ if (ast->list.count >= 5) {
 
                 if ((!infix_subtype_cond && (ast->list.count < 3 || ast->list.count > 4)) ||
                     (infix_subtype_cond && (ast->list.count < 5 || ast->list.count > 6))) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'if' requires 2 or 3 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'if' requires 2 or 3 arguments");
                 }
                 size_t cond_idx = 1;
                 size_t then_idx = infix_subtype_cond ? 4 : 2;
@@ -15328,9 +19865,14 @@ if (ast->list.count >= 5) {
                     LLVMInt8TypeInContext(ctx->context), 0);
 
                 /* Condition */
+                bool saved_tail_position = ctx->tail_position;
+                bool saved_tail_branch_returns = ctx->tail_branch_returns;
+                ctx->tail_position = false;
+                ctx->tail_branch_returns = false;
                 CodegenResult cond_result = infix_subtype_cond
                     ? codegen_subtype_predicate(ctx, ast->list.items[1], ast->list.items[3])
                     : codegen_expr(ctx, ast->list.items[cond_idx]);
+                ctx->tail_position = saved_tail_position;
                 LLVMValueRef cond_val = codegen_truthy_value(
                     ctx, cond_result, "ifcond");
 
@@ -15339,18 +19881,69 @@ if (ast->list.count >= 5) {
                 LLVMBasicBlockRef else_bb  = LLVMAppendBasicBlockInContext(ctx->context, func, "else");
                 LLVMBasicBlockRef merge_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "ifmerge");
                 LLVMBuildCondBr(ctx->builder, cond_val, then_bb, else_bb);
+                bool tail_return_if =
+                    saved_tail_position && ctx->current_closure_abi &&
+                    ast->list.count > else_idx;
+                bool saved_tail_profile_closed = ctx->tail_profile_closed;
+                if (tail_return_if)
+                    ctx->tail_profile_closed = false;
 
                 /* Then branch */
                 LLVMPositionBuilderAtEnd(ctx->builder, then_bb);
-                CodegenResult then_result = codegen_expr(ctx, ast->list.items[then_idx]);
+                ctx->tail_branch_returns = tail_return_if;
+                CodegenResult then_result = codegen_result_expr(ctx, ast->list.items[then_idx]);
                 LLVMBasicBlockRef then_end_bb = LLVMGetInsertBlock(ctx->builder);
+                bool then_profile_closed = ctx->tail_profile_closed;
+                if (tail_return_if &&
+                    !LLVMGetBasicBlockTerminator(then_end_bb)) {
+                    LLVMValueRef value = then_result.value
+                        ? codegen_box(ctx, then_result.value, then_result.type)
+                        : LLVMConstPointerNull(ptr);
+                    if (LLVMTypeOf(value) != ptr)
+                        value = emit_type_cast(ctx, value, ptr);
+                    if (!then_profile_closed)
+                        emit_profile_function_hook(
+                            ctx, false, ctx->current_function_name);
+                    codegen_mark_direct_tail_return(ctx, value);
+                    LLVMBuildRet(ctx->builder, value);
+                    then_end_bb = LLVMGetInsertBlock(ctx->builder);
+                }
 
                 /* Else branch */
                 LLVMPositionBuilderAtEnd(ctx->builder, else_bb);
+                if (tail_return_if)
+                    ctx->tail_profile_closed = false;
                 CodegenResult else_result = {NULL, NULL};
                 if (ast->list.count > else_idx)
-                    else_result = codegen_expr(ctx, ast->list.items[else_idx]);
+                    else_result = codegen_result_expr(ctx, ast->list.items[else_idx]);
                 LLVMBasicBlockRef else_end_bb = LLVMGetInsertBlock(ctx->builder);
+                bool else_profile_closed = ctx->tail_profile_closed;
+                if (tail_return_if &&
+                    !LLVMGetBasicBlockTerminator(else_end_bb)) {
+                    LLVMValueRef value = else_result.value
+                        ? codegen_box(ctx, else_result.value, else_result.type)
+                        : LLVMConstPointerNull(ptr);
+                    if (LLVMTypeOf(value) != ptr)
+                        value = emit_type_cast(ctx, value, ptr);
+                    if (!else_profile_closed)
+                        emit_profile_function_hook(
+                            ctx, false, ctx->current_function_name);
+                    codegen_mark_direct_tail_return(ctx, value);
+                    LLVMBuildRet(ctx->builder, value);
+                    else_end_bb = LLVMGetInsertBlock(ctx->builder);
+                }
+                ctx->tail_branch_returns = saved_tail_branch_returns;
+                if (tail_return_if)
+                    ctx->tail_profile_closed = true;
+                else
+                    ctx->tail_profile_closed = saved_tail_profile_closed;
+
+                if (tail_return_if) {
+                    LLVMPositionBuilderAtEnd(ctx->builder, merge_bb);
+                    result.value = LLVMConstPointerNull(ptr);
+                    result.type = type_unknown();
+                    return result;
+                }
 
                 /* No else or missing values — branch both to merge, return dummy */
                 if (ast->list.count <= else_idx || !then_result.value || !else_result.value
@@ -15554,8 +20147,8 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "not") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'not' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                                     "'not' requires 1 argument");
                 }
                 CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
                 LLVMValueRef truth = codegen_truthy_value(
@@ -15563,12 +20156,11 @@ if (ast->list.count >= 5) {
                 result.value = LLVMBuildNot(ctx->builder, truth, "not");
                 result.type = type_bool();
                 return result;
-            }
-
-            if (strcmp(head->symbol, "do") == 0) {
+            } else if (strcmp(head->symbol, "do") == 0) {
                 if (ast->list.count < 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'do' requires at least one expression",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'do' requires at least one expression");
                 }
                 CodegenResult last = {0};
                 for (size_t bi = 1; bi < ast->list.count; bi++)
@@ -15578,13 +20170,14 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "with") == 0) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'with' requires bindings and a body",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'with' requires bindings and a body");
                 }
                 AST *binding = ast->list.items[1];
                 if (binding->type != AST_ARRAY || (binding->array.element_count % 2) != 0) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'with' bindings must be [name value ...]",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_WITH_BINDINGS, ast,
+                                     "'with' bindings must be [name value ...]");
                 }
 
                 QttBackendCleanupPlan qtt_cleanups = {0};
@@ -15659,8 +20252,9 @@ if (ast->list.count >= 5) {
                 for (size_t i = 0; i < binding->array.element_count; i += 2) {
                     AST *name_ast = binding->array.elements[i];
                     if (name_ast->type != AST_SYMBOL) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'with' binding name must be a symbol",
-                                      parser_get_filename(), name_ast->line, name_ast->column);
+                        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_WITH_BINDING_NAME,
+                                         name_ast,
+                                         "'with' binding name must be a symbol");
                     }
                     QttBackendCleanup *lifetime =
                         codegen_qtt_lifetime(ctx, name_ast);
@@ -15748,7 +20342,30 @@ if (ast->list.count >= 5) {
                             }
                         }
                     }
-                    LLVMTypeRef value_t = type_to_llvm(ctx, value_r.type);
+                    Type *binding_type = value_r.type
+                        ? type_clone(value_r.type)
+                        : type_unknown();
+                    LLVMTypeRef value_llvm_type =
+                        LLVMTypeOf(value_r.value);
+                    if (binding_type->kind == TYPE_UNKNOWN ||
+                        binding_type->kind == TYPE_VAR) {
+                        if (LLVMGetTypeKind(value_llvm_type) ==
+                                LLVMIntegerTypeKind &&
+                            LLVMGetIntTypeWidth(value_llvm_type) == 64) {
+                            type_free(binding_type);
+                            binding_type = type_int();
+                        } else if (LLVMGetTypeKind(value_llvm_type) ==
+                                   LLVMDoubleTypeKind) {
+                            type_free(binding_type);
+                            binding_type = type_float();
+                        } else if (LLVMGetTypeKind(value_llvm_type) ==
+                                       LLVMIntegerTypeKind &&
+                                   LLVMGetIntTypeWidth(value_llvm_type) == 1) {
+                            type_free(binding_type);
+                            binding_type = type_bool();
+                        }
+                    }
+                    LLVMTypeRef value_t = type_to_llvm(ctx, binding_type);
                     LLVMValueRef slot = LLVMBuildAlloca(ctx->builder, value_t, name_ast->symbol);
                     LLVMBuildStore(ctx->builder, value_r.value, slot);
                     if (qtt_verified_drops)
@@ -15758,8 +20375,9 @@ if (ast->list.count >= 5) {
                     if (qtt_verified_replacements)
                         qtt_replacement_slots[i / 2] = slot;
                     env_insert(ctx->env, name_ast->symbol,
-                               value_r.type ? type_clone(value_r.type) : type_unknown(),
+                               type_clone(binding_type),
                                slot);
+                    type_free(binding_type);
                     EnvEntry *bound_entry = env_lookup(
                         ctx->env, name_ast->symbol);
                     AST *value_ast = binding->array.elements[i + 1];
@@ -15957,8 +20575,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "when") == 0) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'when' requires a condition and at least one body expression",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'when' requires a condition and at least one body expression");
                 }
                 LLVMValueRef func = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
                 CodegenResult cond_r = codegen_expr(ctx, ast->list.items[1]);
@@ -15995,8 +20614,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "unless") == 0) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'unless' requires at least a condition and one body expression",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'unless' requires at least a condition and one body expression");
                 }
                 /* (unless cond body...) = (if (not cond) body...) */
                 CodegenResult cond_r = codegen_expr(ctx, ast->list.items[1]);
@@ -16040,8 +20660,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "while") == 0 && !while_is_user_function) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'while' requires at least a condition and one body expression",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'while' requires at least a condition and one body expression");
                 }
                 LLVMValueRef func     = LLVMGetBasicBlockParent(LLVMGetInsertBlock(ctx->builder));
                 LLVMBasicBlockRef cond_bb = LLVMAppendBasicBlockInContext(ctx->context, func, "while_cond");
@@ -16079,8 +20700,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "for") == 0) {
                 if (ast->list.count < 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'for' requires a binding and a body",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'for' requires a binding and a body");
                 }
 
                 AST *binding = ast->list.items[1];
@@ -16115,7 +20737,8 @@ if (ast->list.count >= 5) {
                                 snprintf(tmp, sizeof(tmp), " _");
                             strncat(binding_str, tmp, sizeof(binding_str) - strlen(binding_str) - 1);
                         }
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'for' binding must be wrapped in brackets.\n"
+                        CODEGEN_ERROR_AT(ctx, MON_DIAG_FOR_BINDING_MUST_BE_BRACKETED,
+                            ast, "'for' binding must be wrapped in brackets.\n"
                             "\n"
                             "    • Did you mean?\n"
                             "        for [%s] body\n"
@@ -16129,19 +20752,18 @@ if (ast->list.count >= 5) {
                             "        for [i 0 10 2] body   -- i from 0 to 9, step 2\n"
                             "\n"
                             "  - Hint: wrap the binding in [] to fix this: for [%s] body",
-                            parser_get_filename(), ast->line, ast->column,
                             binding_str, binding_str);
                     }
                     /* for c in collection — not yet implemented */
                     if (ast->list.count >= 3 &&
                         ast->list.items[2]->type == AST_SYMBOL &&
                         strcmp(ast->list.items[2]->symbol, "in") == 0) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'for x in y' iterator syntax is not yet implemented.\n"
+                        CODEGEN_ERROR_AT(ctx, MON_DIAG_UNSUPPORTED_FOR_ITERATOR_SYNTAX,
+                            ast, "'for x in y' iterator syntax is not yet implemented.\n"
                             "\n"
                             "    • Use a range loop instead:\n"
                             "\n"
-                            "        for [i 0 (count coll)] body",
-                            parser_get_filename(), ast->line, ast->column);
+                            "        for [i 0 (count coll)] body");
                     }
                     CodegenResult count_r = codegen_expr(ctx, binding);
                     start_val     = LLVMConstInt(i64, 0, 0);
@@ -16155,8 +20777,10 @@ if (ast->list.count >= 5) {
                 } else if (binding->type != AST_ARRAY ||
                     binding->array.element_count < 1 ||
                     binding->array.element_count > 4) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'for' binding must be [n], [var start end], or [var start end step]",
-                            parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INVALID_FOR_BINDING, ast,
+                        "'for' binding must be [n], [var start end], or "
+                        "[var start end step]");
                 } else if (binding->array.element_count == 1) {
 
                     CodegenResult count_r = codegen_expr(ctx, binding->array.elements[0]);
@@ -16170,8 +20794,10 @@ if (ast->list.count >= 5) {
                     negative_step = false;
                 } else if (binding->array.element_count == 2) {
                     if (binding->array.elements[0]->type != AST_SYMBOL) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'for' loop variable must be a symbol",
-                                parser_get_filename(), ast->line, ast->column);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INVALID_FOR_LOOP_VARIABLE,
+                            binding->array.elements[0],
+                            "'for' loop variable must be a symbol");
                     }
                     CodegenResult count_r = codegen_expr(ctx, binding->array.elements[1]);
                     start_val     = LLVMConstInt(i64, 0, 0);
@@ -16184,8 +20810,10 @@ if (ast->list.count >= 5) {
                     negative_step = false;
                 } else {
                     if (binding->array.elements[0]->type != AST_SYMBOL) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'for' loop variable must be a symbol",
-                                parser_get_filename(), ast->line, ast->column);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INVALID_FOR_LOOP_VARIABLE,
+                            binding->array.elements[0],
+                            "'for' loop variable must be a symbol");
                     }
 
                     CodegenResult start_r = codegen_expr(ctx, binding->array.elements[1]);
@@ -16364,8 +20992,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "Set?") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'Set?' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'Set?' requires 1 argument");
                 }
                 LLVMTypeRef  i1     = LLVMInt1TypeInContext(ctx->context);
                 CodegenResult arg   = codegen_expr(ctx, ast->list.items[1]);
@@ -16388,25 +21017,30 @@ if (ast->list.count >= 5) {
                 CodegenResult set_r = codegen_expr(ctx, ast->list.items[1]);
                 LLVMValueRef raw_set = emit_call_1(
                     ctx, get_rt_unbox_set(ctx), ptr, set_r.value, "raw_set");
-                result.value = emit_call_1(
+                result.type = type_coll();
+                LLVMValueRef elements = emit_call_1(
                     ctx, get_rt_set_seq(ctx), ptr, raw_set, "set_elements");
-                result.type = ast->inferred_type
-                    ? type_clone(ast->inferred_type)
-                    : type_list(NULL, 0);
+                result.value = emit_call_1(
+                    ctx, get_rt_value_list(ctx), ptr, elements,
+                    "boxed_set_elements");
                 return result;
             }
 
             if (strcmp(head->symbol, "collection?") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'collection?' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'collection?' requires 1 argument");
                 }
                 LLVMTypeRef  i1  = LLVMInt1TypeInContext(ctx->context);
                 CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
                 if (arg.type && (arg.type->kind == TYPE_LIST ||
                                  arg.type->kind == TYPE_SET  ||
                                  arg.type->kind == TYPE_ARR  ||
-                                 arg.type->kind == TYPE_COLL)) {
+                                 arg.type->kind == TYPE_COLL ||
+                                 (arg.type->kind == TYPE_LAYOUT &&
+                                  arg.type->layout_name &&
+                                  strcmp(arg.type->layout_name, "Set") == 0))) {
                     result.value = LLVMConstInt(i1, 1, 0);
                 } else {
                     result.value = LLVMConstInt(i1, 0, 0);
@@ -16448,8 +21082,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "__rt_map_merge") == 0) {
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'merge' requires 2 arguments (map map)",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'merge' requires 2 arguments (map map)");
                 }
                 LLVMTypeRef  ptr     = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 CodegenResult a_r    = codegen_expr(ctx, ast->list.items[1]);
@@ -16483,8 +21118,9 @@ if (ast->list.count >= 5) {
 
             if (strcmp(head->symbol, "Map?") == 0) {
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'Map?' requires 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'Map?' requires 1 argument");
                 }
                 LLVMTypeRef  i1  = LLVMInt1TypeInContext(ctx->context);
                 CodegenResult arg = codegen_expr(ctx, ast->list.items[1]);
@@ -16499,8 +21135,9 @@ if (ast->list.count >= 5) {
              * in Data.String and Data.Set. */
             if (strcmp(head->symbol, "__rt_contains?") == 0) {
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '__rt_contains?' requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'__rt_contains?' requires 2 arguments");
                 }
                 LLVMTypeRef  ptr    = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMTypeRef  i32    = LLVMInt32TypeInContext(ctx->context);
@@ -16579,8 +21216,9 @@ if (ast->list.count >= 5) {
                 strcmp(head->symbol, "__rt_ends_with?") == 0) {
                 bool is_ends = (strcmp(head->symbol, "__rt_ends_with?") == 0);
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column, head->symbol);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "‘%s’ requires 2 arguments", head->symbol);
                 }
                 LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
@@ -16632,9 +21270,10 @@ if (ast->list.count >= 5) {
                             LLVMBuildGEP2(ctx->builder, i8, buf, &o, 1, "p1"));
                         suffix = LLVMBuildBitCast(ctx->builder, buf, ptr, "chstr");
                     } else if (suf_r.type && suf_r.type->kind != TYPE_STRING) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ on String requires String or Char suffix, got %s",
-                                      parser_get_filename(), ast->line, ast->column,
-                                      head->symbol, type_to_string(suf_r.type));
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                            "‘%s’ on String requires String or Char suffix, got %s",
+                            head->symbol, type_to_string(suf_r.type));
                     }
                     LLVMValueRef sla[] = {col_r.value};
                     LLVMValueRef fla[] = {suffix};
@@ -16835,8 +21474,9 @@ if (ast->list.count >= 5) {
 
                 if (strcmp(head->symbol, "<:") == 0) {
                     if (ast->list.count != 3) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: '<:' requires 2 type arguments",
-                                      parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'<:' requires 2 type arguments");
                     }
                     return codegen_subtype_predicate(ctx, ast->list.items[1], ast->list.items[2]);
                 }
@@ -16976,8 +21616,9 @@ if (ast->list.count >= 5) {
                 }
 
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: '%s' requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column, head->symbol);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'%s' requires 2 arguments", head->symbol);
                 }
                 const char *op = head->symbol;
 
@@ -16994,7 +21635,6 @@ if (ast->list.count >= 5) {
                                   tc_is_method(ctx->tc_registry, op)
                     ? tc_method_class(ctx->tc_registry, op)
                     : NULL;
-
                 if (!cls && !in_eq_impl && strcmp(op, "=") == 0 &&
                     tc_method_class(ctx->tc_registry, "eq?")) {
                     cls = "Eq";
@@ -17006,6 +21646,71 @@ if (ast->list.count >= 5) {
                 }
 
                 if (cls) {
+
+                    Type *lhs_static_type =
+                        codegen_static_result_type(ctx, ast->list.items[1]);
+                    bool nat_equality =
+                        strcmp(cls, "Eq") == 0 && lhs_static_type &&
+                        ((lhs_static_type->kind == TYPE_LAYOUT &&
+                          lhs_static_type->layout_name &&
+                          strcmp(lhs_static_type->layout_name, "Nat") == 0) ||
+                         (lhs_static_type->kind == TYPE_APP &&
+                          lhs_static_type->app_constructor &&
+                          strcmp(lhs_static_type->app_constructor, "Nat") == 0));
+                    if (nat_equality &&
+                        (strcmp(tc_op, "eq?") == 0 ||
+                         strcmp(tc_op, "not-eq?") == 0)) {
+                        const char *nat_equality_name = NULL;
+                        const char *candidates[] = {
+                            "Nat.nat-equal?", "Data.Nat.nat-equal?",
+                            "nat-equal?"};
+                        for (size_t i = 0;
+                             i < sizeof(candidates) / sizeof(candidates[0]);
+                             i++) {
+                            if (env_lookup(ctx->env, candidates[i])) {
+                                nat_equality_name = candidates[i];
+                                break;
+                            }
+                        }
+                        if (!nat_equality_name)
+                            CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                                "structural Nat equality requires the "
+                                "Data.Nat nat-equal? implementation");
+
+                        AST nat_equality_head = {0};
+                        nat_equality_head.type = AST_SYMBOL;
+                        nat_equality_head.symbol =
+                            (char *)nat_equality_name;
+                        nat_equality_head.line = ast->line;
+                        nat_equality_head.column = ast->column;
+                        AST *nat_equality_items[] = {
+                            &nat_equality_head, ast->list.items[1],
+                            ast->list.items[2]};
+                        AST nat_equality_call = {0};
+                        nat_equality_call.type = AST_LIST;
+                        nat_equality_call.list.items = nat_equality_items;
+                        nat_equality_call.list.count = 3;
+                        nat_equality_call.inferred_type = ast->inferred_type;
+                        nat_equality_call.line = ast->line;
+                        nat_equality_call.column = ast->column;
+                        CodegenResult equality =
+                            codegen_expr(ctx, &nat_equality_call);
+                        if (strcmp(tc_op, "not-eq?") == 0) {
+                            if (!equality.value ||
+                                LLVMGetTypeKind(
+                                    LLVMTypeOf(equality.value)) !=
+                                    LLVMIntegerTypeKind)
+                                CODEGEN_ERROR_AT(
+                                    ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                                    "structural Nat equality returned a "
+                                    "non-Boolean value");
+                            equality.value = LLVMBuildNot(
+                                ctx->builder, equality.value,
+                                "nat_not_equal");
+                        }
+                        return equality;
+                    }
 
                     CodegenResult lhs = codegen_expr(ctx, ast->list.items[1]);
                     CodegenResult rhs = codegen_expr(ctx, ast->list.items[2]);
@@ -17090,6 +21795,9 @@ if (ast->list.count >= 5) {
                         if (e && e->type)
                             type_name = tc_instance_type_name_from_type(e->type);
                     }
+                    if (type_name &&
+                        codegen_name_is_current_type_variable(ctx, type_name))
+                        type_name = NULL;
 
                     /* If we can't determine a concrete layout type, the call is
                      * either inside a polymorphic default implementation or an
@@ -17099,19 +21807,24 @@ if (ast->list.count >= 5) {
                     /* We have a concrete type — check an instance exists */
                     TCInstance *inst = tc_find_instance(ctx->tc_registry, cls, type_name);
                     if (!inst) {
-                        /* Collections use the runtime structural equality
-                         * primitive; they intentionally do not require a
-                         * user-visible Eq Coll instance. */
-                        if (strcmp(type_name, "Coll") == 0 ||
+                        /* Collections and finite type sets use the runtime
+                         * structural equality primitive; they intentionally do
+                         * not require a user-visible Eq instance. */
+                        if ((lhs.type &&
+                             (lhs.type->kind == TYPE_LIST ||
+                              lhs.type->kind == TYPE_SET ||
+                              lhs.type->kind == TYPE_MAP ||
+                              lhs.type->kind == TYPE_ARR ||
+                              lhs.type->kind == TYPE_FINITE_SET)) ||
+                            strcmp(type_name, "Coll") == 0 ||
                             type_name[0] == '[')
                             goto normal_comparison;
-                        CODEGEN_ERROR(ctx,
-                            "%s:%d:%d: error:\n"
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_TYPECLASS_INSTANCE_NOT_FOUND, ast,
                             "    • No instance for ‘%s %s’ arising from a use of ‘%s’\n"
                             "    • In the expression: (%s %s %s)\n"
                             "  - Hint: add ‘deriving %s’ to the ‘%s’ data declaration,\n"
                             "  - or define it manually: (instance %s %s where ...)",
-                            parser_get_filename(), ast->line, ast->column,
                             cls, type_name, tc_op,
                             op,
                             ast->list.items[1]->type == AST_SYMBOL ? ast->list.items[1]->symbol : "?",
@@ -17130,7 +21843,6 @@ if (ast->list.count >= 5) {
                             break;
                         }
                     }
-
                     if (!method_fn && method_symbol) {
                         EnvEntry *imported_impl = env_lookup(
                             ctx->env, method_symbol);
@@ -17166,12 +21878,11 @@ if (ast->list.count >= 5) {
                                                              constructed_name);
                     }
 
-                    if (!method_fn) {
-                        CODEGEN_ERROR(ctx,
-                            "%s:%d:%d: error: instance ‘%s %s’ has no implementation for ‘%s’",
-                            parser_get_filename(), ast->line, ast->column,
+                    if (!method_fn)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_TYPECLASS_INSTANCE_METHOD_MISSING,
+                            ast, "instance '%s %s' has no implementation for '%s'",
                             cls, type_name, tc_op);
-                    }
 
                     /* Re-declare in current module if needed */
                     const char  *fn_name = LLVMGetValueName(method_fn);
@@ -17555,8 +22266,9 @@ if (ast->list.count >= 5) {
                 strcmp(head->symbol, "%")   == 0) {
 
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: 'mod' requires 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'mod' requires 2 arguments");
                 }
 
                 CodegenResult lhs = codegen_expr(ctx, ast->list.items[1]);
@@ -17566,18 +22278,20 @@ if (ast->list.count >= 5) {
                     (lhs.type->kind == TYPE_LAYOUT ||
                      lhs.type->kind == TYPE_STRING ||
                      lhs.type->kind == TYPE_PATH)) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot perform modulo on type %s",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  type_to_string(lhs.type));
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                        "cannot perform modulo on type %s",
+                        type_to_string(lhs.type));
                 }
 
                 if (rhs.type &&
                     (rhs.type->kind == TYPE_LAYOUT ||
                      rhs.type->kind == TYPE_STRING ||
                      rhs.type->kind == TYPE_PATH)) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot perform modulo on type %s",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  type_to_string(rhs.type));
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                        "cannot perform modulo on type %s",
+                        type_to_string(rhs.type));
                 }
 
                 bool use_float = type_is_float(lhs.type) || type_is_float(rhs.type);
@@ -17634,18 +22348,151 @@ if (ast->list.count >= 5) {
                 const char *op = head->symbol;
 
                 if (ast->list.count < 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: ‘%s’ requires at least 1 argument",
-                            parser_get_filename(), ast->line, ast->column, op);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "‘%s’ requires at least 1 argument", op);
+                }
+
+                Type *first_operand_type =
+                    codegen_static_result_type(ctx, ast->list.items[1]);
+                bool first_operand_is_nat =
+                    first_operand_type &&
+                    ((first_operand_type->kind == TYPE_LAYOUT &&
+                      first_operand_type->layout_name &&
+                      strcmp(first_operand_type->layout_name, "Nat") == 0) ||
+                     (first_operand_type->kind == TYPE_APP &&
+                      first_operand_type->app_constructor &&
+                      strcmp(first_operand_type->app_constructor, "Nat") == 0));
+                if (first_operand_is_nat &&
+                    (strcmp(op, "+") == 0 || strcmp(op, "-") == 0 ||
+                     strcmp(op, "*") == 0)) {
+                    if (ast->list.count != 3)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                            "structural Nat ‘%s’ requires exactly 2 operands",
+                            op);
+                    AST nat_head = {0};
+                    nat_head.type = AST_SYMBOL;
+                    const char *nat_operator =
+                        strcmp(op, "+") == 0
+                            ? "_+_"
+                            : strcmp(op, "-") == 0 ? "_-_" : "_*_";
+                    const char *qualified_nat_operators[] =
+                        {strcmp(op, "+") == 0
+                             ? "Nat._+_"
+                             : strcmp(op, "-") == 0 ? "Nat._-_" : "Nat._*_",
+                         strcmp(op, "+") == 0
+                             ? "Builtin.Nat._+_"
+                             : strcmp(op, "-") == 0
+                                   ? "Builtin.Nat._-_"
+                                   : "Builtin.Nat._*_",
+                         strcmp(op, "+") == 0
+                             ? "Data.Nat._+_"
+                             : strcmp(op, "-") == 0
+                                   ? "Data.Nat._-_"
+                                   : "Data.Nat._*_"};
+                    const char *nat_helper =
+                        strcmp(op, "+") == 0
+                            ? "nat-add"
+                            : strcmp(op, "-") == 0
+                                  ? "nat-sub"
+                                  : "nat-mul";
+                    const char *qualified_nat_helpers[] =
+                        {strcmp(op, "+") == 0
+                             ? "Nat.nat-add"
+                             : strcmp(op, "-") == 0
+                                   ? "Nat.nat-sub"
+                                   : "Nat.nat-mul",
+                         strcmp(op, "+") == 0
+                             ? "Data.Nat.nat-add"
+                             : strcmp(op, "-") == 0
+                                   ? "Data.Nat.nat-sub"
+                                   : "Data.Nat.nat-mul",
+                         nat_helper};
+                    const char *nat_target = NULL;
+                    for (size_t i = 0;
+                         i < sizeof(qualified_nat_operators) /
+                                 sizeof(qualified_nat_operators[0]);
+                         i++) {
+                        if (env_lookup(ctx->env, qualified_nat_operators[i])) {
+                            nat_target = qualified_nat_operators[i];
+                            break;
+                        }
+                    }
+                    EnvEntry *local_nat_operator =
+                        env_lookup(ctx->env, nat_operator);
+                    if (!nat_target && local_nat_operator &&
+                        local_nat_operator->module_name == NULL &&
+                        local_nat_operator->param_count > 0 &&
+                        local_nat_operator->params &&
+                        local_nat_operator->params[0].type &&
+                        ((local_nat_operator->params[0].type->kind ==
+                              TYPE_LAYOUT &&
+                          local_nat_operator->params[0].type->layout_name &&
+                          strcmp(local_nat_operator->params[0]
+                                     .type->layout_name,
+                                 "Nat") == 0) ||
+                         (local_nat_operator->params[0].type->kind ==
+                              TYPE_APP &&
+                          local_nat_operator->params[0].type->app_constructor &&
+                          strcmp(local_nat_operator->params[0]
+                                     .type->app_constructor,
+                                 "Nat") == 0)))
+                        nat_target = nat_operator;
+                    for (size_t i = 0;
+                         !nat_target &&
+                         i < sizeof(qualified_nat_helpers) /
+                                 sizeof(qualified_nat_helpers[0]);
+                         i++) {
+                        if (env_lookup(ctx->env, qualified_nat_helpers[i])) {
+                            nat_target = qualified_nat_helpers[i];
+                            break;
+                        }
+                    }
+                    if (!nat_target)
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                            "no structural Nat implementation is imported "
+                            "for arithmetic operator ‘%s’",
+                            op);
+                    nat_head.symbol = (char *)nat_target;
+                    nat_head.line = ast->line;
+                    nat_head.column = ast->column;
+                    AST *nat_call_items[] = {
+                        &nat_head, ast->list.items[1], ast->list.items[2]};
+                    AST nat_call = {0};
+                    nat_call.type = AST_LIST;
+                    nat_call.list.items = nat_call_items;
+                    nat_call.list.count = 3;
+                    nat_call.inferred_type = ast->inferred_type;
+                    nat_call.line = ast->line;
+                    nat_call.column = ast->column;
+                    return codegen_expr(ctx, &nat_call);
                 }
 
                 CodegenResult first = codegen_expr(ctx, ast->list.items[1]);
                 Type         *result_type  = first.type;
                 LLVMValueRef  result_value = first.value;
 
+                if (result_type && (result_type->kind == TYPE_UNION ||
+                                    result_type->kind == TYPE_INTERSECTION ||
+                                    result_type->kind == TYPE_ANY)) {
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                        "cannot apply numeric '%s' to %s; narrow the union "
+                        "value before arithmetic",
+                        op, type_to_string(result_type));
+                }
+                if (result_type && result_type->kind == TYPE_LAYOUT &&
+                    result_type->layout_name &&
+                    strcmp(result_type->layout_name, "T") == 0)
+                    result_type = type_unknown();
                 /* Bypass broken type_is_numeric by using a blacklist */
                 if (result_type->kind == TYPE_LAYOUT || result_type->kind == TYPE_STRING) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot perform arithmetic on type %s",
-                            parser_get_filename(), ast->line, ast->column, type_to_string(result_type));
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                        "cannot perform arithmetic on type %s",
+                        type_to_string(result_type));
                 }
 
                 // Coerce Char to Int upfront
@@ -17850,9 +22697,24 @@ if (ast->list.count >= 5) {
                 for (size_t i = 2; i < ast->list.count; i++) {
                     CodegenResult rhs = codegen_expr(ctx, ast->list.items[i]);
 
+                    if (rhs.type && (rhs.type->kind == TYPE_UNION ||
+                                     rhs.type->kind == TYPE_INTERSECTION ||
+                                     rhs.type->kind == TYPE_ANY)) {
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                            "cannot apply numeric '%s' to %s; narrow the "
+                            "union value before arithmetic",
+                            op, type_to_string(rhs.type));
+                    }
+                    if (rhs.type && rhs.type->kind == TYPE_LAYOUT &&
+                        rhs.type->layout_name &&
+                        strcmp(rhs.type->layout_name, "T") == 0)
+                        rhs.type = type_unknown();
                     if (rhs.type->kind == TYPE_LAYOUT || rhs.type->kind == TYPE_STRING) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot perform arithmetic on type %s",
-                                parser_get_filename(), ast->line, ast->column, type_to_string(rhs.type));
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                            "cannot perform arithmetic on type %s",
+                            type_to_string(rhs.type));
                     }
 
                     // Coerce Char rhs to Int
@@ -17885,9 +22747,10 @@ if (ast->list.count >= 5) {
                     if ((result_type->kind == TYPE_HEX || result_type->kind == TYPE_BIN || result_type->kind == TYPE_OCT) &&
                         (rhs.type->kind  == TYPE_HEX || rhs.type->kind  == TYPE_BIN || rhs.type->kind  == TYPE_OCT) &&
                         result_type->kind != rhs.type->kind) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot mix %s and %s in arithmetic",
-                                parser_get_filename(), ast->line, ast->column,
-                                type_to_string(result_type), type_to_string(rhs.type));
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_INCOMPATIBLE_TYPES, ast,
+                            "cannot mix %s and %s in arithmetic",
+                            type_to_string(result_type), type_to_string(rhs.type));
                     }
 
                     // Convert operands to common type
@@ -18073,18 +22936,6 @@ if (ast->list.count >= 5) {
             // Check if it is a user-defined function or variable.
             // Use module-aware lookup so unqualified calls inside Data.Char
             // can resolve to Char.name before we create an external stub.
-            if (codegen_import_debug_enabled()) {
-                fprintf(stderr,
-                        "[import-debug] call-site head=%s argc=%zu line=%d col=%d module_ctx=%p imports=%zu\n",
-                        head->symbol ? head->symbol : "(null)",
-                        ast->list.count > 0 ? ast->list.count - 1 : 0,
-                        ast->line,
-                        ast->column,
-                        ctx->module_ctx ? (void *)ctx->module_ctx : NULL,
-                        ctx->module_ctx ? ctx->module_ctx->import_count : 0);
-            }
-
-
             EnvEntry *entry = resolve_symbol_with_modules(ctx, head->symbol, head);
             Type *language_cast_type = NULL;
             bool language_cast = ast->list.count == 2 &&
@@ -18094,27 +22945,12 @@ if (ast->list.count >= 5) {
             char *type_method_call_name =
                 codegen_type_method_call_name(ctx, ast, head->symbol);
 
-            if (codegen_import_debug_enabled()) {
-                fprintf(stderr,
-                        "[import-debug] call-site resolved head=%s entry=%p kind=%d type=%d\n",
-                        head->symbol ? head->symbol : "(null)",
-                        (void *)entry,
-                        entry ? (int)entry->kind : -1,
-                        (entry && entry->type) ? (int)entry->type->kind : -1);
-            }
-
             if (type_method_call_name) {
-                if (codegen_import_debug_enabled()) {
-                    fprintf(stderr,
-                            "[import-debug] call-site type-method head=%s resolved=%s\n",
-                            head->symbol ? head->symbol : "(null)",
-                            type_method_call_name ? type_method_call_name : "(null)");
-                }
-
                 EnvEntry *method_entry =
                     env_lookup(ctx->env, type_method_call_name);
 
-                if (method_entry) {
+                if (method_entry &&
+                    !(entry && entry->source_ast && !entry->module_name)) {
                     /* A concrete receiver is more informative than the
                      * unqualified generic compatibility binding. */
                     entry = method_entry;
@@ -18134,13 +22970,6 @@ if (ast->list.count >= 5) {
                 char *imported_call_name =
                     codegen_imported_call_name(ctx, head->symbol);
 
-                if (codegen_import_debug_enabled()) {
-                    fprintf(stderr,
-                            "[import-debug] call-site imported fallback head=%s imported=%s\n",
-                            head->symbol ? head->symbol : "(null)",
-                            imported_call_name ? imported_call_name : "(null)");
-                }
-
                 if (imported_call_name) {
                     CodegenResult imported_result =
                         codegen_forward_declared_call(ctx, ast,
@@ -18150,11 +22979,39 @@ if (ast->list.count >= 5) {
                 }
             }
 
+            if (strcmp(head->symbol, "sqrt") == 0 &&
+                ast->list.count == 2) {
+                CodegenResult value =
+                    codegen_expr(ctx, ast->list.items[1]);
+                if (type_is_float(value.type) ||
+                    type_is_float(ctx->current_function_return_type)) {
+                    LLVMTypeRef float_type =
+                        LLVMDoubleTypeInContext(ctx->context);
+                    unsigned intrinsic_id =
+                        LLVMLookupIntrinsicID("llvm.sqrt", 9);
+                    LLVMValueRef intrinsic = LLVMGetIntrinsicDeclaration(
+                        ctx->module, intrinsic_id, &float_type, 1);
+                    result.value = LLVMBuildCall2(
+                        ctx->builder, LLVMGlobalGetValueType(intrinsic),
+                        intrinsic, &value.value, 1, "sqrt");
+                    result.type = type_float();
+                    return result;
+                }
+            }
+
             /* Typeclass instance resolution for non-operator methods */
-            if (tc_is_method(ctx->tc_registry, head->symbol) &&
-                (!entry || (entry->kind == ENV_FUNC && entry->func_ref == NULL))) {
-                const char *op = head->symbol;
-                const char *cls = tc_method_class(ctx->tc_registry, op);
+            if (!(entry && entry->source_ast && !entry->module_name) &&
+                tc_is_method(ctx->tc_registry, head->symbol) &&
+                !codegen_entry_shadows_class_method(ctx, entry,
+                                                    head->symbol) &&
+                (!entry || entry->kind == ENV_FUNC)) {
+                const char *op        = head->symbol;
+                const char *cls       = tc_method_class(ctx->tc_registry, op);
+                int class_argument_index =
+                    tc_method_class_argument_index(ctx->tc_registry, cls, op);
+                const char *type_name = class_argument_index < 0
+                    ? tc_enclosing_instance_type(ctx, cls) : NULL;
+                char specialized_result_name[256] = {0};
                 if (ctx->current_function_polymorphic &&
                     tc_method_arity(ctx->tc_registry, cls, op) == 0) {
                     Type *method_result = tc_method_result_type(
@@ -18164,10 +23021,53 @@ if (ast->list.count >= 5) {
                         type_to_llvm(ctx, result.type));
                     return result;
                 }
-                const char *type_name = tc_enclosing_instance_type(ctx, cls);
-
-                for (size_t i = 1; !type_name && i < ast->list.count; i++) {
+                Type *context_argument_type = NULL;
+                if (!type_name && class_argument_index < 0 &&
+                    ast->inferred_type) {
+                    const char *inferred_result_type =
+                        tc_specialized_instance_type_name(
+                            ctx, ast->inferred_type, specialized_result_name,
+                            sizeof(specialized_result_name));
+                    if (inferred_result_type &&
+                        tc_find_instance(ctx->tc_registry, cls,
+                                         inferred_result_type))
+                        type_name = inferred_result_type;
+                }
+                for (size_t i = 1;
+                     class_argument_index >= 0 && !type_name &&
+                     i < ast->list.count;
+                     i++) {
                     AST *arg = ast->list.items[i];
+                    if ((int)(i - 1) == class_argument_index) {
+                        Type *class_argument_type =
+                            codegen_method_class_argument_type(
+                                ctx->tc_registry, cls, op, (int)(i - 1),
+                                ctx, arg);
+                        if (class_argument_type && !context_argument_type)
+                            context_argument_type =
+                                type_clone(class_argument_type);
+                        const char *projected_type_name =
+                            class_argument_type
+                                ? tc_instance_type_name_from_type(
+                                      class_argument_type)
+                                : NULL;
+                        TCInstance *projected_instance =
+                            projected_type_name
+                                ? tc_find_instance(ctx->tc_registry, cls,
+                                                   projected_type_name)
+                                : NULL;
+                        if (projected_instance &&
+                            projected_instance->is_template)
+                            projected_instance =
+                                codegen_materialize_instance_template(
+                                    ctx, projected_instance,
+                                    class_argument_type);
+                        if (projected_instance)
+                            type_name = projected_instance->type_name;
+                        type_free(class_argument_type);
+                        if (type_name)
+                            break;
+                    }
                     if (arg->type == AST_SYMBOL) {
                         EnvEntry *e = env_lookup(ctx->env, arg->symbol);
                         const char *env_type_name = e ? tc_instance_type_name_from_type(e->type) : NULL;
@@ -18183,14 +23083,84 @@ if (ast->list.count >= 5) {
                                          inferred_type_name)) {
                         type_name = inferred_type_name; break;
                     }
+                    /* A specialized body re-emits its pattern-bound fields
+                     * with inferred shapes rather than source annotations,
+                     * so the live static type of the argument — not the
+                     * recorded AST label — decides which dictionary applies. */
+                    Type *arg_static_type =
+                        codegen_call_arg_static_type(ctx, arg);
+                    if (arg_static_type && !context_argument_type)
+                        context_argument_type = type_clone(arg_static_type);
+                    const char *arg_static_name =
+                        arg_static_type
+                            ? tc_instance_type_name_from_type(arg_static_type)
+                            : NULL;
+                    TCInstance *arg_static_instance =
+                        arg_static_name
+                            ? tc_find_instance(ctx->tc_registry, cls,
+                                               arg_static_name)
+                            : NULL;
+                    if (arg_static_instance) {
+                        type_free(arg_static_type);
+                        type_name = arg_static_instance->type_name;
+                        break;
+                    }
+                    const char *unwrapped_name =
+                        tc_instance_type_name_unwrap_app(
+                            ctx, cls, arg_static_type);
+                    TCInstance *unwrapped_instance =
+                        unwrapped_name
+                            ? tc_find_instance(ctx->tc_registry, cls,
+                                               unwrapped_name)
+                            : NULL;
+                    type_free(arg_static_type);
+                    if (unwrapped_instance) {
+                        type_name = unwrapped_instance->type_name;
+                        break;
+                    }
                 }
                 if (!type_name) {
                     const char *inferred_result_type =
-                        tc_instance_type_name_from_type(ast->inferred_type);
-                if (inferred_result_type &&
+                        tc_specialized_instance_type_name(
+                            ctx, ast->inferred_type, specialized_result_name,
+                            sizeof(specialized_result_name));
+                    if (inferred_result_type &&
                         tc_find_instance(ctx->tc_registry, cls,
                                          inferred_result_type))
                         type_name = inferred_result_type;
+                }
+
+                if (!type_name) {
+                    TCInstance *context_instance =
+                        codegen_current_constraint_instance(
+                            ctx, cls, context_argument_type);
+                    if (context_instance)
+                        type_name = context_instance->type_name;
+                }
+                type_free(context_argument_type);
+
+                if (!type_name && ctx->current_function_return_type &&
+                    tc_method_class_argument_index(
+                        ctx->tc_registry, cls, op) >= 0) {
+                    Type *method_result =
+                        tc_method_result_type(ctx->tc_registry, cls, op);
+                    bool result_is_type_variable =
+                        method_result &&
+                        (method_result->kind == TYPE_VAR ||
+                         (method_result->kind == TYPE_LAYOUT &&
+                          method_result->layout_name &&
+                          source_name_is_type_variable(
+                              method_result->layout_name)));
+                    const char *context_type =
+                        tc_instance_type_name_from_type(
+                            ctx->current_function_return_type);
+                    if ((result_is_type_variable ||
+                         strcmp(op, "sqrt") == 0) &&
+                        context_type &&
+                        tc_find_instance(ctx->tc_registry, cls,
+                                         context_type))
+                        type_name = context_type;
+                    type_free(method_result);
                 }
 
                 if (!type_name) {
@@ -18200,10 +23170,27 @@ if (ast->list.count >= 5) {
                         type_name = unique->type_name;
                 }
 
+                /* Result-only methods such as Arbitrary.arbitrary have no
+                 * class-typed input from which to select a dictionary. Their
+                 * inferred result can still identify and instantiate a
+                 * constrained instance (for example Arbitrary {Bool}). */
+                if (type_name && class_argument_index < 0 &&
+                    ast->inferred_type) {
+                    TCInstance *selected =
+                        tc_find_instance(ctx->tc_registry, cls, type_name);
+                    if (selected && selected->is_template) {
+                        TCInstance *materialized =
+                            codegen_materialize_instance_template(
+                                ctx, selected, ast->inferred_type);
+                        if (materialized)
+                            type_name = materialized->type_name;
+                    }
+                }
                 /* Contextual fallback: derive type from the enclosing function's type.
                  * This handles legitimate self-dispatch inside instances where HM
                  * cannot fully infer the generic wrapper type. */
-                if (!type_name && ast->list.count >= 2) {
+                if (!type_name && class_argument_index < 0 &&
+                    ast->list.count >= 2) {
                     if (ctx->current_function_name &&
                         strncmp(ctx->current_function_name, "__impl_", 7) == 0) {
                         const char *p = ctx->current_function_name + 7;
@@ -18225,6 +23212,9 @@ if (ast->list.count >= 5) {
                         }
                     }
                 }
+
+                if (!type_name && strcmp(op, "fromInt") == 0)
+                    type_name = "Int";
 
                 if (type_name) {
                     TCInstance *inst = tc_find_instance(ctx->tc_registry, cls, type_name);
@@ -18260,8 +23250,10 @@ if (ast->list.count >= 5) {
                             }
                         }
                     } else {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: No instance for '%s %s' arising from use of '%s'",
-                            parser_get_filename(), ast->line, ast->column, cls, type_name, op);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_TYPECLASS_INSTANCE_NOT_FOUND, ast,
+                            "No instance for '%s %s' arising from use of '%s'",
+                            cls, type_name, op);
                     }
                 } else {
                     /* A constrained polymorphic definition is emitted once
@@ -18270,7 +23262,12 @@ if (ast->list.count >= 5) {
                      * Strict/Lazy instances). This erased body is replaced by
                      * ordinary call-site specialization. Keep its ABI valid
                      * without inventing a semantic default dictionary. */
-                    if (ctx->current_function_polymorphic) {
+                    if (entry && entry->kind == ENV_FUNC && entry->func_ref) {
+                        /* A callable generic class method can be
+                         * referenced before its caller supplies a concrete
+                         * instance. Preserve the existing function ABI until
+                         * concrete call-site specialization is available. */
+                    } else if (ctx->current_function_polymorphic) {
                         Type *method_result = tc_method_result_type(
                             ctx->tc_registry, cls, op);
                         result.type = method_result
@@ -18278,9 +23275,11 @@ if (ast->list.count >= 5) {
                         result.value = LLVMConstNull(
                             type_to_llvm(ctx, result.type));
                         return result;
+                    } else {
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_AMBIGUOUS_TYPECLASS_CALL, ast,
+                            "ambiguous typeclass call to '%s'", op);
                     }
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: Ambiguous typeclass call to '%s'",
-                        parser_get_filename(), ast->line, ast->column, op);
                 }
             }
 
@@ -18310,8 +23309,9 @@ if (ast->list.count >= 5) {
                                 entry->type->kind == TYPE_PTR)) {
                 /* Array used as function: (arr i) -> element at index i */
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: array used as function requires exactly 1 argument (index)",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_ARRAY_CALL_ARITY_MISMATCH, ast,
+                        "array used as function requires exactly 1 argument (index)");
                 }
 
                 LLVMTypeRef  i64      = LLVMInt64TypeInContext(ctx->context);
@@ -18475,8 +23475,9 @@ if (ast->list.count >= 5) {
                 entry->type->app_constructor &&
                 strcmp(entry->type->app_constructor, "Relation") == 0) {
                 if (ast->list.count != 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: relation used as a ground predicate requires exactly 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "relation used as a ground predicate requires exactly 2 arguments");
                 }
                 bool left_hole = ast->list.items[1]->type == AST_SYMBOL &&
                     !env_lookup(ctx->env, ast->list.items[1]->symbol);
@@ -18508,8 +23509,9 @@ if (ast->list.count >= 5) {
 
                 /* Set used as function: (s key) -> (get s key) */
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: set used as function requires exactly 1 argument",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "set used as function requires exactly 1 argument");
                 }
                 LLVMTypeRef  ptr_t   = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMValueRef set_val = LLVMBuildLoad2(ctx->builder,
@@ -18537,8 +23539,9 @@ if (ast->list.count >= 5) {
                 /* Map used as function: (m key) -> (get m key nil)
                  * (m key default) -> (get m key default)           */
                 if (ast->list.count < 2 || ast->list.count > 3) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: map used as function requires 1 or 2 arguments",
-                                  parser_get_filename(), ast->line, ast->column);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "map used as function requires 1 or 2 arguments");
                 }
                 LLVMTypeRef  ptr     = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                 LLVMValueRef map_val = LLVMBuildLoad2(ctx->builder,
@@ -18876,7 +23879,8 @@ if (ast->list.count >= 5) {
                 LLVMTypeRef  arr_t   = LLVMArrayType(ptr, n_args ? n_args : 1);
                 LLVMValueRef arr_ptr = LLVMBuildAlloca(ctx->builder, arr_t, "clo_args");
                 for (int i = 0; i < n_args; i++) {
-                    CodegenResult ar  = codegen_expr(ctx, ast->list.items[i + 1]);
+                    CodegenResult ar =
+                        codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                     LLVMValueRef  bv  = codegen_box(ctx, ar.value, ar.type);
                     LLVMValueRef  zero   = LLVMConstInt(i32, 0, 0);
                     LLVMValueRef  idx    = LLVMConstInt(i32, i, 0);
@@ -19048,7 +24052,8 @@ if (ast->list.count >= 5) {
                     LLVMValueRef arr_ptr = LLVMBuildAlloca(ctx->builder, arr_t, "call_args");
 
                     for (int i = 0; i < n_args; i++) {
-                        CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
+                        CodegenResult ar =
+                            codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
                         LLVMValueRef boxed = codegen_box(ctx, ar.value, ar.type);
                         LLVMValueRef zero = LLVMConstInt(i32_t, 0, 0);
                         LLVMValueRef idx = LLVMConstInt(i32_t, i, 0);
@@ -19080,7 +24085,6 @@ if (ast->list.count >= 5) {
                     result.type = ast->inferred_type
                         ? type_clone(ast->inferred_type)
                         : type_unknown();
-                    codegen_unbox_abi_return(ctx, &result, result.type);
                     return result;
                 }
 
@@ -19127,8 +24131,9 @@ if (ast->list.count >= 5) {
                     }
                 }
 
-                CODEGEN_ERROR(ctx, "%s:%d:%d: error: '%s' is a variable, not a function",
-                        parser_get_filename(), ast->line, ast->column, head->symbol);
+                CODEGEN_ERROR_AT(ctx, MON_DIAG_VALUE_NOT_CALLABLE, ast,
+                                 "'%s' is a variable, not a function",
+                                 head->symbol);
             }
 
             // ADT constructor call: (Circle 3.0), (Rectangle 1.0 2.0) etc.
@@ -19165,18 +24170,28 @@ if (ast->list.count >= 5) {
                 LLVMGetParamTypes(fn_t, param_types);
                 /* Codegen arguments */
                 if (n_args != nparams) {
-                    CODEGEN_ERROR(ctx,
-                        "%s:%d:%d: error: constructor '%s' requires %d argument%s, got %d",
-                        parser_get_filename(), ast->line, ast->column, head->symbol,
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_ADT_CONSTRUCTOR_ARITY_MISMATCH, ast,
+                        "constructor '%s' requires %d argument%s, got %d",
+                        head->symbol,
                         nparams, nparams == 1 ? "" : "s", n_args);
                 }
                 LLVMValueRef *args = malloc(sizeof(LLVMValueRef) * (nparams ? nparams : 1));
                 for (int i = 0; i < nparams && i < n_args; i++) {
-                    CodegenResult ar = codegen_expr(ctx, ast->list.items[i + 1]);
-                    LLVMValueRef  av = ar.value;
-                    LLVMTypeRef   want = param_types[i];
+                    AST *arg_ast = ast->list.items[i + 1];
                     Type *expected = i < entry->param_count
                         ? entry->params[i].type : NULL;
+                    if (arg_ast->type == AST_NUMBER && expected &&
+                        codegen_type_is_nat(expected) &&
+                        infer_nat_literal_value(arg_ast, NULL)) {
+                        if (arg_ast->inferred_type &&
+                            arg_ast->inferred_type != expected)
+                            type_free(arg_ast->inferred_type);
+                        arg_ast->inferred_type = type_clone(expected);
+                    }
+                    CodegenResult ar = codegen_expr(ctx, arg_ast);
+                    LLVMValueRef  av = ar.value;
+                    LLVMTypeRef   want = param_types[i];
                     /* Constructor calls use a direct path, but their fields
                      * obey the same boxed collection ABI as normal function
                      * parameters.  A bracket literal is initially emitted as
@@ -19200,20 +24215,22 @@ if (ast->list.count >= 5) {
                                  (!expected->element_type ||
                                   expected->element_type->kind == TYPE_UNKNOWN ||
                                   expected->element_type->kind == TYPE_VAR)))) {
-                        /* Quantified ADT payloads cross module boundaries as
-                         * pointer-shaped payloads. Nominal ADTs already have a
-                         * stable heap-pointer representation, so wrapping them
-                         * in RT_OPAQUE only creates an ambiguous second box.
-                         * Scalars and strings still require RuntimeValue. */
+                        /* Quantified fields use RuntimeValue*, including
+                         * nominal payloads. A raw constructor tag can equal a
+                         * runtime tag such as RT_THUNK; its pointer must not
+                         * enter the erased lane without an RT_OPAQUE box. */
                         Type *source_type = ar.type;
+                        bool source_type_owned = false;
                         if (!source_type ||
                             source_type->kind == TYPE_UNKNOWN ||
-                            source_type->kind == TYPE_VAR)
+                            source_type->kind == TYPE_VAR) {
                             source_type = codegen_call_arg_static_type(
                                 ctx, ast->list.items[i + 1]);
-                        args[i] = source_type &&
-                                  source_type->kind == TYPE_LAYOUT
-                            ? av : codegen_box(ctx, av, source_type);
+                            source_type_owned = true;
+                        }
+                        args[i] = codegen_box(ctx, av, source_type);
+                        if (source_type_owned)
+                            type_free(source_type);
                     } else {
                         args[i] = emit_type_cast(ctx, av, want);
                     }
@@ -19225,6 +24242,8 @@ if (ast->list.count >= 5) {
                 return result;
             }
 
+            const char *resolved_function_name = head->symbol;
+
       /// Function call
 
             char *type_method_call_name_2 =
@@ -19234,7 +24253,8 @@ if (ast->list.count >= 5) {
                 EnvEntry *method_entry =
                     env_lookup(ctx->env, type_method_call_name_2);
 
-                if (method_entry) {
+                if (method_entry &&
+                    !(entry && entry->source_ast && !entry->module_name)) {
                     /* Keep the same receiver-directed precedence as the
                      * ordinary call path above. */
                     entry = method_entry;
@@ -19287,13 +24307,55 @@ if (ast->list.count >= 5) {
                 bool local_method_definition = entry->source_ast &&
                                                !entry->module_name;
                 if (!local_method_definition &&
-                    tc_is_method(ctx->tc_registry, head->symbol)) {
+                    tc_is_method(ctx->tc_registry, head->symbol) &&
+                    !codegen_entry_shadows_class_method(ctx, entry,
+                                                        head->symbol)) {
                     const char *op        = head->symbol;
                     const char *cls       = tc_method_class(ctx->tc_registry, op);
-                    const char *type_name = tc_enclosing_instance_type(ctx, cls);
+                    int class_argument_index =
+                        tc_method_class_argument_index(ctx->tc_registry, cls,
+                                                       op);
+                    const char *type_name = class_argument_index < 0
+                        ? tc_enclosing_instance_type(ctx, cls) : NULL;
 
-                    for (size_t i = 1; !type_name && i < ast->list.count; i++) {
+                    if (!type_name && class_argument_index < 0 &&
+                        ast->inferred_type)
+                        type_name =
+                            tc_instance_type_name_from_type(ast->inferred_type);
+
+                    for (size_t i = 1;
+                         class_argument_index >= 0 && !type_name &&
+                         i < ast->list.count;
+                         i++) {
                         AST *arg = ast->list.items[i];
+                        if ((int)(i - 1) == class_argument_index) {
+                            Type *class_argument_type =
+                                codegen_method_class_argument_type(
+                                    ctx->tc_registry, cls, op,
+                                    (int)(i - 1), ctx, arg);
+                            const char *projected_type_name =
+                                class_argument_type
+                                    ? tc_instance_type_name_from_type(
+                                          class_argument_type)
+                                    : NULL;
+                            TCInstance *projected_instance =
+                                projected_type_name
+                                    ? tc_find_instance(ctx->tc_registry, cls,
+                                                       projected_type_name)
+                                    : NULL;
+                            if (projected_instance &&
+                                projected_instance->is_template) {
+                                projected_instance =
+                                    codegen_materialize_instance_template(
+                                        ctx, projected_instance,
+                                        class_argument_type);
+                            }
+                            if (projected_instance)
+                                type_name = projected_instance->type_name;
+                            type_free(class_argument_type);
+                            if (type_name)
+                                break;
+                        }
                         if (arg->type == AST_SYMBOL) {
                             EnvEntry *e   = env_lookup(ctx->env, arg->symbol);
                             const char *env_type_name = e ? tc_instance_type_name_from_type(e->type) : NULL;
@@ -19303,11 +24365,49 @@ if (ast->list.count >= 5) {
                         }
                         const char *inferred_type_name = tc_instance_type_name_from_ast(ctx, arg);
                         if (inferred_type_name) {
-                            type_name = inferred_type_name; break;
+                            type_name = inferred_type_name;
+                            break;
+                        }
+                        }
+                    if (!type_name && class_argument_index < 0) {
+                        type_name = tc_instance_type_name_from_type(ast->inferred_type);
+                    }
+
+                    if (type_name && class_argument_index < 0 &&
+                        ast->inferred_type) {
+                        TCInstance *selected =
+                            tc_find_instance(ctx->tc_registry, cls,
+                                             type_name);
+                        if (selected && selected->is_template) {
+                            TCInstance *materialized =
+                                codegen_materialize_instance_template(
+                                    ctx, selected, ast->inferred_type);
+                            if (materialized)
+                                type_name = materialized->type_name;
                         }
                     }
-                    if (!type_name)
-                        type_name = tc_instance_type_name_from_type(ast->inferred_type);
+
+                    if (!type_name && ctx->current_function_return_type &&
+                        tc_method_class_argument_index(
+                            ctx->tc_registry, cls, op) >= 0) {
+                        Type *method_result =
+                            tc_method_result_type(ctx->tc_registry, cls, op);
+                        const char *context_type =
+                            tc_instance_type_name_from_type(
+                                ctx->current_function_return_type);
+                        bool result_is_type_variable =
+                            method_result &&
+                            (method_result->kind == TYPE_VAR ||
+                             (method_result->kind == TYPE_LAYOUT &&
+                              method_result->layout_name &&
+                              source_name_is_type_variable(
+                                  method_result->layout_name)));
+                        if (result_is_type_variable && context_type &&
+                            tc_find_instance(ctx->tc_registry, cls,
+                                             context_type))
+                            type_name = context_type;
+                        type_free(method_result);
+                    }
 
                     if (!type_name && ast->list.count == 1) {
                         TCInstance *unique =
@@ -19316,8 +24416,32 @@ if (ast->list.count >= 5) {
                             type_name = unique->type_name;
                     }
 
+                    if (!type_name &&
+                        tc_method_class_argument_index(
+                            ctx->tc_registry, cls, op) >= 0) {
+                        for (size_t i = 1; i < ast->list.count; i++) {
+                            Type *arg_static_type = codegen_call_arg_static_type(
+                                ctx, ast->list.items[i]);
+                            const char *unwrapped_name =
+                                tc_instance_type_name_unwrap_app(
+                                    ctx, cls, arg_static_type);
+                            TCInstance *unwrapped_instance =
+                                unwrapped_name
+                                    ? tc_find_instance(ctx->tc_registry, cls,
+                                                       unwrapped_name)
+                                    : NULL;
+                            type_free(arg_static_type);
+                            if (unwrapped_instance) {
+                                type_name = unwrapped_instance->type_name;
+                                break;
+                            }
+                        }
+                    }
+
                     /* Contextual fallback: if we are inside an instance method, use its type! */
-                    if (!type_name && ctx->current_function_name && strncmp(ctx->current_function_name, "__impl_", 7) == 0) {
+                    if (!type_name && class_argument_index < 0 &&
+                        ctx->current_function_name &&
+                        strncmp(ctx->current_function_name, "__impl_", 7) == 0) {
                         const char          *p                                                                         = ctx->current_function_name + 7;
                         const char          *c_end                                                                     = strchr(p, '_');
                         if (c_end) {
@@ -19334,6 +24458,9 @@ if (ast->list.count >= 5) {
                             }
                         }
                     }
+
+                    if (!type_name && strcmp(op, "fromInt") == 0)
+                        type_name = "Int";
 
                     if (type_name) {
                         TCInstance             *inst                     = tc_find_instance(ctx->tc_registry, cls, type_name);
@@ -19371,12 +24498,15 @@ if (ast->list.count >= 5) {
                                 }
                             }
                         } else if (entry->func_ref == NULL) {
-                            CODEGEN_ERROR(ctx, "%s:%d:%d: error: No instance for '%s %s' arising from use of '%s'",
-                                parser_get_filename(), ast->line, ast->column, cls, type_name, op);
+                            CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_TYPECLASS_INSTANCE_NOT_FOUND, ast,
+                                "No instance for '%s %s' arising from use of '%s'",
+                                cls, type_name, op);
                         }
                     } else if (entry->func_ref == NULL) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: Ambiguous typeclass call to '%s'",
-                            parser_get_filename(), ast->line, ast->column, op);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_AMBIGUOUS_TYPECLASS_CALL, ast,
+                            "ambiguous typeclass call to '%s'", op);
                     }
                 }
 
@@ -19390,6 +24520,23 @@ if (ast->list.count >= 5) {
                         if (me && me->kind == ENV_FUNC && me->func_ref)
                             entry         = me;
                         free(mangled);
+                    }
+                }
+                /* Exported aliases retain the target LLVM name and type
+                 * scheme, but imported aliases do not carry the target's
+                 * source AST. Recover that source definition after all
+                 * receiver and Unicode name resolution has selected the
+                 * final function entry. */
+                if (entry && entry->kind == ENV_FUNC && !entry->source_ast &&
+                    entry->llvm_name && entry->func_ref && entry->scheme) {
+                    EnvEntry *source_entry =
+                        env_lookup(ctx->env, entry->llvm_name);
+                    if (source_entry && source_entry != entry &&
+                        source_entry->kind == ENV_FUNC &&
+                        source_entry->source_ast && source_entry->scheme &&
+                        source_entry->func_ref == entry->func_ref) {
+                        entry = source_entry;
+                        resolved_function_name = source_entry->name;
                     }
                 }
                 if (tc_is_method(ctx->tc_registry, head->symbol) &&
@@ -19467,13 +24614,8 @@ if (ast->list.count >= 5) {
                     }
                     LLVMValueRef args_ptr = LLVMBuildBitCast(
                         ctx->builder, arr_ptr, ptr_t, "host_optional_ptr");
-                    LLVMValueRef env_ptr = entry->closure_env
-                        ? LLVMConstIntToPtr(
-                              LLVMConstInt(
-                                  LLVMInt64TypeInContext(ctx->context),
-                                  (uint64_t)(uintptr_t)entry->closure_env, 0),
-                              ptr_t)
-                        : LLVMConstPointerNull(ptr_t);
+                    LLVMValueRef env_ptr =
+                        codegen_closure_env_ptr(ctx, entry);
                     LLVMTypeRef host_params[] = {ptr_t, i32, ptr_t};
                     LLVMTypeRef host_ft = LLVMFunctionType(
                         ptr_t, host_params, 3, 0);
@@ -19633,23 +24775,61 @@ if (ast->list.count >= 5) {
                     tramp_types[2]            = ptr_t;  // args array
 
                     static int curry_count = 0;
-                    char       tname[64];
+                    char       suffix[32];
+                    int        suffix_length =
+                        snprintf(suffix, sizeof(suffix), "%d", curry_count++);
                     /* Cached core objects link beside freshly compiled units,
-                     * so the trampoline name must carry the current module or
-                     * two units emitting __curry_N collide at link time. */
+                     * so the trampoline name must include the complete LLVM
+                     * module identifier. A fixed-size buffer silently
+                     * truncated long core module names and made symbols
+                     * collide across otherwise independent units. */
+                    size_t curry_module_length = 0;
                     const char *curry_module =
-                        (ctx->module_ctx && ctx->module_ctx->decl &&
-                         ctx->module_ctx->decl->name)
-                            ? ctx->module_ctx->decl->name
-                            : NULL;
-                    if (curry_module && *curry_module)
-                        snprintf(tname, sizeof(tname), "__curry_%s_%d",
-                                 curry_module, curry_count++);
-                    else
-                        snprintf(tname, sizeof(tname), "__curry_%d", curry_count++);
+                        LLVMGetModuleIdentifier(ctx->module,
+                                                &curry_module_length);
+                    const char prefix[] = "__curry_";
+                    if (suffix_length < 0 ||
+                        (size_t)suffix_length >= sizeof(suffix)) {
+                        free(tramp_types);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast,
+                            "could not size partial-application trampoline name");
+                    }
+                    if (curry_module_length >
+                        SIZE_MAX - (sizeof(prefix) - 1) -
+                            (size_t)suffix_length - 2) {
+                        free(tramp_types);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast,
+                            "partial-application trampoline name is too large");
+                    }
+                    size_t name_length = sizeof(prefix) - 1 +
+                                         curry_module_length + 1 +
+                                         (size_t)suffix_length;
+                    char *tname = malloc(name_length + 1);
+                    if (!tname) {
+                        free(tramp_types);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_FRONTEND_OUT_OF_MEMORY, ast,
+                            "out of memory naming partial-application trampoline");
+                    }
+                    size_t name_offset = 0;
+                    memcpy(tname + name_offset, prefix, sizeof(prefix) - 1);
+                    name_offset += sizeof(prefix) - 1;
+                    if (curry_module_length > 0) {
+                        memcpy(tname + name_offset, curry_module,
+                               curry_module_length);
+                        name_offset += curry_module_length;
+                    }
+                    tname[name_offset++] = '_';
+                    memcpy(tname + name_offset, suffix,
+                           (size_t)suffix_length);
+                    name_offset += (size_t)suffix_length;
+                    tname[name_offset] = '\0';
 
                     LLVMTypeRef       tramp_ft    = LLVMFunctionType(ptr_t, tramp_types, tramp_params, 0);
                     LLVMValueRef      tramp       = LLVMAddFunction(ctx->module, tname, tramp_ft);
+                    free(tname);
                     LLVMBasicBlockRef tramp_entry = LLVMAppendBasicBlockInContext(
                                                         ctx->context, tramp, "entry");
                     LLVMBasicBlockRef saved_block = LLVMGetInsertBlock(ctx->builder);
@@ -19750,18 +24930,64 @@ if (ast->list.count >= 5) {
                 }
 
                 if (entry->scheme && (has_rest ? arg_count : (size_t)declared_params) > 0) {
-                    size_t check_count = has_rest ? arg_count : (size_t)declared_params;
+                    size_t implicit_prefix =
+                        ctx->implicit_shape_call == ast && entry->source_ast &&
+                                entry->source_ast->type == AST_LAMBDA
+                            ? (size_t)entry->source_ast->lambda.hidden_index_count
+                            : 0;
+                    size_t check_count =
+                        (has_rest ? arg_count : (size_t)declared_params) -
+                        implicit_prefix;
                     Type                 **_atypes           = malloc(sizeof(Type*) * check_count);
                     for (size_t _i = 0; _i < check_count; _i++) {
-                        AST               *_arg              = ast->list.items[_i + 1];
-                        /* Always prefer env lookup for symbols — inferred_type
-                         * may be stale or wrong for function-valued symbols   */
+                        AST               *_arg              =
+                            ast->list.items[implicit_prefix + _i + 1];
+                        /* Function symbols use their environment signature;
+                         * a refined local value uses its occurrence type only
+                         * when it is a subtype of its optional or union type. */
                         if (_arg->type == AST_SYMBOL) {
                             EnvEntry      *_ae               = env_lookup(ctx->env, _arg->symbol);
-                            if (_ae && (_ae->kind           == ENV_FUNC ||
+                            Type *_env_value_type =
+                                _ae && _ae->scheme && _ae->scheme->type
+                                    ? _ae->scheme->type
+                                    : _ae ? _ae->type : NULL;
+                            bool refinable_env_value =
+                                _env_value_type &&
+                                (_env_value_type->kind == TYPE_OPTIONAL ||
+                                 _env_value_type->kind == TYPE_UNION);
+                            bool inferred_local_value =
+                                _ae && _ae->kind == ENV_VAR &&
+                                refinable_env_value &&
+                                _arg->inferred_type &&
+                                _arg->inferred_type->kind != TYPE_UNKNOWN &&
+                                _arg->inferred_type->kind != TYPE_VAR &&
+                                _arg->inferred_type->kind != TYPE_ARROW &&
+                                _arg->inferred_type->kind != TYPE_FN &&
+                                type_is_subtype(_arg->inferred_type,
+                                                _env_value_type);
+                            if (inferred_local_value) {
+                                _atypes[_i] = _arg->inferred_type;
+                            } else if (_ae && (_ae->kind == ENV_FUNC ||
                                         _ae->kind           == ENV_BUILTIN)) {
-                                /* Prefer arrow scheme so signature comparison works */
-                                if (_ae->scheme && _ae->scheme->type &&
+                                /* A class method's environment scheme may
+                                 * include hidden dictionary arguments. Its
+                                 * inferred symbol type is the source-level
+                                 * callable selected at this occurrence. */
+                                bool contextual_source_type =
+                                    _arg->inferred_type &&
+                                    _arg->inferred_type->kind != TYPE_UNKNOWN &&
+                                    _arg->inferred_type->kind != TYPE_VAR &&
+                                    ((tc_is_method(ctx->tc_registry,
+                                                   _arg->symbol) &&
+                                      (_arg->inferred_type->kind == TYPE_ARROW ||
+                                       _arg->inferred_type->kind == TYPE_FN)) ||
+                                     (_ae->source_ast &&
+                                      _ae->source_ast->type == AST_LAMBDA &&
+                                      _ae->source_ast->lambda.hidden_index_count >
+                                          0));
+                                if (contextual_source_type) {
+                                    _atypes[_i] = _arg->inferred_type;
+                                } else if (_ae->scheme && _ae->scheme->type &&
                                     _ae->scheme->type->kind == TYPE_ARROW) {
                                     _atypes[_i]              = _ae->scheme->type;
                                 } else if (_ae->kind        == ENV_FUNC &&
@@ -19784,6 +25010,43 @@ if (ast->list.count >= 5) {
                                 _atypes[_i]                                                          = type_unknown();
                         } else {
                             /* Resolve type for non-symbol expressions */
+                            if (_arg->type == AST_LIST &&
+                                _arg->list.count > 0 &&
+                                _arg->list.items[0]->type == AST_SYMBOL) {
+                                EnvEntry *constructor = env_lookup(
+                                    ctx->env, _arg->list.items[0]->symbol);
+                                if (constructor &&
+                                    constructor->kind == ENV_ADT_CTOR) {
+                                    /* Constructor declarations determine the
+                                     * result representation. Earlier partial
+                                     * inference can leave a scalar fallback
+                                     * on a nominal constructor expression. */
+                                    Type *constructed =
+                                        codegen_call_arg_static_type(ctx, _arg);
+                                    if (constructed &&
+                                        constructed->kind != TYPE_UNKNOWN &&
+                                        constructed->kind != TYPE_VAR) {
+                                        type_free(_arg->inferred_type);
+                                        _arg->inferred_type = constructed;
+                                    } else {
+                                        type_free(constructed);
+                                    }
+                                }
+                            }
+                            if (_arg->type == AST_NUMBER &&
+                                entry->params &&
+                                entry->param_count > 0 &&
+                                _i < (size_t)entry->param_count &&
+                                entry->params[_i].type &&
+                                codegen_type_is_nat(entry->params[_i].type) &&
+                                infer_nat_literal_value(_arg, NULL)) {
+                                if (_arg->inferred_type &&
+                                    _arg->inferred_type !=
+                                        entry->params[_i].type)
+                                    type_free(_arg->inferred_type);
+                                _arg->inferred_type =
+                                    type_clone(entry->params[_i].type);
+                            }
                             Type                                                            *_arg_t  = _arg->inferred_type;
                             /* Always recount literal quoted lists to enforce strict tuple   boundaries,
                              * overriding the generic 1-element HM 'List a' inference */
@@ -19821,7 +25084,8 @@ if (ast->list.count >= 5) {
                                 if (_arg->type == AST_ARRAY) {
                                     _arg_t = type_arr(NULL, -1);
                                 } else if (_arg->type == AST_NUMBER) {
-                                    _arg_t = type_int();
+                                    _arg_t = infer_literal_type(
+                                        _arg->number, _arg->literal_str);
                                 } else if (_arg->type == AST_STRING) {
                                     _arg_t = type_string();
                                 }
@@ -19842,6 +25106,19 @@ if (ast->list.count >= 5) {
                         strcmp(entry->module_name, "<live-program>") == 0 &&
                         !entry->source_ast;
                     if (!primitive_cast && !host_dynamic)
+                        if (getenv("MONAD_FIELD_DEBUG") &&
+                            strncmp(head->symbol, "__field_", 8) == 0) {
+                            fprintf(stderr, "[field-call] function=%s call=%s at=%d:%d arg=",
+                                    ctx->current_function_name
+                                        ? ctx->current_function_name : "(none)",
+                                    head->symbol, ast->line, ast->column);
+                            if (ast->list.count > 1)
+                                ast_print(ast->list.items[1]);
+                            fprintf(stderr, " type=%s\n",
+                                    _atypes[0] ? type_to_string(_atypes[0])
+                                               : "(null)");
+                        }
+                    if (!primitive_cast && !host_dynamic)
                         env_hm_check_call(ctx->env, head->symbol, _atypes,
                                           (int)check_count,
                                           parser_get_filename(),
@@ -19850,8 +25127,10 @@ if (ast->list.count >= 5) {
                     free(_atypes);
                 }
 
-                if (!has_rest && arg_count == (size_t)declared_params &&
-                    codegen_inline_imported(ctx, ast, entry, &result))
+                bool imported_inline =
+                    !has_rest && arg_count == (size_t)declared_params &&
+                    codegen_inline_imported(ctx, ast, entry, &result);
+                if (imported_inline)
                     return result;
 
                 /* A closed source definition need not inherit the image's
@@ -19875,17 +25154,20 @@ if (ast->list.count >= 5) {
                 for (int i = 0; live_closed_scalar && i < declared_params; ++i) {
                     Type *formal = arrow_param_at(entry->scheme->type, i);
                     Type *actual = codegen_call_arg_static_type(ctx, ast->list.items[i + 1]);
-                    if (!formal || !actual ||
+                    bool scalar_argument =
+                        actual &&
+                        (actual->kind == TYPE_INT || actual->kind == TYPE_FLOAT ||
+                         actual->kind == TYPE_BOOL || actual->kind == TYPE_CHAR);
+                    type_free(actual);
+                    if (!formal || !scalar_argument ||
                         !(formal->kind == TYPE_INT || formal->kind == TYPE_FLOAT ||
-                          formal->kind == TYPE_BOOL || formal->kind == TYPE_CHAR) ||
-                        !(actual->kind == TYPE_INT || actual->kind == TYPE_FLOAT ||
-                          actual->kind == TYPE_BOOL || actual->kind == TYPE_CHAR))
+                          formal->kind == TYPE_BOOL || formal->kind == TYPE_CHAR))
                         live_closed_scalar = false;
                 }
                 if (live_closed_scalar) {
                     TypeSubst closed = {0};
                     LLVMValueRef native = codegen_specialize(
-                        ctx, head->symbol, entry, &closed, true);
+                        ctx, resolved_function_name, entry, &closed, true);
                     if (native) {
                         LLVMValueRef *args = malloc(sizeof(*args) *
                             (declared_params ? declared_params : 1));
@@ -19922,7 +25204,7 @@ if (ast->list.count >= 5) {
                 if (!ctx->repl_host_globals && !has_rest && !has_arr_param &&
                     entry->scheme && !entry->scheme_codegen_evidence_only &&
                     entry->scheme->quantified_count > 0
-                    && entry->source_ast) {
+                    && entry->source_ast && !entry->module_name) {
                     // Collect concrete argument types from call site and
                     // structurally unify them with the polymorphic parameter
                     // shapes. Positional mapping is insufficient for higher-
@@ -19939,15 +25221,36 @@ if (ast->list.count >= 5) {
                         ts.to[i]   = type_unknown();
                     }
 
+                    size_t mono_implicit_prefix =
+                        ctx->implicit_shape_call == ast &&
+                                entry->source_ast &&
+                                entry->source_ast->type == AST_LAMBDA
+                            ? (size_t)entry->source_ast->lambda.hidden_index_count
+                            : 0;
                     for (int i = 0; i < declared_params; i++) {
+                        if ((size_t)i < mono_implicit_prefix)
+                            continue;
                         AST  *arg_ast  = ast->list.items[i + 1];
                         Type *arg_type = codegen_call_arg_static_type(ctx, arg_ast);
+                        if (arg_type && ctx->current_type_substitution &&
+                            ctx->current_type_substitution->count > 0) {
+                            TypeSubst *current =
+                                ctx->current_type_substitution;
+                            Type *specialized_arg = infer_substitute_type_vars(
+                                arg_type, current->from, current->to,
+                                current->count);
+                            type_free(arg_type);
+                            arg_type = specialized_arg;
+                        }
                         Type *formal   = entry->scheme
-                                       ? arrow_param_at(entry->scheme->type, i)
+                                       ? arrow_param_at(
+                                             entry->scheme->type,
+                                             (size_t)i - mono_implicit_prefix)
                                        : NULL;
                         if (!formal && i < entry->param_count)
                             formal = entry->params[i].type;
                         mono_unify_formal_actual(formal, arg_type, &ts);
+                        type_free(arg_type);
                     }
 
                     /* Nullary and phantom-argument polymorphism is fixed by
@@ -19982,67 +25285,41 @@ if (ast->list.count >= 5) {
                         : mono_apply_subst(entry->return_type, &ts);
                     if (mono_type_has_unresolved_part(mono_result))
                         all_concrete = false;
-
                     if (all_concrete) {
                         LLVMValueRef spec_fn = codegen_specialize(ctx,
-                                                  head->symbol, entry, &ts, false);
+                                                  resolved_function_name, entry,
+                                                  &ts, false);
                         if (spec_fn) {
-
-                            // Look up the specialized entry
-                            char     *spec_name = mono_make_name(head->symbol,
-                                                 ts.to, ts.count);
-                            EnvEntry *spec_e    = env_lookup(ctx->env, spec_name);
-                            free(spec_name);
-
-                            if (spec_e) {
-                                // Call the specialized function directly
-                                int sargs               = spec_e->param_count;
+                            int sargs = (int)LLVMCountParams(spec_fn);
+                            if (sargs >= 0 && (size_t)sargs == arg_count) {
                                 LLVMValueRef *call_args = malloc(
                                     sizeof(LLVMValueRef) * (sargs ? sargs : 1));
-                                LLVMTypeRef *call_types = malloc(
-                                    sizeof(LLVMTypeRef) * (sargs ? sargs : 1));
 
                                 for (int i = 0; i < sargs; i++) {
                                     CodegenResult  ar   = codegen_expr(ctx,
                                                           ast->list.items[i + 1]);
                                     call_args[i]        = ar.value;
-                                    // Use actual LLVM param type from the
-                                    // specialized function, not env entry
-                                    call_types[i]       = LLVMTypeOf(
+                                    LLVMTypeRef expected = LLVMTypeOf(
                                         LLVMGetParam(spec_fn, i));
                                     // Coerce if needed
-                                    LLVMTypeRef    at   = LLVMTypeOf(ar.value);
-                                    LLVMTypeRef    et   = call_types[i];
-                                    if (at != et) {
-                                        call_args[i]    = emit_type_cast(ctx, ar.value, et);
-                                    }
+                                    LLVMTypeRef actual = LLVMTypeOf(ar.value);
+                                    if (actual != expected)
+                                        call_args[i] = emit_type_cast(
+                                            ctx, ar.value, expected);
                                 }
 
-                                LLVMTypeRef spec_ret   = type_to_llvm(ctx, spec_e->return_type);
-                                LLVMTypeRef call_ft    = LLVMFunctionType(
-                                    spec_ret, call_types, sargs, 0);
-                                // Verify spec_fn return type matches
-                                LLVMTypeRef actual_ret = LLVMGetReturnType(
-                                    LLVMGlobalGetValueType(spec_fn));
-                                if (actual_ret != spec_ret) {
-                                    // Use the actual function's return type
-                                    call_ft            = LLVMFunctionType(actual_ret,
-                                                               call_types, sargs, 0);
-                                    spec_ret           = actual_ret;
-                                }
                                 result.value = LLVMBuildCall2(ctx->builder,
-                                    call_ft, spec_fn, call_args, sargs, "mono_call");
-                                result.type  = type_clone(spec_e->return_type);
+                                    LLVMGlobalGetValueType(spec_fn), spec_fn,
+                                    call_args, sargs, "mono_call");
+                                result.type = type_clone(mono_result);
 
-                                result.type = type_clone(spec_e->return_type);
-
-                                if (getenv("MONAD_MONO_DEBUG"))
+                                if (codegen_debug_enabled(ctx,
+                                                          "MONAD_MONO_DEBUG"))
                                     fprintf(stderr, "MONO [%s :: %s]\n",
-                                            spec_e->name ? spec_e->name : "?",
-                                            type_to_string(spec_e->return_type));
+                                            resolved_function_name,
+                                            type_to_string(mono_result));
 
                                 free(call_args);
-                                free(call_types);
                                 free(ts.from);
                                 free(ts.to);
                                 return result;
@@ -20105,10 +25382,7 @@ if (ast->list.count >= 5) {
                             "host_rest_fn");
                         LLVMValueRef env_ptr;
                         if (entry->closure_env) {
-                            env_ptr = LLVMConstIntToPtr(
-                                LLVMConstInt(LLVMInt64TypeInContext(ctx->context),
-                                             (uint64_t)(uintptr_t)entry->closure_env,
-                                             0), ptr_t);
+                            env_ptr = codegen_closure_env_ptr(ctx, entry);
                         } else {
                             LLVMValueRef current_fn = LLVMGetBasicBlockParent(
                                 LLVMGetInsertBlock(ctx->builder));
@@ -20315,14 +25589,7 @@ if (ast->list.count >= 5) {
                     LLVMTypeRef  cft        = LLVMFunctionType(ptr_t, cp, 3, 0);
                     LLVMValueRef clo_args[] = {
                         fn_ptr,
-                        entry->closure_env
-                            ? LLVMConstIntToPtr(
-                                  LLVMConstInt(
-                                      LLVMInt64TypeInContext(ctx->context),
-                                      (uint64_t)(uintptr_t)entry->closure_env,
-                                      0),
-                                  ptr_t)
-                            : LLVMConstPointerNull(ptr_t),
+                        codegen_closure_env_ptr(ctx, entry),
                         LLVMConstInt(i32, declared_params, 0)
                     };
                     LLVMValueRef clo        = LLVMBuildCall2(ctx->builder, cft,
@@ -20446,7 +25713,8 @@ if (ast->list.count >= 5) {
                         }
 
                         for (size_t j = i + 1; j < ast->list.count; j++) {
-                            CodegenResult er = codegen_expr(ctx, ast->list.items[j]);
+                            CodegenResult er =
+                                codegen_non_tail_expr(ctx, ast->list.items[j]);
 
 
                             // Type-check each element against the declared element type.
@@ -20463,18 +25731,17 @@ if (ast->list.count >= 5) {
                                     type_ok                           = true;
 
                                 if (!type_ok) {
-                                    CODEGEN_ERROR(ctx,
-                                                  "%s:%d:%d: error: variadic argument %zu to ‘%s’ "
-                                                  "has type %s but rest parameter ‘[%s :: %s]’ requires %s",
-                                                  parser_get_filename(),
-                                                  ast->list.items[j]->line,
-                                                  ast->list.items[j]->column,
-                                                  j - i,
-                                                  head->symbol,
-                                                  type_to_string(er.type),
-                                                  entry->params[i].name,
-                                                  type_to_string(rest_elem_type),
-                                                  type_to_string(rest_elem_type));
+                                    CODEGEN_ERROR_AT(
+                                        ctx, MON_DIAG_INCOMPATIBLE_TYPES,
+                                        ast->list.items[j],
+                                        "variadic argument %zu to '%s' has "
+                                        "type %s but rest parameter '[%s :: %s]' "
+                                        "requires %s",
+                                        j - i, head->symbol,
+                                        type_to_string(er.type),
+                                        entry->params[i].name,
+                                        type_to_string(rest_elem_type),
+                                        type_to_string(rest_elem_type));
                                 }
 
                                 // Coerce integer up to float if needed
@@ -20495,7 +25762,8 @@ if (ast->list.count >= 5) {
                         break;
                     }
 
-                    CodegenResult arg_result = codegen_expr(ctx, ast->list.items[i + 1]);
+                    CodegenResult arg_result =
+                        codegen_non_tail_expr(ctx, ast->list.items[i + 1]);
 
                     Type *expected_type = entry->params[i].type;
 
@@ -20542,10 +25810,10 @@ if (ast->list.count >= 5) {
                                    finite_arg->type == AST_CHAR ||
                                    finite_arg->type == AST_STRING ||
                                    finite_arg->type == AST_KEYWORD) {
-                            CODEGEN_ERROR(ctx,
-                                "%s:%d:%d: error: literal %s is not an inhabitant of finite type '%s'",
-                                parser_get_filename(), finite_arg->line,
-                                finite_arg->column,
+                            CODEGEN_ERROR_AT(
+                                ctx, MON_DIAG_FINITE_LITERAL_NOT_MEMBER,
+                                finite_arg,
+                                "literal %s is not an inhabitant of finite type '%s'",
                                 finite_arg->literal_str ? finite_arg->literal_str : "value",
                                 expected_type->finite_name);
                         }
@@ -20586,18 +25854,18 @@ if (ast->list.count >= 5) {
                                 /* fprintf(stderr, "DEBUG refinement check: type=‘%s’ ok=%d\n", ann, ok); */
                                 if (ok == 0) {
                                     if (arg_ast->type == AST_STRING) {
-                                        CODEGEN_ERROR(ctx,
-                                            "%s:%d:%d: error: \"%s\" does not satisfy "
-                                            "refinement type %s",
-                                            parser_get_filename(),
-                                            arg_ast->line, arg_ast->column,
+                                        CODEGEN_ERROR_AT(
+                                            ctx,
+                                            MON_DIAG_REFINEMENT_CONSTRAINT_VIOLATION,
+                                            arg_ast,
+                                            "\"%s\" does not satisfy refinement type %s",
                                             arg_ast->string, ann);
                                     } else {
-                                        CODEGEN_ERROR(ctx,
-                                            "%s:%d:%d: error: %g does not satisfy "
-                                            "refinement type %s",
-                                            parser_get_filename(),
-                                            arg_ast->line, arg_ast->column,
+                                        CODEGEN_ERROR_AT(
+                                            ctx,
+                                            MON_DIAG_REFINEMENT_CONSTRAINT_VIOLATION,
+                                            arg_ast,
+                                            "%g does not satisfy refinement type %s",
                                             arg_ast->number, ann);
                                     }
                                 }
@@ -20609,9 +25877,14 @@ if (ast->list.count >= 5) {
                     LLVMValueRef  converted_arg = arg_result.value;
 
                     /* ── Optional Safety Trap & Auto-Lift ────────────────────── */
-                    if (expected_type && actual_type && expected_type->kind != TYPE_UNKNOWN && actual_type->kind != expected_type->kind) {
-                        if ((actual_type->kind == TYPE_OPTIONAL || actual_type->kind == TYPE_NIL) &&
-                            expected_type->kind != TYPE_OPTIONAL && expected_type->kind != TYPE_NIL && expected_type->kind != TYPE_PTR) {
+                    if (expected_type && actual_type &&
+                        expected_type->kind != TYPE_UNKNOWN &&
+                        actual_type->kind != expected_type->kind) {
+                        if ((actual_type->kind == TYPE_OPTIONAL ||
+                             actual_type->kind == TYPE_NIL) &&
+                            expected_type->kind != TYPE_OPTIONAL &&
+                            expected_type->kind != TYPE_NIL &&
+                            expected_type->kind != TYPE_PTR) {
 
                             if (ctx->in_coalesce_depth > 0) {
                                 auto_lift         = true;
@@ -20650,12 +25923,13 @@ if (ast->list.count >= 5) {
                                 snprintf(exp_str, sizeof(exp_str), "%s", type_to_string(expected_type));
                                 snprintf(act_str, sizeof(act_str), "%s", type_to_string(actual_type));
 
-                                CODEGEN_ERROR(ctx,
-                                              "%s:%d:%d: error: Type mismatch in function call to '%s'\n"
+                                CODEGEN_ERROR_AT(
+                                              ctx, MON_DIAG_INCOMPATIBLE_TYPES,
+                                              ast->list.items[i+1],
+                                              "type mismatch in function call to '%s'\n"
                                               "    • Argument %d evaluates to an optional '%s' but the function expects strict '%s'.\n"
                                               "  - Hint: You cannot directly pass an Optional type to a function expecting a raw value.\n"
                                               "  - Fix: Explicitly handle the possible 'nil' using the '?\?' operator (e.g. call ?? default).",
-                                              parser_get_filename(), ast->list.items[i+1]->line, ast->list.items[i+1]->column,
                                               head->symbol, i + 1, act_str, exp_str);
                             }
                         }
@@ -20684,7 +25958,11 @@ if (ast->list.count >= 5) {
                             }
                         }
                         if (ae && ae->kind        == ENV_VAR && ae->type &&
-                            ae->type->kind        == TYPE_ARR && ae->type->arr_is_fat) {
+                            ae->type->kind        == TYPE_ARR && ae->type->arr_is_fat &&
+                            expected_type &&
+                            (expected_type->kind == TYPE_PTR ||
+                             expected_type->kind == TYPE_U8 ||
+                             expected_type->kind == TYPE_UNKNOWN)) {
                             LLVMTypeRef  fat_t     = get_arr_fat_type(ctx);
                             LLVMTypeRef  fat_pt    = LLVMPointerType(fat_t, 0);
                             LLVMValueRef fat_cast  = LLVMBuildBitCast(ctx->builder,
@@ -21051,6 +26329,27 @@ if (ast->list.count >= 5) {
                             converted_arg = codegen_box(ctx, arg_result.value, arg_result.type);
                         }
                     } else if (expected_type &&
+                               expected_type->kind == TYPE_OPTIONAL) {
+                        /* Optional parameters use the erased RuntimeValue*
+                         * representation.  Lift a present strict value at
+                         * this ABI boundary; nil and already-optional
+                         * arguments are already represented as boxes. */
+                        if (actual_type &&
+                            actual_type->kind != TYPE_OPTIONAL &&
+                            actual_type->kind != TYPE_NIL) {
+                            converted_arg = codegen_box(
+                                ctx, arg_result.value, actual_type);
+                        }
+                    } else if (expected_type &&
+                               (expected_type->kind == TYPE_UNION ||
+                                expected_type->kind == TYPE_INTERSECTION ||
+                                expected_type->kind == TYPE_ANY)) {
+                        /* Union/Any parameters use the erased RuntimeValue
+                         * ABI. Box by the expression's inferred type so the
+                         * runtime tag survives widening. */
+                        converted_arg = codegen_box(ctx, arg_result.value,
+                                                    arg_result.type);
+                    } else if (expected_type &&
                                (expected_type->kind == TYPE_UNKNOWN ||
                                 expected_type->kind == TYPE_VAR)) {
 
@@ -21062,14 +26361,30 @@ if (ast->list.count >= 5) {
                             /* A later-defined concrete function can temporarily
                              * retain an unresolved parameter entry while its
                              * LLVM declaration already uses the native layout
-                             * pointer ABI.  Do not turn that pointer into an
+                             * pointer ABI. Do not turn that pointer into an
                              * RT_OPAQUE box; the callee will read the box header
-                             * as struct fields.  Truly quantified parameters
+                             * as struct fields. Truly quantified parameters
                              * still use the boxed generic ABI. */
                             converted_arg = arg_result.value;
                         } else {
                             converted_arg = codegen_box(ctx, arg_result.value, arg_result.type);
                         }
+                    } else if (expected_type &&
+                               expected_type->kind == TYPE_LAYOUT &&
+                               actual_type &&
+                               (actual_type->kind == TYPE_UNKNOWN ||
+                                actual_type->kind == TYPE_VAR ||
+                                actual_type->kind == TYPE_ANY ||
+                                actual_type->kind == TYPE_OPTIONAL ||
+                                actual_type->kind == TYPE_UNION ||
+                                actual_type->kind == TYPE_INTERSECTION) &&
+                               LLVMGetTypeKind(LLVMTypeOf(converted_arg)) ==
+                                   LLVMPointerTypeKind) {
+                        LLVMTypeRef ptr_t = LLVMPointerType(
+                            LLVMInt8TypeInContext(ctx->context), 0);
+                        converted_arg = emit_call_1(
+                            ctx, get_rt_unbox_opaque(ctx), ptr_t,
+                            converted_arg, "typed_layout_arg");
                     } else if (entry->is_ffi &&
                                expected_type && expected_type->kind == TYPE_LAYOUT &&
                                actual_type   && actual_type->kind   == TYPE_LAYOUT) {
@@ -21308,6 +26623,33 @@ if (ast->list.count >= 5) {
                     call_target = in_mod;
                 }
 
+                /* Boolean negation is a single-bit operation.  Keep the
+                 * core method call-free so optimized code has no runtime
+                 * dispatch for `not?`. */
+                if (total_args == 1 && entry->name &&
+                    (strcmp(entry->name, "not?") == 0 ||
+                     strcmp(entry->name, "Data_Bool__not?") == 0) &&
+                    entry->return_type &&
+                    entry->return_type->kind == TYPE_BOOL) {
+                    LLVMTypeRef i1 = LLVMInt1TypeInContext(ctx->context);
+                    LLVMValueRef value = args[0];
+                    if (LLVMTypeOf(value) != i1) {
+                        if (LLVMGetTypeKind(LLVMTypeOf(value)) ==
+                            LLVMIntegerTypeKind)
+                            value = LLVMBuildTrunc(ctx->builder, value, i1,
+                                                   "not_arg");
+                        else
+                            value = LLVMBuildICmp(
+                                ctx->builder, LLVMIntNE, value,
+                                LLVMConstNull(LLVMTypeOf(value)), "not_arg");
+                    }
+                    result.value = LLVMBuildXor(
+                        ctx->builder, value, LLVMConstInt(i1, 1, 0), "not");
+                    result.type = type_bool();
+                    free(args);
+                    return result;
+                }
+
                 /* Check if function returns void */
                 LLVMTypeRef ret_llvm = LLVMGetReturnType(call_ft);
                 bool        is_void_ret = (LLVMGetTypeKind(ret_llvm) == LLVMVoidTypeKind);
@@ -21374,6 +26716,20 @@ if (ast->list.count >= 5) {
                         type_free(instantiated_result);
                         instantiated_result = type_clone(ast->inferred_type);
                     }
+                    /* An erased return (a bare type variable of the entry's
+                     * scheme) is not semantic evidence.  When the call site
+                     * instantiated a concrete shape, emit it so specialized
+                     * bodies carry parameterized payloads — and their class
+                     * dictionaries — with the type argument intact. */
+                    bool direct_result_unresolved =
+                        !result.type || result.type->kind == TYPE_UNKNOWN ||
+                        result.type->kind == TYPE_VAR ||
+                        mono_type_has_unresolved_part(result.type);
+                    bool direct_instantiated_concrete =
+                        instantiated_result &&
+                        instantiated_result->kind != TYPE_UNKNOWN &&
+                        instantiated_result->kind != TYPE_VAR &&
+                        !mono_type_has_unresolved_part(instantiated_result);
                     /* Nominal aggregates and pointer-backed collections share
                      * the stable imported payload ABI. Recover their semantic
                      * result shape so subsequent field/list operations do not
@@ -21401,6 +26757,22 @@ if (ast->list.count >= 5) {
                         }
                         type_free(result.type);
                         result.type = instantiated_result;
+                    } else if (direct_result_unresolved &&
+                               direct_instantiated_concrete) {
+                        /* A generic field accessor returns a RuntimeValue*,
+                         * even when inference specializes its result to
+                         * String. Restore the native char* before recording
+                         * the concrete type: pointer-shaped LLVM types alone
+                         * cannot distinguish those representations. */
+                        if (!entry->is_ffi &&
+                            (instantiated_result->kind == TYPE_STRING ||
+                             instantiated_result->kind == TYPE_PATH) &&
+                            LLVMGetTypeKind(ret_llvm) == LLVMPointerTypeKind)
+                            result.value = codegen_unbox_abi_argument(
+                                ctx, result.value, instantiated_result);
+                        type_free(result.type);
+                        result.type = instantiated_result;
+                        instantiated_result = NULL;
                     } else {
                         type_free(instantiated_result);
                     }
@@ -21448,6 +26820,19 @@ if (ast->list.count >= 5) {
 
                 }
 
+                /* A direct typed call can still target an imported generic
+                 * implementation whose scalar result crosses the erased
+                 * RuntimeValue* ABI. Restore the call site's concrete scalar
+                 * representation before arithmetic, branching, or return. */
+                if (!entry->is_ffi && result.value && result.type &&
+                    (type_is_integer(result.type) ||
+                     type_is_float(result.type) ||
+                     type_is_bool(result.type) ||
+                     result.type->kind == TYPE_CHAR) &&
+                    LLVMGetTypeKind(LLVMTypeOf(result.value)) ==
+                        LLVMPointerTypeKind)
+                    codegen_unbox_abi_return(ctx, &result, result.type);
+
                 if (auto_lift && auto_lift_nil_check) {
                     LLVMTypeRef  ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
                     LLVMValueRef boxed_res = result.value;
@@ -21486,8 +26871,10 @@ if (ast->list.count >= 5) {
             if (cast_target) {
 
                 if (ast->list.count != 2) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: type cast ‘%s’ requires exactly 1 argument",
-                            parser_get_filename(), ast->line, ast->column, cast_target);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "type cast ‘%s’ requires exactly 1 argument",
+                        cast_target);
                 }
 
                 AST *arg = ast->list.items[1];
@@ -21834,17 +27221,18 @@ if (ast->list.count >= 5) {
 
                 if (strcmp(cast_target, "Ratio") == 0) {
                     if (ast->list.count != 2) {
-                        fprintf(stderr, "%s:%d:%d: error: Ratio is not 2 items\n",
-                                parser_get_filename(), ast->line, ast->column);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                            "Ratio cast expects exactly one argument");
                     }
 
                     CodegenResult arg_result = codegen_expr(ctx, ast->list.items[1]);
 
                     // Convert to ratio
-                    if (arg_result.type->kind == TYPE_RATIO) {
+                    if (arg_result.type && arg_result.type->kind == TYPE_RATIO) {
                         // Already a ratio
                         result = arg_result;
-                    } else if (type_is_integer(arg_result.type)) {
+                    } else if (arg_result.type && type_is_integer(arg_result.type)) {
                         // Integer to ratio: n/1
                         LLVMValueRef fn = get_rt_value_ratio(ctx);
                         LLVMValueRef one = LLVMConstInt(LLVMInt64TypeInContext(ctx->context), 1, 0);
@@ -21853,8 +27241,11 @@ if (ast->list.count >= 5) {
                         result.value = LLVMBuildCall2(ctx->builder, LLVMGlobalGetValueType(fn),
                                                       fn, args, 2, "ratio");
                     } else {
-                        fprintf(stderr, "%s:%d:%d: error: Cannot convert to Ratio\n",
-                                parser_get_filename(), ast->line, ast->column);
+                        codegen_error_with_id(
+                            ctx, MON_DIAG_INVALID_RATIO_CONVERSION,
+                            parser_get_filename(), ast->line, ast->column,
+                            ast->column + 1,
+                            "cannot convert this value to Ratio");
                     }
 
                     return result;
@@ -22068,7 +27459,10 @@ if (ast->list.count >= 5) {
             // Layout constructor: (Point 3.0 4.0) or (Point) for zero-init
             {
                 Type *lay = env_lookup_layout(ctx->env, head->symbol);
-                if (lay && lay->kind == TYPE_LAYOUT) {
+                EnvEntry *head_binding = env_lookup(ctx->env, head->symbol);
+                bool shadowed_by_value =
+                    head_binding && head_binding->kind != ENV_LAYOUT;
+                if (lay && lay->kind == TYPE_LAYOUT && !shadowed_by_value) {
                     // Get the bare struct type (NOT the pointer wrapper from type_to_llvm)
                     char sname[256];
                     snprintf(sname, sizeof(sname), "layout.%s", lay->layout_name);
@@ -22167,12 +27561,17 @@ if (ast->list.count >= 5) {
                         while (i < (int)ast->list.count) {
                             AST *kw = ast->list.items[i];
                             if (kw->type != AST_KEYWORD) {
-                                CODEGEN_ERROR(ctx, "%s:%d:%d: error: expected keyword argument in ‘%s’ constructor",
-                                              parser_get_filename(), kw->line, kw->column, head->symbol);
+                                CODEGEN_ERROR_AT(
+                                    ctx, MON_DIAG_MIXED_KEYWORD_CONSTRUCTOR_ARGUMENTS,
+                                    kw,
+                                    "expected a keyword argument in '%s' constructor",
+                                    head->symbol);
                             }
                             if (i + 1 >= (int)ast->list.count) {
-                                CODEGEN_ERROR(ctx, "%s:%d:%d: error: missing value for keyword :%s",
-                                              parser_get_filename(), kw->line, kw->column, kw->keyword);
+                                CODEGEN_ERROR_AT(
+                                    ctx, MON_DIAG_KEYWORD_CONSTRUCTOR_VALUE_MISSING,
+                                    kw, "missing value for keyword :%s",
+                                    kw->keyword);
                             }
                             int field_idx = -1;
                             for (int j = 0; j < lay->layout_field_count; j++) {
@@ -22182,9 +27581,10 @@ if (ast->list.count >= 5) {
                                 }
                             }
                             if (field_idx < 0) {
-                                CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown field ‘:%s’ in layout ‘%s’",
-                                              parser_get_filename(), kw->line, kw->column,
-                                              kw->keyword, head->symbol);
+                                CODEGEN_ERROR_AT(
+                                    ctx, MON_DIAG_UNKNOWN_KEYWORD_CONSTRUCTOR_FIELD,
+                                    kw, "unknown field ':%s' in layout '%s'",
+                                    kw->keyword, head->symbol);
                             }
                             CodegenResult fv     = codegen_expr(ctx, ast->list.items[i + 1]);
                             LLVMValueRef zero    = LLVMConstInt(LLVMInt32TypeInContext(ctx->context), 0, 0);
@@ -22404,12 +27804,20 @@ if (ast->list.count >= 5) {
                         return result;
                     }
 
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: cannot call or index type %s via dot access", parser_get_filename(), ast->line, ast->column, type_to_string(dot_type));
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_VALUE_NOT_CALLABLE, ast,
+                        "cannot call or index type %s via dot access",
+                        type_to_string(dot_type));
                 }
             }
 
             // (dot base-expr field) — postfix dot on a call result
-            if (strcmp(head->symbol, "dot") == 0 && ast->list.count == 3) {
+            if (strcmp(head->symbol, "dot") == 0) {
+                if (ast->list.count != 3) {
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                        "'dot' requires exactly 2 arguments");
+                }
                 if (ast->list.items[2]->type == AST_SYMBOL) {
                     const char *method_name = ast->list.items[2]->symbol;
                     char resolved_method_name[512] = {0};
@@ -22465,8 +27873,9 @@ if (ast->list.count >= 5) {
                 if (!lay || lay->kind != TYPE_LAYOUT) {
                     lay = env_find_layout_with_field(ctx->env, field_name);
                     if (!lay) {
-                        CODEGEN_ERROR(ctx, "%s:%d:%d: error: no layout with field '%s' found",
-                                      parser_get_filename(), ast->line, ast->column, field_name);
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_UNKNOWN_LAYOUT_FIELD, ast,
+                            "no layout declares field '%s'", field_name);
                     }
                 }
                 int field_idx = -1;
@@ -22476,9 +27885,10 @@ if (ast->list.count >= 5) {
                     }
                 }
                 if (field_idx < 0) {
-                    CODEGEN_ERROR(ctx, "%s:%d:%d: error: layout '%s' has no field '%s'",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  lay->layout_name, field_name);
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_UNKNOWN_LAYOUT_FIELD, ast,
+                        "layout '%s' has no field '%s'", lay->layout_name,
+                        field_name);
                 }
                 char sname[256];
                 snprintf(sname, sizeof(sname), "layout.%s", lay->layout_name);
@@ -22488,10 +27898,10 @@ if (ast->list.count >= 5) {
                     struct_llvm = LLVMGetTypeByName2(ctx->context, sname);
                 }
                 if (!struct_llvm) {
-                    CODEGEN_ERROR(ctx,
-                                  "%s:%d:%d: error: LLVM struct type for '%s' not found",
-                                  parser_get_filename(), ast->line, ast->column,
-                                  lay->layout_name ? lay->layout_name : "?");
+                    CODEGEN_ERROR_AT(
+                        ctx, MON_DIAG_INTERNAL_CODEGEN_LAYOUT_TYPE_MISSING,
+                        ast, "LLVM struct type for '%s' not found",
+                        lay->layout_name ? lay->layout_name : "?");
                 }
                 LLVMValueRef ptr = base.value;
                 if (LLVMGetTypeKind(LLVMTypeOf(ptr)) != LLVMPointerTypeKind) {
@@ -22537,12 +27947,11 @@ if (ast->list.count >= 5) {
                             struct_llvm = LLVMGetTypeByName2(ctx->context, sname);
                         }
                         if (!struct_llvm) {
-                            CODEGEN_ERROR(ctx,
-                                          "%s:%d:%d: error: LLVM struct type for '%s' not found",
-                                          parser_get_filename(), ast->line,
-                                          ast->column,
-                                          lay->layout_name
-                                              ? lay->layout_name : "?");
+                            CODEGEN_ERROR_AT(
+                                ctx,
+                                MON_DIAG_INTERNAL_CODEGEN_LAYOUT_TYPE_MISSING,
+                                ast, "LLVM struct type for '%s' not found",
+                                lay->layout_name ? lay->layout_name : "?");
                         }
                         LLVMValueRef ptr = base.value;
                         if (LLVMGetTypeKind(LLVMTypeOf(ptr)) != LLVMPointerTypeKind) {
@@ -22585,41 +27994,73 @@ if (ast->list.count >= 5) {
                 return codegen_forward_declared_call(ctx, ast, head->symbol);
             }
 
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown function: %s",
-                    parser_get_filename(), ast->line, ast->column, head->symbol);
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_UNRESOLVED_NAME, ast,
+                             "unknown function: %s", head->symbol);
         }
 
-        /* Handle ((dot receiver method) args...) as an ordinary method call.
+        /* Handle postfix method calls as one direct call.
          *
          * Wisp keeps postfix calls on arbitrary expressions explicit instead of
          * fusing them into a symbol (for example, `(Just 1).fromMaybe 0`).  Do
          * not compile the inner dot first: that would call the method with only
          * its receiver and then attempt to call the result as a closure. */
-        if (head->type == AST_LIST && head->list.count == 3 &&
-            head->list.items[0]->type == AST_SYMBOL &&
-            strcmp(head->list.items[0]->symbol, "dot") == 0 &&
-            head->list.items[2]->type == AST_SYMBOL) {
-            const char *method_name = head->list.items[2]->symbol;
-            const char *receiver_name =
-                codegen_type_method_receiver_name_from_ast(
-                    ctx, head->list.items[1]);
-            char resolved_method_name[512] = {0};
-            EnvEntry *local_method = receiver_name
-                ? codegen_lookup_type_method(
-                      ctx, receiver_name, method_name,
-                      resolved_method_name, sizeof(resolved_method_name))
-                : NULL;
-            char *call_name = local_method
-                ? strdup(resolved_method_name)
-                : codegen_imported_call_name(ctx, method_name);
+        AST *postfix_method_name = NULL;
+        AST *postfix_receiver = NULL;
+        char *resolved_postfix_call_name = NULL;
+        if (head->type == AST_LIST && head->list.count == 2 &&
+            head->list.items[0]->type == AST_SYMBOL) {
+            postfix_method_name = head->list.items[0];
+            postfix_receiver = head->list.items[1];
+            bool explicit_postfix_method =
+                postfix_method_name->literal_str &&
+                strcmp(postfix_method_name->literal_str,
+                       "<postfix-dot-method>") == 0;
+            if (postfix_method_name->literal_str &&
+                !explicit_postfix_method) {
+                postfix_method_name = NULL;
+                postfix_receiver = NULL;
+            } else {
+                resolved_postfix_call_name = codegen_type_method_call_name(
+                    ctx, head, head->list.items[0]->symbol);
+                if (!explicit_postfix_method &&
+                    !resolved_postfix_call_name) {
+                    postfix_method_name = NULL;
+                    postfix_receiver = NULL;
+                }
+            }
+        } else if (head->type == AST_LIST && head->list.count == 3 &&
+                   head->list.items[0]->type == AST_SYMBOL &&
+                   strcmp(head->list.items[0]->symbol, "dot") == 0 &&
+                   head->list.items[2]->type == AST_SYMBOL) {
+            postfix_method_name = head->list.items[2];
+            postfix_receiver = head->list.items[1];
+        }
+        if (postfix_method_name && postfix_receiver) {
+            const char *method_name = postfix_method_name->symbol;
+            char *call_name = resolved_postfix_call_name;
+            if (!call_name) {
+                const char *receiver_name =
+                    codegen_type_method_receiver_name_from_ast(
+                        ctx, postfix_receiver);
+                char resolved_method_name[512] = {0};
+                EnvEntry *local_method = receiver_name
+                    ? codegen_lookup_type_method(
+                          ctx, receiver_name, method_name,
+                          resolved_method_name,
+                          sizeof(resolved_method_name))
+                    : NULL;
+                call_name = local_method
+                    ? strdup(resolved_method_name)
+                    : codegen_imported_call_name(ctx, method_name);
+            }
 
             if (call_name) {
                 size_t call_count = ast->list.count + 1;
                 AST **call_items = malloc(call_count * sizeof(*call_items));
                 AST call_ast;
 
-                call_items[0] = head->list.items[2];
-                call_items[1] = head->list.items[1];
+                call_items[0] = postfix_method_name;
+                call_items[1] = postfix_receiver;
                 for (size_t i = 1; i < ast->list.count; i++)
                     call_items[i + 1] = ast->list.items[i];
 
@@ -22639,9 +28080,16 @@ if (ast->list.count >= 5) {
             }
         }
 
-        // Handle ((expr) args...) — calling a non-symbol expression in head position
-        // e.g. ((true 1) 2) where (true 1) returns a closure
-        if (head->type != AST_SYMBOL && head->type != AST_LAMBDA) {
+        // Handle ((expr) args...) — calling a non-symbol expression in head
+        // position, including immediately invoked rest lambdas. The inline
+        // let lowering below stores raw source values in typed allocas; rest
+        // binders instead need the closure ABI's boxed argv construction.
+        bool inline_rest_lambda =
+            head->type == AST_LAMBDA &&
+            head->lambda.param_count > 0 &&
+            head->lambda.params[head->lambda.param_count - 1].is_rest;
+        if (head->type != AST_SYMBOL &&
+            (head->type != AST_LAMBDA || inline_rest_lambda)) {
             LLVMTypeRef  ptr_t  = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
             LLVMTypeRef  i32    = LLVMInt32TypeInContext(ctx->context);
             CodegenResult fn_r  = codegen_expr(ctx, head);
@@ -22750,7 +28198,21 @@ if (ast->list.count >= 5) {
             };
             result.value = LLVMBuildCall2(ctx->builder, calln_ft,
                                           calln_fn, calln_a, 3, "expr_calln");
-            result.type  = type_unknown();
+            Type *closure_result =
+                codegen_closure_call_result_type(NULL, ast, n_args);
+            if (closure_result &&
+                (closure_result->kind == TYPE_STRING ||
+                 closure_result->kind == TYPE_PATH)) {
+                result.value = emit_call_1(
+                    ctx, get_rt_unbox_string(ctx), ptr_t,
+                    result.value, "expr_closure_string");
+                result.type = type_clone(closure_result);
+                return result;
+            }
+            result.type = closure_result
+                ? type_clone(closure_result)
+                : type_unknown();
+            codegen_unbox_abi_return(ctx, &result, result.type);
             return result;
         }
 
@@ -22762,6 +28224,12 @@ if (ast->list.count >= 5) {
             Env *saved_env = ctx->env;
             ctx->env = env_create_child(saved_env);
 
+            /* An immediately invoked lambda is the compiler's let lowering.
+             * Its arguments initialize locals; a conditional initializer must
+             * not inherit the enclosing function's tail position, or its
+             * branches can return before the let body executes. */
+            bool saved_tail_position = ctx->tail_position;
+            ctx->tail_position = false;
             int arg_index = 0;
             for (int i = 0; i < head->lambda.param_count; i++) {
                 ASTParam *param = &head->lambda.params[i];
@@ -22787,11 +28255,25 @@ if (ast->list.count >= 5) {
                     init.type = type_list(NULL, 0);
                 } else {
                     if (arg_index >= arg_count)
-                        CODEGEN_ERROR(ctx,
-                            "%s:%d:%d: error: immediately invoked lambda expects %d arguments, got %d",
-                            parser_get_filename(), ast->line, ast->column,
+                        CODEGEN_ERROR_AT(
+                            ctx, MON_DIAG_BUILTIN_ARITY_MISMATCH, ast,
+                            "immediately invoked lambda expects %d arguments, got %d",
                             head->lambda.param_count, arg_count);
-                    init = codegen_expr(ctx, ast->list.items[arg_index + 1]);
+                    AST *argument = ast->list.items[arg_index + 1];
+                    init = codegen_expr(ctx, argument);
+                    if (argument->inferred_type &&
+                        argument->inferred_type->kind != TYPE_UNKNOWN &&
+                        argument->inferred_type->kind != TYPE_VAR) {
+                        if (LLVMGetTypeKind(LLVMTypeOf(init.value)) ==
+                                LLVMPointerTypeKind &&
+                            init.type &&
+                            (init.type->kind == TYPE_UNKNOWN ||
+                             init.type->kind == TYPE_VAR ||
+                             init.type->kind == TYPE_ANY))
+                            init.value = codegen_unbox_abi_argument(
+                                ctx, init.value, argument->inferred_type);
+                        init.type = argument->inferred_type;
+                    }
                     arg_index++;
                 }
                 LLVMTypeRef llvm_type = type_to_llvm(ctx, init.type);
@@ -22800,6 +28282,7 @@ if (ast->list.count >= 5) {
                 LLVMBuildStore(ctx->builder, init.value, alloca);
                 env_insert(ctx->env, param->name, type_clone(init.type), alloca);
             }
+            ctx->tail_position = saved_tail_position;
 
             CodegenResult body_result = {0};
             for (int i = 0; i < head->lambda.body_count; i++) {
@@ -22813,18 +28296,20 @@ if (ast->list.count >= 5) {
             return body_result;
         }
 
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: function call requires symbol in head position",
-                parser_get_filename(), ast->line, ast->column);
+        CODEGEN_ERROR_AT(ctx, MON_DIAG_INVALID_FUNCTION_CALL_HEAD, ast,
+                         "function call requires a supported expression in "
+                         "head position");
     }
 
     case AST_TYPE_SET: {
         if (!finite_type_set_register_ast(ast->type_set.name,
                                           ast->type_set.members,
-                                          ast->type_set.member_count)) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: finite type set '%s' has duplicate members",
-                          parser_get_filename(), ast->line, ast->column,
-                          ast->type_set.name);
-        }
+                                          ast->type_set.member_count))
+            CODEGEN_ERROR_AT(ctx, MON_DIAG_INTERNAL_NOMINAL_TYPE_REGISTRATION_FAILED,
+                             ast,
+                             "validated finite type set '%s' could not be "
+                             "registered during code generation",
+                             ast->type_set.name);
         result.type = NULL;
         result.value = NULL;
         return result;
@@ -22834,9 +28319,21 @@ if (ast->list.count >= 5) {
         const char *rname     = ast->refinement.name;
         const char *var       = ast->refinement.var;
         const char *base      = ast->refinement.base_type;
+        const char *base_separator = base ? strrchr(base, '.') : NULL;
+        bool imported_type_target =
+            base_separator && base_separator != base && base_separator[1] &&
+            codegen_imported_type_name(ctx, base);
+        if (imported_type_target)
+            base = base_separator + 1;
         AST        *pred      = ast->refinement.predicate;
         const char *doc       = ast->refinement.docstring;
         const char *alias_sym = ast->refinement.alias_name;
+        size_t rname_length = rname ? strlen(rname) : 0;
+        bool reexports_imported_type =
+            imported_type_target && !pred && rname_length > 0 &&
+            strncmp(base, rname, rname_length) == 0 &&
+            (base[rname_length] == '\0' || base[rname_length] == ' ' ||
+             base[rname_length] == '\t' || base[rname_length] == '(');
 
         /* Validate that the base type exists before doing anything */
         if (base && rname) {
@@ -22850,12 +28347,22 @@ if (ast->list.count >= 5) {
                     if (strcmp(e->name, base) == 0) base_known = true;
                 if (!base_known && env_lookup_layout(ctx->env, base))
                     base_known = true;
+                if (!base_known && codegen_imported_type_name(ctx, base))
+                    base_known = true;
+                if (!base_known) {
+                    EnvEntry *imported_base =
+                        resolve_symbol_with_modules(ctx, base, ast);
+                    if (imported_base &&
+                        (imported_base->kind == ENV_LAYOUT ||
+                         (imported_base->type &&
+                          imported_base->type->kind == TYPE_LAYOUT)))
+                        base_known = true;
+                }
             }
             if (!base_known) {
-                CODEGEN_ERROR(ctx,
-                    "%s:%d:%d: error: refinement type ‘%s’ has unknown base type ‘%s’ — "
-                    "did you forget to define it first?",
-                    parser_get_filename(), ast->line, ast->column,
+                CODEGEN_ERROR_AT(
+                    ctx, MON_DIAG_UNKNOWN_TYPE_NAME, ast,
+                    "refinement type '%s' has unknown base type '%s'",
                     rname, base);
             }
         }
@@ -22912,9 +28419,8 @@ if (ast->list.count >= 5) {
                                       body_exprs[0], body_exprs, 1);
             QttBindingSummary bindings = qtt_bindings_resolve_generated(lam);
             if (bindings.error != QTT_BINDINGS_OK)
-                CODEGEN_ERROR(ctx, "failed resolving generated refinement "
-                              "predicate bindings (code %d)",
-                              (int)bindings.error);
+                codegen_generated_binding_error(ctx, ast, bindings,
+                                                "predicate");
             lam->line   = ast->line;
             lam->column = ast->column;
             CodegenResult r = codegen_expr(ctx, lam);
@@ -22928,13 +28434,25 @@ if (ast->list.count >= 5) {
             return result;
         }
 
-        if (!isupper((unsigned char)rname[0]) && strcmp(rname, "◯") != 0) {
-            CODEGEN_ERROR(ctx, "%s:%d:%d: error: refinement type name ‘%s’ must start uppercase",
-                          parser_get_filename(), ast->line, ast->column, rname);
+        if (!isupper((unsigned char)rname[0]) && strcmp(rname, "◯") != 0 &&
+            strcmp(rname, "⊥") != 0 && strcmp(rname, "⊤") != 0 &&
+            strcmp(rname, "¬_") != 0 && strcmp(rname, "Σ") != 0) {
+            char message[256];
+            snprintf(message, sizeof(message),
+                     "refinement type name ‘%s’ must start uppercase", rname);
+            codegen_error_with_id(
+                ctx, MON_DIAG_LOWERCASE_REFINEMENT_TYPE_NAME,
+                parser_get_filename(), ast->line, ast->column,
+                ast->end_column > ast->column ? ast->end_column
+                                              : ast->column + 1,
+                message);
         }
 
         /* 1. Register as a type alias and refinement */
-        type_alias_register(rname, base);
+        if (!reexports_imported_type)
+            type_alias_register_parameterized(
+                rname, (const char *const *)ast->refinement.type_parameters,
+                ast->refinement.type_parameter_count, base);
         /* Also register the alias name if present so it works in type annotations */
         if (alias_sym) {
             type_alias_register(alias_sym, rname);
@@ -22951,6 +28469,12 @@ if (ast->list.count >= 5) {
             if (alias_sym) {
                 /* register the alias name too */
                 type_alias_register(alias_sym, base);
+            }
+            if (ast->refinement.type_parameter_count == 0) {
+                if (!reexports_imported_type)
+                    type_alias_mark_transparent(rname);
+                if (alias_sym)
+                    type_alias_mark_transparent(alias_sym);
             }
             if (g_codegen_trace_enabled)
                 fprintf(stderr, "Type alias: %s -> %s\n", rname, base);
@@ -22992,9 +28516,8 @@ if (ast->list.count >= 5) {
         QttBindingSummary pred_bindings =
             qtt_bindings_resolve_generated(pred_lambda);
         if (pred_bindings.error != QTT_BINDINGS_OK)
-            CODEGEN_ERROR(ctx, "failed resolving generated refinement "
-                          "predicate bindings (code %d)",
-                          (int)pred_bindings.error);
+            codegen_generated_binding_error(ctx, ast, pred_bindings,
+                                            "predicate");
         codegen_expr(ctx, pred_define);
         ast_free(pred_define);
 
@@ -23048,9 +28571,8 @@ if (ast->list.count >= 5) {
         QttBindingSummary cons_bindings =
             qtt_bindings_resolve_generated(cons_lambda);
         if (cons_bindings.error != QTT_BINDINGS_OK)
-            CODEGEN_ERROR(ctx, "failed resolving generated refinement "
-                          "constructor bindings (code %d)",
-                          (int)cons_bindings.error);
+            codegen_generated_binding_error(ctx, ast, cons_bindings,
+                                            "constructor");
         codegen_expr(ctx, cons_define);
         ast_free(cons_define);
 
@@ -23167,8 +28689,10 @@ if (ast->list.count >= 5) {
     }
 
     default:
-        CODEGEN_ERROR(ctx, "%s:%d:%d: error: unknown AST type: %d",
-                parser_get_filename(), ast->line, ast->column, ast->type);
+        CODEGEN_ERROR_AT(
+            ctx, MON_DIAG_INTERNAL_CODEGEN_AST_INVALID, ast,
+            "code generation received unsupported AST node kind %d",
+            ast->type);
     }
     if (!result.value) {
         result.value = codegen_current_fn_zero_value(ctx);
@@ -23231,6 +28755,7 @@ static void register_legacy_collection_builtins(CodegenContext *ctx) {
 
     env_insert_builtin(ctx->env, "list",    0, -1, "Create a list from arguments", NULL);
     env_insert_builtin(ctx->env, "cons",    2,  0, "Cons an element onto a list", NULL);
+    env_insert_builtin(ctx->env, "∷",       2,  0, "Construct a list spine element", NULL);
     env_insert_builtin(ctx->env, ".",       2,  0, "Cons an element onto a list", NULL);
     env_insert_builtin(ctx->env, "car",     1,  0, "Get first element of list", NULL);
     env_insert_builtin(ctx->env, "cdr",     1,  0, "Get rest of list", NULL);

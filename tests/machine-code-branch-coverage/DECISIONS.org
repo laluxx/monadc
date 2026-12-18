@@ -81,5 +81,5 @@
   current compiler output (type-system.nominal-shadows-builtin-constructor,
   codegen.type.dep.indexed-vec.syntax) — the return_type spelling drifted
   from {a} to Set a. 30 fixtures are red at the current working state;
-  see the triage record in context/tests.org — they are owned by the
-  in-flight src refactor and were deliberately NOT tier-flipped.
+  see the test-triage history in the project test records — they are owned by
+  the in-flight src refactor and were deliberately NOT tier-flipped.

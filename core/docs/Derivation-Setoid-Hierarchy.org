@@ -1,0 +1,160 @@
+#+TITLE: Monad · Cycle 32 · Setoids, congruence and quotient factorization
+#+SUBTITLE: From decidable finite observations to proof-valued equality-respecting maps
+#+AUTHOR: Laluxx · Core Research
+#+STARTUP: overview
+
+* Abstract
+
+The finite observation layer is UNTRUSTED.
+
+An equivalence relation is not merely a Boolean comparator. A setoid carries
+an explicit equivalence =≈=; a morphism transports this equality, and an
+embedding also reflects it. This cycle deliberately keeps two layers apart:
+
+- =Data.DecidableSetoid=: finite exhaustive *observations* on =Fin n=;
+- =Cycle32.Setoids.agda=: proof-relevant universe-polymorphic morphisms,
+  embeddings and isomorphisms, submitted for mechanical verification.
+
+No Monad kernel theorem can be obtained from a runtime Boolean decision, a
+Python object, an Agda text file, or an unchecked compiler import.
+
+* 1. Mathematical foundations
+
+Let =S = (A, ≈ₛ)= and =T = (B, ≈ₜ)=, where each equality relation is
+reflexive, symmetric and transitive:
+
+  reflₛ  : ∀ x, x ≈ₛ x
+  symₛ   : ∀ x y, x ≈ₛ y → y ≈ₛ x
+  transₛ : ∀ x y z, x ≈ₛ y → y ≈ₛ z → x ≈ₛ z.
+
+A setoid morphism =f : S ⟶ T= carries the congruence law:
+
+   x ≈ₛ y
+  ────────────────  (respect)
+   f x ≈ₜ f y
+
+A setoid embedding additionally reflects the relation:
+
+   f x ≈ₜ f y
+  ────────────────  (reflect)
+      x ≈ₛ y
+
+A setoid surjection requires a preimage *up to target equivalence*:
+
+  ∀ y : B, Σ x : A, (f x ≈ₜ y).
+
+A setoid isomorphism supplies a respectful inverse =g : T ⟶ S= and
+pointwise laws =g (f x) ≈ₛ x= and =f (g y) ≈ₜ y=.
+Do not mistake these for definitional equality of functions; we avoid
+functional extensionality and higher quotient axioms.
+
+* 2. Reuse and the Cycle 31 refactor
+
+  Data.FiniteMap · shared bounded operators
+  ├─ finite-map-preimage-related?         uses target relation
+  ├─ finite-map-image-member-related?     same bounded search
+  ├─ finite-map-respects-related?         source → target
+  ├─ finite-map-reflects-related?         target → source
+  └─ finite-map-surjective-related?       onto target classes
+
+  Data.DecidableSetoid · law-checked finite observation layer
+  ├─ all three finite equivalence laws
+  ├─ representative and quotient class count (no quotient TYPE)
+  ├─ relation refinement and kernel
+  ├─ respectful / embedding / surjective / equivalence maps
+  └─ composition reuses Data.FiniteMap; no extra operator
+
+The Cycle 29 and Cycle 30 public names keep their prior Eq-based behavior.
+The Cycle 31 =Data.FiniteMap= owner now hosts relation-parametric algorithms,
+so callers need not reproduce nested bounded search. The hierarchy does not
+assume every Monad function terminates, and these observations cannot replace
+native typing or effect checking.
+
+* 3. Finite first isomorphism: equality classes, not quotient constructors
+
+For a respectful map =f : S ⟶ T=, define the kernel on its raw source:
+
+   x ~f y  :≡  f x ≈ₜ f y.
+
+The kernel is an equivalence because the target relation is one. The source
+relation refines the kernel because =f= is respectful. Quotient *classes*
+of the kernel correspond bijectively to the equivalence classes in the image:
+
+   A / ker(f) ≃ im(f) / ≈ₜ.
+
+The reference checker independently counts both sides for finite carriers.
+This equality of finite counts is NOT a full quotient eliminator or a proof
+of the first isomorphism theorem for arbitrary types. Unlike a raw injection,
+setoid injectivity is *reflection up to the chosen equivalence relation*.
+
+There are two essential counterexamples:
+
+- =f : (0≈1,2) → (0,1)= sending =(0,1,2)↦(0,0,1)= is a setoid
+  equivalence despite not being injective as a raw finite map.
+- =f : (0,1) → (0≈1)= sending =(0,1)↦(0,1)= is surjective and
+  respectful, but NOT a setoid embedding: codomain equality is reflected
+  incorrectly into unequal source inputs.
+
+* 4. Candidate mechanization
+
+The Agda submission =proofs/Cycle32/Setoids.agda= uses dependent records:
+
+- =IsEquivalence=: explicit reflexivity, symmetry and transitivity;
+- =Setoid=: a carrier, relation and law dictionary;
+- =Morphism=: an extensional map with explicit =respect=;
+- =Embedding=: a morphism with =reflects=;
+- =Isomorphism=: two respectful maps with section and retraction.
+
+Proof candidates: identity/composition for morphisms and embeddings,
+identity/inverse/composition for isomorphisms, and the implication
+=isomorphism → embedding=. The proofs do not depend on choice,
+functional extensionality, equality reflection, or axiom K.
+
+** Mechanical status
+
+Agda is not installed here. Until a real =agda --safe --without-K= run
+succeeds, these are UNCHECKED proof candidates. In particular, native
+Monad elaboration, independent kernel checking, effect safety and
+proof-valued quotient elimination remain OPEN.
+
+* 5. Comparison with Agda and Lean
+
+- Agda standard library =Relation.Binary.Bundles.Setoid= packages a carrier,
+  relation and =IsEquivalence= proof; =Function.Bundles= packages respectful
+  functions between setoids. It distinguishes partial setoids from total
+  equivalence relations.
+- Lean 4/mathlib =Mathlib.Data.Setoid.Basic= develops quotient lifts,
+  =Setoid.kerLift=, its injectivity, and equivalences between the quotient
+  by a kernel and a function's range.
+- Our Cycle 32 is a smaller constructive subset, not stdlib parity. Lean's
+  quotient infrastructure requires trusted eliminators and congruence
+  rules we have not implemented in Monad.
+
+Primary technical references:
+  https://agda.github.io/agda-stdlib/master/Relation.Binary.Bundles.html
+  https://agda.github.io/agda-stdlib/master/Function.Bundles.html
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Setoid/Basic.html
+
+* 6. Invariants and acceptance criteria
+
+1. No duplicate finite-map composition or unbounded preimage search.
+2. No =Proof= or =Checked= issuer in the finite layer or theory interface.
+3. Malformed relation tables fail before a map is admitted by the Python
+   reference implementation.
+4. Respectfulness, reflection and surjectivity are genuinely distinct.
+5. Kernel refinement and equality of image/kernel class counts are checked
+   on exhaustive finite cases, including empty carriers.
+6. All new and inherited Cycle 29–31 focused tests pass after overlay.
+7. Native compiler and Agda mechanical checks are reported separately;
+   no source scanner upgrades their status to a proof.
+
+* 7. Open research queue
+
+- Complete native =Data.DecidableSetoid= compilation and effect audit.
+- Mechanically typecheck Cycle 26–32 Agda submissions, repair any
+  compiler-reported errors, and record Agda/compiler versions.
+- Prove the typed setoid quotient universal property in a small kernel.
+- Connect setoid quotient and =Data.Relation= without conflating extensional
+  finite relations with proof-valued equality witnesses.
+- Investigate generalized algebraic hierarchies over nontrivial congruences
+  (monoids, rings, ordered setoids, partial equivalence relations).

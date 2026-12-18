@@ -1,0 +1,12 @@
+:TEST-ID tests.core.wisp.operator-sections
+:TEST-CONTEXT doc.language.surface
+:TEST-PURPOSE Integer addition can be passed as an ordinary two-argument function.
+:TEST-ATOM Foldable reductions accept the parenthesized plus operator section.
+:TEST-EXPECT parse-json
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/wisp/operator-sections
+
+
+tests
+  assert-eq (sumWith 0 (+) (list 1 2 3 4)) 10 "plus section reduces Int values"

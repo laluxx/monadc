@@ -22,9 +22,23 @@ ASTPattern parse_pattern(Parser *p);
 // param_count tells us how many patterns to expect per clause.
 // Returns an AST_PMATCH node owning all parsed clauses.
 AST *parse_pmatch_clauses(Parser *p, int param_count);
-
+AST *parse_match_clauses(Parser *p, int param_count);
 
 ASTPattern parse_single_pattern(Parser *p);
+bool pmatch_register_pattern_alias(const char *name,
+                                   const char *const *parameters,
+                                   size_t parameter_count,
+                                   const char *target_pattern);
+// Query the current alias scope without consuming a source pattern.
+bool pmatch_is_pattern_alias(const char *name);
+void pmatch_clear_pattern_aliases(void);
+typedef struct PmatchPatternAliasScope PmatchPatternAliasScope;
+PmatchPatternAliasScope *pmatch_pattern_alias_scope_push(void);
+void pmatch_pattern_alias_scope_pop(PmatchPatternAliasScope *scope);
+
+// Look ahead without consuming input to test whether the next clause uses
+// this many source patterns.
+bool pmatch_first_clause_matches_arity(Parser *p, int pattern_count);
 
 /// Desugarer
 
@@ -33,8 +47,7 @@ void pmatch_rename_anon_params(AST *pm, ASTParam *params, int param_count);
 // Enforce `_` in a function signature as an ignored-argument contract.
 // Any parameter whose type_name is "_" must be matched with `_` in every
 // pmatch clause, so it cannot later be renamed or used as a binder.
-void pmatch_validate_ignored_signature_params(AST *pm,
-                                              ASTParam *params,
+void pmatch_validate_ignored_signature_params(AST *pm, ASTParam *params,
                                               int param_count);
 
 // Transform an AST_PMATCH node into an equivalent conditional AST

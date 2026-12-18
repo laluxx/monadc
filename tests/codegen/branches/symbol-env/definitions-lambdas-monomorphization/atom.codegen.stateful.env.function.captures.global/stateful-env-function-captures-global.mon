@@ -25,6 +25,6 @@
 :TEST-EXPECT-STDOUT-B64 NDIK
 
 (module Main)
-(define base 40)
+(define base (Int 40))
 (define (add-base [x : Int] -> Int) (+ base x))
 (show (add-base 2))

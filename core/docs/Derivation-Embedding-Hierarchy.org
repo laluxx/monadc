@@ -1,0 +1,222 @@
+#+TITLE: Monad Cycle 30 — Constructive Function Hierarchy and Finite Embeddings
+#+AUTHOR: Laluxx / Monad language research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+#+STARTUP: overview
+
+* Abstract
+
+Cycle 30 advances Cycle 29's finite and general injections into a
+constructive function hierarchy drawing on the Agda standard library,
+Lean 4's core theory, and mathlib4. The result consists of (a) executable
+finite observations in =Data.Embedding=, (b) Agda proof *candidates* for
+bijections, equivalences, image embeddings, and skipped finite indices,
+(c) a research-only Monad dependency bridge, and (d) independent
+reference tests. Neither an Agda source file nor a Python test can certify
+native Monad code without a trusted checker.
+
+The complete Agda and Lean libraries are extensive evolving ecosystems,
+not a bounded feature request. This paper gives a *coverage roadmap* and
+prioritizes semantically coherent primitives over copying every API.
+The word COMPLETE below applies to the new finite Python reference model,
+not to Monad native compiler verification or universal metatheory.
+
+* 1. Mathematically distinct notions
+
+** 1.1 Injectivity, surjectivity, bijectivity
+
+  Injective(f) ≔ ∀ x y, f x = f y → x = y
+  Surjective(f) ≔ ∀ y : B, Σ x : A, f x = y
+  Bijective(f) ≔ Injective(f) × Surjective(f)
+
+  x y : A       f x = f y
+  ──────────────────────────── (Injective)
+                x = y
+
+  y : B        (x,p) : Σ x : A, f x = y
+  ────────────────────────────────────── (Surjective-Σ)
+                   y ∈ im(f)
+
+  Injective(f)        Surjective(f)
+  ──────────────────────────────────── (Bijection)
+                Bijective(f)
+
+*Important:* =Surjective= in the Agda development is the *Σ-witness*
+version. Its computation extracts a preimage for every target, which is
+stronger operational data than mere propositionally truncated existence.
+The former does not invoke choice. Do not silently equate this with a
+truncated existential under classical set theory, or assume univalence.
+
+** 1.2 Inverse and equivalence
+
+An equivalence =A ≃ B= packages functions =to= and =from= with *both*
+pointwise inverse laws. Constructively,
+
+  from (to x) = x       to (from y) = y.
+
+The Agda =Equivalence= and =Bijection= convert constructively *because*
+our surjective witness is computational. If future Monad propositions
+use truncation, this conversion must be revisited: no global witness
+may be recovered from truncated existence without an admissible
+elimination principle. Agda =Function.Bundles= also offers setoid-relative
+bundles, whose =cong= proof must be retained when equality is not
+propositional equality.
+
+** 1.3 Injection onto the image
+
+  Image(f,y) ≔ Σ x : A, f x = y.
+
+For an injection e : A ↣ B, we construct
+
+  A ↣ Σ (y : B), Image(e.to, y).
+
+Projection of the image witness gives a source preimage. We establish
+pointwise source and codomain equations, *not* equality of arbitrary
+proof-relevant Σ witnesses. This avoids smuggling UIP/proof-irrelevance
+into a --without-K development. Stronger HoTT embeddings require additional
+structure of identity fibres (mere propositions) and cannot be inferred
+from a purely set-theoretic shorthand over arbitrary higher types.
+
+* 2. Finite ordinals and checked observations
+
+The built-in Fin n has indices =0,...,n-1=. Cycle 30 adds:
+
+  identity-embedding-fin   Fin n → Fin n
+  weaken-embedding-fin     Fin n → Fin (S n)
+  shift-embedding-fin      Fin n → Fin (S n)
+  skip-embedding-fin       Fin (S n) → Fin n → Fin (S n)
+  left-embedding-fin       Fin n → Fin (n+m)
+  right-embedding-fin      Fin m → Fin (n+m)
+  lift-embedding-fin       (Fin n → Fin m) → Fin (S n) → Fin (S m)
+
+  Surjective(f) ≔ ∀ y : Fin m, ∃ x : Fin n, f x = y
+  Bijective(f) ≔ Injective(f) ∧ Surjective(f)
+  |image(f)| ≔ #{y : Fin m | ∃x, f x = y}.
+
+The omitted-index embedding =skip hole= satisfies two *candidate* Agda
+lemmas: its images are pairwise distinct, and it never hits =hole=.
+The finite Python model exhaustively checks each hole, composition,
+range-membership, and image inversion for small ordinals.
+
+  e : Fin n ↣ Fin m
+  ─────────────────────────────── (Pigeonhole, OPEN universal proof)
+                 n ≤ m
+
+  n ≤ m
+  ─────────────────────────────── (Finite embedding existence, OPEN)
+         ∃ e : Fin n ↣ Fin m
+
+=exists-embedding-fin?= is an executable Nat comparison, NOT a theorem
+constructor. Even a successful finite exhaustive check does not mean the
+production compiler has proved function termination or effects admissible.
+
+  e : Fin n ↣ Fin m         y ∉ im(e)
+  ────────────────────────────────────── (Strict cardinality, OPEN)
+                      n < m
+
+** 2.1 Raw embedding versus dependent context morphism
+
+  ρ : Fin |Γ| ↣ Fin |Δ|       Δ ⊢ ρ : Γ
+  ───────────────────────────────────────── (Typed context embedding)
+                Δ ⊢ ρ : Γ
+
+The left premise only checks index equality. The right premise checks
+transport across *each telescope fibre* and conversion, with the two
+binders =y= and =p= of the proof-relevant =J= motive. In particular a
+non-order-preserving permutation might be injective without preserving the
+dependent context. The formal theorem for preservation remains OPEN.
+
+* 3. Standard-library research and coverage plan
+
+| Source | Grounded design | Cycle 30 status |
+|--------+-----------------+-----------------|
+| Agda Function.Bundles | Injection, Surjection, Bijection, Equivalence, inverses | constructive Agda reference candidate |
+| Agda Function.Structures | relation/setoid preservation | next, not added to kernel |
+| Agda Data.Fin.Properties | inject≤, inject!, excluded-index injection | skip injection/omission candidates |
+| Lean Mathlib.Logic.Embedding.Basic | Embedding, composition, image restriction | finite reference and image injection |
+| Lean Mathlib.Data.Fin.Embedding | succ, castLE, sum and succAbove embeddings | Monad finite source + tests |
+| Lean Mathlib.Data.Fintype.Card | card monotonicity, strict and pigeonhole | finite decision; universal proof OPEN |
+| Lean core Prop/Type distinction | proof irrelevance versus proof relevance | separate design; do not silently copy axioms |
+| Both libraries: Setoid/Equiv | quotient-aware equivalence and congruence | research backlog |
+| Both libraries: Decidable | computation vs proofs, instances | research backlog |
+| Both libraries: indexed families | Σ, Π, telescope morphisms, equality | Cycles 19–29, native integration OPEN |
+| Lean mathlib: algebraic hierarchies | semigroups, rings, modules, orders | staged dependency audit needed |
+| Agda: universes/safe fragment | levels, no K, termination | submissions, Agda unavailable |
+| Lean/mathlib: tactics | elaboration creates proof terms for kernel | no native certified checker yet |
+
+* 4. Language architecture and API policy
+
+- Preserve plain, descriptive function identifiers. Mixfix naming is NOT
+  required to implement this hierarchy. Unicode arrows are used in papers
+  until precedence, fixity, type-directed elaboration and parser support are
+  specified and tested; no ad-hoc source-level operator is introduced.
+- Keep runtime =Bool= observations and proof-relevant kernel judgments apart.
+- Generic injected functions must belong to a *checked total, pure*
+  fragment before receiving a genuine =TotalInjection= certificate.
+- Separate computational =Σ= surjectivity from propositionally truncated
+  existential surjectivity. Avoid hidden choice assumptions.
+- Integrate with the existing =Data.Fin= primitives. Do not duplicate Fin,
+  equality or dependency constructors.
+- Keep Unicode nav trees on two-space margins and logical =and= on aligned
+  continuation lines, preserving existing Monad syntax preferences.
+
+* 5. Research roadmap — important standard-library coverage
+
+** Immediate next cycle (31): proof-relevant algebra of function structures
+
+- [ ] Mechanize finite cardinality monotonicity and pigeonhole in Agda.
+- [ ] Develop Setoid-relative injection, surjection and equivalence with
+      congruence (Agda-style), *without* assuming extensionality.
+- [ ] Introduce Decidable predicates and image membership with explicit
+      certificates/decision results only after native kernel integration.
+- [ ] Prove typed dependent context embedding preservation under renaming
+      and under binder and double-J lifting.
+- [ ] Run Agda typechecking for Cycles 26–30; repair actual proof errors.
+
+** Medium horizon: a useful mathematics standard library
+
+- [ ] Equality, equivalence closure, order and rewriting foundations.
+- [ ] Categories of embeddings, setoid morphisms, retractions, sections.
+- [ ] Functor/Applicative/Monad laws compatible with current prelude.
+- [ ] Finite sets, decidable membership, folds, permutations and cardinality.
+- [ ] Algebraic hierarchies: Magma/Semigroup/Monoid/Group/Semiring/Ring;
+      homomorphisms, ideals, modules and ordered structures.
+- [ ] Vectors, matrices, linear equivalences and verified dimensions.
+- [ ] Quotients, normalization and decidable equality, with kernel review.
+- [ ] Universe polymorphism, implicit arguments, instances and erasure.
+- [ ] Structured theorem documentation and testable Unicode derivation trees.
+
+** Kernel and reliability gates
+
+- [ ] Native compiler accepts the imported Monad modules, including Fin n.
+- [ ] Native proof checker rechecks independent portable proof artifacts.
+- [ ] No exposed research observation can construct =Proof= or =Checked=.
+- [ ] Complete mechanical Agda checking (safe, without-K, no holes).
+- [ ] Differential tests and hostile serialization checks pass.
+
+* 6. Sources (official upstream)
+
+- Agda standard library, =Function.Bundles=:
+  https://agda.github.io/agda-stdlib/master/Function.Bundles.html
+- Agda standard library, =Data.Fin.Properties=:
+  https://agda.github.io/agda-stdlib/master/Data.Fin.Properties.html
+- Agda standard library, =Data.Fin.Base=:
+  https://github.com/agda/agda-stdlib/blob/master/src/Data/Fin/Base.agda
+- Mathlib4, =Logic.Embedding.Basic=:
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Logic/Embedding/Basic.html
+- Mathlib4, =Data.Fin.Embedding=:
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Fin/Embedding.html
+- Mathlib4, =Data.Fintype.Card=:
+  https://leanprover-community.github.io/mathlib4_docs/Mathlib/Data/Fintype/Card.html
+- Lean 4 language reference:
+  https://lean-lang.org/doc/reference/latest/
+
+* 7. Verification and trust boundary
+
+The Python tests constitute *finite executable evidence* for exactly the
+functions and enumerated domains they exercise. The new Agda source uses
+=--safe --without-K= and avoids postulates, holes and unsafe overrides,
+but remains a proof *candidate* unless run with Agda. The Monad compiler
+and trusted theorem kernel are absent from this snapshot. Claims about
+full Agda/Lean standard-library coverage, native dependent typechecking,
+or universal theorem correctness would therefore be premature.

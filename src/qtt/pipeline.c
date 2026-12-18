@@ -1,5 +1,6 @@
 #include "pipeline.h"
 #include "../infer.h"
+#include "compiler.h"
 #include "elaboration.h"
 #include "environment.h"
 
@@ -1641,10 +1642,15 @@ shadow_demand_snapshot(const QttDemandDerivation *derivation,
   return shadow_demand_snapshot_at(derivation, 0, 0, true, out_of_memory);
 }
 
-static QttShadowResult shadow_verify_lambda(const AST *lambda,
-                                            uint64_t module_id,
-                                            QttShadowEvidence *evidence,
-                                            const QttSignatureEnv *signatures) {
+static void shadow_core_release(QttCoreNode *core, bool owned) {
+  if (owned)
+    qtt_core_free(core);
+}
+
+static QttShadowResult shadow_verify_core(QttCoreNode *core, uint64_t module_id,
+                                          QttShadowEvidence *evidence,
+                                          const QttSignatureEnv *signatures,
+                                          bool owns_core) {
   QttShadowResult result = {
       .status = QTT_SHADOW_UNSUPPORTED,
       .core_error = QTT_CORE_OK,
@@ -1652,34 +1658,25 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
       .lower_error = QTT_ANF_LOWER_OK,
       .verification_error = QTT_ANF_VALID,
   };
+  const AST *lambda = core ? core->source : NULL;
   if (lambda && lambda->type == AST_LAMBDA) {
     result.parameter_count = (size_t)lambda->lambda.param_count;
     result.body_count = (size_t)lambda->lambda.body_count;
   }
-  if (!lambda || lambda->type != AST_LAMBDA || lambda->lambda.body_count != 1)
-    return result;
-
-  bool closed_body = false;
-  QttCoreNode *core =
-      qtt_core_lower(closed_body ? lambda->lambda.body_exprs[0] : lambda,
-                     module_id, &result.core_error);
-  if (!core) {
-    result.out_of_memory = result.core_error == QTT_CORE_OUT_OF_MEMORY;
-    if (getenv("MONAD_QTT_DEBUG"))
-      fprintf(stderr, "[qtt-debug] core lower error=%d\n",
-              (int)result.core_error);
-    result.status = result.core_error == QTT_CORE_UNSUPPORTED_AST
-                        ? QTT_SHADOW_UNSUPPORTED
-                        : QTT_SHADOW_INTERNAL_ERROR;
+  if (!core || core->kind != QTT_CORE_LAMBDA || !lambda ||
+      lambda->type != AST_LAMBDA || lambda->lambda.body_count != 1) {
+    shadow_core_release(core, owns_core);
     return result;
   }
+
+  bool closed_body = false;
   result.core_lowered = true;
   result.core_validation = qtt_core_validate(core, module_id);
   if (result.core_validation != QTT_CORE_VALID) {
     result.out_of_memory =
         result.core_validation == QTT_CORE_VALIDATION_OUT_OF_MEMORY;
     result.status = QTT_SHADOW_INTERNAL_ERROR;
-    qtt_core_free(core);
+    shadow_core_release(core, owns_core);
     return result;
   }
   result.core_validated = true;
@@ -1687,7 +1684,7 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
   if (!type_arena) {
     result.out_of_memory = true;
     result.status = QTT_SHADOW_INTERNAL_ERROR;
-    qtt_core_free(core);
+    shadow_core_release(core, owns_core);
     return result;
   }
 
@@ -1699,7 +1696,7 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
       result.out_of_memory = identity_error == QTT_TYPE_IDENTITY_OUT_OF_MEMORY;
       result.status = QTT_SHADOW_INTERNAL_ERROR;
       qtt_type_arena_free(type_arena);
-      qtt_core_free(core);
+      shadow_core_release(core, owns_core);
       return result;
     }
     anf = qtt_anf_lower_core(core, &result.lower_error);
@@ -1713,33 +1710,33 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
                           ? QTT_SHADOW_INTERNAL_ERROR
                           : QTT_SHADOW_UNSUPPORTED;
       qtt_type_arena_free(type_arena);
-      qtt_core_free(core);
+      shadow_core_release(core, owns_core);
       return result;
     }
     QttSignatureCanonicalization canonical =
         qtt_signature_canonicalize(signature, type_arena);
     if (canonical != QTT_SIGNATURE_CANONICAL) {
       result.out_of_memory = canonical == QTT_SIGNATURE_CANONICAL_OUT_OF_MEMORY;
-      if (getenv("MONAD_QTT_DEBUG"))
+      if (qtt_compiler_debug_enabled())
         fprintf(stderr, "[qtt-debug] signature canonical=%d\n", canonical);
       result.status = canonical == QTT_SIGNATURE_CANONICAL_OUT_OF_MEMORY
                           ? QTT_SHADOW_INTERNAL_ERROR
                           : QTT_SHADOW_UNSUPPORTED;
       qtt_signature_free(signature);
       qtt_type_arena_free(type_arena);
-      qtt_core_free(core);
+      shadow_core_release(core, owns_core);
       return result;
     }
     QttGradedProofValidation grade_validation =
         qtt_signature_validate_grades(signature, type_arena);
     if (grade_validation != QTT_GRADED_PROOF_VALID) {
-      if (getenv("MONAD_QTT_DEBUG"))
+      if (qtt_compiler_debug_enabled())
         fprintf(stderr, "[qtt-debug] graded proof invalid\n");
       result.out_of_memory = grade_validation == QTT_GRADED_PROOF_OUT_OF_MEMORY;
       result.status = QTT_SHADOW_INTERNAL_ERROR;
       qtt_signature_free(signature);
       qtt_type_arena_free(type_arena);
-      qtt_core_free(core);
+      shadow_core_release(core, owns_core);
       return result;
     }
     result.signature_validated = true;
@@ -1792,7 +1789,7 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
   }
   result.canonical_type_count = qtt_type_arena_count(type_arena);
   if (!anf) {
-    if (getenv("MONAD_QTT_DEBUG"))
+    if (qtt_compiler_debug_enabled())
       fprintf(stderr, "[qtt-debug] anf lower error=%d\n",
               (int)result.lower_error);
     result.status =
@@ -1803,12 +1800,12 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
     result.out_of_memory = result.lower_error == QTT_ANF_LOWER_OUT_OF_MEMORY;
     qtt_signature_free(signature);
     qtt_type_arena_free(type_arena);
-    qtt_core_free(core);
+    shadow_core_release(core, owns_core);
     return result;
   }
   result.anf_lowered = true;
   QttAnfVerification verification = qtt_anf_infer_loan_regions(anf);
-  if (getenv("MONAD_QTT_DEBUG") && verification.error != QTT_ANF_VALID)
+  if (qtt_compiler_debug_enabled() && verification.error != QTT_ANF_VALID)
     fprintf(stderr, "[qtt-debug] loan regions error=%d\n",
             (int)verification.error);
   result.verification_ran = true;
@@ -1908,13 +1905,53 @@ static QttShadowResult shadow_verify_lambda(const AST *lambda,
   qtt_anf_program_free(anf);
   qtt_signature_free(signature);
   qtt_type_arena_free(type_arena);
-  qtt_core_free(core);
+  shadow_core_release(core, owns_core);
   return result;
+}
+
+static QttShadowResult shadow_verify_lambda(const AST *lambda,
+                                            uint64_t module_id,
+                                            QttShadowEvidence *evidence,
+                                            const QttSignatureEnv *signatures) {
+  QttShadowResult result = {
+      .status = QTT_SHADOW_UNSUPPORTED,
+      .core_error = QTT_CORE_OK,
+      .core_validation = QTT_CORE_VALID,
+      .lower_error = QTT_ANF_LOWER_OK,
+      .verification_error = QTT_ANF_VALID,
+  };
+  if (lambda && lambda->type == AST_LAMBDA) {
+    result.parameter_count = (size_t)lambda->lambda.param_count;
+    result.body_count = (size_t)lambda->lambda.body_count;
+  }
+  if (!lambda || lambda->type != AST_LAMBDA || lambda->lambda.body_count != 1)
+    return result;
+
+  bool closed_body = false;
+  QttCoreNode *core =
+      qtt_core_lower(closed_body ? lambda->lambda.body_exprs[0] : lambda,
+                     module_id, &result.core_error);
+  if (!core) {
+    result.out_of_memory = result.core_error == QTT_CORE_OUT_OF_MEMORY;
+    if (qtt_compiler_debug_enabled())
+      fprintf(stderr, "[qtt-debug] core lower error=%d\n",
+              (int)result.core_error);
+    result.status = result.core_error == QTT_CORE_UNSUPPORTED_AST
+                        ? QTT_SHADOW_UNSUPPORTED
+                        : QTT_SHADOW_INTERNAL_ERROR;
+    return result;
+  }
+  return shadow_verify_core(core, module_id, evidence, signatures, true);
 }
 
 QttShadowResult qtt_shadow_verify_lambda(const AST *lambda,
                                          uint64_t module_id) {
   return shadow_verify_lambda(lambda, module_id, NULL, NULL);
+}
+
+QttShadowResult qtt_shadow_verify_core(const QttCoreNode *core,
+                                       uint64_t module_id) {
+  return shadow_verify_core((QttCoreNode *)core, module_id, NULL, NULL, false);
 }
 
 QttShadowEvidence qtt_shadow_collect_lambda(const AST *lambda,

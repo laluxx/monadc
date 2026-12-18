@@ -1,0 +1,39 @@
+:TEST-ID tests.codegen.type.dep.indexed-gadt.type-annotation
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-SECTION codegen
+:TEST-CATEGORY dependent-types
+:TEST-SUBSET indexed-gadts
+:TEST-QUALITY semantic-regression
+:TEST-CONTEXT monadc.context.type-theory.indexed-gadt-refinement
+:TEST-PURPOSE A constructor application inhabits its fully concrete indexed result annotation.
+:TEST-EXPECT compile
+:TEST-MENU branches/data-layout/adt-constructors/atom.type.dep.indexed-gadt.type-annotation
+:TEST-MENU-PATH codegen/branches/data-layout/adt-constructors/atom.type.dep.indexed-gadt.type-annotation
+:TEST-ATOM-LEAF atom.type.dep.indexed-gadt.type-annotation
+:TEST-CLI-TARGET codegen branches data-layout adt-constructors
+
+(module Main)
+
+import Logic.Derivation
+
+data Scope :: Type
+  Empty : Scope
+  Push : Ty -> Scope -> Scope
+
+data Member :: Scope -> Ty -> Type
+  Here : Member (Push a gamma) a
+  There : Member gamma a -> Member (Push b gamma) a
+
+data Typed :: Scope -> Ty -> Type
+  Local : Member gamma a -> Typed gamma a
+  Literal : Int -> Typed gamma TInt
+  Addition : Typed gamma TInt -> Typed gamma TInt -> Typed gamma TInt
+  Abstraction : (domain : Ty) -> Typed (Push domain gamma) codomain -> Typed gamma (Arrow domain codomain)
+  Apply : (inputTy : Ty) -> Typed gamma (Arrow inputTy codomain) -> Typed gamma inputTy -> Typed gamma codomain
+
+define accepted :: Typed Empty (Arrow TInt TInt)
+  Abstraction TInt (Addition (Local Here) (Literal 3))
+
+define applied :: Typed Empty TInt
+  Apply TInt accepted (Literal 3)

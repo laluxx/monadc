@@ -1,0 +1,107 @@
+#+TITLE: Monad Core — Cycle 84: Universe Admission Vertical Slice
+#+SUBTITLE: Strict finite max-plus constraints; compiler-facing replay, not an unverified proof axiom
+
+* Scope and relationship to local Cycle 83
+
+  The available uploaded archive is the Cycle 82 snapshot. Cycle 83 is
+  actively being developed locally to repair the =LevelUniv= primitive
+  declaration/name/type-checking boundary in the native compiler. No native
+  C sources were provided in the archive, so this cycle must not assert that
+  its implementation changes monadc. This delta deliberately avoids
+  =core/Primitive.mon= and the compiler implementation being edited locally.
+
+  Cycle 84 is an independent, cherry-pickable delta relative to the provided
+  Cycle 82 snapshot, not a claim that it already includes the user's local
+  Cycle 83 working tree. Resolve/compare Cycle 83 changes before integration.
+
+* What changed
+
+  1. =Syntax/Agda/Core/Checkers/UniverseConstraintAdmission.mon= introduces
+     explicit duplicate-meta rejection, validated finite assignments,
+     cycle/unbound/fuel diagnostics, rigid max-plus normalization, checked
+     equality and order goals, an ordered all-or-nothing conjunction, and
+     a replay API taking original untrusted requests.
+
+  2. =Syntax/Agda/Core/Checkers/KernelBootstrap.mon= adds a distinct
+     =CheckUniverseConstraints= request, result and failure. It neither
+     produces a =KernelHasType= nor conflates an accepted constraint batch
+     with universe-sort formation. The outcome exports only the count.
+
+  3. =proofs/Cycle84/UniverseAdmission.agda= gives a safe, without-K
+     proof-model of finite conjunction evidence, prefix extraction,
+     concatenation and basic Agda level algebra. It DOES NOT yet establish
+     the native max-plus decision procedure's semantic soundness.
+
+  4. =tests/test_cycle84_universe_admission.py= runs source contracts and an
+     independent Python challenge model, including adversarial duplicates,
+     cycles, dangling metas, rejected later constraints, fuel exhaustion,
+     commutative max and high-constant counterexamples.
+
+* Exact trust semantics
+
+  =LevelUniv= is a kernel kind. It is neither =Level= nor =Set₀=. The correct
+  production repair needs native primitive name-resolution and admission.
+  This source-level slice does not supply such a repair or broaden the sort
+  hierarchy. In particular none of its readback constructors is an axiom,
+  term equality, verified HasType derivation, or certificate that should
+  be accepted from serialized input without independent reconstruction.
+
+  Any acceptance claim must be restricted to successfully replayed finite
+  universe constraints in the exact supplied environment. Failure of the
+  compiler to parse, typecheck or execute this Monad source means that the
+  native integration obligation remains open.
+
+* Evidence and reproducibility
+
+  In an environment with this archive:
+
+  #+begin_src sh
+  python3 -m unittest discover -s core/tests -p 'test_cycle84_universe_admission.py' -v
+  agda -i core/proofs core/proofs/Cycle84/UniverseAdmission.agda
+  #+end_src
+
+  Source contracts and finite-model challenges are NOT equivalent to native
+  Monad execution or Agda mechanical checking. An =agda= executable is NOT
+  installed in the packaging environment, so the Agda file is a proof
+  CANDIDATE requiring a successful local Agda check before a verified proof
+  claim. The native =monad= compiler is likewise absent from this environment.
+  Do not mark these two checks passed by inference from Python tests.
+
+* Next vertical slice
+
+  After native Cycle 83 resolves =LevelUniv=, make the production compiler
+  parse one source module containing =Level=, =lzero=, =lsuc=, =_⊔_=, and
+  =Set=; emit the same checked constraint request and replay its results in
+  the Monad checker. Compare the native and Monad normal forms on shared
+  adversarial fixtures, and keep type formation separate from raw universe
+  constraint observations. Only after that should an erased kernel hook
+  replace the current bootstrap adaptation.
+
+* Conservative subsystem assessment (0–100% of mature Agda-equivalent scope)
+
+  These are planning judgments, not benchmark measurements. Cycle 84 changes
+  only the level-constraint-admission layer, so most subsystem estimates are
+  intentionally unchanged from the Cycle 82 snapshot.
+
+  | Subsystem                                 | C82 | C84 | Basis                             |
+  |-------------------------------------------+-----+-----+-----------------------------------|
+  | Well-scoped syntax, contexts and binders |  57 |  57 | unchanged                         |
+  | Renaming and dependent substitution      |  54 |  54 | unchanged                         |
+  | Universes and level constraints          |  29 |  30 | finite Monad admission/replay     |
+  | Pi, Sigma, identity and J typing         |  42 |  42 | unchanged                         |
+  | Global signatures and admission          |  41 |  41 | unchanged for term declarations   |
+  | Definitional equality and conversion     |  34 |  34 | unchanged                         |
+  | Environment/stack evaluation             |  37 |  37 | unchanged                         |
+  | First-class inductives                   |  39 |  39 | unchanged                         |
+  | Indexed GADTs                            |  32 |  32 | unchanged                         |
+  | Records and projections                  |  27 |  27 | unchanged                         |
+  | Case trees and coverage                  |  44 |  44 | unchanged                         |
+  | Strict positivity and termination        |  15 |  15 | unchanged                         |
+  | First-class modules and namespaces       |  33 |  33 | unchanged                         |
+  | Instances and erased quantities          |  16 |  16 | unchanged                         |
+  | Reflection and metaprogramming           |  12 |  12 | unchanged                         |
+  | Unicode parsing/elaboration              |  30 |  30 | unchanged                         |
+  | Typed HIR and reference checker          |  26 |  26 | unchanged                         |
+  | Mechanized metatheory                    |   2 |   2 | candidate proof not checked here  |
+  | Production monadc integration            |   0 |   0 | compiler unavailable here         |
+  | End-to-end self-hosting                   |   0 |   0 | not demonstrated                  |

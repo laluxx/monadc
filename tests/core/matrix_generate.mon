@@ -1,0 +1,50 @@
+:TEST-ID tests.core.matrix.generate
+:TEST-CONTEXT monadc.context.reader.matrix-literal-grouping
+:TEST-PURPOSE Generated matrices preserve callback scalar values, dynamic extents, lexical captures, and guarded lambda scope.
+:TEST-ATOM Each generator index is Int and each selected result keeps its scalar type across rank reduction.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/matrix/generate
+
+module Main
+
+
+def generated-integers
+  generate [2 3] (lambda (r c) r * 10 + c)
+
+
+def generated-mask
+  generate [2 2] (lambda (r c)
+    | r = c -> True
+    _ -> False)
+
+
+def generated-floats
+  generate [2] (lambda (i) (Float i) / 2.0)
+
+
+def generated-corner
+  generate [2 2] (lambda (r c)
+    | r < 1 and c < 1 -> True
+    _ -> False)
+
+
+define generated-offset :: Int -> Int
+  offset ->
+    def values (generate [2 2] (lambda (r c) offset + r * 10 + c))
+    (values 2 2)
+
+
+tests
+  assert-eq (generated-integers 2 3) 12 "generator uses zero-based callback indices"
+  assert-eq ((generated-integers 2) 2) 11 "generated residual rank retains Int"
+  assert-eq (extent generated-integers 0) 2 "generated outer extent"
+  assert-eq (extent generated-integers 1) 3 "generated inner extent"
+  assert-eq (generated-mask 1 1) True "guarded Bool generator diagonal"
+  assert-eq (generated-mask 1 2) False "guarded Bool generator off diagonal"
+  assert-eq (generated-floats 2) 0.5 "Float generator does not truncate its scalar"
+  assert-eq (generated-offset 7) 18 "generator callback retains lexical captures"
+  assert-eq (generated-corner 1 1) True "coordinate guard compares both axes"
+  assert-eq (generated-corner 1 2) False "coordinate guard rejects the other column"
+  assert-eq (generated-corner 2 1) False "coordinate guard rejects the other row"

@@ -1,0 +1,25 @@
+:TEST-ID tests.wisp.single-space-indented-unicode-mixfix
+:TEST-CONTEXT monadc.context.reader.typed-function-bindings
+:TEST-PURPOSE Single-space indentation keeps Unicode mixfix equations attached to their signature.
+:TEST-ATOM One leading space is a deeper clause indentation and must not turn a forward signature into an unbound name.
+:TEST-EXPECT compile, run
+:TEST-TIER regression
+:TEST-MENU wisp
+
+import Primitive
+import Data.Bool
+
+module Main [_∨_ answer tests]
+
+pattern t #t t = True
+pattern f #f f = False
+
+_∨_ : Bool → Bool → Bool
+ t ∨ _ = t
+ f ∨ right = right
+
+answer : Bool
+answer = f ∨ t
+
+tests
+  assert-eq answer True "constant pattern aliases and single-space clauses"

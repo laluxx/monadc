@@ -1,0 +1,153 @@
+#+TITLE: Monad · Cycle 26 — Structural Induction for Scoped λΠΣ𝒰Id
+#+AUTHOR: Laluxx
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* Abstract
+
+This cycle submits a *self-contained, intrinsically scoped, raw-syntax*
+formalization to Agda. The development includes all sixteen constructors of
+the prior Cycle 20 object language and the correct proof-relevant =J= motive:
+its body lives under *two* consecutive binders, endpoint =y= and proof =p=.
+
+It defines renaming and simultaneous substitution and supplies recursive
+proof expressions for three universally quantified structural equations.
+Unlike previous finite-instance witnesses, these are parametric induction
+*proof candidates*. Their status here remains *UNCHECKED*: Agda is not
+installed in the snapshot validation environment. Do not cite a passing
+Python test or a source scan as a mechanical check of an Agda theorem.
+
+The actual Monad native type checker, kernel, and interpreter are also not
+part of this Core archive. The scope-indexed raw syntax is not intrinsically
+*well typed* and cannot establish subject reduction or consistency.
+
+* I. Formal signature
+
+#+begin_example
+  Γ ⊢ i : Fin |Γ|              finite scoped variable
+  Γ ⊢ t : Raw                  arity-indexed raw object term
+  ρ : Γ ↪ Δ                    renaming   Fin |Γ| → Fin |Δ|
+  σ : Γ ⇒ Δ                    substitution Fin |Γ| → Raw Δ
+  ────────────────────────────────────────────────────────────
+  ρ ⋆ t : Raw Δ                structural renaming
+  t[σ]  : Raw Δ                simultaneous substitution
+#+end_example
+
+For each binder, extend maps with a new self-mapping variable and weaken
+all older images. Use =↑ρ= and =↑σ= for a single extension.
+
+#+begin_example
+  ↑ρ(0)       = 0                ↑σ(0)       = #0
+  ↑ρ(suc i)   = suc (ρ i)        ↑σ(suc i)   = rename suc (σ i)
+
+  J(A,a,C,b,y,p) has C : Raw (Γ ▷ y:A ▷ p:Id A a y)
+  ────────────────────────────────────────────────────────────
+  ρ ⋆ J(A,a,C,b,y,p)
+    = J(ρ⋆A, ρ⋆a, ↑↑ρ⋆C, ρ⋆b, ρ⋆y, ρ⋆p)
+
+  J(A,a,C,b,y,p)[σ]
+    = J(A[σ], a[σ], C[↑↑σ], b[σ], y[σ], p[σ])
+#+end_example
+
+* II. The proposed inductive theorems
+
+** A. Renaming identity
+
+#+begin_example
+  ρ : Fin n → Fin n
+  h : ∀ i, ρ i ≡ i
+  ─────────────────────────────── rename-id-general
+  ∀ t : Raw n, rename ρ t ≡ t
+#+end_example
+
+The generalization to arbitrary pointwise-identity =ρ= is essential. Under
+a binder, =↑ρ= is not definitionally the same function as the identity, but
+=↑ρ i ≡ i= is constructed by variable case splitting. At =J=, that
+construction is applied twice.
+
+** B. Renaming composition
+
+#+begin_example
+  ρ : Fin n → Fin m       τ : Fin m → Fin k
+  υ : Fin n → Fin k       h : ∀ i, τ (ρ i) ≡ υ i
+  ──────────────────────────────────────────────────── ren-comp-general
+  ∀ t : Raw n, rename τ (rename ρ t) ≡ rename υ t
+#+end_example
+
+The full binder induction uses the lifted *pointwise* map-composition
+lemma, not function extensionality. At =J= we require:
+
+#+begin_example
+  ↑↑τ (↑↑ρ i) ≡ ↑↑υ i               lift²-comp
+  ├─ i = 0         → refl
+  ├─ i = suc 0     → refl
+  └─ i = suc(suc j) → cong (suc ∘ suc) (h j)
+#+end_example
+
+** C. Substitution identity
+
+#+begin_example
+  σ : Fin n → Raw n       h : ∀ i, σ i ≡ #i
+  ───────────────────────────────────────── subst-id-general
+  ∀ t : Raw n, t[σ] ≡ t
+#+end_example
+
+The binder lemma maps =0 ↦ #0=, and for =suc i= first uses =h i=,
+then the definition of weakening on a variable. The double-lift case
+follows by applying the single-lift lemma twice, including under =J=.
+
+* III. What has been submitted, and what is not yet checked
+
+| Artifact | Status | Scope |
+|----------+--------+-------|
+| =proofs/Cycle26/Structural.agda= | SUBMITTED, compiler unavailable | Three universal raw-syntax lemmas |
+| =tests/cycle26_induction_reference.py= | Executable | Finite adversarial instances |
+| =Logic/Derivation/StructuralInduction.mon= | Source declaration | Public untrusted questions only |
+| Native Monad type checker | BLOCKED | Not shipped in Core |
+| Substitution-composition proof | OPEN | Needs shift/substitution interaction |
+| Typed telescope substitution | OPEN | Requires typing derivations |
+| J computation and dependent subject reduction | OPEN | Requires J typing + conversion |
+| Strong normalization / canonicity | OPEN | Requires separate metatheory |
+
+* IV. Trust and proof audit
+
+The file imports only =Agda.Builtin.Nat= and =Agda.Builtin.Equality=. Its
+intended check command is:
+
+#+begin_src sh
+agda --safe --without-K -i core/proofs \
+  core/proofs/Cycle26/Structural.agda
+#+end_src
+
+There must be no =postulate=, =?= holes, ={!!}= holes, =TERMINATING= or
+=NON_TERMINATING= pragmas, unsafe compiler backend injections, or assumed
+functional extensionality. A declaration named =rename-id= is not evidence
+that it typechecks; the compiler output is the evidence.
+
+Even *if* the Agda formalization passes, a proof about its inductive =Term=
+type does not automatically transfer to Monad's =SCExpr= representation.
+A future bridge must prove faithful constructor mapping, binder lifting,
+substitution commuting, and eventually typed telescope preservation.
+
+* V. Engineering acceptance gates
+
+1. All 16 raw constructors appear in the Agda datatype and in both structural traversals.
+2. The =J= motive appears only at scope =suc (suc n)=; all other =J= fields use =n=.
+3. No trust bypass or universal-observation admission exists.
+4. Independent finite tests exercise both lifting depths and attempted escapes.
+5. Run Agda if installed; otherwise report =BLOCKED=, never =PROVED=.
+6. Continue requiring the native Monad proof gate, which currently exits 2.
+
+* VI. Grounding and references
+
+- PLFA, =DeBruijn=, especially renaming and simultaneous substitution:
+  https://plfa.github.io/DeBruijn/
+- PLFA, =Substitution=, especially pointwise map identities, =ext=, =exts=,
+  and distribution over composition:
+  https://plfa.github.io/Substitution/
+- PLFA, =Properties=, on typing preservation and the substitution lemma:
+  https://plfa.inf.ed.ac.uk/Properties/
+
+This is an independently written adaptation to Monad's six-field =J=
+constructor, not a verbatim copy of PLFA's Agda proof code. Agda is the
+intended checker; the trust boundary does not assume success.

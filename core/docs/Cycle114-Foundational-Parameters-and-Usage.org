@@ -1,0 +1,166 @@
+#+TITLE: Cycle 114 — Foundational Modules and Structural Erasure Evidence
+#+STARTUP: overview
+
+* Result and exact scope
+
+SOURCE_READY for the bounded foundational slice described here. Recover the
+original parameter, module and nominal-scope sources; complete parameter
+occurrence analysis over the current SCExpr; implement derivation-producing
+absence checking and an erased-binder boundary retaining that derivation.
+The original term representation is used throughout. No kernel typing or
+conversion rule is added, and no host implementation is changed.
+
+This is a conservative usage condition, not a complete quantitative type
+system or a typed erasure theorem. It deliberately counts occurrences in
+annotations and motives. Consequently it can reject programs whose erased
+types mention an erased parameter even when a future graded checker could
+accept them. Ordinary kernel typing is a separate required obligation.
+
+* Why the roadmap changed
+
+The previous Cycle 114 plan bundled all missing bootstrap modules. An actual
+inventory found eighteen unresolved module identities, including three
+recoverable original sources and fifteen absent preservation/action/scope
+modules. Recovering three originals cannot justify claiming a full compiler
+closure. This bounded cycle restores those foundations and gives the erased
+parameter boundary substantive proof-producing behavior. Cycle 115 retains
+the remaining full-closure gate. The application-spine work joins the
+dependent Sigma transport slice in Cycle 116; no original theoretical
+obligation is declared solved by this rescheduling.
+
+The new foundation canary has a complete, acyclic 47-module source dependency
+closure. The full core still has fifteen unresolved imports. The audit exposes
+both facts separately; its =--kernel-check= mode returns 2 for the latter.
+Neither a bounded source audit nor narrowing the native test selection
+establishes readiness of the complete compiler source tree.
+
+* Research correspondence
+
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/Syntax/Substitute.agda][Agda Core substitution, pinned at 0c2d2cf]], provides the context-morphism and
+binder discipline. Monad's annotated lambdas, Sigma, identity eliminator and
+extended constructor/case grammar use their own original SCExpr binding
+structure. J's two-binder motive is a Monad-specific obligation here.
+
+[[https://github.com/jespercockx/agda-core/blob/0c2d2cf3a99c9687f6aae93ab0344f18e6a60dbc/src/Agda/Core/GlobalScope.agda][Agda Core GlobalScope]] distinguishes definitions, datatypes, constructors,
+records and projections with dependent scope membership. The recovered Monad
+Globals module is only a nominal inventory with owner validation. It does
+not implement all of upstream's dependent membership structure.
+
+[[https://bentnib.org/quantitative-type-theory.html][Atkey, The Syntax and Semantics of Quantitative Type Theory, LICS 2018]],
+is the reference for usage-indexed judgments. The present absence condition
+implements a sufficient syntactic zero-use check. It is not Atkey's graded
+typing calculus, and linear usage remains explicitly rejected.
+
+* The mathematical boundary
+
+Write =i ∉ t= for structural absence of the finite local variable =i=.
+Variables are distinguished by an inductive =VariablesApart= witness.
+An =Unused i t= derivation retains one premise per original syntactic child.
+For example:
+
+#+begin_example
+ i ∉ A       FS i ∉ body
+ ───────────────────────────
+       i ∉ Lam A body
+
+ i ∉ A   i ∉ x   FS (FS i) ∉ P   i ∉ d   i ∉ y   i ∉ p
+ ───────────────────────────────────────────────────────
+                  i ∉ ElimJ A x P d y p
+
+ i ∉ s       FS i ∉ P       i ∉ each branch method
+ ────────────────────────────────────────────────
+               i ∉ Case s P branches
+
+           FZ ∉ body
+ ─────────────────────────────
+ RuntimeBodyChecked Zero body
+#+end_example
+
+The branch list does not introduce an implicit binder. A method's own Lam
+nodes introduce its binders, so occurrence search must descend through those
+nodes normally. Constructor arguments and record fields are traversed in
+their original scope. Labels and global names never become local indices.
+
+=certify-unused= returns =Maybe (Unused i term)= through structural recursion
+over terms and lists in one mutual group. Failure creates no evidence.
+=check-certified-runtime-binder= retains the certificate in =ErasedBody=;
+unrestricted parameters have =UnrestrictedBody=. There is no One constructor
+in this result family, and the checker rejects One with the explicit
+=LinearUseNeedsCounting= error. The recovered Boolean compatibility checker
+also now visits the complete inductive extension, but is not a proof API.
+
+* Restored source provenance
+
+The originals were recovered from the repository's existing
+=core/releases/core-cycle69-first-class-agda-mutaform-syntax-delta.tar.gz=.
+No existing file was overwritten. Archived member SHA-256 values:
+
+| Source         | Original archived SHA-256                                        | Local delta |
+|----------------+------------------------------------------------------------------+-------------|
+| Parameters.mon | 81d22a1b952e38f0a8d11c41cd8192c82c419e3e850e7133a55677df5f884c0e | Complete occurrence analysis, mutual recursion and reference comment |
+| Module.mon     | 20e51dc9b60f5970ff4710dc1bb7961c5eb0e8cf2d846ab1be4d72aac56d9978 | Correct the old comment claiming an implemented module elaborator |
+| Globals.mon    | e1ef5b95b0850b83f3225396c8835963a4c6db5e7b8aac2e1ad647817b3f3808 | Byte-identical |
+
+The recovered module operations preserve nominal identities, dependent types,
+member bodies and access flags during lifted substitution. Opening filters
+private members and applies simultaneous presentation renaming. These are
+structural operations; they do not admit typed modules or authorize globals.
+
+* Observed verification
+
+- Sixteen new Python source-contract/model tests pass. Nine are source/audit
+  contracts; seven exercise the independent named-binding reference.
+- Five thousand deterministic generated named trees cover every original
+  term form. For each tree, all three outer variables agree with the de Bruijn
+  free-index model. Explicit mutations detect incorrect J and case shifts.
+  These trials compare independent Python models, not Monad execution.
+- Sixteen authored Monad assertions cover erasure, shadowing, annotation
+  occurrences, both motive depths, branches, fields, module substitution,
+  private simultaneous views and transactional registration. None executed.
+- The combined Cycle 112–114 source/model suite passes 45 tests.
+- The broader Cycle 70–74 run has 113 passes and two failures, both old
+  Cycle 70 exact-spelling checks against ContextMorphisms renaming code,
+  which this cycle does not change. The occurrence-scan regression passes.
+- The bounded foundation audit passes: 47 modules, no dependency cycles or
+  missing local imports in this entry's closure. The full-core audit fails
+  with fifteen unresolved modules, listed with their importers in JSON.
+- The real filtered =./make core= run fails all three selected modules with
+  =MON-90027= in restored =Syntax/Parameters.mon=: generated ADT tag symbol
+  refers to unknown constructor =A=. Zero of sixteen assertions executed.
+  No native success, proof checking, soundness or self-hosting is claimed.
+
+Reproduce from the repository root:
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle114*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle11[234]*.py' -v
+python3 -B -m unittest discover -s core/tests -p 'test_cycle7[0-4]*.py' -v
+python3 -B core/tools/cycle114_foundation.py --check
+python3 -B core/tools/cycle114_foundation.py --kernel-check
+python3 -B core/tools/cycle114_foundation.py --json
+MONAD_CORE_TEST_FILTER=ParameterUsage ./make --jobs 2 core
+#+end_src
+
+The last full-core audit and native command are expected to fail in the
+observed tree. Their failure is recorded as a remaining gate, not success.
+Generated logs belong under =build/test/cycle114/=.
+
+* What should be done next
+
+Cycle 115: restore the remaining genuine bootstrap/preservation/action source
+interfaces, beginning with the missing low-level iota preservation and typed
+substitution replay boundaries. Keep exact source/target typing premises,
+typed maps, original signatures and concrete interchange witnesses. A checked
+instance must never be renamed into a universally proved substitution theorem.
+
+The exit gates are zero unresolved imports in the original compiler/canary
+closure, an acyclic dependency graph, actual positive/adversarial replay
+requests, relevant source/model regressions, and another real =./make core=
+run with the native result reported separately. The stronger full-tree debt
+inventory must remain visible until every listed module is genuinely supplied.
+
+* Dashboard
+
+The coarse maturity estimates remain unchanged from Cycle 113. Restoring
+previously described sources and adding a conservative usage judgment do not
+justify a numerical claim of Agda parity. See [[file:../README.org][the complete current dashboard]].

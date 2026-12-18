@@ -1,0 +1,25 @@
+Monad Cycle 84 — Universe Constraint Admission (parallel vertical slice)
+Input: uploaded Cycle 82 Core archive (Cycle 83 native work NOT included)
+Input archive SHA-256: 6507525ecec91890d1ca8d7e47b176512728d6d50e10fc188bc64dc95f044bb0
+Extract target: repository root; all members begin core/
+Archive format: files added or modified ONLY; no base snapshot or deletions.
+
+Verification in packaging environment:
+  Cycle 84 Python source/model tests: PASS 14/14
+  Existing Cycle 40 universe tests: PASS 13/13
+  Agda mechanically checked: NOT RUN (agda unavailable)
+  Monad native typecheck: NOT RUN (monad unavailable)
+  Uploaded Cycle 82 suite: 18 pass, 1 failure, 1 error (preexisting missing files)
+
+File changes (SHA-256, bytes):
+  MODIFIED 8261d5e27fbd5dd546862d839f0f2b30240eeabd3f4335e93b293e442d73763e    7853 core/Syntax/Agda/Core/Checkers/KernelBootstrap.mon
+  ADDED    fdf1d609fc4703c459b6b1f7c937edfc70684f5e8037120ce565ad4ab1cf93b6   14151 core/Syntax/Agda/Core/Checkers/UniverseConstraintAdmission.mon
+  ADDED    c52ebbebfafc765f4b1bea0f90aa99ce7066236dac563ab53c9bd1f14b66ad05    6446 core/docs/Cycle84-Universe-Admission-Vertical-Slice.org
+  ADDED    78b885b8f175cfd154815f86fec596870fe683f4c52b9ffd9313b392ecdf4ca6    3321 core/proofs/Cycle84/UniverseAdmission.agda
+  ADDED    97f77fc7d4786472d9a426e9a5e5e6cb878c2f3085b5acb0e4aa4eeaa8ec3cd8     718 core/tests/run_cycle84.sh
+  ADDED    f99aa570e2ab15ab2eebc8709e92527c76791f0c414807c4c954305786ec6533    7600 core/tests/test_cycle84_universe_admission.py
+
+Strict local acceptance command:
+  bash core/tests/run_cycle84.sh
+
+Note: proof is a candidate; source-only checks never prove self-hosting.

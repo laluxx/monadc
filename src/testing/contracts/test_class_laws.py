@@ -85,8 +85,10 @@ class ClassLawTests(unittest.TestCase):
             """\
 class Semigroup a where
   append :: a -> a -> a
+  :symmetric-difference-as-Boolean-ring-addition:
   law associativity :: Eq a => a -> a -> a -> Bool
     x y z -> append (append x y) z == append x (append y z)
+  :symmetric-difference-as-Boolean-ring-addition:
 """
         )
 
@@ -103,6 +105,24 @@ class Semigroup a where
             declaration["laws"][0]["parameters"],
             ["x", "y", "z"],
         )
+
+    def test_wisp_zero_argument_law_lowers_to_metadata(self):
+        ast = self.emit_json(
+            """\
+class Identity where
+  law identity-holds :: Bool
+    True
+"""
+        )
+
+        declaration = ast[0]
+        law = declaration["laws"][0]
+        self.assertEqual(len(declaration["laws"]), 1)
+        self.assertEqual(law["name"], "identity-holds")
+        self.assertEqual(law["type"], "Bool")
+        self.assertEqual(law["parameters"], [])
+        self.assertEqual(law["body"]["type"], "symbol")
+        self.assertEqual(law["body"]["name"], "True")
 
     def test_wisp_law_requires_an_executable_clause(self):
         result = self.compile_source(
@@ -170,10 +190,20 @@ class Eq a where
                 "Monoid": {"left-identity", "right-identity"},
             },
             "Data/Enum.mon": {
-                "Enum": {"successor-representation", "predecessor-representation"},
+                "Enum": {
+                    "successor-representation",
+                    "predecessor-representation",
+                    "representation-idempotence",
+                },
             },
             "Data/Ord.mon": {
                 "Ord": {
+                    "order-reflexive",
+                    "order-total",
+                    "order-transitive",
+                    "order-antisymmetric",
+                    "equality-consistency",
+                    "strict-order-coherence",
                     "compare-consistency",
                     "minimum-consistency",
                     "maximum-consistency",
@@ -195,9 +225,8 @@ class Eq a where
                 "Show": {"show-via-showsPrec"},
             },
             "Sequence.mon": {
-                "Sequence": {
-                    "concat-associativity",
-                    "concat-length",
+                "MaterializedSequence": {
+                    "append-length",
                     "reverse-involution",
                 },
             },

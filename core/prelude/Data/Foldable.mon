@@ -38,9 +38,9 @@ class Foldable t where
   productWith identity mul values ->
     foldl mul identity values
 
-  ;; higher-kinded: t :: Type -> Type
-  ;; minimal complete definition: foldr and foldl
-  ;; foldMap is derived once from the structure's right-fold order.
+  | higher-kinded: t :: Type -> Type
+  | minimal complete definition: foldr and foldl
+  | foldMap is derived once from the structure's right-fold order.
 
 
 method fold-list-left :: (b -> a -> b) -> b -> [a] -> b
@@ -70,9 +70,9 @@ class Foldable t => FoldableWithKey t where
       mempty
       values
 
-  ;; minimal complete definition: foldrWithKey and foldlWithKey
-  ;; Map-like structures should use their lookup key; indexed sequences should
-  ;; use Int keys.
+  | minimal complete definition: foldrWithKey and foldlWithKey
+  | Map-like structures should use their lookup key; indexed sequences should
+  | use Int keys.
 
 
 tests
@@ -81,5 +81,5 @@ tests
   assert-eq (sumWith 0.0 (lambda ([x : Float] [y : Float] -> Float) (+ x y)) (list 1.5 2.5))     4.0 "Foldable sumWith Float"
   assert-eq (productWith 1 (lambda (x y) (* x y)) (list 2 3 4))                                  24  "Foldable productWith Int"
   assert-eq (productWith 1.0 (lambda ([x : Float] [y : Float] -> Float) (* x y)) (list 1.5 2.0)) 3.0 "Foldable productWith Float"
-  assert-eq (foldMap (lambda (x) x) (list "a" "b" "c")) "abc" "Foldable foldMap respects traversal order"
+  assert-eq (show (foldMap (lambda (x) x) (list "a" "b" "c"))) "abc" "Foldable foldMap respects traversal order"
   :generic-numeric-folds:

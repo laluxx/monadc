@@ -337,9 +337,9 @@ define scan-headers :: HttpLimits -> String -> Int -> Int -> Queue HttpHeader ->
 
 define make-request :: String -> Int -> Int -> Queue HttpHeader -> Int -> Int -> HttpRequest
   text first-space second-space headers content-length count ->
-    def method (http-slice text 0 first-space)
+    def request-method (http-slice text 0 first-space)
     def target (http-slice text (first-space + 1) second-space)
-    HttpRequest method target "HTTP/1.1" headers "" content-length count
+    HttpRequest request-method target "HTTP/1.1" headers "" content-length count
 
 
 define finish-request-headers :: String -> Int -> Int -> HeaderDecode -> HttpDecode
@@ -379,12 +379,12 @@ define parse-request-line :: HttpLimits -> String -> Int -> Int -> HttpDecode
 
 
 define decode-request-head :: HttpLimits -> String -> HttpDecode
-  :doc "Decode one complete, CRLF-delimited HTTP/1.1 request head under LIMITS."
   limits text
     | (> (length text) limits.head-bytes) -> HttpFailed 431 limits.head-bytes
     | (< (find-crlf text 0 (length text)) 0) -> HttpFailed 400 (length text)
     | (> (find-crlf text 0 (length text)) limits.request-line-bytes) -> HttpFailed 414 0
     | otherwise -> parse-request-line limits text (find-crlf text 0 (length text)) (length text)
+  :doc "Decode one complete, CRLF-delimited HTTP/1.1 request head under LIMITS."
 
 
 ;;; Bytes and complete messages

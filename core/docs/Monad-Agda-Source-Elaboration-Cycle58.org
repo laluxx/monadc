@@ -1,0 +1,111 @@
+#+TITLE: Monad Cycle 58 — Unicode Source Elaboration & Atomic Scope Transactions
+#+SUBTITLE: A source-to-HIR-request bridge over Agda Core's scoped dependent calculus
+#+AUTHOR: Monad compiler research
+
+* I. Position in the 20-cycle programme
+
+Cycles 53–57 supply an increasingly expressive executable reference for
+module interfaces, scope graphs, generated namespaces, typed dependent
+applications, nested module families and context-morphism fusion. Cycle 58
+connects a nontrivial *bounded Unicode surface fragment* to those objects.
+It does not create a second core expression representation or a new trusted
+checker. In particular: textual syntax is not itself a theorem derivation.
+
+* II. Direct upstream research
+
+- https://github.com/jespercockx/agda-core/
+- https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core
+- https://github.com/jespercockx/agda-core/blob/main/src/Agda/Core/Reduce.agda
+- https://agda.github.io/agda/Agda-Syntax-Concrete.html
+- https://agda.readthedocs.io/en/latest/language/module-system.html
+- https://agda.readthedocs.io/en/latest/language/telescopes.html
+
+Agda Core expects already well-scoped terms; the Agda implementation
+separates concrete, abstract and internal syntax. Thus implementing the
+source scope boundary is an additional task: one cannot extract it from
+Agda Core's typechecker alone. Agda's ~open import~ imports qualified paths
+first and applies name modifiers on *opening*, not on the qualified import.
+
+* III. The dependent invariant
+
+For telescope Γ, substitution σ : Δ → Γ and Γ ⊢ t : A:
+
+              Δ ⊢ t[σ] : A[σ]
+
+For composable σ, τ:
+
+        (t[σ])[τ] ≡ t[σ ; τ] : A[σ ; τ]
+
+A source alias is a presentation morphism; it may change a *name*, but must
+preserve the registered declaration's origin and type fibre. In dependent
+modules it must instantiate all binder fibres in declared order. The actual
+reference uses Cycle 56 ContextMorphism and Cycle 57 NestedFamily.
+
+* IV. Executable reference scope
+
+The file tests/cycle58_agda_source_elaboration_reference.py implements:
+
+- NFC-aware Unicode identifier semantics and scalar source position spans;
+- nested and multiline Agda block comments; explicit pragma rejection;
+- deterministic indentation and lexical module frames;
+- explicit (x : A) dependent telescope binders checked against registered
+  signatures; nested module ownership structurally checked against registry;
+- a *restricted* type/term grammar: Set/Set₀/Set₁, ⊤/tt, variables, arrows,
+  Id A x y and refl A x; all checked against frozen types and bodies;
+- qualified import, open import, open, using/hiding/renaming/public;
+- explicit module-application argument names resolved as local binders;
+- checked nested capture using C57 NestedFamily and C56 ContextMorphism;
+- immutable results, reference-only typed-HIR requests and deterministic
+  re-elaboration of any claimed result under the same frozen signature.
+
+This is NOT complete Agda syntax. Unsupported constructs fail closed, such
+as hidden or instance argument inference, general patterns and ~with~,
+nontrivial infix fixities, record eliminators, novel unregistered module
+headers, native recursion, positivity or termination checker admission.
+
+* V. Boundary: native checker vs executable oracle
+
+A reference Request includes original/checked types, scope revisions,
+source spans, frozen signature fingerprint and an explicit
+'independent-kernel-required' admission field. A SHA-256 fingerprint or
+replay of that reference object is NOT a proof and has no cryptographic
+trust semantics. Source definitions cannot mint their own global origin:
+they must correspond to frozen signatures. The reference has no mechanism
+for admitting a new theorem into the native compiler.
+
+A native implementation must implement real source parsing with full
+syntax, a bidirectional typechecker, binder hiding/relevance, universe
+constraints, typed HIR emission, independent checking, positivity and
+termination where applicable, and atomic declaration publication.
+
+* VI. Native compiler acceptance gate
+
+A runnable explicit fixture is provided:
+
+  python3 -B core/tests/cycle58_source_runner.py core/tests/fixtures/Cycle58-Good.agda
+  python3 -B core/tests/cycle58_source_runner.py core/tests/fixtures/Cycle58-Rejected.agda
+
+The first command prints REFERENCE_ELABORATED and requests independent
+checking. The second deliberately exits nonzero with REJECTED. This is a
+frozen signature *reference* demonstration, never a native Agda executable.
+
+run_cycle58_native.sh first checks the focused reference tests, then demands
+both an actual ~monadc~ and a mechanical ~agda~ executable. If either is
+missing it reports BLOCKED with code 2. Presence alone cannot establish
+acceptance; this cycle includes no working native Monad execution fixture
+for the new primitives. No native or Agda mechanical success is asserted.
+
+* VII. Cycle 59 dependency and exact stop condition
+
+Consume SourceElaboration's checked source-request representation rather
+than a fresh source parser. Implement typed HIR with explicit binder
+indices, universe levels, frozen nominal origins, checked substitutions,
+source spans, visibility and source revision. Implement an *independent*
+replay that does not trust the frontend's conversion result, validates
+each fibre and rejects stale/forged requests. Add rejection tests for
+substituted dependent motives and universe inconsistencies.
+
+For Cycle 59 to close: at minimum one real source-to-HIR-to-independent-
+checker path must succeed, and one malformed dependent application must
+be rejected atomically. Without the actual native compiler this remains
+an acceptance obligation, not a completed production theorem checker.

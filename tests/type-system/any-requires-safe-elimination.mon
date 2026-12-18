@@ -1,0 +1,11 @@
+:TEST-ID tests.type-system.any-requires-safe-elimination
+:TEST-CONTEXT monadc.context.types.inclusive-unions
+:TEST-PURPOSE A top-typed value cannot be used numerically without narrowing.
+:TEST-ATOM Adding one to Any must fail rather than assume its runtime value is numeric.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC Any
+:TEST-TIER regression
+module Main
+
+define increment :: Any -> Int
+  value -> value + 1

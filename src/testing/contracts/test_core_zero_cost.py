@@ -58,7 +58,7 @@ class CoreZeroCostTests(unittest.TestCase):
 
             ir = src.with_suffix(".ll").read_text(encoding="utf-8")
             invert = re.search(
-                r'define\s+i1\s+@"invert\?"\([^)]*\)\s*\{(?P<body>.*?)^}',
+                r'define\s+i1\s+@"(?:Main__)?invert\?"\([^)]*\)\s*\{(?P<body>.*?)^}',
                 ir,
                 re.MULTILINE | re.DOTALL,
             )
@@ -111,7 +111,10 @@ class CoreZeroCostTests(unittest.TestCase):
             self.assertEqual(execution.stdout.strip(), "GT")
 
             ir = src.with_suffix(".ll").read_text(encoding="utf-8")
-            self.assertRegex(ir, r'define\s+i2\s+@(?:"keep-order"|keep-order)\(i2')
+            self.assertRegex(
+                ir,
+                r'define\s+i2\s+@(?:"(?:Main__)?keep-order"|(?:Main__)?keep-order)\(i2',
+            )
 
 
 if __name__ == "__main__":

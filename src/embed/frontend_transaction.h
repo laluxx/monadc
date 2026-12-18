@@ -49,6 +49,7 @@ WispInputStatus monad_frontend_classify_input(MonadFrontendState *state,
                                               bool terminated_by_blank_line);
 
 typedef struct MonadFrontendDiagnostic {
+  MonDiagnosticId id;
   int line;
   int column;
   int end_column;

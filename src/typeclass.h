@@ -31,6 +31,7 @@ typedef struct TCClass {
   char **superclass_type_vars; // Usually the same variable as type_var
   int superclass_count;
   char **assoc_types; // Associated types e.g. ["Result"]
+  char **assoc_kinds; // Optional associated result kinds
   int assoc_count;    // Number of associated types
   TCMethod *methods;  // method signatures
   int method_count;

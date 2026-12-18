@@ -26,7 +26,15 @@ module Math.Angle
    degrees->radians radians->degrees
    turns->radians radians->turns
    normalize-radians normalize-signed-radians
-   sin-radians cos-radians]
+   sin-radians cos-radians radians]
+
+
+layout RadianOperations
+  [sin :: Float -> Float] [cos :: Float -> Float]
+
+
+define radians :: RadianOperations
+  RadianOperations sin-radians cos-radians
 
 
 ;;; Unit conversion
@@ -97,3 +105,5 @@ tests
   assert-eq (radians->degrees π) 180.0 "Angle radians to degrees"
   assert-eq (sin-radians 0.0) 0.0 "Angle sine origin"
   assert-eq (cos-radians 0.0) 1.0 "Angle cosine origin"
+  assert-eq (radians.sin 0.0) 0.0 "Angle radians namespace sine"
+  assert-eq (radians.cos 0.0) 1.0 "Angle radians namespace cosine"

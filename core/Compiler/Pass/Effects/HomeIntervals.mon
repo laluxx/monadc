@@ -1,0 +1,281 @@
+;;; HomeIntervals.mon --- Conservative word-home lifetime facts for real SSA
+;;;
+;;; Nytrix anchors: mach_home_interval_t, mach_vreg_home_colorable,
+;;; mach_decolor_literals and mach_recolor_local_spills.
+;;; A closed interval includes the defining instruction AND last consuming
+;;; instruction. We never reuse a location at the instruction that reads
+;;; its previous occupant, even though some two-address forms could do so.
+;;; Phi definitions, edge reads and nonlocal uses are pinned. Local
+;;; spans crossing an interior call require callee-preserved locations.
+;;; A call at the definition or last read does not cross the span. The only omitted
+;;; definition is an exact signed-imm32 literal copy. No liveness guess
+;;; based on nominal block IDs, loop order, or caller-save optimism.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.Support.NatSet
+import Compiler.Support.Bytes
+
+module Compiler.Pass.Effects.HomeIntervals where
+
+data HomeLifetime :: Set
+  PinnedLifetime : HomeLifetime
+  LiteralLifetime : Int → HomeLifetime
+  LocalLifetime : BlockId → Nat → Nat → HomeLifetime
+  CallLiveLifetime : BlockId → Nat → Nat → HomeLifetime
+
+data HomeFact :: Set
+  FactForHome : ValueId → HomeLifetime → HomeFact
+
+fact-value : HomeFact → ValueId
+fact-value (FactForHome value _) = value
+
+fact-lifetime : HomeFact → HomeLifetime
+fact-lifetime (FactForHome _ lifetime) = lifetime
+
+;;; I. Collect every escape from the original graph, including phi edges.
+
+| Any ordinary use not defined by an instruction in the using block is
+| potentially nonlocal; phi destinations are pinned separately. Every
+| phi input is excluded from residency/share regardless of predecessor.
+block-home-escapes : EffectBlock → List ValueId
+block-home-escapes block =
+  _∪_ (phis-values (effect-phis block))
+    (_∖_ (_∪_ (instructions-values (effect-instructions block))
+                (terminal-values (effect-terminal block)))
+          (instruction-definitions (effect-instructions block)))
+
+graph-home-escapes : List EffectBlock → List ValueId
+graph-home-escapes [] = []
+graph-home-escapes (block ∷ rest) =
+  _∪_ (block-home-escapes block) (graph-home-escapes rest)
+
+;;; II. Compute last lexical read, including the terminal at index n.
+
+home-last-read : ValueId → Nat → Nat → List EffectInstruction →
+                 List ValueId → Nat
+home-last-read value index last [] terminal
+  | value ∈? terminal -> index
+  | otherwise -> last
+home-last-read value index last (head ∷ rest) terminal =
+  home-last-read value (S index)
+    (if (_∈?_ value (effect-instruction-uses head)) index last)
+    rest terminal
+
+| The call result is produced AFTER the clobber and argument reads take
+| place BEFORE the clobber. Therefore only calls strictly inside the
+| closed span threaten its volatile location. Scan the defining suffix.
+suffix-crosses-call? : Nat → Nat → List EffectInstruction → Bool
+suffix-crosses-call? _ _ [] = False
+suffix-crosses-call? index end (_ ∷ rest)
+  | not (nat-less? index end) -> False
+suffix-crosses-call? index end (Invoke _ _ _ ∷ rest) = True
+suffix-crosses-call? index end (_ ∷ rest) =
+  suffix-crosses-call? (S index) end rest
+
+classify-local-span : BlockId → Nat → Nat → List EffectInstruction →
+                      HomeLifetime
+classify-local-span block begin end rest
+  | suffix-crosses-call? (S begin) end rest -> CallLiveLifetime block begin end
+  | otherwise -> LocalLifetime block begin end
+
+| Facts are formed in declaration order. Earlier uses are excluded by the
+| accepted source's SSA dominance and lexical-definition checks.
+| The 512-instruction cutoff bounds repeated suffix scans per block.
+| Oversize blocks preserve stable nonliteral homes; literal copies are
+| still cheap and independent of the block-size heuristic.
+classify-home : Bool → List ValueId → BlockId → Nat →
+                List ValueId → EffectInstruction → List EffectInstruction →
+                HomeLifetime
+classify-home _ _ _ _ _ (Compute _ Copy [Constant literal]) _
+  | fits-signed-width? 4 literal -> LiteralLifetime literal
+classify-home local escapes block index terminal instruction rest
+  | not local -> PinnedLifetime
+  | _∈?_ (effect-definition instruction) escapes -> PinnedLifetime
+  | otherwise ->
+      classify-local-span block index
+        (home-last-read (effect-definition instruction) (S index) index rest terminal)
+        rest
+
+instruction-home-facts : Bool → List ValueId → BlockId → Nat →
+                         List ValueId → List EffectInstruction → List HomeFact
+instruction-home-facts _ _ _ _ _ [] = []
+instruction-home-facts local escapes block index terminal (head ∷ rest) =
+  FactForHome (effect-definition head)
+    (classify-home local escapes block index terminal head rest) ∷
+  instruction-home-facts local escapes block (S index) terminal rest
+
+phi-home-facts : List Phi → List HomeFact
+phi-home-facts [] = []
+phi-home-facts (head ∷ rest) =
+  FactForHome (phi-output head) PinnedLifetime ∷ phi-home-facts rest
+
+block-home-facts-policy : Bool → List ValueId → EffectBlock → List HomeFact
+block-home-facts-policy callAware escapes block =
+  phi-home-facts (effect-phis block) ++
+  instruction-home-facts
+    ((callAware or nat-equal? (call-count (effect-instructions block)) 0) and
+      nat-leq? (length (effect-instructions block)) 512)
+    escapes (effect-name block) 0 (terminal-values (effect-terminal block))
+    (effect-instructions block)
+
+block-home-facts : List ValueId → EffectBlock → List HomeFact
+block-home-facts = block-home-facts-policy True
+
+collect-home-facts-policy : Bool → List ValueId → List EffectBlock → List HomeFact
+collect-home-facts-policy _ _ [] = []
+collect-home-facts-policy callAware escapes (block ∷ rest) =
+  block-home-facts-policy callAware escapes block ++
+  collect-home-facts-policy callAware escapes rest
+
+collect-home-facts : List ValueId → List EffectBlock → List HomeFact
+collect-home-facts = collect-home-facts-policy True
+
+home-facts-for : EffectCFG → List HomeFact
+home-facts-for graph =
+  collect-home-facts (graph-home-escapes (effect-blocks graph))
+    (effect-blocks graph)
+
+cycle40-home-facts-for : EffectCFG → List HomeFact
+cycle40-home-facts-for graph =
+  collect-home-facts-policy False (graph-home-escapes (effect-blocks graph))
+    (effect-blocks graph)
+
+;;; III. Strictly disjoint local spans may reuse a word or a register.
+
+closed-spans-disjoint? : BlockId → Nat → Nat → BlockId → Nat → Nat → Bool
+closed-spans-disjoint? a lo hi b begin end =
+  not (nat-equal? a b) or nat-less? hi begin or nat-less? end lo
+
+home-lifetimes-disjoint? : HomeLifetime → HomeLifetime → Bool
+home-lifetimes-disjoint? (LocalLifetime a lo hi) (LocalLifetime b begin end) =
+  closed-spans-disjoint? a lo hi b begin end
+home-lifetimes-disjoint? (LocalLifetime a lo hi) (CallLiveLifetime b begin end) =
+  closed-spans-disjoint? a lo hi b begin end
+home-lifetimes-disjoint? (CallLiveLifetime a lo hi) (LocalLifetime b begin end) =
+  closed-spans-disjoint? a lo hi b begin end
+home-lifetimes-disjoint? (CallLiveLifetime a lo hi) (CallLiveLifetime b begin end) =
+  closed-spans-disjoint? a lo hi b begin end
+home-lifetimes-disjoint? _ _ = False
+
+local-home-lifetime? : HomeLifetime → Bool
+local-home-lifetime? (LocalLifetime _ lo hi) = nat-leq? lo hi
+local-home-lifetime? (CallLiveLifetime _ lo hi) = nat-leq? lo hi
+local-home-lifetime? _ = False
+
+call-live-home? : HomeLifetime → Bool
+call-live-home? (CallLiveLifetime _ _ _) = True
+call-live-home? _ = False
+
+pinned-home-count : List HomeFact → Nat
+pinned-home-count [] = 0
+pinned-home-count (FactForHome _ PinnedLifetime ∷ rest) =
+  S (pinned-home-count rest)
+pinned-home-count (_ ∷ rest) = pinned-home-count rest
+
+;;; IV. Independent source scan used when admitting a supplied placement.
+;;;
+;;; This predicate does not use the allocator's active list or escape set.
+;;; It directly checks that the only declaration is an instruction in a
+;;; body, every ordinary read elsewhere is absent, every phi
+;;; edge read is absent, and the proposed end covers the last actual read.
+
+home-read-in-phis? : ValueId → List EffectBlock → Bool
+home-read-in-phis? _ [] = False
+home-read-in-phis? value (block ∷ rest) =
+  (_∈?_ value (phis-values (effect-phis block))) or home-read-in-phis? value rest
+
+home-read-outside? : ValueId → BlockId → List EffectBlock → Bool
+home-read-outside? _ _ [] = False
+home-read-outside? value owner (block ∷ rest)
+  | nat-equal? owner (effect-name block) =
+      home-read-outside? value owner rest
+  | otherwise =
+      (_∈?_ value (instructions-values (effect-instructions block))) or
+      (_∈?_ value (terminal-values (effect-terminal block))) or
+      home-read-outside? value owner rest
+
+instruction-at-home-index : Nat → List EffectInstruction → Maybe EffectInstruction
+instruction-at-home-index _ [] = Nothing
+instruction-at-home-index Z (head ∷ _) = Just head
+instruction-at-home-index (S index) (_ ∷ rest) =
+  instruction-at-home-index index rest
+
+| Verify all reads after the proposed closed interval are absent, by
+| scanning actual instructions rather than trusting a cached last-use.
+home-reads-within? : ValueId → Nat → Nat → List EffectInstruction → Bool
+home-reads-within? _ _ _ [] = True
+home-reads-within? value index end (head ∷ rest) =
+  (nat-leq? index end or not (_∈?_ value (effect-instruction-uses head))) and
+  home-reads-within? value (S index) end rest
+
+check-local-home-fact : ValueId → Nat → Nat → EffectBlock → Bool
+check-local-home-fact value begin end block =
+  instruction-at-home-index begin (effect-instructions block)
+    | Nothing = False
+    | Just instruction =
+        nat-equal? value (effect-definition instruction) and
+        nat-leq? begin end and
+        nat-leq? end (length (effect-instructions block)) and
+        home-reads-within? value 0 end (effect-instructions block) and
+        (not (_∈?_ value (terminal-values (effect-terminal block))) or
+          nat-equal? end (length (effect-instructions block)))
+
+| Independent full-list call-boundary scan. In contrast with the
+| allocator's defining suffix it starts at block index zero.
+interior-call? : Nat → Nat → Nat → List EffectInstruction → Bool
+interior-call? _ _ _ [] = False
+interior-call? begin end index (Invoke _ _ _ ∷ rest) =
+  (nat-less? begin index and nat-less? index end) or
+  interior-call? begin end (S index) rest
+interior-call? begin end index (_ ∷ rest) =
+  interior-call? begin end (S index) rest
+
+check-source-span? : List EffectBlock → ValueId → BlockId → Nat → Nat →
+                      Bool → Bool
+check-source-span? blocks value owner begin end crossing =
+  find-effect-block owner blocks
+    | Nothing = False
+    | Just block =
+        check-local-home-fact value begin end block and
+        not (home-read-in-phis? value blocks) and
+        not (home-read-outside? value owner blocks) and
+        (if crossing
+          (interior-call? begin end 0 (effect-instructions block))
+          (not (interior-call? begin end 0 (effect-instructions block))))
+
+literal-in-instructions? : ValueId → Int → List EffectInstruction → Bool
+literal-in-instructions? _ _ [] = False
+literal-in-instructions? value literal (Compute id Copy [Constant word] ∷ rest) =
+  (nat-equal? id value and integer-equal word literal) or
+  literal-in-instructions? value literal rest
+literal-in-instructions? value literal (_ ∷ rest) =
+  literal-in-instructions? value literal rest
+
+literal-in-blocks? : ValueId → Int → List EffectBlock → Bool
+literal-in-blocks? _ _ [] = False
+literal-in-blocks? value literal (block ∷ rest) =
+  literal-in-instructions? value literal (effect-instructions block) or
+  literal-in-blocks? value literal rest
+
+check-source-home-fact? : List EffectBlock → HomeFact → Bool
+check-source-home-fact? _ (FactForHome _ PinnedLifetime) = True
+check-source-home-fact? blocks (FactForHome value (LiteralLifetime literal)) =
+  fits-signed-width? 4 literal and literal-in-blocks? value literal blocks
+check-source-home-fact? blocks (FactForHome value (LocalLifetime owner begin end)) =
+  check-source-span? blocks value owner begin end False
+check-source-home-fact? blocks (FactForHome value (CallLiveLifetime owner begin end)) =
+  check-source-span? blocks value owner begin end True
+
+check-source-home-facts? : List EffectBlock → List HomeFact → Bool
+check-source-home-facts? _ [] = True
+check-source-home-facts? blocks (fact ∷ rest) =
+  check-source-home-fact? blocks fact and check-source-home-facts? blocks rest

@@ -1,0 +1,188 @@
+;;; WordSemantics.mon --- independent numerical contract for scalar AMD64
+;;;
+;;; Operands are canonical unsigned bit patterns. Only signed interpretation
+;;; changes based on opcode. Faults are explicit; no arbitrary quotient or
+;;; masked overflow is allowed. Division observes the complete RDX:RAX
+;;; dividend, not just the low half. This model does not trust a lowering
+;;; plan, does not call the power-division selector, and never divides by 0.
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Nat
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ISA
+import Compiler.Target.X64.EncodingFields
+
+module Compiler.Target.X64.WordSemantics where
+
+arithmetic-modulus : Nat
+arithmetic-modulus = 18446744073709551616
+
+arithmetic-sign-bit : Nat
+arithmetic-sign-bit = 9223372036854775808
+
+arithmetic-mask : Nat
+arithmetic-mask = 18446744073709551615
+
+arithmetic-double-modulus : Nat
+arithmetic-double-modulus = 340282366920938463463374607431768211456
+
+arithmetic-word? : Nat → Bool
+arithmetic-word? n = nat-less? n arithmetic-modulus
+
+arithmetic-residue : Nat → Nat
+arithmetic-residue n = remainder-of (divide-positive n arithmetic-modulus)
+
+arithmetic-negative? : Nat → Bool
+arithmetic-negative? n = not (nat-less? n arithmetic-sign-bit)
+
+arith-masked-count : Nat → Nat
+arith-masked-count n = remainder-of (divide-positive n 64)
+
+model-shl : Nat → Nat → Nat
+model-shl x count = arithmetic-residue (nat-mul x (power-2 count))
+
+model-shr : Nat → Nat → Nat
+model-shr x count = quotient-of (divide-positive x (power-2 count))
+
+model-sar : Nat → Nat → Nat
+model-sar x count
+  | arithmetic-negative? x ->
+      nat-sub arithmetic-mask (model-shr (nat-sub arithmetic-mask x) count)
+  | otherwise -> model-shr x count
+
+model-rotl : Nat → Nat → Nat
+model-rotl x Z = x
+model-rotl x count =
+  nat-add (model-shl x count) (model-shr x (nat-sub 64 count))
+
+model-rotr : Nat → Nat → Nat
+model-rotr x Z = x
+model-rotr x count =
+  nat-add (model-shr x count) (model-shl x (nat-sub 64 count))
+
+masked-shift-result : ImmediateShift → Nat → Nat → Nat
+masked-shift-result ShiftLeftWord x count = model-shl x count
+masked-shift-result ShiftRightLogicalWord x count = model-shr x count
+masked-shift-result ShiftRightArithmeticWord x count = model-sar x count
+masked-shift-result RotateLeftWord x count = model-rotl x count
+masked-shift-result RotateRightWord x count = model-rotr x count
+
+data ArithmeticFault :: Set
+  NoncanonicalArithmeticWord : ArithmeticFault
+  DivideByZeroWord : ArithmeticFault
+  DivideOverflowWord : ArithmeticFault
+  NotExtendedArithmetic : ArithmeticFault
+
+model-shift64 : ImmediateShift → Nat → Nat → Either ArithmeticFault Nat
+model-shift64 kind source count
+  | not (arithmetic-word? source and arithmetic-word? count) ->
+      Left NoncanonicalArithmeticWord
+  | otherwise -> Right (masked-shift-result kind source (arith-masked-count count))
+
+;;; I. Raw divide and CQO state semantics.
+
+data DividedWords :: Set
+  DivisionWords : Nat → Nat → DividedWords
+
+quotient-word : DividedWords → Nat
+quotient-word (DivisionWords q _) = q
+
+remainder-word : DividedWords → Nat
+remainder-word (DivisionWords _ r) = r
+
+model-cqo-high : Nat → Nat
+model-cqo-high low
+  | arithmetic-negative? low -> arithmetic-mask
+  | otherwise -> 0
+
+join-dividend : Nat → Nat → Nat
+join-dividend high low = nat-add (nat-mul high arithmetic-modulus) low
+
+absolute-double : Nat → Nat → Bool → Nat
+absolute-double high low True = nat-sub arithmetic-double-modulus (join-dividend high low)
+absolute-double high low False = join-dividend high low
+
+absolute-word : Nat → Bool → Nat
+absolute-word x True = nat-sub arithmetic-modulus x
+absolute-word x False = x
+
+signed-residue : Nat → Bool → Nat
+signed-residue Z _ = 0
+signed-residue magnitude True = nat-sub arithmetic-modulus magnitude
+signed-residue magnitude False = magnitude
+
+xor-sign : Bool → Bool → Bool
+xor-sign True other = not other
+xor-sign False other = other
+
+signed-quotient-fits? : Nat → Bool → Bool
+signed-quotient-fits? q True = not (nat-less? arithmetic-sign-bit q)
+signed-quotient-fits? q False = nat-less? q arithmetic-sign-bit
+
+finish-signed-division : Bool → Bool → Division → Either ArithmeticFault DividedWords
+finish-signed-division dividendNegative divisorNegative (Divided q r) =
+  let quotientNegative = xor-sign dividendNegative divisorNegative in
+  signed-quotient-fits? q quotientNegative
+    | False = Left DivideOverflowWord
+    | True = Right (DivisionWords (signed-residue q quotientNegative)
+        (signed-residue r dividendNegative))
+
+finish-unsigned-division : Division → Either ArithmeticFault DividedWords
+finish-unsigned-division (Divided q r)
+  | arithmetic-word? q -> Right (DivisionWords q r)
+  | otherwise -> Left DivideOverflowWord
+
+model-nonzero-divide : DivisionMode → Nat → Nat → Nat →
+                      Either ArithmeticFault DividedWords
+model-nonzero-divide _ _ _ Z = Left DivideByZeroWord
+model-nonzero-divide DivideUnsigned high low divisor =
+  finish-unsigned-division (divide-positive (join-dividend high low) divisor)
+model-nonzero-divide DivideSigned high low divisor =
+  let dn = arithmetic-negative? high in
+  let sn = arithmetic-negative? divisor in
+  finish-signed-division dn sn
+    (divide-positive (absolute-double high low dn) (absolute-word divisor sn))
+
+model-divide64 : DivisionMode → Nat → Nat → Nat → Either ArithmeticFault DividedWords
+model-divide64 mode high low divisor
+  | not (arithmetic-word? high and arithmetic-word? low and arithmetic-word? divisor) ->
+      Left NoncanonicalArithmeticWord
+  | nat-equal? divisor 0 -> Left DivideByZeroWord
+  | otherwise -> model-nonzero-divide mode high low divisor
+
+;;; II. Source-level word operator contract.
+;;; These are sign-extended or zero-extended 64-bit dividends. Both
+;;; result selections share identical divide exceptions.
+
+model-word-division : DivisionMode → Nat → Nat → Either ArithmeticFault DividedWords
+model-word-division DivideSigned left right =
+  model-divide64 DivideSigned (model-cqo-high left) left right
+model-word-division DivideUnsigned left right =
+  model-divide64 DivideUnsigned 0 left right
+
+model-quotient : DivisionMode → Nat → Nat → Either ArithmeticFault Nat
+model-quotient mode left right =
+  model-word-division mode left right
+    | Left fault = Left fault
+    | Right result = Right (quotient-word result)
+
+model-remainder : DivisionMode → Nat → Nat → Either ArithmeticFault Nat
+model-remainder mode left right =
+  model-word-division mode left right
+    | Left fault = Left fault
+    | Right result = Right (remainder-word result)
+
+model-extended-operation : Operation → Nat → Nat → Either ArithmeticFault Nat
+model-extended-operation WordSignedQuot left right = model-quotient DivideSigned left right
+model-extended-operation WordSignedRem left right = model-remainder DivideSigned left right
+model-extended-operation WordUnsignedQuot left right = model-quotient DivideUnsigned left right
+model-extended-operation WordUnsignedRem left right = model-remainder DivideUnsigned left right
+model-extended-operation WordShiftLeft left right = model-shift64 ShiftLeftWord left right
+model-extended-operation WordShiftRightLogical left right = model-shift64 ShiftRightLogicalWord left right
+model-extended-operation WordShiftRightArithmetic left right = model-shift64 ShiftRightArithmeticWord left right
+model-extended-operation WordRotateLeft left right = model-shift64 RotateLeftWord left right
+model-extended-operation WordRotateRight left right = model-shift64 RotateRightWord left right
+model-extended-operation _ _ _ = Left NotExtendedArithmetic

@@ -1,0 +1,18 @@
+:TEST-ID tests.type-system.scalar-float-exact-rejected
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Float operational arithmetic does not provide exact semiring evidence.
+:TEST-ATOM A Semiring-constrained function rejects Float even though Scalar Float exists.
+:TEST-EXPECT fail:compile
+:TEST-EXPECT-DIAGNOSTIC instance
+:TEST-TIER regression
+
+import Algebra.Scalar
+
+module Main
+
+
+define exact-double :: Semiring a => a -> a
+  value -> plus value value
+
+
+show (exact-double 0.5)

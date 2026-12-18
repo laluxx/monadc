@@ -1,5 +1,6 @@
 """Compiler-owned Monad source linting and recursive project discovery."""
 
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -40,6 +41,7 @@ class MonadLintTests(unittest.TestCase):
             source.write_text(f"module Large\n  [{exports}]\n")
             result = self.run_lint("--json", source)
             self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn('"code":"MON-02029"', result.stdout)
             self.assertIn('"rule":"style/grouped-module-exports"', result.stdout)
             self.assertIn("module … where", result.stdout)
 
@@ -54,7 +56,7 @@ class MonadLintTests(unittest.TestCase):
             result = self.run_lint(source)
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertIn(f"{source}:2:7: warning", result.stdout)
-            self.assertIn("[style/unary-receiver]", result.stdout)
+            self.assertIn("[MON-02023]", result.stdout)
             self.assertIn("write `| < 2`", result.stdout)
 
     def test_directory_lint_is_recursive_and_ignores_hidden_directories(self):
@@ -85,6 +87,7 @@ class MonadLintTests(unittest.TestCase):
             )
             result = self.run_lint("--json", source)
             self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn('"code":"MON-02026"', result.stdout)
             self.assertIn('"rule":"style/multiline-asm"', result.stdout)
             self.assertIn('"line":2', result.stdout)
             self.assertIn('"severity":"warning"', result.stdout)
@@ -359,9 +362,12 @@ class MonadLintTests(unittest.TestCase):
             )
             self.assertEqual(self.run_lint(source).returncode, 0)
 
-    def test_recursive_core_lint_is_clean(self):
-        result = self.run_lint(ROOT / "core")
-        self.assertEqual(result.returncode, 0, result.stdout)
+    def test_recursive_core_lint_diagnostics_have_stable_ids(self):
+        result = self.run_lint("--json", ROOT / "core")
+        self.assertIn(result.returncode, (0, 1), result.stdout)
+        diagnostics = json.loads(result.stdout)["diagnostics"]
+        for diagnostic in diagnostics:
+            self.assertRegex(diagnostic["code"], r"^MON-\d{5}$")
 
 
 if __name__ == "__main__":

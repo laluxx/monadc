@@ -1,0 +1,27 @@
+:TEST-ID tests.proofs.constructive-substitution
+:TEST-TIER regression
+:TEST-SECTION proofs
+:TEST-CONTEXT monadc.context.test-contracts.constructive-proofs
+:TEST-PURPOSE Typed simultaneous substitution preserves derivation types and avoids binder capture.
+:TEST-ATOM Substitution contracts a typed beta redex and weakens images under lambda without capturing the bound variable.
+:TEST-EXPECT compile,run
+:TEST-QUALITY constructive-proof-regression
+:TEST-CLI-TARGET proofs
+
+import Logic.Derivation
+import Logic.Derivation.Indexed
+import Logic.Derivation.Substitution
+
+module Main
+
+tests
+  assert-eq (quotation-valid? Empty TInt beta-reduced) True
+    "Substitution contracts a typed beta redex without changing its type"
+  assert-eq (term-equal? (quote-term Empty beta-reduced)
+    (TPlus (TInteger 4) (TInteger 3))) True
+    "The newest variable is replaced by the supplied image"
+  assert-eq (quotation-valid? Empty (Arrow TInt TInt) capture-free) True
+    "Substitution under a lambda preserves the inner binder"
+  assert-eq (term-equal? (quote-term Empty capture-free)
+    (TLambda "v0" TInt (TPlus (TInteger 7) (TVar "v0")))) True
+    "A replacement for the outer variable does not capture the lambda variable"

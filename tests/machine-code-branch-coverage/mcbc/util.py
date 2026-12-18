@@ -17,7 +17,7 @@ COVERAGE_BUILD_DIR = ROOT / "build-coverage"
 SUBSYSTEMS: list[tuple[str, str]] = [
     ("src/emit/", "emit"),
     ("src/tooling/linker/", "linker"),
-    ("src/glyph/", "glyph"),
+    ("src/HIR/", "hir"),
     ("src/qtt/", "qtt"),
     ("src/concurrency/", "concurrency"),
     ("src/effects/", "effects"),

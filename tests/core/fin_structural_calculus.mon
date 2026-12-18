@@ -1,0 +1,89 @@
+:TEST-ID tests.core.fin.structural-calculus
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Finite ordinal folds, selections, injections, and product bijections work without importing Mat.
+:TEST-ATOM Structural index operations preserve bounds and order, including empty domains and sum/product round trips.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/fin/structural-calculus
+
+import Data.Nat
+import Data.Fin
+import Data.Either
+import Data.Tuple
+
+module Main
+
+
+define fin-test-two :: Nat
+  S (S Z)
+
+
+define fin-test-three :: Nat
+  S (S (S Z))
+
+
+define fin-test-decimal :: Fin n -> Int -> Int
+  index accumulated -> accumulated * 10 + (fin-to-int index) + 1
+
+
+define fin-test-sum-code :: Either (Fin m) (Fin n) -> Int
+  [Left index] -> fin-to-int index
+  [Right index] -> 100 + (fin-to-int index)
+
+
+define fin-test-optional-code :: Fin n? -> Int
+  nil -> -1
+  index -> fin-to-int index
+
+
+tests
+  assert-eq (fold-fin Z 7 (i acc -> 999)) 7 "empty right fold preserves its seed"
+  assert-eq (fold-fin-forward Z 7 (i acc -> 999)) 7 "empty forward fold preserves its seed"
+  assert-eq (fold-fin (S Z) 0 fin-test-decimal) 1 "singleton fold visits zero"
+  assert-eq (fold-fin fin-test-three 0 fin-test-decimal) 321 "right fold combines highest coordinate first"
+  assert-eq (fold-fin-forward fin-test-three 0 fin-test-decimal) 123 "forward fold combines lowest coordinate first"
+  assert-eq (all-fin Z (i -> False)) True "empty universal predicate is true"
+  assert-eq (all-fin fin-test-three (i -> (fin-to-int i) < 3)) True "universal predicate visits bounded coordinates"
+  assert-eq (all-fin fin-test-three (i -> (fin-to-int i) < 2)) False "universal predicate observes the final coordinate"
+  assert-eq (fin-to-int (insert-index FZ (FS FZ))) 2 "insertion skips a deleted first coordinate"
+  assert-eq (fin-to-int (insert-index (FS FZ) FZ)) 0 "insertion preserves coordinates before the hole"
+  assert-eq (fin-to-int (insert-index (FS FZ) (FS FZ))) 2 "insertion skips an interior hole"
+  assert-eq (fin-to-int (last-index Z)) 0 "singleton last coordinate"
+  assert-eq (fin-to-int (last-index fin-test-two)) 2 "last coordinate follows structural size"
+  assert-eq (right? (split-last Z FZ)) True "singleton index is its final slot"
+  assert-eq (left? (split-last fin-test-two FZ)) True "augmented prefix remains spatial"
+  assert-eq (right? (split-last fin-test-two (last-index fin-test-two))) True "last-index selects the final slot"
+  assert-eq (fin-test-sum-code (split-sum Z fin-test-two (FS FZ))) 101 "empty left summand sends every index right"
+  assert-eq (fin-test-sum-code (split-sum fin-test-two Z (FS FZ))) 1 "empty right summand sends every index left"
+  assert-eq (all-fin fin-test-two (i ->
+    (fin-test-sum-code (split-sum fin-test-two fin-test-three (left-index fin-test-two fin-test-three i))) = (fin-to-int i))) True "left injection is a section"
+  assert-eq (all-fin fin-test-three (i ->
+    (fin-test-sum-code (split-sum fin-test-two fin-test-three (right-index fin-test-two fin-test-three i))) = (100 + (fin-to-int i)))) True "right injection is a section"
+  assert-eq (fin-to-int (swap-index FZ (FS FZ) FZ)) 1 "swap sends first to second"
+  assert-eq (fin-to-int (swap-index FZ (FS FZ) (FS FZ))) 0 "swap sends second to first"
+  assert-eq (fin-to-int (swap-index FZ FZ (FS FZ))) 1 "coincident swap preserves other coordinates"
+  assert-eq (all-fin fin-test-three (i ->
+    (fin-to-int (swap-index FZ (FS (FS FZ)) (swap-index FZ (FS (FS FZ)) i))) = (fin-to-int i))) True "swapping twice restores every coordinate"
+  assert-eq (all-fin (nat-mul Z fin-test-three) (i -> False)) True "empty first product dimension has no slots"
+  assert-eq (all-fin (nat-mul fin-test-two Z) (i -> False)) True "empty second product dimension has no slots"
+  assert-eq (all-fin (nat-mul fin-test-two fin-test-three) (slot ->
+    (fin-to-int (join-product fin-test-two fin-test-three
+      (fst (split-product fin-test-two fin-test-three slot))
+      (snd (split-product fin-test-two fin-test-three slot)))) = (fin-to-int slot))) True "product pairing repairs every row-major slot"
+  assert-eq (all-fin fin-test-two (i -> all-fin fin-test-three (j ->
+    (fin-to-int (fst (split-product fin-test-two fin-test-three (join-product fin-test-two fin-test-three i j)))) = (fin-to-int i)))) True "product unpairing preserves every first coordinate"
+  assert-eq (all-fin fin-test-two (i -> all-fin fin-test-three (j ->
+    (fin-to-int (snd (split-product fin-test-two fin-test-three (join-product fin-test-two fin-test-three i j)))) = (fin-to-int j)))) True "product unpairing preserves every second coordinate"
+  assert-eq (fin-test-optional-code (fin-at? Z Z)) -1 "empty domain rejects zero ordinal"
+  assert-eq (fin-test-optional-code (fin-at? fin-test-three fin-test-two)) 2 "bounded conversion accepts the last ordinal"
+  assert-eq (fin-test-optional-code (fin-at? fin-test-three fin-test-three)) -1 "bounded conversion rejects its exclusive bound"
+  assert-eq (fin-test-optional-code (first-satisfying-from Z Z (i -> True))) -1 "empty search has no result"
+  assert-eq (fin-test-optional-code (first-satisfying-from fin-test-three Z (i -> (fin-to-int i) >= 1))) 1 "search selects its first satisfying coordinate"
+  assert-eq (fin-test-optional-code (first-satisfying-from fin-test-three fin-test-two (i -> True))) 2 "search respects the inclusive starting ordinal"
+  assert-eq (fin-test-optional-code (first-satisfying-from fin-test-three fin-test-three (i -> True))) -1 "search rejects an out-of-range starting ordinal"
+  assert-eq (fin-test-optional-code (first-satisfying-from fin-test-three Z (i -> False))) -1 "unsatisfied search returns no result"
+  assert-eq (nat-to-int (ordinal (FS (FS FZ)))) 2 "ordinal observes structural successors"
+  assert-eq (before-boundary? FZ Z) False "empty prefix excludes zero"
+  assert-eq (before-boundary? (FS FZ) fin-test-two) True "prefix includes coordinates below its bound"
+  assert-eq (before-boundary? (FS (FS FZ)) fin-test-two) False "prefix excludes its boundary"

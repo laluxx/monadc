@@ -1,0 +1,177 @@
+#+TITLE: Checked Interactive Monad Readline — Cycle 11 Contract
+#+AUTHOR: human+ChatGPT
+#+DATE: 2026-10-21
+#+STARTUP: overview
+#+OPTIONS: toc:2 num:nil
+
+* Scope and public API
+
+The legacy =read-line=, =read-line-with-prompt= and =readline-status= APIs are
+unchanged; their old shared-status behavior remains explicitly unsafe. Cycle 10
+=read-line-result= and =read-line-with-prompt-result= continue to use the
+canonical/piped =IO.Console= reader and never switch terminal mode.
+
+Cycle 11 adds a separate *checked rich terminal editor*, exported by
+=IO.Readline=:
+
+| API | Effect/result | Role |
+|-----+---------------+------|
+| =read-key-fd-result= fd | =-io-> Either IOError Int= | Decode input into editor key, preserving read failure |
+| =read-line-edited-fd-result= input output prompt | =-io-> Either IOError [Int]= | Borrow descriptors; checked cbreak and editor |
+| =read-line-edited-result= prompt | =-io-> Either IOError [Int]= | stdin/stdout convenience |
+| =read-line-edited= () | =-io-> Either IOError [Int]= | Empty-prompt convenience |
+
+The byte list preserves raw octets; no UTF-8 decoding or grapheme-cell width
+calculation happens here. One-byte cursor positions are *not accurate* for
+multibyte UTF-8, combining marks, wide characters or wrapped terminal lines.
+Use this for byte-oriented/ASCII interactive editing until a Unicode terminal
+renderer exists. An arbitrary prompt is sent exactly as supplied; ANSI redraw
+uses CR, EL, and left-cursor CSI operations. A non-ANSI sink is not supported.
+
+The edited-FD API *requires a real terminal on the input*. A pipe or non-tty
+FD normally fails =TCGETS= and is returned as =Left (IOStatus status)=. Use the
+Cycle 10 canonical/piped API for redirected data instead. The descriptors
+are *borrowed* and must not be closed by the editor.
+
+* Lifecycle and failure ordering
+
+1. Write the full prompt with =write-text-all-result=; any error or
+   =IOWriteNoProgress= aborts *before* reading or changing terminal state.
+2. Read the termios snapshot and enter noncanonical, no-echo cbreak through
+   =tty-cbreak-mode-result=; setup failure propagates =IOStatus= without using
+   an uninitialized snapshot or attempting to restore an unacquired mode.
+3. Read editor keys using =read-byte-result=; returned EOF and actual read
+   failures never appear as fake negative key codes. Escape sequences are
+   bounded at 16 CSI bytes. A longer unterminated CSI produces
+   =IOInputSequenceTooLong=, not tail bytes as editor text. EOF inside an
+   escape reports =IOEndOfInput=.
+4. Every redraw segment (CR, prompt, bytes, clear-to-end, cursor reposition)
+   is checked. Exact text writes retry partial output; individual byte writes
+   reject zero progress. First redraw failure stops input consumption.
+5. Enter or CR submits *only after* its newline write succeeds, then adds the
+   submitted text to the shared history ring. CTRL-D on an empty line produces
+   =Left IOEndOfInput= without submission. CTRL-D with text means delete-forward.
+6. After successful cbreak setup, restoration via =tty-set-attr= is attempted
+   exactly once for success, EOF, input failure, search failure or output
+   failure. Failed restoration overrides a successful value; two failures
+   become =IOCombinedFailure primary restore=, preserving both causes.
+
+This is a *normal-return-and-error* lifecycle contract, not a process-wide
+resource-unwinding guarantee. SIGKILL, fatal signals, process termination,
+thread cancellation, asynchronous exceptions and nonlocal exits cannot be
+repaired by this Core function. The current cbreak mode leaves =ISIG= intact,
+so e.g. Ctrl-C may signal the process before this function restores termios.
+Production interactive shells need an independent process-level signal/tty
+restoration policy. The API does not pretend this is solved.
+
+* Editing semantics
+
+- Basic insertion, backspace, delete-forward, cursor movement, Home/End,
+  transpose and Emacs word operations use =Text.LineEditor= transitions.
+- Up/Down traverse the shared 64-entry history ring. The pending draft is
+  restored when navigation reaches the live newest position again. Local
+  history position, cursor, draft and kill text are stored in
+  =CheckedEditorState=, not the legacy shared history-position cell.
+- CTRL-K, CTRL-U, word deletion and CTRL-Y kill/yank use session-local kill
+  text. A no-op kill does not erase the last stored kill.
+- CTRL-R enters reverse search. The current match is redrawn; Enter accepts
+  it as the submitted line. CTRL-G cancels search and redraws the original
+  in-progress buffer. The first matching history entry is selected newest-first.
+- CSI/SS3 arrows, Home/End, 1~/3~/4~/7~/8~ are decoded; unsupported sequences
+  become harmless =key-function= keys; too-long sequences fail.
+  CSI modifiers are currently ignored,
+  not guessed as plain cursor movement. Unknown C0 controls are not inserted.
+- An isolated ESC waits for a second byte in blocking cbreak mode. A bounded
+  *length* is not a timeout: timeout-aware ESC recognition remains future work.
+- History is shared with the compatibility editor; as before, it is a bounded
+  process-global ring. Concurrent editor sessions sharing it are not isolated.
+
+* Offline reproducible acceptance
+
+#+begin_src sh
+python3 -B -m unittest -v core.tests.test_cycle11_checked_editor
+python3 -B -m unittest discover -s core/tests -p 'test_cycle*.py' -q
+#+end_src
+
+Source/contracts check the exported surface, exact write path, fail-closed
+setup, typed I/O, terminal restoration and buffer state. The independent
+Python editor injects short writes, zero-progress writes, read failures,
+mode failure, restoration failure and combined errors; randomized byte-edit
+sequences cover state/cursor restoration. A real *host* Linux PTY verifies
+cbreak attribute changes, byte delivery and restoration. These are not native
+Monad verification; they do not prove the compiler accepts the new syntax.
+
+* Native Core acceptance
+
+From the root of the actual compiler repository:
+
+#+begin_src sh
+bash core/tests/run_cycle11_native.sh
+#+end_src
+
+The runner first requires =build/bin/monad= and =./make=. It checks the IO,
+termios and LineEditor dependencies plus Readline, runs native embedded tests
+in the two editor modules, runs offline contracts, then =./make test-core=.
+It then builds the current-source probe at
+=core/tests/cycle11_checked_readline_probe.mon= and runs the compiled black-box
+PTY contracts. Set =MONAD_CYCLE11_PTY_PROBE= only to override that executable:
+
+#+begin_src sh
+MONAD_CYCLE11_PTY_PROBE=/absolute/path/to/compiled-editor-probe \
+  bash core/tests/run_cycle11_native.sh
+#+end_src
+
+The probe calls the checked editor against patched Core and:
+
+1. Call =IO.Readline.read-line-edited-result "edit> "= once (stdin/stdout
+   attached to the PTY by the runner).
+2. On =Right bytes=, print =<<MONAD_EDIT_OK:= followed by the returned ASCII
+   bytes and =>>= to stdout; exit 0.
+3. On =Left IOEndOfInput=, print =<<MONAD_EDIT_EOF>>=; exit 0.
+4. On any other =Left error=, print a diagnostic and exit nonzero.
+
+=cycle11_native_pty.py= launches that *actual executable* on a Linux PTY,
+injects cursor, kill/yank, deletion, submission and Ctrl-D bytes, validates
+framed results, and compares the original/current termios snapshots across
+runs. The script never substitutes a Python reimplementation for the probe.
+A missing/nonconforming executable yields =BLOCKED= or =FAIL=, not =PASS=.
+
+The shipped probe uses the repository's executable entry convention (=main 0=).
+The runner builds it with =build/bin/monad run= against this checkout before
+starting the PTY runner. A failed compilation or PTY case is a failure, not a
+source-only pass.
+
+The result is =[Int]= of raw octets, so the probe writes each byte directly
+with =write-byte=. It must not pass the list through =scalars->text=, which
+interprets values as Unicode scalar numbers rather than preserving the byte
+protocol.
+
+* Observed evidence / remaining risks
+
+Initial full-checkout run (2026-10-21): =bash core/tests/run_cycle11_native.sh=
+passed Core dependency checks, Readline and LineEditor embedded assertions,
+24/24 offline contract tests and =./make test-core= (67 modules, 1,278
+assertions), then failed the first compiled PTY case. The direct cbreak probe
+observed =c_lflag= corruption from =0x8a3b= to =0x2ae59551=.
+
+Resolved follow-up (2026-10-26): codegen now passes a multi-field local
+layout's native pointer, not the pointer-slot address, to =sys-ioctl=.
+=System.Posix.Term= selects raw/cbreak transforms before the syscall, avoiding
+an erased closure result at the native-layout boundary. The probe emits its
+returned octets byte-for-byte rather than using Unicode scalar encoding. A
+fresh probe built with the final compiler passed every Linux PTY case, and
+=cycle11_native_pty.py= verified exact termios restoration after each case.
+Focused embedded tests for =System.Posix.Term=, =Text.LineEditor= and
+=IO.Readline= passed; the focused Cycle 11 Python contract suite passed 23/23.
+
+The full native runner passes its Cycle 11 typechecks, embedded assertions and
+23 focused contracts, then stops at =./make test-core= while materializing
+=core/Mat.mon:5515= due to an unclosed test drawer. Mat.mon was not edited;
+the user explicitly excluded it. The separate compiled PTY acceptance above
+passes. Do not describe the full-Core runner as green until that out-of-scope
+discovery error is resolved.
+
+The compatibility editor remains unchecked, and process-level signal
+restoration, Unicode grapheme rendering, time-bounded standalone ESC,
+concurrent independent history, and terminal-width-aware redraw belong to
+separate future work.

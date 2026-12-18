@@ -165,6 +165,18 @@ bool native_emit_elf64_object_from_ir_set(
     const native_target_info_t *target, const char *path,
     const char *entry_symbol, bool tag_return, char *err, size_t err_len);
 
+/* Multi-function PE/COFF and Mach-O counterparts of ELF bundle emission. */
+bool native_emit_coff_x64_object_from_ir_set(
+    const ir_func_t *entry, const ir_func_t *funcs,
+    const char *const *func_names, size_t func_count,
+    const native_target_info_t *target, const char *path,
+    const char *entry_symbol, bool tag_return, char *err, size_t err_len);
+bool native_emit_macho_x64_object_from_ir_set(
+    const ir_func_t *entry, const ir_func_t *funcs,
+    const char *const *func_names, size_t func_count,
+    const native_target_info_t *target, const char *path,
+    const char *entry_symbol, bool tag_return, char *err, size_t err_len);
+
 bool obj_reloc_symbol(char *out, size_t out_len, const char *prefix,
                       const char *symbol);
 

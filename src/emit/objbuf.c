@@ -1,5 +1,5 @@
 /// objbuf.c — object byte buffer and relocation utilities
-//// Implementation
+//// Ownership, bounds, and deterministic little-endian output
 /* Growable byte buffer with LE primitive writers and patch points — the
  * substrate every object/JIT writer in this directory builds on. */
 #include "objbuf.h"
@@ -18,7 +18,7 @@ void obj_free(obj_buf_t *b) {
 
 static bool obj_reserve(obj_buf_t *b, size_t add) {
   size_t needed = 0;
-  if (!native_size_mul_ok(0, 0, &needed) || b->len > SIZE_MAX - add)
+  if (!b || b->len > SIZE_MAX - add)
     return false;
   needed = b->len + add;
   if (needed <= b->cap)
@@ -40,6 +40,10 @@ static bool obj_reserve(obj_buf_t *b, size_t add) {
 }
 
 bool obj_emit(obj_buf_t *b, const void *data, size_t len) {
+  if (!b || (len && !data))
+    return false;
+  if (!len)
+    return true; /* memcpy(NULL, NULL, 0) is UB under strict sanitizers. */
   if (!obj_reserve(b, len))
     return false;
   memcpy(b->data + b->len, data, len);
@@ -66,6 +70,10 @@ bool obj_pad_to(obj_buf_t *b, size_t align) {
 }
 
 bool obj_zero(obj_buf_t *b, size_t len) {
+  if (!b)
+    return false;
+  if (!len)
+    return true; /* never call memset on a null allocation, even for zero */
   if (!obj_reserve(b, len))
     return false;
   memset(b->data + b->len, 0, len);
@@ -96,21 +104,21 @@ bool obj_u64(obj_buf_t *b, uint64_t v) {
 }
 
 void obj_patch_u16(obj_buf_t *b, size_t off, uint16_t v) {
-  if (!b || !b->data || off + 2 > b->len)
+  if (!b || !b->data || off > b->len || b->len - off < 2)
     return;
   for (int i = 0; i < 2; i++)
     b->data[off + i] = (unsigned char)((v >> (i * 8)) & 0xff);
 }
 
 void obj_patch_u32(obj_buf_t *b, size_t off, uint32_t v) {
-  if (!b || !b->data || off + 4 > b->len)
+  if (!b || !b->data || off > b->len || b->len - off < 4)
     return;
   for (int i = 0; i < 4; i++)
     b->data[off + i] = (unsigned char)((v >> (i * 8)) & 0xff);
 }
 
 void obj_patch_u64(obj_buf_t *b, size_t off, uint64_t v) {
-  if (!b || !b->data || off + 8 > b->len)
+  if (!b || !b->data || off > b->len || b->len - off < 8)
     return;
   for (int i = 0; i < 8; i++)
     b->data[off + i] = (unsigned char)((v >> (i * 8)) & 0xff);

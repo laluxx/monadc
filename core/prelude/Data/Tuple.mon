@@ -1,117 +1,111 @@
-;;; Tuple.mon --- Product helpers
+;;; Tuple.mon --- The ordinary non-dependent binary product
 
 :author   Laluxx
-:version  0.3.0
-:keywords tuple pair product curry uncurry bimap fanout
+:version  1.0.0
+:keywords pair product projection cartesian functor
 
 ;;; Commentary:
 
- Tuple helpers for two-element products.
+ The language's native tuple syntax `(a,b)` is the ONE ordinary product
+ representation. In particular this module DOES NOT define another pair
+ datatype and does not turn dependent Sigma into a non-dependent tuple.
 
- Native tuple syntax is preferred over encoding pairs as ad-hoc lists.
- Both tuple type spellings are canonical:
+ This prelude module closes the explicit Data.Tuple import required by
+ Data.Fin, Data.List, Data.Relation, Data.Set, ContextMorphisms and
+ Sequence.Producer. The compiler still owns tuple formation and pattern
+ matching. Its native checker, not these equational definitions, decides
+ whether a tuple pattern is admissible in a given context.
 
-   (a, b)
-   (a b)
+ The categorical product laws are ordinary computations:
 
- and both denote the same two-element product type.
+   fst (x,y) = x                   snd (x,y) = y
+   (fst p,snd p) = p               swap (swap p) = p
+   map-pair id id = id             map-pair f g . map-pair h k
+                                       = map-pair (f . h) (g . k)
 
- This module intentionally stays focused on binary products.  Nested product
- transformations such as reassociation can be added later once nested tuple
- codegen and printing are fully stable.
+ These equations do not assert proof irrelevance, UIP, or any equation
+ between arbitrary identity witnesses of a dependent Sigma fibre.
 
 ;;; Code:
 
-import Data.Bool
+import Data.Eq
 
 module Data.Tuple
- [fst snd swap pair dup
-  curry uncurry
-  bimap first second both fanout]
+  [fst snd swap pair
+   map-fst map-snd map-pair
+   curry uncurry reassociate-left reassociate-right]
 
 
-method fst :: (a, b) -> a
-  :doc "Return the first component of a pair."
-  pair -> (pair 0)
+;;; I. Projections are eliminations of the native product
+
+define fst :: (a,b) -> a
+  (x,_) -> x
 
 
-method snd :: (a, b) -> b
-  :doc "Return the second component of a pair."
-  pair -> (pair 1)
+define snd :: (a,b) -> b
+  (_,y) -> y
 
 
-method swap :: (a, b) -> (b, a)
-  :doc "Swap the components of a pair."
-  pair -> ((pair 1), (pair 0))
+define pair :: a -> b -> (a,b)
+  x y -> (x,y)
 
 
-method pair :: a -> b -> (a, b)
-  :doc "Construct a pair from two values."
-  x y -> (x, y)
+instance (Eq a, Eq b) => Eq (a,b)
+  eq? left right ->
+    (if (eq? (fst left) (fst right))
+      (eq? (snd left) (snd right))
+      False)
 
 
-method dup :: a -> (a, a)
-  :doc "Duplicate a value into a homogeneous pair."
-  x -> (x, x)
+define swap :: (a,b) -> (b,a)
+  (x,y) -> (y,x)
 
 
-method curry :: ((a, b) -> c) -> a -> b -> c
-  :doc "Convert a function on a pair into a curried function."
-  f x y -> f (x, y)
+;;; II. Cartesian action, entirely on the original product
+
+define map-fst :: (a -> c) -> (a,b) -> (c,b)
+  f (x,y) -> (f x,y)
 
 
-method uncurry :: (a -> b -> c) -> (a, b) -> c
-  :doc "Convert a curried function into a function on a pair."
-  f pair -> (f (pair 0) (pair 1))
+define map-snd :: (b -> d) -> (a,b) -> (a,d)
+  g (x,y) -> (x,g y)
 
 
-method bimap :: (a -> c) -> (b -> d) -> (a, b) -> (c, d)
-  :doc "Map the first component with F and the second component with G."
-  f g pair -> (f (pair 0), g (pair 1))
+define map-pair :: (a -> c) -> (b -> d) -> (a,b) -> (c,d)
+  f g (x,y) -> (f x,g y)
 
 
-method first :: (a -> c) -> (a, b) -> (c, b)
-  :doc "Map the first component of a pair."
-  f pair -> (f (pair 0), (pair 1))
+define curry :: ((a,b) -> c) -> a -> b -> c
+  f x y -> f (x,y)
 
 
-method second :: (b -> c) -> (a, b) -> (a, c)
-  :doc "Map the second component of a pair."
-  f pair -> ((pair 0), f (pair 1))
+define uncurry :: (a -> b -> c) -> (a,b) -> c
+  f (x,y) -> f x y
 
 
-method both :: (a -> b) -> (a, a) -> (b, b)
-  :doc "Map both components of a homogeneous pair with the same function."
-  f pair -> (f (pair 0), f (pair 1))
+;;; III. Associativity is an isomorphism, not a silent coercion
+
+define reassociate-left :: (a,(b,c)) -> ((a,b),c)
+  (x,(y,z)) -> ((x,y),z)
 
 
-method fanout :: (a -> b) -> (a -> c) -> a -> (b, c)
-  :doc "Apply two functions to the same value and pair their results."
-  f g x -> (f x, g x)
+define reassociate-right :: ((a,b),c) -> (a,(b,c))
+  ((x,y),z) -> (x,(y,z))
+
+
+define add-pair :: (Int, Int) -> Int
+  value -> (fst value) + (snd value)
 
 
 tests
-  :fst:
-  assert-eq (fst (pair 1 2)) 1 "fst via pair"
-  assert-eq (fst (pair 42 99)) 42 "fst different values"
-  assert-eq (fst (pair 0 0)) 0 "fst equal components"
+  assert-eq (fst (11,29)) 11 "product first projection"
+  assert-eq (snd (11,29)) 29 "product second projection"
+  assert-eq (swap (swap (11,29))) (11,29) "swap involution"
+  assert-eq (map-fst (lambda (x) (x + 1)) (11,29)) (12,29) "mapping first coordinate"
+  assert-eq (map-snd (lambda (x) (x + 1)) (11,29)) (11,30) "mapping second coordinate"
+  assert-eq (map-pair (lambda (x) (x + 1)) (lambda (x) (x + 2)) (11,29)) (12,31) "ordinary product bifunctor"
+  assert-eq (uncurry (lambda (x y) (x + y)) (11,29)) 40 "uncurry consumes native pair"
+  assert-eq (curry add-pair 11 29) 40 "curry preserves inputs"
+  assert-eq (reassociate-right (reassociate-left (1,(2,3)))) (1,(2,3)) "associativity inverse"
 
-  :fst:
-  :snd:
-  assert-eq (snd (pair 3 4)) 4 "snd via pair"
-  assert-eq (snd (pair 42 99)) 99 "snd different values"
-  assert-eq (snd (pair 0 0)) 0 "snd equal components"
-
-  :snd:
-  :swap:
-  assert-eq (fst (swap (pair 5 6))) 6 "swap exchanges fst"
-  assert-eq (snd (swap (pair 5 6))) 5 "swap exchanges snd"
-  assert-eq (fst (swap (swap (pair 1 2)))) 1 "swap self-inverse fst"
-  assert-eq (snd (swap (swap (pair 1 2)))) 2 "swap self-inverse snd"
-
-  :swap:
-  :dup:
-  assert-eq (fst (dup 7)) 7 "dup first"
-  assert-eq (snd (dup 7)) 7 "dup second"
-  assert-eq (fst (dup 0)) 0 "dup zero"
-  :dup:
+;;; Tuple.mon ends here

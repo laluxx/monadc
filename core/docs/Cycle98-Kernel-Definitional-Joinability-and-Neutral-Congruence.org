@@ -1,0 +1,218 @@
+#+TITLE: Cycle 98 — Kernel-Owned Definitional Joinability and Neutral Congruence
+#+AUTHOR: Laluxx
+#+VERSION: 0.1.0
+#+KEYWORDS: Monad Agda.Core self-hosting typed conversion neutrality dependent congruence
+
+* I. Abstract
+
+Cycle 97 unified five *head* computation rules: beta, constructor iota,
+the dependent projections and reflexive J. It also constructed a typed
+weak-head normalizer with explicit computation bounds. Neither subsystem
+can decide whether two different input terms are convertible unless a
+caller supplies an exact reduction transcript or one expected normal form.
+
+Cycle 98 adds a proof-producing, kernel-owned comparison of *two* terms,
+not of an untyped pair of evaluator results. The implementation has three
+layers: (1) the original KernelHasType checker establishes both endpoint
+judgments at one stated type, (2) two bounded certified weak-head computations
+reduce the respective endpoints, and (3) either the resulting heads are
+structurally equal or typed congruence is checked on smaller neutral pieces.
+
+The algorithm consumes the existing Term n = SCExpr n, KernelSignature,
+KernelHasType, KernelConverts and the Cycle 97 head-evaluation machinery.
+It adds no independent evaluator, term syntax, global registry or axioms.
+
+* II. Judgment and scope
+
+Let K be a single admitted kernel signature and Γ a kernel-valid dependent
+context. The judgment implemented in Monad is:
+
+             K; Γ ⊢ t ≡ u : A
+
+It implies the independently reconstructed premises
+
+             K; Γ ⊢ t : A       K; Γ ⊢ u : A
+
+and its erasure to the original KernelConverts conversion judgment. A
+well-typed Boolean result is not a proof. In particular no inhabitant of
+KernelDefinitionalEquality is created from a string comparison, from a
+successful call to an untyped evaluator, or from a user-provided certificate.
+
+Both endpoints and the common type remain indices of every constructor.
+Consequently an implementation cannot use equality of two ill-typed normal
+forms to certify ill-typed source terms.
+
+* III. Typed head joinability
+
+A bounded computation establishes
+
+             K; Γ ⊢ t ↦* h : A
+             K; Γ ⊢ u ↦* h : A.
+
+The proof of K; Γ ⊢ t ≡ u : A is obtained by transitivity of t ≡ h and
+symmetry of u ≡ h. The source and target typings are extracted from the
+original reduction traces. A successful structural equality test returns
+propositional refl, so the middle term is literally identical in both
+traces. The checker never asks KernelConverts to trust the comparison tag.
+
+In Monad:
+
+  KDCommonHead : CheckedWeakHead K Γ t A → CheckedWeakHead K Γ u A
+               → weak-head-target left ≡ weak-head-target right
+               → KernelDefinitionalEquality K Γ t u A
+
+The equality's proof projection uses KCTransitive and KCSymmetric, preserving
+both independent step traces. If normalization is out of fuel while a
+supported redex remains, the comparison rejects; an incomplete prefix is
+not treated as a normal form.
+
+* IV. Reduction can expose congruence
+
+For example, if two distinct terms normalize to neutral expressions
+
+             f a       and       g b,
+
+the result need not be a syntactic common head. The comparison then
+checks congruence on the two computed endpoints. The enclosing certificate
+records the two typed head traces and the separately constructed neutral
+comparison. This uses the KDThroughHeads constructor, whose conversion
+projection is exactly:
+
+             t ≡ nf(t) ≡ nf(u) ≡ u.
+
+The comparison recursion has an independent depth bound. Head computation
+and recursive comparison have different budgets; one does not accidentally
+consume the other. Neither bound is a logical assumption or an estimate of
+normalization in the unrestricted language.
+
+* V. Neutral application congruence
+
+The safe application comparison is:
+
+       K; Γ ⊢ f ≡ g : Π(x : D).B
+       K; Γ ⊢ a ≡ b : D
+       K; Γ ⊢ f a : A
+       K; Γ ⊢ g b : A
+       -------------------------------
+       K; Γ ⊢ f a ≡ g b : A.
+
+The implementation first synthesizes the original function f, then checks
+g at exactly the same dependent Π type. Both arguments are checked at its
+original domain D. Both whole applications also already have independent
+proofs at the requested A. This prevents the familiar dependent error of
+assuming B[a] and B[b] are literally the same type without checking the
+required conversion.
+
+The source proof is not replaced with a proof for a re-encoded application
+spine. The original App constructors and original kernel types are used.
+
+* VI. Equality under a fixed binder
+
+Two annotated lambdas have congruent bodies when the annotation and
+expected Π domain are *identical* and the bodies compare under the same
+one-binder extension of Γ:
+
+       K; Γ, x : D ⊢ b ≡ c : B
+       -----------------------------------------
+       K; Γ ⊢ λ(x : D).b ≡ λ(x : D).c : Π(x : D).B.
+
+Each body is independently typechecked under the extended, certified
+context. This is judgmental congruence, not eta expansion or functional
+extensionality. The checker does not admit arbitrary conversion between
+differently typed binder domains; that requires a separate context transport
+and is not supplied in this cycle.
+
+The corresponding type-former rule is also deliberately restricted:
+
+       K; Γ, x : D ⊢ B ≡ C : U_k
+       -----------------------------------------
+       K; Γ ⊢ Π(x : D).B ≡ Π(x : D).C.
+
+A type derivation for each whole Π is required. The codomains are compared
+as terms in the *same* extended context and at the same universe.
+
+* VII. Neutral dependent projections
+
+For a stuck pair p and a convertible stuck pair q, source and target may
+remain neutral as first or second projections. Both p and q must inhabit
+one and the same Σ(x : D).B, and the complete projection endpoints must
+already have type A. Their comparison is then obtained from the original
+KCFirstCongruence or KCSecondCongruence.
+
+This reuses Cycle 96's dependent-fibre rule rather than erasing the type
+dependency of second projection. No projection conversion is manufactured
+from the mere fact that two pair-printouts are equal.
+
+* VIII. Atomic admission, compilation and negative tests
+
+The untrusted goal introduced by this cycle is:
+
+  GoalDefinitionalEquality comparisonBudget headBudget left right A.
+
+The compiler-facing worklist receives checked source typing, checked target
+typing, and KernelConverts evidence only after the *entire* comparison
+succeeds. A successful first goal never commits a later failed goal. The
+new Monad examples include:
+
+- a linked-family case and a beta computation joining at the same Shade;
+- application of one neutral function to definitionally equal arguments;
+- lambda-body congruence under one fixed type binder;
+- neutral first and second projections with convertible pair arguments;
+- different constructors, wrong expected types and wrong binder domains;
+- an ill-typed application, deliberately insufficient reduction fuel and
+  a valid first goal followed by a failing second goal.
+
+Tests exercise these contracts and a separately written finite Python
+model. The Python model is not part of the trusted kernel and does not
+replace native execution of the Monad definitions.
+
+* IX. Failure closure and mathematically unfinished work
+
+The implementation is intentionally incomplete as a conversion procedure.
+It rejects rather than guesses on:
+
+- nontrivial domain conversion for Π, Σ, or lambda binders;
+- conversion of records, fields, general constructors and arbitrary J
+  motives under congruence when their heads are not syntactically equal;
+- eta for functions and records, quotient-type rewriting and user rewrite
+  rules, coercion by equality reflection or UIP;
+- unfolding arbitrary recursive globals or reducing under all binders;
+- undecidable normalization paths or general meta/universe constraint
+  solving; and
+- any case whose type correctness cannot be reconstructed by the existing
+  KernelBidirectional checker.
+
+The supported conversion fragment is finite, explicitly bounded, and
+proof-producing. This does not establish global normalization, subject
+reduction for all Monad programs, universal Agda.Core parity, or the
+soundness of production monadc.
+
+* X. Runtime acceptance and trust statement
+
+Cycle 98's checkers are real Monad source with explicit algorithms, but
+there is still no production monadc driver in the supplied repository.
+Source-contract tests and independent finite models cannot establish that
+Monad parses, typechecks, or executes the new modules.
+
+Native acceptance must compile the actual Rules/KernelDefinitionalEquality
+and Checkers/KernelDefinitionalChecking modules, run every positive and
+negative Monad program, and independently check the emitted typing and
+conversion evidence. The release's native script reports BLOCKED if no
+working driver has been supplied; the reported source-level test count
+must never be interpreted as a native execution result.
+
+* XI. Next proof and engineering obligations
+
+1. Implement type-directed neutral comparison for further original SCExpr
+   constructors, with proof-producing congruence at the same kernel type.
+2. Add domain-context transport to compare dependent Π and Σ types with
+   convertible rather than syntactically identical domains.
+3. Reconstruct conversion certificates for the complete J motive and
+   datatype eliminator syntax when their terms normalize underneath.
+4. Integrate a real monadc driver to compile and independently replay the
+   Monad-written checker. Native acceptance takes precedence over inflated
+   feature-parity scores.
+
+The intended global invariant remains:
+
+   One SCExpr. One admitted KernelSignature. One proof-carrying kernel.

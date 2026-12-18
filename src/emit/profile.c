@@ -25,9 +25,10 @@ typedef struct {
   bool active;
 } loaded_profile_t;
 
-static loaded_profile_t loaded_profile;
-static uint64_t runtime_edges = 0;
-static uint64_t runtime_steps = 0;
+/* Loaded heat is thread-owned until native_profile_clear(). */
+static _Thread_local loaded_profile_t loaded_profile;
+static _Thread_local uint64_t runtime_edges = 0;
+static _Thread_local uint64_t runtime_steps = 0;
 
 void native_profile_set_runtime(uint64_t edges, uint64_t steps) {
   runtime_edges = edges;
@@ -177,7 +178,7 @@ uint64_t native_profile_loop_hot(size_t header_pc) {
   return n;
 }
 
-static bool fast_math_flag = false;
+static _Thread_local bool fast_math_flag = false;
 
 void native_set_fast_math(bool on) {
   fast_math_flag = on;

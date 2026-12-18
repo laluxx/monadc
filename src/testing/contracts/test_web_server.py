@@ -196,8 +196,20 @@ class WebServerExampleTests(unittest.TestCase):
                 self.assertIsNone(server.poll(), "one bad request stopped the server")
 
                 fdinfo = Path(f"/proc/{server.pid}/fdinfo")
-                descriptors = [p for p in fdinfo.iterdir() if int(p.name) > 2]
-                self.assertLessEqual(len(descriptors), 1, "accepted sockets leaked")
+                descriptors = []
+                for path in fdinfo.iterdir():
+                    if int(path.name) <= 2:
+                        continue
+                    try:
+                        target = os.readlink(f"/proc/{server.pid}/fd/{path.name}")
+                    except OSError:
+                        continue
+                    if target.startswith("socket:"):
+                        descriptors.append(path)
+                # Runtime-owned output-capture pipes are not sockets. Count
+                # the application listener and authenticated live-control
+                # listener; accepted client sockets must still be closed.
+                self.assertLessEqual(len(descriptors), 2, "accepted sockets leaked")
 
                 self.assertEqual(
                     len(children_file.read_text().split()),

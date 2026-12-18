@@ -1,0 +1,154 @@
+#+TITLE: Cycle 72 — Algebraic Datatypes Are Executable Monad Syntax
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:2
+
+* I. The principle
+
+Monad does not merely *describe* the syntax of other languages: a
+first-class, typed algebraic declaration is itself the generator of its
+constructors, pattern alternatives, dependent argument elaboration, and
+runtime canonical terms. No generated source form receives theorem authority
+by existing. The mathematical declaration, elaboration and evaluator share
+one =Term n = SCExpr n= and one capture-avoiding substitution engine.
+
+* II. Primary research
+
+- Jesper Cockx, Agda Core: https://github.com/jespercockx/agda-core
+- =src/Agda/Core/Syntax/Term.agda=, well-scoped constructors and case nodes.
+- =src/Agda/Core/Syntax/Signature.agda=, authoritative constructor inventory.
+- =src/Agda/Core/Rules/Typing.agda=, formal premises for constructors/cases.
+- =src/Agda/Core/Reduce.agda=, machine-driven constructor-case execution.
+- Agda 2.10 data language: https://agda.readthedocs.io/en/latest/language/data-types.html
+- Agda 2.10 records: https://agda.readthedocs.io/en/latest/language/record-types.html
+- Cockx, Agda Core: The Dream and the Reality:
+  https://jesper.cx/posts/agda-core.html
+
+The upstream case-tree choice matters: neither raw clause lists nor an
+unrestricted primitive eliminator is a satisfactory sole executable
+representation. Cycle 70's canonical =SCCase= and branch trees remain.
+
+* III. The actual Monad vertical slice
+
+** Declaration to grammar
+
+=Syntax.GeneratedGrammar= derives executable rules from =DataFamily= and
+=RecordFamily=. Rules preserve nominal owners, constructor telescopes,
+field dependencies, names and exact return index terms.
+
+=Modules.FirstClass.literal-executable-grammar= gives the previously
+metadata-only first-class =Literal= a way to produce execution-ready syntax.
+These grammar rules can be presented by different surface notations, but
+source ownership always resolves to the same nominal identity.
+
+** Grammar to canonical term
+
+=Checkers.AutomaticSyntax= compiles constructor calls into =SCConstructor= via
+the dependent constructor checker, record literals into =SCRecordValue= via
+the ordered dependent field checker, and case literals into =SCCase= via
+constructor coverage. Unknown, ambiguous, duplicate, wrong-owner and
+wrong-arity requests fail. Indexed constructor return terms are not replaced
+with a string name.
+
+** First-class dependent applications
+
+=Checkers.AutomaticDeclarations= carries parameterized datatypes as normal
+values; applying parameters uses the same checked substitution as modules,
+Π/Σ and constructor telescopes. Once fully applied, syntax generation is a
+total consequence of the resulting =DataBody= or =RecordBody=. Before then,
+there is no concrete constructor grammar to pretend to execute.
+
+** Exhaustive pattern programs
+
+=Checkers.AutomaticCases= checks scrutinee, motive and all constructor branches
+with the existing derivation-producing checker, producing a canonical case
+request and its dependent expected type. =CaseTrees.GeneratedCase= and
+=ConstructorCase.execute-compiled-case= operate on the SAME case/constructor
+syntax as the environment-machine evaluator.
+
+* IV. Trust separation — do not blur these judgments
+
+| Stage | Result | Certified theorem? |
+|-------+--------+--------------------|
+| First-class data/record value | =DataFamily=/=RecordFamily= | No |
+| Positive structural staging | =StagedFamily=, namespace/grammar | No |
+| Literal elaboration | scoped =SCExpr= candidate and expected type | No |
+| Branch preparation | checked premises and exact coverage | Not yet =TyCase= |
+| Native proof assistant | requires trusted inductive =HasType= and =Converts= evidence | Open |
+
+The present =CheckedSignature= certifies ordinary nonrecursive definitions.
+It does NOT yet admit inductive family declarations with constructors as
+kernel-owned global members. Consequently, the new source emits genuinely
+executable constructor syntax but it is not yet a production-admitted
+inductive theorem. A parser success cannot fabricate a constructor
+formation derivation or enable impossible-pattern elimination.
+
+* V. Concrete compiler requirements (no lowering the source language)
+
+1. Permit the Monad-written =DataFamily= / =RecordFamily= / =Module= values,
+   GADTs, dependent indexes, erased instance binders and rich Unicode syntax.
+2. Hook the Unicode reader to the generated grammar rather than a manually
+   maintained mapping for each declared datatype.
+3. Preserve scope revisions, constructor owners, stable IDs, source spans,
+   index arguments and typed substitutions into native HIR.
+4. Extend kernel-owned =Signature= and =CheckedSignature= with inductive/record
+   declarations and genuinely proof-producing introduction/elimination rules.
+5. Check constructor target index telescopes and positivity, coverage,
+   termination and explicit impossibility evidence before admission.
+6. Add proof-relevant =TyCon=, =TyRecord=, =TyProj=, =TyCase= and =ConvIota=
+   constructors, then check subject reduction for all new eliminations.
+7. Recheck every admitted declaration independently of generated syntax and
+   prevent stale/forged registry and origin observations.
+8. Execute =Syntax.GeneratedGrammar= through the repository's native
+   =build/bin/monad= test path. This narrow module gate now passes; the
+   dependent elaborator and production reader/kernel integration remain open.
+
+* VI. Reproducible checks and their limitations
+
+- Build first with =./make all=.
+- =bash core/tests/run_cycle72_monadc.sh=
+- =bash core/tests/run_cycle72_generated_syntax.sh= compiles the Agda syntax
+  model to JavaScript and executes positive/negative constructor lookup cases.
+- Validate clean replay of released Cycle 71 + strict Cycle 72 =core/= delta.
+- The JavaScript runner executes =Cycle72.GeneratedSyntax=, a finite Agda
+  proof model; the native runner separately executes the Monad
+  =Syntax.GeneratedGrammar= module and its seven runtime assertions. Neither
+  runner establishes production parser registration or certified inductive
+  admission. The missing scope-graph and kernel-admission interfaces
+  documented above still block the full compiler path.
+
+* VII. Consequence — Cycle 73 and beyond
+
+** Cycle 73 — Certified self-hosted inductive signatures
+
+Consume =GeneratedGrammar=, =AutomaticDeclarations=, =FamilyAdmission= and
+=CheckedSignature= to create an actual kernel-owned first-class inductive
+signature. The new inductive signature must be proof-indexed and contain
+well-formed family and constructor telescope evidence, including unique
+owner/constructor identities. No raw =Grammar= constructor is authority.
+
+** Cycle 74 — Indexed eliminator and ι-proof objects
+
+Extend =Rules.Typing= and =Rules.ConversionEvidence= with constructor,
+record, projection, case and ι rules. Indexed coverage may omit arms ONLY
+when a trusted disjointness/unification proof is available. Prove typed
+elaboration and subject reduction for the executable case-tree machine.
+
+** Cycle 75 — Compiler-generated Unicode literals and module transport
+
+Wire the concrete reader and first-class parameterized =module ... where=
+syntax to these generated rules. Support instantiation, imports, opening,
+renaming, instance resolution and erased binders without changing nominal
+origin or exposing proof-irrelevant runtime data.
+
+** Subsequent cycles — genuine self-hosting / bootstrap
+
+Prioritize the production compiler source and its HIR interface. A self-hosting
+claim requires =monadc= compiling the Monad-written checker, independent
+kernel replay and mechanical proof checking. A count of Python contract
+checks cannot substitute for any of those conditions.
+
+* VIII. Stopping rule
+
+Do NOT stop at Cycle 72. Stop only when Monad can elaborate and run its own
+Agda Core, with the minimal trusted bootstrap identified and all target
+language rules checked or explicitly rejected.

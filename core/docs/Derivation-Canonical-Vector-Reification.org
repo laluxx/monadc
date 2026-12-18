@@ -1,0 +1,214 @@
+#+TITLE: Monad · Cycle 37 · Canonical injections as indexed programs
+#+SUBTITLE: Agda-style equations, immutable images, puncture inverses, and a small trust boundary
+#+DATE: 2026-10-31
+#+STARTUP: overview
+
+* 0. Principle: the code should resemble the theorem
+
+The source belongs to Monad, but its architecture should be recognizable
+from a corresponding Agda development. We preserve familiar names =Fin=,
+=Vec=, =Injection=, =Cons=, and a single structural eliminator. Their types
+carry index transitions, and each recursive equation corresponds to a
+mathematical inference step. No speculative mixfix or decorative syntax
+was needed.
+
+This is a *language implementation specification*. Its Monad files have
+not been accepted by a production compiler. The accompanying Agda proof
+candidates have not been typechecked. The reference model is executable
+finite evidence and never issues trusted theorem certificates.
+
+* 1. A finite map as immutable data
+
+For =n,m : Nat=, an immutable vector of length =n= is the extensional
+presentation of a finite map =Fin n → Fin m=:
+
+#+begin_example
+  images : Vec n (Fin m)
+
+  lookup  : Vec n A → Fin n → A
+  tabulate : (Fin n → A) → Vec n A
+
+  lookup (tabulate f) i ≡ f i                  [pointwise β]
+  tabulate (lookup xs) ≡ xs                    [η, dependent induction]
+#+end_example
+
+These are separate proof obligations: the published implementation does
+not silently assert vector η as a compiler definitional equality.
+
+The distinction between =f= and =xs= matters. An ordinary Monad closure
+can be effectful, diverge, or change results between calls. Tabulation
+creates one snapshot: each finite index is queried once. The resulting
+vector is stable; it is *not* proof that the original closure was pure,
+total, or extensional.
+
+* 2. Puncturing is a partial inverse, not a default value
+
+Let =h : Fin (S m)= be an index omitted by the insertion =insₕ=.
+The inverse is defined precisely on its complement:
+
+#+begin_example
+  h : Fin (S m)     x : Fin (S m)      h ≢ x
+  ─────────────────────────────────────────────  PunchOut
+                  removeₕ x : Fin m
+
+  remove-index? : Fin (S m) → Fin (S m) → Maybe (Fin m)
+  remove-index? h h = nil
+
+  removeₕ (insₕ i)           ≡ i            [left inverse]
+  insₕ (removeₕ x)          ≡ x            [right inverse, h ≢ x]
+#+end_example
+
+An arbitrary =Fin m= cannot be returned at the hole. In particular, when
+=m = 0=, =Fin 0= is empty. The old Cycle 36 fallback (=FZ=) for an
+unreachable deletion branch was computationally defensive but was not a
+mathematical inverse. Cycle 37 **removes that fallback** altogether: no fallback is permitted.
+
+The Agda development =Cycle37.Puncture= expresses the negative equality
+hypothesis explicitly, then states and constructs the two inverse lemmas.
+Its proofs are pointwise and do not require function extensionality,
+proof irrelevance, K/UIP, classical choice, or an axiom.
+
+* 3. Lifting puncturing over a vector
+
+#+begin_example
+  h : Fin (S m)      xs : Vec n (Fin (S m))
+  ───────────────────────────────────────────────  Puncture
+         puncture h xs : Maybe (Vec n (Fin m))
+
+  puncture h []       = just []
+  puncture h (x ∷ xs) =
+    case remove-index? h x of
+      nil    → nil
+      just y → (y ∷_) <$> puncture h xs
+#+end_example
+
+The optional eliminator cannot silently manufacture =Fin m=. At each
+step, it preserves the length index. A collision with the head is
+rejected immediately. In a dependently typed implementation, the
+=Nothing= case records failure to find a punctured vector; it must not be
+reinterpreted as a trusted proof of non-injectivity of an arbitrary
+runtime closure.
+
+* 4. Canonical injection normal form
+
+The constructor already introduced in Cycle 36 is retained:
+
+#+begin_example
+     h : Fin (S m)      tail : Injection (Fin n) (Fin m)
+     ──────────────────────────────────────────────────── Cons
+          Cons h tail : Injection (Fin (S n)) (Fin (S m))
+
+     ⟦Cons h tail⟧ FZ     ≡ h
+     ⟦Cons h tail⟧ (FS i) ≡ insₕ (⟦tail⟧ i)
+#+end_example
+
+Its denotation is injective by constructor separation, omission of the
+head by =insₕ=, and injectivity of the tail. Thus the successful result
+of =reify-image-vector?= is a *structurally sound injection term*; the
+Boolean test does not promote raw functions to a trusted GADT.
+
+#+begin_src monad
+method reify-image-vector? :: (m : Nat) -> Vec n (Fin m) ->
+                              (Injection (Fin n) (Fin m))?
+  m [] -> empty-injection-fin m
+  (S m) [head . tail] ->
+    puncture-image-vector? head tail
+      | nil -> nil
+      | residual ->
+          reify-image-vector? m residual
+            | nil -> nil
+            | injection -> ConsFinInjection head injection
+#+end_src
+
+The positive-vector/zero-codomain clause is impossible because it would
+have to bind an element of =Fin Z=. There is no catch-all clause and no
+runtime exception. The recursion decreases the vector length, and in
+the positive case the codomain size as well. This makes the intended
+termination argument visible at the call site.
+
+* 5. What is guaranteed by mathematics; what remains unproved
+
+** Structural soundness, by constructor
+
+Every =Injection= constructor must preserve injectivity. A trusted general
+function bundle may eventually be added *only* with independent proof
+and totality/effect evidence. There is no public unchecked constructor.
+
+** Canonical completeness, still an open mechanical proof
+
+For any finite injective =f : Fin n → Fin m=, its vector =tabulate f= has
+no duplicate values, so every head deletion is defined. Induction on =n=
+then produces a Cons-chain denoting =f= pointwise:
+
+#+begin_example
+      inj f : ∀ x y → f x ≡ f y → x ≡ y
+      ─────────────────────────────────────────────── ReifyComplete
+      ∃ t : Injection (Fin n) (Fin m), ∀ i → ⟦t⟧ i ≡ f i
+#+end_example
+
+The inductive argument is stated in prose and exercised by finite
+exhaustion, but has **not** yet been accepted as a general Agda theorem.
+The inverse-of-insertion is a prerequisite, not a shortcut to the full
+proof. Proof of uniqueness must be *pointwise* over images; different
+structural terms can denote the same injection.
+
+** Totality and trust boundaries
+
+  1. =Vec= construction and =Fin= recursion should be checked total by
+     the future native Monad totality checker.
+  2. Sampling a raw function into a vector is an I/O/effect/termination
+     boundary. Do not present that callback as pure without evidence.
+  3. Reference success, native compilation, and kernel certification are
+     three different statuses. No reference Boolean issues =Proof=.
+  4. An index injection is not automatically a well-typed *dependent
+     context embedding*. Telescope types and substitutions still matter.
+
+* 6. Module ownership and style guide for future Monad cycles
+
+=Data.Fin= owns the index and its puncture operation. =Data.Vec= owns the
+length-indexed observations. =Data.Injection= owns structural evidence and
+reification. =Data.Embedding= wraps that evidence; it must not implement
+another collision search. This respects Monad's no-foreign-module-method
+rule without creating fake owner types.
+
+Prefer one polymorphic type signature followed by exhaustive, top-level
+pattern clauses. Align successor and empty cases. Let constructor-result
+indices eliminate impossible patterns. Use true Unicode symbols where
+semantically helpful: Γ, Δ, ⊢, ∀, ∃, Σ, Π, ≡, ≢, ↣, ↠, ⊥, and ↦. Do not
+introduce a mixfix name unless the notation improves an actual binding
+or elimination rule. Reserve =!= for negation as Monad already defines it;
+do not conflate a Boolean negation with a proof of =⊥=.
+
+For language/compiler implementation, the following must eventually be
+specified and supported: implicit indexed arguments, clause coverage,
+constructor disjointness, impossible-pattern elaboration, termination
+on structurally smaller vectors, and the no-forged-evidence authority
+boundary. Parsing richer Unicode alone is not sufficient.
+
+* 7. Independent evidence and prior art
+
+- =tests/cycle37_vector_reference.py= is a new independent Python
+  interpretation, separate from the Cycle 36 reifiers.
+- =tests/test_cycle37_vector.py= exhaustively checks all small finite
+  injections, colliding tuples, puncture inverses, snapshot call counts,
+  canonical Cons denotation, and negative values/out-of-range inputs.
+- =proofs/Cycle37/Puncture.agda= submits two-sided inverse and uniqueness
+  proof candidates (mechanical acceptance still OPEN).
+- Agda =Data.Fin.Properties= gives =punchIn=, =punchOut=, and their
+  injectivity/inverse lemmas:
+  https://agda.github.io/agda-stdlib/master/Data.Fin.Properties.html
+- Agda =Data.Vec.Base= provides =tabulate=, =lookup=, =allFin=, and
+  induction on length-indexed vectors:
+  https://agda.github.io/agda-stdlib/master/Data.Vec.Base.html
+- Agda function-definition reference documents coverage, impossible
+  patterns, and termination checking:
+  https://agda.readthedocs.io/en/stable/language/function-definitions.html
+
+* 8. Explicit research backlog
+
+- [ ] Mechanically typecheck =Cycle37.Puncture= with =--safe --without-K=.
+- [ ] Mechanize head/tail decomposition and finite Cons completeness.
+- [ ] Prove canonical reification pointwise unique for each image vector.
+- [ ] Implement and validate native Monad pattern coverage and totality.
+- [ ] Develop type-preserving finite context embeddings over telescopes.
+- [ ] Add budget-aware effectful snapshotting without disguising UNKNOWN.

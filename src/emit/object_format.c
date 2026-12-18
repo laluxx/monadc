@@ -6,23 +6,20 @@
  * Object format dispatch: routes machine-form to the correct object
  * encoder (x64, aarch64) and format writer (ELF, COFF, Mach-O).
  */
-#include "objbuf.h"
+#include "emit_compat.h"
 #include "emit_internal.h"
-
+#include "objbuf.h"
 
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-
-
-static bool i386_obj_reserve_relocs(i386_obj_reloc_t **data,
-                                       size_t *cap, size_t want,
-                                       char *err, size_t err_len) {
+static bool i386_obj_reserve_relocs(i386_obj_reloc_t **data, size_t *cap,
+                                    size_t want, char *err, size_t err_len) {
   if (!data || !cap) {
     native_set_err(err, err_len,
-                      "i386 ELF object writer: invalid relocation buffer");
+                   "i386 ELF object writer: invalid relocation buffer");
     return false;
   }
   if (want <= *cap)
@@ -37,13 +34,13 @@ static bool i386_obj_reserve_relocs(i386_obj_reloc_t **data,
   }
   if (next > SIZE_MAX / sizeof(**data)) {
     native_set_err(err, err_len,
-                      "i386 ELF object writer: relocation buffer too large");
+                   "i386 ELF object writer: relocation buffer too large");
     return false;
   }
   i386_obj_reloc_t *grown = realloc(*data, next * sizeof(*grown));
   if (!grown) {
     native_set_err(err, err_len,
-                      "i386 ELF object writer: relocation allocation failed");
+                   "i386 ELF object writer: relocation allocation failed");
     return false;
   }
   *data = grown;
@@ -51,24 +48,21 @@ static bool i386_obj_reserve_relocs(i386_obj_reloc_t **data,
   return true;
 }
 
-
 /*
  * ELF32/ELF64, COFF, and Mach-O packaging over encoded code, symbols, and
  * relocation records produced by the architecture encoders.
  */
 
-
 static bool elf64_write_sym(obj_buf_t *b, uint32_t name, unsigned info,
-                               uint16_t shndx, uint64_t value,
-                               uint64_t size) {
+                            uint16_t shndx, uint64_t value, uint64_t size) {
   return obj_u32(b, name) && obj_u8(b, info) && obj_u8(b, 0) &&
          obj_u16(b, shndx) && obj_u64(b, value) && obj_u64(b, size);
 }
 
 static bool elf64_write_sh(obj_buf_t *b, uint32_t name, uint32_t type,
-                              uint64_t flags, uint64_t offset, uint64_t size,
-                              uint32_t link, uint32_t info, uint64_t align,
-                              uint64_t entsize) {
+                           uint64_t flags, uint64_t offset, uint64_t size,
+                           uint32_t link, uint32_t info, uint64_t align,
+                           uint64_t entsize) {
   return obj_u32(b, name) && obj_u32(b, type) && obj_u64(b, flags) &&
          obj_u64(b, 0) && obj_u64(b, offset) && obj_u64(b, size) &&
          obj_u32(b, link) && obj_u32(b, info) && obj_u64(b, align) &&
@@ -76,25 +70,24 @@ static bool elf64_write_sh(obj_buf_t *b, uint32_t name, uint32_t type,
 }
 
 static bool elf64_write_file(const char *path, const unsigned char *data,
-                                size_t len, char *err, size_t err_len) {
+                             size_t len, char *err, size_t err_len) {
   FILE *out = fopen(path, "wb");
   if (!out) {
-    native_set_err(err, err_len,
-                      "x86-64 ELF object writer: cannot open %s: %s", path,
-                      strerror(errno));
+    native_set_err(err, err_len, "x86-64 ELF object writer: cannot open %s: %s",
+                   path, strerror(errno));
     return false;
   }
   bool ok = fwrite(data, 1, len, out) == len;
   if (fclose(out) != 0)
     ok = false;
   if (!ok)
-    native_set_err(err, err_len,
-                      "x86-64 ELF object writer: failed writing %s", path);
+    native_set_err(err, err_len, "x86-64 ELF object writer: failed writing %s",
+                   path);
   return ok;
 }
 
 static bool obj_sym_name8_or_str(obj_buf_t *b, const char *name,
-                                    uint32_t str_off) {
+                                 uint32_t str_off) {
   char fixed[8] = {0};
   size_t n = name ? strlen(name) : 0;
   if (n <= 8) {
@@ -105,18 +98,18 @@ static bool obj_sym_name8_or_str(obj_buf_t *b, const char *name,
 }
 
 static bool coff_write_sym(obj_buf_t *b, const char *name,
-                              uint32_t long_name_off, uint32_t value,
-                              int16_t section, uint16_t type,
-                              unsigned storage_class) {
+                           uint32_t long_name_off, uint32_t value,
+                           int16_t section, uint16_t type,
+                           unsigned storage_class) {
   return obj_sym_name8_or_str(b, name, long_name_off) && obj_u32(b, value) &&
          obj_u16(b, (uint16_t)section) && obj_u16(b, type) &&
          obj_u8(b, storage_class) && obj_u8(b, 0);
 }
 
 static bool native_emit_coff_x64_object_code(
-    const unsigned char *code, size_t code_len,
-    const x64_obj_reloc_t *relocs, size_t reloc_count, const char *path,
-    const char *symbol_name, char *err, size_t err_len) {
+    const unsigned char *code, size_t code_len, const x64_obj_reloc_t *relocs,
+    size_t reloc_count, const char *path, const char *symbol_name, char *err,
+    size_t err_len) {
   if (!code || !path || !symbol_name || !symbol_name[0]) {
     native_set_err(err, err_len, "x86-64 COFF object writer: missing input");
     return false;
@@ -137,7 +130,7 @@ static bool native_emit_coff_x64_object_code(
   const size_t symtab_off = reloc_off + reloc_size;
 
   if (!x64_obj_collect_reloc_symbols(relocs, reloc_count, reloc_symbols,
-                                        &reloc_symbol_count, err, err_len))
+                                     &reloc_symbol_count, err, err_len))
     goto done;
   if (!obj_u32(&strings, 0))
     goto done;
@@ -156,7 +149,7 @@ static bool native_emit_coff_x64_object_code(
   obj_patch_u32(&strings, 0, (uint32_t)strings.len);
 
   uint32_t nsyms = (uint32_t)(2 + reloc_symbol_count);
-  if (!obj_u16(&file, 0x8664) ||       /* IMAGE_FILE_MACHINE_AMD64 */
+  if (!obj_u16(&file, 0x8664) || /* IMAGE_FILE_MACHINE_AMD64 */
       !obj_u16(&file, (uint16_t)section_count) || !obj_u32(&file, 0) ||
       !obj_u32(&file, (uint32_t)symtab_off) || !obj_u32(&file, nsyms) ||
       !obj_u16(&file, 0) || !obj_u16(&file, 0))
@@ -164,9 +157,8 @@ static bool native_emit_coff_x64_object_code(
 
   char sec_name[8] = {0};
   memcpy(sec_name, ".text", 5);
-  if (!obj_emit(&file, sec_name, sizeof(sec_name)) ||
-      !obj_u32(&file, 0) || !obj_u32(&file, 0) ||
-      !obj_u32(&file, (uint32_t)code_len) ||
+  if (!obj_emit(&file, sec_name, sizeof(sec_name)) || !obj_u32(&file, 0) ||
+      !obj_u32(&file, 0) || !obj_u32(&file, (uint32_t)code_len) ||
       !obj_u32(&file, (uint32_t)text_off) ||
       !obj_u32(&file, (uint32_t)(reloc_count ? reloc_off : 0)) ||
       !obj_u32(&file, 0) || !obj_u16(&file, (uint16_t)reloc_count) ||
@@ -178,7 +170,7 @@ static bool native_emit_coff_x64_object_code(
     goto done;
   for (size_t i = 0; i < reloc_count; ++i) {
     int sym_i = x64_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                        relocs[i].symbol);
+                                     relocs[i].symbol);
     if (sym_i < 0)
       goto done;
     if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) ||
@@ -190,8 +182,8 @@ static bool native_emit_coff_x64_object_code(
       !coff_write_sym(&file, symbol_name, def_name_off, 0, 1, 0x20, 2))
     goto done;
   for (size_t i = 0; i < reloc_symbol_count; ++i) {
-    if (!coff_write_sym(&file, reloc_symbols[i], reloc_name_offs[i], 0, 0,
-                           0x20, 2))
+    if (!coff_write_sym(&file, reloc_symbols[i], reloc_name_offs[i], 0, 0, 0x20,
+                        2))
       goto done;
   }
   if (!obj_emit(&file, strings.data, strings.len))
@@ -215,9 +207,9 @@ static bool macho_write_padded_name(obj_buf_t *b, const char *name) {
 }
 
 static bool native_emit_macho_x64_object_code(
-    const unsigned char *code, size_t code_len,
-    const x64_obj_reloc_t *relocs, size_t reloc_count, const char *path,
-    const char *symbol_name, char *err, size_t err_len) {
+    const unsigned char *code, size_t code_len, const x64_obj_reloc_t *relocs,
+    size_t reloc_count, const char *path, const char *symbol_name, char *err,
+    size_t err_len) {
   if (!code || !path || !symbol_name || !symbol_name[0]) {
     native_set_err(err, err_len, "x86-64 Mach-O object writer: missing input");
     return false;
@@ -233,7 +225,7 @@ static bool native_emit_macho_x64_object_code(
            symbol_name);
 
   if (!x64_obj_collect_reloc_symbols(relocs, reloc_count, reloc_symbols,
-                                        &reloc_symbol_count, err, err_len))
+                                     &reloc_symbol_count, err, err_len))
     goto done;
   if (!obj_u8(&strtab, 0))
     goto done;
@@ -257,16 +249,15 @@ static bool native_emit_macho_x64_object_code(
   const uint32_t strsize = (uint32_t)strtab.len;
 
   if (!obj_u32(&file, 0xfeedfacf) || !obj_u32(&file, 0x01000007) ||
-      !obj_u32(&file, 3) || !obj_u32(&file, 1) ||
-      !obj_u32(&file, 2) || !obj_u32(&file, sizeofcmds) ||
-      !obj_u32(&file, 0) || !obj_u32(&file, 0))
+      !obj_u32(&file, 3) || !obj_u32(&file, 1) || !obj_u32(&file, 2) ||
+      !obj_u32(&file, sizeofcmds) || !obj_u32(&file, 0) || !obj_u32(&file, 0))
     goto done;
 
   if (!obj_u32(&file, 0x19) || !obj_u32(&file, seg_cmdsize) ||
       !macho_write_padded_name(&file, "") || !obj_u64(&file, 0) ||
       !obj_u64(&file, code_len) || !obj_u64(&file, text_off) ||
-      !obj_u64(&file, code_len) || !obj_u32(&file, 7) ||
-      !obj_u32(&file, 5) || !obj_u32(&file, 1) || !obj_u32(&file, 0))
+      !obj_u64(&file, code_len) || !obj_u32(&file, 7) || !obj_u32(&file, 5) ||
+      !obj_u32(&file, 1) || !obj_u32(&file, 0))
     goto done;
   if (!macho_write_padded_name(&file, "__text") ||
       !macho_write_padded_name(&file, "__TEXT") || !obj_u64(&file, 0) ||
@@ -284,13 +275,12 @@ static bool native_emit_macho_x64_object_code(
     goto done;
   for (size_t i = 0; i < reloc_count; ++i) {
     int sym_i = x64_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                        relocs[i].symbol);
+                                     relocs[i].symbol);
     if (sym_i < 0)
       goto done;
     uint32_t word = (uint32_t)(1 + sym_i) | (1u << 24) | (2u << 25) |
                     (1u << 27) | (2u << 28); /* pcrel long extern branch */
-    if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) ||
-        !obj_u32(&file, word))
+    if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) || !obj_u32(&file, word))
       goto done;
   }
   if (!obj_u32(&file, def_name_off) || !obj_u8(&file, 0x0f) ||
@@ -331,8 +321,7 @@ static bool obj_sleb128(obj_buf_t *b, int64_t value) {
   while (more) {
     unsigned char byte = (unsigned char)(value & 0x7f);
     value >>= 7;
-    if ((value == 0 && !(byte & 0x40)) ||
-        (value == -1 && (byte & 0x40)))
+    if ((value == 0 && !(byte & 0x40)) || (value == -1 && (byte & 0x40)))
       more = false;
     else
       byte |= 0x80;
@@ -353,7 +342,7 @@ static int native_debug_line_cmp(const void *lhs, const void *rhs) {
 }
 
 static uint32_t elf_shstr_offset(const char *table, size_t table_len,
-                                    const char *name) {
+                                 const char *name) {
   if (!table || !name)
     return 0;
   size_t off = 1;
@@ -371,18 +360,16 @@ static uint32_t elf_shstr_offset(const char *table, size_t table_len,
  * when the object is linked at any address, without inventing absolute
  * addresses in a relocatable object.
  */
-bool native_build_debug_line(
-    const native_debug_line_t *lines, size_t line_count, size_t text_len,
-    obj_buf_t *out, size_t *base_reloc_offset, size_t *base_def_index,
-    char *err, size_t err_len) {
-  if (!out || !base_reloc_offset || !base_def_index ||
-      (!lines && line_count))
+bool native_build_debug_line(const native_debug_line_t *lines,
+                             size_t line_count, size_t text_len, obj_buf_t *out,
+                             size_t *base_reloc_offset, size_t *base_def_index,
+                             char *err, size_t err_len) {
+  if (!out || !base_reloc_offset || !base_def_index || (!lines && line_count))
     return false;
   out->len = 0;
   if (!line_count)
     return true;
-  native_debug_line_t *ordered =
-      calloc(line_count, sizeof(*ordered));
+  native_debug_line_t *ordered = calloc(line_count, sizeof(*ordered));
   const char **files = calloc(line_count, sizeof(*files));
   unsigned *file_ids = calloc(line_count, sizeof(*file_ids));
   if (!ordered || !files || !file_ids) {
@@ -396,9 +383,8 @@ bool native_build_debug_line(
   qsort(ordered, line_count, sizeof(*ordered), native_debug_line_cmp);
   size_t file_count = 0;
   for (size_t i = 0; i < line_count; ++i) {
-    const char *file = ordered[i].file && ordered[i].file[0]
-                           ? ordered[i].file
-                           : "<source>";
+    const char *file =
+        ordered[i].file && ordered[i].file[0] ? ordered[i].file : "<source>";
     size_t file_id = 0;
     for (; file_id < file_count; ++file_id)
       if (strcmp(files[file_id], file) == 0)
@@ -413,23 +399,19 @@ bool native_build_debug_line(
   if (!obj_u16(out, 4))
     goto oom;
   size_t header_len_off = out->len;
-  if (!obj_u32(out, 0) ||
-      !obj_u8(out, 1) ||       /* minimum instruction length */
-      !obj_u8(out, 1) ||       /* maximum operations per instruction */
-      !obj_u8(out, 1) ||       /* default_is_stmt */
-      !obj_u8(out, (unsigned char)-5) ||
-      !obj_u8(out, 14) ||
-      !obj_u8(out, 13))
+  if (!obj_u32(out, 0) || !obj_u8(out, 1) || /* minimum instruction length */
+      !obj_u8(out, 1) || /* maximum operations per instruction */
+      !obj_u8(out, 1) || /* default_is_stmt */
+      !obj_u8(out, (unsigned char)-5) || !obj_u8(out, 14) || !obj_u8(out, 13))
     goto oom;
-  static const unsigned char standard_lengths[12] =
-      {0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1};
+  static const unsigned char standard_lengths[12] = {0, 1, 1, 1, 1, 0,
+                                                     0, 0, 0, 0, 0, 1};
   if (!obj_emit(out, standard_lengths, sizeof(standard_lengths)) ||
       !obj_u8(out, 0)) /* include_directories terminator */
     goto oom;
   for (size_t i = 0; i < file_count; ++i) {
     if (!obj_emit(out, files[i], strlen(files[i]) + 1) ||
-        !obj_uleb128(out, 0) || !obj_uleb128(out, 0) ||
-        !obj_uleb128(out, 0))
+        !obj_uleb128(out, 0) || !obj_uleb128(out, 0) || !obj_uleb128(out, 0))
       goto oom;
   }
   if (!obj_u8(out, 0)) /* file_names terminator */
@@ -469,8 +451,7 @@ bool native_build_debug_line(
     previous_offset = ordered[i].offset;
   }
   if (text_len >= previous_offset &&
-      (!obj_u8(out, 2) ||
-       !obj_uleb128(out, text_len - previous_offset)))
+      (!obj_u8(out, 2) || !obj_uleb128(out, text_len - previous_offset)))
     goto oom;
   /*
    * DW_LNE_end_sequence
@@ -478,7 +459,7 @@ bool native_build_debug_line(
   if (!obj_u8(out, 0) || !obj_u8(out, 1) || !obj_u8(out, 1))
     goto oom;
   obj_patch_u32(out, header_len_off,
-                   (uint32_t)(program_off - (header_len_off + 4)));
+                (uint32_t)(program_off - (header_len_off + 4)));
   obj_patch_u32(out, 0, (uint32_t)(out->len - 4));
   free(ordered);
   free(files);
@@ -496,9 +477,10 @@ oom:
 /*
  * Emit a compact CodeView C13 line subsection for COFF consumers.
  */
-static bool native_build_codeview_lines(
-    const native_debug_line_t *lines, size_t line_count, size_t code_len,
-    const char *path, obj_buf_t *out, char *err, size_t err_len) {
+static bool native_build_codeview_lines(const native_debug_line_t *lines,
+                                        size_t line_count, size_t code_len,
+                                        const char *path, obj_buf_t *out,
+                                        char *err, size_t err_len) {
   if (!out || (!lines && line_count))
     return false;
   out->len = 0;
@@ -509,28 +491,25 @@ static bool native_build_codeview_lines(
   size_t name_len = strlen(path && path[0] ? path : "monad");
   size_t obj_payload = 4 + name_len + 1;
   if (obj_payload > UINT16_MAX - 2 ||
-      !obj_u16(out, (uint16_t)(obj_payload + 2)) ||
-      !obj_u16(out, 0x1101) || !obj_u32(out, 0) ||
+      !obj_u16(out, (uint16_t)(obj_payload + 2)) || !obj_u16(out, 0x1101) ||
+      !obj_u32(out, 0) ||
       !obj_emit(out, path && path[0] ? path : "monad", name_len + 1))
     goto fail;
   while (out->len & 3u)
     if (!obj_u8(out, 0))
       goto fail;
   size_t payload = 12 + 12 + line_count * 8;
-  if (payload > UINT16_MAX - 2 ||
-      !obj_u16(out, (uint16_t)(payload + 2)) ||
-      !obj_u16(out, 0x00f2) || !obj_u32(out, 0) ||
-      !obj_u16(out, 1) || !obj_u16(out, 0) ||
-      !obj_u32(out, (uint32_t)code_len) || !obj_u32(out, 0) ||
-      !obj_u32(out, (uint32_t)line_count) ||
+  if (payload > UINT16_MAX - 2 || !obj_u16(out, (uint16_t)(payload + 2)) ||
+      !obj_u16(out, 0x00f2) || !obj_u32(out, 0) || !obj_u16(out, 1) ||
+      !obj_u16(out, 0) || !obj_u32(out, (uint32_t)code_len) ||
+      !obj_u32(out, 0) || !obj_u32(out, (uint32_t)line_count) ||
       !obj_u32(out, (uint32_t)(line_count * 8)))
     goto fail;
   for (size_t i = 0; i < line_count; ++i) {
     uint32_t line = lines[i].line ? lines[i].line : 1;
     uint32_t column = lines[i].column ? lines[i].column : 1;
     uint32_t flags = (line & 0x00ffffffu) | ((column & 0x7fu) << 24);
-    if (!obj_u32(out, (uint32_t)lines[i].offset) ||
-        !obj_u32(out, flags))
+    if (!obj_u32(out, (uint32_t)lines[i].offset) || !obj_u32(out, flags))
       goto fail;
   }
   while (out->len & 3u)
@@ -544,11 +523,10 @@ fail:
 }
 
 static bool native_emit_elf64_x64_object_bundle_code(
-    const unsigned char *code, size_t code_len,
-    const x64_obj_reloc_t *relocs, size_t reloc_count,
-    const x64_obj_symbol_def_t *defs, size_t def_count, const char *path,
-    const native_debug_line_t *debug_lines, size_t debug_line_count,
-    char *err, size_t err_len) {
+    const unsigned char *code, size_t code_len, const x64_obj_reloc_t *relocs,
+    size_t reloc_count, const x64_obj_symbol_def_t *defs, size_t def_count,
+    const char *path, const native_debug_line_t *debug_lines,
+    size_t debug_line_count, char *err, size_t err_len) {
   if (!code || !path || !defs || def_count == 0) {
     native_set_err(err, err_len, "x86-64 ELF object writer: missing input");
     return false;
@@ -571,8 +549,8 @@ static bool native_emit_elf64_x64_object_bundle_code(
           &reloc_symbol_count, err, err_len))
     goto done;
 
-  const char shstr[] =
-      "\0.text\0.rela.text\0.data\0.debug_line\0.rela.debug_line\0.symtab\0.strtab\0.shstrtab\0";
+  const char shstr[] = "\0.text\0.rela.text\0.data\0.debug_line\0.rela.debug_"
+                       "line\0.symtab\0.strtab\0.shstrtab\0";
   const uint32_t sh_text = elf_shstr_offset(shstr, sizeof(shstr), ".text");
   const uint32_t sh_rela_text =
       elf_shstr_offset(shstr, sizeof(shstr), ".rela.text");
@@ -581,10 +559,8 @@ static bool native_emit_elf64_x64_object_bundle_code(
       elf_shstr_offset(shstr, sizeof(shstr), ".debug_line");
   const uint32_t sh_rela_debug_line =
       elf_shstr_offset(shstr, sizeof(shstr), ".rela.debug_line");
-  const uint32_t sh_symtab =
-      elf_shstr_offset(shstr, sizeof(shstr), ".symtab");
-  const uint32_t sh_strtab =
-      elf_shstr_offset(shstr, sizeof(shstr), ".strtab");
+  const uint32_t sh_symtab = elf_shstr_offset(shstr, sizeof(shstr), ".symtab");
+  const uint32_t sh_strtab = elf_shstr_offset(shstr, sizeof(shstr), ".strtab");
   const uint32_t sh_shstrtab =
       elf_shstr_offset(shstr, sizeof(shstr), ".shstrtab");
   /*
@@ -619,9 +595,8 @@ static bool native_emit_elf64_x64_object_bundle_code(
     goto done;
   uint32_t sec_debug = have_debug ? (have_data ? 4u : 3u) : 0u;
   uint32_t sec_rela_debug = have_debug ? sec_debug + 1u : 0u;
-  uint32_t symtab_idx = have_debug
-                            ? sec_rela_debug + 1u
-                            : (have_data ? 4u : 3u);
+  uint32_t symtab_idx =
+      have_debug ? sec_rela_debug + 1u : (have_data ? 4u : 3u);
   uint32_t strtab_idx = symtab_idx + 1u;
   uint32_t shstrtab_idx = strtab_idx + 1u;
   if (!obj_u8(&strtab, 0))
@@ -644,14 +619,12 @@ static bool native_emit_elf64_x64_object_bundle_code(
     goto done;
   size_t data_off = file.len;
   if (have_data) {
-    if (!obj_emit(&file, code + data_start, data_len) ||
-        !obj_pad_to(&file, 8))
+    if (!obj_emit(&file, code + data_start, data_len) || !obj_pad_to(&file, 8))
       goto done;
   }
   size_t debug_off = file.len;
-  if (have_debug &&
-      (!obj_emit(&file, debug_line.data, debug_line.len) ||
-       !obj_pad_to(&file, 8)))
+  if (have_debug && (!obj_emit(&file, debug_line.data, debug_line.len) ||
+                     !obj_pad_to(&file, 8)))
     goto done;
   size_t rela_off = file.len;
   for (size_t i = 0; i < reloc_count; ++i) {
@@ -661,7 +634,7 @@ static bool native_emit_elf64_x64_object_bundle_code(
       sym_index = (uint32_t)(1 + def_i);
     } else {
       int ext_i = x64_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                          relocs[i].symbol);
+                                       relocs[i].symbol);
       if (ext_i < 0)
         goto done;
       sym_index = (uint32_t)(1 + def_count + (size_t)ext_i);
@@ -688,8 +661,8 @@ static bool native_emit_elf64_x64_object_bundle_code(
   if (!elf64_write_sym(&file, 0, 0, 0, 0, 0))
     goto done;
   for (size_t i = 0; i < def_count; ++i) {
-    bool in_data = have_data && defs[i].off >= data_start &&
-                   defs[i].off < data_end;
+    bool in_data =
+        have_data && defs[i].off >= data_start && defs[i].off < data_end;
     uint64_t value = in_data ? defs[i].off - data_start : defs[i].off;
     /*
      * Symbols living in the writable pool (string literals, consttab
@@ -697,9 +670,10 @@ static bool native_emit_elf64_x64_object_bundle_code(
      * typing them STT_FUNC in .text made strict consumers (the test
      * suite's internal ELF linker) reject otherwise-valid objects.
      */
-    unsigned info = in_data ? 0x11u /* GLOBAL|OBJECT */ : 0x12u /* GLOBAL|FUNC */;
-    if (!elf64_write_sym(&file, def_name_offs[i], info,
-                            in_data ? sec_data : 1, value, defs[i].size))
+    unsigned info =
+        in_data ? 0x11u /* GLOBAL|OBJECT */ : 0x12u /* GLOBAL|FUNC */;
+    if (!elf64_write_sym(&file, def_name_offs[i], info, in_data ? sec_data : 1,
+                         value, defs[i].size))
       goto done;
   }
   for (size_t i = 0; i < reloc_symbol_count; ++i) {
@@ -724,27 +698,26 @@ static bool native_emit_elf64_x64_object_bundle_code(
    */
   size_t shoff = file.len;
   if (!elf64_write_sh(&file, 0, 0, 0, 0, 0, 0, 0, 0, 0) ||
-      !elf64_write_sh(&file, sh_text, 1, 0x6, text_off, text_len, 0, 0,
-                         16, 0) ||
+      !elf64_write_sh(&file, sh_text, 1, 0x6, text_off, text_len, 0, 0, 16,
+                      0) ||
       !elf64_write_sh(&file, sh_rela_text, 4, 0, rela_off, rela_size,
-                         symtab_idx, 1, 8, 24))
+                      symtab_idx, 1, 8, 24))
     goto done;
   if (have_data &&
-      !elf64_write_sh(&file, sh_data, 1, 0x3, data_off, data_len, 0, 0,
-                         8, 0))
+      !elf64_write_sh(&file, sh_data, 1, 0x3, data_off, data_len, 0, 0, 8, 0))
     goto done;
   if (have_debug &&
-      (!elf64_write_sh(&file, sh_debug_line, 1, 0, debug_off,
-                          debug_line.len, 0, 0, 1, 0) ||
+      (!elf64_write_sh(&file, sh_debug_line, 1, 0, debug_off, debug_line.len, 0,
+                       0, 1, 0) ||
        !elf64_write_sh(&file, sh_rela_debug_line, 4, 0, rela_debug_off,
-                          rela_debug_size, symtab_idx, sec_debug, 8, 24)))
+                       rela_debug_size, symtab_idx, sec_debug, 8, 24)))
     goto done;
   if (!elf64_write_sh(&file, sh_symtab, 2, 0, symtab_off, symtab_size,
-                         strtab_idx, 1, 8, 24) ||
-      !elf64_write_sh(&file, sh_strtab, 3, 0, strtab_off, strtab_size, 0, 0,
-                         1, 0) ||
-      !elf64_write_sh(&file, sh_shstrtab, 3, 0, shstrtab_off, shstrtab_size,
-                         0, 0, 1, 0))
+                      strtab_idx, 1, 8, 24) ||
+      !elf64_write_sh(&file, sh_strtab, 3, 0, strtab_off, strtab_size, 0, 0, 1,
+                      0) ||
+      !elf64_write_sh(&file, sh_shstrtab, 3, 0, shstrtab_off, shstrtab_size, 0,
+                      0, 1, 0))
     goto done;
 
   file.data[0] = 0x7f;
@@ -778,11 +751,10 @@ done:
 }
 
 static bool native_emit_coff_x64_object_bundle_code(
-    const unsigned char *code, size_t code_len,
-    const x64_obj_reloc_t *relocs, size_t reloc_count,
-    const x64_obj_symbol_def_t *defs, size_t def_count, const char *path,
-    const native_debug_line_t *debug_lines, size_t debug_line_count,
-    char *err, size_t err_len) {
+    const unsigned char *code, size_t code_len, const x64_obj_reloc_t *relocs,
+    size_t reloc_count, const x64_obj_symbol_def_t *defs, size_t def_count,
+    const char *path, const native_debug_line_t *debug_lines,
+    size_t debug_line_count, char *err, size_t err_len) {
   if (!code || !path || !defs || def_count == 0) {
     native_set_err(err, err_len, "x86-64 COFF object writer: missing input");
     return false;
@@ -798,12 +770,13 @@ static bool native_emit_coff_x64_object_bundle_code(
   uint32_t *reloc_name_offs =
       calloc(X64_OBJ_MAX_RELOCS, sizeof(*reloc_name_offs));
   if (!reloc_symbols || !def_name_offs || !reloc_name_offs) {
-    native_set_err(err, err_len, "x86-64 COFF object writer: allocation failed");
+    native_set_err(err, err_len,
+                   "x86-64 COFF object writer: allocation failed");
     goto done;
   }
   const size_t header_size = 20;
   if (!native_build_codeview_lines(debug_lines, debug_line_count, code_len,
-                                      path, &debug, err, err_len))
+                                   path, &debug, err, err_len))
     goto done;
   const size_t section_count = debug.len ? 2 : 1;
   const size_t section_table_size = 40 * section_count;
@@ -871,7 +844,7 @@ static bool native_emit_coff_x64_object_bundle_code(
       sym_index = (uint32_t)(1 + def_i);
     } else {
       int ext_i = x64_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                          relocs[i].symbol);
+                                       relocs[i].symbol);
       if (ext_i < 0)
         goto done;
       sym_index = (uint32_t)(1 + def_count + (size_t)ext_i);
@@ -884,12 +857,12 @@ static bool native_emit_coff_x64_object_bundle_code(
     goto done;
   for (size_t i = 0; i < def_count; ++i) {
     if (!coff_write_sym(&file, defs[i].name, def_name_offs[i],
-                           (uint32_t)defs[i].off, 1, 0x20, 2))
+                        (uint32_t)defs[i].off, 1, 0x20, 2))
       goto done;
   }
   for (size_t i = 0; i < reloc_symbol_count; ++i) {
-    if (!coff_write_sym(&file, reloc_symbols[i], reloc_name_offs[i], 0, 0,
-                           0x20, 2))
+    if (!coff_write_sym(&file, reloc_symbols[i], reloc_name_offs[i], 0, 0, 0x20,
+                        2))
       goto done;
   }
   if (debug.len && !obj_emit(&file, debug.data, debug.len))
@@ -919,11 +892,10 @@ static bool macho_symbol_name(char *out, size_t out_len, const char *name) {
 }
 
 static bool native_emit_macho_x64_object_bundle_code(
-    const unsigned char *code, size_t code_len,
-    const x64_obj_reloc_t *relocs, size_t reloc_count,
-    const x64_obj_symbol_def_t *defs, size_t def_count, const char *path,
-    const native_debug_line_t *debug_lines, size_t debug_line_count,
-    char *err, size_t err_len) {
+    const unsigned char *code, size_t code_len, const x64_obj_reloc_t *relocs,
+    size_t reloc_count, const x64_obj_symbol_def_t *defs, size_t def_count,
+    const char *path, const native_debug_line_t *debug_lines,
+    size_t debug_line_count, char *err, size_t err_len) {
   if (!code || !path || !defs || def_count == 0) {
     native_set_err(err, err_len, "x86-64 Mach-O object writer: missing input");
     return false;
@@ -939,11 +911,11 @@ static bool native_emit_macho_x64_object_bundle_code(
   uint32_t *reloc_name_offs =
       calloc(X64_OBJ_MAX_RELOCS, sizeof(*reloc_name_offs));
   char (*macho_defs)[256] = calloc(def_count, sizeof(*macho_defs));
-  char (*macho_relocs)[256] =
-      calloc(X64_OBJ_MAX_RELOCS, sizeof(*macho_relocs));
-  if (!reloc_symbols || !def_name_offs || !reloc_name_offs ||
-      !macho_defs || !macho_relocs) {
-    native_set_err(err, err_len, "x86-64 Mach-O object writer: allocation failed");
+  char (*macho_relocs)[256] = calloc(X64_OBJ_MAX_RELOCS, sizeof(*macho_relocs));
+  if (!reloc_symbols || !def_name_offs || !reloc_name_offs || !macho_defs ||
+      !macho_relocs) {
+    native_set_err(err, err_len,
+                   "x86-64 Mach-O object writer: allocation failed");
     goto done;
   }
 
@@ -952,9 +924,9 @@ static bool native_emit_macho_x64_object_bundle_code(
           &reloc_symbol_count, err, err_len))
     goto done;
   size_t debug_base_reloc = 0, debug_base_def = 0;
-  if (!native_build_debug_line(
-          debug_lines, debug_line_count, code_len, &debug, &debug_base_reloc,
-          &debug_base_def, err, err_len))
+  if (!native_build_debug_line(debug_lines, debug_line_count, code_len, &debug,
+                               &debug_base_reloc, &debug_base_def, err,
+                               err_len))
     goto done;
   if (!obj_u8(&strtab, 0))
     goto done;
@@ -967,7 +939,7 @@ static bool native_emit_macho_x64_object_bundle_code(
   }
   for (size_t i = 0; i < reloc_symbol_count; ++i) {
     if (!macho_symbol_name(macho_relocs[i], sizeof(macho_relocs[i]),
-                              reloc_symbols[i]))
+                           reloc_symbols[i]))
       goto done;
     reloc_name_offs[i] = (uint32_t)strtab.len;
     if (!obj_emit(&strtab, macho_relocs[i], strlen(macho_relocs[i]) + 1))
@@ -987,16 +959,14 @@ static bool native_emit_macho_x64_object_bundle_code(
   const uint32_t strsize = (uint32_t)strtab.len;
 
   if (!obj_u32(&file, 0xfeedfacf) || !obj_u32(&file, 0x01000007) ||
-      !obj_u32(&file, 3) || !obj_u32(&file, 1) ||
-      !obj_u32(&file, 2) || !obj_u32(&file, sizeofcmds) ||
-      !obj_u32(&file, 0) || !obj_u32(&file, 0))
+      !obj_u32(&file, 3) || !obj_u32(&file, 1) || !obj_u32(&file, 2) ||
+      !obj_u32(&file, sizeofcmds) || !obj_u32(&file, 0) || !obj_u32(&file, 0))
     goto done;
   if (!obj_u32(&file, 0x19) || !obj_u32(&file, seg_cmdsize) ||
       !macho_write_padded_name(&file, "") || !obj_u64(&file, 0) ||
       !obj_u64(&file, code_len) || !obj_u64(&file, text_off) ||
-      !obj_u64(&file, code_len) || !obj_u32(&file, 7) ||
-      !obj_u32(&file, 5) || !obj_u32(&file, section_count) ||
-      !obj_u32(&file, 0))
+      !obj_u64(&file, code_len) || !obj_u32(&file, 7) || !obj_u32(&file, 5) ||
+      !obj_u32(&file, section_count) || !obj_u32(&file, 0))
     goto done;
   if (!macho_write_padded_name(&file, "__text") ||
       !macho_write_padded_name(&file, "__TEXT") || !obj_u64(&file, 0) ||
@@ -1007,12 +977,11 @@ static bool native_emit_macho_x64_object_bundle_code(
     goto done;
   if (section_count == 2) {
     if (!macho_write_padded_name(&file, "__debug_line") ||
-        !macho_write_padded_name(&file, "__DWARF") ||
-        !obj_u64(&file, 0) || !obj_u64(&file, debug.len) ||
-        !obj_u32(&file, debug_off) || !obj_u32(&file, 0) ||
-        !obj_u32(&file, 0) || !obj_u32(&file, 0) ||
-        !obj_u32(&file, 0) || !obj_u32(&file, 0) ||
-        !obj_u32(&file, 0) || !obj_u32(&file, 0))
+        !macho_write_padded_name(&file, "__DWARF") || !obj_u64(&file, 0) ||
+        !obj_u64(&file, debug.len) || !obj_u32(&file, debug_off) ||
+        !obj_u32(&file, 0) || !obj_u32(&file, 0) || !obj_u32(&file, 0) ||
+        !obj_u32(&file, 0) || !obj_u32(&file, 0) || !obj_u32(&file, 0) ||
+        !obj_u32(&file, 0))
       goto done;
   }
   if (!obj_u32(&file, 0x2) || !obj_u32(&file, sym_cmdsize) ||
@@ -1028,23 +997,22 @@ static bool native_emit_macho_x64_object_bundle_code(
       sym_index = (uint32_t)def_i;
     } else {
       int ext_i = x64_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                          relocs[i].symbol);
+                                       relocs[i].symbol);
       if (ext_i < 0)
         goto done;
       sym_index = (uint32_t)(def_count + (size_t)ext_i);
     }
-    uint32_t word = sym_index | (1u << 24) | (2u << 25) |
-                    (1u << 27) | (2u << 28); /* pcrel long extern branch */
-    if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) ||
-        !obj_u32(&file, word))
+    uint32_t word = sym_index | (1u << 24) | (2u << 25) | (1u << 27) |
+                    (2u << 28); /* pcrel long extern branch */
+    if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) || !obj_u32(&file, word))
       goto done;
   }
   if (debug.len && !obj_emit(&file, debug.data, debug.len))
     goto done;
   for (size_t i = 0; i < def_count; ++i) {
     if (!obj_u32(&file, def_name_offs[i]) || !obj_u8(&file, 0x0f) ||
-        !obj_u8(&file, 1) || !obj_u16(&file, 0) ||
-        !obj_u16(&file, 0) || !obj_u64(&file, defs[i].off))
+        !obj_u8(&file, 1) || !obj_u16(&file, 0) || !obj_u16(&file, 0) ||
+        !obj_u64(&file, defs[i].off))
       goto done;
   }
   for (size_t i = 0; i < reloc_symbol_count; ++i) {
@@ -1076,9 +1044,8 @@ done:
  * for translation validation, repeated compilation, and diagnostics. */
 static bool native_x64_append_phi_safe(
     obj_buf_t *code, x64_obj_symbol_def_t *defs, size_t *def_count,
-    x64_obj_reloc_t *relocs, size_t *reloc_count,
-    const ir_func_t *source, const native_target_info_t *target,
-    const char *symbol, bool tag_return,
+    x64_obj_reloc_t *relocs, size_t *reloc_count, const ir_func_t *source,
+    const native_target_info_t *target, const char *symbol, bool tag_return,
     native_debug_line_t **debug_lines, size_t *debug_line_count,
     size_t *debug_line_cap, char *err, size_t err_len) {
   bool has_phi = false;
@@ -1089,9 +1056,9 @@ static bool native_x64_append_phi_safe(
     }
   if (!has_phi)
     return x64_obj_append_function_debug(
-        code, defs, def_count, relocs, reloc_count, source, target,
-        symbol, tag_return, source, debug_lines, debug_line_count,
-        debug_line_cap, err, err_len);
+        code, defs, def_count, relocs, reloc_count, source, target, symbol,
+        tag_return, source, debug_lines, debug_line_count, debug_line_cap, err,
+        err_len);
   ir_func_t lowered = {0};
   if (!ir_func_clone(source, &lowered)) {
     native_set_err(err, err_len, "x86-64 IR fallback: cannot clone input IR");
@@ -1114,47 +1081,47 @@ static bool native_x64_append_phi_safe(
   }
   if (ok)
     ok = x64_obj_append_function_debug(
-        code, defs, def_count, relocs, reloc_count, &lowered, target,
-        symbol, tag_return, &lowered, debug_lines, debug_line_count,
-        debug_line_cap, err, err_len);
+        code, defs, def_count, relocs, reloc_count, &lowered, target, symbol,
+        tag_return, &lowered, debug_lines, debug_line_count, debug_line_cap,
+        err, err_len);
   ir_func_free(&lowered);
   return ok;
 }
 
-bool x64_obj_build_bundle(
-    const ir_func_t *rt_main, const ir_func_t *funcs,
-    const char *const *func_names, size_t func_count,
-    const native_target_info_t *target, const char *entry_symbol,
-    bool tag_return, obj_buf_t *code, x64_obj_symbol_def_t *defs,
-    size_t *def_count, x64_obj_reloc_t *relocs, size_t *reloc_count,
-    char *err, size_t err_len) {
+bool x64_obj_build_bundle(const ir_func_t *rt_main, const ir_func_t *funcs,
+                          const char *const *func_names, size_t func_count,
+                          const native_target_info_t *target,
+                          const char *entry_symbol, bool tag_return,
+                          obj_buf_t *code, x64_obj_symbol_def_t *defs,
+                          size_t *def_count, x64_obj_reloc_t *relocs,
+                          size_t *reloc_count, char *err, size_t err_len) {
   if (!rt_main || !target || !entry_symbol || !entry_symbol[0] || !code ||
-      !defs || !def_count || !relocs || !reloc_count ||
-      (func_count && !funcs))
+      !defs || !def_count || !relocs || !reloc_count || (func_count && !funcs))
     return false;
   *def_count = 0;
   *reloc_count = 0;
   for (size_t i = 0; i < func_count; ++i) {
-    const char *name = func_names && func_names[i] ? func_names[i] : "unknown_fn";
+    const char *name =
+        func_names && func_names[i] ? func_names[i] : "unknown_fn";
     char symbol[256];
     snprintf(symbol, sizeof(symbol), NATIVE_FMT_FN,
              target->symbol_prefix ? target->symbol_prefix : "", name);
-    if (!native_x64_append_phi_safe(
-            code, defs, def_count, relocs, reloc_count, &funcs[i], target,
-            symbol, false, NULL, NULL, NULL, err, err_len)) {
+    if (!native_x64_append_phi_safe(code, defs, def_count, relocs, reloc_count,
+                                    &funcs[i], target, symbol, false, NULL,
+                                    NULL, NULL, err, err_len)) {
       if (err && err_len && !err[0])
         native_set_err(err, err_len,
-                          "x86-64 object writer: function append failed for %s",
-                          symbol);
+                       "x86-64 object writer: function append failed for %s",
+                       symbol);
       return false;
     }
   }
   char entry[256];
-  snprintf(entry, sizeof(entry), "%s%s", target->symbol_prefix ? target->symbol_prefix : "",
-           entry_symbol);
-  if (!native_x64_append_phi_safe(
-          code, defs, def_count, relocs, reloc_count, rt_main, target,
-          entry, tag_return, NULL, NULL, NULL, err, err_len))
+  snprintf(entry, sizeof(entry), "%s%s",
+           target->symbol_prefix ? target->symbol_prefix : "", entry_symbol);
+  if (!native_x64_append_phi_safe(code, defs, def_count, relocs, reloc_count,
+                                  rt_main, target, entry, tag_return, NULL,
+                                  NULL, NULL, err, err_len))
     return false;
   if (!native_strtab_append_defs(code, defs, def_count, err, err_len))
     return false;
@@ -1175,8 +1142,7 @@ static bool native_x64_build_mixed_bundle_debug(
     native_debug_line_t **debug_lines, size_t *debug_line_count,
     size_t *debug_line_cap, char *err, size_t err_len) {
   if (!rt_main || !target || !entry_symbol || !entry_symbol[0] || !code ||
-      !defs || !def_count || !relocs || !reloc_count ||
-      (func_count && !funcs))
+      !defs || !def_count || !relocs || !reloc_count || (func_count && !funcs))
     return false;
   code->len = 0;
   *def_count = 0;
@@ -1188,7 +1154,8 @@ static bool native_x64_build_mixed_bundle_debug(
   if (debug_line_cap)
     *debug_line_cap = 0;
   for (size_t i = 0; i < func_count; ++i) {
-    const char *name = func_names && func_names[i] ? func_names[i] : "unknown_fn";
+    const char *name =
+        func_names && func_names[i] ? func_names[i] : "unknown_fn";
     char symbol[256];
     snprintf(symbol, sizeof(symbol), NATIVE_FMT_FN,
              target->symbol_prefix ? target->symbol_prefix : "", name);
@@ -1202,8 +1169,8 @@ static bool native_x64_build_mixed_bundle_debug(
     const size_t start_relocs = *reloc_count;
     const size_t start_debug = debug_line_count ? *debug_line_count : 0;
     mach_func_t mach = {0};
-    bool machine = mach_lower_ir(&funcs[i], &mach, target->caps, reason,
-                                     sizeof(reason));
+    bool machine =
+        mach_lower_ir(&funcs[i], &mach, target->caps, reason, sizeof(reason));
     if (machine)
       machine = x64_mach_append_function_debug(
           code, defs, def_count, relocs, reloc_count, &mach, target, symbol,
@@ -1231,7 +1198,7 @@ static bool native_x64_build_mixed_bundle_debug(
             code, defs, def_count, relocs, reloc_count, &funcs[i], target,
             symbol, false, debug_lines, debug_line_count, debug_line_cap,
             fallback_err, sizeof(fallback_err))) {
-      if (getenv("DUMP_MACH"))
+      if (emit_debug_env_enabled("DUMP_MACH"))
         fprintf(stderr, "native bundle fallback failed %s: machine=%s ir=%s\n",
                 symbol, reason[0] ? reason : "unsupported",
                 fallback_err[0] ? fallback_err : "unknown");
@@ -1252,8 +1219,8 @@ static bool native_x64_build_mixed_bundle_debug(
   const size_t start_relocs = *reloc_count;
   const size_t start_debug = debug_line_count ? *debug_line_count : 0;
   mach_func_t top_mach = {0};
-  bool machine = mach_lower_ir(rt_main, &top_mach, target->caps, reason,
-                                   sizeof(reason));
+  bool machine =
+      mach_lower_ir(rt_main, &top_mach, target->caps, reason, sizeof(reason));
   if (machine)
     machine = x64_mach_append_function_debug(
         code, defs, def_count, relocs, reloc_count, &top_mach, target, entry,
@@ -1268,14 +1235,14 @@ static bool native_x64_build_mixed_bundle_debug(
     *reloc_count = start_relocs;
     if (debug_line_count)
       *debug_line_count = start_debug;
-    if (getenv("DUMP_MACH"))
+    if (emit_debug_env_enabled("DUMP_MACH"))
       fprintf(stderr, "ENTRY-FALLBACK %s reason=%s\n", entry, reason);
     native_mach_note_encode(false, entry, reason);
     char fallback_err[256] = {0};
     if (!native_x64_append_phi_safe(
-            code, defs, def_count, relocs, reloc_count, rt_main, target,
-            entry, tag_return, debug_lines, debug_line_count,
-            debug_line_cap, fallback_err, sizeof(fallback_err))) {
+            code, defs, def_count, relocs, reloc_count, rt_main, target, entry,
+            tag_return, debug_lines, debug_line_count, debug_line_cap,
+            fallback_err, sizeof(fallback_err))) {
       native_set_err(
           err, err_len,
           "native function %s: machine form failed: %s; IR fallback failed: %s",
@@ -1298,8 +1265,8 @@ bool native_x64_build_mixed_bundle(
     const char *const *func_names, size_t func_count,
     const native_target_info_t *target, const char *entry_symbol,
     bool tag_return, obj_buf_t *code, x64_obj_symbol_def_t *defs,
-    size_t *def_count, x64_obj_reloc_t *relocs, size_t *reloc_count,
-    char *err, size_t err_len) {
+    size_t *def_count, x64_obj_reloc_t *relocs, size_t *reloc_count, char *err,
+    size_t err_len) {
   return native_x64_build_mixed_bundle_debug(
       rt_main, funcs, func_names, func_count, target, entry_symbol, tag_return,
       code, defs, def_count, relocs, reloc_count, NULL, NULL, NULL, err,
@@ -1313,10 +1280,8 @@ bool native_emit_elf64_object_from_ir_set(
     const native_target_info_t *target, const char *path,
     const char *entry_symbol, bool tag_return, char *err, size_t err_len) {
   obj_buf_t code = {0};
-  x64_obj_symbol_def_t *defs =
-      calloc(NATIVE_MAX_DEFS, sizeof(*defs));
-  x64_obj_reloc_t *relocs =
-      calloc(X64_OBJ_MAX_RELOCS, sizeof(*relocs));
+  x64_obj_symbol_def_t *defs = calloc(NATIVE_MAX_DEFS, sizeof(*defs));
+  x64_obj_reloc_t *relocs = calloc(X64_OBJ_MAX_RELOCS, sizeof(*relocs));
   size_t def_count = 0;
   size_t reloc_count = 0;
   if (!defs || !relocs) {
@@ -1330,9 +1295,9 @@ bool native_emit_elf64_object_from_ir_set(
   size_t debug_line_cap = 0;
   bool ok = native_x64_build_mixed_bundle_debug(
       rt_main, funcs, func_names, func_count, target,
-      entry_symbol ? entry_symbol : MONAD_RUNTIME_ENTRY_SYMBOL, tag_return, &code, defs,
-      &def_count, relocs, &reloc_count, &debug_lines, &debug_line_count,
-      &debug_line_cap, err, err_len);
+      entry_symbol ? entry_symbol : MONAD_RUNTIME_ENTRY_SYMBOL, tag_return,
+      &code, defs, &def_count, relocs, &reloc_count, &debug_lines,
+      &debug_line_count, &debug_line_cap, err, err_len);
   if (ok && target && target->target == NATIVE_TARGET_X86_64) {
     if (!debug_lines) {
       debug_line_cap = func_count + 1;
@@ -1346,9 +1311,8 @@ bool native_emit_elf64_object_from_ir_set(
     }
     if (ok) {
       for (size_t i = 0; i < func_count; ++i) {
-        const char *name = func_names && func_names[i]
-                               ? func_names[i]
-                               : "unknown_fn";
+        const char *name =
+            func_names && func_names[i] ? func_names[i] : "unknown_fn";
         char symbol[256];
         snprintf(symbol, sizeof(symbol), NATIVE_FMT_FN,
                  target->symbol_prefix ? target->symbol_prefix : "", name);
@@ -1362,7 +1326,7 @@ bool native_emit_elf64_object_from_ir_set(
           if (!native_debug_line_append(
                   &debug_lines, &debug_line_count, &debug_line_cap,
                   (native_debug_line_t){(size_t)def_i, defs[def_i].off,
-                                           loc->file, loc->line, loc->column})) {
+                                        loc->file, loc->line, loc->column})) {
             native_set_err(err, err_len, "x86-64 source map allocation failed");
             ok = false;
           }
@@ -1384,7 +1348,7 @@ bool native_emit_elf64_object_from_ir_set(
           if (!native_debug_line_append(
                   &debug_lines, &debug_line_count, &debug_line_cap,
                   (native_debug_line_t){(size_t)entry_i, defs[entry_i].off,
-                                           loc->file, loc->line, loc->column})) {
+                                        loc->file, loc->line, loc->column})) {
             native_set_err(err, err_len, "x86-64 source map allocation failed");
             ok = false;
           }
@@ -1406,19 +1370,16 @@ bool native_emit_elf64_object_from_ir_set(
   return ok;
 }
 
-typedef bool (*x64_bundle_writer_fn)(const unsigned char *code, size_t code_len,
-                                        const x64_obj_reloc_t *relocs,
-                                        size_t reloc_count,
-                                        const x64_obj_symbol_def_t *defs,
-                                        size_t def_count, const char *path,
-                                        const native_debug_line_t *debug_lines,
-                                        size_t debug_line_count, char *err,
-                                        size_t err_len);
+typedef bool (*x64_bundle_writer_fn)(
+    const unsigned char *code, size_t code_len, const x64_obj_reloc_t *relocs,
+    size_t reloc_count, const x64_obj_symbol_def_t *defs, size_t def_count,
+    const char *path, const native_debug_line_t *debug_lines,
+    size_t debug_line_count, char *err, size_t err_len);
 typedef bool (*x64_single_writer_fn)(const unsigned char *code, size_t code_len,
-                                        const x64_obj_reloc_t *relocs,
-                                        size_t reloc_count, const char *path,
-                                        const char *symbol_name, char *err,
-                                        size_t err_len);
+                                     const x64_obj_reloc_t *relocs,
+                                     size_t reloc_count, const char *path,
+                                     const char *symbol_name, char *err,
+                                     size_t err_len);
 
 static bool native_append_bundle_source_map(
     const ir_func_t *rt_main, const ir_func_t *funcs,
@@ -1440,7 +1401,8 @@ static bool native_append_bundle_source_map(
     }
   }
   for (size_t i = 0; i < func_count; ++i) {
-    const char *name = func_names && func_names[i] ? func_names[i] : "unknown_fn";
+    const char *name =
+        func_names && func_names[i] ? func_names[i] : "unknown_fn";
     char symbol[256];
     snprintf(symbol, sizeof(symbol), NATIVE_FMT_FN,
              target->symbol_prefix ? target->symbol_prefix : "", name);
@@ -1453,8 +1415,8 @@ static bool native_append_bundle_source_map(
         continue;
       if (!native_debug_line_append(
               lines, line_count, line_cap,
-              (native_debug_line_t){(size_t)def_i, defs[def_i].off,
-                                       loc->file, loc->line, loc->column})) {
+              (native_debug_line_t){(size_t)def_i, defs[def_i].off, loc->file,
+                                    loc->line, loc->column})) {
         native_set_err(err, err_len, "native source map allocation failed");
         return false;
       }
@@ -1464,7 +1426,8 @@ static bool native_append_bundle_source_map(
   char entry[256];
   snprintf(entry, sizeof(entry), "%s%s",
            target->symbol_prefix ? target->symbol_prefix : "",
-           entry_symbol && entry_symbol[0] ? entry_symbol : MONAD_RUNTIME_ENTRY_SYMBOL);
+           entry_symbol && entry_symbol[0] ? entry_symbol
+                                           : MONAD_RUNTIME_ENTRY_SYMBOL);
   int entry_i = x64_obj_def_index(defs, def_count, entry);
   if (entry_i >= 0 && !defs[entry_i].is_data && rt_main) {
     for (size_t j = 0; j < rt_main->len; ++j) {
@@ -1474,7 +1437,7 @@ static bool native_append_bundle_source_map(
       if (!native_debug_line_append(
               lines, line_count, line_cap,
               (native_debug_line_t){(size_t)entry_i, defs[entry_i].off,
-                                       loc->file, loc->line, loc->column})) {
+                                    loc->file, loc->line, loc->column})) {
         native_set_err(err, err_len, "native source map allocation failed");
         return false;
       }
@@ -1491,10 +1454,8 @@ static bool native_emit_x64_object_from_ir_set(
     const char *entry_symbol, bool tag_return, char *err, size_t err_len,
     x64_bundle_writer_fn write_bundle) {
   obj_buf_t code = {0};
-  x64_obj_symbol_def_t *defs =
-      calloc(NATIVE_MAX_DEFS, sizeof(*defs));
-  x64_obj_reloc_t *relocs =
-      calloc(X64_OBJ_MAX_RELOCS, sizeof(*relocs));
+  x64_obj_symbol_def_t *defs = calloc(NATIVE_MAX_DEFS, sizeof(*defs));
+  x64_obj_reloc_t *relocs = calloc(X64_OBJ_MAX_RELOCS, sizeof(*relocs));
   size_t def_count = 0, reloc_count = 0;
   native_debug_line_t *debug_lines = NULL;
   size_t debug_line_count = 0, debug_line_cap = 0;
@@ -1509,15 +1470,14 @@ static bool native_emit_x64_object_from_ir_set(
       &code, defs, &def_count, relocs, &reloc_count, &debug_lines,
       &debug_line_count, &debug_line_cap, err, err_len);
   if (built && target && target->target == NATIVE_TARGET_X86_64 &&
-      !native_append_bundle_source_map(
-          rt_main, funcs, func_names, func_count, target, entry_symbol, defs,
-          def_count, &debug_lines, &debug_line_count, &debug_line_cap, err,
-          err_len))
+      !native_append_bundle_source_map(rt_main, funcs, func_names, func_count,
+                                       target, entry_symbol, defs, def_count,
+                                       &debug_lines, &debug_line_count,
+                                       &debug_line_cap, err, err_len))
     built = false;
-  bool ok = built &&
-            write_bundle(code.data, code.len, relocs, reloc_count, defs,
-                         def_count, path, debug_lines, debug_line_count, err,
-                         err_len);
+  bool ok = built && write_bundle(code.data, code.len, relocs, reloc_count,
+                                  defs, def_count, path, debug_lines,
+                                  debug_line_count, err, err_len);
   free(debug_lines);
   obj_free(&code);
   free(defs);
@@ -1526,9 +1486,9 @@ static bool native_emit_x64_object_from_ir_set(
 }
 
 static bool native_emit_x64_object_from_ir(
-    const ir_func_t *ir, const native_target_info_t *target,
-    const char *path, const char *symbol_name, bool tag_return, char *err,
-    size_t err_len, const char *missing_msg, x64_single_writer_fn write) {
+    const ir_func_t *ir, const native_target_info_t *target, const char *path,
+    const char *symbol_name, bool tag_return, char *err, size_t err_len,
+    const char *missing_msg, x64_single_writer_fn write) {
   if (!ir || !path || !symbol_name || !symbol_name[0]) {
     native_set_err(err, err_len, "%s", missing_msg);
     return false;
@@ -1538,8 +1498,8 @@ static bool native_emit_x64_object_from_ir(
     x64_obj_ctx_free(&ctx);
     return false;
   }
-  bool ok = write(ctx.code.data, ctx.code.len, ctx.relocs, ctx.reloc_count, path,
-                  symbol_name, err, err_len);
+  bool ok = write(ctx.code.data, ctx.code.len, ctx.relocs, ctx.reloc_count,
+                  path, symbol_name, err, err_len);
   x64_obj_ctx_free(&ctx);
   return ok;
 }
@@ -1564,24 +1524,18 @@ bool native_emit_macho_x64_object_from_ir_set(
       tag_return, err, err_len, native_emit_macho_x64_object_bundle_code);
 }
 
-bool native_emit_coff_x64_object_from_ir(const ir_func_t *ir,
-                                             const native_target_info_t *target,
-                                             const char *path,
-                                             const char *symbol_name,
-                                             bool tag_return, char *err,
-                                             size_t err_len) {
+bool native_emit_coff_x64_object_from_ir(
+    const ir_func_t *ir, const native_target_info_t *target, const char *path,
+    const char *symbol_name, bool tag_return, char *err, size_t err_len) {
   return native_emit_x64_object_from_ir(
       ir, target, path, symbol_name, tag_return, err, err_len,
       "x86-64 COFF object writer: missing input",
       native_emit_coff_x64_object_code);
 }
 
-bool native_emit_macho_x64_object_from_ir(const ir_func_t *ir,
-                                              const native_target_info_t *target,
-                                              const char *path,
-                                              const char *symbol_name,
-                                              bool tag_return, char *err,
-                                              size_t err_len) {
+bool native_emit_macho_x64_object_from_ir(
+    const ir_func_t *ir, const native_target_info_t *target, const char *path,
+    const char *symbol_name, bool tag_return, char *err, size_t err_len) {
   return native_emit_x64_object_from_ir(
       ir, target, path, symbol_name, tag_return, err, err_len,
       "x86-64 Mach-O object writer: missing input",
@@ -1589,14 +1543,12 @@ bool native_emit_macho_x64_object_from_ir(const ir_func_t *ir,
 }
 
 bool native_emit_elf64_object_from_ir(const ir_func_t *ir,
-                                          const native_target_info_t *target,
-                                          const char *path,
-                                          const char *symbol_name,
-                                          bool tag_return, char *err,
-                                          size_t err_len) {
+                                      const native_target_info_t *target,
+                                      const char *path, const char *symbol_name,
+                                      bool tag_return, char *err,
+                                      size_t err_len) {
   if (!ir || !path || !symbol_name || !symbol_name[0]) {
-    native_set_err(err, err_len,
-                      "x86-64 ELF object writer: missing input");
+    native_set_err(err, err_len, "x86-64 ELF object writer: missing input");
     return false;
   }
   x64_obj_ctx_t ctx = {.target = target, .err = err, .err_len = err_len};
@@ -1611,9 +1563,8 @@ bool native_emit_elf64_object_from_ir(const ir_func_t *ir,
   char reloc_symbols[X64_OBJ_MAX_RELOCS][256];
   size_t reloc_symbol_count = 0;
   uint32_t reloc_name_offs[X64_OBJ_MAX_RELOCS] = {0};
-  if (!x64_obj_collect_reloc_symbols(ctx.relocs, ctx.reloc_count,
-                                        reloc_symbols, &reloc_symbol_count,
-                                        err, err_len))
+  if (!x64_obj_collect_reloc_symbols(ctx.relocs, ctx.reloc_count, reloc_symbols,
+                                     &reloc_symbol_count, err, err_len))
     goto done;
 
   const char shstr[] = "\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0";
@@ -1641,7 +1592,7 @@ bool native_emit_elf64_object_from_ir(const ir_func_t *ir,
   size_t rela_off = file.len;
   for (size_t i = 0; i < ctx.reloc_count; ++i) {
     int sym_i = x64_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                        ctx.relocs[i].symbol);
+                                     ctx.relocs[i].symbol);
     if (sym_i < 0)
       goto done;
     /*
@@ -1673,27 +1624,27 @@ bool native_emit_elf64_object_from_ir(const ir_func_t *ir,
   size_t shstrtab_size = sizeof(shstr);
   size_t shoff = file.len;
   if (!elf64_write_sh(&file, 0, 0, 0, 0, 0, 0, 0, 0, 0) ||
-      !elf64_write_sh(&file, sh_text, 1, 0x6, text_off, ctx.code.len, 0, 0,
-                         16, 0) ||
-      !elf64_write_sh(&file, sh_rela_text, 4, 0, rela_off, rela_size, 3, 1,
-                         8, 24) ||
-      !elf64_write_sh(&file, sh_symtab, 2, 0, symtab_off, symtab_size, 4, 1,
-                         8, 24) ||
-      !elf64_write_sh(&file, sh_strtab, 3, 0, strtab_off, strtab_size, 0, 0,
-                         1, 0) ||
-      !elf64_write_sh(&file, sh_shstrtab, 3, 0, shstrtab_off, shstrtab_size,
-                         0, 0, 1, 0))
+      !elf64_write_sh(&file, sh_text, 1, 0x6, text_off, ctx.code.len, 0, 0, 16,
+                      0) ||
+      !elf64_write_sh(&file, sh_rela_text, 4, 0, rela_off, rela_size, 3, 1, 8,
+                      24) ||
+      !elf64_write_sh(&file, sh_symtab, 2, 0, symtab_off, symtab_size, 4, 1, 8,
+                      24) ||
+      !elf64_write_sh(&file, sh_strtab, 3, 0, strtab_off, strtab_size, 0, 0, 1,
+                      0) ||
+      !elf64_write_sh(&file, sh_shstrtab, 3, 0, shstrtab_off, shstrtab_size, 0,
+                      0, 1, 0))
     goto done;
 
   file.data[0] = 0x7f;
   file.data[1] = 'E';
   file.data[2] = 'L';
   file.data[3] = 'F';
-  file.data[4] = 2;  /* ELFCLASS64 */
-  file.data[5] = 1;  /* little-endian */
-  file.data[6] = 1;  /* EV_CURRENT */
-  obj_patch_u16(&file, 16, 1);      /* ET_REL */
-  obj_patch_u16(&file, 18, 62);     /* EM_X86_64 */
+  file.data[4] = 2;             /* ELFCLASS64 */
+  file.data[5] = 1;             /* little-endian */
+  file.data[6] = 1;             /* EV_CURRENT */
+  obj_patch_u16(&file, 16, 1);  /* ET_REL */
+  obj_patch_u16(&file, 18, 62); /* EM_X86_64 */
   obj_patch_u32(&file, 20, 1);
   obj_patch_u64(&file, 40, shoff);
   obj_patch_u16(&file, 52, 64);
@@ -1729,8 +1680,7 @@ bool native_emit_elf32_i386_object_from_ir_set(
   obj_buf_t code = {0};
   obj_buf_t file = {0};
   obj_buf_t strtab = {0};
-  i386_obj_symbol_def_t *defs =
-      calloc(NATIVE_MAX_DEFS, sizeof(*defs));
+  i386_obj_symbol_def_t *defs = calloc(NATIVE_MAX_DEFS, sizeof(*defs));
   i386_obj_reloc_t *relocs = NULL;
   size_t def_count = 0;
   size_t reloc_count = 0;
@@ -1741,22 +1691,24 @@ bool native_emit_elf32_i386_object_from_ir_set(
   uint32_t *def_name_offs = NULL;
   if (!defs) {
     native_set_err(err, err_len,
-                      "i386 ELF object writer: definition allocation failed");
+                   "i386 ELF object writer: definition allocation failed");
     goto done;
   }
 
   for (size_t i = 0; i < func_count; ++i) {
     if (def_count >= NATIVE_MAX_DEFS) {
-      native_set_err(err, err_len, "i386 ELF object writer: too many functions");
+      native_set_err(err, err_len,
+                     "i386 ELF object writer: too many functions");
       goto done;
     }
-    const char *name = func_names && func_names[i] ? func_names[i] : "unknown_fn";
+    const char *name =
+        func_names && func_names[i] ? func_names[i] : "unknown_fn";
     char symbol[256];
     snprintf(symbol, sizeof(symbol), NATIVE_FMT_FN,
              target->symbol_prefix ? target->symbol_prefix : "", name);
     if (i386_obj_def_index(defs, def_count, symbol) >= 0) {
       native_set_err(err, err_len,
-                        "i386 ELF object writer: duplicate symbol %s", symbol);
+                     "i386 ELF object writer: duplicate symbol %s", symbol);
       goto done;
     }
     if (!obj_pad_to(&code, 16)) {
@@ -1770,8 +1722,7 @@ bool native_emit_elf32_i386_object_from_ir_set(
       goto done;
     }
     if (!i386_obj_reserve_relocs(&relocs, &reloc_cap,
-                                    reloc_count + ctx.reloc_count, err,
-                                    err_len)) {
+                                 reloc_count + ctx.reloc_count, err, err_len)) {
       i386_obj_ctx_free(&ctx);
       goto done;
     }
@@ -1800,8 +1751,8 @@ bool native_emit_elf32_i386_object_from_ir_set(
   snprintf(entry, sizeof(entry), "%s%s",
            target->symbol_prefix ? target->symbol_prefix : "", entry_symbol);
   if (i386_obj_def_index(defs, def_count, entry) >= 0) {
-    native_set_err(err, err_len,
-                      "i386 ELF object writer: duplicate symbol %s", entry);
+    native_set_err(err, err_len, "i386 ELF object writer: duplicate symbol %s",
+                   entry);
     goto done;
   }
   if (!obj_pad_to(&code, 16)) {
@@ -1815,8 +1766,7 @@ bool native_emit_elf32_i386_object_from_ir_set(
     goto done;
   }
   if (!i386_obj_reserve_relocs(&relocs, &reloc_cap,
-                                  reloc_count + ctx.reloc_count, err,
-                                  err_len)) {
+                               reloc_count + ctx.reloc_count, err, err_len)) {
     i386_obj_ctx_free(&ctx);
     goto done;
   }
@@ -1840,15 +1790,16 @@ bool native_emit_elf32_i386_object_from_ir_set(
   def_name_offs = calloc(def_count, sizeof(*def_name_offs));
   if (!def_name_offs) {
     native_set_err(err, err_len,
-                      "i386 ELF object writer: definition allocation failed");
+                   "i386 ELF object writer: definition allocation failed");
     goto done;
   }
   if (reloc_count > 0) {
     reloc_symbols = calloc(reloc_count, sizeof(*reloc_symbols));
     reloc_name_offs = calloc(reloc_count, sizeof(*reloc_name_offs));
     if (!reloc_symbols || !reloc_name_offs) {
-      native_set_err(err, err_len,
-                        "i386 ELF object writer: relocation symbol allocation failed");
+      native_set_err(
+          err, err_len,
+          "i386 ELF object writer: relocation symbol allocation failed");
       goto done;
     }
   }
@@ -1895,14 +1846,13 @@ bool native_emit_elf32_i386_object_from_ir_set(
       sym_index = (uint32_t)(1 + def_i);
     } else {
       int ext_i = i386_obj_symbol_index(reloc_symbols, reloc_symbol_count,
-                                           relocs[i].symbol);
+                                        relocs[i].symbol);
       if (ext_i < 0)
         goto done;
       sym_index = (uint32_t)(1 + def_count + (size_t)ext_i);
     }
     uint32_t info = (sym_index << 8) | 2u; /* R_386_PC32 */
-    if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) ||
-        !obj_u32(&file, info))
+    if (!obj_u32(&file, (uint32_t)relocs[i].disp_off) || !obj_u32(&file, info))
       goto done;
   }
   size_t rel_size = file.len - rel_off;
@@ -1911,7 +1861,7 @@ bool native_emit_elf32_i386_object_from_ir_set(
     goto done;
   for (size_t i = 0; i < def_count; ++i) {
     if (!elf32_write_sym(&file, def_name_offs[i], (uint32_t)defs[i].off,
-                            (uint32_t)defs[i].size, 0x12, 1))
+                         (uint32_t)defs[i].size, 0x12, 1))
       goto done;
   }
   for (size_t i = 0; i < reloc_symbol_count; ++i) {
@@ -1930,26 +1880,26 @@ bool native_emit_elf32_i386_object_from_ir_set(
   size_t shoff = file.len;
   if (!elf32_write_sh(&file, 0, 0, 0, 0, 0, 0, 0, 0, 0) ||
       !elf32_write_sh(&file, sh_text, 1, 0x6, (uint32_t)text_off,
-                         (uint32_t)code.len, 0, 0, 16, 0) ||
+                      (uint32_t)code.len, 0, 0, 16, 0) ||
       !elf32_write_sh(&file, sh_rel_text, 9, 0, (uint32_t)rel_off,
-                         (uint32_t)rel_size, 3, 1, 4, 8) ||
+                      (uint32_t)rel_size, 3, 1, 4, 8) ||
       !elf32_write_sh(&file, sh_symtab, 2, 0, (uint32_t)symtab_off,
-                         (uint32_t)symtab_size, 4, 1, 4, 16) ||
+                      (uint32_t)symtab_size, 4, 1, 4, 16) ||
       !elf32_write_sh(&file, sh_strtab, 3, 0, (uint32_t)strtab_off,
-                         (uint32_t)strtab_size, 0, 0, 1, 0) ||
+                      (uint32_t)strtab_size, 0, 0, 1, 0) ||
       !elf32_write_sh(&file, sh_shstrtab, 3, 0, (uint32_t)shstrtab_off,
-                         (uint32_t)shstrtab_size, 0, 0, 1, 0))
+                      (uint32_t)shstrtab_size, 0, 0, 1, 0))
     goto done;
 
   file.data[0] = 0x7f;
   file.data[1] = 'E';
   file.data[2] = 'L';
   file.data[3] = 'F';
-  file.data[4] = 1;  /* ELFCLASS32 */
-  file.data[5] = 1;  /* little-endian */
-  file.data[6] = 1;  /* EV_CURRENT */
-  obj_patch_u16(&file, 16, 1);      /* ET_REL */
-  obj_patch_u16(&file, 18, 3);      /* EM_386 */
+  file.data[4] = 1;            /* ELFCLASS32 */
+  file.data[5] = 1;            /* little-endian */
+  file.data[6] = 1;            /* EV_CURRENT */
+  obj_patch_u16(&file, 16, 1); /* ET_REL */
+  obj_patch_u16(&file, 18, 3); /* EM_386 */
   obj_patch_u32(&file, 20, 1);
   obj_patch_u32(&file, 32, (uint32_t)shoff);
   obj_patch_u16(&file, 40, 52);

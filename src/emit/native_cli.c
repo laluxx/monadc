@@ -2,12 +2,20 @@
 //// Implementation
 #include "native_cli.h"
 
+#include "emit_compat.h"
 #include "emit_internal.h"
 #include "ir.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+static void
+native_cli_emit_diagnostic(const MonDiagnosticPolicy *diagnostic_policy,
+                           MonDiagnosticId id, const char *message) {
+  (void)mon_diag_emit(stderr, diagnostic_policy, id, NULL, 0, 0, 0, 0, message);
+}
 
 static char *native_cli_default_output_path(const char *input_path) {
   if (!input_path || !*input_path)
@@ -41,10 +49,14 @@ static const char *native_cli_host_triple(void) {
 #endif
 }
 
-int native_cli_emit_x86_64(const char *input_path,
-                           const char *requested_output) {
+static int
+native_cli_emit_x86_64_impl(const char *input_path,
+                            const char *requested_output,
+                            const MonDiagnosticPolicy *diagnostic_policy) {
   if (!input_path || !*input_path) {
-    fprintf(stderr, "emit-x86-64: input MDIR path is required\n");
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_NATIVE_INPUT_REQUIRED,
+                               "input MDIR path is required");
     return 1;
   }
 
@@ -52,7 +64,11 @@ int native_cli_emit_x86_64(const char *input_path,
   char err[512] = {0};
   FILE *input = fopen(input_path, "rb");
   if (!input) {
-    fprintf(stderr, "emit-x86-64: cannot open '%s'\n", input_path);
+    char message[768];
+    snprintf(message, sizeof(message), "cannot open input MDIR file '%s': %s",
+             input_path, strerror(errno));
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_NATIVE_INPUT_OPEN_FAILED, message);
     return 1;
   }
   bool loaded = ir_load_binary(input, &ir, NULL, 0, err, sizeof(err));
@@ -61,7 +77,9 @@ int native_cli_emit_x86_64(const char *input_path,
     loaded = false;
   }
   if (!loaded) {
-    fprintf(stderr, "emit-x86-64: %s\n", err[0] ? err : "invalid MDIR input");
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_NATIVE_INPUT_LOAD_FAILED,
+                               err[0] ? err : "invalid MDIR input");
     ir_func_free(&ir);
     return 1;
   }
@@ -73,16 +91,32 @@ int native_cli_emit_x86_64(const char *input_path,
   };
   native_target_info_t target = {0};
   native_writer_t assembly = {0};
-  bool emitted =
-      native_target_info_init(&target, &request) &&
-      native_x86_64_emit_ir(&assembly, &target, &ir, "monad_native_entry",
-                            false, err, sizeof(err));
-  if (emitted && strcmp(target.object_format, "elf") == 0)
-    emitted =
-        native_put(&assembly, "\t.section .note.GNU-stack,\"\",@progbits\n");
-  if (!emitted) {
-    fprintf(stderr, "emit-x86-64: %s\n",
-            err[0] ? err : "native x86-64 emission failed");
+  if (!native_target_info_init(&target, &request)) {
+    char message[256];
+    snprintf(message, sizeof(message),
+             "cannot initialize x86-64 native target for '%s'",
+             request.host_triple);
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_TARGET_INITIALIZATION_FAILED, message);
+    ir_func_free(&ir);
+    return 1;
+  }
+  if (!native_x86_64_emit_ir(&assembly, &target, &ir, "monad_native_entry",
+                             false, err, sizeof(err))) {
+    MonDiagnosticId id = err[0] ? MON_DIAG_NATIVE_EMISSION_FAILED
+                                : MON_DIAG_INTERNAL_NATIVE_EMISSION_FAILED;
+    native_cli_emit_diagnostic(
+        diagnostic_policy, id,
+        err[0] ? err : "native x86-64 backend failed without a diagnostic");
+    native_writer_free(&assembly);
+    ir_func_free(&ir);
+    return 1;
+  }
+  if (strcmp(target.object_format, "elf") == 0 &&
+      !native_put(&assembly, "\t.section .note.GNU-stack,\"\",@progbits\n")) {
+    native_cli_emit_diagnostic(
+        diagnostic_policy, MON_DIAG_COMPILER_OUT_OF_MEMORY,
+        "memory allocation failed while finalizing native assembly");
     native_writer_free(&assembly);
     ir_func_free(&ir);
     return 1;
@@ -95,7 +129,9 @@ int native_cli_emit_x86_64(const char *input_path,
     output_path = derived_output;
   }
   if (!output_path) {
-    fprintf(stderr, "emit-x86-64: cannot derive output path\n");
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_NATIVE_OUTPUT_PATH_UNAVAILABLE,
+                               "cannot derive an output path");
     free(derived_output);
     native_writer_free(&assembly);
     ir_func_free(&ir);
@@ -104,7 +140,11 @@ int native_cli_emit_x86_64(const char *input_path,
 
   FILE *output = fopen(output_path, "wb");
   if (!output) {
-    fprintf(stderr, "emit-x86-64: cannot open output '%s'\n", output_path);
+    char message[768];
+    snprintf(message, sizeof(message), "cannot open output file '%s': %s",
+             output_path, strerror(errno));
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_NATIVE_OUTPUT_OPEN_FAILED, message);
     free(derived_output);
     native_writer_free(&assembly);
     ir_func_free(&ir);
@@ -113,11 +153,26 @@ int native_cli_emit_x86_64(const char *input_path,
   bool written = fwrite(assembly.data, 1, assembly.len, output) == assembly.len;
   if (fclose(output) != 0)
     written = false;
-  if (!written)
-    fprintf(stderr, "emit-x86-64: failed writing output '%s'\n", output_path);
+  if (!written) {
+    char message[768];
+    snprintf(message, sizeof(message), "failed writing output file '%s'",
+             output_path);
+    native_cli_emit_diagnostic(diagnostic_policy,
+                               MON_DIAG_NATIVE_OUTPUT_WRITE_FAILED, message);
+  }
 
   free(derived_output);
   native_writer_free(&assembly);
   ir_func_free(&ir);
   return written ? 0 : 1;
+}
+
+int native_cli_emit_x86_64(const char *input_path, const char *requested_output,
+                           const MonDiagnosticPolicy *diagnostic_policy) {
+  const MonDiagnosticPolicy *previous =
+      emit_set_diagnostic_policy(diagnostic_policy);
+  int status = native_cli_emit_x86_64_impl(input_path, requested_output,
+                                           diagnostic_policy);
+  (void)emit_set_diagnostic_policy(previous);
+  return status;
 }

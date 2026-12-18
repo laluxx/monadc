@@ -89,7 +89,7 @@ define pipe-combined-close-error? :: Either IOError Int -> Bool
 
 define close-pipe :: Pipe -io-> Either IOError Int
   pipe ->
-    ;; Both endpoints are attempted even when the first close fails.
+    | Both endpoints are attempted even when the first close fails.
     def reader (sys-close (pipe-reader-descriptor pipe))
     def writer (sys-close (pipe-writer-descriptor pipe))
     finish-pipe-close reader writer

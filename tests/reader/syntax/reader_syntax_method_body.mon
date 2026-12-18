@@ -1,0 +1,21 @@
+:TEST-ID tests.reader.syntax.method-body
+:TEST-CONTEXT dec.reader.extension-boundary
+:TEST-PURPOSE Expected-type reader syntax expands in method bodies.
+:TEST-ATOM A method body using a declared circumfix reader compiles and evaluates.
+:TEST-EXPECT compile, run
+:TEST-EXPECT-STDOUT-B64 NDIK
+:TEST-TIER regression
+;;; reader_syntax_method_body.mon --- Expected-type syntax in a method body
+
+reader-syntax Int
+  |$| identity
+
+module Main
+
+method identity :: Int -> Int
+  value -> value
+
+method answer :: Int
+  |42|
+
+show answer

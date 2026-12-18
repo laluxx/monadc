@@ -1,0 +1,342 @@
+;;; HomeAllocation.mon --- Source-facing home placement regressions
+;;;
+;;; Exercise the real Monad effect-to-object path, not reference
+;;; simulation. Native evaluation of these terms requires a Monad host.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Either
+import Data.Nat
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.CallPlan
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.ISA
+import Compiler.Pass.Effects.Verify
+import Compiler.Pass.Effects.HomeIntervals
+import Compiler.Pass.Effects.Frame
+import Compiler.Pass.Effects.Lower
+import Compiler.Pass.Effects.Audit
+import Compiler.Pass.Effects.Object
+
+module Compiler.Test.X64.HomeAllocation where
+
+;;; I. Closed spans, arbitrary IDs, and independent source checking.
+
+span-endpoint-law : Bool
+span-endpoint-law =
+  not (home-lifetimes-disjoint? (LocalLifetime 100 1 4) (LocalLifetime 100 4 7)) and
+  home-lifetimes-disjoint? (LocalLifetime 100 1 4) (LocalLifetime 100 5 7) and
+  home-lifetimes-disjoint? (LocalLifetime 100 1 4) (LocalLifetime 7 0 7) and
+  not (home-lifetimes-disjoint? PinnedLifetime (LocalLifetime 7 0 7))
+
+home-chain : EffectCFG
+home-chain = EffectGraph 43 [9]
+  [EffectBasicBlock 43 []
+    [Compute 91 Copy [Constant 9],
+     Compute 72 Add [Parameter 9, Register 91],
+     Compute 55 Mul [Register 72, Register 91],
+     Compute 102 BitXor [Register 55, Constant 17]]
+    (SSAReturn (Register 102))]
+
+home-local-is? : EffectFrame → ValueId → GPR → Bool
+home-local-is? frame value expected =
+  value-location frame value
+    | Right (EffectResident _ reg) = register=? reg expected
+    | _ = False
+
+home-literal-is? : EffectFrame → ValueId → Int → Bool
+home-literal-is? frame value expected =
+  value-location frame value
+    | Right (EffectLiteral _ literal) = integer-equal literal expected
+    | _ = False
+
+same-stack-home? : EffectFrame → ValueId → ValueId → Bool
+same-stack-home? frame first last =
+  value-slot frame first
+    | Left _ = False
+    | Right a =
+        value-slot frame last
+          | Left _ = False
+          | Right b = nat-equal? a b
+
+frame-accepted? : VerifiedEffects → EffectFrame → Bool
+frame-accepted? source frame =
+  validate-effect-frame-for source frame
+    | Left _ = False
+    | Right _ = True
+
+chain-frame-law : Bool
+chain-frame-law =
+  verify-effect-ssa 100 home-chain
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              frame-accepted? source frame and
+              home-literal-is? frame 91 9 and
+              home-local-is? frame 72 R8 and home-local-is? frame 55 R9 and
+              home-local-is? frame 102 R8 and nat-equal? (effect-value-words frame) 0 and
+              nat-equal? (frame-bytes (effect-frame-plan frame)) 16
+
+chain-source-span-law : Bool
+chain-source-span-law =
+  check-source-home-fact? (effect-blocks home-chain)
+    (FactForHome 72 (LocalLifetime 43 1 2)) and
+  not (check-source-home-fact? (effect-blocks home-chain)
+    (FactForHome 72 (LocalLifetime 43 1 1))) and
+  not (check-source-home-fact? (effect-blocks home-chain)
+    (FactForHome 72 (LocalLifetime 43 0 2))) and
+  not (check-source-home-fact? (effect-blocks home-chain)
+    (FactForHome 102 (LocalLifetime 43 3 3)))
+
+chain-rematerialization-law : Bool
+chain-rematerialization-law =
+  verify-effect-ssa 100 home-chain
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              lower-effect-instruction frame (Compute 91 Copy [Constant 9])
+                | Right [] =
+                    prepare-effect-right frame (Register 91)
+                      | Right (EffectRight [] (FromSigned32 literal)) =
+                          integer-equal literal 9
+                      | _ = False
+                | _ = False
+
+;;; II. Pressure spills reuse across closed intervals, not across live reads.
+
+pressure-group : Nat → List EffectInstruction
+pressure-group base =
+  [Compute base Copy [Parameter 0],
+   Compute (base + 1) Copy [Parameter 1],
+   Compute (base + 2) Copy [Parameter 2],
+   Compute (base + 3) Copy [Parameter 3],
+   Compute (base + 4) Copy [Parameter 4],
+   Compute (base + 5) Copy [Parameter 5],
+   Compute (base + 6) Add [Register base, Register (base + 1)],
+   Compute (base + 7) BitXor [Register (base + 2), Register (base + 3)],
+   Compute (base + 8) Add [Register (base + 4), Register (base + 5)]]
+
+pressure-graph : EffectCFG
+pressure-graph = EffectGraph 80 [0,1,2,3,4,5]
+  [EffectBasicBlock 80 [] (pressure-group 100 ++ pressure-group 200)
+    (SSAReturn (Register 208))]
+
+pressure-frame-law : Bool
+pressure-frame-law =
+  verify-effect-ssa 200 pressure-graph
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              frame-accepted? source frame and
+              nat-equal? (effect-value-words frame) 3 and
+              same-stack-home? frame 104 204 and
+              same-stack-home? frame 105 205 and
+              not (same-stack-home? frame 104 105) and
+              frame-parameter-disjoint-value? frame and
+              frame-snapshot-disjoint-value? frame and frame-abi-alignment? frame
+
+;;; III. Cross-block and call boundaries are pinned even if names are sparse.
+
+call-home-graph : EffectCFG
+call-home-graph = EffectGraph 9 [0]
+  [EffectBasicBlock 9 []
+    [Compute 81 Copy [Parameter 0],
+     Compute 15 Copy [Constant 7],
+     Compute 16 Copy [Constant 4294967296]] (SSAJump 3),
+   EffectBasicBlock 3 []
+    [Invoke 70 "foreign_eight"
+      [Register 81, Register 15, Register 16, Constant 0,
+       Constant 1, Constant 2, Constant 3, Constant 4],
+     Compute 71 Add [Register 81, Register 70]]
+    (SSAReturn (Register 71))]
+
+stack-homed? : EffectFrame → ValueId → Bool
+stack-homed? frame id =
+  value-slot frame id
+    | Right _ = True
+    | Left _ = False
+
+call-pinning-law : Bool
+call-pinning-law =
+  verify-effect-ssa 200 call-home-graph
+    | Left _ = False
+    | Right source =
+        cycle40-frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              frame-accepted? source frame and
+              home-literal-is? frame 15 7 and
+              stack-homed? frame 81 and stack-homed? frame 16 and
+              stack-homed? frame 70 and stack-homed? frame 71 and
+              nat-equal? (resident-home-count (effect-frame-homes frame)) 0 and
+              nat-equal? (effect-outgoing-count frame) 2
+
+phi-home-graph : EffectCFG
+| Literal phi input can rematerialize on the entering edge; loop phi
+| destinations and the backedge source cannot be placed in residency.
+phi-home-graph = EffectGraph 50 []
+  [EffectBasicBlock 50 [] [Compute 18 Copy [Constant 3]] (SSAJump 24),
+   EffectBasicBlock 24
+    [Merge 0 100 [(50, Register 18), (24, Register 101)]]
+    [Compute 101 Sub [Register 100, Constant 1]]
+    (SSABranch (Register 101) 24 99),
+   EffectBasicBlock 99 [] [] (SSAReturn (Register 100))]
+
+phi-pinning-law : Bool
+phi-pinning-law =
+  verify-effect-ssa 200 phi-home-graph
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              home-literal-is? frame 18 3 and
+              stack-homed? frame 100 and stack-homed? frame 101 and
+              frame-accepted? source frame
+
+;;; IV. Malicious location inventories and source-facing admission.
+
+reject-homes? : EffectCFG → List EffectHome → Bool
+reject-homes? graph homes =
+  verify-effect-ssa 200 graph
+    | Left _ = False
+    | Right source =
+        frame-with-homes graph homes
+          | Left _ = True
+          | Right frame = not (frame-accepted? source frame)
+
+overlapping-residency-rejected-law : Bool
+overlapping-residency-rejected-law =
+  reject-homes? home-chain
+    [EffectLiteral 91 9, EffectResident 72 R8,
+     EffectResident 55 R8, EffectResident 102 R9]
+
+overlapping-stack-rejected-law : Bool
+overlapping-stack-rejected-law =
+  reject-homes? home-chain
+    [EffectLiteral 91 9, EffectValueAt 72 0,
+     EffectValueAt 55 0, EffectValueAt 102 1]
+
+wrong-literal-rejected-law : Bool
+wrong-literal-rejected-law =
+  reject-homes? home-chain
+    [EffectLiteral 91 8, EffectResident 72 R8,
+     EffectResident 55 R9, EffectResident 102 R8]
+
+scratch-residency-rejected-law : Bool
+scratch-residency-rejected-law =
+  reject-homes? home-chain
+    [EffectLiteral 91 9, EffectResident 72 RAX,
+     EffectResident 55 R9, EffectResident 102 R8]
+
+missing-and-reordered-home-rejected-law : Bool
+missing-and-reordered-home-rejected-law =
+  reject-homes? home-chain
+    [EffectLiteral 91 9, EffectResident 72 R8, EffectResident 55 R9] and
+  reject-homes? home-chain
+    [EffectResident 72 R8, EffectLiteral 91 9, EffectResident 55 R9,
+     EffectResident 102 R8]
+
+call-live-residency-rejected-law : Bool
+call-live-residency-rejected-law =
+  reject-homes? call-home-graph
+    [EffectResident 81 R8, EffectLiteral 15 7, EffectValueAt 16 0,
+     EffectValueAt 70 1, EffectValueAt 71 2]
+
+call-result-residency-admitted-law : Bool
+call-result-residency-admitted-law =
+  not (reject-homes? call-home-graph
+    [EffectValueAt 81 0, EffectLiteral 15 7, EffectValueAt 16 1,
+     EffectResident 70 R9, EffectValueAt 71 2])
+
+phi-residency-rejected-law : Bool
+phi-residency-rejected-law =
+  reject-homes? phi-home-graph
+    [EffectLiteral 18 3, EffectResident 100 R8, EffectValueAt 101 0] and
+  reject-homes? phi-home-graph
+    [EffectLiteral 18 3, EffectValueAt 100 0, EffectResident 101 R8]
+
+;;; V. Both plans pass the real native-path certificate and ELF writer.
+
+both-home-plans-accepted? : EffectCFG → Bool
+both-home-plans-accepted? graph =
+  verify-effect-ssa 300 graph
+    | Left _ = False
+    | Right source =
+        unique-frame-for-effects source
+          | Left _ = False
+          | Right baseline =
+              propose-effect-native-with-frame source baseline
+                | Left _ = False
+                | Right old =
+                    check-effect-native old
+                      | Left _ = False
+                      | Right _ =
+                          write-effect-object "baseline_home" old
+                            | Left _ = False
+                            | Right _ =
+                                source-to-object-accepts? 300 "compact_home" graph
+
+both-home-plans-law : Bool
+both-home-plans-law =
+  both-home-plans-accepted? home-chain and
+  both-home-plans-accepted? pressure-graph and
+  both-home-plans-accepted? call-home-graph and
+  both-home-plans-accepted? phi-home-graph
+
+forged-prologue-rejected-law : Bool
+forged-prologue-rejected-law =
+  verify-effect-ssa 100 home-chain
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              check-effect-native (EffectNative source (effect-native-frame program)
+                (effect-native-routes program) [] (effect-native-blocks program))
+                | Left NativePrologueChanged = True
+                | _ = False
+
+graph-free-compact-rejected-law : Bool
+graph-free-compact-rejected-law =
+  verify-effect-ssa 100 home-chain
+    | Left _ = False
+    | Right source =
+        frame-for-effects source
+          | Left _ = False
+          | Right frame =
+              validate-effect-frame frame
+                | Left UnsafeHomeLifetime = frame-accepted? source frame
+                | _ = False
+
+forged-writer-frame-rejected-law : Bool
+forged-writer-frame-rejected-law =
+  verify-effect-ssa 100 home-chain
+    | Left _ = False
+    | Right source =
+        propose-effect-native source
+          | Left _ = False
+          | Right program =
+              frame-with-homes home-chain
+                [EffectLiteral 91 9, EffectResident 72 R8,
+                 EffectResident 55 R8, EffectResident 102 R9]
+                | Left _ = False
+                | Right bad =
+                    write-effect-object "bad_home"
+                      (EffectNative source bad (effect-native-routes program)
+                        (effect-native-prologue program) (effect-native-blocks program))
+                      | Left ObjectEffectFrameInvalid = True
+                      | _ = False

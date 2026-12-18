@@ -122,15 +122,27 @@ instance (Eq e, Eq a) => Eq (Either e a)
   not-eq? left right -> not? (eq? left right)
 
 
+define test-left-int :: Int -> Either Int Int
+  value -> Left value
+
+
+define test-right-int :: Int -> Either Int Int
+  value -> Right value
+
+
 tests
   :equality:
-  assert-eq (eq? (Left 1 :: Either Int Int) (Left 1 :: Either Int Int)) True "Either eq? agrees on equal Lefts"
-  assert-eq (eq? (Left 1 :: Either Int Int) (Left 2 :: Either Int Int)) False "Either eq? distinguishes Left payloads"
-  assert-eq (eq? (Right 1 :: Either Int Int) (Right 1 :: Either Int Int)) True "Either eq? agrees on equal Rights"
-  assert-eq (eq? (Left 1 :: Either Int Int) (Left 2 :: Either Int Int)) False "Either eq? distinguishes Left payloads"
-  assert-eq (eq? (Right 1 :: Either Int Int) (Right 2 :: Either Int Int)) False "Either eq? distinguishes Right payloads"
-  assert-eq (eq? (Left 1 :: Either Int Int) (Right 1 :: Either Int Int)) False "Either eq? never equates opposite sides"
-  assert-eq (not-eq? (Left 1 :: Either Int Int) (Right 1 :: Either Int Int)) True "Either not-eq? is the complement"
+  assert-eq (eq? (test-left-int 1) (test-left-int 1)) True "Either eq? agrees on equal Lefts"
+  assert-eq (eq? (test-left-int 1) (test-left-int 2)) False "Either eq? distinguishes Left payloads"
+  assert-eq (eq? (test-right-int 1) (test-right-int 1)) True "Either eq? agrees on equal Rights"
+  assert-eq (eq? (test-left-int 1) (test-left-int 2)) False "Either eq? distinguishes Left payloads"
+  assert-eq (eq? (test-right-int 1) (test-right-int 2)) False "Either eq? distinguishes Right payloads"
+  assert-eq (left? (test-left-int 1)) True "Either typed Left test value"
+  assert-eq (right? (test-right-int 1)) True "Either typed Right test value"
+  assert-eq (eq-either-kernel? (test-left-int 1) (test-right-int 1)) False "Either equality kernel distinguishes constructors"
+  assert-eq (eq-either? (test-left-int 1) (test-right-int 1)) False "Either equality wrapper distinguishes constructors"
+  assert-eq (eq? (test-left-int 1) (test-right-int 1)) False "Either eq? never equates opposite sides"
+  assert-eq (not-eq? (test-left-int 1) (test-right-int 1)) True "Either not-eq? is the complement"
   :equality:
 
   :eliminate:

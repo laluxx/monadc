@@ -14,14 +14,14 @@ FIXTURE = ROOT / "src/testing/contracts/fixtures/embedding/branches/live-source/
 @unittest.skipIf(os.name == "nt", "GNU linker allocation wrapping is a Linux host contract")
 class ClosedLiveNativeCalls(unittest.TestCase):
     def test_closed_native_calls_do_not_allocate_and_keep_generations(self):
-        self.exercise_host([])
+        self.exercise_host([], verify_cache_reuse=True)
 
     def test_native_host_boundary_under_address_and_undefined_sanitizers(self):
         # Instrument the C host; the linked compiler archive and ORC-generated
         # machine code have their own production sanitizer gates.
         self.exercise_host(["-fsanitize=address,undefined", "-fno-omit-frame-pointer"])
 
-    def exercise_host(self, instrumentation):
+    def exercise_host(self, instrumentation, verify_cache_reuse=False):
         llvm = shlex.split(subprocess.check_output(
             ["llvm-config", "--ldflags", "--libs", "core", "orcjit", "native", "passes", "--system-libs"],
             text=True))
@@ -42,7 +42,13 @@ class ClosedLiveNativeCalls(unittest.TestCase):
             # Both core-object and REPL caches must belong to this process's
             # temporary home; parallel contract runs must not invalidate the
             # shared user cache while the prelude loader links an object.
-            environment = {**os.environ, "MONAD_CORE": str(ROOT / "core"), "XDG_CACHE_HOME": temp, "HOME": temp}
+            environment = {
+                **os.environ,
+                "MONAD_CORE": str(ROOT / "core"),
+                "MONAD_REPL_CACHE_DIR": str(Path(temp) / "repl-cache"),
+                "XDG_CACHE_HOME": temp,
+                "HOME": temp,
+            }
             if instrumentation:
                 # The existing compiler frontend leaks are tracked separately;
                 # this gate checks the host/JIT ABI and invalid accesses.
@@ -52,6 +58,29 @@ class ClosedLiveNativeCalls(unittest.TestCase):
                                  text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
             self.assertEqual(run.returncode, 0, run.stdout)
             self.assertEqual(run.stdout, "closed live native calls: exact scalar ABI, zero heap, generations retained\n", run.stdout)
+            if verify_cache_reuse:
+                traced_environment = {
+                    **environment,
+                    "MONAD_JIT_CACHE_TRACE": "1",
+                }
+                cached = subprocess.run(
+                    [str(binary)], cwd=ROOT, env=traced_environment,
+                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    timeout=30,
+                )
+                self.assertEqual(cached.returncode, 0, cached.stdout)
+                self.assertIn(
+                    "[monad-jit-cache] hit ",
+                    cached.stdout,
+                )
+                self.assertRegex(
+                    cached.stdout,
+                    r"\[monad-jit-cache\] hit .*source=native-context\.mon",
+                )
+                self.assertIn(
+                    "closed live native calls: exact scalar ABI, zero heap, generations retained",
+                    cached.stdout,
+                )
             report = os.environ.get("MONAD_LIVE_RAW_BENCHMARK_OUTPUT")
             if report and not instrumentation:
                 benchmark = subprocess.run([str(binary), "--benchmark"], cwd=ROOT, env=environment,

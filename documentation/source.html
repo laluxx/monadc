@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f4f3ec">
+  <meta name="description" content="Explore and edit Monad source in a composable React workspace.">
+  <title>Source Desk · Monad</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <script src="settings.js"></script>
+  <script src="themes.js" defer></script>
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="portal.css">
+  <link rel="stylesheet" href="ui-foundation.css">
+  <link rel="stylesheet" href="src/styles/monad-shell.css">
+  <link rel="stylesheet" href="src/features/workspace/pane-workspace.css">
+  <link rel="stylesheet" href="src/features/source/source-desk.css">
+  <link rel="stylesheet" href="assets/react-shell.css?v=26">
+    <script type="module" src="assets/react-shell.js?v=26"></script>
+</head>
+<body class="source-react-page" data-page="source-desk">
+  <a class="skip-link" href="#source-react-root">Skip to Source Desk</a>
+  <header class="portal-header monad-shell-header" aria-label="Monad navigation"></header>
+  <div id="source-react-root" tabindex="-1">
+    <div class="source-startup-message" role="status">
+      <span class="source-startup-mark">M</span>
+      <h1>Source Desk</h1>
+      <p>Building the source workspace. If this view remains, run <code>npm run build</code> to compile the React frontend.</p>
+      <a href="editor.html">Open the original Source Desk</a>
+    </div>
+  </div>
+</body>
+</html>

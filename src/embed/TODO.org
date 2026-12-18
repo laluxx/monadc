@@ -23,8 +23,8 @@ It answers one question quickly: /what work may start next, and what proves that
 it moved the subsystem toward compiler-owned language embedding?/
 
 Durable semantics, formal proofs, architecture, and completed cycle narratives
-belong in =README.org= and the compiler's canonical =context/= documents.  This
-queue may state the law a task must establish, but it must not become a second
+belong in =README.org= and the Mark-authored project manual. This queue may
+state the law a task must establish, but it must not become a second
 incompatible specification.
 
 The architectural objective is stronger than Guile replacement.  Glemax is the
@@ -271,7 +271,7 @@ cross-generation capability.
 ** DOING Close the existing correctness gates before semantic expansion [2/7] :embed:tests:abi:memory:
 :PROPERTIES:
 :CUSTOM_ID: work-embedding-correctness-gates
-:CONTEXT: README.org :: Makefile :: tests/README.org :: bench/compare
+:CONTEXT: README.org :: Makefile :: mark/docs/testing.mark :: bench/compare
 :END:
 
 Goal: finish the correctness work already named by Cycle 58 before widening the
@@ -334,7 +334,8 @@ Proof (2026-10-06): =./make test-embed-runtime=,
 runtime regressions and 11 comparator contracts. The integrated SDK gate was
 subsequently restored: current emitter sources compile, and
 =./make test-embedding= stages libraries from its own build before running
-fixtures. Its refreshed pass is recorded below and in =context/embedding.org=.
+fixtures. Its refreshed pass is recorded below; the public API boundary is
+summarized in =mark/docs/embedding.mark=.
 
 Index-growth refresh (2026-10-06): added a fail-on-N dynamic-binding rehash
 sweep at the 16-slot index's 75% occupancy threshold. Each failed growth keeps
@@ -399,9 +400,9 @@ contract and a compiler-facing API/IR design that can be implemented
 incrementally.
 
 Completion contract:
-- [ ] Write a canonical =context/embedding-language-kernel.org= (or equivalent)
-      defining syntax ownership, binding spaces, dynamic reification, truth,
-      equality, application, dynamic scope, control effects, metadata, and host
+- [ ] Write a canonical Mark record in =mark/docs/embedding.mark= defining
+      syntax ownership, binding spaces, dynamic reification, truth, equality,
+      application, dynamic scope, control effects, metadata, and host
       capabilities, with explicit trusted-kernel versus library-defined parts.
 - [ ] Define the representation/reification laws =N[tau] <-> D[L]=, including
       which direction may fail, which operations allocate, and when QTT

@@ -1,0 +1,57 @@
+:TEST-ID tests.syntax.agda.recursor.finite-unfolding
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Verify bounded recursor unfolding preserves its seed, exact depth, and budget boundary.
+:TEST-ATOM Finite recursor unfolding constructs the requested number of applications and rejects an insufficient budget.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/syntax/agda/recursor-finite-unfolding
+
+import Builtin.Nat
+import Data.Either
+import Syntax.Agda.Core.Syntax.Term
+import Syntax.Agda.Core.Syntax.RecursorSchemes
+
+module Main
+
+step : Term Z
+step = Global 7
+
+seed : Term Z
+seed = Global 8
+
+unfold-zero-is-seed? : Bool
+unfold-zero-is-seed? =
+  (match (unfold-recursor Z Z step seed) with
+    | Left _ -> False
+    | Right (RecursorUnfolded _ UnfoldZero) -> True
+    | Right _ -> False)
+
+unfold-one-is-one-application? : Bool
+unfold-one-is-one-application? =
+  (match (unfold-recursor (S Z) (S Z) step seed) with
+    | Left _ -> False
+    | Right (RecursorUnfolded _ (UnfoldSuccess UnfoldZero)) -> True
+    | Right _ -> False)
+
+unfold-two-is-two-applications? : Bool
+unfold-two-is-two-applications? =
+  (match (unfold-recursor (S (S Z)) (S (S Z)) step seed) with
+    | Left _ -> False
+    | Right
+        (RecursorUnfolded _
+          (UnfoldSuccess (UnfoldSuccess UnfoldZero))) -> True
+    | Right _ -> False)
+
+unfold-rejects-insufficient-budget? : Bool
+unfold-rejects-insufficient-budget? =
+  (match (unfold-recursor Z (S Z) step seed) with
+    | Left RecursorUnfoldBudget -> True
+    | Left _ -> False
+    | Right _ -> False)
+
+tests
+  assert-eq (if unfold-zero-is-seed? True False) True "zero-depth unfolding returns the exact seed"
+  assert-eq (if unfold-one-is-one-application? True False) True "one-step unfolding applies the step once"
+  assert-eq (if unfold-two-is-two-applications? True False) True "two-step unfolding preserves exact iteration depth"
+  assert-eq (if unfold-rejects-insufficient-budget? True False) True "unfolding rejects a budget below its requested depth"

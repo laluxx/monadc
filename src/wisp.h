@@ -26,8 +26,9 @@
  *
  * ARITY SOURCES
  *   1. Frontend/session registrations and source-local definitions
- *   2. Per-compilation host imports supplied to wisp_parse_all_with_arity_lookup
- * Fixed syntax forms are initialized by the shared parser for every caller.
+ *   2. Per-compilation host imports supplied to
+ * wisp_parse_all_with_arity_lookup Fixed syntax forms are initialized by the
+ * shared parser for every caller.
  */
 
 #include "env.h"
@@ -38,8 +39,15 @@ void wisp_register_arity(const char *name, int arity);
 void wisp_register_arities_from_env(Env *env);
 void wisp_register_arities_from_source(const char *source);
 void wisp_clear_arities(void);
+typedef struct WispArityScope WispArityScope;
+WispArityScope *wisp_arity_scope_push(void);
+void wisp_arity_scope_pop(WispArityScope *scope);
 void wisp_set_trace(bool enabled);
 int wisp_get_arity(const char *name);
+/* Look up an arity in the active source's local and imported Wisp context.
+ * Returns -2 when parsing has no active Wisp arity table or the name is
+ * unknown. */
+int wisp_get_active_arity(const char *name);
 /* Embedded live evaluators keep Syntax transformers in the persistent image
  * so a macro definition loaded in one form is available to later forms. */
 void wisp_set_preserve_macros(bool enabled);
@@ -52,8 +60,7 @@ bool wisp_persistent_state_enter(WispPersistentState *state);
 void wisp_persistent_state_leave(WispPersistentState *state);
 ASTList wisp_parse_all_with_arity_lookup(const char *source,
                                          const char *filename,
-                                         WispArityLookup lookup,
-                                         void *context);
+                                         WispArityLookup lookup, void *context);
 
 typedef enum {
   WISP_INPUT_COMPLETE,

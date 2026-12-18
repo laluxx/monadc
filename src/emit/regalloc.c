@@ -5,12 +5,13 @@
  * Register allocator: graph-coloring and linear-scan register
  * assignment for XMM, FPR, GPR, and NEON register classes on all targets.
  */
-#include "ir_internal.h"
+#include "emit_compat.h"
 #include "ir.h"
+#include "ir_internal.h"
 #include "machine.h"
 
-#include <stdlib.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MACH_SPLIT_SPAN 16
@@ -34,13 +35,11 @@ static size_t bit_words(size_t n) {
 }
 
 static void bit_set(size_t *b, size_t i) {
-  b[i / (sizeof(size_t) * 8)] |=
-      (size_t)1 << (i % (sizeof(size_t) * 8));
+  b[i / (sizeof(size_t) * 8)] |= (size_t)1 << (i % (sizeof(size_t) * 8));
 }
 
 static bool bit_get(const size_t *b, size_t i) {
-  return (b[i / (sizeof(size_t) * 8)] >>
-          (i % (sizeof(size_t) * 8))) & 1;
+  return (b[i / (sizeof(size_t) * 8)] >> (i % (sizeof(size_t) * 8))) & 1;
 }
 
 static bool size_vec_push(size_vec_t *v, size_t x) {
@@ -82,7 +81,6 @@ static void free_segment_by_block(const mach_func_t *mach,
     free(by_block[b].data);
   free(by_block);
 }
-
 
 static bool is_alloc_type(mach_type_t t, mach_reg_class_t reg_class) {
   if (reg_class == MACH_REGCLASS_GPR)
@@ -151,9 +149,8 @@ static uint64_t inst_fixed_clobbers(const mach_inst_t *in,
   return 0;
 }
 
-static bool append_segment(mach_regalloc_t *a, uint32_t vreg,
-                           uint32_t block, size_t start, size_t end,
-                           bool reload, bool spill) {
+static bool append_segment(mach_regalloc_t *a, uint32_t vreg, uint32_t block,
+                           size_t start, size_t end, bool reload, bool spill) {
   if (start > end)
     return true;
   if (a->segment_len == a->segment_cap) {
@@ -191,8 +188,8 @@ static int cmp_seg_start(const void *pa, const void *pb) {
  * split at block boundaries and spills, so a copy hint must use the segment
  * active at the copy rather than the first segment for the vreg.
  */
-static const mach_live_segment_t *
-segment_at(const mach_regalloc_t *a, uint32_t vreg, size_t pc) {
+static const mach_live_segment_t *segment_at(const mach_regalloc_t *a,
+                                             uint32_t vreg, size_t pc) {
   for (size_t i = 0; i < a->segment_len; ++i) {
     const mach_live_segment_t *s = &a->segments[i];
     if (s->vreg == vreg && s->start <= pc && pc <= s->end)
@@ -207,20 +204,16 @@ segment_at(const mach_regalloc_t *a, uint32_t vreg, size_t pc) {
  * segments overlap the copy.  This is deliberately a bounded scan over
  * machine copies; unknown or cross-class copies simply provide no hint.
  */
-static int copy_hint_color(const mach_func_t *mach,
-                           const mach_regalloc_t *a,
+static int copy_hint_color(const mach_func_t *mach, const mach_regalloc_t *a,
                            uint32_t dst_vreg, size_t start, size_t end) {
   if (!mach)
     return -1;
   for (size_t pc = start; pc <= end && pc < mach->inst_len; ++pc) {
     const mach_inst_t *in = &mach->insts[pc];
-    if (in->opcode != MACH_COPY ||
-        in->dst.kind != MACH_OPERAND_VREG ||
-        in->src0.kind != MACH_OPERAND_VREG ||
-        in->dst.as.reg != dst_vreg)
+    if (in->opcode != MACH_COPY || in->dst.kind != MACH_OPERAND_VREG ||
+        in->src0.kind != MACH_OPERAND_VREG || in->dst.as.reg != dst_vreg)
       continue;
-    const mach_live_segment_t *src =
-        segment_at(a, in->src0.as.reg, pc);
+    const mach_live_segment_t *src = segment_at(a, in->src0.as.reg, pc);
     if (src && src->color >= 0)
       return src->color;
   }
@@ -295,9 +288,8 @@ typedef struct {
 } eviction_score_t;
 
 static void segment_use_metrics(const mach_func_t *mach,
-                                const mach_live_segment_t *seg,
-                                size_t at, size_t *next_distance,
-                                size_t *use_count) {
+                                const mach_live_segment_t *seg, size_t at,
+                                size_t *next_distance, size_t *use_count) {
   *next_distance = SIZE_MAX;
   *use_count = 0;
   if (!mach || !seg || seg->start > seg->end || at > seg->end)
@@ -305,8 +297,7 @@ static void segment_use_metrics(const mach_func_t *mach,
   size_t begin = at > seg->start ? at : seg->start;
   for (size_t pc = begin; pc <= seg->end && pc < mach->inst_len; ++pc) {
     uint32_t uses[3 + IR_CALL_MAX_ARGS];
-    size_t n = inst_uses(&mach->insts[pc], uses,
-                         sizeof(uses) / sizeof(*uses));
+    size_t n = inst_uses(&mach->insts[pc], uses, sizeof(uses) / sizeof(*uses));
     bool used_here = false;
     for (size_t i = 0; i < n; ++i) {
       if (uses[i] != seg->vreg)
@@ -319,8 +310,7 @@ static void segment_use_metrics(const mach_func_t *mach,
   }
 }
 
-static uint64_t segment_profile_heat(const mach_func_t *mach,
-                                     uint32_t block) {
+static uint64_t segment_profile_heat(const mach_func_t *mach, uint32_t block) {
   if (!mach || block >= mach->block_len)
     return 0;
   uint32_t pc = mach->blocks[block].source_pc;
@@ -334,17 +324,15 @@ static uint64_t segment_profile_heat(const mach_func_t *mach,
 }
 
 static eviction_score_t eviction_score(const mach_func_t *mach,
-                                        const mach_live_segment_t *seg,
-                                        size_t at,
-                                        const size_t *loop_depth) {
+                                       const mach_live_segment_t *seg,
+                                       size_t at, const size_t *loop_depth) {
   eviction_score_t score = {0};
   if (!seg)
     return score;
   score.end = seg->end;
   score.vreg = seg->vreg;
-  score.loop_depth = loop_depth && seg->block != UINT32_MAX
-                         ? loop_depth[seg->block]
-                         : 0;
+  score.loop_depth =
+      loop_depth && seg->block != UINT32_MAX ? loop_depth[seg->block] : 0;
   score.profile_heat = segment_profile_heat(mach, seg->block);
   segment_use_metrics(mach, seg, at, &score.next_use_distance,
                       &score.use_count);
@@ -368,8 +356,7 @@ static bool eviction_score_better(eviction_score_t a, eviction_score_t b) {
   return a.vreg > b.vreg;
 }
 
-static bool color_segments(const mach_func_t *mach,
-                           mach_regalloc_t *a,
+static bool color_segments(const mach_func_t *mach, mach_regalloc_t *a,
                            const size_t *loop_depth) {
   if (!a->segment_len || !a->color_count)
     return true;
@@ -431,8 +418,8 @@ static bool color_segments(const mach_func_t *mach,
     }
     s->color = color;
     if (color >= 0) {
-      active[active_n++] =
-          (active_t){.start = s->start, .end = s->end, .seg = i, .color = color};
+      active[active_n++] = (active_t){
+          .start = s->start, .end = s->end, .seg = i, .color = color};
     }
   }
   free(active);
@@ -441,8 +428,7 @@ static bool color_segments(const mach_func_t *mach,
 }
 static bool block_has_color_conflict(const mach_regalloc_t *a,
                                      const mach_live_segment_t *target,
-                                     int color,
-                                     const size_vec_t *by_block) {
+                                     int color, const size_vec_t *by_block) {
   /*
    * Coalescing is an optional optimization.  Without the block index, reject
    * the candidate rather than turning one allocation failure into O(n²)
@@ -477,17 +463,16 @@ static bool block_has_color_conflict(const mach_regalloc_t *a,
  * home store, so it is never an eviction candidate.
  */
 static bool block_color_conflicts_evictable_excl(
-    const mach_regalloc_t *a, const mach_live_segment_t *target,
-    int color, const size_vec_t *by_block, const uint32_t *excl,
-    size_t excl_len) {
+    const mach_regalloc_t *a, const mach_live_segment_t *target, int color,
+    const size_vec_t *by_block, const uint32_t *excl, size_t excl_len) {
   if (!by_block || target->block >= a->block_count)
     return false;
   const size_t *indices = by_block[target->block].data;
   size_t count = by_block[target->block].len;
   for (size_t k = 0; k < count; ++k) {
     const mach_live_segment_t *s = &a->segments[indices[k]];
-    if (s == target || s->color != color ||
-        s->end < target->start || target->end < s->start)
+    if (s == target || s->color != color || s->end < target->start ||
+        target->end < s->start)
       continue;
     bool excluded = false;
     for (size_t x = 0; x < excl_len; ++x)
@@ -508,8 +493,8 @@ static void block_evict_color_conflicts_excl(
   size_t count = by_block[target->block].len;
   for (size_t k = 0; k < count; ++k) {
     mach_live_segment_t *s = &a->segments[indices[k]];
-    if (s == target || s->color != color ||
-        s->end < target->start || target->end < s->start)
+    if (s == target || s->color != color || s->end < target->start ||
+        target->end < s->start)
       continue;
     bool excluded = false;
     for (size_t x = 0; x < excl_len; ++x)
@@ -526,14 +511,15 @@ static void block_evict_color_conflicts_excl(
   }
 }
 
-static bool block_color_all_conflicts_evictable_excl(
-    const mach_regalloc_t *a, size_t block, int color,
-    const size_vec_t *by_block, const uint32_t *excl, size_t excl_len) {
+static bool block_color_all_conflicts_evictable_excl(const mach_regalloc_t *a,
+                                                     size_t block, int color,
+                                                     const size_vec_t *by_block,
+                                                     const uint32_t *excl,
+                                                     size_t excl_len) {
   if (!a || !by_block || block >= a->block_count)
     return false;
   for (size_t k = 0; k < by_block[block].len; ++k) {
-    const mach_live_segment_t *s =
-        &a->segments[by_block[block].data[k]];
+    const mach_live_segment_t *s = &a->segments[by_block[block].data[k]];
     if (s->color != color)
       continue;
     bool excluded = false;
@@ -548,9 +534,9 @@ static bool block_color_all_conflicts_evictable_excl(
   return true;
 }
 
-static void block_evict_color_all_excl(
-    mach_regalloc_t *a, size_t block, int color,
-    const size_vec_t *by_block, const uint32_t *excl, size_t excl_len) {
+static void block_evict_color_all_excl(mach_regalloc_t *a, size_t block,
+                                       int color, const size_vec_t *by_block,
+                                       const uint32_t *excl, size_t excl_len) {
   for (size_t k = 0; k < by_block[block].len; ++k) {
     mach_live_segment_t *s = &a->segments[by_block[block].data[k]];
     if (s->color != color)
@@ -571,8 +557,8 @@ static void block_evict_color_all_excl(
 }
 
 static bool segment_unique_in_block_vreg(const mach_regalloc_t *a,
-                                          uint32_t vreg, size_t block,
-                                          const size_vec_t *by_vreg) {
+                                         uint32_t vreg, size_t block,
+                                         const size_vec_t *by_vreg) {
   if (!a || !by_vreg || vreg >= a->vreg_len)
     return false;
   size_t count = 0;
@@ -596,8 +582,7 @@ typedef struct {
   mach_live_segment_t *srcseg; /* src segment in the pred block (end) */
 } loop_copy_t;
 
-static void coalesce_loop_edges(const mach_func_t *mach,
-                                mach_regalloc_t *a,
+static void coalesce_loop_edges(const mach_func_t *mach, mach_regalloc_t *a,
                                 const size_vec_t *pred,
                                 const size_vec_t *by_block) {
   if (!mach || !a || !pred || !by_block || mach->block_len < 2)
@@ -648,16 +633,15 @@ static void coalesce_loop_edges(const mach_func_t *mach,
           last->src1.as.block_index == h)
         edge_blocks[edge_count++] = e;
     }
-    if (getenv("TRACE_CARRY"))
-      fprintf(stderr, "carry: header=%zu preds=%zu edges=%zu\n", h,
-              pred[h].len, edge_count);
-    if (getenv("TRACE_CARRY"))
+    if (emit_debug_env_enabled("TRACE_CARRY"))
+      fprintf(stderr, "carry: header=%zu preds=%zu edges=%zu\n", h, pred[h].len,
+              edge_count);
+    if (emit_debug_env_enabled("TRACE_CARRY"))
       for (size_t si = 0; si < by_block[h].len; ++si) {
-        const mach_live_segment_t *seg =
-            &a->segments[by_block[h].data[si]];
+        const mach_live_segment_t *seg = &a->segments[by_block[h].data[si]];
         fprintf(stderr,
-                "carry: header=%zu v=%u span=%zu-%zu color=%d reload=%d\n",
-                h, seg->vreg, seg->start, seg->end, seg->color, seg->reload);
+                "carry: header=%zu v=%u span=%zu-%zu color=%d reload=%d\n", h,
+                seg->vreg, seg->start, seg->end, seg->color, seg->reload);
       }
     if (edge_count != pred[h].len)
       continue;
@@ -711,33 +695,36 @@ static void coalesce_loop_edges(const mach_func_t *mach,
         bool found_copy = false;
         for (size_t n = 0; n + 1 < eb->inst_count; ++n) { /* skip branch */
           const mach_inst_t *in = &mach->insts[eb->first_inst + n];
-          if (in->opcode == MACH_COPY &&
-              in->dst.kind == MACH_OPERAND_VREG &&
-              in->dst.as.reg == v &&
-              in->src0.kind == MACH_OPERAND_VREG) {
+          if (in->opcode == MACH_COPY && in->dst.kind == MACH_OPERAND_VREG &&
+              in->dst.as.reg == v && in->src0.kind == MACH_OPERAND_VREG) {
             src = in->src0.as.reg;
             found_copy = true;
             break;
           }
         }
         if (!found_copy || src >= a->vreg_len) {
-          if (getenv("TRACE_CARRY"))
-            fprintf(stderr, "carry: header=%zu v=%u edge=%zu no phi copy\n",
-                    h, v, e);
+          if (emit_debug_env_enabled("TRACE_CARRY"))
+            fprintf(stderr, "carry: header=%zu v=%u edge=%zu no phi copy\n", h,
+                    v, e);
           ok = false;
           break;
         }
         mach_live_segment_t *ev = NULL, *eseg = NULL;
         for (size_t si = 0; si < by_vreg[v].len; ++si) {
           mach_live_segment_t *s = &a->segments[by_vreg[v].data[si]];
-          if (s->block == e) { ev = s; break; }
+          if (s->block == e) {
+            ev = s;
+            break;
+          }
         }
         for (size_t si = 0; si < by_vreg[src].len; ++si) {
           mach_live_segment_t *s = &a->segments[by_vreg[src].data[si]];
-          if (s->block == e) { eseg = s; break; }
+          if (s->block == e) {
+            eseg = s;
+            break;
+          }
         }
-        if (!ev || !eseg ||
-            !segment_unique_in_block_vreg(a, v, e, by_vreg) ||
+        if (!ev || !eseg || !segment_unique_in_block_vreg(a, v, e, by_vreg) ||
             !segment_unique_in_block_vreg(a, src, e, by_vreg)) {
           ok = false;
           break;
@@ -752,10 +739,12 @@ static void coalesce_loop_edges(const mach_func_t *mach,
         mach_live_segment_t *srcseg = NULL;
         for (size_t si = 0; si < by_vreg[src].len; ++si) {
           mach_live_segment_t *s = &a->segments[by_vreg[src].data[si]];
-          if (s->block == p && s->end == bend) { srcseg = s; break; }
+          if (s->block == p && s->end == bend) {
+            srcseg = s;
+            break;
+          }
         }
-        if (!srcseg ||
-            !segment_unique_in_block_vreg(a, src, p, by_vreg)) {
+        if (!srcseg || !segment_unique_in_block_vreg(a, src, p, by_vreg)) {
           ok = false;
           break;
         }
@@ -803,17 +792,17 @@ static void coalesce_loop_edges(const mach_func_t *mach,
       for (size_t ci = 0; ci < ncand; ++ci) {
         int C = cands[ci];
         uint32_t excl_v[1] = {v};
-        if (!block_color_conflicts_evictable_excl(a, hv, C, by_block,
-                                                  excl_v, 1) ||
-            !block_color_all_conflicts_evictable_excl(
-                a, h, C, by_block, excl_v, 1))
+        if (!block_color_conflicts_evictable_excl(a, hv, C, by_block, excl_v,
+                                                  1) ||
+            !block_color_all_conflicts_evictable_excl(a, h, C, by_block, excl_v,
+                                                      1))
           continue;
         bool all_ok = true;
         for (size_t k = 0; k < copy_len; ++k) {
           loop_copy_t *c = &copies[k];
           uint32_t excl[2] = {v, c->src};
-          if (!block_color_conflicts_evictable_excl(a, c->ev, C, by_block,
-                                                    excl, 2) ||
+          if (!block_color_conflicts_evictable_excl(a, c->ev, C, by_block, excl,
+                                                    2) ||
               !block_color_conflicts_evictable_excl(a, c->eseg, C, by_block,
                                                     excl, 2) ||
               !block_color_conflicts_evictable_excl(a, c->srcseg, C, by_block,
@@ -826,11 +815,11 @@ static void coalesce_loop_edges(const mach_func_t *mach,
           continue;
         for (size_t si = 0; si < by_vreg[v].len; ++si) {
           mach_live_segment_t *s = &a->segments[by_vreg[v].data[si]];
-          if (s == hv || s->block >= nb ||
-              edge_block[s->block] || !reaches_h[s->block])
+          if (s == hv || s->block >= nb || edge_block[s->block] ||
+              !reaches_h[s->block])
             continue;
-          if (!block_color_conflicts_evictable_excl(a, s, C, by_block,
-                                                    excl_v, 1)) {
+          if (!block_color_conflicts_evictable_excl(a, s, C, by_block, excl_v,
+                                                    1)) {
             all_ok = false;
             break;
           }
@@ -850,28 +839,25 @@ static void coalesce_loop_edges(const mach_func_t *mach,
         mach_live_segment_t *s = &a->segments[by_vreg[v].data[si]];
         if (s != hv && s->block < nb && !edge_block[s->block] &&
             reaches_h[s->block])
-          block_evict_color_conflicts_excl(a, s, chosen, by_block,
-                                           excl_v, 1);
+          block_evict_color_conflicts_excl(a, s, chosen, by_block, excl_v, 1);
       }
       for (size_t k = 0; k < copy_len; ++k) {
         loop_copy_t *c = &copies[k];
         uint32_t excl[2] = {v, c->src};
-        block_evict_color_conflicts_excl(a, c->ev, chosen, by_block,
-                                         excl, 2);
-        block_evict_color_conflicts_excl(a, c->eseg, chosen, by_block,
-                                         excl, 2);
+        block_evict_color_conflicts_excl(a, c->ev, chosen, by_block, excl, 2);
+        block_evict_color_conflicts_excl(a, c->eseg, chosen, by_block, excl, 2);
         block_evict_color_conflicts_excl(a, c->srcseg, chosen, by_block,
                                          excl + 1, 1);
       }
       hv->color = chosen;
       for (size_t si = 0; si < by_vreg[v].len; ++si) {
         mach_live_segment_t *s = &a->segments[by_vreg[v].data[si]];
-        if (s == hv || s->block >= nb ||
-            edge_block[s->block] || !reaches_h[s->block])
+        if (s == hv || s->block >= nb || edge_block[s->block] ||
+            !reaches_h[s->block])
           continue;
         s->color = chosen;
       }
-      if (getenv("TRACE_CARRY")) {
+      if (emit_debug_env_enabled("TRACE_CARRY")) {
         fprintf(stderr, "carry: h=%zu v=%u C=%d", h, v, chosen);
         for (size_t k = 0; k < copy_len; ++k)
           fprintf(stderr, " edge=%zu src=%u evc=%d esc=%d srcsc=%d",
@@ -895,10 +881,8 @@ static void coalesce_loop_edges(const mach_func_t *mach,
   free(by_vreg);
 }
 
-static void coalesce_segments(const mach_func_t *mach,
-                              mach_regalloc_t *a,
-                              const size_vec_t *succ,
-                              const size_vec_t *pred,
+static void coalesce_segments(const mach_func_t *mach, mach_regalloc_t *a,
+                              const size_vec_t *succ, const size_vec_t *pred,
                               const size_vec_t *by_block) {
   /*
    * Block membership is fixed after coloring, so the caller builds this
@@ -956,18 +940,17 @@ static void coalesce_segments(const mach_func_t *mach,
 }
 
 bool mach_regalloc_build_class(const mach_func_t *mach,
-                                   mach_reg_class_t reg_class,
-                                   size_t color_count,
-                                   mach_regalloc_t *out);
+                               mach_reg_class_t reg_class, size_t color_count,
+                               mach_regalloc_t *out);
 __attribute__((used)) bool mach_regalloc_build_class(const mach_func_t *mach,
-                                   mach_reg_class_t reg_class,
-                                   size_t color_count,
-                                   mach_regalloc_t *out) {
+                                                     mach_reg_class_t reg_class,
+                                                     size_t color_count,
+                                                     mach_regalloc_t *out) {
   if (!mach || !out)
     return false;
   mach_regalloc_t a = {.vreg_len = mach->vreg_len,
-                          .color_count = color_count,
-                          .block_count = mach->block_len};
+                       .color_count = color_count,
+                       .block_count = mach->block_len};
   size_t nb = mach->block_len, nv = mach->vreg_len;
   size_t words = bit_words(nv ? nv : 1);
   a.bit_words = words;
@@ -1026,8 +1009,7 @@ __attribute__((used)) bool mach_regalloc_build_class(const mach_func_t *mach,
         size_t outw = 0;
         for (size_t s = 0; s < succ[bi].len; ++s)
           outw |= a.live_in[succ[bi].data[s] * words + w];
-        size_t inw = use[bi * words + w] |
-                     (outw & ~def[bi * words + w]);
+        size_t inw = use[bi * words + w] | (outw & ~def[bi * words + w]);
         a.live_out[bi * words + w] = outw;
         a.live_in[bi * words + w] = inw;
         changed |= old_in != inw || old_out != outw;
@@ -1043,8 +1025,8 @@ __attribute__((used)) bool mach_regalloc_build_class(const mach_func_t *mach,
     goto fail;
   for (size_t bi = 0; bi < nb; ++bi) {
     const mach_block_t *b = &mach->blocks[bi];
-    size_t bend = b->inst_count ? b->first_inst + b->inst_count - 1
-                               : b->first_inst;
+    size_t bend =
+        b->inst_count ? b->first_inst + b->inst_count - 1 : b->first_inst;
     for (size_t v = 0; v < nv; ++v) {
       first[v] = SIZE_MAX;
       last[v] = 0;
@@ -1190,9 +1172,8 @@ fail:
 
 //// Allocation driver
 bool mach_regalloc_build(const mach_func_t *mach, size_t color_count,
-                            mach_regalloc_t *out) {
-  return mach_regalloc_build_class(mach, MACH_REGCLASS_GPR,
-                                      color_count, out);
+                         mach_regalloc_t *out) {
+  return mach_regalloc_build_class(mach, MACH_REGCLASS_GPR, color_count, out);
 }
 
 void mach_regalloc_free(mach_regalloc_t *a) {
@@ -1206,8 +1187,7 @@ void mach_regalloc_free(mach_regalloc_t *a) {
 }
 
 const mach_live_segment_t *
-mach_regalloc_segment_at(const mach_regalloc_t *a, uint32_t vreg,
-                            size_t inst) {
+mach_regalloc_segment_at(const mach_regalloc_t *a, uint32_t vreg, size_t inst) {
   if (!a || !a->vreg_offsets || vreg >= a->vreg_len)
     return NULL;
   size_t lo = a->vreg_offsets[vreg], hi = a->vreg_offsets[vreg + 1];
@@ -1224,8 +1204,7 @@ mach_regalloc_segment_at(const mach_regalloc_t *a, uint32_t vreg,
   return NULL;
 }
 
-size_t mach_regalloc_peak_live(const mach_regalloc_t *a,
-                                  size_t inst_len) {
+size_t mach_regalloc_peak_live(const mach_regalloc_t *a, size_t inst_len) {
   if (!a || a->segment_len == 0 || inst_len == 0)
     return 0;
   int *delta = calloc(inst_len + 1, sizeof(*delta));
@@ -1252,20 +1231,20 @@ size_t mach_regalloc_peak_live(const mach_regalloc_t *a,
 }
 
 bool mach_regalloc_live_in(const mach_regalloc_t *a, size_t block,
-                              uint32_t vreg) {
+                           uint32_t vreg) {
   return a && a->live_in && block < a->block_count && vreg < a->vreg_len &&
          bit_get(a->live_in + block * a->bit_words, vreg);
 }
 
 bool mach_regalloc_live_out(const mach_regalloc_t *a, size_t block,
-                               uint32_t vreg) {
+                            uint32_t vreg) {
   return a && a->live_out && block < a->block_count && vreg < a->vreg_len &&
          bit_get(a->live_out + block * a->bit_words, vreg);
 }
 
 bool mach_linear_scan_ranges(mach_func_t *mach, int *colors_out,
-                                size_t *live_start, size_t *live_end,
-                                size_t colors_cap) {
+                             size_t *live_start, size_t *live_end,
+                             size_t colors_cap) {
   if (!mach || !colors_out || colors_cap < mach->vreg_len)
     return false;
   mach_regalloc_t a = {0};
@@ -1295,7 +1274,6 @@ bool mach_linear_scan_ranges(mach_func_t *mach, int *colors_out,
   return true;
 }
 
-bool mach_linear_scan(mach_func_t *mach, int *colors_out,
-                         size_t colors_cap) {
+bool mach_linear_scan(mach_func_t *mach, int *colors_out, size_t colors_cap) {
   return mach_linear_scan_ranges(mach, colors_out, NULL, NULL, colors_cap);
 }

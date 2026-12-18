@@ -1,0 +1,32 @@
+:TEST-ID tests.codegen.rt-wisp-infix-calls
+:TEST-TIER regression
+:TEST-STATUS passing-baseline-2026-10-21
+:TEST-CODEGEN-ATOM atom.codegen.80.wisp.codegen.operator.sugar.rt.wisp.infix.calls
+:TEST-QUALITY branch-regression
+:TEST-SUBSET operator-sugar
+:TEST-CATEGORY 80-wisp-codegen
+:TEST-SECTION codegen
+:TEST-CONTEXT monadc.context.wisp.infix-operators
+:TEST-PURPOSE Wisp parses parenthesized operator chains and function-call operands
+:TEST-ATOM Infix chains, unary-call operands, and indented final arguments compile and run
+:TEST-EXPECT compile, run
+:TEST-COVERAGE codegen.c:80-wisp-codegen/operator-sugar branch family
+:TEST-USES-ATOM atom.codegen.category.80.wisp.codegen
+:TEST-MENU branches/wisp-codegen/operator-sugar/atom.codegen.80.wisp.codegen.operator.sugar.rt.wisp.infix.calls
+:TEST-MENU-PATH codegen/branches/wisp-codegen/operator-sugar/atom.codegen.80.wisp.codegen.operator.sugar.rt.wisp.infix.calls
+:TEST-ATOM-LEAF atom.codegen.80.wisp.codegen.operator.sugar.rt.wisp.infix.calls
+:TEST-CLI-TARGET codegen branches wisp-codegen operator-sugar
+:TEST-EXPECT-STDOUT-B64 MTkyMDAKMQoxMQo=
+import Math.Angle
+
+module Main
+define plus :: Int -> Int -> Int
+  a b -> a + b
+
+define scaled-add :: Int -> Int -> Int
+  a b -> plus a
+    (b * 2)
+
+show (400 * 48000 / 1000)
+show (cos-radians 0.0 / cos-radians 0.0)
+show (scaled-add 3 4)

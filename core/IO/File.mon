@@ -115,7 +115,7 @@ define duplicate-file-descriptor :: FileHandle -io-> Either IOError Int
   handle -> status-result (sys-dup handle.descriptor)
 
 
-;; Duplicate source onto target. The returned status equals target's descriptor.
+| Duplicate source onto target. The returned status equals target's descriptor.
 define redirect-file-handle :: FileHandle -> FileHandle -io-> Either IOError Int
   source target -> status-result (sys-dup2 source.descriptor target.descriptor)
 
@@ -226,8 +226,8 @@ define with-file-pure :: Path -> OpenMode -> (FileHandle -> Either IOError a) -i
                    enter-file-scope opened use
 
 
-;; Compatibility spelling retained until the higher-order effect surface can
-;; distinguish a pure borrowed callback from an effect-polymorphic one.
+| Compatibility spelling retained until the higher-order effect surface can
+| distinguish a pure borrowed callback from an effect-polymorphic one.
 define with-file :: Path -> OpenMode -> (FileHandle -> Either IOError a) -io-> Either IOError a
   path mode use -> with-file-pure path mode use
 
@@ -322,18 +322,22 @@ define finish-copy-read-error :: IOError -> Int -> Either IOError Int
   error copied          -> Left error
 
 
+define copy-after-write :: FileHandle -> FileHandle -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ _ [Left error] -> Left error
+  _ _ _ [Right count] | (= count 0) -> Left IOWriteNoProgress
+  source target copied [Right count] ->
+    copy-loop source target (copied + count)
+
+
+define copy-after-read :: FileHandle -> FileHandle -> Int -> Either IOError Int -io-> Either IOError Int
+  _ _ copied [Left error] -> finish-copy-read-error error copied
+  source target copied [Right byte] ->
+    copy-after-write source target copied (write-byte-result target.descriptor byte)
+
+
 define copy-loop :: FileHandle -> FileHandle -> Int -io-> Either IOError Int
   source target copied ->
-    def input (read-file-byte source)
-    (match input with
-     | (Left error) -> (finish-copy-read-error error copied)
-     | (Right byte) ->
-         (match (write-byte-result target.descriptor byte) with
-          | (Left error) -> (Left error)
-          | (Right count) ->
-              (if (= count 0)
-                  (Left IOWriteNoProgress)
-                  (copy-loop source target (copied + count)))))
+    copy-after-read source target copied (read-file-byte source)
 
 
 define finish-copy :: Either IOError Int -> FileHandle -> FileHandle -io-> Either IOError Int
@@ -401,12 +405,15 @@ define copy-open-target-failed :: FileHandle -> IOError -io-> Either IOError Int
   source error -> finish-file-scope (Left error) (close-file source)
 
 
+define copy-after-target-open :: FileHandle -> Path -> Either IOError FileHandle -io-> Either IOError Int
+  source _ [Left error] -> copy-open-target-failed source error
+  source _ [Right target] ->
+    copy-after-source-stat source target (stat-open-file source)
+
+
 define copy-after-source-open :: FileHandle -> Path -io-> Either IOError Int
   source target-path ->
-    def target-opened (open-copy-target target-path)
-    (match target-opened with
-     | (Left error) -> (copy-open-target-failed source error)
-     | (Right target) -> (copy-after-source-stat source target (stat-open-file source)))
+    copy-after-target-open source target-path (open-copy-target target-path)
 
 
 define copy-file :: Path -> Path -io-> Either IOError Int

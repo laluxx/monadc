@@ -62,15 +62,15 @@ class Functor f => Apply f where
   liftOnly3 f x y z ->
     applyOnly (applyOnly (map f x) y) z
 
-  ;; higher-kinded: f :: Type -> Type
-  ;; minimal complete definition: applyOnly
-  ;;
-  ;; law: applyOnly (applyOnly (liftOnly2 compose u v) w) = applyOnly u (applyOnly v w)
-  ;;      composition associativity is the one Applicative law that survives
-  ;;      without pure. Identity and homomorphism are not statable at all
-  ;;      without pure, and interchange needs pure to inject its argument, so
-  ;;      Apply carries only this one law rather than a weakened form of all
-  ;;      four.
+  | higher-kinded: f :: Type -> Type
+  | minimal complete definition: applyOnly
+  |
+  | law: applyOnly (applyOnly (liftOnly2 compose u v) w) = applyOnly u (applyOnly v w)
+  |      composition associativity is the one Applicative law that survives
+  |      without pure. Identity and homomorphism are not statable at all
+  |      without pure, and interchange needs pure to inject its argument, so
+  |      Apply carries only this one law rather than a weakened form of all
+  |      four.
 
 
 class Apply f => Bind f where
@@ -84,15 +84,15 @@ class Apply f => Bind f where
   thenOnly value next ->
     bindOnly value (lambda (ignored) next)
 
-  ;; higher-kinded: f :: Type -> Type
-  ;; minimal complete definition: bindOnly
-  ;;
-  ;; law: bindOnly (bindOnly value step1) step2
-  ;;        = bindOnly value (lambda (x) (bindOnly (step1 x) step2))
-  ;;      associativity is the one Monad law statable without return; left
-  ;;      and right identity both mention return and so do not apply here.
-  ;;
-  ;; A Bind instance is also expected to agree with its Apply instance the
-  ;; same way Monad's bind-derived applyA must agree with a hand-written one:
-  ;; bindOnly value (lambda (f) (liftOnly f other)) should equal
-  ;; applyOnly value other whenever both are defined.
+  | higher-kinded: f :: Type -> Type
+  | minimal complete definition: bindOnly
+  |
+  | law: bindOnly (bindOnly value step1) step2
+  |        = bindOnly value (lambda (x) (bindOnly (step1 x) step2))
+  |      associativity is the one Monad law statable without return; left
+  |      and right identity both mention return and so do not apply here.
+  |
+  | A Bind instance is also expected to agree with its Apply instance the
+  | same way Monad's bind-derived applyA must agree with a hand-written one:
+  | bindOnly value (lambda (f) (liftOnly f other)) should equal
+  | applyOnly value other whenever both are defined.

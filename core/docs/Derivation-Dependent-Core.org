@@ -1,0 +1,389 @@
+#+TITLE: Monad 𝓓₁₉ — A Predicative Dependent λΠΣ𝒰Id Calculus
+#+SUBTITLE: Research note, executable reference model, and explicit native kernel obligations
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+#+PROPERTY: header-args :eval never-export
+
+* Abstract
+
+Cycle 19 takes Monad beyond propositional =NDProof Γ P= toward a genuinely
+/dependent/ object language. It defines the candidate constructors Π, Σ,
+intensional identity =Id=, its full dependent eliminator =J=, predicative
+universes, explicit judgmental conversion, β/Σ/ζ/J reduction, and a
+scope-disciplined metatheory contract. It also provides an independent,
+executable /reference checker/ in Python for a finite fragment with concrete
+universe levels and no arbitrary recursion, plus regression and mutation tests.
+
+The Monad implementation =Logic.Derivation.DependentCore= is an explicit /raw
+AST/. Its presence does not make any =DCExpr= a proof or theorem. In this
+snapshot no production Monad checker for the fragment has been observed,
+and the original compiler is absent. This is theory-and-algorithm progress,
+NOT a claim of native type soundness, kernel consistency, normalization, or
+state-of-the-art verification on par with Agda/Lean. Those claims require
+formal proofs and an executable native checker with independent validation.
+
+* I. Foundational decisions (explicit, not accidental)
+
+1. /Constructive, intensional equality./ A path =p : Id A x y= is proof
+   data, not license to unify arbitrary terms judgmentally. Only =refl=
+   is primitive; =J= eliminates paths with a single reflexivity computation
+   rule. No axiom K/UIP, no equality reflection, no univalence.
+2. /Predicative universes./ =𝒰₀ : 𝒰₁ : 𝒰₂ : ···=; =𝒰ᵢ : 𝒰ᵢ₊₁=, never
+   =𝒰ᵢ : 𝒰ᵢ=. A named-level algebra =ℓ ::= 0 | u | suc ℓ | ℓ ⊔ ℓ′=
+   is algebraically normalized; every metavariable must be solved before
+   entering the kernel. The executable type checker currently uses only
+   *closed concrete* levels =i ∈ ℕ=; it does not solve symbolic constraints.
+3. /No implicit cumulativity./ =𝒰ᵢ= is not definitionally equal to =𝒰ⱼ=
+   when =i≠j=. Cross-level embeddings, if desired, require a checked
+   explicit lift with coherent computation laws.
+4. /No impredicative Prop./ Lean's =Prop=, proof irrelevance, quotient
+   operations and restricted elimination form a specific trusted design.
+   Agda's sort system has different distinctions. Monad does not inherit
+   either merely by spelling something =Prop=.
+5. /Small checking authority./ Source parsing, elaboration, auto-implicits,
+   tactics, SMT/Z3 results, Unicode diagrams, HIR, SSA, LLVM/native code and
+   GPU computation are outside the proof authority boundary. The checker
+   reconstructs judgments from a closed, indexed expression plus a checked
+   global environment. No unchecked =admit=, =sorry=, =unsafe= conversions.
+6. /No unchecked general recursion in proof conversion./ This fragment has
+   β, Σ, ζ, and J computation, not a general fixpoint. Fuel exhaustion is
+   =Unknown=, *not* =not equal= and never an accepted proof.
+
+* II. Formal syntax and exact Unicode
+
+** Level and term grammar
+
+#+begin_example
+    ℓ,κ ::= 0 | u | suc ℓ | ℓ ⊔ κ            universe levels
+    Γ   ::= · | Γ,x:A                         ordered telescope
+    A,B,t,u,v ::=
+          x | 𝒰ℓ | 𝟙 | ⋆
+        | Π(x:A).B | λ(x:A).t | t u
+        | Σ(x:A).B | ⟨t,u⟩ : Σ(x:A).B | fst t | snd t
+        | Id A t u | refl A t
+        | J(A,a ; y,p.C ; d ; b,q)
+        | let x : A := t in u | (t : A)
+#+end_example
+
+=J= binds =y : A= and =p : Id A a y= *only inside C*, not in =d, b,
+q=. This distinction is essential for correct substitution under the
+motive and for the motive's dependence on the equality proof itself.
+
+Object-language syntactic universes =𝒰ℓ= are not Monad's own host =Type=.
+The source-level =DCSort= accepts a =DCLevel= /description/; a native
+checker must reject unsolved levels and badly indexed sorts. The reference
+checker tests only numerals, and its =Unit/Star= are the 𝟙/⋆ rules.
+
+** Judgment forms, kept separate
+
+| Judgment | Meaning | Authority |
+|----------+---------+-----------|
+| =⊢ Γ ctx= | Telescope well formed | kernel |
+| =Γ ⊢ A : 𝒰ℓ= | Type formation | kernel |
+| =Γ ⊢ t : A= | Typing | kernel |
+| =Γ ⊢ t ≡ u : A= | Definitional conversion | kernel |
+| =Γ ⊢ p : Id A t u= | Propositional identity | explicit proof checked by kernel |
+| =Γ ⊢ t ⇒ A= | Elaboration synthesizes a type | untrusted pre-kernel |
+| =Γ ⊢ t ⇐ A= | Elaboration checks expected type | untrusted pre-kernel |
+| =Γ ⊢? A= | Open proof-search goal | NO proof evidence |
+
+For Unicode rendering use actual UTF-8 characters, not pasted ASCII
+lookalikes. A few distinguished scalar spellings are =⊢= U+22A2, =Π=
+U+03A0, =Σ= U+03A3, =λ= U+03BB, =≡= U+2261, =⊔= U+2294,
+=⟨= U+27E8, =⟩= U+27E9, =↦= U+21A6 and the box-drawing =─=
+U+2500. =𝒰= is MATHEMATICAL SCRIPT CAPITAL U U+1D4B0. Normalization
+and visual confusable policy must be set before exposing these as reader
+operators. The paper is Unicode-rich; production grammar registration is
+*not* implied by these printed inference bars.
+
+* III. Rules of λΠΣ𝒰Id
+
+** Contexts, sorts, Π, Σ, and 𝟙
+
+#+begin_example
+       ⊢ Γ ctx       Γ ⊢ A : 𝒰ᵢ
+      ──────────────────────────── Ctx-Extend
+              ⊢ Γ,x:A ctx
+
+                 ⊢ Γ ctx
+           ───────────────────── U-Form
+              Γ ⊢ 𝒰ᵢ : 𝒰ᵢ₊₁
+
+        Γ ⊢ A : 𝒰ᵢ       Γ,x:A ⊢ B : 𝒰ⱼ
+       ─────────────────────────────────── Π-Form
+         Γ ⊢ Π(x:A).B : 𝒰(max(i,j))
+
+        Γ ⊢ A : 𝒰ᵢ       Γ,x:A ⊢ B : 𝒰ⱼ
+       ─────────────────────────────────── Σ-Form
+         Γ ⊢ Σ(x:A).B : 𝒰(max(i,j))
+
+                ⊢ Γ ctx
+         ─────────────────────── 𝟙-Form
+              Γ ⊢ 𝟙 : 𝒰₀
+
+                ⊢ Γ ctx
+         ─────────────────────── ⋆-Intro
+                Γ ⊢ ⋆ : 𝟙
+#+end_example
+
+Type formation is cumulative in /contexts/ (via explicit weakening) but
+NOT in universe levels. The dependent codomain =B= is checked under a
+fresh variable of type =A=, not in the original unextended Γ.
+
+** Π: abstraction and application
+
+#+begin_example
+       Γ ⊢ A : 𝒰ᵢ       Γ,x:A ⊢ t : B
+      ───────────────────────────────── Π-Intro
+           Γ ⊢ λ(x:A).t : Π(x:A).B
+
+    Γ ⊢ f : Π(x:A).B        Γ ⊢ a : A
+   ───────────────────────────────────── Π-Elim
+              Γ ⊢ f a : B[x:=a]
+
+              (λ(x:A).t) a ↦ t[x:=a]          βΠ
+#+end_example
+
+** Σ: dependent pairing and projections
+
+#+begin_example
+    Γ ⊢ a : A        Γ ⊢ b : B[x:=a]
+   ─────────────────────────────────── Σ-Intro
+        Γ ⊢ ⟨a,b⟩ : Σ(x:A).B
+
+            Γ ⊢ p : Σ(x:A).B
+           ───────────────── Σ-Elim₁
+              Γ ⊢ fst p : A
+
+            Γ ⊢ p : Σ(x:A).B
+   ───────────────────────────────── Σ-Elim₂
+        Γ ⊢ snd p : B[x:=fst p]
+
+       fst ⟨a,b⟩ ↦ a        snd ⟨a,b⟩ ↦ b     βΣ
+#+end_example
+
+=Pair= is annotated with its Σ type so the reference checker remains
+syntax-directed. Importantly, the synthesized type of =snd p= is generally
+=B[x:=fst p]=; it is *convertible* to =B[x:=a]= after projection reduction.
+Replacing this with an unjustified structural equality would be incorrect.
+
+** Id: formation, reflexivity, dependent elimination J
+
+#+begin_example
+      Γ ⊢ A : 𝒰ᵢ     Γ ⊢ a : A     Γ ⊢ b : A
+     ─────────────────────────────────────── Id-Form
+                Γ ⊢ Id A a b : 𝒰ᵢ
+
+                 Γ ⊢ a : A
+            ──────────────────── Refl
+             Γ ⊢ refl a : Id A a a
+
+ Γ,y:A,p:Id A a y ⊢ C(y,p) : 𝒰ₖ
+ Γ ⊢ d : C(a,refl a)     Γ ⊢ b : A     Γ ⊢ q : Id A a b
+ ──────────────────────────────────────────────────────── J-Elim
+                   Γ ⊢ J(C,d,b,q) : C(b,q)
+
+                 J(C,d,a,refl a) ↦ d          βJ
+#+end_example
+
+The /full motive/ may inspect the endpoint =y= and the *variable p itself*
+(as an index in its output type). The reference test =test_full_motive_...=
+exercises this case. =J= is not a cast from =Id= to definitional equality.
+No rule says =Id A a b inhabited ⇒ a ≡ b=. In particular, proof-based
+rewriting is typed computation, not logical reflection into the conversion
+checker. =J= itself does not imply K/UIP.
+
+** Judgmental conversion, lets, and annotations
+
+#+begin_example
+   Γ ⊢ t : A        Γ ⊢ A ≡ B : 𝒰ᵢ
+   ────────────────────────────── Conv
+               Γ ⊢ t : B
+
+   Γ ⊢ a : A        Γ,x:A ⊢ b : B
+   ──────────────────────────────── Let
+       Γ ⊢ let x:=a in b : B[x:=a]
+
+               let x:=a in b ↦ b[x:=a]        ζ
+#+end_example
+
+Conversion is the congruence/equivalence closure of kernel-chosen reduction
+rules (and alpha invariance), *not* general propositional equality. The
+reference implementation computes explicit normal forms in a bounded
+fragment; no η, δ/unfolding, proof irrelevance or quotient conversion is
+asserted. Unknown fuel does not imply a negative typing judgment.
+
+* IV. Named reference terms, α-renaming, and safe substitution
+
+The independent checker lives in =tests/dependent_core_reference.py=. It
+uses an immutable named AST and a context-ordered fresh-binder discipline.
+Free-variable analysis excludes names bound in Π/λ/Σ/let bodies and
+excludes the two jointly bound names in J's *motive only*. A substitution
+=t[x:=v]= is capture-avoiding: if a binder would capture a free variable
+of =v=, the binder is renamed to a fresh name first. α-comparison maps
+bound variables to lexical positions; it does *not* compare binder spelling.
+
+#+begin_example
+   FV(Π(x:A).B)       = FV(A) ∪ (FV(B) − {x})
+   FV(λ(x:A).t)       = FV(A) ∪ (FV(t) − {x})
+   FV(J(A,a;y,p.C;d;b,q))
+      = FV(A) ∪ FV(a) ∪ (FV(C) − {y,p}) ∪ FV(d) ∪ FV(b) ∪ FV(q)
+
+   (λy.x)[x:=y]      =α λy′.y                (y′ fresh)
+#+end_example
+
+A named kernel is easy to get wrong; the production implementation should
+prefer de Bruijn indices/levels or intrinsically scoped terms for stability
+under quotation, metas, and elaborator transformations. The reference
+checker demonstrates the intended observable behavior; it is not a proof
+that all arbitrary substitutions preserve typing.
+
+* V. Level normalization and constraint discipline
+
+Agda-style levels are generated by =0=, =suc=, =⊔=, and parameters. The
+algebra includes =max= commutativity/associativity/idempotence and
+=suc(a ⊔ b)= = =(suc a) ⊔ (suc b)=. A reference normal form keeps a
+max-plus collection of natural offsets:
+
+#+begin_example
+    nf(ℓ) = max(c, u₁+k₁, …, uₙ+kₙ)       with uᵢ ∈ ℕ
+    nf(suc ℓ) = max(c+1, u₁+k₁+1, …)
+    nf(ℓ ⊔ κ) = componentwise max of constants and each variable offset
+#+end_example
+
+Because each parameter denotes a nonnegative level, a constant =c= may be
+elided from a max if a variable offset =k ≥ c= already dominates it at
+*every* assignment. Distinct assignments are never silently unified.
+A syntactic normalization equality is useful for an elaborator; a nontrivial
+constraint such as =suc u = v= needs a solver or an explicit assignment.
+Only a fully instantiated assignment rechecked in the trusted kernel may
+justify a concrete universe equality. The reference tests verify identities
+and compare normalized/evaluated expressions for many assignments; they do
+not establish completeness of a constraint solver.
+
+Noncumulativity is deliberate in this cycle. Lean =Sort 0= is an
+impredicative =Prop= with special elimination, while its =Type u= is
+=Sort(u+1)=; Lean's universes are noncumulative. Agda's =Set ℓ= hierarchy
+uses =lzero/lsuc/_⊔_= with a different sort design. Importing either
+hierarchy wholesale would force extra choices into Monad's kernel.
+
+* VI. Metatheory: proof obligations and the trusted boundary
+
+** Theorems to establish, not claimed as proven here
+
+| Obligation | Stated mathematical requirement | Current evidence |
+|------------+---------------------------------+------------------|
+| Context validity | =Γ ⊢ t:A ⇒ ⊢ Γ ctx ∧ Γ ⊢ A type= | reference tests only |
+| Renaming | =Γ ⊢ t:A= and =ρ:Γ↪Δ= imply =Δ ⊢ ρt:ρA= | not formalized for 𝓓₁₉ |
+| Substitution | =Γ,x:A ⊢ t:B= and =Γ ⊢ u:A= imply =Γ ⊢ t[x:=u]:B[x:=u]= | capture-free algorithm, not proof |
+| Subject reduction | =Γ ⊢ t:A ∧ t ↦ t′ ⇒ Γ ⊢ t′:A= | finite β/Σ/J examples |
+| Uniqueness of typing (up to ≡) | synthesis cannot assign inequivalent types to same typed term | not proven |
+| Strong normalization | every well-typed core term has no infinite reduction path | not proven |
+| Confluence | compatible reductions yield convertible terms | not proven |
+| Decidable conversion | checker halts with justified yes/no on well-typed core terms | bounded model only |
+| Consistency | no closed proof of =Id 𝟙 ⋆ (foreign)= or empty, with an appropriately specified empty type | not proven |
+| Logical/operational phase separation | HIR/FFI/partial IO cannot forge a kernel certificate | requires compiler integration |
+
+The current reference uses a *fuel budget*. A timeout raises =Unknown= and
+is never interpreted as =False=, or proof of type mismatch. Before shipping
+a real theorem prover, replace this with an adequately proved normalizer,
+a typed-by-construction NbE algorithm, or a termination-justified kernel
+reduction relation. Include a semantic proof of soundness, not just random
+reduction tests.
+
+** Kernel and elaboration pipeline
+
+#+begin_example
+       Unicode / reader syntax / inference diagrams
+                           │
+                           ▼
+           CST (source spans, normalization policy)
+                           │
+                           ▼
+           elaboration / unification / universe constraints
+                           │
+                           ▼
+              explicit, closed scoped core 𝓓₁₉
+                           │
+                independent native kernel
+                ├── scope and type checking
+                ├── totality / universe closure
+                └── definitional equality
+                           │
+             accepted term : theorem (if valid)
+                           │
+                           ▼
+                 HIR / SSA / backend
+                      (no proof authority)
+#+end_example
+
+External tools can supply candidate terms only. Tactics return terms
+that must check; compilers optimize programs but do not rewrite proof
+judgments outside specified conversion. Future QTT/linear ownership must
+be tracked through proof erasure and effects without letting runtime
+functions inhabit erased proof types. A C frontend sharing HIR must have
+*no* capability to construct trusted core proofs bypassing this checker.
+
+* VII. Executable acceptance examples (reference)
+
+#+begin_example
+  id₀ : Π(A : 𝒰₀). Π(x : A). A
+  id₀ = λ(A : 𝒰₀). λ(x : A). x
+
+  dependentPair : Σ(T : 𝒰₀). T
+  dependentPair = ⟨𝟙, ⋆⟩
+
+  id₀ 𝟙 ⋆  ↦β  ⋆
+  fst dependentPair ↦ 𝟙
+  snd dependentPair ↦ ⋆
+
+  pathRefl : Id 𝟙 ⋆ ⋆
+  pathRefl = refl ⋆
+
+  J(C,d,⋆,refl ⋆) ↦ d
+#+end_example
+
+Negative tests: =𝒰₀ : 𝒰₀= must fail; =𝒰₀= does not
+magically inhabit =𝒰₂=; a Σ pair with incorrect second component must
+fail; an unbound variable is not a proof; a wrong =J= motive base fails;
+a proof of identity does not force definitional equality; a fuel timeout
+must remain unknown. Mutation tests should also reject any source-level
+constructor that grants unchecked proof authority.
+
+* VIII. Practical native milestones and stop condition
+
+- C19-A: raw candidate AST, executable reference calculus and negative probes
+  (this artifact; verified by Python tests).
+- C19-B: native compiler parses and type-checks the raw Monad AST; no aliases
+  to the host =Proof= type; runtime compilation tests run on the full repo.
+- C19-C: native scope-indexed trusted checker validates 𝒰/Π/Σ/Id/J;
+  substitution and normalizer meet a documented trust boundary.
+- C19-D: native negative certificates fail for the /right reasons/;
+  independent differential property tests, termination and universe tests.
+- C19-E: metatheoretic proof of preservation and soundness, trusted-core audit.
+
+*Do not proceed to new axioms, inductive families, cubical/path semantics,
+proof irrelevance or full tactic automation until C19-C and C19-D have a
+reproducible, green native pipeline.* This is the stopping condition for
+theoretical feature growth, not a suggestion to halt all compiler work.
+
+* IX. Primary literature and documentary provenance
+
+- Agda, /Universe Levels/, official manual:
+  https://agda.readthedocs.io/en/latest/language/universe-levels.html
+- Agda, /Cubical/, official manual (separate possible future extension):
+  https://agda.readthedocs.io/en/latest/language/cubical.html
+- Lean 4, /The Type System/, kernel terms and conversion:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/
+- Lean 4, /Universes/, predicativity, noncumulativity, =imax=:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/Universes/
+- Lean 4, /Inductive Types/, motives and recursor computation:
+  https://lean-lang.org/doc/reference/latest/The-Type-System/Inductive-Types/
+- Martin-Löf, /Intuitionistic Type Theory/ (1984), dependent type foundations.
+- The Univalent Foundations Program, /Homotopy Type Theory/ (2013),
+  reference for the *separate* higher identity/univalence direction.
+
+The mathematical symbols and standard rule forms are shared scholarly
+notation. Implementation, commentary, paper organization and examples
+are original to Monad. This research document is not an independent
+machine-checked formal proof of the metatheory.

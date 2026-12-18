@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f3f5f0">
+  <meta name="description" content="Explore local Git history with a full-screen Magit-inspired React interface, foldable diffs and Emacs two-pane navigation.">
+  <title>History · Monad</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <script src="settings.js"></script>
+  <script src="themes.js" defer></script>
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="portal.css">
+  <link rel="stylesheet" href="src/features/workspace/pane-workspace.css">
+  <link rel="stylesheet" href="src/features/history/history-react.css">
+  <link rel="stylesheet" href="wiki-context.css">
+  <script src="wiki-core.js" defer></script>
+  <script src="wiki-context.js" defer></script>
+  <link rel="stylesheet" href="ui-foundation.css">
+  <script src="ui-foundation.js" defer></script>
+  <link rel="stylesheet" href="src/styles/monad-shell.css">
+  <link rel="stylesheet" href="assets/react-shell.css?v=27">
+  <script type="module" src="assets/react-shell.js?v=27"></script>
+</head>
+<body class="history-react-page" data-page="history">
+  <a class="skip-link" href="#history-react-root">Skip to Git history</a>
+  <header class="portal-header monad-shell-header" aria-label="Monad navigation"></header>
+  <div id="project-history" aria-hidden="true"></div>
+  <div id="history-react-root" role="application" aria-label="Git history and patch workbench" tabindex="-1">
+    <div style="max-width:700px;margin:14vh auto;padding:30px;font:16px/1.7 system-ui,sans-serif">
+      <h1 style="font:42px Georgia,serif">Git history in React</h1>
+      <p>If the workspace does not appear, run <code>npm run build</code> from the documentation directory.</p>
+    </div>
+  </div>
+</body>
+</html>

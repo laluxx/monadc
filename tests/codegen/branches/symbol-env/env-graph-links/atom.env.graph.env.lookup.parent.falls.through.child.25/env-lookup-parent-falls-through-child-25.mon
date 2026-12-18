@@ -27,6 +27,6 @@
 :TEST-EXPECT-STDOUT-B64 MzAK
 
 (module Main)
-(define x 28)
+(define x (Int 28))
 (define (f [y : Int] -> Int) (+ x y))
 (show (f 2))

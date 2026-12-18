@@ -1,0 +1,134 @@
+#+TITLE: Derivation · First-class inference and proof search
+#+AUTHOR: Laluxx
+
+* Design boundary
+
+=Logic.Derivation= is a source-owned reference calculus for first-class
+judgments, proof trees, and bounded proof search. Its data constructors,
+checker, searcher, and Unicode renderer are implemented in Monad. The
+ambient =Proof= is a different, sealed capability; an arbitrary
+=Derivation= is not that capability. A trusted promotion would require an
+independent checker and an actual kernel bridge.
+
+* Where this belongs
+
+=Data.Tuple= defines the first product rules, =Data.Set= a finite-search
+model, and =Mat= the discipline of separating exact theorems from
+computational checks. None is an appropriate home for the universal
+judgment/derivation machinery. =Logic.Derivation= is the owning module;
+other theories import and contribute *admissible* rules.
+
+* Executable first slice
+
+The module defines an object language:
+
+#+begin_src monad
+  data Ty = TInt | Arrow Ty Ty
+  data Term
+    = TVar String
+    | TInteger Int
+    | TPlus Term Term
+    | TLambda String Ty Term
+    | TApply Term Term
+#+end_src
+
+The first-class =Derivation= has five checked constructors, and
+=rule-schema= exposes the shape of each rule as inspectable data.
+
+#+begin_src monad
+  show example-derivation
+#+end_src
+
+Desired output:
+
+#+begin_example
+Derivation
+└── Lambda
+    └── Plus
+        ├── Variable
+        │   └── x : Int
+        └── IntegerLiteral
+            └── 3 : Int
+#+end_example
+
+* Syntax phase
+
+The source includes the requested module-owned reader declaration:
+
+#+begin_src monad
+  reader-syntax Judgment
+    |Γ ⊢ e : A| judgment
+#+end_src
+
+This notation is for an *object-language* Judgment. It must not shadow or
+modify the ambient =e : T= expression that constructs a sealed =Proof=.
+The production reader still needs implementation for contextual capture
+and elaboration of this form. The horizontal inference bar needs a staged,
+hygienic block grammar with source spans and a checked schema elaborator.
+
+Proposed future authoring (NOT executable in the provided compiler):
+
+#+begin_src monad
+  schema plus where
+        Γ ⊢ e₁ : Int      Γ ⊢ e₂ : Int
+       ────────────────────────────────
+              Γ ⊢ e₁ + e₂ : Int
+#+end_src
+
+The parser should elaborate the *presentation* into RuleSchema syntax.
+The elaborator must prove admissibility before inserting a derived rule into
+search. A user schema cannot grant itself kernel authority by syntax alone.
+
+* Proof search semantics
+
+=search (request fuel goal)= returns =Found derivation= only after
+reconstructing a matching typed judgment. =Rejected OutOfFuel= is not
+refutation. The current search is syntax-directed and deterministic; it
+searches a fixed object-language expression for its typing derivation, not
+a universe of programs or arbitrary mathematical propositions.
+
+To support synthesis of missing terms, add a separately bounded enumerator
+that proposes candidate terms from an admissible rule database; feed every
+candidate through the independent derivation checker. Different rule
+fragments require explicit resource, equality and termination contracts.
+
+* Cycle 02: Intrinsic indexed derivations
+
+The new module =Logic.Derivation.Indexed= supplies =Scope=, structural
+=Member Γ A= witnesses, and the GADT =Typed Γ A=. Its constructors
+correspond to the five admissible typing rules. Every value carries its
+context and result type in indices; the expression itself is given by its
+constructor tree. It additionally supplies type-preserving renaming,
+weakening and independently checked quotation back into the present
+=Derivation= representation.
+
+See =core/docs/Derivation-Indexed.org= for the full mathematical rules,
+accepted scope embeddings, quotation/name hygiene, and the native compiler
+acceptance boundary. This is a new, source-owned implementation—not an
+implicit promotion to the ambient sealed =Proof= type.
+
+* Cycle 03: fully indexed judgment syntax and proof search
+
+The new =Logic.Derivation.Judgment= source module implements the explicit
+family =Derives Γ e A=. Unlike =Typed Γ A=, it has a separate, well-scoped
+=JudgedExpr Γ= that is carried as a *type index*. A structural =SameTy A B=
+witness authorizes checking an inferred type against an expected type.
+The algorithm returns indexed results, with a first-class request and a
+pure Monad rendering through the existing =Show= instance machinery.
+
+The module quotes candidate derivations into the Cycle 01 independent
+checker before exposing a successful search outcome; it never fabricates
+ambient sealed =Proof= values. Native compiler/GADT acceptance, the
+Unicode schema grammar, and any trustworthy promotion remain open work.
+See =core/docs/Derivation-Judgment.org= for formal rules and boundaries.
+
+* Acceptance gates
+
+1. Reconstruct all five rule conclusions by structural checking.
+2. Reject forged variables, invalid applications, and wrong conclusions.
+3. Preserve lexical shadowing and premise order.
+4. Distinguish search exhaustion from proof/refutation.
+5. Render the requested Unicode tree exactly using Core String operations.
+6. Integrate reader grammar and execute native =monadc= tests (BLOCKED
+   until a production compiler is supplied).
+7. Prove that promotion into ambient sealed =Proof= cannot be forged.

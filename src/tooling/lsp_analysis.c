@@ -2,6 +2,7 @@
 #include "lsp.h"
 
 #include "../codegen.h"
+#include "../compiler_diagnostic.h"
 #include "../embed/frontend_transaction.h"
 #include "../env.h"
 #include "../infer.h"
@@ -14,13 +15,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+static __attribute__((noreturn)) void analysis_out_of_memory(void) {
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_COMPILER_OUT_OF_MEMORY, NULL, 0, 0,
+                      0, 0, "out of memory during LSP analysis");
+  abort();
+}
+
+static __attribute__((noreturn)) void analysis_internal_failure(void) {
+  (void)mon_diag_emit(
+      stderr, NULL, MON_DIAG_INTERNAL_LSP_ANALYSIS_FAILED, NULL, 0, 0, 0, 0,
+      "LSP analysis encountered an invalid diagnostic identity");
+  abort();
+}
+
 static char *analysis_strdup(const char *text) {
   if (!text)
     return NULL;
   size_t length = strlen(text) + 1;
   char *copy = malloc(length);
   if (!copy)
-    abort();
+    analysis_out_of_memory();
   memcpy(copy, text, length);
   return copy;
 }
@@ -28,7 +42,7 @@ static char *analysis_strdup(const char *text) {
 static char *analysis_strndup(const char *text, size_t length) {
   char *copy = malloc(length + 1);
   if (!copy)
-    abort();
+    analysis_out_of_memory();
   memcpy(copy, text, length);
   copy[length] = '\0';
   return copy;
@@ -61,7 +75,7 @@ static char *read_module_source(const char *path) {
   }
   char *source = malloc((size_t)length + 1);
   if (!source)
-    abort();
+    analysis_out_of_memory();
   size_t read_count = fread(source, 1, (size_t)length, file);
   fclose(file);
   if (read_count != (size_t)length) {
@@ -159,7 +173,7 @@ static void semantic_token_append(LspSemanticTokens *tokens, size_t *capacity,
     size_t new_capacity = *capacity ? *capacity * 2 : 80;
     uint32_t *grown = realloc(tokens->data, new_capacity * sizeof(*grown));
     if (!grown)
-      abort();
+      analysis_out_of_memory();
     tokens->data = grown;
     *capacity = new_capacity;
   }
@@ -178,7 +192,7 @@ static void semantic_token_append(LspSemanticTokens *tokens, size_t *capacity,
 static LspSemanticTokens *build_semantic_tokens(const char *source) {
   LspSemanticTokens *tokens = calloc(1, sizeof(*tokens));
   if (!tokens)
-    abort();
+    analysis_out_of_memory();
   size_t capacity = 0;
   uint32_t line = 0;
   uint32_t character = 0;
@@ -271,7 +285,7 @@ static void collect_inlay_hints(LspAnalysisResult *result) {
     LspInlayHint *grown = realloc(result->inlay_hints,
                                   (result->inlay_count + 1) * sizeof(*grown));
     if (!grown)
-      abort();
+      analysis_out_of_memory();
     result->inlay_hints = grown;
     LspInlayHint *hint = &result->inlay_hints[result->inlay_count++];
     memset(hint, 0, sizeof(*hint));
@@ -279,7 +293,7 @@ static void collect_inlay_hints(LspAnalysisResult *result) {
     size_t label_length = strlen(symbol->detail) + 3;
     hint->label = malloc(label_length);
     if (!hint->label)
-      abort();
+      analysis_out_of_memory();
     snprintf(hint->label, label_length, ": %s", symbol->detail);
     hint->kind = LSP_INLAY_TYPE;
     hint->padding_left = true;
@@ -293,7 +307,7 @@ static void add_fold_range(LspAnalysisResult *result, size_t start_line,
   LspFoldRange *grown =
       realloc(result->folds, (result->fold_count + 1) * sizeof(*grown));
   if (!grown)
-    abort();
+    analysis_out_of_memory();
   result->folds = grown;
   result->folds[result->fold_count++] = (LspFoldRange){
       .start_line = (uint32_t)start_line,
@@ -316,7 +330,7 @@ static void collect_folding_ranges(LspAnalysisResult *result,
       line_count++;
   SourceLine *lines = calloc(line_count, sizeof(*lines));
   if (!lines)
-    abort();
+    analysis_out_of_memory();
 
   const char *start = source;
   for (size_t i = 0; i < line_count; i++) {
@@ -362,26 +376,42 @@ static void collect_folding_ranges(LspAnalysisResult *result,
 }
 
 static void add_diagnostic(LspAnalysisResult *result, const char *source,
-                           const char *diagnostic_source, LspSeverity severity,
-                           const char *code, const char *message,
-                           const char *detail, int line, int column,
-                           int end_line, int end_column) {
+                           Diagnostic *value) {
   LspDiagnostic *grown =
       realloc(result->diagnostics, (result->diag_count + 1) * sizeof(*grown));
   if (!grown)
-    abort();
+    analysis_out_of_memory();
   result->diagnostics = grown;
 
   LspDiagnostic *diagnostic = &result->diagnostics[result->diag_count++];
   memset(diagnostic, 0, sizeof(*diagnostic));
-  diagnostic->range.start = source_position(source, line, column);
-  diagnostic->range.end = source_position(source, end_line, end_column);
-  diagnostic->severity = severity;
-  diagnostic->source = analysis_strdup(diagnostic_source);
-  diagnostic->code = analysis_strdup(code);
-  diagnostic->message =
-      analysis_strdup(message ? message : "Monad analysis error");
-  diagnostic->message_detail = analysis_strdup(detail);
+  diagnostic->range.start =
+      source_position(source, (int)value->line, (int)value->column);
+  diagnostic->range.end =
+      source_position(source, (int)value->end_line, (int)value->end_column);
+  diagnostic->diagnostic = *value;
+  memset(value, 0, sizeof(*value));
+}
+
+static void add_internal_analysis_diagnostic(LspAnalysisResult *result,
+                                             const char *source,
+                                             const char *path,
+                                             const char *message) {
+  Diagnostic diagnostic = {0};
+  diagnostic.id = MON_DIAG_INTERNAL_LSP_ANALYSIS_FAILED;
+  diagnostic.severity = DIAGNOSTIC_ERROR;
+  diagnostic.phase = DIAGNOSTIC_PHASE_BACKEND;
+  diagnostic.origin = DIAGNOSTIC_ORIGIN_COMPILER;
+  diagnostic.complete = true;
+  diagnostic.path = analysis_strdup(path ? path : "<buffer>");
+  diagnostic.source = "monad";
+  diagnostic.line = 1;
+  diagnostic.column = 1;
+  diagnostic.end_line = 1;
+  diagnostic.end_column = 1;
+  diagnostic.message = analysis_strdup(
+      message ? message : "compiler-backed LSP analysis failed");
+  add_diagnostic(result, source, &diagnostic);
 }
 
 static const char *definition_name(const AST *definition,
@@ -419,7 +449,7 @@ static void add_symbol(LspAnalysisResult *result, const char *source,
     return;
   LspSymbol *symbol = calloc(1, sizeof(*symbol));
   if (!symbol)
-    abort();
+    analysis_out_of_memory();
   symbol->name = analysis_strdup(name);
   symbol->detail = analysis_strdup(detail);
   symbol->kind = LSP_SYMBOL_FUNCTION;
@@ -453,13 +483,11 @@ static void add_symbol(LspAnalysisResult *result, const char *source,
             (token + strlen(short_name) == end ||
              token[strlen(short_name)] == ' ' ||
              token[strlen(short_name)] == ':')) {
-          symbol->selection_range.start =
-              (LspPosition){line_number,
-                            lsp_utf8_to_utf16(line, (uint32_t)(token - line))};
+          symbol->selection_range.start = (LspPosition){
+              line_number, lsp_utf8_to_utf16(line, (uint32_t)(token - line))};
           symbol->selection_range.end = symbol->selection_range.start;
           symbol->selection_range.end.character +=
-              lsp_utf8_to_utf16(short_name,
-                                (uint32_t)strlen(short_name));
+              lsp_utf8_to_utf16(short_name, (uint32_t)strlen(short_name));
           break;
         }
       }
@@ -472,7 +500,7 @@ static void add_symbol(LspAnalysisResult *result, const char *source,
   LspSymbol **grown =
       realloc(result->symbols, (result->symbol_count + 1) * sizeof(*grown));
   if (!grown)
-    abort();
+    analysis_out_of_memory();
   result->symbols = grown;
   result->symbols[result->symbol_count++] = symbol;
 }
@@ -502,61 +530,97 @@ static void collect_symbols(LspAnalysisResult *result, const char *source,
 }
 
 static void add_frontend_diagnostic(LspAnalysisResult *result,
-                                    const char *source,
+                                    const char *source, const char *path,
                                     const MonadFrontendResult *frontend,
-                                    const char *code) {
+                                    MonDiagnosticId fallback_id,
+                                    DiagnosticPhase phase) {
   if (!frontend->has_diagnostic)
     return;
-  add_diagnostic(result, source, "monad", LSP_SEVERITY_ERROR, code,
-                 frontend->diagnostic.message, NULL, frontend->diagnostic.line,
-                 frontend->diagnostic.column, frontend->diagnostic.line,
-                 frontend->diagnostic.end_column);
+  Diagnostic diagnostic = {0};
+  diagnostic.id = frontend->diagnostic.id != MON_DIAG_NONE
+                      ? frontend->diagnostic.id
+                      : fallback_id;
+  const MonDiagnosticDescriptor *descriptor = mon_diag_lookup(diagnostic.id);
+  if (!descriptor)
+    analysis_internal_failure();
+  diagnostic.severity =
+      descriptor->default_severity == MON_DIAG_WARNING ? DIAGNOSTIC_WARNING
+      : descriptor->default_severity == MON_DIAG_INFORMATION ||
+              descriptor->default_severity == MON_DIAG_NOTE
+          ? DIAGNOSTIC_INFORMATION
+      : descriptor->default_severity == MON_DIAG_HINT ? DIAGNOSTIC_HINT
+                                                      : DIAGNOSTIC_ERROR;
+  diagnostic.phase = phase;
+  diagnostic.origin = DIAGNOSTIC_ORIGIN_COMPILER;
+  diagnostic.complete = true;
+  diagnostic.path = analysis_strdup(path ? path : "<buffer>");
+  diagnostic.source = "monad";
+  diagnostic.line =
+      frontend->diagnostic.line > 0 ? (size_t)frontend->diagnostic.line : 1;
+  diagnostic.column =
+      frontend->diagnostic.column > 0 ? (size_t)frontend->diagnostic.column : 1;
+  diagnostic.end_line = diagnostic.line;
+  diagnostic.end_column = frontend->diagnostic.end_column > 0
+                              ? (size_t)frontend->diagnostic.end_column
+                              : diagnostic.column;
+  diagnostic.message = analysis_strdup(frontend->diagnostic.message[0]
+                                           ? frontend->diagnostic.message
+                                           : descriptor->summary);
+  add_diagnostic(result, source, &diagnostic);
 }
 
 static LspAnalysisResult *analyze_file(const char *path, const char *source,
-                                      LspWorkspace *workspace,
-                                      char **ast_json, bool *parsed_out,
-                                      bool *inferred_out) {
+                                       LspWorkspace *workspace, char **ast_json,
+                                       bool *parsed_out, bool *inferred_out) {
   (void)workspace;
   const char *text = source ? source : "";
   LspAnalysisResult *result = calloc(1, sizeof(*result));
   if (!result)
-    abort();
+    analysis_out_of_memory();
   result->tokens = build_semantic_tokens(text);
   collect_folding_ranges(result, text);
+  bool infrastructure_failed = false;
 
   MonadFrontendState *state = monad_frontend_state_create();
   MonadCompilationUnit *unit =
       state ? monad_compilation_unit_begin(state) : NULL;
   if (!state || !unit) {
     result->success = false;
-    result->error_message =
-        analysis_strdup("could not create Monad compiler analysis session");
+    infrastructure_failed = true;
+    add_internal_analysis_diagnostic(
+        result, text, path, "could not create Monad compiler analysis session");
+    if (state)
+      monad_frontend_state_destroy(state);
   } else {
     if (!register_parser_builtins()) {
       result->success = false;
-      result->error_message =
-          analysis_strdup("could not initialize Monad parser builtins");
+      infrastructure_failed = true;
+      add_internal_analysis_diagnostic(
+          result, text, path, "could not initialize Monad parser builtins");
     } else {
       register_imported_arities(text);
       wisp_register_arities_from_source(text);
     }
     MonadFrontendResult frontend = {0};
     bool parsed =
-        result->error_message
+        infrastructure_failed
             ? false
             : monad_compilation_unit_parse(unit, text, path, &frontend);
     if (parsed_out)
       *parsed_out = parsed;
     if (!parsed) {
-      add_frontend_diagnostic(result, text, &frontend, "MONAD-P0001");
+      add_frontend_diagnostic(result, text, path, &frontend,
+                              MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING,
+                              DIAGNOSTIC_PHASE_SYNTAX);
     } else {
       monad_frontend_result_destroy(&frontend);
       collect_symbols(result, text, unit, false);
 
       MonadFrontendResult inferred = {0};
       if (!monad_compilation_unit_infer(unit, &inferred)) {
-        add_frontend_diagnostic(result, text, &inferred, "MONAD-T0001");
+        add_frontend_diagnostic(result, text, path, &inferred,
+                                MON_DIAG_INTERNAL_FRONTEND_DIAGNOSTIC_MISSING,
+                                DIAGNOSTIC_PHASE_TYPED);
       } else {
         if (inferred_out)
           *inferred_out = true;
@@ -574,16 +638,15 @@ static LspAnalysisResult *analyze_file(const char *path, const char *source,
         size_t count = monad_compilation_unit_ast_count(unit);
         char **nodes = calloc(count ? count : 1, sizeof(*nodes));
         if (!nodes)
-          abort();
+          analysis_out_of_memory();
         size_t length = 3;
         for (size_t i = 0; i < count; ++i) {
-          nodes[i] = ast_to_json(
-              (AST *)monad_compilation_unit_ast_at(unit, i));
+          nodes[i] = ast_to_json((AST *)monad_compilation_unit_ast_at(unit, i));
           length += strlen(nodes[i]) + (i != 0);
         }
         char *json = malloc(length);
         if (!json)
-          abort();
+          analysis_out_of_memory();
         char *cursor = json;
         *cursor++ = '[';
         for (size_t i = 0; i < count; ++i) {
@@ -609,29 +672,22 @@ static LspAnalysisResult *analyze_file(const char *path, const char *source,
   lint_result_init(&lint);
   if (!lint_source(path ? path : "<buffer>", text, &lint)) {
     result->success = false;
-    if (!result->error_message)
-      result->error_message = analysis_strdup("lint analysis failed");
+    infrastructure_failed = true;
+    add_internal_analysis_diagnostic(result, text, path,
+                                     "lint analysis failed");
     lint_result_dispose(&lint);
     return result;
   }
 
   for (size_t i = 0; i < lint.count; i++) {
-    const LintDiagnostic *source_diagnostic = &lint.items[i];
-    LspSeverity severity =
-        source_diagnostic->severity == LINT_ERROR     ? LSP_SEVERITY_ERROR
-        : source_diagnostic->severity == LINT_WARNING ? LSP_SEVERITY_WARNING
-        : source_diagnostic->severity == LINT_INFORMATION
-            ? LSP_SEVERITY_INFORMATION
-            : LSP_SEVERITY_HINT;
-    add_diagnostic(result, text, "monad-lint", severity,
-                   source_diagnostic->code, source_diagnostic->message,
-                   source_diagnostic->explanation, source_diagnostic->line,
-                   source_diagnostic->column, source_diagnostic->end_line,
-                   source_diagnostic->end_column);
-    if (source_diagnostic->edit_count) {
-      const DiagnosticEdit *edit = &source_diagnostic->edits[0];
-      LspDiagnostic *diagnostic = &result->diagnostics[result->diag_count - 1];
-      diagnostic->fix_title = analysis_strdup(source_diagnostic->explanation);
+    Diagnostic *source_diagnostic = &lint.items[i];
+    source_diagnostic->source = "monad-lint";
+    add_diagnostic(result, text, source_diagnostic);
+    LspDiagnostic *diagnostic = &result->diagnostics[result->diag_count - 1];
+    if (diagnostic->diagnostic.edit_count) {
+      const DiagnosticEdit *edit = &diagnostic->diagnostic.edits[0];
+      diagnostic->fix_title =
+          analysis_strdup(diagnostic->diagnostic.explanation);
       diagnostic->fix_replacement = analysis_strdup(edit->replacement);
       diagnostic->fix_range.start =
           source_position(text, edit->span.line, edit->span.column);
@@ -642,7 +698,7 @@ static LspAnalysisResult *analyze_file(const char *path, const char *source,
     }
   }
   lint_result_dispose(&lint);
-  if (!result->error_message)
+  if (!infrastructure_failed)
     result->success = true;
   return result;
 }
@@ -661,18 +717,17 @@ char *lsp_inspect_file(const char *path, const char *source,
   char *diagnostics =
       lsp_json_diagnostic_list(result->diagnostics, result->diag_count);
   char *symbols = lsp_json_symbol_list(result->symbols, result->symbol_count);
-  const char *format =
-      "{\"parsed\":%s,\"inferred\":%s,\"ast\":%s,"
-      "\"symbols\":%s,\"diagnostics\":%s}";
+  const char *format = "{\"parsed\":%s,\"inferred\":%s,\"ast\":%s,"
+                       "\"symbols\":%s,\"diagnostics\":%s}";
   int length = snprintf(NULL, 0, format, parsed ? "true" : "false",
-                        inferred ? "true" : "false",
-                        ast_json ? ast_json : "[]", symbols, diagnostics);
+                        inferred ? "true" : "false", ast_json ? ast_json : "[]",
+                        symbols, diagnostics);
   char *json = malloc((size_t)length + 1);
   if (!json)
-    abort();
+    analysis_out_of_memory();
   snprintf(json, (size_t)length + 1, format, parsed ? "true" : "false",
-           inferred ? "true" : "false", ast_json ? ast_json : "[]",
-           symbols, diagnostics);
+           inferred ? "true" : "false", ast_json ? ast_json : "[]", symbols,
+           diagnostics);
   free(ast_json);
   free(diagnostics);
   free(symbols);

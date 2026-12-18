@@ -1,0 +1,165 @@
+#+TITLE: monadc — One HIR for Monad, Lisp and ISO C
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+FILETAGS: :monadc:hir:c:compiler:abi:verification:bootstrap:
+
+* Non-negotiable architectural requirement
+
+The eventual monadc C compiler is a frontend of the *same executable HIR*
+used by Monad's mathematical notation and Lisp syntax. It must not fork the
+optimizer, SSA semantics, machine IR, object encoders, JIT, or runtime ABI.
+
+C's source semantics are not identical to Monad's: separate frontends are
+allowed to parse/resolve/elaborate into HIR differently, but all subsequent
+backend code and proof obligations must be shared. The HIR semantic tree is
+not a license to erase memory, object representation, integer widths, or
+observable side effects. The *executable* SSA layer requires explicit typed
+extensions for such concepts before general C lowering is legal.
+
+#+begin_example
+              Monad notation       Lisp s-expressions       ISO C source
+                    |                      |                    |
+            parser + macros       hygienic elaborator    preprocessor/parser
+                    \                      |                    /
+                     \           typed language semantics     /
+                      +--------------------+-------------------+
+                                           |
+                              typed, verified, shared HIR
+                          (SSA + CFG + effects + memory/provenance)
+                                           |
+                     optimizers, machine IR, legalizers, register allocator
+                                           |
+                  x86-64  AArch64  LLVM(optional)  WASM  eBPF  ...
+                                           |
+                               native object, linker, JIT
+#+end_example
+
+A reader/writer Lisp syntax and the beautiful semantic-tree printer are
+projections of the same HIR semantics, not parallel compiler pipelines.
+A C AST *before elaboration* is a source-specific, short-lived representation;
+it is not an independent backend IR.
+
+* Formal correctness obligations
+
+For a C program =P=, well-formedness =WF_C(P,T)= under target data model =T=,
+a source evaluator =Sem_C(P,T)= and verified lowering =L_C(P,T)=:
+
+#+begin_example
+  WF_C(P,T) and Defined_C(P,T,input)
+      => Observable(Execute(native(L_C(P,T)), input))
+         == Observable(Sem_C(P,T,input))
+#+end_example
+
+The observable trace includes return values, external IO, volatile accesses,
+atomic synchronization and permitted traps. Undefined-behavior inputs do not
+create equivalence claims. Unspecified/implementation-defined C behavior must
+be modelled consistently with the selected target policy; do not simply label
+it UB. Frontend types carry target width/sign/representation; only verified
+lowering may introduce poison, no-overflow or alias metadata. Cached code,
+serialized IR and external inputs cannot mint semantic proof flags.
+
+SSA PHI operands are conceptually read *on CFG edges*. In Cycle 08 AArch64
+captures every incoming value in fresh scratch storage before publishing
+parallel destination writes on the selected edge. Critical edges and loop
+backedges therefore retain their SSA semantics without mutating input HIR.
+Reference: https://llvm.org/docs/LangRef.html#phi-instruction
+
+AAPCS64 public calls require SP mod 16 = 0, with x0–x7 carrying the first
+eight scalar integer arguments; target layout is never derived from the
+compiler host. Reference: https://github.com/ARM-software/abi-aa/blob/main/aapcs64/aapcs64.rst
+
+* Implemented in Cycle 08 — intentionally restricted
+
+- =hir_c_abi.[ch]= provides explicit LP64/LLP64 scalar size, alignment,
+  signedness and C integer promotions/usual arithmetic conversions.
+- =hir_c_frontend.[ch]= accepts a bounded, typed C expression AST with
+  64-bit signed parameters, constants, +, -, *, ==, < and =?:=. It verifies
+  input types and constructs *the existing HIR semantic tree* through the
+  same verified constructors/lowerer as Monad. No C parser is claimed.
+- A program originating from that C AST, Monad nested pattern guards,
+  a loop with mutually dependent PHIs, and guarded division all emit from a
+  single HIR module to AArch64 ELF and x86-64 ELF, before and after O2.
+- Linked x86-64 C callers check 23,030 input triples per optimization level;
+  AArch64 freestanding callers exercise the same O0/O2 objects under QEMU when
+  the emulator is installed, including edge PHIs, loop swaps and trap cases.
+- Current verification used QEMU successfully; physical AArch64 execution
+  remains unverified. =contrats/= retains the emulator-optional test path.
+
+* Added in Cycle 10 — persistent type interface and reference semantics
+
+=hir_typed.h= attaches owned, target-ABI-keyed scalar signatures to verified
+HIR functions and round-trips them through bounded MHTY v1 transport.
+=hir_abi_classify= classifies scalar register/stack positions, but does not
+lower calls or establish narrow-argument extension rules. =hir_bitvector.h=
+provides an independent integer-width and C-definedness oracle. Neither
+component assigns types to individual SSA values or changes emitted machine
+operations; metadata must not be treated as proof or as C ABI conformance.
+See =HIR_TYPED.org= for the exact supported surface.
+
+This is NOT yet a conforming C compiler. In particular, the shared semantic
+tree currently operates on =i64= and has no C pointer/memory model. Only
+operations on signed 64-bit inputs where source behavior is defined are
+claimed equivalent. Full C int32, unsigned, float, aggregate or pointer
+compilation would be unsound without the typed HIR extensions below.
+
+* Missing prerequisites — implement before accepting corresponding C syntax
+
+| Domain | Required HIR semantics / backend guarantees |
+|--------+----------------------------------------------|
+| Integers | i1/i8/i16/i32/i64, signed/unsigned ops, value-preserving C promotions, exact casts, overflow/shift domain rules |
+| Pointers | pointer representation by address space, provenance/objects, restrictions on comparisons and subtraction, null, alignment |
+| Memory | explicit load/store widths, effective type, sequencing, uninitialized/indeterminate state, object lifetime |
+| Qualifiers | const/restrict/volatile and qualified lvalues; optimizer barriers and alias proof rules |
+| Atomics | C memory orders, synchronization, fences, lock-free guarantees, target lowering |
+| Floats | IEEE support, target long double, fenv, NaNs, rounding, strict-FP vs fast-math, integer conversion domain |
+| Aggregates | structs, unions, bitfields, flexible array members, alignment, packing, endian-aware physical layout |
+| Calls | prototypes, varargs, integer/FP and homogeneous aggregate ABI, sret, tail calls, linkage, TLS |
+| Global storage | data, bss, relocations, symbols, initializers, static/TLS duration |
+| Expressions | short-circuit, sequence points, casts, compound assignment, array decay, pointer arithmetic |
+| Control flow | goto, labels, switch, loops, setjmp/longjmp and control-flow-sensitive lifetime |
+| Preprocessing | trigraph policy, phases, token pasting, macros, #include, #if, #line, pragmas |
+| Translation units | separate compilation, static/extern, tentative definitions, weak/COMDAT, LTO |
+| Debugging | source ranges, macro expansion, DWARF/CodeView, reproducible paths |
+| Portability | LP64/LLP64 and more data models, char signedness, feature-specific ABIs |
+
+* Suggested integration plan: own the full pipeline without premature rewrites
+
+1. Preserve Clang as an oracle/bootstrapping tool, not as a required final
+   code generator. Record current Clang inputs and dependencies precisely.
+2. Build target-indexed C types/layout/conversions independent of host ABI.
+   Attach target and dialect to every C translation-unit context.
+3. Build token stream and preprocessor with golden tests using reference C
+   fixtures; source spans and diagnostics come before macro trickery.
+4. Elaborate a typed C AST into the same HIR, expanding HIR where legitimate
+   C semantics cannot be represented. Do not introduce a side IR that bypasses
+   optimization and verification.
+5. Replace one real project's Clang-compiled C file at a time, comparing
+   object symbols, ABI layouts, traces and test behavior with Clang/GCC.
+6. Cross-test GCC, Clang and monadc as independent C implementations;
+   differential fuzz defined C programs and use translation validation
+   where the solver model is applicable. Reject unsupported constructs.
+7. Build the runtime libraries, assembler/object writer, linker and self-host
+   bootstrap after the semantic core is trustworthy; don't conflate an object
+   emitter with a complete C toolchain.
+
+Success metrics: compiled coverage of the project's real C corpus, ABI
+compatibility across platforms, deterministic object bytes, sanitizer
+cleanliness, defined-behavior fuzz equivalence, bootstrap reproducibility,
+correct diagnostics, debug fidelity, and compiler performance.
+
+* C engineering quality bar for every cycle
+
+- =/// File name — responsibility= and =//// Logical section= headings;
+  organization follows invariants/data model, constructors, transformations,
+  verification, serialization, output, cleanup.
+- Explicit borrowing versus ownership, bounded allocations, integer overflow
+  checks, failure-atomic output, no hidden globals/host-dependent defaults.
+- Data structures permit verifier traversal; assert only internal proven
+  invariants, return diagnostics for external malformed input.
+- Source, object and ABI contracts; sanitizer and randomized test corpora;
+  never infer runtime correctness from linking or disassembly.
+- Prefer mathematically justified transformations to large upstream imports;
+  record differences, translation validation, provenance, and any license
+  conditions when adapting third-party code.
+- All new acceptance tests must be runnable without the optional Clang
+  dependency except tests explicitly comparing/cross-linking reference output.

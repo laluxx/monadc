@@ -1,4 +1,5 @@
 :TEST-ID tests.reader.syntax.function-quote
+:TEST-CONTEXT doc.language.surface
 :TEST-TIER regression
 :TEST-PURPOSE Reader-macro function quote preserves function values for normal inference.
 :TEST-EXPECT compile, run

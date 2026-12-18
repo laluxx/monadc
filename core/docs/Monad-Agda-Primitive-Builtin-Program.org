@@ -1,0 +1,197 @@
+#+TITLE: Monad Core — Agda Primitive/Builtin Source Porting Program
+#+SUBTITLE: Compiler obligations, dependency graph, coverage audit, and independent evidence
+#+AUTHOR: Laluxx / Monad Core
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* I. Objective
+
+Extend executable Monad with the substance of Agda's foundational library and
+Lean 4's engineering quality. Source fidelity is measured by matching the
+actual mathematical rules, constructor arities, computation laws, universe
+behavior, erasure properties, and elaborator/kernel boundary. Unicode is the
+ordinary mathematical writing system. Top-level function equations require no
+=method= or =define= keyword. All new GADT constructor colons are aligned.
+
+The actual upstream Agda package enumerates 41 =Agda.Primitive= and
+=Agda.Builtin= modules in =src/data/lib/prim=. Every entry is inventoried in
+=docs/agda-builtin-inventory.json= with its source path and current port status.
+The upstream package is a different distribution from the independently
+published =agda-stdlib= library. This program targets *both*, in dependency
+order, but does not pretend that they are the same collection.
+
+* II. Sources, licenses, and provenance
+
+Agda:
+- [[https://github.com/agda/agda/blob/master/Agda.cabal][Agda.cabal — authoritative primitive module list]]
+- [[https://github.com/agda/agda/tree/master/src/data/lib/prim/Agda][Agda primitive distribution]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Primitive.agda][Universe primitives]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Nat.agda][Natural arithmetic]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Equality.agda][Identity]]
+- [[https://github.com/agda/agda/blob/master/src/data/lib/prim/Agda/Builtin/Sigma.agda][Dependent pairs]]
+- [[https://github.com/agda/agda/blob/master/LICENSE][License and author attribution]]
+
+Lean 4:
+- [[https://github.com/leanprover/lean4/blob/master/src/Init/Prelude.lean][Init.Prelude — trusted primitives and inductives]]
+- [[https://github.com/leanprover/lean4/blob/master/src/Init/Core.lean][Init.Core — computational and class infrastructure]]
+- [[https://github.com/leanprover/lean4/blob/master/LICENSE][Lean 4 license]]
+
+The Monad modules in this increment are independent adaptations of the
+mathematical signatures and computation principles, not byte-for-byte copies
+of upstream source. For verbatim future ports, preserve source attribution,
+original license notices, and any applicable derivative requirements. Do not
+assume Lean's impredicative =Prop=, quotient =Quot.sound=, or axiom-like
+principles are available in a predicative Agda-style Monad kernel.
+
+* III. Dependency and canonical representation policy
+
+#+begin_example
+  Primitive.Level, Set
+  ├─ Builtin.Equality : _≡_ / refl / J
+  ├─ Builtin.Sigma    : Σ / (,) / fst / snd
+  ├─ Builtin.Unit     : ⊤ / tt
+  └─ Builtin.Empty    : ⊥ / absurd
+
+  Existing Monad canonical data (not redefined)
+  ├─ Data.Bool  → Builtin.Bool
+  ├─ Data.Nat   → Builtin.Nat
+  ├─ Data.Maybe → Builtin.Maybe
+  └─ [A]       → Builtin.List
+
+  Builtin.Empty + proof-valued propositions
+  └─ Builtin.Decidable : Dec P (yes p | no ¬p)
+#+end_example
+
+The =type= aliases and =pattern= presentations MUST lower to the same nominal
+identity and representation as their original Monad owners. A second
+implementation of =Bool=, =Nat=, =List=, or =Maybe= is a Core defect.
+An open import, a type alias, and a pattern view must not create an alternative
+recursor, contradictory constructor, or runtime coercion. The existing
+=Data.Nat.Z=/=S= and =Data.Bool.True=/=False= remain authoritative until a
+single migration is performed with an independently compiled ABI.
+
+* IV. Required compiler semantics (normative)
+
+** IV.1 Unicode and Agda-style source
+
+The reader must tokenize Unicode operators, subscript names, Greek binders,
+mathematical arrows, dependent types and mixfix names as ordinary source.
+=type Nat = Data.Nat.Nat= is a definitional type alias. =pattern suc n =
+Data.Nat.S n= is a bidirectional typed pattern presentation, checked for
+constructor result indices. Source clauses are aligned, exhaustive and
+compiled into *one* functional definition per name, independent of =method=.
+Infix or mixfix precedence must be registered during the reader's binding
+phase; no precedence-dependent interpretation is allowed after HIR lowering.
+
+** IV.2 Universes and separate sort kinds
+
+=Level= is a special primitive with a dedicated =LevelUniv= kind. It is not
+an inductive Nat and has no user-accessible structural recursion. =Set ℓ= is
+a primitive sort former; =Set ℓ : Set (lsuc ℓ)=. Level join is max, not
+addition. Rigid parameters are not unification metavariables. Level-conversion
+checks must produce reject/unknown on unsolved or unsupported constraints,
+not choose =Set₀=. Maintain a single equation solver compatible with
+=Logic.Derivation.LevelConstraints=.
+
+Agda also has =Prop=, =SSet=, =Propω=, =Setω= and cubical sort machinery.
+These are *not* synonyms of =Set=. Each is a separate feature requiring a
+kernel-level typing and erasure story before import into the trusted Core.
+
+** IV.3 Inductives and recursors
+
+=Equality= is the nominal identity family, presented as =_≡_=, with only
+=refl= as a constructor. Dependent =J= has an endpoint/proof-dependent
+motive. The definitional reduction =J P base x refl ↦ base= is checked by
+the kernel. Inaccessible patterns such as =.x= must be justified by typed
+unification, not executed as arbitrary guards. No unrestricted equality
+reflection, axiom K, proof forgery or =TrustMe= from the frontend.
+
+=Sigma= has a second field whose type depends on the first. Both projections
+have definitional computation equations. =Unit= has one constructor;
+=Empty= has none. =absurd= requires an actually impossible context.
+
+** IV.4 Effect and primitive operation lowering
+
+Agda's =Float=, =Word=, =Char=, =String=, =IO=, =Reflection=, and cubical
+builtins include backend/runtime or compiler-recognized semantics. These
+cannot be implemented by retyping their signatures. Compile and test each
+primitive's behavior and ABI, including Unicode scalar validity, word-width,
+float corner cases, error effects, quotes, staging/hygiene, and erasure.
+
+** IV.5 Proof authority
+
+No Builtin source file may export an arbitrary =Checked= or =Proof= issuer,
+construct equality from Boolean comparison, admit =TrustMe= as a theorem
+certificate, or authorize unsafe =Quot.sound= by copying Lean syntax.
+Elaborator and HIR may propose terms; the kernel must independently check
+closed, fully instantiated terms before they become proof evidence.
+
+* V. Coverage inventory and implementation order
+
+See =docs/agda-builtin-inventory.json= for the exact 41-file mapping. This
+cycle provides eight Agda-named source ports plus two Monad-specific logical
+companions. A source port is a *candidate Monad implementation*, not a
+verified native replacement.
+
+| Phase | Source family | Required completion evidence |
+|-------+---------------+------------------------------|
+| 1 | Primitive / Nat / Bool / Unit / Maybe / List / Sigma / Equality | Native Unicode parsing, constructors, computation, faithful ABI |
+| 2 | Int / Char / String / Word / Float and properties | Backend, literal, edge-case and differential tests |
+| 3 | FromNat / FromNeg / FromString | Overloaded literal elaboration, expected type propagation |
+| 4 | IO / Strict / Coinduction / Size | Effect/strictness/guardedness and positivity proofs |
+| 5 | Reflection (+ External, Properties) | Hygienic syntax quotations, tactic sandboxing, independent kernel |
+| 6 | Erased / Rewrite / Equality.Erase | Relevance and erasure discipline, no source-level authority |
+| 7 | Cubical and Primitive.Cubical | Separate path computation, Kan operators, cubical trusted core |
+| 8 | TrustMe | SECURITY EXCLUSION: no proof-forging equivalent |
+
+No phase is marked complete by tests that merely compare strings or source
+layout. Acceptance requires compiled programs and negative tests.
+
+* VI. Concrete compiler acceptance programs
+
+#+begin_src monad
+open import Primitive
+open import Builtin.Equality
+open import Builtin.Sigma
+open import Builtin.Nat
+
+identity : (A : Set ℓ) → A → A
+identity A x = x
+
+symmetry : {x y : A} → x ≡ y → y ≡ x
+symmetry refl = refl
+
+pair-second : (p : Sigma A B) → B (fst p)
+pair-second (x , y) = y
+
+plus-zero : (n : Nat) → n + zero ≡ n
+plus-zero zero    = refl
+plus-zero (suc n) = cong suc (plus-zero n)
+#+end_src
+
+Native acceptance MUST demonstrate:
+1. The clauses compile unchanged and inferred universe metavariables resolve.
+2. Erased/implicit arguments never become runtime equality checks.
+3. The primitive and existing Data.* names are definitionally the same type.
+4. Wrong universe levels, impossible patterns and fabricated =refl= reject.
+5. HIR preserves binder levels, constructor refinements and source spans.
+6. An independent kernel rechecks the resulting closed proof terms.
+
+* VII. Evidence and stop conditions
+
+The Python reference and source-contract tests in =tests/test_cycle43_builtins.py=
+are finite models and integrity checks. They do not compile new Monad source.
+The previous compiler remains external to this Core-only archive. Record the
+native/compiler test commands, diagnostics and results in this document only
+after actual execution. An unavailable compiler is a BLOCKED status, never a
+pass. Agda module listing is verified from =Agda.cabal=; not all 41 upstream
+files have been individually read and translated in this increment.
+
+* VIII. Next source-port continuation
+
+Start next with the numerical and Unicode literal family (=Int=, =Char=,
+=String=, =Word=, =Float=), then actual literal elaboration hooks. Port one
+module at a time with upstream dependency inspection, mathematical semantics,
+compiler binding declarations, positive/negative tests and a source audit.
+Treat the complete Agda and Lean foundational libraries as a long-term parity
+program, not a promise that a file with the right name is sufficient.

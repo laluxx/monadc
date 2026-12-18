@@ -1,0 +1,254 @@
+#+TITLE: Monad · Layered Modal Type Theory, Contextual Code, and Typed eval
+#+SUBTITLE: Cycle 48 · Research-backed compiler contract and executable core
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+
+* Status and references
+
+This is a *normative mathematical-source target* for Monad and a tested
+*independent Python reference implementation*, not evidence that =monadc= has
+accepted the declarations, that the Agda counterpart typechecks, or that the
+kernel has certified this subsystem. The source code is authoritative over
+prior ASCII-only or mandatory =method= conventions.
+
+Primary references (read for the mathematical distinction between levels):
+
+1. Jason Z. S. Hu and Brigitte Pientka, /Layered Modal Type Theory:
+   Where Meta-programming Meets Intensional Analysis/, ESOP 2024,
+   https://doi.org/10.1007/978-3-031-57262-3_3
+   https://hustmphrrr.github.io/asset/papers/esop24.pdf
+2. Jason Z. S. Hu and Brigitte Pientka, /A Layered Approach to Intensional
+   Analysis in Type Theory/, ACM TOPLAS 46(4), article 15,
+   https://doi.org/10.1145/3707203
+3. Aleksandar Nanevski, Frank Pfenning, Brigitte Pientka,
+   /Contextual Modal Type Theory/,
+   https://www.cs.cmu.edu/afs/cs.cmu.edu/user/fp/www/papers/cmtt05.pdf
+4. Yuito Murase, Yuichi Nishiwaki, Atsushi Igarashi,
+   /Contextual Modal Type Theory with Polymorphic Contexts/ (ESOP 2023),
+   https://link.springer.com/chapter/10.1007/978-3-031-30044-8_11
+5. Jason Z. S. Hu, Junyoung Jang, Brigitte Pientka,
+   /Normalization by Evaluation for Modal Dependent Type Theory/,
+   JFP (2023), https://www.cambridge.org/core/journals/journal-of-functional-programming/article/normalization-by-evaluation-for-modal-dependent-type-theory/F2803F6894AE7E39D51B2CFC23CA6874
+6. Agda reflection primitive TC and unquoteTC:
+   https://agda.github.io/agda-stdlib/v2.2/Agda.Builtin.Reflection.html
+7. Lean 4 language reference: /Elaborators/ and /Defining New Syntax/:
+   https://lean-lang.org/doc/reference/latest/Notations-and-Macros/Elaborators/
+   https://lean-lang.org/doc/reference/latest/Notations-and-Macros/Defining-New-Syntax/
+8. Liesnikov and Cockx, /Building a Correct-by-Construction Type Checker
+   for a Dependently Typed Core Language/ (APLAS 2024),
+   https://jesper.sikanda.be/files/building-a-cbc-type-checker.pdf
+
+The cited modal papers establish metatheory for *their calculi*. Those results
+are not automatically theorems about Monad, its extension with effects, or its
+compiled HIR. We adopt the staged separation and contextual code discipline,
+not an unverified transfer of soundness claims.
+
+* I. Two levels, one explicit contextual modality
+
+We distinguish two judgmental phases:
+
+- =layer 0=: =Γ ⊢₀ t : A=, syntax of a total object-language term.
+  *Inside quotation*, no layer-1 computation of =t= is performed.
+- =layer 1=: =Ψ ; Δ ⊢₁ e : M=, meta-programs computing with code and
+  values; =Ψ= can hold contextual-code variables in the mature calculus.
+
+The first executable fragment has simply typed object types =ℕ=, =𝟙=, and
+=A ⇒ B=. It does NOT silently assimilate all dependent =Set ℓ= types,
+=SCExpr=, unrestricted recursion, or general IO to this terminating core.
+
+Type interpretation is type-directed:
+
+  ⟦ ℕ ⟧ᵀ       = Nat
+  ⟦ 𝟙 ⟧ᵀ       = ⊤
+  ⟦ A ⇒ B ⟧ᵀ  = ⟦ A ⟧ᵀ → ⟦ B ⟧ᵀ
+
+Typed contexts are telescopes whose variables are represented by de Bruijn
+membership evidence =MCVar Γ A=; never plain uncontrolled indices. The
+contextual modality denotes code open in *exactly* its index context:
+
+  □[ Γ ⊢ A ]
+
+A *closed* box is =□[ ∅ ⊢ A ]=. Unlike =Builtin.Reflection.Term=,
+contextual boxes have no unresolved meta constructor, arbitrary postulate,
+unsafe host callback, or raw-string issuer.
+
+* II. Formation, quotation, splicing, typed evaluation
+
+  Γ ⊢₀ t : A
+  ──────────────────────────────  □-introduction
+  Ψ ; Δ ⊢₁ box t : □[Γ ⊢ A]
+
+This introduces *data*; it does not evaluate =t=.
+
+  Ψ ; Δ ⊢₁ q : □[Γ ⊢ A]      ρ : Env Γ
+  ───────────────────────────────────────────  run
+  Ψ ; Δ ⊢₁ eval q ρ : ⟦ A ⟧ᵀ
+
+The type of the operation is the central contract:
+
+  eval : □[ Γ ⊢ A ] → Env Γ → ⟦ A ⟧ᵀ
+
+For closed boxes:
+
+  eval-closed : □[ ∅ ⊢ A ] → ⟦ A ⟧ᵀ
+
+It would be WRONG to give the unrestricted reflected evaluator the type
+=Term → A=, or to define =eval : TC A → A=. These erase necessary checks and
+conflate compiler effects with pure object-language execution. The source's
+=eval= has a total interpretation because its object syntax has only finite
+constructors and structurally interpreted λ-calculus. The evaluation of a
+lambda produces a semantic closure and does not recursively traverse its
+body until application. This is a standard typed denotational evaluator.
+
+For open code, splicing requires explicit, type-preserving substitution:
+
+  Γ ⊢ σ : Δ      Δ ⊢₀ t : A
+  ─────────────────────────────────  substitution
+  Γ ⊢₀ t[σ] : A
+
+  splice : □[ Δ ⊢ A ] → MCSub Γ Δ → □[ Γ ⊢ A ]
+
+  eval (splice (box t) σ) ρ = eval (box t) (interpret-sub σ ρ)
+
+The last is a semantic naturality obligation. Cycle 48 checks many typed
+finite examples independently; a universal proof is still due.
+
+* III. Compiler syntax and meaningful evaluation distinctions
+
+Expected Monad syntax (not optional ASCII workaround):
+
+#+begin_src haskell
+  data Boxed 4 □[_⊢_] :: MCContext → MCType → Set
+    box : ModalCode Γ A → □[ Γ ⊢ A ]
+
+  eval : □[ Γ ⊢ A ] → Env Γ → ⟦ A ⟧ᵀ
+  eval (box t) ρ = eval-code t ρ
+
+  splice : □[ Δ ⊢ A ] → MCSub Γ Δ → □[ Γ ⊢ A ]
+  splice (box t) σ = box (substitute t σ)
+#+end_src
+
+The number =4= is the notation's fixity and =Boxed= is the only nominal
+identity. Unicode operator names, implicit indices, top-level equations,
+functional interpretation, and GADT pattern refinement are required. Methods
+are NOT mandatory merely to establish module ownership.
+
+Compare the following terms, which must *not* be conflated:
+
+- =head-code (quote (1 ⊕ 2)) = HAdd= (intensional, syntax preserved).
+- =eval-closed (quote (1 ⊕ 2)) = 3= (extensional execution).
+- =unquoteTC : Term → TC A= (Agda-style compiler operation with obligations).
+- =#eval= on general effectful Monad (a separately permissioned runtime).
+
+* IV. Independent runtime type checking and interpretation
+
+The Monad source specifies an intrinsically typed interpreter, while the
+independent Python reference provides a dynamically checked evaluator.
+These are different implementations with distinct trust levels, not two
+mechanically certified checkers:
+
+1. Determine object type for every layer-0 node.
+2. Reject out-of-range variables, wrong applications, invalid Nat values,
+   wrong environment arity, mismatched substitutions and forged box types.
+3. Build a type-indexed code value only after checking the source.
+4. Run the corresponding evaluator and check results at observable ground
+   types; closure bodies check their arguments before evaluation.
+5. For layer 1, typecheck =MQuote=, =MSplice=, =MInspect= and =MRun=
+   separately before evaluating them.
+6. Never return =Checked=, proof constructors, or compiler transaction tokens.
+
+This provides a checkable *vertical slice*: quote → inspect or splice → run.
+It is NOT a second, certifying proof kernel.
+
+* V. Phase discipline and TC effect boundary
+
+The actual compiler must distinguish:
+
+- typed *object* syntax =ModalCode Γ A=;
+- typed *contextual* box =□[Γ ⊢ A]=;
+- typed *layer-1* program =ModalStage M=;
+- compiler-owned =TC A= with transactional declaration changes;
+- sealed theorem evidence from independent proof rechecking.
+
+No coercions between those types are automatic. Especially forbidden:
+
+- raw =Builtin.Reflection.Term → □[Γ ⊢ A]= without elaboration;
+- =TC A → A=, =IO A → TC A=, and =Bool → (t ≡ u)=;
+- code quotations that capture ambient variables not named in Γ;
+- declaring arbitrary postulates and treating their use as axiom-free proof;
+- promote =MInspect= results to a proof constructor.
+
+For an eventual =evalTC= on *arbitrary* compiler-generated terms, the
+operation's output must be a compiler-owned evaluation observation (or a
+well-typed checked code object), with an independent kernel step before
+sealing any theorem. An effectful program may only run in an appropriate
+effect and resource context. Do not collapse this with =eval= above.
+
+* VI. HIR and diagnostics implementation obligations
+
+- Preserve quoted binders, de Bruijn scope, original Unicode spelling,
+  context length, source spans, and the modal layer in HIR.
+- Preserve type indices and explicit substitutions at the semantic phase
+  boundary. Optimization may erase proof data only after type checking.
+- Preserve source registration of GADT-defined language grammars with
+  hygienic, staged elaboration and scoped antiquotation.
+- Verify phase-typing and positivity of all accessible constructors.
+- Emit stable error IDs for escaped modal variables, mismatched telescopes,
+  ill-typed splice, unsupported eval of effects, quotation leakage,
+  and attempted TC-to-proof escalation.
+- Ensure code introspection does not accidentally normalize the object term.
+- Cache typed quotations only against all relevant environment, universe,
+  declaration and modality fingerprints (not source spelling alone).
+- Make native execution and compiler acceptance tests mandatory before
+  claiming that this specification is implemented by =monadc=.
+
+* VII. The 1–5 cycle completion plan and precise stopping point
+
+- *Cycle 48 (this delta):* complete, total two-layer simply typed vertical
+  slice: indexed terms, quotation, capture-free typed splicing, typed =eval=,
+  intensional inspection, reference evaluator and Agda counterpart.
+- *Cycle 49:* mechanize semantic preservation of substitution/splicing,
+  prove identity/composition and intensional stage separation, compare NbE
+  against an independent evaluator, and typecheck Agda proofs.
+- *Cycle 50:* lift the verified modality to =ScopedKernel= with Π/Σ/Id/J,
+  universe constraints, typed dependent environments and modality-indexed
+  elimination. Do not equate =SCExpr= with certified derivations.
+- *Cycle 51:* transactional elaboration for =TC=, typed quotation and
+  unquotation under hygiene, checked reflected-to-contextual-code lowering,
+  and compiler-owned declaration commits and rollback.
+- *Cycle 52:* production =monadc= integration: parser → elaboration → HIR →
+  evaluation → independent proof checker; positive and negative programs,
+  adversarial tests and proof/erasure/termination audit.
+
+*Stop* at Cycle 52 or earlier once the listed capabilities are implemented
+and native acceptance is green. Do not endlessly add new theoretical syntax
+without closing the soundness and runtime boundary. If core verification
+remains blocked, prioritize compiler tests instead of declaring another
+research subsystem 'complete'.
+
+* VIII. Acceptance conditions / tests
+
+- Closed =(λ x → x + 1) 41= evaluates to =42=.
+- Open code =Γ=(Nat,Nat) containing =#0 + #1= evaluates to the sum of
+  both explicitly supplied environment values.
+- =quote (1 + 2)= still has constructor =HAdd=, not =HNat=.
+- Under λ, substitution weakens every earlier index correctly and binds the
+  new index =#0= without capturing the previous =#0=.
+- Every ill-typed source, forged environment, escaped variable and invalid
+  modal transition rejects rather than returning a trusted object.
+- =eval-closed= rejects any nonempty Γ; =StageRun= checks Env Γ.
+- Native acceptance must later agree with the independent Python tests,
+  and Agda checking must be separately reported as run/not-run.
+
+* IX. Source files in Cycle 48
+
+- =Logic/Derivation/ModalCode.mon= — mathematical, intrinsically typed core.
+- =Logic/Derivation/ModalStage.mon= — typed, effect-free layer-1 semantics.
+- =proofs/Cycle48/Modal.agda= — independent Agda counterpart, unchecked.
+- =tests/cycle48_layered_modal_reference.py= — dynamic reference checker.
+- =tests/test_cycle48_layered_modal.py= — positive, negative, differential.
+- =tests/test_cycle48_modal_source.py= — source and trust boundary checks.
+
+Cycle 47's complete delta is *also* inside the Cycle 48 distribution so the
+user does NOT need to download or apply Cycle 47 separately. The distribution
+is an exact delta relative to Cycle 46.

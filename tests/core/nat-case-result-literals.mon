@@ -1,0 +1,40 @@
+:TEST-ID tests.core.nat-case-result-literals
+:TEST-CONTEXT doc.compiler.pipeline
+:TEST-PURPOSE Case results declared Nat retain their structural representation.
+:TEST-ATOM A literal branch and a Nat payload branch must merge as Nat rather than boxed machine integers.
+:TEST-EXPECT compile,run
+:TEST-EXPECT-STDOUT-B64 MQoyCjMKMwoyCg==
+:TEST-TIER regression
+:TEST-MENU core
+
+import Data.Nat
+
+module Main
+
+
+data BootstrapArity
+  = BootstrapUnary
+  | BootstrapBinary
+  | BootstrapExplicit Nat
+
+
+bootstrap-arity : BootstrapArity → Nat
+bootstrap-arity BootstrapUnary = 1
+bootstrap-arity BootstrapBinary = 2
+bootstrap-arity (BootstrapExplicit fields) = fields
+
+
+bootstrap-count : [Int] → Nat
+bootstrap-count [] = 0
+bootstrap-count [_|rest] = S (bootstrap-count rest)
+
+
+bootstrap-nat-choice : Int → Nat
+bootstrap-nat-choice value = (if (= value 1) 2 3)
+
+
+show (nat-to-int (bootstrap-arity BootstrapUnary))
+show (nat-to-int (bootstrap-arity BootstrapBinary))
+show (nat-to-int (bootstrap-arity (BootstrapExplicit 3)))
+show (nat-to-int (bootstrap-count [10, 20, 30]))
+show (nat-to-int (bootstrap-nat-choice 1))

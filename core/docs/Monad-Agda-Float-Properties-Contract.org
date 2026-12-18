@@ -1,0 +1,198 @@
+#+TITLE: Monad Core — Cycle 45: Binary64, Property Primitives and Exact Conversions
+#+AUTHOR: Monad Core Research
+#+DATE: 2026-10-31
+#+OPTIONS: toc:3 num:t
+
+* I. Research basis and licensing
+
+This cycle is a source-by-source, independently authored Monad adaptation of:
+
+- https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Float.agda
+- https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Float/Properties.agda
+- https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Char/Properties.agda
+- https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/String/Properties.agda
+- https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Word.agda
+- https://raw.githubusercontent.com/agda/agda/master/src/data/lib/prim/Agda/Builtin/Word/Properties.agda
+- https://agda.readthedocs.io/en/latest/language/built-ins.html
+- https://lean-lang.org/doc/reference/latest/releases/v4.33.0/
+
+Agda's license and notices must be checked and preserved if actual upstream
+source is subsequently copied into this repository. These .mon modules are
+new adaptations of public interfaces and ideas, not wholesale copies of
+Agda source or proofs. Lean 4's Apache-2.0 terms separately govern direct
+adaptation of Lean implementation material.
+
+* II. Canonical representations
+
+#+begin_example
+  Float : Set                     -- compiler-owned canonical binary64
+  Char  = UnicodeScalar           -- Unicode scalar, never byte/ASCII Char
+  String = ValidUTF8 Data.String  -- validated UTF-8, never byte indexing
+  Word64 = Data.Int.U64           -- bounded modular machine value
+  Int  = pos Nat | negsuc Nat     -- unbounded theorem-language integer
+#+end_example
+
+The Primitive registration of Float MUST refer to Monad's existing native
+Float representation. Registering a second nominal floating type would make
+Data.Float and Builtin.Float semantically incompatible and is forbidden.
+
+The words =primitive= and =builtin= in the source are REQUIREMENTS for the
+compiler and kernel, not magic implementation of those operations by this
+cycle. The compiler must bind them to its canonical type ids.
+
+* III. Numerical equality is not theorem equality
+
+Let =nan= be the single logical NaN of the type checker, and =+0, -0= its
+two distinct zero values. The numerical IEEE-754 relation satisfies:
+
+#+begin_example
+  primFloatEquality nan nan      ↦ false
+  primFloatEquality (+0) (-0)    ↦ true
+  primFloatLess nan x            ↦ false
+  primFloatLess x nan            ↦ false
+#+end_example
+
+The theorem relation =_≡_= is *not* the numerical relation. In particular,
+there must be no elimination, coercion, reflection, or intrinsic that turns
+=primFloatEquality x y = true= into =x ≡ y=.
+
+Lean 4's 2026 Float model likewise distinguishes =BEq= from propositional
+identity and treats signed zero and NaN in the logical model explicitly.
+
+* IV. Raw bits and kernel injection laws
+
+The existing Agda.Builtin.Float.Properties offers exactly:
+
+#+begin_example
+  primFloatToWord64Injective : (a b : Float) →
+    primFloatToWord64 a ≡ primFloatToWord64 b → a ≡ b
+#+end_example
+
+The following are normative preconditions before registering the primitive:
+
+1. Exactly one logical NaN exists. Any NaN host payload is normalized in
+   the kernel logical model. NaN maps to =nothing=.
+2. Non-NaN values map to =just= of their binary64 encoding. Signed zero
+   retains its sign bit. Infinities and subnormals are not confused.
+3. Identical =Maybe Word64= values imply identical canonical logical floats.
+4. Every backend respects these logical semantics, even if NaN payloads or
+   host machine representations differ.
+5. The theorem originates in a trusted, independently audited intrinsic
+   rule. No bool-valued, unbounded search, FFI function, or syntax plugin
+   may construct its proof value.
+
+The Char, String, and Word properties have analogous requirements:
+
+#+begin_example
+  CharToNat a ≡ CharToNat b → a ≡ b
+  StringToList a ≡ StringToList b → a ≡ b
+  StringFromList xs ≡ StringFromList ys → xs ≡ ys
+  Word64ToNat a ≡ Word64ToNat b → a ≡ b
+#+end_example
+
+String/list conversion is injective at *Unicode scalar granularity*.
+Precomposed and decomposed Unicode text need not be equal: the conversion
+is lossless, not Unicode normalization or grapheme segmentation.
+
+* V. Full primitive surface
+
+The Float module declares every upstream Agda.Builtin.Float primitive at the
+current upstream source URL, grouped into:
+
+- numerical relations and predicates, including safe integer and signed zero;
+- raw-bit, natural/integer, ratio, decode/encode, rounding conversions;
+- arithmetic, elementary, trigonometric, and hyperbolic operations.
+
+Semantic details are not decorative: the following operations are partial
+and MUST return Maybe, not a fabricated zero or an exception in proof code.
+
+#+begin_example
+  Round    : Float → Maybe Int
+  Floor    : Float → Maybe Int
+  Ceiling  : Float → Maybe Int
+  Decode   : Float → Maybe (Σ Int λ _ → Int)
+  Encode   : Int → Int → Maybe Float
+  ToWord64 : Float → Maybe Word64
+#+end_example
+
+Round/Floor/Ceiling and Decode return =nothing= on NaN and ±infinity.
+Encode may round, so exact encoding is NOT asserted globally.
+=FloatToRatio= has a total upstream signature; its nonfinite behavior must
+be audited per backend and never used as a kernel equality proof.
+
+* VI. Word64 as a finite mathematical residue type
+
+=Word64= is the residue domain modulo 2^64. The upstream
+=Agda.Builtin.Word.Properties= provides =primWord64ToNatInjective=. Addition
+and multiplication in this cycle are additional Monad-derived algorithms,
+not part of upstream Agda.Builtin.Word.
+
+#+begin_example
+  (x +₆₄ y) +₆₄ z ≡ x +₆₄ (y +₆₄ z)
+  x *₆₄ (y +₆₄ z) ≡ x *₆₄ y +₆₄ x *₆₄ z
+#+end_example
+
+These are *proof obligations*. The file currently defines the executable
+operators and documents the algebra; it does not contain a trusted universal
+proof. Compiler lowering MUST use wrap semantics (not saturating/checking).
+
+* VII. Agda-style mathematical source contract
+
+- Every .mon module begins with a nominal domain or a registered primitive;
+  syntax extensions and equations may belong to it by inferred ownership.
+- Mathematical source uses =Set=, universe levels, Unicode arrows, indexed
+  types, and keyword-free top-level multiclause equations.
+- Constructor colons align within each typed GADT block; comments explain
+  the mathematical reason for each operation and partial result.
+- Neither forced ASCII rewriting nor compulsory =method= syntax is a valid
+  shortcut for the Monad compiler implementer.
+- Primitive applications preserve exact builtin identity in HIR. Backend
+  selection must not alter type checking or trusted proof recognition.
+
+* VIII. Native acceptance matrix — implementer TODO
+
+** Required positive cases
+
+1. =Float= from Builtin and the old primitive =Float= resolve to one type id.
+2. Roundtrip normal binary64 raw words, subnormals, ±0, ±infinities.
+3. Distinct NaN host bit patterns map to the same logical NaN.
+4. NaN =primFloatEquality= false; opposite signed zeros compare numerically
+   equal but are not propositionally equal.
+5. Checked proof of Word64 encoding equality can be eliminated by the
+   registered injection theorem; never by an ordinary Bool test.
+6. Character encoding theorem composes with checked scalar roundtrip.
+7. Valid Unicode string-to-list roundtrip rechecks as propositionally equal.
+8. All Float primitives either execute with the specified result type or
+   produce a concrete compiler diagnostic for an unsupported backend.
+
+** Required negative cases
+
+1. A NaN numerical comparison cannot certify =nan ≡ nan=.
+2. A =+0 = -0= numerical comparison cannot certify =+0 ≡ -0=.
+3. Forged equality constructor, proof-as-boolean, unchecked FFI primitive,
+   unregistered theorem builtin, and missing universe level are rejected.
+4. Malformed UTF-8 and surrogate scalars cannot inhabit the validated types.
+5. Infinity conversion cannot silently return a fake Int in partial functions.
+6. Missing/ambiguous primitive registration fails with a stable diagnostic.
+
+* IX. Verification states
+
+#+begin_example
+  REFERENCE_CHECKED — independent Python behavioral tests only
+  SOURCE_CONTRACT   — static check for required signatures, safety barriers
+  NATIVE_BLOCKED    — monadc unavailable here
+  AGDA_BLOCKED      — Agda unavailable here
+  KERNEL_CERTIFIED  — must NEVER be reported by these tests
+#+end_example
+
+The hard requirement is to make real Monad source executable with the above
+mathematical semantics, not to regress it to ASCII or postulated truth.
+
+* X. Next source-port batch
+
+- Reflection and TC monad, with quotation and syntax certificates.
+- Instance search and literal overloading, constrained by totality.
+- Cubical primitives and erased/propositional equality, with their unique
+  trusted kernel requirements documented before any public constructors.
+- Machine-checked Agda and Monad proof submissions for scalar injectivity,
+  modular arithmetic, and canonical Float identity.

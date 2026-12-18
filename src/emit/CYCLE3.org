@@ -1,0 +1,93 @@
+#+TITLE: Monad Emit — Cycle 03: HIR Module / Cache / Native Object Integration
+#+DATE: 2026-10-23
+#+STARTUP: overview
+#+OPTIONS: toc:3 num:t
+#+FILETAGS: :monad:emit:hir:cycle:incremental:release:
+
+* Deliverable
+
+Incremental =emit/= patch over =emit.tar(5).gz=; contains only added/modified
+files, preserving repository paths. It does not contain the whole Emit tree or
+an unintegrated copy of the newer upstream source tree. All new compilation
+units are linked by the existing Makefile wildcard source list.
+
+* Precisely completed work
+
+1. New first-class public module API =hir.h=, stable HIR op aliases in
+   =hir_ops.h=, fail-closed HIR name/entry validation and owned deep copies.
+2. New verified interprocedural graph analyses: direct edges, exact resolution
+   of native =mdfn_= symbols, unresolved/indirect counts, reachability, SCCs,
+   JSON and Graphviz text output.
+3. Canonical MHIR v1 multi-function container with sorted name records, version
+   and reserved fields, bounds, SHA-256, strict EOF, payload/entry consistency,
+   existing MDIR binary codec and post-import SSA verification.
+4. Dependency-free streaming SHA-256 implementation tested against standard
+   =abc= and empty-message vectors.
+5. Policy-sensitive compilation key and atomic private-stage artifact cache
+   with exact-length, key, hash and regular-file validation.
+6. Transactional per-module optimizer invoking existing O0--O3 pipeline
+   against cloned bodies, installing the original snapshot's inline registry.
+7. Real HIR-module-to-x86-64 object entry point, through existing verified
+   ELF/COFF/Mach-O x86-64 object writers, with read-only source bodies.
+8. PHI replacement now disposes of owned incoming arrays and retains the
+   original SSA result ID.
+9. New native acceptance demonstrating that a HIR entry calls a separate
+   worker and returns 42, both before and after O2, compiled to ELF and linked
+   into an external C executable.
+10. New =HIR.org= and living =TODO.org= documenting limits and roadmap.
+
+* Verification
+
+- Base archive =make check=: all existing test drivers passed.
+- Updated tree =make check=: all old drivers and the two new HIR tests passed.
+- Canonical HIR 714-byte fixture stable under reversed function insertion.
+- 714 truncated MHIR streams and 714 single-byte mutations rejected.
+- Module graph supports mutual recursion, strong components and reachability.
+- SHA-256 vectors and artifact cache integrity, target mismatch, corruption.
+- HIR x86-64 ELF object generated; module digest unchanged by emission.
+- Native executable linked with =cc -no-pie= and returned exit status 0
+  after calling the generated entry (expects value 42).
+- - GCC and Clang full =make check= runs passed.
+- AddressSanitizer+UBSan passes the two new HIR test binaries. Full =make
+  sanitize= is BLOCKED by a pre-existing JIT bounds-test segmentation fault
+  at =tests/test_emit_bounds.c:110=. This was reproduced against the clean
+  untouched =emit.tar(5).gz= archive with identical sanitizer flags.
+- Cross-object parity beyond this fixture is NOT certified.
+
+* Boundaries and caveats
+
+- Only the x86-64 object family is wired to the HIR public module. AArch64,
+  LLVM and portable target bring-up are real pending work.
+- MHIR contains legacy per-function MDIR payloads, not a new instruction
+  codec. Instruction numeric values are retained for backward compatibility.
+- SHA-256 validation is integrity checking, not authentication or a proof of
+  source correctness. The cache key relies on an accurate revision/policy.
+- Module optimization installs a process-global legacy inliner registry; do
+  not call that API concurrently until per-compilation contexts exist.
+- The optimizer still has pass-specific legality and analysis limitations;
+  enabling pass names is not proof of production correctness.
+- The upstream backend's entire 145k-line implementation has NOT been ported
+  in one cycle. The TODO ledger tracks outstanding feature and test parity.
+
+* How to integrate
+
+#+BEGIN_SRC sh
+# The archive is stored in src/ and rooted at emit/.
+tar -xzf src/emit-cycle03-hir-incremental.tar.gz -C src
+make -C src/emit clean
+make -C src/emit -j8 check
+make -C src/emit hir-native-acceptance
+#+END_SRC
+
+The supplied incremental archive does not contain the parent integration
+helper mentioned in the previous package README.  Parent-tree cleanup must be
+performed separately when applying the archive to another compiler checkout.
+
+* Recommended next cycle
+
+Cycle 04: introduce the full higher-level HIR semantic tree with equation
+matching, guards, typed regions, resources and structured effects, alongside
+a verifiable lowering to this cycle's executable HIR SSA.  Independently
+prepare the AArch64 scalar machine/object pipeline. At least 2--3 focused
+cycles should remain on HIR semantic projection before the next major
+backend family competes for implementation effort.

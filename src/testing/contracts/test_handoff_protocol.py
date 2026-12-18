@@ -70,6 +70,36 @@ class HandoffProtocolTests(unittest.TestCase):
             self.assertIn("src/new.c", paths)
             self.assertNotIn("build/dist/recursive.tar.gz", paths)
 
+    def test_core_binaries_and_crash_dumps_are_not_archived_but_scripts_are(self):
+        m = self.make_tool
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            native_binary = root / "core" / "prelude" / "Data" / "Bool"
+            native_binary.parent.mkdir(parents=True)
+            native_binary.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+            native_binary.chmod(0o755)
+
+            test_script = root / "core" / "tests" / "run-check"
+            test_script.parent.mkdir(parents=True)
+            test_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            test_script.chmod(0o755)
+
+            crash_dump = root / "src" / "emit" / "qemu_hir_trap.core"
+            crash_dump.parent.mkdir(parents=True)
+            crash_dump.write_bytes(b"\x7fELF\x02\x01\x01\x00")
+            root_core_dump = root / "vgcore.123"
+            root_core_dump.write_bytes(
+                b"\x7fELF\x02\x01\x01" + b"\x00" * 9 + b"\x04\x00")
+            stale_archive = root / "core.tar.gz"
+            stale_archive.write_bytes(b"previous archive")
+
+            paths = set(m.workspace_paths(root))
+            self.assertNotIn("core/prelude/Data/Bool", paths)
+            self.assertIn("core/tests/run-check", paths)
+            self.assertNotIn("src/emit/qemu_hir_trap.core", paths)
+            self.assertNotIn("vgcore.123", paths)
+            self.assertNotIn("core.tar.gz", paths)
+
 
     def test_vendor_header_closure_includes_generated_llvm_config_and_native_headers(self):
         m = self.make_tool

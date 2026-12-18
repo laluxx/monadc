@@ -1,0 +1,71 @@
+:TEST-ID tests.core.algebra.scalar-capabilities
+:TEST-CONTEXT monadc.context.core-libs.mat-foundations
+:TEST-PURPOSE Scalar arithmetic is independently importable and reusable by parameterized data without requiring Num.
+:TEST-ATOM Operational scalar capabilities support Int, Float, Bool and a user carrier while storage stays unconstrained.
+:TEST-EXPECT compile,run
+:TEST-TIER regression
+:TEST-MENU core
+:TEST-MENU-PATH core/algebra/scalar-capabilities
+
+import Algebra.Scalar
+
+module Main
+
+
+data Cell a
+  = Cell a
+
+
+define combine-cells :: Scalar a => Cell a -> Cell a -> Cell a
+  [Cell left] [Cell right] -> Cell (plus left right)
+
+
+define cell-value :: Cell a -> a
+  [Cell value] -> value
+
+
+data Toggle
+  = Off
+  | On
+
+
+instance Scalar Toggle
+  szero => Off
+  sone => On
+  plus Off value => value
+  plus On Off => On
+  plus On On => Off
+  times Off _ => Off
+  times On value => value
+
+
+define toggle-on? :: Toggle -> Bool
+  Off -> False
+  On -> True
+
+
+define zero-int :: Int
+  szero
+
+
+define one-bool :: Bool
+  sone
+
+
+tests
+  assert-eq zero-int 0 "scalar zero is result-directed"
+  assert-eq one-bool True "Boolean one is true"
+  assert-eq (plus 2 3) 5 "integer addition"
+  assert-eq (times 6 7) 42 "integer multiplication"
+  assert-eq (minus 7 3) 4 "signed scalar default subtraction"
+  assert-eq (plus 9223372036854775807 1) (-9223372036854775808) "Int scalar arithmetic wraps"
+  assert-eq (plus 0.5 0.25) 0.75 "Float arithmetic is operational"
+  assert-eq (times 0.5 0.25) 0.125 "Float multiplication"
+  assert-eq (plus True False) True "Boolean addition is disjunction"
+  assert-eq (times True False) False "Boolean multiplication is conjunction"
+  assert-eq (cell-value (combine-cells (Cell 2) (Cell 3))) 5 "parameterized integer client"
+  assert-eq (cell-value (combine-cells (Cell False) (Cell True))) True "same parameterized Boolean client"
+  assert-eq (toggle-on? (plus On Off)) True "custom carrier needs no Num"
+  assert-eq (toggle-on? (plus On On)) False "custom addition uses its instance"
+  assert-eq (toggle-on? (times On On)) True "custom multiplication uses its instance"
+  assert-eq (cell-value (Cell "text")) "text" "storage has no Scalar constraint"

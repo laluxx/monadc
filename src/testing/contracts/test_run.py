@@ -226,6 +226,49 @@ class TestRunnerFormattingTests(unittest.TestCase):
             self.assertEqual(subprocess.run([str(second_out)], text=True,
                                             capture_output=True, check=False).stdout.strip(), "22")
 
+    def test_batch_reloads_subr_macro_after_transaction_reset(self):
+        binary = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))
+        if not binary.exists():
+            self.skipTest(f"compiler binary is unavailable: {binary}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first = root / "First.mon"
+            second = root / "Second.mon"
+            first_out = root / "first"
+            second_out = root / "second"
+            source = (
+                "thing = True\n"
+                "if !thing then show 1 else show 2\n"
+                "if §thing then show 3 else show 4\n"
+            )
+            first.write_text(source, encoding="utf-8")
+            second.write_text(source, encoding="utf-8")
+            protocol = f"{first}\t{first_out}\n{second}\t{second_out}\n"
+            result = subprocess.run(
+                [str(binary), "batch", "-q"],
+                cwd=ROOT,
+                input=protocol,
+                env={**os.environ, "HOME": str(root / "home")},
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [
+                f"BATCH OK {first_out}", f"BATCH OK {second_out}",
+            ])
+            for executable in (first_out, second_out):
+                ran = subprocess.run(
+                    [str(executable)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout, "2\n4\n")
+
     def test_batch_reuses_immutable_core_metadata_between_jobs(self):
         binary = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))
         if not binary.exists():
@@ -348,7 +391,8 @@ class TestRunnerFormattingTests(unittest.TestCase):
         )
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("batch: line 1 must be <input.mon> TAB <output-path>", result.stderr)
+        self.assertIn("error[MON-00070]", result.stderr)
+        self.assertIn("line 1 must be <input.mon> TAB <output-path>", result.stderr)
 
     def test_runner_marks_plain_runtime_cases_for_batch_compilation(self):
         runner_mod = load_runner()
@@ -529,7 +573,8 @@ class TestRunnerFormattingTests(unittest.TestCase):
             golden.write_text("set!\n", encoding="utf-8")
 
             mismatch = runner_mod.check_expected_diagnostics(
-                case, "source.mon:1:1: error: 'set!' requires 2 arguments\n",
+                case,
+                "source.mon:1:1: error[MON-00500]: 'set!' requires 2 arguments\n",
                 golden,
             )
 

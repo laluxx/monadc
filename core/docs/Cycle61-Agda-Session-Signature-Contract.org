@@ -1,0 +1,90 @@
+#+TITLE: Monad Cycle 61 — Kernel-Local Signatures and Atomic Admission
+#+AUTHOR: Laluxx
+#+OPTIONS: toc:3 num:t
+
+* I. Research and scope
+
+Cycle 61 follows the architectural split in Jesper Cockx's Agda Core:
+well-scoped terms, a formal typing/conversion judgment, reduction, and
+checker construction are separate. This is not a request to invent a
+certificate-producing frontend. The independent kernel remains the sole
+validator of mathematical claims in this reference integration.
+
+- [[https://github.com/jespercockx/agda-core/tree/main/src/Agda/Core][Agda Core sources]]
+- [[https://jesper.cx/files/building-a-cbc-type-checker.pdf][Liesnikov & Cockx, Building a Correct-by-Construction Type Checker]]
+- [[https://jesper.cx/posts/agda-core.html][Agda Core: The Dream and the Reality]]
+
+The input Core archive contains NO production =monadc= compiler implementation,
+HIR ABI, trusted signature store, or native Agda toolchain. The session binary
+introduced here is NOT any of those facilities.
+
+* II. What was implemented
+
+=Syntax/Agda/native/independent_kernel.cpp= now exposes one native
+=review_hir(candidate, frozen_signature)= implementation. The Cycle 60
+standalone entrypoint calls this function without changing its public protocol
+or success status. The Cycle 61 session executable compiles the same code in
+its own translation unit and does not duplicate the term calculus.
+
+=Syntax/Agda/native/session_signature_kernel.cpp= accepts a bootstrap file
+selected by the process launcher. The signature is validated once and stored
+in private process state. The frontend JSON-lines input cannot supply, modify
+or exchange the registry. Its only operations are:
+
+- =inspect=: count and revision, without mutation;
+- =submit=: review a Cycle 59 typed HIR candidate against the process-owned
+  signature, stage one or more closed-in-telescope definitions, or both.
+
+The =expected_revision= field implements optimistic freshness: a successful
+commit increments once; failed or review-only submissions leave it unchanged.
+
+Every new definition includes owner, nominal origin, scoped type and body.
+It is checked under the immutable module telescope; postulates, anonymous
+proof tokens, unresolved global constants, constructor extensions, and
+nested module-owner spoofing are excluded. All declarations are staged in a
+copy before the final signature swap. Source-to-signature revision hashes in
+Cycle 59 remain *integrity observations*, never authentication.
+
+* III. Verification and limitations
+
+The independently compiled native session has tests for dependent arguments,
+positive and negative definition checking, stale revisions, rollback after a
+late failure, forged origins, forged registries, duplicate identities,
+unsupported constructors and recovery after rejected requests. The inherited
+Cycle 60 standalone executable remains supported.
+
+The reference signature is process-local and is discarded at shutdown. A user
+who controls the *startup* bootstrap file can select a different initial
+signature. This is intentional for tests, but not production authentication.
+The process does not issue trusted theorem evidence, implement declaration
+references in the term grammar, or publish into monadc.
+
+No native kernel-soundness claim is justified by passing reference tests:
+Agda's correctness argument requires typing-derivation evidence, and its
+published prototype explicitly does not establish termination/positivity.
+Full metatheory and checking the new =proofs/Cycle61/= file with Agda remain
+separate open obligations.
+
+* IV. Native acceptance / fail-closed gate
+
+#+begin_src sh
+python3 -B -m unittest discover -s core/tests -p 'test_cycle61*.py' -v
+bash core/tests/run_cycle61_native.sh
+#+end_src
+
+The gate runs the two standalone binaries and focused tests. It exits status
+2 for unavailable production monadc kernel ABI, even when every standalone
+check succeeds. It never installs a binary named =monadc=.
+
+* V. Cycle 62 hand-off — checked global declarations and module ownership
+
+The next cycle MUST reuse the Cycle 60 term checker and Cycle 61 session-owned
+snapshot. Add a native, typed global-reference node whose identity is a
+kernel-owned symbol, and check references under the definition's frozen
+module telescope. Introduce a dependency DAG for staged declarations and
+reject unknown/cyclic references; test definition transparency and opaque
+boundaries. Preserve atomic transactions and revision fences.
+
+After that, integrate the actual monadc frontend/HIR code when it is
+supplied. Native global references and accepted local modules do not by
+themselves prove termination, positivity, coverage or production soundness.

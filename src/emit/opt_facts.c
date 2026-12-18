@@ -5,11 +5,12 @@
  * owns bounded scalar reasoning used to justify null/alignment, induction, and
  * bounds-check transformations before the verifier re-establishes IR validity.
  */
-#include "opt_util.h"
-#include "opt_loop.h"
-#include "ir_internal.h"
+#include "../compiler_diagnostic.h"
 #include "emit_compat.h"
 #include "emit_internal.h"
+#include "ir_internal.h"
+#include "opt_loop.h"
+#include "opt_util.h"
 
 #include <inttypes.h>
 #include <limits.h>
@@ -18,7 +19,7 @@
 #include <string.h>
 
 static bool ir_advanced_fact_singleton(const ir_value_fact_t *fact,
-                                         int64_t *value) {
+                                       int64_t *value) {
   if (!fact || !value)
     return false;
   if (fact->known_const) {
@@ -45,8 +46,7 @@ bool ir_null_align_facts(ir_func_t *f) {
     return true;
   ir_value_fact_t *facts =
       native_calloc_array((size_t)f->next_value, sizeof(*facts));
-  if (!facts ||
-      !ir_analyze_values(f, facts, (size_t)f->next_value, NULL, 0)) {
+  if (!facts || !ir_analyze_values(f, facts, (size_t)f->next_value, NULL, 0)) {
     free(facts);
     return false;
   }
@@ -150,8 +150,8 @@ bool ir_iv_simplify(ir_func_t *f) {
       const ir_inst_t *def = &f->data[j - 1];
       if (def->dst != in->a)
         continue;
-      if (def->op == IR_ADD_I64 && in->op == IR_SUB_I64 &&
-          def->b == in->b && def->b >= 0) {
+      if (def->op == IR_ADD_I64 && in->op == IR_SUB_I64 && def->b == in->b &&
+          def->b >= 0) {
         ir_make_copy(in, def->a);
       } else if (def->op == IR_SUB_I64 && in->op == IR_ADD_I64 &&
                  def->b == in->b && def->b >= 0) {
@@ -164,7 +164,7 @@ bool ir_iv_simplify(ir_func_t *f) {
 }
 
 static int ir_value_skip_copies(const ir_func_t *f, const int *defs,
-                                  int value) {
+                                int value) {
   for (int depth = 0;
        f && defs && value >= 0 && value < f->next_value && depth < 16;
        ++depth) {
@@ -179,8 +179,8 @@ static int ir_value_skip_copies(const ir_func_t *f, const int *defs,
   return value;
 }
 
-static bool ir_const_i64_value(const ir_func_t *f, const int *defs,
-                                 int value, int64_t *out) {
+static bool ir_const_i64_value(const ir_func_t *f, const int *defs, int value,
+                               int64_t *out) {
   value = ir_value_skip_copies(f, defs, value);
   if (!f || !defs || value < 0 || value >= f->next_value)
     return false;
@@ -196,7 +196,7 @@ static bool ir_const_i64_value(const ir_func_t *f, const int *defs,
 }
 
 static bool ir_scaled_base(const ir_func_t *f, const int *defs, int value,
-                             int *base_out, unsigned *scale_out) {
+                           int *base_out, unsigned *scale_out) {
   value = ir_value_skip_copies(f, defs, value);
   if (!f || !defs || value < 0 || value >= f->next_value)
     return false;
@@ -204,9 +204,8 @@ static bool ir_scaled_base(const ir_func_t *f, const int *defs, int value,
   if (def_i >= 0) {
     const ir_inst_t *def = &f->data[def_i];
     int64_t scale = 0;
-    if (def->op == IR_SHL_I64 &&
-        ir_const_i64_value(f, defs, def->b, &scale) && scale >= 0 &&
-        scale < 31) {
+    if (def->op == IR_SHL_I64 && ir_const_i64_value(f, defs, def->b, &scale) &&
+        scale >= 0 && scale < 31) {
       *base_out = ir_value_skip_copies(f, defs, def->a);
       *scale_out = (unsigned)1u << (unsigned)scale;
       return true;
@@ -231,15 +230,15 @@ static bool ir_scaled_base(const ir_func_t *f, const int *defs, int value,
   return true;
 }
 
-static bool ir_values_same_at(const ir_func_t *f, const int *defs, int a,
-                                int b, size_t at) {
+static bool ir_values_same_at(const ir_func_t *f, const int *defs, int a, int b,
+                              size_t at) {
   a = ir_value_skip_copies(f, defs, a);
   b = ir_value_skip_copies(f, defs, b);
   return (a >= 0 && a == b) || ir_operands_same_value(f, a, b, at);
 }
 
 static bool ir_value_is_minus_one_from(const ir_func_t *f, const int *defs,
-                                         int value, int base, size_t at) {
+                                       int value, int base, size_t at) {
   value = ir_value_skip_copies(f, defs, value);
   base = ir_value_skip_copies(f, defs, base);
   if (!f || !defs || value < 0 || value >= f->next_value)
@@ -249,16 +248,13 @@ static bool ir_value_is_minus_one_from(const ir_func_t *f, const int *defs,
     return false;
   const ir_inst_t *def = &f->data[def_i];
   int64_t c = 0;
-  if (def->op == IR_SUB_I64 &&
-      ir_values_same_at(f, defs, def->a, base, at) &&
+  if (def->op == IR_SUB_I64 && ir_values_same_at(f, defs, def->a, base, at) &&
       ir_const_i64_value(f, defs, def->b, &c) && c == 1)
     return true;
-  if (def->op == IR_ADD_I64 &&
-      ir_values_same_at(f, defs, def->a, base, at) &&
+  if (def->op == IR_ADD_I64 && ir_values_same_at(f, defs, def->a, base, at) &&
       ir_const_i64_value(f, defs, def->b, &c) && c == -1)
     return true;
-  if (def->op == IR_ADD_I64 &&
-      ir_values_same_at(f, defs, def->b, base, at) &&
+  if (def->op == IR_ADD_I64 && ir_values_same_at(f, defs, def->b, base, at) &&
       ir_const_i64_value(f, defs, def->a, &c) && c == -1)
     return true;
   return false;
@@ -274,7 +270,7 @@ static size_t ir_previous_non_nop(const ir_func_t *f, size_t i) {
 }
 
 static size_t ir_label_pred_count(const ir_func_t *f, int label,
-                                    size_t label_i) {
+                                  size_t label_i) {
   size_t count = 0;
   for (size_t i = 0; f && i < f->len; ++i) {
     const ir_inst_t *in = &f->data[i];
@@ -291,8 +287,8 @@ static size_t ir_label_pred_count(const ir_func_t *f, int label,
 }
 
 static bool ir_cmp_proves_index_in_len(const ir_func_t *f, const int *defs,
-                                         const ir_inst_t *cmp, bool true_edge,
-                                         int index, int len, size_t at) {
+                                       const ir_inst_t *cmp, bool true_edge,
+                                       int index, int len, size_t at) {
   if (!cmp || cmp->op != IR_CMP_I64)
     return false;
   int lhs = ir_value_skip_copies(f, defs, cmp->a);
@@ -314,7 +310,7 @@ static bool ir_cmp_proves_index_in_len(const ir_func_t *f, const int *defs,
 }
 
 static const ir_inst_t *ir_branch_cmp(const ir_func_t *f, const int *defs,
-                                          const ir_inst_t *br) {
+                                      const ir_inst_t *br) {
   if (!f || !defs || !br || br->op != IR_BR_IF)
     return NULL;
   int cond = ir_value_skip_copies(f, defs, br->a);
@@ -324,10 +320,9 @@ static const ir_inst_t *ir_branch_cmp(const ir_func_t *f, const int *defs,
   return def_i >= 0 ? &f->data[def_i] : NULL;
 }
 
-static bool ir_guard_proves_index_in_len(const ir_func_t *f,
-                                           const int *defs, size_t label_i,
-                                           int label, int index, int len,
-                                           size_t at) {
+static bool ir_guard_proves_index_in_len(const ir_func_t *f, const int *defs,
+                                         size_t label_i, int label, int index,
+                                         int len, size_t at) {
   if (ir_label_pred_count(f, label, label_i) != 1)
     return false;
   size_t prev = ir_previous_non_nop(f, label_i);
@@ -350,8 +345,8 @@ static bool ir_guard_proves_index_in_len(const ir_func_t *f,
 }
 
 static bool ir_bounds_check_guard_safe(const ir_func_t *f, const int *defs,
-                                         size_t check_i, size_t label_i,
-                                         int label) {
+                                       size_t check_i, size_t label_i,
+                                       int label) {
   const ir_inst_t *check = &f->data[check_i];
   if (check->op != IR_BOUNDS_CHECK || check->c < 0)
     return false;
@@ -362,18 +357,16 @@ static bool ir_bounds_check_guard_safe(const ir_func_t *f, const int *defs,
       index_shift != len_shift)
     return false;
   return ir_guard_proves_index_in_len(f, defs, label_i, label, index, len,
-                                        check_i);
+                                      check_i);
 }
 
-static bool ir_bce_trace_enabled(void) {
-  return trace_enabled("TRACE_BCE");
-}
+static bool ir_bce_trace_enabled(void) { return trace_enabled("TRACE_BCE"); }
 
 static void ir_bce_trace(const ir_func_t *f, size_t pc, const char *status,
-                           const char *reason);
+                         const char *reason);
 
 static bool ir_bounds_check_same_operands(const ir_inst_t *a,
-                                            const ir_inst_t *b) {
+                                          const ir_inst_t *b) {
   return a && b && a->op == IR_BOUNDS_CHECK && b->op == IR_BOUNDS_CHECK &&
          a->a == b->a && a->b == b->b && a->c == b->c && a->imm == b->imm;
 }
@@ -403,7 +396,7 @@ static bool ir_remove_dominated_bounds_checks(ir_func_t *f) {
       if (!ir_cfg_dominates(&cfg, def_block, use_block))
         continue;
       ir_bce_trace(f, i, "eliminate",
-                     "identical earlier bounds check dominates this check");
+                   "identical earlier bounds check dominates this check");
       ir_inst_discard(check);
       break;
     }
@@ -413,17 +406,21 @@ static bool ir_remove_dominated_bounds_checks(ir_func_t *f) {
 }
 
 static void ir_bce_trace(const ir_func_t *f, size_t pc, const char *status,
-                           const char *reason) {
+                         const char *reason) {
   if (!ir_bce_trace_enabled())
     return;
   const ir_inst_t *in = f && pc < f->len ? &f->data[pc] : NULL;
   const char *file = in && in->debug.file ? in->debug.file : "<unknown>";
-  fprintf(stderr,
-          "ir bce: %s pc=%zu at %s:%u:%u block_heat=%" PRIu64
-          " loop_heat=%" PRIu64 " reason=%s\n",
-          status ? status : "remark", pc, file, in ? in->debug.line : 0,
-          in ? in->debug.column : 0, native_profile_block_hot(pc),
-          native_profile_loop_hot(pc), reason ? reason : "none");
+  unsigned line = in ? in->debug.line : 0;
+  unsigned column = in ? in->debug.column : 0;
+  char message[1024];
+  snprintf(message, sizeof(message),
+           "bounds-check elimination %s at instruction %zu "
+           "(block heat=%" PRIu64 ", loop heat=%" PRIu64 "): %s",
+           status ? status : "remark", pc, native_profile_block_hot(pc),
+           native_profile_loop_hot(pc), reason ? reason : "none");
+  (void)mon_diag_emit(stderr, NULL, MON_DIAG_NATIVE_OPTIMIZER_REMARK, file,
+                      line, column, 0, 0, message);
 }
 
 /*
@@ -448,8 +445,7 @@ bool ir_bounds_check_elim(ir_func_t *f) {
     free(facts);
     return false;
   }
-  bool have_facts =
-      ir_analyze_values(f, facts, (size_t)f->next_value, NULL, 0);
+  bool have_facts = ir_analyze_values(f, facts, (size_t)f->next_value, NULL, 0);
   if (!ir_remove_dominated_bounds_checks(f)) {
     free(known);
     free(value);
@@ -470,23 +466,23 @@ bool ir_bounds_check_elim(ir_func_t *f) {
     }
     if (in->op == IR_BOUNDS_CHECK && current_label_i != SIZE_MAX &&
         ir_bounds_check_guard_safe(f, defs, i, current_label_i,
-                                     current_label)) {
+                                   current_label)) {
       ir_bce_trace(f, i, "eliminate",
-                     "dominating loop guard proves index within length");
+                   "dominating loop guard proves index within length");
       *in = (ir_inst_t){.op = IR_NOP,
-                          .dst = -1,
-                          .a = -1,
-                          .b = -1,
-                          .c = -1,
-                          .d = -1,
-                          .e = -1,
-                          .f = -1};
+                        .dst = -1,
+                        .a = -1,
+                        .b = -1,
+                        .c = -1,
+                        .d = -1,
+                        .e = -1,
+                        .f = -1};
       continue;
     }
     if (in->op == IR_BOUNDS_CHECK && have_scev &&
         ir_scev_tbuf_bounds_check_safe(f, &scev, defs, i, in)) {
       ir_bce_trace(f, i, "eliminate",
-                     "bounded affine tbuf offset is within tracked length");
+                   "bounded affine tbuf offset is within tracked length");
       ir_inst_discard(in);
       continue;
     }
@@ -521,7 +517,7 @@ bool ir_bounds_check_elim(ir_func_t *f) {
       }
       if (proven) {
         ir_bce_trace(f, i, "eliminate",
-                       "retained range facts prove byte offset within length");
+                     "retained range facts prove byte offset within length");
         ir_inst_discard(in);
         continue;
       }

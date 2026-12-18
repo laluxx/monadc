@@ -23,16 +23,13 @@ module System.Terminal.ANSI
    animation-start animation-end
    home-terminal begin-terminal-animation end-terminal-animation]
 
-Type Escape where
-  Syntax is \x..
-
-define escape          \x1b[
-define cursor-home     \x1b[H
-define clear-screen    \x1b[2J
-define hide-cursor     \x1b[?25l
-define show-cursor     \x1b[?25h
-define animation-start \x1b[2J\x1b[?25l
-define animation-end   \x1b[?25h\n
+define escape          :: String "\x1b["
+define cursor-home     :: String "\x1b[H"
+define clear-screen    :: String "\x1b[2J"
+define hide-cursor     :: String "\x1b[?25l"
+define show-cursor     :: String "\x1b[?25h"
+define animation-start :: String "\x1b[2J\x1b[?25l"
+define animation-end   :: String "\x1b[?25h\n"
 
 
 define home-terminal :: Int -io-> Int
