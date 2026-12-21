@@ -6651,6 +6651,20 @@ static bool dep_check_internal(DepCtx *ctx, Term *t, Value *expected_type) {
 
   switch (t->kind) {
 
+  /* Let preserves checking mode: its body receives the caller's result
+   * type while the definition is in scope. Synthesizing first can create
+   * a result metavariable under the local binder that cannot escape it. */
+  case TERM_LET: {
+    Value *ty_val = dep_eval(t->let_type, ctx->env, ctx->mctx);
+    if (!dep_check(ctx, t->let_val, ty_val))
+      return false;
+    Value *val_val = dep_eval(t->let_val, ctx->env, ctx->mctx);
+    dep_ctx_push_def(ctx, t->binder_name, ty_val, val_val);
+    bool ok = dep_check(ctx, t->binder_body, expected_type);
+    dep_ctx_pop(ctx);
+    return ok;
+  }
+
   // ── Lambda — check against Π ──────────────────────────────────
   case TERM_LAM: {
     if (expected_type->kind == VAL_EMBED && expected_type->embed_type &&

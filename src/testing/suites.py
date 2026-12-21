@@ -60,6 +60,7 @@ SUITES: dict[str, Suite] = {
             py("src.testing.contracts.test_compiler_phase_accounting"),
             py("src.testing.contracts.test_semantic_module_cache"),
             py("src.testing.contracts.test_module_object"),
+            py("src.testing.contracts.test_native_frontend"),
             py("src.testing.contracts.test_how_to_examples"),
             py("src.testing.contracts.test_bytecode"),
             py("src.testing.contracts.test_linker_incremental"),

@@ -16378,12 +16378,35 @@ static void group_bracket_constructors(AST *list) {
   }
 }
 
+/* A comma delimits one complete, arity-known application. Keep ordinary
+ * space-separated arrays (including arrays of function values) unchanged. */
+static void group_bracket_comma_application(AST *list, size_t start) {
+  size_t count = list->list.count - start;
+  if (count < 2)
+    return;
+  AST *head = list->list.items[start];
+  if (!head || head->type != AST_SYMBOL)
+    return;
+  int arity = wisp_get_active_arity(head->symbol);
+  if (arity <= 0 || count != (size_t)arity + 1)
+    return;
+  AST *call = ast_new_list();
+  call->line = head->line;
+  call->column = head->column;
+  call->end_column = list->list.items[list->list.count - 1]->end_column;
+  for (size_t i = start; i < list->list.count; i++)
+    ast_list_append(call, list->list.items[i]);
+  list->list.items[start] = call;
+  list->list.count = start + 1;
+}
+
 static AST *parse_bracket_list(Parser *p, bool force_vector_literal) {
   int start_line = p->current.line;
   int start_column = p->current.column;
 
   AST *list = ast_new_list();
   bool has_comma_separator = false;
+  size_t comma_element_start = 0;
   p->current = lexer_next_token(p->lexer);
 
   /* Size-literal sugar: [16kb] -> [16384 U8], [16kb I32] -> [4096 I32]
@@ -16522,19 +16545,25 @@ static AST *parse_bracket_list(Parser *p, bool force_vector_literal) {
 
     /* Not a range — the comma separates ordinary array elements. */
     ast_list_append(list, first);
-    if (step)
+    if (step) {
+      comma_element_start = list->list.count;
       ast_list_append(list, step);
+    }
   }
 
   while (p->current.type != TOK_RBRACKET && p->current.type != TOK_EOF) {
     if (p->current.type == TOK_SYMBOL && p->current.value &&
         strcmp(p->current.value, ",") == 0) {
+      group_bracket_comma_application(list, comma_element_start);
+      comma_element_start = list->list.count;
       has_comma_separator = true;
       p->current = lexer_next_token(p->lexer);
       continue;
     }
     ast_list_append(list, parse_expr(p));
   }
+  if (has_comma_separator)
+    group_bracket_comma_application(list, comma_element_start);
   if (p->current.type != TOK_RBRACKET) {
     compiler_error_id(MON_DIAG_ARRAY_LITERAL_CLOSE_MISSING, p->current.line,
                       p->current.column, "Expected ']'");

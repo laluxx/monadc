@@ -1,0 +1,143 @@
+"""Frontend regressions exercised through generated native executables."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from src.testing.monad_binary import resolve_monad_binary
+
+ROOT = Path(__file__).resolve().parents[3]
+MONAD = resolve_monad_binary()
+
+
+class NativeFrontendContracts(unittest.TestCase):
+    def test_finite_member_followed_by_grouped_pattern_is_nullary(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-finite-pattern-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "program"
+            source.write_text('''module FinitePatterns
+data Operation :: Set
+  Pop : Operation
+  Other : Operation
+data Instruction :: Set
+  Unary : Operation → Instruction
+select : Bool → Instruction → Int
+select True (Unary Pop) = 3
+select _ _ = 4
+show (select True (Unary Pop))
+show (select False (Unary Pop))
+show (select True (Unary Other))
+''')
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "3\n4\n4\n")
+
+    def test_indexed_data_prescan_does_not_consume_later_equations(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-data-arities-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "program"
+            source.write_text('''import Data.Either
+import Builtin.List
+module DataArities
+data Marker :: Set
+  Mark : Marker
+arity-identity : Int → Either String Int
+arity-identity value =
+  Right value
+    | Left message = Left message
+    | Right result = Right result
+values : List (Either String Int)
+values = [Right 1, arity-identity 2, Right 3]
+count : List (Either String Int) → Int
+count [] = 0
+count (_ ∷ rest) = 1 + count rest
+show (count values)
+''')
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "3\n")
+
+    def test_comma_separated_list_elements_group_function_applications(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-list-calls-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "program"
+            source.write_text('''import Builtin.List
+module ListCalls
+increment : Int → Int
+increment n = n + 1
+sum : List Int → Int
+sum [] = 0
+sum (n ∷ rest) = n + sum rest
+values : List Int
+values = [increment 1, increment 2, (increment 3)]
+show (sum values)
+''')
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "9\n")
+
+    def test_let_body_receives_the_declared_collection_result_type(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-let-collection-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "program"
+            source.write_text('''import Builtin.List
+import Builtin.Nat
+import Data.Nat
+import Data.Either
+module LetCollection
+type Bytes = (List Nat)
+data Failure :: Set
+  Failed : Failure
+parts : List (Either Failure Bytes)
+parts =
+  [Right [1], Right [2]]
+selected : Bool → List (Either Failure Bytes)
+selected flag =
+  (if flag then [] else parts) ++
+  (if flag then parts else [])
+prefix : Bool → Nat → List Nat
+prefix force base =
+  let value = nat-add base 1 in
+  if force or not (nat-equal? value 64) then [value] else []
+extra : Bool → List Nat
+extra flag =
+  (if flag then [] else prefix True 63) ++
+  (if flag then prefix True 63 else [])
+extension : Bool → Nat → List Nat
+extension flag value =
+  let bytes = if flag then [] else [value] in
+  [value] ++ bytes
+show (nat-to-int (length (prefix False 63)))
+show (nat-to-int (length (prefix True 63)))
+show (nat-to-int (length (prefix False 0)))
+show (nat-to-int (length (extra True)))
+show (nat-to-int (length (extra False)))
+show (nat-to-int (length (selected True)))
+show (nat-to-int (length (selected False)))
+show (nat-to-int (length (extension True 1)))
+show (nat-to-int (length (extension False 1)))
+''')
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "0\n1\n1\n1\n1\n2\n2\n1\n2\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

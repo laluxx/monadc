@@ -1102,7 +1102,13 @@ static bool pmatch_constructor_accepts_field(const char *name) {
   /* A nullary constructor followed by a grouped pattern starts the next
    * argument, e.g. `Z (S n)`. Unknown constructors retain the legacy reader
    * spelling so forward declarations do not require a Wisp prescan. */
-  return name && name[0] >= 'A' && name[0] <= 'Z' && wisp_get_arity(name) != 0;
+  if (!name || name[0] < 'A' || name[0] > 'Z')
+    return false;
+  /* Finite-set members (including Core's Bool literals) have no fields,
+   * even when they have no callable entry in the Wisp arity table. */
+  if (finite_type_set_lookup_member(name, NULL))
+    return false;
+  return wisp_get_arity(name) != 0;
 }
 
 static bool is_at_pmatch_clause(Parser *p, int expected_patterns) {

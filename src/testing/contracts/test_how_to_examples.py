@@ -533,6 +533,43 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout[-5000:])
             self.assertEqual(run.stdout, "1\n")
 
+    def test_multiline_append_after_call_argument_is_pure(self):
+        """A trailing ++ on a call concatenates its result, not its argument."""
+        with tempfile.TemporaryDirectory(prefix="monadc-call-append-") as td:
+            work = Path(td)
+            source = work / "CallAppend.mon"
+            output = work / "program"
+            source.write_text('''import Builtin.List
+module CallAppend
+one : Bool → List Int
+one True = [1]
+one False = [2]
+middle : List Int
+middle = [4]
+continued : List Int
+continued = middle ++
+  [6,
+   7]
+joined : Bool → List Int
+joined flag =
+  [0,
+   5] ++
+  one flag ++
+  one True ++ middle ++
+  one flag ++
+  [3]
+show (joined True)
+show (joined False)
+show continued
+''')
+            built = subprocess.run([str(MONAD), str(source), "-o", str(output)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(output)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout,
+                             "[0 5 1 1 4 1 3]\n[0 5 2 1 4 2 3]\n[4 6 7]\n")
+
     def test_raylib_snake_shift_does_not_mutate_length(self):
         """Snake movement passes the last body index, not a mutating `--`."""
         source = (ROOT / "how_to" / "RaylibSnake.mon").read_text(encoding="utf-8")

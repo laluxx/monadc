@@ -75,6 +75,41 @@ bool infer_nat_literal_value(const AST *ast, uint64_t *value) {
   return true;
 }
 
+/* An empty ordinary list has no element evidence of its own. Preserve the
+ * other branch's collection type, including still-unsolved element variables,
+ * instead of constructing a union of two fresh collection instantiations. */
+static void infer_empty_list_branches(AST *left, Type **left_type,
+                                      AST *right, Type **right_type) {
+  if (!*left_type || !*right_type)
+    return;
+  bool left_empty = left->type == AST_ARRAY &&
+                    left->array.element_count == 0 && !left->array.is_vector;
+  bool right_empty = right->type == AST_ARRAY &&
+                     right->array.element_count == 0 && !right->array.is_vector;
+  Type *element = NULL;
+  AST *empty = NULL;
+  if (left_empty && (*left_type)->kind == TYPE_COLL &&
+      ((*right_type)->kind == TYPE_COLL ||
+       (right->type == AST_ARRAY && !right->array.is_vector &&
+        (*right_type)->kind == TYPE_ARR))) {
+    empty = left;
+    element = (*right_type)->element_type;
+  } else if (right_empty && (*right_type)->kind == TYPE_COLL &&
+             ((*left_type)->kind == TYPE_COLL ||
+              (left->type == AST_ARRAY && !left->array.is_vector &&
+               (*left_type)->kind == TYPE_ARR))) {
+    empty = right;
+    element = (*left_type)->element_type;
+  }
+  if (!empty)
+    return;
+  Type *common = type_coll();
+  common->element_type = type_clone(element);
+  empty->inferred_type = type_clone(common);
+  *left_type = common;
+  *right_type = type_clone(common);
+}
+
 static Type *infer_type_from_annotation(const char *name) {
   Type *type = type_from_name(name);
   if (type || !name || strcmp(name, "T") != 0 ||
@@ -6814,6 +6849,9 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           }
           type_free(else_narrowed_type);
 
+          infer_empty_list_branches(ast->list.items[then_idx], &then_t,
+                                   ast->list.items[else_idx], &else_t);
+
           /* An unannotated Scheme value may legitimately flow
            * through only one branch of an if (for example False
            * or an editor face).  Do not let the known branch erase
@@ -8933,6 +8971,8 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
           scheme_free(else_scheme);
         }
         type_free(else_narrowed_type);
+        infer_empty_list_branches(ast->list.items[2], &then_type,
+                                 ast->list.items[3], &else_type);
         bool dynamic_branch =
             !then_type || !else_type || then_type->kind == TYPE_UNKNOWN ||
             else_type->kind == TYPE_UNKNOWN || then_type->kind == TYPE_VAR ||

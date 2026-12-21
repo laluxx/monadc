@@ -1079,6 +1079,14 @@ static void arity_prescan(ArityTable *t, const char *source) {
       bool in_ctors = false;
       while (true) {
         tok = lexer_next_token(&lex);
+        /* Indexed declarations are registered by arity_prescan_indexed_data.
+         * Their universe is not a constructor; scanning past it can consume
+         * later equations and overwrite imported constructor arities. */
+        if (tok.type == TOK_COLON ||
+            (tok.type == TOK_SYMBOL && strcmp(tok.value, "::") == 0)) {
+          free(tok.value);
+          break;
+        }
         if (tok.type == TOK_EOF || tok.type == TOK_RPAREN ||
             tok.type == TOK_KEYWORD)
           break;
@@ -33128,7 +33136,8 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
 
   bool is_grouped = (text[0] == '(' || text[0] == '[' || text[0] == '{' ||
                      (text[0] == '~' && text[1] == '[') ||
-                     (text[0] == '#' && text[1] == '{'));
+                     (text[0] == '#' && text[1] == '{') ||
+                     strncmp(text, "__monad_matrix_literal_", 23) == 0);
 
   if (!is_grouped && strcmp(text, "asm") == 0) {
     sb_puts(&prefix_sb, "(asm");
@@ -33239,7 +33248,8 @@ static void wisp_parse_expr(ArityTable *t, WTokenStream *s, SB *out,
    * right` remains the ordinary infix concatenation operation.  Consume
    * the operator here so the Pratt loop cannot reinterpret it as infix. */
   bool spaced_postfix =
-      !is_grouped && s->pos < s->count &&
+      !is_grouped && caller_prec == 0 && s->pos < s->count &&
+      (s->pos < 2 || s->tokens[s->pos - 2].lineno != my_lineno) &&
       s->tokens[s->pos].lineno == my_lineno &&
       (strcmp(s->tokens[s->pos].text, "++") == 0 ||
        strcmp(s->tokens[s->pos].text, "--") == 0) &&
@@ -37046,13 +37056,17 @@ static char *wisp_desugar_colon_definitions(const char *source) {
             !*pattern && *body) {
           const char *after_value =
               *equation_end == '\n' ? equation_end + 1 : equation_end;
-          if (wisp_text_ends_inside_group(body)) {
+          if (wisp_text_ends_inside_group(body) ||
+              (*after_value && measure_indent(after_value) >
+                                   measure_indent(first_equation))) {
             SB value_source;
             sb_init(&value_source);
             sb_puts(&value_source, body);
             while (*after_value &&
-                   wisp_text_ends_inside_group(
-                       value_source.data ? value_source.data : "")) {
+                   (wisp_text_ends_inside_group(
+                        value_source.data ? value_source.data : "") ||
+                    measure_indent(after_value) >
+                        measure_indent(first_equation))) {
               const char *continuation_end = strchr(after_value, '\n');
               if (!continuation_end)
                 continuation_end = after_value + strlen(after_value);
@@ -37063,7 +37077,9 @@ static char *wisp_desugar_colon_definitions(const char *source) {
                   *continuation_end ? continuation_end + 1 : continuation_end;
             }
             free(body);
-            body = sb_take(&value_source);
+            char *joined_value = sb_take(&value_source);
+            body = wisp_expand_expr_snippet(g_active_wisp_arities, joined_value);
+            free(joined_value);
           }
           for (const char *q = line; q < p; q++)
             sb_putc(&out, *q);
