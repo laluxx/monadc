@@ -119,6 +119,43 @@ show (select True (Unary Other))
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(ran.stdout, "0\n1\n2\n1\n2\n1\n2\n3\n4\n4\n")
 
+    def assert_program_prints(self, source, expected):
+        with tempfile.TemporaryDirectory(prefix="monadc-host-semantics-") as td:
+            path = Path(td) / "Main.mon"
+            binary = Path(td) / "program"
+            path.write_text(source)
+            built = subprocess.run([str(MONAD), str(path), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, expected)
+
+    def test_guard_after_a_branch_body_on_its_own_line(self):
+        """A sibling guard is not prose because a body separates it."""
+        self.assert_program_prints('''module GuardBody
+pick : Int → Int → Int
+pick a b
+  | a < b =
+      1
+  | otherwise = 2
+three : Int → Int → Int
+three a b
+  | a < b =
+      1
+
+  | a == b =
+      ; a note inside the branch
+      3
+  | otherwise = 2
+| Prose = still a comment.
+show (pick 1 2)
+show (pick 2 1)
+show (three 1 2)
+show (three 2 2)
+show (three 2 1)
+''', '1\n2\n1\n3\n2\n')
+
     def test_exact_large_naturals_and_structural_observation(self):
         source = '''import Builtin.Nat
 import Builtin.Int
