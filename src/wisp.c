@@ -34307,11 +34307,19 @@ static bool wisp_pipe_line_has_guard_assignment(const char *line_start,
 
   const char *previous_start = NULL;
   const char *previous_end = line_start;
-  if (previous_end > source_start && previous_end[-1] == '\n') {
+  /* The sibling guard may own a body on deeper lines below it. */
+  while (previous_end > source_start && previous_end[-1] == '\n') {
     previous_end--;
     previous_start = previous_end;
     while (previous_start > source_start && previous_start[-1] != '\n')
       previous_start--;
+    const char *text = previous_start;
+    while (text < previous_end && (*text == ' ' || *text == '\t'))
+      text++;
+    if (text < previous_end && *text != ';' &&
+        measure_indent(previous_start) <= indent)
+      break;
+    previous_end = previous_start;
   }
   if (previous_start) {
     const char *previous_text = previous_start;
