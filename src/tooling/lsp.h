@@ -1,6 +1,7 @@
 #ifndef LSP_H
 #define LSP_H
 
+#include "../printf_format.h"
 #include "diagnostic.h"
 
 /// LSP — Language Server Protocol implementation for Monad
@@ -832,7 +833,7 @@ lsp_json_escape(const char *s); /* returns heap-allocated escaped string */
 #define LSP_LOG_DEBUG 4
 
 void lsp_log(LspServer *server, int level, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
+    __attribute__((format(MONAD_PRINTF, 3, 4)));
 
 /* Send window/logMessage notification to the client */
 void lsp_send_log_message(LspServer *server, int level, const char *msg);

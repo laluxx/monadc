@@ -6,6 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef _WIN32
 /* Resolve NAME through PATH without launching a probe process. */
 static bool linker_command_exists(const char *name) {
   if (!name || !*name)
@@ -43,6 +44,7 @@ static bool linker_command_exists(const char *name) {
   }
   return false;
 }
+#endif
 
 /* Prefer lld when present; preserve MONAD_LINKER=bfd as a diagnostic escape. */
 const char *monad_host_linker_flag(void) {

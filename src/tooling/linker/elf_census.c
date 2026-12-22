@@ -1,6 +1,7 @@
 /* See elf_census.h for the contract.  Bounds-checked, contents-agnostic:
  * the census derives everything from the ELF and section header tables and
  * never reads section payloads, so hostile sizes can only fail closed. */
+#include "../../printf_format.h"
 #include "elf_census.h"
 
 #include <stdarg.h>
@@ -22,7 +23,7 @@
 #define SHN_XINDEX 0xffff
 
 static void census_err(char *err, size_t err_len, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
+    __attribute__((format(MONAD_PRINTF, 3, 4)));
 
 static void census_err(char *err, size_t err_len, const char *fmt, ...)
 {

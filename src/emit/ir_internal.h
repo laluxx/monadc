@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "../printf_format.h"
 #include "ir.h"
 #include "runtime_abi.h"
 
@@ -42,7 +43,7 @@ float ir_bits_to_f32(int64_t bits);
 
 /* init.c — error helpers used by verify, eval, and opt. */
 bool ir_err(char *err, size_t err_len, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
+    __attribute__((format(MONAD_PRINTF, 3, 4)));
 bool ir_inst_err(char *err, size_t err_len, const ir_inst_t *in,
                      size_t index, const char *reason);
 void ir_eval_globals_clear(void);
