@@ -1358,8 +1358,8 @@ static char *host_realpath(const char *path, char *resolved) {
 }
 
 static char *llvm_config_link_flags(void) {
-  FILE *pipe = popen("(llvm-config --ldflags; llvm-config --libs core orcjit "
-                     "native passes; llvm-config --system-libs)",
+  FILE *pipe = popen("(llvm-config --ldflags && llvm-config --libs core orcjit "
+                     "native passes && llvm-config --system-libs)",
                      "r");
   if (!pipe)
     return strdup("");
@@ -6439,9 +6439,8 @@ static bool compile(CompilerFlags *flags) {
     free(link_inputs);
   }
 
-  /* libmonad.a still owns runtime-side LLVM type helpers, independently of
-   * the optional live compiler/JIT archive. */
-  char *llvm_flags = llvm_config_link_flags();
+  /* Only the live compiler/JIT archive refers to LLVM; libmonad.a does not. */
+  char *llvm_flags = live_enabled ? llvm_config_link_flags() : strdup("");
   const char *live_system_libs =
       live_enabled ? " -lreadline -lclang -rdynamic" : "";
   const char *link_tail =
