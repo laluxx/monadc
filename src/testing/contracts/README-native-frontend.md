@@ -17,6 +17,8 @@ The contracts preserve these boundaries:
   constructor arities from match arms such as `Right value = ...`.
 - Finite-set members have no constructor fields. A following grouped pattern
   is the next function argument, including in `True (Unary Pop)`.
+- Nested list patterns use the same recursive guard and binding construction
+  at every depth, including constructor fields and empty inner lists.
 - Commas delimit complete arity-known applications inside a list. A singleton
   list containing a function result uses explicit grouping: `[(encode value)]`.
 - Checking a `let` body preserves the declared result type in the extended

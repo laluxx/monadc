@@ -12,6 +12,42 @@ MONAD = resolve_monad_binary()
 
 
 class NativeFrontendContracts(unittest.TestCase):
+    def test_constructor_fields_inside_nested_list_patterns(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-nested-list-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "program"
+            source.write_text('''import Builtin.List
+module NestedListPatterns
+data Instruction :: Set
+  Enter : Int → Instruction
+  Other : Instruction
+select : List (List Instruction) → Int
+select ((Enter bytes ∷ prologue) ∷ rest) = bytes
+select _ = 0
+empty-first : List (List Instruction) → Bool
+empty-first ([] ∷ rest) = True
+empty-first _ = False
+deep : List (List (List Instruction)) → Int
+deep (((Enter value ∷ inner) ∷ middle) ∷ outer) = value
+deep _ = 0
+show (select (∷ [(Enter 42)] []))
+show (select (∷ [Other] []))
+show (select (∷ [] []))
+show (select [])
+show (select (∷ [(Enter 23), Other] (∷ [(Enter 1)] [])))
+show (empty-first (∷ [] []))
+show (empty-first (∷ [Other] []))
+show (deep (∷ (∷ [(Enter 9)] []) []))
+show (deep (∷ (∷ [] []) []))
+''')
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "42\n0\n0\n0\n23\nTrue\nFalse\n9\n0\n")
+
     def test_finite_member_followed_by_grouped_pattern_is_nullary(self):
         with tempfile.TemporaryDirectory(prefix="monadc-finite-pattern-") as td:
             work = Path(td)

@@ -2380,10 +2380,12 @@ static void build_pattern_conditions(
         PUSH_GUARD(make_list(items, 3));
         break;
       }
-      case PAT_CONSTRUCTOR: {
+      case PAT_CONSTRUCTOR:
+      case PAT_LIST:
+      case PAT_LIST_EMPTY: {
         char nested_name[96];
         snprintf(nested_name, sizeof(nested_name),
-                 "__nested_list_constructor_%d_%d", *bind_count, i);
+                 "__nested_list_element_%d_%d", *bind_count, i);
         char *owned_name = my_strdup(nested_name);
         if (*owned_name_count >= *owned_name_cap) {
           *owned_name_cap = *owned_name_cap == 0 ? 4 : *owned_name_cap * 2;
@@ -2395,68 +2397,6 @@ static void build_pattern_conditions(
         build_pattern_conditions(ep, owned_name, NULL, guard_parts, guard_count,
                                  bind_names, bind_exprs, bind_count, bind_cap,
                                  owned_names, owned_name_count, owned_name_cap);
-        break;
-      }
-      case PAT_LIST: {
-        int nn = ep->element_count;
-        if (!ep->tail) {
-          char buf[32];
-          snprintf(buf, sizeof(buf), "%d", nn);
-          AST *cnt_items[] = {sym("__rt_count"), ast_clone(elem_expr)};
-          AST *cnt = make_list(cnt_items, 2);
-          AST *eq_items[] = {sym("="), cnt, ast_new_number((double)nn, buf)};
-          PUSH_GUARD(make_list(eq_items, 3));
-        }
-
-        for (int ni = 0; ni < nn; ni++) {
-          ASTPattern *np = &ep->elements[ni];
-          char idx_buf[32];
-          snprintf(idx_buf, sizeof(idx_buf), "%d", ni);
-          AST *idx_items[] = {ast_clone(elem_expr),
-                              ast_new_number((double)ni, idx_buf)};
-          AST *sub_expr = make_list(idx_items, 2);
-
-          switch (np->kind) {
-          case PAT_WILDCARD:
-            ast_free(sub_expr);
-            break;
-          case PAT_VAR:
-            PUSH_BIND(np->var_name, sub_expr);
-            break;
-          case PAT_LITERAL_INT:
-            PUSH_GUARD(make_eq_int(sub_expr, (long long)np->lit_value));
-            break;
-          case PAT_LITERAL_NIL:
-            PUSH_GUARD(make_nil_test(sub_expr));
-            break;
-          case PAT_LITERAL_FLOAT:
-            PUSH_GUARD(make_eq_float(sub_expr, np->lit_value));
-            break;
-          case PAT_LITERAL_STRING: {
-            AST *items[] = {sym("="), sub_expr, ast_new_string(np->var_name)};
-            PUSH_GUARD(make_list(items, 3));
-            break;
-          }
-          case PAT_VALUE_EXPR: {
-            AST *items[] = {sym("="), sub_expr, ast_clone(np->value_expr)};
-            PUSH_GUARD(make_list(items, 3));
-            break;
-          }
-          default:
-            ast_free(sub_expr);
-            break;
-          }
-        }
-
-        if (ep->tail && ep->tail->kind == PAT_VAR) {
-          int drop_n = nn;
-          char drop_buf[32];
-          snprintf(drop_buf, sizeof(drop_buf), "%d", drop_n);
-          AST *drop_items[] = {sym("rt_coll_drop"), ast_clone(elem_expr),
-                               ast_new_number((double)drop_n, drop_buf)};
-          PUSH_BIND(ep->tail->var_name, make_list(drop_items, 3));
-        }
-        ast_free(elem_expr);
         break;
       }
       default:
