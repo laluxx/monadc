@@ -1385,6 +1385,9 @@ def _compile_command(
         extra_flags = ("-fvisibility=hidden", "-DMONAD_EMBED_BUILD")
     elif source.name == "ffi.c":
         extra_flags = config.ffi_cflags
+    elif host_os() == "windows" and source.parent == ROOT / "src" / "embed":
+        # These units define the embedding API; a client would import it.
+        extra_flags = ("-DMONAD_EMBED_BUILD",)
     else:
         extra_flags = ()
     depfile = depfile or _depfile_path(output)
