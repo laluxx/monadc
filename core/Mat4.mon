@@ -1,0 +1,108 @@
+;;; Mat4.mon --- fixed-size homogeneous transforms
+
+:author   Laluxx
+:version  1.0.0
+:keywords matrix graphics homogeneous-point translation rotation
+
+;;; Commentary:
+
+ Mat4 uses row-major coefficients with column-vector action. Composition
+ `multiply left right` applies `right` first and then `left`; translations
+ therefore compose on the left of rotations to rotate then translate.
+
+;;; Code:
+
+module Mat4 [Mat4 HomogeneousPoint identity translation quarter-turn-z multiply transform-point]
+
+data Mat4
+  = Mat4
+  Float Float Float Float
+  Float Float Float Float
+  Float Float Float Float
+  Float Float Float Float
+
+layout HomogeneousPoint [x :: Float] [y :: Float] [z :: Float] [w :: Float]
+
+
+define dot4 :: Float -> Float -> Float -> Float -> Float -> Float -> Float -> Float -> Float
+  a b c d p q r s -> (a * p) + (b * q) + (c * r) + (d * s)
+
+
+define [identity :: Mat4]
+  (Mat4 1.0 0.0 0.0 0.0
+        0.0 1.0 0.0 0.0
+        0.0 0.0 1.0 0.0
+        0.0 0.0 0.0 1.0)
+
+
+define [quarter-turn-z :: Mat4]
+  (Mat4 0.0 -1.0 0.0 0.0
+        1.0  0.0 0.0 0.0
+        0.0  0.0 1.0 0.0
+        0.0  0.0 0.0 1.0)
+
+
+method translation :: Float -> Float -> Float -> Mat4
+  dx dy dz ->
+    (Mat4 1.0 0.0 0.0 dx
+          0.0 1.0 0.0 dy
+          0.0 0.0 1.0 dz
+          0.0 0.0 0.0 1.0)
+
+
+method multiply :: Mat4 -> Mat4 -> Mat4
+  (Mat4 a00 a01 a02 a03
+        a10 a11 a12 a13
+        a20 a21 a22 a23
+        a30 a31 a32 a33)
+  (Mat4 b00 b01 b02 b03
+        b10 b11 b12 b13
+        b20 b21 b22 b23
+        b30 b31 b32 b33) ->
+    (Mat4
+      (dot4 a00 a01 a02 a03 b00 b10 b20 b30)
+      (dot4 a00 a01 a02 a03 b01 b11 b21 b31)
+      (dot4 a00 a01 a02 a03 b02 b12 b22 b32)
+      (dot4 a00 a01 a02 a03 b03 b13 b23 b33)
+      (dot4 a10 a11 a12 a13 b00 b10 b20 b30)
+      (dot4 a10 a11 a12 a13 b01 b11 b21 b31)
+      (dot4 a10 a11 a12 a13 b02 b12 b22 b32)
+      (dot4 a10 a11 a12 a13 b03 b13 b23 b33)
+      (dot4 a20 a21 a22 a23 b00 b10 b20 b30)
+      (dot4 a20 a21 a22 a23 b01 b11 b21 b31)
+      (dot4 a20 a21 a22 a23 b02 b12 b22 b32)
+      (dot4 a20 a21 a22 a23 b03 b13 b23 b33)
+      (dot4 a30 a31 a32 a33 b00 b10 b20 b30)
+      (dot4 a30 a31 a32 a33 b01 b11 b21 b31)
+      (dot4 a30 a31 a32 a33 b02 b12 b22 b32)
+      (dot4 a30 a31 a32 a33 b03 b13 b23 b33))
+
+
+method transform-point :: Mat4 -> Float -> Float -> Float -> HomogeneousPoint
+  (Mat4 a00 a01 a02 a03
+        a10 a11 a12 a13
+        a20 a21 a22 a23
+        a30 a31 a32 a33) px py pz ->
+    (HomogeneousPoint
+      (dot4 a00 a01 a02 a03 px py pz 1.0)
+      (dot4 a10 a11 a12 a13 px py pz 1.0)
+      (dot4 a20 a21 a22 a23 px py pz 1.0)
+      (dot4 a30 a31 a32 a33 px py pz 1.0))
+
+
+define [translated-point :: HomogeneousPoint]
+  (transform-point (translation 5.0 6.0 7.0) 2.0 3.0 4.0)
+
+define [rotated-translated-point :: HomogeneousPoint]
+  (transform-point
+    (multiply (translation 5.0 6.0 7.0) quarter-turn-z)
+    2.0 3.0 4.0)
+
+
+tests
+  assert-eq translated-point.x 7.0 "translation transforms x"
+  assert-eq translated-point.y 9.0 "translation transforms y"
+  assert-eq translated-point.z 11.0 "translation transforms z"
+  assert-eq translated-point.w 1.0 "translation preserves homogeneous w"
+  assert-eq rotated-translated-point.x 2.0 "rotate then translate"
+  assert-eq rotated-translated-point.y 8.0 "quarter-turn rotates before translation"

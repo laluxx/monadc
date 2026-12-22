@@ -717,7 +717,8 @@ define decode-json-string-escape :: JsonStringBuffer -> Int -> [Int] -> ParseRep
 
 
 define json-hex-quad? :: Int -> Int -> Int -> Int -> Bool
-  a b c d -> ((hex? a) and (hex? b) and (hex? c) and (hex? d))
+  a b c d ->
+    ((hex? (chr a)) and (hex? (chr b)) and (hex? (chr c)) and (hex? (chr d)))
 
 
 define json-hex-digit-int :: Int -> Int

@@ -213,7 +213,8 @@ erase-typed gamma codomain (Apply domain function argument) =
 | The term representation of a variable image is used consistently by
 | the expression substitution and the derivation transport below.
 substitute-expression : (delta : Scope) →
-substitute-expression Substitution gamma delta = JudgedExpr gamma -> JudgedExpr delta
+                        (images : Substitution gamma delta) →
+                        JudgedExpr gamma -> JudgedExpr delta
 substitute-expression delta images (At ty position) =
     erase-typed delta ty (lookup-image images position)
 substitute-expression _ _ (Constant value) = Constant value

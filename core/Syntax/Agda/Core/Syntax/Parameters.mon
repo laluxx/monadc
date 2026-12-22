@@ -160,22 +160,18 @@ occurs i (SCAnnotation term type-term) =
 occurs i (SCConstructor _ arguments) =
   foldr (λ term rest → _∨_ (occurs i term) rest) False arguments
 occurs i (SCRecordValue _ fields) =
-  foldr (λ field rest → _∨_ (occurs i (record-field-term field)) rest)
+  foldr (λ field rest → _∨_ (occurs i (__index field 1)) rest)
     False fields
 occurs i (SCProjection _ term) = occurs i term
 occurs i (SCCase scrutinee motive branches) =
   _∨_ (occurs i scrutinee)
     (_∨_ (occurs (FS i) motive)
-      (foldr (λ field rest → _∨_ (occurs i (record-field-term field)) rest)
+      (foldr (λ field rest → _∨_ (occurs i (__index field 1)) rest)
         False branches))
 
 occurs-pair : Fin n → SCExpr n → SCExpr n → SCExpr n → Bool
 occurs-pair i left right pair-type =
   _∨_ (occurs i left) (_∨_ (occurs i right) (occurs i pair-type))
-
-record-field-term : (Nat, Term n) → Term n
-record-field-term (_ , term) = term
-
 
 | Type expressions are allowed to refer to erased variables; runtime
 | computation is not. A structural occurrence test is conservative and

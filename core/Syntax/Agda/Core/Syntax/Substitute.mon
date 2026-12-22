@@ -26,7 +26,7 @@ module Syntax.Agda.Core.Syntax.Substitute where
     identity reindex rename compose weaken lift lift-twice
     single instantiate double instantiate-twice embed-closed
     substitution-image renaming-as-substitution substitute-under-two
-    lift² instantiate² empty-renaming
+    empty-renaming
     reindex-case-arms reindex-constructor-fields reindex-record-fields weaken-motive
 
 
@@ -98,17 +98,6 @@ renaming-as-substitution (CMConsRenaming i tail) =
 
 substitute-under-two : Sub n m → SCExpr (S (S n)) → SCExpr (S (S m))
 substitute-under-two sigma motive = reindex (lift-twice sigma) motive
-
-
-;;; IV. Mathematical spellings used by dependent interchange judgments
-
-lift² : Sub n m → Sub (S (S n)) (S (S m))
-lift² = lift-twice
-
-
-instantiate² : (n : Nat) → Term (S (S n)) → Term n → Term n → Term n
-instantiate² n body first second =
-  instantiate-twice n body first second
 
 
 empty-renaming : (n : Nat) → Ren 0 n
