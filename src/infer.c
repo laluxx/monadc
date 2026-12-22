@@ -7410,7 +7410,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (ast->list.count >= 2) {
       Type *matrix_type = NULL;
       if (head->type == AST_ARRAY && head->array.is_matrix) {
-        matrix_type = infer_expr(ctx, head);
+        /* The literal keeps its own annotation; indexing consumes a copy. */
+        matrix_type = type_clone(infer_expr(ctx, head));
       } else if (head->type == AST_SYMBOL) {
         TypeScheme *matrix_scheme = infer_env_lookup(ctx, head->symbol);
         if (matrix_scheme) {
