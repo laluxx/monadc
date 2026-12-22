@@ -156,6 +156,49 @@ show (three 2 2)
 show (three 2 1)
 ''', '1\n2\n1\n3\n2\n')
 
+    def test_tuple_pattern_unboxes_constructor_components(self):
+        """A constructor read out of a tuple keeps its tag."""
+        self.assert_program_prints('''import Builtin.Nat
+import Builtin.List
+import Data.Tuple
+import Compiler.IR.Names
+module TuplePayload where
+data Op :: Set
+  Reg : Nat → Op
+  Con : Nat → Op
+name : Op → String
+name (Reg _) = "Reg"
+name (Con _) = "Con"
+pair : BlockId → Op → (BlockId, Op)
+pair n o = (n, o)
+direct : (BlockId, Op) → String
+direct (n , o) = name o
+headed : List (BlockId, Op) → String
+headed [] = "none"
+headed ((n , o) ∷ rest) = name o
+show (direct (pair 1 (Reg 5)))
+show (headed [(pair 1 (Con 5))])
+''', 'Reg\nCon\n')
+
+    def test_chained_append_types_a_leading_literal(self):
+        """A leading literal takes its element type from the chain."""
+        self.assert_program_prints('''import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+module AppendLiteral where
+bytes : List Nat → String
+bytes [] = "."
+bytes (b ∷ rest) = primStringAppend (primShowNat b) (primStringAppend " " (bytes rest))
+more : Nat → List Nat
+more n = [n, 9]
+encode : Nat → Maybe (List Nat)
+encode n = Just ([72,57,200] ++ more n ++ more n)
+text : Maybe (List Nat) → String
+text Nothing = "none"
+text (Just v) = bytes v
+show (text (encode 5))
+''', '72 57 200 5 9 5 9 .\n')
+
     def test_exact_large_naturals_and_structural_observation(self):
         source = '''import Builtin.Nat
 import Builtin.Int
