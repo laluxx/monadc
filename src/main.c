@@ -6442,7 +6442,12 @@ static bool compile(CompilerFlags *flags) {
   /* Only the live compiler/JIT archive refers to LLVM; libmonad.a does not. */
   char *llvm_flags = live_enabled ? llvm_config_link_flags() : strdup("");
   const char *live_system_libs =
-      live_enabled ? " -lreadline -lclang -rdynamic" : "";
+      !live_enabled ? ""
+#if defined(_WIN32)
+                    : " -lreadline -lclang";
+#else
+                    : " -lreadline -lclang -rdynamic";
+#endif
   const char *link_tail =
 #ifdef __linux__
       " -Wl,--no-eh-frame-hdr";

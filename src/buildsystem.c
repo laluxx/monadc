@@ -1005,7 +1005,12 @@ bool build_link_executable(BuildContext *build_ctx, const char *output_name,
   strcat(cmd, llvm_flags);
   strcat(cmd, " -lm -lgmp");
   if (live_archive)
+#if defined(_WIN32)
+    /* -rdynamic is an ELF option; the MinGW gcc rejects it. */
+    strcat(cmd, " -lreadline -lclang");
+#else
     strcat(cmd, " -lreadline -lclang -rdynamic");
+#endif
   strcat(cmd, host_no_pie_flag);
   free(live_archive);
   free(runtime_archive);
