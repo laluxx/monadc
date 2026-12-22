@@ -802,6 +802,32 @@ char *ffi_resolve_header(const char *name, bool system) {
       return my_strdup(name);
   }
 
+  /* Match clang's environment search before choosing the cache identity.
+   * Otherwise an installed header can key an old interface while clang
+   * reads a different checkout header through CPATH. */
+  static const char *environment_paths[] = {"CPATH", "C_INCLUDE_PATH", NULL};
+  for (int i = 0; environment_paths[i]; i++) {
+    const char *paths = getenv(environment_paths[i]);
+    if (!paths)
+      continue;
+    const char *part = paths;
+    do {
+      const char *end = strchr(part, ':');
+      size_t length = end ? (size_t)(end - part) : strlen(part);
+      const char *directory = length ? part : ".";
+      size_t directory_length = length ? length : 1;
+      size_t size = directory_length + strlen(name) + 2;
+      char *candidate = malloc(size);
+      if (!candidate)
+        return NULL;
+      snprintf(candidate, size, "%.*s/%s", (int)directory_length, directory, name);
+      if (file_exists(candidate))
+        return candidate;
+      free(candidate);
+      part = end ? end + 1 : NULL;
+    } while (part);
+  }
+
   /* Standard system include paths */
   static const char *sys_paths[] = {"/usr/include", "/usr/local/include",
                                     "/usr/lib/clang/include",
