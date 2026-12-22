@@ -33,7 +33,9 @@ jobs:
             llvm-dev \
             libclang-dev \
             libreadline-dev \
-            libgmp-dev
+            libgmp-dev \
+            libvulkan-dev \
+            libglfw3-dev
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
