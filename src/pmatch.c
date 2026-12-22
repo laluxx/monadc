@@ -2554,6 +2554,21 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
         head++;
       if (*head < 'A' || *head > 'Z')
         continue;
+      /* An uppercase alias such as ByteVector does not declare an ADT
+       * family. Only a declared nominal family can select the indexed
+       * `[]` constructor; collection aliases keep their spine patterns. */
+      size_t head_length = strcspn(head, " \t\r\n()[]{}");
+      char *family_name = malloc(head_length + 1);
+      if (!family_name)
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, node->line,
+                        node->column,
+                        "out of memory resolving empty-list pattern family");
+      memcpy(family_name, head, head_length);
+      family_name[head_length] = '\0';
+      bool nominal_family = type_nominal_is_registered(family_name);
+      free(family_name);
+      if (!nominal_family)
+        continue;
       has_nominal_scrutinee = true;
       pattern->kind = PAT_CONSTRUCTOR;
       free(pattern->var_name);

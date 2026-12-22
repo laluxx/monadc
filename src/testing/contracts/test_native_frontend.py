@@ -1,5 +1,6 @@
 """Frontend regressions exercised through generated native executables."""
 
+import os
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,39 @@ MONAD = resolve_monad_binary()
 
 
 class NativeFrontendContracts(unittest.TestCase):
+    def test_collection_alias_empty_pattern_remains_a_collection(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-list-alias-pattern-") as td:
+            work = Path(td)
+            (work / "AliasProvider.mon").write_text('''import Builtin.List
+module AliasProvider [Bytes]
+type Bytes = (List Int)
+''')
+            source = work / "Main.mon"
+            binary = work / "program"
+            source.write_text('''import Builtin.List
+import AliasProvider
+module ListAliasPatterns
+type LocalBytes = (List Int)
+head-or-zero : Bytes → Int
+head-or-zero [] = 0
+head-or-zero (value ∷ rest) = value
+local-head : LocalBytes → Int
+local-head [] = 0
+local-head (value ∷ rest) = value
+show (head-or-zero [])
+show (head-or-zero [42])
+show (local-head [])
+show (local-head [23])
+''')
+            env = os.environ.copy()
+            env["MONAD_MODULE_PATH"] = str(work)
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "0\n42\n0\n23\n")
+
     def test_constructor_fields_inside_nested_list_patterns(self):
         with tempfile.TemporaryDirectory(prefix="monadc-nested-list-") as td:
             work = Path(td)

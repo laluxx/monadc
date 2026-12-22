@@ -19,6 +19,8 @@ The contracts preserve these boundaries:
   is the next function argument, including in `True (Unary Pop)`.
 - Nested list patterns use the same recursive guard and binding construction
   at every depth, including constructor fields and empty inner lists.
+- An empty pattern on a collection alias stays a collection pattern. Only a
+  declared nominal family selects the overloaded indexed `[]` constructor.
 - Commas delimit complete arity-known applications inside a list. A singleton
   list containing a function result uses explicit grouping: `[(encode value)]`.
 - Checking a `let` body preserves the declared result type in the extended
