@@ -255,7 +255,8 @@ class CheckoutLocalPathTests(unittest.TestCase):
             cache = home / ".cache" / "monad" / "core"
             # Every compilation unit is now a self-contained Monad object;
             # directly compiled and imported Core units share that invariant.
-            objects = list(cache.glob("*.mo"))
+            # Caches are separated by compiler identity: core/<compiler-id>/.
+            objects = list(cache.glob("*/*.mo"))
             self.assertTrue(
                 objects,
                 "successful linking deleted the persistent core object cache",

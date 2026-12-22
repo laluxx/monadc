@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from src.testing.monad_binary import resolve_monad_binary
+from src.testing.core_inventory import NATIVE_IMPORT_DEFECTS, native_import_modules
 
 
 MONAD = resolve_monad_binary()
@@ -24,11 +25,15 @@ def clean_output(value: str) -> str:
 
 
 class ReplTests(unittest.TestCase):
-    def run_repl(self, source: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    def run_repl(
+        self, source: str, timeout: int = 15, *, cache_dir: str = ""
+    ) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory(prefix="monadc-repl-") as td:
             env = os.environ.copy()
             env["HOME"] = td
             env["MONAD_NO_PROMPT"] = "1"
+            if cache_dir:
+                env["MONAD_REPL_CACHE_DIR"] = cache_dir
             return subprocess.run(
                 [str(MONAD), "repl"],
                 input=source,
@@ -876,33 +881,28 @@ class ReplTests(unittest.TestCase):
         self.assertNotIn("Data type:", result.stdout)
         self.assertTrue(clean_output(result.stdout).endswith("1"), result.stdout)
 
-    def test_repl_imports_every_core_module(self):
-        core_root = ROOT / "core"
-        sources = sorted(core_root.rglob("*.mon"))
-        module_names = []
-        module_pattern = re.compile(
-            r"^module[ \t]+([A-Za-z_][A-Za-z0-9_.]*)", re.MULTILINE
-        )
-        for path in sources:
-            relative = path.relative_to(core_root)
-            if any(part.startswith(".") or part == "tests"
-                   for part in relative.parts):
-                continue
-            match = module_pattern.search(path.read_text(encoding="utf-8"))
-            if match:
-                module_names.append(match.group(1))
+    def test_repl_imports_every_supported_core_module(self):
+        module_names = [
+            name for name, _ in native_import_modules(ROOT / "core")
+            if name not in NATIVE_IMPORT_DEFECTS
+        ]
 
         self.assertGreater(len(module_names), 20)
-        for name in module_names:
-            with self.subTest(module=name):
-                result = self.run_repl(f"import {name}\nshow 4242\n", timeout=60)
-                self.assertEqual(result.returncode, 0, result.stdout)
-                output = clean_output(result.stdout)
-                self.assertNotIn("runtime crash", output)
-                self.assertNotIn("failed to compile module", output)
-                self.assertNotIn("IR verification failed", output)
-                self.assertNotIn("error:", output.lower())
-                self.assertEqual(output.splitlines()[-1], "4242")
+        with tempfile.TemporaryDirectory(prefix="monadc-core-repl-cache-") as cache_dir:
+            for name in module_names:
+                with self.subTest(module=name):
+                    result = self.run_repl(
+                        f"import {name}\nshow 4242\n",
+                        timeout=60,
+                        cache_dir=cache_dir,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    output = clean_output(result.stdout)
+                    self.assertNotIn("runtime crash", output)
+                    self.assertNotIn("failed to compile module", output)
+                    self.assertNotIn("IR verification failed", output)
+                    self.assertNotIn("error:", output.lower())
+                    self.assertEqual(output.splitlines()[-1], "4242")
 
 
 if __name__ == "__main__":

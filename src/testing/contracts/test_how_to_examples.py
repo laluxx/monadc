@@ -27,6 +27,19 @@ def stage_runtime_archives(lib_dir):
         shutil.copy2(LIVE_RUNTIME, lib_dir / "libmonad-live.a")
 
 
+
+HEADER_ROOTS = [Path(p) for p in ("/usr/include", "/usr/local/include",
+                                  "/opt/homebrew/include", "/mingw64/include")]
+
+
+def needs_header(*headers):
+    """Skip a graphics example only where its C library is not installed."""
+    roots = HEADER_ROOTS + [Path(p) for p in
+                            os.environ.get("CPATH", "").split(os.pathsep) if p]
+    missing = [h for h in headers if not any((r / h).is_file() for r in roots)]
+    return unittest.skipIf(missing, "C headers not installed: " + ", ".join(missing))
+
+
 class HowToExampleTests(unittest.TestCase):
     EXAMPLES = (
         "how_to/101.mon",
@@ -194,6 +207,7 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, ran.stdout[-5000:])
             self.assertEqual(ran.stdout, "-1\n0\n1\n")
 
+    @needs_header("vulkan/vulkan.h", "GLFW/glfw3.h")
     def test_vulkan_triangle_compiles_from_its_documented_directory(self):
         """The public Vulkan triangle command must compile with Core's U32 indices."""
         with tempfile.TemporaryDirectory(prefix="monadc-vulkan-triangle-") as td:
@@ -211,6 +225,7 @@ class HowToExampleTests(unittest.TestCase):
             )
             self.assertEqual(compiled.returncode, 0, compiled.stdout[-8000:])
 
+    @needs_header("raylib.h")
     def test_chip8_example_compiles(self):
         """The complete multi-module CHIP-8 chapter must remain buildable."""
         with tempfile.TemporaryDirectory(prefix="monadc-chip8-") as td:
@@ -270,6 +285,7 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, ran.stdout[-2000:])
             self.assertEqual(ran.stdout, "96\n97\n")
 
+    @needs_header("raylib.h")
     def test_chip8_builtin_rom_reaches_display_framebuffer(self):
         """The bundled ROM must execute a draw opcode visible to Display."""
         with tempfile.TemporaryDirectory(prefix="monadc-chip8-framebuffer-") as td:
@@ -307,6 +323,7 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(ran.returncode, 0, ran.stdout[-2000:])
             self.assertEqual(ran.stdout, "0\n1\n1\n")
 
+    @needs_header("raylib.h", "GLFW/glfw3.h")
     def test_header_only_graphics_examples_compile_without_bindings(self):
         """Raylib and GLFW headers must supply both arity and C types directly."""
         examples = ("RaylibSpeedrun.mon", "GlfwSpeedrun.mon", "RaylibSnake.mon")
@@ -329,6 +346,7 @@ class HowToExampleTests(unittest.TestCase):
                 )
                 self.assertEqual(compiled.returncode, 0, compiled.stdout[-5000:])
 
+    @needs_header("raylib.h")
     def test_raylib_layout_value_crosses_c_abi_by_value(self):
         """A Color argument must carry its four bytes, never its heap address."""
         with tempfile.TemporaryDirectory(prefix="monadc-raylib-color-abi-") as td:
@@ -363,6 +381,7 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout[-5000:])
             self.assertEqual(run.stdout, "0\n0\n")
 
+    @needs_header("raylib.h")
     def test_type_annotation_can_contain_a_compile_time_value(self):
         """A typed define may use a value-bearing type constructor expression."""
         with tempfile.TemporaryDirectory(prefix="monadc-dependent-value-") as td:
@@ -466,6 +485,7 @@ class HowToExampleTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout[-5000:])
             self.assertEqual(run.stdout, "7\n")
 
+    @needs_header("raylib.h")
     def test_set_membership_codegen_keeps_the_set_representation(self):
         """A Set membership call must not dispatch through Data.Map."""
         with tempfile.TemporaryDirectory(prefix="monadc-set-membership-ir-") as td:

@@ -35,6 +35,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from .core_inventory import resolve_import
 from .monad_binary import resolve_monad_binary
 from src.tooling.console import Console, color_enabled, format_duration_ns
 
@@ -461,32 +462,67 @@ def case_environment(suite_env: dict[str, str], test_tmpdir: Path) -> dict[str, 
     return case_env
 
 
-def prewarm_core_cache(suite_tmpdir: Path, suite_env: dict[str, str]) -> None:
-    """Populate the suite cache once before workers start compiling fixtures.
+def prewarm_core_cache(
+    suite_tmpdir: Path,
+    suite_env: dict[str, str],
+    cases: Sequence[TestCase] = (),
+) -> None:
+    """Populate shared Core dependencies before fixture workers start.
 
-    Core object/interface files are immutable after this point; fixture homes
-    remain private so FFI and user caches cannot race or escape the temporary
-    test directory.
+    Parallel compiler processes share this cache. Warm every Core module
+    directly imported by a selected positive fixture, not just the implicit
+    prelude, so workers only read published module objects.
     """
     cache = Path(suite_env["MONAD_CORE_CACHE"])
     cache.mkdir(parents=True, exist_ok=True)
-    source = suite_tmpdir / "core-warmup.mon"
-    output = suite_tmpdir / "core-warmup"
-    source.write_text("(module Main)\n(show 0)\n", encoding="utf-8")
-    result = run_command(
-        [str(MONAD), str(source), "-q", "-o", str(output)],
-        cwd=ROOT,
-        env=case_environment(suite_env, suite_tmpdir / "core-warmup-home"),
+    import_pattern = re.compile(
+        r"^\s*\(?\s*(?:open\s+)?import\s+([A-Za-z_][A-Za-z0-9_.]*)\b",
+        re.MULTILINE,
     )
-    try:
-        if result.returncode != 0:
-            raise RuntimeError(f"core cache warmup failed: {result.stdout.strip()}")
-    finally:
-        for artifact in (source, output, output.with_suffix(".o"), output.with_suffix(".mqti")):
-            try:
-                artifact.unlink()
-            except FileNotFoundError:
-                pass
+    core_root = ROOT / "core"
+    imports = sorted({
+        module_name
+        for case in cases
+        if case.fixture is not None
+        and not case.metadata.get("TEST-EXPECT", "").startswith("fail:")
+        for module_name in import_pattern.findall(
+            case.fixture.read_text(encoding="utf-8")
+        )
+        if resolve_import(core_root, module_name) is not None
+    })
+
+    warmups: list[str | None] = [None, *imports]
+    for index, module_name in enumerate(warmups):
+        source = suite_tmpdir / f"core-warmup-{index}.mon"
+        output = suite_tmpdir / f"core-warmup-{index}"
+        contents = (
+            "(module Main)\n(show 0)\n"
+            if module_name is None
+            else f"(module Main)\n\nimport {module_name}\n"
+        )
+        source.write_text(contents, encoding="utf-8")
+        try:
+            result = run_command(
+                [str(MONAD), str(source), "-q", "-o", str(output)],
+                cwd=ROOT,
+                env=case_environment(
+                    suite_env, suite_tmpdir / f"core-warmup-home-{index}"
+                ),
+            )
+            if result.returncode != 0:
+                context = "implicit prelude" if module_name is None else module_name
+                raise RuntimeError(
+                    f"core cache warmup failed for {context}: "
+                    f"{result.stdout.strip()}"
+                )
+        finally:
+            for artifact in (
+                source, output, output.with_suffix(".o"), output.with_suffix(".mqti")
+            ):
+                try:
+                    artifact.unlink()
+                except FileNotFoundError:
+                    pass
 
 
 def batch_case_eligible(case: TestCase) -> bool:
@@ -1050,6 +1086,8 @@ def run_case(case: TestCase, tmpdir: Path) -> tuple[bool, str, str]:
             expected_json = json.loads(expected_json_text)
         except json.JSONDecodeError as exc:
             return False, f"embedded AST JSON is invalid: {exc}", emit_stdout
+        if case.metadata.get("TEST-EXPECT-JSON-LEGACY-IMPLICIT-EXPORTS") == "true":
+            expected_json = normalize_legacy_implicit_exports(expected_json)
         mismatch = compare_json_value(expected_json, emitted, f"{display_path(case.fixture)} embedded AST")
         if mismatch:
             return False, mismatch, emit_stdout
@@ -1417,6 +1455,32 @@ def normalize_ast_json(value: object) -> object:
         }
     if isinstance(value, list):
         return [normalize_ast_json(child) for child in value]
+    return value
+
+
+def normalize_legacy_implicit_exports(value: object) -> object:
+    """Upgrade snapshots that recorded an empty export list for implicit modules."""
+    if isinstance(value, dict):
+        normalized = {
+            key: normalize_legacy_implicit_exports(child)
+            for key, child in value.items()
+        }
+        items = normalized.get("items")
+        if (
+            normalized.get("type") == "list"
+            and isinstance(items, list)
+            and len(items) == 3
+            and isinstance(items[0], dict)
+            and items[0].get("type") == "symbol"
+            and items[0].get("name") == "module"
+            and isinstance(items[2], dict)
+            and items[2].get("type") == "array"
+            and items[2].get("elements") == []
+        ):
+            normalized["items"] = items[:2]
+        return normalized
+    if isinstance(value, list):
+        return [normalize_legacy_implicit_exports(child) for child in value]
     return value
 
 
@@ -2203,7 +2267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if ((len(tests) > 1 or runner.options.jobs > 1) and
                     not runner.options.fail_fast and
                     runner.options.max_failures is None):
-                prewarm_core_cache(suite_tmpdir, env)
+                prewarm_core_cache(suite_tmpdir, env, tests)
             execute_cases(runner, tests, suite_tmpdir, env, runner.options.jobs)
         finally:
             close_batch_clients()
