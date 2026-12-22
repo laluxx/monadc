@@ -14,16 +14,29 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class ModuleObjectContracts(unittest.TestCase):
     def test_native_module_object_round_trip_and_link(self):
+        self.check_round_trip(target=[])
+
+    @unittest.skipIf(os.name == "nt", "the native object format is COFF")
+    def test_coff_module_object_round_trip_and_link(self):
+        self.check_round_trip(target=["--target=x86_64-w64-mingw32"])
+
+    def check_round_trip(self, target):
         clang = shutil.which("clang")
         llvm_config = shutil.which("llvm-config")
         if not clang or not llvm_config:
             self.skipTest("LLVM object tools are unavailable")
-        if not sys.platform.startswith("linux"):
-            self.skipTest("ELF module-object writer is not yet portable")
+        if not (sys.platform.startswith("linux") or os.name == "nt"):
+            self.skipTest("Mach-O module objects are not supported")
+        coff = bool(target) or os.name == "nt"
 
         with tempfile.TemporaryDirectory(prefix="monad-module-object-") as td:
             work = Path(td)
-            (work / "provider.c").write_text("int answer(void) { return 42; }\n")
+            # The long section name puts a native entry in COFF's string table.
+            (work / "provider.c").write_text(
+                "static int hidden = 40; int zeroed[64];\n"
+                "__attribute__((section(\".long_native_name\"))) int two = 2;\n"
+                "int answer(void) { return hidden + two + zeroed[7]; }\n"
+            )
             (work / "consumer.c").write_text(
                 "extern int answer(void); int main(void) { return answer() == 42 ? 0 : 1; }\n"
             )
@@ -31,7 +44,7 @@ class ModuleObjectContracts(unittest.TestCase):
             semantic = work / "provider.msem"
             interface.write_bytes(b"MONAD-QTT-TEST-interface-sentinel")
             semantic.write_bytes(b"MONAD-SEMANTIC-TEST-semantic-sentinel")
-            subprocess.run([clang, "-c", str(work / "provider.c"),
+            subprocess.run([clang, *target, "-c", str(work / "provider.c"),
                             "-o", str(work / "provider.o")], check=True)
 
             harness = work / "harness.c"
@@ -71,12 +84,19 @@ int main(int argc, char **argv) {
                  str(interface), str(semantic), str(module)],
                 check=True, capture_output=True, text=True,
             )
-            subprocess.run([clang, str(work / "consumer.c"), str(module),
-                            "-o", str(work / "consumer")], check=True)
-            subprocess.run([str(work / "consumer")], check=True)
-            executable = (work / "consumer").read_bytes()
-            self.assertNotIn(b"semantic-sentinel", executable)
-            self.assertNotIn(b"interface-sentinel", executable)
+            # Linking a foreign format needs that platform's toolchain.
+            linker = shutil.which("x86_64-w64-mingw32-gcc") if target else clang
+            if linker:
+                subprocess.run([linker, str(work / "consumer.c"), str(module),
+                                "-o", str(work / "consumer.exe")], check=True)
+                runner = ([] if not target else
+                          [shutil.which("wine")] if os.environ.get("MONAD_TEST_WINE")
+                          else None)
+                if runner is not None:
+                    subprocess.run([*runner, str(work / "consumer.exe")], check=True)
+                executable = (work / "consumer.exe").read_bytes()
+                self.assertNotIn(b"semantic-sentinel", executable)
+                self.assertNotIn(b"interface-sentinel", executable)
 
             corrupted = work / "corrupted.mo"
             damaged = bytearray(module.read_bytes())
@@ -98,6 +118,16 @@ int main(int argc, char **argv) {
             )
             rejected = subprocess.run([str(work / "verify"), str(corrupted)])
             self.assertNotEqual(rejected.returncode, 0)
+            # Native bytes are bound too: change the name of a defined symbol.
+            # ELF packing leaves an unused copy of the table before the live one.
+            damaged = bytearray(module.read_bytes())
+            damaged[damaged.rindex(b"answer")] ^= 1
+            corrupted.write_bytes(damaged)
+            rejected = subprocess.run([str(work / "verify"), str(corrupted)])
+            self.assertNotEqual(rejected.returncode, 0)
+            corrupted.write_bytes(module.read_bytes()[:-1])
+            rejected = subprocess.run([str(work / "verify"), str(corrupted)])
+            self.assertNotEqual(rejected.returncode, 0)
 
             original = module.read_bytes()
             broken_env = {**os.environ, "LLVM_OBJCOPY": str(work / "missing-objcopy")}
@@ -110,7 +140,7 @@ int main(int argc, char **argv) {
             self.assertEqual(module.read_bytes(), original)
 
             malformed_object = work / "malformed.o"
-            malformed_object.write_bytes(b"not-an-elf-object")
+            malformed_object.write_bytes(b"not-an-object")
             failed = subprocess.run(
                 [str(work / "harness"), str(malformed_object),
                  str(interface), str(semantic), str(module)],
@@ -118,7 +148,10 @@ int main(int argc, char **argv) {
             )
             self.assertNotEqual(failed.returncode, 0)
             malformed_header = bytearray((work / "provider.o").read_bytes())
-            malformed_header[40:48] = b"\xff" * 8  # ELF64 e_shoff
+            if coff:
+                malformed_header[8:12] = b"\xff" * 4  # PointerToSymbolTable
+            else:
+                malformed_header[40:48] = b"\xff" * 8  # ELF64 e_shoff
             malformed_object.write_bytes(malformed_header)
             failed = subprocess.run(
                 [str(work / "harness"), str(malformed_object),
