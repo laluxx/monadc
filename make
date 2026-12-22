@@ -865,6 +865,9 @@ class BuildConfig:
     def common_cflags(self) -> list[str]:
         flags = ["-Wall", "-Wextra", "-Werror", "-std=c99", "-fPIC"]
         flags.extend(self.llvm_cflags)
+        if host_os() == "windows":
+            # POSIX spellings the UCRT headers leave out, in every host unit.
+            flags.extend(["-include", str(ROOT / "src" / "compat.h")])
         flags.extend(shlex.split(os.environ.get("CFLAGS", "")))
         if self.mode == "debug":
             flags.extend(["-g", "-DDEBUG"])
