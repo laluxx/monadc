@@ -1,0 +1,211 @@
+;;; Cycle 68 -- closed machine effect inventory for mixed allocation.
+;;; Each frame operand retains its direction and exact access width.
+;;; The explicit XMM inventory prevents residency in a selector scratch
+;;; or ABI register. Atomic macros conservatively declare a clobber.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.IR.QwordVector
+import Compiler.IR.FloatConvert
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.PointerMemory
+import Compiler.Target.X64.TypedWord
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Support.Bytes
+
+module Compiler.Pass.TypedCFG.MixedRegisterEffects where
+
+data MixedAccess :: Set
+  MixedRead : Nat → EffectiveAddress → MixedAccess
+  MixedWrite : Nat → EffectiveAddress → MixedAccess
+
+data MixedEffect :: Set
+  MixedEffects : List MixedAccess → List XMM → Bool → MixedEffect
+
+mixed-accesses : MixedEffect → List MixedAccess
+mixed-accesses (MixedEffects accesses _ _) = accesses
+
+mixed-explicit-xmm : MixedEffect → List XMM
+mixed-explicit-xmm (MixedEffects _ registers _) = registers
+
+mixed-clobber? : MixedEffect → Bool
+mixed-clobber? (MixedEffects _ _ clobber) = clobber
+
+mixed-empty : Maybe MixedEffect
+mixed-empty = Just (MixedEffects [] [] False)
+
+mixed-barrier : Maybe MixedEffect
+mixed-barrier = Just (MixedEffects [] [] True)
+
+mixed-width : FPWidth → Nat
+mixed-width Binary32 = 4
+mixed-width Binary64 = 8
+
+mixed-fp-source : Nat → FPSource → List MixedAccess
+mixed-fp-source width (FPMemorySource address) = [MixedRead width address]
+mixed-fp-source _ _ = []
+
+mixed-fp-registers : FPSource → List XMM
+mixed-fp-registers (XMMSource reg) = [reg]
+mixed-fp-registers _ = []
+
+mixed-fp-read : Nat → XMM → FPSource → Maybe MixedEffect
+mixed-fp-read width reg source =
+  Just (MixedEffects (mixed-fp-source width source) (reg ∷ mixed-fp-registers source) False)
+
+mixed-sse : SSEInstruction → Maybe MixedEffect
+mixed-sse (ScalarMove width reg source) = mixed-fp-read (mixed-width width) reg source
+mixed-sse (ScalarStore width address reg) = Just (MixedEffects [MixedWrite (mixed-width width) address] [reg] False)
+mixed-sse (ScalarArithmetic width _ reg source) = mixed-fp-read (mixed-width width) reg source
+mixed-sse (ScalarSqrt width reg source) = mixed-fp-read (mixed-width width) reg source
+mixed-sse (ScalarUCompare width reg source) = mixed-fp-read (mixed-width width) reg source
+mixed-sse (ScalarBitsIn _ reg word) =
+  if is-caller-saved? word then Just (MixedEffects [] [reg] False) else Nothing
+mixed-sse (ScalarBitsOut _ word reg) =
+  if is-caller-saved? word then Just (MixedEffects [] [reg] False) else Nothing
+mixed-sse (ScalarFromSigned64 _ reg word) =
+  if is-caller-saved? word then Just (MixedEffects [] [reg] False) else Nothing
+mixed-sse (ScalarTruncateSigned64 _ word reg) =
+  if is-caller-saved? word then Just (MixedEffects [] [reg] False) else Nothing
+mixed-sse (ScalarWiden32 reg source) = mixed-fp-read 4 reg source
+mixed-sse (ScalarNarrow64 reg source) = mixed-fp-read 8 reg source
+
+mixed-packed : PackedInstruction → Maybe MixedEffect
+mixed-packed (PackedLoad reg address) = Just (MixedEffects [MixedRead 16 address] [reg] False)
+mixed-packed (PackedStore address reg) = Just (MixedEffects [MixedWrite 16 address] [reg] False)
+mixed-packed (PackedMoveReg a b) = Just (MixedEffects [] [a,b] False)
+mixed-packed (PackedInteger _ a b) = Just (MixedEffects [] [a,b] False)
+mixed-packed (PackedFloat _ _ a b) = Just (MixedEffects [] [a,b] False)
+mixed-packed (PackedSquareRoot _ a b) = Just (MixedEffects [] [a,b] False)
+mixed-packed (PackedFloatMask _ _ a b) = Just (MixedEffects [] [a,b] False)
+mixed-packed (PackedLaneShift _ _ a _) = Just (MixedEffects [] [a] False)
+mixed-packed (PackedByteShiftRight a _) = Just (MixedEffects [] [a] False)
+mixed-packed (PackedShuffleDwords a b _) = Just (MixedEffects [] [a,b] False)
+
+| All wide macro internals are opaque to the global XMM bank. Their
+| architectural inputs/outputs are explicit homes or XMM0/XMM10.
+mixed-wide-accesses : WideInstruction → List MixedAccess
+mixed-wide-accesses (WideLoad address) = [MixedRead 32 address]
+mixed-wide-accesses (WideStore address) = [MixedWrite 32 address]
+mixed-wide-accesses (WideArithmetic _ _ a b) = [MixedRead 32 a,MixedRead 32 b]
+mixed-wide-accesses (WideIntegerMask _ a b) = [MixedRead 32 a,MixedRead 32 b]
+mixed-wide-accesses (WideFloatingMask _ a b) = [MixedRead 32 a,MixedRead 32 b]
+mixed-wide-accesses (WideImmediateShift _ a _) = [MixedRead 32 a]
+mixed-wide-accesses (WideSquareRoot a) = [MixedRead 32 a]
+mixed-wide-accesses (WideLaneShuffle a _) = [MixedRead 32 a]
+mixed-wide-accesses (WideQwordPermute a _) = [MixedRead 32 a]
+mixed-wide-accesses (WidePrivateGather a b) = [MixedRead 32 a,MixedRead 32 b]
+mixed-wide-accesses (WideFold _ a) = [MixedRead 32 a]
+mixed-wide-accesses (WideBitSelect a b c) = [MixedRead 32 a,MixedRead 32 b,MixedRead 32 c]
+
+mixed-pointer-accesses : PointerMachine → List MixedAccess
+mixed-pointer-accesses (PointerAddressOf _ _ base index) = [MixedRead 8 base,MixedRead 8 index]
+mixed-pointer-accesses (PointerRead _ base) = [MixedRead 8 base]
+mixed-pointer-accesses (PointerWrite representation base value) = [MixedRead 8 base,MixedRead (scalar-type-bytes representation) value]
+mixed-pointer-accesses (PointerReadSmall _ _ base) = [MixedRead 8 base]
+mixed-pointer-accesses (PointerWriteSmall _ base value) = [MixedRead 8 base,MixedRead 8 value]
+mixed-pointer-accesses (PointerGatherQWords _ base offsets) = [MixedRead 8 base,MixedRead 32 offsets]
+
+mixed-typed-reads : List ScalarType → List EffectiveAddress → Maybe (List MixedAccess)
+mixed-typed-reads [] [] = Just []
+mixed-typed-reads (representation ∷ types) (address ∷ homes) =
+  mixed-typed-reads types homes
+    | Nothing = Nothing
+    | Just rest = Just (MixedRead (scalar-type-bytes representation) address ∷ rest)
+mixed-typed-reads _ _ = Nothing
+
+mixed-target-read : Maybe EffectiveAddress → List MixedAccess
+mixed-target-read Nothing = []
+mixed-target-read (Just address) = [MixedRead 8 address]
+
+mixed-memory-read : ScalarType → EffectiveAddress → Bool → Maybe MixedEffect
+mixed-memory-read representation address clobber =
+  Just (MixedEffects [MixedRead (scalar-type-bytes representation) address] [] clobber)
+
+| This is deliberately a closed inventory. The absence of a catch-all
+| "no effects" case is important when adding machine constructors.
+mixed-effect : ScalarMachine → Maybe MixedEffect
+mixed-effect (ScalarSSE instruction) = mixed-sse instruction
+mixed-effect (ScalarPacked instruction) = mixed-packed instruction
+| Whole pair transfers use only XMM0/XMM10 (and their own upper halves).
+| VZEROUPPER does not alter any resident low 128-bit register.
+mixed-effect (ScalarWide (WideLoad address)) = Just (MixedEffects [MixedRead 32 address] [XMM0,XMM10] False)
+mixed-effect (ScalarWide (WideStore address)) = Just (MixedEffects [MixedWrite 32 address] [XMM0,XMM10] False)
+mixed-effect (ScalarWideAssign (WideLoad source) dest) =
+  Just (MixedEffects [MixedRead 32 source,MixedWrite 32 dest] [XMM0,XMM10] False)
+mixed-effect (ScalarWide instruction) = Just (MixedEffects (mixed-wide-accesses instruction) [] True)
+mixed-effect (ScalarWideAssign instruction address) =
+  Just (MixedEffects (mixed-wide-accesses instruction ++ [MixedWrite 32 address]) [] True)
+mixed-effect (ScalarYMMRead reg address) = Just (MixedEffects [MixedRead 32 address] [reg] False)
+mixed-effect (ScalarYMMWrite address reg) = Just (MixedEffects [MixedWrite 32 address] [reg] False)
+mixed-effect ScalarYMMToPair = mixed-empty
+mixed-effect (ScalarYMMCaptureHome address) = Just (MixedEffects [MixedWrite 32 address] [] False)
+mixed-effect ScalarClearUpper = mixed-empty
+mixed-effect (ScalarFusedNarrow _ _) = mixed-empty
+mixed-effect (ScalarFusedWide _ a b c) = Just (MixedEffects [MixedRead 32 a,MixedRead 32 b,MixedRead 32 c] [] True)
+mixed-effect (ScalarFusedWideAssign _ a b c dest) =
+  Just (MixedEffects [MixedRead 32 a,MixedRead 32 b,MixedRead 32 c,MixedWrite 32 dest] [] True)
+mixed-effect (ScalarQwordBinary width _ left right) =
+  Just (MixedEffects [MixedRead (qword-width-bytes width) left,MixedRead (qword-width-bytes width) right]
+    [XMM0,XMM10,XMM14,XMM15] False)
+mixed-effect (ScalarQwordDivideConstant width _ operand _) =
+  Just (MixedEffects [MixedRead (qword-width-bytes width) operand] [XMM0,XMM10,XMM14,XMM15] False)
+mixed-effect (ScalarConvertHome kind width source) =
+  Just (MixedEffects [MixedRead (scalar-type-bytes (scalar-convert-input width kind)) source] [XMM0] False)
+mixed-effect (ScalarQwordConvert width _ source) =
+  Just (MixedEffects [MixedRead (qword-width-bytes width) source] [XMM0,XMM10,XMM13,XMM14,XMM15] False)
+mixed-effect (ScalarTrigHome width _ source) =
+  Just (MixedEffects [MixedRead (fp-byte-width width) source] [XMM0] False)
+mixed-effect (ScalarConstantDivision _ _) = mixed-empty
+mixed-effect (ScalarExternalMemory instruction) = Just (MixedEffects (mixed-pointer-accesses instruction) [XMM0,XMM10,XMM13,XMM15] False)
+mixed-effect (ScalarWordInstruction instruction) =
+  if typed-word-instruction-admitted? instruction then mixed-empty else Nothing
+mixed-effect (ScalarPopcountHome _ address) = Just (MixedEffects [MixedRead 8 address] [] False)
+mixed-effect (ScalarLoadWord reg address) =
+  if is-caller-saved? reg then Just (MixedEffects [MixedRead 8 address] [] False) else Nothing
+mixed-effect (ScalarStoreWord address reg) =
+  if is-caller-saved? reg then Just (MixedEffects [MixedWrite 8 address] [] False) else Nothing
+mixed-effect (ScalarWordBits _) = mixed-empty
+mixed-effect (ScalarEnterFrame _) = mixed-empty
+mixed-effect ScalarLeaveFrame = mixed-empty
+mixed-effect (ScalarReserveStack _) = mixed-empty
+mixed-effect (ScalarReleaseStack _) = mixed-empty
+mixed-effect (ScalarReserveAlignedStack _) = mixed-empty
+mixed-effect (ScalarReleaseAlignedStack _) = mixed-empty
+mixed-effect (ScalarPredicateWord _) = mixed-empty
+mixed-effect (ScalarDirectCall _) = mixed-barrier
+mixed-effect (ScalarCodeAddress _) = mixed-empty
+mixed-effect (ScalarGOTCodeAddress _) = mixed-empty
+mixed-effect (ScalarDataAddress _) = mixed-empty
+mixed-effect (ScalarGOTDataAddress _) = mixed-empty
+mixed-effect (ScalarDataRead _ _) = mixed-barrier
+mixed-effect (ScalarGOTDataRead _ _) = mixed-barrier
+mixed-effect (ScalarDataWrite _ representation address) = mixed-memory-read representation address True
+mixed-effect (ScalarGOTDataWrite _ representation address) = mixed-memory-read representation address True
+mixed-effect (ScalarTLSDataAddress _) = mixed-empty
+mixed-effect (ScalarTLSIEDataAddress _) = mixed-empty
+mixed-effect (ScalarTLSGDDataAddress _) = mixed-barrier
+mixed-effect (ScalarTLSDataRead _ _) = mixed-barrier
+mixed-effect (ScalarTLSIEDataRead _ _) = mixed-barrier
+mixed-effect (ScalarTLSGDDataRead _ _) = mixed-barrier
+mixed-effect (ScalarTLSDataWrite _ representation address) = mixed-memory-read representation address True
+mixed-effect (ScalarTLSIEDataWrite _ representation address) = mixed-memory-read representation address True
+mixed-effect (ScalarTLSGDDataWrite _ representation address) = mixed-memory-read representation address True
+mixed-effect (ScalarIndirectTarget _ address) = Just (MixedEffects [MixedRead 8 address] [] True)
+mixed-effect (ScalarVariadicInvoke _ target named tail homes) =
+  mixed-typed-reads (named ++ tail) homes
+    | Nothing = Nothing
+    | Just reads = Just (MixedEffects (mixed-target-read target ++ reads) [] True)
+| A variadic definition owns an implicit frame-relative register-save
+| area and cursor. Do not shift it by an appended GPR-save envelope.
+mixed-effect _ = Nothing

@@ -1,0 +1,155 @@
+;;; Parallel.mon --- Nytrix mach_emit_parallel_copies, for typed physical homes.
+;;; A destructive copy may proceed only if its destination is not a
+;;; pending source. When all copies form cycles, save one source into
+;;; its dedicated temporary and rewrite pending uses to that temporary.
+;;; Identity copies need no machine instruction in this memory-home route.
+;;; Symbolic origin replay is an independent guard before using the plan.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.Pass.TypedCFG.Layout
+
+module Compiler.Pass.TypedCFG.Parallel where
+
+data CFGMove :: Set
+  CFGParallelMove : ScalarType → Nat → Nat → Nat → CFGMove
+
+data CFGCopyAction :: Set
+  CFGCopy : ScalarType → Nat → Nat → CFGCopyAction
+
+cfg-move-source : CFGMove → Nat
+cfg-move-source (CFGParallelMove _ source _ _) = source
+
+cfg-move-stage : CFGMove → Nat
+cfg-move-stage (CFGParallelMove _ _ stage _) = stage
+
+cfg-move-dest : CFGMove → Nat
+cfg-move-dest (CFGParallelMove _ _ _ dest) = dest
+
+cfg-remove-identities : List CFGMove → List CFGMove
+cfg-remove-identities [] = []
+cfg-remove-identities (CFGParallelMove representation source stage dest ∷ rest)
+  | nat-equal? source dest -> cfg-remove-identities rest
+  | otherwise -> CFGParallelMove representation source stage dest ∷ cfg-remove-identities rest
+
+cfg-source-pending? : Nat → List CFGMove → Bool
+cfg-source-pending? _ [] = False
+cfg-source-pending? source (move ∷ rest) =
+  nat-equal? source (cfg-move-source move) or cfg-source-pending? source rest
+
+data CFGReadyCopy :: Set
+  CFGReady : CFGMove → List CFGMove → CFGReadyCopy
+
+cfg-find-ready : List CFGMove → List CFGMove → List CFGMove → Maybe CFGReadyCopy
+cfg-find-ready _ [] _ = Nothing
+cfg-find-ready all (move ∷ rest) prefix
+  | not (cfg-source-pending? (cfg-move-dest move) all) -> Just (CFGReady move (prefix ++ rest))
+  | otherwise -> cfg-find-ready all rest (prefix ++ [move])
+
+cfg-rewrite-source : Nat → Nat → CFGMove → CFGMove
+cfg-rewrite-source old temporary (CFGParallelMove representation source stage dest)
+  | nat-equal? source old -> CFGParallelMove representation temporary stage dest
+  | otherwise -> CFGParallelMove representation source stage dest
+
+cfg-rewrite-sources : Nat → Nat → List CFGMove → List CFGMove
+cfg-rewrite-sources _ _ [] = []
+cfg-rewrite-sources old temporary (move ∷ rest) =
+  cfg-rewrite-source old temporary move ∷ cfg-rewrite-sources old temporary rest
+
+cfg-cons-action : CFGCopyAction → Maybe (List CFGCopyAction) → Maybe (List CFGCopyAction)
+cfg-cons-action _ Nothing = Nothing
+cfg-cons-action action (Just tail) = Just (action ∷ tail)
+
+cfg-schedule-fuel : Nat → List CFGMove → Maybe (List CFGCopyAction)
+cfg-schedule-fuel _ [] = Just []
+cfg-schedule-fuel Z (_ ∷ _) = Nothing
+cfg-schedule-fuel (S fuel) (move ∷ rest) =
+  cfg-find-ready (move ∷ rest) (move ∷ rest) []
+    | Just (CFGReady (CFGParallelMove representation source _ dest) pending) =
+        cfg-cons-action (CFGCopy representation source dest) (cfg-schedule-fuel fuel pending)
+    | Nothing =
+        cfg-break-cycle fuel move (move ∷ rest)
+
+cfg-break-cycle : Nat → CFGMove → List CFGMove → Maybe (List CFGCopyAction)
+cfg-break-cycle fuel (CFGParallelMove representation source stage _) pending =
+  cfg-cons-action (CFGCopy representation source stage)
+    (cfg-schedule-fuel fuel (cfg-rewrite-sources source stage pending))
+
+cfg-schedule : List CFGMove → Maybe (List CFGCopyAction)
+cfg-schedule moves =
+  let pending = cfg-remove-identities moves in
+  cfg-schedule-fuel (S (nat-mul 2 (length pending))) pending
+
+;;; Symbolic provenance readback. A physical home's origin is initially
+;;; its own ordinal. Replaying a COPY propagates that origin to its
+;;; destination; final phi destinations must have original operand
+;;; origins, not a value clobbered earlier in the schedule.
+
+data CFGOrigin :: Set
+  CFGOriginAt : Nat → Nat → CFGOrigin
+
+cfg-origin : Nat → List CFGOrigin → Nat
+cfg-origin ordinal [] = ordinal
+cfg-origin ordinal (CFGOriginAt at origin ∷ rest)
+  | nat-equal? ordinal at -> origin
+  | otherwise -> cfg-origin ordinal rest
+
+cfg-write-origin : Nat → Nat → List CFGOrigin → List CFGOrigin
+cfg-write-origin at origin state = CFGOriginAt at origin ∷ state
+
+cfg-copy-readable? : Nat → List CFGMove → Bool
+cfg-copy-readable? _ [] = False
+cfg-copy-readable? ordinal (move ∷ rest) =
+  (or (nat-equal? ordinal (cfg-move-source move))
+      (or (nat-equal? ordinal (cfg-move-stage move))
+          (cfg-copy-readable? ordinal rest)))
+
+cfg-copy-writable? : Nat → List CFGMove → Bool
+cfg-copy-writable? _ [] = False
+cfg-copy-writable? ordinal (move ∷ rest) =
+  (or (nat-equal? ordinal (cfg-move-dest move))
+      (or (nat-equal? ordinal (cfg-move-stage move))
+          (cfg-copy-writable? ordinal rest)))
+
+cfg-copy-type? : List ScalarType → Nat → ScalarType → Bool
+cfg-copy-type? homes ordinal representation =
+  scalar-at ordinal homes
+    | Nothing = False
+    | Just actual = scalar-type=? actual representation
+
+cfg-action-valid? : List ScalarType → List CFGMove → CFGCopyAction → Bool
+cfg-action-valid? homes moves (CFGCopy representation source dest) =
+  (and (cfg-copy-readable? source moves)
+       (and (cfg-copy-writable? dest moves)
+            (and (cfg-copy-type? homes source representation)
+                 (cfg-copy-type? homes dest representation))))
+
+cfg-replay-copies : List ScalarType → List CFGMove → List CFGOrigin → List CFGCopyAction → Maybe (List CFGOrigin)
+cfg-replay-copies _ _ state [] = Just state
+cfg-replay-copies homes moves state (CFGCopy representation source dest ∷ rest)
+  | not (cfg-action-valid? homes moves (CFGCopy representation source dest)) -> Nothing
+  | otherwise ->
+      cfg-replay-copies homes moves (cfg-write-origin dest (cfg-origin source state) state) rest
+
+cfg-origins-match? : List CFGMove → List CFGOrigin → Bool
+cfg-origins-match? [] _ = True
+cfg-origins-match? (CFGParallelMove _ source _ dest ∷ rest) state =
+  nat-equal? source (cfg-origin dest state) and cfg-origins-match? rest state
+
+cfg-verify-copies? : List ScalarType → List CFGMove → List CFGCopyAction → Bool
+cfg-verify-copies? homes moves actions =
+  cfg-replay-copies homes moves [] actions
+    | Nothing = False
+    | Just state = cfg-origins-match? moves state
+
+cfg-checked-schedule : CFGFramePlan → List CFGMove → Maybe (List CFGCopyAction)
+cfg-checked-schedule frame moves =
+  cfg-schedule moves
+    | Nothing = Nothing
+    | Just actions =
+        (if (cfg-verify-copies? (cfg-frame-homes frame) moves actions)
+            (Just actions) Nothing)

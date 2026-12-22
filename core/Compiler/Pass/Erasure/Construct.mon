@@ -27,7 +27,6 @@ import Builtin.Nat
 import Builtin.Int
 import Builtin.Bool
 import Builtin.List
-import Builtin.String
 import Data.Either
 import Data.Maybe
 import Compiler.IR.Names
@@ -147,7 +146,8 @@ incoming-at index (edge ∷ rest) =
   operand-at index (source-edge-arguments edge)
     | Nothing = incoming-at index rest
     | Just value =
-        _++_ [incoming-pair (source-edge-owner edge) value] (incoming-at index rest)
+        _++_ [(incoming-pair (source-edge-owner edge) value)]
+          (incoming-at index rest)
 
 incoming-pair : BlockId → SSAOperand → (BlockId,SSAOperand)
 incoming-pair owner value = (owner,value)
@@ -160,7 +160,8 @@ make-block-phi index binder incoming =
 make-block-phis : Nat → List RuntimeBinder → List SourceEdge → List Phi
 make-block-phis _ [] _ = []
 make-block-phis index (binder ∷ rest) incoming =
-  _++_ [make-block-phi index binder incoming] (make-block-phis (S index) rest incoming)
+  _++_ [(make-block-phi index binder incoming)]
+    (make-block-phis (S index) rest incoming)
 
 lower-block : List SourceEdge → RuntimeBlock → EffectBlock
 lower-block edges block =

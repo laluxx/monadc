@@ -1,0 +1,289 @@
+;;; Emit.mon --- two-pass local control flow and external CALL and code-address relocations.
+;;; Block labels and false-edge labels occupy disjoint ordinal namespaces.
+;;; Internal branches are fixed rel32 in this cycle; no guessed byte sizes
+;;; or branch-distance truncation. Existing Cycle 39 checked patch fields
+;;; are reused; CALL holes are separate object relocations.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Support.NatSet
+import Compiler.IR.ScalarFP
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.RelativeEncoding
+import Compiler.Target.X64.Relocations
+import Compiler.Format.ELF64.Write
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Pass.TypedCFG.Parallel
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.WordRegisters
+import Compiler.Pass.TypedCFG.WordRegisterAudit
+import Compiler.Pass.TypedCFG.MixedRegisters
+import Compiler.Pass.TypedCFG.MixedRegisterAudit
+
+module Compiler.Pass.TypedCFG.Emit where
+
+data CFGFragment :: Set
+  CFGInstructions : List ScalarMachine → CFGFragment
+  CFGLabel : Nat → CFGFragment
+  CFGNearJump : Nat → CFGFragment
+  CFGNearZero : Nat → CFGFragment
+  CFGEmitTrap : CFGFragment
+
+cfg-transfer-fragments : CFGFramePlan → CFGTransfer → List CFGFragment
+cfg-transfer-fragments frame (CFGHandoff target moves) =
+  [CFGInstructions (cfg-transfer-code frame (CFGHandoff target moves)),CFGNearJump target]
+
+cfg-term-fragments : CFGFramePlan → Nat → Nat → CFGMachineTerm → List CFGFragment
+cfg-term-fragments frame _ _ (CFGMachineReturn representation ordinal) =
+  [CFGInstructions (scalar-abi-return representation (scalar-plan-address (cfg-frame-physical frame) ordinal) ++
+    [ScalarLeaveFrame])]
+cfg-term-fragments frame _ _ (CFGMachineJump transfer) = cfg-transfer-fragments frame transfer
+cfg-term-fragments frame count ordinal (CFGMachineBranch condition yes no) =
+  let falseLabel = nat-add count ordinal in
+  [CFGInstructions [ScalarLoadWord RAX (scalar-plan-address (cfg-frame-physical frame) condition),
+                     ScalarWordInstruction TypedWordTest],
+    CFGNearZero falseLabel] ++ cfg-transfer-fragments frame yes ++
+    [CFGLabel falseLabel] ++ cfg-transfer-fragments frame no
+cfg-term-fragments _ _ _ CFGMachineTrap = [CFGEmitTrap]
+
+| Keep edge owners authoritative in memory, even when they have only
+| one in-block use. Return-only blocks can include the return load in
+| the same allocation region (YMM ABI loads remain opaque).
+cfg-vector-move-sources : List CFGMove → List Nat
+cfg-vector-move-sources [] = []
+cfg-vector-move-sources (move ∷ rest) = cfg-move-source move ∷ cfg-vector-move-sources rest
+
+cfg-vector-transfer-sources : CFGTransfer → List Nat
+cfg-vector-transfer-sources (CFGHandoff _ moves) = cfg-vector-move-sources moves
+
+cfg-vector-term-sources : CFGMachineTerm → List Nat
+cfg-vector-term-sources (CFGMachineJump transfer) = cfg-vector-transfer-sources transfer
+cfg-vector-term-sources (CFGMachineBranch condition yes no) =
+  condition ∷ (cfg-vector-transfer-sources yes ++ cfg-vector-transfer-sources no)
+cfg-vector-term-sources _ = []
+
+| The old physical-stream vector allocator relies on a unique producer.
+| A reused home is never offered as a resident candidate; unique local
+| homes retain its existing register optimization and call barriers.
+cfg-home-occurrences : Nat → List Nat → Nat
+cfg-home-occurrences _ [] = 0
+cfg-home-occurrences home (actual ∷ rest)
+  | nat-equal? home actual -> S (cfg-home-occurrences home rest)
+  | otherwise -> cfg-home-occurrences home rest
+
+cfg-vector-candidates : ScalarHomePlan → List Nat → List ScalarType → List Nat → List Nat → List VectorHome
+cfg-vector-candidates plan (home ∷ homes) (representation ∷ types) all-homes excluded
+  | nat-equal? 1 (cfg-home-occurrences home all-homes) ->
+      vector-candidates plan home [representation] excluded ++ cfg-vector-candidates plan homes types all-homes excluded
+  | otherwise -> cfg-vector-candidates plan homes types all-homes excluded
+cfg-vector-candidates _ _ _ _ _ = []
+
+cfg-vector-block : CFGFramePlan → Nat → CFGMachineTerm → List ScalarMachine → List ScalarMachine
+cfg-vector-block frame ordinal term body =
+  scalar-at ordinal (cfg-frame-placements frame)
+    | Nothing = body
+    | Just placement =
+        vector-optimize-stream (cfg-vector-candidates (cfg-frame-physical frame) (cfg-local-homes placement)
+          (cfg-placement-locals placement) (cfg-body-homes placement) (cfg-vector-term-sources term)) body
+
+cfg-vector-block-fragments : CFGFramePlan → Nat → Nat → List ScalarMachine → CFGMachineTerm → List CFGFragment
+cfg-vector-block-fragments frame _ ordinal body (CFGMachineReturn representation owner) =
+  [CFGInstructions (cfg-vector-block frame ordinal (CFGMachineReturn representation owner)
+    (body ++ scalar-abi-return representation (scalar-plan-address (cfg-frame-physical frame) owner) ++
+      [ScalarLeaveFrame]))]
+cfg-vector-block-fragments frame count ordinal body term =
+  CFGInstructions (cfg-vector-block frame ordinal term body) ∷ cfg-term-fragments frame count ordinal term
+
+cfg-block-fragments : CFGFramePlan → Nat → Nat → List CFGMachineBlock → List CFGFragment
+cfg-block-fragments _ _ _ [] = []
+cfg-block-fragments frame count ordinal (CFGMachineBody body term ∷ rest) =
+  [CFGLabel ordinal] ++ cfg-vector-block-fragments frame count ordinal body term ++
+    cfg-block-fragments frame count (S ordinal) rest
+
+cfg-fragments : CFGFramePlan → CFGMachineFunction → List CFGFragment
+cfg-fragments frame (CFGMachine prologue blocks) =
+  CFGInstructions prologue ∷ cfg-block-fragments frame (length blocks) 0 blocks
+
+data CFGLabelPosition :: Set
+  CFGPosition : Nat → Nat → CFGLabelPosition
+
+data CFGBranchPatch :: Set
+  CFGPatch : Nat → Nat → CFGBranchPatch
+
+data CFGEncoded :: Set
+  CFGUnpatched : ByteVector → List ExternalRelocation → List CFGLabelPosition → List CFGBranchPatch → CFGEncoded
+
+data CFGEmitError :: Set
+  CFGEmitScalar : ScalarLowerError → CFGEmitError
+  CFGTextTooLarge : Nat → CFGEmitError
+  CFGDuplicateLabel : Nat → CFGEmitError
+  CFGMissingLabel : Nat → CFGEmitError
+  CFGInvalidLabelOffset : Nat → CFGEmitError
+  CFGOverlappingPatch : Nat → CFGEmitError
+  CFGPatchRelocationOverlap : CFGEmitError
+  CFGPatchFailure : RelativeError → CFGEmitError
+
+cfg-find-label : Nat → List CFGLabelPosition → Maybe Nat
+cfg-find-label _ [] = Nothing
+cfg-find-label label (CFGPosition name offset ∷ rest)
+  | nat-equal? label name -> Just offset
+  | otherwise -> cfg-find-label label rest
+
+cfg-assemble-for : FPFeature → Nat → List CFGFragment → Either CFGEmitError CFGEncoded
+cfg-assemble-for _ _ [] = Right (CFGUnpatched [] [] [] [])
+cfg-assemble-for feature offset (CFGLabel name ∷ rest) =
+  cfg-assemble-for feature offset rest
+    | Left err = Left err
+    | Right (CFGUnpatched bytes refs labels patches) =
+        cfg-find-label name labels
+          | Just _ = Left (CFGDuplicateLabel name)
+          | Nothing = Right (CFGUnpatched bytes refs (CFGPosition name offset ∷ labels) patches)
+cfg-assemble-for feature offset (CFGInstructions machine ∷ rest) =
+  scalar-encode-stream-for feature offset machine
+    | Left err = Left (CFGEmitScalar err)
+    | Right (ScalarCode bytes refs) = cfg-assemble-prefix-for feature offset bytes refs [] rest
+cfg-assemble-for feature offset (CFGNearJump target ∷ rest) =
+  cfg-assemble-prefix-for feature offset [233,0,0,0,0] [] [CFGPatch (S offset) target] rest
+cfg-assemble-for feature offset (CFGNearZero target ∷ rest) =
+  cfg-assemble-prefix-for feature offset [15,132,0,0,0,0] [] [CFGPatch (nat-add offset 2) target] rest
+cfg-assemble-for feature offset (CFGEmitTrap ∷ rest) =
+  cfg-assemble-prefix-for feature offset [15,11] [] [] rest
+
+cfg-assemble-prefix-for : FPFeature → Nat → ByteVector → List ExternalRelocation → List CFGBranchPatch →
+                      List CFGFragment → Either CFGEmitError CFGEncoded
+cfg-assemble-prefix-for feature offset bytes refs patches rest
+  | nat-less? 16777216 (nat-add offset (length bytes)) ->
+      Left (CFGTextTooLarge (nat-add offset (length bytes)))
+  | otherwise ->
+      cfg-assemble-for feature (nat-add offset (length bytes)) rest
+        | Left err = Left err
+        | Right (CFGUnpatched tail more labels fixups) =
+            Right (CFGUnpatched (bytes ++ tail) (refs ++ more) labels (patches ++ fixups))
+
+cfg-assemble : Nat → List CFGFragment → Either CFGEmitError CFGEncoded
+cfg-assemble offset fragments = cfg-assemble-for LegacySSE2Packed offset fragments
+
+cfg-patch-target : ByteVector → Nat → Nat → Either CFGEmitError ByteVector
+cfg-patch-target bytes field target
+  | not (nat-less? target (length bytes)) -> Left (CFGInvalidLabelOffset target)
+  | otherwise ->
+      relative-patch Relative32 field target bytes
+        | Left err = Left (CFGPatchFailure err)
+        | Right patched = Right patched
+
+cfg-patch-all : List CFGLabelPosition → Nat → ByteVector → List CFGBranchPatch → Either CFGEmitError ByteVector
+cfg-patch-all _ _ bytes [] = Right bytes
+cfg-patch-all labels previousEnd bytes (CFGPatch field label ∷ rest)
+  | nat-less? field previousEnd -> Left (CFGOverlappingPatch field)
+  | otherwise ->
+      cfg-find-label label labels
+        | Nothing = Left (CFGMissingLabel label)
+        | Just offset =
+            cfg-patch-target bytes field offset
+              | Left err = Left err
+              | Right patched = cfg-patch-all labels (nat-add field 4) patched rest
+
+cfg-patch-disjoint-ref? : Nat → List ExternalRelocation → Bool
+cfg-patch-disjoint-ref? _ [] = True
+cfg-patch-disjoint-ref? field (ReferenceAt offset _ kind _ ∷ rest) =
+  (nat-leq? (nat-add field 4) (nat-sub offset (symbol-prefix-size kind)) or
+   nat-leq? (nat-add offset 4) field) and
+    cfg-patch-disjoint-ref? field rest
+
+cfg-patches-disjoint-refs? : List CFGBranchPatch → List ExternalRelocation → Bool
+cfg-patches-disjoint-refs? [] _ = True
+cfg-patches-disjoint-refs? (CFGPatch field _ ∷ rest) refs =
+  cfg-patch-disjoint-ref? field refs and cfg-patches-disjoint-refs? rest refs
+
+cfg-emit-patched : ByteVector → List ExternalRelocation → List CFGLabelPosition →
+                   List CFGBranchPatch → Either CFGEmitError ScalarEmission
+cfg-emit-patched bytes refs labels patches
+  | not (cfg-patches-disjoint-refs? patches refs) -> Left CFGPatchRelocationOverlap
+  | otherwise ->
+      cfg-patch-all labels 0 bytes patches
+        | Left err = Left err
+        | Right patched = Right (ScalarCode patched refs)
+
+| The stack/vector route stays explicit for machine differential canaries.
+cfg-emit-fragments-for : FPFeature → List CFGFragment → Either CFGEmitError ScalarEmission
+cfg-emit-fragments-for feature fragments =
+  cfg-assemble-for feature 0 fragments
+    | Left err = Left err
+    | Right (CFGUnpatched bytes refs labels patches) =
+        cfg-emit-patched bytes refs labels patches
+
+cfg-word-streams : List CFGFragment → List (List ScalarMachine)
+cfg-word-streams [] = []
+cfg-word-streams (CFGInstructions body ∷ rest) = body ∷ cfg-word-streams rest
+cfg-word-streams (_ ∷ rest) = cfg-word-streams rest
+
+cfg-word-rewrite : Nat → List WordResidence → List CFGFragment → Maybe (List CFGFragment)
+cfg-word-rewrite _ _ [] = Just []
+cfg-word-rewrite frame residents (CFGInstructions body ∷ rest) =
+  word-audited-stream frame residents body
+    | Nothing = Nothing
+    | Just code =
+        cfg-word-rewrite frame residents rest
+          | Nothing = Nothing
+          | Just tail = Just (CFGInstructions code ∷ tail)
+cfg-word-rewrite frame residents (fragment ∷ rest) =
+  cfg-word-rewrite frame residents rest
+    | Nothing = Nothing
+    | Just tail = Just (fragment ∷ tail)
+
+cfg-mixed-rewrite : FPFeature → CFGFramePlan → MixedPlan → List CFGFragment → Maybe (List CFGFragment)
+cfg-mixed-rewrite _ _ _ [] = Just []
+cfg-mixed-rewrite feature frame plan (CFGInstructions body ∷ rest) =
+  mixed-audited-stream feature (cfg-frame-bytes frame) plan body
+    | Nothing = Nothing
+    | Just code =
+        cfg-mixed-rewrite feature frame plan rest
+          | Nothing = Nothing
+          | Just tail = Just (CFGInstructions (mixed-cache-split frame plan [] code) ∷ tail)
+cfg-mixed-rewrite feature frame plan (fragment ∷ rest) =
+  cfg-mixed-rewrite feature frame plan rest
+    | Nothing = Nothing
+    | Just tail = Just (fragment ∷ tail)
+
+cfg-mixed-fragments : FPFeature → CFGFramePlan → List CFGFragment → List CFGFragment
+cfg-mixed-fragments feature frame fragments =
+  mixed-plan frame (cfg-word-streams fragments)
+    | Nothing = fragments
+    | Just (MixedAllocation [] []) = fragments
+    | Just plan =
+        cfg-mixed-rewrite feature frame plan fragments
+          | Nothing = fragments
+          | Just rewritten = rewritten
+
+cfg-register-fragments : FPFeature → CFGFramePlan → List CFGFragment → List CFGFragment
+cfg-register-fragments feature frame fragments
+  | not (word-homes-only? (cfg-frame-homes frame)) -> cfg-mixed-fragments feature frame fragments
+  | otherwise ->
+      word-plan (cfg-frame-bytes frame) (cfg-word-streams fragments)
+        | Nothing = cfg-mixed-fragments feature frame fragments
+        | Just residents =
+            cfg-word-rewrite (cfg-frame-bytes frame) residents fragments
+              | Nothing = fragments
+              | Just rewritten = rewritten
+
+cfg-emit-stack-for : FPFeature → CFGFramePlan → CFGMachineFunction → Either CFGEmitError ScalarEmission
+cfg-emit-stack-for feature frame machine = cfg-emit-fragments-for feature (cfg-fragments frame machine)
+
+cfg-emit-for : FPFeature → CFGFramePlan → CFGMachineFunction → Either CFGEmitError ScalarEmission
+cfg-emit-for feature frame machine =
+  cfg-emit-fragments-for feature (cfg-register-fragments feature frame (cfg-fragments frame machine))
+
+cfg-emit : CFGFramePlan → CFGMachineFunction → Either CFGEmitError ScalarEmission
+cfg-emit frame machine = cfg-emit-for LegacySSE2Packed frame machine

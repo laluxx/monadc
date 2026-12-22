@@ -1,0 +1,76 @@
+;;; Cycle 71 -- effect-conscious constant conversion selection.
+;;; All facts come from checked immutable definitions. Parameter,
+;;; phi, call result, private memory and unproven FP arithmetic are
+;;; unknown. We do not change any original evaluation ordinal.
+import Builtin.Nat
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.FloatConvert
+import Compiler.IR.QwordVector
+
+module Compiler.Pass.ScalarFP.FloatConvertFold where
+
+convert-local-fact : List (Maybe Nat) → ScalarOperand → Maybe Nat
+convert-local-fact _ (FPParameter _) = Nothing
+convert-local-fact facts (FPLocal ordinal) =
+  scalar-at ordinal facts
+    | Nothing = Nothing
+    | Just fact = fact
+
+| Evaluate only admitted exact integer-to-float expressions,
+| deterministic unsigned decoders, and explicit trig special values.
+convert-fold-scalar : FPWidth → ConvertKind → Nat → Maybe Nat
+convert-fold-scalar width ConvertUnsignedToFP bits = convert-exact-word width False bits
+convert-fold-scalar width ConvertFPToUnsigned bits = convert-fp-to-word-model width False bits
+convert-fold-scalar _ _ _ = Nothing
+
+convert-fold-scalar-fact : List (Maybe Nat) → FPWidth → ConvertKind → ScalarOperand → Maybe ScalarExpression
+convert-fold-scalar-fact facts width kind arg =
+  convert-local-fact facts arg
+    | Nothing = Nothing
+    | Just bits =
+        convert-fold-scalar width kind bits
+          | Nothing = Nothing
+          | Just result = Just (ScalarBits (scalar-convert-output width kind) result)
+
+convert-fold-vector-fact : List (Maybe Nat) → QwordWidth → ConvertKind → ScalarOperand → Maybe ScalarExpression
+convert-fold-vector-fact facts width kind arg =
+  convert-local-fact facts arg
+    | Nothing = Nothing
+    | Just bits =
+        convert-exact-qword width kind bits
+          | Nothing = Nothing
+          | Just result = Just (ScalarBits (qword-convert-output width kind) result)
+
+convert-fold-trig-fact : List (Maybe Nat) → FPWidth → FPTrigKind → ScalarOperand → Maybe ScalarExpression
+convert-fold-trig-fact facts width kind arg =
+  convert-local-fact facts arg
+    | Nothing = Nothing
+    | Just bits =
+        trig-special-model width kind bits
+          | Nothing = Nothing
+          | Just result = Just (ScalarBits (scalar-float-type width) result)
+
+convert-fold : List (Maybe Nat) → ScalarExpression → Maybe ScalarExpression
+convert-fold facts (ScalarUnsignedToFloat width arg) =
+  convert-fold-scalar-fact facts width ConvertUnsignedToFP arg
+convert-fold facts (ScalarFloatToUnsigned width arg) =
+  convert-fold-scalar-fact facts width ConvertFPToUnsigned arg
+convert-fold facts (QwordConvert width kind arg) = convert-fold-vector-fact facts width kind arg
+convert-fold facts (ScalarTrig width kind arg) = convert-fold-trig-fact facts width kind arg
+convert-fold _ _ = Nothing
+
+convert-select : List (Maybe Nat) → ScalarExpression → ScalarExpression
+convert-select facts expression =
+  convert-fold facts expression
+    | Nothing = expression
+    | Just selected = selected
+
+convert-result-fact : List (Maybe Nat) → ScalarExpression → Maybe Nat
+convert-result-fact facts expression =
+  convert-fold facts expression
+    | Just (ScalarBits _ result) = Just result
+    | _ = Nothing

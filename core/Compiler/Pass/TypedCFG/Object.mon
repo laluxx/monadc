@@ -1,0 +1,64 @@
+;;; Cycle 66 -- canonical typed machine-to-object boundary shared by
+;;; scalar syntax, checked typed CFG and admitted legacy word adapters.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.Relocations
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Pass.TypedCFG.Emit
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Read
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Pass.TypedCFG.Object where
+
+data TypedObjectError :: Set
+  TypedObjectAdmission : CFGCheckError → TypedObjectError
+  TypedObjectLower : CFGLowerError → TypedObjectError
+  TypedObjectAudit : CFGAuditError → TypedObjectError
+  TypedObjectEmit : CFGEmitError → TypedObjectError
+  TypedObjectRelocations : TypedObjectError
+  TypedObjectWrite : ELFError → TypedObjectError
+  TypedObjectRead : ELFReadFailure → TypedObjectError
+
+| No source route can publish a typed object without the same relocation
+| inventory, canonical ELF writer and actual readback check.
+typed-write-object : String → Nat → ScalarEmission → Either TypedObjectError StaticInput
+typed-write-object name arity (ScalarCode bytes refs)
+  | not (symbol-relocation-invariants? bytes refs) -> Left TypedObjectRelocations
+  | otherwise ->
+      let imports = scalar-reference-names refs in
+      write-elf64-call-object name bytes imports refs
+        | Left err = Left (TypedObjectWrite err)
+        | Right object =
+            readback-elf object imports
+              | Left err = Left (TypedObjectRead err)
+              | Right _ = Right (StaticObject arity imports object)
+
+typed-compile-object : FPFeature → List ScalarSignature → TypedCFGFunction →
+                       Either TypedObjectError StaticInput
+typed-compile-object feature signatures source =
+  cfg-check-function feature signatures source
+    | Left err = Left (TypedObjectAdmission err)
+    | Right checked =
+        let frame = cfg-build-frame checked in
+        cfg-lower-function-in-frame signatures frame checked
+          | Left err = Left (TypedObjectLower err)
+          | Right machine =
+              cfg-audit-checked-in-frame signatures checked frame machine
+                | Left err = Left (TypedObjectAudit err)
+                | Right _ =
+                    cfg-emit-for feature frame machine
+                      | Left err = Left (TypedObjectEmit err)
+                      | Right emission = typed-write-object (cfg-owner source)
+                          (length (cfg-params source)) emission

@@ -13,6 +13,7 @@ import Builtin.Int
 import Builtin.Bool
 import Builtin.Maybe
 import Data.Nat
+import Data.Maybe
 import Compiler.Target.X64.ABI
 import Compiler.Target.X64.EncodingFields
 import Compiler.Support.Bytes
@@ -38,11 +39,19 @@ power-count-search (S fuel) wanted candidate count
       power-count-search fuel wanted (nat-add candidate candidate) (S count)
 
 literal-power-count : Int → Maybe Nat
-literal-power-count (pos n)
-  | n < 9223372036854775808 ->
-      power-count-search 63 n 1 0
-literal-power-count (negsuc 9223372036854775807) = Just 63
-literal-power-count _ = Nothing
+literal-power-count (pos n) = power-count-search 63 n 1 0
+literal-power-count (negsuc n) = literal-negative-power-count n
+
+literal-negative-power-count : Nat → Maybe Nat
+literal-negative-power-count n =
+  power-count-search 64 (S n) 1 0
+    | Just count -> literal-negative-power-result count
+    | Nothing -> Nothing
+
+literal-negative-power-result : Nat → Maybe Nat
+literal-negative-power-result count
+  | nat-equal? count 63 -> Just count
+  | otherwise -> Nothing
 
 literal-multiply-scale : Int → Maybe IndexScale
 literal-multiply-scale (pos 3) = Just ScaleTwo

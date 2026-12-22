@@ -1,0 +1,89 @@
+;;; PrivateGather.mon --- checked bounded scalarisation of a four-lane
+;;; byte-offset gather. Based on Nytrix's scalar gather packing strategy,
+;;; but deliberately restricted to a single audited private 32-byte home.
+;;; Load all four indices, perform unsigned <=24 guards, only then issue
+;;; the four indexed unaligned qword loads. UD2 terminates invalid input.
+;;; No untrusted address is encoded directly from a source operand.
+;;; RAX, RCX, RDX, R8, R9 and XMM0/10/15 are volatile scratch.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.List
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+
+module Compiler.Target.X64.PrivateGather where
+
+gather-home? : EffectiveAddress → Bool
+gather-home? (BaseAddress RBP (negsuc magnitude)) = nat-leq? 31 magnitude
+gather-home? _ = False
+
+gather-lane-address : EffectiveAddress → Nat → Maybe EffectiveAddress
+gather-lane-address (BaseAddress RBP (negsuc magnitude)) lane
+  | nat-leq? 31 magnitude and nat-leq? lane 3 ->
+      Just (BaseAddress RBP (negsuc (nat-sub magnitude (nat-mul lane 8))))
+gather-lane-address _ _ = Nothing
+
+gather-indexed-address : EffectiveAddress → GPR → Maybe EffectiveAddress
+gather-indexed-address (BaseAddress RBP (negsuc magnitude)) index
+  | nat-leq? 31 magnitude ->
+      Just (BaseIndexAddress RBP index ScaleOne (negsuc magnitude))
+gather-indexed-address _ _ = Nothing
+
+gather-join-code : List (Either FieldError ByteVector) → Either FieldError ByteVector
+gather-join-code [] = Right []
+gather-join-code (Left err ∷ _) = Left err
+gather-join-code (Right code ∷ rest) =
+  gather-join-code rest
+    | Left err = Left err
+    | Right tail = Right (code ++ tail)
+
+gather-read-index : EffectiveAddress → Nat → GPR → Either FieldError ByteVector
+gather-read-index offsets lane register =
+  gather-lane-address offsets lane
+    | Nothing = Left (FieldInvalidExtension 32)
+    | Just address = field-load64 register address
+
+| JBE rel8 skips the two-byte UD2, not the next load. Negative signed
+| offsets have their high bit set and fail the unsigned comparison.
+gather-guard : GPR → Either FieldError ByteVector
+gather-guard register =
+  field-group-immediate 7 register (pos 24)
+    | Left err = Left err
+    | Right compare = Right (compare ++ [118,2,15,11])
+
+gather-load-lane : EffectiveAddress → GPR → XMM → Either FieldError ByteVector
+gather-load-lane table index register =
+  gather-indexed-address table index
+    | Nothing = Left (FieldInvalidExtension 32)
+    | Just address =
+        gather-join-code [field-load64 RAX address,encode-sse2 (ScalarBitsIn Binary64 register RAX)]
+
+gather-index-stage : EffectiveAddress → List (Either FieldError ByteVector)
+gather-index-stage offsets =
+  [gather-read-index offsets 0 RCX,gather-read-index offsets 1 RDX,
+   gather-read-index offsets 2 R8,gather-read-index offsets 3 R9]
+
+gather-guard-stage : List (Either FieldError ByteVector)
+gather-guard-stage = [gather-guard RCX,gather-guard RDX,gather-guard R8,gather-guard R9]
+
+gather-read-stage : EffectiveAddress → List (Either FieldError ByteVector)
+gather-read-stage table =
+  [gather-load-lane table RCX XMM0,gather-load-lane table RDX XMM15,
+   encode-packed-sse2 (PackedInteger PUnpackLowQ XMM0 XMM15),
+   gather-load-lane table R8 XMM10,gather-load-lane table R9 XMM15,
+   encode-packed-sse2 (PackedInteger PUnpackLowQ XMM10 XMM15)]
+
+encode-private-gather : EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+encode-private-gather table offsets
+  | not (gather-home? table and gather-home? offsets) -> Left (FieldInvalidExtension 32)
+  | otherwise ->
+      gather-join-code (gather-index-stage offsets ++ gather-guard-stage ++ gather-read-stage table)

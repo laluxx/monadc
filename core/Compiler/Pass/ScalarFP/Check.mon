@@ -1,0 +1,582 @@
+;;; Check.mon --- scalar SSA admission independent of physical placement
+;;; Check types, lexical dominance (only preceding local ordinals),
+;;; exact call signatures, literal width and return representation.
+;;; The result records the inferred representation of every instruction; on replay
+;;; it is reconstructed from the original source, not a caller witness.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.QwordVector
+import Compiler.IR.FloatConvert
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.PointerMemory
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+
+module Compiler.Pass.ScalarFP.Check where
+
+data ScalarCheckError :: Set
+  ScalarFeatureUnavailable : ScalarCheckError
+  FusedFeatureUnavailable : ScalarCheckError
+  PointerDisplacementRejected : ScalarCheckError
+  WideABIUnavailable : ScalarCheckError
+  WideOperationUnavailable : WideShape → ScalarCheckError
+  ScalarEmptyModule : ScalarCheckError
+  ScalarWordOperationUnavailable : Operation → ScalarCheckError
+  PackedFeatureUnavailable : ScalarCheckError
+  PackedOperationUnavailable : PackedShape → ScalarCheckError
+  PackedImmediateRange : Nat → ScalarCheckError
+  ScalarTooManyParameters : Nat → ScalarCheckError
+  ScalarTooManyLocals : Nat → ScalarCheckError
+  ScalarTooManyFunctions : Nat → ScalarCheckError
+  ScalarDuplicateName : String → ScalarCheckError
+  ScalarInvalidName : String → ScalarCheckError
+  ScalarInvalidVariadic : String → ScalarCheckError
+  ScalarMissingSignature : String → ScalarCheckError
+  ScalarMissingData : String → ScalarCheckError
+  ScalarAddressOnlyGlobal : String → ScalarCheckError
+  ScalarReadOnlyGlobal : String → ScalarCheckError
+  ScalarMissingTLS : String → ScalarCheckError
+  ScalarGlobalRepresentation : String → ScalarType → ScalarType → ScalarCheckError
+  ScalarMissingOperand : ScalarOperand → ScalarCheckError
+  ScalarOperandType : ScalarType → ScalarType → ScalarCheckError
+  ScalarLiteralRange : ScalarType → Nat → ScalarCheckError
+  ScalarCallArity : String → Nat → Nat → ScalarCheckError
+  ScalarBindingFailure : Nat → ScalarCheckError → ScalarCheckError
+
+scalar-max-params : Nat
+scalar-max-params = 256
+
+scalar-max-locals : Nat
+scalar-max-locals = 4096
+
+scalar-max-functions : Nat
+scalar-max-functions = 1024
+
+data ScalarContext :: Set
+  ScalarTypes : List ScalarType → List ScalarType → ScalarContext
+
+scalar-context-params : ScalarContext → List ScalarType
+scalar-context-params (ScalarTypes params _) = params
+
+scalar-context-locals : ScalarContext → List ScalarType
+scalar-context-locals (ScalarTypes _ locals) = locals
+
+scalar-extend-context : ScalarContext → ScalarType → ScalarContext
+scalar-extend-context (ScalarTypes params locals) representation =
+  ScalarTypes params (scalar-append-local locals representation)
+
+scalar-append-local : List ScalarType → ScalarType → List ScalarType
+scalar-append-local [] representation = representation ∷ []
+scalar-append-local (local ∷ rest) representation =
+  local ∷ scalar-append-local rest representation
+
+scalar-lookup-type : ScalarContext → ScalarOperand → Maybe ScalarType
+scalar-lookup-type (ScalarTypes params _) (FPParameter index) = scalar-at index params
+scalar-lookup-type (ScalarTypes _ locals) (FPLocal index) = scalar-at index locals
+
+scalar-type-of : ScalarContext → ScalarOperand → Either ScalarCheckError ScalarType
+scalar-type-of context operand =
+  scalar-lookup-type context operand
+    | Nothing = Left (ScalarMissingOperand operand)
+    | Just representation = Right representation
+
+scalar-require-type : ScalarContext → ScalarOperand → ScalarType →
+                      Either ScalarCheckError ()
+scalar-require-type context operand expected =
+  scalar-type-of context operand
+    | Left err = Left err
+    | Right actual
+      | scalar-type=? actual expected -> Right ()
+      | otherwise -> Left (ScalarOperandType expected actual)
+
+scalar-check-args : ScalarContext → String → List ScalarType → List ScalarOperand →
+                    Either ScalarCheckError ()
+scalar-check-args _ _ [] [] = Right ()
+scalar-check-args context name (representation ∷ types) (arg ∷ args) =
+  scalar-require-type context arg representation
+    | Left err = Left err
+    | Right _ = scalar-check-args context name types args
+scalar-check-args _ name types args = Left (ScalarCallArity name (length types) (length args))
+
+scalar-check-unary : ScalarContext → ScalarOperand → ScalarType → ScalarType →
+                     Either ScalarCheckError ScalarType
+scalar-check-unary context operand from to =
+  scalar-require-type context operand from
+    | Left err = Left err
+    | Right _ = Right to
+
+scalar-check-binary : ScalarContext → ScalarOperand → ScalarOperand → ScalarType →
+                      ScalarType → Either ScalarCheckError ScalarType
+scalar-check-binary context left right expected result =
+  scalar-require-type context left expected
+    | Left err = Left err
+    | Right _ = scalar-check-unary context right expected result
+
+scalar-check-ternary : ScalarContext → ScalarOperand → ScalarOperand → ScalarOperand → ScalarType →
+                         Either ScalarCheckError ScalarType
+scalar-check-ternary context left right addend expected =
+  scalar-require-type context left expected
+    | Left err = Left err
+    | Right _ = scalar-check-binary context right addend expected expected
+
+scalar-check-call : List ScalarSignature → ScalarContext → String → List ScalarOperand → Either ScalarCheckError ScalarType
+scalar-check-call signatures context name args =
+  scalar-find-signature name signatures
+    | Nothing = Left (ScalarMissingSignature name)
+    | Just (ScalarContract _ params result)
+      | not (nat-equal? (length params) (length args)) ->
+          Left (ScalarCallArity name (length params) (length args))
+      | otherwise ->
+          scalar-check-args context name params args
+            | Left err = Left err
+            | Right _ = Right result
+    | Just _ = Left (ScalarMissingSignature name)
+
+scalar-check-var-target : ScalarContext → Maybe ScalarOperand → Either ScalarCheckError ()
+scalar-check-var-target _ Nothing = Right ()
+scalar-check-var-target context (Just target) = scalar-require-type context target ScalarPtr
+
+scalar-check-variadic-call : List ScalarSignature → ScalarContext → String → Maybe ScalarOperand →
+                             List ScalarType → List ScalarType → List ScalarOperand → Either ScalarCheckError ScalarType
+scalar-check-variadic-call signatures context name target named tail args =
+  scalar-find-signature name signatures
+    | Just (ScalarVariadicContract _ params result)
+      | not (scalar-type-list=? params named and scalar-variadic-types? (result ∷ (named ++ tail))) ->
+          Left (ScalarInvalidVariadic name)
+      | nat-less? scalar-max-params (length (named ++ tail)) -> Left (ScalarInvalidVariadic name)
+      | otherwise ->
+          scalar-check-var-target context target
+            | Left err = Left err
+            | Right _ =
+                scalar-check-args context name (named ++ tail) args
+                  | Left err = Left err
+                  | Right _ = Right result
+    | _ = Left (ScalarInvalidVariadic name)
+
+| The context of a start is checked against the owning definition, not
+| the lexical parameter list (which includes CFG phi parameters).
+scalar-va-scope? : Bool → List ScalarType → ScalarExpression → Bool
+scalar-va-scope? variadic named (ScalarVAStart witness) =
+  variadic and scalar-type-list=? named witness
+scalar-va-scope? _ _ _ = True
+
+scalar-va-scopes? : Bool → List ScalarType → List ScalarExpression → Bool
+scalar-va-scopes? _ _ [] = True
+scalar-va-scopes? variadic params (expr ∷ rest) =
+  scalar-va-scope? variadic params expr and scalar-va-scopes? variadic params rest
+
+scalar-check-global-load : List ScalarSignature → String → ScalarType → Either ScalarCheckError ScalarType
+scalar-check-global-load signatures name requested =
+  scalar-find-data name signatures
+    | Just (ScalarDataContract _ stored _)
+      | scalar-type=? stored requested -> Right stored
+      | otherwise -> Left (ScalarGlobalRepresentation name stored requested)
+    | Just (ScalarStorageContract _ _ _ _) = Left (ScalarAddressOnlyGlobal name)
+    | _ = Left (ScalarMissingData name)
+
+scalar-check-global-store : List ScalarSignature → ScalarContext → String → ScalarType → ScalarOperand →
+                            Either ScalarCheckError ScalarType
+scalar-check-global-store signatures context name requested value =
+  scalar-find-data name signatures
+    | Just (ScalarDataContract _ stored writable)
+      | not writable -> Left (ScalarReadOnlyGlobal name)
+      | not (scalar-type=? stored requested) -> Left (ScalarGlobalRepresentation name stored requested)
+      | otherwise ->
+          scalar-require-type context value stored
+            | Left err = Left err
+            | Right _ = Right ScalarPtr
+    | Just (ScalarStorageContract _ _ _ _) = Left (ScalarAddressOnlyGlobal name)
+    | _ = Left (ScalarMissingData name)
+
+scalar-check-tls-load : List ScalarSignature → String → ScalarType → Either ScalarCheckError ScalarType
+scalar-check-tls-load signatures name requested =
+  scalar-find-tls name signatures
+    | Just (ScalarTLSContract _ stored)
+      | scalar-type=? stored requested -> Right stored
+      | otherwise -> Left (ScalarGlobalRepresentation name stored requested)
+    | Just (ScalarTLSStorageContract _ _ _) = Left (ScalarAddressOnlyGlobal name)
+    | _ = Left (ScalarMissingTLS name)
+
+scalar-check-tls-store : List ScalarSignature → ScalarContext → String → ScalarType → ScalarOperand →
+                         Either ScalarCheckError ScalarType
+scalar-check-tls-store signatures context name requested value =
+  scalar-check-tls-load signatures name requested
+    | Left err = Left err
+    | Right stored =
+        scalar-require-type context value stored
+          | Left err = Left err
+          | Right _ = Right ScalarPtr
+
+| The runtime resolver is implicit and must not be a source provider.
+scalar-gd-resolver-free? : List ScalarSignature → Bool
+scalar-gd-resolver-free? [] = True
+scalar-gd-resolver-free? (signature ∷ rest) =
+  not (primStringEquality "__tls_get_addr" (scalar-signature-name signature)) and
+  scalar-gd-resolver-free? rest
+
+scalar-infer : List ScalarSignature → ScalarContext → ScalarExpression →
+                Either ScalarCheckError ScalarType
+scalar-infer _ _ (ScalarBits ScalarPtr bits)
+  | nat-equal? bits 0 -> Right ScalarPtr
+  | otherwise -> Left (ScalarLiteralRange ScalarPtr bits)
+scalar-infer _ _ (ScalarBits representation bits)
+  | fits-unsigned? (scalar-type-bytes representation) bits -> Right representation
+  | otherwise -> Left (ScalarLiteralRange representation bits)
+scalar-infer _ context (ScalarCopy operand) = scalar-type-of context operand
+scalar-infer _ context (ScalarPointerFromWord operand) =
+  scalar-check-unary context operand ScalarI64 ScalarPtr
+scalar-infer _ context (ScalarPointerToWord operand) =
+  scalar-check-unary context operand ScalarPtr ScalarI64
+scalar-infer _ context (ScalarPointerOffset _ displacement base index)
+  | not (pointer-displacement? displacement) -> Left PointerDisplacementRejected
+  | otherwise ->
+      scalar-require-type context base ScalarPtr
+        | Left err = Left err
+        | Right _ = scalar-check-unary context index ScalarI64 ScalarPtr
+scalar-infer _ context (ScalarPointerLoad representation base) =
+  scalar-check-unary context base ScalarPtr representation
+scalar-infer _ context (ScalarPointerStore representation base value) =
+  scalar-require-type context base ScalarPtr
+    | Left err = Left err
+    | Right _ = scalar-check-unary context value representation ScalarPtr
+scalar-infer _ context (ScalarPointerLoadSmall _ _ base) =
+  scalar-check-unary context base ScalarPtr ScalarI64
+scalar-infer _ context (ScalarPointerStoreSmall _ base value) =
+  scalar-require-type context base ScalarPtr
+    | Left err = Left err
+    | Right _ = scalar-check-unary context value ScalarI64 ScalarPtr
+scalar-infer _ context (ScalarPointerGather _ base offsets) =
+  scalar-require-type context base ScalarPtr
+    | Left err = Left err
+    | Right _ = scalar-check-unary context offsets (ScalarVector256 I64x4) (ScalarVector256 I64x4)
+scalar-infer _ context (ScalarBinary width _ left right) =
+  scalar-check-binary context left right (scalar-float-type width) (scalar-float-type width)
+scalar-infer _ context (ScalarFused width _ left right addend) =
+  scalar-check-ternary context left right addend (scalar-float-type width)
+scalar-infer _ context (VectorFused shape _ left right addend)
+  | not (packed-float? shape) -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-ternary context left right addend (ScalarVector128 shape)
+scalar-infer _ context (WideFused shape _ left right addend)
+  | not (wide-float? shape) -> Left (WideOperationUnavailable shape)
+  | otherwise -> scalar-check-ternary context left right addend (ScalarVector256 shape)
+scalar-infer _ context (ScalarRoot width operand) =
+  scalar-check-unary context operand (scalar-float-type width) (scalar-float-type width)
+scalar-infer _ context (ScalarCompare width _ left right) =
+  scalar-check-binary context left right (scalar-float-type width) ScalarI64
+scalar-infer _ context (ScalarSignedToFloat width operand) =
+  scalar-check-unary context operand ScalarI64 (scalar-float-type width)
+scalar-infer _ context (ScalarFloatToSigned width operand) =
+  scalar-check-unary context operand (scalar-float-type width) ScalarI64
+scalar-infer _ context (ScalarUnsignedToFloat width operand) =
+  scalar-check-unary context operand ScalarI64 (scalar-float-type width)
+scalar-infer _ context (ScalarFloatToUnsigned width operand) =
+  scalar-check-unary context operand (scalar-float-type width) ScalarI64
+scalar-infer _ context (ScalarTrig width _ operand) =
+  scalar-check-unary context operand (scalar-float-type width) (scalar-float-type width)
+scalar-infer _ context (QwordConvert width kind operand) =
+  scalar-check-unary context operand (qword-convert-input width kind) (qword-convert-output width kind)
+scalar-infer _ context (ScalarExtend operand) =
+  scalar-check-unary context operand ScalarF32 ScalarF64
+scalar-infer _ context (ScalarRound32 operand) =
+  scalar-check-unary context operand ScalarF64 ScalarF32
+scalar-infer _ context (ScalarReinterpretIn width operand) =
+  scalar-check-unary context operand ScalarI64 (scalar-float-type width)
+scalar-infer _ context (ScalarReinterpretOut width operand) =
+  scalar-check-unary context operand (scalar-float-type width) ScalarI64
+scalar-infer _ context (QwordBinary width _ left right) =
+  scalar-check-binary context left right (qword-scalar-type width) (qword-scalar-type width)
+scalar-infer _ context (QwordDivideConstant width _ operand bits)
+  | not (qword-literal? width bits) -> Left (ScalarLiteralRange (qword-scalar-type width) bits)
+  | otherwise -> scalar-check-unary context operand (qword-scalar-type width) (qword-scalar-type width)
+scalar-infer _ context (VectorBinary shape operation left right)
+  | not (packed-binary-admitted? shape operation) -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-binary context left right (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorRoot shape operand)
+  | not (packed-float? shape) -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-unary context operand (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorIntCompare shape _ left right)
+  | packed-float? shape -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-binary context left right (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorFloatCompare shape _ left right)
+  | not (packed-float? shape) -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-binary context left right (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorShift shape operation operand count)
+  | nat-less? 255 count -> Left (PackedImmediateRange count)
+  | not (packed-shift-admitted? shape operation) -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-unary context operand (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorShuffle32 shape operand control)
+  | nat-less? 255 control -> Left (PackedImmediateRange control)
+  | otherwise -> scalar-check-unary context operand (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorSelect shape mask yes no) =
+  scalar-require-type context mask (ScalarVector128 shape)
+    | Left err = Left err
+    | Right _ = scalar-check-binary context yes no (ScalarVector128 shape) (ScalarVector128 shape)
+scalar-infer _ context (VectorExtract64 shape operand lane)
+  | nat-less? 1 lane -> Left (PackedImmediateRange lane)
+  | otherwise -> scalar-check-unary context operand (ScalarVector128 shape) ScalarI64
+scalar-infer _ context (VectorInsert64 shape operand word lane)
+  | nat-less? 1 lane -> Left (PackedImmediateRange lane)
+  | otherwise ->
+      scalar-require-type context operand (ScalarVector128 shape)
+        | Left err = Left err
+        | Right _ = scalar-check-unary context word ScalarI64 (ScalarVector128 shape)
+scalar-infer _ context (VectorSplat64 shape word) =
+  scalar-check-unary context word ScalarI64 (ScalarVector128 shape)
+scalar-infer _ context (VectorReinterpret before after operand) =
+  scalar-check-unary context operand (ScalarVector128 before) (ScalarVector128 after)
+scalar-infer _ context (VectorQwordFold _ operand) =
+  scalar-check-unary context operand (ScalarVector128 I64x2) (ScalarVector128 I64x2)
+scalar-infer _ context (WideGatherPrivate table offsets) =
+  scalar-check-binary context table offsets (ScalarVector256 I64x4) (ScalarVector256 I64x4)
+scalar-infer _ context (WideQwordFold _ operand) =
+  scalar-check-unary context operand (ScalarVector256 I64x4) (ScalarVector256 I64x4)
+scalar-infer _ context (VectorReduceAdd shape operand)
+  | not (packed-reduce-admitted? shape) -> Left (PackedOperationUnavailable shape)
+  | otherwise -> scalar-check-unary context operand (ScalarVector128 shape) (packed-reduce-result shape)
+scalar-infer _ context (WideBinary shape operation left right)
+  | not (wide-binary-admitted? shape operation) -> Left (WideOperationUnavailable shape)
+  | otherwise -> scalar-check-binary context left right (ScalarVector256 shape) (ScalarVector256 shape)
+scalar-infer _ context (WideRoot shape operand)
+  | not (wide-float? shape) -> Left (WideOperationUnavailable shape)
+  | otherwise -> scalar-check-unary context operand (ScalarVector256 shape) (ScalarVector256 shape)
+scalar-infer _ context (WideIntCompare _ left right) =
+  scalar-check-binary context left right (ScalarVector256 I64x4) (ScalarVector256 I64x4)
+scalar-infer _ context (WideFloatCompare _ left right) =
+  scalar-check-binary context left right (ScalarVector256 F64x4) (ScalarVector256 F64x4)
+scalar-infer _ context (WideShift _ operand count)
+  | nat-less? 255 count -> Left (PackedImmediateRange count)
+  | otherwise -> scalar-check-unary context operand (ScalarVector256 I64x4) (ScalarVector256 I64x4)
+scalar-infer _ context (WideSelect shape mask yes no) =
+  scalar-require-type context mask (ScalarVector256 shape)
+    | Left err = Left err
+    | Right _ = scalar-check-binary context yes no (ScalarVector256 shape) (ScalarVector256 shape)
+scalar-infer _ context (WideExtract64 shape operand lane)
+  | nat-less? 3 lane -> Left (PackedImmediateRange lane)
+  | otherwise -> scalar-check-unary context operand (ScalarVector256 shape) ScalarI64
+scalar-infer _ context (WideInsert64 shape operand word lane)
+  | nat-less? 3 lane -> Left (PackedImmediateRange lane)
+  | otherwise ->
+      scalar-require-type context operand (ScalarVector256 shape)
+        | Left err = Left err
+        | Right _ = scalar-check-unary context word ScalarI64 (ScalarVector256 shape)
+scalar-infer _ context (WideSplat64 shape word) =
+  scalar-check-unary context word ScalarI64 (ScalarVector256 shape)
+scalar-infer _ context (WideReinterpret before after operand) =
+  scalar-check-unary context operand (ScalarVector256 before) (ScalarVector256 after)
+scalar-infer _ context (WideReduceAdd shape operand) =
+  scalar-check-unary context operand (ScalarVector256 shape) (wide-reduce-result shape)
+scalar-infer _ context (WideJoin shape low high) =
+  scalar-check-binary context low high (ScalarVector128 (wide-half-shape shape)) (ScalarVector256 shape)
+scalar-infer _ context (WideSplit shape _ operand) =
+  scalar-check-unary context operand (ScalarVector256 shape) (ScalarVector128 (wide-half-shape shape))
+scalar-infer _ context (WideShuffle32 shape operand control)
+  | nat-less? 255 control -> Left (PackedImmediateRange control)
+  | otherwise -> scalar-check-unary context operand (ScalarVector256 shape) (ScalarVector256 shape)
+scalar-infer _ context (WidePermute64 shape operand control)
+  | nat-less? 255 control -> Left (PackedImmediateRange control)
+  | otherwise -> scalar-check-unary context operand (ScalarVector256 shape) (ScalarVector256 shape)
+scalar-infer _ context (ScalarWordDivideConstant _ operand bits)
+  | not (fits-unsigned? 8 bits) -> Left (ScalarLiteralRange ScalarI64 bits)
+  | otherwise -> scalar-check-unary context operand ScalarI64 ScalarI64
+scalar-infer _ context (ScalarWordBinary operation left right)
+  | not (typed-word-binary? operation) -> Left (ScalarWordOperationUnavailable operation)
+  | otherwise -> scalar-check-binary context left right ScalarI64 ScalarI64
+scalar-infer _ context (ScalarWordCompare _ left right) =
+  scalar-check-binary context left right ScalarI64 ScalarI64
+scalar-infer _ context (ScalarWordRotate32 left right) =
+  scalar-check-binary context left right ScalarI64 ScalarI64
+scalar-infer _ context (ScalarWordUnary _ operand) =
+  scalar-check-unary context operand ScalarI64 ScalarI64
+scalar-infer signatures _ (ScalarGlobalAddress name) =
+  scalar-find-data name signatures
+    | Just _ = Right ScalarPtr
+    | Nothing = Left (ScalarMissingData name)
+scalar-infer signatures _ (ScalarGOTGlobalAddress name) =
+  scalar-find-data name signatures
+    | Just _ = Right ScalarPtr
+    | Nothing = Left (ScalarMissingData name)
+scalar-infer signatures _ (ScalarGlobalLoad name representation) =
+  scalar-check-global-load signatures name representation
+scalar-infer signatures _ (ScalarGOTGlobalLoad name representation) =
+  scalar-check-global-load signatures name representation
+scalar-infer signatures context (ScalarGlobalStore name representation value) =
+  scalar-check-global-store signatures context name representation value
+scalar-infer signatures context (ScalarGOTGlobalStore name representation value) =
+  scalar-check-global-store signatures context name representation value
+scalar-infer signatures _ (ScalarTLSAddress name) =
+  scalar-find-tls name signatures
+    | Just _ = Right ScalarPtr
+    | Nothing = Left (ScalarMissingTLS name)
+scalar-infer signatures _ (ScalarTLSIEAddress name) =
+  scalar-find-tls name signatures
+    | Just _ = Right ScalarPtr
+    | Nothing = Left (ScalarMissingTLS name)
+scalar-infer signatures _ (ScalarTLSGDAddress name)
+  | not (scalar-gd-resolver-free? signatures) -> Left (ScalarInvalidName "__tls_get_addr")
+  | otherwise ->
+      scalar-find-tls name signatures
+        | Just _ = Right ScalarPtr
+        | Nothing = Left (ScalarMissingTLS name)
+scalar-infer signatures _ (ScalarTLSLoad name representation) =
+  scalar-check-tls-load signatures name representation
+scalar-infer signatures _ (ScalarTLSIELoad name representation) =
+  scalar-check-tls-load signatures name representation
+scalar-infer signatures _ (ScalarTLSGDLoad name representation)
+  | not (scalar-gd-resolver-free? signatures) -> Left (ScalarInvalidName "__tls_get_addr")
+  | otherwise -> scalar-check-tls-load signatures name representation
+scalar-infer signatures context (ScalarTLSStore name representation value) =
+  scalar-check-tls-store signatures context name representation value
+scalar-infer signatures context (ScalarTLSIEStore name representation value) =
+  scalar-check-tls-store signatures context name representation value
+scalar-infer signatures context (ScalarTLSGDStore name representation value)
+  | not (scalar-gd-resolver-free? signatures) -> Left (ScalarInvalidName "__tls_get_addr")
+  | otherwise -> scalar-check-tls-store signatures context name representation value
+scalar-infer signatures _ (ScalarFunctionAddress name) =
+  scalar-find-signature name signatures
+    | Nothing = Left (ScalarMissingSignature name)
+    | Just _ = Right ScalarPtr
+scalar-infer signatures _ (ScalarGOTFunctionAddress name) =
+  scalar-find-signature name signatures
+    | Nothing = Left (ScalarMissingSignature name)
+    | Just _ = Right ScalarPtr
+scalar-infer signatures context (ScalarIndirectCall prototype target args) =
+  scalar-require-type context target ScalarPtr
+    | Left err = Left err
+    | Right _ = scalar-check-call signatures context prototype args
+scalar-infer signatures context (ScalarVariadicCall name target named tail args) =
+  scalar-check-variadic-call signatures context name target named tail args
+scalar-infer _ _ (ScalarVAStart named)
+  | scalar-variadic-types? named -> Right ScalarPtr
+  | otherwise -> Left (ScalarInvalidVariadic "va_start")
+scalar-infer _ context (ScalarVAArg representation cursor)
+  | scalar-vaarg-type? representation -> scalar-check-unary context cursor ScalarPtr representation
+  | otherwise -> Left (ScalarInvalidVariadic "va_arg")
+scalar-infer _ context (ScalarVACopy destination source) =
+  scalar-check-binary context destination source ScalarPtr ScalarPtr
+scalar-infer signatures context (ScalarCall name args) =
+  scalar-check-call signatures context name args
+
+scalar-infer-many : List ScalarSignature → ScalarContext → Nat → List ScalarExpression →
+                     Either ScalarCheckError ScalarContext
+scalar-infer-many _ context _ [] = Right context
+scalar-infer-many signatures context ordinal (expression ∷ rest) =
+  scalar-infer signatures context expression
+    | Left err = Left (ScalarBindingFailure ordinal err)
+    | Right representation = scalar-infer-many signatures (scalar-extend-context context representation) (S ordinal) rest
+
+data CheckedScalarFunction :: Set
+  ScalarChecked : ScalarFunction → ScalarContext → CheckedScalarFunction
+
+scalar-checked-source : CheckedScalarFunction → ScalarFunction
+scalar-checked-source (ScalarChecked source _) = source
+
+scalar-checked-context : CheckedScalarFunction → ScalarContext
+scalar-checked-context (ScalarChecked _ context) = context
+
+| Check target capability separately from representation inference.
+scalar-signatures-wide? : List ScalarSignature → Bool
+scalar-signatures-wide? [] = False
+scalar-signatures-wide? (ScalarContract _ params result ∷ rest) =
+  scalar-wide-any? (result ∷ params) or scalar-signatures-wide? rest
+scalar-signatures-wide? (ScalarVariadicContract _ params result ∷ rest) =
+  scalar-wide-any? (result ∷ params) or scalar-signatures-wide? rest
+scalar-signatures-wide? (ScalarDataContract _ _ _ ∷ rest) = scalar-signatures-wide? rest
+scalar-signatures-wide? (ScalarStorageContract _ _ _ _ ∷ rest) = scalar-signatures-wide? rest
+scalar-signatures-wide? (ScalarTLSContract _ _ ∷ rest) = scalar-signatures-wide? rest
+scalar-signatures-wide? (ScalarTLSStorageContract _ _ _ ∷ rest) = scalar-signatures-wide? rest
+
+scalar-signature-feature? : FPFeature → List ScalarSignature → Bool
+scalar-signature-feature? feature signatures =
+  vector-mode-avx? (fp-vector-mode feature) or not (scalar-signatures-wide? signatures)
+
+scalar-expression-feature? : FPFeature → ScalarExpression → Bool
+scalar-expression-feature? feature (ScalarFused _ _ _ _ _) = fp-fma? feature
+scalar-expression-feature? feature (VectorFused _ _ _ _ _) = fp-fma? feature
+scalar-expression-feature? feature (WideFused _ _ _ _ _) = fp-fma? feature
+scalar-expression-feature? _ _ = True
+
+scalar-expressions-feature? : FPFeature → List ScalarExpression → Bool
+scalar-expressions-feature? _ [] = True
+scalar-expressions-feature? feature (expr ∷ rest) =
+  scalar-expression-feature? feature expr and scalar-expressions-feature? feature rest
+
+scalar-check-function : List ScalarSignature → ScalarFunction →
+                         Either ScalarCheckError CheckedScalarFunction
+scalar-check-function signatures source
+  | not (scalar-valid-variadic-signature? (scalar-signature source) and
+      scalar-va-scopes? (scalar-variadic? source) (scalar-parameters source) (scalar-expressions source)) ->
+      Left (ScalarInvalidVariadic (scalar-owner source))
+  | nat-less? scalar-max-params (length (scalar-parameters source)) ->
+      Left (ScalarTooManyParameters (length (scalar-parameters source)))
+  | nat-less? scalar-max-locals (length (scalar-expressions source)) ->
+      Left (ScalarTooManyLocals (length (scalar-expressions source)))
+  | otherwise ->
+      encode-linker-name (scalar-owner source)
+        | Left _ = Left (ScalarInvalidName (scalar-owner source))
+        | Right _ =
+            scalar-infer-many signatures (ScalarTypes (scalar-parameters source) []) 0
+              (scalar-expressions source)
+              | Left err = Left err
+              | Right context =
+                  scalar-require-type context (scalar-return source) (scalar-result source)
+                    | Left err = Left err
+                    | Right _ = Right (ScalarChecked source context)
+
+scalar-names : List ScalarFunction → List String
+scalar-names [] = []
+scalar-names (source ∷ rest) = scalar-owner source ∷ scalar-names rest
+
+scalar-check-many : List ScalarSignature → List ScalarFunction →
+                    Either ScalarCheckError (List CheckedScalarFunction)
+scalar-check-many _ [] = Right []
+scalar-check-many signatures (source ∷ rest) =
+  scalar-check-function signatures source
+    | Left err = Left err
+    | Right checked =
+        scalar-check-many signatures rest
+          | Left err = Left err
+          | Right others = Right (checked ∷ others)
+
+scalar-check-module : FPFeature → List ScalarFunction →
+                      Either ScalarCheckError (List CheckedScalarFunction)
+scalar-check-module feature sources
+  | not (scalar-feature-enabled? feature) -> Left ScalarFeatureUnavailable
+  | not (scalar-signature-feature? feature (scalar-signatures sources)) -> Left WideABIUnavailable
+  | nat-equal? (length sources) 0 -> Left ScalarEmptyModule
+  | nat-less? scalar-max-functions (length sources) ->
+      Left (ScalarTooManyFunctions (length sources))
+  | otherwise ->
+      first-duplicate-string (scalar-names sources)
+        | Just name = Left (ScalarDuplicateName name)
+        | Nothing =
+            scalar-check-many (scalar-signatures sources) sources
+              | Left err = Left err
+              | Right checked = scalar-check-packed-feature feature checked
+
+scalar-check-packed-feature : FPFeature → List CheckedScalarFunction →
+                              Either ScalarCheckError (List CheckedScalarFunction)
+scalar-check-packed-feature _ [] = Right []
+scalar-check-packed-feature feature (checked ∷ rest)
+  | not (scalar-expressions-feature? feature (scalar-expressions (scalar-checked-source checked))) -> Left FusedFeatureUnavailable
+  | not (packed-feature-enabled? feature) and
+      scalar-vector-any? (scalar-context-params (scalar-checked-context checked) ++
+                         scalar-context-locals (scalar-checked-context checked)) ->
+      Left PackedFeatureUnavailable
+  | otherwise ->
+      scalar-check-packed-feature feature rest
+        | Left err = Left err
+        | Right others = Right (checked ∷ others)

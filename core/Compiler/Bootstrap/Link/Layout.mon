@@ -156,6 +156,10 @@ relocation-kind=? : RelocationKind → RelocationKind → Bool
 relocation-kind=? Absolute64 Absolute64 = True
 relocation-kind=? PCRelative32 PCRelative32 = True
 relocation-kind=? PLTRelative32 PLTRelative32 = True
+relocation-kind=? TLSLocalOffset32 TLSLocalOffset32 = True
+relocation-kind=? GOTRelative32 GOTRelative32 = True
+relocation-kind=? TLSInitialExec32 TLSInitialExec32 = True
+relocation-kind=? TLSGeneralDynamic32 TLSGeneralDynamic32 = True
 relocation-kind=? _ _ = False
 
 

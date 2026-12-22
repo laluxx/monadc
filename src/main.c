@@ -43,6 +43,7 @@
 #include "runtime.h"
 #include "spirv.h"
 #include "tooling/format.h"
+#include "tooling/host_process.h"
 #include "tooling/linker/monad_linker.h"
 #include "tooling/lint.h"
 #include "tooling/test_command.h"
@@ -7173,6 +7174,138 @@ void cmd_eval(CompilerFlags *flags) {
   exit(ok ? 0 : 1);
 }
 
+/* Bootstrap the source-owned backend once per exact compiler/runtime/Core
+ * input set. The resulting process compiles user source without LLVM or a
+ * host assembler/linker. Every failed stage is returned to the caller. */
+static int compile_owned_x86_64(CompilerFlags *flags) {
+#if !defined(__linux__) || !defined(__x86_64__)
+  emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                    flags->input_file, NULL,
+                    "--backend=x86-64 requires a Linux x86-64 host");
+  return 1;
+#else
+  if (!flags->input_file ||
+      (flags->mode != CMD_COMPILE && flags->mode != CMD_RUN) ||
+      flags->emit_ir || flags->emit_bc || flags->emit_asm || flags->emit_obj ||
+      flags->emit_json || flags->emit_typst || flags->emit_bytecode ||
+      flags->test_mode || flags->jit || flags->start_repl) {
+    emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                      flags->input_file, NULL,
+                      "--backend=x86-64 accepts SOURCE.mon [-o EXECUTABLE] "
+                      "or run SOURCE.mon; emit/test/interactive modes are unsupported");
+    return 1;
+  }
+  char *core = monad_core_dir();
+  char *entry = core ? path_join_dup(core, "Compiler/Driver/NativeCli.mon") : NULL;
+  char *output = flags->output_name ? strdup(flags->output_name)
+                                   : get_default_executable_path(flags->input_file);
+  struct stat source_info, output_info;
+  if (!output || (stat(flags->input_file, &source_info) == 0 &&
+      stat(output, &output_info) == 0 && source_info.st_dev == output_info.st_dev &&
+      source_info.st_ino == output_info.st_ino)) {
+    emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                      flags->input_file, NULL, "executable output must differ from the input source");
+    free(output); free(entry); free(core);
+    return 1;
+  }
+  if (!entry || !file_exists(entry)) {
+    emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                      flags->input_file, NULL, "native compiler source Compiler/Driver/NativeCli.mon is unavailable");
+    free(output); free(entry); free(core);
+    return 1;
+  }
+  HeaderPathList sources = {0};
+  bool inventoried = header_collect_paths(core, &sources);
+  if (sources.count > 1)
+    qsort(sources.items, sources.count, sizeof(char *), header_path_compare);
+  char self[4096] = {0};
+  ssize_t self_length = readlink("/proc/self/exe", self, sizeof(self) - 1);
+  if (self_length > 0) self[self_length] = '\0';
+  uint64_t fingerprint = file_content_fingerprint(self[0] ? self : g_program_path);
+  char *runtime = runtime_archive_path();
+  fingerprint ^= file_content_fingerprint(runtime);
+  free(runtime);
+  for (size_t i = 0; i < sources.count; i++) {
+    fingerprint ^= file_content_fingerprint(sources.items[i]);
+    fingerprint *= UINT64_C(1099511628211);
+  }
+  header_paths_free(&sources);
+  char *parent = dirname_dup(core);
+  char *frontend = path_join_dup(parent, "make");
+  char *cache = NULL;
+  if (file_exists(frontend)) {
+    char *build = path_join_dup(parent, "build");
+    monad_mkdir(build);
+    cache = path_join_dup(build, "native");
+    free(build);
+  } else {
+    const char *home = getenv("HOME");
+    if (home && *home) {
+      ensure_cache_dir(home);
+      cache = path_join_dup(home, ".cache/monad/native");
+    }
+  }
+  free(frontend);
+  if (!inventoried || !cache || (monad_mkdir(cache) != 0 && errno != EEXIST)) {
+    emit_driver_error(flags, MON_DIAG_CLI_FILE_CREATE_FAILED, flags->input_file,
+                      NULL, "cannot prepare the native compiler cache");
+    free(cache); free(parent); free(output); free(entry); free(core);
+    return 1;
+  }
+  char leaf[80];
+  snprintf(leaf, sizeof(leaf), "monadc-x86-64-%016llx", (unsigned long long)fingerprint);
+  char *compiler = path_join_dup(cache, leaf);
+  int status = 1;
+  if (!file_exists(compiler)) {
+    char temporary_leaf[112];
+    snprintf(temporary_leaf, sizeof(temporary_leaf), "%s-%ld", leaf, (long)getpid());
+    char *temporary = path_join_dup(cache, temporary_leaf);
+    char *includes = path_join_dup(parent, "src/embed/include");
+    const char *old_includes = getenv("CPATH");
+    char *saved_includes = old_includes ? strdup(old_includes) : NULL;
+    if (dir_exists(includes)) {
+      size_t size = strlen(includes) + (old_includes ? strlen(old_includes) : 0) + 2;
+      char *combined = malloc(size);
+      if (combined) {
+        snprintf(combined, size, "%s%s%s", includes, old_includes ? ":" : "",
+                 old_includes ? old_includes : "");
+        monad_setenv("CPATH", combined);
+        free(combined);
+      }
+    }
+    CompilerFlags bootstrap = {0};
+    bootstrap.mode = CMD_COMPILE;
+    bootstrap.input_file = entry;
+    bootstrap.output_name = temporary;
+    bootstrap.optimization_level = 2;
+    bootstrap.diagnostic_policy = flags->diagnostic_policy;
+    bool built = compile(&bootstrap);
+    monad_setenv("CPATH", saved_includes ? saved_includes : "");
+    free(saved_includes); free(includes);
+    if (!built || !file_exists(temporary) || rename(temporary, compiler) != 0) {
+      unlink(temporary);
+      free(temporary);
+      goto done;
+    }
+    free(temporary);
+  }
+  {
+    char *arguments[] = {compiler, flags->input_file, "-o", output, NULL};
+    status = host_process_run(compiler, arguments);
+    if (status < 0) {
+      emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,
+                        flags->input_file, NULL, "cannot execute the native compiler");
+      status = 1;
+    }
+    if (status == 0 && (flags->mode == CMD_RUN || flags->run_after_compile))
+      status = cmd_run_executable_with_policy(output, &flags->diagnostic_policy);
+  }
+done:
+  free(compiler); free(cache); free(parent); free(output); free(entry); free(core);
+  return status;
+#endif
+}
+
 int main(int argc, char **argv) {
   if (argc > 0)
     g_program_path = argv[0];
@@ -7203,6 +7336,8 @@ int main(int argc, char **argv) {
   reader_syntax_set_diagnostic_policy(&flags.diagnostic_policy);
   env_require_explicit_effect_arrows(!flags.allow_implicit_effects);
   g_active_build_flags = &flags;
+  if (flags.native_x86_64)
+    return compile_owned_x86_64(&flags);
   switch (flags.mode) {
   case CMD_REPL:
     if (flags.attach_pid)

@@ -1,0 +1,432 @@
+;;; Audit.mon --- independent control-transfer and physical envelope admission.
+;;; Rebuild the frame from source, verify the exact edge operand mapping
+;;; (including staging and target indices), check the terminator shape.
+;;; Body accesses cannot reach homes outside its own logical scope or any
+;;; edge staging bank, including when a compatible body bank is reused. The old scalar audit certifies typed widths and call reservation
+;;; balance separately. This is not a full numerical equivalence proof.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.Target.X64.PointerMemory
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.VariadicABI
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.MemoryAudit
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.ValueLiveness
+import Compiler.Support.NatSet
+import Compiler.Pass.TypedCFG.Parallel
+import Compiler.Pass.TypedCFG.Lower
+
+module Compiler.Pass.TypedCFG.Audit where
+
+data CFGAuditError :: Set
+  CFGAuditSource : CFGCheckError → CFGAuditError
+  CFGAuditPrologue : CFGAuditError
+  CFGAuditShape : CFGAuditError
+  CFGAuditBody : Nat → ScalarAuditError → CFGAuditError
+  CFGAuditScope : Nat → Nat → CFGAuditError
+  CFGAuditTerminator : Nat → CFGAuditError
+
+cfg-range? : Nat → Nat → Nat → Bool
+cfg-range? start count value = nat-leq? start value and nat-less? value (nat-add start count)
+
+| Validate physical ownership independently of bank assignment. In particular
+| stage storage may never alias *any* block body, even if the types agree.
+cfg-frame-slice? : List ScalarType → Nat → List ScalarType → Bool
+cfg-frame-slice? _ _ [] = True
+cfg-frame-slice? homes at (representation ∷ rest) =
+  scalar-at at homes
+    | Nothing = False
+    | Just actual = scalar-type=? actual representation and cfg-frame-slice? homes (S at) rest
+
+cfg-map-disjoint? : List Nat → List Nat → Bool
+cfg-map-disjoint? [] _ = True
+cfg-map-disjoint? (home ∷ rest) others =
+  not (_∈?_ home others) and cfg-map-disjoint? rest others
+
+cfg-map-unique? : List Nat → Bool
+cfg-map-unique? [] = True
+cfg-map-unique? (home ∷ rest) = not (_∈?_ home rest) and cfg-map-unique? rest
+
+cfg-map-types? : Nat → List ScalarType → List Nat → List ScalarType → Bool
+cfg-map-types? _ _ [] [] = True
+cfg-map-types? persistent homes (home ∷ rest) (representation ∷ types)
+  | nat-less? home persistent -> False
+  | otherwise ->
+      scalar-at home homes
+        | Nothing = False
+        | Just actual = scalar-type=? actual representation and cfg-map-types? persistent homes rest types
+cfg-map-types? _ _ _ _ = False
+
+cfg-stage-disjoint? : CFGBlockPlacement → List CFGBlockPlacement → Bool
+cfg-stage-disjoint? _ [] = True
+cfg-stage-disjoint? stage (body ∷ rest) =
+  cfg-map-disjoint? (cfg-stage-homes stage) (cfg-body-homes body) and
+  cfg-stage-disjoint? stage rest
+
+| Independent forward logical-owner replay, not an interval reconstruction.
+| An overwritten value can never be read later. Inputs at the defining
+| instruction are held distinct from its destination (inclusive boundary).
+data CFGHomeOwner :: Set
+  CFGOwnedBy : Nat → Nat → CFGHomeOwner
+
+cfg-replay-initial : Nat → List Nat → List CFGHomeOwner
+cfg-replay-initial _ [] = []
+cfg-replay-initial logical (home ∷ rest) =
+  CFGOwnedBy home logical ∷ cfg-replay-initial (S logical) rest
+
+cfg-replay-owner : Nat → List CFGHomeOwner → Maybe Nat
+cfg-replay-owner _ [] = Nothing
+cfg-replay-owner home (CFGOwnedBy actual logical ∷ rest)
+  | nat-equal? home actual -> Just logical
+  | otherwise -> cfg-replay-owner home rest
+
+cfg-replay-input? : CFGFramePlan → CFGBlockPlacement → List CFGHomeOwner → ScalarOperand → Bool
+cfg-replay-input? frame placement owners arg =
+  let globals = length (cfg-frame-params frame) in
+  let logical = cfg-value-id globals globals (length (cfg-placement-params placement)) arg in
+  if nat-less? logical globals then True
+  else cfg-replay-input-owner? logical (cfg-replay-owner (cfg-logical-ordinal frame placement arg) owners)
+
+cfg-replay-input-owner? : Nat → Maybe Nat → Bool
+cfg-replay-input-owner? _ Nothing = False
+cfg-replay-input-owner? logical (Just actual) = nat-equal? logical actual
+
+cfg-replay-inputs? : CFGFramePlan → CFGBlockPlacement → List CFGHomeOwner → List ScalarOperand → Bool
+cfg-replay-inputs? _ _ _ [] = True
+cfg-replay-inputs? frame placement owners (arg ∷ rest) =
+  cfg-replay-input? frame placement owners arg and cfg-replay-inputs? frame placement owners rest
+
+cfg-replay-home-read? : CFGFramePlan → CFGBlockPlacement → Nat → List ScalarOperand → Bool
+cfg-replay-home-read? _ _ _ [] = False
+cfg-replay-home-read? frame placement home (arg ∷ rest) =
+  nat-equal? home (cfg-logical-ordinal frame placement arg) or cfg-replay-home-read? frame placement home rest
+
+cfg-replay-steps? : CFGFramePlan → CFGBlockPlacement → Nat → List CFGHomeOwner →
+                    List CheckedCFGStep → List ScalarOperand → Bool
+cfg-replay-steps? frame placement _ owners [] terminal = cfg-replay-inputs? frame placement owners terminal
+cfg-replay-steps? frame placement local owners (step ∷ rest) terminal
+  | not (cfg-replay-inputs? frame placement owners (cfg-step-operands step)) -> False
+  | cfg-step-defines? step ->
+      scalar-at local (cfg-local-homes placement)
+        | Nothing = False
+        | Just home =
+            if cfg-replay-home-read? frame placement home (cfg-step-operands step) then False
+            else
+              let logical = nat-add (length (cfg-frame-params frame ++ cfg-placement-params placement)) local in
+              cfg-replay-steps? frame placement (S local) (CFGOwnedBy home logical ∷ owners) rest terminal
+  | otherwise -> cfg-replay-steps? frame placement local owners rest terminal
+
+cfg-replay-block? : CFGFramePlan → CFGBlockPlacement → CheckedCFGBlock → Bool
+cfg-replay-block? frame placement block =
+  let term = cfg-block-term (cfg-checked-block-source block) in
+  cfg-replay-steps? frame placement 0
+    (cfg-replay-initial (length (cfg-frame-params frame)) (cfg-param-homes placement))
+    (cfg-checked-steps block) (cfg-term-operands term ++ cfg-edge-operands term)
+
+cfg-check-placements? : CFGFramePlan → List CheckedCFGBlock → List CFGBlockPlacement → Bool
+cfg-check-placements? _ [] [] = True
+cfg-check-placements? frame (block ∷ blocks) (placement ∷ rest) =
+  let persistent = length (cfg-frame-params frame ++ cfg-frame-cells frame) in
+  let homes = cfg-frame-homes frame in
+  let params = cfg-block-params (cfg-checked-block-source block) in
+  let locals = scalar-context-locals (cfg-checked-context block) in
+  scalar-type-list=? params (cfg-placement-params placement) and
+  scalar-type-list=? locals (cfg-placement-locals placement) and
+  cfg-map-types? persistent homes (cfg-param-homes placement) params and
+  cfg-map-types? persistent homes (cfg-local-homes placement) locals and
+  cfg-map-types? persistent homes (cfg-stage-homes placement) params and
+  cfg-map-unique? (cfg-param-homes placement) and
+  cfg-map-unique? (cfg-stage-homes placement) and
+  cfg-stage-disjoint? placement (cfg-frame-placements frame) and
+  cfg-replay-block? frame placement block and
+  cfg-check-placements? frame blocks rest
+cfg-check-placements? _ _ _ = False
+
+
+cfg-physical-plan? : CFGFramePlan → Bool
+cfg-physical-plan? frame =
+  cfg-frame-physical frame
+    | ScalarHomes count stride total =
+        nat-equal? count (length (cfg-frame-params frame)) and
+        nat-equal? total (length (cfg-frame-homes frame)) and
+        nat-equal? stride (scalar-home-stride (scalar-home-plan [] (cfg-frame-homes frame)))
+    | _ = False
+
+cfg-audit-frame? : CheckedCFGFunction → CFGFramePlan → Bool
+cfg-audit-frame? checked frame =
+  let source = cfg-checked-source checked in
+  scalar-type-list=? (cfg-params source) (cfg-frame-params frame) and
+  scalar-type-list=? (cfg-cells source) (cfg-frame-cells frame) and
+  cfg-frame-slice? (cfg-frame-homes frame) 0 (cfg-params source ++ cfg-cells source) and
+  nat-leq? (length (cfg-frame-homes frame)) cfg-max-homes and
+  cfg-physical-plan? frame and
+  cfg-check-placements? frame (cfg-checked-blocks checked) (cfg-frame-placements frame)
+
+cfg-body-home? : CFGFramePlan → CFGBlockPlacement → Bool → Nat → Bool
+cfg-body-home? frame placement False ordinal =
+  nat-less? ordinal (length (cfg-frame-params frame ++ cfg-frame-cells frame)) or
+  _∈?_ ordinal (cfg-body-homes placement)
+cfg-body-home? frame placement True ordinal =
+  cfg-range? (length (cfg-frame-params frame)) (length (cfg-frame-cells frame)) ordinal or
+  _∈?_ ordinal (cfg-local-homes placement)
+
+cfg-body-address? : CFGFramePlan → CFGBlockPlacement → Bool → EffectiveAddress → Bool
+cfg-body-address? frame placement write (BaseAddress RBP (negsuc magnitude)) =
+  divide-positive (S magnitude) (scalar-home-stride (cfg-frame-physical frame))
+    | Divided (S ordinal) Z = cfg-body-home? frame placement write ordinal
+    | _ = False
+cfg-body-address? _ _ True (BaseAddress RSP (pos _)) = True
+cfg-body-address? _ _ _ _ = False
+
+cfg-body-fp-source? : CFGFramePlan → CFGBlockPlacement → FPSource → Bool
+cfg-body-fp-source? _ _ (XMMSource _) = True
+cfg-body-fp-source? frame placement (FPMemorySource address) = cfg-body-address? frame placement False address
+
+cfg-body-sse? : CFGFramePlan → CFGBlockPlacement → SSEInstruction → Bool
+cfg-body-sse? frame placement (ScalarMove _ _ source) = cfg-body-fp-source? frame placement source
+cfg-body-sse? frame placement (ScalarArithmetic _ _ _ source) = cfg-body-fp-source? frame placement source
+cfg-body-sse? frame placement (ScalarSqrt _ _ source) = cfg-body-fp-source? frame placement source
+cfg-body-sse? frame placement (ScalarUCompare _ _ source) = cfg-body-fp-source? frame placement source
+cfg-body-sse? frame placement (ScalarStore _ address _) = cfg-body-address? frame placement True address
+cfg-body-sse? frame placement (ScalarWiden32 _ source) = cfg-body-fp-source? frame placement source
+cfg-body-sse? frame placement (ScalarNarrow64 _ source) = cfg-body-fp-source? frame placement source
+cfg-body-sse? _ _ _ = True
+
+cfg-body-packed? : CFGFramePlan → CFGBlockPlacement → PackedInstruction → Bool
+cfg-body-packed? frame placement (PackedLoad _ address) = cfg-body-address? frame placement False address
+cfg-body-packed? frame placement (PackedStore address _) = cfg-body-address? frame placement True address
+cfg-body-packed? _ _ _ = True
+
+cfg-body-wide? : CFGFramePlan → CFGBlockPlacement → WideInstruction → Bool
+cfg-body-wide? frame placement (WideLoad address) = cfg-body-address? frame placement False address
+cfg-body-wide? frame placement (WideStore address) = cfg-body-address? frame placement True address
+cfg-body-wide? frame placement (WideArithmetic _ _ left right) =
+  cfg-body-address? frame placement False left and cfg-body-address? frame placement False right
+cfg-body-wide? frame placement (WideIntegerMask _ left right) =
+  cfg-body-address? frame placement False left and cfg-body-address? frame placement False right
+cfg-body-wide? frame placement (WideFloatingMask _ left right) =
+  cfg-body-address? frame placement False left and cfg-body-address? frame placement False right
+cfg-body-wide? frame placement (WideImmediateShift _ address _) = cfg-body-address? frame placement False address
+cfg-body-wide? frame placement (WideSquareRoot address) = cfg-body-address? frame placement False address
+cfg-body-wide? frame placement (WideLaneShuffle address _) = cfg-body-address? frame placement False address
+cfg-body-wide? frame placement (WideQwordPermute address _) = cfg-body-address? frame placement False address
+cfg-body-wide? frame placement (WidePrivateGather table offsets) =
+  cfg-body-address? frame placement False table and cfg-body-address? frame placement False offsets
+cfg-body-wide? frame placement (WideFold _ address) = cfg-body-address? frame placement False address
+cfg-body-wide? frame placement (WideBitSelect mask yes no) =
+  cfg-body-address? frame placement False mask and cfg-body-address? frame placement False yes and
+  cfg-body-address? frame placement False no
+
+cfg-pointer-scope? : CFGFramePlan → CFGBlockPlacement → PointerMachine → Bool
+cfg-pointer-scope? frame placement (PointerAddressOf _ _ base index) =
+  cfg-body-address? frame placement False base and cfg-body-address? frame placement False index
+cfg-pointer-scope? frame placement (PointerRead _ base) = cfg-body-address? frame placement False base
+cfg-pointer-scope? frame placement (PointerWrite _ base value) =
+  cfg-body-address? frame placement False base and cfg-body-address? frame placement False value
+cfg-pointer-scope? frame placement (PointerReadSmall _ _ base) = cfg-body-address? frame placement False base
+cfg-pointer-scope? frame placement (PointerWriteSmall _ base value) =
+  cfg-body-address? frame placement False base and cfg-body-address? frame placement False value
+cfg-pointer-scope? frame placement (PointerGatherQWords _ base offsets) =
+  cfg-body-address? frame placement False base and cfg-body-address? frame placement False offsets
+
+cfg-var-homes-scope? : CFGFramePlan → CFGBlockPlacement → List EffectiveAddress → Bool
+cfg-var-homes-scope? _ _ [] = True
+cfg-var-homes-scope? frame placement (home ∷ rest) =
+  cfg-body-address? frame placement False home and cfg-var-homes-scope? frame placement rest
+
+cfg-var-target-scope? : CFGFramePlan → CFGBlockPlacement → Maybe EffectiveAddress → Bool
+cfg-var-target-scope? _ _ Nothing = True
+cfg-var-target-scope? frame placement (Just home) = cfg-body-address? frame placement False home
+
+cfg-body-instruction? : CFGFramePlan → CFGBlockPlacement → ScalarMachine → Bool
+cfg-body-instruction? frame placement (ScalarVariadicInvoke _ target _ _ homes) =
+  cfg-var-target-scope? frame placement target and cfg-var-homes-scope? frame placement homes
+cfg-body-instruction? frame placement (ScalarVARead _ home) = cfg-body-address? frame placement False home
+cfg-body-instruction? frame placement (ScalarVACopyHomes destination source) =
+  cfg-body-address? frame placement False destination and cfg-body-address? frame placement False source
+cfg-body-instruction? frame placement (ScalarDataWrite _ _ home) =
+  cfg-body-address? frame placement False home
+cfg-body-instruction? frame placement (ScalarGOTDataWrite _ _ home) =
+  cfg-body-address? frame placement False home
+cfg-body-instruction? frame placement (ScalarTLSDataWrite _ _ home) =
+  cfg-body-address? frame placement False home
+cfg-body-instruction? frame placement (ScalarTLSIEDataWrite _ _ home) =
+  cfg-body-address? frame placement False home
+cfg-body-instruction? frame placement (ScalarTLSGDDataWrite _ _ home) =
+  cfg-body-address? frame placement False home
+cfg-body-instruction? frame placement (ScalarExternalMemory instruction) =
+  cfg-pointer-scope? frame placement instruction
+cfg-body-instruction? frame placement (ScalarPopcountHome _ address) = cfg-body-address? frame placement False address
+cfg-body-instruction? frame placement (ScalarLoadWord _ address) = cfg-body-address? frame placement False address
+cfg-body-instruction? frame placement (ScalarStoreWord address _) = cfg-body-address? frame placement True address
+cfg-body-instruction? frame placement (ScalarSSE instruction) = cfg-body-sse? frame placement instruction
+cfg-body-instruction? frame placement (ScalarPacked instruction) = cfg-body-packed? frame placement instruction
+cfg-body-instruction? frame placement (ScalarQwordBinary _ _ left right) =
+  cfg-body-address? frame placement False left and cfg-body-address? frame placement False right
+cfg-body-instruction? frame placement (ScalarConvertHome _ _ source) =
+  cfg-body-address? frame placement False source
+cfg-body-instruction? frame placement (ScalarQwordConvert _ _ source) =
+  cfg-body-address? frame placement False source
+cfg-body-instruction? frame placement (ScalarTrigHome _ _ source) =
+  cfg-body-address? frame placement False source
+cfg-body-instruction? frame placement (ScalarQwordDivideConstant _ _ operand _) =
+  cfg-body-address? frame placement False operand
+cfg-body-instruction? frame placement (ScalarFusedWide _ left right addend) =
+  cfg-body-address? frame placement False left and cfg-body-address? frame placement False right and
+  cfg-body-address? frame placement False addend
+cfg-body-instruction? frame placement (ScalarFusedWideAssign _ left right addend dest) =
+  cfg-body-address? frame placement False left and cfg-body-address? frame placement False right and
+  cfg-body-address? frame placement False addend and cfg-body-address? frame placement True dest
+cfg-body-instruction? frame placement (ScalarWide instruction) = cfg-body-wide? frame placement instruction
+cfg-body-instruction? frame placement (ScalarYMMCaptureHome address) =
+  cfg-body-address? frame placement True address
+cfg-body-instruction? frame placement (ScalarYMMRead _ address) =
+  cfg-body-address? frame placement False address
+cfg-body-instruction? frame placement (ScalarYMMWrite address _) =
+  cfg-body-address? frame placement True address
+cfg-body-instruction? frame placement (ScalarWideAssign producer destination) =
+  cfg-body-wide? frame placement producer and cfg-body-address? frame placement True destination
+cfg-body-instruction? _ _ _ = True
+
+cfg-body-first-violation : CFGFramePlan → CFGBlockPlacement → Nat → List ScalarMachine → Maybe Nat
+cfg-body-first-violation _ _ _ [] = Nothing
+cfg-body-first-violation frame placement ordinal (instruction ∷ rest)
+  | cfg-body-instruction? frame placement instruction ->
+      cfg-body-first-violation frame placement (S ordinal) rest
+  | otherwise -> Just ordinal
+
+cfg-audit-bounds : CFGFramePlan → ScalarFrameBounds
+cfg-audit-bounds frame = ScalarBounds (cfg-frame-homes frame)
+  (scalar-home-stride (cfg-frame-physical frame)) (scalar-parameter-slots (cfg-frame-params frame))
+
+cfg-body-calls : List TypedCFGStep → List String
+cfg-body-calls [] = []
+cfg-body-calls (CFGValue (ScalarCall name _) ∷ rest) = name ∷ cfg-body-calls rest
+cfg-body-calls (CFGValue (ScalarIndirectCall prototype _ _) ∷ rest) = prototype ∷ cfg-body-calls rest
+cfg-body-calls (_ ∷ rest) = cfg-body-calls rest
+
+cfg-audit-prologue : List ScalarSignature → CFGFramePlan → List ScalarMachine → Either CFGAuditError ()
+cfg-audit-prologue signatures frame (ScalarEnterFrame bytes ∷ rest)
+  | not (nat-equal? bytes (cfg-frame-bytes frame)) -> Left CFGAuditPrologue
+  | not (external-effects=? [] (external-machine-effects rest)) -> Left CFGAuditPrologue
+  | otherwise ->
+      scalar-audit-machine-tail signatures (cfg-audit-bounds frame) 0 ScalarIdle [] (rest ++ [ScalarLeaveFrame])
+        | Left _ = Left CFGAuditPrologue
+        | Right _ = Right ()
+cfg-audit-prologue _ _ _ = Left CFGAuditPrologue
+
+cfg-audit-prologue-for : Bool → List ScalarSignature → CFGFramePlan → List ScalarMachine → Either CFGAuditError ()
+cfg-audit-prologue-for False signatures frame machine = cfg-audit-prologue signatures frame machine
+cfg-audit-prologue-for True signatures frame (ScalarEnterFrame bytes ∷ ScalarVASave ordinary ∷ rest)
+  | nat-equal? bytes (variadic-frame-size True ordinary) ->
+      cfg-audit-prologue signatures frame (ScalarEnterFrame ordinary ∷ rest)
+  | otherwise -> Left CFGAuditPrologue
+cfg-audit-prologue-for True _ _ _ = Left CFGAuditPrologue
+
+| Check actual handoff records against logical operands, not an
+| independently supplied certificate or the byte emitter's copy order.
+cfg-audit-moves? : CFGFramePlan → CFGBlockPlacement → List Nat → List Nat → List ScalarType →
+                   List ScalarOperand → List CFGMove → Bool
+cfg-audit-moves? _ _ [] [] [] [] [] = True
+cfg-audit-moves? frame source (stage ∷ stages) (dest ∷ destinations) (representation ∷ types) (arg ∷ args) (CFGParallelMove actual from temporary to ∷ moves) =
+  (and (scalar-type=? actual representation)
+    (and (nat-equal? from (cfg-logical-ordinal frame source arg))
+      (and (nat-equal? temporary stage)
+        (and (nat-equal? to dest)
+             (cfg-audit-moves? frame source stages destinations types args moves)))))
+cfg-audit-moves? _ _ _ _ _ _ _ = False
+
+cfg-audit-edge? : CFGFramePlan → CFGBlockPlacement → TypedCFGEdge → CFGTransfer → Bool
+cfg-audit-edge? frame source (CFGEdge target args) (CFGHandoff actual moves)
+  | not (nat-equal? actual target) -> False
+  | otherwise ->
+      scalar-at target (cfg-frame-placements frame)
+        | Nothing = False
+        | Just dest = cfg-audit-moves? frame source (cfg-stage-homes dest)
+            (cfg-param-homes dest) (cfg-placement-params dest) args moves
+
+cfg-audit-term? : CFGFramePlan → ScalarType → CFGBlockPlacement → TypedCFGTerminator → CFGMachineTerm → Bool
+cfg-audit-term? frame result placement (CFGReturn arg) (CFGMachineReturn actual ordinal) =
+  scalar-type=? actual result and nat-equal? ordinal (cfg-logical-ordinal frame placement arg)
+cfg-audit-term? frame _ placement (CFGJump edge) (CFGMachineJump transfer) =
+  cfg-audit-edge? frame placement edge transfer
+cfg-audit-term? frame _ placement (CFGBranch condition yes no) (CFGMachineBranch actual take alternate) =
+  nat-equal? actual (cfg-logical-ordinal frame placement condition) and
+    cfg-audit-edge? frame placement yes take and cfg-audit-edge? frame placement no alternate
+cfg-audit-term? _ _ _ CFGTrap CFGMachineTrap = True
+cfg-audit-term? _ _ _ _ _ = False
+
+cfg-audit-block-body : List ScalarSignature → CFGFramePlan → CFGBlockPlacement → Nat →
+                      TypedCFGBlock → List ScalarMachine → Either CFGAuditError ()
+cfg-audit-block-body signatures frame placement ordinal source body =
+  cfg-body-first-violation frame placement 0 body
+    | Just at = Left (CFGAuditScope ordinal at)
+    | Nothing =
+        scalar-audit-machine-tail signatures (cfg-audit-bounds frame) 0 ScalarIdle (cfg-body-calls (cfg-block-steps source)) (body ++ (ScalarLeaveFrame ∷ []))
+          | Left err = Left (CFGAuditBody ordinal err)
+          | Right _ =
+              (if (and (external-effects=? (external-cfg-effects (cfg-block-home-plan frame placement) (cfg-block-steps source))
+                           (external-machine-effects body))
+                       (external-cfg-arguments-match? (cfg-block-home-plan frame placement) (cfg-block-steps source) body))
+                  (Right ())
+                  (Left (CFGAuditBody ordinal ScalarAuditExternalSchedule)))
+
+cfg-audit-blocks : List ScalarSignature → CFGFramePlan → ScalarType → Nat →
+                   List CheckedCFGBlock → List CFGBlockPlacement → List CFGMachineBlock →
+                   Either CFGAuditError ()
+cfg-audit-blocks _ _ _ _ [] [] [] = Right ()
+cfg-audit-blocks signatures frame result ordinal (checked ∷ blocks) (placement ∷ placements) (CFGMachineBody body term ∷ machine)
+  | not (cfg-audit-term? frame result placement (cfg-block-term (cfg-checked-block-source checked)) term) ->
+      Left (CFGAuditTerminator ordinal)
+  | otherwise ->
+      cfg-audit-block-body signatures frame placement ordinal (cfg-checked-block-source checked) body
+        | Left err = Left err
+        | Right _ = cfg-audit-blocks signatures frame result (S ordinal) blocks placements machine
+cfg-audit-blocks _ _ _ _ _ _ _ = Left CFGAuditShape
+
+cfg-audit-checked : List ScalarSignature → CheckedCFGFunction → CFGMachineFunction → Either CFGAuditError ()
+cfg-audit-checked signatures checked machine =
+  cfg-audit-checked-in-frame signatures checked (cfg-build-frame checked) machine
+
+cfg-audit-checked-in-frame : List ScalarSignature → CheckedCFGFunction → CFGFramePlan →
+                             CFGMachineFunction → Either CFGAuditError ()
+cfg-audit-checked-in-frame signatures checked frame (CFGMachine prologue machine) =
+  cfg-audit-checked-frame signatures checked frame prologue machine
+
+cfg-audit-checked-frame : List ScalarSignature → CheckedCFGFunction → CFGFramePlan →
+                          List ScalarMachine → List CFGMachineBlock → Either CFGAuditError ()
+cfg-audit-checked-frame signatures checked frame prologue machine
+  | not (cfg-audit-frame? checked frame) -> Left CFGAuditShape
+  | otherwise ->
+      cfg-audit-prologue-for (cfg-variadic? (cfg-checked-source checked)) signatures frame prologue
+        | Left err = Left err
+        | Right _ =
+            cfg-audit-blocks signatures frame (cfg-result (cfg-checked-source checked)) 0
+              (cfg-checked-blocks checked) (cfg-frame-placements frame) machine
+
+
+audit-cfg-function : FPFeature → List ScalarSignature → TypedCFGFunction → CFGMachineFunction →
+                     Either CFGAuditError ()
+audit-cfg-function feature signatures source machine =
+  cfg-check-function feature signatures source
+    | Left err = Left (CFGAuditSource err)
+    | Right checked = cfg-audit-checked signatures checked machine

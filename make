@@ -10258,7 +10258,7 @@ BOOTSTRAP_INPUTS = (
 )
 
 BOOTSTRAP_STAGE0_TEST = "core/Compiler/Test/TextFrontend.mon"
-BOOTSTRAP_STAGE1_ENTRY = "core/Compiler/Driver/Cli.mon"
+BOOTSTRAP_STAGE1_ENTRY = "core/Compiler/Driver/NativeCli.mon"
 BOOTSTRAP_STAGE0_CHECKS = (
     ("text-driver", "core/Compiler/Bootstrap/Text/Driver.mon"),
     ("runtime-hir-backend", "core/Compiler/Driver/RuntimeHIR.mon"),
@@ -10327,6 +10327,9 @@ def command_bootstrap(args: list[str], ctx: AppContext) -> int:
         run_dir = bootstrap_root / f"{run_id}-{suffix}"
     for stage in ("stage0", "stage1", "stage2", "smoke"):
         (run_dir / stage).mkdir(parents=True, exist_ok=False)
+    no_host_tools = run_dir / "no-host-tools"
+    no_host_tools.mkdir()
+    native_environment = {"PATH": str(no_host_tools)}
 
     commands: list[dict[str, object]] = []
     stage_results: dict[str, object] = {
@@ -10411,7 +10414,7 @@ def command_bootstrap(args: list[str], ctx: AppContext) -> int:
         if entry_path.is_file() else BOOTSTRAP_STAGE0_CHECKS
     )
     selected_route = (
-        "Compiler.Driver.Cli and its source imports"
+        "Compiler.Driver.NativeCli and its source imports"
         if entry_path.is_file()
         else "restricted Bootstrap.Text frontend + RuntimeHIR object backend; CLI absent"
     )
@@ -10629,7 +10632,7 @@ def command_bootstrap(args: list[str], ctx: AppContext) -> int:
         stage_results[stage] = result
         code = run_recorded(
             f"{stage}-build", [str(compiler), str(entry_path), "-o", str(binary)],
-            compiler_environment,
+            compiler_environment if stage == "stage1" else native_environment,
         )
         result["build_returncode"] = code
         if code != 0 or not binary.is_file() or not os.access(binary, os.X_OK):
@@ -10646,7 +10649,7 @@ def command_bootstrap(args: list[str], ctx: AppContext) -> int:
             program = run_dir / stage / executable_name(name)
             compile_code = run_recorded(
                 f"{stage}-compile-{name}",
-                [str(binary), str(source), "-o", str(program)], {},
+                [str(binary), str(source), "-o", str(program)], native_environment,
             )
             smoke: dict[str, object] = {
                 "source": str(source.relative_to(run_dir)),
@@ -10668,7 +10671,8 @@ def command_bootstrap(args: list[str], ctx: AppContext) -> int:
                 return finish(f"{stage}-failed", 1)
         rejected = run_recorded(
             f"{stage}-reject-Unsupported",
-            [str(binary), str(unsupported), "-o", str(run_dir / stage / "Unsupported")], {},
+            [str(binary), str(unsupported), "-o", str(run_dir / stage / "Unsupported")],
+            native_environment,
         )
         # A launch error or fatal signal does not establish source rejection.
         if rejected <= 0 or rejected in {126, 127}:

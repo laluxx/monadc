@@ -86,8 +86,10 @@ data LiteralAdmissionError :: Set
   RuntimeLiteralOutOfRange : Nat → RuntimeType → Int → LiteralAdmissionError
 
 runtime-int-fits-word? : Int → Bool
-runtime-int-fits-word? (pos magnitude) = magnitude < 9223372036854775808
-runtime-int-fits-word? (negsuc magnitude) = magnitude < 9223372036854775808
+runtime-int-fits-word? (pos magnitude) =
+  nat-less? magnitude 9223372036854775808
+runtime-int-fits-word? (negsuc magnitude) =
+  nat-less? magnitude 9223372036854775808
 
 runtime-int-is-zero? : Int → Bool
 runtime-int-is-zero? (pos Z) = True
@@ -235,8 +237,7 @@ runtime-block-valid? function block =
         (runtime-foreigns function) (runtime-block-parameters block)
         (runtime-block-instructions block))
     (runtime-terminator-valid? function block
-      (_++_ (runtime-block-parameters block)
-        (runtime-instruction-binders (runtime-block-instructions block)))
+      (runtime-block-binders block)
       (runtime-block-terminator block))
 
 runtime-blocks-valid? : RuntimeFunction → List RuntimeBlock → Bool

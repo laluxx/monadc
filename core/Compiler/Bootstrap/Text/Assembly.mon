@@ -15,7 +15,9 @@ import Builtin.Nat
 import Data.Nat
 import Builtin.Bool
 import Builtin.Int
+import Builtin.Maybe
 import Data.Either
+import Data.Maybe
 import Compiler.IR.Operation
 import Compiler.Support.Bytes
 import Compiler.Target.X64.ABI

@@ -1,0 +1,377 @@
+;;; MemoryAudit.mon --- independent external-effect schedule replay.
+;;; Ordinary home shape checks alone cannot authorize arbitrary pointer
+;;; dereferences. Reconstruct the expected external operations directly
+;;; from source, including operands, widths and order relative to calls.
+;;; This does not claim general program equivalence or pointer provenance.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.PointerMemory
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.PointerMemory
+import Compiler.Pass.ScalarFP.Lower
+
+module Compiler.Pass.ScalarFP.MemoryAudit where
+
+data ExternalEffect :: Set
+  ExternalMemoryEffect : PointerMachine → ExternalEffect
+  ExternalCallEffect : String → ExternalEffect
+  ExternalCodeAddressEffect : String → ExternalEffect
+  ExternalGOTCodeAddressEffect : String → ExternalEffect
+  ExternalGlobalAddressEffect : String → ExternalEffect
+  ExternalGOTGlobalAddressEffect : String → ExternalEffect
+  ExternalGlobalReadEffect : String → ScalarType → ExternalEffect
+  ExternalGOTGlobalReadEffect : String → ScalarType → ExternalEffect
+  ExternalGlobalWriteEffect : String → ScalarType → EffectiveAddress → ExternalEffect
+  ExternalGOTGlobalWriteEffect : String → ScalarType → EffectiveAddress → ExternalEffect
+  ExternalTLSAddressEffect : String → ExternalEffect
+  ExternalTLSIEAddressEffect : String → ExternalEffect
+  ExternalTLSGDAddressEffect : String → ExternalEffect
+  ExternalTLSReadEffect : String → ScalarType → ExternalEffect
+  ExternalTLSIEReadEffect : String → ScalarType → ExternalEffect
+  ExternalTLSGDReadEffect : String → ScalarType → ExternalEffect
+  ExternalTLSWriteEffect : String → ScalarType → EffectiveAddress → ExternalEffect
+  ExternalTLSIEWriteEffect : String → ScalarType → EffectiveAddress → ExternalEffect
+  ExternalTLSGDWriteEffect : String → ScalarType → EffectiveAddress → ExternalEffect
+  ExternalIndirectEffect : String → EffectiveAddress → ExternalEffect
+  ExternalVariadicEffect : String → Maybe EffectiveAddress → List ScalarType → List ScalarType →
+                           List EffectiveAddress → ExternalEffect
+  ExternalVAStartEffect : Nat → List ScalarType → ExternalEffect
+  ExternalVAArgEffect : ScalarType → EffectiveAddress → ExternalEffect
+  ExternalVACopyEffect : EffectiveAddress → EffectiveAddress → ExternalEffect
+
+external-home=? : EffectiveAddress → EffectiveAddress → Bool
+external-home=? (BaseAddress RBP (negsuc a)) (BaseAddress RBP (negsuc b)) = nat-equal? a b
+external-home=? _ _ = False
+
+external-displacement=? : Int → Int → Bool
+external-displacement=? (pos a) (pos b) = nat-equal? a b
+external-displacement=? (negsuc a) (negsuc b) = nat-equal? a b
+external-displacement=? _ _ = False
+
+external-extend=? : PointerExtend → PointerExtend → Bool
+external-extend=? PointerZeroExtend PointerZeroExtend = True
+external-extend=? PointerSignExtend PointerSignExtend = True
+external-extend=? _ _ = False
+
+external-gather-policy=? : GatherPolicy → GatherPolicy → Bool
+external-gather-policy=? GatherAuto GatherAuto = True
+external-gather-policy=? GatherScalarized GatherScalarized = True
+external-gather-policy=? _ _ = False
+
+external-pointer=? : PointerMachine → PointerMachine → Bool
+external-pointer=? (PointerAddressOf scale displacement base index)
+  (PointerAddressOf selected actual from by) =
+  nat-equal? (pointer-scale-value scale) (pointer-scale-value selected) and
+  external-displacement=? displacement actual and external-home=? base from and external-home=? index by
+external-pointer=? (PointerRead representation base) (PointerRead actual from) =
+  scalar-type=? representation actual and external-home=? base from
+external-pointer=? (PointerWrite representation base value) (PointerWrite actual from saved) =
+  scalar-type=? representation actual and external-home=? base from and external-home=? value saved
+external-pointer=? (PointerReadSmall width extension base) (PointerReadSmall selected extend from) =
+  nat-equal? (pointer-small-bytes width) (pointer-small-bytes selected) and
+  external-extend=? extension extend and external-home=? base from
+external-pointer=? (PointerWriteSmall width base value) (PointerWriteSmall selected from saved) =
+  nat-equal? (pointer-small-bytes width) (pointer-small-bytes selected) and
+  external-home=? base from and external-home=? value saved
+external-pointer=? (PointerGatherQWords policy base offsets) (PointerGatherQWords selected from indices) =
+  external-gather-policy=? policy selected and external-home=? base from and external-home=? offsets indices
+external-pointer=? _ _ = False
+
+external-var-target=? : Maybe EffectiveAddress → Maybe EffectiveAddress → Bool
+external-var-target=? Nothing Nothing = True
+external-var-target=? (Just a) (Just b) = external-home=? a b
+external-var-target=? _ _ = False
+
+external-var-homes=? : List EffectiveAddress → List EffectiveAddress → Bool
+external-var-homes=? [] [] = True
+external-var-homes=? (a ∷ as) (b ∷ bs) = external-home=? a b and external-var-homes=? as bs
+external-var-homes=? _ _ = False
+
+external-effects=? : List ExternalEffect → List ExternalEffect → Bool
+external-effects=? [] [] = True
+external-effects=? (ExternalMemoryEffect expected ∷ rest) (ExternalMemoryEffect actual ∷ tail) =
+  external-pointer=? expected actual and external-effects=? rest tail
+external-effects=? (ExternalCallEffect expected ∷ rest) (ExternalCallEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalCodeAddressEffect expected ∷ rest) (ExternalCodeAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalGOTCodeAddressEffect expected ∷ rest) (ExternalGOTCodeAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalIndirectEffect prototype target ∷ rest) (ExternalIndirectEffect actual home ∷ tail) =
+  primStringEquality prototype actual and external-home=? target home and external-effects=? rest tail
+external-effects=? (ExternalGlobalAddressEffect expected ∷ rest) (ExternalGlobalAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalGOTGlobalAddressEffect expected ∷ rest) (ExternalGOTGlobalAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalGlobalReadEffect name representation ∷ rest)
+  (ExternalGlobalReadEffect actual selected ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and external-effects=? rest tail
+external-effects=? (ExternalGOTGlobalReadEffect name representation ∷ rest)
+  (ExternalGOTGlobalReadEffect actual selected ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and external-effects=? rest tail
+external-effects=? (ExternalGlobalWriteEffect name representation home ∷ rest)
+  (ExternalGlobalWriteEffect actual selected saved ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and
+  external-home=? home saved and external-effects=? rest tail
+external-effects=? (ExternalGOTGlobalWriteEffect name representation home ∷ rest)
+  (ExternalGOTGlobalWriteEffect actual selected saved ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and
+  external-home=? home saved and external-effects=? rest tail
+external-effects=? (ExternalTLSAddressEffect expected ∷ rest) (ExternalTLSAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalTLSIEAddressEffect expected ∷ rest) (ExternalTLSIEAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalTLSGDAddressEffect expected ∷ rest) (ExternalTLSGDAddressEffect actual ∷ tail) =
+  primStringEquality expected actual and external-effects=? rest tail
+external-effects=? (ExternalTLSReadEffect name representation ∷ rest)
+  (ExternalTLSReadEffect actual selected ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and external-effects=? rest tail
+external-effects=? (ExternalTLSIEReadEffect name representation ∷ rest)
+  (ExternalTLSIEReadEffect actual selected ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and external-effects=? rest tail
+external-effects=? (ExternalTLSGDReadEffect name representation ∷ rest)
+  (ExternalTLSGDReadEffect actual selected ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and external-effects=? rest tail
+external-effects=? (ExternalTLSWriteEffect name representation home ∷ rest)
+  (ExternalTLSWriteEffect actual selected saved ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and
+  external-home=? home saved and external-effects=? rest tail
+external-effects=? (ExternalTLSIEWriteEffect name representation home ∷ rest)
+  (ExternalTLSIEWriteEffect actual selected saved ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and
+  external-home=? home saved and external-effects=? rest tail
+external-effects=? (ExternalTLSGDWriteEffect name representation home ∷ rest)
+  (ExternalTLSGDWriteEffect actual selected saved ∷ tail) =
+  primStringEquality name actual and scalar-type=? representation selected and
+  external-home=? home saved and external-effects=? rest tail
+external-effects=? (ExternalVariadicEffect name target named tail homes ∷ rest)
+  (ExternalVariadicEffect other actual fixed unnamed locations ∷ more) =
+  primStringEquality name other and external-var-target=? target actual and
+  scalar-type-list=? named fixed and scalar-type-list=? tail unnamed and
+  external-var-homes=? homes locations and external-effects=? rest more
+external-effects=? (ExternalVAStartEffect frame named ∷ rest) (ExternalVAStartEffect bytes fixed ∷ more) =
+  nat-equal? frame bytes and scalar-type-list=? named fixed and external-effects=? rest more
+external-effects=? (ExternalVAArgEffect representation cursor ∷ rest) (ExternalVAArgEffect representation home ∷ more) =
+  scalar-type=? representation representation and external-home=? cursor home and external-effects=? rest more
+external-effects=? (ExternalVACopyEffect destination source ∷ rest) (ExternalVACopyEffect actual origin ∷ more) =
+  external-home=? destination actual and external-home=? source origin and external-effects=? rest more
+external-effects=? _ _ = False
+
+| Derive the home mapping from the source parameter/local namespaces,
+| rather than inspecting the selector's proposed operation.
+external-source-home : ScalarHomePlan → ScalarOperand → EffectiveAddress
+external-source-home plan (FPParameter index) = scalar-plan-address plan index
+external-source-home plan (FPLocal index) = scalar-plan-address plan (nat-add (scalar-home-param-count plan) index)
+
+external-var-source-target : ScalarHomePlan → Maybe ScalarOperand → Maybe EffectiveAddress
+external-var-source-target _ Nothing = Nothing
+external-var-source-target plan (Just target) = Just (external-source-home plan target)
+
+external-var-source-homes : ScalarHomePlan → List ScalarOperand → List EffectiveAddress
+external-var-source-homes _ [] = []
+external-var-source-homes plan (arg ∷ rest) =
+  external-source-home plan arg ∷ external-var-source-homes plan rest
+
+external-source-effect : ScalarHomePlan → ScalarExpression → List ExternalEffect
+external-source-effect plan (ScalarPointerOffset scale displacement base index) =
+  [ExternalMemoryEffect (PointerAddressOf scale displacement (external-source-home plan base) (external-source-home plan index))]
+external-source-effect plan (ScalarPointerLoad representation base) =
+  [ExternalMemoryEffect (PointerRead representation (external-source-home plan base))]
+external-source-effect plan (ScalarPointerStore representation base value) =
+  [ExternalMemoryEffect (PointerWrite representation (external-source-home plan base) (external-source-home plan value))]
+external-source-effect plan (ScalarPointerLoadSmall width extension base) =
+  [ExternalMemoryEffect (PointerReadSmall width extension (external-source-home plan base))]
+external-source-effect plan (ScalarPointerStoreSmall width base value) =
+  [ExternalMemoryEffect (PointerWriteSmall width (external-source-home plan base) (external-source-home plan value))]
+external-source-effect plan (ScalarPointerGather policy base offsets) =
+  [ExternalMemoryEffect (PointerGatherQWords policy (external-source-home plan base) (external-source-home plan offsets))]
+external-source-effect _ (ScalarCall name _) = [ExternalCallEffect name]
+external-source-effect _ (ScalarFunctionAddress name) = [ExternalCodeAddressEffect name]
+external-source-effect _ (ScalarGOTFunctionAddress name) = [ExternalGOTCodeAddressEffect name]
+external-source-effect plan (ScalarIndirectCall prototype target _) =
+  [ExternalIndirectEffect prototype (external-source-home plan target)]
+external-source-effect _ (ScalarGlobalAddress name) = [ExternalGlobalAddressEffect name]
+external-source-effect _ (ScalarGOTGlobalAddress name) = [ExternalGOTGlobalAddressEffect name]
+external-source-effect _ (ScalarGlobalLoad name representation) = [ExternalGlobalReadEffect name representation]
+external-source-effect _ (ScalarGOTGlobalLoad name representation) = [ExternalGOTGlobalReadEffect name representation]
+external-source-effect plan (ScalarGlobalStore name representation operand) =
+  [ExternalGlobalWriteEffect name representation (external-source-home plan operand)]
+external-source-effect plan (ScalarGOTGlobalStore name representation operand) =
+  [ExternalGOTGlobalWriteEffect name representation (external-source-home plan operand)]
+external-source-effect _ (ScalarTLSAddress name) = [ExternalTLSAddressEffect name]
+external-source-effect _ (ScalarTLSIEAddress name) = [ExternalTLSIEAddressEffect name]
+external-source-effect _ (ScalarTLSGDAddress name) = [ExternalTLSGDAddressEffect name]
+external-source-effect _ (ScalarTLSLoad name representation) = [ExternalTLSReadEffect name representation]
+external-source-effect _ (ScalarTLSIELoad name representation) = [ExternalTLSIEReadEffect name representation]
+external-source-effect _ (ScalarTLSGDLoad name representation) = [ExternalTLSGDReadEffect name representation]
+external-source-effect plan (ScalarTLSStore name representation operand) =
+  [ExternalTLSWriteEffect name representation (external-source-home plan operand)]
+external-source-effect plan (ScalarTLSIEStore name representation operand) =
+  [ExternalTLSIEWriteEffect name representation (external-source-home plan operand)]
+external-source-effect plan (ScalarTLSGDStore name representation operand) =
+  [ExternalTLSGDWriteEffect name representation (external-source-home plan operand)]
+external-source-effect plan (ScalarVariadicCall name target named tail args) =
+  [ExternalVariadicEffect name (external-var-source-target plan target) named tail (external-var-source-homes plan args)]
+external-source-effect plan (ScalarVAStart named) =
+  [ExternalVAStartEffect (scalar-home-frame-bytes plan) named]
+external-source-effect plan (ScalarVAArg representation cursor) =
+  [ExternalVAArgEffect representation (external-source-home plan cursor)]
+external-source-effect plan (ScalarVACopy destination source) =
+  [ExternalVACopyEffect (external-source-home plan destination) (external-source-home plan source)]
+external-source-effect _ _ = []
+
+external-source-effects : ScalarHomePlan → List ScalarExpression → List ExternalEffect
+external-source-effects _ [] = []
+external-source-effects plan (expression ∷ rest) =
+  external-source-effect plan expression ++ external-source-effects plan rest
+
+external-cfg-effects : ScalarHomePlan → List TypedCFGStep → List ExternalEffect
+external-cfg-effects _ [] = []
+external-cfg-effects plan (CFGValue expression ∷ rest) =
+  external-source-effect plan expression ++ external-cfg-effects plan rest
+external-cfg-effects plan (_ ∷ rest) = external-cfg-effects plan rest
+
+external-machine-effects : List ScalarMachine → List ExternalEffect
+external-machine-effects [] = []
+external-machine-effects (ScalarExternalMemory instruction ∷ rest) =
+  ExternalMemoryEffect instruction ∷ external-machine-effects rest
+external-machine-effects (ScalarDirectCall name ∷ rest) =
+  ExternalCallEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarCodeAddress name ∷ rest) =
+  ExternalCodeAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarGOTCodeAddress name ∷ rest) =
+  ExternalGOTCodeAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarIndirectTarget prototype home ∷ rest) =
+  ExternalIndirectEffect prototype home ∷ external-machine-effects rest
+external-machine-effects (ScalarDataAddress name ∷ rest) =
+  ExternalGlobalAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarGOTDataAddress name ∷ rest) =
+  ExternalGOTGlobalAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarDataRead name representation ∷ rest) =
+  ExternalGlobalReadEffect name representation ∷ external-machine-effects rest
+external-machine-effects (ScalarGOTDataRead name representation ∷ rest) =
+  ExternalGOTGlobalReadEffect name representation ∷ external-machine-effects rest
+external-machine-effects (ScalarDataWrite name representation home ∷ rest) =
+  ExternalGlobalWriteEffect name representation home ∷ external-machine-effects rest
+external-machine-effects (ScalarGOTDataWrite name representation home ∷ rest) =
+  ExternalGOTGlobalWriteEffect name representation home ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSDataAddress name ∷ rest) =
+  ExternalTLSAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSIEDataAddress name ∷ rest) =
+  ExternalTLSIEAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSGDDataAddress name ∷ rest) =
+  ExternalTLSGDAddressEffect name ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSDataRead name representation ∷ rest) =
+  ExternalTLSReadEffect name representation ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSIEDataRead name representation ∷ rest) =
+  ExternalTLSIEReadEffect name representation ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSGDDataRead name representation ∷ rest) =
+  ExternalTLSGDReadEffect name representation ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSDataWrite name representation home ∷ rest) =
+  ExternalTLSWriteEffect name representation home ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSIEDataWrite name representation home ∷ rest) =
+  ExternalTLSIEWriteEffect name representation home ∷ external-machine-effects rest
+external-machine-effects (ScalarTLSGDDataWrite name representation home ∷ rest) =
+  ExternalTLSGDWriteEffect name representation home ∷ external-machine-effects rest
+external-machine-effects (ScalarVariadicInvoke name target named tail homes ∷ rest) =
+  ExternalVariadicEffect name target named tail homes ∷ external-machine-effects rest
+external-machine-effects (ScalarVAInit frame named ∷ rest) =
+  ExternalVAStartEffect frame named ∷ external-machine-effects rest
+external-machine-effects (ScalarVARead representation cursor ∷ rest) =
+  ExternalVAArgEffect representation cursor ∷ external-machine-effects rest
+external-machine-effects (ScalarVACopyHomes destination source ∷ rest) =
+  ExternalVACopyEffect destination source ∷ external-machine-effects rest
+external-machine-effects (_ ∷ rest) = external-machine-effects rest
+
+;;; Exact argument origin replay.
+;;; ABI destination/width checks are enforced separately by ScalarFP.Audit.
+;;; Here, the source operand is mapped independently to its canonical home;
+;;; every actual staged read must consume those homes in source order. This
+;;; catches substitution with a different, equally typed in-frame value.
+
+external-operand-homes : ScalarHomePlan → List ScalarOperand → List EffectiveAddress
+external-operand-homes _ [] = []
+external-operand-homes plan (arg ∷ rest) =
+  external-source-home plan arg ∷ external-operand-homes plan rest
+
+external-source-arguments : ScalarHomePlan → List ScalarExpression → List (List EffectiveAddress)
+external-source-arguments _ [] = []
+external-source-arguments plan (ScalarCall _ args ∷ rest) =
+  external-operand-homes plan args ∷ external-source-arguments plan rest
+external-source-arguments plan (ScalarIndirectCall _ _ args ∷ rest) =
+  external-operand-homes plan args ∷ external-source-arguments plan rest
+external-source-arguments plan (_ ∷ rest) =
+  external-source-arguments plan rest
+
+external-cfg-arguments : ScalarHomePlan → List TypedCFGStep → List (List EffectiveAddress)
+external-cfg-arguments _ [] = []
+external-cfg-arguments plan (CFGValue (ScalarCall _ args) ∷ rest) =
+  external-operand-homes plan args ∷ external-cfg-arguments plan rest
+external-cfg-arguments plan (CFGValue (ScalarIndirectCall _ _ args) ∷ rest) =
+  external-operand-homes plan args ∷ external-cfg-arguments plan rest
+external-cfg-arguments plan (_ ∷ rest) =
+  external-cfg-arguments plan rest
+
+| Staging reads from canonical homes; outgoing stack writes intentionally
+| yield no source home. The indirect target has a separate exact effect.
+external-stage-home : ScalarMachine → List EffectiveAddress
+external-stage-home (ScalarLoadWord _ home) = [home]
+external-stage-home (ScalarSSE (ScalarMove _ _ (FPMemorySource home))) = [home]
+external-stage-home (ScalarPacked (PackedLoad _ home)) = [home]
+external-stage-home (ScalarYMMRead _ home) = [home]
+external-stage-home _ = []
+
+| Called only after the structural staging state machine accepts. Keep
+| the staging window explicit so ordinary loads, snapshots and result
+| capture outside a CALL envelope are not treated as arguments.
+external-staged-arguments : Bool → List EffectiveAddress → List ScalarMachine →
+                            List (List EffectiveAddress)
+external-staged-arguments _ _ [] = []
+external-staged-arguments _ _ (ScalarReserveStack _ ∷ rest) =
+  external-staged-arguments True [] rest
+external-staged-arguments _ _ (ScalarReserveAlignedStack _ ∷ rest) =
+  external-staged-arguments True [] rest
+external-staged-arguments True homes (ScalarDirectCall _ ∷ rest) =
+  homes ∷ external-staged-arguments False [] rest
+external-staged-arguments True homes (ScalarIndirectTarget _ _ ∷ rest) =
+  homes ∷ external-staged-arguments False [] rest
+external-staged-arguments True homes (instruction ∷ rest) =
+  external-staged-arguments True (homes ++ external-stage-home instruction) rest
+external-staged-arguments False _ (_ ∷ rest) =
+  external-staged-arguments False [] rest
+
+external-home-list=? : List EffectiveAddress → List EffectiveAddress → Bool
+external-home-list=? [] [] = True
+external-home-list=? (expected ∷ rest) (actual ∷ tail) =
+  external-home=? expected actual and external-home-list=? rest tail
+external-home-list=? _ _ = False
+
+external-argument-schedule=? : List (List EffectiveAddress) → List (List EffectiveAddress) → Bool
+external-argument-schedule=? [] [] = True
+external-argument-schedule=? (expected ∷ rest) (actual ∷ tail) =
+  external-home-list=? expected actual and external-argument-schedule=? rest tail
+external-argument-schedule=? _ _ = False
+
+external-arguments-match? : ScalarHomePlan → List ScalarExpression → List ScalarMachine → Bool
+external-arguments-match? plan source machine =
+  external-argument-schedule=? (external-source-arguments plan source)
+    (external-staged-arguments False [] machine)
+
+external-cfg-arguments-match? : ScalarHomePlan → List TypedCFGStep → List ScalarMachine → Bool
+external-cfg-arguments-match? plan source machine =
+  external-argument-schedule=? (external-cfg-arguments plan source)
+    (external-staged-arguments False [] machine)

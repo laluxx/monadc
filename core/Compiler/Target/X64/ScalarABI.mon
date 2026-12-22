@@ -1,0 +1,195 @@
+;;; ScalarABI.mon --- SysV AMD64 simple scalar argument classification
+;;; Six integer and eight shared XMM/YMM parameter registers are independent.
+;;; Every overflow scalar occupies one 8-byte stack eightbyte in source
+;;; order, even a binary32; tail padding aligns RSP to 16. No aggregates,
+;;; long double or Windows ABI here. VariadicABI adds the scalar %al
+;;; protocol and cursor handling; Cycle 46: V128
+;;; occupies one XMM register, or two aligned stack eightbytes.
+;;; Cycle 49: V256 is SSE + three SSEUP eightbytes in one YMM or
+;;; four aligned stack slots; an overflow V256 raises call alignment to 32.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.Target.X64.ABI
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.SSE2
+import Compiler.Support.Bytes
+import Compiler.Target.X64.EncodingFields
+
+module Compiler.Target.X64.ScalarABI where
+
+data ScalarLocation :: Set
+  ScalarGPR : GPR → ScalarLocation
+  ScalarXMM : XMM → ScalarLocation
+  ScalarYMM : XMM → ScalarLocation
+  ScalarStack : Nat → ScalarLocation
+  ScalarUnsupported : ScalarLocation
+
+data ScalarABIPlan :: Set
+  ScalarArguments : List ScalarLocation → Nat → Bool → ScalarABIPlan
+
+scalar-argument-locations : ScalarABIPlan → List ScalarLocation
+scalar-argument-locations (ScalarArguments locations _ _) = locations
+
+scalar-stack-count : ScalarABIPlan → Nat
+scalar-stack-count (ScalarArguments _ stack _) = stack
+
+scalar-gpr-arguments : List GPR
+scalar-gpr-arguments = [RDI, RSI, RDX, RCX, R8, R9]
+
+scalar-xmm-arguments : List XMM
+scalar-xmm-arguments = [XMM0, XMM1, XMM2, XMM3, XMM4, XMM5, XMM6, XMM7]
+
+scalar-prepend-location : ScalarLocation → ScalarABIPlan → ScalarABIPlan
+scalar-prepend-location location (ScalarArguments rest stack wideStack) =
+  ScalarArguments (location ∷ rest) stack wideStack
+
+scalar-align-vector-slot : Nat → Nat
+scalar-align-vector-slot stack =
+  divide-positive stack 2
+    | Divided _ Z = stack
+    | _ = S stack
+
+scalar-align-wide-slot : Nat → Nat
+scalar-align-wide-slot stack =
+  divide-positive stack 4
+    | Divided _ Z = stack
+    | Divided _ remainder = nat-add stack (nat-sub 4 remainder)
+
+scalar-mark-wide-stack : ScalarABIPlan → ScalarABIPlan
+scalar-mark-wide-stack (ScalarArguments locations stack _) = ScalarArguments locations stack True
+
+scalar-wide-stack? : ScalarABIPlan → Bool
+scalar-wide-stack? (ScalarArguments _ _ wideStack) = wideStack
+
+scalar-classify-many : List ScalarType → Nat → Nat → Nat → ScalarABIPlan
+scalar-classify-many [] _ _ stack = ScalarArguments [] stack False
+scalar-classify-many (ScalarI64 ∷ rest) gp fp stack =
+  scalar-at gp scalar-gpr-arguments
+    | Just reg = scalar-prepend-location (ScalarGPR reg)
+        (scalar-classify-many rest (S gp) fp stack)
+    | Nothing = scalar-prepend-location (ScalarStack stack)
+        (scalar-classify-many rest gp fp (S stack))
+scalar-classify-many (ScalarPtr ∷ rest) gp fp stack =
+  scalar-at gp scalar-gpr-arguments
+    | Just reg = scalar-prepend-location (ScalarGPR reg)
+        (scalar-classify-many rest (S gp) fp stack)
+    | Nothing = scalar-prepend-location (ScalarStack stack)
+        (scalar-classify-many rest gp fp (S stack))
+scalar-classify-many (ScalarVector256 _ ∷ rest) gp fp stack =
+  scalar-at fp scalar-xmm-arguments
+    | Just reg = scalar-prepend-location (ScalarYMM reg)
+        (scalar-classify-many rest gp (S fp) stack)
+    | Nothing =
+        let aligned = scalar-align-wide-slot stack in
+        scalar-mark-wide-stack (scalar-prepend-location (ScalarStack aligned)
+          (scalar-classify-many rest gp fp (nat-add 4 aligned)))
+scalar-classify-many (ScalarVector128 _ ∷ rest) gp fp stack =
+  scalar-at fp scalar-xmm-arguments
+    | Just reg = scalar-prepend-location (ScalarXMM reg)
+        (scalar-classify-many rest gp (S fp) stack)
+    | Nothing =
+        let aligned = scalar-align-vector-slot stack in
+        scalar-prepend-location (ScalarStack aligned)
+          (scalar-classify-many rest gp fp (nat-add 2 aligned))
+scalar-classify-many (_ ∷ rest) gp fp stack =
+  scalar-at fp scalar-xmm-arguments
+    | Just reg = scalar-prepend-location (ScalarXMM reg)
+        (scalar-classify-many rest gp (S fp) stack)
+    | Nothing = scalar-prepend-location (ScalarStack stack)
+        (scalar-classify-many rest gp fp (S stack))
+
+scalar-classify : List ScalarType → ScalarABIPlan
+scalar-classify params = scalar-classify-many params 0 0 0
+
+| All homes reserve eight bytes, including f32. No load of an f32 home
+| reads the uninitialized high four bytes. Frame size is a multiple of
+| 16 after push rbp. Offset bounds are separately admitted by the driver.
+scalar-aligned-bytes : Nat → Nat
+scalar-aligned-bytes slots =
+  let bytes = nat-mul slots 8 in
+  divide-positive slots 2
+    | Divided _ Z = bytes
+    | Divided _ _ = nat-add bytes 8
+
+scalar-outgoing-size : ScalarABIPlan → Nat
+scalar-outgoing-size plan
+  | scalar-wide-stack? plan -> nat-mul 8 (scalar-align-wide-slot (scalar-stack-count plan))
+  | otherwise -> scalar-aligned-bytes (scalar-stack-count plan)
+
+scalar-local-address : Nat → EffectiveAddress
+scalar-local-address ordinal = BaseAddress RBP (negative-natural (nat-mul 8 (S ordinal)))
+
+scalar-incoming-address : Nat → EffectiveAddress
+scalar-incoming-address index = BaseAddress RBP (pos (nat-add 16 (nat-mul 8 index)))
+
+scalar-outgoing-address : Nat → EffectiveAddress
+scalar-outgoing-address index = BaseAddress RSP (pos (nat-mul 8 index))
+
+scalar-return-location : ScalarType → ScalarLocation
+scalar-return-location ScalarI64 = ScalarGPR RAX
+scalar-return-location ScalarPtr = ScalarGPR RAX
+scalar-return-location ScalarF32 = ScalarXMM XMM0
+scalar-return-location ScalarF64 = ScalarXMM XMM0
+scalar-return-location (ScalarVector128 _) = ScalarXMM XMM0
+| The emitter independently requires a confirmed AVX observation.
+scalar-return-location (ScalarVector256 _) = ScalarYMM XMM0
+
+;;; Preserve the Cycle 45 layout exactly for scalar-only functions.
+;;; If a vector exists anywhere, reserve disjoint 16-byte aligned homes
+;;; for every parameter/local. Scalar accesses still read their own width.
+
+data ScalarHomePlan :: Set
+  ScalarHomes : Nat → Nat → Nat → ScalarHomePlan
+  ScalarMappedHomes : Nat → Nat → Nat → Nat → Nat → ScalarHomePlan
+  | Explicit map after the persistent function parameter prefix.
+  ScalarIndexedHomes : Nat → Nat → Nat → Nat → List Nat → ScalarHomePlan
+
+scalar-home-plan : List ScalarType → List ScalarType → ScalarHomePlan
+scalar-home-plan params locals
+  | scalar-wide-any? (params ++ locals) -> ScalarHomes (length params) 32 (length (params ++ locals))
+  | scalar-vector-any? (params ++ locals) -> ScalarHomes (length params) 16 (length (params ++ locals))
+  | otherwise -> ScalarHomes (length params) 8 (length (params ++ locals))
+
+scalar-home-param-count : ScalarHomePlan → Nat
+scalar-home-param-count (ScalarHomes count _ _) = count
+scalar-home-param-count (ScalarMappedHomes count _ _ _ _) = count
+scalar-home-param-count (ScalarIndexedHomes count _ _ _ _) = count
+
+scalar-home-stride : ScalarHomePlan → Nat
+scalar-home-stride (ScalarHomes _ stride _) = stride
+scalar-home-stride (ScalarMappedHomes _ stride _ _ _) = stride
+scalar-home-stride (ScalarIndexedHomes _ stride _ _ _) = stride
+
+scalar-home-frame-bytes : ScalarHomePlan → Nat
+scalar-home-frame-bytes (ScalarHomes _ 32 total) = nat-mul total 32
+scalar-home-frame-bytes (ScalarHomes _ 16 total) = nat-mul total 16
+scalar-home-frame-bytes (ScalarHomes _ _ total) = scalar-aligned-bytes total
+scalar-home-frame-bytes (ScalarMappedHomes _ 32 total _ _) = nat-mul total 32
+scalar-home-frame-bytes (ScalarMappedHomes _ 16 total _ _) = nat-mul total 16
+scalar-home-frame-bytes (ScalarMappedHomes _ _ total _ _) = scalar-aligned-bytes total
+scalar-home-frame-bytes (ScalarIndexedHomes _ 32 total _ _) = nat-mul total 32
+scalar-home-frame-bytes (ScalarIndexedHomes _ 16 total _ _) = nat-mul total 16
+scalar-home-frame-bytes (ScalarIndexedHomes _ _ total _ _) = scalar-aligned-bytes total
+
+scalar-plan-ordinal : ScalarHomePlan → Nat → Nat
+scalar-plan-ordinal (ScalarHomes _ _ _) ordinal = ordinal
+scalar-plan-ordinal (ScalarMappedHomes _ _ _ prefix base) ordinal
+  | nat-less? ordinal prefix -> ordinal
+  | otherwise -> nat-add base (nat-sub ordinal prefix)
+scalar-plan-ordinal (ScalarIndexedHomes _ _ total prefix homes) ordinal
+  | nat-less? ordinal prefix -> ordinal
+  | otherwise ->
+      scalar-at (nat-sub ordinal prefix) homes
+        | Just home = home
+        | Nothing = total
+
+scalar-plan-address : ScalarHomePlan → Nat → EffectiveAddress
+scalar-plan-address plan ordinal =
+  BaseAddress RBP (negative-natural (nat-mul (scalar-home-stride plan) (S (scalar-plan-ordinal plan ordinal))))

@@ -1,0 +1,220 @@
+;;; PackedExpand.mon --- complete legacy SSE2 expansions for represented lanes
+;;; XMM0 = left/input/result, XMM15 = right, XMM11..14 scratch. No live
+;;; persistent value is held in scratch. These expand missing packed
+;;; i8/i32/i64 multiplies and i64 predicates using genuine SSE2 only.
+;;; The public shape/feature gate checks the ORIGINAL operation first.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Vector128
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+
+module Compiler.Target.X64.PackedExpand where
+
+packed-one : PackedOpcode → List PackedInstruction
+packed-one op = [PackedInteger op XMM0 XMM15]
+
+packed-mapped : Maybe PackedOpcode → Maybe (List PackedInstruction)
+packed-mapped Nothing = Nothing
+packed-mapped (Just op) = Just (packed-one op)
+
+packed-invert-result : List PackedInstruction
+packed-invert-result = [PackedInteger PCMPEQD XMM14 XMM14, PackedInteger PXor XMM0 XMM14]
+
+packed-byte-multiply : List PackedInstruction
+packed-byte-multiply =
+  [PackedMoveReg XMM14 XMM0, PackedMoveReg XMM13 XMM15,
+   PackedLaneShift PackedWordLanes PackedLogicalRight XMM14 8,
+   PackedLaneShift PackedWordLanes PackedLogicalRight XMM13 8,
+   PackedInteger PMulLW XMM14 XMM13,
+   PackedLaneShift PackedWordLanes PackedLeft XMM14 8,
+   PackedInteger PMulLW XMM0 XMM15,
+   PackedLaneShift PackedWordLanes PackedLeft XMM0 8,
+   PackedLaneShift PackedWordLanes PackedLogicalRight XMM0 8,
+   PackedInteger POr XMM0 XMM14]
+
+| PMULUDQ multiplies dwords 0 and 2, producing two qwords. The odd
+| dwords are exposed separately and the four low halves interleaved.
+packed-dword-multiply : List PackedInstruction
+packed-dword-multiply =
+  [PackedMoveReg XMM14 XMM0, PackedMoveReg XMM13 XMM15,
+   PackedInteger PMulUDQ XMM0 XMM15,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM14 32,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM13 32,
+   PackedInteger PMulUDQ XMM14 XMM13,
+   PackedShuffleDwords XMM0 XMM0 136,
+   PackedShuffleDwords XMM14 XMM14 136,
+   PackedInteger PUnpackLowD XMM0 XMM14]
+
+| (a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi)<<32)) modulo 2^64.
+| Unsigned limb products produce the same low bits for signed values.
+packed-qword-multiply : List PackedInstruction
+packed-qword-multiply =
+  [PackedMoveReg XMM14 XMM0, PackedMoveReg XMM13 XMM15,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM14 32,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM13 32,
+   PackedInteger PMulUDQ XMM14 XMM15,
+   PackedInteger PMulUDQ XMM13 XMM0,
+   PackedInteger PAddQ XMM14 XMM13,
+   PackedLaneShift PackedQwordLanes PackedLeft XMM14 32,
+   PackedInteger PMulUDQ XMM0 XMM15,
+   PackedInteger PAddQ XMM0 XMM14]
+
+packed-float-operation : PackedShape → FPArithmetic → Maybe (List PackedInstruction)
+packed-float-operation shape operation =
+  packed-fp-width shape
+    | Nothing = Nothing
+    | Just width = Just [PackedFloat width operation XMM0 XMM15]
+
+expand-packed-binary : PackedShape → PackedBinary → Maybe (List PackedInstruction)
+expand-packed-binary _ PackedAnd = Just (packed-one PAnd)
+expand-packed-binary _ PackedOr = Just (packed-one POr)
+expand-packed-binary _ PackedXor = Just (packed-one PXor)
+expand-packed-binary _ PackedAndNot = Just (packed-one PAndNot)
+expand-packed-binary shape PackedAdd
+  | packed-float? shape -> packed-float-operation shape FPAdd
+  | otherwise -> packed-mapped (packed-add-op shape)
+expand-packed-binary shape PackedSub
+  | packed-float? shape -> packed-float-operation shape FPSub
+  | otherwise -> packed-mapped (packed-sub-op shape)
+expand-packed-binary I8x16 PackedMul = Just packed-byte-multiply
+expand-packed-binary I16x8 PackedMul = Just (packed-one PMulLW)
+expand-packed-binary I32x4 PackedMul = Just packed-dword-multiply
+expand-packed-binary I64x2 PackedMul = Just packed-qword-multiply
+expand-packed-binary shape PackedMul = packed-float-operation shape FPMul
+expand-packed-binary shape PackedDiv = packed-float-operation shape FPDiv
+
+packed-qword-equal : List PackedInstruction
+packed-qword-equal =
+  [PackedInteger PCMPEQD XMM0 XMM15,
+   PackedShuffleDwords XMM14 XMM0 177,
+   PackedInteger PAnd XMM0 XMM14]
+
+packed-equal-expansion : PackedShape → Maybe (List PackedInstruction)
+packed-equal-expansion I64x2 = Just packed-qword-equal
+packed-equal-expansion shape = packed-mapped (packed-eq-op shape)
+
+| Bias lane sign bits so an ordinary signed comparison implements
+| unsigned ordering. For byte lanes construct 0x8080 in each word.
+packed-byte-bias : List PackedInstruction
+packed-byte-bias =
+  [PackedInteger PCMPEQD XMM12 XMM12,
+   PackedLaneShift PackedWordLanes PackedLeft XMM12 15,
+   PackedMoveReg XMM11 XMM12,
+   PackedLaneShift PackedWordLanes PackedLogicalRight XMM11 8,
+   PackedInteger POr XMM12 XMM11]
+
+packed-bias-width : PackedLaneWidth → Nat → List PackedInstruction
+packed-bias-width width count =
+  [PackedInteger PCMPEQD XMM12 XMM12, PackedLaneShift width PackedLeft XMM12 count]
+
+packed-bias-mask : PackedShape → List PackedInstruction
+packed-bias-mask I8x16 = packed-byte-bias
+packed-bias-mask I16x8 = packed-bias-width PackedWordLanes 15
+packed-bias-mask I32x4 = packed-bias-width PackedDwordLanes 31
+packed-bias-mask I64x2 = packed-bias-width PackedQwordLanes 63
+packed-bias-mask _ = []
+
+packed-bias-operands : List PackedInstruction
+packed-bias-operands = [PackedInteger PXor XMM0 XMM12, PackedInteger PXor XMM15 XMM12]
+
+packed-bias-if-unsigned : PackedShape → Bool → List PackedInstruction
+packed-bias-if-unsigned _ True = []
+packed-bias-if-unsigned shape False = packed-bias-mask shape ++ packed-bias-operands
+
+| Lexicographic 64-bit comparison. High dword signed/unsigned as
+| requested; low dword always unsigned. Equal-high and greater-low
+| masks are replicated to the corresponding qword before combining.
+packed-qword-high-mask : Bool → List PackedInstruction
+packed-qword-high-mask True =
+  [PackedMoveReg XMM14 XMM0, PackedInteger PCMPGTD XMM14 XMM15,
+   PackedShuffleDwords XMM14 XMM14 245]
+packed-qword-high-mask False = []
+
+packed-qword-biased-high-mask : Bool → List PackedInstruction
+packed-qword-biased-high-mask True = []
+packed-qword-biased-high-mask False = packed-qword-high-mask True
+
+packed-qword-greater : Bool → List PackedInstruction
+packed-qword-greater signed =
+  [PackedMoveReg XMM13 XMM0, PackedInteger PCMPEQD XMM13 XMM15,
+   PackedShuffleDwords XMM13 XMM13 245] ++
+  packed-qword-high-mask signed ++
+  packed-bias-mask I32x4 ++ packed-bias-operands ++
+  packed-qword-biased-high-mask signed ++
+  [PackedInteger PCMPGTD XMM0 XMM15,
+   PackedShuffleDwords XMM0 XMM0 160,
+   PackedInteger PAnd XMM0 XMM13,
+   PackedInteger POr XMM0 XMM14]
+
+packed-greater-expansion : PackedShape → Bool → Maybe (List PackedInstruction)
+packed-greater-expansion I64x2 signed = Just (packed-qword-greater signed)
+packed-greater-expansion shape signed =
+  packed-gt-op shape
+    | Nothing = Nothing
+    | Just op = Just (packed-bias-if-unsigned shape signed ++ packed-one op)
+
+packed-invert-if : Bool → List PackedInstruction → List PackedInstruction
+packed-invert-if True sequence = sequence ++ packed-invert-result
+packed-invert-if False sequence = sequence
+
+| Caller loads operands in reversed order for predicates that need it.
+expand-packed-int-compare : PackedShape → PackedIntPredicate → Maybe (List PackedInstruction)
+expand-packed-int-compare shape PackedEqual = packed-equal-expansion shape
+expand-packed-int-compare shape PackedNotEqual =
+  packed-equal-expansion shape
+    | Nothing = Nothing
+    | Just code = Just (code ++ packed-invert-result)
+expand-packed-int-compare shape predicate =
+  packed-greater-expansion shape (packed-signed-predicate? predicate)
+    | Nothing = Nothing
+    | Just code = Just (packed-invert-if (packed-inverted-predicate? predicate) code)
+
+expand-packed-fp-compare : PackedShape → FPPredicate → Maybe (List PackedInstruction)
+expand-packed-fp-compare shape predicate =
+  packed-fp-width shape
+    | Nothing = Nothing
+    | Just width = Just [PackedFloatMask width (packed-fp-predicate-code predicate) XMM0 XMM15]
+
+| SSE2 PSRAQ does not exist. Derive a qword sign mask from the high
+| dword, saturating to the sign mask when count >= 64. Count zero
+| leaves the original operand unchanged, without synthesizing << 64.
+packed-qword-sign : List PackedInstruction
+packed-qword-sign =
+  [PackedInteger PXor XMM15 XMM15,
+   PackedInteger PCMPGTD XMM15 XMM0,
+   PackedShuffleDwords XMM15 XMM15 245]
+
+packed-qword-sar : Nat → List PackedInstruction
+packed-qword-sar Z = []
+packed-qword-sar count
+  | nat-leq? 64 count -> packed-qword-sign ++ [PackedMoveReg XMM0 XMM15]
+  | otherwise -> packed-qword-sign ++
+      [PackedLaneShift PackedQwordLanes PackedLogicalRight XMM0 count,
+       PackedLaneShift PackedQwordLanes PackedLeft XMM15 (nat-sub 64 count),
+       PackedInteger POr XMM0 XMM15]
+
+expand-packed-shift : PackedShape → PackedShift → Nat → Maybe (List PackedInstruction)
+expand-packed-shift I64x2 PackedArithmeticRight count
+  | nat-less? 255 count -> Nothing
+  | otherwise -> Just (packed-qword-sar count)
+expand-packed-shift shape operation count
+  | nat-less? 255 count -> Nothing
+  | otherwise ->
+      packed-shift-width shape
+        | Nothing = Nothing
+        | Just width = Just [PackedLaneShift width operation XMM0 count]
+
+| Select is per-bit, not an unverified assumption that each lane's
+| mask is canonical. XMM0=mask, XMM15=yes, XMM14=no.
+expand-packed-select : List PackedInstruction
+expand-packed-select =
+  [PackedInteger PAnd XMM15 XMM0,
+   PackedInteger PAndNot XMM0 XMM14,
+   PackedInteger POr XMM0 XMM15]

@@ -1,0 +1,92 @@
+;;; FusedFP.mon --- explicit FMA3 forms (213), no contraction of ordinary
+;;; arithmetic or non-fused fallback. CPUID FMA and usable AVX state
+;;; are checked at every public encoding entry. Independent of AVX2.
+;;; Operand semantics: dst = +/- (dst*multiplier) +/- addend.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VEX
+import Compiler.Target.X64.WideVector
+
+module Compiler.Target.X64.FusedFP where
+
+fused-opcode-base : FusedKind → Nat
+fused-opcode-base FusedAdd = 168
+fused-opcode-base FusedSub = 170
+fused-opcode-base FusedNegAdd = 172
+fused-opcode-base FusedNegSub = 174
+
+fused-opcode : FusedForm → FusedKind → Nat
+fused-opcode (FusedScalarForm _) kind = S (fused-opcode-base kind)
+fused-opcode _ kind = fused-opcode-base kind
+
+fused-form-width : FusedForm → FPWidth
+fused-form-width (FusedScalarForm width) = width
+fused-form-width (FusedPacked128Form width) = width
+fused-form-width (FusedPacked256Form width) = width
+
+fused-form-length : FusedForm → VexLength
+fused-form-length (FusedPacked256Form _) = Vex256
+fused-form-length _ = Vex128
+
+fused-word : FPWidth → VexWord
+fused-word Binary32 = VexW0
+fused-word Binary64 = VexW1
+
+encode-fused-register : FPFeature → FusedForm → FusedKind → XMM → XMM → XMM →
+                        Either FieldError ByteVector
+encode-fused-register feature form kind dest multiplier addend
+  | not (fp-fma? feature) -> Left (FieldInvalidExtension 4096)
+  | otherwise ->
+      vex-register-form Vex0F38 Vex66 (fused-form-length form)
+        (fused-word (fused-form-width form)) (fused-opcode form kind)
+        dest (VexRegister multiplier) addend
+
+encode-fused-memory : FPFeature → FusedForm → FusedKind → XMM → XMM → EffectiveAddress →
+                      Either FieldError ByteVector
+encode-fused-memory feature form kind dest multiplier addend
+  | not (fp-fma? feature) -> Left (FieldInvalidExtension 4096)
+  | otherwise ->
+      vex-memory-form Vex0F38 Vex66 (fused-form-length form)
+        (fused-word (fused-form-width form)) (fused-opcode form kind)
+        dest (VexRegister multiplier) addend
+
+| Fixed narrow instruction selector consumes only XMM0, XMM15 and XMM14
+| loaded by the scalar/packed body. VEX128 clears the result upper
+| state; explicit cleanup keeps the mixed backend's boundary invariant.
+encode-fused-narrow : FPFeature → FusedForm → FusedKind → Either FieldError ByteVector
+encode-fused-narrow feature form kind
+  | not (fused-narrow? form) -> Left (FieldInvalidExtension 256)
+  | otherwise ->
+      wide-concat [encode-fused-register feature form kind XMM0 XMM15 XMM14,
+        Right vex-vzeroupper]
+
+| Whole-width arithmetic reads three audited immutable 32-byte homes.
+| Same feature gate for pair and home publication. No conversion to
+| split SSE2 because splitting and multiplying/adding is not exact FMA.
+fused-addresses? : EffectiveAddress → EffectiveAddress → EffectiveAddress → Bool
+fused-addresses? left right addend =
+  wide-address? left and wide-address? right and wide-address? addend
+
+fused-publication? : WidePublication → Bool
+fused-publication? WidePublishPair = True
+fused-publication? (WidePublishHome address) = wide-address? address
+
+encode-fused-wide : FPFeature → WidePublication → FusedKind →
+                    EffectiveAddress → EffectiveAddress → EffectiveAddress →
+                    Either FieldError ByteVector
+encode-fused-wide feature publication kind left right addend
+  | not (fp-fma? feature) -> Left (FieldInvalidExtension 4096)
+  | not (fused-addresses? left right addend and fused-publication? publication) ->
+      Left (FieldInvalidExtension 256)
+  | otherwise ->
+      wide-concat [vex-load256 XMM0 left,vex-load256 XMM15 right,
+        vex-load256 XMM14 addend,
+        encode-fused-register feature (FusedPacked256Form Binary64) kind XMM0 XMM15 XMM14,
+        wide-avx-publish publication]

@@ -89,7 +89,7 @@ empty-effect-live block = EffectLiveAt (effect-name block) [] []
 
 live-through-instruction : EffectInstruction → List ValueId → List ValueId
 live-through-instruction instruction later =
-  (later ∖ [effect-definition instruction]) ∪
+  (later ∖ [(effect-definition instruction)]) ∪
   effect-instruction-uses instruction
 
 live-before-instructions : List EffectInstruction →
@@ -206,7 +206,7 @@ effect-node block =
       | LocalEffect uses defs =
           Node (effect-name block)
                (uses ∪ (terminal-values (effect-terminal block) ∖ defs))
-               defs (effect-successors block)
+               defs (canonicalⁿ (effect-successors block))
 
 effect-nodes : List EffectBlock → List FlowNode
 effect-nodes [] = []
@@ -231,7 +231,7 @@ effect-edges-from from (to ∷ rest) blocks =
 effect-graph-edges : List EffectBlock → List EffectBlock → List FlowEdge
 effect-graph-edges _ [] = []
 effect-graph-edges all (block ∷ rest) =
-  effect-edges-from block (effect-successors block) all ++
+  effect-edges-from block (canonicalⁿ (effect-successors block)) all ++
   effect-graph-edges all rest
 
 effect-analysis-graph : List EffectBlock → FlowGraph
@@ -379,7 +379,7 @@ verified-live-blocks (AcceptedEffectLive _ blocks _) = blocks
 instruction-step : EffectInstruction → StepFact
 instruction-step instruction =
   make-step-fact (effect-instruction-uses instruction)
-    [effect-definition instruction]
+    [(effect-definition instruction)]
 
 instruction-steps : List EffectInstruction → List StepFact
 instruction-steps [] = []
@@ -405,23 +405,39 @@ call-sites-at-point name point (Invoke result _ _) =
     (point-before point) (point-after point)) ∷ []
 call-sites-at-point _ _ _ = []
 
+call-sites-from-instruction-points : Nat → EffectInstruction →
+                                    List EffectInstruction →
+                                    List PointLiveness →
+                                    List CallLiveness
+call-sites-from-instruction-points _ _ _ [] = []
+call-sites-from-instruction-points name instruction rest
+  (point ∷ later) =
+    _++_ (call-sites-at-point name point instruction)
+      (call-sites-from-points name rest later)
+
 call-sites-from-points : Nat → List EffectInstruction →
                          List PointLiveness → List CallLiveness
 call-sites-from-points _ [] _ = []
 call-sites-from-points _ _ [] = []
-call-sites-from-points name (head ∷ rest) (point ∷ later) =
-  _++_ (call-sites-at-point name point head)
-    (call-sites-from-points name rest later)
+call-sites-from-points name (instruction ∷ rest) points =
+  call-sites-from-instruction-points name instruction rest points
+
+append-call-sites : List CallLiveness → List CallLiveness →
+                    List CallLiveness
+append-call-sites [] later = later
+append-call-sites (head ∷ rest) later =
+  head ∷ append-call-sites rest later
 
 calls-from-checked-blocks : List VerifiedBlockPoints →
                             List EffectBlock → List CallLiveness
 calls-from-checked-blocks _ [] = []
 calls-from-checked-blocks [] _ = []
 calls-from-checked-blocks (points ∷ more) (block ∷ rest) =
-  call-sites-from-points (effect-name block)
-    (effect-instructions block)
-    (block-point-sequence (accepted-block-points points)) ++
-    calls-from-checked-blocks more rest
+  append-call-sites
+    (call-sites-from-points (effect-name block)
+      (effect-instructions block)
+      (block-point-sequence (accepted-block-points points)))
+    (calls-from-checked-blocks more rest)
 
 effect-site=? : EffectSite → EffectSite → Bool
 effect-site=? (AtEffect a i) (AtEffect b j) =
@@ -475,9 +491,9 @@ verify-effect-liveness-points source blocks certified =
         (Left (EffectLiveInvariantBroken
           (effect-entry (verified-effects-source source))))
     | (Right (PointProgramChecked _ checkedBlocks)) ->
-        verify-effect-liveness-artifacts source blocks
+        (verify-effect-liveness-artifacts source blocks
           (effect-convert-rows blocks (verified-flow-rows certified))
-          (calls-from-checked-blocks checkedBlocks blocks))
+          (calls-from-checked-blocks checkedBlocks blocks)))
 
 verify-effect-liveness-artifacts : VerifiedEffects → List EffectBlock →
                                   List EffectLive → List CallLiveness →

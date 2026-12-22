@@ -1,0 +1,328 @@
+;;; Cycle 67 -- independent symbolic replay of volatile spill rewrites.
+;;; The checker does NOT reproduce the next-use or LRU allocation policy.
+;;; It checks the original operation, actual emitted moves and final
+;;; authoritative locations; stale memory is a distinct symbolic origin.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.IR.TypedWord
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.WordRegisters
+
+module Compiler.Pass.TypedCFG.WordRegisterAudit where
+
+data WordOrigin :: Set
+  WordOriginalHome : Nat → WordOrigin
+  WordStaleHome : Nat → WordOrigin
+  WordOriginalRegister : GPR → WordOrigin
+
+word-origin=? : WordOrigin → WordOrigin → Bool
+word-origin=? (WordOriginalHome a) (WordOriginalHome b) = nat-equal? a b
+word-origin=? (WordStaleHome a) (WordStaleHome b) = nat-equal? a b
+word-origin=? (WordOriginalRegister a) (WordOriginalRegister b) = register=? a b
+word-origin=? _ _ = False
+
+data WordMemoryOrigin :: Set
+  WordMemoryValue : Nat → WordOrigin → WordMemoryOrigin
+
+data WordRegisterOrigin :: Set
+  WordRegisterValue : GPR → WordOrigin → WordRegisterOrigin
+
+data WordReplayState :: Set
+  WordReplay : List WordMemoryOrigin → List WordRegisterOrigin → WordReplayState
+
+word-memory-origin : Nat → List WordMemoryOrigin → WordOrigin
+word-memory-origin key [] = WordOriginalHome key
+word-memory-origin key (WordMemoryValue actual origin ∷ rest)
+  | nat-equal? key actual -> origin
+  | otherwise -> word-memory-origin key rest
+
+word-register-origin : GPR → List WordRegisterOrigin → WordOrigin
+word-register-origin reg [] = WordOriginalRegister reg
+word-register-origin reg (WordRegisterValue actual origin ∷ rest)
+  | register=? reg actual -> origin
+  | otherwise -> word-register-origin reg rest
+
+word-replay-register : GPR → WordReplayState → WordOrigin
+word-replay-register reg (WordReplay _ registers) = word-register-origin reg registers
+
+word-replay-memory : Nat → WordReplayState → WordOrigin
+word-replay-memory key (WordReplay memory _) = word-memory-origin key memory
+
+word-replay-set-register : GPR → WordOrigin → WordReplayState → WordReplayState
+word-replay-set-register reg origin (WordReplay memory registers) =
+  WordReplay memory (WordRegisterValue reg origin ∷ registers)
+
+word-replay-set-memory : Nat → WordOrigin → WordReplayState → WordReplayState
+word-replay-set-memory key origin (WordReplay memory registers) =
+  WordReplay (WordMemoryValue key origin ∷ memory) registers
+
+word-replay-start : List WordCacheEntry → WordReplayState
+word-replay-start [] = WordReplay [] []
+word-replay-start (WordCached key reg dirty ∷ rest) =
+  let state = word-replay-set-register reg (WordOriginalHome key) (word-replay-start rest) in
+  if dirty then word-replay-set-memory key (WordStaleHome key) state else state
+
+data WordExpectation :: Set
+  WordExpectRead : Nat → GPR → WordExpectation
+  WordExpectWrite : Nat → GPR → WordExpectation
+
+word-expect-key : WordExpectation → Nat
+word-expect-key (WordExpectRead key _) = key
+word-expect-key (WordExpectWrite key _) = key
+
+word-expected-home : WordExpectation → Nat → WordOrigin
+word-expected-home (WordExpectWrite key source) actual
+  | nat-equal? key actual -> WordOriginalRegister source
+  | otherwise -> WordOriginalHome actual
+word-expected-home _ key = WordOriginalHome key
+
+word-replay-destination? : WordExpectation → GPR → Bool
+word-replay-destination? (WordExpectRead _ target) reg =
+  register=? target reg or word-reg-member? reg word-cache-bank
+word-replay-destination? _ reg = word-reg-member? reg word-cache-bank
+
+word-cache-keys : List WordCacheEntry → List Nat
+word-cache-keys [] = []
+word-cache-keys (WordCached key _ _ ∷ rest) = key ∷ word-cache-keys rest
+
+word-replay-member? : Nat → List Nat → Bool
+word-replay-member? _ [] = False
+word-replay-member? key (actual ∷ rest) = nat-equal? key actual or word-replay-member? key rest
+
+word-replay-step : WordExpectation → List Nat → WordReplayState → ScalarMachine → Maybe WordReplayState
+word-replay-step expected _ state (ScalarMoveWord dest source) =
+  if word-replay-destination? expected dest
+  then Just (word-replay-set-register dest (word-replay-register source state) state)
+  else Nothing
+word-replay-step expected keys state (ScalarLoadWord dest address) =
+  word-key address
+    | Nothing = Nothing
+    | Just key =
+        if word-replay-destination? expected dest and word-replay-member? key keys
+        then Just (word-replay-set-register dest (word-replay-memory key state) state)
+        else Nothing
+word-replay-step _ keys state (ScalarStoreWord address source) =
+  word-key address
+    | Nothing = Nothing
+    | Just key =
+        if word-replay-member? key keys
+        then Just (word-replay-set-memory key (word-replay-register source state) state)
+        else Nothing
+word-replay-step _ _ _ _ = Nothing
+
+word-replay-run : WordExpectation → List Nat → WordReplayState → List ScalarMachine → Maybe WordReplayState
+word-replay-run _ _ state [] = Just state
+word-replay-run expected keys state (instruction ∷ rest) =
+  word-replay-step expected keys state instruction
+    | Nothing = Nothing
+    | Just next = word-replay-run expected keys next rest
+
+word-replay-home? : WordExpectation → WordReplayState → List WordCacheEntry → Nat → Bool
+word-replay-home? expected state next key =
+  let origin = word-expected-home expected key in
+  word-cache-find key next
+    | Nothing = word-origin=? origin (word-replay-memory key state)
+    | Just (WordCached _ reg dirty) =
+        word-origin=? origin (word-replay-register reg state) and
+        (dirty or word-origin=? origin (word-replay-memory key state))
+
+word-replay-homes? : WordExpectation → WordReplayState → List WordCacheEntry → List Nat → Bool
+word-replay-homes? _ _ _ [] = True
+word-replay-homes? expected state next (key ∷ rest) =
+  word-replay-home? expected state next key and word-replay-homes? expected state next rest
+
+word-replay-result? : WordExpectation → WordReplayState → Bool
+word-replay-result? (WordExpectRead key target) state =
+  word-origin=? (WordOriginalHome key) (word-replay-register target state)
+word-replay-result? _ _ = True
+
+| Only previous owners and the original accessed home may be touched.
+| No fabricated new authority for an unrelated slot is admitted.
+word-new-keys? : List Nat → List WordCacheEntry → Bool
+word-new-keys? _ [] = True
+word-new-keys? keys (WordCached key _ _ ∷ rest) =
+  word-replay-member? key keys and word-new-keys? keys rest
+
+word-verify-access? : Nat → List WordResidence → WordExpectation → List WordCacheEntry →
+                     List WordCacheEntry → List ScalarMachine → Bool
+word-verify-access? frame residents expected before after code =
+  let keys = word-expect-key expected ∷ word-cache-keys before in
+  if not (word-cache-valid? frame residents before and word-cache-valid? frame residents after and
+      word-new-keys? keys after)
+  then False
+  else
+    word-replay-run expected keys (word-replay-start before) code
+      | Nothing = False
+      | Just state = word-replay-result? expected state and word-replay-homes? expected state after keys
+
+;;; Non-home operations retain their effect and instruction order.
+;;; Direct call symbol identity must be checked, not merely its rel32 hole.
+word-machine-same? : ScalarMachine → ScalarMachine → Bool
+word-machine-same? (ScalarDirectCall a) (ScalarDirectCall b) = primStringEquality a b
+word-machine-same? (ScalarDirectCall _) _ = False
+word-machine-same? _ (ScalarDirectCall _) = False
+word-machine-same? a b =
+  scalar-encode-machine a
+    | Left _ = False
+    | Right left =
+        scalar-encode-machine b
+          | Left _ = False
+          | Right right = byte-vector=? left right
+
+word-cache-same? : List WordCacheEntry → List WordCacheEntry → Bool
+word-cache-same? [] [] = True
+word-cache-same? (WordCached ka ra da ∷ as) (WordCached kb rb db ∷ bs) =
+  nat-equal? ka kb and register=? ra rb and word-dirty-same? da db and word-cache-same? as bs
+word-cache-same? _ _ = False
+
+word-dirty-same? : Bool → Bool → Bool
+word-dirty-same? True True = True
+word-dirty-same? False False = True
+word-dirty-same? _ _ = False
+
+word-verify-preserved? : List WordCacheEntry → List WordCacheEntry → ScalarMachine → List ScalarMachine → Bool
+word-verify-preserved? before after original [actual] =
+  word-cache-same? before after and word-machine-same? original actual
+word-verify-preserved? _ _ _ _ = False
+
+word-verify-flush? : List WordCacheEntry → List ScalarMachine → Bool
+word-verify-flush? [] [] = True
+word-verify-flush? (WordCached _ _ False ∷ rest) code = word-verify-flush? rest code
+word-verify-flush? (WordCached key reg True ∷ rest) (ScalarStoreWord address source ∷ code) =
+  word-cache-address=? key address and register=? reg source and word-verify-flush? rest code
+word-verify-flush? _ _ = False
+
+word-verify-barrier? : List WordCacheEntry → ScalarMachine → List ScalarMachine → Bool
+word-verify-barrier? [] original [actual] = word-machine-same? original actual
+word-verify-barrier? (WordCached _ _ False ∷ rest) original code = word-verify-barrier? rest original code
+word-verify-barrier? (WordCached key reg True ∷ rest) original (ScalarStoreWord address source ∷ code) =
+  word-cache-address=? key address and register=? reg source and word-verify-barrier? rest original code
+word-verify-barrier? _ _ _ = False
+
+word-verify-safe-access? : Nat → List WordResidence → List WordCacheEntry → ScalarMachine →
+                           List WordCacheEntry → List ScalarMachine → Bool
+word-verify-safe-access? frame residents before (ScalarLoadWord target address) after code =
+  word-home-key frame address
+    | Nothing = word-verify-preserved? before after (ScalarLoadWord target address) code
+    | Just key =
+        if word-resident-key-absent? key residents
+        then word-verify-access? frame residents (WordExpectRead key target) before after code
+        else word-verify-preserved? before after (ScalarLoadWord target address) code
+word-verify-safe-access? frame residents before (ScalarStoreWord address source) after code =
+  word-home-key frame address
+    | Nothing = word-verify-preserved? before after (ScalarStoreWord address source) code
+    | Just key =
+        if word-resident-key-absent? key residents
+        then word-verify-access? frame residents (WordExpectWrite key source) before after code
+        else word-verify-preserved? before after (ScalarStoreWord address source) code
+word-verify-safe-access? _ _ before original after code = word-verify-preserved? before after original code
+
+word-verify-cache-step? : Nat → List WordResidence → List WordCacheEntry → ScalarMachine → WordCacheStep → Bool
+word-verify-cache-step? frame residents before original (WordCacheNext after code)
+  | not (word-cache-valid? frame residents before and word-cache-valid? frame residents after) -> False
+  | word-cache-safe? original -> word-verify-safe-access? frame residents before original after code
+  | otherwise ->
+      case-word-cache-barrier before after original code
+
+case-word-cache-barrier : List WordCacheEntry → List WordCacheEntry → ScalarMachine → List ScalarMachine → Bool
+case-word-cache-barrier before [] original code = word-verify-barrier? before original code
+case-word-cache-barrier _ _ _ _ = False
+
+word-audited-cache-stream : Nat → List WordResidence → List WordCacheEntry → List ScalarMachine →
+                            Maybe (List ScalarMachine)
+word-audited-cache-stream frame residents before [] =
+  let code = word-cache-flush before in
+  if word-cache-valid? frame residents before and word-verify-flush? before code then Just code else Nothing
+word-audited-cache-stream frame residents before (original ∷ rest) =
+  word-cache-step frame residents before original rest
+    | WordCacheNext after code =
+        (if (word-verify-cache-step? frame residents before original (WordCacheNext after code))
+            (word-join-audited code (word-audited-cache-stream frame residents after rest))
+            Nothing)
+
+word-join-audited : List ScalarMachine → Maybe (List ScalarMachine) → Maybe (List ScalarMachine)
+word-join-audited _ Nothing = Nothing
+word-join-audited code (Just tail) = Just (code ++ tail)
+
+;;; Whole-function allocation replay. Validate the actual generated moves
+;;; and preservation envelope independently of the ranking and rewriter.
+word-save-key? : Nat → Nat → EffectiveAddress → Bool
+word-save-key? frame ordinal address =
+  word-cache-address=? (nat-sub (nat-add frame (nat-mul 8 (S ordinal))) 1) address
+
+word-verify-saves? : Nat → Nat → List WordResidence → List ScalarMachine → Bool
+word-verify-saves? _ _ [] [] = True
+word-verify-saves? frame i (WordInRegister _ reg ∷ rest) (ScalarStoreWord address source ∷ code) =
+    register=? source reg and word-save-key? frame i address and word-verify-saves? frame (S i) rest code
+word-verify-saves? _ _ _ _ = False
+
+word-verify-restores? : Nat → Nat → List WordResidence → List ScalarMachine → Bool
+word-verify-restores? _ _ [] [(ScalarLeaveFrame)] = True
+word-verify-restores? frame i (WordInRegister _ reg ∷ rest) (ScalarLoadWord target address ∷ code) =
+  register=? target reg and word-save-key? frame i address and word-verify-restores? frame (S i) rest code
+word-verify-restores? _ _ _ _ = False
+
+word-verify-move? : GPR → GPR → List ScalarMachine → Bool
+word-verify-move? dest source [(ScalarMoveWord actualDest actualSource)] =
+  register=? dest actualDest and register=? source actualSource
+word-verify-move? _ _ _ = False
+
+word-verify-original? : ScalarMachine → List ScalarMachine → Bool
+word-verify-original? original [actual] = word-machine-same? original actual
+word-verify-original? _ _ = False
+
+word-verify-popcount? : Bool → GPR → List ScalarMachine → Bool
+word-verify-popcount? True reg [(ScalarMoveWord target source), (ScalarWordInstruction (TypedWordUnaryOp WordPopcount64))] =
+  register=? target RAX and register=? source reg
+word-verify-popcount? False reg [(ScalarMoveWord target source), (ScalarWordInstruction (TypedWordUnaryOp WordPopcountLow32))] =
+  register=? target RAX and register=? source reg
+word-verify-popcount? _ _ _ = False
+
+word-verify-global-step? : Nat → List WordResidence → ScalarMachine → List ScalarMachine → Bool
+word-verify-global-step? frame residents (ScalarEnterFrame bytes) (ScalarEnterFrame expanded ∷ saves) =
+  nat-equal? bytes frame and nat-equal? expanded (word-expanded-frame frame residents) and
+  word-verify-saves? frame 0 residents saves
+word-verify-global-step? _ _ (ScalarEnterFrame _) _ = False
+word-verify-global-step? frame residents ScalarLeaveFrame code = word-verify-restores? frame 0 residents code
+word-verify-global-step? frame residents (ScalarLoadWord dest address) code =
+  word-resident-at frame residents address
+    | Nothing = word-verify-original? (ScalarLoadWord dest address) code
+    | Just reg = word-verify-move? dest reg code
+word-verify-global-step? frame residents (ScalarStoreWord address source) code =
+  word-resident-at frame residents address
+    | Nothing = word-verify-original? (ScalarStoreWord address source) code
+    | Just reg = word-verify-move? reg source code
+word-verify-global-step? frame residents (ScalarPopcountHome full address) code =
+  word-resident-at frame residents address
+    | Nothing = word-verify-original? (ScalarPopcountHome full address) code
+    | Just reg = word-verify-popcount? full reg code
+word-verify-global-step? _ _ original code = word-verify-original? original code
+
+word-audited-global-stream : Nat → List WordResidence → List ScalarMachine → Maybe (List ScalarMachine)
+word-audited-global-stream _ _ [] = Just []
+word-audited-global-stream frame residents (original ∷ rest) =
+  let code = word-global-instruction frame residents original in
+  (if (word-verify-global-step? frame residents original code)
+      (word-join-audited code (word-audited-global-stream frame residents rest))
+      Nothing)
+
+| A rejected cache optimization uses only the validated global allocation.
+| A rejected global fragment invalidates the WHOLE function's plan.
+word-audited-stream : Nat → List WordResidence → List ScalarMachine → Maybe (List ScalarMachine)
+word-audited-stream frame residents body =
+  word-audited-global-stream frame residents body
+    | Nothing = Nothing
+    | Just globalCode =
+        word-audited-cache-stream frame residents [] globalCode
+          | Nothing = Just globalCode
+          | Just code = Just code

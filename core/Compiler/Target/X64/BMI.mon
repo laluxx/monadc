@@ -1,0 +1,93 @@
+;;; Cycle 70 -- BMI integer instruction selection.
+;;; Adapted from Nytrix mach_bmi2_shift_preg and low-bit idiom selection.
+;;; These are GPR VEX instructions: L=0, W=1, map=0F38, CPUID BMI1/2
+;;; independently of AVX OS state. Never reuse an XMM register namespace.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+
+module Compiler.Target.X64.BMI where
+
+| VEX.3-byte form: R/X/B inverted, map 2; vvvv inverted GPR code.
+bmi-prefix : Nat → Nat → Nat → GPR → Nat → ByteVector
+bmi-prefix r x b vvvv pp =
+  [196,nat-add 2 (nat-add (nat-mul 128 (nat-sub 1 r))
+    (nat-add (nat-mul 64 (nat-sub 1 x)) (nat-mul 32 (nat-sub 1 b)))),
+    nat-add 128 (nat-add (nat-mul 8 (nat-sub 15 (register-code vvvv))) pp)]
+
+bmi2-shift-prefix : Operation → Maybe Nat
+bmi2-shift-prefix WordShiftLeft = Just 1
+bmi2-shift-prefix WordShiftRightArithmetic = Just 2
+bmi2-shift-prefix WordShiftRightLogical = Just 3
+bmi2-shift-prefix _ = Nothing
+
+| SHLX/SARX/SHRX: dest is ModRM.reg, value is ModRM.rm,
+| count is encoded in VEX.vvvv. All three are non-destructive.
+bmi2-register : Operation → GPR → GPR → GPR → Either FieldError ByteVector
+bmi2-register op dest source count =
+  bmi2-shift-prefix op
+    | Nothing = Left (FieldInvalidExtension 247)
+    | Just pp =
+        field-check-instruction (bmi-prefix (field-high dest) 0 (field-high source) count pp ++
+          [247,field-modrm 3 (field-low dest) (field-low source)])
+
+bmi2-memory : Operation → GPR → EffectiveAddress → GPR → Either FieldError ByteVector
+bmi2-memory op dest source count =
+  bmi2-shift-prefix op
+    | Nothing = Left (FieldInvalidExtension 247)
+    | Just pp =
+        field-address source
+          | Left err = Left err
+          | Right (AddressBits mode rm x b sib displacement) =
+              field-check-instruction (bmi-prefix (field-high dest) x b count pp ++
+                [247,field-modrm mode (field-low dest) rm] ++ sib ++ displacement)
+
+| BMI1 group F3: ModRM.reg is opcode extension. The result is instead
+| VEX.vvvv; R is reserved (encoded inverted 1). Do not accidentally
+| treat the destination as ModRM.reg or encode an XMM number.
+bmi1-extension : TypedWordUnary → Maybe Nat
+bmi1-extension WordIsolateLowBit = Just 3
+bmi1-extension WordClearLowBit = Just 1
+bmi1-extension WordMaskThroughLowBit = Just 2
+bmi1-extension _ = Nothing
+
+bmi1-register : TypedWordUnary → GPR → GPR → Either FieldError ByteVector
+bmi1-register op dest source =
+  bmi1-extension op
+    | Nothing = Left (FieldInvalidExtension 243)
+    | Just extension =
+        field-check-instruction (bmi-prefix 0 0 (field-high source) dest 0 ++
+          [243,field-modrm 3 extension (field-low source)])
+
+bmi1-memory : TypedWordUnary → GPR → EffectiveAddress → Either FieldError ByteVector
+bmi1-memory op dest source =
+  bmi1-extension op
+    | Nothing = Left (FieldInvalidExtension 243)
+    | Just extension =
+        field-address source
+          | Left err = Left err
+          | Right (AddressBits mode rm x b sib displacement) =
+              field-check-instruction (bmi-prefix 0 x b dest 0 ++
+                [243,field-modrm mode extension rm] ++ sib ++ displacement)
+
+| RAX-only source/result compatibility. Flags are not semantic outputs
+| of represented SSA values. TypedCFG emits an explicit test/compare
+| before every flag-consuming branch.
+bmi-optional-code : Either FieldError ByteVector → Maybe ByteVector
+bmi-optional-code (Left _) = Nothing
+bmi-optional-code (Right bytes) = Just bytes
+
+bmi2-fixed : Operation → Maybe ByteVector
+bmi2-fixed op = bmi-optional-code (bmi2-register op RAX RAX RCX)
+
+bmi1-fixed : TypedWordUnary → Maybe ByteVector
+bmi1-fixed op = bmi-optional-code (bmi1-register op RAX RAX)

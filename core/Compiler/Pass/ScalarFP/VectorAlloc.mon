@@ -1,0 +1,501 @@
+;;; VectorAlloc.mon --- shared scalar/packed volatile register bank.
+;;; Nytrix-inspired class colouring, specialised to audited, block-local SSA.
+;;; A wide value occupies TWO independent XMM low halves, never a live YMM
+;;; upper half. All homes remain reserved; uncoloured values use them.
+;;; The input is the canonical checked selector's machine stream, not
+;;; arbitrary assembly. No instruction or control-flow order is changed.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.Target.X64.PointerMemory
+import Compiler.Target.X64.EncodingFields
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+
+module Compiler.Pass.ScalarFP.VectorAlloc where
+
+data VectorHome :: Set
+  VectorCandidate : Nat → Nat → VectorHome
+
+| The key is negsuc magnitude of a canonical RBP home, not an ordinal.
+vector-key : EffectiveAddress → Maybe Nat
+vector-key (BaseAddress RBP (negsuc offset)) = Just offset
+vector-key _ = Nothing
+
+vector-key? : Nat → EffectiveAddress → Bool
+vector-key? key address =
+  vector-key address
+    | Nothing = False
+    | Just offset = nat-equal? key offset
+
+vector-nat-member? : Nat → List Nat → Bool
+vector-nat-member? _ [] = False
+vector-nat-member? n (x ∷ xs) = nat-equal? n x or vector-nat-member? n xs
+
+vector-candidates : ScalarHomePlan → Nat → List ScalarType → List Nat → List VectorHome
+vector-candidates _ _ [] _ = []
+vector-candidates plan ordinal (ScalarI64 ∷ rest) excluded =
+  vector-candidates plan (S ordinal) rest excluded
+vector-candidates plan ordinal (ScalarPtr ∷ rest) excluded =
+  vector-candidates plan (S ordinal) rest excluded
+vector-candidates plan ordinal (representation ∷ rest) excluded
+  | vector-nat-member? ordinal excluded -> vector-candidates plan (S ordinal) rest excluded
+  | otherwise ->
+      vector-key (scalar-plan-address plan ordinal)
+        | Nothing = vector-candidates plan (S ordinal) rest excluded
+        | Just key =
+            (∷ (VectorCandidate key (scalar-type-bytes representation))
+               (vector-candidates plan (S ordinal) rest excluded))
+
+data VectorAccess :: Set
+  VectorRead : Nat → Nat → VectorAccess
+  VectorWrite : Nat → Nat → VectorAccess
+  VectorOpaque : Nat → VectorAccess
+  VectorBarrier : VectorAccess
+
+vector-read : Nat → EffectiveAddress → List VectorAccess
+vector-read width address =
+  vector-key address
+    | Nothing = []
+    | Just key = [VectorRead key width]
+
+vector-write : Nat → EffectiveAddress → List VectorAccess
+vector-write width address =
+  vector-key address
+    | Nothing = []
+    | Just key = [VectorWrite key width]
+
+vector-opaque : EffectiveAddress → List VectorAccess
+vector-opaque address =
+  vector-key address
+    | Nothing = []
+    | Just key = [VectorOpaque key]
+
+vector-width : FPWidth → Nat
+vector-width Binary32 = 4
+vector-width Binary64 = 8
+
+vector-source-access : Nat → FPSource → List VectorAccess
+vector-source-access width (FPMemorySource address) = vector-read width address
+vector-source-access _ _ = []
+
+vector-sse-access : SSEInstruction → List VectorAccess
+vector-sse-access (ScalarMove width _ source) = vector-source-access (vector-width width) source
+vector-sse-access (ScalarStore width address _) = vector-write (vector-width width) address
+vector-sse-access (ScalarArithmetic width _ _ source) = vector-source-access (vector-width width) source
+vector-sse-access (ScalarSqrt width _ source) = vector-source-access (vector-width width) source
+vector-sse-access (ScalarUCompare width _ source) = vector-source-access (vector-width width) source
+vector-sse-access (ScalarWiden32 _ source) = vector-source-access 4 source
+vector-sse-access (ScalarNarrow64 _ source) = vector-source-access 8 source
+vector-sse-access _ = []
+
+vector-packed-access : PackedInstruction → List VectorAccess
+vector-packed-access (PackedLoad _ address) = vector-read 16 address
+vector-packed-access (PackedStore address _) = vector-write 16 address
+vector-packed-access _ = []
+
+| Native AVX and expanded SSE2 macros take memory operands. A candidate
+| cannot be made resident if any such opaque operand needs its home.
+vector-wide-access : WideInstruction → List VectorAccess
+vector-wide-access (WideLoad address) = vector-read 32 address
+vector-wide-access (WideStore address) = vector-write 32 address
+vector-wide-access (WideArithmetic _ _ left right) = vector-opaque left ++ vector-opaque right
+vector-wide-access (WideIntegerMask _ left right) = vector-opaque left ++ vector-opaque right
+vector-wide-access (WideFloatingMask _ left right) = vector-opaque left ++ vector-opaque right
+vector-wide-access (WideImmediateShift _ address _) = vector-opaque address
+vector-wide-access (WideSquareRoot address) = vector-opaque address
+vector-wide-access (WideLaneShuffle address _) = vector-opaque address
+vector-wide-access (WideQwordPermute address _) = vector-opaque address
+vector-wide-access (WidePrivateGather table offsets) = vector-opaque table ++ vector-opaque offsets
+vector-wide-access (WideFold _ address) = vector-opaque address
+vector-wide-access (WideBitSelect mask yes no) = vector-opaque mask ++ vector-opaque yes ++ vector-opaque no
+
+vector-bank? : XMM → Bool
+vector-bank? register = nat-leq? 1 (xmm-code register) and nat-leq? (xmm-code register) 5
+
+vector-source-bank? : FPSource → Bool
+vector-source-bank? (XMMSource register) = vector-bank? register
+vector-source-bank? _ = False
+
+| Explicit use of an allocation register in the original stream is
+| also a barrier (not merely CALL). Protect ABI snapshot/staging and
+| future selector changes using the normal typed instruction forms.
+vector-sse-bank? : SSEInstruction → Bool
+vector-sse-bank? (ScalarMove _ register source) = vector-bank? register or vector-source-bank? source
+vector-sse-bank? (ScalarStore _ _ register) = vector-bank? register
+vector-sse-bank? (ScalarArithmetic _ _ register source) = vector-bank? register or vector-source-bank? source
+vector-sse-bank? (ScalarSqrt _ register source) = vector-bank? register or vector-source-bank? source
+vector-sse-bank? (ScalarUCompare _ register source) = vector-bank? register or vector-source-bank? source
+vector-sse-bank? (ScalarBitsIn _ register _) = vector-bank? register
+vector-sse-bank? (ScalarBitsOut _ _ register) = vector-bank? register
+vector-sse-bank? (ScalarFromSigned64 _ register _) = vector-bank? register
+vector-sse-bank? (ScalarTruncateSigned64 _ _ register) = vector-bank? register
+vector-sse-bank? (ScalarWiden32 register source) = vector-bank? register or vector-source-bank? source
+vector-sse-bank? (ScalarNarrow64 register source) = vector-bank? register or vector-source-bank? source
+
+vector-packed-bank? : PackedInstruction → Bool
+vector-packed-bank? (PackedMoveReg a b) = vector-bank? a or vector-bank? b
+vector-packed-bank? (PackedLoad a _) = vector-bank? a
+vector-packed-bank? (PackedStore _ a) = vector-bank? a
+vector-packed-bank? (PackedInteger _ a b) = vector-bank? a or vector-bank? b
+vector-packed-bank? (PackedFloat _ _ a b) = vector-bank? a or vector-bank? b
+vector-packed-bank? (PackedSquareRoot _ a b) = vector-bank? a or vector-bank? b
+vector-packed-bank? (PackedFloatMask _ _ a b) = vector-bank? a or vector-bank? b
+vector-packed-bank? (PackedLaneShift _ _ a _) = vector-bank? a
+vector-packed-bank? (PackedByteShiftRight a _) = vector-bank? a
+vector-packed-bank? (PackedShuffleDwords a b _) = vector-bank? a or vector-bank? b
+
+vector-barrier : Bool → List VectorAccess
+vector-barrier True = [VectorBarrier]
+vector-barrier False = []
+
+vector-pointer-access : PointerMachine → List VectorAccess
+vector-pointer-access (PointerAddressOf _ _ base index) = vector-opaque base ++ vector-opaque index
+vector-pointer-access (PointerRead _ base) = vector-opaque base
+vector-pointer-access (PointerWrite _ base value) = vector-opaque base ++ vector-opaque value
+vector-pointer-access (PointerReadSmall _ _ base) = vector-opaque base
+vector-pointer-access (PointerWriteSmall _ base value) = vector-opaque base ++ vector-opaque value
+vector-pointer-access (PointerGatherQWords _ base offsets) = vector-opaque base ++ vector-opaque offsets
+
+vector-opaque-homes : List EffectiveAddress → List VectorAccess
+vector-opaque-homes [] = []
+vector-opaque-homes (home ∷ rest) = vector-opaque home ++ vector-opaque-homes rest
+
+vector-opaque-target : Maybe EffectiveAddress → List VectorAccess
+vector-opaque-target Nothing = []
+vector-opaque-target (Just home) = vector-opaque home
+
+vector-access : ScalarMachine → List VectorAccess
+vector-access (ScalarExternalMemory instruction) = vector-pointer-access instruction
+vector-access (ScalarDataWrite _ _ home) = vector-opaque home
+vector-access (ScalarGOTDataWrite _ _ home) = vector-opaque home
+vector-access (ScalarTLSDataWrite _ _ home) = vector-opaque home
+vector-access (ScalarTLSIEDataWrite _ _ home) = vector-opaque home
+| GD is a resolver CALL even though its typed result is an address or value.
+| The resolver may clobber any caller-saved XMM/YMM register.
+vector-access (ScalarTLSGDDataWrite _ _ home) = vector-opaque home ++ [VectorBarrier]
+vector-access (ScalarTLSGDDataAddress _) = [VectorBarrier]
+vector-access (ScalarTLSGDDataRead _ _) = [VectorBarrier]
+vector-access (ScalarDataRead _ _) = []
+vector-access (ScalarGOTDataRead _ _) = []
+vector-access (ScalarTLSDataRead _ _) = []
+vector-access (ScalarTLSIEDataRead _ _) = []
+vector-access (ScalarSSE insn) = vector-sse-access insn ++ vector-barrier (vector-sse-bank? insn)
+vector-access (ScalarPacked insn) = vector-packed-access insn ++ vector-barrier (vector-packed-bank? insn)
+vector-access (ScalarQwordBinary _ _ left right) = vector-opaque left ++ vector-opaque right
+vector-access (ScalarQwordDivideConstant _ _ operand _) = vector-opaque operand
+vector-access (ScalarConvertHome _ _ source) = vector-opaque source
+vector-access (ScalarQwordConvert _ _ source) = vector-opaque source
+vector-access (ScalarTrigHome _ _ source) = vector-opaque source
+vector-access (ScalarFusedWide _ left right addend) = vector-opaque left ++ vector-opaque right ++ vector-opaque addend
+vector-access (ScalarFusedWideAssign _ left right addend dest) =
+  vector-opaque left ++ vector-opaque right ++ vector-opaque addend ++ vector-write 32 dest
+vector-access (ScalarWide insn) = vector-wide-access insn
+vector-access (ScalarWideAssign insn address) = vector-wide-access insn ++ vector-write 32 address
+vector-access (ScalarYMMRead register address) = vector-opaque address ++ vector-barrier (vector-bank? register)
+vector-access (ScalarYMMWrite address register) = vector-opaque address ++ vector-barrier (vector-bank? register)
+vector-access (ScalarYMMCaptureHome address) = vector-opaque address
+vector-access (ScalarPopcountHome _ address) = vector-opaque address
+vector-access (ScalarLoadWord _ address) = vector-opaque address
+vector-access (ScalarStoreWord address _) = vector-opaque address
+vector-access (ScalarReserveStack _) = [VectorBarrier]
+vector-access (ScalarReserveAlignedStack _) = [VectorBarrier]
+vector-access (ScalarReleaseStack _) = [VectorBarrier]
+vector-access (ScalarReleaseAlignedStack _) = [VectorBarrier]
+| The atomic variadic macro consumes physical homes itself; no XMM
+| residency or interval crossing its architectural call is permitted.
+vector-access (ScalarVariadicInvoke _ target _ _ homes) =
+  vector-opaque-homes homes ++ vector-opaque-target target ++ [VectorBarrier]
+vector-access (ScalarVASave _) = [VectorBarrier]
+vector-access (ScalarVARead _ home) = vector-opaque home
+vector-access (ScalarVACopyHomes destination source) = vector-opaque destination ++ vector-opaque source
+vector-access (ScalarDirectCall _) = [VectorBarrier]
+vector-access (ScalarIndirectTarget _ _) = [VectorBarrier]
+vector-access _ = []
+
+data VectorEvent :: Set
+  VectorAt : Nat → VectorAccess → VectorEvent
+
+vector-events-at : Nat → List VectorAccess → List VectorEvent
+vector-events-at _ [] = []
+vector-events-at position (access ∷ rest) =
+  VectorAt position access ∷ vector-events-at position rest
+
+vector-events : Nat → List ScalarMachine → List VectorEvent
+vector-events _ [] = []
+vector-events position (insn ∷ rest) =
+  vector-events-at position (vector-access insn) ++ vector-events (S position) rest
+
+data VectorInterval :: Set
+  VectorLive : Nat → Nat → Nat → Nat → VectorInterval
+
+| Scan a candidate in program order. Reject early reads, duplicate writes,
+| width mismatches and opaque accesses. Barriers are checked separately
+| against closed intervals, including both endpoints.
+data VectorScan :: Set
+  VectorUnwritten : VectorScan
+  VectorWritten : Nat → Nat → Bool → VectorScan
+  VectorRejected : VectorScan
+
+vector-scan-read : Nat → VectorScan → VectorScan
+vector-scan-read position (VectorWritten first _ _) = VectorWritten first position True
+vector-scan-read _ _ = VectorRejected
+
+vector-scan-write : Nat → VectorScan → VectorScan
+vector-scan-write position VectorUnwritten = VectorWritten position position False
+vector-scan-write _ _ = VectorRejected
+
+vector-scan-event : Nat → Nat → VectorScan → VectorEvent → VectorScan
+vector-scan-event key width state (VectorAt position (VectorRead home bytes))
+  | not (nat-equal? key home) -> state
+  | not (nat-equal? width bytes) -> VectorRejected
+  | otherwise -> vector-scan-read position state
+vector-scan-event key width state (VectorAt position (VectorWrite home bytes))
+  | not (nat-equal? key home) -> state
+  | not (nat-equal? width bytes) -> VectorRejected
+  | otherwise -> vector-scan-write position state
+vector-scan-event key _ state (VectorAt _ (VectorOpaque home))
+  | nat-equal? key home -> VectorRejected
+  | otherwise -> state
+vector-scan-event _ _ state _ = state
+
+vector-scan : Nat → Nat → VectorScan → List VectorEvent → VectorScan
+vector-scan _ _ VectorRejected _ = VectorRejected
+vector-scan _ _ state [] = state
+vector-scan key width state (event ∷ rest) =
+  vector-scan key width (vector-scan-event key width state event) rest
+
+vector-barrier-between? : Nat → Nat → List VectorEvent → Bool
+vector-barrier-between? _ _ [] = False
+vector-barrier-between? first last (VectorAt position VectorBarrier ∷ rest) =
+  (nat-leq? first position and nat-leq? position last) or vector-barrier-between? first last rest
+vector-barrier-between? first last (_ ∷ rest) = vector-barrier-between? first last rest
+
+vector-interval : VectorHome → List VectorEvent → Maybe VectorInterval
+vector-interval (VectorCandidate key width) events =
+  vector-scan key width VectorUnwritten events
+    | VectorWritten first last True =
+        if (nat-less? first last and not (vector-barrier-between? first last events))
+        then Just (VectorLive key width first last)
+        else Nothing
+    | _ = Nothing
+
+vector-intervals : List VectorHome → List VectorEvent → List VectorInterval
+vector-intervals [] _ = []
+vector-intervals (home ∷ rest) events =
+  vector-interval home events
+    | Nothing = vector-intervals rest events
+    | Just interval = interval ∷ vector-intervals rest events
+
+data VectorColour :: Set
+  VectorOne : XMM → VectorColour
+  VectorPair : XMM → XMM → VectorColour
+
+data VectorAssignment :: Set
+  VectorAssigned : VectorInterval → VectorColour → VectorAssignment
+
+vector-colours : VectorColour → List XMM
+vector-colours (VectorOne register) = [register]
+vector-colours (VectorPair low high) = [low,high]
+
+vector-register-member? : XMM → List XMM → Bool
+vector-register-member? _ [] = False
+vector-register-member? r (x ∷ xs) = nat-equal? (xmm-code r) (xmm-code x) or vector-register-member? r xs
+
+vector-interferes? : VectorInterval → VectorInterval → Bool
+vector-interferes? (VectorLive _ _ a b) (VectorLive _ _ c d) = nat-leq? a d and nat-leq? c b
+
+vector-used : VectorInterval → List VectorAssignment → List XMM
+vector-used _ [] = []
+vector-used interval (VectorAssigned other colours ∷ rest)
+  | vector-interferes? interval other -> vector-colours colours ++ vector-used interval rest
+  | otherwise -> vector-used interval rest
+
+vector-free : List XMM → List XMM → List XMM
+vector-free [] _ = []
+vector-free (r ∷ rs) used
+  | vector-register-member? r used -> vector-free rs used
+  | otherwise -> r ∷ vector-free rs used
+
+vector-choose : Nat → List XMM → Maybe VectorColour
+vector-choose 32 (a ∷ b ∷ _) = Just (VectorPair a b)
+vector-choose 32 _ = Nothing
+vector-choose _ (a ∷ _) = Just (VectorOne a)
+vector-choose _ [] = Nothing
+
+| Homes are enumerated in checked SSA definition order. Check EVERY
+| intersecting assignment, not only the immediately previous one.
+vector-colour-all : List VectorInterval → List VectorAssignment → List VectorAssignment
+vector-colour-all [] assigned = assigned
+vector-colour-all (VectorLive key width first last ∷ rest) assigned =
+  let interval = VectorLive key width first last in
+  vector-choose width (vector-free [XMM1,XMM2,XMM3,XMM4,XMM5] (vector-used interval assigned))
+    | Nothing = vector-colour-all rest assigned
+    | Just colour = vector-colour-all rest (VectorAssigned interval colour ∷ assigned)
+
+vector-width-colour? : Nat → VectorColour → Bool
+vector-width-colour? width (VectorOne register) =
+  (nat-equal? width 4 or nat-equal? width 8 or nat-equal? width 16) and vector-bank? register
+vector-width-colour? width (VectorPair low high) =
+  nat-equal? width 32 and vector-bank? low and vector-bank? high and
+  not (nat-equal? (xmm-code low) (xmm-code high))
+
+vector-same-interval? : VectorInterval → VectorInterval → Bool
+vector-same-interval? (VectorLive key width first last) (VectorLive k w a b) =
+  nat-equal? key k and nat-equal? width w and nat-equal? first a and nat-equal? last b
+
+vector-interval-member? : VectorInterval → List VectorInterval → Bool
+vector-interval-member? _ [] = False
+vector-interval-member? interval (x ∷ xs) =
+  vector-same-interval? interval x or vector-interval-member? interval xs
+
+vector-disjoint? : List XMM → List XMM → Bool
+vector-disjoint? [] _ = True
+vector-disjoint? (r ∷ rest) other =
+  not (vector-register-member? r other) and vector-disjoint? rest other
+
+vector-compatible? : VectorInterval → VectorColour → List VectorAssignment → Bool
+vector-compatible? _ _ [] = True
+vector-compatible? (VectorLive key width first last) colour
+  (VectorAssigned (VectorLive k w a b) registers ∷ rest) =
+  let interval = VectorLive key width first last in
+  let other = VectorLive k w a b in
+  not (nat-equal? key k) and
+  (not (vector-interferes? interval other) or vector-disjoint? (vector-colours colour) (vector-colours registers)) and
+  vector-compatible? interval colour rest
+
+| Independently reject incorrect widths, invalid bank selection, forged
+| bounds, duplicate owners or a physical-register interval intersection.
+vector-certificate? : List VectorInterval → List VectorAssignment → Bool
+vector-certificate? _ [] = True
+vector-certificate? known (VectorAssigned (VectorLive key width first last) colour ∷ rest) =
+  let interval = VectorLive key width first last in
+  vector-interval-member? interval known and vector-width-colour? width colour and
+  vector-compatible? interval colour rest and vector-certificate? known rest
+
+vector-find : EffectiveAddress → List VectorAssignment → Maybe VectorColour
+vector-find _ [] = Nothing
+vector-find address (VectorAssigned (VectorLive key _ _ _) colour ∷ rest)
+  | vector-key? key address -> Just colour
+  | otherwise -> vector-find address rest
+
+vector-rewrite-source : List VectorAssignment → FPSource → FPSource
+vector-rewrite-source plan (FPMemorySource address) =
+  vector-find address plan
+    | Just (VectorOne register) = XMMSource register
+    | _ = FPMemorySource address
+vector-rewrite-source _ source = source
+
+vector-rewrite-sse : List VectorAssignment → SSEInstruction → SSEInstruction
+vector-rewrite-sse plan (ScalarMove width register source) =
+  ScalarMove width register (vector-rewrite-source plan source)
+vector-rewrite-sse plan (ScalarStore width address register) =
+  vector-find address plan
+    | Just (VectorOne colour) = ScalarMove width colour (XMMSource register)
+    | _ = ScalarStore width address register
+vector-rewrite-sse plan (ScalarArithmetic width op register source) =
+  ScalarArithmetic width op register (vector-rewrite-source plan source)
+vector-rewrite-sse plan (ScalarSqrt width register source) =
+  ScalarSqrt width register (vector-rewrite-source plan source)
+vector-rewrite-sse plan (ScalarUCompare width register source) =
+  ScalarUCompare width register (vector-rewrite-source plan source)
+vector-rewrite-sse plan (ScalarWiden32 register source) = ScalarWiden32 register (vector-rewrite-source plan source)
+vector-rewrite-sse plan (ScalarNarrow64 register source) = ScalarNarrow64 register (vector-rewrite-source plan source)
+vector-rewrite-sse _ insn = insn
+
+vector-rewrite-packed : List VectorAssignment → PackedInstruction → PackedInstruction
+vector-rewrite-packed plan (PackedLoad register address) =
+  vector-find address plan
+    | Just (VectorOne colour) = PackedMoveReg register colour
+    | _ = PackedLoad register address
+vector-rewrite-packed plan (PackedStore address register) =
+  vector-find address plan
+    | Just (VectorOne colour) = PackedMoveReg colour register
+    | _ = PackedStore address register
+vector-rewrite-packed _ insn = insn
+
+vector-pair-load : XMM → XMM → List ScalarMachine
+vector-pair-load low high =
+  [ScalarPacked (PackedMoveReg XMM0 low),ScalarPacked (PackedMoveReg XMM10 high)]
+
+vector-pair-save : XMM → XMM → List ScalarMachine
+vector-pair-save low high =
+  [ScalarPacked (PackedMoveReg low XMM0),ScalarPacked (PackedMoveReg high XMM10)]
+
+vector-rewrite : List VectorAssignment → ScalarMachine → List ScalarMachine
+vector-rewrite plan (ScalarSSE insn) = [ScalarSSE (vector-rewrite-sse plan insn)]
+vector-rewrite plan (ScalarPacked insn) = [ScalarPacked (vector-rewrite-packed plan insn)]
+vector-rewrite plan (ScalarWide (WideLoad address)) =
+  vector-find address plan
+    | Just (VectorPair low high) = vector-pair-load low high
+    | _ = [ScalarWide (WideLoad address)]
+vector-rewrite plan (ScalarWide (WideStore address)) =
+  vector-find address plan
+    | Just (VectorPair low high) = vector-pair-save low high
+    | _ = [ScalarWide (WideStore address)]
+| A three-input wide FMA needs real homes for inputs. Its output
+| can be published to a resident pair without a memory round-trip.
+vector-rewrite plan (ScalarFusedWideAssign kind left right addend address) =
+  vector-find address plan
+    | Just (VectorPair low high) = ScalarFusedWide kind left right addend ∷ vector-pair-save low high
+    | _ = [ScalarFusedWideAssign kind left right addend address]
+| A fused wide COPY is both a read and a write. If the read is
+| register-resident, the direct memory publication cannot be retained.
+vector-rewrite plan (ScalarWideAssign (WideLoad source) address) =
+  vector-find source plan
+    | Just (VectorPair low high) =
+        vector-find address plan
+          | Just (VectorPair destLow destHigh) =
+              vector-pair-load low high ++ vector-pair-save destLow destHigh
+          | _ = vector-pair-load low high ++ [ScalarWide (WideStore address)]
+    | _ =
+        vector-find address plan
+          | Just (VectorPair low high) = ScalarWide (WideLoad source) ∷ vector-pair-save low high
+          | _ = [ScalarWideAssign (WideLoad source) address]
+vector-rewrite plan (ScalarWideAssign producer address) =
+  vector-find address plan
+    | Just (VectorPair low high) = ScalarWide producer ∷ vector-pair-save low high
+    | _ = [ScalarWideAssign producer address]
+vector-rewrite _ insn = [insn]
+
+vector-rewrite-stream : List VectorAssignment → List ScalarMachine → List ScalarMachine
+vector-rewrite-stream _ [] = []
+vector-rewrite-stream plan (insn ∷ rest) = vector-rewrite plan insn ++ vector-rewrite-stream plan rest
+
+vector-optimize-stream : List VectorHome → List ScalarMachine → List ScalarMachine
+vector-optimize-stream [] machine = machine
+| The educational, per-home scan is quadratic in the worst case.
+| Bound work without changing admission or semantics of large functions.
+vector-optimize-stream homes machine
+  | nat-less? 2000000 (nat-mul (length homes) (length machine)) -> machine
+  | otherwise ->
+      vector-optimize-bounded homes machine
+
+vector-optimize-bounded : List VectorHome → List ScalarMachine → List ScalarMachine
+vector-optimize-bounded homes machine =
+  let known = vector-intervals homes (vector-events 0 machine) in
+  vector-colour-all known []
+    | [] = machine
+    | plan =
+        if vector-certificate? known plan
+        then vector-rewrite-stream plan machine
+        else machine
+
+vector-optimize-scalar : CheckedScalarFunction → List ScalarMachine → List ScalarMachine
+vector-optimize-scalar (ScalarChecked source context) machine =
+  let params = scalar-parameters source in
+  let locals = scalar-context-locals context in
+  vector-optimize-stream (vector-candidates (scalar-home-plan params locals)
+    (length params) locals []) machine

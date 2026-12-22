@@ -1,0 +1,238 @@
+;;; VariadicABI.mon --- SysV AMD64 scalar variadic calling convention.
+;;; Separate classification and emission from the generic SSA selector.
+;;; No untyped C vararg coercions: only binary32 promotes to binary64.
+;;; Register save slots are the standard six qwords and eight 16-byte
+;;; vector slots. The descriptor uses the C ABI's 24-byte layout.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.ScalarABI
+
+module Compiler.Target.X64.VariadicABI where
+
+variadic-save-bytes : Nat
+variadic-save-bytes = 176
+
+variadic-cursor-bytes : Nat
+variadic-cursor-bytes = 24
+
+| Reserve eight additional padding bytes to preserve call alignment.
+variadic-frame-extra : Nat
+variadic-frame-extra = 208
+
+variadic-frame-size : Bool → Nat → Nat
+variadic-frame-size True ordinary = nat-add ordinary variadic-frame-extra
+variadic-frame-size False ordinary = ordinary
+
+variadic-gp-used : List ScalarLocation → Nat
+variadic-gp-used [] = 0
+variadic-gp-used (ScalarGPR _ ∷ rest) = S (variadic-gp-used rest)
+variadic-gp-used (_ ∷ rest) = variadic-gp-used rest
+
+variadic-fp-used : List ScalarLocation → Nat
+variadic-fp-used [] = 0
+variadic-fp-used (ScalarXMM _ ∷ rest) = S (variadic-fp-used rest)
+variadic-fp-used (_ ∷ rest) = variadic-fp-used rest
+
+data VariadicLayout :: Set
+  VariadicOffsets : Nat → Nat → Nat → VariadicLayout
+
+variadic-layout : List ScalarType → VariadicLayout
+variadic-layout named =
+  let plan = scalar-classify named in
+  let locations = scalar-argument-locations plan in
+  VariadicOffsets (nat-mul 8 (variadic-gp-used locations))
+    (nat-add 48 (nat-mul 16 (variadic-fp-used locations))) (scalar-stack-count plan)
+
+variadic-layout-valid? : VariadicLayout → Bool
+variadic-layout-valid? (VariadicOffsets gp fp stack) =
+  nat-leq? gp 48 and nat-leq? 48 fp and nat-leq? fp 176 and nat-leq? stack 2032
+
+variadic-save-address : Nat → Nat → EffectiveAddress
+variadic-save-address ordinary offset =
+  BaseAddress RBP (negative-natural (nat-sub (nat-add ordinary variadic-save-bytes) offset))
+
+variadic-cursor-address : Nat → EffectiveAddress
+variadic-cursor-address ordinary =
+  BaseAddress RBP (negative-natural (nat-add ordinary variadic-frame-extra))
+
+variadic-append : Either FieldError ByteVector → Either FieldError ByteVector → Either FieldError ByteVector
+variadic-append (Left err) _ = Left err
+variadic-append (Right a) (Left err) = Left err
+variadic-append (Right a) (Right b) = Right (a ++ b)
+
+variadic-adjust : Nat → Nat → Either FieldError ByteVector
+variadic-adjust _ Z = Right []
+variadic-adjust extension bytes
+  | nat-less? 1048576 bytes -> Left (FieldInvalidCount bytes)
+  | otherwise -> field-group-immediate extension RSP (pos bytes)
+
+| Register and stack transfers never clobber any already staged argument.
+| RAX and XMM15 are scratch; R11 is reserved for the indirect target.
+variadic-send-word : EffectiveAddress → ScalarLocation → Either FieldError ByteVector
+variadic-send-word home (ScalarGPR reg) = field-load64 reg home
+variadic-send-word home (ScalarStack slot) =
+  variadic-append (field-load64 RAX home) (field-store64 (scalar-outgoing-address slot) RAX)
+variadic-send-word _ _ = Left (FieldInvalidCount 0)
+
+variadic-float-load : Bool → FPWidth → XMM → EffectiveAddress → Either FieldError ByteVector
+variadic-float-load True Binary32 register home =
+  encode-sse2 (ScalarWiden32 register (FPMemorySource home))
+variadic-float-load _ width register home = encode-sse2 (ScalarMove width register (FPMemorySource home))
+
+variadic-float-width : Bool → FPWidth → FPWidth
+variadic-float-width True Binary32 = Binary64
+variadic-float-width _ width = width
+
+variadic-send-float : Bool → FPWidth → EffectiveAddress → ScalarLocation → Either FieldError ByteVector
+variadic-send-float promote width home (ScalarXMM register) =
+  variadic-float-load promote width register home
+variadic-send-float promote width home (ScalarStack slot) =
+  variadic-append (variadic-float-load promote width XMM15 home)
+    (encode-sse2 (ScalarStore (variadic-float-width promote width) (scalar-outgoing-address slot) XMM15))
+variadic-send-float _ _ _ _ = Left (FieldInvalidCount 0)
+
+variadic-send : Bool → ScalarType → EffectiveAddress → ScalarLocation → Either FieldError ByteVector
+variadic-send _ ScalarI64 home loc = variadic-send-word home loc
+variadic-send _ ScalarPtr home loc = variadic-send-word home loc
+variadic-send promote ScalarF32 home loc = variadic-send-float promote Binary32 home loc
+variadic-send promote ScalarF64 home loc = variadic-send-float promote Binary64 home loc
+variadic-send _ _ _ _ = Left (FieldInvalidCount 0)
+
+variadic-stage : Nat → List ScalarType → List EffectiveAddress → List ScalarLocation → Either FieldError ByteVector
+variadic-stage _ [] [] [] = Right []
+variadic-stage Z (type ∷ types) (home ∷ homes) (loc ∷ locations) =
+  variadic-append (variadic-send True type home loc) (variadic-stage 0 types homes locations)
+variadic-stage (S named) (type ∷ types) (home ∷ homes) (loc ∷ locations) =
+  variadic-append (variadic-send False type home loc) (variadic-stage named types homes locations)
+variadic-stage _ _ _ _ = Left (FieldInvalidCount 0)
+
+variadic-call-plan : List ScalarType → List ScalarType → ScalarABIPlan
+variadic-call-plan named tail = scalar-classify (named ++ scalar-vararg-promotions tail)
+
+variadic-call-target : Maybe EffectiveAddress → Either FieldError ByteVector
+variadic-call-target Nothing = Right []
+variadic-call-target (Just home) = field-load64 R11 home
+
+| Prefix includes the final AL assignment. Its exact encoded length is
+| also the base of the direct PLT32 relocation; no fixed offset guess.
+variadic-call-prefix : Maybe EffectiveAddress → List ScalarType → List ScalarType → List EffectiveAddress →
+                       Either FieldError ByteVector
+variadic-call-prefix target named tail homes
+  | not (scalar-variadic-types? (named ++ tail)) -> Left (FieldInvalidCount 0)
+  | nat-less? 256 (length (named ++ tail)) -> Left (FieldInvalidCount (length (named ++ tail)))
+  | otherwise ->
+      let plan = variadic-call-plan named tail in
+      let locations = scalar-argument-locations plan in
+      variadic-append (variadic-adjust 5 (scalar-outgoing-size plan))
+        (variadic-append (variadic-stage (length named) (named ++ tail) homes locations)
+          (variadic-append (variadic-call-target target) (Right [176,variadic-fp-used locations])))
+
+variadic-call-opcode : Maybe EffectiveAddress → ByteVector
+variadic-call-opcode Nothing = [232,0,0,0,0]
+variadic-call-opcode (Just _) = field-call-register R11
+
+encode-variadic-call : Maybe EffectiveAddress → List ScalarType → List ScalarType → List EffectiveAddress →
+                       Either FieldError ByteVector
+encode-variadic-call target named tail homes =
+  variadic-append (variadic-call-prefix target named tail homes)
+    (variadic-append (Right (variadic-call-opcode target))
+      (variadic-adjust 0 (scalar-outgoing-size (variadic-call-plan named tail))))
+
+| The save macro runs before parameter snapshots and any other
+| instructions that could use the incoming GP or XMM registers.
+| All XMM slots are stored with unaligned SSE2 moves; AL is not needed
+| for correctness because no saved slot is read without a valid va_arg.
+variadic-save-gprs : Nat → Nat → List GPR → Either FieldError ByteVector
+variadic-save-gprs _ _ [] = Right []
+variadic-save-gprs ordinary offset (reg ∷ rest) =
+  variadic-append (field-store64 (variadic-save-address ordinary offset) reg)
+    (variadic-save-gprs ordinary (nat-add offset 8) rest)
+
+variadic-save-xmms : Nat → Nat → List XMM → Either FieldError ByteVector
+variadic-save-xmms _ _ [] = Right []
+variadic-save-xmms ordinary offset (reg ∷ rest) =
+  variadic-append (encode-packed-sse2 (PackedStore (variadic-save-address ordinary offset) reg))
+    (variadic-save-xmms ordinary (nat-add offset 16) rest)
+
+encode-variadic-save : Nat → Either FieldError ByteVector
+encode-variadic-save ordinary =
+  variadic-append (variadic-save-gprs ordinary 0 scalar-gpr-arguments)
+    (variadic-save-xmms ordinary 48 scalar-xmm-arguments)
+
+| Initialize the descriptor from the independently classified named
+| prefix. Its overflow pointer skips all named stack arguments.
+variadic-start-layout : Nat → VariadicLayout → Either FieldError ByteVector
+variadic-start-layout ordinary (VariadicOffsets gp fp stack)
+  | not (variadic-layout-valid? (VariadicOffsets gp fp stack)) -> Left (FieldInvalidCount stack)
+  | otherwise ->
+      variadic-append (field-lea64 RAX (variadic-cursor-address ordinary))
+        (variadic-append (Right [199,0,gp,0,0,0,199,64,4,fp,0,0,0])
+          (variadic-append (field-lea64 RDX (scalar-incoming-address stack))
+            (variadic-append (Right [72,137,80,8])
+              (variadic-append (field-lea64 RDX (variadic-save-address ordinary 0))
+                (Right [72,137,80,16])))))
+
+encode-variadic-start : Nat → List ScalarType → Either FieldError ByteVector
+encode-variadic-start ordinary named
+  | not (scalar-variadic-types? named) -> Left (FieldInvalidCount 0)
+  | otherwise -> variadic-start-layout ordinary (variadic-layout named)
+
+;;; Cursor transition: load zero-extended bank offset, compare to the
+;;; exclusive bank limit, select register-save/overflow address, update
+;;; exactly one cursor field, and load the value. Branch displacements
+;;; are derived from the actual instruction fragments, not magic jumps.
+
+variadic-arg-overflow : ByteVector
+variadic-arg-overflow = [72,139,80,8,72,141,74,8,72,137,72,8]
+
+variadic-arg-register : Nat → ByteVector → ByteVector
+variadic-arg-register step store =
+  [72,139,80,16,72,1,202,131,193,step] ++ store
+
+variadic-arg-body : ByteVector → Nat → Nat → ByteVector → ByteVector → ByteVector
+variadic-arg-body load limit step store result =
+  let bank = variadic-arg-register step store in
+  load ++ [129,249,limit,0,0,0,115,nat-add (length bank) 2] ++ bank ++
+    [235,length variadic-arg-overflow] ++ variadic-arg-overflow ++ result
+
+variadic-word-arg : ByteVector
+variadic-word-arg = variadic-arg-body [139,8] 48 8 [137,8] [72,139,2]
+
+variadic-double-arg : ByteVector
+variadic-double-arg = variadic-arg-body [139,72,4] 176 16 [137,72,4] [242,15,16,2]
+
+encode-variadic-arg : ScalarType → EffectiveAddress → Either FieldError ByteVector
+encode-variadic-arg ScalarI64 home =
+  variadic-append (field-load64 RAX home) (Right variadic-word-arg)
+encode-variadic-arg ScalarPtr home =
+  variadic-append (field-load64 RAX home) (Right variadic-word-arg)
+encode-variadic-arg ScalarF64 home =
+  variadic-append (field-load64 RAX home) (Right variadic-double-arg)
+encode-variadic-arg _ _ = Left (FieldInvalidCount 0)
+
+;;; A descriptor copy snapshots all three qwords before writing any.
+;;; This preserves independent cursor fields while retaining borrowed
+;;; pointers to the same live activation-owned save/overflow areas.
+;;; Return the destination pointer in RAX, including for self-copy.
+variadic-copy-descriptor : ByteVector
+variadic-copy-descriptor =
+  [73,139,10,73,139,82,8,77,139,90,16,72,137,8,72,137,80,8,76,137,88,16]
+
+encode-variadic-copy : EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+encode-variadic-copy destination source =
+  variadic-append (field-load64 RAX destination)
+    (variadic-append (field-load64 R10 source) (Right variadic-copy-descriptor))

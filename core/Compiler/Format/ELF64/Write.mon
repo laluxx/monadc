@@ -48,9 +48,7 @@ import Data.Either
 import Compiler.IR.CFG
 import Compiler.Target.X64.ABI
 import Compiler.Target.X64.ISA
-import Compiler.Target.X64.Assembly
 import Compiler.Support.Bytes
-import Compiler.Target.X64.Layout
 
 import Compiler.IR.Names
 
@@ -105,6 +103,18 @@ elf-r-x86-64-pc32 = 2
 elf-r-x86-64-plt32 : Nat
 elf-r-x86-64-plt32 = 4
 
+elf-r-x86-64-gotpcrel : Nat
+elf-r-x86-64-gotpcrel = 9
+
+elf-r-x86-64-tlsgd : Nat
+elf-r-x86-64-tlsgd = 19
+
+elf-r-x86-64-gottpoff : Nat
+elf-r-x86-64-gottpoff = 22
+
+elf-r-x86-64-tpoff32 : Nat
+elf-r-x86-64-tpoff32 = 23
+
 elf-ident : ByteVector
 elf-ident = [127 , 69 , 76 , 70 , 2 , 1 , 1 , 0 ,
              0 , 0 , 0 , 0 , 0 , 0 , 0 , 0]
@@ -116,6 +126,10 @@ data RelocationKind :: Set
   Absolute64 : RelocationKind
   PCRelative32 : RelocationKind
   PLTRelative32 : RelocationKind
+  TLSLocalOffset32 : RelocationKind
+  GOTRelative32 : RelocationKind
+  TLSInitialExec32 : RelocationKind
+  TLSGeneralDynamic32 : RelocationKind
 
 data ExternalRelocation :: Set
   ReferenceAt : Nat → String → RelocationKind → Int → ExternalRelocation
@@ -157,8 +171,10 @@ data ELFError :: Set
   ShadowedDefinedFunction : String → ELFError
   MissingExternalName : String → ELFError
   BadFunctionName : String → ELFError
+  MixedTLSRole : String → ELFError
   BadExternalName : String → ELFError
   BadRelocationSite : Nat → ELFError
+  InvalidTLSGDPair : ELFError
   BadRelocationHole : Nat → ELFError
   OverlappingRelocations : Nat → ELFError
   IncompatibleRelocationAddend : Nat → ELFError
@@ -241,7 +257,7 @@ build-section-names =
                                            (length sym))
                                   (nat-add (nat-add (nat-add (nat-add 1 (length text)) (length rela))
                                                    (length sym))
-                                           (length str))
+                                           (length str)))
 
 
 ;;; V. Symbol records: ELF64_Sym owns 24 exact bytes
@@ -282,16 +298,19 @@ undefined-symbol nameOffset = encode-symbol nameOffset 16 0 0 0 0
 
 build-external-symbols : Nat → Nat → List String →
                          Either ELFError SymbolTables
-build-external-symbols _ _ [] = Right (TablesOf [] [] [])
-build-external-symbols index offset (name ∷ rest) =
+build-external-symbols index offset imports = build-external-symbols-for index offset imports []
+
+build-external-symbols-for : Nat → Nat → List String → List ExternalRelocation → Either ELFError SymbolTables
+build-external-symbols-for _ _ [] _ = Right (TablesOf [] [] [])
+build-external-symbols-for index offset (name ∷ rest) refs =
   nul-terminated-name name
     | Left err = Left (ELFByteError err)
     | Right nameBytes =
-        undefined-symbol offset
+        encode-symbol offset (if tls-name? name refs then 22 else 16) 0 0 0 0
           | Left err = Left err
           | Right symbolBytes =
-              build-external-symbols (nat-add index 1)
-                  (nat-add offset (length nameBytes)) rest
+              build-external-symbols-for (nat-add index 1)
+                  (nat-add offset (length nameBytes)) rest refs
                 | Left err = Left err
                 | Right tables =
                     prepend-external-symbol symbolBytes nameBytes (ExternAt name index offset) tables
@@ -304,7 +323,10 @@ prepend-external-symbol symbolBytes nameBytes address (TablesOf symbols strings 
 
 build-symbol-tables : String → Nat → List String →
                       Either ELFError SymbolTables
-build-symbol-tables function textLength imports =
+build-symbol-tables function textLength imports = build-symbol-tables-for function textLength imports []
+
+build-symbol-tables-for : String → Nat → List String → List ExternalRelocation → Either ELFError SymbolTables
+build-symbol-tables-for function textLength imports refs =
   nul-terminated-name function
     | Left err = Left (ELFByteError err)
     | Right functionName =
@@ -314,7 +336,7 @@ build-symbol-tables function textLength imports =
               function-symbol 1 textLength
                 | Left err = Left err
                 | Right functionRecord =
-                    build-external-symbols 3 (nat-add 1 (length functionName)) imports
+                    build-external-symbols-for 3 (nat-add 1 (length functionName)) imports refs
                       | Left err = Left err
                       | Right externalTables =
                           assemble-symbol-tables functionName sectionRecord functionRecord externalTables
@@ -345,11 +367,133 @@ relocation-width : RelocationKind → Nat
 relocation-width Absolute64 = 8
 relocation-width PCRelative32 = 4
 relocation-width PLTRelative32 = 4
+relocation-width TLSLocalOffset32 = 4
+relocation-width GOTRelative32 = 4
+relocation-width TLSInitialExec32 = 4
+relocation-width TLSGeneralDynamic32 = 4
 
 relocation-code : RelocationKind → Nat
 relocation-code Absolute64 = elf-r-x86-64-64
 relocation-code PCRelative32 = elf-r-x86-64-pc32
 relocation-code PLTRelative32 = elf-r-x86-64-plt32
+relocation-code TLSLocalOffset32 = elf-r-x86-64-tpoff32
+relocation-code GOTRelative32 = elf-r-x86-64-gotpcrel
+relocation-code TLSInitialExec32 = elf-r-x86-64-gottpoff
+relocation-code TLSGeneralDynamic32 = elf-r-x86-64-tlsgd
+
+| AMD64 Variant II: FS:0 contains the thread pointer; the signed
+| displacement is relative to that pointer, NOT to the instruction.
+tls-address-prefix : ByteVector
+tls-address-prefix = [100,72,139,4,37,0,0,0,0,72,141,128]
+
+tls-address-bytes : ByteVector
+tls-address-bytes = tls-address-prefix ++ zero-bytes 4
+
+got-address-prefix : ByteVector
+got-address-prefix = [72,139,5]
+
+got-address-bytes : ByteVector
+got-address-bytes = got-address-prefix ++ zero-bytes 4
+
+tls-ie-address-prefix : ByteVector
+tls-ie-address-prefix = [100,72,139,4,37,0,0,0,0,72,3,5]
+
+tls-ie-address-bytes : ByteVector
+tls-ie-address-bytes = tls-ie-address-prefix ++ zero-bytes 4
+
+| Standard AMD64 relaxable GD macro. The two prefixed instructions
+| consume exactly 16 bytes, with relocation holes at +4 and +12.
+tls-resolver-name : String
+tls-resolver-name = "__tls_get_addr"
+
+tls-gd-address-prefix : ByteVector
+tls-gd-address-prefix = [102,72,141,61]
+
+tls-gd-call-prefix : ByteVector
+tls-gd-call-prefix = [102,102,72,232]
+
+tls-gd-address-bytes : ByteVector
+tls-gd-address-bytes =
+  tls-gd-address-prefix ++ zero-bytes 4 ++ tls-gd-call-prefix ++ zero-bytes 4
+
+tls-gd-prefix-valid? : ByteVector → Nat → Bool
+tls-gd-prefix-valid? bytes at =
+  nat-leq? 4 at and
+  byte-vector=? tls-gd-address-bytes (take-octets 16 (drop-octets (nat-sub at 4) bytes))
+
+| A relocation to the ABI resolver is not an ordinary call. Require an
+| adjacent exact TLSGD/PLT32 pair in record order, with the full macro,
+| both -4 addends, and an otherwise unavailable resolver name.
+tls-gd-pairs-valid? : ByteVector → List ExternalRelocation → Bool
+tls-gd-pairs-valid? _ [] = True
+tls-gd-pairs-valid? bytes (ReferenceAt at name TLSGeneralDynamic32 (negsuc 3) ∷
+  ReferenceAt resolverAt resolver PLTRelative32 (negsuc 3) ∷ rest) =
+  not (primStringEquality name tls-resolver-name) and
+  primStringEquality resolver tls-resolver-name and
+  nat-equal? resolverAt (nat-add at 8) and tls-gd-prefix-valid? bytes at and
+  tls-gd-pairs-valid? bytes rest
+tls-gd-pairs-valid? _ (ReferenceAt _ _ TLSGeneralDynamic32 _ ∷ _) = False
+tls-gd-pairs-valid? bytes (ReferenceAt _ name _ _ ∷ rest) =
+  not (primStringEquality name tls-resolver-name) and tls-gd-pairs-valid? bytes rest
+
+got-relocation? : RelocationKind → Bool
+got-relocation? GOTRelative32 = True
+got-relocation? TLSInitialExec32 = True
+got-relocation? _ = False
+
+tls-relocation? : RelocationKind → Bool
+tls-relocation? TLSLocalOffset32 = True
+tls-relocation? TLSInitialExec32 = True
+tls-relocation? TLSGeneralDynamic32 = True
+tls-relocation? _ = False
+
+tls-name? : String → List ExternalRelocation → Bool
+tls-name? _ [] = False
+tls-name? name (ReferenceAt _ target kind _ ∷ rest) =
+  (primStringEquality name target and tls-relocation? kind) or tls-name? name rest
+
+ordinary-name? : String → List ExternalRelocation → Bool
+ordinary-name? _ [] = False
+ordinary-name? name (ReferenceAt _ target kind _ ∷ rest) =
+  (primStringEquality name target and not (tls-relocation? kind)) or ordinary-name? name rest
+
+tls-roles-valid? : String → List ExternalRelocation → List ExternalRelocation → Bool
+tls-roles-valid? _ _ [] = True
+tls-roles-valid? owner all (ReferenceAt _ name kind _ ∷ rest)
+  | tls-relocation? kind ->
+      not (primStringEquality owner name or ordinary-name? name all) and tls-roles-valid? owner all rest
+  | otherwise -> tls-roles-valid? owner all rest
+
+tls-prefix-valid? : ByteVector → Nat → Bool
+tls-prefix-valid? bytes at =
+  nat-leq? 12 at and
+  byte-vector=? tls-address-prefix (take-octets 12 (drop-octets (nat-sub at 12) bytes))
+
+got-prefix-valid? : ByteVector → Nat → Bool
+got-prefix-valid? bytes at =
+  nat-leq? 3 at and byte-vector=? got-address-prefix (take-octets 3 (drop-octets (nat-sub at 3) bytes))
+
+tls-ie-prefix-valid? : ByteVector → Nat → Bool
+tls-ie-prefix-valid? bytes at =
+  nat-leq? 12 at and byte-vector=? tls-ie-address-prefix (take-octets 12 (drop-octets (nat-sub at 12) bytes))
+
+tls-addend-valid? : RelocationKind → Int → Bool
+tls-addend-valid? TLSLocalOffset32 (pos 0) = True
+tls-addend-valid? TLSLocalOffset32 _ = False
+tls-addend-valid? GOTRelative32 (negsuc 3) = True
+tls-addend-valid? GOTRelative32 _ = False
+tls-addend-valid? TLSInitialExec32 (negsuc 3) = True
+tls-addend-valid? TLSInitialExec32 _ = False
+tls-addend-valid? TLSGeneralDynamic32 (negsuc 3) = True
+tls-addend-valid? TLSGeneralDynamic32 _ = False
+tls-addend-valid? _ _ = True
+
+tls-site-valid? : ByteVector → Nat → RelocationKind → Bool
+tls-site-valid? bytes at TLSLocalOffset32 = tls-prefix-valid? bytes at
+tls-site-valid? bytes at GOTRelative32 = got-prefix-valid? bytes at
+tls-site-valid? bytes at TLSInitialExec32 = tls-ie-prefix-valid? bytes at
+tls-site-valid? bytes at TLSGeneralDynamic32 = tls-gd-prefix-valid? bytes at
+tls-site-valid? _ _ _ = True
 
 relocation-holes-overlap? : ExternalRelocation → ExternalRelocation → Bool
 relocation-holes-overlap? (ReferenceAt a _ kindA _) (ReferenceAt b _ kindB _) =
@@ -380,6 +524,8 @@ validate-relocation text symbols (ReferenceAt offset name kind addend) =
           Left (BadRelocationSite offset)
       | not (slice-zero? offset (relocation-width kind) text) ->
           Left (BadRelocationHole offset)
+      | not (tls-site-valid? text offset kind) -> Left (BadRelocationSite offset)
+      | not (tls-addend-valid? kind addend) -> Left (IncompatibleRelocationAddend offset)
       | not (fits-signed-width? 8 addend) ->
           Left (IncompatibleRelocationAddend offset)
       | otherwise -> Right (ReferenceAt offset name kind addend)
@@ -536,15 +682,14 @@ encode-section-header name kind flags address at size link info alignment entryS
 encode-section-headers : ELFOffsets → SectionNames →
                          Nat → Nat → Nat → Nat → Nat → ByteVector
 encode-section-headers positions names textSize relaSize symbolsSize stringsSize sectionsSize =
-  (match names with
-    | (NamedSections _ textName relaName symName strName shstrName) ->
+  names
+    | NamedSections _ textName relaName symName strName shstrName =
         _++_ (zero-bytes elf-section-header-size)
           (_++_ (encode-section-header textName 1 6 0 (elf-offset-text positions) textSize 0 0 16 0)
             (_++_ (encode-section-header relaName 4 0 0 (elf-offset-rela positions) relaSize 3 1 8 24)
               (_++_ (encode-section-header symName 2 0 0 (elf-offset-symtab positions) symbolsSize 4 2 8 24)
                 (_++_ (encode-section-header strName 3 0 0 (elf-offset-strtab positions) stringsSize 0 0 1 0)
                   (encode-section-header shstrName 3 0 0 (elf-offset-shstrtab positions) sectionsSize 0 0 1 0)))))
-  )
 
 
 ;;; IX. Assemble sections at independently computed absolute offsets
@@ -623,48 +768,90 @@ finish-section-header-table-bytes positions p5 sectionHeaders =
 
 ;;; X. Public ELF writer (bytecode only, no fabricated proof of execution)
 
+| The raw writer continues to reject shadowed external names. The
+| call-aware route uses a separate entry that maps an intentional
+| reference to its defined function to ELF symbol index two.
+without-defined-name : String → List String → List String
+without-defined-name _ [] = []
+without-defined-name owner (name ∷ rest)
+  | name-equal? owner name -> without-defined-name owner rest
+  | otherwise -> name ∷ without-defined-name owner rest
+
+with-defined-reference : String → Bool → List SymbolAddress → List SymbolAddress
+with-defined-reference owner True addresses = ExternAt owner 2 1 ∷ addresses
+with-defined-reference _ False addresses = addresses
+
 write-elf64-relocatable : String → ByteVector → List String →
                           List ExternalRelocation → Either ELFError ELFObject
 write-elf64-relocatable function text imports relocations
   | not (valid-octets? text) -> Left TextNotOctets
-write-elf64-relocatable function text imports relocations =
-  encode-linker-name function
-    | Left _ = Left (BadFunctionName function)
-    | Right _ =
-        validate-external-names function imports
-          | Left err = Left err
-          | Right checkedImports =
-              build-symbol-tables function (length text) checkedImports
-                | Left err = Left err
-                | Right (TablesOf symtab strtab addresses) =
-                    validate-relocations text addresses relocations
-                      | Left err = Left err
-                      | Right checkedRelocations =
-                          find-relocation-overlap checkedRelocations
-                            | Just at = Left (OverlappingRelocations at)
-                            | Nothing =
-                                encode-relocations addresses checkedRelocations
-                                  | Left err = Left err
-                                  | Right relaBytes =
-                                      build-section-names
-                                        | Left err = Left err
-                                        | Right names =
-                                            names
-                                              | NamedSections shnames _ _ _ _ _ =
-                                                  compute-elf-offsets
-                                                    (length text) (length relaBytes)
-                                                    (length symtab) (length strtab)
-                                                    (length shnames)
-                                                    | Left err = Left err
-                                                    | Right positions =
-                                                        serialize-elf positions names
-                                                          text relaBytes symtab strtab
-                                                          | Left err = Left err
-                                                          | Right file =
-                                                              Right (RelocatableELF file text
-                                                                       checkedRelocations
-                                                                       function)
+  | otherwise ->
+      encode-linker-name function
+        | Left _ = Left (BadFunctionName function)
+        | Right _ =
+            validate-external-names function imports
+              | Left err = Left err
+              | Right checkedImports =
+                  write-relocatable-tables function text checkedImports False relocations
 
+write-elf64-call-object : String → ByteVector → List String →
+                         List ExternalRelocation → Either ELFError ELFObject
+write-elf64-call-object function text imports relocations
+  | not (valid-octets? text) -> Left TextNotOctets
+  | otherwise ->
+      first-duplicate-string imports
+        | Just duplicate = Left (DuplicateExternalName duplicate)
+        | Nothing =
+            encode-linker-name function
+              | Left _ = Left (BadFunctionName function)
+              | Right _ =
+                  validate-external-names function (without-defined-name function imports)
+                    | Left err = Left err
+                    | Right externals =
+                        write-relocatable-tables function text externals
+                          (string-member? function imports) relocations
+
+write-relocatable-tables : String → ByteVector → List String → Bool →
+                           List ExternalRelocation → Either ELFError ELFObject
+write-relocatable-tables function text imports self relocations
+  | not (tls-roles-valid? function relocations relocations) -> Left (MixedTLSRole function)
+  | not (tls-gd-pairs-valid? text relocations) -> Left InvalidTLSGDPair
+  | primStringEquality function tls-resolver-name and ordinary-name? function relocations -> Left InvalidTLSGDPair
+  | otherwise -> write-role-tables function text imports self relocations
+
+write-role-tables : String → ByteVector → List String → Bool → List ExternalRelocation → Either ELFError ELFObject
+write-role-tables function text imports self relocations =
+  build-symbol-tables-for function (length text) imports relocations
+    | Left err = Left err
+    | Right (TablesOf symtab strtab externalAddresses) =
+        let addresses = with-defined-reference function self externalAddresses in
+        validate-relocations text addresses relocations
+          | Left err = Left err
+          | Right checkedRelocations =
+              find-relocation-overlap checkedRelocations
+                | Just at = Left (OverlappingRelocations at)
+                | Nothing =
+                    encode-relocations addresses checkedRelocations
+                      | Left err = Left err
+                      | Right relaBytes =
+                          build-section-names
+                            | Left err = Left err
+                            | Right names =
+                                names
+                                  | NamedSections shnames _ _ _ _ _ =
+                                      compute-elf-offsets
+                                        (length text) (length relaBytes)
+                                        (length symtab) (length strtab)
+                                        (length shnames)
+                                        | Left err = Left err
+                                        | Right positions =
+                                            serialize-elf positions names
+                                              text relaBytes symtab strtab
+                                              | Left err = Left err
+                                              | Right file =
+                                                  Right (RelocatableELF file text
+                                                           checkedRelocations
+                                                           function)
 
 ;;; XI. Object-level facts suitable for native acceptance and canaries
 

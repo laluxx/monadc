@@ -338,7 +338,7 @@ all-call-symbols (block ∷ rest) =
 string-in? : String → List String → Bool
 string-in? _ [] = False
 string-in? name (head ∷ rest) =
-  primStringEquality name head or string-in? name rest
+  or (primStringEquality name head) (string-in? name rest)
 
 unique-call-symbols : List String → List String
 unique-call-symbols [] = []
@@ -393,9 +393,9 @@ effect-instruction-equal : EffectInstruction → EffectInstruction → Bool
 effect-instruction-equal (Compute a op xs) (Compute b other ys) =
   and (_≡ᵇ_ a b)
     (and (operation-equal op other) (effect-operand-list-equal xs ys))
-effect-instruction-equal (Invoke a f xs) (Invoke b g ys) =
+effect-instruction-equal (Invoke a callee xs) (Invoke b other-callee ys) =
   and (_≡ᵇ_ a b)
-    (and (primStringEquality f g) (effect-operand-list-equal xs ys))
+    (and (primStringEquality callee other-callee) (effect-operand-list-equal xs ys))
 effect-instruction-equal _ _ = False
 
 effect-instructions-equal : List EffectInstruction → List EffectInstruction →

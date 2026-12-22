@@ -91,6 +91,16 @@ class MakeBootstrapTests(unittest.TestCase):
         self.assertTrue(build["env_overrides"]["MONAD_RUNTIME_LIB"].endswith(
             "/build/lib/libmonad.a"))
 
+    def test_bootstrap_uses_direct_elf_driver_without_host_tools_after_stage_zero(self):
+        self.assertEqual(self.make.BOOTSTRAP_STAGE1_ENTRY,
+                         "core/Compiler/Driver/NativeCli.mon")
+        status, result, commands, _ = self.run_bootstrap([])
+        self.assertEqual(status, 0, result)
+        for command in commands:
+            if command["name"] == "stage2-build" or "-compile-" in command["name"]:
+                self.assertIn("PATH", command["env_overrides"])
+                self.assertTrue(command["env_overrides"]["PATH"].endswith("/no-host-tools"))
+
     def test_default_rebuild_uses_stage_one_and_tests_stage_two(self):
         status, result, commands, _ = self.run_bootstrap([])
         self.assertEqual(status, 0, result)
