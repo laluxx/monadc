@@ -37,6 +37,10 @@ def emit_github_error(title: str, message: str) -> None:
 
 
 MONAD = resolve_monad_binary()
+# CMake puts the runtime beside the compiler; ./make puts it in a sibling lib.
+RUNTIME = next((path for path in (MONAD.parent / "libmonad.a",
+                                  MONAD.parent.parent / "lib" / "libmonad.a")
+                if path.exists()), MONAD.parent / "libmonad.a")
 
 
 def read(name: str) -> str:
@@ -388,7 +392,7 @@ class CheckoutLocalPathTests(unittest.TestCase):
             env["HOME"] = str(home)
             env["MONAD_CORE"] = str(core)
             env["MONAD_MODULE_PATH"] = str(src)
-            env["MONAD_RUNTIME_LIB"] = str(ROOT / "build" / "lib" / "libmonad.a")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             output = project / "implicit-exports"
             compiled = subprocess.run(
                 [str(MONAD), str(main), "-o", str(output)],
@@ -462,7 +466,7 @@ class CheckoutLocalPathTests(unittest.TestCase):
             env["HOME"] = str(home)
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_MODULE_PATH"] = str(src)
-            env["MONAD_RUNTIME_LIB"] = str(ROOT / "build" / "lib" / "libmonad.a")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
 
             build_result = subprocess.run(
                 [str(MONAD), "build"],
