@@ -218,6 +218,7 @@ struct Term {
   // ── TERM_SUCC_T / TERM_NUM_LIT ─────────────────────────────────
   struct Term *succ_pred;     // predecessor
   unsigned long long num_lit; // primitive integer value
+  char *num_text;             // canonical decimal when outside uint64
 
   // ── TERM_IF ────────────────────────────────────────────────────
   struct Term *if_cond;
@@ -375,6 +376,7 @@ struct Value {
   // VAL_SUCC / VAL_NUM_LIT
   Value *pred;
   unsigned long long num_lit;
+  char *num_text; // owned exact decimal numeral outside uint64
 
   // VAL_EQ
   Value *eq_lhs;

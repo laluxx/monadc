@@ -1,6 +1,8 @@
 #include "dep.h"
 #include "compat.h"
 #include "env.h"
+#include "infer.h"
+#include <gmp.h>
 #include "pmatch.h"
 #include "reader.h"
 #include "reader_syntax.h"
@@ -494,6 +496,35 @@ Term *term_num_lit(unsigned long long n) {
   return t;
 }
 
+/* Keep large numerals exact through shifting, substitution and NbE. */
+static void dep_numeral_read(mpz_t value, unsigned long long small, const char *text) {
+  if (text) mpz_set_str(value, text, 10);
+  else mpz_import(value, 1, 1, sizeof(small), 0, 0, &small);
+}
+
+static Term *term_numeral(mpz_t value) {
+  Term *term = term_num_lit(0);
+  if (mpz_sizeinbase(value, 2) <= 64)
+    mpz_export(&term->num_lit, NULL, 1, sizeof(term->num_lit), 0, 0, value);
+  else {
+    term->num_lit = ULLONG_MAX;
+    term->num_text = mpz_get_str(NULL, 10, value);
+  }
+  return term;
+}
+
+static Term *term_copy_numeral(const Term *source) {
+  Term *term = term_num_lit(source->num_lit);
+  term->num_text = source->num_text ? strdup(source->num_text) : NULL;
+  return term;
+}
+
+static bool dep_numerals_equal(unsigned long long a, const char *a_text,
+                               unsigned long long b, const char *b_text) {
+  if (!a_text || !b_text) return !a_text && !b_text && a == b;
+  return strcmp(a_text, b_text) == 0;
+}
+
 Term *term_nat_elim(Term *motive, Term *pz, Term *ps, Term *n) {
   Term *t = term_alloc(TERM_NAT_ELIM);
   t->nelim_motive = motive;
@@ -659,7 +690,7 @@ Term *dep_shift(Term *t, int delta, int cutoff) {
     return r;
   }
   case TERM_NUM_LIT:
-    return term_num_lit(t->num_lit);
+    return term_copy_numeral(t);
 
   case TERM_NAT_ELIM:
     return term_nat_elim(dep_shift(t->nelim_motive, delta, cutoff),
@@ -783,7 +814,7 @@ static Term *subst_at(Term *body, Term *s, int depth) {
     return r;
   }
   case TERM_NUM_LIT:
-    return term_num_lit(body->num_lit);
+    return term_copy_numeral(body);
 
   case TERM_NAT_ELIM:
     return term_nat_elim(subst_at(body->nelim_motive, s, depth),
@@ -895,7 +926,7 @@ Term *dep_subst_fvar(Term *t, const char *name, Term *replacement) {
     return r;
   }
   case TERM_NUM_LIT:
-    return term_num_lit(t->num_lit);
+    return term_copy_numeral(t);
 
   case TERM_NAT_ELIM:
     return term_nat_elim(dep_subst_fvar(t->nelim_motive, name, replacement),
@@ -979,7 +1010,7 @@ Term *term_clone(Term *t) {
     return r;
   }
   case TERM_NUM_LIT:
-    return term_num_lit(t->num_lit);
+    return term_copy_numeral(t);
   case TERM_NAT_ELIM:
     return term_nat_elim(term_clone(t->nelim_motive), term_clone(t->nelim_zero),
                          term_clone(t->nelim_succ), term_clone(t->nelim_arg));
@@ -1163,7 +1194,7 @@ static Term *dep_abstract_type_metas(const Term *term, const int *meta_ids,
                                                meta_count, binder_depth));
     break;
   case TERM_NUM_LIT:
-    result = term_num_lit(term->num_lit);
+    result = term_copy_numeral(term);
     break;
   case TERM_NAT_ELIM:
     result = term_nat_elim(dep_abstract_type_metas(term->nelim_motive, meta_ids,
@@ -1339,6 +1370,7 @@ static bool dep_abstract_miller_args(Term *term, const int *levels,
 void term_free(Term *t) {
   if (!t)
     return;
+  free(t->num_text);
   free(t->fvar_name);
   free(t->binder_name);
   level_free(t->type_level);
@@ -1471,7 +1503,8 @@ const char *term_to_string(Term *t) {
     return buf;
   }
   case TERM_NUM_LIT:
-    snprintf(buf, 4096, "%llu", t->num_lit);
+    if (t->num_text) snprintf(buf, 4096, "%s", t->num_text);
+    else snprintf(buf, 4096, "%llu", t->num_lit);
     return buf;
   case TERM_NAT_ELIM:
     snprintf(buf, 4096, "Nat-elim(%s, %s, %s, %s)",
@@ -1559,7 +1592,7 @@ bool terms_syntactically_equal(Term *a, Term *b) {
   case TERM_SUCC_T:
     return terms_syntactically_equal(a->succ_pred, b->succ_pred);
   case TERM_NUM_LIT:
-    return a->num_lit == b->num_lit;
+    return dep_numerals_equal(a->num_lit, a->num_text, b->num_lit, b->num_text);
   default:
     return true;
   }
@@ -1742,6 +1775,31 @@ Value *val_num_lit(unsigned long long n) {
   return v;
 }
 
+static Value *val_numeral(mpz_t magnitude) {
+  Term *term = term_numeral(magnitude);
+  Value *value = val_num_lit(term->num_lit);
+  value->num_text = term->num_text;
+  term->num_text = NULL;
+  term_free(term);
+  return value;
+}
+
+static Value *val_numeral_predecessor(const Value *source) {
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  dep_numeral_read(magnitude, source->num_lit, source->num_text);
+  mpz_sub_ui(magnitude, magnitude, 1);
+  Value *result = val_numeral(magnitude);
+  mpz_clear(magnitude);
+  return result;
+}
+
+static Term *term_of_numeral(const Value *source) {
+  Term *term = term_num_lit(source->num_lit);
+  term->num_text = source->num_text ? strdup(source->num_text) : NULL;
+  return term;
+}
+
 Value *val_eq(Value *lhs, Value *rhs, Value *type) {
   Value *v = val_alloc(VAL_EQ);
   v->eq_lhs = lhs;
@@ -1819,6 +1877,7 @@ void val_free(Value *v) {
       }
     }
   }
+  free(v->num_text);
   free(v->binder_name);
   free(v->neutral_name);
   level_free(v->level);
@@ -2563,8 +2622,14 @@ static Value *dep_reduce_integer_primitive(Value *value) {
   if (value && value->kind == VAL_NEUTRAL && value->neutral_name &&
       value->spine.count == 1 && value->spine.args[0] &&
       value->spine.args[0]->kind == VAL_NUM_LIT) {
-    if (strcmp(value->neutral_name, "__cast_Int_to_Char") == 0)
-      return val_num_lit(value->spine.args[0]->num_lit & 0xff);
+    if (strcmp(value->neutral_name, "__cast_Int_to_Char") == 0) {
+      mpz_t magnitude;
+      mpz_init(magnitude);
+      dep_numeral_read(magnitude, value->spine.args[0]->num_lit, value->spine.args[0]->num_text);
+      unsigned long byte = mpz_fdiv_ui(magnitude, 256);
+      mpz_clear(magnitude);
+      return val_num_lit(byte);
+    }
     if (strcmp(value->neutral_name, "__cast_Char_to_Int") == 0)
       return value->spine.args[0];
   }
@@ -2582,17 +2647,19 @@ static Value *dep_reduce_integer_primitive(Value *value) {
   if (!left || !right || left->kind != VAL_NUM_LIT ||
       right->kind != VAL_NUM_LIT)
     return value;
-  unsigned long long a = left->num_lit;
-  unsigned long long b = right->num_lit;
-  if (strcmp(value->neutral_name, "+") == 0)
-    return val_num_lit(a + b);
-  if (strcmp(value->neutral_name, "-") == 0 && a >= b)
-    return val_num_lit(a - b);
-  if (strcmp(value->neutral_name, "*") == 0)
-    return val_num_lit(a * b);
-  if (strcmp(value->neutral_name, "/") == 0 && b != 0)
-    return val_num_lit(a / b);
-  return value;
+  mpz_t a, b;
+  mpz_inits(a, b, NULL);
+  dep_numeral_read(a, left->num_lit, left->num_text);
+  dep_numeral_read(b, right->num_lit, right->num_text);
+  bool reduced = true;
+  if (strcmp(value->neutral_name, "+") == 0) mpz_add(a, a, b);
+  else if (strcmp(value->neutral_name, "-") == 0 && mpz_cmp(a, b) >= 0) mpz_sub(a, a, b);
+  else if (strcmp(value->neutral_name, "*") == 0) mpz_mul(a, a, b);
+  else if (strcmp(value->neutral_name, "/") == 0 && mpz_sgn(b)) mpz_fdiv_q(a, a, b);
+  else reduced = false;
+  Value *result = reduced ? val_numeral(a) : value;
+  mpz_clears(a, b, NULL);
+  return result;
 }
 
 Value *dep_eval(Term *t, EvalEnv *env, MetaCtx *mctx) {
@@ -2780,7 +2847,11 @@ Value *dep_eval(Term *t, EvalEnv *env, MetaCtx *mctx) {
     return val_succ(dep_eval(t->succ_pred, env, mctx));
 
   case TERM_NUM_LIT:
-    return val_num_lit(t->num_lit);
+    {
+    Value *value = val_num_lit(t->num_lit);
+    value->num_text = t->num_text ? strdup(t->num_text) : NULL;
+    return value;
+    }
 
   case TERM_NAT_ELIM: {
     //  Nat-elim P pz ps n  reduces when n is a concrete numeral.
@@ -2802,8 +2873,8 @@ Value *dep_eval(Term *t, EvalEnv *env, MetaCtx *mctx) {
         pred_val = n->pred;
         pred_term = dep_quote(n->pred, env ? env->level : 0, mctx);
       } else {
-        pred_val = val_num_lit(n->num_lit - 1);
-        pred_term = term_num_lit(n->num_lit - 1);
+        pred_val = val_numeral_predecessor(n);
+        pred_term = term_of_numeral(pred_val);
       }
 
       // Build the recursive call on the predecessor
@@ -2889,7 +2960,7 @@ Term *dep_quote(Value *v, int depth, MetaCtx *mctx) {
     return term_succ(dep_quote(v->pred, depth, mctx));
 
   case VAL_NUM_LIT:
-    return term_num_lit(v->num_lit);
+    return term_of_numeral(v);
 
   // η-expand lambda values into explicit lambdas
   case VAL_LAM: {
@@ -3637,13 +3708,13 @@ static bool dep_conv_vals_internal(ConvCtx *cctx, Value *v1, Value *v2,
     if (v2->kind == VAL_NUM_LIT && v2->num_lit == 0 && v1->kind == VAL_ZERO)
       return true;
     if (v1->kind == VAL_NUM_LIT && v1->num_lit > 0 && v2->kind == VAL_SUCC) {
-      Value *pred1 = val_num_lit(v1->num_lit - 1);
+      Value *pred1 = val_numeral_predecessor(v1);
       bool ok = dep_conv_vals(cctx, pred1, v2->pred, val_nat());
       val_free(pred1);
       return ok;
     }
     if (v2->kind == VAL_NUM_LIT && v2->num_lit > 0 && v1->kind == VAL_SUCC) {
-      Value *pred2 = val_num_lit(v2->num_lit - 1);
+      Value *pred2 = val_numeral_predecessor(v2);
       bool ok = dep_conv_vals(cctx, v1->pred, pred2, val_nat());
       val_free(pred2);
       return ok;
@@ -3732,7 +3803,7 @@ static bool dep_conv_vals_internal(ConvCtx *cctx, Value *v1, Value *v2,
     return dep_conv_vals(cctx, v1->pred, v2->pred, val_nat());
 
   case VAL_NUM_LIT:
-    return v1->num_lit == v2->num_lit;
+    return dep_numerals_equal(v1->num_lit, v1->num_text, v2->num_lit, v2->num_text);
 
   case VAL_PI:
   case VAL_SIGMA: {
@@ -4758,7 +4829,8 @@ static void dep_value_arena_release(DepValueArena *arena) {
     return;
   for (size_t i = 0; i < arena->count; i++) {
     Value *v = arena->items[i];
-    free(v->binder_name);
+    free(v->num_text);
+  free(v->binder_name);
     free(v->neutral_name);
     level_free(v->level);
     free(v->spine.args);
@@ -5079,7 +5151,7 @@ static Term *dep_freshen_term(DepCtx *ctx, Term *t, int *old_ids, int *new_ids,
   case TERM_EMBED:
     return term_embed(t->embed_type);
   case TERM_NUM_LIT:
-    return term_num_lit(t->num_lit);
+    return term_copy_numeral(t);
   case TERM_PI: {
     Term *dom = dep_freshen_term(ctx, t->binder_dom, old_ids, new_ids, count,
                                  cap, old_names, name_ids, name_count);
@@ -7670,9 +7742,22 @@ static Term *dep_term_of_ast_internal(DepCtx *ctx, AST *ast) {
     if (is_float) {
       return term_ann(term_hole(), term_embed(type_float()));
     }
-    long long n = (long long)ast->number;
-    if (n >= 0) {
-      return term_num_lit((unsigned long long)n);
+    if (infer_nat_literal_value(ast, NULL)) {
+      if (!ast->literal_str)
+        return term_num_lit(ast->has_raw_int ? ast->raw_int : (unsigned long long)ast->number);
+      const char *digits = ast->literal_str;
+      int radix = 10;
+      if (digits[0] == '0' && digits[1]) {
+        if (digits[1] == 'x' || digits[1] == 'X') radix = 16;
+        if (digits[1] == 'o' || digits[1] == 'O') radix = 8;
+        if (digits[1] == 'b' || digits[1] == 'B') radix = 2;
+        if (radix != 10) digits += 2;
+      }
+      mpz_t magnitude;
+      mpz_init_set_str(magnitude, digits, radix);
+      Term *term = term_numeral(magnitude);
+      mpz_clear(magnitude);
+      return term;
     }
     /* Negative integer: annotate a hole as Int so it passes as a
      * VALUE of type Int, not as the TYPE Int itself. */
@@ -8819,8 +8904,17 @@ static Term *dep_term_of_type_ast_scoped_depth_expected(
         ctx, ast->list.items[1], type_vars, binder_depth, expected_type);
 
   int natural_literal = -1;
-  if (dep_ast_numeric_index(ast, &natural_literal) && natural_literal >= 0 &&
-      dep_env_lookup(ctx->globals, "__type_Nat") &&
+  bool nat_index_expected = true;
+  if (expected_type) {
+    Value *expected = dep_force(expected_type, ctx->mctx);
+    nat_index_expected = dep_value_is_nat_type(ctx, expected, ctx->mctx) ||
+                         expected->kind == VAL_META ||
+                         (expected->kind == VAL_EMBED && expected->embed_type &&
+                          (expected->embed_type->kind == TYPE_UNKNOWN ||
+                           expected->embed_type->kind == TYPE_VAR));
+  }
+  if (nat_index_expected && dep_ast_numeric_index(ast, &natural_literal) &&
+      natural_literal >= 0 && dep_env_lookup(ctx->globals, "__type_Nat") &&
       dep_env_lookup(ctx->globals, "__ctor_Z") &&
       dep_env_lookup(ctx->globals, "__ctor_S")) {
     Term *value = term_fvar("__ctor_Z");
@@ -8911,6 +9005,11 @@ static Term *dep_term_of_type_ast_scoped_depth_expected(
       char type_name[256];
       snprintf(type_name, sizeof(type_name), "__type_%s", ast->symbol);
 
+      if (type_alias_is_transparent(ast->symbol)) {
+        Type *alias_type = type_from_name(ast->symbol);
+        if (alias_type)
+          return term_embed(alias_type);
+      }
       if (dep_env_lookup(ctx->globals, type_name)) {
         return term_fvar(type_name);
       }
@@ -9061,17 +9160,17 @@ static Term *dep_term_of_type_ast_scoped_depth_expected(
         }
       }
     }
-    bool has_union_operator = false;
+    bool has_type_algebra_operator = false;
     char union_type_text[512] = {0};
     size_t union_type_len = 0;
     for (size_t i = 0; i < ast->list.count; i++) {
       AST *item = ast->list.items[i];
       if (item && item->type == AST_SYMBOL && item->symbol &&
-          strcmp(item->symbol, "|") == 0)
-        has_union_operator = true;
+          (strcmp(item->symbol, "|") == 0 || strcmp(item->symbol, "&") == 0))
+        has_type_algebra_operator = true;
       if (i > 0) {
         if (union_type_len + 2 >= sizeof(union_type_text)) {
-          has_union_operator = false;
+          has_type_algebra_operator = false;
           break;
         }
         union_type_text[union_type_len++] = ' ';
@@ -9079,11 +9178,11 @@ static Term *dep_term_of_type_ast_scoped_depth_expected(
       }
       if (!dep_type_ast_append_text(item, union_type_text,
                                     sizeof(union_type_text), &union_type_len)) {
-        has_union_operator = false;
+        has_type_algebra_operator = false;
         break;
       }
     }
-    if (has_union_operator) {
+    if (has_type_algebra_operator) {
       Type *union_type = type_from_name(union_type_text);
       if (union_type && (union_type->kind == TYPE_UNION ||
                          union_type->kind == TYPE_INTERSECTION ||
@@ -10933,7 +11032,7 @@ static size_t dep_unary_pattern_depth(const DepAdtType *type,
      * check a set of literal equations. */
     if (!(pattern->lit_value >= 0.0))
       return depth;
-    if (pattern->lit_value >= 64.0)
+    if (pattern->lit_value >= 1048575.0)
       return 1048577; /* Reuse the finite-matrix resource diagnostic. */
     /* Keep one extra successor cell for every value larger than the
      * literal. Without it, a preceding `0` or `1` clause falsely covers the
@@ -10975,7 +11074,7 @@ static bool dep_adt_pattern_matches(const DepAdtType *type, size_t ordinal,
   if (pattern->kind == PAT_WILDCARD || pattern->kind == PAT_VAR)
     return true;
   if (type->unary_recursive && pattern->kind == PAT_LITERAL_INT) {
-    if (!(pattern->lit_value >= 0.0) || pattern->lit_value >= 64.0)
+    if (!(pattern->lit_value >= 0.0) || pattern->lit_value >= 1048575.0)
       return false;
     size_t literal_depth = (size_t)pattern->lit_value;
     return (double)literal_depth == pattern->lit_value &&
@@ -11946,6 +12045,23 @@ static char *dep_host_type_alias_target(DepCtx *ctx, const char *alias_name,
   return rewritten;
 }
 
+static void dep_append_definition_failure_context(DepCtx *ctx, const char *name,
+                                                  Value *expected_type) {
+  if (!ctx || !ctx->had_error || !name || !name[0] || !expected_type)
+    return;
+  Term *quoted = dep_quote(expected_type, ctx->depth, ctx->mctx);
+  if (!quoted)
+    return;
+  const char *type_text = term_to_string(quoted);
+  size_t used = strlen(ctx->error_msg);
+  if (type_text && used < sizeof(ctx->error_msg)) {
+    snprintf(ctx->error_msg + used, sizeof(ctx->error_msg) - used,
+             "\n   - In definition '%s' with declared type: %s", name,
+             type_text);
+  }
+  term_free(quoted);
+}
+
 Term *dep_toplevel(DepCtx *ctx, AST *ast, Term **out_type) {
   if (!ast)
     return NULL;
@@ -12463,6 +12579,8 @@ Term *dep_toplevel(DepCtx *ctx, AST *ast, Term **out_type) {
       bool skip_float_check = dep_type_contains_float(declared_type);
       if (!skip_float_check &&
           (!dep_check(ctx, val_term, check_type) || ctx->had_error)) {
+        dep_append_definition_failure_context(ctx, name_ast->symbol,
+                                              check_type);
         term_free(val_term);
         return NULL;
       }
@@ -12478,6 +12596,8 @@ Term *dep_toplevel(DepCtx *ctx, AST *ast, Term **out_type) {
                !dep_lambda_annotation_contains_float(val_ast)) {
       if (!dep_check(ctx, val_term, forward_signature->type) ||
           ctx->had_error) {
+        dep_append_definition_failure_context(ctx, name_ast->symbol,
+                                              forward_signature->type);
         term_free(val_term);
         return NULL;
       }
