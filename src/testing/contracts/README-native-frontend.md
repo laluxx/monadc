@@ -12,6 +12,13 @@ An explicit `MONAD_CORE_CACHE` directory remains a caller-owned namespace.
 
 The contracts preserve these boundaries:
 
+- Imported bodies inline only when their free bindings are supplied by the
+  function parameters or reserved forms. Private provider bindings must not
+  resolve in the caller's scope at `-O2`.
+- Method dispatch uses a function's declared result type. Structural `Coll a`
+  uses the canonical List method when no Coll method exists, so a String
+  import cannot select text concatenation for list results.
+
 - Indexed `data ... :: Set` declarations use their indexed constructor scan.
   The ordinary ADT scan must not consume later equations or overwrite imported
   constructor arities from match arms such as `Right value = ...`.

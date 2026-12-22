@@ -13,6 +13,66 @@ MONAD = resolve_monad_binary()
 
 
 class NativeFrontendContracts(unittest.TestCase):
+    def test_collection_append_dispatches_on_function_results(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-result-append-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            source.write_text('''import Builtin.List
+import Builtin.Nat
+import Data.Nat
+import Builtin.String
+module ResultAppend
+data Element :: Set
+  First : Element
+  Second : Element
+  Third : Element
+data Holder :: Set
+  Hold : List Element → Holder
+items : Holder → List Element
+items (Hold values) = values
+combined : Holder → List Element
+combined holder = items holder ++ items (Hold [Second, Third])
+show (nat-to-int (length (combined (Hold [First]))))
+''')
+            for optimization in ("-O0", "-O2"):
+                binary = work / ("program" + optimization)
+                built = subprocess.run([str(MONAD), optimization, str(source), "-o", str(binary)],
+                                       cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout, "3\n")
+
+    def test_optimized_import_uses_its_defining_scope(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-import-inline-") as td:
+            work = Path(td)
+            (work / "Provider.mon").write_text('''module Provider [public subtract]
+private : Int → Int
+private value = value + 1
+public : Int → Int
+public value = private value
+subtract : Int → Int → Int
+subtract left right = left - right
+''')
+            for shadow in (False, True):
+                source = work / ("Shadow.mon" if shadow else "Main.mon")
+                source.write_text("import Provider\nmodule ImportScope\n" +
+                                  ("private : Int → Int\nprivate value = value + 1000\n"
+                                   if shadow else "") +
+                                  "left : Int\nleft = 1\nright : Int\nright = 5\n"
+                                  "show (public 41)\nshow (subtract right left)\n")
+                env = os.environ.copy()
+                env["MONAD_MODULE_PATH"] = str(work)
+                for optimization in ("-O0", "-O2"):
+                    with self.subTest(shadow=shadow, optimization=optimization):
+                        binary = work / (source.stem + optimization)
+                        built = subprocess.run([str(MONAD), optimization, str(source), "-o", str(binary)],
+                                               cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+                        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                        ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+                        self.assertEqual(ran.returncode, 0, ran.stderr)
+                        self.assertEqual(ran.stdout, "42\n4\n")
+
     def test_collection_alias_empty_pattern_remains_a_collection(self):
         with tempfile.TemporaryDirectory(prefix="monadc-list-alias-pattern-") as td:
             work = Path(td)

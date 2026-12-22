@@ -9576,14 +9576,15 @@ static const char *codegen_type_method_receiver_name_from_ast(CodegenContext *ct
         receiver->list.items[0] &&
         receiver->list.items[0]->type == AST_SYMBOL &&
         receiver->list.items[0]->symbol) {
-        EnvEntry *constructor = resolve_symbol_with_modules(
+        EnvEntry *callee = resolve_symbol_with_modules(
             ctx, receiver->list.items[0]->symbol, receiver->list.items[0]);
-        if (constructor && constructor->kind == ENV_ADT_CTOR &&
-            constructor->return_type &&
-            constructor->return_type->kind != TYPE_UNKNOWN &&
-            constructor->return_type->kind != TYPE_VAR)
+        if (callee &&
+            (callee->kind == ENV_ADT_CTOR || callee->kind == ENV_FUNC) &&
+            callee->return_type &&
+            callee->return_type->kind != TYPE_UNKNOWN &&
+            callee->return_type->kind != TYPE_VAR)
             return codegen_type_method_receiver_name(
-                constructor->return_type);
+                callee->return_type);
     }
 
     switch (receiver->type) {
@@ -9621,6 +9622,19 @@ static EnvEntry *codegen_lookup_type_method(CodegenContext *ctx,
             snprintf(resolved_name, resolved_name_size, "%s", candidate);
         }
         return entry;
+    }
+
+    /* List a is the structural Coll a representation. When no Coll method
+     * exists, its canonical List implementation remains the typed candidate;
+     * an unrelated unqualified String import must not win dispatch. */
+    if (strcmp(receiver_type, "Coll") == 0) {
+        snprintf(candidate, sizeof(candidate), "List.%s", method_name);
+        entry = env_lookup(ctx->env, candidate);
+        if (entry && entry->kind == ENV_FUNC) {
+            if (resolved_name && resolved_name_size > 0)
+                snprintf(resolved_name, resolved_name_size, "%s", candidate);
+            return entry;
+        }
     }
 
     const char *supertypes[] = {
@@ -10463,6 +10477,49 @@ static bool codegen_imported_constructor_wrapper(CodegenContext *ctx, AST *call,
     return true;
 }
 
+/* Source metadata does not carry the provider's lexical environment. Keep
+ * calls to that environment in its compiled module, rather than resolving
+ * private helpers or constants against unrelated caller bindings. */
+static bool codegen_inline_body_is_closed(const AST *node, const AST *lambda) {
+    if (!node) return false;
+    switch (node->type) {
+    case AST_NUMBER:
+    case AST_STRING:
+    case AST_CHAR:
+    case AST_KEYWORD:
+        return true;
+    case AST_SYMBOL:
+        for (int i = 0; i < lambda->lambda.param_count; i++)
+            if (lambda->lambda.params[i].name &&
+                strcmp(node->symbol, lambda->lambda.params[i].name) == 0)
+                return true;
+        return false;
+    case AST_ARRAY:
+        for (size_t i = 0; i < node->array.element_count; i++)
+            if (!codegen_inline_body_is_closed(node->array.elements[i], lambda))
+                return false;
+        return true;
+    case AST_LIST: {
+        if (node->list.count == 0) return true;
+        const AST *head = node->list.items[0];
+        bool intrinsic = false;
+        static const char *const forms[] = {
+            "if", "begin", "+", "-", "*", "/", "%", "=", "==", "!=",
+            "<", ">", "<=", ">=", "and", "or", "not"
+        };
+        for (size_t i = 0; head && head->type == AST_SYMBOL &&
+             i < sizeof(forms) / sizeof(*forms); i++)
+            if (strcmp(head->symbol, forms[i]) == 0) intrinsic = true;
+        for (size_t i = intrinsic ? 1 : 0; i < node->list.count; i++)
+            if (!codegen_inline_body_is_closed(node->list.items[i], lambda))
+                return false;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 /* Inline an imported core definition through the language's ordinary lambda
  * application path.  Exported source is optimization metadata, not a second
  * implementation: semantics remain owned by the defining .mon module. */
@@ -10486,6 +10543,10 @@ static bool codegen_inline_imported(CodegenContext *ctx, AST *call,
         lambda->lambda.param_count != (int)call->list.count - 1 ||
         lambda->lambda.has_effect_arrows)
         return false;
+
+    for (int i = 0; !constructor_wrapper && i < lambda->lambda.body_count; i++)
+        if (!codegen_inline_body_is_closed(lambda->lambda.body_exprs[i], lambda))
+            return false;
 
     Env *saved_env = ctx->env;
     ctx->env = env_create_child(saved_env);
