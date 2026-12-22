@@ -22,3 +22,9 @@ covers multiline brackets and typed value continuations followed by `++`.
 Protected literals remain grouped, and arguments followed by a continuation
 operator must not become postfix mutations. The existing aligned increment
 contract continues to require standalone `counter ++` to mutate the counter.
+
+Commit and integrate verified milestones during backend development, and push
+at milestones instead of accumulating the entire change until the end. Use
+the normal repository gates; overriding a failed push gate requires explicit
+authorization. Hooks clear repository-local Git environment variables before
+launching tools, so tests can create temporary repositories safely.
