@@ -1528,6 +1528,7 @@ static void codegen_expect_type(CodegenContext *ctx, AST *expression,
     /* Append is resolved by receiver, so an unqualified String import must not
      * decide what its collection operands contain. */
     if (count == 3 && element && (strcmp(name, "_++_") == 0 ||
+                                  strcmp(name, "append") == 0 ||
                                   strcmp(name, "__rt_concat") == 0)) {
         codegen_expect_type(ctx, expression->list.items[1], expected);
         codegen_expect_type(ctx, expression->list.items[2], expected);
@@ -1543,7 +1544,9 @@ static void codegen_expect_type(CodegenContext *ctx, AST *expression,
 static void codegen_expect_from_sibling(CodegenContext *ctx, AST *call) {
     if (!call || call->type != AST_LIST || call->list.count != 3) return;
     AST *left = call->list.items[1], *right = call->list.items[2];
-    bool cons = strcmp(call->list.items[0]->symbol, "_++_") != 0;
+    const char *operation = call->list.items[0]->symbol;
+    bool cons = strcmp(operation, "_++_") != 0 &&
+                strcmp(operation, "append") != 0;
     bool left_open = codegen_is_open_literal(left);
     bool right_open = codegen_is_open_literal(right);
     if (left_open == right_open) return;
@@ -14812,6 +14815,11 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                 }
             }
 
+            /* The reader spells a chained `++` as append. */
+            if (!locally_shadowed && ast->list.count == 3 &&
+                strcmp(head->symbol, "append") == 0)
+                codegen_expect_from_sibling(ctx, ast);
+
             if (!locally_shadowed && ast->list.count == 2 &&
                 strcmp(head->symbol, "count") == 0 &&
                 ast->list.items[1]->type == AST_NUMBER) {
@@ -15499,10 +15507,18 @@ CodegenResult codegen_expr(CodegenContext *ctx, AST *ast) {
                     2,
                     "index_nth");
 
-                result.value = nth;
                 result.type = ast->inferred_type
                     ? type_clone(ast->inferred_type)
                     : type_unknown();
+                /* A boxed cell and a constructor are both pointers, so later
+                 * uses cannot tell them apart: unbox constructors here. */
+                bool constructor_element =
+                    (result.type->kind == TYPE_LAYOUT ||
+                     result.type->kind == TYPE_APP) &&
+                    type_has_adt_constructors(ctx, result.type);
+                result.value = constructor_element
+                    ? codegen_unbox_abi_argument(ctx, nth, result.type)
+                    : nth;
                 return result;
             }
 
