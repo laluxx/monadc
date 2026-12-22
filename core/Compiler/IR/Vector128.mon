@@ -1,0 +1,117 @@
+;;; Vector128.mon --- packed bit and lane representations (target independent)
+;;; Nytrix V128_I64, V128_F64 and V128_F32 correspond to v2i64, v2f64 and
+;;; v4f32. Narrower integer views also support packed bit reinterpretation.
+;;; Integer arithmetic wraps modulo lane width; no horizontal carry.
+;;; Packed comparisons publish all-ones/zero lane masks, NOT scalar Bool.
+
+import Builtin.Nat
+import Builtin.Bool
+import Data.Nat
+
+module Compiler.IR.Vector128 where
+
+data PackedShape :: Set
+  I8x16 : PackedShape
+  I16x8 : PackedShape
+  I32x4 : PackedShape
+  I64x2 : PackedShape
+  F32x4 : PackedShape
+  F64x2 : PackedShape
+
+packed-shape=? : PackedShape → PackedShape → Bool
+packed-shape=? I8x16 I8x16 = True
+packed-shape=? I16x8 I16x8 = True
+packed-shape=? I32x4 I32x4 = True
+packed-shape=? I64x2 I64x2 = True
+packed-shape=? F32x4 F32x4 = True
+packed-shape=? F64x2 F64x2 = True
+packed-shape=? _ _ = False
+
+packed-lane-bits : PackedShape → Nat
+packed-lane-bits I8x16 = 8
+packed-lane-bits I16x8 = 16
+packed-lane-bits I32x4 = 32
+packed-lane-bits I64x2 = 64
+packed-lane-bits F32x4 = 32
+packed-lane-bits F64x2 = 64
+
+packed-lanes : PackedShape → Nat
+packed-lanes I8x16 = 16
+packed-lanes I16x8 = 8
+packed-lanes I32x4 = 4
+packed-lanes I64x2 = 2
+packed-lanes F32x4 = 4
+packed-lanes F64x2 = 2
+
+packed-float? : PackedShape → Bool
+packed-float? F32x4 = True
+packed-float? F64x2 = True
+packed-float? _ = False
+
+data PackedBinary :: Set
+  PackedAdd : PackedBinary
+  PackedSub : PackedBinary
+  PackedMul : PackedBinary
+  PackedDiv : PackedBinary
+  PackedAnd : PackedBinary
+  PackedOr : PackedBinary
+  PackedXor : PackedBinary
+  PackedAndNot : PackedBinary
+
+data PackedIntPredicate :: Set
+  PackedEqual : PackedIntPredicate
+  PackedNotEqual : PackedIntPredicate
+  PackedSignedLess : PackedIntPredicate
+  PackedSignedLE : PackedIntPredicate
+  PackedSignedGreater : PackedIntPredicate
+  PackedSignedGE : PackedIntPredicate
+  PackedUnsignedLess : PackedIntPredicate
+  PackedUnsignedLE : PackedIntPredicate
+  PackedUnsignedGreater : PackedIntPredicate
+  PackedUnsignedGE : PackedIntPredicate
+
+data PackedShift :: Set
+  PackedLeft : PackedShift
+  PackedLogicalRight : PackedShift
+  PackedArithmeticRight : PackedShift
+
+| SSE2's integer divide has no packed opcode. No hidden helper calls or
+| scalar trap behavior are invented here. Shift counts are explicit u8
+| and SATURATE at lane width (not masked word-shift semantics).
+packed-binary-admitted? : PackedShape → PackedBinary → Bool
+packed-binary-admitted? shape PackedDiv = packed-float? shape
+packed-binary-admitted? _ _ = True
+
+packed-shift-admitted? : PackedShape → PackedShift → Bool
+packed-shift-admitted? I8x16 _ = False
+packed-shift-admitted? F32x4 _ = False
+packed-shift-admitted? F64x2 _ = False
+packed-shift-admitted? _ _ = True
+
+packed-reduce-admitted? : PackedShape → Bool
+packed-reduce-admitted? I64x2 = True
+packed-reduce-admitted? F32x4 = True
+packed-reduce-admitted? F64x2 = True
+packed-reduce-admitted? _ = False
+
+packed-signed-predicate? : PackedIntPredicate → Bool
+packed-signed-predicate? PackedSignedLess = True
+packed-signed-predicate? PackedSignedLE = True
+packed-signed-predicate? PackedSignedGreater = True
+packed-signed-predicate? PackedSignedGE = True
+packed-signed-predicate? _ = False
+
+packed-reversed-predicate? : PackedIntPredicate → Bool
+packed-reversed-predicate? PackedSignedLess = True
+packed-reversed-predicate? PackedSignedGE = True
+packed-reversed-predicate? PackedUnsignedLess = True
+packed-reversed-predicate? PackedUnsignedGE = True
+packed-reversed-predicate? _ = False
+
+packed-inverted-predicate? : PackedIntPredicate → Bool
+packed-inverted-predicate? PackedNotEqual = True
+packed-inverted-predicate? PackedSignedLE = True
+packed-inverted-predicate? PackedSignedGE = True
+packed-inverted-predicate? PackedUnsignedLE = True
+packed-inverted-predicate? PackedUnsignedGE = True
+packed-inverted-predicate? _ = False

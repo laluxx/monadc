@@ -1,0 +1,388 @@
+;;; ScalarFP.mon --- explicitly represented scalar computation
+;;; Not kernel erasure: binary32/binary64 are IEEE encodings, distinct
+;;; from mathematical reals and signed word arithmetic. A function is
+;;; straight-line SSA; each expression defines the next local ordinal.
+;;; Parameters and locals have separate namespaces. Literal payloads
+;;; are exact unsigned bit patterns; no decimal parser or implicit cast.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.VectorFold
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.IR.ConstantDiv
+import Compiler.IR.QwordVector
+import Compiler.IR.FloatConvert
+import Compiler.IR.PointerMemory
+
+module Compiler.IR.ScalarFP where
+
+data ScalarType :: Set
+  ScalarI64 : ScalarType
+  ScalarPtr : ScalarType
+  ScalarF32 : ScalarType
+  ScalarF64 : ScalarType
+  ScalarVector128 : PackedShape → ScalarType
+  ScalarVector256 : WideShape → ScalarType
+
+scalar-type=? : ScalarType → ScalarType → Bool
+scalar-type=? ScalarI64 ScalarI64 = True
+scalar-type=? ScalarPtr ScalarPtr = True
+scalar-type=? ScalarF32 ScalarF32 = True
+scalar-type=? ScalarF64 ScalarF64 = True
+scalar-type=? (ScalarVector128 a) (ScalarVector128 b) = packed-shape=? a b
+scalar-type=? (ScalarVector256 a) (ScalarVector256 b) = wide-shape=? a b
+scalar-type=? _ _ = False
+
+scalar-type-list=? : List ScalarType → List ScalarType → Bool
+scalar-type-list=? [] [] = True
+scalar-type-list=? (a ∷ as) (b ∷ bs) = scalar-type=? a b and scalar-type-list=? as bs
+scalar-type-list=? _ _ = False
+
+qword-scalar-type : QwordWidth → ScalarType
+qword-scalar-type Qword128 = ScalarVector128 I64x2
+qword-scalar-type Qword256 = ScalarVector256 I64x4
+
+qword-float-type : QwordWidth → ScalarType
+qword-float-type Qword128 = ScalarVector128 F64x2
+qword-float-type Qword256 = ScalarVector256 F64x4
+
+qword-convert-input : QwordWidth → ConvertKind → ScalarType
+qword-convert-input width kind = if convert-to-float? kind then qword-scalar-type width else qword-float-type width
+
+qword-convert-output : QwordWidth → ConvertKind → ScalarType
+qword-convert-output width kind = if convert-to-float? kind then qword-float-type width else qword-scalar-type width
+
+scalar-convert-input : FPWidth → ConvertKind → ScalarType
+scalar-convert-input width kind = if convert-to-float? kind then ScalarI64 else scalar-float-type width
+
+scalar-convert-output : FPWidth → ConvertKind → ScalarType
+scalar-convert-output width kind = if convert-to-float? kind then scalar-float-type width else ScalarI64
+
+scalar-float-type : FPWidth → ScalarType
+scalar-float-type Binary32 = ScalarF32
+scalar-float-type Binary64 = ScalarF64
+
+scalar-width : ScalarType → Maybe FPWidth
+scalar-width ScalarI64 = Nothing
+scalar-width ScalarPtr = Nothing
+scalar-width ScalarF32 = Just Binary32
+scalar-width ScalarF64 = Just Binary64
+scalar-width (ScalarVector128 _) = Nothing
+scalar-width (ScalarVector256 _) = Nothing
+
+scalar-type-bytes : ScalarType → Nat
+scalar-type-bytes ScalarI64 = 8
+scalar-type-bytes ScalarPtr = 8
+scalar-type-bytes ScalarF32 = 4
+scalar-type-bytes ScalarF64 = 8
+scalar-type-bytes (ScalarVector128 _) = 16
+scalar-type-bytes (ScalarVector256 _) = 32
+
+scalar-vector? : ScalarType → Bool
+scalar-vector? (ScalarVector128 _) = True
+scalar-vector? (ScalarVector256 _) = True
+scalar-vector? _ = False
+
+scalar-vector-any? : List ScalarType → Bool
+scalar-vector-any? [] = False
+scalar-vector-any? (representation ∷ rest) = scalar-vector? representation or scalar-vector-any? rest
+
+scalar-wide? : ScalarType → Bool
+scalar-wide? (ScalarVector256 _) = True
+scalar-wide? _ = False
+
+scalar-wide-any? : List ScalarType → Bool
+scalar-wide-any? [] = False
+scalar-wide-any? (type ∷ rest) = scalar-wide? type or scalar-wide-any? rest
+
+wide-reduce-result : WideShape → ScalarType
+wide-reduce-result I64x4 = ScalarI64
+wide-reduce-result F64x4 = ScalarF64
+
+packed-reduce-result : PackedShape → ScalarType
+packed-reduce-result F32x4 = ScalarF32
+packed-reduce-result F64x2 = ScalarF64
+packed-reduce-result _ = ScalarI64
+
+| The supported C variadic subset deliberately excludes aggregate and
+| vector classification. All integral values already have word width.
+scalar-variadic-types? : List ScalarType → Bool
+scalar-variadic-types? types = not (scalar-vector-any? types)
+
+scalar-vararg-promote : ScalarType → ScalarType
+scalar-vararg-promote ScalarF32 = ScalarF64
+scalar-vararg-promote representation = representation
+
+scalar-vararg-promotions : List ScalarType → List ScalarType
+scalar-vararg-promotions [] = []
+scalar-vararg-promotions (type ∷ rest) = scalar-vararg-promote type ∷ scalar-vararg-promotions rest
+
+scalar-vaarg-type? : ScalarType → Bool
+scalar-vaarg-type? ScalarI64 = True
+scalar-vaarg-type? ScalarPtr = True
+scalar-vaarg-type? ScalarF64 = True
+scalar-vaarg-type? _ = False
+
+data ScalarOperand :: Set
+  FPParameter : Nat → ScalarOperand
+  FPLocal : Nat → ScalarOperand
+
+data ScalarExpression :: Set
+  ScalarBits : ScalarType → Nat → ScalarExpression
+  ScalarCopy : ScalarOperand → ScalarExpression
+  | Explicit unsafe cast at the external ABI boundary; no implicit pointer arithmetic.
+  ScalarPointerFromWord : ScalarOperand → ScalarExpression
+  ScalarPointerToWord : ScalarOperand → ScalarExpression
+  ScalarPointerOffset : PointerScale → Int → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarPointerLoad : ScalarType → ScalarOperand → ScalarExpression
+  | Stores return their original address after the effect, not a loaded value.
+  ScalarPointerStore : ScalarType → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarPointerLoadSmall : PointerSmallWidth → PointerExtend → ScalarOperand → ScalarExpression
+  ScalarPointerStoreSmall : PointerSmallWidth → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarPointerGather : GatherPolicy → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarBinary : FPWidth → FPArithmetic → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarFused : FPWidth → FusedKind → ScalarOperand → ScalarOperand → ScalarOperand → ScalarExpression
+  VectorFused : PackedShape → FusedKind → ScalarOperand → ScalarOperand → ScalarOperand → ScalarExpression
+  WideFused : WideShape → FusedKind → ScalarOperand → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarRoot : FPWidth → ScalarOperand → ScalarExpression
+  ScalarCompare : FPWidth → FPPredicate → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarSignedToFloat : FPWidth → ScalarOperand → ScalarExpression
+  ScalarFloatToSigned : FPWidth → ScalarOperand → ScalarExpression
+  ScalarUnsignedToFloat : FPWidth → ScalarOperand → ScalarExpression
+  ScalarFloatToUnsigned : FPWidth → ScalarOperand → ScalarExpression
+  ScalarTrig : FPWidth → FPTrigKind → ScalarOperand → ScalarExpression
+  QwordConvert : QwordWidth → ConvertKind → ScalarOperand → ScalarExpression
+  ScalarExtend : ScalarOperand → ScalarExpression
+  ScalarRound32 : ScalarOperand → ScalarExpression
+  ScalarReinterpretIn : FPWidth → ScalarOperand → ScalarExpression
+  ScalarReinterpretOut : FPWidth → ScalarOperand → ScalarExpression
+  QwordBinary : QwordWidth → QwordOperation → ScalarOperand → ScalarOperand → ScalarExpression
+  QwordDivideConstant : QwordWidth → ConstantDivKind → ScalarOperand → Nat → ScalarExpression
+  VectorBinary : PackedShape → PackedBinary → ScalarOperand → ScalarOperand → ScalarExpression
+  VectorRoot : PackedShape → ScalarOperand → ScalarExpression
+  VectorIntCompare : PackedShape → PackedIntPredicate → ScalarOperand → ScalarOperand → ScalarExpression
+  VectorFloatCompare : PackedShape → FPPredicate → ScalarOperand → ScalarOperand → ScalarExpression
+  VectorShift : PackedShape → PackedShift → ScalarOperand → Nat → ScalarExpression
+  VectorShuffle32 : PackedShape → ScalarOperand → Nat → ScalarExpression
+  VectorSelect : PackedShape → ScalarOperand → ScalarOperand → ScalarOperand → ScalarExpression
+  VectorExtract64 : PackedShape → ScalarOperand → Nat → ScalarExpression
+  VectorInsert64 : PackedShape → ScalarOperand → ScalarOperand → Nat → ScalarExpression
+  VectorSplat64 : PackedShape → ScalarOperand → ScalarExpression
+  VectorReinterpret : PackedShape → PackedShape → ScalarOperand → ScalarExpression
+  VectorQwordFold : QwordFold → ScalarOperand → ScalarExpression
+  WideGatherPrivate : ScalarOperand → ScalarOperand → ScalarExpression
+  WideQwordFold : QwordFold → ScalarOperand → ScalarExpression
+  VectorReduceAdd : PackedShape → ScalarOperand → ScalarExpression
+  WideBinary : WideShape → PackedBinary → ScalarOperand → ScalarOperand → ScalarExpression
+  WideRoot : WideShape → ScalarOperand → ScalarExpression
+  WideIntCompare : PackedIntPredicate → ScalarOperand → ScalarOperand → ScalarExpression
+  WideFloatCompare : FPPredicate → ScalarOperand → ScalarOperand → ScalarExpression
+  WideShift : PackedShift → ScalarOperand → Nat → ScalarExpression
+  WideSelect : WideShape → ScalarOperand → ScalarOperand → ScalarOperand → ScalarExpression
+  WideExtract64 : WideShape → ScalarOperand → Nat → ScalarExpression
+  WideInsert64 : WideShape → ScalarOperand → ScalarOperand → Nat → ScalarExpression
+  WideSplat64 : WideShape → ScalarOperand → ScalarExpression
+  WideReinterpret : WideShape → WideShape → ScalarOperand → ScalarExpression
+  WideReduceAdd : WideShape → ScalarOperand → ScalarExpression
+  WideJoin : WideShape → ScalarOperand → ScalarOperand → ScalarExpression
+  WideSplit : WideShape → WideHalf → ScalarOperand → ScalarExpression
+  WideShuffle32 : WideShape → ScalarOperand → Nat → ScalarExpression
+  WidePermute64 : WideShape → ScalarOperand → Nat → ScalarExpression
+  ScalarWordDivideConstant : ConstantDivKind → ScalarOperand → Nat → ScalarExpression
+  ScalarWordBinary : Operation → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarWordCompare : TypedWordPredicate → ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarWordUnary : TypedWordUnary → ScalarOperand → ScalarExpression
+  ScalarWordRotate32 : ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarCall : String → List ScalarOperand → ScalarExpression
+  | Code addresses refer to declared functions, never anonymous integers.
+  ScalarFunctionAddress : String → ScalarExpression
+  ScalarGOTFunctionAddress : String → ScalarExpression
+  | The named contract supplies the fixed SysV prototype; target is an
+  | explicit caller-valid code pointer, not a reference to that symbol.
+  ScalarIndirectCall : String → ScalarOperand → List ScalarOperand → ScalarExpression
+  | Global accesses have explicit object identity, type and permissions.
+  | A global address is a raw pointer; only named accesses remain checked.
+  | Named and unnamed source representations are explicit call-site witnesses.
+  | Nothing denotes the symbol itself; Just denotes a caller-valid code pointer.
+  ScalarVariadicCall : String → Maybe ScalarOperand → List ScalarType → List ScalarType →
+                       List ScalarOperand → ScalarExpression
+  | Initialize one activation-owned cursor; another start resets that cursor.
+  ScalarVAStart : List ScalarType → ScalarExpression
+  | A valid SysV va_list pointer is required; the cursor is mutated in place.
+  ScalarVAArg : ScalarType → ScalarOperand → ScalarExpression
+  ScalarVACopy : ScalarOperand → ScalarOperand → ScalarExpression
+  ScalarGlobalAddress : String → ScalarExpression
+  ScalarGOTGlobalAddress : String → ScalarExpression
+  ScalarGlobalLoad : String → ScalarType → ScalarExpression
+  ScalarGOTGlobalLoad : String → ScalarType → ScalarExpression
+  ScalarGlobalStore : String → ScalarType → ScalarOperand → ScalarExpression
+  ScalarGOTGlobalStore : String → ScalarType → ScalarOperand → ScalarExpression
+  ScalarTLSAddress : String → ScalarExpression
+  ScalarTLSIEAddress : String → ScalarExpression
+  ScalarTLSGDAddress : String → ScalarExpression
+  ScalarTLSLoad : String → ScalarType → ScalarExpression
+  ScalarTLSIELoad : String → ScalarType → ScalarExpression
+  ScalarTLSGDLoad : String → ScalarType → ScalarExpression
+  ScalarTLSStore : String → ScalarType → ScalarOperand → ScalarExpression
+  ScalarTLSIEStore : String → ScalarType → ScalarOperand → ScalarExpression
+  ScalarTLSGDStore : String → ScalarType → ScalarOperand → ScalarExpression
+
+data ScalarFunction :: Set
+  ScalarDefinition : String → List ScalarType → List ScalarExpression →
+                     ScalarType → ScalarOperand → ScalarFunction
+
+  ScalarVariadicDefinition : String → List ScalarType → List ScalarExpression →
+                             ScalarType → ScalarOperand → ScalarFunction
+
+scalar-variadic? : ScalarFunction → Bool
+scalar-variadic? (ScalarVariadicDefinition _ _ _ _ _) = True
+scalar-variadic? _ = False
+
+scalar-owner : ScalarFunction → String
+scalar-owner (ScalarDefinition owner _ _ _ _) = owner
+scalar-owner (ScalarVariadicDefinition owner _ _ _ _) = owner
+
+scalar-parameters : ScalarFunction → List ScalarType
+scalar-parameters (ScalarDefinition _ params _ _ _) = params
+scalar-parameters (ScalarVariadicDefinition _ params _ _ _) = params
+
+scalar-expressions : ScalarFunction → List ScalarExpression
+scalar-expressions (ScalarDefinition _ _ exprs _ _) = exprs
+scalar-expressions (ScalarVariadicDefinition _ _ exprs _ _) = exprs
+
+scalar-result : ScalarFunction → ScalarType
+scalar-result (ScalarDefinition _ _ _ result _) = result
+scalar-result (ScalarVariadicDefinition _ _ _ result _) = result
+
+scalar-return : ScalarFunction → ScalarOperand
+scalar-return (ScalarDefinition _ _ _ _ operand) = operand
+scalar-return (ScalarVariadicDefinition _ _ _ _ operand) = operand
+
+data ScalarSignature :: Set
+  ScalarContract : String → List ScalarType → ScalarType → ScalarSignature
+  ScalarVariadicContract : String → List ScalarType → ScalarType → ScalarSignature
+  ScalarDataContract : String → ScalarType → Bool → ScalarSignature
+  | Address-only storage is not a fabricated scalar or vector value.
+  ScalarStorageContract : String → Nat → Nat → Bool → ScalarSignature
+  ScalarTLSContract : String → ScalarType → ScalarSignature
+  ScalarTLSStorageContract : String → Nat → Nat → ScalarSignature
+
+scalar-storage-alignment? : Nat → Bool
+scalar-storage-alignment? 1 = True
+scalar-storage-alignment? 2 = True
+scalar-storage-alignment? 4 = True
+scalar-storage-alignment? 8 = True
+scalar-storage-alignment? 16 = True
+scalar-storage-alignment? 32 = True
+scalar-storage-alignment? 64 = True
+scalar-storage-alignment? 128 = True
+scalar-storage-alignment? 256 = True
+scalar-storage-alignment? 512 = True
+scalar-storage-alignment? 1024 = True
+scalar-storage-alignment? 2048 = True
+scalar-storage-alignment? 4096 = True
+scalar-storage-alignment? _ = False
+
+scalar-storage-max : Nat
+scalar-storage-max = 16777216
+
+scalar-storage-shape? : Nat → Nat → Bool
+scalar-storage-shape? size alignment =
+  nat-less? 0 size and nat-leq? size scalar-storage-max and scalar-storage-alignment? alignment
+
+scalar-valid-storage-signature? : ScalarSignature → Bool
+scalar-valid-storage-signature? (ScalarStorageContract _ size alignment _) = scalar-storage-shape? size alignment
+scalar-valid-storage-signature? (ScalarTLSStorageContract _ size alignment) = scalar-storage-shape? size alignment
+scalar-valid-storage-signature? _ = True
+
+scalar-signature : ScalarFunction → ScalarSignature
+scalar-signature function
+  | scalar-variadic? function -> ScalarVariadicContract (scalar-owner function)
+      (scalar-parameters function) (scalar-result function)
+  | otherwise -> ScalarContract (scalar-owner function)
+      (scalar-parameters function) (scalar-result function)
+
+scalar-valid-variadic-signature? : ScalarSignature → Bool
+scalar-valid-variadic-signature? (ScalarVariadicContract _ params result) =
+  scalar-variadic-types? (result ∷ params)
+scalar-valid-variadic-signature? _ = True
+
+scalar-signatures : List ScalarFunction → List ScalarSignature
+scalar-signatures [] = []
+scalar-signatures (function ∷ rest) = scalar-signature function ∷ scalar-signatures rest
+
+scalar-signature-name : ScalarSignature → String
+scalar-signature-name (ScalarContract name _ _) = name
+scalar-signature-name (ScalarVariadicContract name _ _) = name
+scalar-signature-name (ScalarDataContract name _ _) = name
+scalar-signature-name (ScalarStorageContract name _ _ _) = name
+scalar-signature-name (ScalarTLSContract name _) = name
+scalar-signature-name (ScalarTLSStorageContract name _ _) = name
+
+scalar-signature-params : ScalarSignature → List ScalarType
+scalar-signature-params (ScalarContract _ params _) = params
+scalar-signature-params (ScalarVariadicContract _ params _) = params
+scalar-signature-params (ScalarDataContract _ _ _) = []
+scalar-signature-params (ScalarStorageContract _ _ _ _) = []
+scalar-signature-params (ScalarTLSContract _ _) = []
+scalar-signature-params (ScalarTLSStorageContract _ _ _) = []
+
+scalar-signature-result : ScalarSignature → ScalarType
+scalar-signature-result (ScalarContract _ _ result) = result
+scalar-signature-result (ScalarVariadicContract _ _ result) = result
+scalar-signature-result (ScalarDataContract _ representation _) = representation
+scalar-signature-result (ScalarStorageContract _ _ _ _) = ScalarPtr
+scalar-signature-result (ScalarTLSContract _ representation) = representation
+scalar-signature-result (ScalarTLSStorageContract _ _ _) = ScalarPtr
+
+scalar-find-signature : String → List ScalarSignature → Maybe ScalarSignature
+scalar-find-signature _ [] = Nothing
+scalar-find-signature name (ScalarContract owner params result ∷ rest)
+  | primStringEquality name owner -> Just (ScalarContract owner params result)
+  | otherwise -> scalar-find-signature name rest
+scalar-find-signature name (ScalarVariadicContract owner params result ∷ rest)
+  | primStringEquality name owner -> Just (ScalarVariadicContract owner params result)
+  | otherwise -> scalar-find-signature name rest
+scalar-find-signature name (_ ∷ rest) = scalar-find-signature name rest
+
+scalar-find-data : String → List ScalarSignature → Maybe ScalarSignature
+scalar-find-data _ [] = Nothing
+scalar-find-data name (ScalarDataContract owner representation writable ∷ rest)
+  | primStringEquality name owner -> Just (ScalarDataContract owner representation writable)
+  | otherwise -> scalar-find-data name rest
+scalar-find-data name (ScalarStorageContract owner size alignment writable ∷ rest)
+  | primStringEquality name owner -> Just (ScalarStorageContract owner size alignment writable)
+  | otherwise -> scalar-find-data name rest
+scalar-find-data name (_ ∷ rest) = scalar-find-data name rest
+
+| Thread-local names are deliberately absent from ordinary data and
+| function lookup. Only thread-specific expressions can resolve them.
+scalar-find-tls : String → List ScalarSignature → Maybe ScalarSignature
+scalar-find-tls _ [] = Nothing
+scalar-find-tls name (ScalarTLSContract owner representation ∷ rest)
+  | primStringEquality name owner -> Just (ScalarTLSContract owner representation)
+  | otherwise -> scalar-find-tls name rest
+scalar-find-tls name (ScalarTLSStorageContract owner size alignment ∷ rest)
+  | primStringEquality name owner -> Just (ScalarTLSStorageContract owner size alignment)
+  | otherwise -> scalar-find-tls name rest
+scalar-find-tls name (_ ∷ rest) = scalar-find-tls name rest
+
+scalar-data-extent : ScalarSignature → Nat
+scalar-data-extent (ScalarDataContract _ representation _) = scalar-type-bytes representation
+scalar-data-extent (ScalarStorageContract _ size _ _) = size
+scalar-data-extent _ = 0
+
+scalar-at : {A : Set} → Nat → List A → Maybe A
+scalar-at _ [] = Nothing
+scalar-at Z (value ∷ _) = Just value
+scalar-at (S index) (_ ∷ rest) = scalar-at index rest

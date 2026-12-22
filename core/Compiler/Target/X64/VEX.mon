@@ -1,0 +1,144 @@
+;;; VEX.mon --- checked architectural VEX prefix/operand fields.
+;;; Algorithm adapted from Nytrix object64.c mach_vex helpers:
+;;; invert R/X/B and vvvv; C5 only for map 0F, W=0 and no X/B.
+;;; Register numbers are typed XMM codes also naming YMM registers.
+;;; Reserved vvvv bits are 1111 (not an encoded register 15).
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.EncodingFields
+
+module Compiler.Target.X64.VEX where
+
+data VexMap :: Set
+  Vex0F : VexMap
+  Vex0F38 : VexMap
+  Vex0F3A : VexMap
+
+data VexPrefix :: Set
+  VexNone : VexPrefix
+  Vex66 : VexPrefix
+  VexF3 : VexPrefix
+  VexF2 : VexPrefix
+
+data VexLength :: Set
+  Vex128 : VexLength
+  Vex256 : VexLength
+
+data VexWord :: Set
+  VexW0 : VexWord
+  VexW1 : VexWord
+
+data VexSource :: Set
+  VexReserved : VexSource
+  VexRegister : XMM → VexSource
+
+vex-map-code : VexMap → Nat
+vex-map-code Vex0F = 1
+vex-map-code Vex0F38 = 2
+vex-map-code Vex0F3A = 3
+
+vex-pp : VexPrefix → Nat
+vex-pp VexNone = 0
+vex-pp Vex66 = 1
+vex-pp VexF3 = 2
+vex-pp VexF2 = 3
+
+vex-l : VexLength → Nat
+vex-l Vex128 = 0
+vex-l Vex256 = 4
+
+vex-w : VexWord → Nat
+vex-w VexW0 = 0
+vex-w VexW1 = 128
+
+vex-vvvv : VexSource → Nat
+vex-vvvv VexReserved = 120
+vex-vvvv (VexRegister register) = nat-mul 8 (nat-sub 15 (xmm-code register))
+
+vex-low-byte : VexPrefix → VexLength → VexSource → Nat
+vex-low-byte prefix width source =
+  nat-add (vex-vvvv source) (nat-add (vex-l width) (vex-pp prefix))
+
+vex-bytes : VexMap → VexPrefix → VexLength → VexWord → VexSource →
+            Nat → Nat → Nat → Either FieldError ByteVector
+vex-bytes map prefix width word source r x b
+  | nat-less? 1 r or nat-less? 1 x or nat-less? 1 b -> Left (FieldInvalidExtension 2)
+  | nat-equal? (vex-map-code map) 1 and nat-equal? (vex-w word) 0 and
+    nat-equal? x 0 and nat-equal? b 0 ->
+      Right [197,nat-add (nat-mul 128 (nat-sub 1 r)) (vex-low-byte prefix width source)]
+  | otherwise ->
+      Right [196,
+        nat-add (nat-mul 128 (nat-sub 1 r))
+          (nat-add (nat-mul 64 (nat-sub 1 x))
+            (nat-add (nat-mul 32 (nat-sub 1 b)) (vex-map-code map))),
+        nat-add (vex-w word) (vex-low-byte prefix width source)]
+
+vex-assemble : Either FieldError ByteVector → Nat → ByteVector → Either FieldError ByteVector
+vex-assemble _ opcode _
+  | nat-less? 255 opcode -> Left (FieldInvalidExtension opcode)
+vex-assemble (Left err) _ _ = Left err
+vex-assemble (Right prefix) opcode operands = field-check-instruction (prefix ++ [opcode] ++ operands)
+
+vex-register-form : VexMap → VexPrefix → VexLength → VexWord → Nat →
+                    XMM → VexSource → XMM → Either FieldError ByteVector
+vex-register-form map prefix width word opcode dest source rm =
+  vex-assemble (vex-bytes map prefix width word source (xmm-high dest) 0 (xmm-high rm))
+    opcode [(field-modrm 3 (xmm-low dest) (xmm-low rm))]
+
+vex-memory-form : VexMap → VexPrefix → VexLength → VexWord → Nat →
+                  XMM → VexSource → EffectiveAddress → Either FieldError ByteVector
+vex-memory-form map prefix width word opcode register source address =
+  field-address address
+    | Left err = Left err
+    | Right (AddressBits mode rm x b sib displacement) =
+        vex-assemble (vex-bytes map prefix width word source (xmm-high register) x b)
+          opcode ([(field-modrm mode (xmm-low register) rm)] ++ sib ++ displacement)
+
+vex-immediate : Nat → Either FieldError ByteVector → Either FieldError ByteVector
+vex-immediate count result
+  | nat-less? 255 count -> Left (FieldInvalidCount count)
+  | otherwise ->
+      result
+        | Left err = Left err
+        | Right code = field-check-instruction (code ++ [count])
+
+| Group immediate: destination is VEX.vvvv, ModRM.reg is opcode extension.
+vex-group-imm : Nat → Nat → XMM → XMM → Nat → Either FieldError ByteVector
+vex-group-imm opcode extension dest source count
+  | nat-less? 7 extension -> Left (FieldInvalidExtension extension)
+  | otherwise ->
+      vex-immediate count
+        (vex-assemble (vex-bytes Vex0F Vex66 Vex256 VexW0 (VexRegister dest) 0 0 (xmm-high source))
+          opcode [(field-modrm 3 extension (xmm-low source))])
+
+vex-load256 : XMM → EffectiveAddress → Either FieldError ByteVector
+vex-load256 register address = vex-memory-form Vex0F VexF3 Vex256 VexW0 111 register VexReserved address
+
+vex-store256 : EffectiveAddress → XMM → Either FieldError ByteVector
+vex-store256 address register = vex-memory-form Vex0F VexF3 Vex256 VexW0 127 register VexReserved address
+
+vex-binary256 : VexMap → VexPrefix → Nat → XMM → XMM → XMM → Either FieldError ByteVector
+vex-binary256 map prefix opcode dest left right =
+  vex-register-form map prefix Vex256 VexW0 opcode dest (VexRegister left) right
+
+| VEXTRACTF128 works for integer bits too and only requires AVX.
+| Source YMM is ModRM.reg, destination XMM is ModRM.rm.
+vex-extract128 : XMM → XMM → Nat → Either FieldError ByteVector
+vex-extract128 dest source lane
+  | nat-less? 1 lane -> Left (FieldInvalidCount lane)
+  | otherwise ->
+      vex-immediate lane (vex-register-form Vex0F3A Vex66 Vex256 VexW0 25 source VexReserved dest)
+
+vex-insert128 : XMM → XMM → XMM → Nat → Either FieldError ByteVector
+vex-insert128 dest wide half lane
+  | nat-less? 1 lane -> Left (FieldInvalidCount lane)
+  | otherwise ->
+      vex-immediate lane (vex-binary256 Vex0F3A Vex66 24 dest wide half)
+
+vex-vzeroupper : ByteVector
+vex-vzeroupper = [197,248,119]

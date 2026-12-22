@@ -1,0 +1,139 @@
+;;; TypedWord.mon --- fixed scratch word expressions in the mixed backend.
+;;; Low word RAX, second operand RCX; compare produces canonical 0/1.
+;;; DIV/IDIV use their architectural RDX:RAX dividend and faults.
+;;; Reuses Cycle 37/43 field encoders, no arbitrary opcode from source.
+import Builtin.Nat
+import Builtin.List
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Data.Nat
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.BMI
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.TypedWord where
+
+typed-word-condition : TypedWordPredicate → IntegerCondition
+typed-word-condition WordEQ = ConditionEqual
+typed-word-condition WordNE = ConditionNotEqual
+typed-word-condition WordSLT = ConditionSignedLess
+typed-word-condition WordSLE = ConditionSignedLessEqual
+typed-word-condition WordSGT = ConditionSignedGreater
+typed-word-condition WordSGE = ConditionSignedGreaterEqual
+typed-word-condition WordULT = ConditionUnsignedBelow
+typed-word-condition WordULE = ConditionUnsignedBelowEqual
+typed-word-condition WordUGT = ConditionUnsignedAbove
+typed-word-condition WordUGE = ConditionUnsignedAboveEqual
+
+data TypedWordInstruction :: Set
+  TypedWordALU : Operation → TypedWordInstruction
+  TypedWordCompare : TypedWordPredicate → TypedWordInstruction
+  TypedWordUnaryOp : TypedWordUnary → TypedWordInstruction
+  TypedWordROR32 : TypedWordInstruction
+  TypedWordTest : TypedWordInstruction
+
+typed-word-divide-bytes : Bool → Bool → ByteVector
+typed-word-divide-bytes False False = [49,210] ++ field-divide-register False RCX
+typed-word-divide-bytes False True = typed-word-divide-bytes False False ++ [72,137,208]
+typed-word-divide-bytes True False = field-cqo ++ field-divide-register True RCX
+typed-word-divide-bytes True True = typed-word-divide-bytes True False ++ [72,137,208]
+
+typed-word-binary-bytes : Operation → Maybe ByteVector
+typed-word-binary-bytes Add = Just [72,1,200]
+typed-word-binary-bytes Sub = Just [72,41,200]
+typed-word-binary-bytes Mul = Just [72,15,175,193]
+typed-word-binary-bytes BitAnd = Just [72,33,200]
+typed-word-binary-bytes BitOr = Just [72,9,200]
+typed-word-binary-bytes BitXor = Just [72,49,200]
+typed-word-binary-bytes WordSignedQuot = Just (typed-word-divide-bytes True False)
+typed-word-binary-bytes WordSignedRem = Just (typed-word-divide-bytes True True)
+typed-word-binary-bytes WordUnsignedQuot = Just (typed-word-divide-bytes False False)
+typed-word-binary-bytes WordUnsignedRem = Just (typed-word-divide-bytes False True)
+typed-word-binary-bytes WordShiftLeft = Just (field-shift-cl ShiftLeftWord RAX)
+typed-word-binary-bytes WordShiftRightLogical = Just (field-shift-cl ShiftRightLogicalWord RAX)
+typed-word-binary-bytes WordShiftRightArithmetic = Just (field-shift-cl ShiftRightArithmeticWord RAX)
+typed-word-binary-bytes WordRotateLeft = Just (field-shift-cl RotateLeftWord RAX)
+typed-word-binary-bytes WordRotateRight = Just (field-shift-cl RotateRightWord RAX)
+typed-word-binary-bytes _ = Nothing
+
+| Branchless SWAR population count. Low 32-bit Nytrix POPCOUNT64
+| operands are a subset of this full-width operation. No POPCNT CPU
+| feature or hidden helper call: use only AMD64 baseline instructions.
+| RAX holds the value; RCX/RDX are volatile scratch.
+typed-word-swar-popcount : ByteVector
+typed-word-swar-popcount =
+  [72,137,194,72,209,234,72,185] ++ repeat-octet 8 85 ++
+  [72,33,202,72,41,208,72,185] ++ repeat-octet 8 51 ++
+  [72,137,194,72,33,200,72,193,234,2,72,33,202,72,1,208,
+   72,137,194,72,193,234,4,72,1,208,72,185] ++ repeat-octet 8 15 ++
+  [72,33,200,72,185] ++ repeat-octet 8 1 ++ [72,15,175,193,72,193,232,56]
+
+typed-word-unary-bytes : TypedWordUnary → ByteVector
+typed-word-unary-bytes WordNegateBits = [72,247,216]
+typed-word-unary-bytes WordComplementBits = [72,247,208]
+typed-word-unary-bytes WordByteSwap64 = [72,15,200]
+typed-word-unary-bytes WordByteSwap32 = [15,200]
+typed-word-unary-bytes WordPopcount64 = typed-word-swar-popcount
+typed-word-unary-bytes WordPopcountLow32 = [137,192] ++ typed-word-swar-popcount
+| Baseline low-bit idioms use RCX scratch, distinct from the write-back bank.
+typed-word-unary-bytes WordIsolateLowBit = [72,137,193,72,247,216,72,33,200]
+typed-word-unary-bytes WordClearLowBit = [72,141,72,255,72,33,200]
+typed-word-unary-bytes WordMaskThroughLowBit = [72,141,72,255,72,49,200]
+
+encode-typed-word : TypedWordInstruction → Maybe ByteVector
+encode-typed-word (TypedWordALU operation) = typed-word-binary-bytes operation
+encode-typed-word (TypedWordCompare pred) =
+  Just ([72,57,200] ++ field-setcc (typed-word-condition pred) RAX ++ field-movzx ZeroExtendByte RAX RAX)
+encode-typed-word (TypedWordUnaryOp op) = Just (typed-word-unary-bytes op)
+encode-typed-word TypedWordROR32 = Just [211,200]
+encode-typed-word TypedWordTest = Just [72,133,192]
+
+typed-word-instruction-admitted? : TypedWordInstruction → Bool
+typed-word-instruction-admitted? (TypedWordALU operation) = typed-word-binary? operation
+typed-word-instruction-admitted? _ = True
+
+| F3 REX.W 0F B8 /r. Independent CPU feature admission is performed
+| by encode-typed-word-for; the general form has no implicit operands.
+typed-popcnt-register : GPR → GPR → ByteVector
+typed-popcnt-register destination source =
+  [243,field-rex 1 (field-high destination) 0 (field-high source),15,184,
+    field-modrm 3 (field-low destination) (field-low source)]
+
+encode-typed-word-for : Bool → TypedWordInstruction → Maybe ByteVector
+encode-typed-word-for True (TypedWordUnaryOp WordPopcount64) =
+  Just (typed-popcnt-register RAX RAX)
+encode-typed-word-for True (TypedWordUnaryOp WordPopcountLow32) = Just [243,15,184,192]
+encode-typed-word-for _ instruction = encode-typed-word instruction
+
+| The original POPCNT-only API remains for old target laws. The full
+| feature admission tries BMI only for its closed operation families.
+encode-typed-word-features : Bool → Bool → Bool → TypedWordInstruction → Maybe ByteVector
+encode-typed-word-features pop True _ (TypedWordUnaryOp op) =
+  bmi1-fixed op
+    | Just bytes = Just bytes
+    | Nothing = encode-typed-word-for pop (TypedWordUnaryOp op)
+encode-typed-word-features pop _ True (TypedWordALU op) =
+  bmi2-fixed op
+    | Just bytes = Just bytes
+    | Nothing = encode-typed-word-for pop (TypedWordALU op)
+encode-typed-word-features pop _ _ instruction = encode-typed-word-for pop instruction
+
+| Same admitted encoding directly from a checked home. The 32-bit
+| form reads precisely its low dword and zero-extends the result.
+typed-popcnt-memory-width : Bool → GPR → AddressFields → ByteVector
+typed-popcnt-memory-width full destination (AddressBits mode rm x b sib displacement) =
+  let word = if full then (S Z) else Z in
+  let rex = field-rex word (field-high destination) x b in
+  let extension = if nat-equal? rex 64 then [] else [rex] in
+  [243] ++ extension ++ [15,184,field-modrm mode (field-low destination) rm] ++ sib ++ displacement
+
+typed-popcnt-memory : Bool → GPR → EffectiveAddress → Either FieldError ByteVector
+typed-popcnt-memory full destination address =
+  field-address address
+    | Left err = Left err
+    | Right fields = field-check-instruction (typed-popcnt-memory-width full destination fields)

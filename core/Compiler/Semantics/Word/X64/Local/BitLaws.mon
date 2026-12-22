@@ -93,7 +93,7 @@ check-circuit-agreement operation arguments
   | not all-adder-rows? = Left BitAdderBaseFailed
   | otherwise =
       evaluate-primitive-bits operation arguments
-        | Nothing = Left (BitUnsupportedOperation operation)
+        | nil = Left (BitUnsupportedOperation operation)
         | Just canonical =
             run-circuit operation arguments
               | Left fault = Left (BitCircuitFailed fault)

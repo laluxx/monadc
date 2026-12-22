@@ -84,4 +84,4 @@ solve-in-ring : Nat → Nat → Nat → Nat → Maybe Congruence
 solve-in-ring bits modulus d r =
   nat-less? d modulus and nat-less? r modulus
     | True  = Just (cancel-twos bits modulus 1 d r)
-    | False = Nothing
+    | False = nil

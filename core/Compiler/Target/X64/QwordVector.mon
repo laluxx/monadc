@@ -1,0 +1,255 @@
+;;; Cycle 70 -- checked qword vector integer DIV/MOD and variable shifts.
+;;; Scalarization loads exact private qwords from the admitted full-home
+;;; bases, computes in volatile GPRs, and assembles low halves in XMM0/10.
+;;; No temporary stack writes, no external helper and no partially
+;;; published result on a DIV/IDIV fault. Constant lanes reuse independently
+;;; certified Cycle 52 magic division, including the mandatory fault paths.
+;;; AVX2 variable shifts use their actual per-qword count contract.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ConstantDiv
+import Compiler.IR.Vector128
+import Compiler.IR.QwordVector
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.MagicDivide
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VEX
+import Compiler.Target.X64.WideVector
+
+module Compiler.Target.X64.QwordVector where
+
+| An operand must name an exact private home, not an arbitrary index
+| expression. The frame audit separately establishes its exact type.
+| Alignment is a property of the negative logical displacement (no
+| promise that RBP is aligned to 32 bytes). All emitted loads are unaligned.
+qword-home? : QwordWidth → EffectiveAddress → Bool
+qword-home? width (BaseAddress RBP (negsuc key)) =
+  nat-leq? (qword-width-bytes width) (S key) and
+  nat-leq? (S key) 1048576 and
+  qword-home-aligned? (S key) (qword-width-bytes width)
+qword-home? _ _ = False
+
+qword-home-aligned? : Nat → Nat → Bool
+qword-home-aligned? magnitude width =
+  divide-positive magnitude width
+    | Divided _ 0 = True
+    | _ = False
+
+qword-lane-address : QwordWidth → EffectiveAddress → Nat → Maybe EffectiveAddress
+qword-lane-address width (BaseAddress RBP (negsuc key)) lane
+  | qword-home? width (BaseAddress RBP (negsuc key)) and nat-less? lane (qword-lanes width) ->
+      Just (BaseAddress RBP (negsuc (nat-sub key (nat-mul lane 8))))
+  | otherwise -> Nothing
+qword-lane-address _ _ _ = Nothing
+
+qword-load-lane : QwordWidth → GPR → EffectiveAddress → Nat → Either FieldError ByteVector
+qword-load-lane width reg address lane =
+  qword-lane-address width address lane
+    | Nothing = Left (FieldInvalidExtension lane)
+    | Just at = field-load64 reg at
+
+| Preserve a sign fill or zero in RDX before a masked architectural
+| CL shift. Compare the original FULL word count after the shift and
+| conditionally select fill. This avoids branches, and does not
+| accidentally interpret a high-bit count as a signed negative count.
+qword-legacy-saturating-shift : PackedShift → ByteVector
+qword-legacy-saturating-shift PackedLeft =
+  [49,210] ++ field-shift-cl ShiftLeftWord RAX ++ [72,131,249,64] ++ field-cmov64 ConditionUnsignedAboveEqual RAX RDX
+qword-legacy-saturating-shift PackedLogicalRight =
+  [49,210] ++ field-shift-cl ShiftRightLogicalWord RAX ++ [72,131,249,64] ++ field-cmov64 ConditionUnsignedAboveEqual RAX RDX
+qword-legacy-saturating-shift PackedArithmeticRight =
+  [72,137,194,72,193,250,63] ++ field-shift-cl ShiftRightArithmeticWord RAX ++
+  [72,131,249,64] ++ field-cmov64 ConditionUnsignedAboveEqual RAX RDX
+
+qword-legacy-operation : QwordOperation → ByteVector
+qword-legacy-operation (QwordDivide kind) =
+  typed-word-divide-bytes (constant-signed? kind) (constant-remainder? kind)
+qword-legacy-operation (QwordVariableShift shift) = qword-legacy-saturating-shift shift
+
+qword-evaluate-lane : QwordWidth → QwordOperation → EffectiveAddress → EffectiveAddress → Nat → Either FieldError ByteVector
+qword-evaluate-lane width op left right lane =
+  magic-concat [qword-load-lane width RAX left lane,qword-load-lane width RCX right lane,
+    Right (qword-legacy-operation op)]
+
+qword-evaluate-constant : QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Nat → Either FieldError ByteVector
+qword-evaluate-constant width kind source lane divisor =
+  magic-concat [qword-load-lane width RAX source lane,encode-constant-division kind divisor]
+
+| MOVQ writes the low qword and zeros the high qword. PUNPCKLQDQ
+| concatenates the next low qword without modifying either GPR.
+qword-assemble-pair : XMM → Either FieldError ByteVector → Either FieldError ByteVector → Either FieldError ByteVector
+qword-assemble-pair reg low high =
+  magic-concat [low,encode-sse2 (ScalarBitsIn Binary64 reg RAX),
+    high,encode-sse2 (ScalarBitsIn Binary64 XMM15 RAX),
+    encode-packed-sse2 (PackedInteger PUnpackLowQ reg XMM15)]
+
+qword-legacy-pair : QwordWidth → QwordOperation → EffectiveAddress → EffectiveAddress → Nat → XMM →
+                    Either FieldError ByteVector
+qword-legacy-pair width op left right lane reg =
+  qword-assemble-pair reg
+    (qword-evaluate-lane width op left right lane)
+    (qword-evaluate-lane width op left right (S lane))
+
+qword-legacy : QwordWidth → QwordOperation → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+qword-legacy Qword128 op left right = qword-legacy-pair Qword128 op left right 0 XMM0
+qword-legacy Qword256 op left right =
+  magic-concat [qword-legacy-pair Qword256 op left right 0 XMM0,
+    qword-legacy-pair Qword256 op left right 2 XMM10]
+
+qword-constant-pair : QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Nat → XMM → Either FieldError ByteVector
+qword-constant-pair width kind source lane divisors reg =
+  qword-assemble-pair reg
+    (qword-evaluate-constant width kind source lane (qword-low divisors))
+    (qword-evaluate-constant width kind source (S lane) (qword-low (qword-tail divisors)))
+
+qword-constant-split : QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Either FieldError ByteVector
+qword-constant-split Qword128 kind source bits = qword-constant-pair Qword128 kind source 0 bits XMM0
+qword-constant-split Qword256 kind source bits =
+  magic-concat [qword-constant-pair Qword256 kind source 0 bits XMM0,
+    qword-constant-pair Qword256 kind source 2 (qword-tail (qword-tail bits)) XMM10]
+
+qword-vex-length : QwordWidth → VexLength
+qword-vex-length Qword128 = Vex128
+qword-vex-length Qword256 = Vex256
+
+qword-native-load : QwordWidth → XMM → EffectiveAddress → Either FieldError ByteVector
+qword-native-load Qword128 reg address = vex-memory-form Vex0F VexF3 Vex128 VexW0 111 reg VexReserved address
+qword-native-load Qword256 reg address = vex-load256 reg address
+
+qword-native-finish : QwordWidth → Either FieldError ByteVector
+qword-native-finish Qword128 = Right vex-vzeroupper
+qword-native-finish Qword256 = wide-avx-finish
+
+qword-native-alu : QwordWidth → VexMap → VexWord → Nat → XMM → XMM → XMM →
+                  Either FieldError ByteVector
+qword-native-alu width map word opcode dst left right =
+  vex-register-form map Vex66 (qword-vex-length width) word opcode dst (VexRegister left) right
+
+| VPSLLVQ / VPSRLVQ require W=1, map 0F38, L=0 or 1. Unlike
+| VPSLLQ with a scalar count, every qword of the RHS is significant.
+qword-native-shift-body : QwordWidth → PackedShift → List (Either FieldError ByteVector)
+qword-native-shift-body width PackedLeft = [(qword-native-alu width Vex0F38 VexW1 71 XMM0 XMM0 XMM15)]
+qword-native-shift-body width PackedLogicalRight = [(qword-native-alu width Vex0F38 VexW1 69 XMM0 XMM0 XMM15)]
+| sign = (0 >signed x), arithmetic = ((x xor sign) logical>> count) xor sign.
+| Works also for saturated counts and INT64_MIN without overflow.
+qword-native-shift-body width PackedArithmeticRight =
+  [qword-native-alu width Vex0F VexW0 239 XMM14 XMM14 XMM14,
+   qword-native-alu width Vex0F38 VexW0 55 XMM14 XMM14 XMM0,
+   qword-native-alu width Vex0F VexW0 239 XMM0 XMM0 XMM14,
+   qword-native-alu width Vex0F38 VexW1 69 XMM0 XMM0 XMM15,
+   qword-native-alu width Vex0F VexW0 239 XMM0 XMM0 XMM14]
+
+qword-native-shift : QwordWidth → PackedShift → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+qword-native-shift width shift left right =
+  magic-concat ([qword-native-load width XMM0 left,qword-native-load width XMM15 right] ++
+    qword-native-shift-body width shift ++ [(qword-native-finish width)])
+
+encode-qword-binary : VectorMode → QwordWidth → QwordOperation → EffectiveAddress → EffectiveAddress →
+                      Either FieldError ByteVector
+encode-qword-binary mode width op left right
+  | not (qword-home? width left and qword-home? width right) -> Left (FieldInvalidExtension (qword-width-bytes width))
+  | otherwise -> qword-select mode width op left right
+
+qword-select : VectorMode → QwordWidth → QwordOperation → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+qword-select NativeAVX2 width (QwordVariableShift shift) left right = qword-native-shift width shift left right
+qword-select _ width op left right = qword-legacy width op left right
+
+encode-qword-constant : QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Either FieldError ByteVector
+encode-qword-constant width kind source bits
+  | not (qword-home? width source and qword-literal? width bits) -> Left (FieldInvalidExtension (qword-width-bytes width))
+  | otherwise -> qword-constant-split width kind source bits
+
+| Uniform power-of-two divisors admit a genuinely packed AVX2 plan.
+| Reuse the scalar reciprocal certificate to select it; mixed lanes,
+| zero, signed -1, and non-power-of-two divisors remain scalarized.
+qword-uniform-power : QwordWidth → ConstantDivKind → Nat → Maybe Nat
+qword-uniform-power width kind payload =
+  let divisor = qword-low payload in
+  if nat-equal? payload (qword-repeat (qword-lanes width) divisor)
+  then qword-uniform-plan kind divisor (constant-div-plan kind divisor)
+  else Nothing
+
+qword-uniform-plan : ConstantDivKind → Nat → MagicPlan → Maybe Nat
+qword-uniform-plan kind divisor plan
+  | constant-traps? kind magic-sign divisor -> Nothing
+  | not (magic-plan-valid? (constant-magnitude kind divisor) plan) -> Nothing
+  | otherwise -> qword-plan-shift plan
+
+qword-plan-shift : MagicPlan → Maybe Nat
+qword-plan-shift MagicIdentity = Just 0
+qword-plan-shift (MagicShift count) = Just count
+qword-plan-shift _ = Nothing
+
+qword-xor : QwordWidth → XMM → XMM → XMM → Either FieldError ByteVector
+qword-xor width dest a b = qword-native-alu width Vex0F VexW0 239 dest a b
+
+qword-sub : QwordWidth → XMM → XMM → XMM → Either FieldError ByteVector
+qword-sub width dest a b = qword-native-alu width Vex0F VexW0 251 dest a b
+
+| Sign mask is kept in XMM14/YMM14 while all magnitude operations
+| occur in XMM0/YMM0. abs(INT64_MIN) remains a valid unsigned word.
+qword-native-magnitude : QwordWidth → ConstantDivKind → List (Either FieldError ByteVector)
+qword-native-magnitude width kind
+  | constant-signed? kind ->
+      [qword-xor width XMM14 XMM14 XMM14,
+       qword-native-alu width Vex0F38 VexW0 55 XMM14 XMM14 XMM0,
+       qword-xor width XMM0 XMM0 XMM14,qword-sub width XMM0 XMM0 XMM14]
+  | otherwise -> []
+
+| The scalar MOVQ is only a staging operation; VPBROADCASTQ generates
+| all lanes of the AND mask. No memory address or additional home.
+qword-native-mask : QwordWidth → Nat → List (Either FieldError ByteVector)
+qword-native-mask width mask =
+  [magic-literal RAX mask,encode-sse2 (ScalarBitsIn Binary64 XMM15 RAX),
+   vex-register-form Vex0F38 Vex66 (qword-vex-length width) VexW0 89 XMM15 VexReserved XMM15,
+   qword-native-alu width Vex0F VexW0 219 XMM0 XMM0 XMM15]
+
+qword-native-right : QwordWidth → Nat → Either FieldError ByteVector
+qword-native-right width count =
+  vex-immediate count (vex-assemble
+    (vex-bytes Vex0F Vex66 (qword-vex-length width) VexW0 (VexRegister XMM0) 0 0 0)
+    115 [(field-modrm 3 2 0)])
+
+qword-native-constant-op : QwordWidth → ConstantDivKind → Nat → Nat → List (Either FieldError ByteVector)
+qword-native-constant-op width kind divisor shift
+  | constant-remainder? kind -> qword-native-mask width (nat-sub (constant-magnitude kind divisor) 1)
+  | nat-equal? shift 0 -> []
+  | otherwise -> [(qword-native-right width shift)]
+
+qword-native-restore : QwordWidth → ConstantDivKind → Nat → List (Either FieldError ByteVector)
+qword-native-restore width kind divisor
+  | not (constant-signed? kind) -> []
+  | constant-negative? kind divisor and not (constant-remainder? kind) ->
+      [qword-xor width XMM0 XMM0 XMM14,qword-sub width XMM0 XMM0 XMM14,
+       qword-xor width XMM15 XMM15 XMM15,qword-sub width XMM0 XMM15 XMM0]
+  | otherwise -> [qword-xor width XMM0 XMM0 XMM14,qword-sub width XMM0 XMM0 XMM14]
+
+qword-native-constant : QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Nat → Either FieldError ByteVector
+qword-native-constant width kind source divisor shift =
+  magic-concat ([(qword-native-load width XMM0 source)] ++ qword-native-magnitude width kind ++
+    qword-native-constant-op width kind divisor shift ++ qword-native-restore width kind divisor ++
+    [(qword-native-finish width)])
+
+encode-qword-constant-for : VectorMode → QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Either FieldError ByteVector
+encode-qword-constant-for mode width kind source payload
+  | not (qword-home? width source and qword-literal? width payload) -> Left (FieldInvalidExtension (qword-width-bytes width))
+  | otherwise -> qword-constant-select mode width kind source payload
+
+qword-constant-select : VectorMode → QwordWidth → ConstantDivKind → EffectiveAddress → Nat → Either FieldError ByteVector
+qword-constant-select NativeAVX2 width kind source payload =
+  qword-uniform-power width kind payload
+    | Nothing = qword-constant-split width kind source payload
+    | Just shift = qword-native-constant width kind source (qword-low payload) shift
+qword-constant-select _ width kind source payload = qword-constant-split width kind source payload

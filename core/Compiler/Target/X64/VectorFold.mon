@@ -1,0 +1,154 @@
+;;; VectorFold.mon --- Nytrix VBYTE_SUM / VPOPCOUNT32, plus full qword count.
+;;; SSE2 baseline uses packed SWAR and PSADBW; AVX2 uses a nibble table
+;;; duplicated across both 128-bit lanes. No general memory read, helper
+;;; call or unadvertised SSSE3/AVX2 operation on the baseline path.
+;;; XMM0 result, XMM12..15 scratch, RAX scratch only for AVX2 constants.
+import Builtin.Nat
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.IR.Vector128
+import Compiler.IR.VectorFold
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.VEX
+
+module Compiler.Target.X64.VectorFold where
+
+| Generate the sixteen-bit repeated bit patterns from an all-ones
+| register without touching GPRs or constants in a data section.
+| XMM15 is the mask, XMM14 is its scratch; XMM13 preserves the data.
+fold-mask-seed : Nat → List PackedInstruction
+fold-mask-seed shift =
+  [PackedInteger PCMPEQD XMM15 XMM15,
+   PackedLaneShift PackedWordLanes PackedLogicalRight XMM15 shift]
+
+fold-mask-repeat : Nat → List PackedInstruction
+fold-mask-repeat shift =
+  [PackedMoveReg XMM14 XMM15,
+   PackedLaneShift PackedWordLanes PackedLeft XMM14 shift,
+   PackedInteger POr XMM15 XMM14]
+
+fold-mask55 : List PackedInstruction
+fold-mask55 = fold-mask-seed 15 ++ fold-mask-repeat 2 ++
+  fold-mask-repeat 4 ++ fold-mask-repeat 8
+
+fold-mask33 : List PackedInstruction
+fold-mask33 = fold-mask-seed 14 ++ fold-mask-repeat 4 ++ fold-mask-repeat 8
+
+fold-mask0f : List PackedInstruction
+fold-mask0f = fold-mask-seed 12 ++ fold-mask-repeat 8
+
+fold-packed-low32 : List PackedInstruction
+fold-packed-low32 =
+  [PackedLaneShift PackedQwordLanes PackedLeft XMM0 32,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM0 32]
+
+fold-packed-byte-sum : List PackedInstruction
+fold-packed-byte-sum =
+  [PackedInteger PXor XMM15 XMM15,PackedInteger PSADBW XMM0 XMM15]
+
+| First each pair of bits counts into 2 bits. Then every nibble counts
+| into 4 bits. Finally each unsigned byte contains its bit count.
+| Qword arithmetic is valid: no sub-borrow or add-carry crosses the
+| bit-pair/quartet fields at any stage. PSADBW against zero reduces
+| exactly 8 independent byte counts to each unsigned qword.
+fold-packed-pairs : List PackedInstruction
+fold-packed-pairs = fold-mask55 ++
+  [PackedMoveReg XMM13 XMM0,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM13 1,
+   PackedInteger PAnd XMM13 XMM15,
+   PackedInteger PSubQ XMM0 XMM13]
+
+fold-packed-quartets : List PackedInstruction
+fold-packed-quartets = fold-mask33 ++
+  [PackedMoveReg XMM13 XMM0,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM13 2,
+   PackedInteger PAnd XMM0 XMM15,
+   PackedInteger PAnd XMM13 XMM15,
+   PackedInteger PAddQ XMM0 XMM13]
+
+fold-packed-octets : List PackedInstruction
+fold-packed-octets = fold-mask0f ++
+  [PackedMoveReg XMM13 XMM0,
+   PackedLaneShift PackedQwordLanes PackedLogicalRight XMM13 4,
+   PackedInteger PAddQ XMM0 XMM13,
+   PackedInteger PAnd XMM0 XMM15]
+
+fold-packed-popcount : List PackedInstruction
+fold-packed-popcount = fold-packed-pairs ++ fold-packed-quartets ++
+  fold-packed-octets ++ fold-packed-byte-sum
+
+expand-packed-fold : QwordFold → List PackedInstruction
+expand-packed-fold QwordByteSum = fold-packed-byte-sum
+expand-packed-fold QwordPopcountLow32 = fold-packed-low32 ++ fold-packed-popcount
+expand-packed-fold QwordPopcount64 = fold-packed-popcount
+
+;;; AVX2 nibble lookup. The table contains the exact population count
+;;; of nibble 0..15. VPSHUFB operates separately on two 128-bit halves,
+;;; so the table and nibble mask must be duplicated into the high half.
+;;; All literal synthesis occurs *before* loading the wide argument,
+;;; avoiding live-YMM legacy transitions within the lookup body.
+
+fold-constant-qword : XMM → Nat → Either FieldError ByteVector
+fold-constant-qword register bits =
+  field-unsigned 8 bits
+    | Left err = Left err
+    | Right immediate =
+        encode-sse2 (ScalarBitsIn Binary64 register RAX)
+          | Left err = Left err
+          | Right move = Right ([72,184] ++ immediate ++ move)
+
+fold-table-low : Nat
+fold-table-low = 216737935419048192
+
+fold-table-high : Nat
+fold-table-high = 289078108257124865
+
+| Table bytes 00 01 01 02 01 02 02 03 / 01 02 02 03 02 03 03 04.
+| Constants are checked by field-unsigned, never embedded from input.
+fold-avx2-table : List (Either FieldError ByteVector)
+fold-avx2-table =
+  [fold-constant-qword XMM14 fold-table-low,
+   fold-constant-qword XMM13 fold-table-high,
+   encode-packed-sse2 (PackedInteger PUnpackLowQ XMM14 XMM13),
+   fold-constant-qword XMM15 1085102592571150095,
+   encode-packed-sse2 (PackedInteger PUnpackLowQ XMM15 XMM15),
+   vex-insert128 XMM14 XMM14 XMM14 1,
+   vex-insert128 XMM15 XMM15 XMM15 1]
+
+fold-avx2-op : PackedOpcode → XMM → XMM → XMM → Either FieldError ByteVector
+fold-avx2-op operation dst left right = vex-binary256 Vex0F Vex66 (packed-opcode operation) dst left right
+
+fold-avx2-shuffle : XMM → XMM → XMM → Either FieldError ByteVector
+fold-avx2-shuffle dst table indices =
+  vex-binary256 Vex0F38 Vex66 0 dst table indices
+
+fold-avx2-low32 : List (Either FieldError ByteVector)
+fold-avx2-low32 = [vex-group-imm 115 6 XMM0 XMM0 32,vex-group-imm 115 2 XMM0 XMM0 32]
+
+fold-avx2-byte-sum : List (Either FieldError ByteVector)
+fold-avx2-byte-sum =
+  [fold-avx2-op PXor XMM15 XMM15 XMM15,fold-avx2-op PSADBW XMM0 XMM0 XMM15]
+
+fold-avx2-popcount : List (Either FieldError ByteVector)
+fold-avx2-popcount =
+  [vex-group-imm 115 2 XMM13 XMM0 4,
+   fold-avx2-op PAnd XMM12 XMM0 XMM15,
+   fold-avx2-op PAnd XMM13 XMM13 XMM15,
+   fold-avx2-shuffle XMM12 XMM14 XMM12,
+   fold-avx2-shuffle XMM13 XMM14 XMM13,
+   fold-avx2-op PAddB XMM0 XMM12 XMM13] ++ fold-avx2-byte-sum
+
+fold-avx2-prefix : QwordFold → List (Either FieldError ByteVector)
+fold-avx2-prefix QwordByteSum = []
+fold-avx2-prefix _ = fold-avx2-table
+
+fold-avx2-body : QwordFold → List (Either FieldError ByteVector)
+fold-avx2-body QwordByteSum = fold-avx2-byte-sum
+fold-avx2-body QwordPopcountLow32 = fold-avx2-low32 ++ fold-avx2-popcount
+fold-avx2-body QwordPopcount64 = fold-avx2-popcount

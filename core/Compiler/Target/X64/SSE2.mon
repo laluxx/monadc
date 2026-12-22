@@ -1,0 +1,224 @@
+;;; SSE2.mon --- legacy scalar SSE2 instruction forms
+;;; Port of Nytrix mach_load_xmm, mach_store_xmm, mach_sse_op_mem,
+;;; mach_sse_op_rr and scalar conversion forms. Mandatory prefixes
+;;; precede REX; ModRM.reg always owns the XMM field for MOVD/MOVQ.
+;;; No AVX, implicit vector-width operations, or upper-lane guarantee.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Int
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.SSE2 where
+
+data XMM :: Set
+  XMM0 : XMM
+  XMM1 : XMM
+  XMM2 : XMM
+  XMM3 : XMM
+  XMM4 : XMM
+  XMM5 : XMM
+  XMM6 : XMM
+  XMM7 : XMM
+  XMM8 : XMM
+  XMM9 : XMM
+  XMM10 : XMM
+  XMM11 : XMM
+  XMM12 : XMM
+  XMM13 : XMM
+  XMM14 : XMM
+  XMM15 : XMM
+
+xmm-code : XMM → Nat
+xmm-code XMM0 = 0
+xmm-code XMM1 = 1
+xmm-code XMM2 = 2
+xmm-code XMM3 = 3
+xmm-code XMM4 = 4
+xmm-code XMM5 = 5
+xmm-code XMM6 = 6
+xmm-code XMM7 = 7
+xmm-code XMM8 = 8
+xmm-code XMM9 = 9
+xmm-code XMM10 = 10
+xmm-code XMM11 = 11
+xmm-code XMM12 = 12
+xmm-code XMM13 = 13
+xmm-code XMM14 = 14
+xmm-code XMM15 = 15
+
+xmm-equal? : XMM → XMM → Bool
+xmm-equal? a b = nat-equal? (xmm-code a) (xmm-code b)
+
+xmm-low : XMM → Nat
+xmm-low reg = low-three-bits (xmm-code reg)
+
+xmm-high : XMM → Nat
+xmm-high reg = upper-register-bit (xmm-code reg)
+
+| All XMM registers are caller-saved under SysV AMD64. This is not
+| the Windows x64 convention. No XMM survives a call by assumption.
+xmm-caller-saved? : XMM → Bool
+xmm-caller-saved? _ = True
+
+fp-prefix : FPWidth → ByteVector
+fp-prefix Binary32 = [243]
+fp-prefix Binary64 = [242]
+
+fp-compare-prefix : FPWidth → ByteVector
+fp-compare-prefix Binary32 = []
+fp-compare-prefix Binary64 = [102]
+
+fp-word-bit : FPWidth → Nat
+fp-word-bit Binary32 = 0
+fp-word-bit Binary64 = 1
+
+fp-arithmetic-code : FPArithmetic → Nat
+fp-arithmetic-code FPAdd = 88
+fp-arithmetic-code FPSub = 92
+fp-arithmetic-code FPMul = 89
+fp-arithmetic-code FPDiv = 94
+
+data FPSource :: Set
+  XMMSource : XMM → FPSource
+  FPMemorySource : EffectiveAddress → FPSource
+
+data SSEInstruction :: Set
+  ScalarMove : FPWidth → XMM → FPSource → SSEInstruction
+  ScalarStore : FPWidth → EffectiveAddress → XMM → SSEInstruction
+  ScalarArithmetic : FPWidth → FPArithmetic → XMM → FPSource → SSEInstruction
+  ScalarSqrt : FPWidth → XMM → FPSource → SSEInstruction
+  ScalarUCompare : FPWidth → XMM → FPSource → SSEInstruction
+  ScalarBitsIn : FPWidth → XMM → GPR → SSEInstruction
+  ScalarBitsOut : FPWidth → GPR → XMM → SSEInstruction
+  ScalarFromSigned64 : FPWidth → XMM → GPR → SSEInstruction
+  ScalarTruncateSigned64 : FPWidth → GPR → XMM → SSEInstruction
+  ScalarWiden32 : XMM → FPSource → SSEInstruction
+  ScalarNarrow64 : XMM → FPSource → SSEInstruction
+
+| W=0, R=X=B=0 is not a mandatory REX. SSE2 never needs the low-byte
+| register special case. W is used for integer-width conversions only.
+sse-rex : Nat → Nat → Nat → Nat → ByteVector
+sse-rex w r x b
+  | nat-equal? (field-rex w r x b) 64 -> []
+  | otherwise -> [(field-rex w r x b)]
+
+sse-register-form : ByteVector → Nat → Nat → Nat → Nat →
+                    Either FieldError ByteVector
+sse-register-form mandatory w opcode reg rm =
+  field-check-instruction
+    (mandatory ++
+      ((sse-rex w (upper-register-bit reg) 0 (upper-register-bit rm)) ++
+       [15, opcode, (field-modrm 3 (low-three-bits reg) (low-three-bits rm))]))
+
+sse-memory-form : ByteVector → Nat → Nat → XMM → EffectiveAddress →
+                  Either FieldError ByteVector
+sse-memory-form mandatory w opcode reg address =
+  field-address address
+    | Left err = Left err
+    | Right (AddressBits mode rm x b sib displacement) =
+        field-check-instruction
+          (mandatory ++
+            ((sse-rex w (xmm-high reg) x b) ++
+              ([15, opcode, (field-modrm mode (xmm-low reg) rm)] ++
+                (sib ++ displacement))))
+
+sse-source-form : ByteVector → Nat → XMM → FPSource → Either FieldError ByteVector
+sse-source-form mandatory opcode dst (XMMSource src) =
+  sse-register-form mandatory 0 opcode (xmm-code dst) (xmm-code src)
+sse-source-form mandatory opcode dst (FPMemorySource address) =
+  sse-memory-form mandatory 0 opcode dst address
+
+encode-sse2 : SSEInstruction → Either FieldError ByteVector
+encode-sse2 (ScalarMove width dst src) =
+  sse-source-form (fp-prefix width) 16 dst src
+encode-sse2 (ScalarStore width address src) =
+  sse-memory-form (fp-prefix width) 0 17 src address
+encode-sse2 (ScalarArithmetic width operation dst src) =
+  sse-source-form (fp-prefix width) (fp-arithmetic-code operation) dst src
+encode-sse2 (ScalarSqrt width dst src) =
+  sse-source-form (fp-prefix width) 81 dst src
+encode-sse2 (ScalarUCompare width dst src) =
+  sse-source-form (fp-compare-prefix width) 46 dst src
+encode-sse2 (ScalarBitsIn width dst src) =
+  sse-register-form [102] (fp-word-bit width) 110 (xmm-code dst) (register-code src)
+encode-sse2 (ScalarBitsOut width dst src) =
+  sse-register-form [102] (fp-word-bit width) 126 (xmm-code src) (register-code dst)
+encode-sse2 (ScalarFromSigned64 width dst src) =
+  sse-register-form (fp-prefix width) 1 42 (xmm-code dst) (register-code src)
+encode-sse2 (ScalarTruncateSigned64 width dst src) =
+  sse-register-form (fp-prefix width) 1 44 (register-code dst) (xmm-code src)
+encode-sse2 (ScalarWiden32 dst src) = sse-source-form [243] 90 dst src
+encode-sse2 (ScalarNarrow64 dst src) = sse-source-form [242] 90 dst src
+
+;;; Predicates are over ordered IEEE values; NaNs require PF handling.
+;;; UCOMI sets ZF/PF/CF = 111 for unordered. Plain SETE/SETB/SETBE
+;;; would incorrectly accept NaNs. SETNE alone would incorrectly
+;;; reject them. No flags are modified until both SETccs have read them.
+
+| These small sequences clobber AL, DL, flags, and finally EAX.
+| MOVZX eax,al clears the remaining bits of the word result.
+fp-set-al : Nat → ByteVector
+fp-set-al code = [15, code, 192]
+
+fp-set-dl : Nat → ByteVector
+fp-set-dl code = [15, code, 194]
+
+fp-predicate-flags : FPPredicate → ByteVector
+fp-predicate-flags FPEqual = fp-set-al 148 ++ fp-set-dl 155 ++ [32,208]
+fp-predicate-flags FPNotEqual = fp-set-al 149 ++ fp-set-dl 154 ++ [8,208]
+fp-predicate-flags FPLess = fp-set-al 146 ++ fp-set-dl 155 ++ [32,208]
+fp-predicate-flags FPLessEqual = fp-set-al 150 ++ fp-set-dl 155 ++ [32,208]
+fp-predicate-flags FPGreater = fp-set-al 151
+fp-predicate-flags FPGreaterEqual = fp-set-al 147
+fp-predicate-flags FPOrdered = fp-set-al 155
+fp-predicate-flags FPUnordered = fp-set-al 154
+
+fp-materialize-predicate : FPPredicate → ByteVector
+fp-materialize-predicate predicate = fp-predicate-flags predicate ++ [15,182,192]
+
+data FPFeature :: Set
+  ScalarDisabled : FPFeature
+  LegacySSE2 : FPFeature
+  LegacySSE2Packed : FPFeature
+  ObservedVectorTarget : VectorState → FPFeature
+
+scalar-feature-enabled? : FPFeature → Bool
+scalar-feature-enabled? ScalarDisabled = False
+scalar-feature-enabled? LegacySSE2 = True
+scalar-feature-enabled? LegacySSE2Packed = True
+scalar-feature-enabled? (ObservedVectorTarget _) = True
+
+packed-feature-enabled? : FPFeature → Bool
+packed-feature-enabled? LegacySSE2Packed = True
+packed-feature-enabled? (ObservedVectorTarget _) = True
+packed-feature-enabled? _ = False
+
+fp-vector-mode : FPFeature → VectorMode
+fp-vector-mode (ObservedVectorTarget state) = vector-select-mode state
+fp-vector-mode _ = SplitSSE2
+
+| POPCNT does not require either AVX or enabled upper register state.
+fp-popcnt? : FPFeature → Bool
+fp-popcnt? (ObservedVectorTarget state) = vector-popcnt? state
+fp-popcnt? _ = False
+
+fp-fma? : FPFeature → Bool
+fp-fma? (ObservedVectorTarget state) = vector-fma? state
+fp-fma? _ = False
+
+
+fp-bmi1? : FPFeature → Bool
+fp-bmi1? (ObservedVectorTarget state) = vector-bmi1? state
+fp-bmi1? _ = False
+
+fp-bmi2? : FPFeature → Bool
+fp-bmi2? (ObservedVectorTarget state) = vector-bmi2? state
+fp-bmi2? _ = False

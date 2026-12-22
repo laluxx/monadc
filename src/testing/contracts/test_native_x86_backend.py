@@ -1,0 +1,219 @@
+"""Execute the source-owned backend and its mathematical representation boundary."""
+
+import os
+from pathlib import Path
+import platform
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from src.testing.monad_binary import resolve_monad_binary
+
+
+ROOT = Path(__file__).resolve().parents[3]
+MONAD = resolve_monad_binary()
+
+
+class NativeNaturalContracts(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "executable publication uses POSIX file modes")
+    def test_binary_publication_preserves_nuls_and_existing_output_on_error(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-binary-publication-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "writer"
+            output = work / "binary with ' quotes"
+            source.write_text('''module BinaryPublication
+include <monad/process.h>
+define argument :: I64 -foreign-> String
+  index -> monad_process_argument index
+show (monad_binary_write_hex_file (argument (I64 1)) "007fff")
+show (monad_binary_write_hex_file (argument (I64 1)) "00xz")
+''')
+            env = os.environ.copy()
+            env["CPATH"] = str(ROOT / "src/embed/include")
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary), str(output)], capture_output=True,
+                                 text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout.splitlines()[0], "0")
+            self.assertLess(int(ran.stdout.splitlines()[1]), 0)
+            self.assertEqual(output.read_bytes(), b"\x00\x7f\xff")
+            self.assertEqual(output.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(list(work.glob("*.tmp.*")), [])
+
+    def test_compact_optimization_respects_changed_nat_source(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-nat-source-") as td:
+            work = Path(td)
+            override = work / "Data"
+            override.mkdir()
+            original = (ROOT / "core/prelude/Data/Nat.mon").read_text()
+            changed = original.replace("[S left] right -> S (nat-add left right)",
+                                       "[S left] right -> right")
+            self.assertNotEqual(original, changed)
+            (override / "Nat.mon").write_text(changed)
+            source = work / "Main.mon"
+            source.write_text("import Data.Nat\nmodule NatOverride\n"
+                              "show (nat-to-int (nat-add 2 10))\n")
+            binary = work / "program"
+            env = os.environ.copy()
+            env["MONAD_MODULE_PATH"] = str(work)
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "10\n")
+
+    def test_guarded_equation_falls_through_to_the_next_pattern(self):
+        source = '''import Data.Maybe
+module GuardFallthrough
+choose : Maybe Int → Int
+choose Nothing = 0
+choose (Just value)
+  | value < 0 -> 1
+choose (Just value) = 2
+clamp : Maybe Int → Int
+clamp Nothing = 0
+clamp (Just value)
+  | value < 0 -> 1
+  | otherwise -> 2
+data Operation :: Set
+  Pop : Operation
+  Other : Operation
+data Instruction :: Set
+  Unary : Operation → Instruction
+select : Bool → Instruction → Int
+select True (Unary Pop) = 3
+select _ _ = 4
+limit : Int
+limit = 10
+below : Int → Int → Bool
+below value bound = value < bound
+bounded : Int → Int
+bounded value
+  | not (below value limit) -> 1
+  | otherwise -> 2
+show (choose Nothing)
+show (choose (Just -3))
+show (choose (Just 3))
+show (clamp (Just -3))
+show (clamp (Just 3))
+show (bounded 20)
+show (bounded 3)
+show (select True (Unary Pop))
+show (select False (Unary Pop))
+show (select True (Unary Other))
+'''
+        with tempfile.TemporaryDirectory(prefix="monadc-guard-fallthrough-") as td:
+            path = Path(td) / "Main.mon"
+            binary = Path(td) / "program"
+            path.write_text(source)
+            built = subprocess.run([str(MONAD), str(path), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "0\n1\n2\n1\n2\n1\n2\n3\n4\n4\n")
+
+    def test_exact_large_naturals_and_structural_observation(self):
+        source = '''import Builtin.Nat
+import Builtin.Int
+import Builtin.String
+import Data.Nat
+import Data.Nat.Equality
+module LargeNaturals
+big : Nat
+big = 18446744073709551616
+larger : Nat
+larger = nat-mul big big
+predecessor : Nat → Nat
+predecessor Z = Z
+predecessor (S value) = value
+choose : Bool → Nat
+choose condition = if condition then big else 0
+show (primShowNat big)
+show (primShowNat larger)
+show (primShowNat (predecessor (S larger)))
+show (nat-equal? (nat-sub (S larger) 1) larger)
+show (nat-less? big larger)
+show (nat-even? larger)
+show (primShowInteger (negsuc big))
+show (primShowNat (choose False))
+show (primShowNat (nat-add (if True then 1 else 2) 3))
+show (eq? big big)
+show (eq? big larger)
+'''
+        with tempfile.TemporaryDirectory(prefix="monadc-large-naturals-") as td:
+            path = Path(td) / "Main.mon"
+            binary = Path(td) / "program"
+            path.write_text(source)
+            built = subprocess.run([str(MONAD), str(path), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout.splitlines(), [str(2**64), str(2**128),
+                str(2**128), "True", "True", "True", str(-(2**64 + 1)), "0", "4",
+                "True", "False"])
+            optimized = subprocess.run([str(MONAD), "-O2", str(path), "-o", str(binary)],
+                                       cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(optimized.returncode, 0, optimized.stdout + optimized.stderr)
+            optimized_run = subprocess.run([str(binary)], capture_output=True,
+                                           text=True, timeout=10)
+            self.assertEqual(optimized_run.returncode, 0, optimized_run.stderr)
+            self.assertEqual(optimized_run.stdout, ran.stdout)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and
+                     platform.machine().lower() in {"x86_64", "amd64"},
+                     "the source-owned backend targets Linux x86-64")
+class NativeX86BackendContracts(unittest.TestCase):
+    def compile_source(self, work, source, name="program", env=None, extra=()):
+        path = work / (name + ".mon")
+        output = work / name
+        path.write_text(source)
+        built = subprocess.run([str(MONAD), "--backend=x86-64", str(path),
+                                "-o", str(output), *extra], cwd=ROOT,
+                               env=env, capture_output=True, text=True, timeout=600)
+        return built, output
+
+    def test_source_to_direct_elf_and_toolchain_free_reuse(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-x86-") as td:
+            work = Path(td)
+            source = ("module Example where\nanswer : Signed64 -> Signed64\n"
+                      "answer x = add(mul(x, 2), 2)\n"
+                      "main : Signed64\nmain = answer(20)\n")
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            image = output.read_bytes()
+            self.assertEqual(image[:5], b"\x7fELF\x02")
+            self.assertEqual(struct.unpack_from("<HH", image, 16), (2, 62))
+            self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, 42)
+            self.assertFalse(output.with_suffix(".s").exists())
+            env = os.environ.copy()
+            env["PATH"] = str(work / "absent-toolchain")
+            built, output = self.compile_source(work, source, "no tools ' quoted", env=env)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, 42)
+
+    def test_rejection_preserves_existing_output_and_rejects_emit_conflicts(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-rejection-") as td:
+            work = Path(td)
+            output = work / "program"
+            output.write_bytes(b"previous executable")
+            built, _ = self.compile_source(work,
+                "module Bad where\nmain : UnsupportedType\nmain = 42\n")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertEqual(output.read_bytes(), b"previous executable")
+            built, _ = self.compile_source(work,
+                "module Good where\nmain : Signed64\nmain = 42\n", extra=("--emit-ir",))
+            self.assertNotEqual(built.returncode, 0)
+            self.assertEqual(output.read_bytes(), b"previous executable")
+
+
+if __name__ == "__main__":
+    unittest.main()

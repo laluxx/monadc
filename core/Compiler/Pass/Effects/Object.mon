@@ -206,7 +206,7 @@ write-effect-object owner program =
         check-effect-call-holes program layout
           | Left err = Left err
           | Right _ =
-              write-elf64-relocatable owner
+              write-elf64-call-object owner
                 (call-text-bytes layout)
                 (effect-native-imports program)
                 (call-text-relocations layout)

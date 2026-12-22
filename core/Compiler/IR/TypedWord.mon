@@ -1,0 +1,50 @@
+;;; TypedWord.mon --- admit the existing canonical integer operations into
+;;; the explicit mixed scalar/SIMD representation, without ambiguous
+;;; legacy Quot/ShiftL/ShiftR or implicit signedness.
+import Builtin.Bool
+import Compiler.IR.Operation
+
+module Compiler.IR.TypedWord where
+
+typed-word-binary? : Operation → Bool
+typed-word-binary? Add = True
+typed-word-binary? Sub = True
+typed-word-binary? Mul = True
+typed-word-binary? BitAnd = True
+typed-word-binary? BitOr = True
+typed-word-binary? BitXor = True
+typed-word-binary? WordSignedQuot = True
+typed-word-binary? WordSignedRem = True
+typed-word-binary? WordUnsignedQuot = True
+typed-word-binary? WordUnsignedRem = True
+typed-word-binary? WordShiftLeft = True
+typed-word-binary? WordShiftRightLogical = True
+typed-word-binary? WordShiftRightArithmetic = True
+typed-word-binary? WordRotateLeft = True
+typed-word-binary? WordRotateRight = True
+typed-word-binary? _ = False
+
+data TypedWordPredicate :: Set
+  WordEQ : TypedWordPredicate
+  WordNE : TypedWordPredicate
+  WordSLT : TypedWordPredicate
+  WordSLE : TypedWordPredicate
+  WordSGT : TypedWordPredicate
+  WordSGE : TypedWordPredicate
+  WordULT : TypedWordPredicate
+  WordULE : TypedWordPredicate
+  WordUGT : TypedWordPredicate
+  WordUGE : TypedWordPredicate
+
+data TypedWordUnary :: Set
+  WordNegateBits : TypedWordUnary
+  WordComplementBits : TypedWordUnary
+  WordByteSwap64 : TypedWordUnary
+  WordByteSwap32 : TypedWordUnary
+  WordPopcount64 : TypedWordUnary
+  WordPopcountLow32 : TypedWordUnary
+  | Explicit low-bit idioms. All wrap as unsigned 64-bit bit patterns.
+  | BLSI(0)=0, BLSR(0)=0, BLSMSK(0)=all ones.
+  WordIsolateLowBit : TypedWordUnary
+  WordClearLowBit : TypedWordUnary
+  WordMaskThroughLowBit : TypedWordUnary

@@ -1,0 +1,89 @@
+;;; Relocations.mon --- exact mixed-symbol spans shared by native emitters
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Nat.Equality
+import Data.Maybe
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+
+module Compiler.Target.X64.Relocations where
+
+
+;;; A distinct mixed symbol protocol, preserving the legacy CALL-only gate.
+;;; LEA RAX,[RIP+disp32] is the only admitted PC32 form in this lane.
+symbol-prefix-size : RelocationKind → Nat
+symbol-prefix-size PLTRelative32 = 1
+symbol-prefix-size PCRelative32 = 3
+symbol-prefix-size Absolute64 = 0
+symbol-prefix-size TLSLocalOffset32 = 12
+symbol-prefix-size GOTRelative32 = 3
+symbol-prefix-size TLSInitialExec32 = 12
+symbol-prefix-size TLSGeneralDynamic32 = 4
+
+symbol-call-prefix? : ByteVector → Nat → Bool
+symbol-call-prefix? bytes at =
+  read-at (nat-sub at 1) bytes
+    | Just 232 = True
+    | _ = False
+
+symbol-lea-prefix? : ByteVector → Nat → Bool
+symbol-lea-prefix? bytes at =
+  read-at (nat-sub at 3) bytes
+    | Just 72 =
+        read-at (nat-sub at 2) bytes
+          | Just 141 =
+              read-at (nat-sub at 1) bytes
+                | Just 5 = True
+                | _ = False
+          | _ = False
+    | _ = False
+
+symbol-prefix? : ByteVector → Nat → RelocationKind → Bool
+symbol-prefix? bytes at PLTRelative32 =
+  not (nat-equal? at 0) and symbol-call-prefix? bytes at
+symbol-prefix? bytes at PCRelative32 =
+  nat-leq? 3 at and symbol-lea-prefix? bytes at
+symbol-prefix? _ _ Absolute64 = False
+symbol-prefix? bytes at TLSLocalOffset32 = tls-prefix-valid? bytes at
+symbol-prefix? bytes at GOTRelative32 = got-prefix-valid? bytes at
+symbol-prefix? bytes at TLSInitialExec32 = tls-ie-prefix-valid? bytes at
+symbol-prefix? bytes at TLSGeneralDynamic32 = tls-gd-prefix-valid? bytes at
+
+symbol-reference-valid? : ByteVector → ExternalRelocation → Bool
+symbol-reference-valid? bytes (ReferenceAt at _ TLSGeneralDynamic32 (negsuc 3)) =
+  symbol-prefix? bytes at TLSGeneralDynamic32 and slice-zero? at 4 bytes
+symbol-reference-valid? bytes (ReferenceAt at _ TLSInitialExec32 (negsuc 3)) =
+  symbol-prefix? bytes at TLSInitialExec32 and slice-zero? at 4 bytes
+symbol-reference-valid? bytes (ReferenceAt at _ TLSLocalOffset32 (pos 0)) =
+  symbol-prefix? bytes at TLSLocalOffset32 and slice-zero? at 4 bytes
+symbol-reference-valid? bytes (ReferenceAt at _ kind (negsuc 3)) =
+  not (tls-relocation? kind) and symbol-prefix? bytes at kind and slice-zero? at 4 bytes
+symbol-reference-valid? _ _ = False
+
+| Full instruction spans, not just their displacement holes, must be
+| disjoint. A malformed record cannot overwrite another opcode prefix.
+symbol-span-overlap? : ExternalRelocation → ExternalRelocation → Bool
+symbol-span-overlap? (ReferenceAt a _ ka _) (ReferenceAt b _ kb _) =
+  nat-less? (nat-sub a (symbol-prefix-size ka)) (nat-add b 4) and
+  nat-less? (nat-sub b (symbol-prefix-size kb)) (nat-add a 4)
+
+symbol-span-clear? : ExternalRelocation → List ExternalRelocation → Bool
+symbol-span-clear? _ [] = True
+symbol-span-clear? ref (next ∷ rest) =
+  not (symbol-span-overlap? ref next) and symbol-span-clear? ref rest
+
+symbol-sites-valid? : ByteVector → List ExternalRelocation → Bool
+symbol-sites-valid? _ [] = True
+symbol-sites-valid? bytes (ref ∷ rest) =
+  symbol-reference-valid? bytes ref and symbol-span-clear? ref rest and
+  symbol-sites-valid? bytes rest
+
+symbol-relocation-invariants? : ByteVector → List ExternalRelocation → Bool
+symbol-relocation-invariants? bytes refs =
+  tls-gd-pairs-valid? bytes refs and symbol-sites-valid? bytes refs
+

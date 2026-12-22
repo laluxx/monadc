@@ -1,0 +1,200 @@
+;;; Cycle 65 -- nominal SSA names and edge-sensitive value liveness.
+;;; Function parameters share names across all blocks; phi parameters
+;;; and local definitions have disjoint nominal ranges per block.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Operands
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Certificate
+import Compiler.Analysis.Dataflow.ProgramPoint
+
+module Compiler.Pass.TypedCFG.ValueLiveness where
+
+cfg-value-names : Nat → Nat → List Nat
+cfg-value-names _ 0 = []
+cfg-value-names base (S n) = base ∷ cfg-value-names (S base) n
+
+cfg-value-id : Nat → Nat → Nat → ScalarOperand → Nat
+cfg-value-id globals base _ (FPParameter index)
+  | nat-less? index globals -> index
+  | otherwise -> nat-add base (nat-sub index globals)
+cfg-value-id _ base phis (FPLocal index) = nat-add (nat-add base phis) index
+
+cfg-value-ids : Nat → Nat → Nat → List ScalarOperand → List Nat
+cfg-value-ids _ _ _ [] = []
+cfg-value-ids globals base phis (arg ∷ rest) =
+  cfg-value-id globals base phis arg ∷ cfg-value-ids globals base phis rest
+
+cfg-step-operands : CheckedCFGStep → List ScalarOperand
+cfg-step-operands (CheckedCFGValue expr _) = scalar-expression-operands expr
+cfg-step-operands (CheckedCFGRead _ _) = []
+cfg-step-operands (CheckedCFGWrite _ _ arg) = [arg]
+
+cfg-step-defines? : CheckedCFGStep → Bool
+cfg-step-defines? (CheckedCFGWrite _ _ _) = False
+cfg-step-defines? _ = True
+
+cfg-term-operands : TypedCFGTerminator → List ScalarOperand
+cfg-term-operands (CFGReturn arg) = [arg]
+cfg-term-operands (CFGBranch cond _ _) = [cond]
+cfg-term-operands _ = []
+
+cfg-edge-operands : TypedCFGTerminator → List ScalarOperand
+cfg-edge-operands (CFGJump edge) = cfg-edge-args edge
+cfg-edge-operands (CFGBranch _ yes no) = cfg-edge-args yes ++ cfg-edge-args no
+cfg-edge-operands _ = []
+
+cfg-target-operands : Nat → TypedCFGEdge → List ScalarOperand
+cfg-target-operands target (CFGEdge actual args)
+  | nat-equal? actual target -> args
+  | otherwise -> []
+
+cfg-target-uses : Nat → TypedCFGTerminator → List ScalarOperand
+cfg-target-uses target (CFGJump edge) = cfg-target-operands target edge
+cfg-target-uses target (CFGBranch _ yes no) =
+  cfg-target-operands target yes ++ cfg-target-operands target no
+cfg-target-uses _ _ = []
+
+cfg-value-step-facts : Nat → Nat → Nat → Nat → List CheckedCFGStep → List StepFact
+cfg-value-step-facts _ _ _ _ [] = []
+cfg-value-step-facts globals base phis local (step ∷ rest)
+  | cfg-step-defines? step ->
+      (∷ (make-step-fact (cfg-value-ids globals base phis (cfg-step-operands step))
+            [(nat-add (nat-add base phis) local)])
+         (cfg-value-step-facts globals base phis (S local) rest))
+  | otherwise ->
+      (∷ (make-step-fact (cfg-value-ids globals base phis (cfg-step-operands step)) [])
+         (cfg-value-step-facts globals base phis local rest))
+
+data CFGValueBlock :: Set
+  CFGValues : Nat → List ScalarType → List ScalarType → BlockProgram → List FlowEdge → CFGValueBlock
+
+cfg-value-base : CFGValueBlock → Nat
+cfg-value-base (CFGValues base _ _ _ _) = base
+
+cfg-value-params : CFGValueBlock → List ScalarType
+cfg-value-params (CFGValues _ params _ _ _) = params
+
+cfg-value-locals : CFGValueBlock → List ScalarType
+cfg-value-locals (CFGValues _ _ locals _ _) = locals
+
+cfg-value-program : CFGValueBlock → BlockProgram
+cfg-value-program (CFGValues _ _ _ program _) = program
+
+cfg-value-edges : CFGValueBlock → List FlowEdge
+cfg-value-edges (CFGValues _ _ _ _ edges) = edges
+
+cfg-value-edge-facts : Nat → Nat → Nat → Nat → TypedCFGTerminator → List Nat → List FlowEdge
+cfg-value-edge-facts _ _ _ _ _ [] = []
+cfg-value-edge-facts globals base phis source term (target ∷ rest) =
+  (∷ (Edge source target [] (canonicalⁿ (cfg-value-ids globals base phis (cfg-target-uses target term))))
+     (cfg-value-edge-facts globals base phis source term rest))
+
+cfg-value-blocks : Nat → Nat → Nat → List CheckedCFGBlock → List CFGValueBlock
+cfg-value-blocks _ _ _ [] = []
+cfg-value-blocks globals base ordinal (block ∷ rest) =
+  let params = cfg-block-params (cfg-checked-block-source block) in
+  let locals = scalar-context-locals (cfg-checked-context block) in
+  let phis = length params in
+  let term = cfg-block-term (cfg-checked-block-source block) in
+  let program = ProgramSteps ordinal (cfg-value-names base phis)
+    (cfg-value-step-facts globals base phis 0 (cfg-checked-steps block))
+    (cfg-value-ids globals base phis (cfg-term-operands term)) in
+  (∷ (CFGValues base params locals program
+        (cfg-value-edge-facts globals base phis ordinal term (canonicalⁿ (cfg-successors term))))
+     (cfg-value-blocks globals (nat-add base (length (params ++ locals))) (S ordinal) rest))
+
+cfg-value-inventory : CheckedCFGFunction → List CFGValueBlock
+cfg-value-inventory checked =
+  let globals = length (cfg-params (cfg-checked-source checked)) in
+  cfg-value-blocks globals globals 0 (cfg-checked-blocks checked)
+
+cfg-value-successors : List FlowEdge → List Nat
+cfg-value-successors [] = []
+cfg-value-successors (edge ∷ rest) = cfg-value-edge-target edge ∷ cfg-value-successors rest
+
+cfg-value-edge-target : FlowEdge → Nat
+cfg-value-edge-target (Edge _ target _ _) = target
+
+cfg-value-nodes : List CFGValueBlock → List FlowNode
+cfg-value-nodes [] = []
+cfg-value-nodes (block ∷ rest) =
+  let program = cfg-value-program block in
+  Node (program-name program) (program-exposed-uses program) (program-all-defs program)
+    (cfg-value-successors (cfg-value-edges block)) ∷ cfg-value-nodes rest
+
+cfg-value-all-edges : List CFGValueBlock → List FlowEdge
+cfg-value-all-edges [] = []
+cfg-value-all-edges (block ∷ rest) = cfg-value-edges block ++ cfg-value-all-edges rest
+
+cfg-value-graph : List CFGValueBlock → FlowGraph
+cfg-value-graph blocks = FiniteGraph (cfg-value-nodes blocks) (cfg-value-all-edges blocks)
+
+cfg-value-liveness : List CFGValueBlock → Maybe VerifiedFlow
+cfg-value-liveness blocks =
+  check-flow-graph (cfg-value-graph blocks)
+    | Left _ = Nothing
+    | Right graph =
+        analyze-flow-complete graph
+          | Left _ = Nothing
+          | Right verified = Just verified
+
+cfg-value-programs : List CFGValueBlock → List BlockProgram
+cfg-value-programs [] = []
+cfg-value-programs (block ∷ rest) = cfg-value-program block ∷ cfg-value-programs rest
+
+cfg-value-points : List CFGValueBlock → Maybe VerifiedPointProgram
+cfg-value-points blocks =
+  cfg-value-liveness blocks
+    | Nothing = Nothing
+    | Just verified =
+        analyze-program-points verified (cfg-value-programs blocks)
+          | Left _ = Nothing
+          | Right points = Just points
+
+| Inclusive positions: all phi inputs are occupied at entry 0; a
+| definition at position i cannot alias an input read at i, even if
+| the selector could happen to support a destructive instruction.
+data CFGValueRange :: Set
+  CFGValueInterval : Nat → ScalarType → Nat → Nat → CFGValueRange
+
+cfg-range-last-use : Nat → Nat → Nat → List StepFact → Nat
+cfg-range-last-use _ _ last [] = last
+cfg-range-last-use name position last (step ∷ rest)
+  | _∈?_ name (step-reads step) -> cfg-range-last-use name (S position) position rest
+  | otherwise -> cfg-range-last-use name (S position) last rest
+
+cfg-value-end : Nat → Nat → BlockProgram → List Nat → Nat
+cfg-value-end name start program outgoing
+  | _∈?_ name (outgoing ++ program-terminal-reads program) -> S (length (program-instructions program))
+  | otherwise -> cfg-range-last-use name 1 start (program-instructions program)
+
+cfg-phi-ranges : Nat → List ScalarType → BlockProgram → List Nat → List CFGValueRange
+cfg-phi-ranges _ [] _ _ = []
+cfg-phi-ranges name (representation ∷ rest) program outgoing =
+  (∷ (CFGValueInterval name representation 0 (cfg-value-end name 0 program outgoing))
+     (cfg-phi-ranges (S name) rest program outgoing))
+
+cfg-local-ranges : Nat → Nat → List ScalarType → List StepFact → BlockProgram → List Nat → List CFGValueRange
+cfg-local-ranges _ _ [] _ _ _ = []
+cfg-local-ranges _ _ _ [] _ _ = []
+cfg-local-ranges name position (representation ∷ types) (step ∷ rest) program outgoing
+  | _∈?_ name (step-writes step) ->
+      (∷ (CFGValueInterval name representation position (cfg-value-end name position program outgoing))
+         (cfg-local-ranges (S name) (S position) types rest program outgoing))
+  | otherwise -> cfg-local-ranges name (S position) (representation ∷ types) rest program outgoing
+
+cfg-block-ranges : CFGValueBlock → List Nat → List CFGValueRange
+cfg-block-ranges (CFGValues base params locals program _) outgoing =
+  cfg-phi-ranges base params program outgoing ++
+  cfg-local-ranges (nat-add base (length params)) 1 locals (program-instructions program) program outgoing
