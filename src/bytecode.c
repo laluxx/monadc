@@ -248,6 +248,7 @@ static void *bc_realloc_array(void *ptr, size_t count, size_t elem_size) {
   return p;
 }
 
+#if BC_HAS_X64_JIT
 static void cb_emit_u8(CodeBuf *cb, uint8_t byte) {
   if (cb->count == cb->capacity) {
     size_t cap = cb->capacity ? cb->capacity * 2 : 256;
@@ -356,6 +357,7 @@ static void x64_emit_probed_stack_alloc(CodeBuf *cb, size_t frame_bytes) {
   cb_emit_i32(cb, BC_JIT_PROBE_STRIDE); /* sub rsp, BC_JIT_PROBE_STRIDE
                                            (remainder, always < stride) */
 }
+#endif
 
 static BcSourceSpan instr_span(const BcProgram *program, size_t index) {
   if (program && program->debug_mode == BC_DEBUG_FULL_SPANS && program->spans &&
@@ -2423,6 +2425,7 @@ BcJitOptions bc_jit_options_default(void) {
   return options;
 }
 
+#if BC_HAS_X64_JIT
 static bool bc_jit_check_divmod(const BcProgram *program, BcError *error) {
   size_t count = program->register_count ? program->register_count : 1;
   ConstFact *facts = calloc(count, sizeof(facts[0]));
@@ -2502,6 +2505,7 @@ static bool bc_jit_check_divmod(const BcProgram *program, BcError *error) {
   free(facts);
   return true;
 }
+#endif
 
 bool bc_jit_compile_baseline(const BcProgram *program,
                              const BcJitOptions *options,

@@ -74,6 +74,11 @@ static bool range(uint64_t o, uint64_t n, uint64_t total) {
   return o <= total && n <= total - o;
 }
 static bool sync_parent_directory(const char *path) {
+#ifdef _WIN32
+  /* Windows cannot flush a directory handle; the rename itself is journaled. */
+  (void)path;
+  return true;
+#else
   const char *slash = strrchr(path, '/');
   char *directory = NULL;
   if (!slash)
@@ -92,6 +97,7 @@ static bool sync_parent_directory(const char *path) {
   if (close(fd) != 0)
     good = false;
   return good;
+#endif
 }
 
 void monad_image_options_init(MonadImageOptions *o) {

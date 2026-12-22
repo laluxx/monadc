@@ -60,8 +60,12 @@ set(MONADC_PRIVATE_INCLUDE_FLAGS
   "-iquote${MONADC_SOURCE_DIR}"
   "-iquote${MONADC_SOURCE_DIR}/tooling"
 )
-set(MONADC_INCLUDE_DIRS
-  "${MONADC_SOURCE_DIR}/embed/include"
+if(WIN32)
+  # POSIX spellings the MSVCRT/UCRT headers leave out, in every host unit.
+  list(APPEND MONADC_PRIVATE_INCLUDE_FLAGS -include "${MONADC_SOURCE_DIR}/compat.h")
+endif()
+set(MONADC_INCLUDE_DIRS "${MONADC_SOURCE_DIR}/embed/include")
+set(MONADC_SYSTEM_INCLUDE_DIRS
   ${LLVM_INCLUDE_DIRS}
   ${LIBCLANG_INCLUDE_DIRS}
 )
@@ -109,6 +113,7 @@ target_compile_options(monad_runtime PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PR
 # build can still link targets. No effect on uninstrumented builds.
 target_compile_options(monad_runtime PRIVATE -fprofile-exclude-files=.*)
 target_include_directories(monad_runtime PRIVATE ${MONADC_INCLUDE_DIRS})
+target_include_directories(monad_runtime SYSTEM PRIVATE ${MONADC_SYSTEM_INCLUDE_DIRS})
 
 # Target-side persistent evaluator.  It reuses the compiler/REPL object graph
 # but substitutes a renamed CLI translation unit so generated programs keep
@@ -121,10 +126,12 @@ set_target_properties(monad_live PROPERTIES OUTPUT_NAME monad-live POSITION_INDE
 target_compile_options(monad_live PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} ${LLVM_DEFINITIONS_LIST})
 target_compile_options(monad_live PRIVATE -fprofile-exclude-files=.*)
 target_include_directories(monad_live PRIVATE ${MONADC_INCLUDE_DIRS})
+target_include_directories(monad_live SYSTEM PRIVATE ${MONADC_SYSTEM_INCLUDE_DIRS})
 
 add_executable(monad ${MONADC_COMPILER_SOURCES})
 target_compile_options(monad PRIVATE ${MONADC_WARNING_FLAGS} ${MONADC_PRIVATE_INCLUDE_FLAGS} ${LLVM_DEFINITIONS_LIST})
 target_include_directories(monad PRIVATE ${MONADC_INCLUDE_DIRS})
+target_include_directories(monad SYSTEM PRIVATE ${MONADC_SYSTEM_INCLUDE_DIRS})
 target_link_options(monad PRIVATE ${LLVM_CONFIG_LDFLAGS_LIST})
 if(WIN32)
   target_link_options(monad PRIVATE "-Wl,--stack,1073741824")

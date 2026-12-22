@@ -45,6 +45,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "../printf_format.h"
 #include "lsp.h"
 #include "../compiler_diagnostic.h"
 #include "../reader_lex.h"
@@ -198,7 +199,7 @@ static void sb_appendc(StrBuf *b, char c) {
 }
 
 static void sb_appendf(StrBuf *b, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 
 static void sb_appendf(StrBuf *b, const char *fmt, ...) {
   va_list ap;

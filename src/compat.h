@@ -14,6 +14,8 @@
 #endif
 #if defined(_WIN32)
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #include <sys/stat.h>
 #else
 #include <sys/stat.h>
@@ -22,6 +24,7 @@
 #if defined(_WIN32) && !defined(strndup)
 static inline char *monad_strndup(const char *s, size_t n)
 {
+    n = strnlen(s, n);
     char *r = (char *)malloc(n + 1);
     if (!r) return NULL;
     memcpy(r, s, n);
@@ -61,7 +64,20 @@ static inline int monad_asprintf(char **out, const char *format, ...)
     return result;
 }
 
+/* A temporary file carries the bytes; Windows has no memory streams. */
+static inline FILE *monad_fmemopen(const void *data, size_t size)
+{
+    FILE *file = tmpfile();
+    if (!file) return NULL;
+    if (fwrite(data, 1, size, file) != size || fseek(file, 0, SEEK_SET) != 0) {
+        fclose(file);
+        return NULL;
+    }
+    return file;
+}
+
 #define asprintf monad_asprintf
+#define fsync _commit
 #ifndef lstat
 #define lstat stat
 #endif
