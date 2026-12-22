@@ -18,6 +18,10 @@ The contracts preserve these boundaries:
 - Method dispatch uses a function's declared result type. Structural `Coll a`
   uses the canonical List method when no Coll method exists, so a String
   import cannot select text concatenation for list results.
+- Reader-generated `rt_coll_wrap`, `rt_coll_empty`, and `rt_coll_drop`
+  receivers resolve from the collection they preserve before provisional AST
+  annotations. A stale String annotation must not select String append for a
+  `List CFGFragment`.
 
 - Indexed `data ... :: Set` declarations use their indexed constructor scan.
   The ordinary ADT scan must not consume later equations or overwrite imported
@@ -28,10 +32,35 @@ The contracts preserve these boundaries:
   at every depth, including constructor fields and empty inner lists.
 - An empty pattern on a collection alias stays a collection pattern. Only a
   declared nominal family selects the overloaded indexed `[]` constructor.
+- A qualified imported ADT application accepts its nullary constructor's bare
+  layout only when its alias or declaring module establishes the identity.
+  A local type with the same basename does not establish that identity.
 - Commas delimit complete arity-known applications inside a list. A singleton
   list containing a function result uses explicit grouping: `[(encode value)]`.
 - Checking a `let` body preserves the declared result type in the extended
   context, including collection branches whose element type is unresolved.
+- The typed-CFG machine audit appends its synthetic `ScalarLeaveFrame` as a
+  `List ScalarMachine` (`ScalarLeaveFrame ∷ []`), not a bracket singleton.
+  Keep the machine-stream list representation explicit at this boundary.
+  `test_source_to_direct_elf_and_toolchain_free_reuse` exercises this audit
+  through the public backend command.
+- The `ScalarEnterFrame` byte prefix is prepended as `List Nat` with cons.
+  Appending a bracket literal to the encoded reserve can dispatch to a
+  different collection representation; the independent word replay compares
+  these bytes as `ByteVector` values.
+- Appending a List and an Array joins their elements. Neither operand may
+  become one element of the other: a nested `RT_LIST` box has the same tag as
+  a native constructor and is silently misread as that constructor.
+- `_++_` is resolved from its receiver, never from whichever import supplied
+  the unqualified name last. The same rule types the result of the call.
+- Nat literals take their contextual representation in brackets, cons cells,
+  appends, constructor fields, and patterns over generic payloads. A machine
+  Int box in one of those positions reads as zero.
+- `<`, `>`, `<=`, and `>=` on Nat compare structure through `nat-less?`, not
+  pointer bits.
+- An explicit `(match ... | pattern ->` arm whose body starts on the next line
+  must parenthesize a multi-line application; otherwise only its last line is
+  returned.
 
 `test_how_to_examples.HowToExampleTests.test_multiline_append_after_call_argument_is_pure`
 covers multiline brackets and typed value continuations followed by `++`.

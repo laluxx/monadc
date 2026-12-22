@@ -27,15 +27,50 @@ static unsigned int hash(const char *str) {
   return h;
 }
 
-static bool adt_type_application_compatible(Type *a, Type *b) {
+bool env_adt_nominal_name_compatible(Env *env, const char *application,
+                                       const char *layout) {
+  if (!application || !layout)
+    return false;
+  if (strcmp(application, layout) == 0 ||
+      type_alias_target_head_matches(layout, application))
+    return true;
+  EnvEntry *entry = env_lookup(env, layout);
+  const char *owner = entry && entry->kind == ENV_LAYOUT ? entry->module_name : NULL;
+  if (!owner) {
+    /* A value can shadow the layout binding. Constructor exports retain
+     * the declaring module; only an unambiguous owner can qualify a name. */
+    for (Env *scope = env; scope; scope = scope->parent) {
+      for (size_t bucket = 0; bucket < scope->size; bucket++) {
+        for (EnvEntry *ctor = scope->buckets[bucket]; ctor; ctor = ctor->next) {
+          Type *result = ctor->return_type ? ctor->return_type : ctor->type;
+          if (ctor->kind != ENV_ADT_CTOR || !result ||
+              result->kind != TYPE_LAYOUT || !result->layout_name ||
+              strcmp(result->layout_name, layout) != 0)
+            continue;
+          if (!ctor->module_name ||
+              (owner && strcmp(owner, ctor->module_name) != 0))
+            return false;
+          owner = ctor->module_name;
+        }
+      }
+    }
+  }
+  if (!owner)
+    return false;
+  size_t prefix = strlen(owner);
+  return strncmp(application, owner, prefix) == 0 &&
+         application[prefix] == '.' &&
+         strcmp(application + prefix + 1, layout) == 0;
+}
+
+static bool adt_type_application_compatible(Env *env, Type *a, Type *b) {
   if (!a || !b)
     return false;
   if (types_equal(a, b))
     return true;
 
   if (a->kind == TYPE_APP && b->kind == TYPE_LAYOUT) {
-    if (a->app_constructor && b->layout_name &&
-        strcmp(a->app_constructor, b->layout_name) == 0)
+    if (env_adt_nominal_name_compatible(env, a->app_constructor, b->layout_name))
       return true;
     const char *bname = b->layout_name ? b->layout_name : "";
     if (strncmp(bname, "__type_", 7) == 0 && a->app_constructor &&
@@ -44,8 +79,7 @@ static bool adt_type_application_compatible(Type *a, Type *b) {
   }
 
   if (b->kind == TYPE_APP && a->kind == TYPE_LAYOUT) {
-    if (b->app_constructor && a->layout_name &&
-        strcmp(b->app_constructor, a->layout_name) == 0)
+    if (env_adt_nominal_name_compatible(env, b->app_constructor, a->layout_name))
       return true;
     const char *aname = a->layout_name ? a->layout_name : "";
     if (strncmp(aname, "__type_", 7) == 0 && b->app_constructor &&
@@ -71,7 +105,7 @@ static bool text_path_byte_pointer_compatible(Type *a, Type *b) {
 }
 
 static Env *env_create_sized(size_t bucket_count) {
-  Env *t = malloc(sizeof(Env));
+  Env *t = calloc(1, sizeof(Env));
   if (!t)
     return NULL;
   t->size = bucket_count;
@@ -2254,7 +2288,7 @@ bool env_hm_check_call(Env *env, const char *name, Type **arg_types, int n,
           /* nil is perfectly compatible with any Optional argument */
         } else if (text_path_byte_pointer_compatible(arg, param)) {
           /* Core String is byte-addressable at the FFI boundary. */
-        } else if (adt_type_application_compatible(arg, param)) {
+        } else if (adt_type_application_compatible(env, arg, param)) {
           /* Nullary ADT constructors such as Nothing have the bare
            * layout type, while polymorphic APIs expect Maybe a. */
         } else if (call_types_compatible(param, arg)) {

@@ -310,6 +310,7 @@ void rt_map_free(RuntimeMap *m);
 /// Equality
 
 int rt_equal_p(RuntimeValue *a, RuntimeValue *b);
+int rt_symbol_equal_p(const void *a, const void *b);
 
 /// Value Construction
 //
@@ -430,6 +431,18 @@ char *rt_int_to_string(int64_t value);
 char *rt_string_concat(const char *a, const char *b);
 RuntimeList *rt_string_to_list(const char *s);
 void *rt_nat_from_int(int64_t value);
+void *rt_nat_from_literal(const char *text);
+void *rt_nat_successor(void *value);
+void *rt_nat_predecessor(void *value);
+void *rt_nat_add(void *a, void *b);
+void *rt_nat_sub(void *a, void *b);
+void *rt_nat_mul(void *a, void *b);
+int64_t rt_nat_equal(void *a, void *b);
+int64_t rt_nat_less(void *a, void *b);
+int64_t rt_nat_leq(void *a, void *b);
+int64_t rt_nat_zero(void *value);
+int64_t rt_nat_even(void *value);
+int64_t rt_nat_to_int(void *value);
 void *primStringUncons(const char *text);
 RuntimeList *primStringToList(const char *text);
 char *primStringFromList(RuntimeList *characters);

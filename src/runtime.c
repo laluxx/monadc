@@ -12,7 +12,9 @@
 #endif
 #else
 #include <dirent.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include "arena.h"
 #include "compiler_diagnostic.h"
@@ -108,6 +110,67 @@ int64_t monad_text_write_file(const char *path, const char *text) {
   if (fclose(file) != 0 && status == 0)
     status = process_io_error();
   return status;
+}
+
+#ifndef _WIN32
+static int process_hex_digit(unsigned char character) {
+  if (character >= '0' && character <= '9') return character - '0';
+  if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+  if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+  return -1;
+}
+#endif
+
+int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
+#ifdef _WIN32
+  (void)path;
+  (void)hex;
+  return -ENOSYS;
+#else
+  if (!path || !*path || !hex)
+    return -EINVAL;
+  size_t length = strlen(hex);
+  if (length % 2)
+    return -EINVAL;
+  for (size_t i = 0; i < length; i++)
+    if (process_hex_digit((unsigned char)hex[i]) < 0)
+      return -EINVAL;
+  size_t path_length = strlen(path);
+  if (path_length > SIZE_MAX - 12)
+    return -ENAMETOOLONG;
+  char *temporary = malloc(path_length + 12);
+  if (!temporary)
+    return -ENOMEM;
+  snprintf(temporary, path_length + 12, "%s.tmp.XXXXXX", path);
+  int descriptor = mkstemp(temporary);
+  if (descriptor < 0) {
+    int64_t error = process_io_error();
+    free(temporary);
+    return error;
+  }
+  FILE *file = fdopen(descriptor, "wb");
+  int64_t status = 0;
+  if (!file) {
+    status = process_io_error();
+    close(descriptor);
+  } else {
+    for (size_t i = 0; i < length; i += 2) {
+      unsigned char byte = (unsigned char)(process_hex_digit((unsigned char)hex[i]) * 16 +
+                                           process_hex_digit((unsigned char)hex[i + 1]));
+      if (fputc(byte, file) == EOF) {
+        status = process_io_error();
+        break;
+      }
+    }
+    if (status == 0 && fflush(file) != 0) status = process_io_error();
+    if (status == 0 && fchmod(descriptor, 0755) != 0) status = process_io_error();
+    if (fclose(file) != 0 && status == 0) status = process_io_error();
+    if (status == 0 && rename(temporary, path) != 0) status = process_io_error();
+  }
+  if (status != 0) unlink(temporary);
+  free(temporary);
+  return status;
+#endif
 }
 
 int64_t monad_process_shell(const char *command) {
@@ -1169,21 +1232,153 @@ static CorePrimitiveAdt *core_primitive_adt(uint32_t tag) {
   return value;
 }
 
+/* A compact implementation of the canonical Data.Nat algebra. The first
+ * word retains the ordinary Z/S tag. Only the canonical S accessor may
+ * observe a predecessor; it materializes one compact value on demand.
+ * Ordinary user-created Peano chains remain accepted at every boundary. */
+#define CORE_NAT_COMPACT UINT32_C(0x4e415431)
+typedef struct {
+  CorePrimitiveAdt view;
+  mpz_t magnitude;
+} CoreNatural;
+
+static CoreNatural *core_nat_new(void) {
+  CoreNatural *natural = calloc(1, sizeof(*natural));
+  if (!natural)
+    abort();
+  natural->view.padding = CORE_NAT_COMPACT;
+  mpz_init(natural->magnitude);
+  return natural;
+}
+
+static void core_nat_read(mpz_t result, const void *value) {
+  const CorePrimitiveAdt *node = value;
+  mpz_set_ui(result, 0);
+  while (node) {
+    if (node->tag == RT_OPAQUE) {
+      node = rt_unbox_opaque((RuntimeValue *)node);
+      continue;
+    }
+    if (node->tag == 0)
+      return;
+    if (node->padding == CORE_NAT_COMPACT) {
+      mpz_add(result, result, ((const CoreNatural *)node)->magnitude);
+      return;
+    }
+    if (node->tag != 1)
+      abort();
+    mpz_add_ui(result, result, 1);
+    node = (const CorePrimitiveAdt *)node->fields[0];
+  }
+  abort();
+}
+
+static void *core_nat_finish(CoreNatural *natural) {
+  natural->view.tag = mpz_sgn(natural->magnitude) != 0;
+  return natural;
+}
+
+void *rt_nat_from_literal(const char *text) {
+  if (!text || !*text || *text == '-')
+    abort();
+  int radix = 10;
+  if (text[0] == '0' && text[1]) {
+    if (text[1] == 'x' || text[1] == 'X') radix = 16;
+    if (text[1] == 'o' || text[1] == 'O') radix = 8;
+    if (text[1] == 'b' || text[1] == 'B') radix = 2;
+    if (radix != 10) text += 2;
+  }
+  CoreNatural *natural = core_nat_new();
+  if (mpz_set_str(natural->magnitude, text, radix) != 0)
+    abort();
+  return core_nat_finish(natural);
+}
+
 void *rt_nat_from_int(int64_t value) {
   if (value < 0)
     return NULL;
-  uint64_t node_count = (uint64_t)value + 1;
-  if (node_count > SIZE_MAX / sizeof(CorePrimitiveAdt))
-    return NULL;
+  CoreNatural *natural = core_nat_new();
+  uint64_t bits = (uint64_t)value;
+  mpz_import(natural->magnitude, 1, 1, sizeof(bits), 0, 0, &bits);
+  return core_nat_finish(natural);
+}
 
-  CorePrimitiveAdt *nodes = calloc((size_t)node_count, sizeof(*nodes));
-  if (!nodes)
-    return NULL;
-  for (uint64_t index = 1; index < node_count; index++) {
-    nodes[index].tag = 1;
-    nodes[index].fields[0] = (uintptr_t)&nodes[index - 1];
-  }
-  return &nodes[value];
+void *rt_nat_successor(void *value) {
+  CoreNatural *natural = core_nat_new();
+  core_nat_read(natural->magnitude, value);
+  mpz_add_ui(natural->magnitude, natural->magnitude, 1);
+  return core_nat_finish(natural);
+}
+
+void *rt_nat_predecessor(void *value) {
+  CorePrimitiveAdt *node = value;
+  if (!node || node->tag != 1)
+    abort();
+  if (node->padding != CORE_NAT_COMPACT)
+    return (void *)node->fields[0];
+  CoreNatural *natural = core_nat_new();
+  mpz_sub_ui(natural->magnitude, ((CoreNatural *)node)->magnitude, 1);
+  return core_nat_finish(natural);
+}
+
+static void *core_nat_arithmetic(void *left, void *right, int operation) {
+  CoreNatural *natural = core_nat_new();
+  mpz_t other;
+  mpz_init(other);
+  core_nat_read(natural->magnitude, left);
+  core_nat_read(other, right);
+  if (operation == 0) mpz_add(natural->magnitude, natural->magnitude, other);
+  else if (operation == 1) {
+    if (mpz_cmp(natural->magnitude, other) < 0)
+      mpz_set_ui(natural->magnitude, 0);
+    else mpz_sub(natural->magnitude, natural->magnitude, other);
+  } else mpz_mul(natural->magnitude, natural->magnitude, other);
+  mpz_clear(other);
+  return core_nat_finish(natural);
+}
+
+void *rt_nat_add(void *a, void *b) { return core_nat_arithmetic(a, b, 0); }
+void *rt_nat_sub(void *a, void *b) { return core_nat_arithmetic(a, b, 1); }
+void *rt_nat_mul(void *a, void *b) { return core_nat_arithmetic(a, b, 2); }
+
+static int core_nat_compare(void *a, void *b) {
+  mpz_t left, right;
+  mpz_inits(left, right, NULL);
+  core_nat_read(left, a);
+  core_nat_read(right, b);
+  int compared = mpz_cmp(left, right);
+  mpz_clears(left, right, NULL);
+  return compared;
+}
+
+int64_t rt_nat_equal(void *a, void *b) { return core_nat_compare(a, b) == 0; }
+int64_t rt_nat_less(void *a, void *b) { return core_nat_compare(a, b) < 0; }
+int64_t rt_nat_leq(void *a, void *b) { return core_nat_compare(a, b) <= 0; }
+
+int64_t rt_nat_zero(void *value) {
+  return value && ((CorePrimitiveAdt *)value)->tag == 0;
+}
+
+int64_t rt_nat_even(void *value) {
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, value);
+  int64_t result = mpz_even_p(magnitude);
+  mpz_clear(magnitude);
+  return result;
+}
+
+int64_t rt_nat_to_int(void *value) {
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, value);
+  mpz_fdiv_r_2exp(magnitude, magnitude, 64);
+  uint64_t bits = 0;
+  mpz_export(&bits, NULL, 1, sizeof(bits), 0, 0, magnitude);
+  mpz_clear(magnitude);
+  int64_t result;
+  memcpy(&result, &bits, sizeof(result));
+  return result;
 }
 
 static bool core_utf8_decode(const unsigned char *text, uint32_t *scalar,
@@ -1458,39 +1653,16 @@ int primCharEquality(const void *left, const void *right) {
 
 RuntimeValue *primWord64ToNat(RuntimeValue *word_value) {
   uint64_t word = (uint64_t)rt_unbox_int(word_value);
-  if (word >= SIZE_MAX)
-    return NULL;
-  size_t node_count = (size_t)word + 1;
-  if (node_count > SIZE_MAX / sizeof(CorePrimitiveAdt))
-    return NULL;
-
-  CorePrimitiveAdt *natural = calloc(node_count, sizeof(*natural));
-  if (!natural)
-    return NULL;
-  natural[word].tag = 0;
-  for (size_t i = (size_t)word; i > 0; i--) {
-    natural[i - 1].tag = 1;
-    natural[i - 1].fields[0] = (uintptr_t)&natural[i];
-  }
-  return rt_value_opaque(natural);
+  CoreNatural *natural = core_nat_new();
+  mpz_import(natural->magnitude, 1, 1, sizeof(word), 0, 0, &word);
+  return rt_value_opaque(core_nat_finish(natural));
 }
 
 RuntimeValue *primWord64FromNat(void *natural) {
   CorePrimitiveAdt *current = natural;
   if (current && current->tag == RT_OPAQUE)
     current = rt_unbox_opaque((RuntimeValue *)current);
-  uint64_t word = 0;
-  while (current && current->tag == 1) {
-    word++;
-    current = (CorePrimitiveAdt *)current->fields[0];
-    if (current && current->tag == RT_OPAQUE)
-      current = rt_unbox_opaque((RuntimeValue *)current);
-  }
-  if (!current || current->tag != 0)
-    word = 0;
-  int64_t signed_word;
-  memcpy(&signed_word, &word, sizeof(signed_word));
-  return rt_value_int(signed_word);
+  return rt_value_int(current ? rt_nat_to_int(current) : 0);
 }
 
 static char *core_quote_text(const char *text, char quote) {
@@ -1547,31 +1719,14 @@ char *primShowString(const char *text) {
   return core_quote_text(text ? text : "", '"');
 }
 
-static bool core_primitive_nat_value(void *natural, size_t *result) {
-  if (!result)
-    return false;
-  size_t value = 0;
-  CorePrimitiveAdt *current = natural;
-  while (current && current->tag == 1) {
-    if (value == SIZE_MAX)
-      return false;
-    value++;
-    current = (CorePrimitiveAdt *)current->fields[0];
-  }
-  *result = value;
-  return true;
-}
-
 char *primShowNat(void *natural) {
-  size_t value = 0;
-  if (!core_primitive_nat_value(natural, &value))
+  if (!natural)
     return NULL;
-  int needed = snprintf(NULL, 0, "%zu", value);
-  if (needed < 0)
-    return NULL;
-  char *text = malloc((size_t)needed + 1);
-  if (text)
-    snprintf(text, (size_t)needed + 1, "%zu", value);
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, natural);
+  char *text = mpz_get_str(NULL, 10, magnitude);
+  mpz_clear(magnitude);
   return text;
 }
 
@@ -1580,22 +1735,17 @@ char *primShowInteger(void *integer) {
   if (!value || value->tag > 1)
     return NULL;
 
-  size_t magnitude = 0;
-  if (!core_primitive_nat_value((void *)value->fields[0], &magnitude) ||
-      (value->tag == 1 && magnitude == SIZE_MAX))
+  if (!value->fields[0])
     return NULL;
-
-  bool negative = value->tag == 1;
-  if (negative)
-    magnitude++;
-  const char *format = negative ? "-%zu" : "%zu";
-  int needed = snprintf(NULL, 0, format, magnitude);
-  if (needed < 0)
-    return NULL;
-  char *result = malloc((size_t)needed + 1);
-  if (!result)
-    return NULL;
-  snprintf(result, (size_t)needed + 1, format, magnitude);
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, (void *)value->fields[0]);
+  if (value->tag == 1) {
+    mpz_add_ui(magnitude, magnitude, 1);
+    mpz_neg(magnitude, magnitude);
+  }
+  char *result = mpz_get_str(NULL, 10, magnitude);
+  mpz_clear(magnitude);
   return result;
 }
 
@@ -1689,7 +1839,17 @@ RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
     return v;
   }
 
-  /* Array context: if either side is an array, produce an array */
+  /* Mixed List/Array operands are both collections: join their elements.
+   * Coercing either one to a single element would nest it, and a nested
+   * RT_LIST box is indistinguishable from a native ADT with that tag. The
+   * result stays a List so a lazy operand is never forced here.
+   * Consing a collection-valued element belongs to rt_coll_prepend. */
+  if ((a->type == RT_LIST && b->type == RT_ARRAY) ||
+      (a->type == RT_ARRAY && b->type == RT_LIST))
+    return rt_value_list(
+        _rt_list_append_lists_raw(rt_unbox_list(a), rt_unbox_list(b)));
+
+  /* Array context: join arrays, or push a scalar onto an array */
   if (a->type == RT_ARRAY || b->type == RT_ARRAY) {
     /* Coerce non-array side to single-element array */
     RuntimeValue *av = a, *bv = b;
@@ -2841,7 +3001,8 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   case RT_BOOL:
     return a->data.int_val == b->data.int_val;
   case RT_FLOAT:
-    return a->data.float_val == b->data.float_val;
+    return a->data.float_val == b->data.float_val ||
+           (isnan(a->data.float_val) && isnan(b->data.float_val));
   case RT_CHAR:
     return a->data.char_val == b->data.char_val;
   case RT_STRING:
@@ -2894,6 +3055,30 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   default:
     return 0;
   }
+}
+
+static const char *rt_symbol_text_or_raw(const void *value) {
+  if (!value || (uintptr_t)value < 0x10000)
+    return NULL;
+
+  const unsigned char *bytes = value;
+  if (bytes[0] >= RT_VALUE_TYPE_COUNT)
+    return value;
+
+  RuntimeValue *boxed = (RuntimeValue *)value;
+  if (boxed->type == RT_THUNK)
+    boxed = rt_force(boxed->data.thunk_val);
+  if (!boxed || boxed->type != RT_SYMBOL)
+    return NULL;
+  return boxed->data.symbol_val;
+}
+
+int rt_symbol_equal_p(const void *a, const void *b) {
+  const char *left = rt_symbol_text_or_raw(a);
+  const char *right = rt_symbol_text_or_raw(b);
+  if (!left || !right)
+    return left == right;
+  return strcmp(left, right) == 0;
 }
 
 ///  Unboxing

@@ -15109,8 +15109,14 @@ static AST *parse_list(Parser *p) {
     AST *result = ast_new_list();
     ast_list_append(result, ast_new_symbol("module"));
     ast_list_append(result, ast_new_symbol(module_name));
-    (void)has_explicit_exports;
-    ast_list_append(result, exports);
+    /* A bare `module Name` or `module Name where` exports every top-level
+     * declaration.  Only an actual export list (including explicit `[]`
+     * for EXPORT_NONE) should produce the third array element; emitting an
+     * empty array for the implicit form turns every `where` module private. */
+    if (has_explicit_exports)
+      ast_list_append(result, exports);
+    else
+      ast_free(exports);
 
     ast_free(list);
 

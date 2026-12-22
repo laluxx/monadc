@@ -1,0 +1,18 @@
+;;; Equality.mon --- structural Nat equality dictionary
+
+import Data.Nat
+import Data.Eq
+
+module Data.Nat.Equality
+
+
+instance Eq Nat
+  eq? left right -> nat-equal? left right
+
+
+tests
+  :structural:
+  assert-eq (eq? Z Z) True "Nat equality recognizes zero"
+  assert-eq (eq? (S Z) Z) False "Nat equality distinguishes successors"
+  assert-eq (eq? (S Z) (S Z)) True "Nat equality observes structure"
+  :structural:
