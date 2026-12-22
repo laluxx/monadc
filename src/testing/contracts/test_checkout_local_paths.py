@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -102,6 +103,13 @@ class CheckoutLocalPathTests(unittest.TestCase):
         self.assertNotIn("__attribute__((weak))", runtime_errors_c)
         self.assertIn("void __monad_runtime_error(", runtime_errors_c)
         self.assertIn("void __monad_assert_fail(", runtime_errors_c)
+
+    def test_runtime_archive_does_not_depend_on_llvm(self):
+        cmake = read("CMakeLists.txt")
+        sources = re.search(r"set\(MONADC_RUNTIME_SOURCES(.*?)\)", cmake, re.S).group(1)
+        for name in re.findall(r"/([\w/]+\.c)", sources):
+            with self.subTest(name):
+                self.assertNotRegex(read(f"src/{name}"), r"\bLLVM[A-Z]\w*\(")
 
     def test_package_build_routes_paths_without_shell_reconstruction(self):
         cli_c = read("src/cli.c")
