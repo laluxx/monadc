@@ -299,12 +299,11 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
             real_module.write_text("(module List [])\n\ntests\n  assert-eq 1 1 \"sentinel\"\n", encoding="utf-8")
             (core / ".#List.mon").symlink_to("missing-lock-target")
 
-            original_core_root = runner_mod.CORE_ROOT
-            runner_mod.CORE_ROOT = core
-            try:
+            with mock.patch.object(runner_mod, "CORE_ROOT", core), \
+                    mock.patch.object(
+                        runner_mod, "classify_core_source", return_value="native"
+                    ):
                 modules = runner_mod.discover_modules()
-            finally:
-                runner_mod.CORE_ROOT = original_core_root
 
         self.assertEqual(modules, [compile_only, real_module])
 
@@ -347,6 +346,9 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
             output = root / "materialized"
 
             with mock.patch.object(runner_mod, "CORE_ROOT", core), \
+                    mock.patch.object(
+                        runner_mod, "classify_core_source", return_value="native"
+                    ), \
                     mock.patch.dict(
                         runner_mod.os.environ, {"MONAD_CORE_TEST_FILTER": ""}
                     ):

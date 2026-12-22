@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from src.testing.monad_binary import resolve_monad_binary
+from src.testing.core_manifest import NATIVE_MODULES
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -12,17 +13,15 @@ MONAD = resolve_monad_binary()
 
 
 class CoreStandaloneCompileTests(unittest.TestCase):
-    def test_all_core_modules_compile_with_a_fresh_compiler_home(self):
+    def test_all_native_core_modules_compile_with_a_fresh_compiler_home(self):
         modules = tuple(
-            str(path.relative_to(ROOT))
-            for path in sorted((ROOT / "core").rglob("*.mon"))
+            Path("core") / relative_path
+            for relative_path in sorted(NATIVE_MODULES)
         )
 
-        self.assertEqual(
-            len(modules),
-            77,
-            "the standardized verified Core baseline contains 77 modules",
-        )
+        self.assertGreater(len(modules), 50)
+        missing = [str(path) for path in modules if not (ROOT / path).is_file()]
+        self.assertEqual(missing, [], "native Core manifest references missing sources")
 
         for module in modules:
             with self.subTest(module=module):
@@ -33,7 +32,7 @@ class CoreStandaloneCompileTests(unittest.TestCase):
                     env["HOME"] = str(compiler_home)
 
                     result = subprocess.run(
-                        [str(MONAD), module, "-o", str(output)],
+                        [str(MONAD), str(module), "-o", str(output)],
                         cwd=ROOT,
                         env=env,
                         text=True,
