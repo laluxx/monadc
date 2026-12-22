@@ -6475,6 +6475,9 @@ static bool wisp_guard_is_binary_op(const char *s);
 static char *wisp_expand_layout_sequence(ArityTable *at, const char *src);
 static char *wisp_expand_guarded_layout_sequence(ArityTable *at,
                                                  const char *src);
+static char *wisp_expand_guarded_layout_sequence_mode(ArityTable *at,
+                                                      const char *src,
+                                                      bool preserve_guards);
 static bool wisp_result_match_pattern_candidate(const char *pattern);
 static char *wisp_expand_expr_snippet(ArityTable *at, const char *src);
 static char *wisp_expand_result_pattern_match(ArityTable *at,
@@ -7476,8 +7479,7 @@ static char *wisp_expand_operator_sections(const char *source) {
       while (*after_close == ' ' || *after_close == '\t' ||
              *after_close == '\n')
         after_close++;
-      bool is_type_signature =
-          after_close[0] == ':' && after_close[1] == ':';
+      bool is_type_signature = after_close[0] == ':' && after_close[1] == ':';
       if (*close == ')' && !is_type_signature &&
           wisp_is_binary_operator_section(operator_start, operator_end)) {
         sb_puts(&output, "(lambda (section_x section_y) (");
@@ -12153,8 +12155,7 @@ wisp_find_scrutinee_clause_separator(const char *line, const char *line_end,
   return NULL;
 }
 
-static bool wisp_pattern_starts_with_alias(const char *head,
-                                          const char *end) {
+static bool wisp_pattern_starts_with_alias(const char *head, const char *end) {
   while (head < end && (isspace((unsigned char)*head) || *head == '('))
     head++;
   const char *name_end = head;
@@ -12491,10 +12492,11 @@ static char *wisp_expand_result_pattern_match(ArityTable *at,
     const char *pattern_head = clauses[i].pattern;
     while (*pattern_head == ' ' || *pattern_head == '\t')
       pattern_head++;
-    bool grouped_constructor = (*pattern_head >= 'A' && *pattern_head <= 'Z') ||
-                               wisp_name_is_constructor(pattern_head) ||
-                               wisp_pattern_starts_with_alias(
-                                   pattern_head, pattern_head + strlen(pattern_head));
+    bool grouped_constructor =
+        (*pattern_head >= 'A' && *pattern_head <= 'Z') ||
+        wisp_name_is_constructor(pattern_head) ||
+        wisp_pattern_starts_with_alias(pattern_head,
+                                       pattern_head + strlen(pattern_head));
     sb_puts(&match, " | ");
     if (grouped_constructor)
       sb_putc(&match, '(');
@@ -16295,6 +16297,12 @@ static char *wisp_expand_guarded_branch_body(ArityTable *at,
 
 static char *wisp_expand_guarded_layout_sequence(ArityTable *at,
                                                  const char *source) {
+  return wisp_expand_guarded_layout_sequence_mode(at, source, false);
+}
+
+static char *wisp_expand_guarded_layout_sequence_mode(ArityTable *at,
+                                                      const char *source,
+                                                      bool preserve_guards) {
   if (!source || !at)
     return NULL;
 
@@ -16496,6 +16504,36 @@ static char *wisp_expand_guarded_layout_sequence(ArityTable *at,
     free(prefix_guard_subject);
     free(clauses);
     return NULL;
+  }
+
+  if (preserve_guards) {
+    /* A guarded source equation is a row of the surrounding pattern
+     * matrix. Preserve its guards so a false guard tries the next row,
+     * rather than returning an undefined expression from this row. */
+    SB guards;
+    sb_init(&guards);
+    const char *tail = chain_end;
+    while (tail && isspace((unsigned char)*tail)) tail++;
+    bool valid = !prefix && (!tail || !*tail);
+    for (size_t i = 0; valid && i < clause_count; i++) {
+      char *condition = wisp_wrap_expr(clauses[i].cond);
+      char *body = wisp_wrap_expr(clauses[i].body);
+      sb_puts(&guards, i ? "\n| " : "| ");
+      sb_puts(&guards, clauses[i].otherwise ? "otherwise" : condition);
+      sb_puts(&guards, " -> ");
+      sb_puts(&guards, body);
+      free(condition);
+      free(body);
+    }
+    free(prefix);
+    free(prefix_guard_subject);
+    for (size_t i = 0; i < clause_count; i++) {
+      free(clauses[i].cond);
+      free(clauses[i].body);
+    }
+    free(clauses);
+    if (!valid) { sb_free(&guards); return NULL; }
+    return sb_take(&guards);
   }
 
   char *result = strdup("(undefined)");
@@ -17549,7 +17587,6 @@ static char *wisp_try_expand_simple_where_lambda(ArityTable *at,
 
   return sb_take(&out);
 }
-
 
 static int wisp_equation_pattern_arity(const char *pattern) {
   if (!pattern)
@@ -19192,7 +19229,9 @@ static char *wisp_guard_apply_expr(ArityTable *at, const char *start,
   if (*start != '(' || *(end - 1) != ')') {
     char *bare = strndup(start, (size_t)(end - start));
 
-    if (subject_count <= 0 || arity_get(at, bare) == 0 ||
+    int bare_arity = arity_get(at, bare);
+    if (subject_count <= 0 || bare_arity == 0 ||
+        (bare_arity == -2 && !wisp_name_looks_unary_predicate(bare)) ||
         wisp_guard_bare_should_not_apply(bare) ||
         wisp_guard_bare_is_subject(bare, subjects, subject_count)) {
       return bare;
@@ -34531,8 +34570,9 @@ static char *strip_comments(const char *source) {
             pattern++;
         }
         bool constructor_pattern =
-            pattern < line_end && ((*pattern >= 'A' && *pattern <= 'Z') ||
-                                  wisp_pattern_starts_with_alias(pattern, line_end));
+            pattern < line_end &&
+            ((*pattern >= 'A' && *pattern <= 'Z') ||
+             wisp_pattern_starts_with_alias(pattern, line_end));
         if ((constructor_pattern &&
              wisp_line_has_top_level_assignment(pipe + 1, line_end)) ||
             wisp_pipe_line_has_nested_pattern_guard(line_start, line_end,
@@ -35749,21 +35789,21 @@ static char *wisp_normalize_unicode_type_arrows(const char *type) {
       const char *after = end;
       while (*after && isspace((unsigned char)*after))
         after++;
-      bool domain = strncmp(after, "->", 2) == 0 ||
-                    strncmp(after, "→", strlen("→")) == 0;
+      bool domain =
+          strncmp(after, "->", 2) == 0 || strncmp(after, "→", strlen("→")) == 0;
       if (domain && wisp_explicit_domain_arity(p, end) > 1) {
         const char *colon =
             wisp_find_top_level_single_colon_before(p + 1, end - 1);
         char *binders = wisp_trim_range_dup(p + 1, colon);
         char *names[WISP_MAX_PARAMS] = {0};
-        int count = binders
-                        ? wisp_parse_simple_names_any(binders, names, WISP_MAX_PARAMS)
-                        : -1;
+        int count = binders ? wisp_parse_simple_names_any(binders, names,
+                                                          WISP_MAX_PARAMS)
+                            : -1;
         free(binders);
         char *domain_type = wisp_trim_range_dup(colon + 1, end - 1);
-        char *normalized_domain = domain_type
-                                      ? wisp_normalize_unicode_type_arrows(domain_type)
-                                      : NULL;
+        char *normalized_domain =
+            domain_type ? wisp_normalize_unicode_type_arrows(domain_type)
+                        : NULL;
         free(domain_type);
         if (!normalized_domain || count < 1) {
           for (int i = 0; i < count; i++)
@@ -36174,7 +36214,7 @@ static char *wisp_lower_legacy_guard_clauses(ArityTable *at,
   char *dedented =
       converted_source ? wisp_dedent_layout_block(converted_source) : NULL;
   char *result =
-      dedented ? wisp_expand_guarded_layout_sequence(at, dedented) : NULL;
+      dedented ? wisp_expand_guarded_layout_sequence_mode(at, dedented, true) : NULL;
   if (getenv("MONAD_WISP_STAGE_DEBUG") &&
       (strstr(source, "valid-universe-name?") ||
        strstr(source, "unicode-before?")))
@@ -37310,11 +37350,11 @@ static char *wisp_desugar_colon_definitions(const char *source) {
                        spaces++)
                     sb_putc(&out, ' ');
                   sb_puts(&out, guard_pattern);
-                  sb_puts(&out, " -> ");
+                  sb_putc(&out, ' ');
                   for (const char *q = guard_body; *q; q++) {
                     sb_putc(&out, *q);
                     if (*q == '\n' && q[1]) {
-                      for (int spaces = 0; spaces < declaration_indent + 4;
+                      for (int spaces = 0; spaces < declaration_indent + 2;
                            spaces++)
                         sb_putc(&out, ' ');
                     }
@@ -39569,8 +39609,8 @@ static char *wisp_strip_test_metadata(const char *source) {
     const char *text = p;
     while (text < p + len && (*text == ' ' || *text == '\t'))
       text++;
-    bool metadata = (size_t)(p + len - text) >= 6 &&
-                    strncmp(text, ":TEST-", 6) == 0;
+    bool metadata =
+        (size_t)(p + len - text) >= 6 && strncmp(text, ":TEST-", 6) == 0;
     if (!metadata) {
       for (const char *q = p; q < p + len; q++)
         sb_putc(&out, *q);
@@ -40054,10 +40094,11 @@ ASTList wisp_parse_all_with_arity_lookup(const char *source,
     }
   }
   if (getenv("MONAD_WISP_DUMP") && filename &&
-      (strstr(filename, "Target/X64/Select.mon") ||
-       strstr(filename, "Semantics/X64.mon") ||
-       strstr(filename, "Alloc/Color.mon") ||
-       strstr(filename, "Bootstrap/GraphCheck.mon")))
+      ((strstr(filename, "Target/X64/Select.mon") ||
+        strstr(filename, "Semantics/X64.mon") ||
+        strstr(filename, "Alloc/Color.mon") ||
+        strstr(filename, "Bootstrap/GraphCheck.mon")) ||
+       strstr(filename, "Substitute.mon")))
     fprintf(stderr,
             "\n=== transformed %s source ===\n%s\n"
             "=== end transformed %s source ===\n",

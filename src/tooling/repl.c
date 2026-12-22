@@ -55,6 +55,8 @@
  * compiler's TokenType typedef.  Keep the Windows SDK name out of this TU. */
 #define TokenType WindowsTokenType
 #include <windows.h>
+/* A resource-type macro here; the runtime tag of the same name is an enum. */
+#undef RT_STRING
 #undef TokenType
 #define RTLD_DEFAULT NULL
 #define RTLD_NOW 0
@@ -459,8 +461,10 @@ static char g_wrapper_name[64] = "__repl_wrap_0";
 static unsigned int g_wrapper_seq = 0;
 
 static REPLContext *g_repl_ctx = NULL;
+#if !defined(_WIN32)
 static char **g_repl_source_directories;
 static size_t g_repl_source_directory_count;
+#endif
 
 static void repl_set_last_diagnostic(REPLContext *ctx, const char *message) {
   if (!ctx)
@@ -753,6 +757,7 @@ static void rt_sym_table_init(void) {
   ADD(rt_list_empty);
   ADD(rt_thunk_of_value);
   ADD(rt_equal_p);
+  ADD(rt_symbol_equal_p);
   ADD(rt_list_lazy_cons);
   ADD(rt_list_is_empty_list);
   ADD(rt_thunk_create);
@@ -3812,6 +3817,7 @@ static void repl_jit_hash_string(HIRSha256 *hash, const char *value) {
   repl_jit_hash_bytes(hash, text, strlen(text) + 1);
 }
 
+#if defined(__linux__)
 static bool repl_jit_hash_file(HIRSha256 *hash, const char *path) {
   FILE *file = fopen(path, "rb");
   if (!file)
@@ -3824,6 +3830,7 @@ static bool repl_jit_hash_file(HIRSha256 *hash, const char *path) {
   fclose(file);
   return ok;
 }
+#endif
 
 static void repl_cache_compiler_path(char *path, size_t capacity);
 
@@ -4304,229 +4311,50 @@ static bool module_already_loaded(REPLContext *ctx, const char *mod_name) {
   return false;
 }
 
-/* -------------------------------------------------------------------------
- * harvest_source_for_module
- *
- * Walk every top-level form in src_buf (the content of the module source
- * file at src_path).  For each (define name ...) found — whether at the
- * top level or nested one level inside a (module Name ...) wrapper — patch
- * the matching env entry with source_text and docstring.
- *
- * The cursor is advanced with a string-aware depth-walker so that string
- * values containing parentheses don't confuse the parser.
- * ------------------------------------------------------------------------- */
-static void harvest_patch_entry(Env *env, const char *mod_name,
-                                const char *fn_name, const char *form_src,
-                                size_t form_len, AST *form,
-                                const char *source_name) {
-  char qn[512];
-  snprintf(qn, sizeof(qn), "%s.%s", mod_name, fn_name);
-
-  /* Patch both the qualified entry and the bare-name entry — they are
-   * separate EnvEntry structs inserted by declare_externals, and (code)
-   * may look up either one depending on how the user wrote the name.   */
-  EnvEntry *entries[2] = {
-      env_lookup(env, qn),
-      env_lookup(env, fn_name),
-  };
-
-  for (int i = 0; i < 2; i++) {
-    EnvEntry *ent = entries[i];
-    if (!ent)
-      continue;
-    if (!ent->module_name || strcmp(ent->module_name, mod_name) != 0)
-      continue;
-
-    env_entry_set_source_location(
-        ent, source_name, form && form->line > 0 ? (uint32_t)form->line : 0,
-        form && form->column > 0 ? (uint32_t)form->column : 0);
-
-    if (!ent->source_text && form_len > 0)
-      ent->source_text = strndup(form_src, form_len);
-
-    if (!ent->docstring && form->list.count >= 3) {
-      AST *lam = form->list.items[2];
-      if (lam->type == AST_LAMBDA && lam->lambda.docstring &&
-          lam->lambda.docstring[0])
-        ent->docstring = strdup(lam->lambda.docstring);
-    }
-  }
-}
-
-/* Advance *pp past one complete top-level form, respecting strings.
- * Returns a pointer to the start of the form (after leading whitespace),
- * or NULL if no form is found. Sets *len to the byte length of the form. */
-static const char *advance_form(const char **pp, size_t *len) {
-  const char *p = *pp;
-
-  /* Skip whitespace and line comments */
-  while (*p) {
-    while (*p && isspace((unsigned char)*p))
-      p++;
-    if (*p == ';') {
-      while (*p && *p != '\n')
-        p++;
-      continue;
-    }
-    break;
-  }
-  if (!*p) {
-    *pp = p;
+/* Module compilation already captured each export's parsed source AST.
+ * Re-parsing Wisp source here runs outside the module's reader scope and can
+ * report false syntax errors for generated match forms. */
+static AST *harvest_source_lambda(AST *source_ast) {
+  if (!source_ast)
     return NULL;
+  if (source_ast->type == AST_LAMBDA)
+    return source_ast;
+  if (source_ast->type != AST_LIST)
+    return NULL;
+  for (size_t i = 0; i < source_ast->list.count; i++) {
+    AST *item = source_ast->list.items[i];
+    if (item && item->type == AST_LAMBDA)
+      return item;
   }
-
-  const char *start = p;
-
-  if (*p == '"') {
-    p++;
-    while (*p) {
-      if (*p == '\\' && p[1]) {
-        p += 2;
-      } else if (*p == '"') {
-        p++;
-        break;
-      } else {
-        p++;
-      }
-    }
-  } else if (*p == '(') {
-    int depth = 0;
-    bool in_str = false;
-    while (*p) {
-      if (in_str) {
-        if (*p == '\\') {
-          p++;
-          if (*p)
-            p++;
-          continue;
-        }
-        if (*p == '"') {
-          in_str = false;
-          p++;
-          continue;
-        }
-        p++;
-      } else {
-        if (*p == '"') {
-          in_str = true;
-          p++;
-          continue;
-        }
-        if (*p == '(') {
-          depth++;
-          p++;
-          continue;
-        }
-        if (*p == ')') {
-          depth--;
-          p++;
-          if (depth == 0)
-            break;
-          continue;
-        }
-        p++;
-      }
-    }
-  } else {
-    /* Atom */
-    while (*p && !isspace((unsigned char)*p))
-      p++;
-  }
-
-  *len = (size_t)(p - start);
-  *pp = p;
-  return start;
-}
-
-/* Walk one parsed AST node: if it's a (define ...), patch the entry.
- * If it's a (module Name ...) or (begin ...), recurse into children. */
-static void harvest_one_form(Env *env, const char *mod_name, AST *form,
-                             const char *volatile form_src, size_t form_len,
-                             const char *source_name) {
-  if (!form || form->type != AST_LIST || form->list.count < 1)
-    return;
-  AST *head = form->list.items[0];
-  if (!head || head->type != AST_SYMBOL)
-    return;
-
-  if (strcmp(head->symbol, "define") == 0 && form->list.count >= 2) {
-    AST *name_node = form->list.items[1];
-    const char *fn_name = NULL;
-    if (name_node->type == AST_SYMBOL)
-      fn_name = name_node->symbol;
-    else if (name_node->type == AST_LIST && name_node->list.count > 0 &&
-             name_node->list.items[0]->type == AST_SYMBOL)
-      fn_name = name_node->list.items[0]->symbol;
-    if (fn_name)
-      harvest_patch_entry(env, mod_name, fn_name, form_src, form_len, form,
-                          source_name);
-    return;
-  }
-
-  /* (module Name body...) or (begin body...) — recurse into children */
-  if ((strcmp(head->symbol, "module") == 0 ||
-       strcmp(head->symbol, "begin") == 0) &&
-      form->list.count >= 2 && form_src) {
-    /* We don't have per-child source offsets here, so we re-parse the
-     * form_src to find each child's source range.  form_src is the
-     * text of the outer (module ...) form.  We skip past "(module Name"
-     * and then walk child forms with advance_form. */
-    const char *p = form_src;
-    /* Skip the opening ( and the keyword */
-    if (*p == '(')
-      p++;
-    while (*p && !isspace((unsigned char)*p))
-      p++; /* skip "module"/"begin" */
-    /* For (module Name ...), skip the Name token too */
-    if (strcmp(head->symbol, "module") == 0) {
-      while (*p && isspace((unsigned char)*p))
-        p++;
-      while (*p && !isspace((unsigned char)*p) && *p != ')')
-        p++;
-    }
-    /* Now p is at the start of the child forms */
-    while (*p) {
-      size_t child_len = 0;
-      const char *child_src = advance_form(&p, &child_len);
-      if (!child_src)
-        break;
-      if (*child_src != '(')
-        continue; /* skip atoms */
-      /* We need a parsed AST for the child to check for define/lambda */
-      char *child_copy = strndup(child_src, child_len);
-      if (!child_copy)
-        continue;
-      parser_set_context("<module>", child_copy);
-      AST *child_ast = NULL;
-      REPL_PARSE(child_ast, child_copy);
-      if (child_ast) {
-        int line = form->line > 0 ? form->line : 1;
-        for (const char *scan = form_src; scan < child_src; scan++)
-          if (*scan == '\n')
-            line++;
-        child_ast->line += line - 1;
-        harvest_one_form(env, mod_name, child_ast, child_src, child_len,
-                         source_name);
-        ast_free(child_ast);
-      }
-      free(child_copy);
-    }
-  }
+  return NULL;
 }
 
 static void harvest_source_for_module(Env *env, const char *mod_name,
-                                      const char *src_path,
-                                      const char *src_buf) {
-  /* Module sources are Wisp, not a sequence of parenthesized reader forms.
-   * Reusing the raw-form walker here made commentary and layout syntax emit
-   * spurious diagnostics after an otherwise successful import. */
-  ASTList forms = {0};
-  REPL_PARSE_ALL(forms, src_buf, src_path);
-  for (size_t i = 0; i < forms.count; i++) {
-    harvest_one_form(env, mod_name, forms.exprs[i], NULL, 0, src_path);
-    ast_free(forms.exprs[i]);
+                                      const char *source_name) {
+  if (!env || !mod_name)
+    return;
+
+  for (Env *scope = env; scope; scope = scope->parent) {
+    for (size_t i = 0; i < scope->size; i++) {
+      for (EnvEntry *entry = scope->buckets[i]; entry; entry = entry->next) {
+        if (entry->kind != ENV_FUNC || !entry->module_name ||
+            strcmp(entry->module_name, mod_name) != 0 || !entry->source_ast)
+          continue;
+
+        AST *source_ast = entry->source_ast;
+        env_entry_set_source_location(
+            entry, source_name,
+            source_ast->line > 0 ? (uint32_t)source_ast->line : 0,
+            source_ast->column > 0 ? (uint32_t)source_ast->column : 0);
+
+        if (!entry->docstring) {
+          AST *lambda = harvest_source_lambda(source_ast);
+          if (lambda && lambda->lambda.docstring && lambda->lambda.docstring[0])
+            entry->docstring = strdup(lambda->lambda.docstring);
+        }
+      }
+    }
   }
-  free(forms.exprs);
 }
 
 static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
@@ -4843,41 +4671,11 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
     pclose(nm);
   }
 
-  /* ------------------------------------------------------------------ */
-  /* Step 5: Harvest source_text + docstrings from the module source.   */
-  /*                                                                    */
-  /* We re-open the source file and walk every top-level form.  For     */
-  /* each (define name ...) we find, we look up the env entry and patch */
-  /* source_text (the pretty-printed source) and docstring (if the body */
-  /* is a lambda with a docstring).  This makes (code fn) and (doc fn)  */
-  /* work for imported symbols.                                         */
-  /*                                                                    */
-  /* The cursor is advanced with a paren-aware walker that respects     */
-  /* string literals, so forms whose values contain ( or ) are handled  */
-  /* correctly.                                                         */
-  /* ------------------------------------------------------------------ */
-  {
-    char *src_path = module_name_to_path(mod_name);
-    FILE *sf = src_path ? fopen(src_path, "r") : NULL;
-    if (sf) {
-      fseek(sf, 0, SEEK_END);
-      long fsz = ftell(sf);
-      rewind(sf);
-      char *src_buf = malloc(fsz + 1);
-      if (src_buf && fsz > 0) {
-        fread(src_buf, 1, fsz, sf);
-        src_buf[fsz] = '\0';
-        fclose(sf);
-        harvest_source_for_module(ctx->cg.env, mod_name, src_path, src_buf);
-        free(src_buf);
-      } else {
-        if (src_buf)
-          free(src_buf);
-        fclose(sf);
-      }
-    }
-    free(src_path);
-  }
+  /* The compiled exports retain their source ASTs, including docstrings. */
+  char *src_path = module_name_to_path(mod_name);
+  if (src_path)
+    harvest_source_for_module(ctx->cg.env, mod_name, src_path);
+  free(src_path);
 
   if (announce)
     printf("Imported %d symbol(s) from '%s'.\n", count, mod_name);
@@ -8139,6 +7937,7 @@ int repl_attach(uint64_t pid, const MonDiagnosticPolicy *diagnostic_policy) {
 #endif
 }
 
+#if !defined(_WIN32)
 static void repl_normalize_process_name(const char *source, char *normalized,
                                         size_t capacity) {
   size_t used = 0;
@@ -8148,6 +7947,7 @@ static void repl_normalize_process_name(const char *source, char *normalized,
       normalized[used++] = (char)tolower(*p);
   normalized[used] = 0;
 }
+#endif
 
 static bool
 repl_emit_connect_diagnostic(const MonDiagnosticPolicy *diagnostic_policy,

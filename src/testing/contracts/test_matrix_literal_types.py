@@ -1,5 +1,6 @@
 """Matrix literals preserve reader grouping and infer each literal slot."""
 
+import json
 import os
 from pathlib import Path
 import subprocess

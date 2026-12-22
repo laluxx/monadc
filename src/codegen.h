@@ -46,6 +46,7 @@ typedef struct CodegenContext {
   LLVMContextRef context;
   Env *env;
   ModuleContext *module_ctx; // Module system context
+  bool compact_nat_algebra; // exact canonical Data.Nat source implementations
   bool is_top_level;         // Are we generating top-level (global init) code?
   LLVMValueRef init_fn; // The __module_init_<name> function for side-effects
   LLVMValueRef top_level_fn; // The original top-level init, never overwritten

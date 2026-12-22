@@ -1868,6 +1868,23 @@ static bool module_declares_name(AST **expressions, size_t expression_count,
   return false;
 }
 
+static FILE *open_memory_file(void *data, size_t size) {
+#ifdef _WIN32
+  return monad_fmemopen(data, size);
+#else
+  return fmemopen(data, size, "rb");
+#endif
+}
+
+static bool hm_scheme_is_monomorphic(const char *portable_hm_scheme) {
+  TypeScheme *scheme = infer_type_scheme_deserialize(portable_hm_scheme);
+  if (!scheme)
+    return false;
+  bool monomorphic = scheme->quantified_count == 0;
+  scheme_free(scheme);
+  return monomorphic;
+}
+
 static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
                               ImportDecl *import, AST **local_expressions,
                               size_t local_expression_count) {
@@ -2059,10 +2076,10 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
         env_entry_set_source_ast(ent, ast_clone(e->source_ast), true);
       }
       if (e->hm_scheme) {
-        if (e->kind == ENV_ADT_CTOR)
-          (void)env_install_hm_scheme(ctx->env, qn, e->hm_scheme);
-        else
+        if (tc_is_method(ctx->tc_registry, e->local_name))
           (void)env_set_portable_scheme(ctx->env, qn, e->hm_scheme);
+        else
+          (void)env_install_hm_scheme(ctx->env, qn, e->hm_scheme);
       }
       const QttInterfaceContract *qtt_contract =
           compiled_qtt_contract(dep, e->local_name);
@@ -2135,10 +2152,14 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
           env_entry_set_source_ast(ent2, ast_clone(e->source_ast), true);
         }
         if (e->hm_scheme) {
-          if (e->kind == ENV_ADT_CTOR)
+          if (tc_is_method(ctx->tc_registry, e->local_name))
+            (void)env_set_portable_scheme(ctx->env, e->local_name,
+                                          e->hm_scheme);
+          else if (hm_scheme_is_monomorphic(e->hm_scheme))
             (void)env_install_hm_scheme(ctx->env, e->local_name, e->hm_scheme);
           else
-            (void)env_set_portable_scheme(ctx->env, e->local_name, e->hm_scheme);
+            (void)env_set_portable_scheme(ctx->env, e->local_name,
+                                          e->hm_scheme);
         }
         if (qtt_contract && qtt_contract->has_ownership_signature)
           (void)qtt_compiler_register_contract(
@@ -2311,12 +2332,7 @@ static char *cached_core_object_path(const char *module_name, bool test_mode) {
   char path[2048];
   snprintf(path, sizeof(path), "%s/%s%s.module.o", cache, flat,
            test_mode ? ".test" : "");
-  if (file_exists(path))
-    return strdup(path);
-  char module_path[2048];
-  snprintf(module_path, sizeof(module_path), "%s/%s%s.module.mo", cache, flat,
-           test_mode ? ".test" : "");
-  return file_exists(module_path) ? strdup(path) : NULL;
+  return strdup(path);
 }
 
 /*
@@ -2799,7 +2815,7 @@ static CompiledModule *semantic_cache_load(const char *source_path,
       monad_object_read_section(module_path, ".monad.mqti", &embedded_mqti,
                                 &embedded_mqti_size);
   bool use_embedded = !file_exists(path) && embedded;
-  FILE *file = use_embedded ? fmemopen(embedded_sema, embedded_sema_size, "rb")
+  FILE *file = use_embedded ? open_memory_file(embedded_sema, embedded_sema_size)
                             : fopen(path, "rb");
   free(module_path);
   if (!file) {
@@ -3496,8 +3512,10 @@ static CoreModuleList core_primitive_module_stems(void) {
         continue;
 
       char source_path[1280];
-      snprintf(source_path, sizeof(source_path), "%s/%s", dir_path,
-               ent->d_name);
+      int path_length = snprintf(source_path, sizeof(source_path), "%s/%s",
+                                 dir_path, ent->d_name);
+      if (path_length < 0 || (size_t)path_length >= sizeof(source_path))
+        continue;
       FILE *source_file = fopen(source_path, "rb");
       if (!source_file)
         continue;
@@ -4087,11 +4105,10 @@ static CompiledModule *compile_one_inner(const char *source_path,
   int64_t module_t =
       current_module_path ? file_mtime_ns(current_module_path) : 0;
   int64_t compiler_t = file_mtime_ns(g_program_path);
-  /* A library object emitted by an older compiler is not reusable merely
-   * because its Monad source is unchanged.  Code-generation and pattern
-   * lowering fixes must invalidate checkout-local .o files as soon as the
-   * compiler executable is rebuilt. */
-  bool packed_current = !is_main_module && module_t > 0 && module_t > src_t &&
+  /* A packed object emitted by an older compiler is not reusable merely
+   * because its Monad source is unchanged. Main modules still emit fresh
+   * native objects, but may retain a certified .mo link input. */
+  bool packed_current = module_t > 0 && module_t > src_t &&
                         module_t >= compiler_t &&
                         monad_object_verify(current_module_path);
   bool skip_emit =
@@ -4948,10 +4965,11 @@ static CompiledModule *compile_one_inner(const char *source_path,
 
   LLVMValueRef init_fn;
   if (is_main_module) {
-    LLVMTypeRef arguments[] = {LLVMInt32TypeInContext(ctx.context),
-                              LLVMPointerType(LLVMInt8TypeInContext(ctx.context), 0)};
-    LLVMTypeRef mt = LLVMFunctionType(LLVMInt32TypeInContext(ctx.context),
-                                      arguments, 2, 0);
+    LLVMTypeRef arguments[] = {
+        LLVMInt32TypeInContext(ctx.context),
+        LLVMPointerType(LLVMInt8TypeInContext(ctx.context), 0)};
+    LLVMTypeRef mt =
+        LLVMFunctionType(LLVMInt32TypeInContext(ctx.context), arguments, 2, 0);
     init_fn = LLVMAddFunction(ctx.module, "main", mt);
   } else {
     LLVMTypeRef vt =
@@ -4965,14 +4983,18 @@ static CompiledModule *compile_one_inner(const char *source_path,
   ctx.top_level_fn = init_fn;
 
   if (is_main_module) {
-    LLVMTypeRef arguments[] = {LLVMInt32TypeInContext(ctx.context),
-                              LLVMPointerType(LLVMInt8TypeInContext(ctx.context), 0)};
-    LLVMTypeRef registration_type = LLVMFunctionType(
-        LLVMVoidTypeInContext(ctx.context), arguments, 2, 0);
-    LLVMValueRef registration = LLVMGetNamedFunction(ctx.module, "monad_process_init");
+    LLVMTypeRef arguments[] = {
+        LLVMInt32TypeInContext(ctx.context),
+        LLVMPointerType(LLVMInt8TypeInContext(ctx.context), 0)};
+    LLVMTypeRef registration_type =
+        LLVMFunctionType(LLVMVoidTypeInContext(ctx.context), arguments, 2, 0);
+    LLVMValueRef registration =
+        LLVMGetNamedFunction(ctx.module, "monad_process_init");
     if (!registration)
-      registration = LLVMAddFunction(ctx.module, "monad_process_init", registration_type);
-    LLVMValueRef values[] = {LLVMGetParam(init_fn, 0), LLVMGetParam(init_fn, 1)};
+      registration =
+          LLVMAddFunction(ctx.module, "monad_process_init", registration_type);
+    LLVMValueRef values[] = {LLVMGetParam(init_fn, 0),
+                             LLVMGetParam(init_fn, 1)};
     LLVMBuildCall2(ctx.builder, registration_type, registration, values, 2, "");
   }
 
@@ -5530,6 +5552,7 @@ static CompiledModule *compile_one_inner(const char *source_path,
   } else {
     cm = registry_new(mod_name, obj_path, false);
     cm->source_identity = strdup(my_source_path);
+    cm->link_path = packed_current ? strdup(current_module_path) : NULL;
     cm->persistent_core =
         g_batch_mode && source_is_reusable_core_module(my_source_path, source);
   }
@@ -5597,8 +5620,7 @@ static CompiledModule *compile_one_inner(const char *source_path,
           adt_result_name = ent->type->layout_name;
         else if (ent->type->kind == TYPE_APP)
           adt_result_name = ent->type->app_constructor;
-        if (adt_result_name &&
-            strncmp(adt_result_name, "__type_", 7) == 0)
+        if (adt_result_name && strncmp(adt_result_name, "__type_", 7) == 0)
           adt_result_name += 7;
       }
       bool exported_adt_constructor =
@@ -6378,9 +6400,10 @@ static bool compile(CompilerFlags *flags) {
   char *live_archive = live_enabled ? live_archive_path(runtime_archive) : NULL;
   if (live_enabled && (!live_archive || !file_exists(live_archive))) {
     char message[512];
-    snprintf(message, sizeof(message),
-             "linking failed: live evaluator archive not found beside runtime: %s",
-             live_archive ? live_archive : "(null)");
+    snprintf(
+        message, sizeof(message),
+        "linking failed: live evaluator archive not found beside runtime: %s",
+        live_archive ? live_archive : "(null)");
     emit_driver_error(flags, MON_DIAG_LIVE_EVALUATOR_ARCHIVE_MISSING,
                       flags->input_file, NULL, message);
     free(live_archive);
@@ -6523,9 +6546,10 @@ static bool compile(CompilerFlags *flags) {
       rc = cmd_run_executable_with_policy(exec_name, &flags->diagnostic_policy);
     }
   } else {
-    emit_driver_error(
-        flags, MON_DIAG_EXECUTABLE_LINK_FAILED, flags->input_file, NULL,
-        "linking failed: the host linker could not produce the requested executable");
+    emit_driver_error(flags, MON_DIAG_EXECUTABLE_LINK_FAILED, flags->input_file,
+                      NULL,
+                      "linking failed: the host linker could not produce the "
+                      "requested executable");
   }
 
   free(cmd);
