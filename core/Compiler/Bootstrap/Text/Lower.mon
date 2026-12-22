@@ -27,6 +27,7 @@ import Builtin.List
 import Data.Maybe
 import Builtin.String
 import Data.Either
+import Compiler.IR.Names
 import Compiler.IR.Operation
 import Compiler.IR.RuntimeHIR
 import Compiler.Support.Bytes
@@ -56,38 +57,122 @@ text-parameters definition =
 
 ;;; III. Pure intermediate construction state; no mutable compiler globals
 
+| One open block under construction, with the finished blocks before it.
+| Fields: finished blocks, open block name, its parameters, its code, the
+| next local, the next block name, the calls made so far, and the operands
+| already evaluated for an enclosing call, newest first.
+data TextEmission :: Set
+  Emitting : List RuntimeBlock → BlockId → List RuntimeBinder →
+             List RuntimeInstruction → Nat → Nat → List String →
+             List RuntimeAtom → TextEmission
+
 data BuiltExpression :: Set
-  Built : List RuntimeInstruction → RuntimeAtom → Nat → List String →
-          BuiltExpression
-
-built-instructions : BuiltExpression → List RuntimeInstruction
-built-instructions (Built instructions _ _ _) = instructions
-
-built-atom : BuiltExpression → RuntimeAtom
-built-atom (Built _ atom _ _) = atom
-
-built-next : BuiltExpression → Nat
-built-next (Built _ _ next _) = next
-
-built-calls : BuiltExpression → List String
-built-calls (Built _ _ _ calls) = calls
-
+  Built : TextEmission → RuntimeAtom → BuiltExpression
 
 data BuiltArguments :: Set
-  ArgumentsBuilt : List RuntimeInstruction → List RuntimeAtom → Nat →
-                   List String → BuiltArguments
+  ArgumentsBuilt : TextEmission → List RuntimeAtom → BuiltArguments
 
-argument-code : BuiltArguments → List RuntimeInstruction
-argument-code (ArgumentsBuilt code _ _ _) = code
+emission-start : TextEmission
+emission-start = Emitting [] 0 [] [] 0 1 [] []
 
-argument-atoms : BuiltArguments → List RuntimeAtom
-argument-atoms (ArgumentsBuilt _ atoms _ _) = atoms
+emit-primitive : TextEmission → RuntimeType → Operation →
+                 List RuntimeAtom → BuiltExpression
+emit-primitive (Emitting done name params code local block calls held)
+  representation operation atoms =
+  Built (Emitting done name params
+    (Builtin.List._++_ code
+      (HPrimitive (RuntimeBind local representation) operation atoms ∷ []))
+    (S local) block calls held) (LocalAtom local)
 
-argument-next : BuiltArguments → Nat
-argument-next (ArgumentsBuilt _ _ next _) = next
+emit-call : TextEmission → String → List RuntimeAtom → BuiltExpression
+emit-call (Emitting done name params code local block calls held) target
+  atoms =
+  Built (Emitting done name params
+    (Builtin.List._++_ code
+      (HCall (RuntimeBind local Signed64) target atoms ∷ []))
+    (S local) block (Builtin.List._++_ calls (target ∷ [])) held)
+    (LocalAtom local)
 
-argument-calls : BuiltArguments → List String
-argument-calls (ArgumentsBuilt _ _ _ names) = names
+finish-emission : TextEmission → RuntimeTerminator → List RuntimeBlock
+finish-emission (Emitting done name params code _ _ _ _) terminator =
+  Builtin.List._++_ done (HBlock name params code terminator ∷ [])
+
+emission-calls : TextEmission → List String
+emission-calls (Emitting _ _ _ _ _ _ calls _) = calls
+
+emission-local : TextEmission → Nat
+emission-local (Emitting _ _ _ _ local _ _ _) = local
+
+emission-block : TextEmission → Nat
+emission-block (Emitting _ _ _ _ _ block _ _) = block
+
+emission-held : TextEmission → List RuntimeAtom
+emission-held (Emitting _ _ _ _ _ _ _ held) = held
+
+reserve-blocks : TextEmission → Nat → TextEmission
+reserve-blocks (Emitting done name params code local block calls held) count =
+  Emitting done name params code local (nat-add block count) calls held
+
+hold-operand : TextEmission → RuntimeAtom → TextEmission
+hold-operand (Emitting done name params code local block calls held) atom =
+  Emitting done name params code local block calls (atom ∷ held)
+
+release-operand : TextEmission → List RuntimeAtom → BuiltArguments
+release-operand state atoms =
+  emission-held state
+    | [] = ArgumentsBuilt state atoms
+    | (atom ∷ held) = ArgumentsBuilt (replace-held state held) (atom ∷ atoms)
+
+replace-held : TextEmission → List RuntimeAtom → TextEmission
+replace-held (Emitting done name params code local block calls _) held =
+  Emitting done name params code local block calls held
+
+
+| RuntimeHIR locals are visible only in their own block. A held local must
+| therefore enter each new block as a parameter with a fresh identity;
+| literals and function parameters are visible everywhere.
+held-locals : List RuntimeAtom → List RuntimeAtom
+held-locals [] = []
+held-locals (LocalAtom name ∷ rest) = LocalAtom name ∷ held-locals rest
+held-locals (_ ∷ rest) = held-locals rest
+
+held-binders : List RuntimeAtom → Nat → List RuntimeBinder
+held-binders [] _ = []
+held-binders (LocalAtom _ ∷ rest) next =
+  RuntimeBind next Signed64 ∷ held-binders rest (S next)
+held-binders (_ ∷ rest) next = held-binders rest next
+
+rename-held : List RuntimeAtom → Nat → List RuntimeAtom
+rename-held [] _ = []
+rename-held (LocalAtom _ ∷ rest) next =
+  LocalAtom next ∷ rename-held rest (S next)
+rename-held (atom ∷ rest) next = atom ∷ rename-held rest next
+
+| Close the open block, then open another that receives the held operands.
+emit-block : TextEmission → RuntimeTerminator → BlockId →
+             List RuntimeAtom → TextEmission
+emit-block state terminator name held =
+  open-block (finish-emission state terminator) name [] held
+    (emission-local state) state
+
+open-block : List RuntimeBlock → BlockId → List RuntimeBinder →
+             List RuntimeAtom → Nat → TextEmission → TextEmission
+open-block done name leading held local state =
+  Emitting done name
+    (Builtin.List._++_ leading (held-binders held local)) []
+    (nat-add local (length (held-locals held)))
+    (emission-block state) (emission-calls state) (rename-held held local)
+
+jump-with : BlockId → RuntimeAtom → TextEmission → RuntimeTerminator
+jump-with target atom state =
+  HJump (HTarget target (atom ∷ held-locals (emission-held state)))
+
+join-emission : TextEmission → RuntimeAtom → BlockId → BuiltExpression
+join-emission state atom join =
+  Built (open-block (finish-emission state (jump-with join atom state)) join
+    (RuntimeBind (emission-local state) Signed64 ∷ [])
+    (emission-held state) (S (emission-local state)) state)
+    (LocalAtom (emission-local state))
 
 
 ;;; IV. Resolve calls by the checked text declarations, never a name guess
@@ -101,55 +186,88 @@ known-callee-arity name declarations =
 
 ;;; V. Left-to-right expression lowering, rejecting unknown names
 
-lower-expression : TextDefinition → List TextDefinition → Nat →
+lower-expression : TextDefinition → List TextDefinition → TextEmission →
                    TextExpression → Either TextFrontendError BuiltExpression
-lower-expression caller declarations next (NumberExpression value span) =
+lower-expression caller declarations state (NumberExpression value span) =
   if signed64-literal? value
-  then Right (Built [] (LiteralAtom value) next [])
+  then Right (Built state (LiteralAtom value))
   else Left (LiteralOutOfRange span)
-lower-expression caller declarations next (VariableExpression name _) =
+lower-expression caller declarations state (VariableExpression name _) =
   lookup-binder name (definition-parameters caller) 0
     | Nothing = Left (UnboundTextVariable (definition-name caller) name)
-    | Just identity = Right (Built [] (ParamAtom identity) next [])
-lower-expression caller declarations next
-  (PrimitiveExpression operation arguments span) =
-  if not (nat-equal? (length arguments) (operation-arity operation))
-  then Left (PrimitiveArityMismatch (definition-name caller)
-        (operation-arity operation) (length arguments))
-  else lower-arguments caller declarations next arguments
-    | Left err = Left err
-    | Right (ArgumentsBuilt code atoms finish calls) =
-        Right (Built (Builtin.List._++_ code
-          (HPrimitive (RuntimeBind finish Signed64) operation atoms ∷ []))
-          (LocalAtom finish) (S finish) calls)
-lower-expression caller declarations next
+    | Just identity = Right (Built state (ParamAtom identity))
+lower-expression caller declarations state
+  (PrimitiveExpression operation arguments _) =
+  lower-operation caller declarations state Signed64 operation arguments
+lower-expression caller declarations state
   (ApplyExpression target arguments _) =
   known-callee-arity target declarations
     | Nothing = Left (UnresolvedTextFunction (definition-name caller) target)
     | Just expected =
         if not (nat-equal? expected (length arguments))
         then Left (CallArityMismatch target expected (length arguments))
-        else lower-arguments caller declarations next arguments
+        else lower-arguments caller declarations state arguments
           | Left err = Left err
-          | Right (ArgumentsBuilt code atoms finish calls) =
-              Right (Built (Builtin.List._++_ code
-                (HCall (RuntimeBind finish Signed64) target atoms ∷ []))
-                (LocalAtom finish) (S finish)
-                (Builtin.List._++_ calls (target ∷ [])))
-
-lower-arguments : TextDefinition → List TextDefinition → Nat →
-                  List TextExpression → Either TextFrontendError BuiltArguments
-lower-arguments _ _ next [] = Right (ArgumentsBuilt [] [] next [])
-lower-arguments caller declarations next (first ∷ rest) =
-  lower-expression caller declarations next first
+          | Right (ArgumentsBuilt after atoms) =
+              Right (emit-call after target atoms)
+lower-expression caller declarations state
+  (ConditionalExpression operation operands consequent alternative _) =
+  lower-operation caller declarations state Boolean64 operation operands
     | Left err = Left err
-    | Right (Built code atom afterFirst calledFirst) =
-        lower-arguments caller declarations afterFirst rest
+    | Right (Built tested test) =
+        lower-branches caller declarations tested test
+          (emission-block tested) consequent alternative
+
+lower-operation : TextDefinition → List TextDefinition → TextEmission →
+                  RuntimeType → Operation → List TextExpression →
+                  Either TextFrontendError BuiltExpression
+lower-operation caller declarations state representation operation arguments =
+  if not (nat-equal? (length arguments) (operation-arity operation))
+  then Left (PrimitiveArityMismatch (definition-name caller)
+        (operation-arity operation) (length arguments))
+  else lower-arguments caller declarations state arguments
+    | Left err = Left err
+    | Right (ArgumentsBuilt after atoms) =
+        Right (emit-primitive after representation operation atoms)
+
+| Three consecutive names: consequent, alternative, and the join whose
+| first parameter receives the chosen value. Only the taken arm runs.
+lower-branches : TextDefinition → List TextDefinition → TextEmission →
+                 RuntimeAtom → BlockId → TextExpression → TextExpression →
+                 Either TextFrontendError BuiltExpression
+lower-branches caller declarations tested test first consequent alternative =
+  lower-expression caller declarations
+    (emit-block (reserve-blocks tested 3)
+      (branch-with test first (held-locals (emission-held tested)))
+      first (emission-held tested))
+    consequent
+    | Left err = Left err
+    | Right (Built taken chosen) =
+        lower-expression caller declarations
+          (emit-block taken (jump-with (S (S first)) chosen taken)
+            (S first) (emission-held tested))
+          alternative
           | Left err = Left err
-          | Right (ArgumentsBuilt moreCode moreAtoms afterRest calledRest) =
-              Right (ArgumentsBuilt (Builtin.List._++_ code moreCode)
-                (atom ∷ moreAtoms) afterRest
-                (Builtin.List._++_ calledFirst calledRest))
+          | Right (Built other fallback) =
+              Right (join-emission other fallback (S (S first)))
+
+branch-with : RuntimeAtom → BlockId → List RuntimeAtom → RuntimeTerminator
+branch-with test first atoms =
+  HBranch test (HTarget first atoms) (HTarget (S first) atoms)
+
+| Each operand is held while its successors are evaluated, then released in
+| reverse, so a conditional among them renames every earlier operand.
+lower-arguments : TextDefinition → List TextDefinition → TextEmission →
+                  List TextExpression → Either TextFrontendError BuiltArguments
+lower-arguments _ _ state [] = Right (ArgumentsBuilt state [])
+lower-arguments caller declarations state (first ∷ rest) =
+  lower-expression caller declarations state first
+    | Left err = Left err
+    | Right (Built after atom) =
+        lower-arguments caller declarations (hold-operand after atom) rest
+          | Left err = Left err
+          | Right (ArgumentsBuilt final atoms) =
+              Right (release-operand final atoms)
 
 
 ;;; VI. Source-derived foreign signature without host-world permission
@@ -188,21 +306,21 @@ foreign-from-names definitions (name ∷ rest) =
     | Just contract = contract ∷ foreign-from-names definitions rest
 
 
-;;; VII. A declared function becomes one immutable basic block
+;;; VII. A declared function becomes a closed control-flow graph
 
 lower-definition : List TextDefinition → TextDefinition →
                    Either TextFrontendError RuntimeFunction
 lower-definition declarations definition =
-  lower-expression definition declarations 0 (definition-body definition)
+  lower-expression definition declarations emission-start
+    (definition-body definition)
     | Left err = Left err
-    | Right built =
+    | Right (Built final atom) =
         Right (HFunction (definition-name definition) 0
           (text-parameters definition)
           (foreign-from-names declarations
-            (unique-first-occurrences (built-calls built)))
+            (unique-first-occurrences (emission-calls final)))
           Signed64
-          [HBlock 0 [] (built-instructions built)
-            (HReturn (built-atom built))])
+          (finish-emission final (HReturn atom)))
 
 
 data LoweredTextModule :: Set

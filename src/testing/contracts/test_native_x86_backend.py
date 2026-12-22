@@ -280,6 +280,43 @@ class NativeX86BackendContracts(unittest.TestCase):
             self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
             self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, 42)
 
+    def test_conditionals_and_recursion_run_natively(self):
+        programs = {
+            "fib": (55, """module Fib where
+fib : Signed64 -> Signed64
+fib n = if less(n, 2) then n else add(fib(sub(n, 1)), fib(sub(n, 2)))
+main : Signed64
+main = fib(10)
+"""),
+            # Operands evaluated before a conditional stay live across it.
+            "held": (42, """module Held where
+clamp : Signed64 -> Signed64 -> Signed64 -> Signed64
+clamp low high x = if less(x, low) then low else if less(high, x) then high else x
+gcd : Signed64 -> Signed64 -> Signed64
+gcd a b = if equal(a, b) then a else if less(a, b) then gcd(a, sub(b, a)) else gcd(sub(a, b), b)
+main : Signed64
+main = add(mul(clamp(0, 5, 99), 6), add(gcd(48, 36), add(clamp(-3, 5, -9), if equal(1, 2) then 100 else 3)))
+"""),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-branches-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_comparisons_are_only_conditional_tests(self):
+        bodies = {"value": "less(1, 2)", "arithmetic": "if add(1, 2) then 1 else 2",
+                  "dangling": "if less(1, 2) then 1"}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-tests-") as td:
+            for name, body in bodies.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Bad where\nmain : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertFalse(output.exists())
+
     def test_rejection_preserves_existing_output_and_rejects_emit_conflicts(self):
         with tempfile.TemporaryDirectory(prefix="monadc-owned-rejection-") as td:
             work = Path(td)

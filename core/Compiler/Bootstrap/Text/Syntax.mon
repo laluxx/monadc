@@ -89,6 +89,8 @@ token-span : TextToken → TextSpan
 token-span (Token _ span) = span
 
 
+| A comparison exists only as the test of a conditional, so its Boolean64
+| result can never be used as a Signed64 value.
 data TextExpression :: Set
   NumberExpression : Int → TextSpan → TextExpression
   VariableExpression : String → TextSpan → TextExpression
@@ -96,12 +98,15 @@ data TextExpression :: Set
                         TextExpression
   ApplyExpression : String → List TextExpression → TextSpan →
                     TextExpression
+  ConditionalExpression : Operation → List TextExpression → TextExpression →
+                          TextExpression → TextSpan → TextExpression
 
 expression-span : TextExpression → TextSpan
 expression-span (NumberExpression _ span) = span
 expression-span (VariableExpression _ span) = span
 expression-span (PrimitiveExpression _ _ span) = span
 expression-span (ApplyExpression _ _ span) = span
+expression-span (ConditionalExpression _ _ _ _ span) = span
 
 
 data TextDefinition :: Set
