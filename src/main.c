@@ -2193,6 +2193,17 @@ static bool declare_externals(CodegenContext *ctx, CompiledModule *dep,
   return true;
 }
 
+static uint64_t semantic_cache_compiler_hash(void);
+
+/* Timestamp ordering cannot identify a compiler: an older checkout binary
+ * may run after a newer one. Keep default Core code private to its producer.
+ * An explicit cache directory remains a caller-owned namespace. */
+static void default_core_cache_path(char *path, size_t capacity,
+                                    const char *home) {
+  snprintf(path, capacity, "%s/.cache/monad/core/%016llx", home,
+           (unsigned long long)semantic_cache_compiler_hash());
+}
+
 static char *get_obj_path(const char *source_path, bool is_main_module,
                           bool test_mode) {
   const char *home = getenv("HOME");
@@ -2241,8 +2252,9 @@ static char *get_obj_path(const char *source_path, bool is_main_module,
       snprintf(cache_dir, sizeof(cache_dir), "%s", core_cache_override);
       monad_mkdir(cache_dir);
     } else {
-      snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/monad/core", home);
       ensure_cache_dir(home);
+      default_core_cache_path(cache_dir, sizeof(cache_dir), home);
+      monad_mkdir(cache_dir);
     }
 
     char obj[4096];
@@ -2282,7 +2294,7 @@ static char *cached_core_object_path(const char *module_name, bool test_mode) {
   if (override && *override)
     snprintf(cache, sizeof(cache), "%s", override);
   else if (home && *home)
-    snprintf(cache, sizeof(cache), "%s/.cache/monad/core", home);
+    default_core_cache_path(cache, sizeof(cache), home);
   else
     return NULL;
   char flat[512];
@@ -2319,7 +2331,7 @@ static bool is_persistent_core_object(const char *path) {
   const char *cache = (override && override[0]) ? override : NULL;
   if (!cache && home && home[0]) {
     static char home_cache[1024];
-    snprintf(home_cache, sizeof(home_cache), "%s/.cache/monad/core", home);
+    default_core_cache_path(home_cache, sizeof(home_cache), home);
     cache = home_cache;
   }
   if (!path || !cache || !cache[0])
@@ -3049,7 +3061,7 @@ static void append_cached_core_objects(const char ***objects, size_t *count,
   if (override && override[0])
     snprintf(cache_path, sizeof(cache_path), "%s", override);
   else if (home && home[0])
-    snprintf(cache_path, sizeof(cache_path), "%s/.cache/monad/core", home);
+    default_core_cache_path(cache_path, sizeof(cache_path), home);
   else
     return;
 

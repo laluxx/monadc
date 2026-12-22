@@ -5,6 +5,11 @@ Run `./make all`, then
 These contracts compile and execute ordinary Monad programs with the checkout
 compiler; they do not establish that the source-owned x86-64 backend works.
 
+Default Core object caches belong to the producing compiler's content identity.
+Timestamp order alone cannot distinguish binaries from separate worktrees.
+An explicit `MONAD_CORE_CACHE` directory remains a caller-owned namespace.
+`test_semantic_module_cache` covers older binaries and cache separation.
+
 The contracts preserve these boundaries:
 
 - Indexed `data ... :: Set` declarations use their indexed constructor scan.
