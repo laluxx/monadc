@@ -4,8 +4,7 @@ import Builtin.String
 import Builtin.List
 import Builtin.Nat
 import Data.Either
-import Compiler.Bootstrap.Text.Lex
-import Compiler.Bootstrap.Text.Parse
+import Compiler.Reader.Surface
 import Compiler.Bootstrap.Text.Resolve
 import Compiler.Bootstrap.Text.Lower
 import Compiler.Bootstrap.Text.Report
@@ -65,16 +64,17 @@ native-text-image lowered =
 
 
 compile-word-native : String → Either String ByteVector
-compile-word-native source =
-  lex-monad-text source
-    | Left err = Left (primStringAppend "lexer: " (text-error-message err))
-    | Right tokens =
-        parse-monad-module 256 tokens
-          | Left err = Left (primStringAppend "parser: " (text-error-message err))
-          | Right syntax =
-              resolve-text-module syntax
-                | Left err = Left (primStringAppend "resolver: " (text-error-message err))
-                | Right resolved =
-                    lower-text-module resolved
-                      | Left err = Left (primStringAppend "lowering: " (text-error-message err))
-                      | Right lowered = native-text-image lowered
+compile-word-native source = compile-surface (read-surface source)
+
+compile-surface : Surfaced → Either String ByteVector
+compile-surface (Misread message) = Left (primStringAppend "parser: " message)
+compile-surface (Rejected err) = Left (primStringAppend "parser: " (text-error-message err))
+compile-surface (Unsupported form) =
+  Left (primStringAppend "surface: the native backend does not support " (primStringAppend form " yet"))
+compile-surface (Surface syntax) =
+  resolve-text-module syntax
+    | Left err = Left (primStringAppend "resolver: " (text-error-message err))
+    | Right resolved =
+        lower-text-module resolved
+          | Left err = Left (primStringAppend "lowering: " (text-error-message err))
+          | Right lowered = native-text-image lowered

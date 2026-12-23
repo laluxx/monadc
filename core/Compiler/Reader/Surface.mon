@@ -1,0 +1,422 @@
+;;; Surface.mon --- From the reader's tree to the native compiler's source
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader surface native
+
+;;; Commentary:
+
+| The reader accepts all of Monad and the native backend a small part. This
+| stage takes the declarations it can compile and names the first form that
+| it cannot, so that a program outside the subset is never a syntax error.
+|
+| Operators are grouped here, by precedence, since the reader leaves chains
+| as they were written.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Data.Maybe
+import Data.Either
+import Builtin.String
+import Compiler.IR.Operation
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Lex
+import Compiler.Bootstrap.Text.Parse
+import Compiler.Bootstrap.Text.Match
+import Compiler.Bootstrap.Text.Report
+import Compiler.Reader.Scan
+import Compiler.Reader.Layout
+import Compiler.Reader.Expression
+import Compiler.Reader.Declaration
+
+module Compiler.Reader.Surface where
+
+
+;;; I. Places
+
+placed-position : Placed → TextPosition
+placed-position (Place _ _ line column _) = At 0 line column
+
+placed-span : Placed → TextSpan
+placed-span placed = Between (placed-position placed) (placed-position placed)
+
+| Where an expression starts.
+expr-span : Expr → TextSpan
+expr-span (Atom placed) = placed-span placed
+expr-span (Operator placed) = placed-span placed
+expr-span (Bracket placed _) = placed-span placed
+expr-span (Call head _) = expr-span head
+expr-span (Chain (first ∷ _)) = expr-span first
+expr-span (Choice condition _ _) = expr-span condition
+expr-span (Binding name _ _) = expr-span name
+expr-span (Lambda (first ∷ _) _) = expr-span first
+expr-span (Match subject _) = expr-span subject
+expr-span (Alternative pattern _) = expr-span pattern
+expr-span (Block first _) = expr-span first
+expr-span (Wrong _ (tree ∷ _)) = tree-span tree
+expr-span _ = Between (At 0 1 1) (At 0 1 1)
+
+tree-span : Tree → TextSpan
+tree-span (Leaf placed) = placed-span placed
+tree-span (Group placed _ _) = placed-span placed
+tree-span (Line _ (first ∷ _) _) = tree-span first
+tree-span _ = Between (At 0 1 1) (At 0 1 1)
+
+
+;;; II. Names and numbers
+
+| A number is read by the scalar rules of the previous front end.
+atom-expression : Placed → Either TextFrontendError TextExpression
+atom-expression placed =
+  atom-of-kind (placed-kind placed) (word placed) (placed-span placed)
+
+atom-of-kind : LexemeKind → String → TextSpan →
+               Either TextFrontendError TextExpression
+atom-of-kind Name name span = named-expression name span
+atom-of-kind _ _ span = Left (UnexpectedToken span "expression")
+
+named-expression : String → TextSpan → Either TextFrontendError TextExpression
+named-expression name span =
+  if primStringEquality name "true" then Right (BooleanExpression True span)
+  else if primStringEquality name "false" then Right (BooleanExpression False span)
+  else numbered-expression name span (number-of name)
+
+numbered-expression : String → TextSpan → Maybe Int →
+                      Either TextFrontendError TextExpression
+numbered-expression _ span (Just value) = Right (NumberExpression value span)
+numbered-expression name span Nothing = Right (VariableExpression name span)
+
+| Lexing the word again keeps one definition of what a number is.
+number-of : String → Maybe Int
+number-of name = number-in (lex-monad-text name)
+
+number-in : Either TextFrontendError (List TextToken) → Maybe Int
+number-in (Right (Token (NumberToken value) _ ∷ [])) = Just (pos value)
+number-in (Right (Token MinusToken _ ∷ (Token (NumberToken value) _ ∷ []))) =
+  Just (negate (pos value))
+number-in _ = Nothing
+
+
+;;; III. Operators
+
+| How tightly an operator binds, or nothing for one the backend lacks.
+binding-power : String → Maybe Nat
+binding-power "*" = Just 7
+binding-power "+" = Just 6
+binding-power "-" = Just 6
+binding-power "==" = Just 4
+binding-power "=" = Just 4
+binding-power "<" = Just 4
+binding-power "and" = Just 3
+binding-power "or" = Just 2
+binding-power _ = Nothing
+
+operation-name : String → String
+operation-name "*" = "mul"
+operation-name "+" = "add"
+operation-name "-" = "sub"
+operation-name "==" = "equal"
+operation-name "=" = "equal"
+operation-name "<" = "less"
+operation-name name = name
+
+| What grouping has read, and the parts after it.
+data Grouped :: Set
+  Grouping : TextExpression → List Expr → Grouped
+
+group : Nat → List Expr → Either TextFrontendError Grouped
+group _ [] = Left (MissingToken (At 0 1 1) "expression")
+group power (first ∷ rest) =
+  surface first
+    | Left error = Left error
+    | Right left = group-rest power left rest
+
+| All operators group to the left, except that `and` and `or` read the same
+| either way.
+group-rest : Nat → TextExpression → List Expr → Either TextFrontendError Grouped
+group-rest power left (Operator placed ∷ rest) =
+  group-operator power left placed rest (binding-power (word placed))
+group-rest _ left rest = Right (Grouping left rest)
+
+group-operator : Nat → TextExpression → Placed → List Expr → Maybe Nat →
+                 Either TextFrontendError Grouped
+group-operator _ _ placed _ Nothing =
+  Left (UnresolvedTextFunction (word placed) (word placed))
+group-operator power left placed rest (Just tight) =
+  group-tighter power tight left placed rest
+
+group-tighter : Nat → Nat → TextExpression → Placed → List Expr →
+                Either TextFrontendError Grouped
+group-tighter power tight left placed rest =
+  if nat-leq? tight power then Right (Grouping left (add-expr (Operator placed) rest))
+  else group-right power left placed (group tight rest)
+
+group-right : Nat → TextExpression → Placed → Either TextFrontendError Grouped →
+              Either TextFrontendError Grouped
+group-right _ _ _ (Left error) = Left error
+group-right power left placed (Right (Grouping right remaining)) =
+  group-joined power remaining
+    (classify-text-application (operation-name (word placed)) (left ∷ (right ∷ [])) (placed-span placed))
+
+group-joined : Nat → List Expr → Either TextFrontendError TextExpression →
+               Either TextFrontendError Grouped
+group-joined _ _ (Left error) = Left error
+group-joined power remaining (Right value) = group-rest power value remaining
+
+
+;;; IV. Expressions
+
+surface : Expr → Either TextFrontendError TextExpression
+surface (Atom placed) = atom-expression placed
+surface (Bracket placed (only ∷ [])) = bracket-expression placed only
+surface (Call (Atom placed) arguments) = call placed (call-arguments arguments)
+surface (Chain parts) = whole-group (group 0 parts)
+surface (Choice condition yes no) =
+  surface condition
+    | Left error = Left error
+    | Right test =
+        surface yes
+          | Left error = Left error
+          | Right consequent =
+              surface no
+                | Left error = Left error
+                | Right alternative =
+                    Right (ConditionalExpression test consequent alternative (expr-span condition))
+surface (Binding (Atom placed) value body) =
+  surface value
+    | Left error = Left error
+    | Right bound =
+        surface body
+          | Left error = Left error
+          | Right result =
+              Right (LetExpression (word placed) bound result (placed-span placed))
+surface (Wrong message trees) = Left (UnexpectedToken (expr-span (Wrong message trees)) message)
+surface expr = Left (UnexpectedToken (expr-span expr) "expression")
+
+bracket-expression : Placed → Expr → Either TextFrontendError TextExpression
+bracket-expression placed only =
+  if word? "(" placed then surface only
+  else Left (UnexpectedToken (placed-span placed) "expression")
+
+whole-group : Either TextFrontendError Grouped →
+              Either TextFrontendError TextExpression
+whole-group (Left error) = Left error
+whole-group (Right (Grouping expression [])) = Right expression
+whole-group (Right (Grouping _ (part ∷ _))) =
+  Left (UnexpectedToken (expr-span part) "operator")
+
+| `f(a, b)`, with nothing before the bracket, lists the arguments of `f`.
+call-arguments : List Expr → List Expr
+call-arguments (Bracket placed parts ∷ []) =
+  if touching? placed then parts else add-expr (Bracket placed parts) []
+call-arguments arguments = arguments
+
+touching? : Placed → Bool
+touching? (Place [] _ _ _ (Lex _ text)) = primStringEquality text "("
+touching? _ = False
+
+call : Placed → List Expr → Either TextFrontendError TextExpression
+call placed arguments =
+  surface-all [] arguments
+    | Left error = Left error
+    | Right values =
+        classify-text-application (operation-name (word placed)) values (placed-span placed)
+
+surface-all : List TextExpression → List Expr →
+              Either TextFrontendError (List TextExpression)
+surface-all done [] = Right (reverse-bootstrap-list done)
+surface-all done (expr ∷ rest) =
+  surface expr
+    | Left error = Left error
+    | Right value = surface-all (value ∷ done) rest
+
+
+;;; V. Types and patterns
+
+type-chain : Expr → Either TextFrontendError (List String)
+type-chain (Atom placed) = Right (word placed ∷ [])
+type-chain (Chain parts) = type-parts [] parts
+type-chain expr = Left (UnexpectedToken (expr-span expr) "a type the backend has")
+
+type-parts : List String → List Expr → Either TextFrontendError (List String)
+type-parts done (Atom placed ∷ []) =
+  Right (reverse-bootstrap-list (word placed ∷ done))
+type-parts done (Atom placed ∷ (Operator arrow ∷ rest)) =
+  if arrow? arrow then type-parts (word placed ∷ done) rest
+  else Left (UnexpectedToken (placed-span arrow) "type after ->")
+type-parts _ (part ∷ _) =
+  Left (UnexpectedToken (expr-span part) "a type the backend has")
+type-parts _ [] = Left (MissingToken (At 0 1 1) "type after ->")
+
+patterns : List TextPattern → List Expr →
+           Either TextFrontendError (List TextPattern)
+patterns done [] = Right (reverse-bootstrap-list done)
+patterns done (Atom placed ∷ rest) =
+  patterns (atom-pattern (word placed) (placed-span placed) ∷ done) rest
+patterns _ (expr ∷ _) = Left (UnexpectedToken (expr-span expr) "pattern or =")
+
+atom-pattern : String → TextSpan → TextPattern
+atom-pattern name span = number-pattern name span (number-of name)
+
+number-pattern : String → TextSpan → Maybe Int → TextPattern
+number-pattern _ span (Just value) = NumberPattern value span
+number-pattern name span Nothing = word-pattern name span
+
+
+;;; VI. Functions
+
+| A signature owns the equations directly after it.
+data Clauses :: Set
+  ClausesOf : List TextClause → List Decl → Clauses
+
+clauses-of : String → List TextClause → List Decl →
+             Either TextFrontendError Clauses
+clauses-of name done (Equation (Atom placed) body ∷ rest) =
+  own-clause name done placed [] body (Equation (Atom placed) body ∷ rest) rest
+clauses-of name done (Equation (Call (Atom placed) arguments) body ∷ rest) =
+  own-clause name done placed arguments body
+    (Equation (Call (Atom placed) arguments) body ∷ rest) rest
+clauses-of _ done rest = Right (ClausesOf (reverse-bootstrap-list done) rest)
+
+own-clause : String → List TextClause → Placed → List Expr → Expr →
+             List Decl → List Decl → Either TextFrontendError Clauses
+own-clause name done placed arguments body here rest =
+  if primStringEquality name (word placed)
+  then matched-clause name done placed body rest (patterns [] arguments)
+  else Right (ClausesOf (reverse-bootstrap-list done) here)
+
+matched-clause : String → List TextClause → Placed → Expr → List Decl →
+                 Either TextFrontendError (List TextPattern) →
+                 Either TextFrontendError Clauses
+matched-clause _ _ _ _ _ (Left error) = Left error
+matched-clause name done placed body rest (Right matched) =
+  surface body
+    | Left error = Left error
+    | Right value =
+        clauses-of name (Clause matched value (placed-span placed) ∷ done) rest
+
+| The constructors of an enumeration; each must have the type's own name.
+constructors-of : String → List String → List Decl →
+                  Either TextFrontendError (List String)
+constructors-of _ done [] = Right (reverse-bootstrap-list done)
+constructors-of typ done (Signature (Atom placed) (Atom result) ∷ rest) =
+  if word? typ result then constructors-of typ (word placed ∷ done) rest
+  else Left (UnexpectedToken (placed-span result) typ)
+constructors-of typ _ (Signature _ result ∷ _) =
+  Left (UnexpectedToken (expr-span result) typ)
+constructors-of typ _ _ = Left (ForbiddenSourceFeature typ)
+
+
+;;; VII. Modules
+
+| A module, or the reason that this stage has for not compiling it.
+data Surfaced :: Set
+  Surface : TextModule → Surfaced
+  Rejected : TextFrontendError → Surfaced
+  Unsupported : String → Surfaced
+  Misread : String → Surfaced
+
+surface-module : List Decl → Surfaced
+surface-module decls = sound-module decls (decls-fault decls)
+
+| A fault anywhere is reported before anything that is merely unsupported.
+sound-module : List Decl → String → Surfaced
+sound-module (ModuleHead trees ∷ rest) "" = module-named trees rest
+sound-module (Import _ ∷ _) "" = Unsupported "imports"
+sound-module _ "" = Misread "expected a module"
+sound-module _ message = Misread message
+
+module-named : List Tree → List Decl → Surfaced
+module-named (Leaf name ∷ (Leaf separator ∷ [])) rest =
+  if word? "where" separator then module-body (word name) [] [] rest
+  else Unsupported "this module header"
+module-named _ _ = Unsupported "this module header"
+
+module-body : String → List TextData → List TextFunction → List Decl → Surfaced
+module-body _ _ [] [] = Rejected (ForbiddenSourceFeature "empty compiler bootstrap module")
+module-body name types functions [] =
+  elaborate-module name (reverse-bootstrap-list types) (reverse-bootstrap-list functions)
+    | Left error = Rejected error
+    | Right elaborated = Surface elaborated
+module-body name types functions (Signature (Atom placed) typ ∷ rest) =
+  type-chain typ
+    | Left error = Rejected error
+    | Right chain = function-body name types functions placed chain (clauses-of (word placed) [] rest)
+module-body name types functions (Family (Atom placed) (Atom kind) constructors ∷ rest) =
+  constructors-of (word placed) [] constructors
+    | Left error = Rejected error
+    | Right names =
+        module-body name (Data (word placed) names (placed-span placed) ∷ types) functions rest
+module-body _ _ _ (Equation head _ ∷ _) =
+  Rejected (UnexpectedToken (expr-span head) "a type declaration before this")
+module-body _ _ _ (decl ∷ _) = Unsupported (decl-name decl)
+
+function-body : String → List TextData → List TextFunction → Placed →
+                List String → Either TextFrontendError Clauses → Surfaced
+function-body _ _ _ _ _ (Left error) = Rejected error
+function-body _ _ _ placed _ (Right (ClausesOf [] _)) =
+  Rejected (UnexpectedToken (placed-span placed) "type declaration must match the definition")
+function-body name types functions placed chain (Right (ClausesOf clauses rest)) =
+  module-body name types
+    (Function (word placed) chain clauses (placed-span placed) ∷ functions) rest
+
+decl-name : Decl → String
+decl-name (Import _) = "imports"
+decl-name (Signature _ _) = "this signature"
+decl-name (Family _ _ _) = "a data type with parameters"
+decl-name (Sum _ _) = "a sum written with ="
+decl-name (Alias _ _) = "type aliases"
+decl-name (Fixity _) = "operator declarations"
+decl-name (Procedure _ _ _) = "define"
+decl-name (Class _ _) = "type classes"
+decl-name (Instance _ _) = "instances"
+decl-name (Tests _) = "tests"
+decl-name (Include _) = "include"
+decl-name (Record _ _ _) = "records"
+decl-name (Mutual _) = "mutual groups"
+decl-name (Where _ _) = "local definitions"
+decl-name (Statement _) = "an expression outside a definition"
+decl-name _ = "this form"
+
+
+;;; VIII. Text
+
+read-surface : String → Surfaced
+read-surface source = surface-placement (place (scan (primStringToList source)))
+
+surface-placement : Placement → Surfaced
+surface-placement (Placements placed _) =
+  sound-placement placed (broken-lexeme placed)
+
+sound-placement : List Placed → Maybe Placed → Surfaced
+sound-placement placed Nothing = paired-placement placed (unpaired [] placed)
+sound-placement _ (Just broken) = Rejected (unterminated (word broken) (placed-position broken))
+
+paired-placement : List Placed → Maybe Placed → Surfaced
+paired-placement placed Nothing = surface-module (declarations (arrange placed))
+paired-placement _ (Just bracket) =
+  Rejected (UnexpectedToken (placed-span bracket) "a partner for this bracket")
+
+unterminated : String → TextPosition → TextFrontendError
+unterminated text position =
+  if quoted-first? (primStringToList text) then UnterminatedString position
+  else UnterminatedComment position
+
+quoted-first? : List Char → Bool
+quoted-first? (c ∷ _) = nat-equal? (scalar c) 34
+quoted-first? [] = False
+
+broken-lexeme : List Placed → Maybe Placed
+broken-lexeme [] = Nothing
+broken-lexeme (placed ∷ rest) =
+  if broken-kind? (placed-kind placed) then Just placed else broken-lexeme rest
+
+broken-kind? : LexemeKind → Bool
+broken-kind? Broken = True
+broken-kind? _ = False

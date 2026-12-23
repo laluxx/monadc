@@ -502,9 +502,9 @@ main = add(sign(-9223372036854775808), add(sign(-1), sign(1)))
 module Notation where
 
 | Prose in the first column; answer = 1.
-answer : Signed64 → Signed64  -- both arrows are one token
+answer : Signed64 → Signed64  ; both arrows are one token
 answer 0x1F = 0x2a ; the rest of the line is a comment: answer _ = 1
-answer _ = 0 {- a {- nested -} block -}
+answer _ = 0 -| a block "comment |- • and the rest of a line
 main : Signed64
 main = answer(31)
 """
@@ -512,13 +512,19 @@ main = answer(31)
             return f"module Notation where\n{declarations}main : Signed64\nmain = {body}\n"
         rejected = {
             "openString": (program('"open'), "line 3, column 8: this string does not end"),
-            "badEscape": (program(r'"\q"'), "lexer: line 3"),
+            "badEscape": (program(r'"\q"'), "line 3, column 8"),
             "string": (program('"text"'), "expected expression"),
-            "openBlock": (program("1 {- open"), "line 3, column 10: this comment never ends"),
+            "openBlock": (program("1 -| open"), "line 3, column 10: this comment never ends"),
+            # Notation of other languages is not a comment here.
+            "dashes": (program("1 -- note"), "parser:"),
+            "braces": (program("1 {- note -}"), "parser:"),
             "digitWord": (program("64-bit"), "nothing is named '64-bit'"),
             "digitName": (program("1", "9lives : Signed64\n9lives = 1\n"), "9lives"),
             "badHexadecimal": (program("0xfg"), "nothing is named '0xfg'"),
             "hugeHexadecimal": (program("0x8000000000000000"), "does not fit"),
+            "openBracket": (program("(1"), "line 3, column 8: expected a partner"),
+            "wrongBracket": (program("(1]"), "line 3, column 10: expected a partner"),
+            "strayBracket": (program("1)"), "line 3, column 9: expected a partner"),
             "bracket": (program("[1]"), "expected expression"),
         }
         with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
@@ -531,6 +537,25 @@ main = answer(31)
                     self.assertNotEqual(built.returncode, 0)
                     self.assertIn(reason, built.stdout + built.stderr)
                     self.assertFalse(output.exists())
+
+    def test_operators_group_as_in_monad(self):
+        cases = {"2 + 3 * 4": 14, "20 - 5 - 3": 12, "(20 - 5) * 2": 30, "2 * 3 + 4 * 5": 26,
+                 "twice 4 + 1": 9, "twice (4 + 1)": 10, "twice(4) + 1": 9, "7 - -2": 9,
+                 "if 1 + 1 == 2 and 3 < 2 + 2 then 1 else 0": 1,
+                 "if 1 == 2 or 2 == 2 and 3 < 2 then 1 else 0": 0,
+                 "if not (1 < 2) then 1\n  else twice 3": 6}
+        program = ("module Group where\ntwice : Signed64 → Signed64\ntwice x = x + x\n"
+                   "main : Signed64\nmain = {}\n")
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-operators-") as td:
+            for index, (body, value) in enumerate(cases.items()):
+                with self.subTest(body):
+                    built, output = self.compile_source(Path(td), program.format(body), f"group{index}")
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, value)
+            built, output = self.compile_source(Path(td), program.format("1 <> 2"), "unknown")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertIn("no function is named '<>'", built.stdout + built.stderr)
+            self.assertFalse(output.exists())
 
     def test_word_operations_run_natively(self):
         # Exit statuses keep the low byte, enough to tell these patterns apart.

@@ -26,7 +26,7 @@ RECORD = ROOT / "src" / "testing" / "self_hosting.json"
 CHART = ROOT / ".github" / "assets" / "self-hosting.svg"
 # Each stage a module can clear, in order, and the message of the next one.
 STAGES = ("lexed", "parsed", "resolved", "compiled")
-REJECTS = {"lexer:": 0, "parser:": 1, "resolver:": 2, "lowering:": 3, "native:": 3}
+REJECTS = {"lexer:": 0, "parser:": 1, "surface:": 2, "resolver:": 2, "lowering:": 3, "native:": 3}
 
 
 def closure() -> list[Path]:
