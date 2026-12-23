@@ -231,12 +231,12 @@ schedule-copies fuel fresh assignments =
 | Simulation explicitly tracks changes.  Re-reading a destination must
 | therefore return the new expression, not the old expression.
 
-data Symbol :: Set
-  Original : ValueId → Symbol
-  Argument : ParamId → Symbol
-  Integer  : Int → Symbol
+data OriginSymbol :: Set
+  Original : ValueId → OriginSymbol
+  Argument : ParamId → OriginSymbol
+  Integer  : Int → OriginSymbol
 
-symbol=? : Symbol → Symbol → Bool
+symbol=? : OriginSymbol → OriginSymbol → Bool
 symbol=? (Original a) (Original b) = _≡ᵇ_ a b
 symbol=? (Argument a) (Argument b) = _≡ᵇ_ a b
 symbol=? (Integer a) (Integer b) = copy-integer-equal? a b
@@ -249,23 +249,23 @@ copy-integer-equal? _ _ = False
 
 
 data SymbolBinding :: Set
-  SymbolBound : ValueId → Symbol → SymbolBinding
+  SymbolBound : ValueId → OriginSymbol → SymbolBinding
 
 data SymbolState :: Set
   State : List SymbolBinding → SymbolState
 
-lookup-symbol : ValueId → SymbolState → Symbol
+lookup-symbol : ValueId → SymbolState → OriginSymbol
 lookup-symbol wanted (State entries) =
   lookup-symbol-entry wanted entries
 
-lookup-symbol-entry : ValueId → List SymbolBinding → Symbol
+lookup-symbol-entry : ValueId → List SymbolBinding → OriginSymbol
 lookup-symbol-entry wanted [] = Original wanted
 lookup-symbol-entry wanted (entry ∷ rest) =
   lookup-symbol-result wanted entry rest
     (_≡ᵇ_ wanted (symbol-binding-id entry))
 
 lookup-symbol-result : ValueId → SymbolBinding → List SymbolBinding →
-                       Bool → Symbol
+                       Bool → OriginSymbol
 lookup-symbol-result _ (SymbolBound _ value) _ True = value
 lookup-symbol-result wanted _ rest False =
   lookup-symbol-entry wanted rest
@@ -285,16 +285,16 @@ remove-symbol-result wanted _ rest True = remove-symbol wanted rest
 remove-symbol-result wanted entry rest False =
   entry ∷ remove-symbol wanted rest
 
-write-symbol : ValueId → Symbol → SymbolState → SymbolState
+write-symbol : ValueId → OriginSymbol → SymbolState → SymbolState
 write-symbol wanted value (State values) =
   State (SymbolBound wanted value ∷ remove-symbol wanted values)
 
-resolve-symbol : VOperand → SymbolState → Symbol
+resolve-symbol : VOperand → SymbolState → OriginSymbol
 resolve-symbol (VRegister id) state = lookup-symbol id state
 resolve-symbol (VParameter id) _ = Argument id
 resolve-symbol (VImmediate literal) _ = Integer literal
 
-original-symbol : VOperand → Symbol
+original-symbol : VOperand → OriginSymbol
 original-symbol (VRegister id) = Original id
 original-symbol (VParameter id) = Argument id
 original-symbol (VImmediate literal) = Integer literal
