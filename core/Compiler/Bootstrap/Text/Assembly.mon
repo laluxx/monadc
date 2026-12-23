@@ -321,11 +321,11 @@ compile-word-assembly source =
     | Left _ = Left "lexer: source is outside the textual word subset"
     | Right tokens =
         parse-monad-module 256 tokens
-          | Left _ = Left "parser: expected a module of Signed64 definitions"
+          | Left _ = Left "parser: expected a module of word definitions"
           | Right syntax =
               resolve-text-module syntax
                 | Left _ = Left "resolver: invalid name, type, binder, or function call"
                 | Right resolved =
                     lower-text-module resolved
-                      | Left _ = Left "lowering: invalid Signed64 expression"
+                      | Left _ = Left "lowering: invalid or ill-typed word expression"
                       | Right lowered = emit-word-module lowered

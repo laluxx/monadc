@@ -99,11 +99,7 @@ primitive-by-name name =
   else if primStringEquality name "bitAnd" then Just BitAnd
   else if primStringEquality name "bitOr" then Just BitOr
   else if primStringEquality name "bitXor" then Just BitXor
-  else Nothing
-
-comparison-by-name : String → Maybe Operation
-comparison-by-name name =
-  if primStringEquality name "less" then Just Less
+  else if primStringEquality name "less" then Just Less
   else if primStringEquality name "equal" then Just Equal
   else Nothing
 
@@ -112,11 +108,15 @@ reserved-identifier? name =
   primStringEquality name "if" or
   primStringEquality name "then" or
   primStringEquality name "else" or
-  primStringEquality name "less" or
-  primStringEquality name "equal" or
+  primStringEquality name "true" or
+  primStringEquality name "false" or
+  primStringEquality name "not" or
+  primStringEquality name "and" or
+  primStringEquality name "or" or
   primStringEquality name "module" or
   primStringEquality name "where" or
   primStringEquality name "Signed64" or
+  primStringEquality name "Boolean64" or
   primStringEquality name "data" or
   primStringEquality name "import" or
   primStringEquality name "open" or
@@ -159,24 +159,55 @@ parse-expression (S fuel) (Token (WordToken name) span ∷ rest) =
       (parse-conditional fuel span rest)
       (if (primStringEquality name "let")
           (parse-let fuel span rest)
-          (parse-name-expression fuel name span rest)))
+          (if (primStringEquality name "true")
+              (Right (ExpressionRead (BooleanExpression True span) rest))
+              (if (primStringEquality name "false")
+                  (Right (ExpressionRead (BooleanExpression False span) rest))
+                  (parse-name-expression fuel name span rest)))))
 parse-expression (S fuel) (token ∷ _) =
   Left (UnexpectedToken (token-span token) "expression")
 parse-expression (S fuel) [] =
   Left (MissingToken (At 0 1 1) "expression")
 
-primitive-expression-result : List TextExpression → TextSpan →
-                              List TextToken → Operation → ParsedExpression
-primitive-expression-result arguments span remaining operation =
-  ExpressionRead (PrimitiveExpression operation arguments span) remaining
+| `and`, `or` and `not` are conditionals, so a right operand runs only when
+| the left one leaves the answer open.
+data TextConnective :: Set
+  Conjunction : TextConnective
+  Disjunction : TextConnective
+  Negation : TextConnective
+
+connective-by-name : String → Maybe TextConnective
+connective-by-name name =
+  if primStringEquality name "and" then Just Conjunction
+  else if primStringEquality name "or" then Just Disjunction
+  else if primStringEquality name "not" then Just Negation
+  else Nothing
+
+connective-expression : TextConnective → List TextExpression → TextSpan →
+                        Either TextFrontendError TextExpression
+connective-expression Conjunction (left ∷ right ∷ []) span =
+  Right (ConditionalExpression left right (BooleanExpression False span) span)
+connective-expression Disjunction (left ∷ right ∷ []) span =
+  Right (ConditionalExpression left (BooleanExpression True span) right span)
+connective-expression Negation (operand ∷ []) span =
+  Right (ConditionalExpression operand (BooleanExpression False span)
+    (BooleanExpression True span) span)
+connective-expression _ _ span =
+  Left (UnexpectedToken span "two operands for and/or, one for not")
 
 classify-text-application : String → List TextExpression → TextSpan →
-                            List TextToken → ParsedExpression
-classify-text-application name arguments span remaining =
+                            Either TextFrontendError TextExpression
+classify-text-application name arguments span =
+  connective-by-name name
+    | Just connective = connective-expression connective arguments span
+    | Nothing = Right (classify-text-operation name arguments span)
+
+classify-text-operation : String → List TextExpression → TextSpan →
+                          TextExpression
+classify-text-operation name arguments span =
   primitive-by-name name
-    | Nothing = ExpressionRead (ApplyExpression name arguments span) remaining
-    | Just operation =
-        primitive-expression-result arguments span remaining operation
+    | Nothing = ApplyExpression name arguments span
+    | Just operation = PrimitiveExpression operation arguments span
 
 parse-name-expression : Nat → String → TextSpan → List TextToken →
                         Either TextFrontendError ParsedExpression
@@ -185,21 +216,19 @@ parse-name-expression fuel name start
   parse-arguments fuel rest
     | Left error = Left error
     | Right (ArgumentsRead arguments finish remaining) =
-        Right (classify-text-application name arguments
-          (Between (span-start start) (span-end finish)) remaining)
+        classify-text-application name arguments
+          (Between (span-start start) (span-end finish))
+          | Left error = Left error
+          | Right expression = Right (ExpressionRead expression remaining)
 parse-name-expression _ name span remaining =
   Right (ExpressionRead (VariableExpression name span) remaining)
-
-data ParsedComparison :: Set
-  ComparisonRead : Operation → List TextExpression → List TextToken →
-                   ParsedComparison
 
 parse-conditional : Nat → TextSpan → List TextToken →
                     Either TextFrontendError ParsedExpression
 parse-conditional fuel start tokens =
-  parse-comparison fuel tokens
+  parse-expression fuel tokens
     | Left error = Left error
-    | Right (ComparisonRead operation operands afterTest) =
+    | Right (ExpressionRead test afterTest) =
         parse-keyword-expression fuel "then" afterTest
           | Left error = Left error
           | Right (ExpressionRead consequent afterThen) =
@@ -207,7 +236,7 @@ parse-conditional fuel start tokens =
                 | Left error = Left error
                 | Right (ExpressionRead alternative remaining) =
                     Right (ExpressionRead
-                      (ConditionalExpression operation operands consequent
+                      (ConditionalExpression test consequent
                         alternative (Between (span-start start)
                           (span-end (expression-span alternative))))
                       remaining)
@@ -244,23 +273,6 @@ parse-keyword-expression fuel keyword tokens =
     | Left error = Left error
     | Right rest = parse-expression fuel rest
 
-
-parse-comparison : Nat → List TextToken →
-                   Either TextFrontendError ParsedComparison
-parse-comparison fuel tokens =
-  read-word tokens "less or equal"
-    | Left error = Left error
-    | Right (WordRead name span rest) =
-        comparison-by-name name
-          | Nothing = Left (UnexpectedToken span "less or equal")
-          | Just operation =
-              expect-punctuation LeftParen "(" rest
-                | Left error = Left error
-                | Right afterOpen =
-                    parse-arguments fuel afterOpen
-                      | Left error = Left error
-                      | Right (ArgumentsRead operands _ remaining) =
-                          Right (ComparisonRead operation operands remaining)
 
 parse-arguments : Nat → List TextToken →
                   Either TextFrontendError ParsedArguments

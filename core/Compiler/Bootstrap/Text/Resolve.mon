@@ -7,8 +7,8 @@
 ;;; Commentary:
 
 | The frontend's type names and binder names are checked before any HIR
-| construction. `Signed64` is the sole permitted runtime type in this
-| fragment. Typed source is still not checked Agda Core: an original Kernel
+| construction. `Signed64` and `Boolean64` are the only runtime types in
+| this fragment. Typed source is still not checked Agda Core: an original Kernel
 | source manifest and independent kernel replay remain indispensable.
 |
 | The textual module is closed: bare names resolve only to local parameters,
@@ -127,6 +127,18 @@ valid-module-segment code rest expectStart =
 
 ;;; III. Restrict all type positions; no ad hoc primitive interpretation
 
+all-runtime-types? : List String → Bool
+all-runtime-types? [] = True
+all-runtime-types? (typ ∷ rest) =
+  (name-equal? typ "Signed64" or name-equal? typ "Boolean64") and
+  all-runtime-types? rest
+
+| The process entry returns an exit status, not a truth value.
+entry-types? : String → List String → Bool
+entry-types? name types =
+  (if (name-equal? name "main") (all-signed? types)
+    (all-runtime-types? types))
+
 all-signed? : List String → Bool
 all-signed? [] = True
 all-signed? (typ ∷ rest) =
@@ -211,14 +223,14 @@ check-nonempty-type-chain :
 check-nonempty-type-chain False name _ _ =
   Left (UnsupportedRuntimeType name)
 check-nonempty-type-chain True name params types =
-  check-signed-type-chain (all-signed? types) name params types
+  check-runtime-type-chain (entry-types? name types) name params types
 
-check-signed-type-chain :
+check-runtime-type-chain :
   Bool → String → List String → List String →
   Either TextFrontendError ()
-check-signed-type-chain False name _ _ =
+check-runtime-type-chain False name _ _ =
   Left (UnsupportedRuntimeType name)
-check-signed-type-chain True name params types =
+check-runtime-type-chain True name params types =
   check-declaration-arity
     (nat-equal? (length params) (argument-type-count types))
     name params types
@@ -308,4 +320,4 @@ text-declaration-arity definition = length (definition-parameters definition)
 ;;; Future extension requires resolved origin identities from ScopeGraph.
 | This restricted resolver intentionally does not assert namespace scopes,
 | Agda dependent telescope formation, imported interfaces, or definitional
-| equality. The `Signed64` spelling is a representation request only.
+| equality. A type spelling is a representation request only.
