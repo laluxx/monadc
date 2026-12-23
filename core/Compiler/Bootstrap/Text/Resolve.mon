@@ -202,10 +202,29 @@ check-declaration-name declaration =
 check-full-name : String → Either TextFrontendError ()
 check-full-name name =
   check-declaration-name-valid?
-    (valid-module-name? (name-before-types name) and
+    (valid-full-name? (name-before-types name) and
      not (reserved-identifier? name) and
      not (builtin-name? name))
     name
+
+valid-full-name? : String → Bool
+valid-full-name? name =
+  (or (valid-module-name? name) (symbol-name? (last-segment name)))
+
+| `_++_`, whose arguments go where the lines are, and the empty list.
+symbol-name? : String → Bool
+symbol-name? "[]" = True
+symbol-name? name =
+  primStringToList name
+    | (first ∷ (second ∷ (third ∷ rest))) =
+        (and (nat-equal? (primCharToNat first) 95) (ends-in-line? (second ∷ (third ∷ rest))))
+    | _ = False
+
+ends-in-line? : List Char → Bool
+ends-in-line? [] = False
+ends-in-line? (last ∷ []) = nat-equal? (primCharToNat last) 95
+ends-in-line? (first ∷ rest) =
+  (and (not (nat-equal? (primCharToNat first) 32)) (ends-in-line? rest))
 
 | A copy of a declaration with parameters has its types after a space.
 name-before-types : String → String
@@ -220,7 +239,7 @@ check-declaration-name-result :
   String → Either TextFrontendError ()
 check-declaration-name-result name =
   check-declaration-name-valid?
-    (valid-term-name? name and
+    ((valid-term-name? name or symbol-name? name) and
      not (reserved-identifier? name) and
      not (builtin-name? name))
     name
@@ -335,8 +354,9 @@ bad-capital-name (name ∷ rest) =
 
 constructor-name? : String → Bool
 constructor-name? name =
-  (and (capital-name? (name-before-types name))
-       (and (valid-module-name? (name-before-types name)) (not (reserved-identifier? name))))
+  (or (symbol-name? (last-segment (name-before-types name)))
+      (and (capital-name? (name-before-types name))
+           (and (valid-module-name? (name-before-types name)) (not (reserved-identifier? name)))))
 
 
 data ResolvedTextModule :: Set

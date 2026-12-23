@@ -518,7 +518,55 @@ function-body parameters (Read body rest) =
 
 bracketed : Placed → List Tree → Expr
 bracketed bracket [] = Bracket bracket []
-bracketed bracket trees = read-parts bracket [] (read-equality trees)
+bracketed bracket trees =
+  (if (word? "[" bracket)
+      (read-parts bracket [] (read-equality (split-bars trees)))
+      (read-parts bracket [] (read-equality trees)))
+
+word-before-bar : List Char → List Char
+word-before-bar [] = []
+word-before-bar (c ∷ rest) = (if (nat-equal? (scalar c) 124) [] (c ∷ word-before-bar rest))
+
+drop-chars : Nat → List Char → List Char
+drop-chars _ [] = []
+drop-chars zero chars = chars
+drop-chars (S count) (_ ∷ rest) = drop-chars count rest
+
+| Between square brackets, `x|xs` is `x | xs`: a list whose first item is `x`.
+| A bar beside another one belongs to an operator.
+split-bars : List Tree → List Tree
+split-bars [] = []
+split-bars (Leaf placed ∷ rest) =
+  split-bar placed rest (is-word? (placed-kind placed)) (primStringToList (word placed))
+split-bars (tree ∷ rest) = tree ∷ split-bars rest
+
+is-word? : LexemeKind → Bool
+is-word? Name = True
+is-word? _ = False
+
+split-bar : Placed → List Tree → Bool → List Char → List Tree
+split-bar placed rest False _ = (Leaf placed ∷ split-bars rest)
+split-bar placed rest True chars =
+  let before = word-before-bar chars in
+  let after = drop-chars (length before) chars in
+  split-around placed rest before after
+
+split-around : Placed → List Tree → List Char → List Char → List Tree
+split-around placed rest before (bar ∷ (next ∷ after)) =
+  (if (nat-equal? (scalar next) 124)
+      (Leaf placed ∷ split-bars rest)
+      (add-part placed 0 before
+        (add-part placed (length before) (bar ∷ [])
+          (add-part placed (S (length before)) (next ∷ after) (split-bars rest)))))
+split-around placed rest (first ∷ before) (bar ∷ []) =
+  add-part placed 0 (first ∷ before)
+    (add-part placed (S (length before)) (bar ∷ []) (split-bars rest))
+split-around placed rest _ _ = (Leaf placed ∷ split-bars rest)
+
+add-part : Placed → Nat → List Char → List Tree → List Tree
+add-part _ _ [] trees = trees
+add-part (Place blanks spaced line column _) offset chars trees =
+  (Leaf (Place blanks spaced line (nat-add column offset) (Lex Name (primStringFromList chars))) ∷ trees)
 
 read-parts : Placed → List Expr → Reading → Expr
 read-parts bracket done (Read part []) =
