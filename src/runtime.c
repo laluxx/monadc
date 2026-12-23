@@ -2091,11 +2091,22 @@ RuntimeValue *rt_coll_lazy_cons(RuntimeValue *head, RuntimeThunk *tail_thunk) {
   return rt_coll_concat(head, tail);
 }
 
+/* Foreign functions such as primStringToList return a bare RuntimeList. Its
+ * first word is a cell address, never a value tag, unless the list is empty. */
+static bool rt_is_bare_list(const RuntimeValue *value) {
+  int tag = (int)value->type;
+  return tag < 0 || tag >= RT_VALUE_TYPE_COUNT;
+}
+
 RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
   if (!a)
     return b;
   if (!b)
     return a;
+  if (rt_is_bare_list(a))
+    a = rt_value_list((RuntimeList *)a);
+  if (rt_is_bare_list(b))
+    b = rt_value_list((RuntimeList *)b);
 
   /* Coerce RT_CHAR to single-char RT_STRING */
   if (a->type == RT_CHAR) {
@@ -2205,6 +2216,10 @@ RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
 RuntimeValue *rt_coll_prepend(RuntimeValue *item, RuntimeValue *coll) {
   if (!coll)
     return rt_value_list(rt_list_cons(item, rt_list_empty()));
+
+  /* An empty bare list reads as RT_INT, which is no collection either. */
+  if (rt_is_bare_list(coll) || coll->type == RT_INT)
+    return rt_value_list(rt_list_cons(item, (RuntimeList *)coll));
 
   if (coll->type == RT_LIST)
     return rt_value_list(rt_list_cons(item, coll->data.list_val));
