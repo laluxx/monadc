@@ -1,0 +1,37 @@
+name: Self-hosted
+
+# Red until Monad compiles its own compiler. This runs on main only, so it
+# reports the state of the project without blocking a pull request.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  self-hosted:
+    name: Self-hosted
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      # "Self-hosting progress" checks that this record is accurate.
+      - name: Every compiler module compiles natively
+        run: python3 -m src.testing.self_hosting --claim
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 pkg-config \
+            llvm-dev libclang-dev libreadline-dev libgmp-dev
+
+      - name: The rebuilt compiler builds itself again
+        run: ./make bootstrap
