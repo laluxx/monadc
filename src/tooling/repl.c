@@ -2045,7 +2045,10 @@ static void repl_version_definition_symbols(REPLContext *ctx) {
     Env *env = ctx->cg.env;
     for (size_t bi = 0; bi < env->size; bi++) {
       for (EnvEntry *e = env->buckets[bi]; e; e = e->next) {
-        if (e->func_ref != fn)
+        /* Only functions are redeclared in each module. A variable or FFI
+         * entry may keep a reference into a disposed module, whose address
+         * LLVM can reuse for this function. */
+        if (e->func_ref != fn || e->kind == ENV_VAR || e->is_ffi)
           continue;
         free(e->llvm_name);
         e->llvm_name = strdup(versioned);
