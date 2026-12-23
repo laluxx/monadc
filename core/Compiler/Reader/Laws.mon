@@ -1,0 +1,84 @@
+;;; Laws.mon --- Check the reader's laws on given files
+
+;;; Commentary:
+
+| Usage: laws FILE...
+| For each file, scanning and arranging must both give the text back. The
+| exit status is the number of files where one of them does not, up to 100.
+
+;;; Code:
+
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Builtin.Nat
+import Builtin.String
+import Data.Nat
+import Compiler.Reader.Scan
+import Compiler.Reader.Layout
+
+module Compiler.Reader.Laws
+
+
+include <monad/process.h>
+
+
+define laws-argument :: I64 -foreign-> String
+  index -> monad_process_argument index
+
+
+broken-count : List Lexeme → Nat → Nat
+broken-count [] n = n
+broken-count (Lex Broken _ ∷ rest) n = broken-count rest (S n)
+broken-count (_ ∷ rest) n = broken-count rest n
+
+arranged-text : Placement → List Char
+arranged-text (Placements placed trailing) =
+  render (unplace (flatten (arrange placed)) trailing)
+
+same-text? : String → List Char → Bool
+same-text? source chars = primStringEquality source (primStringFromList chars)
+
+verdict : String → List Lexeme → String
+verdict source lexemes =
+  (if (same-text? source (render lexemes))
+      (layout-verdict source lexemes)
+      "scan loses text")
+
+layout-verdict : String → List Lexeme → String
+layout-verdict source lexemes =
+  (if (same-text? source (arranged-text (place lexemes)))
+      (broken-verdict (broken-count lexemes 0))
+      "layout loses text")
+
+broken-verdict : Nat → String
+broken-verdict zero = "ok"
+broken-verdict _ = "ok, with broken lexemes"
+
+
+define laws-file :: String -io-> I64
+  path ->
+    def source ""
+    def status (monad_text_read_file path (I64 4194304) (&source))
+    if status != (I64 0) then
+      show (primStringAppend path ": cannot read")
+      (I64 1)
+    else
+      def answer (verdict source (scan (primStringToList source)))
+      show (primStringAppend path (primStringAppend ": " answer))
+      if (primStringEquality answer "ok") or (primStringEquality answer "ok, with broken lexemes")
+      then (I64 0)
+      else (I64 1)
+
+
+define laws-files :: I64 -> I64 -> I64 -io-> I64
+  index count failures ->
+    if index == count then failures
+    else laws-files (+ index (I64 1)) count (+ failures (laws-file (laws-argument index)))
+
+
+define laws-status :: I64 -> I64
+  failures -> if failures > (I64 100) then (I64 100) else failures
+
+
+monad_process_exit (laws-status (laws-files (I64 1) (monad_process_argument_count) (I64 0)))
