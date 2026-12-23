@@ -5,7 +5,14 @@
 #include "env.h"
 #include "module.h"
 #include "types.h"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 #include <clang-c/Index.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -795,6 +802,32 @@ char *ffi_resolve_header(const char *name, bool system) {
       return my_strdup(name);
   }
 
+  /* Match clang's environment search before choosing the cache identity.
+   * Otherwise an installed header can key an old interface while clang
+   * reads a different checkout header through CPATH. */
+  static const char *environment_paths[] = {"CPATH", "C_INCLUDE_PATH", NULL};
+  for (int i = 0; environment_paths[i]; i++) {
+    const char *paths = getenv(environment_paths[i]);
+    if (!paths)
+      continue;
+    const char *part = paths;
+    do {
+      const char *end = strchr(part, ':');
+      size_t length = end ? (size_t)(end - part) : strlen(part);
+      const char *directory = length ? part : ".";
+      size_t directory_length = length ? length : 1;
+      size_t size = directory_length + strlen(name) + 2;
+      char *candidate = malloc(size);
+      if (!candidate)
+        return NULL;
+      snprintf(candidate, size, "%.*s/%s", (int)directory_length, directory, name);
+      if (file_exists(candidate))
+        return candidate;
+      free(candidate);
+      part = end ? end + 1 : NULL;
+    } while (part);
+  }
+
   /* Standard system include paths */
   static const char *sys_paths[] = {"/usr/include", "/usr/local/include",
                                     "/usr/lib/clang/include",
@@ -1119,7 +1152,7 @@ bool ffi_parse_header(FFIContext *ctx, const char *header_path,
     }
     if (!resource_found) {
       /* Try to find via clang --print-resource-dir at runtime */
-      FILE *pp = popen("clang --print-resource-dir 2>/dev/null", "r");
+      FILE *pp = popen("clang --print-resource-dir 2>" MONAD_NULL_DEVICE, "r");
       if (pp) {
         char rdir[256] = {0};
         if (fgets(rdir, sizeof(rdir), pp)) {
@@ -2489,7 +2522,7 @@ bool ffi_cache_save(FFIContext *ctx, const char *header_path) {
     complete = false;
   if (fclose(f) != 0)
     complete = false;
-  if (!complete || rename(temporary, path) != 0) {
+  if (!complete || monad_replace_file(temporary, path) != 0) {
     unlink(temporary);
     free(path);
     return false;

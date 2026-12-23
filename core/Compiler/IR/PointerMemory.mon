@@ -1,0 +1,83 @@
+;;; PointerMemory.mon --- raw, typed external-memory contract.
+;;; Pointer arithmetic is modulo 2^64. An address used for a read or
+;;; write must reference live accessible storage of the exact requested
+;;; byte width, disjoint from compiler-owned activation records. The
+;;; caller owns that obligation; no allocation/provenance proof is implied.
+;;; Accesses are unaligned, little endian, non-atomic. Faults are hardware
+;;; faults; there is no ordering or rollback guarantee across vector lanes.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Data.Nat
+import Compiler.Support.Bytes
+
+module Compiler.IR.PointerMemory where
+
+data PointerScale :: Set
+  PointerScale1 : PointerScale
+  PointerScale2 : PointerScale
+  PointerScale4 : PointerScale
+  PointerScale8 : PointerScale
+
+pointer-scale-value : PointerScale → Nat
+pointer-scale-value PointerScale1 = 1
+pointer-scale-value PointerScale2 = 2
+pointer-scale-value PointerScale4 = 4
+pointer-scale-value PointerScale8 = 8
+
+data PointerSmallWidth :: Set
+  PointerByte : PointerSmallWidth
+  PointerHalf : PointerSmallWidth
+  PointerDword : PointerSmallWidth
+
+pointer-small-bytes : PointerSmallWidth → Nat
+pointer-small-bytes PointerByte = 1
+pointer-small-bytes PointerHalf = 2
+pointer-small-bytes PointerDword = 4
+
+data PointerExtend :: Set
+  PointerZeroExtend : PointerExtend
+  PointerSignExtend : PointerExtend
+
+data GatherPolicy :: Set
+  GatherScalarized : GatherPolicy
+  GatherAuto : GatherPolicy
+
+pointer-word-modulus : Nat
+pointer-word-modulus = 18446744073709551616
+
+pointer-wrap : Nat → Nat
+pointer-wrap value = remainder-of (divide-positive value pointer-word-modulus)
+
+pointer-displacement-word : Int → Nat
+pointer-displacement-word (pos value) = pointer-wrap value
+pointer-displacement-word (negsuc value) =
+  pointer-wrap (nat-sub pointer-word-modulus (pointer-wrap (S value)))
+
+pointer-displacement? : Int → Bool
+pointer-displacement? displacement = fits-signed-width? 4 displacement
+
+| Mathematical address model, not an actual dereference.
+| Index bits may encode a negative signed offset: multiplication and
+| addition modulo 2^64 produce the architectural LEA result either way.
+pointer-address-model : Nat → Nat → PointerScale → Int → Nat
+pointer-address-model base index scale displacement =
+  pointer-wrap (nat-add base (nat-add (nat-mul index (pointer-scale-value scale))
+    (pointer-displacement-word displacement)))
+
+pointer-small-modulus : PointerSmallWidth → Nat
+pointer-small-modulus PointerByte = 256
+pointer-small-modulus PointerHalf = 65536
+pointer-small-modulus PointerDword = 4294967296
+
+pointer-small-mask : PointerSmallWidth → Nat → Nat
+pointer-small-mask width bits = remainder-of (divide-positive bits (pointer-small-modulus width))
+
+pointer-small-model : PointerSmallWidth → PointerExtend → Nat → Nat
+pointer-small-model width PointerZeroExtend bits = pointer-small-mask width bits
+pointer-small-model width PointerSignExtend bits =
+  let modulus = pointer-small-modulus width in
+  let value = pointer-small-mask width bits in
+  if nat-leq? (quotient-of (divide-positive modulus 2)) value
+  then nat-add (nat-sub pointer-word-modulus modulus) value
+  else value

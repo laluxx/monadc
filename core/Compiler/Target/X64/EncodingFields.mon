@@ -113,8 +113,8 @@ field-register-prefix register
 
 field-lowbyte-prefix : GPR → GPR → ByteVector
 field-lowbyte-prefix reg source
-  | register-code reg >= 8 -> [field-rex 0 (field-high reg) 0 (field-high source)]
-  | register-code source >= 4 -> [field-rex 0 0 0 (field-high source)]
+  | register-code reg >= 8 -> [(field-rex 0 (field-high reg) 0 (field-high source))]
+  | register-code source >= 4 -> [(field-rex 0 0 0 (field-high source))]
   | otherwise -> []
 
 
@@ -150,7 +150,7 @@ field-base-bits : GPR → DisplacementForm → AddressFields
 field-base-bits base displacement
   | nat-equal? (field-low base) 4 ->
       AddressBits (field-displacement-mode displacement) 4 0 (field-high base)
-        [field-sib 0 4 (field-low base)] (field-displacement-bytes displacement)
+        [(field-sib 0 4 (field-low base))] (field-displacement-bytes displacement)
   | otherwise ->
       AddressBits (field-displacement-mode displacement) (field-low base)
         0 (field-high base) [] (field-displacement-bytes displacement)
@@ -160,7 +160,7 @@ field-base-index-bits : GPR → GPR → IndexScale → DisplacementForm →
 field-base-index-bits base index scale displacement =
   AddressBits (field-displacement-mode displacement) 4
     (field-high index) (field-high base)
-    [field-sib (field-scale scale) (field-low index) (field-low base)]
+    [(field-sib (field-scale scale) (field-low index) (field-low base))]
     (field-displacement-bytes displacement)
 
 | A SIB index of 4 with X=0 means no index; R12 with X=1 IS a
@@ -183,7 +183,7 @@ field-address (IndexAddress index scale offset) =
     | Left err = Left err
     | Right bytes =
         Right (AddressBits 0 4 (field-high index) 0
-          [field-sib (field-scale scale) (field-low index) 5] bytes)
+          [(field-sib (field-scale scale) (field-low index) 5)] bytes)
 field-address (InstructionPointerAddress offset) =
   field-signed 4 offset
     | Left err = Left err
@@ -192,8 +192,8 @@ field-address (InstructionPointerAddress offset) =
 field-address-instruction : ByteVector → GPR → AddressFields → ByteVector
 field-address-instruction opcodes register
   (AddressBits mode rm x b sib displacement) =
-  [field-rex 1 (field-high register) x b] ++ opcodes ++
-    [field-modrm mode (field-low register) rm] ++ sib ++ displacement
+  [(field-rex 1 (field-high register) x b)] ++ opcodes ++
+    [(field-modrm mode (field-low register) rm)] ++ sib ++ displacement
 
 field-check-instruction : ByteVector → Either FieldError ByteVector
 field-check-instruction bytes
@@ -233,7 +233,7 @@ field-move-zero-extended register value =
     | Left err = Left err
     | Right bytes =
         Right (field-register-prefix register ++
-          [field-opcode-register 184 register] ++ bytes)
+          [(field-opcode-register 184 register)] ++ bytes)
 
 field-move-sign-extended : GPR → Int → Either FieldError ByteVector
 field-move-sign-extended register value =
@@ -330,7 +330,7 @@ data ZeroExtendWidth :: Set
 field-half-prefix : GPR → GPR → ByteVector
 field-half-prefix reg source
   | register-code reg >= 8 or register-code source >= 8 ->
-      [field-rex 0 (field-high reg) 0 (field-high source)]
+      [(field-rex 0 (field-high reg) 0 (field-high source))]
   | otherwise -> []
 
 | MOVZX r32,r/m8/r/m16 clears the upper word without changing flags.
@@ -441,13 +441,19 @@ field-setcc condition destination =
     [15, nat-add 144 (field-condition-code condition),
      field-modrm 3 0 (field-low destination)]
 
+| FF /2 r/m64. Near register CALL has implicit 64-bit operand size;
+| the optional REX.B selects the high bank, without a spurious REX.W.
+field-call-register : GPR → ByteVector
+field-call-register register =
+  field-register-prefix register ++ [255,field-modrm 3 2 (field-low register)]
+
 field-push64 : GPR → ByteVector
-field-push64 register = field-register-prefix register ++
-  [field-opcode-register 80 register]
+field-push64 register =
+  field-register-prefix register ++ [(field-opcode-register 80 register)]
 
 field-pop64 : GPR → ByteVector
-field-pop64 register = field-register-prefix register ++
-  [field-opcode-register 88 register]
+field-pop64 register =
+  field-register-prefix register ++ [(field-opcode-register 88 register)]
 
 | LEA for x*(1+scale) preserves architectural flags. The canonical
 | MultiplyLiteral64 abstraction discards flag knowledge, even for LEA.

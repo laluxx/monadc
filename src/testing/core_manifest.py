@@ -21,16 +21,8 @@ NATIVE_MODULES = frozenset(
         "IO/Readline.mon",
         "Logic/CartesianSearch.mon",
         "Logic/Derivation.mon",
-        "Logic/Derivation/Admissibility.mon",
-        "Logic/Derivation/Indexed.mon",
-        "Logic/Derivation/Judgment.mon",
-        "Logic/Derivation/Notation.mon",
-        "Logic/Derivation/Refinement.mon",
-        "Logic/Derivation/Schema.mon",
-        "Logic/Derivation/Substitution.mon",
-        "Logic/Derivation/SymbolicSearch.mon",
         "Logic/FirstOrder/Modal.mon",
-        "Mat.mon",
+        "Mat4.mon",
         "Math.mon",
         "Math/Angle.mon",
         "Network/Socket.mon",
@@ -70,6 +62,7 @@ NATIVE_MODULES = frozenset(
         "prelude/Data/Map.mon",
         "prelude/Data/Maybe.mon",
         "prelude/Data/Nat.mon",
+        "prelude/Data/Nat/Equality.mon",
         "prelude/Data/NonEmpty.mon",
         "prelude/Data/Ord.mon",
         "prelude/Data/Queue.mon",
@@ -89,20 +82,24 @@ NATIVE_MODULES = frozenset(
         "prelude/Graphics/Spirv.mon",
         "prelude/Numeric.mon",
         "prelude/Sequence.mon",
-        "prelude/Test/BindingSyntax.mon",
         "prelude/Test/QuickCheck.mon",
         "prelude/Text/LineEditor.mon",
         "prelude/Text/Read.mon",
         "prelude/Text/Show.mon",
-        "tests/concrete_plan_search_demo.mon",
     }
 )
 
-# Historical source roles describe provenance, not execution eligibility.
-# Every positive source is compiled by the Core runner, including research
-# modules and fixtures. New files still require an explicit inventory role.
+# Native modules form the shipped compiler-acceptance surface. Research
+# sources and test fixtures remain inventoried under their own roles.
+FIXTURE_FILES = frozenset(
+    {
+        "prelude/Test/BindingSyntax.mon",
+    }
+)
+
 SOURCE_ONLY_FILES = frozenset(
     {
+        "Mat.mon",
         "Primitive.mon",
         "Control/Arrow.mon",
         "prelude/Algebra/FiniteField.mon",
@@ -156,13 +153,15 @@ def classify_core_source(relative_path: Path) -> str | None:
     normalized = relative_path.as_posix()
     if normalized in NATIVE_MODULES:
         return "native"
-    if relative_path.parts and relative_path.parts[0] == "tests":
-        if normalized in EXPECTED_REJECTIONS:
-            return "expected-negative"
+    if normalized in EXPECTED_REJECTIONS:
+        return "expected-negative"
+    if normalized in FIXTURE_FILES:
         return "fixture"
     if normalized in SOURCE_ONLY_FILES:
         return "non-native"
     if any(relative_path == root or root in relative_path.parents
            for root in SOURCE_ONLY_ROOTS):
         return "non-native"
+    if relative_path.parts and relative_path.parts[0] == "tests":
+        return "fixture"
     return None

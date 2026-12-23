@@ -1,26 +1,289 @@
 #include <errno.h>
+#include <inttypes.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
-#define TokenType WindowsTokenType
 #include <windows.h>
-#undef TokenType
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
 #ifdef RT_STRING
 #undef RT_STRING
 #endif
 #else
 #include <dirent.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 #include "arena.h"
+#include "compat.h"
 #include "compiler_diagnostic.h"
-#include "runtime.h"
 #include "embed/include/monad/process.h"
+#include "runtime.h"
 
 static uint64_t rt_hash_value(RuntimeValue *v);
+
+#ifdef _WIN32
+/* Core's System.Posix modules speak the Linux x86-64 system-call ABI. These
+ * functions give the same calls the same meaning on Windows. A call Windows
+ * cannot serve returns -ENOSYS, which Core reports like any other failure. */
+enum { LINUX_ENOTTY = 25, LINUX_ENOSYS = 38, LINUX_ENOTEMPTY = 39 };
+
+static int64_t host_errno_result(int64_t result) {
+  if (result >= 0)
+    return result;
+  return errno == ENOTEMPTY ? -LINUX_ENOTEMPTY : -(int64_t)errno;
+}
+
+static HANDLE host_file_handle(int64_t descriptor) {
+  return descriptor < 0 ? INVALID_HANDLE_VALUE
+                        : (HANDLE)_get_osfhandle((int)descriptor);
+}
+
+static bool host_handle_is_directory(HANDLE handle) {
+  BY_HANDLE_FILE_INFORMATION information;
+  return GetFileInformationByHandle(handle, &information) &&
+         (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Bytes pass through untranslated, unlike the C library's text mode. */
+static int64_t host_transfer(int64_t descriptor, void *buffer, uint64_t size,
+                             bool writing) {
+  HANDLE handle = host_file_handle(descriptor);
+  if (handle == INVALID_HANDLE_VALUE)
+    return -EBADF;
+  DWORD request = size > 0x40000000 ? 0x40000000 : (DWORD)size;
+  DWORD done = 0;
+  if (writing ? WriteFile(handle, buffer, request, &done, NULL)
+              : ReadFile(handle, buffer, request, &done, NULL))
+    return done;
+  switch (GetLastError()) {
+  case ERROR_BROKEN_PIPE:
+  case ERROR_NO_DATA:
+    return writing ? -EPIPE : 0;
+  case ERROR_HANDLE_EOF:
+    return 0;
+  case ERROR_ACCESS_DENIED:
+    return -EBADF;
+  default:
+    return -EIO;
+  }
+}
+
+static int64_t host_open(const char *path, int64_t flags, int64_t mode) {
+  if (flags & 65536 /* O_DIRECTORY */) {
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+      return -ENOENT;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+      return -ENOTDIR;
+    HANDLE handle = CreateFileA(
+        path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+      return -EACCES;
+    int descriptor = _open_osfhandle((intptr_t)handle, _O_RDONLY);
+    if (descriptor < 0)
+      CloseHandle(handle);
+    return host_errno_result(descriptor);
+  }
+  if (flags & 1024 /* O_APPEND */) {
+    /* Append access alone makes Windows put every write at the end. */
+    DWORD disposition = !(flags & 64)  ? OPEN_EXISTING
+                        : (flags & 128) ? CREATE_NEW
+                                        : OPEN_ALWAYS;
+    HANDLE handle = CreateFileA(
+        path,
+        FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE |
+            ((flags & 3) == 2 ? GENERIC_READ : 0),
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, disposition,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+      DWORD error = GetLastError();
+      return error == ERROR_FILE_EXISTS      ? -EEXIST
+             : error == ERROR_ACCESS_DENIED ? -EACCES
+                                            : -ENOENT;
+    }
+    int descriptor =
+        _open_osfhandle((intptr_t)handle, _O_BINARY | _O_APPEND);
+    if (descriptor < 0)
+      CloseHandle(handle);
+    return host_errno_result(descriptor);
+  }
+  int host_flags = _O_BINARY | (int)(flags & 3);
+  if (flags & 64)
+    host_flags |= _O_CREAT;
+  if (flags & 128)
+    host_flags |= _O_EXCL;
+  if (flags & 512)
+    host_flags |= _O_TRUNC;
+  if (flags & 524288)
+    host_flags |= _O_NOINHERIT;
+  return host_errno_result(
+      _open(path, host_flags, (mode & 0200) ? _S_IREAD | _S_IWRITE : _S_IREAD));
+}
+
+/* Writes the Linux x86-64 struct stat: eighteen 64-bit words, where the mode
+ * and owner share the fourth. */
+static int64_t host_stat(int result, const struct _stat64 *status,
+                         int64_t *linux_stat) {
+  if (result != 0)
+    return host_errno_result(-1);
+  memset(linux_stat, 0, 18 * sizeof(*linux_stat));
+  linux_stat[0] = status->st_dev;
+  linux_stat[1] = status->st_ino;
+  linux_stat[2] = status->st_nlink;
+  linux_stat[3] = status->st_mode;
+  linux_stat[6] = status->st_size;
+  linux_stat[7] = 4096;
+  linux_stat[8] = (status->st_size + 511) / 512;
+  linux_stat[9] = status->st_atime;
+  linux_stat[11] = status->st_mtime;
+  linux_stat[13] = status->st_ctime;
+  return 0;
+}
+
+static int64_t host_sync(int64_t descriptor) {
+  HANDLE handle = host_file_handle(descriptor);
+  if (handle == INVALID_HANDLE_VALUE)
+    return -EBADF;
+  /* Windows cannot flush a directory; it journals the entries itself. */
+  if (host_handle_is_directory(handle))
+    return 0;
+  return host_errno_result(_commit((int)descriptor));
+}
+
+static int64_t host_fcntl(int64_t descriptor, int64_t command, int64_t value) {
+  HANDLE handle = host_file_handle(descriptor);
+  DWORD information = 0;
+  if (handle == INVALID_HANDLE_VALUE)
+    return -EBADF;
+  if (command == 1 /* F_GETFD */)
+    return GetHandleInformation(handle, &information)
+               ? !(information & HANDLE_FLAG_INHERIT)
+               : -EBADF;
+  if (command == 2 /* F_SETFD */)
+    return SetHandleInformation(handle, HANDLE_FLAG_INHERIT,
+                                (value & 1) ? 0 : HANDLE_FLAG_INHERIT)
+               ? 0
+               : -EBADF;
+  return -LINUX_ENOSYS;
+}
+
+__attribute__((used)) int64_t monad_serve_host_syscall(int64_t number,
+                                                       int64_t a, int64_t b,
+                                                       int64_t c, int64_t d,
+                                                       int64_t e, int64_t f) {
+  struct _stat64 status;
+  const char *path = (const char *)(intptr_t)a;
+  void *memory = (void *)(intptr_t)b;
+  (void)d;
+  (void)e;
+  (void)f;
+  switch (number) {
+  case 0:
+    return host_transfer(a, memory, (uint64_t)c, false);
+  case 1:
+    return host_transfer(a, memory, (uint64_t)c, true);
+  case 2:
+    return host_open(path, b, c);
+  case 3:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_errno_result(_close((int)a));
+  case 5:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_stat(_fstat64((int)a, &status), &status, memory);
+  case 6:
+    return host_stat(_stat64(path, &status), &status, memory);
+  case 8:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_errno_result(_lseeki64((int)a, b, (int)c));
+  case 16:
+    return -LINUX_ENOTTY;
+  case 21:
+    /* Windows has no execute permission to test. */
+    return host_errno_result(_access(path, (int)(b & 6)));
+  case 22:
+    return host_errno_result(
+        _pipe((int *)(intptr_t)a, 65536, _O_BINARY | _O_NOINHERIT));
+  case 32:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_errno_result(_dup((int)a));
+  case 33:
+    if (host_file_handle(a) == INVALID_HANDLE_VALUE)
+      return -EBADF;
+    return _dup2((int)a, (int)b) == 0 ? b : host_errno_result(-1);
+  case 39:
+    return _getpid();
+  case 60:
+    _exit((int)a);
+  case 72:
+    return host_fcntl(a, b, c);
+  case 74:
+  case 75:
+    return host_sync(a);
+  case 77:
+    if (host_file_handle(a) == INVALID_HANDLE_VALUE)
+      return -EBADF;
+    return -(int64_t)_chsize_s((int)a, b);
+  case 82:
+    if (monad_replace_file(path, memory) == 0)
+      return 0;
+    return GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES ? -ENOENT
+                                                               : -EACCES;
+  case 83:
+    return host_errno_result(_mkdir(path));
+  case 84:
+    return host_errno_result(_rmdir(path));
+  case 87:
+    return host_errno_result(_unlink(path));
+  case 90:
+    return host_errno_result(
+        _chmod(path, (b & 0200) ? _S_IREAD | _S_IWRITE : _S_IREAD));
+  default:
+    return -LINUX_ENOSYS;
+  }
+}
+
+/* Programs write "\n", and System.Posix bypasses the C library, so both paths
+ * must leave the bytes alone. */
+__attribute__((constructor)) static void host_use_exact_output(void) {
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
+}
+
+/* Moves the Linux system-call registers into a Windows call. The caller is
+ * inline assembly, so the stack may not be aligned on entry. */
+__asm__(".text\n"
+        ".globl monad_host_syscall\n"
+        "monad_host_syscall:\n"
+        "  pushq %rbp\n"
+        "  movq %rsp, %rbp\n"
+        "  andq $-16, %rsp\n"
+        "  subq $64, %rsp\n"
+        "  movq %r10, 32(%rsp)\n"
+        "  movq %r8, 40(%rsp)\n"
+        "  movq %r9, 48(%rsp)\n"
+        "  movq %rdx, %r9\n"
+        "  movq %rsi, %r8\n"
+        "  movq %rdi, %rdx\n"
+        "  movq %rax, %rcx\n"
+        "  call monad_serve_host_syscall\n"
+        "  movq %rbp, %rsp\n"
+        "  popq %rbp\n"
+        "  ret\n");
+#endif
 
 typedef struct RuntimeProof {
   uint64_t seal;
@@ -104,10 +367,72 @@ int64_t monad_text_write_file(const char *path, const char *text) {
   if (!file)
     return process_io_error();
   size_t length = strlen(text);
-  int64_t status = fwrite(text, 1, length, file) == length ? 0 : process_io_error();
+  int64_t status =
+      fwrite(text, 1, length, file) == length ? 0 : process_io_error();
   if (fclose(file) != 0 && status == 0)
     status = process_io_error();
   return status;
+}
+
+#ifndef _WIN32
+static int process_hex_digit(unsigned char character) {
+  if (character >= '0' && character <= '9') return character - '0';
+  if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+  if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+  return -1;
+}
+#endif
+
+int64_t monad_binary_write_hex_file(const char *path, const char *hex) {
+#ifdef _WIN32
+  (void)path;
+  (void)hex;
+  return -ENOSYS;
+#else
+  if (!path || !*path || !hex)
+    return -EINVAL;
+  size_t length = strlen(hex);
+  if (length % 2)
+    return -EINVAL;
+  for (size_t i = 0; i < length; i++)
+    if (process_hex_digit((unsigned char)hex[i]) < 0)
+      return -EINVAL;
+  size_t path_length = strlen(path);
+  if (path_length > SIZE_MAX - 12)
+    return -ENAMETOOLONG;
+  char *temporary = malloc(path_length + 12);
+  if (!temporary)
+    return -ENOMEM;
+  snprintf(temporary, path_length + 12, "%s.tmp.XXXXXX", path);
+  int descriptor = mkstemp(temporary);
+  if (descriptor < 0) {
+    int64_t error = process_io_error();
+    free(temporary);
+    return error;
+  }
+  FILE *file = fdopen(descriptor, "wb");
+  int64_t status = 0;
+  if (!file) {
+    status = process_io_error();
+    close(descriptor);
+  } else {
+    for (size_t i = 0; i < length; i += 2) {
+      unsigned char byte = (unsigned char)(process_hex_digit((unsigned char)hex[i]) * 16 +
+                                           process_hex_digit((unsigned char)hex[i + 1]));
+      if (fputc(byte, file) == EOF) {
+        status = process_io_error();
+        break;
+      }
+    }
+    if (status == 0 && fflush(file) != 0) status = process_io_error();
+    if (status == 0 && fchmod(descriptor, 0755) != 0) status = process_io_error();
+    if (fclose(file) != 0 && status == 0) status = process_io_error();
+    if (status == 0 && monad_replace_file(temporary, path) != 0) status = process_io_error();
+  }
+  if (status != 0) unlink(temporary);
+  free(temporary);
+  return status;
+#endif
 }
 
 int64_t monad_process_shell(const char *command) {
@@ -1169,21 +1494,153 @@ static CorePrimitiveAdt *core_primitive_adt(uint32_t tag) {
   return value;
 }
 
+/* A compact implementation of the canonical Data.Nat algebra. The first
+ * word retains the ordinary Z/S tag. Only the canonical S accessor may
+ * observe a predecessor; it materializes one compact value on demand.
+ * Ordinary user-created Peano chains remain accepted at every boundary. */
+#define CORE_NAT_COMPACT UINT32_C(0x4e415431)
+typedef struct {
+  CorePrimitiveAdt view;
+  mpz_t magnitude;
+} CoreNatural;
+
+static CoreNatural *core_nat_new(void) {
+  CoreNatural *natural = calloc(1, sizeof(*natural));
+  if (!natural)
+    abort();
+  natural->view.padding = CORE_NAT_COMPACT;
+  mpz_init(natural->magnitude);
+  return natural;
+}
+
+static void core_nat_read(mpz_t result, const void *value) {
+  const CorePrimitiveAdt *node = value;
+  mpz_set_ui(result, 0);
+  while (node) {
+    if (node->tag == RT_OPAQUE) {
+      node = rt_unbox_opaque((RuntimeValue *)node);
+      continue;
+    }
+    if (node->tag == 0)
+      return;
+    if (node->padding == CORE_NAT_COMPACT) {
+      mpz_add(result, result, ((const CoreNatural *)node)->magnitude);
+      return;
+    }
+    if (node->tag != 1)
+      abort();
+    mpz_add_ui(result, result, 1);
+    node = (const CorePrimitiveAdt *)node->fields[0];
+  }
+  abort();
+}
+
+static void *core_nat_finish(CoreNatural *natural) {
+  natural->view.tag = mpz_sgn(natural->magnitude) != 0;
+  return natural;
+}
+
+void *rt_nat_from_literal(const char *text) {
+  if (!text || !*text || *text == '-')
+    abort();
+  int radix = 10;
+  if (text[0] == '0' && text[1]) {
+    if (text[1] == 'x' || text[1] == 'X') radix = 16;
+    if (text[1] == 'o' || text[1] == 'O') radix = 8;
+    if (text[1] == 'b' || text[1] == 'B') radix = 2;
+    if (radix != 10) text += 2;
+  }
+  CoreNatural *natural = core_nat_new();
+  if (mpz_set_str(natural->magnitude, text, radix) != 0)
+    abort();
+  return core_nat_finish(natural);
+}
+
 void *rt_nat_from_int(int64_t value) {
   if (value < 0)
     return NULL;
-  uint64_t node_count = (uint64_t)value + 1;
-  if (node_count > SIZE_MAX / sizeof(CorePrimitiveAdt))
-    return NULL;
+  CoreNatural *natural = core_nat_new();
+  uint64_t bits = (uint64_t)value;
+  mpz_import(natural->magnitude, 1, 1, sizeof(bits), 0, 0, &bits);
+  return core_nat_finish(natural);
+}
 
-  CorePrimitiveAdt *nodes = calloc((size_t)node_count, sizeof(*nodes));
-  if (!nodes)
-    return NULL;
-  for (uint64_t index = 1; index < node_count; index++) {
-    nodes[index].tag = 1;
-    nodes[index].fields[0] = (uintptr_t)&nodes[index - 1];
-  }
-  return &nodes[value];
+void *rt_nat_successor(void *value) {
+  CoreNatural *natural = core_nat_new();
+  core_nat_read(natural->magnitude, value);
+  mpz_add_ui(natural->magnitude, natural->magnitude, 1);
+  return core_nat_finish(natural);
+}
+
+void *rt_nat_predecessor(void *value) {
+  CorePrimitiveAdt *node = value;
+  if (!node || node->tag != 1)
+    abort();
+  if (node->padding != CORE_NAT_COMPACT)
+    return (void *)node->fields[0];
+  CoreNatural *natural = core_nat_new();
+  mpz_sub_ui(natural->magnitude, ((CoreNatural *)node)->magnitude, 1);
+  return core_nat_finish(natural);
+}
+
+static void *core_nat_arithmetic(void *left, void *right, int operation) {
+  CoreNatural *natural = core_nat_new();
+  mpz_t other;
+  mpz_init(other);
+  core_nat_read(natural->magnitude, left);
+  core_nat_read(other, right);
+  if (operation == 0) mpz_add(natural->magnitude, natural->magnitude, other);
+  else if (operation == 1) {
+    if (mpz_cmp(natural->magnitude, other) < 0)
+      mpz_set_ui(natural->magnitude, 0);
+    else mpz_sub(natural->magnitude, natural->magnitude, other);
+  } else mpz_mul(natural->magnitude, natural->magnitude, other);
+  mpz_clear(other);
+  return core_nat_finish(natural);
+}
+
+void *rt_nat_add(void *a, void *b) { return core_nat_arithmetic(a, b, 0); }
+void *rt_nat_sub(void *a, void *b) { return core_nat_arithmetic(a, b, 1); }
+void *rt_nat_mul(void *a, void *b) { return core_nat_arithmetic(a, b, 2); }
+
+static int core_nat_compare(void *a, void *b) {
+  mpz_t left, right;
+  mpz_inits(left, right, NULL);
+  core_nat_read(left, a);
+  core_nat_read(right, b);
+  int compared = mpz_cmp(left, right);
+  mpz_clears(left, right, NULL);
+  return compared;
+}
+
+int64_t rt_nat_equal(void *a, void *b) { return core_nat_compare(a, b) == 0; }
+int64_t rt_nat_less(void *a, void *b) { return core_nat_compare(a, b) < 0; }
+int64_t rt_nat_leq(void *a, void *b) { return core_nat_compare(a, b) <= 0; }
+
+int64_t rt_nat_zero(void *value) {
+  return value && ((CorePrimitiveAdt *)value)->tag == 0;
+}
+
+int64_t rt_nat_even(void *value) {
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, value);
+  int64_t result = mpz_even_p(magnitude);
+  mpz_clear(magnitude);
+  return result;
+}
+
+int64_t rt_nat_to_int(void *value) {
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, value);
+  mpz_fdiv_r_2exp(magnitude, magnitude, 64);
+  uint64_t bits = 0;
+  mpz_export(&bits, NULL, 1, sizeof(bits), 0, 0, magnitude);
+  mpz_clear(magnitude);
+  int64_t result;
+  memcpy(&result, &bits, sizeof(result));
+  return result;
 }
 
 static bool core_utf8_decode(const unsigned char *text, uint32_t *scalar,
@@ -1458,39 +1915,16 @@ int primCharEquality(const void *left, const void *right) {
 
 RuntimeValue *primWord64ToNat(RuntimeValue *word_value) {
   uint64_t word = (uint64_t)rt_unbox_int(word_value);
-  if (word >= SIZE_MAX)
-    return NULL;
-  size_t node_count = (size_t)word + 1;
-  if (node_count > SIZE_MAX / sizeof(CorePrimitiveAdt))
-    return NULL;
-
-  CorePrimitiveAdt *natural = calloc(node_count, sizeof(*natural));
-  if (!natural)
-    return NULL;
-  natural[word].tag = 0;
-  for (size_t i = (size_t)word; i > 0; i--) {
-    natural[i - 1].tag = 1;
-    natural[i - 1].fields[0] = (uintptr_t)&natural[i];
-  }
-  return rt_value_opaque(natural);
+  CoreNatural *natural = core_nat_new();
+  mpz_import(natural->magnitude, 1, 1, sizeof(word), 0, 0, &word);
+  return rt_value_opaque(core_nat_finish(natural));
 }
 
 RuntimeValue *primWord64FromNat(void *natural) {
   CorePrimitiveAdt *current = natural;
   if (current && current->tag == RT_OPAQUE)
     current = rt_unbox_opaque((RuntimeValue *)current);
-  uint64_t word = 0;
-  while (current && current->tag == 1) {
-    word++;
-    current = (CorePrimitiveAdt *)current->fields[0];
-    if (current && current->tag == RT_OPAQUE)
-      current = rt_unbox_opaque((RuntimeValue *)current);
-  }
-  if (!current || current->tag != 0)
-    word = 0;
-  int64_t signed_word;
-  memcpy(&signed_word, &word, sizeof(signed_word));
-  return rt_value_int(signed_word);
+  return rt_value_int(current ? rt_nat_to_int(current) : 0);
 }
 
 static char *core_quote_text(const char *text, char quote) {
@@ -1547,31 +1981,14 @@ char *primShowString(const char *text) {
   return core_quote_text(text ? text : "", '"');
 }
 
-static bool core_primitive_nat_value(void *natural, size_t *result) {
-  if (!result)
-    return false;
-  size_t value = 0;
-  CorePrimitiveAdt *current = natural;
-  while (current && current->tag == 1) {
-    if (value == SIZE_MAX)
-      return false;
-    value++;
-    current = (CorePrimitiveAdt *)current->fields[0];
-  }
-  *result = value;
-  return true;
-}
-
 char *primShowNat(void *natural) {
-  size_t value = 0;
-  if (!core_primitive_nat_value(natural, &value))
+  if (!natural)
     return NULL;
-  int needed = snprintf(NULL, 0, "%zu", value);
-  if (needed < 0)
-    return NULL;
-  char *text = malloc((size_t)needed + 1);
-  if (text)
-    snprintf(text, (size_t)needed + 1, "%zu", value);
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, natural);
+  char *text = mpz_get_str(NULL, 10, magnitude);
+  mpz_clear(magnitude);
   return text;
 }
 
@@ -1580,22 +1997,17 @@ char *primShowInteger(void *integer) {
   if (!value || value->tag > 1)
     return NULL;
 
-  size_t magnitude = 0;
-  if (!core_primitive_nat_value((void *)value->fields[0], &magnitude) ||
-      (value->tag == 1 && magnitude == SIZE_MAX))
+  if (!value->fields[0])
     return NULL;
-
-  bool negative = value->tag == 1;
-  if (negative)
-    magnitude++;
-  const char *format = negative ? "-%zu" : "%zu";
-  int needed = snprintf(NULL, 0, format, magnitude);
-  if (needed < 0)
-    return NULL;
-  char *result = malloc((size_t)needed + 1);
-  if (!result)
-    return NULL;
-  snprintf(result, (size_t)needed + 1, format, magnitude);
+  mpz_t magnitude;
+  mpz_init(magnitude);
+  core_nat_read(magnitude, (void *)value->fields[0]);
+  if (value->tag == 1) {
+    mpz_add_ui(magnitude, magnitude, 1);
+    mpz_neg(magnitude, magnitude);
+  }
+  char *result = mpz_get_str(NULL, 10, magnitude);
+  mpz_clear(magnitude);
   return result;
 }
 
@@ -1689,7 +2101,17 @@ RuntimeValue *rt_coll_concat(RuntimeValue *a, RuntimeValue *b) {
     return v;
   }
 
-  /* Array context: if either side is an array, produce an array */
+  /* Mixed List/Array operands are both collections: join their elements.
+   * Coercing either one to a single element would nest it, and a nested
+   * RT_LIST box is indistinguishable from a native ADT with that tag. The
+   * result stays a List so a lazy operand is never forced here.
+   * Consing a collection-valued element belongs to rt_coll_prepend. */
+  if ((a->type == RT_LIST && b->type == RT_ARRAY) ||
+      (a->type == RT_ARRAY && b->type == RT_LIST))
+    return rt_value_list(
+        _rt_list_append_lists_raw(rt_unbox_list(a), rt_unbox_list(b)));
+
+  /* Array context: join arrays, or push a scalar onto an array */
   if (a->type == RT_ARRAY || b->type == RT_ARRAY) {
     /* Coerce non-array side to single-element array */
     RuntimeValue *av = a, *bv = b;
@@ -2841,7 +3263,8 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   case RT_BOOL:
     return a->data.int_val == b->data.int_val;
   case RT_FLOAT:
-    return a->data.float_val == b->data.float_val;
+    return a->data.float_val == b->data.float_val ||
+           (isnan(a->data.float_val) && isnan(b->data.float_val));
   case RT_CHAR:
     return a->data.char_val == b->data.char_val;
   case RT_STRING:
@@ -2894,6 +3317,30 @@ int rt_equal_p(RuntimeValue *a, RuntimeValue *b) {
   default:
     return 0;
   }
+}
+
+static const char *rt_symbol_text_or_raw(const void *value) {
+  if (!value || (uintptr_t)value < 0x10000)
+    return NULL;
+
+  const unsigned char *bytes = value;
+  if (bytes[0] >= RT_VALUE_TYPE_COUNT)
+    return value;
+
+  RuntimeValue *boxed = (RuntimeValue *)value;
+  if (boxed->type == RT_THUNK)
+    boxed = rt_force(boxed->data.thunk_val);
+  if (!boxed || boxed->type != RT_SYMBOL)
+    return NULL;
+  return boxed->data.symbol_val;
+}
+
+int rt_symbol_equal_p(const void *a, const void *b) {
+  const char *left = rt_symbol_text_or_raw(a);
+  const char *right = rt_symbol_text_or_raw(b);
+  if (!left || !right)
+    return left == right;
+  return strcmp(left, right) == 0;
 }
 
 ///  Unboxing
@@ -3515,9 +3962,9 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
     break;
   case RT_RATIO:
     if (val->data.ratio_val.denominator == 1)
-      printf("%ld", val->data.ratio_val.numerator);
+      printf("%" PRId64, val->data.ratio_val.numerator);
     else
-      printf("%ld/%ld", val->data.ratio_val.numerator,
+      printf("%" PRId64 "/%" PRId64, val->data.ratio_val.numerator,
              val->data.ratio_val.denominator);
     break;
   case RT_ARRAY:
@@ -3613,7 +4060,7 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
         w = snprintf(buf, sizeof(buf), "%s", k->data.symbol_val);
         break;
       case RT_INT:
-        w = snprintf(buf, sizeof(buf), "%ld", k->data.int_val);
+        w = snprintf(buf, sizeof(buf), "%" PRId64, k->data.int_val);
         break;
       case RT_BOOL:
         w = snprintf(buf, sizeof(buf), "%s",
@@ -3649,7 +4096,7 @@ static void rt_print_value_indent(RuntimeValue *val, int indent) {
         w = printf("%s", k->data.symbol_val);
         break;
       case RT_INT:
-        w = printf("%ld", k->data.int_val);
+        w = printf("%" PRId64, k->data.int_val);
         break;
       case RT_BOOL:
         w = printf("%s", k->data.int_val ? "true" : "false");
@@ -4463,470 +4910,3 @@ RuntimeValue *rt_ast_to_runtime_value(AST *ast) {
 #undef HEAP_LIST
 #undef WRAP_LIST
 #undef HEAP_SYM
-
-///  LLVM Integration — declare_runtime_functions
-
-void declare_runtime_functions(CodegenContext *ctx) {
-  LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-  LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-  LLVMTypeRef i32 = LLVMInt32TypeInContext(ctx->context);
-  LLVMTypeRef i8 = LLVMInt8TypeInContext(ctx->context);
-  LLVMTypeRef dbl = LLVMDoubleTypeInContext(ctx->context);
-  LLVMTypeRef void_t = LLVMVoidTypeInContext(ctx->context);
-
-#define DECL(name, ret, ...)                                                   \
-  do {                                                                         \
-    LLVMTypeRef _p[] = {__VA_ARGS__};                                          \
-    int _n = sizeof(_p) / sizeof(_p[0]);                                       \
-    LLVMAddFunction(ctx->module, name,                                         \
-                    LLVMFunctionType(ret, _n ? _p : NULL, _n, 0));             \
-  } while (0)
-#define DECL0(name, ret)                                                       \
-  LLVMAddFunction(ctx->module, name, LLVMFunctionType(ret, NULL, 0, 0))
-
-  DECL("rt_ast_to_runtime_value", ptr, ptr);
-  DECL("__rt_directory_names", ptr, ptr, ptr);
-  DECL("__rt_join_path", ptr, ptr, ptr);
-
-  // --- Closure ---
-  DECL("rt_value_closure", ptr, ptr, ptr, i32,
-       i32); // fn_ptr, env, env_size, arity
-  DECL("rt_value_closure_named", ptr, ptr, ptr, i32, i32,
-       ptr); // fn_ptr, env, env_size, arity, name
-  DECL("rt_value_closure_with_context", ptr, ptr, ptr,
-       i32); // fn_ptr, host context, arity
-  DECL("rt_value_closure_with_context_named", ptr, ptr, ptr, i32, ptr);
-  DECL("rt_closure_calln", ptr, ptr, i32, ptr); // closure, n, args_array
-  DECL("rt_closure_destroy_unique", void_t, ptr, i64);
-  DECL("rt_closure_get_env", ptr, ptr);    // closure -> env ptr
-  DECL("rt_closure_get_fn_ptr", ptr, ptr); // closure -> function ptr
-
-  // --- Thunks ---
-  DECL("rt_thunk_of_value", ptr, ptr);
-  DECL("rt_thunk_create", ptr, ptr, ptr);
-  DECL("rt_force", ptr, ptr);
-
-  // --- List constructors ---
-  DECL0("rt_list_new", ptr);
-  DECL0("rt_list_empty", ptr);
-  DECL("rt_list_lazy_cons", ptr, ptr, ptr);
-  DECL("rt_list_cons", ptr, ptr, ptr);
-  DECL("rt_list_is_empty_list", i32, ptr);
-  DECL("rt_is_pair", i32, ptr);
-
-  // --- List accessors ---
-  DECL("rt_list_car", ptr, ptr);
-  DECL("rt_list_cdr", ptr, ptr);
-  DECL("rt_list_cdr_value", ptr, ptr);
-  DECL("rt_value_cons", ptr, ptr, ptr);
-  DECL("rt_list_nth", ptr, ptr, i64);
-  DECL("rt_list_length", i64, ptr);
-
-  // --- List mutation/construction ---
-  DECL("rt_list_append", void_t, ptr, ptr);
-  DECL("rt_list_append_lists", ptr, ptr, ptr);
-  DECL("rt_list_copy", ptr, ptr);
-  DECL("rt_make_list", ptr, i64, ptr);
-
-  // --- Range / infinite lists ---
-  DECL("rt_list_range", ptr, i64, i64);
-  DECL("rt_list_from", ptr, i64);
-  DECL("rt_list_from_step", ptr, i64, i64);
-  DECL("rt_list_take", ptr, ptr, i64);
-  DECL("rt_list_drop", ptr, ptr, i64);
-
-  // --- Higher-order list ops ---
-  DECL("rt_list_map", ptr, ptr, ptr, ptr);          /* list, env, fn */
-  DECL("__rt_coll_map_closure", ptr, ptr, ptr);     /* closure, collection */
-  DECL("rt_list_foldl", ptr, ptr, ptr, ptr, ptr);   /* list, init, env, fn */
-  DECL("rt_list_foldr", ptr, ptr, ptr, ptr, ptr);   /* list, init, env, fn */
-  DECL("rt_list_filter", ptr, ptr, ptr, ptr);       /* list, env, pred */
-  DECL("rt_list_zipwith", ptr, ptr, ptr, ptr, ptr); /* a, b, env, fn */
-  DECL("rt_list_zip", ptr, ptr, ptr);               // (a, b) -> list
-
-  // --- Equality ---
-  DECL("rt_equal_p", i32, ptr, ptr);
-
-  // --- Unboxing ---
-  DECL("rt_unbox_int", i64, ptr);
-  DECL("rt_unbox_float", dbl, ptr);
-  DECL("rt_unbox_char", i8, ptr);
-  DECL("rt_unbox_string", ptr, ptr);
-  DECL("rt_unbox_list", ptr, ptr);
-  DECL("rt_unbox_opaque", ptr, ptr);
-  DECL("rt_value_is_nil", i32, ptr);
-  DECL("rt_value_is_nil_or_empty_list", i32, ptr);
-  DECL("rt_value_truthy", i32, ptr);
-  DECL("rt_print_value_newline", void_t, ptr);
-
-  // --- Value construction ---
-  DECL("rt_value_int", ptr, i64);
-  DECL("rt_value_bool", ptr, i32);
-  DECL("rt_value_float", ptr, dbl);
-  DECL("rt_value_char", ptr, i8);
-  DECL("rt_value_string", ptr, ptr);
-  DECL("rt_value_string_take", ptr, ptr);
-  DECL("rt_value_symbol", ptr, ptr);
-  DECL("rt_value_keyword", ptr, ptr);
-  DECL("rt_value_list", ptr, ptr);
-  DECL0("rt_value_nil", ptr);
-  DECL("rt_value_thunk", ptr, ptr);
-  DECL("rt_value_proof", ptr, ptr);
-  DECL("rt_value_binding", ptr, ptr, ptr, ptr);
-  DECL("rt_binding_get", ptr, ptr, ptr, ptr);
-
-  // --- Ratio ---
-  DECL("rt_value_ratio", ptr, i64, i64);
-  DECL("rt_ratio_from_int", ptr, i64);
-  DECL("rt_ratio_add", ptr, ptr, ptr);
-  DECL("rt_ratio_sub", ptr, ptr, ptr);
-  DECL("rt_ratio_mul", ptr, ptr, ptr);
-  DECL("rt_ratio_div", ptr, ptr, ptr);
-  DECL("rt_ratio_to_int", i64, ptr);
-  DECL("rt_ratio_to_float", dbl, ptr);
-
-  // --- Array ---
-  DECL("rt_value_array", ptr, i64);
-  DECL("rt_value_opaque", ptr, ptr);
-  DECL("rt_array_set", void_t, ptr, i64, ptr);
-  DECL("rt_array_get", ptr, ptr, i64);
-  DECL("rt_array_length", i64, ptr);
-
-  // --- Set ---
-  DECL0("rt_set_new", ptr);
-  DECL("rt_set_from_predicate", ptr, ptr);
-  DECL("rt_set_of", ptr, ptr, i64);
-  DECL("rt_set_from_list", ptr, ptr);
-  DECL("rt_set_from_array", ptr, ptr);
-  DECL("rt_set_contains", i32, ptr, ptr);
-  DECL("rt_set_conj", ptr, ptr, ptr);
-  DECL("rt_set_disj", ptr, ptr, ptr);
-  DECL("rt_set_conj_mut", ptr, ptr, ptr);
-  DECL("rt_set_disj_mut", ptr, ptr, ptr);
-  DECL("rt_set_get", ptr, ptr, ptr);
-  DECL("rt_set_count", i64, ptr);
-  DECL("rt_set_seq", ptr, ptr);
-  DECL("rt_set_range", ptr, i64, i64, i64, i32);
-  DECL("rt_value_set", ptr, ptr);
-  DECL("rt_unbox_set", ptr, ptr);
-  DECL("rt_set_foldl", ptr, ptr, ptr, ptr, ptr); /* set, init, env, fn */
-  DECL("rt_set_map", ptr, ptr, ptr, ptr);        /* set, env, fn */
-  DECL("rt_set_filter", ptr, ptr, ptr, ptr);     /* set, env, pred */
-
-  // --- Map ---
-  DECL0("rt_map_new", ptr);
-  DECL("rt_map_assoc", ptr, ptr, ptr, ptr);
-  DECL("rt_map_assoc_mut", ptr, ptr, ptr, ptr);
-  DECL("rt_map_dissoc", ptr, ptr, ptr);
-  DECL("rt_map_dissoc_mut", ptr, ptr, ptr);
-  DECL("rt_map_get", ptr, ptr, ptr, ptr);
-  DECL("rt_map_contains", i32, ptr, ptr);
-  DECL("rt_map_find", ptr, ptr, ptr);
-  DECL("rt_map_count", i64, ptr);
-  DECL("rt_map_keys", ptr, ptr);
-  DECL("rt_map_vals", ptr, ptr);
-  DECL("rt_map_merge", ptr, ptr, ptr);
-  DECL("rt_value_map", ptr, ptr);
-  DECL("rt_unbox_map", ptr, ptr);
-
-  // --- Print ---
-  DECL("rt_print_value", void_t, ptr);
-  DECL("rt_print_int_grouped", void_t, i64, i32);
-  DECL("rt_print_uint_grouped", void_t, i64, i32);
-  DECL("rt_print_list", void_t, ptr);
-
-  // --- String & Array Helpers ---
-  DECL("rt_string_concat", ptr, ptr, ptr);
-  DECL("rt_char_string", ptr, i64);
-  DECL("rt_int_to_string", ptr, i64);
-  DECL("rt_arr_concat", ptr, ptr, i64, ptr, i64, i64);
-  DECL("rt_coll_wrap", ptr, ptr, ptr);
-  DECL("rt_coll_empty", ptr, ptr);
-  DECL("rt_coll_concat", ptr, ptr, ptr);
-  DECL("rt_coll_prepend", ptr, ptr, ptr);
-  DECL("rt_coll_lazy_cons", ptr, ptr, ptr);
-  DECL("rt_coll_drop", ptr, ptr, i64);
-  DECL("rt_coll_count", i64, ptr);
-  DECL("rt_coll_contains", i32, ptr, ptr);
-  DECL("rt_coll_starts_with", i32, ptr, ptr);
-  DECL("rt_coll_ends_with", i32, ptr, ptr);
-  DECL("rt_coll_is_empty", i32, ptr);
-
-  // --- Assert ---
-  {
-    LLVMTypeRef ft = LLVMFunctionType(void_t, &ptr, 1, 0);
-    LLVMAddFunction(ctx->module, "__monad_assert_fail", ft);
-  }
-
-#undef DECL
-#undef DECL0
-}
-
-LLVMValueRef get_rt_string_take(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_string_take");
-  if (!fn) {
-    LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-    LLVMTypeRef args[] = {ptr, i64};
-    LLVMTypeRef ft = LLVMFunctionType(ptr, args, 2, 0);
-    fn = LLVMAddFunction(ctx->module, "rt_string_take", ft);
-  }
-  return fn;
-}
-
-LLVMValueRef get_rt_string_drop(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_string_drop");
-  if (!fn) {
-    LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-    LLVMTypeRef args[] = {ptr, i64};
-    LLVMTypeRef ft = LLVMFunctionType(ptr, args, 2, 0);
-    fn = LLVMAddFunction(ctx->module, "rt_string_drop", ft);
-  }
-  return fn;
-}
-
-LLVMValueRef get_rt_string_byte(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_string_byte");
-  if (!fn) {
-    LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-    LLVMTypeRef args[] = {ptr, i64};
-    LLVMTypeRef ft = LLVMFunctionType(i64, args, 2, 0);
-    fn = LLVMAddFunction(ctx->module, "rt_string_byte", ft);
-  }
-  return fn;
-}
-
-LLVMValueRef get_rt_char_string(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_char_string");
-  if (!fn) {
-    LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-    LLVMTypeRef ft = LLVMFunctionType(ptr, &i64, 1, 0);
-    fn = LLVMAddFunction(ctx->module, "rt_char_string", ft);
-  }
-  return fn;
-}
-
-LLVMValueRef get_rt_int_to_string(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_int_to_string");
-  if (!fn) {
-    LLVMTypeRef ptr = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx->context);
-    LLVMTypeRef ft = LLVMFunctionType(ptr, &i64, 1, 0);
-    fn = LLVMAddFunction(ctx->module, "rt_int_to_string", ft);
-  }
-  return fn;
-}
-
-///  GET_RUNTIME_FUNCTION macro + definitions
-
-#define GET_RUNTIME_FUNCTION(name)                                             \
-  LLVMValueRef get_##name(CodegenContext *ctx) {                               \
-    LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, #name);                \
-    if (!fn) {                                                                 \
-      (void)mon_diag_emit(                                                     \
-          stderr, NULL, MON_DIAG_INTERNAL_RUNTIME_FUNCTION_MISSING, NULL, 0,   \
-          0, 0, 0, "required runtime function " #name " is not defined");      \
-      exit(1);                                                                 \
-    }                                                                          \
-    return fn;                                                                 \
-  }
-
-GET_RUNTIME_FUNCTION(rt_thunk_of_value)
-GET_RUNTIME_FUNCTION(rt_thunk_create)
-GET_RUNTIME_FUNCTION(rt_force)
-
-GET_RUNTIME_FUNCTION(rt_list_new)
-GET_RUNTIME_FUNCTION(rt_list_empty)
-GET_RUNTIME_FUNCTION(rt_list_lazy_cons)
-GET_RUNTIME_FUNCTION(rt_list_cons)
-GET_RUNTIME_FUNCTION(rt_list_is_empty_list)
-GET_RUNTIME_FUNCTION(rt_is_pair)
-
-LLVMValueRef get_rt_list_is_empty(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "rt_list_is_empty_list");
-  if (!fn) {
-    (void)mon_diag_emit(
-        stderr, NULL, MON_DIAG_INTERNAL_RUNTIME_FUNCTION_MISSING, NULL, 0, 0, 0,
-        0, "required runtime function rt_list_is_empty_list is not defined");
-    exit(1);
-  }
-  return fn;
-}
-
-GET_RUNTIME_FUNCTION(rt_ast_to_runtime_value)
-
-GET_RUNTIME_FUNCTION(rt_value_closure)
-GET_RUNTIME_FUNCTION(rt_value_closure_named)
-GET_RUNTIME_FUNCTION(rt_value_closure_with_context)
-GET_RUNTIME_FUNCTION(rt_value_closure_with_context_named)
-GET_RUNTIME_FUNCTION(rt_closure_calln)
-GET_RUNTIME_FUNCTION(rt_closure_get_fn_ptr)
-
-GET_RUNTIME_FUNCTION(rt_list_car)
-GET_RUNTIME_FUNCTION(rt_list_cdr)
-GET_RUNTIME_FUNCTION(rt_list_cdr_value)
-GET_RUNTIME_FUNCTION(rt_list_nth)
-GET_RUNTIME_FUNCTION(rt_list_length)
-GET_RUNTIME_FUNCTION(rt_list_append)
-GET_RUNTIME_FUNCTION(rt_list_append_lists)
-GET_RUNTIME_FUNCTION(rt_list_copy)
-GET_RUNTIME_FUNCTION(rt_make_list)
-
-GET_RUNTIME_FUNCTION(rt_list_range)
-GET_RUNTIME_FUNCTION(rt_list_from)
-GET_RUNTIME_FUNCTION(rt_list_from_step)
-GET_RUNTIME_FUNCTION(rt_list_take)
-GET_RUNTIME_FUNCTION(rt_list_drop)
-
-GET_RUNTIME_FUNCTION(rt_equal_p)
-
-GET_RUNTIME_FUNCTION(rt_unbox_int)
-GET_RUNTIME_FUNCTION(rt_unbox_float)
-GET_RUNTIME_FUNCTION(rt_unbox_char)
-GET_RUNTIME_FUNCTION(rt_unbox_string)
-GET_RUNTIME_FUNCTION(rt_unbox_list)
-GET_RUNTIME_FUNCTION(rt_value_is_nil)
-GET_RUNTIME_FUNCTION(rt_value_is_nil_or_empty_list)
-GET_RUNTIME_FUNCTION(rt_value_truthy)
-GET_RUNTIME_FUNCTION(rt_print_value_newline)
-
-GET_RUNTIME_FUNCTION(rt_value_int)
-GET_RUNTIME_FUNCTION(rt_value_bool)
-GET_RUNTIME_FUNCTION(rt_value_float)
-GET_RUNTIME_FUNCTION(rt_value_char)
-GET_RUNTIME_FUNCTION(rt_value_string)
-GET_RUNTIME_FUNCTION(rt_value_string_take)
-GET_RUNTIME_FUNCTION(rt_value_symbol)
-GET_RUNTIME_FUNCTION(rt_value_keyword)
-GET_RUNTIME_FUNCTION(rt_value_list)
-GET_RUNTIME_FUNCTION(rt_value_nil)
-GET_RUNTIME_FUNCTION(rt_value_thunk)
-GET_RUNTIME_FUNCTION(rt_value_proof)
-GET_RUNTIME_FUNCTION(rt_value_binding)
-GET_RUNTIME_FUNCTION(rt_binding_get)
-
-GET_RUNTIME_FUNCTION(rt_print_value)
-GET_RUNTIME_FUNCTION(rt_print_int_grouped)
-GET_RUNTIME_FUNCTION(rt_print_uint_grouped)
-GET_RUNTIME_FUNCTION(rt_print_list)
-
-GET_RUNTIME_FUNCTION(rt_value_ratio)
-GET_RUNTIME_FUNCTION(rt_ratio_from_int)
-GET_RUNTIME_FUNCTION(rt_ratio_add)
-GET_RUNTIME_FUNCTION(rt_ratio_sub)
-GET_RUNTIME_FUNCTION(rt_ratio_mul)
-GET_RUNTIME_FUNCTION(rt_ratio_div)
-GET_RUNTIME_FUNCTION(rt_ratio_to_int)
-GET_RUNTIME_FUNCTION(rt_ratio_to_float)
-
-GET_RUNTIME_FUNCTION(rt_value_array)
-GET_RUNTIME_FUNCTION(rt_value_opaque)
-GET_RUNTIME_FUNCTION(rt_unbox_opaque)
-GET_RUNTIME_FUNCTION(rt_array_set)
-GET_RUNTIME_FUNCTION(rt_array_get)
-GET_RUNTIME_FUNCTION(rt_array_length)
-
-GET_RUNTIME_FUNCTION(rt_list_map)
-GET_RUNTIME_FUNCTION(__rt_coll_map_closure)
-GET_RUNTIME_FUNCTION(rt_list_foldl)
-GET_RUNTIME_FUNCTION(rt_list_foldr)
-GET_RUNTIME_FUNCTION(rt_list_filter)
-GET_RUNTIME_FUNCTION(rt_list_zip)
-GET_RUNTIME_FUNCTION(rt_list_zipwith)
-
-GET_RUNTIME_FUNCTION(rt_set_new)
-GET_RUNTIME_FUNCTION(rt_set_from_predicate)
-GET_RUNTIME_FUNCTION(rt_set_of)
-GET_RUNTIME_FUNCTION(rt_set_from_list)
-GET_RUNTIME_FUNCTION(rt_set_from_array)
-GET_RUNTIME_FUNCTION(rt_set_contains)
-GET_RUNTIME_FUNCTION(rt_set_conj)
-GET_RUNTIME_FUNCTION(rt_set_disj)
-GET_RUNTIME_FUNCTION(rt_set_conj_mut)
-GET_RUNTIME_FUNCTION(rt_set_disj_mut)
-GET_RUNTIME_FUNCTION(rt_set_get)
-GET_RUNTIME_FUNCTION(rt_set_count)
-GET_RUNTIME_FUNCTION(rt_set_seq)
-GET_RUNTIME_FUNCTION(rt_set_range)
-GET_RUNTIME_FUNCTION(rt_value_set)
-GET_RUNTIME_FUNCTION(rt_unbox_set)
-GET_RUNTIME_FUNCTION(rt_set_foldl)
-GET_RUNTIME_FUNCTION(rt_set_map)
-GET_RUNTIME_FUNCTION(rt_set_filter)
-GET_RUNTIME_FUNCTION(rt_map_new)
-GET_RUNTIME_FUNCTION(rt_map_assoc)
-GET_RUNTIME_FUNCTION(rt_map_assoc_mut)
-GET_RUNTIME_FUNCTION(rt_map_dissoc)
-GET_RUNTIME_FUNCTION(rt_map_dissoc_mut)
-GET_RUNTIME_FUNCTION(rt_map_get)
-GET_RUNTIME_FUNCTION(rt_map_contains)
-GET_RUNTIME_FUNCTION(rt_map_find)
-GET_RUNTIME_FUNCTION(rt_map_count)
-GET_RUNTIME_FUNCTION(rt_map_keys)
-GET_RUNTIME_FUNCTION(rt_map_vals)
-GET_RUNTIME_FUNCTION(rt_map_merge)
-GET_RUNTIME_FUNCTION(rt_value_map)
-GET_RUNTIME_FUNCTION(rt_unbox_map)
-
-GET_RUNTIME_FUNCTION(rt_string_concat)
-GET_RUNTIME_FUNCTION(rt_arr_concat)
-GET_RUNTIME_FUNCTION(rt_coll_wrap)
-GET_RUNTIME_FUNCTION(rt_coll_empty)
-GET_RUNTIME_FUNCTION(rt_coll_concat)
-GET_RUNTIME_FUNCTION(rt_coll_prepend)
-GET_RUNTIME_FUNCTION(rt_coll_lazy_cons)
-GET_RUNTIME_FUNCTION(rt_coll_drop)
-GET_RUNTIME_FUNCTION(rt_coll_count)
-GET_RUNTIME_FUNCTION(rt_coll_contains)
-GET_RUNTIME_FUNCTION(rt_coll_starts_with)
-GET_RUNTIME_FUNCTION(rt_coll_ends_with)
-GET_RUNTIME_FUNCTION(rt_coll_is_empty)
-
-LLVMValueRef get___monad_runtime_error(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "__monad_runtime_error");
-  if (!fn) {
-    LLVMTypeRef ptr_t = LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-    LLVMTypeRef i64_t = LLVMInt64TypeInContext(ctx->context);
-    LLVMTypeRef params[] = {ptr_t, i64_t, i64_t, ptr_t};
-    LLVMTypeRef ft =
-        LLVMFunctionType(LLVMVoidTypeInContext(ctx->context), params, 4, 0);
-    fn = LLVMAddFunction(ctx->module, "__monad_runtime_error", ft);
-    LLVMSetLinkage(fn, LLVMExternalLinkage);
-  }
-  return fn;
-}
-
-LLVMValueRef get___print_i128(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "__print_i128");
-  if (!fn) {
-    LLVMTypeRef i128 = LLVMInt128TypeInContext(ctx->context);
-    LLVMTypeRef ft =
-        LLVMFunctionType(LLVMVoidTypeInContext(ctx->context), &i128, 1, 0);
-    fn = LLVMAddFunction(ctx->module, "__print_i128", ft);
-    LLVMSetLinkage(fn, LLVMExternalLinkage);
-  }
-  return fn;
-}
-
-LLVMValueRef get___print_u128(CodegenContext *ctx) {
-  LLVMValueRef fn = LLVMGetNamedFunction(ctx->module, "__print_u128");
-  if (!fn) {
-    LLVMTypeRef i128 = LLVMInt128TypeInContext(ctx->context);
-    LLVMTypeRef ft =
-        LLVMFunctionType(LLVMVoidTypeInContext(ctx->context), &i128, 1, 0);
-    fn = LLVMAddFunction(ctx->module, "__print_u128", ft);
-    LLVMSetLinkage(fn, LLVMExternalLinkage);
-  }
-  return fn;
-}
-
-LLVMTypeRef get_rt_value_type(CodegenContext *ctx) {
-  return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-}
-
-LLVMTypeRef get_rt_list_type(CodegenContext *ctx) {
-  return LLVMPointerType(LLVMInt8TypeInContext(ctx->context), 0);
-}

@@ -4,6 +4,7 @@
 #endif
 
 #include "link_state.h"
+#include "../../compat.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -274,7 +275,7 @@ MldStateStatus mld_link_state_save_atomic(const char *path,
         free(temporary);
         return MLD_STATE_IO_ERROR;
     }
-    if (rename(temporary, path) != 0) {
+    if (monad_replace_file(temporary, path) != 0) {
         remove(temporary);
         free(temporary);
         return MLD_STATE_IO_ERROR;

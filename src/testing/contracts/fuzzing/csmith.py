@@ -1052,7 +1052,7 @@ def validate_csmith_arguments(arguments: list[str]) -> None:
         )
         if not value or value.startswith("-"):
             raise FuzzError(f"{option} requires a relative output path inside each per-seed workspace")
-        if value and (Path(value).is_absolute() or ".." in Path(value).parts):
+        if value and (Path(value).anchor or ".." in Path(value).parts):
             raise FuzzError(
                 f"{option} must stay inside each per-seed workspace; use a relative path without '..'"
             )

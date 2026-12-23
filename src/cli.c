@@ -294,7 +294,7 @@ static bool cli_create_temp_file(char *path, size_t capacity) {
 
 static char *git_config(const char *key) {
   char cmd[256];
-  snprintf(cmd, sizeof(cmd), "git config --global %s 2>/dev/null", key);
+  snprintf(cmd, sizeof(cmd), "git config --global %s 2>" MONAD_NULL_DEVICE, key);
   FILE *p = popen(cmd, "r");
   if (!p)
     return NULL;
@@ -896,7 +896,11 @@ static bool parse_common_flag(int argc, char **argv, int *index,
   if (diagnostic_option == MON_DIAG_OPTION_APPLIED)
     return true;
 
-  if (!strcmp(arg, "--emit-ir") || !strcmp(arg, "emit-ir") ||
+  if (!strcmp(arg, "--backend=x86-64"))
+    flags->native_x86_64 = true;
+  else if (!strcmp(arg, "--backend=llvm"))
+    flags->native_x86_64 = false;
+  else if (!strcmp(arg, "--emit-ir") || !strcmp(arg, "emit-ir") ||
       !strcmp(arg, "--emit-llvm") || !strcmp(arg, "emit-llvm"))
     flags->emit_ir = true;
   else if (!strcmp(arg, "--emit-bc") || !strcmp(arg, "emit-bc") ||

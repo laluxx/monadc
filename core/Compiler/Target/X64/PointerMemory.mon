@@ -1,0 +1,222 @@
+;;; PointerMemory.mon --- external memory selector, separate from ordinary
+;;; frame memory instructions. All input homes are typed and audited.
+;;; Scratch: RAX, RCX, RDX, R8, R9, R11, XMM0/10/13/15.
+;;; PointerWrite snapshots a complete value before touching external memory.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.PointerMemory
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VEX
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.PrivateGather
+
+module Compiler.Target.X64.PointerMemory where
+
+data PointerMachine :: Set
+  PointerAddressOf : PointerScale → Int → EffectiveAddress → EffectiveAddress → PointerMachine
+  PointerRead : ScalarType → EffectiveAddress → PointerMachine
+  PointerWrite : ScalarType → EffectiveAddress → EffectiveAddress → PointerMachine
+  PointerReadSmall : PointerSmallWidth → PointerExtend → EffectiveAddress → PointerMachine
+  PointerWriteSmall : PointerSmallWidth → EffectiveAddress → EffectiveAddress → PointerMachine
+  PointerGatherQWords : GatherPolicy → EffectiveAddress → EffectiveAddress → PointerMachine
+
+pointer-index-scale : PointerScale → IndexScale
+pointer-index-scale PointerScale1 = ScaleOne
+pointer-index-scale PointerScale2 = ScaleTwo
+pointer-index-scale PointerScale4 = ScaleFour
+pointer-index-scale PointerScale8 = ScaleEight
+
+| Public memory macros accept only negative frame homes as operands.
+| Audit additionally proves exact home type, width, block ownership and
+| compatible call state. The actual *external* address is a runtime value.
+pointer-home? : ScalarType → EffectiveAddress → Bool
+pointer-home? representation (BaseAddress RBP (negsuc magnitude)) =
+  nat-leq? (scalar-type-bytes representation) (S magnitude) and
+  fits-signed-width? 4 (negsuc magnitude)
+pointer-home? _ _ = False
+
+pointer-machine-shape? : PointerMachine → Bool
+pointer-machine-shape? (PointerAddressOf _ displacement base index) =
+  pointer-displacement? displacement and pointer-home? ScalarPtr base and pointer-home? ScalarI64 index
+pointer-machine-shape? (PointerRead _ base) = pointer-home? ScalarPtr base
+pointer-machine-shape? (PointerWrite representation base value) =
+  pointer-home? ScalarPtr base and pointer-home? representation value
+pointer-machine-shape? (PointerReadSmall _ _ base) = pointer-home? ScalarPtr base
+pointer-machine-shape? (PointerWriteSmall _ base value) =
+  pointer-home? ScalarPtr base and pointer-home? ScalarI64 value
+pointer-machine-shape? (PointerGatherQWords _ base offsets) =
+  pointer-home? ScalarPtr base and gather-home? offsets and fits-signed-gather-home? offsets
+
+fits-signed-gather-home? : EffectiveAddress → Bool
+fits-signed-gather-home? (BaseAddress RBP displacement) = fits-signed-width? 4 displacement
+fits-signed-gather-home? _ = False
+
+;;; Exact-width word access. 8/16 sign and zero extensions use REX.W;
+;;; unsigned 32-bit uses a dword MOV which clears the upper 32 bits.
+;;; Narrow byte stores with reg codes 4..7 require even a bare REX;
+;;; otherwise AH/CH/DH/BH would be selected instead of SPL/BPL/SIL/DIL.
+pointer-rex-prefix : Bool → Nat → Nat → Nat → Nat → ByteVector
+pointer-rex-prefix force w r x b =
+  let rex = field-rex w r x b in
+  if force or not (nat-equal? rex 64) then [rex] else []
+
+pointer-sized-memory : ByteVector → Nat → Bool → ByteVector → GPR → EffectiveAddress →
+                       Either FieldError ByteVector
+pointer-sized-memory legacy w force opcodes register address =
+  field-address address
+    | Left err = Left err
+    | Right (AddressBits mode rm x b sib displacement) =
+        field-check-instruction (legacy ++ pointer-rex-prefix force w (field-high register) x b ++
+          opcodes ++ [(field-modrm mode (field-low register) rm)] ++ sib ++ displacement)
+
+encode-pointer-small-load : PointerSmallWidth → PointerExtend → GPR → EffectiveAddress →
+                            Either FieldError ByteVector
+encode-pointer-small-load PointerByte PointerZeroExtend register address =
+  pointer-sized-memory [] 1 False [15,182] register address
+encode-pointer-small-load PointerByte PointerSignExtend register address =
+  pointer-sized-memory [] 1 False [15,190] register address
+encode-pointer-small-load PointerHalf PointerZeroExtend register address =
+  pointer-sized-memory [] 1 False [15,183] register address
+encode-pointer-small-load PointerHalf PointerSignExtend register address =
+  pointer-sized-memory [] 1 False [15,191] register address
+encode-pointer-small-load PointerDword PointerZeroExtend register address =
+  pointer-sized-memory [] 0 False [139] register address
+encode-pointer-small-load PointerDword PointerSignExtend register address =
+  pointer-sized-memory [] 1 False [99] register address
+
+encode-pointer-small-store : PointerSmallWidth → EffectiveAddress → GPR → Either FieldError ByteVector
+encode-pointer-small-store PointerByte address register =
+  pointer-sized-memory [] 0 (nat-leq? 4 (register-code register)) [136] register address
+encode-pointer-small-store PointerHalf address register =
+  pointer-sized-memory [102] 0 False [137] register address
+encode-pointer-small-store PointerDword address register =
+  pointer-sized-memory [] 0 False [137] register address
+
+pointer-access-low : EffectiveAddress
+pointer-access-low = BaseAddress RAX (pos 0)
+
+pointer-access-high : EffectiveAddress
+pointer-access-high = BaseAddress RAX (pos 16)
+
+pointer-load-address : EffectiveAddress → Either FieldError ByteVector
+pointer-load-address base = field-load64 RAX base
+
+pointer-read-wide : VectorMode → Either FieldError ByteVector
+pointer-read-wide SplitSSE2 =
+  wide-concat [encode-packed-sse2 (PackedLoad XMM0 pointer-access-low),
+    encode-packed-sse2 (PackedLoad XMM10 pointer-access-high)]
+pointer-read-wide _ =
+  wide-concat [vex-load256 XMM0 pointer-access-low,wide-avx-finish]
+
+pointer-read-value : VectorMode → ScalarType → Either FieldError ByteVector
+pointer-read-value _ ScalarI64 = field-load64 RAX pointer-access-low
+pointer-read-value _ ScalarPtr = field-load64 RAX pointer-access-low
+pointer-read-value _ ScalarF32 = encode-sse2 (ScalarMove Binary32 XMM0 (FPMemorySource pointer-access-low))
+pointer-read-value _ ScalarF64 = encode-sse2 (ScalarMove Binary64 XMM0 (FPMemorySource pointer-access-low))
+pointer-read-value _ (ScalarVector128 _) = encode-packed-sse2 (PackedLoad XMM0 pointer-access-low)
+pointer-read-value mode (ScalarVector256 _) = pointer-read-wide mode
+
+pointer-write-wide : VectorMode → EffectiveAddress → Either FieldError ByteVector
+pointer-write-wide SplitSSE2 value =
+  wide-concat [wide-move-pair True value,
+    encode-packed-sse2 (PackedStore pointer-access-low XMM0),
+    encode-packed-sse2 (PackedStore pointer-access-high XMM10)]
+pointer-write-wide _ value =
+  wide-concat [vex-load256 XMM0 value,vex-store256 pointer-access-low XMM0,Right vex-vzeroupper]
+
+pointer-write-word : EffectiveAddress → Either FieldError ByteVector
+pointer-write-word value = wide-concat [field-load64 RDX value,field-store64 pointer-access-low RDX]
+
+pointer-write-float : FPWidth → EffectiveAddress → Either FieldError ByteVector
+pointer-write-float width value =
+  wide-concat [encode-sse2 (ScalarMove width XMM0 (FPMemorySource value)),
+    encode-sse2 (ScalarStore width pointer-access-low XMM0)]
+
+pointer-write-value : VectorMode → ScalarType → EffectiveAddress → Either FieldError ByteVector
+pointer-write-value _ ScalarI64 value = pointer-write-word value
+pointer-write-value _ ScalarPtr value = pointer-write-word value
+pointer-write-value _ ScalarF32 value = pointer-write-float Binary32 value
+pointer-write-value _ ScalarF64 value = pointer-write-float Binary64 value
+pointer-write-value _ (ScalarVector128 _) value =
+  wide-concat [encode-packed-sse2 (PackedLoad XMM0 value),
+    encode-packed-sse2 (PackedStore pointer-access-low XMM0)]
+pointer-write-value mode (ScalarVector256 _) value = pointer-write-wide mode value
+
+;;; VSIB differs from scalar SIB: the index is a vector register
+;;; (including code 4/YMM4; it never means no-index). VPGATHERQQ's
+;;; destination, destructive mask and index must be pairwise distinct.
+;;; This generic field builder admits all base/index/scale/disp32
+;;; combinations and delegates the displacement form to shared helpers.
+vsib-registers-distinct? : XMM → XMM → XMM → Bool
+vsib-registers-distinct? destination index mask =
+  not (xmm-equal? destination index or xmm-equal? destination mask or xmm-equal? index mask)
+
+encode-vpgatherqq : XMM → GPR → XMM → IndexScale → Int → XMM → Either FieldError ByteVector
+encode-vpgatherqq destination base index scale displacement mask
+  | not (vsib-registers-distinct? destination index mask) -> Left (FieldInvalidExtension 3)
+  | otherwise ->
+      field-base-displacement base displacement
+        | Left err = Left err
+        | Right form =
+            vex-assemble (vex-bytes Vex0F38 Vex66 Vex256 VexW1 (VexRegister mask)
+              (xmm-high destination) (xmm-high index) (field-high base)) 145
+              ([field-modrm (field-displacement-mode form) (xmm-low destination) 4,
+                field-sib (field-scale scale) (xmm-low index) (field-low base)] ++
+                field-displacement-bytes form)
+
+pointer-gather-native : EffectiveAddress → Either FieldError ByteVector
+pointer-gather-native offsets =
+  wide-concat [vex-load256 XMM13 offsets,
+    vex-binary256 Vex0F Vex66 118 XMM15 XMM15 XMM15,
+    encode-vpgatherqq XMM0 RAX XMM13 ScaleOne (pos 0) XMM15,
+    wide-avx-finish]
+
+pointer-gather-lane : GPR → XMM → Either FieldError ByteVector
+pointer-gather-lane index destination =
+  wide-concat [field-load64 R11 (BaseIndexAddress RAX index ScaleOne (pos 0)),
+    encode-sse2 (ScalarBitsIn Binary64 destination R11)]
+
+pointer-gather-split : EffectiveAddress → Either FieldError ByteVector
+pointer-gather-split offsets =
+  wide-concat (gather-index-stage offsets ++
+    [pointer-gather-lane RCX XMM0,pointer-gather-lane RDX XMM15,
+     encode-packed-sse2 (PackedInteger PUnpackLowQ XMM0 XMM15),
+     pointer-gather-lane R8 XMM10,pointer-gather-lane R9 XMM15,
+     encode-packed-sse2 (PackedInteger PUnpackLowQ XMM10 XMM15)])
+
+pointer-gather-select : VectorMode → GatherPolicy → EffectiveAddress → Either FieldError ByteVector
+pointer-gather-select NativeAVX2 GatherAuto offsets = pointer-gather-native offsets
+pointer-gather-select _ _ offsets = pointer-gather-split offsets
+
+encode-pointer-admitted : VectorMode → PointerMachine → Either FieldError ByteVector
+encode-pointer-admitted _ (PointerAddressOf scale displacement base index) =
+  wide-concat [pointer-load-address base,field-load64 RCX index,
+    field-lea64 RAX (BaseIndexAddress RAX RCX (pointer-index-scale scale) displacement)]
+encode-pointer-admitted mode (PointerRead representation base) =
+  wide-concat [pointer-load-address base,pointer-read-value mode representation]
+encode-pointer-admitted mode (PointerWrite representation base value) =
+  wide-concat [pointer-load-address base,pointer-write-value mode representation value]
+encode-pointer-admitted _ (PointerReadSmall width extension base) =
+  wide-concat [pointer-load-address base,encode-pointer-small-load width extension RAX pointer-access-low]
+encode-pointer-admitted _ (PointerWriteSmall width base value) =
+  wide-concat [pointer-load-address base,field-load64 RDX value,encode-pointer-small-store width pointer-access-low RDX]
+encode-pointer-admitted mode (PointerGatherQWords policy base offsets) =
+  wide-concat [pointer-load-address base,pointer-gather-select mode policy offsets]
+
+encode-pointer-machine : VectorMode → PointerMachine → Either FieldError ByteVector
+encode-pointer-machine mode instruction
+  | not (pointer-machine-shape? instruction) -> Left (FieldInvalidExtension 64)
+  | otherwise -> encode-pointer-admitted mode instruction

@@ -193,8 +193,14 @@ runtime-program-instruction-count (block ∷ rest) =
 
 runtime-block-binders : RuntimeBlock → List RuntimeBinder
 runtime-block-binders block =
-  _++_ (runtime-block-parameters block)
+  runtime-binder-list-append (runtime-block-parameters block)
     (runtime-instruction-binders (runtime-block-instructions block))
+
+runtime-binder-list-append : List RuntimeBinder → List RuntimeBinder →
+  List RuntimeBinder
+runtime-binder-list-append [] rest = rest
+runtime-binder-list-append (binder ∷ binders) rest =
+  binder ∷ runtime-binder-list-append binders rest
 
 runtime-instruction-binders : List RuntimeInstruction → List RuntimeBinder
 runtime-instruction-binders [] = []
@@ -204,7 +210,8 @@ runtime-instruction-binders (instruction ∷ rest) =
 runtime-all-binders : List RuntimeBlock → List RuntimeBinder
 runtime-all-binders [] = []
 runtime-all-binders (block ∷ rest) =
-  _++_ (runtime-block-binders block) (runtime-all-binders rest)
+  runtime-binder-list-append (runtime-block-binders block)
+    (runtime-all-binders rest)
 
 find-runtime-binder : LocalId → List RuntimeBinder → Maybe RuntimeBinder
 find-runtime-binder _ [] = Nothing

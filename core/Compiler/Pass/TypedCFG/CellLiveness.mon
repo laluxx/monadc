@@ -1,0 +1,110 @@
+;;; CellLiveness.mon --- exact inter-block private-memory liveness.
+;;; Cells are non-addressable activation storage, not pointer/global/TLS
+;;; memory. A write defines a cell; a read uses it. No call can expose a
+;;; cell address through TypedCFG. All scalar expressions remain in order.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Data.Either
+import Compiler.IR.TypedCFG
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Graph
+import Compiler.Analysis.Dataflow.Certificate
+
+module Compiler.Pass.TypedCFG.CellLiveness where
+
+data CFGCellFacts :: Set
+  CFGCellUseDef : List Nat → List Nat → CFGCellFacts
+
+| Summarize upward-exposed reads and writes in source order. A later
+| write must never kill a read that occurred before that write.
+cfg-cell-facts : List Nat → List Nat → List CheckedCFGStep → CFGCellFacts
+cfg-cell-facts uses defs [] = CFGCellUseDef uses defs
+cfg-cell-facts uses defs (CheckedCFGRead cell _ ∷ rest)
+  | _∈?_ cell defs -> cfg-cell-facts uses defs rest
+  | otherwise -> cfg-cell-facts (insertⁿ cell uses) defs rest
+cfg-cell-facts uses defs (CheckedCFGWrite cell _ _ ∷ rest) =
+  cfg-cell-facts uses (insertⁿ cell defs) rest
+cfg-cell-facts uses defs (_ ∷ rest) = cfg-cell-facts uses defs rest
+
+cfg-cell-nodes : Nat → List CheckedCFGBlock → List FlowNode
+cfg-cell-nodes _ [] = []
+cfg-cell-nodes ordinal (block ∷ rest) =
+  cfg-cell-facts [] [] (cfg-checked-steps block)
+    | CFGCellUseDef uses defs =
+        Node ordinal uses defs
+          (canonicalⁿ (cfg-successors (cfg-block-term (cfg-checked-block-source block)))) ∷
+        cfg-cell-nodes (S ordinal) rest
+
+cfg-cell-edges-from : Nat → List Nat → List FlowEdge
+cfg-cell-edges-from _ [] = []
+cfg-cell-edges-from origin (target ∷ rest) =
+  Edge origin target [] [] ∷ cfg-cell-edges-from origin rest
+
+cfg-cell-edges : List FlowNode → List FlowEdge
+cfg-cell-edges [] = []
+cfg-cell-edges (node ∷ rest) =
+  cfg-cell-edges-from (node-name node) (node-successors node) ++ cfg-cell-edges rest
+
+cfg-cell-graph : CheckedCFGFunction → FlowGraph
+cfg-cell-graph checked =
+  let nodes = cfg-cell-nodes 0 (cfg-checked-blocks checked) in
+  FiniteGraph nodes (cfg-cell-edges nodes)
+
+| Use the existing least-fixed-point certificate, not a local scan or
+| an unverified heuristic. Missing analysis is a safe no-optimization.
+cfg-cell-liveness : CheckedCFGFunction → Maybe VerifiedFlow
+cfg-cell-liveness checked =
+  check-flow-graph (cfg-cell-graph checked)
+    | Left _ = Nothing
+    | Right graph =
+        analyze-flow-complete graph
+          | Left _ = Nothing
+          | Right verified = Just verified
+
+data CFGCellPruned :: Set
+  CFGCellPrunedBody : List Nat → List CheckedCFGStep → CFGCellPruned
+
+| Tail-first transfer makes a store removable iff its cell is absent
+| at the immediately following program point. Store operands are prior
+| SSA values; never remove a value-producing step, read, call or trap.
+cfg-prune-cell-steps : List Nat → List CheckedCFGStep → CFGCellPruned
+cfg-prune-cell-steps live [] = CFGCellPrunedBody live []
+cfg-prune-cell-steps live (step ∷ rest) =
+  cfg-prune-cell-steps live rest
+    | CFGCellPrunedBody after body = cfg-prune-cell-step after step body
+
+cfg-prune-cell-step : List Nat → CheckedCFGStep → List CheckedCFGStep → CFGCellPruned
+cfg-prune-cell-step after (CheckedCFGRead cell representation) body =
+  CFGCellPrunedBody (canonicalⁿ (cell ∷ after)) (CheckedCFGRead cell representation ∷ body)
+cfg-prune-cell-step after (CheckedCFGWrite cell representation arg) body
+  | _∈?_ cell after -> CFGCellPrunedBody (after ∖ [cell]) (CheckedCFGWrite cell representation arg ∷ body)
+  | otherwise -> CFGCellPrunedBody after body
+cfg-prune-cell-step after step body = CFGCellPrunedBody after (step ∷ body)
+
+cfg-prune-cell-block : VerifiedFlow → Nat → CheckedCFGBlock → CheckedCFGBlock
+cfg-prune-cell-block verified ordinal block =
+  verified-out ordinal verified
+    | Nothing = block
+    | Just live =
+        cfg-prune-cell-steps live (cfg-checked-steps block)
+          | CFGCellPrunedBody _ body = CheckedBlock (cfg-checked-block-source block)
+              (cfg-checked-context block) body
+
+cfg-prune-cell-blocks : VerifiedFlow → Nat → List CheckedCFGBlock → List CheckedCFGBlock
+cfg-prune-cell-blocks _ _ [] = []
+cfg-prune-cell-blocks verified ordinal (block ∷ rest) =
+  cfg-prune-cell-block verified ordinal block ∷ cfg-prune-cell-blocks verified (S ordinal) rest
+
+cfg-prune-cells : CheckedCFGFunction → CheckedCFGFunction
+cfg-prune-cells checked =
+  cfg-cell-liveness checked
+    | Nothing = checked
+    | Just verified = cfg-prune-cells-with verified checked
+
+cfg-prune-cells-with : VerifiedFlow → CheckedCFGFunction → CheckedCFGFunction
+cfg-prune-cells-with verified checked = CheckedCFG (cfg-checked-source checked)
+  (cfg-prune-cell-blocks verified 0 (cfg-checked-blocks checked))

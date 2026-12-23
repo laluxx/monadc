@@ -26,6 +26,7 @@ def load_make_tool():
 
 
 class InstallContractTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "Windows locks the file of a running program")
     def test_atomic_install_can_replace_a_running_executable(self):
         make_tool = load_make_tool()
         with tempfile.TemporaryDirectory(prefix="monadc-install-running-") as td:
@@ -95,7 +96,7 @@ class InstallContractTests(unittest.TestCase):
 
     def test_install_help_documents_local_mode_and_sudo(self):
         result = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "help", "install"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "help", "install"],
             cwd=ROOT,
             env={**os.environ, "TERM": "dumb"},
             text=True,

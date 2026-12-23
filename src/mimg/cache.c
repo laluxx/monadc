@@ -9,6 +9,15 @@
 
 enum { JIT_IDENTITY_SIZE = 40 };
 
+static bool owned_by_user(const struct stat *info) {
+#ifdef _WIN32
+  (void)info; /* st_uid is always zero; the ACL governs access. */
+  return true;
+#else
+  return info->st_uid == geteuid();
+#endif
+}
+
 static const unsigned char jit_identity_magic[8] = {
     'M', 'O', 'N', 'A', 'D', 'J', 'I', 'T',
 };
@@ -66,7 +75,7 @@ bool monad_mimg_read_jit_object(const char *path,
 
   struct stat info;
   if (lstat(path, &info) != 0 || !S_ISREG(info.st_mode) ||
-      info.st_uid != geteuid() || info.st_size < 64) {
+      !owned_by_user(&info) || info.st_size < 64) {
     set_error(error, MONAD_IMAGE_FORMAT,
               "JIT object image is not a regular owned file");
     return false;

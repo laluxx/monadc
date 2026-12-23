@@ -1,0 +1,74 @@
+;;; VectorFeatures.mon --- Nytrix object/features.h admission.
+;;; Explicit target observations, not the compiler host's capabilities.
+;;; CPUID max basic leaf, leaf 1 ECX, leaf 7/subleaf 0 EBX, XCR0.
+;;; XGETBV is legal only after XSAVE and OSXSAVE were observed.
+import Builtin.Nat
+import Builtin.Bool
+import Data.Nat
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.VectorFeatures where
+
+data VectorMode :: Set
+  SplitSSE2 : VectorMode
+  NativeAVX : VectorMode
+  NativeAVX2 : VectorMode
+
+data VectorState :: Set
+  VectorObservation : Nat → Nat → Nat → Nat → VectorState
+
+vector-bit? : Nat → Nat → Bool
+vector-bit? value divisor =
+  divide-positive value divisor
+    | Divided quotient _ =
+        divide-positive quotient 2
+          | Divided _ 1 = True
+          | _ = False
+
+vector-popcnt? : VectorState → Bool
+vector-popcnt? (VectorObservation maxLeaf ecx _ _) =
+  nat-leq? 1 maxLeaf and vector-bit? ecx 8388608
+
+vector-xgetbv-legal? : VectorState → Bool
+vector-xgetbv-legal? (VectorObservation maxLeaf ecx _ _) =
+  nat-leq? 1 maxLeaf and vector-bit? ecx 67108864 and vector-bit? ecx 134217728
+
+vector-avx? : VectorState → Bool
+vector-avx? (VectorObservation maxLeaf ecx ebx xcr0) =
+  vector-xgetbv-legal? (VectorObservation maxLeaf ecx ebx xcr0) and
+  vector-bit? ecx 268435456 and vector-bit? xcr0 2 and vector-bit? xcr0 4
+
+| FMA3 requires CPUID leaf1 ECX bit 12 AND usable AVX state.
+vector-fma? : VectorState → Bool
+vector-fma? (VectorObservation maxLeaf ecx ebx xcr0) =
+  vector-avx? (VectorObservation maxLeaf ecx ebx xcr0) and vector-bit? ecx 4096
+
+vector-avx2? : VectorState → Bool
+vector-avx2? (VectorObservation maxLeaf ecx ebx xcr0) =
+  vector-avx? (VectorObservation maxLeaf ecx ebx xcr0) and
+  nat-leq? 7 maxLeaf and vector-bit? ebx 32
+
+vector-select-mode : VectorState → VectorMode
+vector-select-mode state
+  | vector-avx2? state -> NativeAVX2
+  | vector-avx? state -> NativeAVX
+  | otherwise -> SplitSSE2
+
+vector-mode-avx? : VectorMode → Bool
+vector-mode-avx? SplitSSE2 = False
+vector-mode-avx? _ = True
+
+vector-mode-avx2? : VectorMode → Bool
+vector-mode-avx2? NativeAVX2 = True
+vector-mode-avx2? _ = False
+
+
+| BMI GPR VEX encodings do not consume AVX/SSE upper-register state.
+| Leaf 7 EBX bits 3 and 8 are independent and require a valid leaf.
+vector-bmi1? : VectorState → Bool
+vector-bmi1? (VectorObservation maxLeaf _ ebx _) =
+  nat-leq? 7 maxLeaf and vector-bit? ebx 8
+
+vector-bmi2? : VectorState → Bool
+vector-bmi2? (VectorObservation maxLeaf _ ebx _) =
+  nat-leq? 7 maxLeaf and vector-bit? ebx 256

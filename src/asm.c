@@ -410,6 +410,16 @@ static char *build_asm_string(AsmInstruction *instructions, int count,
         char mnemonic_buf[64];
         const char *mn = instructions[i].mnemonic;
 
+#if defined(_WIN32)
+        /* Windows has no stable system-call numbers, so the runtime serves
+         * the request. Without a red zone the compiler may have moved %rsp,
+         * so a closing ret must be left to the function's own epilogue. */
+        if (strcmp(mn, "syscall") == 0)
+            mn = "call monad_host_syscall";
+        else if (!naked && i == count - 1 && strcmp(mn, "ret") == 0)
+            break;
+#endif
+
         /* Auto-append size suffix when naked and mnemonic is bare and has
          * a mix of immediate + register operands (AT&T can't infer size).  */
         if (needs_size_suffix(mn)) {
@@ -540,8 +550,12 @@ LLVMValueRef codegen_inline_asm(LLVMContextRef context,
      * A syscall is different: its result is specifically %rax, while every
      * source operand must retain its pre-assembly value even after the body
      * writes the syscall number to %rax. */
-    char constraints[256];
+    char constraints[512];
+#if defined(_WIN32)
+    if (contains_syscall)                strcpy(constraints, "=&{rax}");
+#else
     if (contains_syscall)                strcpy(constraints, "={rax}");
+#endif
     else if (return_type->kind == TYPE_FLOAT) strcpy(constraints, "=x");
     else                                 strcpy(constraints, "=r");
 
@@ -557,6 +571,14 @@ LLVMValueRef codegen_inline_asm(LLVMContextRef context,
     }
     if (contains_syscall)
         strcat(constraints, ",~{rcx},~{r11},~{memory}");
+#if defined(_WIN32)
+    /* The body loads the System V argument registers, two of which belong to
+     * the caller on Windows, and then makes an ordinary call. */
+    if (contains_syscall)
+        strcat(constraints,
+               ",~{rdi},~{rsi},~{rdx},~{r8},~{r9},~{r10}"
+               ",~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5}");
+#endif
 
     LLVMTypeRef *param_types = malloc(sizeof(LLVMTypeRef) * param_count);
     for (int i = 0; i < param_count; i++)

@@ -1,0 +1,45 @@
+:TEST-ID tests.codegen.pattern.nested-match-parameter-shadow
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A parameter used inside a nested match must hide an imported constructor or function of the same name.
+:TEST-EXPECT compile, run, stdout
+:TEST-MENU branches/pattern-matching/nested-match-parameter-shadow
+:TEST-MENU-PATH codegen/branches/pattern-matching/nested-match-parameter-shadow
+:TEST-SECTION codegen
+:TEST-EXPECT-STDOUT-B64 Mwo=
+
+module Main []
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.String
+
+
+data Place :: Set
+  At : Nat → Place
+
+
+data Answer :: Set
+  Bad : Nat → Answer
+  Good : Nat → Answer
+
+
+value : Place → Nat
+value (At n) = n
+
+
+answer : Nat → Answer
+answer n = Good n
+
+
+| `pos` is also an Int constructor; the parameter must hide it.
+placed : Place → List Nat → Nat
+placed _ [] = 0
+placed pos (n ∷ _) =
+  answer n
+    | Bad _ = 0
+    | Good _ = value pos
+
+
+show (primShowNat (placed (At 3) [4]))

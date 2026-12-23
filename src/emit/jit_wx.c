@@ -74,6 +74,8 @@ void *native_jit_resolve_external(const char *name) {
     if (ptr)
       return ptr;
   }
+#else
+  (void)name;
 #endif
   return NULL;
 }

@@ -1,0 +1,104 @@
+;;; TypedCFG.mon --- explicit mixed word/FP/vector CFG.
+;;; Each block owns SSA parameters and local definitions. FPParameter i
+;;; denotes function parameters followed by this block's parameters;
+;;; FPLocal i denotes preceding value-producing steps in this block.
+;;; Values cannot refer across blocks except via edge arguments.
+;;; Private typed frame cells are zero-initialized once per activation.
+;;; They cannot escape, alias function arguments, or be implicitly shared.
+import Builtin.Bool
+import Builtin.Nat
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Compiler.IR.ScalarFP
+
+module Compiler.IR.TypedCFG where
+
+data TypedCFGStep :: Set
+  CFGValue : ScalarExpression → TypedCFGStep
+  CFGReadCell : Nat → TypedCFGStep
+  CFGWriteCell : Nat → ScalarOperand → TypedCFGStep
+
+data TypedCFGEdge :: Set
+  CFGEdge : Nat → List ScalarOperand → TypedCFGEdge
+
+cfg-edge-target : TypedCFGEdge → Nat
+cfg-edge-target (CFGEdge target _) = target
+
+cfg-edge-args : TypedCFGEdge → List ScalarOperand
+cfg-edge-args (CFGEdge _ args) = args
+
+data TypedCFGTerminator :: Set
+  CFGReturn : ScalarOperand → TypedCFGTerminator
+  CFGJump : TypedCFGEdge → TypedCFGTerminator
+  CFGBranch : ScalarOperand → TypedCFGEdge → TypedCFGEdge → TypedCFGTerminator
+  CFGTrap : TypedCFGTerminator
+
+cfg-successors : TypedCFGTerminator → List Nat
+cfg-successors (CFGJump edge) = [(cfg-edge-target edge)]
+cfg-successors (CFGBranch _ yes no) = [cfg-edge-target yes,cfg-edge-target no]
+cfg-successors _ = []
+
+data TypedCFGBlock :: Set
+  CFGBlock : List ScalarType → List TypedCFGStep → TypedCFGTerminator → TypedCFGBlock
+
+cfg-block-params : TypedCFGBlock → List ScalarType
+cfg-block-params (CFGBlock params _ _) = params
+
+cfg-block-steps : TypedCFGBlock → List TypedCFGStep
+cfg-block-steps (CFGBlock _ steps _) = steps
+
+cfg-block-term : TypedCFGBlock → TypedCFGTerminator
+cfg-block-term (CFGBlock _ _ term) = term
+
+data TypedCFGFunction :: Set
+  CFGDefinition : String → List ScalarType → List ScalarType →
+                  List TypedCFGBlock → ScalarType → TypedCFGFunction
+
+  CFGVariadicDefinition : String → List ScalarType → List ScalarType →
+                          List TypedCFGBlock → ScalarType → TypedCFGFunction
+
+cfg-variadic? : TypedCFGFunction → Bool
+cfg-variadic? (CFGVariadicDefinition _ _ _ _ _) = True
+cfg-variadic? _ = False
+
+cfg-owner : TypedCFGFunction → String
+cfg-owner (CFGDefinition name _ _ _ _) = name
+cfg-owner (CFGVariadicDefinition name _ _ _ _) = name
+
+cfg-params : TypedCFGFunction → List ScalarType
+cfg-params (CFGDefinition _ params _ _ _) = params
+cfg-params (CFGVariadicDefinition _ params _ _ _) = params
+
+cfg-cells : TypedCFGFunction → List ScalarType
+cfg-cells (CFGDefinition _ _ cells _ _) = cells
+cfg-cells (CFGVariadicDefinition _ _ cells _ _) = cells
+
+cfg-blocks : TypedCFGFunction → List TypedCFGBlock
+cfg-blocks (CFGDefinition _ _ _ blocks _) = blocks
+cfg-blocks (CFGVariadicDefinition _ _ _ blocks _) = blocks
+
+cfg-result : TypedCFGFunction → ScalarType
+cfg-result (CFGDefinition _ _ _ _ result) = result
+cfg-result (CFGVariadicDefinition _ _ _ _ result) = result
+
+cfg-signature : TypedCFGFunction → ScalarSignature
+cfg-signature source
+  | cfg-variadic? source -> ScalarVariadicContract (cfg-owner source) (cfg-params source) (cfg-result source)
+  | otherwise -> ScalarContract (cfg-owner source) (cfg-params source) (cfg-result source)
+
+cfg-signatures : List TypedCFGFunction → List ScalarSignature
+cfg-signatures [] = []
+cfg-signatures (source ∷ rest) = cfg-signature source ∷ cfg-signatures rest
+
+| Lift existing straight-line source without inventing block-local values.
+cfg-value-steps : List ScalarExpression → List TypedCFGStep
+cfg-value-steps [] = []
+cfg-value-steps (expr ∷ rest) = CFGValue expr ∷ cfg-value-steps rest
+
+cfg-from-scalar : ScalarFunction → TypedCFGFunction
+cfg-from-scalar source
+  | scalar-variadic? source -> CFGVariadicDefinition (scalar-owner source) (scalar-parameters source) []
+      [CFGBlock [] (cfg-value-steps (scalar-expressions source)) (CFGReturn (scalar-return source))] (scalar-result source)
+  | otherwise -> CFGDefinition (scalar-owner source) (scalar-parameters source) []
+      [CFGBlock [] (cfg-value-steps (scalar-expressions source)) (CFGReturn (scalar-return source))] (scalar-result source)

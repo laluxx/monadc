@@ -1,0 +1,124 @@
+;;; Cycle 70 -- safe local low-bit idiom selection.
+;;; All original definitions remain evaluated. The replacement reads
+;;; one of the ORIGINAL outer operands, so it cannot extend live ranges
+;;; through a frame-color boundary or move a trap/call/private read.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Operation
+import Compiler.IR.TypedWord
+import Compiler.IR.ScalarFP
+import Compiler.Support.Bytes
+
+module Compiler.Pass.ScalarFP.LowBitSpecialize where
+
+lowbit-same? : ScalarOperand → ScalarOperand → Bool
+lowbit-same? (FPParameter a) (FPParameter b) = nat-equal? a b
+lowbit-same? (FPLocal a) (FPLocal b) = nat-equal? a b
+lowbit-same? _ _ = False
+
+lowbit-origin : List (Maybe ScalarExpression) → ScalarOperand → Maybe ScalarExpression
+lowbit-origin _ (FPParameter _) = Nothing
+lowbit-origin origins (FPLocal ordinal) =
+  scalar-at ordinal origins
+    | Nothing = Nothing
+    | Just expr = expr
+
+lowbit-literal? : List (Maybe Nat) → Nat → ScalarOperand → Bool
+lowbit-literal? _ _ (FPParameter _) = False
+lowbit-literal? facts expected (FPLocal ordinal) =
+  scalar-at ordinal facts
+    | Just (Just bits) = nat-equal? bits expected
+    | _ = False
+
+lowbit-consecutive : Operation → Maybe TypedWordUnary
+lowbit-consecutive BitAnd = Just WordClearLowBit
+lowbit-consecutive BitXor = Just WordMaskThroughLowBit
+lowbit-consecutive _ = Nothing
+
+lowbit-negative : Operation → Maybe TypedWordUnary
+lowbit-negative BitAnd = Just WordIsolateLowBit
+lowbit-negative _ = Nothing
+
+lowbit-match-origin : List (Maybe Nat) → Operation → ScalarOperand → ScalarExpression → Maybe TypedWordUnary
+lowbit-match-origin _ operation x (ScalarWordUnary WordNegateBits source)
+  | lowbit-same? x source -> lowbit-negative operation
+  | otherwise -> Nothing
+lowbit-match-origin facts operation x (ScalarWordBinary Sub left right)
+  | lowbit-same? x left and lowbit-literal? facts 1 right -> lowbit-consecutive operation
+  | lowbit-same? x right and lowbit-literal? facts 0 left -> lowbit-negative operation
+  | otherwise -> Nothing
+lowbit-match-origin _ _ _ _ = Nothing
+
+lowbit-match : List (Maybe Nat) → List (Maybe ScalarExpression) → Operation → ScalarOperand → ScalarOperand →
+               Maybe ScalarExpression
+lowbit-match facts origins operation x transformed =
+  lowbit-origin origins transformed
+    | Nothing = Nothing
+    | Just origin =
+        lowbit-match-origin facts operation x origin
+          | Nothing = Nothing
+          | Just op = Just (ScalarWordUnary op x)
+
+| The isolate can have other uses, for example to locate the bit
+| before clearing it. Preserve its definition; replace only x - isolate(x).
+lowbit-isolate? : List (Maybe Nat) → List (Maybe ScalarExpression) → ScalarOperand → ScalarExpression → Bool
+lowbit-isolate? _ _ x (ScalarWordUnary WordIsolateLowBit source) = lowbit-same? x source
+lowbit-isolate? facts origins x (ScalarWordBinary BitAnd a b) =
+  lowbit-isolate-match? x (lowbit-match facts origins BitAnd a b) or
+  lowbit-isolate-match? x (lowbit-match facts origins BitAnd b a)
+lowbit-isolate? _ _ _ _ = False
+
+lowbit-isolate-match? : ScalarOperand → Maybe ScalarExpression → Bool
+lowbit-isolate-match? x (Just (ScalarWordUnary WordIsolateLowBit source)) = lowbit-same? x source
+lowbit-isolate-match? _ _ = False
+
+lowbit-clear-select : List (Maybe Nat) → List (Maybe ScalarExpression) → ScalarOperand → ScalarOperand → ScalarExpression
+lowbit-clear-select facts origins left right =
+  lowbit-origin origins right
+    | Nothing = ScalarWordBinary Sub left right
+    | Just expr =
+        (if (lowbit-isolate? facts origins left expr)
+          (ScalarWordUnary WordClearLowBit left) (ScalarWordBinary Sub left right))
+
+lowbit-select : List (Maybe Nat) → List (Maybe ScalarExpression) → ScalarExpression → ScalarExpression
+lowbit-select facts origins (ScalarWordBinary Sub left right) = lowbit-clear-select facts origins left right
+lowbit-select facts origins (ScalarWordBinary operation left right) =
+  lowbit-match facts origins operation left right
+    | Just expr = expr
+    | Nothing =
+        lowbit-match facts origins operation right left
+          | Just expr = expr
+          | Nothing = ScalarWordBinary operation left right
+lowbit-select _ _ expression = expression
+
+| Independent 64-bit idiom model. Traverse only bounded word bits,
+| retain the low-bit prefix and the exact all-zero wraparound case.
+lowbit-power : Nat → Nat
+lowbit-power 0 = 1
+lowbit-power (S n) = nat-mul 2 (lowbit-power n)
+
+lowbit-index : Nat → Nat → Nat
+lowbit-index 0 _ = 0
+lowbit-index (S fuel) bits =
+  divide-positive bits 2
+    | Divided quotient 0 = S (lowbit-index fuel quotient)
+    | Divided _ _ = 0
+
+lowbit-model : TypedWordUnary → Nat → Maybe Nat
+lowbit-model op bits
+  | nat-leq? 18446744073709551616 bits -> Nothing
+  | otherwise -> lowbit-model-word op bits
+
+lowbit-model-word : TypedWordUnary → Nat → Maybe Nat
+lowbit-model-word WordIsolateLowBit 0 = Just 0
+lowbit-model-word WordClearLowBit 0 = Just 0
+lowbit-model-word WordMaskThroughLowBit 0 = Just 18446744073709551615
+lowbit-model-word WordIsolateLowBit bits = Just (lowbit-power (lowbit-index 64 bits))
+lowbit-model-word WordClearLowBit bits = Just (nat-sub bits (lowbit-power (lowbit-index 64 bits)))
+lowbit-model-word WordMaskThroughLowBit bits =
+  Just (nat-sub (nat-mul 2 (lowbit-power (lowbit-index 64 bits))) 1)
+lowbit-model-word _ _ = Nothing

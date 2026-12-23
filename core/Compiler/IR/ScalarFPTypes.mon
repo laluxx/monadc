@@ -1,0 +1,54 @@
+;;; ScalarFPTypes.mon --- target-independent IEEE scalar operation vocabulary
+;;; Width and predicates are source representation properties, not opcodes.
+
+import Builtin.Nat
+import Builtin.Bool
+
+module Compiler.IR.ScalarFPTypes where
+
+data FPWidth :: Set
+  Binary32 : FPWidth
+  Binary64 : FPWidth
+
+fp-width-equal? : FPWidth → FPWidth → Bool
+fp-width-equal? Binary32 Binary32 = True
+fp-width-equal? Binary64 Binary64 = True
+fp-width-equal? _ _ = False
+
+fp-byte-width : FPWidth → Nat
+fp-byte-width Binary32 = 4
+fp-byte-width Binary64 = 8
+
+data FPArithmetic :: Set
+  FPAdd : FPArithmetic
+  FPSub : FPArithmetic
+  FPMul : FPArithmetic
+  FPDiv : FPArithmetic
+
+data FPPredicate :: Set
+  FPEqual : FPPredicate
+  FPNotEqual : FPPredicate
+  FPLess : FPPredicate
+  FPLessEqual : FPPredicate
+  FPGreater : FPPredicate
+  FPGreaterEqual : FPPredicate
+  FPOrdered : FPPredicate
+  FPUnordered : FPPredicate
+
+
+| Explicit fused operations. They never authorize combining two ordinary
+| expressions: rounding, signed zero, NaN and exception behavior differ.
+data FusedKind :: Set
+  FusedAdd : FusedKind
+  FusedSub : FusedKind
+  FusedNegAdd : FusedKind
+  FusedNegSub : FusedKind
+
+data FusedForm :: Set
+  FusedScalarForm : FPWidth → FusedForm
+  FusedPacked128Form : FPWidth → FusedForm
+  FusedPacked256Form : FPWidth → FusedForm
+
+fused-narrow? : FusedForm → Bool
+fused-narrow? (FusedPacked256Form _) = False
+fused-narrow? _ = True

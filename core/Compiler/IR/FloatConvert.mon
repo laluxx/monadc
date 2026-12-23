@@ -1,0 +1,269 @@
+;;; Cycle 71 -- bit-pattern semantics for represented integer/FP conversion.
+;;; CVTT signed invalid -> 0x8000000000000000. Our unsigned truncation
+;;; deliberately returns UINT64_MAX for invalid inputs without executing
+;;; a floating instruction. Values in (-1,0) truncate to zero.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.ConstantDiv
+import Compiler.IR.QwordVector
+import Compiler.Support.Bytes
+
+module Compiler.IR.FloatConvert where
+
+data ConvertKind :: Set
+  ConvertSignedToFP : ConvertKind
+  ConvertUnsignedToFP : ConvertKind
+  ConvertFPToSigned : ConvertKind
+  ConvertFPToUnsigned : ConvertKind
+
+data FPRoundMode :: Set
+  RoundNearestEven : FPRoundMode
+  RoundTowardZero : FPRoundMode
+  RoundTowardPositive : FPRoundMode
+  RoundTowardNegative : FPRoundMode
+
+data FPTrigKind :: Set
+  TrigSin : FPTrigKind
+  TrigCos : FPTrigKind
+
+convert-to-float? : ConvertKind → Bool
+convert-to-float? ConvertSignedToFP = True
+convert-to-float? ConvertUnsignedToFP = True
+convert-to-float? _ = False
+
+convert-signed? : ConvertKind → Bool
+convert-signed? ConvertSignedToFP = True
+convert-signed? ConvertFPToSigned = True
+convert-signed? _ = False
+
+convert-fraction-width : FPWidth → Nat
+convert-fraction-width Binary32 = 23
+convert-fraction-width Binary64 = 52
+
+convert-bias : FPWidth → Nat
+convert-bias Binary32 = 127
+convert-bias Binary64 = 1023
+
+convert-max-exp : FPWidth → Nat
+convert-max-exp Binary32 = 255
+convert-max-exp Binary64 = 2047
+
+convert-sign-mask : FPWidth → Nat
+convert-sign-mask Binary32 = 2147483648
+convert-sign-mask Binary64 = 9223372036854775808
+
+convert-fraction-unit : FPWidth → Nat
+convert-fraction-unit width = magic-power (convert-fraction-width width)
+
+convert-fraction-mask : FPWidth → Nat
+convert-fraction-mask width = nat-sub (convert-fraction-unit width) 1
+
+convert-one : FPWidth → Nat
+convert-one width = nat-mul (convert-bias width) (convert-fraction-unit width)
+
+convert-two63 : FPWidth → Nat
+convert-two63 width = nat-mul (nat-add 63 (convert-bias width)) (convert-fraction-unit width)
+
+convert-two64 : FPWidth → Nat
+convert-two64 width = nat-mul (nat-add 64 (convert-bias width)) (convert-fraction-unit width)
+
+convert-qnan : FPWidth → Nat
+convert-qnan width =
+  nat-add (nat-mul (convert-max-exp width) (convert-fraction-unit width))
+    (magic-power (nat-sub (convert-fraction-width width) 1))
+
+convert-negative? : FPWidth → Nat → Bool
+convert-negative? width bits = nat-leq? (convert-sign-mask width) bits
+
+convert-absolute : FPWidth → Nat → Nat
+convert-absolute width bits =
+  if convert-negative? width bits then nat-sub bits (convert-sign-mask width) else bits
+
+data FloatParts :: Set
+  FloatFields : Bool → Nat → Nat → FloatParts
+
+convert-fields : FPWidth → Nat → Maybe FloatParts
+convert-fields width bits
+  | not (fits-unsigned? (fp-byte-width width) bits) -> Nothing
+  | otherwise ->
+      divide-positive (convert-absolute width bits) (convert-fraction-unit width)
+        | Divided exponent fraction = Just (FloatFields (convert-negative? width bits) exponent fraction)
+
+| For a finite normalized value evaluate truncation by moving the
+| exact integer significand. All exponent ranges are checked before
+| exponentiation, so even forged NaN/infinity values are bounded.
+convert-trunc-magnitude : FPWidth → Nat → Nat → Maybe Nat
+convert-trunc-magnitude width exponent fraction
+  | nat-less? exponent (convert-bias width) -> Just 0
+  | nat-leq? (nat-add (convert-bias width) 64) exponent -> Nothing
+  | otherwise ->
+      let significand = nat-add (convert-fraction-unit width) fraction in
+      let scale = nat-add (convert-bias width) (convert-fraction-width width) in
+      if nat-leq? scale exponent
+      then Just (nat-mul significand (magic-power (nat-sub exponent scale)))
+      else Just (quotient-of (divide-positive significand (magic-power (nat-sub scale exponent))))
+
+convert-indefinite : Bool → Nat
+convert-indefinite True = magic-sign
+convert-indefinite False = magic-max
+
+convert-trunc-word : Bool → Bool → Nat → Nat
+convert-trunc-word signed negative magnitude
+  | nat-equal? magnitude 0 -> 0
+  | not signed and negative -> magic-max
+  | not signed -> magnitude
+  | negative and nat-leq? magnitude magic-sign -> constant-negate-word magnitude
+  | not negative and nat-less? magnitude magic-sign -> magnitude
+  | otherwise -> magic-sign
+
+convert-fp-to-word-model : FPWidth → Bool → Nat → Maybe Nat
+convert-fp-to-word-model width signed bits =
+  convert-fields width bits
+    | Nothing = Nothing
+    | Just (FloatFields negative exponent fraction) =
+        convert-trunc-magnitude width exponent fraction
+          | Nothing = Just (convert-indefinite signed)
+          | Just magnitude = Just (convert-trunc-word signed negative magnitude)
+
+| Independent rounding model for integer -> binary32/binary64.
+| The exponent is bounded by the input's word width; the quotient
+| and discarded tail are exact natural-number arithmetic.
+convert-log2 : Nat → Nat → Nat
+convert-log2 0 _ = 0
+convert-log2 (S fuel) value
+  | nat-less? value 2 -> 0
+  | otherwise -> S (convert-log2 fuel (quotient-of (divide-positive value 2)))
+
+convert-odd? : Nat → Bool
+convert-odd? value =
+  divide-positive value 2
+    | Divided _ 1 = True
+    | _ = False
+
+convert-increment? : FPRoundMode → Bool → Nat → Nat → Nat → Bool
+convert-increment? _ _ _ 0 _ = False
+convert-increment? RoundTowardZero _ _ _ _ = False
+convert-increment? RoundTowardPositive negative _ _ _ = not negative
+convert-increment? RoundTowardNegative negative _ _ _ = negative
+convert-increment? RoundNearestEven _ quotient remainder divisor =
+  nat-less? divisor (nat-mul 2 remainder) or
+    (nat-equal? divisor (nat-mul 2 remainder) and convert-odd? quotient)
+
+convert-fp-assemble : FPWidth → Bool → Nat → Nat → Nat
+convert-fp-assemble width negative exponent fraction =
+  nat-add (if negative then convert-sign-mask width else 0)
+    (nat-add (nat-mul (nat-add exponent (convert-bias width)) (convert-fraction-unit width)) fraction)
+
+convert-normalize : FPWidth → Bool → Nat → Nat → Nat
+convert-normalize width negative exponent significand
+  | nat-equal? significand (nat-mul 2 (convert-fraction-unit width)) ->
+      convert-fp-assemble width negative (S exponent) 0
+  | otherwise ->
+      convert-fp-assemble width negative exponent (nat-sub significand (convert-fraction-unit width))
+
+convert-round-significand : FPWidth → FPRoundMode → Bool → Nat → Nat → Nat
+convert-round-significand width mode negative exponent magnitude
+  | nat-leq? exponent (convert-fraction-width width) ->
+      convert-normalize width negative exponent
+        (nat-mul magnitude (magic-power (nat-sub (convert-fraction-width width) exponent)))
+  | otherwise ->
+      let divisor = magic-power (nat-sub exponent (convert-fraction-width width)) in
+      divide-positive magnitude divisor
+        | Divided quotient remainder =
+            convert-normalize width negative exponent
+              (if convert-increment? mode negative quotient remainder divisor then S quotient else quotient)
+
+convert-word-to-fp-model : FPWidth → FPRoundMode → Bool → Nat → Maybe Nat
+convert-word-to-fp-model width mode signed bits
+  | not (fits-unsigned? 8 bits) -> Nothing
+  | nat-equal? bits 0 -> Just 0
+  | otherwise ->
+      let negative = signed and nat-leq? magic-sign bits in
+      let magnitude = if negative then nat-sub magic-modulus bits else bits in
+      Just (convert-round-significand width mode negative (convert-log2 64 magnitude) magnitude)
+
+convert-lane-model : ConvertKind → FPWidth → FPRoundMode → Nat → Maybe Nat
+convert-lane-model kind width mode bits
+  | convert-to-float? kind -> convert-word-to-fp-model width mode (convert-signed? kind) bits
+  | otherwise -> convert-fp-to-word-model width (convert-signed? kind) bits
+
+convert-lane-list : ConvertKind → FPRoundMode → List Nat → Maybe (List Nat)
+convert-lane-list _ _ [] = Just []
+convert-lane-list kind mode (bits ∷ rest) =
+  convert-lane-model kind Binary64 mode bits
+    | Nothing = Nothing
+    | Just lane =
+        convert-lane-list kind mode rest
+          | Nothing = Nothing
+          | Just tail = Just (lane ∷ tail)
+
+convert-qword-model : QwordWidth → ConvertKind → FPRoundMode → Nat → Maybe Nat
+convert-qword-model width kind mode bits =
+  qword-unpack width bits
+    | Nothing = Nothing
+    | Just lanes =
+        convert-lane-list kind mode lanes
+          | Nothing = Nothing
+          | Just result = qword-pack width result
+
+| x87 FSIN/FCOS are approximate range-limited intrinsics, not a
+| correctly-rounded libm contract. Their special values are explicit.
+trig-domain? : FPWidth → Nat → Bool
+trig-domain? width bits =
+  fits-unsigned? (fp-byte-width width) bits and
+  nat-less? (convert-absolute width bits) (convert-two63 width)
+
+trig-special-model : FPWidth → FPTrigKind → Nat → Maybe Nat
+trig-special-model width kind bits
+  | not (fits-unsigned? (fp-byte-width width) bits) -> Nothing
+  | not (trig-domain? width bits) -> Just (convert-qnan width)
+  | nat-equal? (convert-absolute width bits) 0 -> Just (trig-zero width kind bits)
+  | otherwise -> Nothing
+
+trig-zero : FPWidth → FPTrigKind → Nat → Nat
+trig-zero _ TrigSin bits = bits
+trig-zero width TrigCos _ = convert-one width
+
+| A conversion is foldable only when the two directed endpoints agree.
+| For integer -> FP this certifies exact representability, so the fold
+| is invariant under rounding direction and cannot suppress inexact.
+convert-exact-word : FPWidth → Bool → Nat → Maybe Nat
+convert-exact-word width signed bits =
+  convert-word-to-fp-model width RoundTowardNegative signed bits
+    | Nothing = Nothing
+    | Just lo =
+        convert-word-to-fp-model width RoundTowardPositive signed bits
+          | Nothing = Nothing
+          | Just hi = if nat-equal? lo hi then Just lo else Nothing
+
+convert-exact-lane : ConvertKind → Nat → Maybe Nat
+convert-exact-lane ConvertSignedToFP bits = convert-exact-word Binary64 True bits
+convert-exact-lane ConvertUnsignedToFP bits = convert-exact-word Binary64 False bits
+convert-exact-lane ConvertFPToUnsigned bits = convert-fp-to-word-model Binary64 False bits
+| Signed CVTT may report inexact/invalid. We never fold it merely
+| because the final integer bit pattern is predictable.
+convert-exact-lane ConvertFPToSigned _ = Nothing
+
+convert-exact-lanes : ConvertKind → List Nat → Maybe (List Nat)
+convert-exact-lanes _ [] = Just []
+convert-exact-lanes kind (bits ∷ rest) =
+  convert-exact-lane kind bits
+    | Nothing = Nothing
+    | Just lane =
+        convert-exact-lanes kind rest
+          | Nothing = Nothing
+          | Just tail = Just (lane ∷ tail)
+
+convert-exact-qword : QwordWidth → ConvertKind → Nat → Maybe Nat
+convert-exact-qword width kind bits =
+  qword-unpack width bits
+    | Nothing = Nothing
+    | Just lanes =
+        convert-exact-lanes kind lanes
+          | Nothing = Nothing
+          | Just result = qword-pack width result

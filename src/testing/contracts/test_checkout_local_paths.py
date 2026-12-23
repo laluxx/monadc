@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -36,6 +37,10 @@ def emit_github_error(title: str, message: str) -> None:
 
 
 MONAD = resolve_monad_binary()
+# CMake puts the runtime beside the compiler; ./make puts it in a sibling lib.
+RUNTIME = next((path for path in (MONAD.parent / "libmonad.a",
+                                  MONAD.parent.parent / "lib" / "libmonad.a")
+                if path.exists()), MONAD.parent / "libmonad.a")
 
 
 def read(name: str) -> str:
@@ -102,6 +107,13 @@ class CheckoutLocalPathTests(unittest.TestCase):
         self.assertNotIn("__attribute__((weak))", runtime_errors_c)
         self.assertIn("void __monad_runtime_error(", runtime_errors_c)
         self.assertIn("void __monad_assert_fail(", runtime_errors_c)
+
+    def test_runtime_archive_does_not_depend_on_llvm(self):
+        cmake = read("CMakeLists.txt")
+        sources = re.search(r"set\(MONADC_RUNTIME_SOURCES(.*?)\)", cmake, re.S).group(1)
+        for name in re.findall(r"/([\w/]+\.c)", sources):
+            with self.subTest(name):
+                self.assertNotRegex(read(f"src/{name}"), r"\bLLVM[A-Z]\w*\(")
 
     def test_package_build_routes_paths_without_shell_reconstruction(self):
         cli_c = read("src/cli.c")
@@ -255,7 +267,8 @@ class CheckoutLocalPathTests(unittest.TestCase):
             cache = home / ".cache" / "monad" / "core"
             # Every compilation unit is now a self-contained Monad object;
             # directly compiled and imported Core units share that invariant.
-            objects = list(cache.glob("*.mo"))
+            # Caches are separated by compiler identity: core/<compiler-id>/.
+            objects = list(cache.glob("*/*.mo"))
             self.assertTrue(
                 objects,
                 "successful linking deleted the persistent core object cache",
@@ -267,6 +280,26 @@ class CheckoutLocalPathTests(unittest.TestCase):
             self.assertEqual(warm.returncode, 0, warm.stdout)
             # Native Windows appends `.exe` to the requested output stem.
             self.assertTrue(generated_executable(output).exists(), warm.stdout)
+
+    def test_concurrent_compilers_share_a_cold_core_cache(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-core-cache-race-") as td:
+            temp = Path(td)
+            cache = temp / "core"
+            # Separate sources: only the core cache is shared.
+            sources = [temp / f"main{i}.mon" for i in range(4)]
+            for source in sources:
+                source.write_text("(module Main)\n(import Data.Bool)\n(import Data.String)\n"
+                                  "(show (not? False))\n", encoding="utf-8")
+            env = {**os.environ, "MONAD_CORE": str(ROOT / "core"),
+                   "MONAD_CORE_CACHE": str(cache)}
+            compilers = [subprocess.Popen(
+                [str(MONAD), str(source), "-o", str(source.with_suffix(""))],
+                cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT) for source in sources]
+            for compiler in compilers:
+                output, _ = compiler.communicate(timeout=120)
+                self.assertEqual(compiler.returncode, 0, output)
+            self.assertEqual(list(cache.glob(".build-*")), [])
 
     def test_core_cache_override_keeps_shared_objects_outside_fixture_home(self):
         with tempfile.TemporaryDirectory(prefix="monadc-core-cache-override-") as td:
@@ -379,7 +412,7 @@ class CheckoutLocalPathTests(unittest.TestCase):
             env["HOME"] = str(home)
             env["MONAD_CORE"] = str(core)
             env["MONAD_MODULE_PATH"] = str(src)
-            env["MONAD_RUNTIME_LIB"] = str(ROOT / "build" / "lib" / "libmonad.a")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
             output = project / "implicit-exports"
             compiled = subprocess.run(
                 [str(MONAD), str(main), "-o", str(output)],
@@ -453,7 +486,7 @@ class CheckoutLocalPathTests(unittest.TestCase):
             env["HOME"] = str(home)
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_MODULE_PATH"] = str(src)
-            env["MONAD_RUNTIME_LIB"] = str(ROOT / "build" / "lib" / "libmonad.a")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
 
             build_result = subprocess.run(
                 [str(MONAD), "build"],

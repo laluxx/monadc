@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">Compiler pipeline</title>
+  <desc id="d">Source is read, inferred and analysed, then compiled by LLVM. A separate route takes the Signed64 subset through the Monad-written encoder, ELF writer and linker.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#28483a"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#d9572b"/></marker>
+  </defs>
+  <style>.flow{stroke-dasharray:9 7;animation:f 1.4s linear infinite}@keyframes f{to{stroke-dashoffset:-16}}@media (prefers-reduced-motion:reduce){.flow{animation:none}}</style>
+  <rect width="1280" height="400" rx="20" fill="#faf8f2"/>
+  <text x="48" y="50" font-size="17" font-weight="600" fill="#28483a">Default: the full language, through LLVM</text>
+  <g transform="translate(48 74)"><rect width="180" height="76" rx="10" fill="#ffffff" stroke="#28483a" stroke-width="2"/>
+    <text x="90" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#12241c">Reader</text>
+    <text x="90" y="57" text-anchor="middle" font-size="15" fill="#4c6358">S-expr and Wisp</text></g>
+  <g transform="translate(284 74)"><rect width="200" height="76" rx="10" fill="#ffffff" stroke="#28483a" stroke-width="2"/>
+    <text x="100" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#12241c">Inference</text>
+    <text x="100" y="57" text-anchor="middle" font-size="15" fill="#4c6358">Hindley-Milner</text></g>
+  <g transform="translate(540 74)"><rect width="200" height="76" rx="10" fill="#ffffff" stroke="#28483a" stroke-width="2"/>
+    <text x="100" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#12241c">Analysis</text>
+    <text x="100" y="57" text-anchor="middle" font-size="15" fill="#4c6358">quantities, effects</text></g>
+  <g transform="translate(796 74)"><rect width="180" height="76" rx="10" fill="#ffffff" stroke="#28483a" stroke-width="2"/>
+    <text x="90" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#12241c">LLVM</text>
+    <text x="90" y="57" text-anchor="middle" font-size="15" fill="#4c6358">optimise, emit</text></g>
+  <g transform="translate(1032 74)"><rect width="200" height="76" rx="10" fill="#ffffff" stroke="#28483a" stroke-width="2"/>
+    <text x="100" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#12241c">Native binary</text>
+    <text x="100" y="57" text-anchor="middle" font-size="15" fill="#4c6358">host linker</text></g>
+  <path d="M228 112H281" fill="none" stroke="#28483a" stroke-width="2.5" marker-end="url(#a)"/>
+  <path d="M484 112H537" fill="none" stroke="#28483a" stroke-width="2.5" marker-end="url(#a)"/>
+  <path d="M740 112H793" fill="none" stroke="#28483a" stroke-width="2.5" marker-end="url(#a)"/>
+  <path d="M976 112H1029" fill="none" stroke="#28483a" stroke-width="2.5" marker-end="url(#a)"/>
+  <path d="M48 200H1232" stroke="#d8d2c2" stroke-width="2"/>
+  <text x="48" y="246" font-size="17" font-weight="600" fill="#b8431c">--backend=x86-64: a word-sized subset, compiled by code written in Monad</text>
+  <g transform="translate(48 270)"><rect width="180" height="76" rx="10" fill="#12241c" stroke="#12241c" stroke-width="2"/>
+    <text x="90" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#faf8f2">Text front end</text>
+    <text x="90" y="57" text-anchor="middle" font-size="15" fill="#a9c7b7">typed CFG</text></g>
+  <g transform="translate(284 270)"><rect width="200" height="76" rx="10" fill="#12241c" stroke="#12241c" stroke-width="2"/>
+    <text x="100" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#faf8f2">Lower and audit</text>
+    <text x="100" y="57" text-anchor="middle" font-size="15" fill="#a9c7b7">registers, frames</text></g>
+  <g transform="translate(540 270)"><rect width="200" height="76" rx="10" fill="#12241c" stroke="#12241c" stroke-width="2"/>
+    <text x="100" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#faf8f2">Encoder</text>
+    <text x="100" y="57" text-anchor="middle" font-size="15" fill="#a9c7b7">x86-64 bytes</text></g>
+  <g transform="translate(796 270)"><rect width="180" height="76" rx="10" fill="#12241c" stroke="#12241c" stroke-width="2"/>
+    <text x="90" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#faf8f2">ELF writer</text>
+    <text x="90" y="57" text-anchor="middle" font-size="15" fill="#a9c7b7">readback check</text></g>
+  <g transform="translate(1032 270)"><rect width="200" height="76" rx="10" fill="#12241c" stroke="#12241c" stroke-width="2"/>
+    <text x="100" y="32" text-anchor="middle" font-size="20" font-weight="600" fill="#faf8f2">Static linker</text>
+    <text x="100" y="57" text-anchor="middle" font-size="15" fill="#a9c7b7">runnable ELF</text></g>
+  <path d="M228 308H281" fill="none" stroke="#d9572b" stroke-width="2.5" marker-end="url(#b)" class="flow"/>
+  <path d="M484 308H537" fill="none" stroke="#d9572b" stroke-width="2.5" marker-end="url(#b)" class="flow"/>
+  <path d="M740 308H793" fill="none" stroke="#d9572b" stroke-width="2.5" marker-end="url(#b)" class="flow"/>
+  <path d="M976 308H1029" fill="none" stroke="#d9572b" stroke-width="2.5" marker-end="url(#b)" class="flow"/>
+</svg>

@@ -53,11 +53,11 @@ module Compiler.Semantics.AbstractMachine where
 
 ;;; I. Free, uninterpreted runtime expressions
 
-data Symbol :: Set
-  OldVirtual : ValueId → Symbol
-  InputParameter : ParamId → Symbol
-  IntegerAtom : Int → Symbol
-  Applied : Operation → List Symbol → Symbol
+data OriginSymbol :: Set
+  OldVirtual : ValueId → OriginSymbol
+  InputParameter : ParamId → OriginSymbol
+  IntegerAtom : Int → OriginSymbol
+  Applied : Operation → List OriginSymbol → OriginSymbol
 
 data SymbolComparison :: Set
   ComparisonFinished : SymbolComparison
@@ -67,10 +67,10 @@ data SymbolComparison :: Set
   CompareParameters : ParamId → ParamId → SymbolComparison →
                       SymbolComparison
   CompareIntegers : Int → Int → SymbolComparison → SymbolComparison
-  CompareApplications : Operation → List Symbol → Operation → List Symbol →
+  CompareApplications : Operation → List OriginSymbol → Operation → List OriginSymbol →
                         SymbolComparison → SymbolComparison
 
-symbol-comparison : Symbol → Symbol → SymbolComparison → SymbolComparison
+symbol-comparison : OriginSymbol → OriginSymbol → SymbolComparison → SymbolComparison
 symbol-comparison (OldVirtual left) (OldVirtual right) rest =
   CompareVirtuals left right rest
 symbol-comparison (InputParameter left) (InputParameter right) rest =
@@ -81,13 +81,13 @@ symbol-comparison (Applied operation operands) (Applied other arguments) rest =
   CompareApplications operation operands other arguments rest
 symbol-comparison _ _ _ = ComparisonRejected
 
-symbol-lists-same-length : List Symbol → List Symbol → Bool
+symbol-lists-same-length : List OriginSymbol → List OriginSymbol → Bool
 symbol-lists-same-length [] [] = True
 symbol-lists-same-length (_ ∷ left) (_ ∷ right) =
   symbol-lists-same-length left right
 symbol-lists-same-length _ _ = False
 
-symbol-comparisons-for-lists : List Symbol → List Symbol → SymbolComparison →
+symbol-comparisons-for-lists : List OriginSymbol → List OriginSymbol → SymbolComparison →
                                SymbolComparison
 symbol-comparisons-for-lists [] [] rest = rest
 symbol-comparisons-for-lists (left ∷ left-rest) (right ∷ right-rest) rest =
@@ -111,28 +111,28 @@ symbol-comparisons-equal? (CompareApplications operation operands other argument
   symbol-comparisons-equal?
     (symbol-comparisons-for-lists operands arguments rest)
 
-symbol=? : Symbol → Symbol → Bool
+symbol=? : OriginSymbol → OriginSymbol → Bool
 symbol=? left right =
   symbol-comparisons-equal?
     (symbol-comparison left right ComparisonFinished)
 
-symbols=? : List Symbol → List Symbol → Bool
+symbols=? : List OriginSymbol → List OriginSymbol → Bool
 symbols=? left right =
   symbol-lists-same-length left right and
   symbol-comparisons-equal?
     (symbol-comparisons-for-lists left right ComparisonFinished)
 
-virtual-symbol : VOperand → Symbol
+virtual-symbol : VOperand → OriginSymbol
 virtual-symbol (VRegister virtual) = OldVirtual virtual
 virtual-symbol (VParameter param) = InputParameter param
 virtual-symbol (VImmediate value) = IntegerAtom value
 
-virtual-symbols : List VOperand → List Symbol
+virtual-symbols : List VOperand → List OriginSymbol
 virtual-symbols [] = []
 virtual-symbols (head ∷ rest) =
   virtual-symbol head ∷ virtual-symbols rest
 
-expected-instruction-symbol : VInstruction → Symbol
+expected-instruction-symbol : VInstruction → OriginSymbol
 expected-instruction-symbol (VMove _ source) = virtual-symbol source
 expected-instruction-symbol (VApply _ operation operands) =
   Applied operation (virtual-symbols operands)
@@ -155,21 +155,21 @@ terminator-inputs _ = []
 ;;; II. Distinct register file and spill-slot store
 
 data RegisterSymbolCell :: Set
-  RegisterContents : PhysId → Symbol → RegisterSymbolCell
+  RegisterContents : PhysId → OriginSymbol → RegisterSymbolCell
 
 register-symbol-id : RegisterSymbolCell → PhysId
 register-symbol-id (RegisterContents id _) = id
 
-register-symbol-value : RegisterSymbolCell → Symbol
+register-symbol-value : RegisterSymbolCell → OriginSymbol
 register-symbol-value (RegisterContents _ value) = value
 
 data SlotSymbolCell :: Set
-  SlotContents : SlotId → Symbol → SlotSymbolCell
+  SlotContents : SlotId → OriginSymbol → SlotSymbolCell
 
 slot-symbol-id : SlotSymbolCell → SlotId
 slot-symbol-id (SlotContents id _) = id
 
-slot-symbol-value : SlotSymbolCell → Symbol
+slot-symbol-value : SlotSymbolCell → OriginSymbol
 slot-symbol-value (SlotContents _ value) = value
 
 data SymbolState :: Set
@@ -184,21 +184,21 @@ symbol-slots (SymbolsIn _ slots) = slots
 empty-symbol-state : SymbolState
 empty-symbol-state = SymbolsIn [] []
 
-lookup-register-symbol : PhysId → List RegisterSymbolCell → Maybe Symbol
+lookup-register-symbol : PhysId → List RegisterSymbolCell → Maybe OriginSymbol
 lookup-register-symbol _ [] = Nothing
 lookup-register-symbol wanted (entry ∷ rest) =
   (if (_≡ᵇ_ wanted (register-symbol-id entry))
     (Just (register-symbol-value entry))
     (lookup-register-symbol wanted rest))
 
-lookup-slot-symbol : SlotId → List SlotSymbolCell → Maybe Symbol
+lookup-slot-symbol : SlotId → List SlotSymbolCell → Maybe OriginSymbol
 lookup-slot-symbol _ [] = Nothing
 lookup-slot-symbol wanted (entry ∷ rest) =
   (if (_≡ᵇ_ wanted (slot-symbol-id entry))
     (Just (slot-symbol-value entry))
     (lookup-slot-symbol wanted rest))
 
-replace-register-symbol : PhysId → Symbol → List RegisterSymbolCell →
+replace-register-symbol : PhysId → OriginSymbol → List RegisterSymbolCell →
                           List RegisterSymbolCell
 replace-register-symbol id value [] = RegisterContents id value ∷ []
 replace-register-symbol id value (entry ∷ rest) =
@@ -206,7 +206,7 @@ replace-register-symbol id value (entry ∷ rest) =
     (RegisterContents id value ∷ rest)
     (entry ∷ replace-register-symbol id value rest))
 
-replace-slot-symbol : SlotId → Symbol → List SlotSymbolCell →
+replace-slot-symbol : SlotId → OriginSymbol → List SlotSymbolCell →
                       List SlotSymbolCell
 replace-slot-symbol id value [] = SlotContents id value ∷ []
 replace-slot-symbol id value (entry ∷ rest) =
@@ -214,18 +214,18 @@ replace-slot-symbol id value (entry ∷ rest) =
     (SlotContents id value ∷ rest)
     (entry ∷ replace-slot-symbol id value rest))
 
-read-symbol-register : PhysId → SymbolState → Maybe Symbol
+read-symbol-register : PhysId → SymbolState → Maybe OriginSymbol
 read-symbol-register id state =
   lookup-register-symbol id (symbol-registers state)
 
-read-symbol-slot : SlotId → SymbolState → Maybe Symbol
+read-symbol-slot : SlotId → SymbolState → Maybe OriginSymbol
 read-symbol-slot id state = lookup-slot-symbol id (symbol-slots state)
 
-write-symbol-register : PhysId → Symbol → SymbolState → SymbolState
+write-symbol-register : PhysId → OriginSymbol → SymbolState → SymbolState
 write-symbol-register id value (SymbolsIn registers slots) =
   SymbolsIn (replace-register-symbol id value registers) slots
 
-write-symbol-slot : SlotId → Symbol → SymbolState → SymbolState
+write-symbol-slot : SlotId → OriginSymbol → SymbolState → SymbolState
 write-symbol-slot id value (SymbolsIn registers slots) =
   SymbolsIn registers (replace-slot-symbol id value slots)
 
@@ -246,7 +246,7 @@ seed-existing-symbol : SymbolError → SymbolState → Bool →
 seed-existing-symbol _ state True = Right state
 seed-existing-symbol error _ False = Left error
 
-seed-register-result : ValueId → PhysId → SymbolState → Maybe Symbol →
+seed-register-result : ValueId → PhysId → SymbolState → Maybe OriginSymbol →
                        Either SymbolError SymbolState
 seed-register-result virtual physical state Nothing =
   Right (write-symbol-register physical (OldVirtual virtual) state)
@@ -254,7 +254,7 @@ seed-register-result virtual _ state (Just previous) =
   seed-existing-symbol (CollidingInputRegister virtual) state
     (symbol=? previous (OldVirtual virtual))
 
-seed-slot-result : ValueId → SlotId → SymbolState → Maybe Symbol →
+seed-slot-result : ValueId → SlotId → SymbolState → Maybe OriginSymbol →
                    Either SymbolError SymbolState
 seed-slot-result virtual slot state Nothing =
   Right (write-symbol-slot slot (OldVirtual virtual) state)
@@ -262,8 +262,8 @@ seed-slot-result virtual _ state (Just previous) =
   seed-existing-symbol (CollidingInputSlot virtual) state
     (symbol=? previous (OldVirtual virtual))
 
-check-symbol-value : SymbolError → Symbol →
-                     Either SymbolError Symbol → Either SymbolError ()
+check-symbol-value : SymbolError → OriginSymbol →
+                     Either SymbolError OriginSymbol → Either SymbolError ()
 check-symbol-value _ _ (Left err) = Left err
 check-symbol-value failure expected (Right actual) =
   check-symbol-value-equality failure (symbol=? actual expected)
@@ -306,7 +306,7 @@ seed-operands homes (head ∷ rest) state =
 ;;; IV. Interpret one physical operand without implicit undef
 
 read-machine-operand : MachineOperand → SymbolState →
-                       Either SymbolError Symbol
+                       Either SymbolError OriginSymbol
 read-machine-operand (ReadParameter id) _ = Right (InputParameter id)
 read-machine-operand (ReadImmediate value) _ = Right (IntegerAtom value)
 read-machine-operand (ReadPhysical physical) state =
@@ -315,7 +315,7 @@ read-machine-operand (ReadPhysical physical) state =
     | Just result = Right result
 
 read-machine-operands : List MachineOperand → SymbolState →
-                        Either SymbolError (List Symbol)
+                        Either SymbolError (List OriginSymbol)
 read-machine-operands [] _ = Right []
 read-machine-operands (head ∷ rest) state =
   read-machine-operand head state
@@ -360,7 +360,7 @@ execute-fragment (instruction ∷ rest) state =
 
 ;;; VI. Observe the exact virtual destination home
 
-read-home-symbol : Home → SymbolState → Either SymbolError Symbol
+read-home-symbol : Home → SymbolState → Either SymbolError OriginSymbol
 read-home-symbol (RegisterHome _ physical) state =
   read-symbol-register physical state
     | Nothing = Left (MissingRegisterContents physical)
@@ -393,7 +393,7 @@ check-symbolic-instruction homes instruction fragment =
 
 ;;; VII. A selector after its own preparation must equal the source
 
-expected-terminator-selector : VTerminator → Maybe Symbol
+expected-terminator-selector : VTerminator → Maybe OriginSymbol
 expected-terminator-selector (VBranch operand _ _) =
   Just (virtual-symbol operand)
 expected-terminator-selector (VSwitch operand _ _) =
@@ -431,7 +431,7 @@ check-symbolic-terminator homes source preparation emitted =
 ;;; VIII. Observable abstract traces for canaries
 
 data SymbolObservation :: Set
-  SymbolicAccepted : Symbol → SymbolObservation
+  SymbolicAccepted : OriginSymbol → SymbolObservation
   SymbolicRejected : SymbolError → SymbolObservation
 
 observe-symbolic-fragment : List Home → VInstruction →

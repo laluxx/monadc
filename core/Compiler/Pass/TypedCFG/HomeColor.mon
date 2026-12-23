@@ -1,0 +1,73 @@
+;;; Cycle 65 -- typed interval coloring of the physical home pool.
+;;; Block-exclusive lifetimes reset occupancy but not the physical type
+;;; inventory. No interval is evicted while live. The independent scope
+;;; and logical-owner replay in Audit admits the final mapping.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.Pass.TypedCFG.ValueLiveness
+import Compiler.Analysis.Dataflow.ProgramPoint
+import Compiler.Analysis.Dataflow.Certificate
+
+module Compiler.Pass.TypedCFG.HomeColor where
+
+data CFGColorSlot :: Set
+  CFGSlot : Nat → ScalarType → Maybe Nat → CFGColorSlot
+
+cfg-color-types : List CFGColorSlot → List ScalarType
+cfg-color-types [] = []
+cfg-color-types (CFGSlot _ representation _ ∷ rest) = representation ∷ cfg-color-types rest
+
+cfg-color-reset : List CFGColorSlot → List CFGColorSlot
+cfg-color-reset [] = []
+cfg-color-reset (CFGSlot ordinal representation _ ∷ rest) =
+  CFGSlot ordinal representation Nothing ∷ cfg-color-reset rest
+
+cfg-color-free? : Nat → Maybe Nat → Bool
+cfg-color-free? _ Nothing = True
+cfg-color-free? start (Just end) = nat-less? end start
+
+data CFGColorChoice :: Set
+  CFGChosen : Nat → List CFGColorSlot → CFGColorChoice
+
+| Deterministic first free exact-type slot. The next unallocated ordinal
+| is fixed at pool end; a recursive search never changes that ordinal.
+cfg-color-one : Nat → ScalarType → Nat → Nat → List CFGColorSlot → CFGColorChoice
+cfg-color-one next representation _ end [] =
+  CFGChosen next [CFGSlot next representation (Just end)]
+cfg-color-one next representation start end (CFGSlot ordinal actual busy ∷ rest)
+  | scalar-type=? representation actual and cfg-color-free? start busy ->
+      CFGChosen ordinal (CFGSlot ordinal actual (Just end) ∷ rest)
+  | otherwise ->
+      cfg-color-one next representation start end rest
+        | CFGChosen home slots = CFGChosen home (CFGSlot ordinal actual busy ∷ slots)
+
+data CFGColoredRanges :: Set
+  CFGColorResult : List CFGColorSlot → List Nat → CFGColoredRanges
+
+cfg-color-ranges : Nat → List CFGColorSlot → List CFGValueRange → CFGColoredRanges
+cfg-color-ranges _ slots [] = CFGColorResult slots []
+cfg-color-ranges base slots (CFGValueInterval _ representation start end ∷ rest) =
+  cfg-color-one (nat-add base (length slots)) representation start end slots
+    | CFGChosen home next =
+        cfg-color-ranges base next rest
+          | CFGColorResult final homes = CFGColorResult final (home ∷ homes)
+
+data CFGColorBlocks :: Set
+  CFGColorPlan : List CFGColorSlot → List (List Nat) → CFGColorBlocks
+
+cfg-color-blocks : Nat → VerifiedFlow → List CFGColorSlot → List CFGValueBlock → Maybe CFGColorBlocks
+cfg-color-blocks _ _ slots [] = Just (CFGColorPlan slots [])
+cfg-color-blocks base verified slots (block ∷ rest) =
+  verified-out (program-name (cfg-value-program block)) verified
+    | Nothing = Nothing
+    | Just live =
+        cfg-color-ranges base (cfg-color-reset slots) (cfg-block-ranges block live)
+          | CFGColorResult next homes =
+              cfg-color-blocks base verified next rest
+                | Nothing = Nothing
+                | Just (CFGColorPlan final mappings) = Just (CFGColorPlan final (homes ∷ mappings))

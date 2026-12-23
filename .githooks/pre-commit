@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 root=$(git rev-parse --show-toplevel)
+# Tests create their own repositories; do not let hook-local Git settings
+# redirect those commands into this checkout.
+unset $(git rev-parse --local-env-vars)
 cd "$root"
 
 # Commits must start from a source-only checkout. We reject generated state

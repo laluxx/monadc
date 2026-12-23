@@ -1,0 +1,227 @@
+;;; Lower.mon --- shared scalar/packed instruction selection plus CFG transfers.
+;;; The physical machine body has no raw branch bytes. All terminators are
+;;; explicit, and parallel arguments use a dedicated staging bank per target.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.ConstantDiv
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.CellLiveness
+import Compiler.Support.NatSet
+import Compiler.Analysis.Dataflow.Certificate
+import Compiler.Pass.TypedCFG.Parallel
+
+module Compiler.Pass.TypedCFG.Lower where
+
+data CFGTransfer :: Set
+  CFGHandoff : Nat → List CFGMove → CFGTransfer
+
+data CFGMachineTerm :: Set
+  CFGMachineReturn : ScalarType → Nat → CFGMachineTerm
+  CFGMachineJump : CFGTransfer → CFGMachineTerm
+  CFGMachineBranch : Nat → CFGTransfer → CFGTransfer → CFGMachineTerm
+  CFGMachineTrap : CFGMachineTerm
+
+data CFGMachineBlock :: Set
+  CFGMachineBody : List ScalarMachine → CFGMachineTerm → CFGMachineBlock
+
+data CFGMachineFunction :: Set
+  CFGMachine : List ScalarMachine → List CFGMachineBlock → CFGMachineFunction
+
+data CFGLowerError :: Set
+  CFGLowerScalar : ScalarLowerError → CFGLowerError
+  CFGLowerShape : CFGLowerError
+  CFGLowerEdge : Nat → CFGLowerError
+
+cfg-physical-copy : CFGFramePlan → ScalarType → Nat → Nat → List ScalarMachine
+cfg-physical-copy frame representation source target =
+  let physical = cfg-frame-physical frame in
+  scalar-capture-result representation (scalar-plan-address physical target)
+    (scalar-load-result representation (scalar-plan-address physical source))
+
+| The certified entry-live set identifies precisely which initial zeros
+| can be observed before any explicit write. Nothing means initialize all.
+cfg-cell-initial-live? : Maybe (List Nat) → Nat → Bool
+cfg-cell-initial-live? Nothing _ = True
+cfg-cell-initial-live? (Just live) cell = _∈?_ cell live
+
+cfg-zero-live-cells : CFGFramePlan → Nat → Nat → Maybe (List Nat) → List ScalarType → List ScalarMachine
+cfg-zero-live-cells _ _ _ _ [] = []
+cfg-zero-live-cells frame ordinal cell live (representation ∷ rest)
+  | cfg-cell-initial-live? live cell ->
+      (_++_ (scalar-lower-literal representation 0)
+        (_++_ (scalar-save-result representation (scalar-plan-address (cfg-frame-physical frame) ordinal))
+              (cfg-zero-live-cells frame (S ordinal) (S cell) live rest)))
+  | otherwise -> cfg-zero-live-cells frame (S ordinal) (S cell) live rest
+
+cfg-zero-cells : CFGFramePlan → Nat → List ScalarType → List ScalarMachine
+cfg-zero-cells frame ordinal cells = cfg-zero-live-cells frame ordinal 0 Nothing cells
+
+cfg-lower-prologue-live-for : Bool → CFGFramePlan → Maybe (List Nat) → Either CFGLowerError (List ScalarMachine)
+cfg-lower-prologue-live-for variadic frame live =
+  let params = cfg-frame-params frame in
+  scalar-snapshot-many (cfg-frame-physical frame) 0 params (scalar-argument-locations (scalar-classify params))
+    | Left err = Left (CFGLowerScalar err)
+    | Right snapshot =
+        Right (_++_ (scalar-entry-machines variadic (cfg-frame-bytes frame))
+          (_++_ snapshot (_++_ (scalar-snapshot-cleanup params)
+            (cfg-zero-live-cells frame (length params) 0 live (cfg-frame-cells frame)))))
+
+cfg-lower-prologue-for : Bool → CFGFramePlan → Either CFGLowerError (List ScalarMachine)
+cfg-lower-prologue-for variadic frame = cfg-lower-prologue-live-for variadic frame Nothing
+
+cfg-lower-prologue : CFGFramePlan → Either CFGLowerError (List ScalarMachine)
+cfg-lower-prologue frame = cfg-lower-prologue-for False frame
+
+cfg-lower-moves : CFGFramePlan → CFGBlockPlacement → List Nat → List Nat → List ScalarType →
+                  List ScalarOperand → Either CFGLowerError (List CFGMove)
+cfg-lower-moves _ _ [] [] [] [] = Right []
+cfg-lower-moves frame current (staging ∷ stages) (dest ∷ destinations) (representation ∷ types) (arg ∷ args) =
+  cfg-lower-moves frame current stages destinations types args
+    | Left err = Left err
+    | Right rest = Right (CFGParallelMove representation (cfg-logical-ordinal frame current arg) staging dest ∷ rest)
+cfg-lower-moves _ _ _ _ _ _ = Left CFGLowerShape
+
+cfg-lower-edge : CFGFramePlan → CFGBlockPlacement → TypedCFGEdge → Either CFGLowerError CFGTransfer
+cfg-lower-edge frame current (CFGEdge target args) =
+  scalar-at target (cfg-frame-placements frame)
+    | Nothing = Left (CFGLowerEdge target)
+    | Just destination =
+        cfg-lower-moves frame current (cfg-stage-homes destination) (cfg-param-homes destination)
+          (cfg-placement-params destination) args
+          | Left err = Left err
+          | Right moves = Right (CFGHandoff target moves)
+
+cfg-lower-term : CFGFramePlan → ScalarType → CFGBlockPlacement → TypedCFGTerminator →
+                 Either CFGLowerError CFGMachineTerm
+cfg-lower-term frame result current (CFGReturn arg) =
+  Right (CFGMachineReturn result (cfg-logical-ordinal frame current arg))
+cfg-lower-term frame _ current (CFGJump edge) =
+  cfg-lower-edge frame current edge
+    | Left err = Left err
+    | Right handoff = Right (CFGMachineJump handoff)
+cfg-lower-term frame _ current (CFGBranch condition yes no) =
+  cfg-lower-edge frame current yes
+    | Left err = Left err
+    | Right take =
+        cfg-lower-edge frame current no
+          | Left err = Left err
+          | Right alternate = Right (CFGMachineBranch (cfg-logical-ordinal frame current condition) take alternate)
+cfg-lower-term _ _ _ CFGTrap = Right CFGMachineTrap
+
+cfg-lower-body-with-origins : List ScalarSignature → CFGFramePlan → ScalarHomePlan → Nat → List (Maybe Nat) → List (Maybe ScalarExpression) →
+                  List CheckedCFGStep → Either CFGLowerError (List ScalarMachine)
+cfg-lower-body-with-origins _ _ _ _ _ _ [] = Right []
+cfg-lower-body-with-origins signatures frame plan ordinal facts origins (CheckedCFGValue expr representation ∷ rest) =
+  scalar-lower-expression signatures plan representation (constant-specialize-with-origins facts origins expr)
+    | Left err = Left (CFGLowerScalar err)
+    | Right code =
+        cfg-lower-body-with-origins signatures frame plan (S ordinal) (facts ++ [(constant-fact facts expr)]) (origins ++ [Just expr]) rest
+          | Left err = Left err
+          | Right tail =
+              Right (scalar-capture-result representation
+                (scalar-plan-address plan (nat-add (scalar-home-param-count plan) ordinal)) code ++ tail)
+cfg-lower-body-with-origins signatures frame plan ordinal facts origins (CheckedCFGRead cell representation ∷ rest) =
+  cfg-lower-body-with-origins signatures frame plan (S ordinal) (facts ++ [Nothing]) (origins ++ [Nothing]) rest
+    | Left err = Left err
+    | Right tail =
+        Right (scalar-capture-result representation
+          (scalar-plan-address plan (nat-add (scalar-home-param-count plan) ordinal))
+          (scalar-load-result representation (scalar-plan-address (cfg-frame-physical frame) (cfg-cell-ordinal frame cell))) ++ tail)
+cfg-lower-body-with-origins signatures frame plan ordinal facts origins (CheckedCFGWrite cell representation arg ∷ rest) =
+  cfg-lower-body-with-origins signatures frame plan ordinal facts origins rest
+    | Left err = Left err
+    | Right tail =
+        Right (scalar-capture-result representation
+          (scalar-plan-address (cfg-frame-physical frame) (cfg-cell-ordinal frame cell))
+          (scalar-load-result representation (scalar-home plan arg)) ++ tail)
+
+cfg-lower-body-with-facts : List ScalarSignature → CFGFramePlan → ScalarHomePlan → Nat → List (Maybe Nat) →
+                  List CheckedCFGStep → Either CFGLowerError (List ScalarMachine)
+cfg-lower-body-with-facts signatures frame plan ordinal facts steps =
+  cfg-lower-body-with-origins signatures frame plan ordinal facts [] steps
+
+cfg-lower-body : List ScalarSignature → CFGFramePlan → ScalarHomePlan → Nat →
+                  List CheckedCFGStep → Either CFGLowerError (List ScalarMachine)
+cfg-lower-body signatures frame plan ordinal steps =
+  cfg-lower-body-with-facts signatures frame plan ordinal [] steps
+
+cfg-lower-blocks : List ScalarSignature → CFGFramePlan → ScalarType → List CheckedCFGBlock →
+                    List CFGBlockPlacement → Either CFGLowerError (List CFGMachineBlock)
+cfg-lower-blocks _ _ _ [] [] = Right []
+cfg-lower-blocks signatures frame result (block ∷ blocks) (placement ∷ placements) =
+  cfg-lower-body signatures frame (cfg-block-home-plan frame placement) 0 (cfg-checked-steps block)
+    | Left err = Left err
+    | Right body =
+        cfg-lower-term frame result placement (cfg-block-term (cfg-checked-block-source block))
+          | Left err = Left err
+          | Right term =
+              cfg-lower-blocks signatures frame result blocks placements
+                | Left err = Left err
+                | Right rest = Right (CFGMachineBody body term ∷ rest)
+cfg-lower-blocks _ _ _ _ _ = Left CFGLowerShape
+
+cfg-lower-function : List ScalarSignature → CheckedCFGFunction → Either CFGLowerError CFGMachineFunction
+cfg-lower-function signatures checked =
+  cfg-lower-function-in-frame signatures (cfg-build-frame checked) checked
+
+cfg-lower-function-in-frame : List ScalarSignature → CFGFramePlan → CheckedCFGFunction →
+                              Either CFGLowerError CFGMachineFunction
+cfg-lower-function-in-frame signatures frame checked =
+  cfg-cells (cfg-checked-source checked)
+    | [] = cfg-lower-function-with-entry signatures frame checked Nothing
+    | _ =
+        cfg-cell-liveness checked
+          | Nothing = cfg-lower-function-with-entry signatures frame checked Nothing
+          | Just verified = cfg-lower-function-with-entry signatures frame
+              (cfg-prune-cells-with verified checked) (verified-in 0 verified)
+
+| Reference path for differential tests; both routes use identical frame layout.
+cfg-lower-function-unpruned : List ScalarSignature → CheckedCFGFunction → Either CFGLowerError CFGMachineFunction
+cfg-lower-function-unpruned signatures checked = cfg-lower-function-with-entry signatures (cfg-build-frame checked) checked Nothing
+
+cfg-lower-function-with-entry : List ScalarSignature → CFGFramePlan → CheckedCFGFunction → Maybe (List Nat) →
+                                Either CFGLowerError CFGMachineFunction
+cfg-lower-function-with-entry signatures frame checked live =
+  let source = cfg-checked-source checked in
+  cfg-lower-prologue-live-for (cfg-variadic? source) frame live
+    | Left err = Left err
+    | Right prologue =
+        cfg-lower-blocks signatures frame (cfg-result source) (cfg-checked-blocks checked) (cfg-frame-placements frame)
+          | Left err = Left err
+          | Right blocks = Right (CFGMachine prologue blocks)
+
+| Read all operands before writing ANY destination. Incoming values may
+| refer to the current block's own params, including arbitrary cycles
+| and duplicate sources. Staging storage is physically disjoint.
+cfg-stage-moves : CFGFramePlan → List CFGMove → List ScalarMachine
+cfg-stage-moves _ [] = []
+cfg-stage-moves frame (CFGParallelMove representation source staging _ ∷ rest) =
+  cfg-physical-copy frame representation source staging ++ cfg-stage-moves frame rest
+
+cfg-commit-moves : CFGFramePlan → List CFGMove → List ScalarMachine
+cfg-commit-moves _ [] = []
+cfg-commit-moves frame (CFGParallelMove representation _ staging dest ∷ rest) =
+  cfg-physical-copy frame representation staging dest ++ cfg-commit-moves frame rest
+
+cfg-transfer-code : CFGFramePlan → CFGTransfer → List ScalarMachine
+cfg-transfer-code frame (CFGHandoff _ moves) =
+  cfg-checked-schedule frame moves
+    | Nothing = cfg-stage-moves frame moves ++ cfg-commit-moves frame moves
+    | Just actions = cfg-copy-actions frame actions
+
+cfg-copy-actions : CFGFramePlan → List CFGCopyAction → List ScalarMachine
+cfg-copy-actions _ [] = []
+cfg-copy-actions frame (CFGCopy representation source dest ∷ rest) =
+  cfg-physical-copy frame representation source dest ++ cfg-copy-actions frame rest

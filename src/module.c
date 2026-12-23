@@ -3,6 +3,7 @@
 //  See module.h for the section map. This file mirrors it 1:1.
 
 #include "module.h"
+#include "compat.h"
 #include "compiler_diagnostic.h"
 #include "string_index.h"
 
@@ -972,7 +973,7 @@ char *module_name_to_path(const char *module_name) {
   if (module_path && *module_path) {
     const char *root_part = module_path;
     while (*root_part) {
-      const char *next = strchr(root_part, ':');
+      const char *next = strchr(root_part, MONAD_PATH_SEPARATOR);
       size_t root_len = next ? (size_t)(next - root_part) : strlen(root_part);
       char root_stack[4096];
       char *root = root_stack;

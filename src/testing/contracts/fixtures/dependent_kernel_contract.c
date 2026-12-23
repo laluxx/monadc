@@ -541,6 +541,37 @@ static bool metavariable_solutions_are_scope_safe(void) {
   return rejects_escaping && rejects_self && rejects_applied && forces_closed;
 }
 
+static bool large_numerals_remain_exact(void) {
+  DepCtx *ctx = dep_ctx_create("large-numeral-contract");
+  dep_register_builtins(ctx);
+  ASTList source = parse_all("18446744073709551616 18446744073709551617");
+  if (source.count != 2)
+    return false;
+  Term *first = dep_term_of_ast(ctx, source.exprs[0]);
+  Term *second = dep_term_of_ast(ctx, source.exprs[1]);
+  Term *copied = term_clone(first);
+  Term *shifted = dep_shift(first, 1, 0);
+  Value *left = dep_eval(first, ctx->env, ctx->mctx);
+  Value *right = dep_eval(second, ctx->env, ctx->mctx);
+  Term *quoted = dep_quote(left, 0, ctx->mctx);
+  ConvCtx conversion = conv_ctx_make(ctx, 0);
+  bool exact = strcmp(term_to_string(first), "18446744073709551616") == 0 &&
+               terms_syntactically_equal(first, copied) &&
+               terms_syntactically_equal(first, shifted) &&
+               terms_syntactically_equal(first, quoted) &&
+               !terms_syntactically_equal(first, second) &&
+               !dep_conv(&conversion, left, right, val_nat());
+  term_free(first);
+  term_free(second);
+  term_free(copied);
+  term_free(shifted);
+  term_free(quoted);
+  for (size_t i = 0; i < source.count; i++) ast_free(source.exprs[i]);
+  free(source.exprs);
+  dep_ctx_free(ctx);
+  return exact;
+}
+
 int main(void) {
   Level *u = level_var(7);
   Level *successor_u = level_succ(level_var(7));
@@ -572,6 +603,7 @@ int main(void) {
   bool embedded_types_are_nominal = embedded_type_conversion_is_nominal();
   bool universes_are_cumulative = universe_checking_is_cumulative();
   bool metas_are_scope_safe = metavariable_solutions_are_scope_safe();
+  bool exact_numerals = large_numerals_remain_exact();
 
   level_free(u);
   level_free(successor_u);
@@ -588,7 +620,7 @@ int main(void) {
       !fixities_shape_chains || !embedded_types_are_nominal ||
       !universes_are_cumulative || !metas_are_scope_safe ||
       !primitive_types_are_preserved || !word64_nat_roundtrip ||
-      !string_primitives_roundtrip) {
+      !string_primitives_roundtrip || !exact_numerals) {
     fprintf(stderr,
             "universe-normalization=%d unbounded=%d transparent-delta=%d "
             "opaque-sealed=%d imported-signature=%d uppercase-shadow=%d "

@@ -1,0 +1,214 @@
+;;; Layout.mon --- one checked mixed-type activation frame.
+;;; Persistent homes, globally shared exact-type interval colors, and
+;;; a separate edge staging region. Logical operands map through explicit
+;;; ScalarIndexedHomes; Cycle 64 prefix banks remain a safe fallback.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.ValueLiveness
+import Compiler.Pass.TypedCFG.HomeColor
+
+module Compiler.Pass.TypedCFG.Layout where
+
+data CFGBlockPlacement :: Set
+  CFGPlacedBlock : Nat → Nat → List ScalarType → List ScalarType → CFGBlockPlacement
+  CFGColoredBlock : List Nat → List Nat → Nat → List ScalarType → List ScalarType → CFGBlockPlacement
+
+cfg-block-base : CFGBlockPlacement → Nat
+cfg-block-base (CFGPlacedBlock base _ _ _) = base
+cfg-block-base (CFGColoredBlock (base ∷ _) _ _ _ _) = base
+cfg-block-base (CFGColoredBlock [] (base ∷ _) _ _ _) = base
+cfg-block-base (CFGColoredBlock [] [] stage _ _) = stage
+
+cfg-block-stage-base : CFGBlockPlacement → Nat
+cfg-block-stage-base (CFGPlacedBlock _ staging _ _) = staging
+cfg-block-stage-base (CFGColoredBlock _ _ staging _ _) = staging
+
+cfg-placement-params : CFGBlockPlacement → List ScalarType
+cfg-placement-params (CFGPlacedBlock _ _ params _) = params
+cfg-placement-params (CFGColoredBlock _ _ _ params _) = params
+
+cfg-placement-locals : CFGBlockPlacement → List ScalarType
+cfg-placement-locals (CFGPlacedBlock _ _ _ locals) = locals
+cfg-placement-locals (CFGColoredBlock _ _ _ _ locals) = locals
+
+cfg-param-homes : CFGBlockPlacement → List Nat
+cfg-param-homes (CFGPlacedBlock base _ params _) = cfg-value-names base (length params)
+cfg-param-homes (CFGColoredBlock homes _ _ _ _) = homes
+
+cfg-local-homes : CFGBlockPlacement → List Nat
+cfg-local-homes (CFGPlacedBlock base _ params locals) =
+  cfg-value-names (nat-add base (length params)) (length locals)
+cfg-local-homes (CFGColoredBlock _ homes _ _ _) = homes
+
+cfg-body-homes : CFGBlockPlacement → List Nat
+cfg-body-homes placement = cfg-param-homes placement ++ cfg-local-homes placement
+
+cfg-stage-homes : CFGBlockPlacement → List Nat
+cfg-stage-homes placement = cfg-value-names (cfg-block-stage-base placement) (length (cfg-placement-params placement))
+
+cfg-take-homes : Nat → List Nat → List Nat
+cfg-take-homes 0 _ = []
+cfg-take-homes _ [] = []
+cfg-take-homes (S n) (home ∷ rest) = home ∷ cfg-take-homes n rest
+
+cfg-drop-homes : Nat → List Nat → List Nat
+cfg-drop-homes 0 homes = homes
+cfg-drop-homes _ [] = []
+cfg-drop-homes (S n) (_ ∷ rest) = cfg-drop-homes n rest
+
+
+| A maximal compatible extension is chosen before allocating a bank.
+| Incomparable representations never alias. The first compatible maximum
+| wins ties, making the result deterministic even for mixed-width functions.
+cfg-type-prefix? : List ScalarType → List ScalarType → Bool
+cfg-type-prefix? [] _ = True
+cfg-type-prefix? (_ ∷ _) [] = False
+cfg-type-prefix? (x ∷ xs) (y ∷ ys) =
+  scalar-type=? x y and cfg-type-prefix? xs ys
+
+cfg-max-prefix : List ScalarType → List (List ScalarType) → List ScalarType
+cfg-max-prefix shape [] = shape
+cfg-max-prefix shape (other ∷ rest)
+  | cfg-type-prefix? shape other -> cfg-max-prefix other rest
+  | otherwise -> cfg-max-prefix shape rest
+
+cfg-body-shapes : List CheckedCFGBlock → List (List ScalarType)
+cfg-body-shapes [] = []
+cfg-body-shapes (block ∷ rest) =
+  (cfg-block-params (cfg-checked-block-source block) ++
+   scalar-context-locals (cfg-checked-context block)) ∷ cfg-body-shapes rest
+
+cfg-stage-shapes : List CheckedCFGBlock → List (List ScalarType)
+cfg-stage-shapes [] = []
+cfg-stage-shapes (block ∷ rest) =
+  cfg-block-params (cfg-checked-block-source block) ∷ cfg-stage-shapes rest
+
+data CFGBank :: Set
+  CFGTypedBank : Nat → List ScalarType → CFGBank
+
+cfg-find-bank : List ScalarType → List CFGBank → Maybe Nat
+cfg-find-bank _ [] = Nothing
+cfg-find-bank shape (CFGTypedBank base types ∷ rest)
+  | cfg-type-prefix? shape types -> Just base
+  | otherwise -> cfg-find-bank shape rest
+
+data CFGBankPlan :: Set
+  CFGBanks : List CFGBank → List ScalarType → List Nat → CFGBankPlan
+
+cfg-assign-banks : Nat → List (List ScalarType) → List (List ScalarType) →
+                   List CFGBank → List ScalarType → CFGBankPlan
+cfg-assign-banks _ _ [] banks homes = CFGBanks banks homes []
+cfg-assign-banks base all-shapes (shape ∷ rest) banks homes =
+  cfg-find-bank shape banks
+    | Just at =
+        cfg-assign-banks base all-shapes rest banks homes
+          | CFGBanks final types offsets = CFGBanks final types (at ∷ offsets)
+    | Nothing =
+        let representative = cfg-max-prefix shape all-shapes in
+        let at = nat-add base (length homes) in
+        cfg-assign-banks base all-shapes rest (banks ++ [CFGTypedBank at representative]) (homes ++ representative)
+          | CFGBanks final types offsets = CFGBanks final types (at ∷ offsets)
+
+cfg-banks : Nat → List (List ScalarType) → CFGBankPlan
+cfg-banks base shapes = cfg-assign-banks base shapes shapes [] []
+
+cfg-place-blocks : List CheckedCFGBlock → List Nat → List Nat → List CFGBlockPlacement
+cfg-place-blocks (block ∷ rest) (base ∷ bases) (stage ∷ stages) =
+  CFGPlacedBlock base stage (cfg-block-params (cfg-checked-block-source block))
+    (scalar-context-locals (cfg-checked-context block)) ∷ cfg-place-blocks rest bases stages
+cfg-place-blocks _ _ _ = []
+
+data CFGFramePlan :: Set
+  CFGFrame : List ScalarType → List ScalarType → List ScalarType →
+             ScalarHomePlan → List CFGBlockPlacement → CFGFramePlan
+
+cfg-frame-params : CFGFramePlan → List ScalarType
+cfg-frame-params (CFGFrame params _ _ _ _) = params
+
+cfg-frame-cells : CFGFramePlan → List ScalarType
+cfg-frame-cells (CFGFrame _ cells _ _ _) = cells
+
+cfg-frame-homes : CFGFramePlan → List ScalarType
+cfg-frame-homes (CFGFrame _ _ homes _ _) = homes
+
+cfg-frame-physical : CFGFramePlan → ScalarHomePlan
+cfg-frame-physical (CFGFrame _ _ _ physical _) = physical
+
+cfg-frame-placements : CFGFramePlan → List CFGBlockPlacement
+cfg-frame-placements (CFGFrame _ _ _ _ placements) = placements
+
+cfg-build-frame-prefix : CheckedCFGFunction → CFGFramePlan
+cfg-build-frame-prefix (CheckedCFG source blocks) =
+  let params = cfg-params source in
+  let cells = cfg-cells source in
+  let persistent = length (params ++ cells) in
+  cfg-banks persistent (cfg-body-shapes blocks)
+    | CFGBanks _ body bases =
+        cfg-banks (nat-add persistent (length body)) (cfg-stage-shapes blocks)
+          | CFGBanks _ stages offsets =
+              let locals = cells ++ body ++ stages in
+              CFGFrame params cells (params ++ locals) (scalar-home-plan params locals)
+                (cfg-place-blocks blocks bases offsets)
+
+
+cfg-colored-placements : List CFGValueBlock → List (List Nat) → List Nat → List CFGBlockPlacement
+cfg-colored-placements (block ∷ rest) (homes ∷ mappings) (stage ∷ stages) =
+  let params = cfg-value-params block in
+  let locals = cfg-value-locals block in
+  CFGColoredBlock (cfg-take-homes (length params) homes) (cfg-drop-homes (length params) homes)
+    stage params locals ∷ cfg-colored-placements rest mappings stages
+cfg-colored-placements _ _ _ = []
+
+cfg-build-colored-frame : CheckedCFGFunction → List CFGValueBlock → Maybe CFGFramePlan
+cfg-build-colored-frame checked blocks =
+  let source = cfg-checked-source checked in
+  let params = cfg-params source in
+  let cells = cfg-cells source in
+  let persistent = length (params ++ cells) in
+  cfg-value-liveness blocks
+    | Nothing = Nothing
+    | Just verified =
+        cfg-color-blocks persistent verified [] blocks
+          | Nothing = Nothing
+          | Just (CFGColorPlan slots mappings) =
+              let body = cfg-color-types slots in
+              cfg-banks (nat-add persistent (length body)) (cfg-stage-shapes (cfg-checked-blocks checked))
+                | CFGBanks _ stages offsets =
+                    let local-types = cells ++ body ++ stages in
+                    Just (CFGFrame params cells (params ++ local-types) (scalar-home-plan params local-types)
+                      (cfg-colored-placements blocks mappings offsets))
+
+cfg-build-frame : CheckedCFGFunction → CFGFramePlan
+cfg-build-frame checked =
+  cfg-build-colored-frame checked (cfg-value-inventory checked)
+    | Nothing = cfg-build-frame-prefix checked
+    | Just colored = colored
+
+
+cfg-block-home-plan : CFGFramePlan → CFGBlockPlacement → ScalarHomePlan
+cfg-block-home-plan frame placement =
+  let count = length (cfg-frame-params frame) in
+  ScalarIndexedHomes (nat-add count (length (cfg-placement-params placement)))
+    (scalar-home-stride (cfg-frame-physical frame)) (length (cfg-frame-homes frame))
+    count (cfg-body-homes placement)
+
+cfg-logical-ordinal : CFGFramePlan → CFGBlockPlacement → ScalarOperand → Nat
+cfg-logical-ordinal frame placement operand =
+  let plan = cfg-block-home-plan frame placement in
+  scalar-plan-ordinal plan (scalar-home-index (scalar-home-param-count plan) operand)
+
+cfg-cell-ordinal : CFGFramePlan → Nat → Nat
+cfg-cell-ordinal frame index = nat-add (length (cfg-frame-params frame)) index
+
+cfg-frame-bytes : CFGFramePlan → Nat
+cfg-frame-bytes frame = scalar-home-frame-bytes (cfg-frame-physical frame)

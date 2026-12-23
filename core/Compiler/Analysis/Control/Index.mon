@@ -95,12 +95,14 @@ insert-occurrence : TransferOccurrence → List IncidenceRow → List IncidenceR
 insert-occurrence edge [] = [IncomingRow (occurrence-destination edge) [edge]]
 insert-occurrence edge (IncomingRow name edges ∷ rest) =
   nat-equal? (occurrence-destination edge) name
-    | True = IncomingRow name (edge ∷ edges) ∷ rest
+    | True = prepend (IncomingRow name (prepend edge edges)) rest
     | False =
         (occurrence-destination edge < name)
-          | True = IncomingRow (occurrence-destination edge) [edge] ∷
-              IncomingRow name edges ∷ rest
-          | False = IncomingRow name edges ∷ insert-occurrence edge rest
+          | True =
+              prepend (IncomingRow (occurrence-destination edge) [edge])
+                (prepend (IncomingRow name edges) rest)
+          | False =
+              prepend (IncomingRow name edges) (insert-occurrence edge rest)
 
 
 index-occurrences : List TransferOccurrence → List IncidenceRow

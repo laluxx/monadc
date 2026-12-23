@@ -1,0 +1,237 @@
+;;; Cycle 71 -- no external helper or constant-pool relocation required.
+;;; All private inputs belong to the represented home. Each macro emits
+;;; only closed checked branch envelopes, volatile GPR/XMM scratch,
+;;; and (trig only) a balanced 16-byte transient stack slot.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.FloatConvert
+import Compiler.IR.QwordVector
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.MagicDivide
+import Compiler.Target.X64.QwordVector
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VEX
+
+module Compiler.Target.X64.FloatConvert where
+
+| Independent closed conditional envelope. The jump over the true arm
+| includes the trailing five-byte unconditional jump. Both offsets
+| are derived from the validated emitted byte lengths, never literals.
+convert-if : IntegerCondition → Either FieldError ByteVector → Either FieldError ByteVector → Either FieldError ByteVector
+convert-if _ (Left err) _ = Left err
+convert-if _ _ (Left err) = Left err
+convert-if condition (Right yes) (Right no) =
+  magic-concat [field-jcc-rel32 (field-invert-condition condition) (pos (nat-add 5 (length yes))),
+    Right yes,field-jump-rel32 (pos (length no)),Right no]
+
+convert-private-home? : EffectiveAddress → Bool
+convert-private-home? (BaseAddress RBP (negsuc key)) =
+  nat-leq? 8 (S key) and nat-leq? (S key) 1048576 and qword-home-aligned? (S key) 8
+convert-private-home? _ = False
+
+convert-signed-fp : FPWidth → XMM → Either FieldError ByteVector
+convert-signed-fp width dest = encode-sse2 (ScalarFromSigned64 width dest RAX)
+
+| High-bit unsigned words are halved with a sticky LSB, converted as
+| signed nonnegative and doubled exactly. The sticky bit preserves
+| round-to-nearest-even and all three directed modes. No conversion
+| can overflow binary32 or binary64 for a 64-bit source.
+convert-unsigned-high : FPWidth → XMM → Either FieldError ByteVector
+convert-unsigned-high width dest =
+  magic-concat [Right [72,137,193,131,225,1,72,209,232,72,9,200],
+    convert-signed-fp width dest,
+    encode-sse2 (ScalarArithmetic width FPAdd dest (XMMSource dest))]
+
+convert-unsigned-fp : FPWidth → XMM → Either FieldError ByteVector
+convert-unsigned-fp width dest =
+  magic-concat [Right [72,133,192],
+    convert-if ConditionSignedLess (convert-unsigned-high width dest) (convert-signed-fp width dest)]
+
+convert-word-fp : ConvertKind → FPWidth → XMM → Either FieldError ByteVector
+convert-word-fp ConvertSignedToFP width dest = convert-signed-fp width dest
+convert-word-fp ConvertUnsignedToFP width dest = convert-unsigned-fp width dest
+convert-word-fp _ _ _ = Left (FieldInvalidExtension 71)
+
+| The common FP->unsigned path is intentionally an integer bit decoder.
+| It emits no FP comparisons, is insensitive to rounding and FTZ/DAZ,
+| and never executes CVTT on invalid inputs (including signalling NaNs).
+convert-and-ecx : Nat → Either FieldError ByteVector
+convert-and-ecx mask =
+  magic-concat [Right [129,225],field-unsigned 4 mask]
+
+convert-cmp-ecx : Nat → Either FieldError ByteVector
+convert-cmp-ecx imm =
+  magic-concat [Right [129,249],field-unsigned 4 imm]
+
+convert-sub-ecx : Nat → Either FieldError ByteVector
+convert-sub-ecx imm =
+  magic-concat [Right [129,233],field-unsigned 4 imm]
+
+convert-sign-bit : FPWidth → Nat
+convert-sign-bit Binary32 = 31
+convert-sign-bit Binary64 = 63
+
+convert-unsigned-invalid : Either FieldError ByteVector
+convert-unsigned-invalid = magic-literal RAX 18446744073709551615
+
+convert-unsigned-zero : Either FieldError ByteVector
+convert-unsigned-zero = Right [49,192]
+
+convert-unsigned-significand : FPWidth → Either FieldError ByteVector
+convert-unsigned-significand width =
+  magic-concat [magic-literal RDX (convert-fraction-mask width),
+    Right [72,33,208,72,15,186,232,convert-fraction-width width],
+    convert-sub-ecx (nat-add (convert-bias width) (convert-fraction-width width)),
+    convert-if ConditionSignedLess (Right [247,217,72,211,232]) (Right [72,211,224])]
+
+convert-unsigned-positive : FPWidth → Either FieldError ByteVector
+convert-unsigned-positive width =
+  magic-concat [Right [72,15,186,224,convert-sign-bit width],
+    convert-if ConditionUnsignedBelow convert-unsigned-invalid (convert-unsigned-significand width)]
+
+convert-unsigned-exp : FPWidth → Either FieldError ByteVector
+convert-unsigned-exp width =
+  magic-concat [convert-cmp-ecx (nat-add (convert-bias width) 64),
+    convert-if ConditionUnsignedAboveEqual convert-unsigned-invalid (convert-unsigned-positive width)]
+
+convert-unsigned-from-bits : FPWidth → Either FieldError ByteVector
+convert-unsigned-from-bits width =
+  magic-concat [Right [72,137,193,72,193,233,convert-fraction-width width],
+    convert-and-ecx (convert-max-exp width),convert-cmp-ecx (convert-bias width),
+    convert-if ConditionUnsignedBelow convert-unsigned-zero (convert-unsigned-exp width)]
+
+convert-fp-word : ConvertKind → FPWidth → XMM → Either FieldError ByteVector
+convert-fp-word ConvertFPToSigned width source =
+  encode-sse2 (ScalarTruncateSigned64 width RAX source)
+convert-fp-word ConvertFPToUnsigned width source =
+  magic-concat [encode-sse2 (ScalarBitsOut width RAX source),convert-unsigned-from-bits width]
+convert-fp-word _ _ _ = Left (FieldInvalidExtension 71)
+
+encode-scalar-convert : ConvertKind → FPWidth → EffectiveAddress → Either FieldError ByteVector
+encode-scalar-convert kind width source
+  | not (convert-private-home? source) -> Left (FieldInvalidExtension 71)
+  | convert-to-float? kind -> magic-concat [field-load64 RAX source,convert-word-fp kind width XMM0]
+  | otherwise -> magic-concat [encode-sse2 (ScalarMove width XMM0 (FPMemorySource source)),
+      convert-fp-word kind width XMM0]
+
+| Portable V128/V256 conversions. XMM14 is the scalar scratch so the
+| first computed low qword in XMM0/XMM10 survives the following lane.
+convert-qword-lane : QwordWidth → ConvertKind → EffectiveAddress → Nat → Either FieldError ByteVector
+convert-qword-lane width kind source lane
+  | convert-to-float? kind ->
+      magic-concat [qword-load-lane width RAX source lane,
+        convert-word-fp kind Binary64 XMM14,encode-sse2 (ScalarBitsOut Binary64 RAX XMM14)]
+  | convert-signed? kind ->
+      magic-concat [qword-load-lane width RAX source lane,
+        encode-sse2 (ScalarBitsIn Binary64 XMM14 RAX),convert-fp-word kind Binary64 XMM14]
+  | otherwise ->
+      magic-concat [qword-load-lane width RAX source lane,convert-unsigned-from-bits Binary64]
+
+convert-qword-pair : QwordWidth → ConvertKind → EffectiveAddress → Nat → XMM → Either FieldError ByteVector
+convert-qword-pair width kind source lane destination =
+  qword-assemble-pair destination (convert-qword-lane width kind source lane)
+    (convert-qword-lane width kind source (S lane))
+
+convert-qword-split : QwordWidth → ConvertKind → EffectiveAddress → Either FieldError ByteVector
+convert-qword-split Qword128 kind source = convert-qword-pair Qword128 kind source 0 XMM0
+convert-qword-split Qword256 kind source =
+  magic-concat [convert-qword-pair Qword256 kind source 0 XMM0,
+    convert-qword-pair Qword256 kind source 2 XMM10]
+
+| AVX2 decomposition following Nytrix's high/low mantissa bias plan.
+| high = (signed-or-unsigned hi32)*2^32, low = unsigned lo32.
+| Both biased subtractions are exactly representable. The final sum
+| rounds once in MXCSR. A mask canonicalizes positive integer zero
+| even in round-down mode (where exact cancellation can give -0).
+convert-low-bias : Nat
+convert-low-bias = 4841369599423283200
+
+convert-high-bias : Bool → Nat
+convert-high-bias True = 4985484789646622720
+convert-high-bias False = 4985484787499139072
+
+convert-broadcast : QwordWidth → Nat → Either FieldError ByteVector
+convert-broadcast width bits =
+  magic-concat [magic-literal RAX bits,encode-sse2 (ScalarBitsIn Binary64 XMM13 RAX),
+    vex-register-form Vex0F38 Vex66 (qword-vex-length width) VexW0 89 XMM13 VexReserved XMM13]
+
+convert-avx-op : QwordWidth → Nat → XMM → XMM → XMM → Either FieldError ByteVector
+convert-avx-op width opcode dest left right = qword-native-alu width Vex0F VexW0 opcode dest left right
+
+convert-avx-high : QwordWidth → Either FieldError ByteVector
+convert-avx-high width =
+  vex-immediate 32 (vex-register-form Vex0F Vex66 (qword-vex-length width) VexW0
+    115 XMM2 (VexRegister XMM15) XMM0)
+
+convert-avx2-int-fp : QwordWidth → Bool → EffectiveAddress → Either FieldError ByteVector
+convert-avx2-int-fp width signed source =
+  magic-concat [qword-native-load width XMM0 source,convert-avx-high width,
+    convert-broadcast width 4294967295,convert-avx-op width 219 XMM14 XMM0 XMM13,
+    convert-broadcast width (convert-high-bias signed),convert-avx-op width 239 XMM15 XMM15 XMM13,
+    convert-avx-op width 92 XMM15 XMM15 XMM13,
+    convert-broadcast width convert-low-bias,convert-avx-op width 235 XMM14 XMM14 XMM13,
+    convert-avx-op width 92 XMM14 XMM14 XMM13,
+    convert-avx-op width 88 XMM14 XMM15 XMM14,
+    convert-avx-op width 239 XMM13 XMM13 XMM13,
+    qword-native-alu width Vex0F38 VexW0 41 XMM13 XMM0 XMM13,
+    convert-avx-op width 223 XMM0 XMM13 XMM14,qword-native-finish width]
+
+encode-qword-convert : VectorMode → QwordWidth → ConvertKind → EffectiveAddress → Either FieldError ByteVector
+encode-qword-convert mode width kind source
+  | not (qword-home? width source) -> Left (FieldInvalidExtension 71)
+  | vector-mode-avx2? mode and convert-to-float? kind ->
+      convert-avx2-int-fp width (convert-signed? kind) source
+  | otherwise -> convert-qword-split width kind source
+
+| Approximate x87 intrinsic. No x87 stack entry survives this macro.
+| SysV's incoming x87 mode and available stack slot are assumed;
+| control word is untouched. The integer guard prevents FSIN/FCOS
+| from silently returning unchanged out-of-range arguments (C2).
+trig-opcode : FPTrigKind → Nat
+trig-opcode TrigSin = 254
+trig-opcode TrigCos = 255
+
+trig-memory-opcode : FPWidth → Nat
+trig-memory-opcode Binary32 = 217
+trig-memory-opcode Binary64 = 221
+
+trig-stack-address : EffectiveAddress
+trig-stack-address = BaseAddress RSP (pos 0)
+
+trig-x87-memory : FPWidth → Nat → Either FieldError ByteVector
+trig-x87-memory width extension =
+  field-address trig-stack-address
+    | Left err = Left err
+    | Right (AddressBits mode rm _ _ sib displacement) =
+        field-check-instruction ([trig-memory-opcode width,field-modrm mode extension rm] ++ sib ++ displacement)
+
+trig-finite : FPWidth → FPTrigKind → Either FieldError ByteVector
+trig-finite width kind =
+  magic-concat [Right [72,131,236,16],encode-sse2 (ScalarStore width trig-stack-address XMM0),
+    trig-x87-memory width 0,Right [217,trig-opcode kind],trig-x87-memory width 3,
+    encode-sse2 (ScalarMove width XMM0 (FPMemorySource trig-stack-address)),
+    Right [72,131,196,16]]
+
+trig-invalid : FPWidth → Either FieldError ByteVector
+trig-invalid width =
+  magic-concat [magic-literal RAX (convert-qnan width),encode-sse2 (ScalarBitsIn width XMM0 RAX)]
+
+encode-trig-home : FPWidth → FPTrigKind → EffectiveAddress → Either FieldError ByteVector
+encode-trig-home width kind source
+  | not (convert-private-home? source) -> Left (FieldInvalidExtension 71)
+  | otherwise ->
+      magic-concat [encode-sse2 (ScalarMove width XMM0 (FPMemorySource source)),
+        encode-sse2 (ScalarBitsOut width RAX XMM0),Right [72,15,186,240,convert-sign-bit width],
+        magic-literal RCX (convert-two63 width),Right [72,57,200],
+        convert-if ConditionUnsignedBelow (trig-finite width kind) (trig-invalid width)]

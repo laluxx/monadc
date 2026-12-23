@@ -1,0 +1,82 @@
+;;; ConstantDiv.mon --- conservative block-local literal propagation.
+;;; Only checked immutable represented literal definitions and exact conversion results,
+;;; are facts. Parameter/phi values, call results and private cell reads
+;;; are unknown. All binding ordinals and original evaluation order remain.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Maybe
+import Compiler.IR.ScalarFP
+import Compiler.Pass.ScalarFP.LowBitSpecialize
+import Compiler.Pass.ScalarFP.FloatConvertFold
+import Compiler.IR.ConstantDiv
+import Compiler.IR.QwordVector
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.Support.Bytes
+
+module Compiler.Pass.ScalarFP.ConstantDiv where
+
+constant-local : List (Maybe Nat) → ScalarOperand → Maybe Nat
+constant-local _ (FPParameter _) = Nothing
+constant-local facts (FPLocal ordinal) =
+  scalar-at ordinal facts
+    | Nothing = Nothing
+    | Just fact = fact
+
+constant-fact : List (Maybe Nat) → ScalarExpression → Maybe Nat
+constant-fact _ (ScalarBits ScalarF32 bits)
+  | fits-unsigned? 4 bits -> Just bits
+constant-fact _ (ScalarBits ScalarF64 bits)
+  | fits-unsigned? 8 bits -> Just bits
+constant-fact _ (ScalarBits (ScalarVector128 F64x2) bits)
+  | qword-literal? Qword128 bits -> Just bits
+constant-fact _ (ScalarBits (ScalarVector256 F64x4) bits)
+  | qword-literal? Qword256 bits -> Just bits
+constant-fact _ (ScalarBits ScalarI64 bits)
+  | fits-unsigned? 8 bits -> Just bits
+constant-fact _ (ScalarBits (ScalarVector128 I64x2) bits)
+  | qword-literal? Qword128 bits -> Just bits
+constant-fact _ (ScalarBits (ScalarVector256 I64x4) bits)
+  | qword-literal? Qword256 bits -> Just bits
+constant-fact facts (VectorSplat64 I64x2 source) =
+  constant-local facts source
+    | Nothing = Nothing
+    | Just bits = qword-broadcast Qword128 bits
+constant-fact facts (WideSplat64 I64x4 source) =
+  constant-local facts source
+    | Nothing = Nothing
+    | Just bits = qword-broadcast Qword256 bits
+constant-fact facts (ScalarCopy source) = constant-local facts source
+constant-fact facts expression = convert-result-fact facts expression
+
+constant-specialize : List (Maybe Nat) → ScalarExpression → ScalarExpression
+constant-specialize facts (ScalarWordBinary op left right) =
+  constant-div-kind op
+    | Nothing = ScalarWordBinary op left right
+    | Just kind =
+        constant-local facts right
+          | Nothing = ScalarWordBinary op left right
+          | Just divisor = ScalarWordDivideConstant kind left divisor
+constant-specialize facts (QwordBinary width (QwordDivide kind) left right) =
+  constant-local facts right
+    | Nothing = QwordBinary width (QwordDivide kind) left right
+    | Just bits =
+        if qword-literal? width bits then QwordDivideConstant width kind left bits
+        else QwordBinary width (QwordDivide kind) left right
+constant-specialize facts expression = convert-select facts expression
+
+constant-specialize-with-origins : List (Maybe Nat) → List (Maybe ScalarExpression) → ScalarExpression → ScalarExpression
+constant-specialize-with-origins facts origins expression =
+  lowbit-select facts origins (constant-specialize facts expression)
+
+constant-specialize-walk : List (Maybe Nat) → List (Maybe ScalarExpression) → List ScalarExpression → List ScalarExpression
+constant-specialize-walk _ _ [] = []
+constant-specialize-walk facts origins (expr ∷ rest) =
+  (∷ (constant-specialize-with-origins facts origins expr)
+    (constant-specialize-walk (facts ++ [(constant-fact facts expr)]) (origins ++ [Just expr]) rest))
+
+constant-specialize-bindings : List (Maybe Nat) → List ScalarExpression → List ScalarExpression
+constant-specialize-bindings facts expressions =
+  constant-specialize-walk facts [] expressions

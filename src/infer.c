@@ -46,19 +46,34 @@ static bool infer_is_nat_type(const Type *type) {
 }
 
 bool infer_nat_literal_value(const AST *ast, uint64_t *value) {
-  if (!ast || ast->type != AST_NUMBER || ast->number < 0.0 ||
-      ast->number >= 2147483648.0)
+  if (!ast || ast->type != AST_NUMBER || ast->number < 0.0)
     return false;
   if (ast->literal_str) {
-    bool radix_literal =
-        ast->literal_str[0] == '0' &&
-        (ast->literal_str[1] == 'x' || ast->literal_str[1] == 'X' ||
-         ast->literal_str[1] == 'b' || ast->literal_str[1] == 'B' ||
-         ast->literal_str[1] == 'o' || ast->literal_str[1] == 'O');
-    if (!radix_literal)
-      for (const char *p = ast->literal_str; *p; p++)
-        if (*p == '.' || *p == 'e' || *p == 'E')
-          return false;
+    const char *digits = ast->literal_str;
+    unsigned radix = 10;
+    if (digits[0] == '0' && digits[1]) {
+      if (digits[1] == 'x' || digits[1] == 'X') radix = 16;
+      if (digits[1] == 'o' || digits[1] == 'O') radix = 8;
+      if (digits[1] == 'b' || digits[1] == 'B') radix = 2;
+      if (radix != 10) digits += 2;
+    }
+    if (!*digits) return false;
+    uint64_t integer = 0;
+    bool overflow = false;
+    for (const char *p = digits; *p; p++) {
+      unsigned digit = *p >= '0' && *p <= '9' ? (unsigned)(*p - '0')
+                       : *p >= 'a' && *p <= 'f' ? (unsigned)(*p - 'a' + 10)
+                       : *p >= 'A' && *p <= 'F' ? (unsigned)(*p - 'A' + 10)
+                       : radix;
+      if (digit >= radix) return false;
+      if (integer > (UINT64_MAX - digit) / radix) overflow = true;
+      integer = integer * radix + digit;
+    }
+    if (value) {
+      if (overflow) return false;
+      *value = integer;
+    }
+    return true;
   }
   uint64_t integer = 0;
   if (ast->has_raw_int) {
@@ -68,11 +83,72 @@ bool infer_nat_literal_value(const AST *ast, uint64_t *value) {
     if ((double)integer != ast->number)
       return false;
   }
-  if (integer > 2147483647ULL)
-    return false;
   if (value)
     *value = integer;
   return true;
+}
+
+void infer_expect_nat_result_literals(AST *expression, Type *expected) {
+  if (!expression || !infer_is_nat_type(expected)) return;
+  if (infer_nat_literal_value(expression, NULL)) {
+    expression->inferred_type = type_clone(expected);
+    return;
+  }
+  if (expression->type == AST_LIST && expression->list.count == 4 &&
+      expression->list.items[0]->type == AST_SYMBOL &&
+      strcmp(expression->list.items[0]->symbol, "if") == 0) {
+    infer_expect_nat_result_literals(expression->list.items[2], expected);
+    infer_expect_nat_result_literals(expression->list.items[3], expected);
+    if (infer_is_nat_type(expression->list.items[2]->inferred_type) &&
+        infer_is_nat_type(expression->list.items[3]->inferred_type))
+      expression->inferred_type = type_clone(expected);
+  }
+}
+
+static void infer_nat_literal_branches(AST *left, Type **left_type,
+                                       AST *right, Type **right_type) {
+  if (infer_is_nat_type(*left_type) && infer_nat_literal_value(right, NULL)) {
+    right->inferred_type = type_clone(*left_type);
+    *right_type = type_clone(*left_type);
+  } else if (infer_is_nat_type(*right_type) && infer_nat_literal_value(left, NULL)) {
+    left->inferred_type = type_clone(*right_type);
+    *left_type = type_clone(*right_type);
+  }
+}
+
+/* An empty ordinary list has no element evidence of its own. Preserve the
+ * other branch's collection type, including still-unsolved element variables,
+ * instead of constructing a union of two fresh collection instantiations. */
+static void infer_empty_list_branches(AST *left, Type **left_type,
+                                      AST *right, Type **right_type) {
+  if (!*left_type || !*right_type)
+    return;
+  bool left_empty = left->type == AST_ARRAY &&
+                    left->array.element_count == 0 && !left->array.is_vector;
+  bool right_empty = right->type == AST_ARRAY &&
+                     right->array.element_count == 0 && !right->array.is_vector;
+  Type *element = NULL;
+  AST *empty = NULL;
+  if (left_empty && (*left_type)->kind == TYPE_COLL &&
+      ((*right_type)->kind == TYPE_COLL ||
+       (right->type == AST_ARRAY && !right->array.is_vector &&
+        (*right_type)->kind == TYPE_ARR))) {
+    empty = left;
+    element = (*right_type)->element_type;
+  } else if (right_empty && (*right_type)->kind == TYPE_COLL &&
+             ((*left_type)->kind == TYPE_COLL ||
+              (left->type == AST_ARRAY && !left->array.is_vector &&
+               (*left_type)->kind == TYPE_ARR))) {
+    empty = right;
+    element = (*left_type)->element_type;
+  }
+  if (!empty)
+    return;
+  Type *common = type_coll();
+  common->element_type = type_clone(element);
+  empty->inferred_type = type_clone(common);
+  *left_type = common;
+  *right_type = type_clone(common);
 }
 
 static Type *infer_type_from_annotation(const char *name) {
@@ -2220,7 +2296,11 @@ Type *infer_instantiate(InferCtx *ctx, TypeScheme *scheme) {
     for (size_t i = 0; i < scheme->class_predicate_count; i++)
       infer_class_obligation(ctx, scheme->class_predicates[i].class_name,
                              scheme->class_predicates[i].type);
-    return subst_apply(ctx->subst, scheme->type);
+    /* Monomorphic schemes still carry immutable stored metadata.  Hand
+     * callers an owned instantiation so later inference/codegen frees or
+     * rewrites cannot mutate the environment's shared type node. */
+    Type *resolved = subst_apply(ctx->subst, scheme->type);
+    return resolved ? type_clone(resolved) : NULL;
   }
 
   Type *fresh[INFER_MAX_VARS];
@@ -2863,7 +2943,8 @@ Type *infer_instantiate_with_subst(InferCtx *ctx, TypeScheme *scheme,
   ts->to = malloc(sizeof(Type *) * (ts->count ? ts->count : 1));
 
   if (scheme->quantified_count == 0) {
-    return subst_apply(ctx->subst, scheme->type);
+    Type *resolved = subst_apply(ctx->subst, scheme->type);
+    return resolved ? type_clone(resolved) : NULL;
   }
 
   for (int i = 0; i < scheme->quantified_count; i++) {
@@ -5787,6 +5868,38 @@ static bool infer_is_law_type_name(const AST *ast) {
   return false;
 }
 
+/* Append is selected by its receiver. An unqualified String append in scope
+ * must not type a list append as text: later uses would then convert the list
+ * as if it were characters. */
+static bool infer_is_text_append(const AST *call, const Type *function) {
+  return call->list.count == 3 && call->list.items[0]->type == AST_SYMBOL &&
+         strcmp(call->list.items[0]->symbol, "_++_") == 0 && function &&
+         function->kind == TYPE_ARROW && function->arrow_param &&
+         function->arrow_param->kind == TYPE_STRING;
+}
+
+static Type *infer_collection_append_type(InferCtx *ctx, Type *receiver) {
+  receiver = subst_apply(ctx->subst, receiver);
+  Type *element = NULL;
+  if (receiver && receiver->kind == TYPE_COLL)
+    element = receiver->element_type;
+  else if (receiver && receiver->kind == TYPE_ARR)
+    element = receiver->arr_element_type;
+  else if (receiver && receiver->kind == TYPE_LIST && receiver->list_count == 1)
+    element = receiver->list_types[0];
+  element = element ? subst_apply(ctx->subst, element) : NULL;
+  if (!element || element->kind == TYPE_CHAR || element->kind == TYPE_VAR ||
+      element->kind == TYPE_UNKNOWN)
+    return NULL;
+  Type *item = infer_fresh(ctx);
+  Type *slots[3];
+  for (int i = 0; i < 3; i++) {
+    slots[i] = type_coll();
+    slots[i]->element_type = type_clone(item);
+  }
+  return type_arrow(slots[0], type_arrow(slots[1], slots[2]));
+}
+
 Type *infer_expr(InferCtx *ctx, AST *ast) {
   if (!ast)
     return type_unknown();
@@ -5820,6 +5933,10 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (!is_float && ast->inferred_type &&
         ast->inferred_type->kind == TYPE_FLOAT) {
       is_float = true;
+    }
+    if (!is_float && infer_is_nat_type(ast->inferred_type)) {
+      result = type_clone(ast->inferred_type);
+      break;
     }
     result = is_float ? type_float() : type_int();
     break;
@@ -6814,6 +6931,11 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           }
           type_free(else_narrowed_type);
 
+          infer_nat_literal_branches(ast->list.items[then_idx], &then_t,
+                                      ast->list.items[else_idx], &else_t);
+          infer_empty_list_branches(ast->list.items[then_idx], &then_t,
+                                   ast->list.items[else_idx], &else_t);
+
           /* An unannotated Scheme value may legitimately flow
            * through only one branch of an if (for example False
            * or an editor face).  Do not let the known branch erase
@@ -7099,8 +7221,21 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
 
     /* ---- quote --------------------------------------------------- */
     if (head->type == AST_SYMBOL && strcmp(head->symbol, "quote") == 0) {
-      Type *fresh_t = infer_fresh(ctx);
-      result = type_list(&fresh_t, 1);
+      if (ast->list.count == 2) {
+        AST *quoted = ast->list.items[1];
+        if (quoted->type == AST_SYMBOL) {
+          result = type_symbol();
+        } else if (quoted->type == AST_LIST) {
+          Type *fresh_t = infer_fresh(ctx);
+          result = type_list(&fresh_t, 1);
+        } else if (quoted->type == AST_KEYWORD) {
+          result = type_keyword();
+        } else {
+          result = infer_expr(ctx, quoted);
+        }
+      } else {
+        result = infer_fresh(ctx);
+      }
       break;
     }
 
@@ -7275,7 +7410,8 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     if (ast->list.count >= 2) {
       Type *matrix_type = NULL;
       if (head->type == AST_ARRAY && head->array.is_matrix) {
-        matrix_type = infer_expr(ctx, head);
+        /* The literal keeps its own annotation; indexing consumes a copy. */
+        matrix_type = type_clone(infer_expr(ctx, head));
       } else if (head->type == AST_SYMBOL) {
         TypeScheme *matrix_scheme = infer_env_lookup(ctx, head->symbol);
         if (matrix_scheme) {
@@ -7591,6 +7727,14 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
     }
     if (!fn_t)
       fn_t = infer_normalize_annotation_type(infer_expr(ctx, head));
+    if (infer_is_text_append(ast, fn_t)) {
+      Type *append = infer_collection_append_type(
+          ctx, infer_expr(ctx, ast->list.items[1]));
+      if (append) {
+        fn_t = append;
+        head->inferred_type = append;
+      }
+    }
     if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && ast->line == 193 &&
         head->type == AST_SYMBOL && strcmp(head->symbol, "expand-level") == 0) {
       fprintf(stderr, "[level-direct-callee] %s\n",
@@ -7718,6 +7862,7 @@ Type *infer_expr(InferCtx *ctx, AST *ast) {
           } else {
             AST *argument = ast->list.items[i];
             Type *argument_type = NULL;
+            infer_expect_nat_result_literals(argument, expected_argument);
             if (infer_is_nat_type(expected_argument) &&
                 infer_nat_literal_value(argument, NULL)) {
               if (argument->inferred_type)
@@ -8509,7 +8654,11 @@ static void infer_validate_calls(InferCtx *ctx, AST *ast) {
       infer_env_insert(child, ast->lambda.params[i].name,
                        scheme_mono(type_unknown()));
     }
-    infer_validate_calls(ctx, ast->lambda.pattern_match);
+    /* Retained source clauses are never inferred: their names have no types
+     * here and would resolve to same-named globals. The body is their typed
+     * translation. */
+    if (ast->lambda.body_count == 0)
+      infer_validate_calls(ctx, ast->lambda.pattern_match);
     for (int i = 0; i < ast->lambda.body_count; i++)
       infer_validate_calls(ctx, ast->lambda.body_exprs[i]);
     ctx->env = saved;
@@ -8927,6 +9076,10 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
         }
         Type *else_type =
             infer_fused_fragment(judgment, ast->list.items[3], &else_effect);
+        infer_nat_literal_branches(ast->list.items[2], &then_type,
+                                    ast->list.items[3], &else_type);
+        infer_empty_list_branches(ast->list.items[2], &then_type,
+                                 ast->list.items[3], &else_type);
         ctx->env = saved_env;
         if (else_env) {
           infer_env_free(else_env);
@@ -9087,6 +9240,16 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
     }
     if (!function)
       function = callee ? infer_instantiate(ctx, callee) : infer_fresh(ctx);
+    if (!first_argument_ready && infer_is_text_append(ast, function)) {
+      first_argument = infer_fused_fragment(judgment, ast->list.items[1],
+                                            &first_argument_effect);
+      first_argument_ready = true;
+      summary =
+          infer_source_effect_join(judgment, summary, first_argument_effect);
+      Type *append = infer_collection_append_type(ctx, first_argument);
+      if (append)
+        function = append;
+    }
     head->inferred_type = function;
     if (getenv("MONAD_LEVEL_LAMBDA_DEBUG") && head->type == AST_SYMBOL &&
         strcmp(head->symbol, "expand-level") == 0) {
@@ -9108,6 +9271,8 @@ static Type *infer_fused_fragment(SourceEffectJudgment *judgment, AST *ast,
       QttEffectRow *argument_effect =
           i == 0 && first_argument_ready ? first_argument_effect : NULL;
       AST *argument_ast = ast->list.items[i + 1];
+      if (!existential_arrow && cursor && cursor->kind == TYPE_ARROW)
+        infer_expect_nat_result_literals(argument_ast, cursor->arrow_param);
       Type *argument = NULL;
       if (i == 0 && first_argument_ready) {
         argument = first_argument;

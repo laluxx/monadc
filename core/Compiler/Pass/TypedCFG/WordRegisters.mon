@@ -1,0 +1,458 @@
+;;; Cycle 67 -- whole-function callee-saved word home allocation and
+;;; split volatile writeback cache. This pass consumes the independently
+;;; audited typed CFG machine stream, never untrusted source assembly.
+;;; Physical home identity is authoritative on EVERY block path.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedWord
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.TypedWord
+import Compiler.Pass.ScalarFP.Lower
+
+module Compiler.Pass.TypedCFG.WordRegisters where
+
+;;; I. Closed eligibility and physical identity.
+| Restrict the first global bank to the exact word-only machine family.
+| New or opaque instructions cannot silently acquire stale frame reads.
+word-homes-only? : List ScalarType → Bool
+word-homes-only? [] = True
+word-homes-only? (ScalarI64 ∷ rest) = word-homes-only? rest
+word-homes-only? _ = False
+
+word-key : EffectiveAddress → Maybe Nat
+word-key (BaseAddress RBP (negsuc offset)) = Just offset
+word-key _ = Nothing
+
+word-key-valid? : Nat → Nat → Bool
+word-key-valid? frame key
+  | nat-less? frame (S key) -> False
+  | otherwise ->
+      divide-positive (S key) 8
+        | Divided _ 0 = True
+        | _ = False
+
+word-home-key : Nat → EffectiveAddress → Maybe Nat
+word-home-key frame address =
+  word-key address
+    | Nothing = Nothing
+    | Just key = if word-key-valid? frame key then Just key else Nothing
+
+word-home-address : Nat → EffectiveAddress
+word-home-address key = BaseAddress RBP (negsuc key)
+
+word-load-address? : Nat → EffectiveAddress → Bool
+word-load-address? frame (BaseAddress RBP (negsuc key)) = word-key-valid? frame key
+word-load-address? _ (BaseAddress RBP (pos offset)) = nat-leq? 16 offset
+word-load-address? _ (BaseAddress RSP (pos _)) = True
+word-load-address? _ _ = False
+
+word-store-address? : Nat → EffectiveAddress → Bool
+word-store-address? frame (BaseAddress RBP (negsuc key)) = word-key-valid? frame key
+word-store-address? _ (BaseAddress RSP (pos _)) = True
+word-store-address? _ _ = False
+
+word-original-instruction? : Nat → ScalarMachine → Bool
+word-original-instruction? frame (ScalarLoadWord reg address) =
+  is-caller-saved? reg and word-load-address? frame address
+word-original-instruction? frame (ScalarStoreWord address reg) =
+  is-caller-saved? reg and word-store-address? frame address
+word-original-instruction? frame (ScalarPopcountHome _ (BaseAddress RBP (negsuc key))) =
+  word-key-valid? frame key
+word-original-instruction? _ (ScalarWordBits _) = True
+word-original-instruction? _ (ScalarWordInstruction op) = typed-word-instruction-admitted? op
+word-original-instruction? _ (ScalarConstantDivision _ _) = True
+word-original-instruction? _ (ScalarDirectCall _) = True
+word-original-instruction? _ (ScalarReserveStack _) = True
+word-original-instruction? _ (ScalarReleaseStack _) = True
+word-original-instruction? _ ScalarLeaveFrame = True
+word-original-instruction? _ _ = False
+
+word-original-body? : Nat → List ScalarMachine → Bool
+word-original-body? _ [] = True
+word-original-body? _ (ScalarLeaveFrame ∷ []) = True
+word-original-body? _ (ScalarLeaveFrame ∷ _ ∷ _) = False
+word-original-body? frame (instruction ∷ rest) =
+  word-original-instruction? frame instruction and word-original-body? frame rest
+
+word-original-streams? : Nat → List (List ScalarMachine) → Bool
+word-original-streams? _ [] = True
+word-original-streams? frame (body ∷ rest) =
+  word-original-body? frame body and word-original-streams? frame rest
+
+word-original-program? : Nat → List (List ScalarMachine) → Bool
+word-original-program? frame ((ScalarEnterFrame bytes ∷ prologue) ∷ rest) =
+  nat-equal? bytes frame and word-original-body? frame prologue and word-original-streams? frame rest
+word-original-program? _ _ = False
+
+;;; II. Whole-function weighted home selection.
+| A binary radix counter provides bounded-depth exact frequency counting.
+| No quadratic all-home/all-instruction rescanning of the machine body.
+data WordCounts :: Set
+  WordEmpty : WordCounts
+  WordCount : Nat → WordCounts → WordCounts → WordCounts
+
+word-bump : Nat → Nat → WordCounts → WordCounts
+word-bump 0 _ counts = counts
+word-bump (S fuel) key WordEmpty = word-bump-node fuel key 0 WordEmpty WordEmpty
+word-bump (S fuel) key (WordCount n even odd) = word-bump-node fuel key n even odd
+
+word-bump-node : Nat → Nat → Nat → WordCounts → WordCounts → WordCounts
+word-bump-node _ 0 n even odd = WordCount (S n) even odd
+word-bump-node fuel key n even odd =
+  divide-positive key 2
+    | Divided half 0 = WordCount n (word-bump fuel half even) odd
+    | Divided half _ = WordCount n even (word-bump fuel half odd)
+
+word-count-address : Nat → EffectiveAddress → WordCounts → WordCounts
+word-count-address frame address counts =
+  word-home-key frame address
+    | Nothing = counts
+    | Just key = word-bump 24 key counts
+
+word-count-instruction : Nat → ScalarMachine → WordCounts → WordCounts
+word-count-instruction frame (ScalarLoadWord _ address) counts = word-count-address frame address counts
+word-count-instruction frame (ScalarStoreWord address _) counts = word-count-address frame address counts
+word-count-instruction frame (ScalarPopcountHome _ address) counts = word-count-address frame address counts
+word-count-instruction _ _ counts = counts
+
+word-count-body : Nat → List ScalarMachine → WordCounts → WordCounts
+word-count-body _ [] counts = counts
+word-count-body frame (instruction ∷ rest) counts =
+  word-count-body frame rest (word-count-instruction frame instruction counts)
+
+word-count-program : Nat → List (List ScalarMachine) → WordCounts → WordCounts
+word-count-program _ [] counts = counts
+word-count-program frame (body ∷ rest) counts =
+  word-count-program frame rest (word-count-body frame body counts)
+
+data WordScore :: Set
+  WordTouches : Nat → Nat → WordScore
+
+word-count-list : Nat → Nat → WordCounts → List WordScore
+word-count-list _ _ WordEmpty = []
+word-count-list prefix stride (WordCount n even odd) =
+  let here = if nat-leq? 5 n then [WordTouches prefix n] else [] in
+  here ++ word-count-list prefix (nat-add stride stride) even ++
+    word-count-list (nat-add prefix stride) (nat-add stride stride) odd
+
+word-score-better? : WordScore → WordScore → Bool
+word-score-better? (WordTouches key score) (WordTouches old prior) =
+  nat-less? prior score or (nat-equal? prior score and nat-less? key old)
+
+word-best : WordScore → List WordScore → WordScore
+word-best best [] = best
+word-best best (candidate ∷ rest) =
+  word-best (if (word-score-better? candidate best) candidate best) rest
+
+word-remove-score : Nat → List WordScore → List WordScore
+word-remove-score _ [] = []
+word-remove-score key (WordTouches actual n ∷ rest)
+  | nat-equal? key actual -> word-remove-score key rest
+  | otherwise -> WordTouches actual n ∷ word-remove-score key rest
+
+data WordResidence :: Set
+  WordInRegister : Nat → GPR → WordResidence
+
+word-register-bank : List GPR
+word-register-bank = [RBX,R12,R13,R14,R15]
+
+word-assign : List GPR → List WordScore → List WordResidence
+word-assign [] _ = []
+word-assign _ [] = []
+word-assign (reg ∷ regs) (first ∷ rest) =
+  word-best first rest
+    | WordTouches key _ =
+        WordInRegister key reg ∷ word-assign regs (word-remove-score key (first ∷ rest))
+
+word-resident-register : Nat → List WordResidence → Maybe GPR
+word-resident-register _ [] = Nothing
+word-resident-register key (WordInRegister actual reg ∷ rest)
+  | nat-equal? key actual -> Just reg
+  | otherwise -> word-resident-register key rest
+
+word-resident-at : Nat → List WordResidence → EffectiveAddress → Maybe GPR
+word-resident-at frame residents address =
+  word-home-key frame address
+    | Nothing = Nothing
+    | Just key = word-resident-register key residents
+
+word-reg-member? : GPR → List GPR → Bool
+word-reg-member? _ [] = False
+word-reg-member? reg (actual ∷ rest) = register=? reg actual or word-reg-member? reg rest
+
+word-residence-regs : List WordResidence → List GPR
+word-residence-regs [] = []
+word-residence-regs (WordInRegister _ reg ∷ rest) = reg ∷ word-residence-regs rest
+
+;;; III. Independent allocation admission (does not recompute the ranking).
+word-residences-valid? : Nat → List WordResidence → Bool
+word-residences-valid? _ [] = True
+word-residences-valid? frame (WordInRegister key reg ∷ rest) =
+  word-key-valid? frame key and word-reg-member? reg word-register-bank and
+  not (word-reg-member? reg (word-residence-regs rest)) and
+  word-resident-key-absent? key rest and word-residences-valid? frame rest
+
+word-resident-key-absent? : Nat → List WordResidence → Bool
+word-resident-key-absent? key residents =
+  word-resident-register key residents
+    | Nothing = True
+    | Just _ = False
+
+word-expanded-frame : Nat → List WordResidence → Nat
+word-expanded-frame frame residents = nat-add frame (scalar-aligned-bytes (length residents))
+
+word-frame-aligned? : Nat → Bool
+word-frame-aligned? frame =
+  divide-positive frame 16
+    | Divided _ 0 = True
+    | _ = False
+
+word-plan-valid? : Nat → List (List ScalarMachine) → List WordResidence → Bool
+word-plan-valid? frame streams residents =
+  word-frame-aligned? frame and nat-leq? (word-expanded-frame frame residents) 1048576 and
+  word-original-program? frame streams and word-residences-valid? frame residents
+
+word-plan : Nat → List (List ScalarMachine) → Maybe (List WordResidence)
+word-plan frame streams
+  | not (word-frame-aligned? frame and nat-leq? frame 1048576 and word-original-program? frame streams) -> Nothing
+  | otherwise ->
+      let residents = word-assign word-register-bank
+        (word-count-list 0 1 (word-count-program frame streams WordEmpty)) in
+      if word-plan-valid? frame streams residents then Just residents else Nothing
+
+;;; IV. System V preservation at every return and canonical edge transfer.
+| Save slots are beyond the OLD frame and never used as SSA homes.
+word-save-address : Nat → Nat → EffectiveAddress
+word-save-address frame ordinal =
+  BaseAddress RBP (negative-natural (nat-add frame (nat-mul 8 (S ordinal))))
+
+word-save-registers : Nat → Nat → List WordResidence → List ScalarMachine
+word-save-registers _ _ [] = []
+word-save-registers frame i (WordInRegister _ reg ∷ rest) =
+  ScalarStoreWord (word-save-address frame i) reg ∷ word-save-registers frame (S i) rest
+
+word-restore-registers : Nat → Nat → List WordResidence → List ScalarMachine
+word-restore-registers _ _ [] = []
+word-restore-registers frame i (WordInRegister _ reg ∷ rest) =
+  ScalarLoadWord reg (word-save-address frame i) ∷ word-restore-registers frame (S i) rest
+
+word-global-instruction : Nat → List WordResidence → ScalarMachine → List ScalarMachine
+word-global-instruction frame residents (ScalarEnterFrame _) =
+  ScalarEnterFrame (word-expanded-frame frame residents) ∷ word-save-registers frame 0 residents
+word-global-instruction frame residents ScalarLeaveFrame =
+  word-restore-registers frame 0 residents ++ [ScalarLeaveFrame]
+word-global-instruction frame residents (ScalarLoadWord target address) =
+  word-resident-at frame residents address
+    | Just reg = [ScalarMoveWord target reg]
+    | Nothing = [ScalarLoadWord target address]
+word-global-instruction frame residents (ScalarStoreWord address source) =
+  word-resident-at frame residents address
+    | Just reg = [ScalarMoveWord reg source]
+    | Nothing = [ScalarStoreWord address source]
+word-global-instruction frame residents (ScalarPopcountHome full address) =
+  word-resident-at frame residents address
+    | Just reg = [ScalarMoveWord RAX reg, ScalarWordInstruction
+        (TypedWordUnaryOp (if full WordPopcount64 WordPopcountLow32))]
+    | Nothing = [ScalarPopcountHome full address]
+word-global-instruction _ _ instruction = [instruction]
+
+word-global-stream : Nat → List WordResidence → List ScalarMachine → List ScalarMachine
+word-global-stream _ _ [] = []
+word-global-stream frame residents (instruction ∷ rest) =
+  word-global-instruction frame residents instruction ++ word-global-stream frame residents rest
+
+;;; V. Bounded next-touch spill cache for the remaining memory homes.
+| Register order is MRU first, used to break farthest-next-use ties.
+| Dirty entries are authoritative until
+| eviction, boundary flush, or overwrite. The original memory address
+| is always retained; no additional frame storage is needed.
+data WordCacheEntry :: Set
+  WordCached : Nat → GPR → Bool → WordCacheEntry
+
+word-cache-bank : List GPR
+word-cache-bank = [R10,R11]
+
+word-cache-names : List WordCacheEntry → List GPR
+word-cache-names [] = []
+word-cache-names (WordCached _ reg _ ∷ rest) = reg ∷ word-cache-names rest
+
+word-cache-find : Nat → List WordCacheEntry → Maybe WordCacheEntry
+word-cache-find _ [] = Nothing
+word-cache-find key (WordCached actual reg dirty ∷ rest)
+  | nat-equal? key actual -> Just (WordCached actual reg dirty)
+  | otherwise -> word-cache-find key rest
+
+word-cache-remove : Nat → List WordCacheEntry → List WordCacheEntry
+word-cache-remove _ [] = []
+word-cache-remove key (WordCached actual reg dirty ∷ rest)
+  | nat-equal? key actual -> word-cache-remove key rest
+  | otherwise -> WordCached actual reg dirty ∷ word-cache-remove key rest
+
+word-cache-valid? : Nat → List WordResidence → List WordCacheEntry → Bool
+word-cache-valid? _ _ [] = True
+word-cache-valid? frame residents (WordCached key reg _ ∷ rest) =
+  word-key-valid? frame key and word-resident-key-absent? key residents and
+  word-reg-member? reg word-cache-bank and not (word-reg-member? reg (word-cache-names rest)) and
+  word-cache-key-absent? key rest and word-cache-valid? frame residents rest
+
+word-cache-key-absent? : Nat → List WordCacheEntry → Bool
+word-cache-key-absent? key entries =
+  word-cache-find key entries
+    | Nothing = True
+    | Just _ = False
+
+word-cache-spill : WordCacheEntry → List ScalarMachine
+word-cache-spill (WordCached key reg True) = [ScalarStoreWord (word-home-address key) reg]
+word-cache-spill _ = []
+
+word-cache-flush : List WordCacheEntry → List ScalarMachine
+word-cache-flush [] = []
+word-cache-flush (entry ∷ rest) = word-cache-spill entry ++ word-cache-flush rest
+
+| Only these instructions are known not to clobber the volatile cache
+| bank or access a hidden physical home. In particular CALL, stack
+| adjustments, raw popcount memory, and magic division split the region.
+word-cache-safe-register? : GPR → Bool
+word-cache-safe-register? reg = not (word-reg-member? reg word-cache-bank)
+
+word-cache-safe? : ScalarMachine → Bool
+word-cache-safe? (ScalarMoveWord a b) = word-cache-safe-register? a and word-cache-safe-register? b
+word-cache-safe? (ScalarLoadWord reg _) = word-cache-safe-register? reg
+word-cache-safe? (ScalarStoreWord _ reg) = word-cache-safe-register? reg
+word-cache-safe? (ScalarWordBits _) = True
+word-cache-safe? (ScalarWordInstruction _) = True
+word-cache-safe? _ = False
+
+word-cache-touches? : Nat → ScalarMachine → Bool
+word-cache-touches? key (ScalarLoadWord _ address) = word-cache-address=? key address
+word-cache-touches? key (ScalarStoreWord address _) = word-cache-address=? key address
+word-cache-touches? _ _ = False
+
+word-cache-address=? : Nat → EffectiveAddress → Bool
+word-cache-address=? key address =
+  word-key address
+    | Just actual = nat-equal? key actual
+    | Nothing = False
+
+| Distance 0 is the first following instruction, 33 means the value is
+| not touched in the bounded region. A barrier ends the current interval.
+word-cache-distance : Nat → Nat → Nat → List ScalarMachine → Nat
+word-cache-distance 0 _ _ _ = 33
+word-cache-distance _ _ _ [] = 33
+word-cache-distance (S fuel) key distance (instruction ∷ rest)
+  | not (word-cache-safe? instruction) -> 33
+  | word-cache-touches? key instruction -> distance
+  | otherwise -> word-cache-distance fuel key (S distance) rest
+
+word-cache-next? : Nat → List ScalarMachine → Bool
+word-cache-next? key rest = nat-less? (word-cache-distance 32 key 0 rest) 33
+
+word-cache-free : List GPR → List WordCacheEntry → Maybe GPR
+word-cache-free [] _ = Nothing
+word-cache-free (reg ∷ rest) entries =
+  (if (word-reg-member? reg (word-cache-names entries))
+      (word-cache-free rest entries) (Just reg))
+
+data WordCacheTake :: Set
+  WordCacheTaken : GPR → List WordCacheEntry → List ScalarMachine → WordCacheTake
+
+word-cache-entry-key : WordCacheEntry → Nat
+word-cache-entry-key (WordCached key _ _) = key
+
+word-cache-entry-reg : WordCacheEntry → GPR
+word-cache-entry-reg (WordCached _ reg _) = reg
+
+| Select farthest next use, using the older entry on ties. A candidate
+| whose next touch is not earlier than the victim's simply stays in
+| memory. This avoids repeatedly evicting values that are about to be read.
+word-cache-farthest : List ScalarMachine → WordCacheEntry → List WordCacheEntry → WordCacheEntry
+word-cache-farthest _ best [] = best
+word-cache-farthest rest best (candidate ∷ others)
+  | nat-leq? (word-cache-distance 32 (word-cache-entry-key best) 0 rest) (word-cache-distance 32 (word-cache-entry-key candidate) 0 rest) ->
+        word-cache-farthest rest candidate others
+  | otherwise -> word-cache-farthest rest best others
+
+word-cache-evict-for : Nat → List ScalarMachine → List WordCacheEntry → Maybe WordCacheTake
+word-cache-evict-for _ _ [] = Nothing
+word-cache-evict-for key rest (first ∷ others) =
+  let entries = first ∷ others in
+  let victim = word-cache-farthest rest first others in
+  let old = word-cache-entry-key victim in
+  if nat-less? (word-cache-distance 32 key 0 rest) (word-cache-distance 32 old 0 rest)
+  then Just (WordCacheTaken (word-cache-entry-reg victim) (word-cache-remove old entries) (word-cache-spill victim))
+  else Nothing
+
+word-cache-take : Nat → List ScalarMachine → List WordCacheEntry → Maybe WordCacheTake
+word-cache-take key rest entries =
+  word-cache-free word-cache-bank entries
+    | Just reg = Just (WordCacheTaken reg entries [])
+    | Nothing = word-cache-evict-for key rest entries
+
+data WordCacheStep :: Set
+  WordCacheNext : List WordCacheEntry → List ScalarMachine → WordCacheStep
+
+word-cache-read : Nat → GPR → List WordCacheEntry → List ScalarMachine → WordCacheStep
+word-cache-read key target entries rest =
+  word-cache-find key entries
+    | Just (WordCached _ reg dirty) = WordCacheNext
+        (WordCached key reg dirty ∷ word-cache-remove key entries) [ScalarMoveWord target reg]
+    | Nothing =
+        if word-cache-next? key rest
+        then word-cache-read-miss key target entries rest
+        else WordCacheNext entries [ScalarLoadWord target (word-home-address key)]
+
+word-cache-read-miss : Nat → GPR → List WordCacheEntry → List ScalarMachine → WordCacheStep
+word-cache-read-miss key target entries rest =
+  word-cache-take key rest entries
+    | Nothing = WordCacheNext entries [ScalarLoadWord target (word-home-address key)]
+    | Just (WordCacheTaken reg survivors spill) =
+        WordCacheNext (WordCached key reg False ∷ survivors)
+          (spill ++ [ScalarLoadWord reg (word-home-address key), ScalarMoveWord target reg])
+
+word-cache-write : Nat → GPR → List WordCacheEntry → List ScalarMachine → WordCacheStep
+word-cache-write key source entries rest =
+  word-cache-find key entries
+    | Just (WordCached _ reg _) = WordCacheNext
+        (WordCached key reg True ∷ word-cache-remove key entries) [ScalarMoveWord reg source]
+    | Nothing =
+        if word-cache-next? key rest
+        then word-cache-write-miss key source entries rest
+        else WordCacheNext entries [ScalarStoreWord (word-home-address key) source]
+
+word-cache-write-miss : Nat → GPR → List WordCacheEntry → List ScalarMachine → WordCacheStep
+word-cache-write-miss key source entries rest =
+  word-cache-take key rest entries
+    | Nothing = WordCacheNext entries [ScalarStoreWord (word-home-address key) source]
+    | Just (WordCacheTaken reg survivors spill) =
+        WordCacheNext (WordCached key reg True ∷ survivors) (spill ++ [ScalarMoveWord reg source])
+
+word-cache-access : Nat → List WordResidence → List WordCacheEntry → ScalarMachine → List ScalarMachine → WordCacheStep
+word-cache-access frame residents entries (ScalarLoadWord target address) rest =
+  word-home-key frame address
+    | Just key =
+        if word-resident-key-absent? key residents then word-cache-read key target entries rest
+        else WordCacheNext entries [ScalarLoadWord target address]
+    | Nothing = WordCacheNext entries [ScalarLoadWord target address]
+word-cache-access frame residents entries (ScalarStoreWord address source) rest =
+  word-home-key frame address
+    | Just key =
+        if word-resident-key-absent? key residents then word-cache-write key source entries rest
+        else WordCacheNext entries [ScalarStoreWord address source]
+    | Nothing = WordCacheNext entries [ScalarStoreWord address source]
+word-cache-access _ _ entries instruction _ = WordCacheNext entries [instruction]
+
+word-cache-step : Nat → List WordResidence → List WordCacheEntry → ScalarMachine → List ScalarMachine → WordCacheStep
+word-cache-step frame residents entries instruction rest
+  | not (word-cache-safe? instruction) -> WordCacheNext [] (word-cache-flush entries ++ [instruction])
+  | otherwise -> word-cache-access frame residents entries instruction rest
+

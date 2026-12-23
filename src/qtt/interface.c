@@ -1,4 +1,5 @@
 #include "interface.h"
+#include "../compat.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -716,7 +717,7 @@ QttInterfaceError qtt_interface_write(const QttInterface *interface,
                                       const char *path) {
   if (!interface || !path)
     return QTT_INTERFACE_IO_ERROR;
-  FILE *file = fopen(path, "w");
+  FILE *file = fopen(path, "wb");
   if (!file)
     return QTT_INTERFACE_IO_ERROR;
   bool ok =
@@ -1341,25 +1342,21 @@ static QttInterface *qtt_interface_read_file(FILE *file,
 }
 
 QttInterface *qtt_interface_read(const char *path, QttInterfaceError *error) {
-  FILE *file = path ? fopen(path, "r") : NULL;
+  FILE *file = path ? fopen(path, "rb") : NULL;
   return qtt_interface_read_file(file, error);
 }
 
 QttInterface *qtt_interface_read_memory(const unsigned char *data, size_t size,
                                         QttInterfaceError *error) {
-#if defined(_WIN32)
-  (void)data;
-  (void)size;
-  if (error)
-    *error = QTT_INTERFACE_IO_ERROR;
-  return NULL;
-#else
   if (!data || !size) {
     if (error)
       *error = QTT_INTERFACE_IO_ERROR;
     return NULL;
   }
+#if defined(_WIN32)
+  FILE *file = monad_fmemopen(data, size);
+#else
   FILE *file = fmemopen((void *)data, size, "r");
-  return qtt_interface_read_file(file, error);
 #endif
+  return qtt_interface_read_file(file, error);
 }

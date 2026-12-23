@@ -15,7 +15,11 @@ import subprocess
 import tempfile
 import unittest
 
-from src.testing.monad_binary import resolve_monad_binary, resolve_runtime_archive
+from src.testing.monad_binary import (
+    resolve_monad_binary,
+    resolve_runtime_archive,
+    sanitizer_flags,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -50,7 +54,7 @@ class LinkerIncrementalContracts(unittest.TestCase):
             cmd = [
                 cc,
                 "-std=c11", "-Wall", "-Wextra", "-Werror",
-                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                *sanitizer_flags(), "-fno-omit-frame-pointer",
                 "-I", str(LINKER),
                 str(FIXTURE),
                 str(LINKER / "incremental_space.c"),
@@ -61,7 +65,7 @@ class LinkerIncrementalContracts(unittest.TestCase):
             run = subprocess.run(
                 [str(binary), str(state)], check=True, cwd=ROOT,
                 text=True, capture_output=True,
-                env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1"},
+                env={**os.environ, "ASAN_OPTIONS": f"detect_leaks={int(os.name != 'nt')}"},
             )
             self.assertIn("contracts: ok", run.stdout)
 
@@ -91,7 +95,7 @@ main 0
         with tempfile.TemporaryDirectory(prefix="monadc-link-state-") as td:
             temp = Path(td)
             source = temp / "Main.mon"
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             source.write_text(source_text, encoding="utf-8")
             env = os.environ.copy()
             env["MONAD_CORE"] = str(ROOT / "core")
@@ -131,9 +135,17 @@ main 0
                               encoding="utf-8")
             fake_bin = temp / "fake-bin"
             fake_bin.mkdir()
-            fake_clang = fake_bin / "clang"
-            fake_clang.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
-            fake_clang.chmod(0o755)
+            if os.name == "nt":
+                # Windows runs only real executables by a bare name.
+                failing = temp / "failing.c"
+                failing.write_text("int main(void) { return 97; }\n",
+                                   encoding="utf-8")
+                subprocess.run(["clang", str(failing), "-o",
+                                str(fake_bin / "clang.exe")], check=True)
+            else:
+                fake_clang = fake_bin / "clang"
+                fake_clang.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
+                fake_clang.chmod(0o755)
             failed_env = env.copy()
             failed_env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
             failed = compile_with(failed_env)

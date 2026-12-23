@@ -1,0 +1,97 @@
+;;; NativeCli.mon --- Linux x86-64 source compiler with direct ELF publication
+
+import Builtin.List
+import Builtin.Nat
+import Builtin.String
+import Data.Nat
+import Data.Nat.Equality
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Bootstrap.Text.Native
+
+module Compiler.Driver.NativeCli
+
+
+include <monad/process.h>
+
+
+define native-argument :: I64 -foreign-> String
+  index -> monad_process_argument index
+
+
+hex-digit : Nat → String
+hex-digit 0 = "0"
+hex-digit 1 = "1"
+hex-digit 2 = "2"
+hex-digit 3 = "3"
+hex-digit 4 = "4"
+hex-digit 5 = "5"
+hex-digit 6 = "6"
+hex-digit 7 = "7"
+hex-digit 8 = "8"
+hex-digit 9 = "9"
+hex-digit 10 = "a"
+hex-digit 11 = "b"
+hex-digit 12 = "c"
+hex-digit 13 = "d"
+hex-digit 14 = "e"
+hex-digit _ = "f"
+
+
+hex-bytes : ByteVector → String
+hex-bytes [] = ""
+hex-bytes (byte ∷ rest) =
+  divide-positive byte 16
+    | Divided high low =
+        primStringAppend (hex-digit high)
+          (primStringAppend (hex-digit low) (hex-bytes rest))
+
+
+define native-error :: String -io-> I64
+  message ->
+    show (primStringAppend "x86-64: " message)
+    (I64 2)
+
+
+define native-publish :: String -> String -io-> I64
+  output bytes ->
+    def status (monad_binary_write_hex_file output bytes)
+    if status == (I64 0) then (I64 0)
+    else native-error "cannot publish executable"
+
+
+define native-loaded :: String -> String -io-> I64
+  source output ->
+    compile-word-native source
+      | Left message -> native-error message
+      | Right bytes -> native-publish output (hex-bytes bytes)
+
+
+define native-file :: String -> String -io-> I64
+  input output ->
+    def source ""
+    def status (monad_text_read_file input (I64 1048576) (&source))
+    if status != (I64 0) then native-error "cannot read input text"
+    else native-loaded source output
+
+
+define native-version :: I64 -io-> I64
+  ignored ->
+    show "Monad word compiler: Linux x86-64 encoder and direct ELF linker"
+    (I64 0)
+
+
+define native-cli :: I64 -io-> I64
+  count ->
+    if count == (I64 4) then
+      if (primStringEquality (native-argument (I64 2)) "-o")
+      then native-file (native-argument (I64 1)) (native-argument (I64 3))
+      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE"
+    else if count == (I64 2) then
+      if (primStringEquality (native-argument (I64 1)) "--version")
+      then native-version (I64 0)
+      else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE"
+    else native-error "usage: monadc-x86-64 SOURCE.mon -o EXECUTABLE"
+
+
+monad_process_exit (native-cli (monad_process_argument_count))

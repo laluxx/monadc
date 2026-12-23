@@ -1,0 +1,170 @@
+;;; ScalarFP.mon --- explicitly typed scalar source to canonical ELF
+;;; A closed scalar module checks EVERY signature before object emission.
+;;; Independent source admission, byte-level ELF readback and the existing
+;;; static linker all run before publishing; no native host assumed.
+;;; Cycle 66: scalar admission remains independent; accepted source lifts
+;;; to the canonical typed CFG object route. The old emitter is explicit.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.Relocations
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.Audit
+import Compiler.Pass.ScalarFP.VectorAlloc
+import Compiler.Pass.TypedCFG.Object
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Read
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Driver.ScalarFP where
+
+data ScalarCompileError :: Set
+  ScalarAdmissionFailure : ScalarCheckError → ScalarCompileError
+  ScalarObjectLowerFailure : String → ScalarLowerError → ScalarCompileError
+  ScalarObjectAuditFailure : String → ScalarAuditError → ScalarCompileError
+  ScalarObjectWriteFailure : String → ELFError → ScalarCompileError
+  ScalarObjectReadFailure : String → ELFReadFailure → ScalarCompileError
+  ScalarObjectCallFailure : String → ScalarCompileError
+  ScalarObjectTypedFailure : String → TypedObjectError → ScalarCompileError
+  ScalarEntrypointMissing : String → ScalarCompileError
+  ScalarEntrypointContract : String → ScalarCompileError
+  ScalarLinkFailure : StaticLinkError → ScalarCompileError
+
+scalar-write-emission : ScalarFunction → ScalarEmission → Either ScalarCompileError StaticInput
+scalar-write-emission source emission =
+  typed-write-object (scalar-owner source) (length (scalar-parameters source)) emission
+    | Left err = Left (scalar-typed-error (scalar-owner source) err)
+    | Right object = Right object
+
+scalar-publication-imports=? : List String → List String → Bool
+scalar-publication-imports=? [] [] = True
+scalar-publication-imports=? (a ∷ as) (b ∷ bs) =
+  primStringEquality a b and scalar-publication-imports=? as bs
+scalar-publication-imports=? _ _ = False
+
+scalar-write-checked-bytes : ScalarFunction → ByteVector → List String → List ExternalRelocation →
+                             Either ScalarCompileError StaticInput
+scalar-write-checked-bytes source bytes imports references =
+  if scalar-publication-imports=? imports (scalar-reference-names references)
+  then scalar-write-emission source (ScalarCode bytes references)
+  else Left (ScalarObjectCallFailure (scalar-owner source))
+
+
+scalar-compile-checked-baseline-for : FPFeature → List ScalarSignature → CheckedScalarFunction →
+                         Either ScalarCompileError StaticInput
+scalar-compile-checked-baseline-for feature signatures candidate
+  | not (scalar-signature-feature? feature
+      (scalar-signatures [(scalar-checked-source candidate)] ++ signatures)) ->
+      Left (ScalarAdmissionFailure WideABIUnavailable)
+  | not (scalar-expressions-feature? feature (scalar-expressions (scalar-checked-source candidate))) ->
+      Left (ScalarAdmissionFailure FusedFeatureUnavailable)
+  | otherwise ->
+      let source = scalar-checked-source candidate in
+      scalar-check-function signatures source
+        | Left err = Left (ScalarAdmissionFailure err)
+        | Right checked =
+            scalar-lower-function signatures checked
+              | Left err = Left (ScalarObjectLowerFailure (scalar-owner source) err)
+              | Right machine =
+                  audit-scalar-machine signatures source machine
+                    | Left err = Left (ScalarObjectAuditFailure (scalar-owner source) err)
+                    | Right _ =
+                        scalar-encode-stream-for feature 0 (vector-optimize-scalar checked machine)
+                          | Left err = Left (ScalarObjectLowerFailure (scalar-owner source) err)
+                          | Right emission = scalar-write-emission source emission
+
+| Preserve scalar syntax/feature diagnostics; the canonical typed object
+| admission independently rechecks the lifted source before publication.
+scalar-typed-error : String → TypedObjectError → ScalarCompileError
+scalar-typed-error _ (TypedObjectAdmission (CFGScalarFailure err)) = ScalarAdmissionFailure err
+scalar-typed-error name TypedObjectRelocations = ScalarObjectCallFailure name
+scalar-typed-error name (TypedObjectWrite err) = ScalarObjectWriteFailure name err
+scalar-typed-error name (TypedObjectRead err) = ScalarObjectReadFailure name err
+scalar-typed-error name err = ScalarObjectTypedFailure name err
+
+scalar-compile-checked-for : FPFeature → List ScalarSignature → CheckedScalarFunction →
+                             Either ScalarCompileError StaticInput
+scalar-compile-checked-for feature signatures candidate
+  | not (scalar-feature-enabled? feature) -> Left (ScalarAdmissionFailure ScalarFeatureUnavailable)
+  | not (scalar-signature-feature? feature
+      (scalar-signatures [(scalar-checked-source candidate)] ++ signatures)) ->
+      Left (ScalarAdmissionFailure WideABIUnavailable)
+  | not (scalar-expressions-feature? feature (scalar-expressions (scalar-checked-source candidate))) ->
+      Left (ScalarAdmissionFailure FusedFeatureUnavailable)
+  | otherwise ->
+      let source = scalar-checked-source candidate in
+      scalar-check-function signatures source
+        | Left err = Left (ScalarAdmissionFailure err)
+        | Right _ =
+            typed-compile-object feature signatures (cfg-from-scalar source)
+              | Left err = Left (scalar-typed-error (scalar-owner source) err)
+              | Right object = Right object
+
+
+scalar-compile-checked : List ScalarSignature → CheckedScalarFunction → Either ScalarCompileError StaticInput
+scalar-compile-checked signatures candidate = scalar-compile-checked-for LegacySSE2Packed signatures candidate
+
+scalar-compile-many-for : FPFeature → List ScalarSignature → List CheckedScalarFunction →
+                      Either ScalarCompileError (List StaticInput)
+scalar-compile-many-for _ _ [] = Right []
+scalar-compile-many-for feature signatures (checked ∷ rest) =
+  scalar-compile-checked-for feature signatures checked
+    | Left err = Left err
+    | Right object =
+        scalar-compile-many-for feature signatures rest
+          | Left err = Left err
+          | Right others = Right (object ∷ others)
+
+scalar-compile-many : List ScalarSignature → List CheckedScalarFunction → Either ScalarCompileError (List StaticInput)
+scalar-compile-many signatures checked = scalar-compile-many-for LegacySSE2Packed signatures checked
+
+compile-scalar-objects : FPFeature → List ScalarFunction → Either ScalarCompileError (List StaticInput)
+compile-scalar-objects feature sources =
+  scalar-check-module feature sources
+    | Left err = Left (ScalarAdmissionFailure err)
+    | Right checked = scalar-compile-many-for feature (scalar-signatures sources) checked
+
+scalar-check-entry : String → List ScalarSignature → Either ScalarCompileError ()
+scalar-check-entry entry signatures =
+  scalar-find-signature entry signatures
+    | Nothing = Left (ScalarEntrypointMissing entry)
+    | Just (ScalarContract _ [] ScalarI64) = Right ()
+    | Just _ = Left (ScalarEntrypointContract entry)
+
+compile-scalar-executable : FPFeature → String → List ScalarFunction →
+                            Either ScalarCompileError StaticExecutable
+compile-scalar-executable feature entry sources =
+  scalar-check-entry entry (scalar-signatures sources)
+    | Left err = Left err
+    | Right _ =
+        compile-scalar-objects feature sources
+          | Left err = Left err
+          | Right objects =
+              link-static-executable entry objects
+                | Left err = Left (ScalarLinkFailure err)
+                | Right image = Right image
+
+verify-scalar-executable : FPFeature → String → List ScalarFunction → ByteVector →
+                           Either ScalarCompileError ()
+verify-scalar-executable feature entry sources file =
+  scalar-check-entry entry (scalar-signatures sources)
+    | Left err = Left err
+    | Right _ =
+        compile-scalar-objects feature sources
+          | Left err = Left err
+          | Right objects =
+              verify-static-executable entry objects file
+                | Left err = Left (ScalarLinkFailure err)
+                | Right _ = Right ()

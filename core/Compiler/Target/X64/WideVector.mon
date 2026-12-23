@@ -1,0 +1,417 @@
+;;; WideVector.mon --- Nytrix 256-bit local values, two execution modes.
+;;; Invariant at every machine-IR boundary: low XMM0, high XMM10.
+;;; YMM registers are temporary INSIDE a checked macro only. A native
+;;; macro extracts high bits and clears upper state before any legacy
+;;; SSE, call, branch or return. Split fallback uses SSE2 exclusively.
+;;; Wide reads/writes refer to whole 32-byte homes, never two arbitrary
+;;; scalar slots. Lowering's scope auditor admits each full-width access.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.IR.VectorFold
+import Compiler.IR.ScalarFPTypes
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.PackedExpand
+import Compiler.Target.X64.VectorFold
+import Compiler.Target.X64.PrivateGather
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VEX
+
+module Compiler.Target.X64.WideVector where
+
+data WideInstruction :: Set
+  WideLoad : EffectiveAddress → WideInstruction
+  WideStore : EffectiveAddress → WideInstruction
+  WideArithmetic : WideShape → PackedBinary → EffectiveAddress → EffectiveAddress → WideInstruction
+  WideIntegerMask : PackedIntPredicate → EffectiveAddress → EffectiveAddress → WideInstruction
+  WideFloatingMask : FPPredicate → EffectiveAddress → EffectiveAddress → WideInstruction
+  WideImmediateShift : PackedShift → EffectiveAddress → Nat → WideInstruction
+  WideSquareRoot : EffectiveAddress → WideInstruction
+  WideLaneShuffle : EffectiveAddress → Nat → WideInstruction
+  WideQwordPermute : EffectiveAddress → Nat → WideInstruction
+  WidePrivateGather : EffectiveAddress → EffectiveAddress → WideInstruction
+  WideFold : QwordFold → EffectiveAddress → WideInstruction
+  WideBitSelect : EffectiveAddress → EffectiveAddress → EffectiveAddress → WideInstruction
+
+| Split access deliberately only admits the bounded private RBP frame.
+| Both displacements must remain negative; native encoding independently
+| checks disp32. No RIP-relative high-half alias or wraparound.
+wide-half-address : WideHalf → EffectiveAddress → Maybe EffectiveAddress
+wide-half-address WideLow (BaseAddress RBP (negsuc magnitude)) = Just (BaseAddress RBP (negsuc magnitude))
+wide-half-address WideHigh (BaseAddress RBP (negsuc magnitude))
+  | nat-leq? 31 magnitude -> Just (BaseAddress RBP (negsuc (nat-sub magnitude 16)))
+  | otherwise -> Nothing
+wide-half-address _ _ = Nothing
+
+wide-address? : EffectiveAddress → Bool
+wide-address? address =
+  wide-half-address WideHigh address
+    | Just _ = True
+    | Nothing = False
+
+wide-instruction-admitted? : WideInstruction → Bool
+wide-instruction-admitted? (WideLoad address) = wide-address? address
+wide-instruction-admitted? (WideStore address) = wide-address? address
+wide-instruction-admitted? (WideArithmetic shape operation left right) =
+  wide-binary-admitted? shape operation and wide-address? left and wide-address? right
+wide-instruction-admitted? (WideIntegerMask _ left right) = wide-address? left and wide-address? right
+wide-instruction-admitted? (WideFloatingMask _ left right) = wide-address? left and wide-address? right
+wide-instruction-admitted? (WideImmediateShift _ address count) = wide-address? address and nat-leq? count 255
+wide-instruction-admitted? (WideSquareRoot address) = wide-address? address
+wide-instruction-admitted? (WideLaneShuffle address control) = wide-address? address and nat-leq? control 255
+wide-instruction-admitted? (WideQwordPermute address control) = wide-address? address and nat-leq? control 255
+wide-instruction-admitted? (WidePrivateGather table offsets) = wide-address? table and wide-address? offsets
+wide-instruction-admitted? (WideFold _ address) = wide-address? address
+wide-instruction-admitted? (WideBitSelect mask yes no) =
+  wide-address? mask and wide-address? yes and wide-address? no
+
+wide-concat : List (Either FieldError ByteVector) → Either FieldError ByteVector
+wide-concat [] = Right []
+wide-concat (Left err ∷ _) = Left err
+wide-concat (Right first ∷ rest) =
+  wide-concat rest
+    | Left err = Left err
+    | Right tail = Right (first ++ tail)
+
+wide-packed-code : List PackedInstruction → Either FieldError ByteVector
+wide-packed-code [] = Right []
+wide-packed-code (first ∷ rest) = wide-concat [encode-packed-sse2 first,wide-packed-code rest]
+
+wide-half-load : WideHalf → XMM → EffectiveAddress → Either FieldError ByteVector
+wide-half-load half register address =
+  wide-half-address half address
+    | Nothing = Left (FieldInvalidExtension 16)
+    | Just at = encode-packed-sse2 (PackedLoad register at)
+
+wide-half-store : WideHalf → EffectiveAddress → XMM → Either FieldError ByteVector
+wide-half-store half address register =
+  wide-half-address half address
+    | Nothing = Left (FieldInvalidExtension 16)
+    | Just at = encode-packed-sse2 (PackedStore at register)
+
+wide-save-low : Either FieldError ByteVector
+wide-save-low = encode-packed-sse2 (PackedMoveReg XMM8 XMM0)
+
+wide-restore-halves : Either FieldError ByteVector
+wide-restore-halves = wide-packed-code [PackedMoveReg XMM10 XMM0,PackedMoveReg XMM0 XMM8]
+
+wide-move-pair : Bool → EffectiveAddress → Either FieldError ByteVector
+wide-move-pair True address = wide-concat [wide-half-load WideLow XMM0 address,wide-half-load WideHigh XMM10 address]
+wide-move-pair False address = wide-concat [wide-half-store WideLow address XMM0,wide-half-store WideHigh address XMM10]
+
+wide-split-binary-half : WideHalf → EffectiveAddress → EffectiveAddress →
+                         List PackedInstruction → Either FieldError ByteVector
+wide-split-binary-half half left right code =
+  wide-concat [wide-half-load half XMM0 left,wide-half-load half XMM15 right,wide-packed-code code]
+
+wide-split-binary : EffectiveAddress → EffectiveAddress → Maybe (List PackedInstruction) → Either FieldError ByteVector
+wide-split-binary _ _ Nothing = Left (FieldInvalidExtension 256)
+wide-split-binary left right (Just code) =
+  wide-concat [wide-split-binary-half WideLow left right code,wide-save-low,
+    wide-split-binary-half WideHigh left right code,wide-restore-halves]
+
+wide-split-unary-half : WideHalf → EffectiveAddress → List PackedInstruction → Either FieldError ByteVector
+wide-split-unary-half half address code = wide-concat [wide-half-load half XMM0 address,wide-packed-code code]
+
+wide-split-unary : EffectiveAddress → Maybe (List PackedInstruction) → Either FieldError ByteVector
+wide-split-unary _ Nothing = Left (FieldInvalidExtension 256)
+wide-split-unary address (Just code) =
+  wide-concat [wide-split-unary-half WideLow address code,wide-save-low,
+    wide-split-unary-half WideHigh address code,wide-restore-halves]
+
+wide-split-select-half : WideHalf → EffectiveAddress → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-split-select-half half mask yes no =
+  wide-concat [wide-half-load half XMM0 mask,wide-half-load half XMM15 yes,
+    wide-half-load half XMM14 no,wide-packed-code expand-packed-select]
+
+wide-split-select : EffectiveAddress → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-split-select mask yes no =
+  wide-concat [wide-split-select-half WideLow mask yes no,wide-save-low,
+    wide-split-select-half WideHigh mask yes no,wide-restore-halves]
+
+wide-split-int-mask : PackedIntPredicate → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-split-int-mask predicate left right
+  | packed-reversed-predicate? predicate ->
+      wide-split-binary right left (expand-packed-int-compare I64x2 predicate)
+  | otherwise -> wide-split-binary left right (expand-packed-int-compare I64x2 predicate)
+
+wide-split-fp-mask : FPPredicate → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-split-fp-mask predicate left right
+  | packed-fp-reverse? predicate ->
+      wide-split-binary right left (expand-packed-fp-compare F64x2 predicate)
+  | otherwise -> wide-split-binary left right (expand-packed-fp-compare F64x2 predicate)
+
+| Cross-half qword permutation: snapshot the two halves in XMM6/7
+| (private scratch within this macro), then select lanes by the same
+| 2-bit immediate used by VPERMQ. Unlike PSHUFD this can cross 128-bit
+| boundaries. PUNPCKLQDQ constructs each output half without FP effects.
+wide-permute-pick : Nat → List PackedInstruction
+wide-permute-pick 0 = [PackedMoveReg XMM0 XMM6]
+wide-permute-pick 1 = [PackedMoveReg XMM0 XMM6,PackedByteShiftRight XMM0 8]
+wide-permute-pick 2 = [PackedMoveReg XMM0 XMM7]
+wide-permute-pick _ = [PackedMoveReg XMM0 XMM7,PackedByteShiftRight XMM0 8]
+
+wide-permute-digit : Nat → Nat
+wide-permute-digit control =
+  divide-positive control 4
+    | Divided _ lane = lane
+
+wide-permute-tail : Nat → Nat
+wide-permute-tail control =
+  divide-positive control 4
+    | Divided rest _ = rest
+
+wide-permute-half : XMM → Nat → List PackedInstruction
+wide-permute-half destination control =
+  wide-permute-pick (wide-permute-digit control) ++ [PackedMoveReg destination XMM0] ++
+  wide-permute-pick (wide-permute-digit (wide-permute-tail control)) ++
+  [PackedInteger PUnpackLowQ destination XMM0]
+
+wide-split-permute : EffectiveAddress → Nat → Either FieldError ByteVector
+wide-split-permute address control =
+  wide-concat [wide-half-load WideLow XMM6 address,wide-half-load WideHigh XMM7 address,
+    wide-packed-code (wide-permute-half XMM8 control ++
+      wide-permute-half XMM9 (wide-permute-tail (wide-permute-tail control)) ++
+      [PackedMoveReg XMM0 XMM8,PackedMoveReg XMM10 XMM9])]
+
+encode-wide-split : WideInstruction → Either FieldError ByteVector
+encode-wide-split (WideLoad address) = wide-move-pair True address
+encode-wide-split (WideStore address) = wide-move-pair False address
+encode-wide-split (WideArithmetic shape op left right) =
+  wide-split-binary left right (expand-packed-binary (wide-half-shape shape) op)
+encode-wide-split (WideIntegerMask pred left right) = wide-split-int-mask pred left right
+encode-wide-split (WideFloatingMask pred left right) = wide-split-fp-mask pred left right
+encode-wide-split (WideImmediateShift op address count) = wide-split-unary address (expand-packed-shift I64x2 op count)
+encode-wide-split (WideSquareRoot address) = wide-split-unary address (Just [PackedSquareRoot Binary64 XMM0 XMM0])
+encode-wide-split (WideLaneShuffle address control) = wide-split-unary address (Just [PackedShuffleDwords XMM0 XMM0 control])
+encode-wide-split (WideQwordPermute address control) = wide-split-permute address control
+encode-wide-split (WidePrivateGather table offsets) = encode-private-gather table offsets
+encode-wide-split (WideFold op address) = wide-split-unary address (Just (expand-packed-fold op))
+encode-wide-split (WideBitSelect mask yes no) = wide-split-select mask yes no
+
+;;; Native AVX path uses unaligned VMOVDQU. AVX integer bitwise operations
+;;; deliberately use packed double logical instructions (bit exact).
+;;; Integer add/sub/compare/shift/multiply require AVX2.
+
+data WidePublication :: Set
+  WidePublishPair : WidePublication
+  WidePublishHome : EffectiveAddress → WidePublication
+
+wide-avx-publish : WidePublication → Either FieldError ByteVector
+wide-avx-publish WidePublishPair = wide-concat [vex-extract128 XMM10 XMM0 1,Right vex-vzeroupper]
+wide-avx-publish (WidePublishHome address) = wide-concat [vex-store256 address XMM0,Right vex-vzeroupper]
+
+wide-avx-finish : Either FieldError ByteVector
+wide-avx-finish = wide-avx-publish WidePublishPair
+
+wide-avx-binary : WidePublication → EffectiveAddress → EffectiveAddress → List (Either FieldError ByteVector) →
+                  Either FieldError ByteVector
+wide-avx-binary publish left right code =
+  wide-concat ([vex-load256 XMM0 left,vex-load256 XMM15 right] ++ code ++ [(wide-avx-publish publish)])
+
+wide-avx-unary : WidePublication → EffectiveAddress → List (Either FieldError ByteVector) → Either FieldError ByteVector
+wide-avx-unary publish address code = wide-concat ([(vex-load256 XMM0 address)] ++ code ++ [(wide-avx-publish publish)])
+
+wide-vpd : Nat → XMM → XMM → XMM → Either FieldError ByteVector
+wide-vpd opcode dest left right = vex-binary256 Vex0F Vex66 opcode dest left right
+
+wide-vpi : PackedOpcode → XMM → XMM → XMM → Either FieldError ByteVector
+wide-vpi opcode dest left right = wide-vpd (packed-opcode opcode) dest left right
+
+wide-vqshift : PackedShift → XMM → XMM → Nat → Either FieldError ByteVector
+wide-vqshift op dest source count = vex-group-imm 115 (packed-shift-extension op) dest source count
+
+| Nytrix uses four modular qword products via unsigned dword limbs.
+| Native YMM PMULUDQ computes all four low products and cross terms.
+wide-avx2-multiply : List (Either FieldError ByteVector)
+wide-avx2-multiply =
+  [wide-vqshift PackedLogicalRight XMM14 XMM0 32,
+   wide-vqshift PackedLogicalRight XMM13 XMM15 32,
+   wide-vpi PMulUDQ XMM14 XMM14 XMM15,
+   wide-vpi PMulUDQ XMM13 XMM13 XMM0,
+   wide-vpi PAddQ XMM14 XMM14 XMM13,
+   wide-vqshift PackedLeft XMM14 XMM14 32,
+   wide-vpi PMulUDQ XMM0 XMM0 XMM15,
+   wide-vpi PAddQ XMM0 XMM0 XMM14]
+
+wide-avx-arithmetic : WideShape → PackedBinary → VectorMode → Maybe (List (Either FieldError ByteVector))
+wide-avx-arithmetic _ PackedAnd _ = Just [(wide-vpd 84 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic _ PackedOr _ = Just [(wide-vpd 86 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic _ PackedXor _ = Just [(wide-vpd 87 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic _ PackedAndNot _ = Just [(wide-vpd 85 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic F64x4 PackedAdd _ = Just [(wide-vpd 88 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic F64x4 PackedSub _ = Just [(wide-vpd 92 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic F64x4 PackedMul _ = Just [(wide-vpd 89 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic F64x4 PackedDiv _ = Just [(wide-vpd 94 XMM0 XMM0 XMM15)]
+wide-avx-arithmetic I64x4 PackedAdd NativeAVX2 = Just [(wide-vpi PAddQ XMM0 XMM0 XMM15)]
+wide-avx-arithmetic I64x4 PackedSub NativeAVX2 = Just [(wide-vpi PSubQ XMM0 XMM0 XMM15)]
+wide-avx-arithmetic I64x4 PackedMul NativeAVX2 = Just wide-avx2-multiply
+wide-avx-arithmetic _ _ _ = Nothing
+
+wide-avx-selected-binary : WidePublication → WideInstruction → EffectiveAddress → EffectiveAddress →
+                            Maybe (List (Either FieldError ByteVector)) → Either FieldError ByteVector
+wide-avx-selected-binary WidePublishPair instruction _ _ Nothing = encode-wide-split instruction
+wide-avx-selected-binary (WidePublishHome _) _ _ _ Nothing = Left (FieldInvalidExtension 256)
+wide-avx-selected-binary publish _ left right (Just code) = wide-avx-binary publish left right code
+
+| Nytrix's qword arithmetic shift expansion uses a signed compare
+| to synthesize sign masks, because VPSRAQ is not part of AVX2.
+wide-avx2-sar : Nat → List (Either FieldError ByteVector)
+wide-avx2-sar Z = []
+wide-avx2-sar count
+  | nat-leq? 64 count ->
+      [wide-vpi PXor XMM15 XMM15 XMM15,
+       vex-binary256 Vex0F38 Vex66 55 XMM0 XMM15 XMM0]
+  | otherwise ->
+      [wide-vpi PXor XMM15 XMM15 XMM15,
+       vex-binary256 Vex0F38 Vex66 55 XMM15 XMM15 XMM0,
+       wide-vqshift PackedLogicalRight XMM0 XMM0 count,
+       wide-vqshift PackedLeft XMM15 XMM15 (nat-sub 64 count),
+       wide-vpi POr XMM0 XMM0 XMM15]
+
+wide-avx2-ones : XMM → Either FieldError ByteVector
+wide-avx2-ones dest = vex-binary256 Vex0F38 Vex66 41 dest dest dest
+
+wide-avx2-invert : List (Either FieldError ByteVector)
+wide-avx2-invert = [wide-avx2-ones XMM14,wide-vpi PXor XMM0 XMM0 XMM14]
+
+wide-avx2-bias : List (Either FieldError ByteVector)
+wide-avx2-bias =
+  [wide-avx2-ones XMM14,wide-vqshift PackedLeft XMM14 XMM14 63,
+   wide-vpi PXor XMM0 XMM0 XMM14,wide-vpi PXor XMM15 XMM15 XMM14]
+
+wide-avx2-greater : PackedIntPredicate → List (Either FieldError ByteVector)
+wide-avx2-greater predicate =
+  (if packed-signed-predicate? predicate then [] else wide-avx2-bias) ++
+  [(vex-binary256 Vex0F38 Vex66 55 XMM0 XMM0 XMM15)] ++
+  (if packed-inverted-predicate? predicate then wide-avx2-invert else [])
+
+wide-avx2-compare : PackedIntPredicate → List (Either FieldError ByteVector)
+wide-avx2-compare PackedEqual = [(vex-binary256 Vex0F38 Vex66 41 XMM0 XMM0 XMM15)]
+wide-avx2-compare PackedNotEqual = wide-avx2-compare PackedEqual ++ wide-avx2-invert
+wide-avx2-compare predicate = wide-avx2-greater predicate
+
+wide-avx-int-mask : WidePublication → PackedIntPredicate → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-avx-int-mask publish predicate left right
+  | packed-reversed-predicate? predicate -> wide-avx-binary publish right left (wide-avx2-compare predicate)
+  | otherwise -> wide-avx-binary publish left right (wide-avx2-compare predicate)
+
+wide-avx-fp-mask-code : FPPredicate → List (Either FieldError ByteVector)
+wide-avx-fp-mask-code predicate =
+  [(vex-immediate (packed-fp-predicate-code predicate) (wide-vpd 194 XMM0 XMM0 XMM15))]
+
+wide-avx-fp-mask : WidePublication → FPPredicate → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-avx-fp-mask publish predicate left right
+  | packed-fp-reverse? predicate -> wide-avx-binary publish right left (wide-avx-fp-mask-code predicate)
+  | otherwise -> wide-avx-binary publish left right (wide-avx-fp-mask-code predicate)
+
+wide-avx-select : WidePublication → EffectiveAddress → EffectiveAddress → EffectiveAddress → Either FieldError ByteVector
+wide-avx-select publish mask yes no =
+  wide-concat [vex-load256 XMM0 mask,vex-load256 XMM15 yes,vex-load256 XMM14 no,
+   wide-vpd 84 XMM15 XMM15 XMM0,wide-vpd 85 XMM0 XMM0 XMM14,
+   wide-vpd 86 XMM0 XMM0 XMM15,wide-avx-publish publish]
+
+| Native load/store macros retain split halves at the boundary too.
+wide-avx-load : WidePublication → EffectiveAddress → Either FieldError ByteVector
+wide-avx-load publish address = wide-concat [vex-load256 XMM0 address,wide-avx-publish publish]
+
+wide-avx-store : EffectiveAddress → Either FieldError ByteVector
+wide-avx-store address =
+  wide-concat [vex-insert128 XMM0 XMM0 XMM10 1,vex-store256 address XMM0,Right vex-vzeroupper]
+
+encode-wide-native-for : WidePublication → VectorMode → WideInstruction → Either FieldError ByteVector
+encode-wide-native-for _ SplitSSE2 _ = Left (FieldInvalidExtension 256)
+encode-wide-native-for publish _ (WideLoad address) = wide-avx-load publish address
+encode-wide-native-for WidePublishPair _ (WideStore address) = wide-avx-store address
+encode-wide-native-for (WidePublishHome _) _ (WideStore _) = Left (FieldInvalidExtension 256)
+encode-wide-native-for publish mode (WideArithmetic shape op left right) =
+  wide-avx-selected-binary publish (WideArithmetic shape op left right) left right (wide-avx-arithmetic shape op mode)
+encode-wide-native-for publish NativeAVX2 (WideIntegerMask pred left right) = wide-avx-int-mask publish pred left right
+encode-wide-native-for publish _ (WideFloatingMask pred left right) = wide-avx-fp-mask publish pred left right
+encode-wide-native-for publish NativeAVX2 (WideImmediateShift PackedLeft address count) =
+  wide-avx-unary publish address [(wide-vqshift PackedLeft XMM0 XMM0 count)]
+encode-wide-native-for publish NativeAVX2 (WideImmediateShift PackedLogicalRight address count) =
+  wide-avx-unary publish address [(wide-vqshift PackedLogicalRight XMM0 XMM0 count)]
+encode-wide-native-for publish NativeAVX2 (WideImmediateShift PackedArithmeticRight address count) =
+  wide-avx-unary publish address (wide-avx2-sar count)
+encode-wide-native-for publish _ (WideSquareRoot address) =
+  wide-avx-unary publish address [(vex-register-form Vex0F Vex66 Vex256 VexW0 81 XMM0 VexReserved XMM0)]
+encode-wide-native-for publish NativeAVX2 (WideLaneShuffle address control) =
+  wide-avx-unary publish address [(vex-immediate control
+    (vex-register-form Vex0F Vex66 Vex256 VexW0 112 XMM0 VexReserved XMM0))]
+encode-wide-native-for publish NativeAVX2 (WideQwordPermute address control) =
+  wide-avx-unary publish address [(vex-immediate control
+    (vex-register-form Vex0F3A Vex66 Vex256 VexW1 0 XMM0 VexReserved XMM0))]
+encode-wide-native-for publish NativeAVX2 (WideFold op address) =
+  wide-concat (fold-avx2-prefix op ++ [(vex-load256 XMM0 address)] ++
+    fold-avx2-body op ++ [(wide-avx-publish publish)])
+encode-wide-native-for publish _ (WideBitSelect mask yes no) = wide-avx-select publish mask yes no
+encode-wide-native-for WidePublishPair _ instruction = encode-wide-split instruction
+encode-wide-native-for (WidePublishHome _) _ _ = Left (FieldInvalidExtension 256)
+
+| Fusion is allowed only if the producer has a real native YMM result.
+| No fusion across calls, labels, edges, other instructions, or fallback
+| expansions. Admission is independent of the store's physical ownership
+| checked by the existing source/machine audit before emission.
+wide-native-result? : VectorMode → WideInstruction → Bool
+wide-native-result? SplitSSE2 _ = False
+wide-native-result? _ (WideLoad _) = True
+wide-native-result? mode (WideArithmetic shape op _ _) =
+  wide-avx-arithmetic shape op mode
+    | Nothing = False
+    | Just _ = True
+wide-native-result? NativeAVX2 (WideIntegerMask _ _ _) = True
+wide-native-result? _ (WideFloatingMask _ _ _) = True
+wide-native-result? NativeAVX2 (WideImmediateShift PackedLeft _ _) = True
+wide-native-result? NativeAVX2 (WideImmediateShift PackedLogicalRight _ _) = True
+wide-native-result? NativeAVX2 (WideImmediateShift PackedArithmeticRight _ _) = True
+wide-native-result? _ (WideSquareRoot _) = True
+wide-native-result? NativeAVX2 (WideLaneShuffle _ _) = True
+wide-native-result? NativeAVX2 (WideQwordPermute _ _) = True
+wide-native-result? NativeAVX2 (WideFold _ _) = True
+wide-native-result? _ (WideBitSelect _ _ _) = True
+wide-native-result? _ _ = False
+
+encode-wide-native : VectorMode → WideInstruction → Either FieldError ByteVector
+encode-wide-native mode instruction = encode-wide-native-for WidePublishPair mode instruction
+
+wide-producer? : WideInstruction → Bool
+wide-producer? (WideStore _) = False
+wide-producer? _ = True
+
+wide-publishable? : VectorMode → WideInstruction → EffectiveAddress → Bool
+wide-publishable? mode instruction destination =
+  wide-instruction-admitted? instruction and wide-address? destination and wide-native-result? mode instruction
+
+encode-wide-published : VectorMode → WideInstruction → EffectiveAddress → Either FieldError ByteVector
+encode-wide-published mode instruction destination
+  | wide-publishable? mode instruction destination ->
+      encode-wide-native-for (WidePublishHome destination) mode instruction
+  | otherwise -> Left (FieldInvalidExtension 256)
+
+encode-wide : VectorMode → WideInstruction → Either FieldError ByteVector
+encode-wide mode instruction
+  | not (wide-instruction-admitted? instruction) -> Left (FieldInvalidExtension 256)
+  | vector-mode-avx? mode -> encode-wide-native mode instruction
+  | otherwise -> encode-wide-split instruction
+
+| A publication assignment has no architectural result register after
+| the store. Unlike an arbitrary load/store peephole this cannot erase
+| a live high half. Fallback uses two explicit halves.
+encode-wide-assignment : VectorMode → WideInstruction → EffectiveAddress → Either FieldError ByteVector
+encode-wide-assignment mode producer destination
+  | not (wide-producer? producer and wide-instruction-admitted? producer and wide-address? destination) ->
+      Left (FieldInvalidExtension 256)
+  | wide-publishable? mode producer destination -> encode-wide-published mode producer destination
+  | otherwise -> wide-concat [encode-wide mode producer,encode-wide mode (WideStore destination)]

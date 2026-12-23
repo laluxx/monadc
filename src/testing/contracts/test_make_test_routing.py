@@ -1,6 +1,9 @@
 """Make test families remain independently selectable."""
 
 from pathlib import Path
+import os
+import subprocess
+import tempfile
 import importlib.machinery
 import importlib.util
 import sys
@@ -22,6 +25,24 @@ def load_make_tool():
 
 
 class MakeTestRoutingTests(unittest.TestCase):
+    def test_hooks_clear_repository_environment_before_launching_tests(self):
+        for hook in ("pre-commit", "pre-push"):
+            with self.subTest(hook=hook), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                subprocess.run(["git", "init", "-q", str(root)], check=True)
+                driver = root / "make"
+                driver.write_text("#!/bin/sh\n"
+                                  "test -z \"${GIT_DIR:-}\" && "
+                                  "test -z \"${GIT_WORK_TREE:-}\" && "
+                                  "test -z \"${GIT_INDEX_FILE:-}\"\n")
+                driver.chmod(0o755)
+                env = os.environ.copy()
+                env.update(GIT_DIR=str(root / ".git"), GIT_WORK_TREE=str(root),
+                           GIT_INDEX_FILE=str(root / "hook-index"))
+                ran = subprocess.run(["sh", str(ROOT / ".githooks" / hook)],
+                                     cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
+
     def test_python_frontend_is_the_only_build_driver(self):
         self.assertTrue((ROOT / "make").exists())
         self.assertFalse((ROOT / "Makefile").exists())

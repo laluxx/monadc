@@ -1,0 +1,36 @@
+;;; Vector256.mon --- Nytrix V256_I64/V256_F64 represented values.
+;;; Canonical storage is 32 consecutive bytes in little-endian lane order.
+;;; No reinterpretation of lane arithmetic, no general pointer contract.
+import Builtin.Nat
+import Builtin.Bool
+import Compiler.IR.Vector128
+
+module Compiler.IR.Vector256 where
+
+data WideShape :: Set
+  I64x4 : WideShape
+  F64x4 : WideShape
+
+wide-shape=? : WideShape → WideShape → Bool
+wide-shape=? I64x4 I64x4 = True
+wide-shape=? F64x4 F64x4 = True
+wide-shape=? _ _ = False
+
+wide-half-shape : WideShape → PackedShape
+wide-half-shape I64x4 = I64x2
+wide-half-shape F64x4 = F64x2
+
+wide-float? : WideShape → Bool
+wide-float? I64x4 = False
+wide-float? F64x4 = True
+
+wide-binary-admitted? : WideShape → PackedBinary → Bool
+wide-binary-admitted? shape operation = packed-binary-admitted? (wide-half-shape shape) operation
+
+data WideHalf :: Set
+  WideLow : WideHalf
+  WideHigh : WideHalf
+
+wide-half-offset : WideHalf → Nat
+wide-half-offset WideLow = 0
+wide-half-offset WideHigh = 16

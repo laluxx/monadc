@@ -96,6 +96,10 @@ typedef struct Env {
   MonDiagnosticFormat diagnostic_format;
 } Env;
 
+/* Resolve a qualified nominal name against its visible declaring module. */
+bool env_adt_nominal_name_compatible(Env *env, const char *application,
+                                      const char *layout);
+
 Env *env_create(void);
 Env *env_create_child(Env *parent);
 void env_set_diagnostic_format(Env *env, MonDiagnosticFormat format);

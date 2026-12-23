@@ -529,10 +529,10 @@ typedef enum {
   TOK_UNQUOTE_OPEN,   // U+231E  bottom-left corner   (unquote hole open)
   TOK_UNQUOTE_CLOSE,  // U+231F  bottom-right corner  (unquote hole close)
   TOK_BACKTICK,       // ` — evaluated-list quasiquote
-} TokenType;
+} ReaderTokenType;
 
 typedef struct {
-  TokenType type;
+  ReaderTokenType type;
   char *value;
   int line;
   int column;

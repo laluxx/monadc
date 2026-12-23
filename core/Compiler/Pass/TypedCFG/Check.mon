@@ -1,0 +1,300 @@
+;;; Check.mon --- typed edges, scoped SSA, memory effects and closure.
+;;; The checker infers all result representations before physical lowering.
+;;; Reject unreachable blocks rather than letting an untested region hide
+;;; malformed operations. Infinite loops themselves are legal source.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Target.X64.SSE2
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+
+module Compiler.Pass.TypedCFG.Check where
+
+data CFGCheckError :: Set
+  CFGWideABIUnavailable : CFGCheckError
+  CFGNoFunctions : CFGCheckError
+  CFGTooManyFunctions : CFGCheckError
+  CFGDuplicateFunction : String → CFGCheckError
+  CFGInvalidFunction : String → CFGCheckError
+  CFGFeatureRejected : CFGCheckError
+  CFGNoBlocks : CFGCheckError
+  CFGTooManyBlocks : Nat → CFGCheckError
+  CFGTooManyParams : Nat → CFGCheckError
+  CFGTooManyCells : Nat → CFGCheckError
+  CFGEntryParameters : CFGCheckError
+  CFGTooManySteps : Nat → CFGCheckError
+  CFGTooManyHomes : Nat → CFGCheckError
+  CFGUnknownCell : Nat → CFGCheckError
+  CFGUnknownTarget : Nat → CFGCheckError
+  CFGEdgeArity : Nat → Nat → Nat → CFGCheckError
+  CFGScalarFailure : ScalarCheckError → CFGCheckError
+  CFGStepFailure : Nat → CFGCheckError → CFGCheckError
+  CFGBlockFailure : Nat → CFGCheckError → CFGCheckError
+  CFGUnreachable : Nat → CFGCheckError
+
+cfg-max-blocks : Nat
+cfg-max-blocks = 256
+
+cfg-max-homes : Nat
+cfg-max-homes = 16384
+
+data CheckedCFGStep :: Set
+  CheckedCFGValue : ScalarExpression → ScalarType → CheckedCFGStep
+  CheckedCFGRead : Nat → ScalarType → CheckedCFGStep
+  CheckedCFGWrite : Nat → ScalarType → ScalarOperand → CheckedCFGStep
+
+data CheckedCFGBlock :: Set
+  CheckedBlock : TypedCFGBlock → ScalarContext → List CheckedCFGStep → CheckedCFGBlock
+
+cfg-checked-block-source : CheckedCFGBlock → TypedCFGBlock
+cfg-checked-block-source (CheckedBlock source _ _) = source
+
+cfg-checked-context : CheckedCFGBlock → ScalarContext
+cfg-checked-context (CheckedBlock _ context _) = context
+
+cfg-checked-steps : CheckedCFGBlock → List CheckedCFGStep
+cfg-checked-steps (CheckedBlock _ _ steps) = steps
+
+data CheckedCFGFunction :: Set
+  CheckedCFG : TypedCFGFunction → List CheckedCFGBlock → CheckedCFGFunction
+
+cfg-checked-source : CheckedCFGFunction → TypedCFGFunction
+cfg-checked-source (CheckedCFG source _) = source
+
+cfg-checked-blocks : CheckedCFGFunction → List CheckedCFGBlock
+cfg-checked-blocks (CheckedCFG _ blocks) = blocks
+
+cfg-require-type : ScalarContext → ScalarOperand → ScalarType → Either CFGCheckError ()
+cfg-require-type context operand representation =
+  scalar-require-type context operand representation
+    | Left err = Left (CFGScalarFailure err)
+    | Right _ = Right ()
+
+data CFGInferredStep :: Set
+  CFGInferred : CheckedCFGStep → ScalarContext → CFGInferredStep
+
+cfg-infer-step : List ScalarSignature → List ScalarType → ScalarContext → TypedCFGStep →
+                 Either CFGCheckError CFGInferredStep
+cfg-infer-step signatures _ context (CFGValue expr) =
+  scalar-infer signatures context expr
+    | Left err = Left (CFGScalarFailure err)
+    | Right representation = Right (CFGInferred (CheckedCFGValue expr representation)
+        (scalar-extend-context context representation))
+cfg-infer-step _ cells context (CFGReadCell cell) =
+  scalar-at cell cells
+    | Nothing = Left (CFGUnknownCell cell)
+    | Just representation = Right (CFGInferred (CheckedCFGRead cell representation)
+        (scalar-extend-context context representation))
+cfg-infer-step _ cells context (CFGWriteCell cell operand) =
+  scalar-at cell cells
+    | Nothing = Left (CFGUnknownCell cell)
+    | Just representation =
+        cfg-require-type context operand representation
+          | Left err = Left err
+          | Right _ = Right (CFGInferred (CheckedCFGWrite cell representation operand) context)
+
+data CFGInferredBody :: Set
+  CFGBody : List CheckedCFGStep → ScalarContext → CFGInferredBody
+
+cfg-infer-body : List ScalarSignature → List ScalarType → ScalarContext → Nat →
+                  List TypedCFGStep → Either CFGCheckError CFGInferredBody
+cfg-infer-body _ _ context _ [] = Right (CFGBody [] context)
+cfg-infer-body signatures cells context ordinal (step ∷ rest) =
+  cfg-infer-step signatures cells context step
+    | Left err = Left (CFGStepFailure ordinal err)
+    | Right (CFGInferred checked next) =
+        cfg-infer-body signatures cells next (S ordinal) rest
+          | Left err = Left err
+          | Right (CFGBody steps final) = Right (CFGBody (checked ∷ steps) final)
+
+cfg-check-edge-types : ScalarContext → List ScalarType → List ScalarOperand → Either CFGCheckError ()
+cfg-check-edge-types context [] [] = Right ()
+cfg-check-edge-types context (representation ∷ types) (arg ∷ args) =
+  cfg-require-type context arg representation
+    | Left err = Left err
+    | Right _ = cfg-check-edge-types context types args
+cfg-check-edge-types _ types args = Left (CFGEdgeArity 0 (length types) (length args))
+
+cfg-check-edge : List TypedCFGBlock → ScalarContext → TypedCFGEdge → Either CFGCheckError ()
+cfg-check-edge blocks context (CFGEdge target args) =
+  scalar-at target blocks
+    | Nothing = Left (CFGUnknownTarget target)
+    | Just block =
+        let types = cfg-block-params block in
+        if not (nat-equal? (length types) (length args))
+        then Left (CFGEdgeArity target (length types) (length args))
+        else cfg-check-edge-types context types args
+
+cfg-check-branch : List TypedCFGBlock → ScalarContext → TypedCFGEdge → TypedCFGEdge →
+                   Either CFGCheckError ()
+cfg-check-branch blocks context yes no =
+  cfg-check-edge blocks context yes
+    | Left err = Left err
+    | Right _ = cfg-check-edge blocks context no
+
+cfg-check-terminator : TypedCFGFunction → ScalarContext → TypedCFGTerminator → Either CFGCheckError ()
+cfg-check-terminator source context (CFGReturn operand) = cfg-require-type context operand (cfg-result source)
+cfg-check-terminator source context (CFGJump edge) = cfg-check-edge (cfg-blocks source) context edge
+cfg-check-terminator source context (CFGBranch condition yes no) =
+  cfg-require-type context condition ScalarI64
+    | Left err = Left err
+    | Right _ = cfg-check-branch (cfg-blocks source) context yes no
+cfg-check-terminator _ _ CFGTrap = Right ()
+
+cfg-check-block : FPFeature → List ScalarSignature → TypedCFGFunction → TypedCFGBlock →
+                  Either CFGCheckError CheckedCFGBlock
+cfg-check-block feature signatures source block
+  | nat-less? scalar-max-params (length (cfg-block-params block)) ->
+      Left (CFGTooManyParams (length (cfg-block-params block)))
+  | nat-less? scalar-max-locals (length (cfg-block-steps block)) ->
+      Left (CFGTooManySteps (length (cfg-block-steps block)))
+  | otherwise ->
+      cfg-infer-body signatures (cfg-cells source) (ScalarTypes (cfg-params source ++ cfg-block-params block) []) 0 (cfg-block-steps block)
+        | Left err = Left err
+        | Right (CFGBody steps context) =
+            cfg-check-block-final feature source block steps context
+
+cfg-fused-steps-feature? : FPFeature → List CheckedCFGStep → Bool
+cfg-fused-steps-feature? _ [] = True
+cfg-fused-steps-feature? feature (CheckedCFGValue expr _ ∷ rest) =
+  scalar-expression-feature? feature expr and cfg-fused-steps-feature? feature rest
+cfg-fused-steps-feature? feature (_ ∷ rest) = cfg-fused-steps-feature? feature rest
+
+cfg-check-block-final : FPFeature → TypedCFGFunction → TypedCFGBlock → List CheckedCFGStep →
+                        ScalarContext → Either CFGCheckError CheckedCFGBlock
+cfg-check-block-final feature source block steps context
+  | not (cfg-fused-steps-feature? feature steps) -> Left CFGFeatureRejected
+  | not (packed-feature-enabled? feature) and scalar-vector-any? (scalar-context-params context ++ scalar-context-locals context) -> Left CFGFeatureRejected
+  | otherwise ->
+      cfg-check-terminator source context (cfg-block-term block)
+        | Left err = Left err
+        | Right _ = Right (CheckedBlock block context steps)
+
+cfg-check-blocks : FPFeature → List ScalarSignature → TypedCFGFunction → Nat →
+                   List TypedCFGBlock → Either CFGCheckError (List CheckedCFGBlock)
+cfg-check-blocks _ _ _ _ [] = Right []
+cfg-check-blocks feature signatures source ordinal (block ∷ rest) =
+  cfg-check-block feature signatures source block
+    | Left err = Left (CFGBlockFailure ordinal err)
+    | Right checked =
+        cfg-check-blocks feature signatures source (S ordinal) rest
+          | Left err = Left err
+          | Right others = Right (checked ∷ others)
+
+cfg-member? : Nat → List Nat → Bool
+cfg-member? _ [] = False
+cfg-member? value (first ∷ rest) = nat-equal? first value or cfg-member? value rest
+
+| At most 2 * block count + 1 queue pops: each first visit adds at
+| most two successors, and revisits do not extend the queue.
+cfg-reachable : List TypedCFGBlock → Nat → List Nat → List Nat → List Nat
+cfg-reachable _ Z _ visited = visited
+cfg-reachable _ _ [] visited = visited
+cfg-reachable blocks (S fuel) (next ∷ queue) visited
+  | cfg-member? next visited -> cfg-reachable blocks fuel queue visited
+  | otherwise ->
+      scalar-at next blocks
+        | Nothing = cfg-reachable blocks fuel queue visited
+        | Just block = cfg-reachable blocks fuel (cfg-successors (cfg-block-term block) ++ queue) (next ∷ visited)
+
+cfg-first-unreachable : Nat → Nat → List Nat → Maybe Nat
+cfg-first-unreachable Z _ _ = Nothing
+cfg-first-unreachable (S count) ordinal visited
+  | cfg-member? ordinal visited -> cfg-first-unreachable count (S ordinal) visited
+  | otherwise -> Just ordinal
+
+| Per-block homes: params, local values, AND dedicated handoff slots
+| for simultaneous edge transfer. Private cells are counted separately.
+cfg-block-home-count : CheckedCFGBlock → Nat
+cfg-block-home-count block =
+  nat-add (nat-mul 2 (length (cfg-block-params (cfg-checked-block-source block))))
+    (length (scalar-context-locals (cfg-checked-context block)))
+
+cfg-home-count : List CheckedCFGBlock → Nat
+cfg-home-count [] = 0
+cfg-home-count (block ∷ rest) = nat-add (cfg-block-home-count block) (cfg-home-count rest)
+
+cfg-check-finished : TypedCFGFunction → List CheckedCFGBlock → Either CFGCheckError CheckedCFGFunction
+cfg-check-finished source blocks
+  | nat-less? cfg-max-homes (nat-add (length (cfg-params source ++ cfg-cells source)) (cfg-home-count blocks)) ->
+      Left (CFGTooManyHomes (nat-add (length (cfg-params source ++ cfg-cells source)) (cfg-home-count blocks)))
+  | otherwise ->
+      let n = length blocks in
+      cfg-first-unreachable n 0 (cfg-reachable (cfg-blocks source) (S (nat-mul n 2)) [0] [])
+        | Just missing = Left (CFGUnreachable missing)
+        | Nothing = Right (CheckedCFG source blocks)
+
+cfg-check-entry-block : FPFeature → List ScalarSignature → TypedCFGFunction →
+                        List TypedCFGBlock → Either CFGCheckError CheckedCFGFunction
+cfg-check-entry-block _ _ _ [] = Left CFGNoBlocks
+cfg-check-entry-block feature signatures source (block ∷ rest)
+  | not (nat-equal? (length (cfg-block-params block)) 0) -> Left CFGEntryParameters
+  | otherwise ->
+      cfg-check-blocks feature signatures source 0 (block ∷ rest)
+        | Left err = Left err
+        | Right checked = cfg-check-finished source checked
+
+cfg-total-steps : List TypedCFGBlock → Nat
+cfg-total-steps [] = 0
+cfg-total-steps (block ∷ rest) = nat-add (length (cfg-block-steps block)) (cfg-total-steps rest)
+
+cfg-va-steps? : Bool → List ScalarType → List TypedCFGStep → Bool
+cfg-va-steps? _ _ [] = True
+cfg-va-steps? variadic named (CFGValue expr ∷ rest) =
+  scalar-va-scope? variadic named expr and cfg-va-steps? variadic named rest
+cfg-va-steps? variadic named (_ ∷ rest) = cfg-va-steps? variadic named rest
+
+cfg-va-blocks? : Bool → List ScalarType → List TypedCFGBlock → Bool
+cfg-va-blocks? _ _ [] = True
+cfg-va-blocks? variadic named (block ∷ rest) =
+  cfg-va-steps? variadic named (cfg-block-steps block) and cfg-va-blocks? variadic named rest
+
+cfg-check-function : FPFeature → List ScalarSignature → TypedCFGFunction → Either CFGCheckError CheckedCFGFunction
+cfg-check-function feature signatures source
+  | not (scalar-valid-variadic-signature? (cfg-signature source) and
+      cfg-va-blocks? (cfg-variadic? source) (cfg-params source) (cfg-blocks source)) -> Left CFGFeatureRejected
+  | not (scalar-signature-feature? feature (cfg-signature source ∷ signatures)) -> Left CFGWideABIUnavailable
+  | not (scalar-feature-enabled? feature) -> Left CFGFeatureRejected
+  | nat-less? cfg-max-blocks (length (cfg-blocks source)) -> Left (CFGTooManyBlocks (length (cfg-blocks source)))
+  | nat-less? cfg-max-homes (cfg-total-steps (cfg-blocks source)) -> Left (CFGTooManySteps (cfg-total-steps (cfg-blocks source)))
+  | nat-less? scalar-max-params (length (cfg-params source)) -> Left (CFGTooManyParams (length (cfg-params source)))
+  | nat-less? scalar-max-params (length (cfg-cells source)) -> Left (CFGTooManyCells (length (cfg-cells source)))
+  | not (packed-feature-enabled? feature) and scalar-vector-any? (cfg-result source ∷ (cfg-params source ++ cfg-cells source)) ->
+      Left CFGFeatureRejected
+  | otherwise ->
+      encode-linker-name (cfg-owner source)
+        | Left _ = Left (CFGInvalidFunction (cfg-owner source))
+        | Right _ = cfg-check-entry-block feature signatures source (cfg-blocks source)
+
+cfg-check-many : FPFeature → List ScalarSignature → List TypedCFGFunction → Either CFGCheckError (List CheckedCFGFunction)
+cfg-check-many _ _ [] = Right []
+cfg-check-many feature signatures (source ∷ rest) =
+  cfg-check-function feature signatures source
+    | Left err = Left err
+    | Right checked =
+        cfg-check-many feature signatures rest
+          | Left err = Left err
+          | Right others = Right (checked ∷ others)
+
+cfg-names : List TypedCFGFunction → List String
+cfg-names [] = []
+cfg-names (source ∷ rest) = cfg-owner source ∷ cfg-names rest
+
+cfg-check-module : FPFeature → List TypedCFGFunction → Either CFGCheckError (List CheckedCFGFunction)
+cfg-check-module feature sources
+  | not (scalar-feature-enabled? feature) -> Left CFGFeatureRejected
+  | nat-equal? (length sources) 0 -> Left CFGNoFunctions
+  | nat-less? scalar-max-functions (length sources) -> Left CFGTooManyFunctions
+  | otherwise ->
+      first-duplicate-string (cfg-names sources)
+        | Just name = Left (CFGDuplicateFunction name)
+        | Nothing = cfg-check-many feature (cfg-signatures sources) sources

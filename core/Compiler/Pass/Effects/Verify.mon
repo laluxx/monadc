@@ -127,16 +127,24 @@ instruction-declarations _ _ [] = []
 instruction-declarations block index (head ∷ rest) =
   (Declared (effect-definition head) block (DefinedAt index)) ∷ (instruction-declarations block (S index) rest)
 
+effect-definition-append : List EffectDefinition → List EffectDefinition →
+                           List EffectDefinition
+effect-definition-append [] rest = rest
+effect-definition-append (definition ∷ definitions) rest =
+  definition ∷ effect-definition-append definitions rest
+
 block-declarations : EffectBlock → List EffectDefinition
 block-declarations block =
-  (phi-declarations (effect-name block) (effect-phis block)) ++
-  instruction-declarations (effect-name block) 0
-                           (effect-instructions block)
+  effect-definition-append
+    (phi-declarations (effect-name block) (effect-phis block))
+    (instruction-declarations (effect-name block) 0
+      (effect-instructions block))
 
 all-declarations : List EffectBlock → List EffectDefinition
 all-declarations [] = []
 all-declarations (block ∷ rest) =
-  (block-declarations block) ++ all-declarations rest
+  effect-definition-append (block-declarations block)
+    (all-declarations rest)
 
 find-declaration : ValueId → List EffectDefinition → Maybe EffectDefinition
 find-declaration _ [] = Nothing
@@ -192,14 +200,19 @@ close-reachable : Nat → List BlockId → List EffectBlock →
                   Either EffectError (List BlockId)
 close-reachable Z _ _ = Left EffectReachabilityBudget
 close-reachable (S fuel) reachable blocks =
-  canonicalⁿ (reachable ∪ step-reachable reachable blocks)
-    | next = close-reachable-step fuel next blocks (set=? next reachable)
+  close-reachable-next fuel reachable blocks
+    (canonicalⁿ (reachable ∪ step-reachable reachable blocks))
 
 close-reachable-step : Nat → List BlockId → List EffectBlock → Bool →
                        Either EffectError (List BlockId)
 close-reachable-step _ next _ True = Right next
 close-reachable-step fuel next blocks False =
   close-reachable fuel next blocks
+
+close-reachable-next : Nat → List BlockId → List EffectBlock → List BlockId →
+                       Either EffectError (List BlockId)
+close-reachable-next fuel previous blocks next =
+  close-reachable-step fuel next blocks (set=? next previous)
 
 first-unreachable : List BlockId → List BlockId → Maybe BlockId
 first-unreachable [] _ = Nothing
@@ -240,18 +253,26 @@ check-reachability-parameters entry params blocks names =
     | Just repeated = Left (RepeatedEffectParameter repeated)
     | Nothing = check-reachability-targets entry blocks names
 
+finish-reachability-check : List BlockId → List BlockId →
+                            Either EffectError ()
+finish-reachability-check names visited =
+  first-unreachable names visited
+    | Just missing = Left (UnreachableEffectBlock missing)
+    | Nothing = Right ()
+
+close-reachability-targets : BlockId → List EffectBlock → List BlockId →
+                             Either EffectError ()
+close-reachability-targets entry blocks names =
+  close-reachable (S (length blocks)) [entry] blocks
+    | Left err = Left err
+    | Right visited = finish-reachability-check names visited
+
 check-reachability-targets : BlockId → List EffectBlock → List BlockId →
                              Either EffectError ()
 check-reachability-targets entry blocks names =
   check-block-targets names blocks
     | Left err = Left err
-    | Right _ = close-reachable (S (length blocks))
-        [entry] blocks
-        | Left err = Left err
-        | Right visited =
-            first-unreachable names visited
-              | Just missing = Left (UnreachableEffectBlock missing)
-              | Nothing = Right ()
+    | Right _ = close-reachability-targets entry blocks names
 
 
 ;;; IV. Predecessor-identity checks for all phi assignments

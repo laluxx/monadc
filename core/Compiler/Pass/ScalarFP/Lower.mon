@@ -1,0 +1,1019 @@
+;;; Lower.mon --- scalar typed homes, ABI staging and direct SSE2 emission
+;;; No persistent vector register allocation assumptions: values reside
+;;; in typed 8/16/32-byte homes across calls. Scratch registers do not
+;;; carry live SSA state. Outgoing operands are staged from homes.
+;;; Calls with V256 overflow dynamically preserve 32-byte stack alignment;
+;;; ordinary calls keep the established 16-byte layout.
+;;; Every machine opcode is explicit, never an assembly string.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.QwordVector
+import Compiler.IR.FloatConvert
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.TypedWord
+import Compiler.IR.ConstantDiv
+import Compiler.IR.PointerMemory
+import Compiler.Target.X64.PointerMemory
+import Compiler.IR.Vector128
+import Compiler.IR.Vector256
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.QwordVector
+import Compiler.Target.X64.FloatConvert
+import Compiler.Target.X64.VectorFeatures
+import Compiler.Target.X64.VEX
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.PackedExpand
+import Compiler.Target.X64.VectorFold
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VariadicABI
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.TypedWord
+import Compiler.Target.X64.MagicDivide
+import Compiler.Target.X64.FusedFP
+import Compiler.Pass.ScalarFP.ConstantDiv
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Format.ELF64.Write
+
+module Compiler.Pass.ScalarFP.Lower where
+
+data ScalarMachine :: Set
+  ScalarSSE : SSEInstruction → ScalarMachine
+  ScalarPacked : PackedInstruction → ScalarMachine
+  ScalarWide : WideInstruction → ScalarMachine
+  ScalarWideAssign : WideInstruction → EffectiveAddress → ScalarMachine
+  | ABI boundary operations intentionally do not clear live upper halves.
+  ScalarYMMRead : XMM → EffectiveAddress → ScalarMachine
+  ScalarYMMWrite : EffectiveAddress → XMM → ScalarMachine
+  ScalarYMMToPair : ScalarMachine
+  ScalarYMMCaptureHome : EffectiveAddress → ScalarMachine
+  ScalarClearUpper : ScalarMachine
+  ScalarFusedNarrow : FusedForm → FusedKind → ScalarMachine
+  ScalarFusedWide : FusedKind → EffectiveAddress → EffectiveAddress → EffectiveAddress → ScalarMachine
+  ScalarFusedWideAssign : FusedKind → EffectiveAddress → EffectiveAddress → EffectiveAddress → EffectiveAddress → ScalarMachine
+  ScalarQwordBinary : QwordWidth → QwordOperation → EffectiveAddress → EffectiveAddress → ScalarMachine
+  ScalarQwordDivideConstant : QwordWidth → ConstantDivKind → EffectiveAddress → Nat → ScalarMachine
+  ScalarConvertHome : ConvertKind → FPWidth → EffectiveAddress → ScalarMachine
+  ScalarQwordConvert : QwordWidth → ConvertKind → EffectiveAddress → ScalarMachine
+  ScalarTrigHome : FPWidth → FPTrigKind → EffectiveAddress → ScalarMachine
+  ScalarConstantDivision : ConstantDivKind → Nat → ScalarMachine
+  ScalarExternalMemory : PointerMachine → ScalarMachine
+  ScalarWordInstruction : TypedWordInstruction → ScalarMachine
+  ScalarPopcountHome : Bool → EffectiveAddress → ScalarMachine
+  | Post-audit physical allocation only. Source admission never emits this.
+  ScalarMoveWord : GPR → GPR → ScalarMachine
+  ScalarLoadWord : GPR → EffectiveAddress → ScalarMachine
+  ScalarStoreWord : EffectiveAddress → GPR → ScalarMachine
+  ScalarWordBits : Nat → ScalarMachine
+  ScalarEnterFrame : Nat → ScalarMachine
+  ScalarLeaveFrame : ScalarMachine
+  ScalarReserveStack : Nat → ScalarMachine
+  ScalarReleaseStack : Nat → ScalarMachine
+  ScalarReserveAlignedStack : Nat → ScalarMachine
+  ScalarReleaseAlignedStack : Nat → ScalarMachine
+  ScalarPredicateWord : FPPredicate → ScalarMachine
+  ScalarDirectCall : String → ScalarMachine
+  ScalarCodeAddress : String → ScalarMachine
+  ScalarGOTCodeAddress : String → ScalarMachine
+  ScalarDataAddress : String → ScalarMachine
+  ScalarGOTDataAddress : String → ScalarMachine
+  ScalarDataRead : String → ScalarType → ScalarMachine
+  ScalarGOTDataRead : String → ScalarType → ScalarMachine
+  ScalarDataWrite : String → ScalarType → EffectiveAddress → ScalarMachine
+  ScalarGOTDataWrite : String → ScalarType → EffectiveAddress → ScalarMachine
+  ScalarTLSDataAddress : String → ScalarMachine
+  ScalarTLSIEDataAddress : String → ScalarMachine
+  ScalarTLSGDDataAddress : String → ScalarMachine
+  ScalarTLSDataRead : String → ScalarType → ScalarMachine
+  ScalarTLSIEDataRead : String → ScalarType → ScalarMachine
+  ScalarTLSGDDataRead : String → ScalarType → ScalarMachine
+  ScalarTLSDataWrite : String → ScalarType → EffectiveAddress → ScalarMachine
+  ScalarTLSIEDataWrite : String → ScalarType → EffectiveAddress → ScalarMachine
+  ScalarTLSGDDataWrite : String → ScalarType → EffectiveAddress → ScalarMachine
+  | Atomic load and call: staging cannot clobber the target scratch R11.
+  ScalarIndirectTarget : String → EffectiveAddress → ScalarMachine
+  | Atomic variadic call envelope (reserve, typed staging, AL, call, release).
+  ScalarVariadicInvoke : String → Maybe EffectiveAddress → List ScalarType → List ScalarType →
+                         List EffectiveAddress → ScalarMachine
+  ScalarVASave : Nat → ScalarMachine
+  ScalarVAInit : Nat → List ScalarType → ScalarMachine
+  ScalarVARead : ScalarType → EffectiveAddress → ScalarMachine
+  ScalarVACopyHomes : EffectiveAddress → EffectiveAddress → ScalarMachine
+
+data ScalarLowerError :: Set
+  ScalarEncodingError : FieldError → ScalarLowerError
+  ScalarLowerShape : ScalarLowerError
+  ScalarLowerPacked : PackedShape → ScalarLowerError
+  ScalarLowerMissingCallee : String → ScalarLowerError
+  ScalarLowerBadFrame : Nat → ScalarLowerError
+  ScalarLowerTooMuchText : Nat → ScalarLowerError
+
+scalar-home-index : Nat → ScalarOperand → Nat
+scalar-home-index _ (FPParameter index) = index
+scalar-home-index params (FPLocal index) = nat-add params index
+
+scalar-home : ScalarHomePlan → ScalarOperand → EffectiveAddress
+scalar-home plan operand = scalar-plan-address plan (scalar-home-index (scalar-home-param-count plan) operand)
+
+scalar-load-result : ScalarType → EffectiveAddress → List ScalarMachine
+scalar-load-result ScalarI64 address = [ScalarLoadWord RAX address]
+scalar-load-result ScalarPtr address = [ScalarLoadWord RAX address]
+scalar-load-result ScalarF32 address = [ScalarSSE (ScalarMove Binary32 XMM0 (FPMemorySource address))]
+scalar-load-result ScalarF64 address = [ScalarSSE (ScalarMove Binary64 XMM0 (FPMemorySource address))]
+scalar-load-result (ScalarVector128 _) address = [ScalarPacked (PackedLoad XMM0 address)]
+scalar-load-result (ScalarVector256 _) address = [ScalarWide (WideLoad address)]
+
+scalar-save-result : ScalarType → EffectiveAddress → List ScalarMachine
+scalar-save-result ScalarI64 address = [ScalarStoreWord address RAX]
+scalar-save-result ScalarPtr address = [ScalarStoreWord address RAX]
+scalar-save-result ScalarF32 address = [ScalarSSE (ScalarStore Binary32 address XMM0)]
+scalar-save-result ScalarF64 address = [ScalarSSE (ScalarStore Binary64 address XMM0)]
+scalar-save-result (ScalarVector128 _) address = [ScalarPacked (PackedStore address XMM0)]
+scalar-save-result (ScalarVector256 _) address = [ScalarWide (WideStore address)]
+
+| The caller captures a completed source binding/copy into its home.
+| The assign macro has no observable scratch-register result. This is
+| the only place that permits YMM publication fusion.
+| Replace only a terminal ABI-result conversion, not an arbitrary
+| local macro. A call binding can store YMM0 directly before clearing.
+scalar-capture-call-tail : EffectiveAddress → List ScalarMachine → Maybe (List ScalarMachine)
+scalar-capture-call-tail destination [(ScalarYMMToPair)] = Just [ScalarYMMCaptureHome destination]
+scalar-capture-call-tail destination (instruction ∷ rest) =
+  scalar-capture-call-tail destination rest
+    | Nothing = Nothing
+    | Just code = Just (instruction ∷ code)
+scalar-capture-call-tail _ [] = Nothing
+
+scalar-capture-result : ScalarType → EffectiveAddress → List ScalarMachine → List ScalarMachine
+scalar-capture-result (ScalarVector256 _) destination [(ScalarFusedWide kind left right addend)] =
+  [ScalarFusedWideAssign kind left right addend destination]
+scalar-capture-result (ScalarVector256 _) destination [(ScalarWide producer)]
+  | wide-producer? producer -> [ScalarWideAssign producer destination]
+scalar-capture-result (ScalarVector256 shape) destination code =
+  scalar-capture-call-tail destination code
+    | Just fused = fused
+    | Nothing = _++_ code (scalar-save-result (ScalarVector256 shape) destination)
+scalar-capture-result representation destination code = _++_ code (scalar-save-result representation destination)
+
+;;; I. Snapshot actual incoming parameters into disjoint immutable homes
+
+scalar-snapshot-word : EffectiveAddress → ScalarLocation → Either ScalarLowerError (List ScalarMachine)
+scalar-snapshot-word home (ScalarGPR reg) =
+  Right [ScalarStoreWord home reg]
+scalar-snapshot-word home (ScalarStack index) =
+  Right [ScalarLoadWord RAX (scalar-incoming-address index),
+         ScalarStoreWord home RAX]
+scalar-snapshot-word _ _ = Left ScalarLowerShape
+
+scalar-snapshot-float : FPWidth → EffectiveAddress → ScalarLocation → Either ScalarLowerError (List ScalarMachine)
+scalar-snapshot-float width home (ScalarXMM reg) =
+  Right [ScalarSSE (ScalarStore width home reg)]
+scalar-snapshot-float width home (ScalarStack index) =
+  Right [ScalarSSE (ScalarMove width XMM15 (FPMemorySource (scalar-incoming-address index))),
+         ScalarSSE (ScalarStore width home XMM15)]
+scalar-snapshot-float _ _ _ = Left ScalarLowerShape
+
+scalar-snapshot : ScalarType → EffectiveAddress → ScalarLocation → Either ScalarLowerError (List ScalarMachine)
+scalar-snapshot ScalarI64 home location = scalar-snapshot-word home location
+scalar-snapshot ScalarPtr home location = scalar-snapshot-word home location
+scalar-snapshot ScalarF32 home location = scalar-snapshot-float Binary32 home location
+scalar-snapshot ScalarF64 home location = scalar-snapshot-float Binary64 home location
+scalar-snapshot (ScalarVector128 _) home (ScalarXMM register) =
+  Right [ScalarPacked (PackedStore home register)]
+scalar-snapshot (ScalarVector128 _) home (ScalarStack index) =
+  Right [ScalarPacked (PackedLoad XMM15 (scalar-incoming-address index)),
+         ScalarPacked (PackedStore home XMM15)]
+scalar-snapshot (ScalarVector128 _) _ _ = Left ScalarLowerShape
+scalar-snapshot (ScalarVector256 _) home (ScalarYMM register) =
+  Right [ScalarYMMWrite home register]
+scalar-snapshot (ScalarVector256 _) home (ScalarStack index) =
+  Right [ScalarYMMRead XMM15 (scalar-incoming-address index),ScalarYMMWrite home XMM15]
+scalar-snapshot (ScalarVector256 _) _ _ = Left ScalarLowerShape
+
+scalar-snapshot-many : ScalarHomePlan → Nat → List ScalarType → List ScalarLocation →
+                       Either ScalarLowerError (List ScalarMachine)
+scalar-snapshot-many _ _ [] [] = Right []
+scalar-snapshot-many plan index (representation ∷ representations) (location ∷ locations) =
+  scalar-snapshot representation (scalar-plan-address plan index) location
+    | Left err = Left err
+    | Right first =
+        scalar-snapshot-many plan (S index) representations locations
+          | Left err = Left err
+          | Right rest = Right (first ++ rest)
+scalar-snapshot-many _ _ _ _ = Left ScalarLowerShape
+
+| All upper halves must survive until the final incoming YMM has been
+| captured. Clearing per argument corrupts subsequent vector parameters.
+scalar-snapshot-cleanup : List ScalarType → List ScalarMachine
+scalar-snapshot-cleanup types
+  | scalar-wide-any? types -> [ScalarClearUpper]
+  | otherwise -> []
+
+;;; II. Outgoing calls use scratch registers outside both argument banks.
+;;; Interleaving stack and register staging cannot overwrite a loaded
+;;; ABI argument; stack staging uses only RAX and XMM15.
+
+scalar-send-word : EffectiveAddress → ScalarLocation → Either ScalarLowerError (List ScalarMachine)
+scalar-send-word address (ScalarGPR reg) = Right [ScalarLoadWord reg address]
+scalar-send-word address (ScalarStack index) =
+  Right [ScalarLoadWord RAX address, ScalarStoreWord (scalar-outgoing-address index) RAX]
+scalar-send-word _ _ = Left ScalarLowerShape
+
+scalar-send-float : FPWidth → EffectiveAddress → ScalarLocation → Either ScalarLowerError (List ScalarMachine)
+scalar-send-float width address (ScalarXMM reg) =
+  Right [ScalarSSE (ScalarMove width reg (FPMemorySource address))]
+scalar-send-float width address (ScalarStack index) =
+  Right [ScalarSSE (ScalarMove width XMM15 (FPMemorySource address)),
+         ScalarSSE (ScalarStore width (scalar-outgoing-address index) XMM15)]
+scalar-send-float _ _ _ = Left ScalarLowerShape
+
+scalar-send : ScalarType → EffectiveAddress → ScalarLocation → Either ScalarLowerError (List ScalarMachine)
+scalar-send ScalarI64 address location = scalar-send-word address location
+scalar-send ScalarPtr address location = scalar-send-word address location
+scalar-send ScalarF32 address location = scalar-send-float Binary32 address location
+scalar-send ScalarF64 address location = scalar-send-float Binary64 address location
+scalar-send (ScalarVector128 _) address (ScalarXMM register) =
+  Right [ScalarPacked (PackedLoad register address)]
+scalar-send (ScalarVector128 _) address (ScalarStack index) =
+  Right [ScalarPacked (PackedLoad XMM15 address),
+         ScalarPacked (PackedStore (scalar-outgoing-address index) XMM15)]
+scalar-send (ScalarVector128 _) _ _ = Left ScalarLowerShape
+scalar-send (ScalarVector256 _) address (ScalarYMM register) =
+  Right [ScalarYMMRead register address]
+scalar-send (ScalarVector256 _) address (ScalarStack index) =
+  Right [ScalarYMMRead XMM15 address,ScalarYMMWrite (scalar-outgoing-address index) XMM15]
+scalar-send (ScalarVector256 _) _ _ = Left ScalarLowerShape
+
+scalar-send-many : ScalarHomePlan → List ScalarType → List ScalarOperand → List ScalarLocation →
+                   Either ScalarLowerError (List ScalarMachine)
+scalar-send-many _ [] [] [] = Right []
+scalar-send-many params (representation ∷ representations) (arg ∷ args) (location ∷ locations) =
+  scalar-send representation (scalar-home params arg) location
+    | Left err = Left err
+    | Right first =
+        scalar-send-many params representations args locations
+          | Left err = Left err
+          | Right rest = Right (first ++ rest)
+scalar-send-many _ _ _ _ = Left ScalarLowerShape
+
+scalar-reserve-plan : ScalarABIPlan → ScalarMachine
+scalar-reserve-plan plan
+  | scalar-wide-stack? plan -> ScalarReserveAlignedStack (scalar-outgoing-size plan)
+  | otherwise -> ScalarReserveStack (scalar-outgoing-size plan)
+
+scalar-release-plan : ScalarABIPlan → ScalarMachine
+scalar-release-plan plan
+  | scalar-wide-stack? plan -> ScalarReleaseAlignedStack (scalar-outgoing-size plan)
+  | otherwise -> ScalarReleaseStack (scalar-outgoing-size plan)
+
+scalar-call-result : ScalarType → List ScalarMachine
+scalar-call-result (ScalarVector256 _) = [ScalarYMMToPair]
+scalar-call-result _ = []
+
+scalar-abi-return : ScalarType → EffectiveAddress → List ScalarMachine
+scalar-abi-return (ScalarVector256 _) address = [ScalarYMMRead XMM0 address]
+scalar-abi-return representation address = scalar-load-result representation address
+
+scalar-variadic-homes : ScalarHomePlan → List ScalarOperand → List EffectiveAddress
+scalar-variadic-homes _ [] = []
+scalar-variadic-homes homes (arg ∷ rest) = scalar-home homes arg ∷ scalar-variadic-homes homes rest
+
+scalar-variadic-target-home : ScalarHomePlan → Maybe ScalarOperand → Maybe EffectiveAddress
+scalar-variadic-target-home _ Nothing = Nothing
+scalar-variadic-target-home homes (Just target) = Just (scalar-home homes target)
+
+scalar-entry-machines : Bool → Nat → List ScalarMachine
+scalar-entry-machines True frame = [ScalarEnterFrame (variadic-frame-size True frame),ScalarVASave frame]
+scalar-entry-machines False frame = [ScalarEnterFrame frame]
+
+scalar-lower-call : List ScalarSignature → ScalarHomePlan → String → List ScalarOperand →
+                    Either ScalarLowerError (List ScalarMachine)
+scalar-lower-call signatures params owner args =
+  scalar-find-signature owner signatures
+    | Nothing = Left (ScalarLowerMissingCallee owner)
+    | Just (ScalarContract _ representations result) =
+        let plan = scalar-classify representations in
+        scalar-send-many params representations args (scalar-argument-locations plan)
+          | Left err = Left err
+          | Right staging =
+              Right ([(scalar-reserve-plan plan)] ++ staging ++
+                     [ScalarDirectCall owner, scalar-release-plan plan] ++ scalar-call-result result)
+    | Just _ = Left (ScalarLowerMissingCallee owner)
+
+scalar-lower-indirect : List ScalarSignature → ScalarHomePlan → String → ScalarOperand →
+                        List ScalarOperand → Either ScalarLowerError (List ScalarMachine)
+scalar-lower-indirect signatures homes prototype target args =
+  scalar-find-signature prototype signatures
+    | Nothing = Left (ScalarLowerMissingCallee prototype)
+    | Just (ScalarContract _ representations result) =
+        let plan = scalar-classify representations in
+        scalar-send-many homes representations args (scalar-argument-locations plan)
+          | Left err = Left err
+          | Right staging =
+              Right ([(scalar-reserve-plan plan)] ++ staging ++
+                [ScalarIndirectTarget prototype (scalar-home homes target),scalar-release-plan plan] ++
+                 scalar-call-result result)
+    | Just _ = Left (ScalarLowerMissingCallee prototype)
+
+;;; III. Expression selection. Values are captured to their home after
+;;; every instruction, including CALL's architectural return register.
+
+scalar-fp-memory : ScalarHomePlan → ScalarOperand → FPSource
+scalar-fp-memory params operand = FPMemorySource (scalar-home params operand)
+
+scalar-load-fp : FPWidth → ScalarHomePlan → ScalarOperand → ScalarMachine
+scalar-load-fp width params operand = ScalarSSE (ScalarMove width XMM0 (scalar-fp-memory params operand))
+
+scalar-lower-literal : ScalarType → Nat → List ScalarMachine
+scalar-lower-literal ScalarI64 bits = [ScalarWordBits bits]
+scalar-lower-literal ScalarPtr bits = [ScalarWordBits bits]
+scalar-lower-literal ScalarF32 bits = [ScalarWordBits bits, ScalarSSE (ScalarBitsIn Binary32 XMM0 RAX)]
+scalar-lower-literal ScalarF64 bits = [ScalarWordBits bits, ScalarSSE (ScalarBitsIn Binary64 XMM0 RAX)]
+scalar-lower-literal (ScalarVector128 _) bits =
+  divide-positive bits 18446744073709551616
+    | Divided high low =
+        [ScalarWordBits low, ScalarSSE (ScalarBitsIn Binary64 XMM0 RAX),
+         ScalarWordBits high, ScalarSSE (ScalarBitsIn Binary64 XMM15 RAX),
+         ScalarPacked (PackedInteger PUnpackLowQ XMM0 XMM15)]
+
+scalar-lower-literal (ScalarVector256 shape) bits =
+  divide-positive bits 340282366920938463463374607431768211456
+    | Divided high low =
+        scalar-lower-literal (ScalarVector128 (wide-half-shape shape)) low ++
+        [ScalarPacked (PackedMoveReg XMM8 XMM0)] ++
+        scalar-lower-literal (ScalarVector128 (wide-half-shape shape)) high ++
+        [ScalarPacked (PackedMoveReg XMM10 XMM0),ScalarPacked (PackedMoveReg XMM0 XMM8)]
+
+;;; Packed expansions consume only physical scratch registers. MOVDQU
+;;; loads before any packed arithmetic also cover deliberately unaligned
+;;; incoming slots; no legacy SSE aligned-memory arithmetic assumption.
+
+scalar-wrap-packed : List PackedInstruction → List ScalarMachine
+scalar-wrap-packed [] = []
+scalar-wrap-packed (instruction ∷ rest) = ScalarPacked instruction ∷ scalar-wrap-packed rest
+
+scalar-packed-load : ScalarHomePlan → XMM → ScalarOperand → ScalarMachine
+scalar-packed-load plan register operand = ScalarPacked (PackedLoad register (scalar-home plan operand))
+
+scalar-packed-pair : ScalarHomePlan → Bool → ScalarOperand → ScalarOperand → List ScalarMachine
+scalar-packed-pair plan False left right = [scalar-packed-load plan XMM0 left,scalar-packed-load plan XMM15 right]
+scalar-packed-pair plan True left right = [scalar-packed-load plan XMM0 right,scalar-packed-load plan XMM15 left]
+
+scalar-packed-finish : PackedShape → List ScalarMachine → Maybe (List PackedInstruction) →
+                       Either ScalarLowerError (List ScalarMachine)
+scalar-packed-finish shape _ Nothing = Left (ScalarLowerPacked shape)
+scalar-packed-finish _ loads (Just code) = Right (loads ++ scalar-wrap-packed code)
+
+scalar-extract-word : Nat → List ScalarMachine
+scalar-extract-word Z = [ScalarSSE (ScalarBitsOut Binary64 RAX XMM0)]
+scalar-extract-word _ = [ScalarPacked (PackedByteShiftRight XMM0 8), ScalarSSE (ScalarBitsOut Binary64 RAX XMM0)]
+
+scalar-insert-word : Nat → List ScalarMachine
+scalar-insert-word Z =
+  [ScalarPacked (PackedByteShiftRight XMM0 8),
+   ScalarPacked (PackedInteger PUnpackLowQ XMM15 XMM0),
+   ScalarPacked (PackedMoveReg XMM0 XMM15)]
+scalar-insert-word _ = [ScalarPacked (PackedInteger PUnpackLowQ XMM0 XMM15)]
+
+| Integer reduction is modular i64 addition. Floating reduction is
+| explicitly left-to-right lane order, not an associative reassociation.
+scalar-packed-reduce : PackedShape → ScalarMachine → Either ScalarLowerError (List ScalarMachine)
+scalar-packed-reduce I64x2 load =
+  Right [load,ScalarPacked (PackedMoveReg XMM15 XMM0),ScalarPacked (PackedByteShiftRight XMM15 8),
+   ScalarPacked (PackedInteger PAddQ XMM0 XMM15),ScalarSSE (ScalarBitsOut Binary64 RAX XMM0)]
+scalar-packed-reduce F64x2 load =
+  Right [load,ScalarPacked (PackedMoveReg XMM15 XMM0),ScalarPacked (PackedByteShiftRight XMM15 8),
+   ScalarSSE (ScalarArithmetic Binary64 FPAdd XMM0 (XMMSource XMM15))]
+scalar-packed-reduce F32x4 load =
+  Right [load,ScalarPacked (PackedMoveReg XMM15 XMM0),
+   ScalarPacked (PackedShuffleDwords XMM14 XMM15 85),
+   ScalarSSE (ScalarArithmetic Binary32 FPAdd XMM0 (XMMSource XMM14)),
+   ScalarPacked (PackedShuffleDwords XMM14 XMM15 170),
+   ScalarSSE (ScalarArithmetic Binary32 FPAdd XMM0 (XMMSource XMM14)),
+   ScalarPacked (PackedShuffleDwords XMM14 XMM15 255),
+   ScalarSSE (ScalarArithmetic Binary32 FPAdd XMM0 (XMMSource XMM14))]
+scalar-packed-reduce shape _ = Left (ScalarLowerPacked shape)
+
+;;; Wide operations use XMM0 / XMM10 at the machine boundary. Scratch
+;;; registers XMM8 and XMM15 are not persistent values. Ordered F64
+;;; reduction accumulates all four lanes in source order without
+;;; reassociation even on targets supporting native AVX.
+scalar-wide-extract : Nat → List ScalarMachine
+scalar-wide-extract lane
+  | nat-leq? 2 lane -> [ScalarPacked (PackedMoveReg XMM0 XMM10)] ++ scalar-extract-word (nat-sub lane 2)
+  | otherwise -> scalar-extract-word lane
+
+scalar-wide-insert : Nat → List ScalarMachine
+scalar-wide-insert lane
+  | nat-leq? 2 lane ->
+      [ScalarPacked (PackedMoveReg XMM8 XMM0),ScalarPacked (PackedMoveReg XMM0 XMM10)] ++
+      scalar-insert-word (nat-sub lane 2) ++
+      [ScalarPacked (PackedMoveReg XMM10 XMM0),ScalarPacked (PackedMoveReg XMM0 XMM8)]
+  | otherwise -> scalar-insert-word lane
+
+scalar-wide-reduce : WideShape → List ScalarMachine
+scalar-wide-reduce I64x4 =
+  [ScalarPacked (PackedInteger PAddQ XMM0 XMM10),
+   ScalarPacked (PackedMoveReg XMM15 XMM0),
+   ScalarPacked (PackedByteShiftRight XMM15 8),
+   ScalarPacked (PackedInteger PAddQ XMM0 XMM15),
+   ScalarSSE (ScalarBitsOut Binary64 RAX XMM0)]
+scalar-wide-reduce F64x4 =
+  [ScalarPacked (PackedMoveReg XMM15 XMM0),
+   ScalarPacked (PackedByteShiftRight XMM15 8),
+   ScalarSSE (ScalarArithmetic Binary64 FPAdd XMM0 (XMMSource XMM15)),
+   ScalarSSE (ScalarArithmetic Binary64 FPAdd XMM0 (XMMSource XMM10)),
+   ScalarPacked (PackedByteShiftRight XMM10 8),
+   ScalarSSE (ScalarArithmetic Binary64 FPAdd XMM0 (XMMSource XMM10))]
+
+scalar-wide-split : WideHalf → List ScalarMachine
+scalar-wide-split WideLow = []
+scalar-wide-split WideHigh = [ScalarPacked (PackedMoveReg XMM0 XMM10)]
+
+scalar-lower-expression : List ScalarSignature → ScalarHomePlan → ScalarType → ScalarExpression →
+                          Either ScalarLowerError (List ScalarMachine)
+scalar-lower-expression _ _ _ (ScalarBits representation bits) =
+  Right (scalar-lower-literal representation bits)
+scalar-lower-expression _ params representation (ScalarCopy operand) =
+  Right (scalar-load-result representation (scalar-home params operand))
+scalar-lower-expression _ plan _ (ScalarPointerFromWord operand) =
+  Right (scalar-load-result ScalarI64 (scalar-home plan operand))
+scalar-lower-expression _ plan _ (ScalarPointerToWord operand) =
+  Right (scalar-load-result ScalarPtr (scalar-home plan operand))
+scalar-lower-expression _ plan _ (ScalarPointerOffset scale displacement base index) =
+  Right [ScalarExternalMemory (PointerAddressOf scale displacement (scalar-home plan base) (scalar-home plan index))]
+scalar-lower-expression _ plan _ (ScalarPointerLoad representation base) =
+  Right [ScalarExternalMemory (PointerRead representation (scalar-home plan base))]
+scalar-lower-expression _ plan _ (ScalarPointerStore representation base value) =
+  Right [ScalarExternalMemory (PointerWrite representation (scalar-home plan base) (scalar-home plan value))]
+scalar-lower-expression _ plan _ (ScalarPointerLoadSmall width extension base) =
+  Right [ScalarExternalMemory (PointerReadSmall width extension (scalar-home plan base))]
+scalar-lower-expression _ plan _ (ScalarPointerStoreSmall width base value) =
+  Right [ScalarExternalMemory (PointerWriteSmall width (scalar-home plan base) (scalar-home plan value))]
+scalar-lower-expression _ plan _ (ScalarPointerGather policy base offsets) =
+  Right [ScalarExternalMemory (PointerGatherQWords policy (scalar-home plan base) (scalar-home plan offsets))]
+scalar-lower-expression _ params _ (ScalarBinary width operation left right) =
+  Right [scalar-load-fp width params left,
+         ScalarSSE (ScalarArithmetic width operation XMM0 (scalar-fp-memory params right))]
+scalar-lower-expression _ plan _ (ScalarFused width kind left right addend) =
+  Right [scalar-load-fp width plan left,
+    ScalarSSE (ScalarMove width XMM15 (scalar-fp-memory plan right)),
+    ScalarSSE (ScalarMove width XMM14 (scalar-fp-memory plan addend)),
+    ScalarFusedNarrow (FusedScalarForm width) kind]
+scalar-lower-expression _ plan _ (VectorFused shape kind left right addend) =
+  packed-fp-width shape
+    | Nothing = Left (ScalarLowerPacked shape)
+    | Just width = Right [scalar-packed-load plan XMM0 left,scalar-packed-load plan XMM15 right,
+      scalar-packed-load plan XMM14 addend,ScalarFusedNarrow (FusedPacked128Form width) kind]
+scalar-lower-expression _ plan _ (WideFused shape kind left right addend)
+  | not (wide-float? shape) -> Left ScalarLowerShape
+  | otherwise -> Right [ScalarFusedWide kind (scalar-home plan left) (scalar-home plan right) (scalar-home plan addend)]
+scalar-lower-expression _ params _ (ScalarRoot width operand) =
+  Right [ScalarSSE (ScalarSqrt width XMM0 (scalar-fp-memory params operand))]
+scalar-lower-expression _ params _ (ScalarCompare width predicate left right) =
+  Right [scalar-load-fp width params left,
+         ScalarSSE (ScalarUCompare width XMM0 (scalar-fp-memory params right)),
+         ScalarPredicateWord predicate]
+scalar-lower-expression _ params _ (ScalarSignedToFloat width operand) =
+  Right [ScalarLoadWord RAX (scalar-home params operand),
+         ScalarSSE (ScalarFromSigned64 width XMM0 RAX)]
+scalar-lower-expression _ params _ (ScalarFloatToSigned width operand) =
+  Right [scalar-load-fp width params operand,
+         ScalarSSE (ScalarTruncateSigned64 width RAX XMM0)]
+scalar-lower-expression _ plan _ (ScalarUnsignedToFloat width operand) =
+  Right [ScalarConvertHome ConvertUnsignedToFP width (scalar-home plan operand)]
+scalar-lower-expression _ plan _ (ScalarFloatToUnsigned width operand) =
+  Right [ScalarConvertHome ConvertFPToUnsigned width (scalar-home plan operand)]
+scalar-lower-expression _ plan _ (ScalarTrig width kind operand) =
+  Right [ScalarTrigHome width kind (scalar-home plan operand)]
+scalar-lower-expression _ plan _ (QwordConvert width kind operand) =
+  Right [ScalarQwordConvert width kind (scalar-home plan operand)]
+scalar-lower-expression _ params _ (ScalarExtend operand) =
+  Right [ScalarSSE (ScalarWiden32 XMM0 (scalar-fp-memory params operand))]
+scalar-lower-expression _ params _ (ScalarRound32 operand) =
+  Right [ScalarSSE (ScalarNarrow64 XMM0 (scalar-fp-memory params operand))]
+scalar-lower-expression _ params _ (ScalarReinterpretIn width operand) =
+  Right [ScalarLoadWord RAX (scalar-home params operand),
+         ScalarSSE (ScalarBitsIn width XMM0 RAX)]
+scalar-lower-expression _ params _ (ScalarReinterpretOut width operand) =
+  Right [scalar-load-fp width params operand,
+         ScalarSSE (ScalarBitsOut width RAX XMM0)]
+scalar-lower-expression _ plan _ (VectorBinary shape operation left right) =
+  scalar-packed-finish shape (scalar-packed-pair plan False left right)
+    (expand-packed-binary shape operation)
+scalar-lower-expression _ plan _ (VectorRoot shape operand) =
+  packed-fp-width shape
+    | Nothing = Left (ScalarLowerPacked shape)
+    | Just width = Right [scalar-packed-load plan XMM0 operand,
+                          ScalarPacked (PackedSquareRoot width XMM0 XMM0)]
+scalar-lower-expression _ plan _ (VectorIntCompare shape predicate left right) =
+  scalar-packed-finish shape (scalar-packed-pair plan (packed-reversed-predicate? predicate) left right)
+    (expand-packed-int-compare shape predicate)
+scalar-lower-expression _ plan _ (VectorFloatCompare shape predicate left right) =
+  scalar-packed-finish shape (scalar-packed-pair plan (packed-fp-reverse? predicate) left right)
+    (expand-packed-fp-compare shape predicate)
+scalar-lower-expression _ plan _ (VectorShift shape operation operand count) =
+  scalar-packed-finish shape [(scalar-packed-load plan XMM0 operand)] (expand-packed-shift shape operation count)
+scalar-lower-expression _ plan _ (VectorShuffle32 _ operand control) =
+  Right [scalar-packed-load plan XMM0 operand, ScalarPacked (PackedShuffleDwords XMM0 XMM0 control)]
+scalar-lower-expression _ plan _ (VectorSelect _ mask yes no) =
+  Right ([scalar-packed-load plan XMM0 mask,scalar-packed-load plan XMM15 yes,
+          scalar-packed-load plan XMM14 no] ++ scalar-wrap-packed expand-packed-select)
+scalar-lower-expression _ plan _ (VectorExtract64 _ operand lane) =
+  Right ([(scalar-packed-load plan XMM0 operand)] ++ scalar-extract-word lane)
+scalar-lower-expression _ plan _ (VectorInsert64 _ operand word lane) =
+  Right ([scalar-packed-load plan XMM0 operand, ScalarLoadWord RAX (scalar-home plan word),
+          ScalarSSE (ScalarBitsIn Binary64 XMM15 RAX)] ++ scalar-insert-word lane)
+scalar-lower-expression _ plan _ (VectorSplat64 _ word) =
+  Right [ScalarLoadWord RAX (scalar-home plan word),ScalarSSE (ScalarBitsIn Binary64 XMM0 RAX),
+         ScalarPacked (PackedInteger PUnpackLowQ XMM0 XMM0)]
+scalar-lower-expression _ plan _ (VectorReinterpret _ _ operand) =
+  Right [(scalar-packed-load plan XMM0 operand)]
+scalar-lower-expression _ plan _ (VectorQwordFold op operand) =
+  Right (scalar-packed-load plan XMM0 operand ∷ scalar-wrap-packed (expand-packed-fold op))
+scalar-lower-expression _ plan _ (WideGatherPrivate table offsets) =
+  Right [ScalarWide (WidePrivateGather (scalar-home plan table) (scalar-home plan offsets))]
+scalar-lower-expression _ plan _ (WideQwordFold op operand) =
+  Right [ScalarWide (WideFold op (scalar-home plan operand))]
+scalar-lower-expression _ plan _ (VectorReduceAdd shape operand) =
+  scalar-packed-reduce shape (scalar-packed-load plan XMM0 operand)
+scalar-lower-expression _ plan _ (WideBinary shape op left right) =
+  Right [ScalarWide (WideArithmetic shape op (scalar-home plan left) (scalar-home plan right))]
+scalar-lower-expression _ plan _ (WideRoot _ operand) =
+  Right [ScalarWide (WideSquareRoot (scalar-home plan operand))]
+scalar-lower-expression _ plan _ (WideIntCompare pred left right) =
+  Right [ScalarWide (WideIntegerMask pred (scalar-home plan left) (scalar-home plan right))]
+scalar-lower-expression _ plan _ (WideFloatCompare pred left right) =
+  Right [ScalarWide (WideFloatingMask pred (scalar-home plan left) (scalar-home plan right))]
+scalar-lower-expression _ plan _ (WideShift op operand count) =
+  Right [ScalarWide (WideImmediateShift op (scalar-home plan operand) count)]
+scalar-lower-expression _ plan _ (WideShuffle32 _ operand control) =
+  Right [ScalarWide (WideLaneShuffle (scalar-home plan operand) control)]
+scalar-lower-expression _ plan _ (WidePermute64 _ operand control) =
+  Right [ScalarWide (WideQwordPermute (scalar-home plan operand) control)]
+scalar-lower-expression _ plan _ (WideSelect _ mask yes no) =
+  Right [ScalarWide (WideBitSelect (scalar-home plan mask) (scalar-home plan yes) (scalar-home plan no))]
+scalar-lower-expression _ plan _ (WideExtract64 _ operand lane) =
+  Right ([ScalarWide (WideLoad (scalar-home plan operand))] ++ scalar-wide-extract lane)
+scalar-lower-expression _ plan _ (WideInsert64 _ operand word lane) =
+  Right ([ScalarWide (WideLoad (scalar-home plan operand)),
+          ScalarLoadWord RAX (scalar-home plan word),
+          ScalarSSE (ScalarBitsIn Binary64 XMM15 RAX)] ++ scalar-wide-insert lane)
+scalar-lower-expression _ plan _ (WideSplat64 _ word) =
+  Right [ScalarLoadWord RAX (scalar-home plan word),
+         ScalarSSE (ScalarBitsIn Binary64 XMM0 RAX),
+         ScalarPacked (PackedInteger PUnpackLowQ XMM0 XMM0),
+         ScalarPacked (PackedMoveReg XMM10 XMM0)]
+scalar-lower-expression _ plan _ (WideReinterpret _ _ operand) =
+  Right [ScalarWide (WideLoad (scalar-home plan operand))]
+scalar-lower-expression _ plan _ (WideReduceAdd shape operand) =
+  Right ([ScalarWide (WideLoad (scalar-home plan operand))] ++ scalar-wide-reduce shape)
+scalar-lower-expression _ plan _ (WideJoin _ low high) =
+  Right [scalar-packed-load plan XMM0 low,scalar-packed-load plan XMM10 high]
+scalar-lower-expression _ plan _ (WideSplit _ half operand) =
+  Right ([ScalarWide (WideLoad (scalar-home plan operand))] ++ scalar-wide-split half)
+scalar-lower-expression _ plan _ (ScalarWordDivideConstant kind operand bits) =
+  Right [ScalarLoadWord RAX (scalar-home plan operand),ScalarConstantDivision kind bits]
+scalar-lower-expression _ plan _ (QwordBinary width op left right) =
+  Right [ScalarQwordBinary width op (scalar-home plan left) (scalar-home plan right)]
+scalar-lower-expression _ plan _ (QwordDivideConstant width kind operand bits) =
+  Right [ScalarQwordDivideConstant width kind (scalar-home plan operand) bits]
+scalar-lower-expression _ plan _ (ScalarWordBinary op left right) =
+  Right [ScalarLoadWord RAX (scalar-home plan left),ScalarLoadWord RCX (scalar-home plan right),
+         ScalarWordInstruction (TypedWordALU op)]
+scalar-lower-expression _ plan _ (ScalarWordCompare pred left right) =
+  Right [ScalarLoadWord RAX (scalar-home plan left),ScalarLoadWord RCX (scalar-home plan right),
+         ScalarWordInstruction (TypedWordCompare pred)]
+scalar-lower-expression _ plan _ (ScalarWordRotate32 left right) =
+  Right [ScalarLoadWord RAX (scalar-home plan left),ScalarLoadWord RCX (scalar-home plan right),
+         ScalarWordInstruction TypedWordROR32]
+scalar-lower-expression _ plan _ (ScalarWordUnary WordPopcount64 operand) =
+  Right [ScalarPopcountHome True (scalar-home plan operand)]
+scalar-lower-expression _ plan _ (ScalarWordUnary WordPopcountLow32 operand) =
+  Right [ScalarPopcountHome False (scalar-home plan operand)]
+scalar-lower-expression _ plan _ (ScalarWordUnary op operand) =
+  Right [ScalarLoadWord RAX (scalar-home plan operand),ScalarWordInstruction (TypedWordUnaryOp op)]
+scalar-lower-expression _ _ _ (ScalarFunctionAddress name) = Right [ScalarCodeAddress name]
+scalar-lower-expression _ _ _ (ScalarGOTFunctionAddress name) = Right [ScalarGOTCodeAddress name]
+scalar-lower-expression _ _ _ (ScalarGlobalAddress name) = Right [ScalarDataAddress name]
+scalar-lower-expression _ _ _ (ScalarGOTGlobalAddress name) = Right [ScalarGOTDataAddress name]
+scalar-lower-expression _ _ _ (ScalarGlobalLoad name representation) = Right [ScalarDataRead name representation]
+scalar-lower-expression _ _ _ (ScalarGOTGlobalLoad name representation) = Right [ScalarGOTDataRead name representation]
+scalar-lower-expression _ plan _ (ScalarGlobalStore name representation value) =
+  Right [ScalarDataWrite name representation (scalar-home plan value)]
+scalar-lower-expression _ plan _ (ScalarGOTGlobalStore name representation value) =
+  Right [ScalarGOTDataWrite name representation (scalar-home plan value)]
+scalar-lower-expression _ _ _ (ScalarTLSAddress name) = Right [ScalarTLSDataAddress name]
+scalar-lower-expression _ _ _ (ScalarTLSIEAddress name) = Right [ScalarTLSIEDataAddress name]
+scalar-lower-expression _ _ _ (ScalarTLSGDAddress name) = Right [ScalarTLSGDDataAddress name]
+scalar-lower-expression _ _ _ (ScalarTLSLoad name representation) = Right [ScalarTLSDataRead name representation]
+scalar-lower-expression _ _ _ (ScalarTLSIELoad name representation) = Right [ScalarTLSIEDataRead name representation]
+scalar-lower-expression _ _ _ (ScalarTLSGDLoad name representation) = Right [ScalarTLSGDDataRead name representation]
+scalar-lower-expression _ plan _ (ScalarTLSStore name representation value) =
+  Right [ScalarTLSDataWrite name representation (scalar-home plan value)]
+scalar-lower-expression _ plan _ (ScalarTLSIEStore name representation value) =
+  Right [ScalarTLSIEDataWrite name representation (scalar-home plan value)]
+scalar-lower-expression _ plan _ (ScalarTLSGDStore name representation value) =
+  Right [ScalarTLSGDDataWrite name representation (scalar-home plan value)]
+scalar-lower-expression signatures params _ (ScalarVariadicCall name target named tail args) =
+  scalar-find-signature name signatures
+    | Just (ScalarVariadicContract _ expected result)
+      | scalar-type-list=? expected named and scalar-variadic-types? (result ∷ (named ++ tail)) ->
+          Right [ScalarVariadicInvoke name (scalar-variadic-target-home params target) named tail
+            (scalar-variadic-homes params args)]
+      | otherwise -> Left ScalarLowerShape
+    | _ = Left (ScalarLowerMissingCallee name)
+scalar-lower-expression _ params _ (ScalarVAStart named) =
+  Right [ScalarVAInit (scalar-home-frame-bytes params) named]
+scalar-lower-expression _ params _ (ScalarVAArg representation cursor) =
+  Right [ScalarVARead representation (scalar-home params cursor)]
+scalar-lower-expression _ params _ (ScalarVACopy destination source) =
+  Right [ScalarVACopyHomes (scalar-home params destination) (scalar-home params source)]
+scalar-lower-expression signatures params _ (ScalarIndirectCall prototype target args) =
+  scalar-lower-indirect signatures params prototype target args
+scalar-lower-expression signatures params _ (ScalarCall owner args) =
+  scalar-lower-call signatures params owner args
+
+scalar-lower-bindings : List ScalarSignature → ScalarHomePlan → Nat → List ScalarExpression →
+                        List ScalarType → Either ScalarLowerError (List ScalarMachine)
+scalar-lower-bindings _ _ _ [] [] = Right []
+scalar-lower-bindings signatures params ordinal (expression ∷ expressions) (representation ∷ representations) =
+  scalar-lower-expression signatures params representation expression
+    | Left err = Left err
+    | Right code =
+        scalar-lower-bindings signatures params (S ordinal) expressions representations
+          | Left err = Left err
+          | Right rest =
+              Right (scalar-capture-result representation (scalar-plan-address params (nat-add (scalar-home-param-count params) ordinal)) code ++ rest)
+scalar-lower-bindings _ _ _ _ _ = Left ScalarLowerShape
+
+scalar-lower-function : List ScalarSignature → CheckedScalarFunction →
+                        Either ScalarLowerError (List ScalarMachine)
+scalar-lower-function signatures (ScalarChecked source context) =
+  let params = scalar-parameters source in
+  let locals = scalar-context-locals context in
+  let plan = scalar-home-plan params locals in
+  let frame = scalar-home-frame-bytes plan in
+  scalar-snapshot-many plan 0 params (scalar-argument-locations (scalar-classify params))
+    | Left err = Left err
+    | Right snapshots =
+        scalar-lower-bindings signatures plan 0 (constant-specialize-bindings [] (scalar-expressions source)) locals
+          | Left err = Left err
+          | Right body =
+              Right (scalar-entry-machines (scalar-variadic? source) frame ++ snapshots ++ scalar-snapshot-cleanup params ++ body ++
+                     scalar-abi-return (scalar-result source) (scalar-home plan (scalar-return source)) ++
+                     [ScalarLeaveFrame])
+
+;;; IV. Frame/word/SSE2 machine byte emission, with canonical call holes.
+;;; The public source driver never trusts arbitrary ScalarMachine lists.
+
+scalar-field-result : Either FieldError ByteVector → Either ScalarLowerError ByteVector
+scalar-field-result (Left err) = Left (ScalarEncodingError err)
+scalar-field-result (Right bytes) = Right bytes
+
+scalar-stack-adjust : Nat → Nat → Either ScalarLowerError ByteVector
+scalar-stack-adjust _ Z = Right []
+scalar-stack-adjust extension bytes
+  | nat-less? 1048576 bytes -> Left (ScalarLowerBadFrame bytes)
+  | otherwise ->
+      divide-positive bytes 16
+        | Divided _ Z = scalar-field-result (field-group-immediate extension RSP (pos bytes))
+        | _ = Left (ScalarLowerBadFrame bytes)
+
+scalar-word-constant : Nat → Either ScalarLowerError ByteVector
+scalar-word-constant value
+  | fits-unsigned? 4 value -> scalar-field-result (field-move-zero-extended RAX value)
+  | otherwise ->
+      field-unsigned 8 value
+        | Left err = Left (ScalarEncodingError err)
+        | Right bytes = Right ([72,184] ++ bytes)
+
+| R11 is outside both argument banks. Store the pre-call RSP above
+| every argument, after reserving size+16 and aligning downward to 32.
+| The called function cannot clobber this caller-owned restore slot.
+scalar-valid-wide-reserve? : Nat → Bool
+scalar-valid-wide-reserve? bytes
+  | not (nat-leq? 32 bytes and nat-leq? bytes 1048560) -> False
+  | otherwise ->
+      divide-positive bytes 32
+        | Divided _ Z = True
+        | _ = False
+
+scalar-encode-aligned-reserve : Nat → Either ScalarLowerError ByteVector
+scalar-encode-aligned-reserve bytes
+  | not (scalar-valid-wide-reserve? bytes) -> Left (ScalarLowerBadFrame bytes)
+  | otherwise ->
+      scalar-stack-adjust 5 (nat-add bytes 16)
+        | Left err = Left err
+        | Right reserve =
+            scalar-field-result (field-store64 (BaseAddress RSP (pos bytes)) R11)
+              | Left err = Left err
+              | Right save = Right ([73,137,227] ++ reserve ++ [72,131,228,224] ++ save)
+
+scalar-encode-aligned-release : Nat → Either ScalarLowerError ByteVector
+scalar-encode-aligned-release bytes
+  | not (scalar-valid-wide-reserve? bytes) -> Left (ScalarLowerBadFrame bytes)
+  | otherwise -> scalar-field-result (field-load64 RSP (BaseAddress RSP (pos bytes)))
+
+| The portable representation deliberately remains an eight-byte
+| word home even when the hardware path consumes only its low dword.
+scalar-encode-popcount-home : Bool → Bool → EffectiveAddress → Either ScalarLowerError ByteVector
+scalar-encode-popcount-home True full address =
+  scalar-field-result (typed-popcnt-memory full RAX address)
+scalar-encode-popcount-home False full address =
+  field-load64 RAX address
+    | Left err = Left (ScalarEncodingError err)
+    | Right load =
+        let op = if full then WordPopcount64 else WordPopcountLow32 in
+        Right (load ++ typed-word-unary-bytes op)
+
+scalar-encode-data-access : VectorMode → ScalarMachine → Either ScalarLowerError ByteVector
+scalar-encode-data-access mode (ScalarDataRead _ representation) =
+  scalar-field-result (wide-concat [field-lea64 RAX (InstructionPointerAddress (pos 0)),
+    pointer-read-value mode representation])
+scalar-encode-data-access mode (ScalarDataWrite _ representation home)
+  | not (pointer-home? representation home) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (wide-concat [field-lea64 RAX (InstructionPointerAddress (pos 0)),
+        pointer-write-value mode representation home])
+scalar-encode-data-access _ (ScalarDataAddress _) =
+  scalar-field-result (field-lea64 RAX (InstructionPointerAddress (pos 0)))
+scalar-encode-data-access _ (ScalarTLSDataAddress _) = Right tls-address-bytes
+scalar-encode-data-access _ (ScalarGOTDataAddress _) = Right got-address-bytes
+scalar-encode-data-access _ (ScalarTLSIEDataAddress _) = Right tls-ie-address-bytes
+scalar-encode-data-access _ (ScalarTLSGDDataAddress _) = Right tls-gd-address-bytes
+scalar-encode-data-access mode (ScalarTLSDataRead _ representation) =
+  scalar-field-result (wide-concat [Right tls-address-bytes, pointer-read-value mode representation])
+scalar-encode-data-access mode (ScalarGOTDataRead _ representation) =
+  scalar-field-result (wide-concat [Right got-address-bytes, pointer-read-value mode representation])
+scalar-encode-data-access mode (ScalarTLSIEDataRead _ representation) =
+  scalar-field-result (wide-concat [Right tls-ie-address-bytes, pointer-read-value mode representation])
+scalar-encode-data-access mode (ScalarTLSGDDataRead _ representation) =
+  scalar-field-result (wide-concat [Right tls-gd-address-bytes, pointer-read-value mode representation])
+scalar-encode-data-access mode (ScalarTLSDataWrite _ representation home)
+  | not (pointer-home? representation home) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (wide-concat [Right tls-address-bytes, pointer-write-value mode representation home])
+scalar-encode-data-access mode (ScalarGOTDataWrite _ representation home)
+  | not (pointer-home? representation home) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (wide-concat [Right got-address-bytes, pointer-write-value mode representation home])
+scalar-encode-data-access mode (ScalarTLSIEDataWrite _ representation home)
+  | not (pointer-home? representation home) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (wide-concat [Right tls-ie-address-bytes, pointer-write-value mode representation home])
+scalar-encode-data-access mode (ScalarTLSGDDataWrite _ representation home)
+  | not (pointer-home? representation home) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (wide-concat [Right tls-gd-address-bytes, pointer-write-value mode representation home])
+scalar-encode-data-access _ _ = Left ScalarLowerShape
+
+scalar-encode-machine : ScalarMachine → Either ScalarLowerError ByteVector
+scalar-encode-machine (ScalarSSE instruction) = scalar-field-result (encode-sse2 instruction)
+scalar-encode-machine (ScalarPacked instruction) = scalar-field-result (encode-packed-sse2 instruction)
+scalar-encode-machine (ScalarWide instruction) = scalar-field-result (encode-wide SplitSSE2 instruction)
+scalar-encode-machine (ScalarWideAssign producer destination) = scalar-field-result (encode-wide-assignment SplitSSE2 producer destination)
+scalar-encode-machine (ScalarYMMRead _ _) = Left ScalarLowerShape
+scalar-encode-machine (ScalarYMMWrite _ _) = Left ScalarLowerShape
+scalar-encode-machine ScalarYMMToPair = Left ScalarLowerShape
+scalar-encode-machine (ScalarYMMCaptureHome _) = Left ScalarLowerShape
+scalar-encode-machine ScalarClearUpper = Left ScalarLowerShape
+scalar-encode-machine (ScalarFusedNarrow _ _) = Left ScalarLowerShape
+scalar-encode-machine (ScalarFusedWide _ _ _ _) = Left ScalarLowerShape
+scalar-encode-machine (ScalarFusedWideAssign _ _ _ _ _) = Left ScalarLowerShape
+scalar-encode-machine (ScalarQwordBinary width op left right) =
+  scalar-field-result (encode-qword-binary SplitSSE2 width op left right)
+scalar-encode-machine (ScalarQwordDivideConstant width kind operand bits) =
+  scalar-field-result (encode-qword-constant width kind operand bits)
+scalar-encode-machine (ScalarConvertHome kind width source) =
+  scalar-field-result (encode-scalar-convert kind width source)
+scalar-encode-machine (ScalarQwordConvert width kind source) =
+  scalar-field-result (encode-qword-convert SplitSSE2 width kind source)
+scalar-encode-machine (ScalarTrigHome width kind source) =
+  scalar-field-result (encode-trig-home width kind source)
+scalar-encode-machine (ScalarConstantDivision kind bits) = scalar-field-result (encode-constant-division kind bits)
+scalar-encode-machine (ScalarExternalMemory instruction) = scalar-field-result (encode-pointer-machine SplitSSE2 instruction)
+scalar-encode-machine (ScalarWordInstruction operation) =
+  encode-typed-word operation
+    | Nothing = Left ScalarLowerShape
+    | Just bytes = Right bytes
+scalar-encode-machine (ScalarPopcountHome full address) = scalar-encode-popcount-home False full address
+scalar-encode-machine (ScalarMoveWord destination source) =
+  if register=? destination source then Right [] else
+    Right [field-word-rex source destination,137,field-modrm 3 (field-low source) (field-low destination)]
+scalar-encode-machine (ScalarLoadWord register address) = scalar-field-result (field-load64 register address)
+scalar-encode-machine (ScalarStoreWord address register) = scalar-field-result (field-store64 address register)
+scalar-encode-machine (ScalarWordBits bits) = scalar-word-constant bits
+scalar-encode-machine (ScalarEnterFrame bytes) =
+  scalar-stack-adjust 5 bytes
+    | Left err = Left err
+    | Right reserve = Right (85 ∷ 72 ∷ 137 ∷ 229 ∷ reserve)
+scalar-encode-machine ScalarLeaveFrame = Right [201,195]
+scalar-encode-machine (ScalarReserveStack bytes) = scalar-stack-adjust 5 bytes
+scalar-encode-machine (ScalarReleaseStack bytes) = scalar-stack-adjust 0 bytes
+scalar-encode-machine (ScalarReserveAlignedStack bytes) = scalar-encode-aligned-reserve bytes
+scalar-encode-machine (ScalarReleaseAlignedStack bytes) = scalar-encode-aligned-release bytes
+scalar-encode-machine (ScalarPredicateWord predicate) = Right (fp-materialize-predicate predicate)
+scalar-encode-machine (ScalarDirectCall _) = Right [232,0,0,0,0]
+scalar-encode-machine (ScalarDataAddress name) = scalar-encode-data-access SplitSSE2 (ScalarDataAddress name)
+scalar-encode-machine (ScalarGOTDataAddress name) = scalar-encode-data-access SplitSSE2 (ScalarGOTDataAddress name)
+scalar-encode-machine (ScalarDataRead name representation) = scalar-encode-data-access SplitSSE2 (ScalarDataRead name representation)
+scalar-encode-machine (ScalarGOTDataRead name representation) = scalar-encode-data-access SplitSSE2 (ScalarGOTDataRead name representation)
+scalar-encode-machine (ScalarDataWrite name representation home) = scalar-encode-data-access SplitSSE2 (ScalarDataWrite name representation home)
+scalar-encode-machine (ScalarGOTDataWrite name representation home) = scalar-encode-data-access SplitSSE2 (ScalarGOTDataWrite name representation home)
+scalar-encode-machine (ScalarTLSDataAddress name) = scalar-encode-data-access SplitSSE2 (ScalarTLSDataAddress name)
+scalar-encode-machine (ScalarTLSIEDataAddress name) = scalar-encode-data-access SplitSSE2 (ScalarTLSIEDataAddress name)
+scalar-encode-machine (ScalarTLSGDDataAddress name) = scalar-encode-data-access SplitSSE2 (ScalarTLSGDDataAddress name)
+scalar-encode-machine (ScalarTLSDataRead name representation) = scalar-encode-data-access SplitSSE2 (ScalarTLSDataRead name representation)
+scalar-encode-machine (ScalarTLSIEDataRead name representation) = scalar-encode-data-access SplitSSE2 (ScalarTLSIEDataRead name representation)
+scalar-encode-machine (ScalarTLSGDDataRead name representation) = scalar-encode-data-access SplitSSE2 (ScalarTLSGDDataRead name representation)
+scalar-encode-machine (ScalarTLSDataWrite name representation home) = scalar-encode-data-access SplitSSE2 (ScalarTLSDataWrite name representation home)
+scalar-encode-machine (ScalarTLSIEDataWrite name representation home) = scalar-encode-data-access SplitSSE2 (ScalarTLSIEDataWrite name representation home)
+scalar-encode-machine (ScalarTLSGDDataWrite name representation home) = scalar-encode-data-access SplitSSE2 (ScalarTLSGDDataWrite name representation home)
+scalar-encode-machine (ScalarCodeAddress _) =
+  scalar-field-result (field-lea64 RAX (InstructionPointerAddress (pos 0)))
+scalar-encode-machine (ScalarGOTCodeAddress _) =
+  Right got-address-bytes
+scalar-encode-machine (ScalarVariadicInvoke _ target named tail homes) =
+  scalar-field-result (encode-variadic-call target named tail homes)
+scalar-encode-machine (ScalarVASave frame) = scalar-field-result (encode-variadic-save frame)
+scalar-encode-machine (ScalarVAInit frame named) = scalar-field-result (encode-variadic-start frame named)
+scalar-encode-machine (ScalarVARead representation cursor) = scalar-field-result (encode-variadic-arg representation cursor)
+scalar-encode-machine (ScalarVACopyHomes destination source) = scalar-field-result (encode-variadic-copy destination source)
+scalar-encode-machine (ScalarIndirectTarget _ home) =
+  scalar-field-result (field-load64 R11 home)
+    | Left err = Left err
+    | Right bytes = Right (bytes ++ field-call-register R11)
+
+data ScalarEmission :: Set
+  ScalarCode : ByteVector → List ExternalRelocation → ScalarEmission
+
+scalar-code-bytes : ScalarEmission → ByteVector
+scalar-code-bytes (ScalarCode bytes _) = bytes
+
+scalar-code-relocations : ScalarEmission → List ExternalRelocation
+scalar-code-relocations (ScalarCode _ refs) = refs
+
+scalar-machine-reference : Nat → ScalarMachine → List ExternalRelocation
+scalar-machine-reference offset (ScalarDirectCall name) =
+  [ReferenceAt (S offset) name PLTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarVariadicInvoke name Nothing named tail homes) =
+  variadic-call-prefix Nothing named tail homes
+    | Left _ = []
+    | Right prefix = [ReferenceAt (nat-add offset (S (length prefix))) name PLTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarCodeAddress name) =
+  [ReferenceAt (nat-add offset 3) name PCRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarGOTCodeAddress name) =
+  [ReferenceAt (nat-add offset 3) name GOTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarDataAddress name) =
+  [ReferenceAt (nat-add offset 3) name PCRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarGOTDataAddress name) =
+  [ReferenceAt (nat-add offset 3) name GOTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarDataRead name _) =
+  [ReferenceAt (nat-add offset 3) name PCRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarGOTDataRead name _) =
+  [ReferenceAt (nat-add offset 3) name GOTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarDataWrite name _ _) =
+  [ReferenceAt (nat-add offset 3) name PCRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarGOTDataWrite name _ _) =
+  [ReferenceAt (nat-add offset 3) name GOTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarTLSDataAddress name) =
+  [ReferenceAt (nat-add offset 12) name TLSLocalOffset32 (pos 0)]
+scalar-machine-reference offset (ScalarTLSIEDataAddress name) =
+  [ReferenceAt (nat-add offset 12) name TLSInitialExec32 (negsuc 3)]
+scalar-machine-reference offset (ScalarTLSGDDataAddress name) =
+  [ReferenceAt (nat-add offset 4) name TLSGeneralDynamic32 (negsuc 3),
+   ReferenceAt (nat-add offset 12) tls-resolver-name PLTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarTLSDataRead name _) =
+  [ReferenceAt (nat-add offset 12) name TLSLocalOffset32 (pos 0)]
+scalar-machine-reference offset (ScalarTLSIEDataRead name _) =
+  [ReferenceAt (nat-add offset 12) name TLSInitialExec32 (negsuc 3)]
+scalar-machine-reference offset (ScalarTLSGDDataRead name _) =
+  [ReferenceAt (nat-add offset 4) name TLSGeneralDynamic32 (negsuc 3),
+   ReferenceAt (nat-add offset 12) tls-resolver-name PLTRelative32 (negsuc 3)]
+scalar-machine-reference offset (ScalarTLSDataWrite name _ _) =
+  [ReferenceAt (nat-add offset 12) name TLSLocalOffset32 (pos 0)]
+scalar-machine-reference offset (ScalarTLSIEDataWrite name _ _) =
+  [ReferenceAt (nat-add offset 12) name TLSInitialExec32 (negsuc 3)]
+scalar-machine-reference offset (ScalarTLSGDDataWrite name _ _) =
+  [ReferenceAt (nat-add offset 4) name TLSGeneralDynamic32 (negsuc 3),
+   ReferenceAt (nat-add offset 12) tls-resolver-name PLTRelative32 (negsuc 3)]
+scalar-machine-reference _ _ = []
+
+scalar-encode-machine-for : FPFeature → ScalarMachine → Either ScalarLowerError ByteVector
+scalar-encode-machine-for feature (ScalarDataRead name representation) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarDataRead name representation)
+scalar-encode-machine-for feature (ScalarGOTDataRead name representation) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarGOTDataRead name representation)
+scalar-encode-machine-for feature (ScalarDataWrite name representation home) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarDataWrite name representation home)
+scalar-encode-machine-for feature (ScalarGOTDataWrite name representation home) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarGOTDataWrite name representation home)
+scalar-encode-machine-for feature (ScalarTLSDataRead name representation) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarTLSDataRead name representation)
+scalar-encode-machine-for feature (ScalarTLSIEDataRead name representation) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarTLSIEDataRead name representation)
+scalar-encode-machine-for feature (ScalarTLSGDDataRead name representation) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarTLSGDDataRead name representation)
+scalar-encode-machine-for feature (ScalarTLSDataWrite name representation home) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarTLSDataWrite name representation home)
+scalar-encode-machine-for feature (ScalarTLSIEDataWrite name representation home) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarTLSIEDataWrite name representation home)
+scalar-encode-machine-for feature (ScalarTLSGDDataWrite name representation home) =
+  scalar-encode-data-access (fp-vector-mode feature) (ScalarTLSGDDataWrite name representation home)
+scalar-encode-machine-for feature (ScalarQwordBinary width op left right) =
+  scalar-field-result (encode-qword-binary (fp-vector-mode feature) width op left right)
+scalar-encode-machine-for feature (ScalarQwordConvert width kind source) =
+  scalar-field-result (encode-qword-convert (fp-vector-mode feature) width kind source)
+scalar-encode-machine-for feature (ScalarQwordDivideConstant width kind source bits) =
+  scalar-field-result (encode-qword-constant-for (fp-vector-mode feature) width kind source bits)
+scalar-encode-machine-for feature (ScalarWide instruction) = scalar-field-result (encode-wide (fp-vector-mode feature) instruction)
+scalar-encode-machine-for feature (ScalarWideAssign producer destination) =
+  scalar-field-result (encode-wide-assignment (fp-vector-mode feature) producer destination)
+scalar-encode-machine-for feature (ScalarYMMRead register address)
+  | vector-mode-avx? (fp-vector-mode feature) -> scalar-field-result (vex-load256 register address)
+  | otherwise -> Left ScalarLowerShape
+scalar-encode-machine-for feature (ScalarYMMWrite address register)
+  | vector-mode-avx? (fp-vector-mode feature) -> scalar-field-result (vex-store256 address register)
+  | otherwise -> Left ScalarLowerShape
+scalar-encode-machine-for feature ScalarYMMToPair
+  | not (vector-mode-avx? (fp-vector-mode feature)) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (vex-extract128 XMM10 XMM0 1)
+        | Left err = Left err
+        | Right bytes = Right (bytes ++ vex-vzeroupper)
+scalar-encode-machine-for feature (ScalarYMMCaptureHome address)
+  | not (vector-mode-avx? (fp-vector-mode feature)) -> Left ScalarLowerShape
+  | otherwise ->
+      scalar-field-result (vex-store256 address XMM0)
+        | Left err = Left err
+        | Right bytes = Right (bytes ++ vex-vzeroupper)
+scalar-encode-machine-for feature ScalarClearUpper
+  | vector-mode-avx? (fp-vector-mode feature) -> Right vex-vzeroupper
+  | otherwise -> Left ScalarLowerShape
+scalar-encode-machine-for feature (ScalarFusedNarrow form kind) =
+  scalar-field-result (encode-fused-narrow feature form kind)
+scalar-encode-machine-for feature (ScalarFusedWide kind left right addend) =
+  scalar-field-result (encode-fused-wide feature WidePublishPair kind left right addend)
+scalar-encode-machine-for feature (ScalarFusedWideAssign kind left right addend dest) =
+  scalar-field-result (encode-fused-wide feature (WidePublishHome dest) kind left right addend)
+scalar-encode-machine-for feature (ScalarPopcountHome full address) =
+  scalar-encode-popcount-home (fp-popcnt? feature) full address
+scalar-encode-machine-for feature (ScalarWordInstruction operation) =
+  encode-typed-word-features (fp-popcnt? feature) (fp-bmi1? feature) (fp-bmi2? feature) operation
+    | Nothing = Left ScalarLowerShape
+    | Just bytes = Right bytes
+scalar-encode-machine-for feature (ScalarExternalMemory instruction) =
+  scalar-field-result (encode-pointer-machine (fp-vector-mode feature) instruction)
+scalar-encode-machine-for _ instruction = scalar-encode-machine instruction
+
+scalar-encode-stream-for : FPFeature → Nat → List ScalarMachine → Either ScalarLowerError ScalarEmission
+scalar-encode-stream-for _ _ [] = Right (ScalarCode [] [])
+scalar-encode-stream-for feature offset (instruction ∷ instructions) =
+  scalar-encode-one-for feature offset instruction instructions
+
+scalar-encode-one-for : FPFeature → Nat → ScalarMachine → List ScalarMachine → Either ScalarLowerError ScalarEmission
+scalar-encode-one-for feature offset instruction instructions =
+  scalar-encode-machine-for feature instruction
+    | Left err = Left err
+    | Right bytes =
+        let next = nat-add offset (length bytes) in
+        if nat-less? 16777216 next
+        then Left (ScalarLowerTooMuchText next)
+        else scalar-encode-tail-for feature offset next instruction bytes instructions
+
+scalar-encode-tail-for : FPFeature → Nat → Nat → ScalarMachine → ByteVector → List ScalarMachine →
+                     Either ScalarLowerError ScalarEmission
+scalar-encode-tail-for feature offset next instruction bytes instructions =
+  scalar-encode-stream-for feature next instructions
+    | Left err = Left err
+    | Right (ScalarCode rest refs) =
+        Right (ScalarCode (bytes ++ rest) (scalar-machine-reference offset instruction ++ refs))
+
+scalar-reference-names : List ExternalRelocation → List String
+scalar-reference-names [] = []
+scalar-reference-names (reference ∷ rest) =
+  let name = relocation-name reference in
+  let names = scalar-reference-names rest in
+  if string-member? name names then names else name ∷ names
+
+scalar-encode-stream : Nat → List ScalarMachine → Either ScalarLowerError ScalarEmission
+scalar-encode-stream offset instructions = scalar-encode-stream-for LegacySSE2Packed offset instructions
+
+scalar-lower-checked : List ScalarSignature → CheckedScalarFunction →
+                       Either ScalarLowerError ScalarEmission
+scalar-lower-checked signatures checked =
+  scalar-lower-function signatures checked
+    | Left err = Left err
+    | Right machine = scalar-encode-stream 0 machine

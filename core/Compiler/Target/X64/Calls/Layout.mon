@@ -54,7 +54,11 @@ import Compiler.Support.NatSet
 
 import Compiler.IR.Operation
 
+import Compiler.Target.X64.Relocations
+
 module Compiler.Target.X64.Calls.Layout where
+
+(export Compiler.Target.X64.Relocations)
 
 
 ;;; I. Emission fragments are decorated with relocations, not trusted lengths

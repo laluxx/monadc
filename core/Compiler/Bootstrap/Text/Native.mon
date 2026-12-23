@@ -1,0 +1,79 @@
+;;; Native.mon --- textual word source through the checked native pipeline
+
+import Builtin.String
+import Builtin.List
+import Builtin.Nat
+import Data.Either
+import Compiler.Bootstrap.Text.Lex
+import Compiler.Bootstrap.Text.Parse
+import Compiler.Bootstrap.Text.Resolve
+import Compiler.Bootstrap.Text.Lower
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.TypedCFG
+import Compiler.Pass.Erasure.Construct
+import Compiler.Pass.Erasure.Verify
+import Compiler.Pass.TypedCFG.EffectBridge
+import Compiler.Driver.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Format.ELF64.StaticLink
+import Compiler.Support.Bytes
+
+module Compiler.Bootstrap.Text.Native [compile-word-native]
+
+
+native-cfg-error : CFGCompileError → String
+native-cfg-error (CFGCompileAdmission _) = "native: typed CFG admission rejected the program"
+native-cfg-error (CFGCompileLower owner _) = primStringAppend "native: instruction selection rejected " owner
+native-cfg-error (CFGCompileAudit owner _) = primStringAppend "native: machine audit rejected " owner
+native-cfg-error (CFGCompileEmit owner _) = primStringAppend "native: x86-64 encoding rejected " owner
+native-cfg-error (CFGCompileObject owner _) = primStringAppend "native: ELF object writer rejected " owner
+native-cfg-error (CFGCompileRead owner _) = primStringAppend "native: ELF object readback rejected " owner
+native-cfg-error (CFGCompileRelocations owner) = primStringAppend "native: relocation validation rejected " owner
+native-cfg-error (CFGCompileEntry _) = "native: entry contract rejected the program"
+native-cfg-error (CFGCompileLink _) = "native: static ELF linker rejected the program"
+
+
+| The textual resolver owns the closed declaration/call inventory. Replay
+| each original RuntimeHIR before the shared effect-to-typed-CFG bridge;
+| the CFG module driver rechecks every signature and the entry contract.
+native-text-functions : List RuntimeFunction → Either String (List TypedCFGFunction)
+native-text-functions [] = Right []
+native-text-functions (source ∷ rest) =
+  propose-runtime-lowering source
+    | Left _ = Left "native: RuntimeHIR construction rejected the program"
+    | Right erased =
+        verify-runtime-lowering 65536 source erased
+          | Left _ = Left "native: independent RuntimeHIR replay rejected the program"
+          | Right _ =
+              bridge-effect-function 65536 (runtime-owner source) erased
+                | Left _ = Left "native: effect-to-typed-CFG bridge rejected the program"
+                | Right typed =
+                    native-text-functions rest
+                      | Left message = Left message
+                      | Right later = Right (typed ∷ later)
+
+
+native-text-image : LoweredTextModule → Either String ByteVector
+native-text-image lowered =
+  native-text-functions (lowered-functions lowered)
+    | Left message = Left message
+    | Right functions =
+        compile-cfg-executable LegacySSE2 "main" functions
+          | Left err = Left (native-cfg-error err)
+          | Right image = Right (static-executable-bytes image)
+
+
+compile-word-native : String → Either String ByteVector
+compile-word-native source =
+  lex-monad-text source
+    | Left _ = Left "lexer: source is outside the textual word subset"
+    | Right tokens =
+        parse-monad-module 256 tokens
+          | Left _ = Left "parser: expected a module of word definitions"
+          | Right syntax =
+              resolve-text-module syntax
+                | Left _ = Left "resolver: invalid name, type, binder, or function call"
+                | Right resolved =
+                    lower-text-module resolved
+                      | Left _ = Left "lowering: invalid or ill-typed word expression"
+                      | Right lowered = native-text-image lowered

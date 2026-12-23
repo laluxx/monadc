@@ -285,6 +285,7 @@ bool infer_unify_one(InferCtx *ctx, Type *a, Type *b, int line, int col);
 //
 Type *infer_expr(InferCtx *ctx, AST *ast);
 bool infer_nat_literal_value(const AST *ast, uint64_t *value);
+void infer_expect_nat_result_literals(AST *expression, Type *expected);
 
 /// Generalisation and Instantiation
 //
