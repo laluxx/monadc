@@ -201,6 +201,8 @@ function(monadc_python_test name module)
 endfunction()
 
 add_test(NAME monad_help COMMAND $<TARGET_FILE:monad> --help)
+add_test(NAME monad_version COMMAND $<TARGET_FILE:monad> --version)
+set_tests_properties(monad_version PROPERTIES PASS_REGULAR_EXPRESSION "^monad [0-9]+[.][0-9]+[.][0-9]+")
 add_test(NAME monad_test_suite_menu COMMAND $<TARGET_FILE:monad> test list)
 set_tests_properties(monad_test_suite_menu PROPERTIES
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
@@ -219,7 +221,7 @@ monadc_python_test(anonymous_finite_type_contract src.testing.contracts.test_ano
 monadc_python_test(bootstrap_native_contract src.testing.contracts.test_bootstrap_native)
 monadc_python_test(native_x86_backend_contract src.testing.contracts.test_native_x86_backend)
 
-install(TARGETS monad monad_runtime monad_embed_static monad_embed_shared
+install(TARGETS monad monad_runtime monad_live monad_embed_static monad_embed_shared
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}

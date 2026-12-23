@@ -132,6 +132,8 @@ static const Entry ENTRIES[] = {
 
     {ENTRY_FLAG, "general", 'g', "h", "-h, --help", "", "monad --help",
      "Show top-level help", "Prints all commands and common options."},
+    {ENTRY_FLAG, "general", 'g', "v", "--version", "", "monad --version",
+     "Show the version", "Prints the release this compiler belongs to."},
     {ENTRY_FLAG, "general", 'g', "i", "-i, --repl", "", "monad -i",
      "Start interactive REPL", "Starts the normal interactive prompt."},
     {ENTRY_FLAG, "general", 'g', "e", "-e <code>, eval <code>", "",
