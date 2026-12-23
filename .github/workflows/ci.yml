@@ -88,6 +88,7 @@ jobs:
         with:
           msystem: UCRT64
           update: true
+          install: git
           pacboy: >-
             toolchain:p
             cmake:p
@@ -96,6 +97,7 @@ jobs:
             python:p
             llvm:p
             clang:p
+            compiler-rt:p
             readline:p
             gmp:p
 

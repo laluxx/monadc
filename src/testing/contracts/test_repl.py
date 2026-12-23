@@ -1,12 +1,16 @@
 import json
 import os
-import pty
 import re
 import select
 import subprocess
 import tempfile
 import time
 import unittest
+
+try:
+    import pty
+except ImportError:  # Windows has no pseudo-terminals.
+    pty = None
 from pathlib import Path
 
 from src.testing.monad_binary import resolve_monad_binary
@@ -191,6 +195,7 @@ class ReplTests(unittest.TestCase):
         self.assertNotIn("ORC lookup failed", output)
         self.assertRegex(output.splitlines()[-1], r"^7(?:\.0+)?$", output)
 
+    @unittest.skipIf(pty is None, "pseudo-terminals are unavailable")
     def test_repl_recognizes_an_interactively_pasted_source_unit(self):
         source = (
             ";;; InteractivePaste.mon --- source-unit paste\n\n"

@@ -142,7 +142,7 @@ class LinkerAllocatorModelContracts(unittest.TestCase):
             run = subprocess.run(
                 [str(self.driver), "model", str(seed), "600", str(state)],
                 text=True, capture_output=True, check=False,
-                env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1"},
+                env={**os.environ, "ASAN_OPTIONS": f"detect_leaks={int(os.name != 'nt')}"},
             )
             self.assertEqual(run.returncode, 0,
                              f"seed {seed}: {run.stderr[-2000:]}")
@@ -162,7 +162,7 @@ class LinkerAllocatorModelContracts(unittest.TestCase):
             run = subprocess.run(
                 [str(self.driver), "load", str(state)],
                 text=True, capture_output=True, check=False,
-                env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1"},
+                env={**os.environ, "ASAN_OPTIONS": f"detect_leaks={int(os.name != 'nt')}"},
             )
             self.assertEqual(run.returncode, 0,
                              f"offset {offset}: driver crashed: {run.stderr[-500:]}")
@@ -234,7 +234,7 @@ class LinkerShadowModeContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-link-reuse-") as td:
             temp = Path(td)
             source, _ = _program_sources(temp)
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             env = _link_env(str(temp))
 
             first = _compile(env, source, output)
@@ -259,7 +259,7 @@ class LinkerShadowModeContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-link-touch-") as td:
             temp = Path(td)
             source, _ = _program_sources(temp)
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             env = _link_env(str(temp))
             self.assertEqual(_compile(env, source, output).returncode, 0)
 
@@ -278,7 +278,7 @@ class LinkerShadowModeContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-link-edit-") as td:
             temp = Path(td)
             source, helper = _program_sources(temp)
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             env = _link_env(str(temp))
             first = _compile(env, source, output)
             self.assertEqual(first.returncode, 0, first.stderr[-4000:])
@@ -313,7 +313,7 @@ class LinkerShadowModeContracts(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="monadc-link-edit-") as td:
             temp = Path(td)
             source, helper = _program_sources(temp)
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             env = _link_env(str(temp))
             first = _compile(env, source, output)
             self.assertEqual(first.returncode, 0, first.stderr[-4000:])
@@ -349,7 +349,7 @@ class LinkerShadowModeContracts(unittest.TestCase):
                 "import Helper\n\nmodule Main\n\nshow (double 21)\n",
                 encoding="utf-8",
             )
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             env = _link_env(str(temp))
             result = _compile(env, main, output)
             self.assertEqual(result.returncode, 0, result.stderr[-4000:])
@@ -376,7 +376,7 @@ class LinkerElfCensusContracts(unittest.TestCase):
         target is the final linked executable.)"""
         temp = Path(self._td.name)
         source, _ = _program_sources(temp)
-        output = temp / "Main"
+        output = temp / ("Main" + MONAD.suffix)
         env = _link_env(str(temp))
         result = _compile(env, source, output)
         self.assertEqual(result.returncode, 0, result.stderr[-4000:])

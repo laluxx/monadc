@@ -61,7 +61,7 @@ class LinkerIncrementalContracts(unittest.TestCase):
             run = subprocess.run(
                 [str(binary), str(state)], check=True, cwd=ROOT,
                 text=True, capture_output=True,
-                env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1"},
+                env={**os.environ, "ASAN_OPTIONS": f"detect_leaks={int(os.name != 'nt')}"},
             )
             self.assertIn("contracts: ok", run.stdout)
 
@@ -91,7 +91,7 @@ main 0
         with tempfile.TemporaryDirectory(prefix="monadc-link-state-") as td:
             temp = Path(td)
             source = temp / "Main.mon"
-            output = temp / "Main"
+            output = temp / ("Main" + MONAD.suffix)
             source.write_text(source_text, encoding="utf-8")
             env = os.environ.copy()
             env["MONAD_CORE"] = str(ROOT / "core")
