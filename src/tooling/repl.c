@@ -44,8 +44,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#if !defined(_WIN32)
 #include <dirent.h>
+#if !defined(_WIN32)
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -461,10 +461,8 @@ static char g_wrapper_name[64] = "__repl_wrap_0";
 static unsigned int g_wrapper_seq = 0;
 
 static REPLContext *g_repl_ctx = NULL;
-#if !defined(_WIN32)
 static char **g_repl_source_directories;
 static size_t g_repl_source_directory_count;
-#endif
 
 static void repl_set_last_diagnostic(REPLContext *ctx, const char *message) {
   if (!ctx)
@@ -4488,6 +4486,15 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
         if (llvm_flags[i] == '\r' || llvm_flags[i] == '\n')
           llvm_flags[i] = ' ';
     }
+#if defined(_WIN32)
+    /* A DLL cannot leave symbols unresolved, so name the C libraries now. */
+    {
+      const char *ffi_flags = monad_ffi_link_flags();
+      size_t used = strlen(llvm_flags);
+      if (used + strlen(ffi_flags) < sizeof(llvm_flags))
+        strcpy(llvm_flags + used, ffi_flags);
+    }
+#endif
 
     uint64_t cache_hash = UINT64_C(1469598103934665603);
     cache_hash = repl_cache_hash_string(cache_hash, MONAD_REPL_CACHE_ABI);
@@ -4730,13 +4737,12 @@ static char *repl_source_module_name(const char *source) {
   return NULL;
 }
 
-#if !defined(_WIN32)
 static bool repl_make_parent_directories(char *path) {
   for (char *p = path + 1; *p; ++p) {
     if (*p != '/')
       continue;
     *p = '\0';
-    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+    if (monad_mkdir(path) != 0 && errno != EEXIST) {
       *p = '/';
       return false;
     }
@@ -4783,7 +4789,26 @@ static bool repl_remember_source_directory(const char *path) {
   ++g_repl_source_directory_count;
   return true;
 }
+
+/* Creates a new private directory and returns its path. */
+static char *repl_create_source_directory(void) {
+#if defined(_WIN32)
+  char *directory = _tempnam(NULL, "monad-repl-source-");
+  if (!directory)
+    return NULL;
+  for (char *p = directory; *p; ++p)
+    if (*p == '\\')
+      *p = '/';
+  if (_mkdir(directory) == 0)
+    return directory;
+#else
+  char *directory = strdup("/tmp/monad-repl-source-XXXXXX");
+  if (directory && mkdtemp(directory))
+    return directory;
 #endif
+  free(directory);
+  return NULL;
+}
 
 static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
   char *module_name = repl_source_module_name(source);
@@ -4793,15 +4818,8 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
                         "REPL source-unit input requires a module declaration");
     return false;
   }
-#if defined(_WIN32)
-  (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
-                      MON_DIAG_UNSUPPORTED_COMMAND_PLATFORM, NULL, 0, 0, 0, 0,
-                      "REPL source-unit paste is not available on Windows");
-  free(module_name);
-  return false;
-#else
-  char directory[] = "/tmp/monad-repl-source-XXXXXX";
-  if (!mkdtemp(directory)) {
+  char *directory = repl_create_source_directory();
+  if (!directory) {
     (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
                         MON_DIAG_REPL_SOURCE_UNIT_CREATE_FAILED, NULL, 0, 0, 0,
                         0, strerror(errno));
@@ -4819,6 +4837,7 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
     free(path);
     free(module_name);
     repl_remove_tree(directory);
+    free(directory);
     return false;
   }
   for (size_t i = 0; i < strlen(module_name); ++i)
@@ -4860,7 +4879,7 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
                old_path);
     else
       snprintf(search, search_size, "%s", directory);
-    setenv("MONAD_MODULE_PATH", search, 1);
+    monad_setenv("MONAD_MODULE_PATH", search);
     size_t import_size = strlen(module_name) + 9;
     char *import_source = malloc(import_size);
     if (!import_source) {
@@ -4879,9 +4898,9 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
     }
   }
   if (saved_path)
-    setenv("MONAD_MODULE_PATH", saved_path, 1);
+    monad_setenv("MONAD_MODULE_PATH", saved_path);
   else
-    unsetenv("MONAD_MODULE_PATH");
+    monad_unsetenv("MONAD_MODULE_PATH");
   free(saved_path);
   free(search);
   free(relative);
@@ -4891,8 +4910,8 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
     ok = repl_remember_source_directory(directory);
   if (!ok)
     repl_remove_tree(directory);
+  free(directory);
   return ok;
-#endif
 }
 
 /// API
@@ -5192,7 +5211,6 @@ void repl_dispose(REPLContext *ctx) {
     types_persistent_state_destroy(ctx->types_state);
     ctx->types_state = NULL;
   }
-#if !defined(_WIN32)
   for (size_t i = 0; i < g_repl_source_directory_count; ++i) {
     repl_remove_tree(g_repl_source_directories[i]);
     free(g_repl_source_directories[i]);
@@ -5200,7 +5218,6 @@ void repl_dispose(REPLContext *ctx) {
   free(g_repl_source_directories);
   g_repl_source_directories = NULL;
   g_repl_source_directory_count = 0;
-#endif
 }
 
 int cmp_entry(const void *a, const void *b) {
@@ -5519,7 +5536,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       while (end > fpath && isspace((unsigned char)*end))
         *end-- = '\0';
 
-      FILE *f = fopen(fpath, "r");
+      FILE *f = fopen(fpath, "rb");
       if (!f) {
         char message[768];
         snprintf(message, sizeof(message), "cannot open REPL source file '%s'",
@@ -5590,7 +5607,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       }
 
       /* ---- re-open for the actual load loop ---- */
-      FILE *f2 = fopen(fpath, "r");
+      FILE *f2 = fopen(fpath, "rb");
       if (!f2) {
         char message[768];
         snprintf(message, sizeof(message),
@@ -7152,6 +7169,33 @@ static bool repl_line_is_blank_or_comment(const char *line) {
   return *p == '\0' || *p == ';';
 }
 
+/* Reports whether more of a pasted source unit follows within a moment. */
+static bool repl_more_input_arrives(void) {
+#if defined(_WIN32)
+  HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD kind = GetFileType(input);
+  if (kind == FILE_TYPE_CHAR)
+    return WaitForSingleObject(input, 100) == WAIT_OBJECT_0;
+  if (kind != FILE_TYPE_PIPE)
+    return true;
+  for (int waited = 0; waited <= 100; waited += 10) {
+    DWORD available = 0;
+    /* A closed pipe has an end of input to read. */
+    if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL) || available)
+      return true;
+    Sleep(10);
+  }
+  return false;
+#else
+  struct pollfd pending = {STDIN_FILENO, POLLIN | POLLHUP, 0};
+  int ready;
+  do {
+    ready = poll(&pending, 1, 100);
+  } while (ready < 0 && errno == EINTR);
+  return ready > 0 && (pending.revents & POLLIN);
+#endif
+}
+
 #if !defined(_WIN32)
 static MonadControlServer *g_repl_control = NULL;
 
@@ -8288,14 +8332,8 @@ int repl_run(const MonDiagnosticPolicy *diagnostic_policy) {
 
     free(line);
 
-#if !defined(_WIN32)
     if (source_unit_mode) {
-      struct pollfd pending = {STDIN_FILENO, POLLIN | POLLHUP, 0};
-      int ready;
-      do {
-        ready = poll(&pending, 1, 100);
-      } while (ready < 0 && errno == EINTR);
-      if (ready > 0 && (pending.revents & POLLIN))
+      if (repl_more_input_arrives())
         continue;
       bool ok = repl_eval_source_unit(&ctx, accum);
       prompt = ok ? prompt_ok : prompt_error;
@@ -8305,7 +8343,6 @@ int repl_run(const MonDiagnosticPolicy *diagnostic_policy) {
       source_unit_mode = false;
       continue;
     }
-#endif
 
     WispInputStatus input_status = wisp_classify_input(accum, blank_terminator);
     if (input_status == WISP_INPUT_INCOMPLETE) {

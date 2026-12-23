@@ -616,6 +616,23 @@ static const char *g_program_path = NULL;
  * libraries under the target triple; Fedora uses lib64. Only the unversioned
  * name counts, because it is the one -l resolves. */
 static bool native_library_installed(const char *stem) {
+#if defined(_WIN32)
+  /* Import libraries live beside the toolchain's programs on PATH. */
+  const char *entry = getenv("PATH");
+  while (entry && *entry) {
+    size_t length = strcspn(entry, ";");
+    char path[1024];
+    int written = snprintf(path, sizeof(path), "%.*s/../lib/lib%s.dll.a",
+                           (int)length, entry, stem);
+    if (length && written > 0 && (size_t)written < sizeof(path) &&
+        access(path, F_OK) == 0)
+      return true;
+    entry += length;
+    if (*entry)
+      entry++;
+  }
+  return false;
+#else
   static const char *const directories[] = {
       "/usr/lib",
       "/usr/local/lib",
@@ -634,6 +651,7 @@ static bool native_library_installed(const char *stem) {
       return true;
   }
   return false;
+#endif
 }
 
 static void ffi_libs_add(FFIContext *ffi) {
@@ -646,6 +664,11 @@ static void ffi_libs_add(FFIContext *ffi) {
     char *dot = strrchr(stem, '.');
     if (dot)
       *dot = '\0';
+#if defined(_WIN32)
+    /* The Vulkan loader's library name includes its version on Windows. */
+    if (strcmp(stem, "vulkan") == 0)
+      snprintf(stem, sizeof(stem), "vulkan-1");
+#endif
 
     /* If stem is a generic name like the header filename without version,
      * also try the parent directory name as stem.
@@ -716,6 +739,9 @@ static void ffi_libs_add(FFIContext *ffi) {
                  sizeof(g_ffi_link_libs) - g_ffi_link_libs_len, "%s", flag);
   }
 }
+
+/* Returns the -l flags for the C headers the compiled modules include. */
+const char *monad_ffi_link_flags(void) { return g_ffi_link_libs; }
 
 static const char *registry_path_tail(const char *name) {
   const char *slash = strrchr(name, '/');

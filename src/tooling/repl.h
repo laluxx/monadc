@@ -123,5 +123,7 @@ char *repl_completion_generator(const char *text, int state);
  */
 bool repl_compile_module(CodegenContext *ctx, ImportDecl *imp);
 const char **repl_get_compiled_obj_paths(void);
+/* Returns the -l flags for the C headers the compiled modules include. */
+const char *monad_ffi_link_flags(void);
 
 #endif

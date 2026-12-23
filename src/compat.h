@@ -110,6 +110,13 @@ static inline int monad_replace_file(const char *from, const char *to)
 #define MONAD_PATH_SEPARATOR ':'
 #endif
 
+/* Discards output in a command given to the host shell. */
+#if defined(_WIN32)
+#define MONAD_NULL_DEVICE "NUL"
+#else
+#define MONAD_NULL_DEVICE "/dev/null"
+#endif
+
 static inline int monad_mkdir(const char *path)
 {
 #if defined(_WIN32)
@@ -125,6 +132,15 @@ static inline int monad_setenv(const char *name, const char *value)
     return _putenv_s(name, value);
 #else
     return setenv(name, value, 1);
+#endif
+}
+
+static inline int monad_unsetenv(const char *name)
+{
+#if defined(_WIN32)
+    return _putenv_s(name, "");
+#else
+    return unsetenv(name);
 #endif
 }
 
