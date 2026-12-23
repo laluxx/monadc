@@ -7,6 +7,7 @@
 #include "emit/native_cli.h"
 #include "lsp_repl.h"
 #include "tooling/host_process.h"
+#include "version.h"
 #include <libgen.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -976,7 +977,7 @@ static bool is_dispatch_word(const char *arg) {
   if (!arg)
     return false;
   if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0 ||
-      strcmp(arg, "-d") == 0 || strcmp(arg, "--debug") == 0 ||
+      strcmp(arg, "--version") == 0 || strcmp(arg, "-d") == 0 || strcmp(arg, "--debug") == 0 ||
       strcmp(arg, "-jit") == 0 || strcmp(arg, "--jit") == 0 ||
       strcmp(arg, "-i") == 0 || strcmp(arg, "-e") == 0 ||
       strcmp(arg, "--eval") == 0 || strcmp(arg, "--test") == 0 ||
@@ -1158,6 +1159,10 @@ CompilerFlags parse_flags(int argc, char **argv) {
   // Help
   if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
     print_usage(program_name);
+    exit(0);
+  }
+  if (strcmp(argv[1], "--version") == 0) {
+    printf("monad %s\n", MONAD_VERSION);
     exit(0);
   }
   if (strcmp(argv[1], "help") == 0) {
