@@ -2765,7 +2765,9 @@ AST *ast_clone(AST *ast) {
       c->lambda.body_exprs[i] = ast_clone(ast->lambda.body_exprs[i]);
     c->lambda.pattern_match = ast_clone(ast->lambda.pattern_match);
     c->lambda.pattern_match_expression = ast->lambda.pattern_match_expression;
-    c->lambda.body = c->lambda.body_exprs[c->lambda.body_count - 1];
+    c->lambda.body = c->lambda.body_count > 0
+                         ? c->lambda.body_exprs[c->lambda.body_count - 1]
+                         : NULL;
     break;
   }
   case AST_ASM: {
