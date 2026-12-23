@@ -220,6 +220,7 @@ monadc_python_test(core_zero_cost_contract src.testing.contracts.test_core_zero_
 monadc_python_test(anonymous_finite_type_contract src.testing.contracts.test_anonymous_finite_types)
 monadc_python_test(bootstrap_native_contract src.testing.contracts.test_bootstrap_native)
 monadc_python_test(native_x86_backend_contract src.testing.contracts.test_native_x86_backend)
+monadc_python_test(monad_reader_contract src.testing.contracts.test_monad_reader)
 
 install(TARGETS monad monad_runtime monad_live monad_embed_static monad_embed_shared
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
