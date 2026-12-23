@@ -5,12 +5,11 @@
   "resolved": 0,
   "compiled": 0,
   "needs": {
-    "Strings, lists and lambdas": 50,
-    "Nested patterns": 41,
-    "Other forms": 16,
-    "Type aliases": 12,
+    "Waiting for an import": 52,
+    "Strings, lists and lambdas": 31,
+    "Other forms": 29,
+    "Type aliases": 13,
     "Type classes": 10,
-    "Waiting for an import": 6,
     "Types with parameters": 3
   }
 }

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 508" role="img" aria-labelledby="t" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 472" role="img" aria-labelledby="t" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="t">Not self-hosting yet: 138 of 138 compiler modules parse and 0 compile natively</title>
-  <rect width="1280" height="508" rx="20" fill="#faf8f2"/>
+  <rect width="1280" height="472" rx="20" fill="#faf8f2"/>
   <text x="60" y="54" font-size="24" font-weight="600" fill="#12241c">The compiler's own modules, compiled by itself</text>
   <rect x="960" y="26" width="260" height="40" rx="20" fill="#c8402f"/>
   <text x="1090" y="53" text-anchor="middle" font-size="19" font-weight="600" fill="#faf8f2">Not self-hosting yet</text>
@@ -20,25 +20,22 @@
   <text x="1220" y="234" text-anchor="end" font-size="20" font-weight="600" fill="#c8402f">0 / 138</text>
   <path d="M60 278H1220" stroke="#12241c" stroke-opacity=".14"/>
   <text x="60" y="318" font-size="20" font-weight="600" fill="#12241c">First thing that stops each module</text>
-  <rect x="60" y="344" width="72.5" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
-  <text x="276" y="358" font-size="18" font-weight="600" fill="#12241c">50</text>
-  <text x="320" y="358" font-size="18" fill="#12241c">Strings, lists and lambdas</text>
-  <rect x="660" y="344" width="59.4" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
-  <text x="876" y="358" font-size="18" font-weight="600" fill="#12241c">41</text>
-  <text x="920" y="358" font-size="18" fill="#12241c">Nested patterns</text>
-  <rect x="60" y="380" width="23.2" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
-  <text x="276" y="394" font-size="18" font-weight="600" fill="#12241c">16</text>
+  <rect x="60" y="344" width="75.4" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
+  <text x="276" y="358" font-size="18" font-weight="600" fill="#12241c">52</text>
+  <text x="320" y="358" font-size="18" fill="#12241c">Waiting for an import</text>
+  <rect x="660" y="344" width="44.9" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
+  <text x="876" y="358" font-size="18" font-weight="600" fill="#12241c">31</text>
+  <text x="920" y="358" font-size="18" fill="#12241c">Strings, lists and lambdas</text>
+  <rect x="60" y="380" width="42.0" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
+  <text x="276" y="394" font-size="18" font-weight="600" fill="#12241c">29</text>
   <text x="320" y="394" font-size="18" fill="#12241c">Other forms</text>
-  <rect x="660" y="380" width="17.4" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
-  <text x="876" y="394" font-size="18" font-weight="600" fill="#12241c">12</text>
+  <rect x="660" y="380" width="18.8" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
+  <text x="876" y="394" font-size="18" font-weight="600" fill="#12241c">13</text>
   <text x="920" y="394" font-size="18" fill="#12241c">Type aliases</text>
   <rect x="60" y="416" width="14.5" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
   <text x="276" y="430" font-size="18" font-weight="600" fill="#12241c">10</text>
   <text x="320" y="430" font-size="18" fill="#12241c">Type classes</text>
-  <rect x="660" y="416" width="8.7" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
-  <text x="876" y="430" font-size="18" font-weight="600" fill="#12241c">6</text>
-  <text x="920" y="430" font-size="18" fill="#12241c">Waiting for an import</text>
-  <rect x="60" y="452" width="6.0" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
-  <text x="276" y="466" font-size="18" font-weight="600" fill="#12241c">3</text>
-  <text x="320" y="466" font-size="18" fill="#12241c">Types with parameters</text>
+  <rect x="660" y="416" width="6.0" height="16" rx="3" fill="#c8402f" fill-opacity=".75"/>
+  <text x="876" y="430" font-size="18" font-weight="600" fill="#12241c">3</text>
+  <text x="920" y="430" font-size="18" fill="#12241c">Types with parameters</text>
 </svg>
