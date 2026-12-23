@@ -95,7 +95,7 @@ class InstallContractTests(unittest.TestCase):
 
     def test_install_help_documents_local_mode_and_sudo(self):
         result = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "help", "install"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "help", "install"],
             cwd=ROOT,
             env={**os.environ, "TERM": "dumb"},
             text=True,
