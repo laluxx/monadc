@@ -612,6 +612,30 @@ static char g_ffi_link_libs[2048] = {0};
 static int g_ffi_link_libs_len = 0;
 static const char *g_program_path = NULL;
 
+/* The directories the linker searches by default. Debian and Ubuntu keep
+ * libraries under the target triple; Fedora uses lib64. Only the unversioned
+ * name counts, because it is the one -l resolves. */
+static bool native_library_installed(const char *stem) {
+  static const char *const directories[] = {
+      "/usr/lib",
+      "/usr/local/lib",
+#if defined(__linux__) && defined(__x86_64__)
+      "/usr/lib/x86_64-linux-gnu",
+#elif defined(__linux__) && defined(__aarch64__)
+      "/usr/lib/aarch64-linux-gnu",
+#endif
+      "/usr/lib64",
+      "/usr/local/lib64",
+  };
+  for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); i++) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/lib%s.so", directories[i], stem);
+    if (access(path, F_OK) == 0)
+      return true;
+  }
+  return false;
+}
+
 static void ffi_libs_add(FFIContext *ffi) {
   for (int i = 0; i < ffi->included_count; i++) {
     const char *hdr = ffi->included[i];
@@ -645,52 +669,24 @@ static void ffi_libs_add(FFIContext *ffi) {
     /* Try progressively shorter stems by stripping trailing digits
      * e.g. glfw3 -> glfw, gl2 -> gl, so headers like glfw3.h and
      * gl2.h find their actual libraries libglfw.so and libGL.so */
-    const char *sufx[] = {".so",   ".so.5", ".so.4", ".so.3",
-                          ".so.2", ".so.1", NULL};
     bool found = false;
     char try_stem[256];
     snprintf(try_stem, sizeof(try_stem), "%s", stem);
 
     /* Try parent directory name first (e.g. SDL3 from SDL3/SDL.h),
      * then original stem, then progressively strip trailing digits. */
-    if (dir_stem[0] && strcmp(dir_stem, stem) != 0) {
-      for (int s = 0; sufx[s] && !found; s++) {
-        char soname[512];
-        snprintf(soname, sizeof(soname), "/usr/lib/lib%s%s", dir_stem, sufx[s]);
-        if (access(soname, F_OK) == 0) {
-          found = true;
-          snprintf(stem, sizeof(stem), "%s", dir_stem);
-          break;
-        }
-        snprintf(soname, sizeof(soname), "/usr/local/lib/lib%s%s", dir_stem,
-                 sufx[s]);
-        if (access(soname, F_OK) == 0) {
-          found = true;
-          snprintf(stem, sizeof(stem), "%s", dir_stem);
-          break;
-        }
-      }
+    if (dir_stem[0] && strcmp(dir_stem, stem) != 0 &&
+        native_library_installed(dir_stem)) {
+      found = true;
+      snprintf(stem, sizeof(stem), "%s", dir_stem);
     }
 
     /* Try original stem first, then progressively strip trailing digits.
      * e.g. SDL3 finds libSDL3.so before trying libSDL.so
      *      glfw3 doesn't find libglfw3.so so strips to libglfw.so      */
     while (!found && try_stem[0]) {
-      for (int s = 0; sufx[s] && !found; s++) {
-        char soname[512];
-        snprintf(soname, sizeof(soname), "/usr/lib/lib%s%s", try_stem, sufx[s]);
-        if (access(soname, F_OK) == 0) {
-          found = true;
-          break;
-        }
-        snprintf(soname, sizeof(soname), "/usr/local/lib/lib%s%s", try_stem,
-                 sufx[s]);
-        if (access(soname, F_OK) == 0) {
-          found = true;
-          break;
-        }
-      }
-      if (found) {
+      if (native_library_installed(try_stem)) {
+        found = true;
         snprintf(stem, sizeof(stem), "%s", try_stem);
         break;
       }
