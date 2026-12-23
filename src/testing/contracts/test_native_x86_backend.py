@@ -335,7 +335,7 @@ main = add(let x = 1 in x, if less(2, 1) then let x = 5 in x else let x = add(10
         bodies = {"escape": "add(let x = 1 in x, x)", "itself": "let x = x in x",
                   "shadow": "let x = 1 in let x = 2 in x", "parameter": "let n = 1 in n",
                   "reserved": "let less = 1 in 2", "builtin": "let add = 1 in add",
-                  "body": "let x = 1", "comparison": "let x = less(1, 2) in 3"}
+                  "body": "let x = 1", "literal": "let true = 1 in 2"}
         with tempfile.TemporaryDirectory(prefix="monadc-owned-scope-") as td:
             for name, body in bodies.items():
                 with self.subTest(name):
@@ -345,16 +345,72 @@ main = add(let x = 1 in x, if less(2, 1) then let x = 5 in x else let x = add(10
                     self.assertNotEqual(built.returncode, 0)
                     self.assertFalse(output.exists())
 
-    def test_comparisons_are_only_conditional_tests(self):
-        bodies = {"value": "less(1, 2)", "arithmetic": "if add(1, 2) then 1 else 2",
+    def test_booleans_run_natively(self):
+        programs = {
+            # Parameters, results, bindings, and block values may be Boolean.
+            "flow": (111, """module Flow where
+isEven : Signed64 -> Boolean64
+isEven n = if equal(n, 0) then true else isOdd(sub(n, 1))
+isOdd : Signed64 -> Boolean64
+isOdd n = if equal(n, 0) then false else isEven(sub(n, 1))
+pick : Boolean64 -> Signed64 -> Signed64 -> Signed64
+pick flag yes no = if flag then yes else no
+between : Signed64 -> Signed64 -> Signed64 -> Boolean64
+between low x high = not(or(less(x, low), less(high, x)))
+main : Signed64
+main = let even = isEven(10) in let inside = between(1, 5, 9) in add(pick(and(even, inside), 100, 1), add(pick(isEven(7), 50, 8), pick(between(1, 0, 9), 20, pick(if even then less(2, 1) else true, 4, 3))))
+"""),
+            # The right operand diverges, so finishing proves it never ran.
+            "lazy": (7, """module Lazy where
+spin : Signed64 -> Boolean64
+spin n = spin(add(n, 1))
+main : Signed64
+main = if and(or(true, spin(0)), not(and(false, spin(0)))) then 7 else 9
+"""),
+        }
+        # Every operand pair selects its own bit, so one wrong row changes it.
+        rows = [(a, b) for a in (False, True) for b in (False, True)]
+        tables = {"and": lambda a, b: a and b, "or": lambda a, b: a or b}
+        for operation, meaning in tables.items():
+            terms = "0"
+            for bit, (a, b) in enumerate(rows):
+                call = f"{operation}(same({str(a).lower()}), same({str(b).lower()}))"
+                terms = f"add(if {call} then {1 << bit} else 0, {terms})"
+            programs[operation + "Table"] = (
+                sum(1 << bit for bit, row in enumerate(rows) if meaning(*row)),
+                "module Table where\nsame : Boolean64 -> Boolean64\nsame b = b\n"
+                f"main : Signed64\nmain = {terms}\n")
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-booleans-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_booleans_and_integers_do_not_mix(self):
+        bodies = {"result": "less(1, 2)", "test": "if add(1, 2) then 1 else 2",
+                  "number": "if 1 then 1 else 2", "operand": "add(true, 1)",
+                  "comparison": "if equal(true, true) then 1 else 2",
+                  "arms": "if true then 1 else false",
+                  "argument": "f(true)", "connective": "if and(1, true) then 1 else 2",
+                  "binding": "let x = true in add(x, 1)", "arity": "if not(true, true) then 1 else 2",
                   "dangling": "if less(1, 2) then 1"}
         with tempfile.TemporaryDirectory(prefix="monadc-owned-tests-") as td:
             for name, body in bodies.items():
                 with self.subTest(name):
                     built, output = self.compile_source(
-                        Path(td), f"module Bad where\nmain : Signed64\nmain = {body}\n", name)
+                        Path(td), "module Bad where\nf : Signed64 -> Signed64\nf x = x\n"
+                        f"main : Signed64\nmain = {body}\n", name)
                     self.assertNotEqual(built.returncode, 0)
+                    stage = "parser:" if name in {"arity", "dangling"} else "lowering:"
+                    self.assertIn(stage, built.stdout + built.stderr)
                     self.assertFalse(output.exists())
+            built, output = self.compile_source(
+                Path(td), "module Bad where\nmain : Boolean64\nmain = true\n", "entry")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertIn("resolver:", built.stdout + built.stderr)
+            self.assertFalse(output.exists())
 
     def test_rejection_preserves_existing_output_and_rejects_emit_conflicts(self):
         with tempfile.TemporaryDirectory(prefix="monadc-owned-rejection-") as td:
