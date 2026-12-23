@@ -2522,7 +2522,7 @@ bool ffi_cache_save(FFIContext *ctx, const char *header_path) {
     complete = false;
   if (fclose(f) != 0)
     complete = false;
-  if (!complete || rename(temporary, path) != 0) {
+  if (!complete || monad_replace_file(temporary, path) != 0) {
     unlink(temporary);
     free(path);
     return false;

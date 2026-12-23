@@ -86,6 +86,30 @@ static inline FILE *monad_fmemopen(const void *data, size_t size)
 #endif
 #endif
 
+#if defined(_WIN32)
+/* Declared here because windows.h conflicts with names in the compiler. */
+__declspec(dllimport) int __stdcall MoveFileExA(const char *from,
+                                                const char *to,
+                                                unsigned long flags);
+#endif
+
+/* Atomically replaces `to`, which plain rename() refuses to do on Windows. */
+static inline int monad_replace_file(const char *from, const char *to)
+{
+#if defined(_WIN32)
+    return MoveFileExA(from, to, 1ul /* MOVEFILE_REPLACE_EXISTING */) ? 0 : -1;
+#else
+    return rename(from, to);
+#endif
+}
+
+/* Separates MONAD_MODULE_PATH entries. A colon follows Windows drive letters. */
+#if defined(_WIN32)
+#define MONAD_PATH_SEPARATOR ';'
+#else
+#define MONAD_PATH_SEPARATOR ':'
+#endif
+
 static inline int monad_mkdir(const char *path)
 {
 #if defined(_WIN32)

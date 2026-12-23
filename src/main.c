@@ -2388,10 +2388,7 @@ static void publish_private_file(const char *private_path,
   if (target)
     snprintf(target, size, "%.*s%s", stem, object_path, extension);
   if (target && file_exists(private_path)) {
-#if defined(_WIN32)
-    remove(target); /* rename() does not replace a file on Windows. */
-#endif
-    if (rename(private_path, target) != 0)
+    if (monad_replace_file(private_path, target) != 0)
       remove(private_path);
   }
   free(target);
@@ -2821,7 +2818,7 @@ static bool semantic_cache_publish(const CompiledModule *module,
     if (fclose(file) != 0)
       good = false;
   }
-  if (!good || rename(temporary, path) != 0) {
+  if (!good || monad_replace_file(temporary, path) != 0) {
     remove(temporary);
     good = false;
   }
@@ -7133,7 +7130,7 @@ static bool header_write_module(const char *source, CompiledModule *module) {
   }
   free(exports);
   bool ok = fflush(file) == 0 && fsync(fileno(file)) == 0 &&
-            fclose(file) == 0 && rename(temporary, output) == 0;
+            fclose(file) == 0 && monad_replace_file(temporary, output) == 0;
   if (!ok)
     unlink(temporary);
   if (ok)
@@ -7350,7 +7347,7 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     bool built = compile(&bootstrap);
     monad_setenv("CPATH", saved_includes ? saved_includes : "");
     free(saved_includes); free(includes);
-    if (!built || !file_exists(temporary) || rename(temporary, compiler) != 0) {
+    if (!built || !file_exists(temporary) || monad_replace_file(temporary, compiler) != 0) {
       unlink(temporary);
       free(temporary);
       goto done;
