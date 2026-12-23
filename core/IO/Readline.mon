@@ -55,7 +55,7 @@ define history-slot-offset :: Int -> Int -> Int
 
 
 define readline-prepend :: Int -> [Int] -> [Int]
-  scalar scalars -> prepend scalar scalars
+  scalar scalars -> (prepend scalar scalars)
 
 
 define history-write :: Int -> Int -> [Int] -io-> Int
@@ -69,7 +69,8 @@ define history-write :: Int -> Int -> [Int] -io-> Int
 define history-read :: Int -> Int -> Int -> [Int]
   _ index count | (>= index count) -> []
   slot index count ->
-    readline-prepend (readline-history-bytes (history-slot-offset slot index)) (history-read slot (index + 1) count)
+    (readline-prepend (readline-history-bytes (history-slot-offset slot index))
+                      (history-read slot (index + 1) count))
 
 
 define history-line :: Int -> [Int]
@@ -86,7 +87,6 @@ define history-add :: [Int] -io-> Int
     def saved-length (set! (readline-history-lengths slot) count)
     def next-total (readline-history-total + 1)
     def saved-total (set! readline-history-total next-total)
-    def dbg (write-text stdout (("HADD total=" ++ (show readline-history-total)) ++ " count=" ++ (show count) ++ " len=" ++ (show (length text)) ++ " l0=" ++ (show (readline-history-lengths 0)) ++ " l1=" ++ (show (readline-history-lengths 1)) ++ "\n"))
     set! readline-history-position next-total
 
 
@@ -100,18 +100,23 @@ define previous-history-position :: Int -> Int -> Int
 
 
 define history-move-previous :: Int -io-> Int
-  total -> (set! readline-history-position
-             (previous-history-position total readline-history-position))
+  total ->
+    def previous (previous-history-position total readline-history-position)
+    def saved (set! readline-history-position previous)
+    previous
 
 
 define history-previous :: Int -io-> [Int]
-  total -> history-line (history-move-previous total)
+  total ->
+    def position (history-move-previous total)
+    history-line position
 
 
 define history-move-next :: Int -io-> Int
   total ->
     def next (readline-history-position + 1)
-    set! readline-history-position next
+    def saved (set! readline-history-position next)
+    next
 
 
 define history-next-at :: Int -> Int -io-> [Int]
@@ -149,7 +154,8 @@ define kill-save :: [Int] -io-> Int
 define kill-read :: Int -> Int -> Int -> [Int]
   _ index count | (>= index count) -> []
   base index count ->
-    readline-prepend (readline-kill-bytes (base + index)) (kill-read base (index + 1) count)
+    (readline-prepend (readline-kill-bytes (base + index))
+                      (kill-read base (index + 1) count))
 
 
 define kill-latest :: Int -> [Int]
@@ -221,15 +227,11 @@ define editor-key-kind :: Int -> Int
 
 
 define editor-next-text :: Int -> Int -> Int -> [Int] -io-> [Int]
-  1 _ _ _ ->
-    (with [res (history-previous readline-history-total)]
-      (with [dbg (write-text stdout (("HP total=" ++ (show readline-history-total)) ++ " pos=" ++ (show readline-history-position) ++ " l0=" ++ (show (readline-history-lengths 0)) ++ " l1=" ++ (show (readline-history-lengths 1)) ++ " len=" ++ (show (length res)) ++ "\n"))]
-        res))
+  1 _ _ _ -> history-previous readline-history-total
   2 _ _ _ -> history-next readline-history-total
   3 _ cursor text ->
     (with [yanked (kill-latest readline-kill-total)]
-      (with [dbg (write-text stdout (("HY total=" ++ (show readline-kill-total)) ++ " kl0=" ++ (show (readline-kill-lengths 0)) ++ " len=" ++ (show (length yanked)) ++ "\n"))]
-        (yank-text cursor text yanked)))
+      (yank-text cursor text yanked))
   4 key cursor text -> LineEditor.apply-key-text key cursor text
   _ key cursor text -> LineEditor.apply-key-text key cursor text
 
@@ -252,8 +254,7 @@ define record-kill-from :: Int -> Int -> Int -> [Int] -io-> Int
   1 key cursor text ->
     (with [killed (killed-text key cursor text)]
       (with [saved (kill-save killed)]
-        (with [dbg (write-text stdout (("HK len=" ++ (show (length killed))) ++ " total=" ++ (show readline-kill-total) ++ "\n"))]
-          saved)))
+        saved))
   0 _ _ _ -> readline-kill-total
 
 

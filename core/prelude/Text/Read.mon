@@ -26,10 +26,6 @@ module Text.Read
   [Read read readsPrec read?]
 
 
-define complete-read-entry? :: (a, String) -> Bool
-  entry -> string-empty? (snd entry)
-
-
 define string-empty? :: String -> Bool
   "" -> True
   _ -> False
@@ -37,7 +33,7 @@ define string-empty? :: String -> Bool
 
 define first-complete-read :: [(a, String)] -> a?
   [] -> nil
-  [entry|remaining] | complete-read-entry? entry -> fst entry
+  [(value, suffix)|remaining] | string-empty? suffix -> value
   [_|remaining] -> first-complete-read remaining
 
 

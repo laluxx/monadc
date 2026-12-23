@@ -16,7 +16,7 @@ from typing import Iterator
 
 from .monad_binary import resolve_monad_binary
 from .core_inventory import audit_core_sources
-from .core_manifest import EXPECTED_REJECTIONS
+from .core_manifest import classify_core_source, EXPECTED_REJECTIONS
 from src.tooling.console import Console, color_enabled, format_duration_ns
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +53,7 @@ def discover_modules() -> list[Path]:
         for path in sorted(CORE_ROOT.rglob("*.mon"))
         if path.is_file()
         if not any(part.startswith(".") for part in path.relative_to(CORE_ROOT).parts)
+        if classify_core_source(path.relative_to(CORE_ROOT)) in {"native", "fixture"}
     ]
     selected = os.environ.get("MONAD_CORE_TEST_FILTER")
     return [path for path in modules if selected in str(path)] if selected else modules

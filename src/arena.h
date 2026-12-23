@@ -1,6 +1,7 @@
 #ifndef ARENA_H
 #define ARENA_H
 
+#include "printf_format.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -97,7 +98,7 @@ char *arena_strndup(Arena *a, const char *s, size_t n);
 
 // printf into the arena — returns pointer to NUL-terminated result.
 char *arena_sprintf(Arena *a, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 
 ///  Checkpoints
 

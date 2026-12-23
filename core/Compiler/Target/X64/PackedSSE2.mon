@@ -1,0 +1,197 @@
+;;; PackedSSE2.mon --- checked legacy 128-bit XMM forms
+;;; Port of Nytrix mach_vec_mov_reg, mach_vec_op_reg, vector load/store,
+;;; shufpd and qword shift helpers. All memory access is MOVDQU: unlike
+;;; legacy packed arithmetic memory forms it does not demand alignment.
+;;; Arithmetic consumes register operands only; upper YMM/ZMM unspecified.
+;;; Every opcode is named; no arbitrary user-supplied opcode or extension.
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Vector128
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+
+module Compiler.Target.X64.PackedSSE2 where
+
+data PackedOpcode :: Set
+  PAddB : PackedOpcode
+  PAddW : PackedOpcode
+  PAddD : PackedOpcode
+  PAddQ : PackedOpcode
+  PSubB : PackedOpcode
+  PSubW : PackedOpcode
+  PSubD : PackedOpcode
+  PSubQ : PackedOpcode
+  PMulLW : PackedOpcode
+  PMulUDQ : PackedOpcode
+  PAnd : PackedOpcode
+  POr : PackedOpcode
+  PXor : PackedOpcode
+  PAndNot : PackedOpcode
+  PCMPEQB : PackedOpcode
+  PCMPEQW : PackedOpcode
+  PCMPEQD : PackedOpcode
+  PCMPGTB : PackedOpcode
+  PCMPGTW : PackedOpcode
+  PCMPGTD : PackedOpcode
+  PSADBW : PackedOpcode
+  PUnpackLowD : PackedOpcode
+  PUnpackLowQ : PackedOpcode
+
+packed-opcode : PackedOpcode → Nat
+packed-opcode PAddB = 252
+packed-opcode PAddW = 253
+packed-opcode PAddD = 254
+packed-opcode PAddQ = 212
+packed-opcode PSubB = 248
+packed-opcode PSubW = 249
+packed-opcode PSubD = 250
+packed-opcode PSubQ = 251
+packed-opcode PMulLW = 213
+packed-opcode PMulUDQ = 244
+packed-opcode PAnd = 219
+packed-opcode POr = 235
+packed-opcode PXor = 239
+packed-opcode PAndNot = 223
+packed-opcode PCMPEQB = 116
+packed-opcode PCMPEQW = 117
+packed-opcode PCMPEQD = 118
+packed-opcode PCMPGTB = 100
+packed-opcode PCMPGTW = 101
+packed-opcode PCMPGTD = 102
+packed-opcode PSADBW = 246
+packed-opcode PUnpackLowD = 98
+packed-opcode PUnpackLowQ = 108
+
+data PackedLaneWidth :: Set
+  PackedWordLanes : PackedLaneWidth
+  PackedDwordLanes : PackedLaneWidth
+  PackedQwordLanes : PackedLaneWidth
+
+data PackedInstruction :: Set
+  PackedMoveReg : XMM → XMM → PackedInstruction
+  PackedLoad : XMM → EffectiveAddress → PackedInstruction
+  PackedStore : EffectiveAddress → XMM → PackedInstruction
+  PackedInteger : PackedOpcode → XMM → XMM → PackedInstruction
+  PackedFloat : FPWidth → FPArithmetic → XMM → XMM → PackedInstruction
+  PackedSquareRoot : FPWidth → XMM → XMM → PackedInstruction
+  PackedFloatMask : FPWidth → Nat → XMM → XMM → PackedInstruction
+  PackedLaneShift : PackedLaneWidth → PackedShift → XMM → Nat → PackedInstruction
+  PackedByteShiftRight : XMM → Nat → PackedInstruction
+  PackedShuffleDwords : XMM → XMM → Nat → PackedInstruction
+
+packed-fp-prefix : FPWidth → ByteVector
+packed-fp-prefix Binary32 = []
+packed-fp-prefix Binary64 = [102]
+
+packed-shift-opcode : PackedLaneWidth → Nat
+packed-shift-opcode PackedWordLanes = 113
+packed-shift-opcode PackedDwordLanes = 114
+packed-shift-opcode PackedQwordLanes = 115
+
+packed-shift-extension : PackedShift → Nat
+packed-shift-extension PackedLeft = 6
+packed-shift-extension PackedLogicalRight = 2
+packed-shift-extension PackedArithmeticRight = 4
+
+packed-shift-form? : PackedLaneWidth → PackedShift → Bool
+packed-shift-form? PackedQwordLanes PackedArithmeticRight = False
+packed-shift-form? _ _ = True
+
+packed-append-immediate : Nat → Either FieldError ByteVector → Either FieldError ByteVector
+packed-append-immediate immediate result
+  | nat-less? 255 immediate -> Left (FieldInvalidCount immediate)
+  | otherwise ->
+      result
+        | Left err = Left err
+        | Right bytes = field-check-instruction (bytes ++ [immediate])
+
+packed-shift-bytes : Nat → Nat → XMM → Nat → Either FieldError ByteVector
+packed-shift-bytes opcode extension register count =
+  packed-append-immediate count (sse-register-form [102] 0 opcode extension (xmm-code register))
+
+encode-packed-sse2 : PackedInstruction → Either FieldError ByteVector
+encode-packed-sse2 (PackedMoveReg dest source) =
+  sse-register-form [243] 0 111 (xmm-code dest) (xmm-code source)
+encode-packed-sse2 (PackedLoad dest address) = sse-memory-form [243] 0 111 dest address
+encode-packed-sse2 (PackedStore address source) = sse-memory-form [243] 0 127 source address
+encode-packed-sse2 (PackedInteger operation dest source) =
+  sse-register-form [102] 0 (packed-opcode operation) (xmm-code dest) (xmm-code source)
+encode-packed-sse2 (PackedFloat width operation dest source) =
+  sse-register-form (packed-fp-prefix width) 0 (fp-arithmetic-code operation) (xmm-code dest) (xmm-code source)
+encode-packed-sse2 (PackedSquareRoot width dest source) =
+  sse-register-form (packed-fp-prefix width) 0 81 (xmm-code dest) (xmm-code source)
+encode-packed-sse2 (PackedFloatMask width predicate dest source)
+  | nat-less? 7 predicate -> Left (FieldInvalidExtension predicate)
+  | otherwise ->
+      packed-append-immediate predicate
+        (sse-register-form (packed-fp-prefix width) 0 194 (xmm-code dest) (xmm-code source))
+encode-packed-sse2 (PackedLaneShift width operation register count)
+  | not (packed-shift-form? width operation) -> Left (FieldInvalidExtension (packed-shift-extension operation))
+  | otherwise -> packed-shift-bytes (packed-shift-opcode width) (packed-shift-extension operation) register count
+encode-packed-sse2 (PackedByteShiftRight register count) = packed-shift-bytes 115 3 register count
+encode-packed-sse2 (PackedShuffleDwords dest source immediate) =
+  packed-append-immediate immediate (sse-register-form [102] 0 112 (xmm-code dest) (xmm-code source))
+
+;;; Admission opcode mapping. Non-native multiplies and qword predicates
+;;; are implemented by explicit SSE2 expansions, not bogus opcode aliases.
+
+packed-add-op : PackedShape → Maybe PackedOpcode
+packed-add-op I8x16 = Just PAddB
+packed-add-op I16x8 = Just PAddW
+packed-add-op I32x4 = Just PAddD
+packed-add-op I64x2 = Just PAddQ
+packed-add-op _ = Nothing
+
+packed-sub-op : PackedShape → Maybe PackedOpcode
+packed-sub-op I8x16 = Just PSubB
+packed-sub-op I16x8 = Just PSubW
+packed-sub-op I32x4 = Just PSubD
+packed-sub-op I64x2 = Just PSubQ
+packed-sub-op _ = Nothing
+
+packed-eq-op : PackedShape → Maybe PackedOpcode
+packed-eq-op I8x16 = Just PCMPEQB
+packed-eq-op I16x8 = Just PCMPEQW
+packed-eq-op I32x4 = Just PCMPEQD
+packed-eq-op _ = Nothing
+
+packed-gt-op : PackedShape → Maybe PackedOpcode
+packed-gt-op I8x16 = Just PCMPGTB
+packed-gt-op I16x8 = Just PCMPGTW
+packed-gt-op I32x4 = Just PCMPGTD
+packed-gt-op _ = Nothing
+
+packed-fp-width : PackedShape → Maybe FPWidth
+packed-fp-width F32x4 = Just Binary32
+packed-fp-width F64x2 = Just Binary64
+packed-fp-width _ = Nothing
+
+packed-shift-width : PackedShape → Maybe PackedLaneWidth
+packed-shift-width I16x8 = Just PackedWordLanes
+packed-shift-width I32x4 = Just PackedDwordLanes
+packed-shift-width I64x2 = Just PackedQwordLanes
+packed-shift-width _ = Nothing
+
+packed-fp-predicate-code : FPPredicate → Nat
+packed-fp-predicate-code FPEqual = 0
+packed-fp-predicate-code FPLess = 1
+packed-fp-predicate-code FPLessEqual = 2
+packed-fp-predicate-code FPUnordered = 3
+packed-fp-predicate-code FPNotEqual = 4
+packed-fp-predicate-code FPGreater = 1
+packed-fp-predicate-code FPGreaterEqual = 2
+packed-fp-predicate-code FPOrdered = 7
+
+packed-fp-reverse? : FPPredicate → Bool
+packed-fp-reverse? FPGreater = True
+packed-fp-reverse? FPGreaterEqual = True
+packed-fp-reverse? _ = False

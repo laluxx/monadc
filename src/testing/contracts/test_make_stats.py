@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,7 +86,7 @@ class MakeStatsContracts(unittest.TestCase):
 
     def stats(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(self.repo / "make"), "--color", "never", "--glyphs", "ascii", "stats", *args],
+            [sys.executable, str(self.repo / "make"), "--color", "never", "--glyphs", "ascii", "stats", *args],
             cwd=self.repo,
             text=True,
             stdout=subprocess.PIPE,
@@ -163,7 +164,7 @@ class MakeStatsContracts(unittest.TestCase):
 
     def test_unicode_dashboard_contains_nerd_icons_and_truecolor(self) -> None:
         proc = subprocess.run(
-            [str(self.repo / "make"), "--color", "always", "--glyphs", "unicode", "stats"],
+            [sys.executable, str(self.repo / "make"), "--color", "always", "--glyphs", "unicode", "stats"],
             cwd=self.repo,
             text=True,
             stdout=subprocess.PIPE,

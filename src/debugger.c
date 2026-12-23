@@ -49,6 +49,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700
 
+#include "printf_format.h"
 #include "debugger.h"
 #include "compiler_diagnostic.h"
 
@@ -68,7 +69,7 @@
 #include <unistd.h>
 
 static void dbg_console_appendf(DbgSession *s, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 static const char *dbg_process_state_label(DbgProcessState state);
 static const char *dbg_stop_reason_label(DbgStopReason reason);
 
@@ -535,7 +536,7 @@ static void sb_appendc(DbgStrBuf *b, char c) {
 }
 
 static void sb_appendf(DbgStrBuf *b, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 
 static void sb_appendf(DbgStrBuf *b, const char *fmt, ...) {
   va_list ap;
@@ -675,7 +676,7 @@ static void dbg_error_out_set(char **error_out, const char *message) {
 }
 
 static void dbg_error_out_setf(char **error_out, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 
 static void dbg_error_out_setf(char **error_out, const char *fmt, ...) {
   if (!error_out)
@@ -7624,7 +7625,7 @@ static void dbg_theme_free(DbgTheme *theme) { free(theme); }
 //  set at foo.mn:42" confirmations and palette command echoes.
 //
 static void dbg_console_appendf(DbgSession *s, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 
 static void dbg_console_appendf(DbgSession *s, const char *fmt, ...) {
   va_list ap;

@@ -1,0 +1,112 @@
+;;; MagicDivide.mon --- exact constant division instructions, fixed scratch
+;;; RAX input/result, RDX high product, R8 sign, R9 multiplier/divisor,
+;;; R10 original magnitude. No preserved GPRs, memory or hidden helper.
+;;; The certificate in IR.ConstantDiv chooses the reciprocal; if it fails
+;;; the canonical hardware path retains divide faults.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Data.Nat
+import Data.Either
+import Compiler.IR.ConstantDiv
+import Compiler.Support.Bytes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.TypedWord
+
+module Compiler.Target.X64.MagicDivide where
+
+magic-concat : List (Either FieldError ByteVector) → Either FieldError ByteVector
+magic-concat [] = Right []
+magic-concat (Left err ∷ _) = Left err
+magic-concat (Right bytes ∷ rest) =
+  magic-concat rest
+    | Left err = Left err
+    | Right code = Right (bytes ++ code)
+
+magic-literal : GPR → Nat → Either FieldError ByteVector
+magic-literal register bits =
+  field-unsigned 8 bits
+    | Left err = Left err
+    | Right immediate ->
+        field-check-instruction ([field-reg-rex register,field-opcode-register 184 register] ++ immediate)
+
+| abs(x) modulo 2^64, which correctly represents abs(INT64_MIN).
+magic-absolute : ByteVector
+magic-absolute = [73,137,192,73,193,248,63,76,49,192,76,41,192]
+
+magic-restore-sign : ByteVector
+magic-restore-sign = [76,49,192,76,41,192]
+
+magic-prefix : ConstantDivKind → ByteVector
+magic-prefix kind
+  | constant-signed? kind -> magic-absolute
+  | otherwise -> []
+
+magic-suffix : ConstantDivKind → Nat → ByteVector
+magic-suffix kind bits
+  | not (constant-signed? kind) -> []
+  | not (constant-remainder? kind) and constant-negative? kind bits ->
+      magic-restore-sign ++ [72,247,216]
+  | otherwise -> magic-restore-sign
+
+magic-hardware-code : ConstantDivKind → Nat → Either FieldError ByteVector
+magic-hardware-code kind bits =
+  magic-concat [magic-literal RCX bits,
+    Right (typed-word-divide-bytes (constant-signed? kind) (constant-remainder? kind))]
+
+magic-shift-code : ConstantDivKind → Nat → Nat → Either FieldError ByteVector
+magic-shift-code kind divisor shift
+  | constant-remainder? kind ->
+      magic-concat [magic-literal R9 (nat-sub divisor 1),Right [76,33,200]]
+  | otherwise -> field-shift-immediate ShiftRightLogicalWord RAX shift
+
+magic-multiply-prefix : Nat → Either FieldError ByteVector
+magic-multiply-prefix multiplier =
+  magic-concat [Right [73,137,194],magic-literal R9 multiplier,Right [73,247,225]]
+
+| q = (hi + ((n-hi)>>1)) >> post; n>=hi since m<2^64.
+| The averaging formulation never overflows even for UINT64_MAX.
+magic-average : ByteVector
+magic-average = [76,137,208,72,41,208,72,209,232,72,1,194]
+
+magic-finish-product : ConstantDivKind → Nat → Either FieldError ByteVector
+magic-finish-product kind divisor
+  | constant-remainder? kind ->
+      magic-concat [magic-literal R9 divisor,Right [73,15,175,209,76,137,208,72,41,208]]
+  | otherwise -> Right [72,137,208]
+
+magic-unsigned-code : ConstantDivKind → Nat → MagicPlan → Either FieldError ByteVector
+magic-unsigned-code kind _ MagicIdentity
+  | constant-remainder? kind -> Right [49,192]
+  | otherwise -> Right []
+magic-unsigned-code kind divisor (MagicShift shift) = magic-shift-code kind divisor shift
+magic-unsigned-code kind divisor (MagicMultiply multiplier post) =
+  magic-concat [magic-multiply-prefix multiplier,
+    field-shift-immediate ShiftRightLogicalWord RDX post,magic-finish-product kind divisor]
+magic-unsigned-code kind divisor (MagicAddMultiply multiplier post) =
+  magic-concat [magic-multiply-prefix multiplier,Right magic-average,
+    field-shift-immediate ShiftRightLogicalWord RDX post,magic-finish-product kind divisor]
+magic-unsigned-code kind divisor MagicHardware = magic-hardware-code kind divisor
+
+| Revalidate arbitrary plan proposals at the opcode boundary, not just
+| the planner. Signed -1 and zero MUST use hardware so overflow/fault
+| observable behavior is not optimized away.
+encode-constant-division-plan : ConstantDivKind → Nat → MagicPlan → Either FieldError ByteVector
+encode-constant-division-plan kind bits plan
+  | not (fits-unsigned? 8 bits) -> Left (FieldInvalidExtension 64)
+  | nat-equal? bits 0 or (constant-signed? kind and nat-equal? bits magic-max) ->
+      magic-hardware-code kind bits
+  | not (magic-plan-valid? (constant-magnitude kind bits) plan) ->
+      magic-hardware-code kind bits
+  | otherwise -> magic-publish-code kind bits plan
+
+magic-publish-code : ConstantDivKind → Nat → MagicPlan → Either FieldError ByteVector
+magic-publish-code kind bits MagicHardware = magic-hardware-code kind bits
+magic-publish-code kind bits plan =
+  magic-concat [Right (magic-prefix kind),
+    magic-unsigned-code kind (constant-magnitude kind bits) plan,
+    Right (magic-suffix kind bits)]
+
+encode-constant-division : ConstantDivKind → Nat → Either FieldError ByteVector
+encode-constant-division kind bits = encode-constant-division-plan kind bits (constant-div-plan kind bits)

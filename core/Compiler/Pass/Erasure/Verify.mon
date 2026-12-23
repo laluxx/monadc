@@ -249,19 +249,23 @@ runtime-lowering-graph (RuntimeLoweringAccepted _ graph _) = graph
 runtime-lowering-ssa : VerifiedRuntimeLowering → VerifiedEffects
 runtime-lowering-ssa (RuntimeLoweringAccepted _ _ checked) = checked
 
+verify-runtime-ssa : Nat → RuntimeFunction → EffectCFG →
+  Either RuntimeAuditError VerifiedRuntimeLowering
+verify-runtime-ssa fuel source graph =
+  verify-effect-ssa fuel graph
+    | Left err = Left (RuntimeSSARejected err)
+    | Right accepted =
+        Right (RuntimeLoweringAccepted source graph accepted)
+
 verify-runtime-lowering : Nat → RuntimeFunction → EffectCFG →
                           Either RuntimeAuditError VerifiedRuntimeLowering
 verify-runtime-lowering fuel source graph =
   check-runtime-hir source
     | Left err = Left (RuntimeSourceRejected err)
-    | Right _
-      | not (runtime-erasure-agrees? source graph) =
-          Left RuntimeErasureMismatch
-      | otherwise =
-          verify-effect-ssa fuel graph
-            | Left err = Left (RuntimeSSARejected err)
-            | Right accepted =
-                Right (RuntimeLoweringAccepted source graph accepted)
+    | Right _ =
+        (if (runtime-erasure-agrees? source graph)
+          (verify-runtime-ssa fuel source graph)
+          (Left RuntimeErasureMismatch))
 
 runtime-erasure-accepted? : Nat → RuntimeFunction → EffectCFG → Bool
 runtime-erasure-accepted? fuel source graph =

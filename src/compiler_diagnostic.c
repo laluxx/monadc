@@ -8,6 +8,22 @@
 #include <stdlib.h>
 #include <string.h>
 
+static void diagnostic_lock_file(FILE *file) {
+#ifdef _WIN32
+  _lock_file(file);
+#else
+  flockfile(file);
+#endif
+}
+
+static void diagnostic_unlock_file(FILE *file) {
+#ifdef _WIN32
+  _unlock_file(file);
+#else
+  funlockfile(file);
+#endif
+}
+
 typedef struct DiagnosticWriter {
   FILE *file;
   char *buffer;
@@ -853,13 +869,13 @@ bool mon_diag_emit_source_with_help(FILE *out,
                                     const char *message,
                                     const char *source_text, const char *help) {
   FILE *target = out ? out : stderr;
-  flockfile(target);
+  diagnostic_lock_file(target);
   DiagnosticWriter writer = {.file = target};
   bool is_error = false;
   bool rendered = render_registered_diagnostic(
       &writer, policy, id, file, line, column, end_line, end_column, message,
       source_text, help, &is_error);
-  funlockfile(target);
+  diagnostic_unlock_file(target);
   return !rendered || is_error;
 }
 

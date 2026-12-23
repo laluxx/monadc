@@ -89,19 +89,30 @@ token-span : TextToken → TextSpan
 token-span (Token _ span) = span
 
 
+| Comparisons and Boolean literals produce Boolean64, everything else
+| Signed64 unless a declaration says otherwise. Lowering keeps them apart.
+| A conditional carries its test, then the two arms.
 data TextExpression :: Set
   NumberExpression : Int → TextSpan → TextExpression
+  BooleanExpression : Bool → TextSpan → TextExpression
   VariableExpression : String → TextSpan → TextExpression
   PrimitiveExpression : Operation → List TextExpression → TextSpan →
                         TextExpression
   ApplyExpression : String → List TextExpression → TextSpan →
                     TextExpression
+  ConditionalExpression : TextExpression → TextExpression →
+                          TextExpression → TextSpan → TextExpression
+  LetExpression : String → TextExpression → TextExpression → TextSpan →
+                  TextExpression
 
 expression-span : TextExpression → TextSpan
 expression-span (NumberExpression _ span) = span
+expression-span (BooleanExpression _ span) = span
 expression-span (VariableExpression _ span) = span
 expression-span (PrimitiveExpression _ _ span) = span
 expression-span (ApplyExpression _ _ span) = span
+expression-span (ConditionalExpression _ _ _ span) = span
+expression-span (LetExpression _ _ _ span) = span
 
 
 data TextDefinition :: Set
@@ -110,7 +121,7 @@ data TextDefinition :: Set
 
 | The type chain (third field) is retained as spellings, not silently
 | converted to machine ABI types by the parser. The elaborator rejects
-| anything outside the supported Signed64 fragment.
+| anything other than Signed64 and Boolean64.
 definition-name : TextDefinition → String
 definition-name (Definition name _ _ _ _) = name
 
@@ -153,6 +164,7 @@ data TextFrontendError :: Set
   PrimitiveArityMismatch : String → Nat → Nat → TextFrontendError
   CallArityMismatch : String → Nat → Nat → TextFrontendError
   LiteralOutOfRange : TextSpan → TextFrontendError
+  MismatchedRuntimeType : TextSpan → TextFrontendError
   ForbiddenSourceFeature : String → TextFrontendError
 
 

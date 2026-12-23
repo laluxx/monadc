@@ -209,8 +209,8 @@ compose-injection-fin first second index = finite-map-compose first second index
 | No chosen default, no impossible inhabitant and no exception.
 puncture-image-vector? : Fin (S m) → Vec n (Fin (S m)) →
                                  (Vec n (Fin m))?
-puncture-image-vector? _ [] = []
-puncture-image-vector? hole [x . xs] =
+puncture-image-vector? _ VNil = nil
+puncture-image-vector? hole (VCons x xs) =
     remove-index? hole x
       | nil -> nil
       | y   ->
@@ -236,7 +236,7 @@ empty-injection-fin (S m) = ComposeInjection (empty-injection-fin m) WeakenFinIn
 | Every successful branch decreases the length index by one.
 reify-image-vector? : (m : Nat) → Vec n (Fin m) →
                               (Injection (Fin n) (Fin m))?
-reify-image-vector? m [] = empty-injection-fin m
+reify-image-vector? m VNil = empty-injection-fin m
 reify-image-vector? (S m) [image-head . image-tail] =
     puncture-image-vector? image-head image-tail
       | nil -> nil

@@ -1,0 +1,447 @@
+;;; StaticLink.mon --- closed-image PLT32/PC32 linking of canonical ET_REL objects
+;;;
+;;; The input object is decoded and checked again before use; no arbitrary
+;;; opaque text+offset pair bypasses the existing ELF64 object readback.
+;;; Only one defined word function per object; no external host provider,
+;;; data section, weak symbol, dynamic linking, absolute relocations or GOT.
+;;; Calls to the same owner use the defined ELF symbol, not undefined aliases.
+;;; The public source driver supplies/validates function arities. Raw ELF
+;;; does not encode those arities; this format layer cannot infer them.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Either
+import Data.Maybe
+import Compiler.Support.Bytes
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Read
+import Compiler.Format.ELF64.Executable
+import Compiler.Target.X64.Relocations
+
+module Compiler.Format.ELF64.StaticLink where
+
+data StaticInput :: Set
+  StaticObject : Nat → List String → ELFObject → StaticInput
+
+static-input-arity : StaticInput → Nat
+static-input-arity (StaticObject arity _ _) = arity
+
+static-input-imports : StaticInput → List String
+static-input-imports (StaticObject _ imports _) = imports
+
+static-input-elf : StaticInput → ELFObject
+static-input-elf (StaticObject _ _ elf) = elf
+
+static-input-name : StaticInput → String
+static-input-name input = elf-function-symbol (static-input-elf input)
+
+static-input-code : StaticInput → ByteVector
+static-input-code input = elf-text-bytes (static-input-elf input)
+
+static-input-references : StaticInput → List ExternalRelocation
+static-input-references input = elf-relocations (static-input-elf input)
+
+data StaticPlacement :: Set
+  StaticAt : StaticInput → Nat → StaticPlacement
+
+static-placement-input : StaticPlacement → StaticInput
+static-placement-input (StaticAt input _) = input
+
+static-placement-name : StaticPlacement → String
+static-placement-name placement = static-input-name (static-placement-input placement)
+
+static-placement-offset : StaticPlacement → Nat
+static-placement-offset (StaticAt _ offset) = offset
+
+static-placement-end : StaticPlacement → Nat
+static-placement-end placement =
+  nat-add (static-placement-offset placement)
+    (length (static-input-code (static-placement-input placement)))
+
+data StaticLayout :: Set
+  StaticText : List StaticPlacement → ByteVector → StaticLayout
+
+static-layout-units : StaticLayout → List StaticPlacement
+static-layout-units (StaticText units _) = units
+
+static-layout-original : StaticLayout → ByteVector
+static-layout-original (StaticText _ bytes) = bytes
+
+data StaticExecutable :: Set
+  LinkedStaticImage : String → StaticLayout → ByteVector → StaticExecutable
+
+static-executable-name : StaticExecutable → String
+static-executable-name (LinkedStaticImage name _ _) = name
+
+static-executable-layout : StaticExecutable → StaticLayout
+static-executable-layout (LinkedStaticImage _ geometry _) = geometry
+
+static-executable-bytes : StaticExecutable → ByteVector
+static-executable-bytes (LinkedStaticImage _ _ bytes) = bytes
+
+data StaticLinkError :: Set
+  StaticUnsupportedTLS : String → StaticLinkError
+  StaticUnsupportedGOT : String → StaticLinkError
+  StaticDuplicateOwner : String → StaticLinkError
+  StaticMissingEntry : String → StaticLinkError
+  StaticEntryArity : String → Nat → StaticLinkError
+  StaticUnresolved : String → String → StaticLinkError
+  StaticInvalidObject : String → ELFReadFailure → StaticLinkError
+  StaticInvalidFunctionText : String → StaticLinkError
+  StaticImportInventory : String → StaticLinkError
+  StaticInvalidCallReferences : String → StaticLinkError
+  StaticOverlappingReference : String → Nat → StaticLinkError
+  StaticImageTooLarge : Nat → StaticLinkError
+  StaticTooManyObjects : Nat → StaticLinkError
+  StaticByteFailure : ByteError → StaticLinkError
+  StaticEnvelopeFailure : ExecutableEnvelopeError → StaticLinkError
+  StaticWrongEntryTarget : String → StaticLinkError
+  StaticWrongCallTarget : String → Nat → StaticLinkError
+  StaticOutsidePatchesChanged : StaticLinkError
+  StaticNoncanonicalObject : String → StaticLinkError
+
+;;; I. Closed-world inventory and canonical readback
+
+static-input-names : List StaticInput → List String
+static-input-names [] = []
+static-input-names (input ∷ rest) = static-input-name input ∷ static-input-names rest
+
+static-find-input : String → List StaticInput → Maybe StaticInput
+static-find-input _ [] = Nothing
+static-find-input wanted (input ∷ rest)
+  | name-equal? wanted (static-input-name input) -> Just input
+  | otherwise -> static-find-input wanted rest
+
+static-reference-names : List ExternalRelocation → List String
+static-reference-names [] = []
+static-reference-names (reference ∷ rest) =
+  relocation-name reference ∷ static-reference-names rest
+
+static-names-covered? : List String → List String → Bool
+static-names-covered? [] _ = True
+static-names-covered? (name ∷ rest) names =
+  string-member? name names and static-names-covered? rest names
+
+static-imports-exact? : StaticInput → Bool
+static-imports-exact? input =
+  let imports = static-input-imports input in
+  let used = static-reference-names (static-input-references input) in
+  static-names-covered? imports used and static-names-covered? used imports
+
+check-static-imports : String → List String → List String → Either StaticLinkError ()
+check-static-imports _ [] _ = Right ()
+check-static-imports owner (name ∷ rest) defined
+  | not (string-member? name defined) -> Left (StaticUnresolved owner name)
+  | otherwise -> check-static-imports owner rest defined
+
+| The wider historical readback admits several legal relocatable encodings.
+| This closed protocol accepts its exact canonical writer shape, including
+| padding, symbol ordering, string bytes and exact file length.
+check-static-canonical : List String → StaticInput → Either StaticLinkError ()
+check-static-canonical defined input =
+  write-elf64-call-object (static-input-name input) (static-input-code input)
+    (static-input-imports input) (static-input-references input)
+    | Left _ = Left (StaticNoncanonicalObject (static-input-name input))
+    | Right canonical
+      | not (byte-vector=? (elf-file-bytes canonical) (elf-file-bytes (static-input-elf input))) ->
+          Left (StaticNoncanonicalObject (static-input-name input))
+      | otherwise -> check-static-imports (static-input-name input) (static-input-imports input) defined
+
+check-static-object : List String → StaticInput → Either StaticLinkError ()
+check-static-object defined input
+  | not (static-text-length-valid? (length (static-input-code input))) ->
+      Left (StaticInvalidFunctionText (static-input-name input))
+  | not (valid-octets? (static-input-code input) and
+         valid-octets? (elf-file-bytes (static-input-elf input))) ->
+      Left (StaticInvalidFunctionText (static-input-name input))
+  | not (static-imports-exact? input) -> Left (StaticImportInventory (static-input-name input))
+  | otherwise ->
+      readback-elf (static-input-elf input) (static-input-imports input)
+        | Left err = Left (StaticInvalidObject (static-input-name input) err)
+        | Right object
+          | not (symbol-relocation-invariants? (elf-text-bytes object) (elf-relocations object)) ->
+              Left (StaticInvalidCallReferences (static-input-name input))
+          | otherwise ->
+              find-relocation-overlap (elf-relocations object)
+                | Just at = Left (StaticOverlappingReference (static-input-name input) at)
+                | Nothing = check-static-canonical defined input
+
+check-static-objects : List String → List StaticInput → Either StaticLinkError ()
+check-static-objects _ [] = Right ()
+check-static-objects defined (input ∷ rest) =
+  check-static-object defined input
+    | Left err = Left err
+    | Right _ = check-static-objects defined rest
+
+check-static-entry : String → List StaticInput → Either StaticLinkError ()
+check-static-entry name inputs =
+  static-find-input name inputs
+    | Nothing = Left (StaticMissingEntry name)
+    | Just input
+      | not (nat-equal? (static-input-arity input) 0) ->
+          Left (StaticEntryArity name (static-input-arity input))
+      | otherwise -> Right ()
+
+;;; II. Fixed image-relative offsets; no private branch rewriting
+
+| Linux gives the initial RSP 16-byte alignment. CALL pushes a return
+| address, entering a normal SysV word function. Exit uses low 32 bits
+| of RAX; Linux exposes low 8 bits of exit status. UD2 guards fallthrough.
+static-startup : ByteVector
+static-startup = [232,0,0,0,0,137,199,184,60,0,0,0,15,5,15,11]
+
+static-function-alignment : Nat
+static-function-alignment = 16
+
+static-max-objects : Nat
+static-max-objects = 1024
+
+static-place-many : List StaticInput → ByteVector → Either StaticLinkError StaticLayout
+static-place-many [] text = Right (StaticText [] text)
+static-place-many (input ∷ rest) text =
+  align-offset (length text) static-function-alignment
+    | Left err = Left (StaticByteFailure err)
+    | Right offset =
+        static-place-at input rest text offset (nat-add offset (length (static-input-code input)))
+
+static-place-at : StaticInput → List StaticInput → ByteVector → Nat → Nat →
+                  Either StaticLinkError StaticLayout
+static-place-at input rest text offset end
+  | nat-less? static-max-text end -> Left (StaticImageTooLarge end)
+  | otherwise ->
+      static-place-many rest (_++_ text (_++_ (repeat-octet (nat-sub offset (length text)) 204) (static-input-code input)))
+        | Left err = Left err
+        | Right (StaticText units bytes) =
+            Right (StaticText (StaticAt input offset ∷ units) bytes)
+
+static-has-tls-reference? : List ExternalRelocation → Bool
+static-has-tls-reference? [] = False
+static-has-tls-reference? (ReferenceAt _ _ kind _ ∷ rest) =
+  tls-relocation? kind or static-has-tls-reference? rest
+
+static-has-tls? : List StaticInput → Bool
+static-has-tls? [] = False
+static-has-tls? (input ∷ rest) =
+  static-has-tls-reference? (static-input-references input) or static-has-tls? rest
+
+static-has-gd-reference? : List ExternalRelocation → Bool
+static-has-gd-reference? [] = False
+static-has-gd-reference? (ReferenceAt _ _ TLSGeneralDynamic32 _ ∷ _) = True
+static-has-gd-reference? (_ ∷ rest) = static-has-gd-reference? rest
+
+static-has-gd? : List StaticInput → Bool
+static-has-gd? [] = False
+static-has-gd? (input ∷ rest) =
+  static-has-gd-reference? (static-input-references input) or static-has-gd? rest
+
+static-has-got-reference? : List ExternalRelocation → Bool
+static-has-got-reference? [] = False
+static-has-got-reference? (ReferenceAt _ _ kind _ ∷ rest) =
+  got-relocation? kind or static-has-got-reference? rest
+
+static-has-got? : List StaticInput → Bool
+static-has-got? [] = False
+static-has-got? (input ∷ rest) =
+  static-has-got-reference? (static-input-references input) or static-has-got? rest
+
+prepare-static-layout : String → List StaticInput → Either StaticLinkError StaticLayout
+prepare-static-layout entry inputs
+  | static-has-tls? inputs -> Left (StaticUnsupportedTLS entry)
+  | static-has-got? inputs -> Left (StaticUnsupportedGOT entry)
+  | nat-less? static-max-objects (length inputs) -> Left (StaticTooManyObjects (length inputs))
+  | otherwise ->
+      first-duplicate-string (static-input-names inputs)
+        | Just duplicate = Left (StaticDuplicateOwner duplicate)
+        | Nothing =
+            check-static-entry entry inputs
+              | Left err = Left err
+              | Right _ =
+                  check-static-objects (static-input-names inputs) inputs
+                    | Left err = Left err
+                    | Right _ = static-place-many inputs static-startup
+
+static-find-offset : String → List StaticPlacement → Maybe Nat
+static-find-offset _ [] = Nothing
+static-find-offset name (unit ∷ rest)
+  | name-equal? name (static-placement-name unit) -> Just (static-placement-offset unit)
+  | otherwise -> static-find-offset name rest
+
+;;; III. Patching with canonical S+A-P. PLT32 direct calls and PC32
+;;; code addresses resolve to defined functions with addend -4.
+
+static-patch-call : String → Nat → Nat → ByteVector → Either StaticLinkError ByteVector
+static-patch-call target place destination bytes =
+  i32 (signed-difference destination (nat-add place 4))
+    | Left err = Left (StaticByteFailure err)
+    | Right field =
+        patch-range place field bytes
+          | Left err = Left (StaticByteFailure err)
+          | Right result = Right result
+
+static-patch-site : StaticPlacement → List StaticPlacement → ExternalRelocation →
+                    ByteVector → Either StaticLinkError ByteVector
+static-patch-site _ _ (ReferenceAt _ name TLSLocalOffset32 _) _ = Left (StaticUnsupportedTLS name)
+static-patch-site _ _ (ReferenceAt _ name TLSInitialExec32 _) _ = Left (StaticUnsupportedTLS name)
+static-patch-site _ _ (ReferenceAt _ name TLSGeneralDynamic32 _) _ = Left (StaticUnsupportedTLS name)
+static-patch-site _ _ (ReferenceAt _ name GOTRelative32 _) _ = Left (StaticUnsupportedGOT name)
+static-patch-site caller units (ReferenceAt at name _ _) bytes =
+  static-find-offset name units
+    | Nothing = Left (StaticUnresolved (static-placement-name caller) name)
+    | Just destination ->
+        static-patch-call name (nat-add (static-placement-offset caller) at) destination bytes
+
+static-patch-sites : StaticPlacement → List StaticPlacement → List ExternalRelocation →
+                     ByteVector → Either StaticLinkError ByteVector
+static-patch-sites _ _ [] bytes = Right bytes
+static-patch-sites caller units (reference ∷ rest) bytes =
+  static-patch-site caller units reference bytes
+    | Left err = Left err
+    | Right next = static-patch-sites caller units rest next
+
+static-patch-units : List StaticPlacement → List StaticPlacement →
+                     ByteVector → Either StaticLinkError ByteVector
+static-patch-units [] _ bytes = Right bytes
+static-patch-units (unit ∷ rest) all bytes =
+  static-patch-sites unit all (static-input-references (static-placement-input unit)) bytes
+    | Left err = Left err
+    | Right next = static-patch-units rest all next
+
+static-relocate : String → StaticLayout → Either StaticLinkError ByteVector
+static-relocate entry geometry =
+  let units = static-layout-units geometry in
+  static-patch-units units units (static-layout-original geometry)
+    | Left err = Left err
+    | Right patched =
+        static-find-offset entry units
+          | Nothing = Left (StaticMissingEntry entry)
+          | Just destination = static-patch-call entry 1 destination patched
+
+;;; IV. Independent final-byte readback. Compute observed destination
+;;; from signed rel32 (not by re-encoding the requested displacement).
+
+static-reaches? : Nat → Nat → Int → Bool
+static-reaches? destination next (pos magnitude) =
+  nat-equal? destination (nat-add next magnitude)
+static-reaches? destination next (negsuc magnitude) =
+  nat-equal? (nat-add destination (S magnitude)) next
+
+static-read-call? : Nat → Nat → ByteVector → Bool
+static-read-call? Z _ _ = False
+static-read-call? (S opcodeAt) destination text =
+  read-at opcodeAt text
+    | Just 232 =
+        read-signed32-at (S opcodeAt) text
+          | Nothing = False
+          | Just displacement ->
+              static-reaches? destination (nat-add (S opcodeAt) 4) displacement
+    | _ = False
+
+static-read-symbol? : Nat → Nat → RelocationKind → ByteVector → Bool
+static-read-symbol? at destination kind text
+  | nat-equal? (relocation-code kind) elf-r-x86-64-tpoff32 or
+      nat-equal? (relocation-code kind) elf-r-x86-64-tlsgd -> False
+  | not (symbol-prefix? text at kind) -> False
+  | otherwise ->
+      read-signed32-at at text
+        | Nothing = False
+        | Just displacement -> static-reaches? destination (nat-add at 4) displacement
+
+static-check-site : StaticPlacement → List StaticPlacement → ExternalRelocation →
+                    ByteVector → Either StaticLinkError ()
+static-check-site _ _ (ReferenceAt _ name TLSLocalOffset32 _) _ = Left (StaticUnsupportedTLS name)
+static-check-site _ _ (ReferenceAt _ name TLSInitialExec32 _) _ = Left (StaticUnsupportedTLS name)
+static-check-site _ _ (ReferenceAt _ name TLSGeneralDynamic32 _) _ = Left (StaticUnsupportedTLS name)
+static-check-site _ _ (ReferenceAt _ name GOTRelative32 _) _ = Left (StaticUnsupportedGOT name)
+static-check-site caller units (ReferenceAt at name kind _) text =
+  static-find-offset name units
+    | Nothing = Left (StaticUnresolved (static-placement-name caller) name)
+    | Just destination
+      | static-read-symbol? (nat-add (static-placement-offset caller) at) destination kind text -> Right ()
+      | otherwise -> Left (StaticWrongCallTarget (static-placement-name caller) at)
+
+static-check-sites : StaticPlacement → List StaticPlacement → List ExternalRelocation →
+                     ByteVector → Either StaticLinkError ()
+static-check-sites _ _ [] _ = Right ()
+static-check-sites caller units (reference ∷ rest) text =
+  static-check-site caller units reference text
+    | Left err = Left err
+    | Right _ = static-check-sites caller units rest text
+
+static-check-units : List StaticPlacement → List StaticPlacement →
+                     ByteVector → Either StaticLinkError ()
+static-check-units [] _ _ = Right ()
+static-check-units (unit ∷ rest) all text =
+  static-check-sites unit all (static-input-references (static-placement-input unit)) text
+    | Left err = Left err
+    | Right _ = static-check-units rest all text
+
+static-mask-sites : Nat → List ExternalRelocation → ByteVector → Either ByteError ByteVector
+static-mask-sites _ [] text = Right text
+static-mask-sites offset (ReferenceAt at _ _ _ ∷ rest) text =
+  patch-range (nat-add offset at) (zero-bytes 4) text
+    | Left err = Left err
+    | Right patched = static-mask-sites offset rest patched
+
+static-mask-units : List StaticPlacement → ByteVector → Either ByteError ByteVector
+static-mask-units [] text = Right text
+static-mask-units (unit ∷ rest) text =
+  static-mask-sites (static-placement-offset unit)
+    (static-input-references (static-placement-input unit)) text
+    | Left err = Left err
+    | Right patched = static-mask-units rest patched
+
+static-unchanged-outside-calls? : StaticLayout → ByteVector → Bool
+static-unchanged-outside-calls? geometry text
+  | not (nat-equal? (length text) (length (static-layout-original geometry))) -> False
+  | otherwise ->
+      patch-range 1 (zero-bytes 4) text
+        | Left _ = False
+        | Right maskedEntry =
+            static-mask-units (static-layout-units geometry) maskedEntry
+              | Left _ = False
+              | Right masked -> byte-vector=? masked (static-layout-original geometry)
+
+static-check-linked-text : String → StaticLayout → ByteVector → Either StaticLinkError ()
+static-check-linked-text entry geometry text =
+  let units = static-layout-units geometry in
+  static-find-offset entry units
+    | Nothing = Left (StaticMissingEntry entry)
+    | Just destination
+      | not (static-read-call? 1 destination text) -> Left (StaticWrongEntryTarget entry)
+      | otherwise ->
+          static-check-units units units text
+            | Left err = Left err
+            | Right _
+              | not (static-unchanged-outside-calls? geometry text) -> Left StaticOutsidePatchesChanged
+              | otherwise -> Right ()
+
+| The readback API receives ORIGINAL inputs, not candidate placement
+| claims. Recreate inventory, aligned geometry and object contents.
+verify-static-executable : String → List StaticInput → ByteVector → Either StaticLinkError ()
+verify-static-executable entry inputs file =
+  prepare-static-layout entry inputs
+    | Left err = Left err
+    | Right geometry =
+        read-static-linux-image file
+          | Left err = Left (StaticEnvelopeFailure err)
+          | Right text = static-check-linked-text entry geometry text
+
+link-static-executable : String → List StaticInput → Either StaticLinkError StaticExecutable
+link-static-executable entry inputs =
+  prepare-static-layout entry inputs
+    | Left err = Left err
+    | Right geometry =
+        static-relocate entry geometry
+          | Left err = Left err
+          | Right text =
+              write-static-linux-image text
+                | Left err = Left (StaticEnvelopeFailure err)
+                | Right file =
+                    verify-static-executable entry inputs file
+                      | Left err = Left err
+                      | Right _ = Right (LinkedStaticImage entry geometry file)

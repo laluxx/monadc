@@ -47,18 +47,18 @@ ordered-step stride =
 ordered-endpoint : Nat → OrderedStep → Nat → Maybe Nat
 ordered-endpoint start step n =
   nat-less? start word-modulus
-    | False = Nothing
+    | False = nil
     | True  = endpoint-in-range start step n
 
 
 endpoint-in-range : Nat → OrderedStep → Nat → Maybe Nat
 endpoint-in-range start (Rising d) n =
   bounded-distance (nat-sub word-max start) d n
-    | Nothing       = Nothing
+    | nil           = nil
     | Just distance = Just (nat-add start distance)
 endpoint-in-range start (Falling d) n =
   bounded-distance start d n
-    | Nothing       = Nothing
+    | nil           = nil
     | Just distance = Just (nat-sub start distance)
 
 
@@ -70,7 +70,7 @@ bounded-distance : Nat → Nat → Nat → Maybe Nat
 bounded-distance _ Z _ = Just 0
 bounded-distance limit (S d) n =
   nat-less? (quotient-of (divide-positive limit (S d))) n
-    | True  = Nothing
+    | True  = nil
     | False = Just (nat-mul n (S d))
 
 
@@ -104,7 +104,7 @@ crossing-from-miss True start bound (Falling (S d)) =
   Just (S (quotient-of (divide-positive (nat-sub start bound) (S d))))
 crossing-from-miss False start bound (Rising (S d)) =
   Just (ceil-positive (nat-sub bound start) (S d))
-crossing-from-miss _ _ _ _ = Nothing
+crossing-from-miss _ _ _ _ = nil
 
 
 | Monotonicity plus an adjacent miss and hit establishes minimality.
@@ -114,9 +114,9 @@ ordered-first? : Bool → Nat → Nat → OrderedStep → Nat → Bool
 ordered-first? wanted start bound step Z = comparison-agrees? wanted start bound
 ordered-first? wanted start bound step (S n) =
   ordered-endpoint start step (S n)
-    | Nothing = False
+    | nil = False
     | Just end =
         ordered-endpoint start step n
-          | Nothing = False
+          | nil = False
           | Just previous = comparison-agrees? wanted end bound and
               not (comparison-agrees? wanted previous bound)

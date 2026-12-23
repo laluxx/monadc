@@ -69,7 +69,7 @@ static Token parser_advance(Parser *p) {
   return t;
 }
 
-static bool parser_at(Parser *p, TokenType t) { return p->current.type == t; }
+static bool parser_at(Parser *p, ReaderTokenType t) { return p->current.type == t; }
 
 static void pmatch_pattern_alias_free(PmatchPatternAlias *alias) {
   if (!alias)
@@ -790,7 +790,7 @@ ASTPattern parse_single_pattern(Parser *p) {
 
   // [Constructor field1 field2 ...] — destructuring constructor pattern
   if (parser_at(p, TOK_LBRACKET) || parser_at(p, TOK_LPAREN)) {
-    TokenType close_tok =
+    ReaderTokenType close_tok =
         parser_at(p, TOK_LBRACKET) ? TOK_RBRACKET : TOK_RPAREN;
     parser_advance(p); // consume '[' or '('
 
@@ -1102,7 +1102,13 @@ static bool pmatch_constructor_accepts_field(const char *name) {
   /* A nullary constructor followed by a grouped pattern starts the next
    * argument, e.g. `Z (S n)`. Unknown constructors retain the legacy reader
    * spelling so forward declarations do not require a Wisp prescan. */
-  return name && name[0] >= 'A' && name[0] <= 'Z' && wisp_get_arity(name) != 0;
+  if (!name || name[0] < 'A' || name[0] > 'Z')
+    return false;
+  /* Finite-set members (including Core's Bool literals) have no fields,
+   * even when they have no callable entry in the Wisp arity table. */
+  if (finite_type_set_lookup_member(name, NULL))
+    return false;
+  return wisp_get_arity(name) != 0;
 }
 
 static bool is_at_pmatch_clause(Parser *p, int expected_patterns) {
@@ -2374,10 +2380,12 @@ static void build_pattern_conditions(
         PUSH_GUARD(make_list(items, 3));
         break;
       }
-      case PAT_CONSTRUCTOR: {
+      case PAT_CONSTRUCTOR:
+      case PAT_LIST:
+      case PAT_LIST_EMPTY: {
         char nested_name[96];
         snprintf(nested_name, sizeof(nested_name),
-                 "__nested_list_constructor_%d_%d", *bind_count, i);
+                 "__nested_list_element_%d_%d", *bind_count, i);
         char *owned_name = my_strdup(nested_name);
         if (*owned_name_count >= *owned_name_cap) {
           *owned_name_cap = *owned_name_cap == 0 ? 4 : *owned_name_cap * 2;
@@ -2389,68 +2397,6 @@ static void build_pattern_conditions(
         build_pattern_conditions(ep, owned_name, NULL, guard_parts, guard_count,
                                  bind_names, bind_exprs, bind_count, bind_cap,
                                  owned_names, owned_name_count, owned_name_cap);
-        break;
-      }
-      case PAT_LIST: {
-        int nn = ep->element_count;
-        if (!ep->tail) {
-          char buf[32];
-          snprintf(buf, sizeof(buf), "%d", nn);
-          AST *cnt_items[] = {sym("__rt_count"), ast_clone(elem_expr)};
-          AST *cnt = make_list(cnt_items, 2);
-          AST *eq_items[] = {sym("="), cnt, ast_new_number((double)nn, buf)};
-          PUSH_GUARD(make_list(eq_items, 3));
-        }
-
-        for (int ni = 0; ni < nn; ni++) {
-          ASTPattern *np = &ep->elements[ni];
-          char idx_buf[32];
-          snprintf(idx_buf, sizeof(idx_buf), "%d", ni);
-          AST *idx_items[] = {ast_clone(elem_expr),
-                              ast_new_number((double)ni, idx_buf)};
-          AST *sub_expr = make_list(idx_items, 2);
-
-          switch (np->kind) {
-          case PAT_WILDCARD:
-            ast_free(sub_expr);
-            break;
-          case PAT_VAR:
-            PUSH_BIND(np->var_name, sub_expr);
-            break;
-          case PAT_LITERAL_INT:
-            PUSH_GUARD(make_eq_int(sub_expr, (long long)np->lit_value));
-            break;
-          case PAT_LITERAL_NIL:
-            PUSH_GUARD(make_nil_test(sub_expr));
-            break;
-          case PAT_LITERAL_FLOAT:
-            PUSH_GUARD(make_eq_float(sub_expr, np->lit_value));
-            break;
-          case PAT_LITERAL_STRING: {
-            AST *items[] = {sym("="), sub_expr, ast_new_string(np->var_name)};
-            PUSH_GUARD(make_list(items, 3));
-            break;
-          }
-          case PAT_VALUE_EXPR: {
-            AST *items[] = {sym("="), sub_expr, ast_clone(np->value_expr)};
-            PUSH_GUARD(make_list(items, 3));
-            break;
-          }
-          default:
-            ast_free(sub_expr);
-            break;
-          }
-        }
-
-        if (ep->tail && ep->tail->kind == PAT_VAR) {
-          int drop_n = nn;
-          char drop_buf[32];
-          snprintf(drop_buf, sizeof(drop_buf), "%d", drop_n);
-          AST *drop_items[] = {sym("rt_coll_drop"), ast_clone(elem_expr),
-                               ast_new_number((double)drop_n, drop_buf)};
-          PUSH_BIND(ep->tail->var_name, make_list(drop_items, 3));
-        }
-        ast_free(elem_expr);
         break;
       }
       default:
@@ -2607,6 +2553,21 @@ AST *pmatch_desugar(AST *node, ASTParam *params, int param_count) {
       while (*head == '(' || *head == ' ' || *head == '\t')
         head++;
       if (*head < 'A' || *head > 'Z')
+        continue;
+      /* An uppercase alias such as ByteVector does not declare an ADT
+       * family. Only a declared nominal family can select the indexed
+       * `[]` constructor; collection aliases keep their spine patterns. */
+      size_t head_length = strcspn(head, " \t\r\n()[]{}");
+      char *family_name = malloc(head_length + 1);
+      if (!family_name)
+        READER_ERROR_ID(MON_DIAG_FRONTEND_OUT_OF_MEMORY, node->line,
+                        node->column,
+                        "out of memory resolving empty-list pattern family");
+      memcpy(family_name, head, head_length);
+      family_name[head_length] = '\0';
+      bool nominal_family = type_nominal_is_registered(family_name);
+      free(family_name);
+      if (!nominal_family)
         continue;
       has_nominal_scrutinee = true;
       pattern->kind = PAT_CONSTRUCTOR;

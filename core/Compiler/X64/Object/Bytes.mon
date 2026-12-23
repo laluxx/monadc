@@ -389,7 +389,7 @@ aligned? value modulus = _≡ᵇ_ (remainder-of (divide-positive value modulus))
 ascii-octets : List Char → Either ByteError ByteVector
 ascii-octets [] = Right []
 ascii-octets (head ∷ rest) =
-  ascii-octets-after-code (primByteCharToNat head) rest
+  ascii-octets-after-code (primCharToNat head) rest
 
 ascii-octets-after-code : Nat → List Char → Either ByteError ByteVector
 ascii-octets-after-code code rest =

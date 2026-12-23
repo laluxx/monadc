@@ -2765,7 +2765,9 @@ AST *ast_clone(AST *ast) {
       c->lambda.body_exprs[i] = ast_clone(ast->lambda.body_exprs[i]);
     c->lambda.pattern_match = ast_clone(ast->lambda.pattern_match);
     c->lambda.pattern_match_expression = ast->lambda.pattern_match_expression;
-    c->lambda.body = c->lambda.body_exprs[c->lambda.body_count - 1];
+    c->lambda.body = c->lambda.body_count > 0
+                         ? c->lambda.body_exprs[c->lambda.body_count - 1]
+                         : NULL;
     break;
   }
   case AST_ASM: {
@@ -5243,7 +5245,7 @@ Token lexer_next_token(Lexer *lex) {
       free(param_names[i]);
     }
 
-    tok.type = (TokenType)TOK_LAMBDA_LIT;
+    tok.type = (ReaderTokenType)TOK_LAMBDA_LIT;
     tok.value = joined;
     return tok;
   }
@@ -5679,7 +5681,7 @@ static char *parse_class_constraint_type(Parser *p) {
                     p->current.column,
                     "Expected type argument after class name");
   char buf[512] = {0};
-  TokenType closing[512];
+  ReaderTokenType closing[512];
   int depth = 0;
   do {
     if (p->current.type == TOK_EOF)
@@ -6095,7 +6097,7 @@ static char *reader_normalize_shape_parameter_type(const char *source) {
   return normalized;
 }
 
-static ASTParam parse_one_param(Parser *p, TokenType closing, bool bare) {
+static ASTParam parse_one_param(Parser *p, ReaderTokenType closing, bool bare) {
   ASTParam param = {
       .name = NULL,
       .type_name = NULL,
@@ -8537,7 +8539,7 @@ static AST *parse_cond(Parser *p) {
 
   int clause_line = p->current.line;
   int clause_col = p->current.column;
-  TokenType clause_close =
+  ReaderTokenType clause_close =
       p->current.type == TOK_LBRACKET ? TOK_RBRACKET : TOK_RPAREN;
 
   p->current = lexer_next_token(p->lexer); // consume clause opener
@@ -9249,7 +9251,7 @@ static void data_type_append(char *buf, size_t cap, const char *text) {
 static void data_parse_parameter_group(Parser *p, ASTDataParameter **params,
                                        int *param_count) {
   bool implicit = p->current.type == TOK_LBRACE;
-  TokenType closing = implicit ? TOK_RBRACE : TOK_RPAREN;
+  ReaderTokenType closing = implicit ? TOK_RBRACE : TOK_RPAREN;
   p->current = lexer_next_token(p->lexer);
 
   char **names = NULL;
@@ -9729,7 +9731,7 @@ static AST *parse_list(Parser *p) {
     return form;
   }
 
-  if (p->current.type == (TokenType)TOK_LAMBDA_LIT) {
+  if (p->current.type == (ReaderTokenType)TOK_LAMBDA_LIT) {
     AST *lam = parse_expr(p);
     if (p->current.type == TOK_RPAREN) {
       int end_column = p->current.column + 1;
@@ -9886,7 +9888,7 @@ static AST *parse_list(Parser *p) {
       while (p->current.type != TOK_RPAREN && p->current.type != TOK_EOF) {
         /* Accept Guile/Scheme's parenthesized binding spelling as
          * well as Monad's bracket form: (let ((x expr)) body). */
-        TokenType binding_close = TOK_RBRACKET;
+        ReaderTokenType binding_close = TOK_RBRACKET;
         if (p->current.type == TOK_LPAREN)
           binding_close = TOK_RPAREN;
         else if (p->current.type != TOK_LBRACKET)
@@ -11587,12 +11589,12 @@ static AST *parse_list(Parser *p) {
     if (type_parameter_count > 0) {
       char target_buf[4096] = {0};
       size_t target_len = 0;
-      TokenType previous_type = TOK_EOF;
+      ReaderTokenType previous_type = TOK_EOF;
       int target_depth = 0;
       while (p->current.type != TOK_EOF) {
         if (p->current.type == TOK_RPAREN && target_depth == 0)
           break;
-        TokenType token_type = p->current.type;
+        ReaderTokenType token_type = p->current.type;
         const char *text = p->current.value;
         char punctuation[2] = {0};
         if (token_type == TOK_LPAREN || token_type == TOK_LBRACKET ||
@@ -11647,10 +11649,10 @@ static AST *parse_list(Parser *p) {
       char target_buf[4096] = {0};
       size_t target_len = 0;
       int depth = 1;
-      TokenType previous_type = TOK_EOF;
+      ReaderTokenType previous_type = TOK_EOF;
       p->current = lexer_next_token(p->lexer);
       while (depth > 0 && p->current.type != TOK_EOF) {
-        TokenType token_type = p->current.type;
+        ReaderTokenType token_type = p->current.type;
         const char *text = p->current.value;
         char punctuation[2] = {0};
         if (token_type == TOK_LPAREN) {
@@ -15109,8 +15111,14 @@ static AST *parse_list(Parser *p) {
     AST *result = ast_new_list();
     ast_list_append(result, ast_new_symbol("module"));
     ast_list_append(result, ast_new_symbol(module_name));
-    (void)has_explicit_exports;
-    ast_list_append(result, exports);
+    /* A bare `module Name` or `module Name where` exports every top-level
+     * declaration.  Only an actual export list (including explicit `[]`
+     * for EXPORT_NONE) should produce the third array element; emitting an
+     * empty array for the implicit form turns every `where` module private. */
+    if (has_explicit_exports)
+      ast_list_append(result, exports);
+    else
+      ast_free(exports);
 
     ast_free(list);
 
@@ -16378,12 +16386,35 @@ static void group_bracket_constructors(AST *list) {
   }
 }
 
+/* A comma delimits one complete, arity-known application. Keep ordinary
+ * space-separated arrays (including arrays of function values) unchanged. */
+static void group_bracket_comma_application(AST *list, size_t start) {
+  size_t count = list->list.count - start;
+  if (count < 2)
+    return;
+  AST *head = list->list.items[start];
+  if (!head || head->type != AST_SYMBOL)
+    return;
+  int arity = wisp_get_active_arity(head->symbol);
+  if (arity <= 0 || count != (size_t)arity + 1)
+    return;
+  AST *call = ast_new_list();
+  call->line = head->line;
+  call->column = head->column;
+  call->end_column = list->list.items[list->list.count - 1]->end_column;
+  for (size_t i = start; i < list->list.count; i++)
+    ast_list_append(call, list->list.items[i]);
+  list->list.items[start] = call;
+  list->list.count = start + 1;
+}
+
 static AST *parse_bracket_list(Parser *p, bool force_vector_literal) {
   int start_line = p->current.line;
   int start_column = p->current.column;
 
   AST *list = ast_new_list();
   bool has_comma_separator = false;
+  size_t comma_element_start = 0;
   p->current = lexer_next_token(p->lexer);
 
   /* Size-literal sugar: [16kb] -> [16384 U8], [16kb I32] -> [4096 I32]
@@ -16522,19 +16553,25 @@ static AST *parse_bracket_list(Parser *p, bool force_vector_literal) {
 
     /* Not a range — the comma separates ordinary array elements. */
     ast_list_append(list, first);
-    if (step)
+    if (step) {
+      comma_element_start = list->list.count;
       ast_list_append(list, step);
+    }
   }
 
   while (p->current.type != TOK_RBRACKET && p->current.type != TOK_EOF) {
     if (p->current.type == TOK_SYMBOL && p->current.value &&
         strcmp(p->current.value, ",") == 0) {
+      group_bracket_comma_application(list, comma_element_start);
+      comma_element_start = list->list.count;
       has_comma_separator = true;
       p->current = lexer_next_token(p->lexer);
       continue;
     }
     ast_list_append(list, parse_expr(p));
   }
+  if (has_comma_separator)
+    group_bracket_comma_application(list, comma_element_start);
   if (p->current.type != TOK_RBRACKET) {
     compiler_error_id(MON_DIAG_ARRAY_LITERAL_CLOSE_MISSING, p->current.line,
                       p->current.column, "Expected ']'");
@@ -17261,7 +17298,7 @@ static AST *parse_map(Parser *p) {
 
 typedef AST *(*ReaderMacroHandler)(Parser *, Token);
 typedef struct {
-  TokenType token;
+  ReaderTokenType token;
   ReaderMacroHandler handler;
 } ReaderMacro;
 

@@ -85,6 +85,12 @@ make-expression-evidence _ _ (NumberExpression _ _) =
   Left (WordUnsupported "Unit-number")
 make-expression-evidence _ _ (PrimitiveExpression _ _ _) =
   Left (WordUnsupported "Unit-primitive")
+make-expression-evidence _ _ (BooleanExpression _ _) =
+  Left (WordUnsupported "Unit-boolean")
+make-expression-evidence _ _ (ConditionalExpression _ _ _ _) =
+  Left (WordUnsupported "Unit-conditional")
+make-expression-evidence _ _ (LetExpression _ _ _ _) =
+  Left (WordUnsupported "Unit-let")
 make-expression-evidence params prior (VariableExpression name _) =
   variable-expression-evidence params prior name
     (primStringEquality name "tt")

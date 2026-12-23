@@ -153,14 +153,19 @@ transfer-step-list [] later = later
 transfer-step-list (head ∷ rest) later =
   transfer-step head (transfer-step-list rest later)
 
+trace-prepend-point : Nat → Nat → StepFact → List Nat →
+                      List PointLiveness → List PointLiveness
+trace-prepend-point name index step after later =
+  PointAt name index (transfer-step step after) after ∷ later
+
 trace-steps : Nat → Nat → List StepFact → List Nat →
               List PointLiveness
 trace-steps _ _ [] _ = []
 trace-steps name index (head ∷ rest) afterBlock =
   transfer-step-list rest afterBlock
     | after =
-        [PointAt name index (transfer-step head after) after
-        | trace-steps name (S index) rest afterBlock]
+        trace-prepend-point name index head after
+          (trace-steps name (S index) rest afterBlock)
 
 trace-before : List StepFact → List Nat → List Nat
 trace-before steps afterBlock = transfer-step-list steps afterBlock
@@ -203,7 +208,6 @@ check-point : Nat → StepFact → PointLiveness → Either PointFailure ()
 check-point index step (PointAt name ordinal before after) =
   check-point-index-result name index step before after
     (_≡ᵇ_ index ordinal)
-check-point _ _ _ = Right ()
 
 check-point-index-result : Nat → Nat → StepFact → List Nat → List Nat →
                            Bool → Either PointFailure ()
@@ -366,7 +370,7 @@ analyze-block-points certified program =
 point-program-names : List BlockProgram → List Nat
 point-program-names [] = []
 point-program-names (head ∷ rest) =
-  [program-name head|point-program-names rest]
+  [(program-name head)|(point-program-names rest)]
 
 check-program-inventory : VerifiedFlow → List BlockProgram →
                           Either PointFailure ()

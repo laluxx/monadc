@@ -1,0 +1,472 @@
+"""Execute the source-owned backend and its mathematical representation boundary."""
+
+import os
+from pathlib import Path
+import platform
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from src.testing.monad_binary import resolve_monad_binary
+
+
+ROOT = Path(__file__).resolve().parents[3]
+MONAD = resolve_monad_binary()
+
+
+class NativeNaturalContracts(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "executable publication uses POSIX file modes")
+    def test_binary_publication_preserves_nuls_and_existing_output_on_error(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-binary-publication-") as td:
+            work = Path(td)
+            source = work / "Main.mon"
+            binary = work / "writer"
+            output = work / "binary with ' quotes"
+            source.write_text('''module BinaryPublication
+include <monad/process.h>
+define argument :: I64 -foreign-> String
+  index -> monad_process_argument index
+show (monad_binary_write_hex_file (argument (I64 1)) "007fff")
+show (monad_binary_write_hex_file (argument (I64 1)) "00xz")
+''')
+            env = os.environ.copy()
+            env["CPATH"] = str(ROOT / "src/embed/include")
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary), str(output)], capture_output=True,
+                                 text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout.splitlines()[0], "0")
+            self.assertLess(int(ran.stdout.splitlines()[1]), 0)
+            self.assertEqual(output.read_bytes(), b"\x00\x7f\xff")
+            self.assertEqual(output.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(list(work.glob("*.tmp.*")), [])
+
+    def test_compact_optimization_respects_changed_nat_source(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-nat-source-") as td:
+            work = Path(td)
+            override = work / "Data"
+            override.mkdir()
+            original = (ROOT / "core/prelude/Data/Nat.mon").read_text()
+            changed = original.replace("[S left] right -> S (nat-add left right)",
+                                       "[S left] right -> right")
+            self.assertNotEqual(original, changed)
+            (override / "Nat.mon").write_text(changed)
+            source = work / "Main.mon"
+            source.write_text("import Data.Nat\nmodule NatOverride\n"
+                              "show (nat-to-int (nat-add 2 10))\n")
+            binary = work / "program"
+            env = os.environ.copy()
+            env["MONAD_MODULE_PATH"] = str(work)
+            built = subprocess.run([str(MONAD), str(source), "-o", str(binary)],
+                                   cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "10\n")
+
+    def test_guarded_equation_falls_through_to_the_next_pattern(self):
+        source = '''import Data.Maybe
+module GuardFallthrough
+choose : Maybe Int → Int
+choose Nothing = 0
+choose (Just value)
+  | value < 0 -> 1
+choose (Just value) = 2
+clamp : Maybe Int → Int
+clamp Nothing = 0
+clamp (Just value)
+  | value < 0 -> 1
+  | otherwise -> 2
+data Operation :: Set
+  Pop : Operation
+  Other : Operation
+data Instruction :: Set
+  Unary : Operation → Instruction
+select : Bool → Instruction → Int
+select True (Unary Pop) = 3
+select _ _ = 4
+limit : Int
+limit = 10
+below : Int → Int → Bool
+below value bound = value < bound
+bounded : Int → Int
+bounded value
+  | not (below value limit) -> 1
+  | otherwise -> 2
+show (choose Nothing)
+show (choose (Just -3))
+show (choose (Just 3))
+show (clamp (Just -3))
+show (clamp (Just 3))
+show (bounded 20)
+show (bounded 3)
+show (select True (Unary Pop))
+show (select False (Unary Pop))
+show (select True (Unary Other))
+'''
+        with tempfile.TemporaryDirectory(prefix="monadc-guard-fallthrough-") as td:
+            path = Path(td) / "Main.mon"
+            binary = Path(td) / "program"
+            path.write_text(source)
+            built = subprocess.run([str(MONAD), str(path), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, "0\n1\n2\n1\n2\n1\n2\n3\n4\n4\n")
+
+    def assert_program_prints(self, source, expected):
+        with tempfile.TemporaryDirectory(prefix="monadc-host-semantics-") as td:
+            path = Path(td) / "Main.mon"
+            binary = Path(td) / "program"
+            path.write_text(source)
+            built = subprocess.run([str(MONAD), str(path), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, expected)
+
+    def test_guard_after_a_branch_body_on_its_own_line(self):
+        """A sibling guard is not prose because a body separates it."""
+        self.assert_program_prints('''module GuardBody
+pick : Int → Int → Int
+pick a b
+  | a < b =
+      1
+  | otherwise = 2
+three : Int → Int → Int
+three a b
+  | a < b =
+      1
+
+  | a == b =
+      ; a note inside the branch
+      3
+  | otherwise = 2
+| Prose = still a comment.
+show (pick 1 2)
+show (pick 2 1)
+show (three 1 2)
+show (three 2 2)
+show (three 2 1)
+''', '1\n2\n1\n3\n2\n')
+
+    def test_tuple_pattern_unboxes_constructor_components(self):
+        """A constructor read out of a tuple keeps its tag."""
+        self.assert_program_prints('''import Builtin.Nat
+import Builtin.List
+import Data.Tuple
+import Compiler.IR.Names
+module TuplePayload where
+data Op :: Set
+  Reg : Nat → Op
+  Con : Nat → Op
+name : Op → String
+name (Reg _) = "Reg"
+name (Con _) = "Con"
+pair : BlockId → Op → (BlockId, Op)
+pair n o = (n, o)
+direct : (BlockId, Op) → String
+direct (n , o) = name o
+headed : List (BlockId, Op) → String
+headed [] = "none"
+headed ((n , o) ∷ rest) = name o
+show (direct (pair 1 (Reg 5)))
+show (headed [(pair 1 (Con 5))])
+''', 'Reg\nCon\n')
+
+    def test_chained_append_types_a_leading_literal(self):
+        """A leading literal takes its element type from the chain."""
+        self.assert_program_prints('''import Builtin.Nat
+import Builtin.List
+import Data.Maybe
+module AppendLiteral where
+bytes : List Nat → String
+bytes [] = "."
+bytes (b ∷ rest) = primStringAppend (primShowNat b) (primStringAppend " " (bytes rest))
+more : Nat → List Nat
+more n = [n, 9]
+encode : Nat → Maybe (List Nat)
+encode n = Just ([72,57,200] ++ more n ++ more n)
+text : Maybe (List Nat) → String
+text Nothing = "none"
+text (Just v) = bytes v
+show (text (encode 5))
+''', '72 57 200 5 9 5 9 .\n')
+
+    def test_exact_large_naturals_and_structural_observation(self):
+        source = '''import Builtin.Nat
+import Builtin.Int
+import Builtin.String
+import Data.Nat
+import Data.Nat.Equality
+module LargeNaturals
+big : Nat
+big = 18446744073709551616
+larger : Nat
+larger = nat-mul big big
+predecessor : Nat → Nat
+predecessor Z = Z
+predecessor (S value) = value
+choose : Bool → Nat
+choose condition = if condition then big else 0
+show (primShowNat big)
+show (primShowNat larger)
+show (primShowNat (predecessor (S larger)))
+show (nat-equal? (nat-sub (S larger) 1) larger)
+show (nat-less? big larger)
+show (nat-even? larger)
+show (primShowInteger (negsuc big))
+show (primShowNat (choose False))
+show (primShowNat (nat-add (if True then 1 else 2) 3))
+show (eq? big big)
+show (eq? big larger)
+'''
+        with tempfile.TemporaryDirectory(prefix="monadc-large-naturals-") as td:
+            path = Path(td) / "Main.mon"
+            binary = Path(td) / "program"
+            path.write_text(source)
+            built = subprocess.run([str(MONAD), str(path), "-o", str(binary)],
+                                   cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout.splitlines(), [str(2**64), str(2**128),
+                str(2**128), "True", "True", "True", str(-(2**64 + 1)), "0", "4",
+                "True", "False"])
+            optimized = subprocess.run([str(MONAD), "-O2", str(path), "-o", str(binary)],
+                                       cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertEqual(optimized.returncode, 0, optimized.stdout + optimized.stderr)
+            optimized_run = subprocess.run([str(binary)], capture_output=True,
+                                           text=True, timeout=10)
+            self.assertEqual(optimized_run.returncode, 0, optimized_run.stderr)
+            self.assertEqual(optimized_run.stdout, ran.stdout)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and
+                     platform.machine().lower() in {"x86_64", "amd64"},
+                     "the source-owned backend targets Linux x86-64")
+class NativeX86BackendContracts(unittest.TestCase):
+    def compile_source(self, work, source, name="program", env=None, extra=()):
+        path = work / (name + ".mon")
+        output = work / name
+        path.write_text(source)
+        built = subprocess.run([str(MONAD), "--backend=x86-64", str(path),
+                                "-o", str(output), *extra], cwd=ROOT,
+                               env=env, capture_output=True, text=True, timeout=600)
+        return built, output
+
+    def test_source_to_direct_elf_and_toolchain_free_reuse(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-x86-") as td:
+            work = Path(td)
+            source = ("module Example where\nanswer : Signed64 -> Signed64\n"
+                      "answer x = add(mul(x, 2), 2)\n"
+                      "main : Signed64\nmain = answer(20)\n")
+            built, output = self.compile_source(work, source)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            image = output.read_bytes()
+            self.assertEqual(image[:5], b"\x7fELF\x02")
+            self.assertEqual(struct.unpack_from("<HH", image, 16), (2, 62))
+            self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, 42)
+            self.assertFalse(output.with_suffix(".s").exists())
+            env = os.environ.copy()
+            env["PATH"] = str(work / "absent-toolchain")
+            built, output = self.compile_source(work, source, "no tools ' quoted", env=env)
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, 42)
+
+    def test_conditionals_and_recursion_run_natively(self):
+        programs = {
+            "fib": (55, """module Fib where
+fib : Signed64 -> Signed64
+fib n = if less(n, 2) then n else add(fib(sub(n, 1)), fib(sub(n, 2)))
+main : Signed64
+main = fib(10)
+"""),
+            # Operands evaluated before a conditional stay live across it.
+            "held": (42, """module Held where
+clamp : Signed64 -> Signed64 -> Signed64 -> Signed64
+clamp low high x = if less(x, low) then low else if less(high, x) then high else x
+gcd : Signed64 -> Signed64 -> Signed64
+gcd a b = if equal(a, b) then a else if less(a, b) then gcd(a, sub(b, a)) else gcd(sub(a, b), b)
+main : Signed64
+main = add(mul(clamp(0, 5, 99), 6), add(gcd(48, 36), add(clamp(-3, 5, -9), if equal(1, 2) then 100 else 3)))
+"""),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-branches-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_let_bindings_run_natively(self):
+        programs = {
+            # Bindings stay live across branches, calls, and other bindings.
+            "live": (46, """module Live where
+gcd : Signed64 -> Signed64 -> Signed64
+gcd a b = if equal(a, b) then a else if less(a, b) then gcd(a, sub(b, a)) else gcd(sub(a, b), b)
+pick : Signed64 -> Signed64
+pick n = let twice = add(n, n) in let least = if less(twice, 10) then twice else 10 in add(twice, let step = if less(least, n) then 1 else 2 in mul(least, step))
+main : Signed64
+main = let shared = gcd(48, 36) in add(sub(shared, pick(3)), add(pick(6), let six = 6 in add(six, 14)))
+"""),
+            # Sibling scopes may reuse a name; each sees its own value.
+            "siblings": (31, """module Siblings where
+main : Signed64
+main = add(let x = 1 in x, if less(2, 1) then let x = 5 in x else let x = add(10, 20) in x)
+"""),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-let-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_let_scope_is_checked(self):
+        bodies = {"escape": "add(let x = 1 in x, x)", "itself": "let x = x in x",
+                  "shadow": "let x = 1 in let x = 2 in x", "parameter": "let n = 1 in n",
+                  "reserved": "let less = 1 in 2", "builtin": "let add = 1 in add",
+                  "body": "let x = 1", "literal": "let true = 1 in 2"}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-scope-") as td:
+            for name, body in bodies.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), "module Bad where\nf : Signed64 -> Signed64\n"
+                        f"f n = {body}\nmain : Signed64\nmain = f(1)\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertFalse(output.exists())
+
+    def test_booleans_run_natively(self):
+        programs = {
+            # Parameters, results, bindings, and block values may be Boolean.
+            "flow": (111, """module Flow where
+isEven : Signed64 -> Boolean64
+isEven n = if equal(n, 0) then true else isOdd(sub(n, 1))
+isOdd : Signed64 -> Boolean64
+isOdd n = if equal(n, 0) then false else isEven(sub(n, 1))
+pick : Boolean64 -> Signed64 -> Signed64 -> Signed64
+pick flag yes no = if flag then yes else no
+between : Signed64 -> Signed64 -> Signed64 -> Boolean64
+between low x high = not(or(less(x, low), less(high, x)))
+main : Signed64
+main = let even = isEven(10) in let inside = between(1, 5, 9) in add(pick(and(even, inside), 100, 1), add(pick(isEven(7), 50, 8), pick(between(1, 0, 9), 20, pick(if even then less(2, 1) else true, 4, 3))))
+"""),
+            # The right operand diverges, so finishing proves it never ran.
+            "lazy": (7, """module Lazy where
+spin : Signed64 -> Boolean64
+spin n = spin(add(n, 1))
+main : Signed64
+main = if and(or(true, spin(0)), not(and(false, spin(0)))) then 7 else 9
+"""),
+        }
+        # Every operand pair selects its own bit, so one wrong row changes it.
+        rows = [(a, b) for a in (False, True) for b in (False, True)]
+        tables = {"and": lambda a, b: a and b, "or": lambda a, b: a or b}
+        for operation, meaning in tables.items():
+            terms = "0"
+            for bit, (a, b) in enumerate(rows):
+                call = f"{operation}(same({str(a).lower()}), same({str(b).lower()}))"
+                terms = f"add(if {call} then {1 << bit} else 0, {terms})"
+            programs[operation + "Table"] = (
+                sum(1 << bit for bit, row in enumerate(rows) if meaning(*row)),
+                "module Table where\nsame : Boolean64 -> Boolean64\nsame b = b\n"
+                f"main : Signed64\nmain = {terms}\n")
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-booleans-") as td:
+            for name, (status, source) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_word_operations_run_natively(self):
+        # Exit statuses keep the low byte, enough to tell these patterns apart.
+        cases = {"bitAnd(same(-6), 251)": -6 & 251, "bitOr(same(6), 9)": 6 | 9,
+                 "bitXor(same(-1), -43)": -1 ^ -43, "bitAnd(same(-256), same(-1))": 0,
+                 "bitXor(bitOr(same(80), 5), bitAnd(same(12), 10))": (80 | 5) ^ (12 & 10)}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-words-") as td:
+            for index, (body, value) in enumerate(cases.items()):
+                with self.subTest(body):
+                    built, output = self.compile_source(
+                        Path(td), "module Words where\nsame : Signed64 -> Signed64\n"
+                        f"same x = x\nmain : Signed64\nmain = {body}\n", f"words{index}")
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, value & 255)
+
+    def test_division_runs_and_traps_natively(self):
+        least = -(1 << 63)
+        cases = {"div(same(85), 2)": 42, "rem(same(85), 43)": 42,
+                 # Truncation toward zero; the remainder follows the dividend.
+                 "div(same(-7), 2)": -3, "rem(same(-7), 2)": -1,
+                 "div(same(7), same(-2))": -3, "rem(same(7), same(-2))": 1,
+                 f"bitAnd(div(same({least}), 3), 255)": -(-least // 3),
+                 # A guard must keep the division from running early.
+                 "if equal(same(0), 0) then 3 else div(5, same(0))": 3}
+        # An unused division still traps, as does the one overflowing quotient.
+        faults = ["div(1, same(0))", "rem(1, same(0))", f"div(same({least}), same(-1))",
+                  "let unused = div(1, same(0)) in 5"]
+        program = ("module Divide where\nsame : Signed64 -> Signed64\n"
+                   "same x = x\nmain : Signed64\nmain = {}\n")
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-division-") as td:
+            expected = [(body, value & 255) for body, value in cases.items()]
+            expected += [(body, -signal.SIGFPE) for body in faults]
+            for index, (body, status) in enumerate(expected):
+                with self.subTest(body):
+                    built, output = self.compile_source(
+                        Path(td), program.format(body), f"divide{index}")
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_booleans_and_integers_do_not_mix(self):
+        bodies = {"result": "less(1, 2)", "test": "if add(1, 2) then 1 else 2",
+                  "number": "if 1 then 1 else 2", "operand": "add(true, 1)",
+                  "comparison": "if equal(true, true) then 1 else 2",
+                  "arms": "if true then 1 else false",
+                  "argument": "f(true)", "connective": "if and(1, true) then 1 else 2",
+                  "binding": "let x = true in add(x, 1)", "arity": "if not(true, true) then 1 else 2",
+                  "dangling": "if less(1, 2) then 1"}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-tests-") as td:
+            for name, body in bodies.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), "module Bad where\nf : Signed64 -> Signed64\nf x = x\n"
+                        f"main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    stage = "parser:" if name in {"arity", "dangling"} else "lowering:"
+                    self.assertIn(stage, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+            built, output = self.compile_source(
+                Path(td), "module Bad where\nmain : Boolean64\nmain = true\n", "entry")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertIn("resolver:", built.stdout + built.stderr)
+            self.assertFalse(output.exists())
+
+    def test_rejection_preserves_existing_output_and_rejects_emit_conflicts(self):
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-rejection-") as td:
+            work = Path(td)
+            output = work / "program"
+            output.write_bytes(b"previous executable")
+            built, _ = self.compile_source(work,
+                "module Bad where\nmain : UnsupportedType\nmain = 42\n")
+            self.assertNotEqual(built.returncode, 0)
+            self.assertEqual(output.read_bytes(), b"previous executable")
+            built, _ = self.compile_source(work,
+                "module Good where\nmain : Signed64\nmain = 42\n", extra=("--emit-ir",))
+            self.assertNotEqual(built.returncode, 0)
+            self.assertEqual(output.read_bytes(), b"previous executable")
+
+
+if __name__ == "__main__":
+    unittest.main()

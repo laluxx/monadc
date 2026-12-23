@@ -58,6 +58,18 @@ primitive-signature Signed64 Mul =
   Just (WordSignature [Signed64, Signed64] Signed64)
 primitive-signature Signed64 Negate =
   Just (WordSignature [Signed64] Signed64)
+| Bitwise operations act on the two's-complement pattern, so either sign
+| convention is meaningful; both operands and the result share it.
+primitive-signature Signed64 BitAnd =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 BitOr =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 BitXor =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 WordSignedQuot =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 WordSignedRem =
+  Just (WordSignature [Signed64, Signed64] Signed64)
 primitive-signature Unsigned64 BitAnd =
   Just (WordSignature [Unsigned64, Unsigned64] Unsigned64)
 primitive-signature Unsigned64 BitOr =
@@ -86,8 +98,10 @@ data LiteralAdmissionError :: Set
   RuntimeLiteralOutOfRange : Nat → RuntimeType → Int → LiteralAdmissionError
 
 runtime-int-fits-word? : Int → Bool
-runtime-int-fits-word? (pos magnitude) = magnitude < 9223372036854775808
-runtime-int-fits-word? (negsuc magnitude) = magnitude < 9223372036854775808
+runtime-int-fits-word? (pos magnitude) =
+  nat-less? magnitude 9223372036854775808
+runtime-int-fits-word? (negsuc magnitude) =
+  nat-less? magnitude 9223372036854775808
 
 runtime-int-is-zero? : Int → Bool
 runtime-int-is-zero? (pos Z) = True
@@ -159,7 +173,7 @@ data RuntimeValidationScope :: Set
 primitive-operands-match-signature? : Maybe PrimitiveSignature → Operation → RuntimeValidationScope → List RuntimeAtom → Bool
 primitive-operands-match-signature? Nothing _ _ _ = False
 primitive-operands-match-signature? (Just signature) operation (RuntimeScope parameters locals _) operands =
-  and (word-primitive? operation)
+  and (effect-word-primitive? operation)
     (runtime-atoms-have-types? parameters locals
       (signature-arguments signature) operands)
 
@@ -235,8 +249,7 @@ runtime-block-valid? function block =
         (runtime-foreigns function) (runtime-block-parameters block)
         (runtime-block-instructions block))
     (runtime-terminator-valid? function block
-      (_++_ (runtime-block-parameters block)
-        (runtime-instruction-binders (runtime-block-instructions block)))
+      (runtime-block-binders block)
       (runtime-block-terminator block))
 
 runtime-blocks-valid? : RuntimeFunction → List RuntimeBlock → Bool

@@ -1,0 +1,258 @@
+;;; Cycles 68-69 -- audit exact emitted transitions before relocation layout.
+;;; The checker does not rerank candidates. It verifies the separately
+;;; admitted inventory, exact transition sequences and relocation identity.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Builtin.String
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.Support.Bytes
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ABI
+import Compiler.Format.ELF64.Write
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.WordRegisters
+import Compiler.Pass.TypedCFG.WordRegisterAudit
+import Compiler.Pass.TypedCFG.MixedRegisterEffects
+import Compiler.Pass.TypedCFG.MixedRegisters
+
+module Compiler.Pass.TypedCFG.MixedRegisterAudit where
+
+mixed-int=? : Int → Int → Bool
+mixed-int=? (pos a) (pos b) = nat-equal? a b
+mixed-int=? (negsuc a) (negsuc b) = nat-equal? a b
+mixed-int=? _ _ = False
+
+mixed-references=? : List ExternalRelocation → List ExternalRelocation → Bool
+mixed-references=? [] [] = True
+mixed-references=? (ReferenceAt at name kind bias ∷ rest) (ReferenceAt actual symbol selected addend ∷ tail) =
+  nat-equal? at actual and primStringEquality name symbol and
+  nat-equal? (relocation-code kind) (relocation-code selected) and mixed-int=? bias addend and
+  mixed-references=? rest tail
+mixed-references=? _ _ = False
+
+mixed-machine-tags=? : ScalarMachine → ScalarMachine → Bool
+mixed-machine-tags=? (ScalarIndirectTarget name _) (ScalarIndirectTarget actual _) = primStringEquality name actual
+mixed-machine-tags=? (ScalarIndirectTarget _ _) _ = False
+mixed-machine-tags=? _ (ScalarIndirectTarget _ _) = False
+mixed-machine-tags=? (ScalarVariadicInvoke name _ _ _ _) (ScalarVariadicInvoke actual _ _ _ _) = primStringEquality name actual
+mixed-machine-tags=? (ScalarVariadicInvoke _ _ _ _ _) _ = False
+mixed-machine-tags=? _ (ScalarVariadicInvoke _ _ _ _ _) = False
+mixed-machine-tags=? _ _ = True
+
+mixed-machine=? : FPFeature → ScalarMachine → ScalarMachine → Bool
+mixed-machine=? feature a b =
+  scalar-encode-machine-for feature a
+    | Left _ = False
+    | Right bytes =
+        scalar-encode-machine-for feature b
+          | Left _ = False
+          | Right actual = byte-vector=? bytes actual and mixed-machine-tags=? a b and
+              mixed-references=? (scalar-machine-reference 0 a) (scalar-machine-reference 0 b)
+
+mixed-code=? : FPFeature → List ScalarMachine → List ScalarMachine → Bool
+mixed-code=? _ [] [] = True
+mixed-code=? feature (a ∷ rest) (b ∷ tail) =
+  mixed-machine=? feature a b and mixed-code=? feature rest tail
+mixed-code=? _ _ _ = False
+
+data MixedPiece :: Set
+  MixedTransition : List ScalarMachine → List ScalarMachine → List ScalarMachine → MixedPiece
+
+mixed-piece-code : MixedPiece → List ScalarMachine
+mixed-piece-code (MixedTransition before body after) = before ++ body ++ after
+
+mixed-produce : Nat → MixedPlan → ScalarMachine → Maybe MixedPiece
+mixed-produce frame plan (ScalarEnterFrame bytes) =
+  Just (MixedTransition [] (word-global-instruction frame (mixed-words plan) (ScalarEnterFrame bytes))
+    (mixed-initialize (mixed-vectors plan)))
+mixed-produce frame plan ScalarLeaveFrame =
+  Just (MixedTransition [] (word-global-instruction frame (mixed-words plan) ScalarLeaveFrame) [])
+mixed-produce frame plan instruction =
+  mixed-effect instruction
+    | Nothing = Nothing
+    | Just effect =
+        mixed-direct frame plan effect instruction
+          | Just body = Just (MixedTransition [] body [])
+          | Nothing = Just (MixedTransition (mixed-before frame plan effect) [instruction] (mixed-after frame plan effect))
+
+| Independently consume the save/reload obligations in their declared
+| order, one owner at a time. No unaccounted instruction may remain.
+mixed-consume : FPFeature → ScalarMachine → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-consume feature expected (actual ∷ rest) =
+  if mixed-machine=? feature expected actual then Just rest else Nothing
+mixed-consume _ _ [] = Nothing
+
+| Pair synchronization is independently replayed as two ordered exact
+| 16-byte moves. Reject missing, reversed, duplicated or neighboring halves.
+mixed-consume-sync : FPFeature → Bool → MixedXMMResidence → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-consume-sync feature writing (MixedPair key _ low high) code =
+  let base = word-home-address key in
+  let upper = word-home-address (nat-sub key 16) in
+  let first = if writing then ScalarPacked (PackedLoad low base) else ScalarPacked (PackedStore base low) in
+  let second = if writing then ScalarPacked (PackedLoad high upper) else ScalarPacked (PackedStore upper high) in
+  mixed-consume feature first code
+    | Nothing = Nothing
+    | Just rest = mixed-consume feature second rest
+mixed-consume-sync feature writing owner code =
+  (if writing then mixed-xmm-reload owner else mixed-xmm-save owner)
+    | [instruction] = mixed-consume feature instruction code
+    | _ = Nothing
+
+mixed-consume-vectors : FPFeature → Bool → List MixedXMMResidence → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-consume-vectors _ _ [] code = Just code
+mixed-consume-vectors feature writing (owner ∷ owners) code =
+  mixed-consume-sync feature writing owner code
+    | Nothing = Nothing
+    | Just rest = mixed-consume-vectors feature writing owners rest
+
+mixed-consume-owner : FPFeature → Nat → MixedPlan → Bool → Bool → EffectiveAddress → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-consume-owner feature frame plan writing barrier address code =
+  word-resident-at frame (mixed-words plan) address
+    | Just reg = mixed-consume feature (if writing then ScalarLoadWord reg address else ScalarStoreWord address reg) code
+    | Nothing =
+        if barrier then Just code else
+          mixed-xmm-at address (mixed-vectors plan)
+            | Nothing = Just code
+            | Just owner = mixed-consume-sync feature writing owner code
+
+mixed-consume-reads : FPFeature → Nat → MixedPlan → Bool → List MixedAccess → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-consume-reads _ _ _ _ [] code = Just code
+mixed-consume-reads feature frame plan barrier (MixedRead _ address ∷ accesses) code =
+  mixed-consume-owner feature frame plan False barrier address code
+    | Nothing = Nothing
+    | Just rest = mixed-consume-reads feature frame plan barrier accesses rest
+mixed-consume-reads feature frame plan barrier (_ ∷ accesses) code =
+  mixed-consume-reads feature frame plan barrier accesses code
+
+mixed-consume-writes : FPFeature → Nat → MixedPlan → Bool → List MixedAccess → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-consume-writes _ _ _ _ [] code = Just code
+mixed-consume-writes feature frame plan barrier (MixedWrite _ address ∷ accesses) code =
+  mixed-consume-owner feature frame plan True barrier address code
+    | Nothing = Nothing
+    | Just rest = mixed-consume-writes feature frame plan barrier accesses rest
+mixed-consume-writes feature frame plan barrier (_ ∷ accesses) code =
+  mixed-consume-writes feature frame plan barrier accesses code
+
+mixed-empty-tail? : Maybe (List ScalarMachine) → Bool
+mixed-empty-tail? (Just []) = True
+mixed-empty-tail? _ = False
+
+mixed-before-valid? : FPFeature → Nat → MixedPlan → MixedEffect → List ScalarMachine → Bool
+mixed-before-valid? feature frame plan (MixedEffects accesses _ False) code =
+  mixed-empty-tail? (mixed-consume-reads feature frame plan False accesses code)
+mixed-before-valid? feature frame plan (MixedEffects accesses _ True) code =
+  mixed-consume-vectors feature False (mixed-vectors plan) code
+    | Nothing = False
+    | Just rest = mixed-empty-tail? (mixed-consume-reads feature frame plan True accesses rest)
+
+mixed-after-valid? : FPFeature → Nat → MixedPlan → MixedEffect → List ScalarMachine → Bool
+mixed-after-valid? feature frame plan (MixedEffects accesses _ False) code =
+  mixed-empty-tail? (mixed-consume-writes feature frame plan False accesses code)
+mixed-after-valid? feature frame plan (MixedEffects accesses _ True) code =
+  mixed-consume-writes feature frame plan True accesses code
+    | Nothing = False
+    | Just rest = mixed-empty-tail? (mixed-consume-vectors feature True (mixed-vectors plan) rest)
+
+| The pair-specific direct checker independently consumes the two
+| ordered fixed-boundary register moves. Memory-side copy legs are
+| compared to their original macro including relocation identity.
+mixed-check-pair-leg : FPFeature → Bool → List MixedXMMResidence → EffectiveAddress → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-check-pair-leg feature writing vectors address code =
+  mixed-xmm-at address vectors
+    | Just (MixedPair _ _ low high) =
+        let first = if writing then PackedMoveReg low XMM0 else PackedMoveReg XMM0 low in
+        let second = if writing then PackedMoveReg high XMM10 else PackedMoveReg XMM10 high in
+        mixed-consume feature (ScalarPacked first) code
+          | Nothing = Nothing
+          | Just rest = mixed-consume feature (ScalarPacked second) rest
+    | _ = mixed-consume feature (ScalarWide (if writing then WideStore address else WideLoad address)) code
+
+mixed-direct-audit? : FPFeature → MixedPlan → ScalarMachine → List ScalarMachine → List ScalarMachine → Bool
+mixed-direct-audit? feature plan (ScalarWide (WideLoad address)) _ code =
+  mixed-empty-tail? (mixed-check-pair-leg feature False (mixed-vectors plan) address code)
+mixed-direct-audit? feature plan (ScalarWide (WideStore address)) _ code =
+  mixed-empty-tail? (mixed-check-pair-leg feature True (mixed-vectors plan) address code)
+mixed-direct-audit? feature plan (ScalarWideAssign (WideLoad source) dest) _ code =
+  mixed-check-pair-leg feature False (mixed-vectors plan) source code
+    | Nothing = False
+    | Just rest = mixed-empty-tail? (mixed-check-pair-leg feature True (mixed-vectors plan) dest rest)
+mixed-direct-audit? feature _ _ expected code = mixed-code=? feature expected code
+
+mixed-piece-valid? : FPFeature → Nat → MixedPlan → ScalarMachine → MixedPiece → Bool
+mixed-piece-valid? feature frame plan (ScalarEnterFrame bytes) (MixedTransition [] body after) =
+  word-verify-global-step? frame (mixed-words plan) (ScalarEnterFrame bytes) body and
+  mixed-code=? feature (mixed-initialize (mixed-vectors plan)) after
+mixed-piece-valid? _ frame plan ScalarLeaveFrame (MixedTransition [] body []) =
+  word-verify-global-step? frame (mixed-words plan) ScalarLeaveFrame body
+mixed-piece-valid? _ _ _ (ScalarEnterFrame _) _ = False
+mixed-piece-valid? _ _ _ ScalarLeaveFrame _ = False
+mixed-piece-valid? feature frame plan original (MixedTransition before body after) =
+  mixed-effect original
+    | Nothing = False
+    | Just effect =
+        mixed-direct frame plan effect original
+          | Just expected = mixed-direct-audit? feature plan original expected body and
+              mixed-code=? feature [] before and mixed-code=? feature [] after
+          | Nothing = mixed-code=? feature [original] body and
+              mixed-before-valid? feature frame plan effect before and
+              mixed-after-valid? feature frame plan effect after
+
+mixed-audited-stream : FPFeature → Nat → MixedPlan → List ScalarMachine → Maybe (List ScalarMachine)
+mixed-audited-stream _ _ _ [] = Just []
+mixed-audited-stream feature frame plan (original ∷ rest) =
+  mixed-produce frame plan original
+    | Nothing = Nothing
+    | Just piece =
+        if not (mixed-piece-valid? feature frame plan original piece) then Nothing else
+          mixed-audited-stream feature frame plan rest
+            | Nothing = Nothing
+            | Just tail = Just (mixed-piece-code piece ++ tail)
+
+;;; Cache only certified word homes in mixed code. All foreign instructions,
+;;; synchronization, non-home addresses and control transfers end the run.
+mixed-cache-address? : CFGFramePlan → EffectiveAddress → Bool
+mixed-cache-address? frame address =
+  word-key address
+    | Nothing = False
+    | Just key = mixed-word-key? frame key
+
+mixed-cache-safe? : CFGFramePlan → MixedPlan → ScalarMachine → Bool
+mixed-cache-safe? frame plan (ScalarLoadWord reg address) =
+  mixed-cache-address? frame address and mixed-address-class? plan False address and
+  word-cache-safe? (ScalarLoadWord reg address) and mixed-unselected? plan address
+mixed-cache-safe? frame plan (ScalarStoreWord address reg) =
+  mixed-cache-address? frame address and mixed-address-class? plan False address and
+  word-cache-safe? (ScalarStoreWord address reg) and mixed-unselected? plan address
+mixed-cache-safe? _ _ instruction = word-cache-safe? instruction
+
+mixed-unselected? : MixedPlan → EffectiveAddress → Bool
+mixed-unselected? plan address =
+  word-key address
+    | Nothing = False
+    | Just key = word-resident-key-absent? key (mixed-words plan)
+
+mixed-cache-run : CFGFramePlan → MixedPlan → List ScalarMachine → List ScalarMachine
+mixed-cache-run frame plan code =
+  word-audited-cache-stream (cfg-frame-bytes frame) (mixed-words plan) [] code
+    | Nothing = code
+    | Just rewritten = rewritten
+
+mixed-reverse : List ScalarMachine → List ScalarMachine → List ScalarMachine
+mixed-reverse [] result = result
+mixed-reverse (instruction ∷ rest) result = mixed-reverse rest (instruction ∷ result)
+
+mixed-cache-split : CFGFramePlan → MixedPlan → List ScalarMachine → List ScalarMachine → List ScalarMachine
+mixed-cache-split frame plan pending [] = mixed-cache-run frame plan (mixed-reverse pending [])
+mixed-cache-split frame plan pending (instruction ∷ rest)
+  | mixed-cache-safe? frame plan instruction -> mixed-cache-split frame plan (instruction ∷ pending) rest
+  | otherwise -> mixed-cache-run frame plan (mixed-reverse pending []) ++
+      (instruction ∷ mixed-cache-split frame plan [] rest)

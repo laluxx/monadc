@@ -1,0 +1,128 @@
+;;; Cycle 70 -- represented qword vector integer arithmetic.
+;;; A packed division has no x86 packed DIV opcode. Its source semantics
+;;; are the checked word quotient/remainder applied independently in
+;;; ascending lane order. Any trapping lane traps the entire expression.
+;;; Variable vector shifts differ from scalar word shifts: unsigned
+;;; counts >=64 saturate, including high-bit/negative-bit-pattern counts.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.ConstantDiv
+import Compiler.IR.Vector128
+import Compiler.Support.Bytes
+
+module Compiler.IR.QwordVector where
+
+data QwordWidth :: Set
+  Qword128 : QwordWidth
+  Qword256 : QwordWidth
+
+data QwordOperation :: Set
+  QwordDivide : ConstantDivKind → QwordOperation
+  QwordVariableShift : PackedShift → QwordOperation
+
+qword-lanes : QwordWidth → Nat
+qword-lanes Qword128 = 2
+qword-lanes Qword256 = 4
+
+qword-width-bytes : QwordWidth → Nat
+qword-width-bytes width = nat-mul 8 (qword-lanes width)
+
+qword-literal? : QwordWidth → Nat → Bool
+qword-literal? width bits = fits-unsigned? (qword-width-bytes width) bits
+
+qword-low : Nat → Nat
+qword-low bits =
+  divide-positive bits magic-modulus
+    | Divided _ lane = lane
+
+qword-tail : Nat → Nat
+qword-tail bits =
+  divide-positive bits magic-modulus
+    | Divided rest _ = rest
+
+qword-append : Nat → Nat → Nat
+qword-append lane rest = nat-add lane (nat-mul magic-modulus rest)
+
+qword-unpack-n : Nat → Nat → List Nat
+qword-unpack-n 0 _ = []
+qword-unpack-n (S lanes) bits = qword-low bits ∷ qword-unpack-n lanes (qword-tail bits)
+
+qword-unpack : QwordWidth → Nat → Maybe (List Nat)
+qword-unpack width bits =
+  if qword-literal? width bits then Just (qword-unpack-n (qword-lanes width) bits)
+  else Nothing
+
+qword-pack-n : Nat → List Nat → Maybe Nat
+qword-pack-n 0 [] = Just 0
+qword-pack-n (S lanes) (lane ∷ rest)
+  | not (fits-unsigned? 8 lane) -> Nothing
+  | otherwise ->
+      qword-pack-n lanes rest
+        | Nothing = Nothing
+        | Just high = Just (qword-append lane high)
+qword-pack-n _ _ = Nothing
+
+qword-pack : QwordWidth → List Nat → Maybe Nat
+qword-pack width lanes = qword-pack-n (qword-lanes width) lanes
+
+qword-repeat : Nat → Nat → Nat
+qword-repeat 0 _ = 0
+qword-repeat (S lanes) bits = qword-append bits (qword-repeat lanes bits)
+
+qword-broadcast : QwordWidth → Nat → Maybe Nat
+qword-broadcast width bits =
+  if fits-unsigned? 8 bits then Just (qword-repeat (qword-lanes width) bits) else Nothing
+
+qword-right : Nat → Nat → Nat
+qword-right bits count =
+  divide-positive bits (magic-power count)
+    | Divided quotient _ = quotient
+
+qword-arithmetic-fill : Nat → Nat
+qword-arithmetic-fill bits = if nat-leq? magic-sign bits then magic-max else 0
+
+qword-shift-lane : PackedShift → Nat → Nat → Nat
+qword-shift-lane PackedLeft bits count
+  | nat-leq? 64 count -> 0
+  | otherwise -> qword-low (nat-mul bits (magic-power count))
+qword-shift-lane PackedLogicalRight bits count
+  | nat-leq? 64 count -> 0
+  | otherwise -> qword-right bits count
+qword-shift-lane PackedArithmeticRight bits count
+  | nat-leq? 64 count -> qword-arithmetic-fill bits
+  | nat-leq? magic-sign bits ->
+      nat-sub magic-max (qword-right (nat-sub magic-max bits) count)
+  | otherwise -> qword-right bits count
+
+qword-lane-model : QwordOperation → Nat → Nat → Maybe Nat
+qword-lane-model (QwordDivide kind) a b = constant-div-model kind a b
+qword-lane-model (QwordVariableShift shift) a b =
+  (if (and (fits-unsigned? 8 a) (fits-unsigned? 8 b))
+    (Just (qword-shift-lane shift a b)) Nothing)
+
+qword-lanes-model : QwordOperation → List Nat → List Nat → Maybe (List Nat)
+qword-lanes-model _ [] [] = Just []
+qword-lanes-model op (a ∷ as) (b ∷ bs) =
+  qword-lane-model op a b
+    | Nothing = Nothing
+    | Just answer =
+        qword-lanes-model op as bs
+          | Nothing = Nothing
+          | Just tail = Just (answer ∷ tail)
+qword-lanes-model _ _ _ = Nothing
+
+qword-vector-model : QwordWidth → QwordOperation → Nat → Nat → Maybe Nat
+qword-vector-model width op left right =
+  qword-unpack width left
+    | Nothing = Nothing
+    | Just as =
+        qword-unpack width right
+          | Nothing = Nothing
+          | Just bs =
+              qword-lanes-model op as bs
+                | Nothing = Nothing
+                | Just result = qword-pack width result

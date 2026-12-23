@@ -29,6 +29,7 @@
 #define _GNU_SOURCE 1
 #endif
 
+#include "../printf_format.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -242,7 +243,7 @@ void emit_parallel_stats_reset(void);
 
 bool trace_enabled(const char *channel);
 void trace_line(const char *tag, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 
 /* --- process symbol resolution (base/compat.h) -------------------------
  * Resolve a symbol exported by the current process without forcing POSIX
@@ -277,7 +278,7 @@ typedef void (*emit_log_sink_t)(emit_log_level_t level, const char *msg,
 
 void emit_log_set_sink(emit_log_sink_t sink, void *ctx);
 void emit_log_emit(emit_log_level_t level, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 bool emit_log_enabled(emit_log_level_t level);
 
 #define EMIT_LOG_V1(level, ...)                                                \

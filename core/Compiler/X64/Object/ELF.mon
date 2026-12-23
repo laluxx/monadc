@@ -232,7 +232,7 @@ build-section-names =
                                   (nat-add 1 (length text))
                                   (nat-add (nat-add 1 (length text)) (length rela))
                                   (nat-add (nat-add (nat-add 1 (length text)) (length rela)) (length sym))
-                                  (nat-add (nat-add (nat-add (nat-add 1 (length text)) (length rela)) (length sym)) (length str))
+                                  (nat-add (nat-add (nat-add (nat-add 1 (length text)) (length rela)) (length sym)) (length str)))
 
 
 ;;; V. Symbol records: ELF64_Sym owns 24 exact bytes

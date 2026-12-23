@@ -28,6 +28,7 @@ typedef enum {
 
 typedef struct {
   CommandMode mode;
+  bool native_x86_64; /* self-owned Monad encoder and ELF linker */
   bool emit_ir;
   bool emit_bc;
   bool emit_asm;

@@ -116,8 +116,7 @@ instruction-demands (instruction ∷ rest) =
 
 block-demands : EffectBlock → List DemandRow
 block-demands block =
-  phi-demands (effect-phis block)
-  ++ instruction-demands (effect-instructions block)
+  phi-demands (effect-phis block) ++ instruction-demands (effect-instructions block)
 
 
 program-demands : List EffectBlock → List DemandRow

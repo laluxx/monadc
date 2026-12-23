@@ -1,0 +1,58 @@
+;;; VectorFold.mon --- per-qword folds, independent of x86 instruction forms.
+;;; Each result occupies a complete zero-extended qword; no horizontal
+;;; carry, no cross-lane sum, no hidden memory access.
+import Builtin.Nat
+import Builtin.List
+import Builtin.Bool
+import Data.Nat
+import Compiler.Support.Bytes
+
+module Compiler.IR.VectorFold where
+
+data QwordFold :: Set
+  QwordByteSum : QwordFold
+  QwordPopcountLow32 : QwordFold
+  QwordPopcount64 : QwordFold
+
+qword-fold-bound : QwordFold → Nat
+qword-fold-bound QwordByteSum = 2040
+qword-fold-bound QwordPopcountLow32 = 32
+qword-fold-bound QwordPopcount64 = 64
+
+| Digit folding consumes an explicitly bounded number of low digits.
+| Divide-positive returns quotient and remainder for a positive divisor.
+qword-fold-digits : Nat → Nat → Nat → Nat
+qword-fold-digits Z _ _ = 0
+qword-fold-digits _ Z _ = 0
+qword-fold-digits (S count) radix value =
+  divide-positive value radix
+    | Divided quotient digit = nat-add digit (qword-fold-digits count radix quotient)
+
+qword-fold-value : QwordFold → Nat → Nat
+qword-fold-value QwordByteSum value = qword-fold-digits 8 256 value
+qword-fold-value QwordPopcountLow32 value = qword-fold-digits 32 2 value
+qword-fold-value QwordPopcount64 value = qword-fold-digits 64 2 value
+
+| Canonical little-endian lanes are read by quotient/remainder, without
+| depending on the target implementation's shift or vector opcodes.
+qword-modulus : Nat
+qword-modulus = 18446744073709551616
+
+qword-fold-lanes : QwordFold → Nat → Nat → List Nat
+qword-fold-lanes _ Z _ = []
+qword-fold-lanes operation (S count) bits =
+  divide-positive bits qword-modulus
+    | Divided quotient lane =
+        (qword-fold-value operation lane) ∷ (qword-fold-lanes operation count quotient)
+
+qword-fold-pack : List Nat → Nat
+qword-fold-pack [] = 0
+qword-fold-pack (lane ∷ rest) = nat-add lane (nat-mul qword-modulus (qword-fold-pack rest))
+
+qword-fold-vector : QwordFold → Nat → Nat → Nat
+qword-fold-vector operation lanes bits = qword-fold-pack (qword-fold-lanes operation lanes bits)
+
+qword-fold-bounded? : QwordFold → List Nat → Bool
+qword-fold-bounded? _ [] = True
+qword-fold-bounded? operation (lane ∷ rest) =
+  nat-leq? lane (qword-fold-bound operation) and qword-fold-bounded? operation rest

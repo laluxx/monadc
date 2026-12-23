@@ -16,6 +16,11 @@ const char *monad_process_argument(int64_t index);
 int64_t monad_text_read_file(const char *path, int64_t limit, char **text);
 int64_t monad_text_write_file(const char *path, const char *text);
 
+/* Decode an even-length hexadecimal byte string and atomically publish a
+ * mode-0755 file. Returns zero or negative errno; failures preserve an
+ * existing destination. No machine-code or ELF construction occurs here. */
+int64_t monad_binary_write_hex_file(const char *path, const char *hex);
+
 /* Execute an explicitly supplied shell command, returning its exit status or
  * negative errno. The caller owns shell quoting and command construction. */
 int64_t monad_process_shell(const char *command);

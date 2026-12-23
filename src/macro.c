@@ -1598,40 +1598,22 @@ static AST *subst(AST *node, BindTable *bt, RenameTable *rt,
 
   /* ---- Lambda: rename introduced params, substitute body -------- */
   case AST_LAMBDA: {
-    /* Shallow copy first so all scalar fields are right */
-    AST *lam = ast_allocate();
-    *lam = *node;
-    lam->literal_str = node->literal_str ? xstrdup(node->literal_str) : NULL;
-
-    /* Params: rename any that appear in the rename table */
-    lam->lambda.params =
-        malloc(sizeof(ASTParam) *
-               (node->lambda.param_count ? node->lambda.param_count : 1));
-    for (int i = 0; i < node->lambda.param_count; i++) {
-      ASTParam *op = &node->lambda.params[i];
-      ASTParam *np = &lam->lambda.params[i];
-      const char *fresh = rt_lookup(rt, op->name);
-      np->name = fresh ? xstrdup(fresh) : xstrdup(op->name);
-      np->type_name = op->type_name ? xstrdup(op->type_name) : NULL;
-      np->is_rest = op->is_rest;
-      np->is_anon = op->is_anon;
-      np->is_implicit = op->is_implicit;
+    /* A full clone shares nothing with the macro definition, which is freed
+     * separately. Only the parameter names and the body differ. */
+    AST *lam = ast_clone(node);
+    for (int i = 0; i < lam->lambda.param_count; i++) {
+      const char *fresh = rt_lookup(rt, node->lambda.params[i].name);
+      if (fresh) {
+        free(lam->lambda.params[i].name);
+        lam->lambda.params[i].name = xstrdup(fresh);
+      }
     }
-
-    lam->lambda.return_type =
-        node->lambda.return_type ? xstrdup(node->lambda.return_type) : NULL;
-    lam->lambda.docstring =
-        node->lambda.docstring ? xstrdup(node->lambda.docstring) : NULL;
-    lam->lambda.alias_name =
-        node->lambda.alias_name ? xstrdup(node->lambda.alias_name) : NULL;
-
-    /* Body expressions */
     int bc = node->lambda.body_count;
-    lam->lambda.body_exprs = malloc(sizeof(AST *) * (bc ? bc : 1));
-    for (int i = 0; i < bc; i++)
+    for (int i = 0; i < bc; i++) {
+      ast_free(lam->lambda.body_exprs[i]);
       lam->lambda.body_exprs[i] =
           subst(node->lambda.body_exprs[i], bt, rt, macro_name);
-    lam->lambda.body_count = bc;
+    }
     lam->lambda.body = bc > 0 ? lam->lambda.body_exprs[bc - 1] : NULL;
     return lam;
   }
@@ -1688,20 +1670,8 @@ static AST *subst(AST *node, BindTable *bt, RenameTable *rt,
                          node->range.is_array);
 
   case AST_REFINEMENT: {
-    AST *r = ast_allocate();
-    *r = *node;
-    r->refinement.name = xstrdup(node->refinement.name);
-    r->refinement.var = xstrdup(node->refinement.var);
-    r->refinement.base_type = xstrdup(node->refinement.base_type);
-    r->refinement.docstring = xstrdup(node->refinement.docstring);
-    r->refinement.alias_name = xstrdup(node->refinement.alias_name);
-    r->refinement.type_parameters =
-        calloc(node->refinement.type_parameter_count,
-               sizeof(*r->refinement.type_parameters));
-    r->refinement.type_parameter_count = node->refinement.type_parameter_count;
-    for (size_t i = 0; i < node->refinement.type_parameter_count; i++)
-      r->refinement.type_parameters[i] =
-          xstrdup(node->refinement.type_parameters[i]);
+    AST *r = ast_clone(node);
+    ast_free(r->refinement.predicate);
     r->refinement.predicate =
         subst(node->refinement.predicate, bt, rt, macro_name);
     return r;
@@ -2038,6 +2008,8 @@ ASTList macro_expand_all(AST **exprs, size_t count) {
       /* Also NULL out items[1] (the name symbol) to be safe */
       define_node->list.items[1] = NULL;
       ast_free(define_node);
+      /* Later macros still scan this array for the module's exports. */
+      exprs[i] = NULL;
     } else {
       kept[kept_count++] = exprs[i];
     }

@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 root=$(git rev-parse --show-toplevel)
+# Tests create their own repositories; do not let hook-local Git settings
+# redirect those commands into this checkout.
+unset $(git rev-parse --local-env-vars)
 cd "$root"
 
 if [ "${MONAD_VERIFY_PUSH_ALLOW_FAILURES:-}" = "1" ]; then

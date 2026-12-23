@@ -1,0 +1,487 @@
+;;; Cycles 68-69 -- mixed physical register allocation after frame certification.
+;;; GPR residents are nonvolatile. XMM residents use an explicitly unoccupied
+;;; bank and are synchronized at each macro boundary. Private homes retain
+;;; their type, physical identity and reserved native frame extent.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.Support.Bytes
+import Compiler.IR.ScalarFP
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.EncodingFields
+import Compiler.Target.X64.ScalarABI
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.WordRegisters
+import Compiler.Pass.TypedCFG.MixedRegisterEffects
+
+module Compiler.Pass.TypedCFG.MixedRegisters where
+
+data MixedXMMResidence :: Set
+  MixedXMM : Nat → ScalarType → XMM → MixedXMMResidence
+  MixedPair : Nat → ScalarType → XMM → XMM → MixedXMMResidence
+
+data MixedPlan :: Set
+  MixedAllocation : List WordResidence → List MixedXMMResidence → MixedPlan
+
+mixed-words : MixedPlan → List WordResidence
+mixed-words (MixedAllocation words _) = words
+
+mixed-vectors : MixedPlan → List MixedXMMResidence
+mixed-vectors (MixedAllocation _ vectors) = vectors
+
+mixed-home-type : CFGFramePlan → Nat → Maybe ScalarType
+mixed-home-type frame key =
+  (divide-positive (S key) (scalar-home-stride (cfg-frame-physical frame)))
+    | Divided (S ordinal) 0 = scalar-at ordinal (cfg-frame-homes frame)
+    | _ = Nothing
+
+mixed-word-type? : ScalarType → Bool
+mixed-word-type? ScalarI64 = True
+mixed-word-type? ScalarPtr = True
+mixed-word-type? _ = False
+
+mixed-vector-type? : ScalarType → Bool
+mixed-vector-type? ScalarF32 = True
+mixed-vector-type? ScalarF64 = True
+mixed-vector-type? (ScalarVector128 _) = True
+mixed-vector-type? _ = False
+
+mixed-pair-type? : ScalarType → Bool
+mixed-pair-type? (ScalarVector256 _) = True
+mixed-pair-type? _ = False
+
+mixed-word-key? : CFGFramePlan → Nat → Bool
+mixed-word-key? frame key =
+  mixed-home-type frame key
+    | Nothing = False
+    | Just representation = mixed-word-type? representation
+
+mixed-private-width? : CFGFramePlan → Nat → Nat → Bool
+mixed-private-width? frame width key =
+  mixed-home-type frame key
+    | Nothing = False
+    | Just representation = nat-equal? width (scalar-type-bytes representation)
+
+mixed-access-valid? : CFGFramePlan → MixedAccess → Bool
+mixed-access-valid? frame (MixedRead width (BaseAddress RBP (negsuc key))) = mixed-private-width? frame width key
+mixed-access-valid? frame (MixedWrite width (BaseAddress RBP (negsuc key))) = mixed-private-width? frame width key
+mixed-access-valid? _ (MixedRead _ (BaseAddress RBP (pos offset))) = nat-leq? 16 offset
+mixed-access-valid? _ (MixedWrite _ (BaseAddress RSP (pos _))) = True
+mixed-access-valid? _ _ = False
+
+mixed-access-list-valid? : CFGFramePlan → List MixedAccess → Bool
+mixed-access-list-valid? _ [] = True
+mixed-access-list-valid? frame (access ∷ rest) =
+  mixed-access-valid? frame access and mixed-access-list-valid? frame rest
+
+mixed-body-valid? : CFGFramePlan → List ScalarMachine → Bool
+mixed-body-valid? _ [] = True
+mixed-body-valid? _ [ScalarLeaveFrame] = True
+mixed-body-valid? _ (ScalarLeaveFrame ∷ _ ∷ _) = False
+mixed-body-valid? _ (ScalarEnterFrame _ ∷ _) = False
+mixed-body-valid? frame (instruction ∷ rest) =
+  mixed-effect instruction
+    | Nothing = False
+    | Just effect = mixed-access-list-valid? frame (mixed-accesses effect) and mixed-body-valid? frame rest
+
+mixed-streams-valid? : CFGFramePlan → List (List ScalarMachine) → Bool
+mixed-streams-valid? _ [] = True
+mixed-streams-valid? frame (body ∷ rest) =
+  mixed-body-valid? frame body and mixed-streams-valid? frame rest
+
+mixed-program-valid? : CFGFramePlan → List (List ScalarMachine) → Bool
+mixed-program-valid? frame ((ScalarEnterFrame bytes ∷ prologue) ∷ rest) =
+  nat-equal? bytes (cfg-frame-bytes frame) and word-frame-aligned? bytes and
+  mixed-body-valid? frame prologue and mixed-streams-valid? frame rest
+mixed-program-valid? _ _ = False
+
+mixed-xmm-member? : XMM → List XMM → Bool
+mixed-xmm-member? _ [] = False
+mixed-xmm-member? reg (actual ∷ rest) = xmm-equal? reg actual or mixed-xmm-member? reg rest
+
+mixed-xmm-body-used? : XMM → List ScalarMachine → Bool
+mixed-xmm-body-used? _ [] = False
+mixed-xmm-body-used? reg (instruction ∷ rest) =
+  mixed-effect instruction
+    | Nothing = True
+    | Just effect = mixed-xmm-member? reg (mixed-explicit-xmm effect) or mixed-xmm-body-used? reg rest
+
+mixed-xmm-used? : XMM → List (List ScalarMachine) → Bool
+mixed-xmm-used? _ [] = False
+mixed-xmm-used? reg (body ∷ rest) = mixed-xmm-body-used? reg body or mixed-xmm-used? reg rest
+
+mixed-xmm-bank : List XMM
+mixed-xmm-bank = [XMM8,XMM9]
+
+mixed-free-bank : List (List ScalarMachine) → List XMM → List XMM
+mixed-free-bank _ [] = []
+mixed-free-bank streams (reg ∷ rest) =
+  if mixed-xmm-used? reg streams then mixed-free-bank streams rest
+  else reg ∷ mixed-free-bank streams rest
+
+mixed-barriers-body : List ScalarMachine → Nat
+mixed-barriers-body [] = 0
+mixed-barriers-body (instruction ∷ rest) =
+  mixed-effect instruction
+    | Just effect = nat-add (if mixed-clobber? effect then 1 else 0) (mixed-barriers-body rest)
+    | Nothing = S (mixed-barriers-body rest)
+
+mixed-barriers : List (List ScalarMachine) → Nat
+mixed-barriers [] = 0
+mixed-barriers (body ∷ rest) = nat-add (mixed-barriers-body body) (mixed-barriers rest)
+
+mixed-count-accesses : Nat → List MixedAccess → WordCounts → WordCounts
+mixed-count-accesses _ [] counts = counts
+mixed-count-accesses frame (MixedRead _ address ∷ rest) counts =
+  mixed-count-accesses frame rest (word-count-address frame address counts)
+mixed-count-accesses frame (MixedWrite _ address ∷ rest) counts =
+  mixed-count-accesses frame rest (word-count-address frame address counts)
+
+mixed-count-vector : Nat → ScalarMachine → WordCounts → WordCounts
+mixed-count-vector frame (ScalarSSE instruction) counts =
+  mixed-sse instruction
+    | Nothing = counts
+    | Just effect = mixed-count-accesses frame (mixed-accesses effect) counts
+mixed-count-vector frame (ScalarPacked instruction) counts =
+  mixed-packed instruction
+    | Nothing = counts
+    | Just effect = mixed-count-accesses frame (mixed-accesses effect) counts
+| A whole pair transfer substitutes two 128-bit moves. Count the two
+| displaced memory operations, not opaque macro operands.
+mixed-count-vector frame (ScalarWide (WideLoad address)) counts =
+  word-count-address frame address (word-count-address frame address counts)
+mixed-count-vector frame (ScalarWide (WideStore address)) counts =
+  word-count-address frame address (word-count-address frame address counts)
+mixed-count-vector frame (ScalarWideAssign (WideLoad source) dest) counts =
+  word-count-address frame dest (word-count-address frame dest
+    (word-count-address frame source (word-count-address frame source counts)))
+mixed-count-vector _ _ counts = counts
+
+mixed-count-body : Nat → List ScalarMachine → WordCounts → WordCounts
+mixed-count-body _ [] counts = counts
+mixed-count-body frame (instruction ∷ rest) counts =
+  mixed-count-body frame rest (mixed-count-vector frame instruction counts)
+
+mixed-count-program : Nat → List (List ScalarMachine) → WordCounts → WordCounts
+mixed-count-program _ [] counts = counts
+mixed-count-program frame (body ∷ rest) counts =
+  mixed-count-program frame rest (mixed-count-body frame body counts)
+
+mixed-word-scores : CFGFramePlan → List WordScore → List WordScore
+mixed-word-scores _ [] = []
+mixed-word-scores frame (WordTouches key score ∷ rest) =
+  if mixed-word-key? frame key then WordTouches key score ∷ mixed-word-scores frame rest
+  else mixed-word-scores frame rest
+
+mixed-vector-scores : CFGFramePlan → Nat → List WordScore → List WordScore
+mixed-vector-scores _ _ [] = []
+mixed-vector-scores frame minimum (WordTouches key score ∷ rest) =
+  mixed-home-type frame key
+    | Just representation =
+        (if (or (and (mixed-vector-type? representation) (nat-leq? minimum score))
+                (and (mixed-pair-type? representation) (nat-leq? (nat-mul 2 minimum) score)))
+            (∷ (WordTouches key score) (mixed-vector-scores frame minimum rest))
+            (mixed-vector-scores frame minimum rest))
+    | Nothing = mixed-vector-scores frame minimum rest
+
+| Filter by available register count before ranking. A pair is atomic:
+| a one-register remainder must never become a half-resident V256.
+mixed-fit-scores : CFGFramePlan → List XMM → List WordScore → List WordScore
+mixed-fit-scores _ _ [] = []
+mixed-fit-scores frame regs (WordTouches key score ∷ rest) =
+  mixed-home-type frame key
+    | Nothing = mixed-fit-scores frame regs rest
+    | Just representation =
+        if mixed-pair-type? representation and not (nat-leq? 2 (length regs))
+        then mixed-fit-scores frame regs rest
+        else WordTouches key score ∷ mixed-fit-scores frame regs rest
+
+data MixedChoice :: Set
+  MixedChosen : MixedXMMResidence → List XMM → MixedChoice
+
+mixed-choose : Nat → ScalarType → List XMM → Maybe MixedChoice
+mixed-choose key (ScalarVector256 shape) (low ∷ high ∷ rest) =
+  Just (MixedChosen (MixedPair key (ScalarVector256 shape) low high) rest)
+mixed-choose key representation (reg ∷ rest) =
+  if mixed-vector-type? representation then Just (MixedChosen (MixedXMM key representation reg) rest)
+  else Nothing
+mixed-choose _ _ [] = Nothing
+
+mixed-xmm-assign : CFGFramePlan → List XMM → List WordScore → List MixedXMMResidence
+mixed-xmm-assign _ [] _ = []
+mixed-xmm-assign frame (reg ∷ regs) scores =
+  mixed-fit-scores frame (reg ∷ regs) scores
+    | [] = []
+    | first ∷ rest =
+        word-best first rest
+          | WordTouches key _ =
+              mixed-home-type frame key
+                | Nothing = []
+                | Just representation =
+                    mixed-choose key representation (reg ∷ regs)
+                      | Nothing = []
+                      | Just (MixedChosen owner remaining) =
+                          (∷ owner (mixed-xmm-assign frame remaining (word-remove-score key (first ∷ rest))))
+
+mixed-xmm-at-key : Nat → List MixedXMMResidence → Maybe MixedXMMResidence
+mixed-xmm-at-key _ [] = Nothing
+mixed-xmm-at-key key (MixedXMM actual representation reg ∷ rest) =
+  if nat-equal? key actual then Just (MixedXMM actual representation reg)
+  else mixed-xmm-at-key key rest
+mixed-xmm-at-key key (MixedPair actual representation low high ∷ rest) =
+  if nat-equal? key actual then Just (MixedPair actual representation low high)
+  else mixed-xmm-at-key key rest
+
+mixed-xmm-at : EffectiveAddress → List MixedXMMResidence → Maybe MixedXMMResidence
+mixed-xmm-at address vectors =
+  word-key address
+    | Nothing = Nothing
+    | Just key = mixed-xmm-at-key key vectors
+
+mixed-xmm-regs : List MixedXMMResidence → List XMM
+mixed-xmm-regs [] = []
+mixed-xmm-regs (MixedXMM _ _ reg ∷ rest) = reg ∷ mixed-xmm-regs rest
+mixed-xmm-regs (MixedPair _ _ low high ∷ rest) = low ∷ high ∷ mixed-xmm-regs rest
+
+mixed-color-free? : List (List ScalarMachine) → XMM → List MixedXMMResidence → Bool
+mixed-color-free? streams reg rest =
+  mixed-xmm-member? reg mixed-xmm-bank and not (mixed-xmm-used? reg streams) and
+  not (mixed-xmm-member? reg (mixed-xmm-regs rest))
+
+mixed-word-types-valid? : CFGFramePlan → List WordResidence → Bool
+mixed-word-types-valid? _ [] = True
+mixed-word-types-valid? frame (WordInRegister key _ ∷ rest) =
+  mixed-word-key? frame key and mixed-word-types-valid? frame rest
+
+mixed-xmm-plan-valid? : CFGFramePlan → List (List ScalarMachine) → List MixedXMMResidence → Bool
+mixed-xmm-plan-valid? _ _ [] = True
+mixed-xmm-plan-valid? frame streams (MixedXMM key representation reg ∷ rest) =
+  mixed-home-type frame key
+    | Nothing = False
+    | Just actual =
+        scalar-type=? actual representation and mixed-vector-type? representation and
+        mixed-color-free? streams reg rest and
+        mixed-xmm-key-absent? key rest and mixed-xmm-plan-valid? frame streams rest
+mixed-xmm-plan-valid? frame streams (MixedPair key representation low high ∷ rest) =
+  mixed-home-type frame key
+    | Nothing = False
+    | Just actual =
+        scalar-type=? actual representation and mixed-pair-type? representation and
+        nat-equal? 32 (scalar-home-stride (cfg-frame-physical frame)) and nat-leq? 31 key and
+        word-key-valid? (cfg-frame-bytes frame) key and
+        not (xmm-equal? low high) and mixed-color-free? streams low rest and mixed-color-free? streams high rest and
+        mixed-xmm-key-absent? key rest and mixed-xmm-plan-valid? frame streams rest
+
+mixed-xmm-key-absent? : Nat → List MixedXMMResidence → Bool
+mixed-xmm-key-absent? key vectors =
+  mixed-xmm-at-key key vectors
+    | Nothing = True
+    | Just _ = False
+
+mixed-plan-valid? : CFGFramePlan → List (List ScalarMachine) → MixedPlan → Bool
+mixed-plan-valid? frame streams (MixedAllocation words vectors) =
+  mixed-program-valid? frame streams and
+  nat-leq? (word-expanded-frame (cfg-frame-bytes frame) words) 1048576 and
+  word-residences-valid? (cfg-frame-bytes frame) words and mixed-word-types-valid? frame words and
+  mixed-xmm-plan-valid? frame streams vectors
+
+mixed-plan : CFGFramePlan → List (List ScalarMachine) → Maybe MixedPlan
+mixed-plan frame streams
+  | not (mixed-program-valid? frame streams) -> Nothing
+  | otherwise ->
+      let bytes = cfg-frame-bytes frame in
+      let words = word-assign word-register-bank
+        (mixed-word-scores frame (word-count-list 0 1 (word-count-program bytes streams WordEmpty))) in
+      let vectors = mixed-xmm-assign frame (mixed-free-bank streams mixed-xmm-bank)
+        (mixed-vector-scores frame (nat-add 5 (nat-mul 2 (mixed-barriers streams)))
+          (word-count-list 0 1 (mixed-count-program bytes streams WordEmpty))) in
+      let plan = MixedAllocation words vectors in
+      if mixed-plan-valid? frame streams plan then Just plan else Nothing
+
+;;; Residency transitions. These use exact types, not a 16-byte store for
+;;; every XMM: a scalar slot may be only eight bytes away from its neighbor.
+| A pair owns one exact 32-byte slot. The high address is key-16
+| because the frame uses negative displacements. Admission proves key>=31.
+mixed-xmm-save : MixedXMMResidence → List ScalarMachine
+mixed-xmm-save (MixedXMM key ScalarF32 reg) = [ScalarSSE (ScalarStore Binary32 (word-home-address key) reg)]
+mixed-xmm-save (MixedXMM key ScalarF64 reg) = [ScalarSSE (ScalarStore Binary64 (word-home-address key) reg)]
+mixed-xmm-save (MixedXMM key _ reg) = [ScalarPacked (PackedStore (word-home-address key) reg)]
+mixed-xmm-save (MixedPair key _ low high) =
+  [ScalarPacked (PackedStore (word-home-address key) low),
+   ScalarPacked (PackedStore (word-home-address (nat-sub key 16)) high)]
+
+mixed-xmm-reload : MixedXMMResidence → List ScalarMachine
+mixed-xmm-reload (MixedXMM key ScalarF32 reg) = [ScalarSSE (ScalarMove Binary32 reg (FPMemorySource (word-home-address key)))]
+mixed-xmm-reload (MixedXMM key ScalarF64 reg) = [ScalarSSE (ScalarMove Binary64 reg (FPMemorySource (word-home-address key)))]
+mixed-xmm-reload (MixedXMM key _ reg) = [ScalarPacked (PackedLoad reg (word-home-address key))]
+mixed-xmm-reload (MixedPair key _ low high) =
+  [ScalarPacked (PackedLoad low (word-home-address key)),
+   ScalarPacked (PackedLoad high (word-home-address (nat-sub key 16)))]
+
+mixed-save-vectors : List MixedXMMResidence → List ScalarMachine
+mixed-save-vectors [] = []
+mixed-save-vectors (owner ∷ rest) = mixed-xmm-save owner ++ mixed-save-vectors rest
+
+mixed-reload-vectors : List MixedXMMResidence → List ScalarMachine
+mixed-reload-vectors [] = []
+mixed-reload-vectors (owner ∷ rest) = mixed-xmm-reload owner ++ mixed-reload-vectors rest
+
+mixed-zero-vectors : List MixedXMMResidence → List ScalarMachine
+mixed-zero-vectors [] = []
+mixed-zero-vectors (MixedXMM _ _ reg ∷ rest) =
+  ScalarSSE (ScalarBitsIn Binary64 reg RAX) ∷ mixed-zero-vectors rest
+mixed-zero-vectors (MixedPair _ _ low high ∷ rest) =
+  ScalarSSE (ScalarBitsIn Binary64 low RAX) ∷ ScalarSSE (ScalarBitsIn Binary64 high RAX) ∷ mixed-zero-vectors rest
+
+mixed-initialize : List MixedXMMResidence → List ScalarMachine
+mixed-initialize [] = []
+mixed-initialize vectors = ScalarWordBits 0 ∷ mixed-zero-vectors vectors
+
+mixed-sync-home : Nat → MixedPlan → Bool → Bool → EffectiveAddress → List ScalarMachine
+mixed-sync-home frame plan writing barrier address =
+  word-resident-at frame (mixed-words plan) address
+    | Just reg = if writing then [ScalarLoadWord reg address] else [ScalarStoreWord address reg]
+    | Nothing =
+        if barrier then [] else
+          mixed-xmm-at address (mixed-vectors plan)
+            | Nothing = []
+            | Just owner = if writing then mixed-xmm-reload owner else mixed-xmm-save owner
+
+mixed-sync-reads : Nat → MixedPlan → Bool → List MixedAccess → List ScalarMachine
+mixed-sync-reads _ _ _ [] = []
+mixed-sync-reads frame plan barrier (MixedRead _ address ∷ rest) =
+  mixed-sync-home frame plan False barrier address ++ mixed-sync-reads frame plan barrier rest
+mixed-sync-reads frame plan barrier (_ ∷ rest) = mixed-sync-reads frame plan barrier rest
+
+mixed-sync-writes : Nat → MixedPlan → Bool → List MixedAccess → List ScalarMachine
+mixed-sync-writes _ _ _ [] = []
+mixed-sync-writes frame plan barrier (MixedWrite _ address ∷ rest) =
+  mixed-sync-home frame plan True barrier address ++ mixed-sync-writes frame plan barrier rest
+mixed-sync-writes frame plan barrier (_ ∷ rest) = mixed-sync-writes frame plan barrier rest
+
+mixed-before : Nat → MixedPlan → MixedEffect → List ScalarMachine
+mixed-before frame plan (MixedEffects accesses _ barrier) =
+  (if barrier then mixed-save-vectors (mixed-vectors plan) else []) ++ mixed-sync-reads frame plan barrier accesses
+
+mixed-after : Nat → MixedPlan → MixedEffect → List ScalarMachine
+mixed-after frame plan (MixedEffects accesses _ barrier) =
+  mixed-sync-writes frame plan barrier accesses ++ (if barrier then mixed-reload-vectors (mixed-vectors plan) else [])
+
+mixed-vector-source : List MixedXMMResidence → FPSource → FPSource
+mixed-vector-source vectors (FPMemorySource address) =
+  mixed-xmm-at address vectors
+    | Nothing = FPMemorySource address
+    | Just (MixedXMM _ _ reg) = XMMSource reg
+    | Just (MixedPair _ _ _ _) = FPMemorySource address
+mixed-vector-source _ source = source
+
+mixed-direct-sse : List MixedXMMResidence → SSEInstruction → SSEInstruction
+mixed-direct-sse vectors (ScalarMove width reg source) = ScalarMove width reg (mixed-vector-source vectors source)
+mixed-direct-sse vectors (ScalarArithmetic width op reg source) = ScalarArithmetic width op reg (mixed-vector-source vectors source)
+mixed-direct-sse vectors (ScalarSqrt width reg source) = ScalarSqrt width reg (mixed-vector-source vectors source)
+mixed-direct-sse vectors (ScalarUCompare width reg source) = ScalarUCompare width reg (mixed-vector-source vectors source)
+mixed-direct-sse vectors (ScalarWiden32 reg source) = ScalarWiden32 reg (mixed-vector-source vectors source)
+mixed-direct-sse vectors (ScalarNarrow64 reg source) = ScalarNarrow64 reg (mixed-vector-source vectors source)
+mixed-direct-sse vectors (ScalarStore width address source) =
+  mixed-xmm-at address vectors
+    | Nothing = ScalarStore width address source
+    | Just (MixedXMM _ _ reg) = ScalarMove width reg (XMMSource source)
+    | Just (MixedPair _ _ _ _) = ScalarStore width address source
+mixed-direct-sse _ instruction = instruction
+
+mixed-direct-packed : List MixedXMMResidence → PackedInstruction → PackedInstruction
+mixed-direct-packed vectors (PackedLoad reg address) =
+  mixed-xmm-at address vectors
+    | Nothing = PackedLoad reg address
+    | Just (MixedXMM _ _ source) = PackedMoveReg reg source
+    | Just (MixedPair _ _ _ _) = PackedLoad reg address
+mixed-direct-packed vectors (PackedStore address source) =
+  mixed-xmm-at address vectors
+    | Nothing = PackedStore address source
+    | Just (MixedXMM _ _ reg) = PackedMoveReg reg source
+    | Just (MixedPair _ _ _ _) = PackedStore address source
+mixed-direct-packed _ instruction = instruction
+
+| A direct instruction can avoid synchronization only when every memory
+| operand has the expected resident class; bitcasts using a different
+| class must still go through their exact physical home.
+mixed-access-class? : MixedPlan → Bool → MixedAccess → Bool
+mixed-access-class? plan vector (MixedRead _ address) = mixed-address-class? plan vector address
+mixed-access-class? plan vector (MixedWrite _ address) = mixed-address-class? plan vector address
+
+mixed-address-class? : MixedPlan → Bool → EffectiveAddress → Bool
+mixed-address-class? plan True address =
+  word-key address
+    | Nothing = True
+    | Just key = word-resident-key-absent? key (mixed-words plan)
+mixed-address-class? plan False address =
+  mixed-xmm-at address (mixed-vectors plan)
+    | Nothing = True
+    | Just _ = False
+
+mixed-classes? : MixedPlan → Bool → List MixedAccess → Bool
+mixed-classes? _ _ [] = True
+mixed-classes? plan vector (access ∷ rest) =
+  mixed-access-class? plan vector access and mixed-classes? plan vector rest
+
+mixed-pair-read : XMM → XMM → List ScalarMachine
+mixed-pair-read low high =
+  [ScalarPacked (PackedMoveReg XMM0 low),ScalarPacked (PackedMoveReg XMM10 high)]
+
+mixed-pair-write : XMM → XMM → List ScalarMachine
+mixed-pair-write low high =
+  [ScalarPacked (PackedMoveReg low XMM0),ScalarPacked (PackedMoveReg high XMM10)]
+
+| Only canonical full-home transfers are substituted. Arithmetic, gathers,
+| FMA, ABI YMM moves and unknown macros keep their original code envelope.
+mixed-direct-wide : List MixedXMMResidence → WideInstruction → Maybe (List ScalarMachine)
+mixed-direct-wide vectors (WideLoad address) =
+  mixed-xmm-at address vectors
+    | Just (MixedPair _ _ low high) = Just (mixed-pair-read low high)
+    | _ = Nothing
+mixed-direct-wide vectors (WideStore address) =
+  mixed-xmm-at address vectors
+    | Just (MixedPair _ _ low high) = Just (mixed-pair-write low high)
+    | _ = Nothing
+mixed-direct-wide _ _ = Nothing
+
+mixed-direct-copy : List MixedXMMResidence → EffectiveAddress → EffectiveAddress → Maybe (List ScalarMachine)
+mixed-direct-copy vectors source dest =
+  mixed-direct-wide vectors (WideLoad source)
+    | Just read =
+        mixed-direct-wide vectors (WideStore dest)
+          | Just write = Just (read ++ write)
+          | Nothing = Just (read ++ [ScalarWide (WideStore dest)])
+    | Nothing =
+        mixed-direct-wide vectors (WideStore dest)
+          | Just write = Just (ScalarWide (WideLoad source) ∷ write)
+          | Nothing = Nothing
+
+mixed-direct : Nat → MixedPlan → MixedEffect → ScalarMachine → Maybe (List ScalarMachine)
+mixed-direct frame plan effect (ScalarLoadWord reg address) =
+  (if (mixed-classes? plan False (mixed-accesses effect))
+      (Just (word-global-instruction frame (mixed-words plan) (ScalarLoadWord reg address))) Nothing)
+mixed-direct frame plan effect (ScalarStoreWord address reg) =
+  (if (mixed-classes? plan False (mixed-accesses effect))
+      (Just (word-global-instruction frame (mixed-words plan) (ScalarStoreWord address reg))) Nothing)
+mixed-direct frame plan effect (ScalarPopcountHome full address) =
+  (if (mixed-classes? plan False (mixed-accesses effect))
+      (Just (word-global-instruction frame (mixed-words plan) (ScalarPopcountHome full address))) Nothing)
+mixed-direct _ plan effect (ScalarSSE instruction) =
+  (if (mixed-classes? plan True (mixed-accesses effect))
+      (Just [(ScalarSSE (mixed-direct-sse (mixed-vectors plan) instruction))]) Nothing)
+mixed-direct _ plan effect (ScalarPacked instruction) =
+  (if (mixed-classes? plan True (mixed-accesses effect))
+      (Just [(ScalarPacked (mixed-direct-packed (mixed-vectors plan) instruction))]) Nothing)
+mixed-direct _ plan _ (ScalarWide instruction) = mixed-direct-wide (mixed-vectors plan) instruction
+mixed-direct _ plan _ (ScalarWideAssign (WideLoad source) dest) = mixed-direct-copy (mixed-vectors plan) source dest
+mixed-direct _ _ _ _ = Nothing

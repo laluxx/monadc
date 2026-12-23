@@ -1,0 +1,319 @@
+;;; Cycle 66 -- admitted nominal EffectSSA -> scoped typed CFG.
+;;; Preserve lexical compute/call order and exact predecessor phi inputs.
+;;; Dominating nonlocal values become explicit live-through block arguments;
+;;; never synthesize an uninitialized cell or silently substitute a value.
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Tuple
+import Data.Either
+import Compiler.IR.Names
+import Compiler.IR.Operation
+import Compiler.IR.CFG
+import Compiler.IR.EffectSSA
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedWord
+import Compiler.IR.TypedCFG
+import Compiler.Support.Bytes
+import Compiler.Support.NatSet
+import Compiler.Pass.Effects.Verify
+import Compiler.Analysis.Liveness.Effects
+
+module Compiler.Pass.TypedCFG.EffectBridge where
+
+data EffectBridgeError :: Set
+  BridgeEffectRejected : EffectError → EffectBridgeError
+  BridgeLivenessRejected : EffectLiveError → EffectBridgeError
+  BridgeMissingBlock : BlockId → EffectBridgeError
+  BridgeMissingRow : BlockId → EffectBridgeError
+  BridgeMissingValue : ValueId → EffectBridgeError
+  BridgeMissingParameter : ParamId → EffectBridgeError
+  BridgeMissingIncoming : BlockId → ValueId → EffectBridgeError
+  BridgeEntryPayload : BlockId → EffectBridgeError
+  BridgeInvalidLiteral : Int → EffectBridgeError
+  BridgeInvalidPrimitive : Operation → EffectBridgeError
+  BridgeSwitch : BlockId → EffectBridgeError
+
+bridge-words : List Nat → List ScalarType
+bridge-words [] = []
+bridge-words (_ ∷ rest) = ScalarI64 ∷ bridge-words rest
+
+bridge-index : Nat → Nat → List Nat → Maybe Nat
+bridge-index _ _ [] = Nothing
+bridge-index name index (actual ∷ rest)
+  | nat-equal? name actual -> Just index
+  | otherwise -> bridge-index name (S index) rest
+
+bridge-other-blocks : BlockId → List EffectBlock → List EffectBlock
+bridge-other-blocks _ [] = []
+bridge-other-blocks entry (block ∷ rest)
+  | nat-equal? entry (effect-name block) -> bridge-other-blocks entry rest
+  | otherwise -> block ∷ bridge-other-blocks entry rest
+
+| Phi order is the original source order, not a sorted set. The extra
+| live-through payload is a canonical nominal set from certified facts.
+bridge-phi-names : List Phi → List ValueId
+bridge-phi-names [] = []
+bridge-phi-names (phi ∷ rest) = phi-output phi ∷ bridge-phi-names rest
+
+bridge-append-values : List ValueId → List ValueId → List ValueId
+bridge-append-values [] later = later
+bridge-append-values (head ∷ rest) later =
+  head ∷ bridge-append-values rest later
+
+data BridgeBlock :: Set
+  BridgeBlockAt : Nat → EffectBlock → List ValueId → BridgeBlock
+
+bridge-block-name : BridgeBlock → BlockId
+bridge-block-name (BridgeBlockAt _ block _) = effect-name block
+
+bridge-block-index : BridgeBlock → Nat
+bridge-block-index (BridgeBlockAt ordinal _ _) = ordinal
+
+bridge-block-payload : BridgeBlock → List ValueId
+bridge-block-payload (BridgeBlockAt _ block through) =
+  bridge-append-values (bridge-phi-names (effect-phis block)) through
+
+bridge-layouts : Nat → List EffectBlock → List EffectLive → Either EffectBridgeError (List BridgeBlock)
+bridge-layouts _ [] _ = Right []
+bridge-layouts ordinal (block ∷ rest) rows =
+  find-effect-live (effect-name block) rows
+    | Nothing = Left (BridgeMissingRow (effect-name block))
+    | Just live =
+        bridge-layouts (S ordinal) rest rows
+          | Left err = Left err
+          | Right later =
+              Right (BridgeBlockAt ordinal block
+                (effect-live-in live ∖ phi-definitions (effect-phis block)) ∷ later)
+
+bridge-find-layout : BlockId → List BridgeBlock → Maybe BridgeBlock
+bridge-find-layout _ [] = Nothing
+bridge-find-layout name (block ∷ rest)
+  | nat-equal? name (bridge-block-name block) -> Just block
+  | otherwise -> bridge-find-layout name rest
+
+data BridgeBinding :: Set
+  BridgeBound : ValueId → ScalarOperand → BridgeBinding
+
+bridge-bind-payload : Nat → List ValueId → List BridgeBinding
+bridge-bind-payload _ [] = []
+bridge-bind-payload ordinal (name ∷ rest) =
+  BridgeBound name (FPParameter ordinal) ∷ bridge-bind-payload (S ordinal) rest
+
+bridge-lookup : ValueId → List BridgeBinding → Maybe ScalarOperand
+bridge-lookup _ [] = Nothing
+bridge-lookup name (BridgeBound actual operand ∷ rest)
+  | nat-equal? name actual -> Just operand
+  | otherwise -> bridge-lookup name rest
+
+| Reverse-built body avoids quadratic append for each original operation.
+data BridgeState :: Set
+  BridgeBuilding : Nat → List BridgeBinding → List TypedCFGStep → BridgeState
+
+bridge-reverse : List TypedCFGStep → List TypedCFGStep → List TypedCFGStep
+bridge-reverse [] result = result
+bridge-reverse (step ∷ rest) result = bridge-reverse rest (step ∷ result)
+
+bridge-body : BridgeState → List TypedCFGStep
+bridge-body (BridgeBuilding _ _ backwards) = bridge-reverse backwards []
+
+data BridgeOperand :: Set
+  BridgeArgument : ScalarOperand → BridgeState → BridgeOperand
+
+bridge-literal-bits : Int → Nat
+bridge-literal-bits (pos n) = n
+bridge-literal-bits (negsuc n) = nat-sub 18446744073709551615 n
+
+bridge-resolve : List ParamId → BridgeState → SSAOperand → Either EffectBridgeError BridgeOperand
+bridge-resolve params state (Parameter name) =
+  bridge-index name 0 params
+    | Nothing = Left (BridgeMissingParameter name)
+    | Just ordinal = Right (BridgeArgument (FPParameter ordinal) state)
+bridge-resolve _ (BridgeBuilding next bindings body) (Register name) =
+  bridge-lookup name bindings
+    | Nothing = Left (BridgeMissingValue name)
+    | Just operand = Right (BridgeArgument operand (BridgeBuilding next bindings body))
+bridge-resolve _ (BridgeBuilding next bindings body) (Constant literal) =
+  i64 literal
+    | Left _ = Left (BridgeInvalidLiteral literal)
+    | Right _ =
+        Right (BridgeArgument (FPLocal next) (BridgeBuilding (S next) bindings
+          (CFGValue (ScalarBits ScalarI64 (bridge-literal-bits literal)) ∷ body)))
+
+data BridgeArguments :: Set
+  BridgeArgs : List ScalarOperand → BridgeState → BridgeArguments
+
+bridge-resolve-many : List ParamId → BridgeState → List SSAOperand → Either EffectBridgeError BridgeArguments
+bridge-resolve-many _ state [] = Right (BridgeArgs [] state)
+bridge-resolve-many params state (operand ∷ rest) =
+  bridge-resolve params state operand
+    | Left err = Left err
+    | Right (BridgeArgument value next) =
+        bridge-resolve-many params next rest
+          | Left err = Left err
+          | Right (BridgeArgs later final) = Right (BridgeArgs (value ∷ later) final)
+
+| Legacy Equal/Less are word equality and SIGNED less-than. The ambiguous
+| legacy Quot/ShiftL/ShiftR, constructors and field operations are never
+| mapped to an arbitrary machine operation.
+bridge-compute : Operation → List ScalarOperand → Either EffectBridgeError ScalarExpression
+bridge-compute Copy [arg] = Right (ScalarCopy arg)
+bridge-compute Negate [arg] = Right (ScalarWordUnary WordNegateBits arg)
+bridge-compute Equal [left,right] = Right (ScalarWordCompare WordEQ left right)
+bridge-compute Less [left,right] = Right (ScalarWordCompare WordSLT left right)
+bridge-compute operation [left,right]
+  | typed-word-binary? operation -> Right (ScalarWordBinary operation left right)
+  | otherwise -> Left (BridgeInvalidPrimitive operation)
+bridge-compute operation _ = Left (BridgeInvalidPrimitive operation)
+
+bridge-bind : ValueId → ScalarExpression → BridgeState → BridgeState
+bridge-bind name expression (BridgeBuilding next bindings body) =
+  BridgeBuilding (S next) (BridgeBound name (FPLocal next) ∷ bindings) (CFGValue expression ∷ body)
+
+bridge-instruction : List ParamId → BridgeState → EffectInstruction → Either EffectBridgeError BridgeState
+bridge-instruction params state (Compute result operation operands) =
+  bridge-resolve-many params state operands
+    | Left err = Left err
+    | Right (BridgeArgs args next) =
+        bridge-compute operation args
+          | Left err = Left err
+          | Right expression = Right (bridge-bind result expression next)
+bridge-instruction params state (Invoke result name operands) =
+  bridge-resolve-many params state operands
+    | Left err = Left err
+    | Right (BridgeArgs args next) = Right (bridge-bind result (ScalarCall name args) next)
+
+bridge-instructions : List ParamId → BridgeState → List EffectInstruction → Either EffectBridgeError BridgeState
+bridge-instructions _ state [] = Right state
+bridge-instructions params state (instruction ∷ rest) =
+  bridge-instruction params state instruction
+    | Left err = Left err
+    | Right next = bridge-instructions params next rest
+
+bridge-incoming : BlockId → List (BlockId,SSAOperand) → Maybe SSAOperand
+bridge-incoming _ [] = Nothing
+bridge-incoming source ((actual,operand) ∷ rest)
+  | nat-equal? source actual -> Just operand
+  | otherwise -> bridge-incoming source rest
+
+bridge-phi-inputs : BlockId → List Phi → Either EffectBridgeError (List SSAOperand)
+bridge-phi-inputs _ [] = Right []
+bridge-phi-inputs from (phi ∷ rest) =
+  bridge-incoming from (phi-inputs phi)
+    | Nothing = Left (BridgeMissingIncoming from (phi-output phi))
+    | Just operand =
+        bridge-phi-inputs from rest
+          | Left err = Left err
+          | Right later = Right (operand ∷ later)
+
+bridge-append-operands : List SSAOperand → List SSAOperand →
+                         List SSAOperand
+bridge-append-operands [] later = later
+bridge-append-operands (head ∷ rest) later =
+  head ∷ bridge-append-operands rest later
+
+bridge-registers : List ValueId → List SSAOperand
+bridge-registers [] = []
+bridge-registers (name ∷ rest) = Register name ∷ bridge-registers rest
+
+data BridgeEdge :: Set
+  BridgeHandoff : TypedCFGEdge → BridgeState → BridgeEdge
+
+bridge-edge : List ParamId → List BridgeBlock → BlockId → BlockId → BridgeState →
+              Either EffectBridgeError BridgeEdge
+bridge-edge params all from to state =
+  bridge-find-layout to all
+    | Nothing = Left (BridgeMissingBlock to)
+    | Just (BridgeBlockAt ordinal target through) =
+        bridge-phi-inputs from (effect-phis target)
+          | Left err = Left err
+          | Right inputs =
+              bridge-resolve-many params state
+                (bridge-append-operands inputs (bridge-registers through))
+                | Left err = Left err
+                | Right (BridgeArgs args next) = Right (BridgeHandoff (CFGEdge ordinal args) next)
+
+data BridgeTerminal :: Set
+  BridgeEnd : TypedCFGTerminator → BridgeState → BridgeTerminal
+
+bridge-terminal : List ParamId → List BridgeBlock → BlockId → BridgeState → SSATerminator →
+                  Either EffectBridgeError BridgeTerminal
+bridge-terminal params _ _ state (SSAReturn operand) =
+  bridge-resolve params state operand
+    | Left err = Left err
+    | Right (BridgeArgument arg next) = Right (BridgeEnd (CFGReturn arg) next)
+bridge-terminal params all from state (SSAJump target) =
+  bridge-edge params all from target state
+    | Left err = Left err
+    | Right (BridgeHandoff edge next) = Right (BridgeEnd (CFGJump edge) next)
+bridge-terminal params all from state (SSABranch condition yes no) =
+  bridge-resolve params state condition
+    | Left err = Left err
+    | Right (BridgeArgument cond next) =
+        bridge-edge params all from yes next
+          | Left err = Left err
+          | Right (BridgeHandoff take first) =
+              bridge-edge params all from no first
+                | Left err = Left err
+                | Right (BridgeHandoff alternate final) =
+                    Right (BridgeEnd (CFGBranch cond take alternate) final)
+bridge-terminal _ _ _ state (SSATrap _) = Right (BridgeEnd CFGTrap state)
+bridge-terminal _ _ from _ (SSASwitch _ _ _) = Left (BridgeSwitch from)
+
+bridge-block : List ParamId → List BridgeBlock → BridgeBlock → Either EffectBridgeError TypedCFGBlock
+bridge-block params all (BridgeBlockAt _ block through) =
+  bridge-block-with-payload params all block
+    (bridge-append-values (bridge-phi-names (effect-phis block)) through)
+
+bridge-block-with-payload : List ParamId → List BridgeBlock → EffectBlock → List ValueId →
+                            Either EffectBridgeError TypedCFGBlock
+bridge-block-with-payload params all block payload =
+  bridge-instructions params (BridgeBuilding 0 (bridge-bind-payload (length params) payload) [])
+    (effect-instructions block)
+    | Left err = Left err
+    | Right body =
+        bridge-terminal params all (effect-name block) body (effect-terminal block)
+          | Left err = Left err
+          | Right (BridgeEnd term final) = Right (CFGBlock (bridge-words payload) (bridge-body final) term)
+
+bridge-blocks : List ParamId → List BridgeBlock → List BridgeBlock → Either EffectBridgeError (List TypedCFGBlock)
+bridge-blocks _ _ [] = Right []
+bridge-blocks params all (block ∷ rest) =
+  bridge-block params all block
+    | Left err = Left err
+    | Right lowered =
+        bridge-blocks params all rest
+          | Left err = Left err
+          | Right later = Right (lowered ∷ later)
+
+bridge-build : String → EffectCFG → List BridgeBlock → Either EffectBridgeError TypedCFGFunction
+bridge-build owner source [] = Left (BridgeMissingBlock (effect-entry source))
+bridge-build owner source (first ∷ rest)
+  | not (nat-equal? 0 (length (bridge-block-payload first))) -> Left (BridgeEntryPayload (effect-entry source))
+  | otherwise ->
+      bridge-blocks (effect-parameters source) (first ∷ rest) (first ∷ rest)
+        | Left err = Left err
+        | Right blocks = Right (CFGDefinition owner (bridge-words (effect-parameters source)) [] blocks ScalarI64)
+
+| Recheck both the original word SSA and its liveness certificate. An
+| untrusted caller cannot pass an arbitrary AcceptedEffects witness.
+bridge-effect-function : Nat → String → EffectCFG → Either EffectBridgeError TypedCFGFunction
+bridge-effect-function fuel owner source =
+  verify-effect-ssa fuel source
+    | Left err = Left (BridgeEffectRejected err)
+    | Right verified =
+        verify-effect-liveness fuel verified
+          | Left err = Left (BridgeLivenessRejected err)
+          | Right live =
+              find-effect-block (effect-entry source) (effect-blocks source)
+                | Nothing = Left (BridgeMissingBlock (effect-entry source))
+                | Just entry =
+                    bridge-layouts 0 (entry ∷ bridge-other-blocks (effect-entry source) (effect-blocks source))
+                      (verified-live-blocks live)
+                      | Left err = Left err
+                      | Right places = bridge-build owner source places

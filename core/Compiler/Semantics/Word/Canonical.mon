@@ -398,6 +398,46 @@ word-equal-word : Word64 → Word64 → Word64
 word-equal-word x y = word-of-bool (word-equal? x y)
 
 
+| Signed division truncates toward zero and the remainder keeps the sign of
+| the dividend. Nothing marks the operands on which the machine faults: a
+| zero divisor, and the single quotient outside the signed range.
+absolute-word : Word64 → Word64
+absolute-word word =
+  (if (word-negative? word) (negate-word word) word)
+
+signed-word : Bool → Nat → Word64
+signed-word True magnitude = negate-word (canonical-word magnitude)
+signed-word False magnitude = canonical-word magnitude
+
+signs-differ? : Bool → Bool → Bool
+signs-differ? True negative = not negative
+signs-differ? False negative = negative
+
+division-faults? : Word64 → Word64 → Bool
+division-faults? x y =
+  word-is-zero? y or
+  (word-equal? y word-all-ones and word-equal? x (Word word-sign-bit))
+
+divide-magnitudes : Word64 → Word64 → Division
+divide-magnitudes x y =
+  divide-positive (word-unsigned (absolute-word x))
+                  (word-unsigned (absolute-word y))
+
+signed-quotient-word : Word64 → Word64 → Maybe Word64
+signed-quotient-word x y =
+  (if (division-faults? x y)
+    Nothing
+    (Just (signed-word (signs-differ? (word-negative? x) (word-negative? y))
+      (quotient-of (divide-magnitudes x y)))))
+
+signed-remainder-word : Word64 → Word64 → Maybe Word64
+signed-remainder-word x y =
+  (if (division-faults? x y)
+    Nothing
+    (Just (signed-word (word-negative? x)
+      (remainder-of (divide-magnitudes x y)))))
+
+
 ;;; V. One operation algebra, one canonical HIR signature
 
 | A word evaluator must not invent a signature for an unsupported target
@@ -414,6 +454,8 @@ evaluate-primitive-bits BitOr (x ∷ y ∷ []) = Just (or-word x y)
 evaluate-primitive-bits BitXor (x ∷ y ∷ []) = Just (xor-word x y)
 evaluate-primitive-bits Equal (x ∷ y ∷ []) = Just (word-equal-word x y)
 evaluate-primitive-bits Less (x ∷ y ∷ []) = Just (signed-less-word x y)
+evaluate-primitive-bits WordSignedQuot (x ∷ y ∷ []) = signed-quotient-word x y
+evaluate-primitive-bits WordSignedRem (x ∷ y ∷ []) = signed-remainder-word x y
 evaluate-primitive-bits _ _ = Nothing
 
 collect-word-bits : List TypedWord → List Word64
@@ -457,6 +499,8 @@ primitive-result-kind Negate = Just Signed64
 primitive-result-kind BitAnd = Just Unsigned64
 primitive-result-kind BitOr = Just Unsigned64
 primitive-result-kind BitXor = Just Unsigned64
+primitive-result-kind WordSignedQuot = Just Signed64
+primitive-result-kind WordSignedRem = Just Signed64
 primitive-result-kind Equal = Just Boolean64
 primitive-result-kind Less = Just Boolean64
 primitive-result-kind _ = Nothing

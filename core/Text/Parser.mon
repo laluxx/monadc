@@ -670,7 +670,7 @@ define source-line-length :: [Int] -> Int
 
 define source-bytes-to-string :: [Int] -> String
   [] -> ""
-  [byte|rest] -> ((char->text (chr byte)) ++ (source-bytes-to-string rest))
+  [octet|rest] -> ((char->text (chr octet)) ++ (source-bytes-to-string rest))
 
 
 define parser-spaces :: Int -> String

@@ -1,0 +1,101 @@
+;;; TypedCFG.mon --- source checked mixed control flow to native ELF64.
+;;; The canonical mixed symbol relocation/readback/linker protocol is reused;
+;;; old scalar functions lift through cfg-from-scalar when desired.
+import Builtin.Nat
+import Builtin.List
+import Builtin.String
+import Builtin.Bool
+import Data.Nat
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.Relocations
+import Compiler.Support.Bytes
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.TypedCFG.Check
+import Compiler.Pass.TypedCFG.Layout
+import Compiler.Pass.TypedCFG.Lower
+import Compiler.Pass.TypedCFG.Audit
+import Compiler.Pass.TypedCFG.Emit
+import Compiler.Pass.TypedCFG.Object
+import Compiler.Driver.ScalarFP
+import Compiler.Format.ELF64.Write
+import Compiler.Format.ELF64.Read
+import Compiler.Format.ELF64.StaticLink
+
+module Compiler.Driver.TypedCFG where
+
+data CFGCompileError :: Set
+  CFGCompileAdmission : CFGCheckError → CFGCompileError
+  CFGCompileLower : String → CFGLowerError → CFGCompileError
+  CFGCompileAudit : String → CFGAuditError → CFGCompileError
+  CFGCompileEmit : String → CFGEmitError → CFGCompileError
+  CFGCompileObject : String → ELFError → CFGCompileError
+  CFGCompileRead : String → ELFReadFailure → CFGCompileError
+  CFGCompileRelocations : String → CFGCompileError
+  CFGCompileEntry : ScalarCompileError → CFGCompileError
+  CFGCompileLink : StaticLinkError → CFGCompileError
+
+cfg-object-error : String → TypedObjectError → CFGCompileError
+cfg-object-error _ (TypedObjectAdmission err) = CFGCompileAdmission err
+cfg-object-error name (TypedObjectLower err) = CFGCompileLower name err
+cfg-object-error name (TypedObjectAudit err) = CFGCompileAudit name err
+cfg-object-error name (TypedObjectEmit err) = CFGCompileEmit name err
+cfg-object-error name TypedObjectRelocations = CFGCompileRelocations name
+cfg-object-error name (TypedObjectWrite err) = CFGCompileObject name err
+cfg-object-error name (TypedObjectRead err) = CFGCompileRead name err
+
+cfg-write-object : TypedCFGFunction → ScalarEmission → Either CFGCompileError StaticInput
+cfg-write-object source emission =
+  typed-write-object (cfg-owner source) (length (cfg-params source)) emission
+    | Left err = Left (cfg-object-error (cfg-owner source) err)
+    | Right object = Right object
+
+cfg-compile-function : FPFeature → List ScalarSignature → CheckedCFGFunction → Either CFGCompileError StaticInput
+cfg-compile-function feature signatures candidate =
+  let source = cfg-checked-source candidate in
+  typed-compile-object feature signatures source
+    | Left err = Left (cfg-object-error (cfg-owner source) err)
+    | Right object = Right object
+
+cfg-compile-many : FPFeature → List ScalarSignature → List CheckedCFGFunction →
+                   Either CFGCompileError (List StaticInput)
+cfg-compile-many _ _ [] = Right []
+cfg-compile-many feature signatures (checked ∷ rest) =
+  cfg-compile-function feature signatures checked
+    | Left err = Left err
+    | Right object =
+        cfg-compile-many feature signatures rest
+          | Left err = Left err
+          | Right objects = Right (object ∷ objects)
+
+compile-cfg-objects : FPFeature → List TypedCFGFunction → Either CFGCompileError (List StaticInput)
+compile-cfg-objects feature sources =
+  cfg-check-module feature sources
+    | Left err = Left (CFGCompileAdmission err)
+    | Right checked = cfg-compile-many feature (cfg-signatures sources) checked
+
+compile-cfg-executable : FPFeature → String → List TypedCFGFunction → Either CFGCompileError StaticExecutable
+compile-cfg-executable feature entry sources =
+  scalar-check-entry entry (cfg-signatures sources)
+    | Left err = Left (CFGCompileEntry err)
+    | Right _ =
+        compile-cfg-objects feature sources
+          | Left err = Left err
+          | Right objects =
+              link-static-executable entry objects
+                | Left err = Left (CFGCompileLink err)
+                | Right image = Right image
+
+verify-cfg-executable : FPFeature → String → List TypedCFGFunction → ByteVector → Either CFGCompileError ()
+verify-cfg-executable feature entry sources bytes =
+  scalar-check-entry entry (cfg-signatures sources)
+    | Left err = Left (CFGCompileEntry err)
+    | Right _ =
+        compile-cfg-objects feature sources
+          | Left err = Left err
+          | Right objects =
+              verify-static-executable entry objects bytes
+                | Left err = Left (CFGCompileLink err)
+                | Right _ = Right ()

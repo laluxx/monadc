@@ -62,7 +62,7 @@ def-block : Definition → BlockId
 def-block (Def _ _ block _) = block
 
 def-position : Definition → Position
-def-position (Def _ _ _ pos) = pos
+def-position (Def _ _ _ definitionPosition) = definitionPosition
 
 phi-definitions : BlockId → List Phi → List Definition
 phi-definitions _ [] = []
@@ -86,9 +86,9 @@ all-definitions [] = []
 all-definitions (block ∷ rest) =
   (match block with
     | (BasicBlock id phis instructions _) ->
-        _++_ (phi-definitions id phis)
+        (_++_ (phi-definitions id phis)
           (_++_ (instruction-definitions id Z instructions)
-            (all-definitions rest)))
+            (all-definitions rest))))
 
 find-definition : ValueId → List Definition → Maybe Definition
 find-definition _ [] = Nothing
@@ -160,35 +160,35 @@ more-recent-result dom left right False =
 latest-visible : List Dominators → BlockId → UsePosition → LocalId →
                  List Definition → Maybe Definition
 latest-visible _ _ _ _ [] = Nothing
-latest-visible dom block pos local (definition ∷ rest) =
-  latest-visible-result dom block pos local definition rest
+latest-visible dom block useSite local (definition ∷ rest) =
+  latest-visible-result dom block useSite local definition rest
     (_∧_ (_≡ᵇ_ (def-local definition) local)
-      (visible-definition? dom block pos definition))
+      (visible-definition? dom block useSite definition))
 
 latest-visible-result : List Dominators → BlockId → UsePosition → LocalId →
                         Definition → List Definition → Bool →
                         Maybe Definition
-latest-visible-result dom block pos local definition rest True =
-  latest-from definition dom block pos local rest
-latest-visible-result dom block pos local _ rest False =
-  latest-visible dom block pos local rest
+latest-visible-result dom block useSite local definition rest True =
+  latest-from definition dom block useSite local rest
+latest-visible-result dom block useSite local _ rest False =
+  latest-visible dom block useSite local rest
 
 latest-from : Definition → List Dominators → BlockId → UsePosition →
               LocalId → List Definition → Maybe Definition
 latest-from best _ _ _ _ [] = Just best
-latest-from best dom block pos local (definition ∷ rest) =
-  latest-from-result best dom block pos local definition rest
+latest-from best dom block useSite local (definition ∷ rest) =
+  latest-from-result best dom block useSite local definition rest
     (_∧_ (_≡ᵇ_ (def-local definition) local)
-      (_∧_ (visible-definition? dom block pos definition)
+      (_∧_ (visible-definition? dom block useSite definition)
         (more-recent? dom definition best)))
 
 latest-from-result : Definition → List Dominators → BlockId →
                      UsePosition → LocalId → Definition →
                      List Definition → Bool → Maybe Definition
-latest-from-result _ dom block pos local definition rest True =
-  latest-from definition dom block pos local rest
-latest-from-result best dom block pos local _ rest False =
-  latest-from best dom block pos local rest
+latest-from-result _ dom block useSite local definition rest True =
+  latest-from definition dom block useSite local rest
+latest-from-result best dom block useSite local _ rest False =
+  latest-from best dom block useSite local rest
 
 
 ;;; III. Independent operand semantics against original mutable locals
@@ -230,16 +230,16 @@ verify-one-operand : BlockId → UsePosition → List Dominators →
                      Either VerificationError ()
 verify-one-operand block _ _ _ (Immediate x) (Constant y) =
   verify-integer-operand block (verification-integer-equal? x y)
-verify-one-operand block pos dom defs (Immediate _) _ =
+verify-one-operand block useSite dom defs (Immediate _) _ =
   Left (WrongConstant block)
 verify-one-operand block _ _ _ (FromParameter x) (Parameter y) =
   verify-parameter-operand block x (_≡ᵇ_ x y)
-verify-one-operand block pos dom defs (FromParameter x) _ =
+verify-one-operand block useSite dom defs (FromParameter x) _ =
   Left (WrongParameter block x)
-verify-one-operand block pos dom defs (FromLocal local) (Register version) =
+verify-one-operand block useSite dom defs (FromLocal local) (Register version) =
   verify-local-register block local version
-    (latest-visible dom block pos local defs)
-verify-one-operand block pos dom defs (FromLocal local) _ =
+    (latest-visible dom block useSite local defs)
+verify-one-operand block useSite dom defs (FromLocal local) _ =
   Left (UnsupportedOperand block local)
 
 verify-integer-operand : BlockId → Bool → Either VerificationError ()
@@ -275,10 +275,10 @@ verify-operands : BlockId → UsePosition → List Dominators →
                   List Definition → List SourceOperand → List SSAOperand →
                   Either VerificationError ()
 verify-operands _ _ _ _ [] [] = Right ()
-verify-operands block pos dom defs (raw ∷ raws) (ssa ∷ ssas) =
-  verify-one-operand block pos dom defs raw ssa
+verify-operands block useSite dom defs (raw ∷ raws) (ssa ∷ ssas) =
+  verify-one-operand block useSite dom defs raw ssa
     | Left err = Left err
-    | Right _ = verify-operands block pos dom defs raws ssas
+    | Right _ = verify-operands block useSite dom defs raws ssas
 verify-operands block _ _ _ _ _ = Left (DifferentTerminator block)
 
 

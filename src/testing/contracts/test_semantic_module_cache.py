@@ -1,19 +1,53 @@
 """Cross-process semantic cache must preserve a certified leaf module."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from src.testing.monad_binary import find_test_asset
+from src.testing.monad_binary import (
+    find_test_asset, generated_executable, resolve_monad_binary,
+    resolve_runtime_archive,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
-BINARY = ROOT / "build" / "bin" / "monad"
+BINARY = resolve_monad_binary()
+RUNTIME = resolve_runtime_archive(BINARY)
 
 
 class SemanticModuleCacheTests(unittest.TestCase):
+    def test_default_core_cache_separates_compiler_binaries(self):
+        """An older executable must not reuse another compiler's Core code."""
+        with tempfile.TemporaryDirectory(prefix="monad-compiler-cache-") as scratch:
+            work = Path(scratch)
+            source = work / "Main.mon"
+            source.write_text("import Data.Nat\nshow (nat-to-int 42)\n")
+            env = os.environ.copy()
+            env.pop("MONAD_CORE_CACHE", None)
+            env["HOME"] = str(work / "home")
+            env["MONAD_CORE"] = str(ROOT / "core")
+            env["MONAD_RUNTIME_LIB"] = str(RUNTIME)
+            older = work / ("older-monad" + BINARY.suffix)
+            shutil.copy2(BINARY, older)
+            with older.open("ab") as executable:
+                executable.write(b"different compiler identity\n")
+            os.utime(older, (1, 1))
+            cache = work / "home/.cache/monad/core"
+            for compiler, name in ((BINARY, "first"), (older, "second")):
+                built = subprocess.run([str(compiler), str(source), "-o", str(work / name)],
+                                       cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+                self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                ran = subprocess.run([str(generated_executable(work / name))],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual(ran.stdout, "42\n")
+            artifacts = list(cache.rglob("prelude_Data_Nat.module.mo"))
+            self.assertEqual(len(artifacts), 2,
+                             "different compiler binaries shared one Core object cache")
+
     def test_local_module_publishes_one_all_in_one_object(self):
         """A certified local module leaves one linkable metadata object."""
         if not BINARY.is_file():
@@ -158,7 +192,9 @@ show (answer 41)
             work = Path(scratch)
             cache = work / "core-cache"
             cache.mkdir()
-            source = find_test_asset("core_data_list_algorithms.mon")
+            # Compile a copy: the object file is written beside its source.
+            source = Path(shutil.copy2(
+                find_test_asset("core_data_list_algorithms.mon"), work))
             env = os.environ.copy()
             env["MONAD_CORE"] = str(ROOT / "core")
             env["MONAD_CORE_CACHE"] = str(cache)

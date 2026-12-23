@@ -44,8 +44,8 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#if !defined(_WIN32)
 #include <dirent.h>
+#if !defined(_WIN32)
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -55,6 +55,8 @@
  * compiler's TokenType typedef.  Keep the Windows SDK name out of this TU. */
 #define TokenType WindowsTokenType
 #include <windows.h>
+/* A resource-type macro here; the runtime tag of the same name is an enum. */
+#undef RT_STRING
 #undef TokenType
 #define RTLD_DEFAULT NULL
 #define RTLD_NOW 0
@@ -725,6 +727,11 @@ typedef struct {
   void *addr;
 } RTSym;
 
+#if defined(_WIN32)
+/* LLVM calls this to probe the stack in functions with large frames. */
+extern void ___chkstk_ms(void);
+#endif
+
 /* Populate the table lazily once using direct host addresses. */
 static RTSym g_rt_syms[256];
 static int g_rt_sym_count = 0;
@@ -753,6 +760,7 @@ static void rt_sym_table_init(void) {
   ADD(rt_list_empty);
   ADD(rt_thunk_of_value);
   ADD(rt_equal_p);
+  ADD(rt_symbol_equal_p);
   ADD(rt_list_lazy_cons);
   ADD(rt_list_is_empty_list);
   ADD(rt_thunk_create);
@@ -849,15 +857,25 @@ static void rt_sym_table_init(void) {
   /* C stdlib used by codegen */
   ADD(printf);
   ADD(sprintf);
+  ADD(snprintf);
   ADD(fprintf);
   ADD(strlen);
   ADD(strcmp);
+  ADD(strncmp);
+  ADD(strcat);
+  ADD(strchr);
+  ADD(strstr);
   ADD(strdup);
   ADD(malloc);
   ADD(calloc);
+  ADD(memcpy);
   ADD(memset);
   ADD(free);
   ADD(abort);
+#if defined(_WIN32)
+  ADD(monad_host_syscall);
+  ADD(___chkstk_ms);
+#endif
 #undef ADD
 }
 
@@ -2040,7 +2058,10 @@ static void repl_version_definition_symbols(REPLContext *ctx) {
     Env *env = ctx->cg.env;
     for (size_t bi = 0; bi < env->size; bi++) {
       for (EnvEntry *e = env->buckets[bi]; e; e = e->next) {
-        if (e->func_ref != fn)
+        /* Only functions are redeclared in each module. A variable or FFI
+         * entry may keep a reference into a disposed module, whose address
+         * LLVM can reuse for this function. */
+        if (e->func_ref != fn || e->kind == ENV_VAR || e->is_ffi)
           continue;
         free(e->llvm_name);
         e->llvm_name = strdup(versioned);
@@ -3812,6 +3833,7 @@ static void repl_jit_hash_string(HIRSha256 *hash, const char *value) {
   repl_jit_hash_bytes(hash, text, strlen(text) + 1);
 }
 
+#if defined(__linux__)
 static bool repl_jit_hash_file(HIRSha256 *hash, const char *path) {
   FILE *file = fopen(path, "rb");
   if (!file)
@@ -3824,6 +3846,7 @@ static bool repl_jit_hash_file(HIRSha256 *hash, const char *path) {
   fclose(file);
   return ok;
 }
+#endif
 
 static void repl_cache_compiler_path(char *path, size_t capacity);
 
@@ -4304,229 +4327,50 @@ static bool module_already_loaded(REPLContext *ctx, const char *mod_name) {
   return false;
 }
 
-/* -------------------------------------------------------------------------
- * harvest_source_for_module
- *
- * Walk every top-level form in src_buf (the content of the module source
- * file at src_path).  For each (define name ...) found — whether at the
- * top level or nested one level inside a (module Name ...) wrapper — patch
- * the matching env entry with source_text and docstring.
- *
- * The cursor is advanced with a string-aware depth-walker so that string
- * values containing parentheses don't confuse the parser.
- * ------------------------------------------------------------------------- */
-static void harvest_patch_entry(Env *env, const char *mod_name,
-                                const char *fn_name, const char *form_src,
-                                size_t form_len, AST *form,
-                                const char *source_name) {
-  char qn[512];
-  snprintf(qn, sizeof(qn), "%s.%s", mod_name, fn_name);
-
-  /* Patch both the qualified entry and the bare-name entry — they are
-   * separate EnvEntry structs inserted by declare_externals, and (code)
-   * may look up either one depending on how the user wrote the name.   */
-  EnvEntry *entries[2] = {
-      env_lookup(env, qn),
-      env_lookup(env, fn_name),
-  };
-
-  for (int i = 0; i < 2; i++) {
-    EnvEntry *ent = entries[i];
-    if (!ent)
-      continue;
-    if (!ent->module_name || strcmp(ent->module_name, mod_name) != 0)
-      continue;
-
-    env_entry_set_source_location(
-        ent, source_name, form && form->line > 0 ? (uint32_t)form->line : 0,
-        form && form->column > 0 ? (uint32_t)form->column : 0);
-
-    if (!ent->source_text && form_len > 0)
-      ent->source_text = strndup(form_src, form_len);
-
-    if (!ent->docstring && form->list.count >= 3) {
-      AST *lam = form->list.items[2];
-      if (lam->type == AST_LAMBDA && lam->lambda.docstring &&
-          lam->lambda.docstring[0])
-        ent->docstring = strdup(lam->lambda.docstring);
-    }
-  }
-}
-
-/* Advance *pp past one complete top-level form, respecting strings.
- * Returns a pointer to the start of the form (after leading whitespace),
- * or NULL if no form is found. Sets *len to the byte length of the form. */
-static const char *advance_form(const char **pp, size_t *len) {
-  const char *p = *pp;
-
-  /* Skip whitespace and line comments */
-  while (*p) {
-    while (*p && isspace((unsigned char)*p))
-      p++;
-    if (*p == ';') {
-      while (*p && *p != '\n')
-        p++;
-      continue;
-    }
-    break;
-  }
-  if (!*p) {
-    *pp = p;
+/* Module compilation already captured each export's parsed source AST.
+ * Re-parsing Wisp source here runs outside the module's reader scope and can
+ * report false syntax errors for generated match forms. */
+static AST *harvest_source_lambda(AST *source_ast) {
+  if (!source_ast)
     return NULL;
+  if (source_ast->type == AST_LAMBDA)
+    return source_ast;
+  if (source_ast->type != AST_LIST)
+    return NULL;
+  for (size_t i = 0; i < source_ast->list.count; i++) {
+    AST *item = source_ast->list.items[i];
+    if (item && item->type == AST_LAMBDA)
+      return item;
   }
-
-  const char *start = p;
-
-  if (*p == '"') {
-    p++;
-    while (*p) {
-      if (*p == '\\' && p[1]) {
-        p += 2;
-      } else if (*p == '"') {
-        p++;
-        break;
-      } else {
-        p++;
-      }
-    }
-  } else if (*p == '(') {
-    int depth = 0;
-    bool in_str = false;
-    while (*p) {
-      if (in_str) {
-        if (*p == '\\') {
-          p++;
-          if (*p)
-            p++;
-          continue;
-        }
-        if (*p == '"') {
-          in_str = false;
-          p++;
-          continue;
-        }
-        p++;
-      } else {
-        if (*p == '"') {
-          in_str = true;
-          p++;
-          continue;
-        }
-        if (*p == '(') {
-          depth++;
-          p++;
-          continue;
-        }
-        if (*p == ')') {
-          depth--;
-          p++;
-          if (depth == 0)
-            break;
-          continue;
-        }
-        p++;
-      }
-    }
-  } else {
-    /* Atom */
-    while (*p && !isspace((unsigned char)*p))
-      p++;
-  }
-
-  *len = (size_t)(p - start);
-  *pp = p;
-  return start;
-}
-
-/* Walk one parsed AST node: if it's a (define ...), patch the entry.
- * If it's a (module Name ...) or (begin ...), recurse into children. */
-static void harvest_one_form(Env *env, const char *mod_name, AST *form,
-                             const char *volatile form_src, size_t form_len,
-                             const char *source_name) {
-  if (!form || form->type != AST_LIST || form->list.count < 1)
-    return;
-  AST *head = form->list.items[0];
-  if (!head || head->type != AST_SYMBOL)
-    return;
-
-  if (strcmp(head->symbol, "define") == 0 && form->list.count >= 2) {
-    AST *name_node = form->list.items[1];
-    const char *fn_name = NULL;
-    if (name_node->type == AST_SYMBOL)
-      fn_name = name_node->symbol;
-    else if (name_node->type == AST_LIST && name_node->list.count > 0 &&
-             name_node->list.items[0]->type == AST_SYMBOL)
-      fn_name = name_node->list.items[0]->symbol;
-    if (fn_name)
-      harvest_patch_entry(env, mod_name, fn_name, form_src, form_len, form,
-                          source_name);
-    return;
-  }
-
-  /* (module Name body...) or (begin body...) — recurse into children */
-  if ((strcmp(head->symbol, "module") == 0 ||
-       strcmp(head->symbol, "begin") == 0) &&
-      form->list.count >= 2 && form_src) {
-    /* We don't have per-child source offsets here, so we re-parse the
-     * form_src to find each child's source range.  form_src is the
-     * text of the outer (module ...) form.  We skip past "(module Name"
-     * and then walk child forms with advance_form. */
-    const char *p = form_src;
-    /* Skip the opening ( and the keyword */
-    if (*p == '(')
-      p++;
-    while (*p && !isspace((unsigned char)*p))
-      p++; /* skip "module"/"begin" */
-    /* For (module Name ...), skip the Name token too */
-    if (strcmp(head->symbol, "module") == 0) {
-      while (*p && isspace((unsigned char)*p))
-        p++;
-      while (*p && !isspace((unsigned char)*p) && *p != ')')
-        p++;
-    }
-    /* Now p is at the start of the child forms */
-    while (*p) {
-      size_t child_len = 0;
-      const char *child_src = advance_form(&p, &child_len);
-      if (!child_src)
-        break;
-      if (*child_src != '(')
-        continue; /* skip atoms */
-      /* We need a parsed AST for the child to check for define/lambda */
-      char *child_copy = strndup(child_src, child_len);
-      if (!child_copy)
-        continue;
-      parser_set_context("<module>", child_copy);
-      AST *child_ast = NULL;
-      REPL_PARSE(child_ast, child_copy);
-      if (child_ast) {
-        int line = form->line > 0 ? form->line : 1;
-        for (const char *scan = form_src; scan < child_src; scan++)
-          if (*scan == '\n')
-            line++;
-        child_ast->line += line - 1;
-        harvest_one_form(env, mod_name, child_ast, child_src, child_len,
-                         source_name);
-        ast_free(child_ast);
-      }
-      free(child_copy);
-    }
-  }
+  return NULL;
 }
 
 static void harvest_source_for_module(Env *env, const char *mod_name,
-                                      const char *src_path,
-                                      const char *src_buf) {
-  /* Module sources are Wisp, not a sequence of parenthesized reader forms.
-   * Reusing the raw-form walker here made commentary and layout syntax emit
-   * spurious diagnostics after an otherwise successful import. */
-  ASTList forms = {0};
-  REPL_PARSE_ALL(forms, src_buf, src_path);
-  for (size_t i = 0; i < forms.count; i++) {
-    harvest_one_form(env, mod_name, forms.exprs[i], NULL, 0, src_path);
-    ast_free(forms.exprs[i]);
+                                      const char *source_name) {
+  if (!env || !mod_name)
+    return;
+
+  for (Env *scope = env; scope; scope = scope->parent) {
+    for (size_t i = 0; i < scope->size; i++) {
+      for (EnvEntry *entry = scope->buckets[i]; entry; entry = entry->next) {
+        if (entry->kind != ENV_FUNC || !entry->module_name ||
+            strcmp(entry->module_name, mod_name) != 0 || !entry->source_ast)
+          continue;
+
+        AST *source_ast = entry->source_ast;
+        env_entry_set_source_location(
+            entry, source_name,
+            source_ast->line > 0 ? (uint32_t)source_ast->line : 0,
+            source_ast->column > 0 ? (uint32_t)source_ast->column : 0);
+
+        if (!entry->docstring) {
+          AST *lambda = harvest_source_lambda(source_ast);
+          if (lambda && lambda->lambda.docstring && lambda->lambda.docstring[0])
+            entry->docstring = strdup(lambda->lambda.docstring);
+        }
+      }
+    }
   }
-  free(forms.exprs);
 }
 
 static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
@@ -4642,6 +4486,15 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
         if (llvm_flags[i] == '\r' || llvm_flags[i] == '\n')
           llvm_flags[i] = ' ';
     }
+#if defined(_WIN32)
+    /* A DLL cannot leave symbols unresolved, so name the C libraries now. */
+    {
+      const char *ffi_flags = monad_ffi_link_flags();
+      size_t used = strlen(llvm_flags);
+      if (used + strlen(ffi_flags) < sizeof(llvm_flags))
+        strcpy(llvm_flags + used, ffi_flags);
+    }
+#endif
 
     uint64_t cache_hash = UINT64_C(1469598103934665603);
     cache_hash = repl_cache_hash_string(cache_hash, MONAD_REPL_CACHE_ABI);
@@ -4843,41 +4696,11 @@ static bool handle_import(REPLContext *ctx, AST *ast, bool announce) {
     pclose(nm);
   }
 
-  /* ------------------------------------------------------------------ */
-  /* Step 5: Harvest source_text + docstrings from the module source.   */
-  /*                                                                    */
-  /* We re-open the source file and walk every top-level form.  For     */
-  /* each (define name ...) we find, we look up the env entry and patch */
-  /* source_text (the pretty-printed source) and docstring (if the body */
-  /* is a lambda with a docstring).  This makes (code fn) and (doc fn)  */
-  /* work for imported symbols.                                         */
-  /*                                                                    */
-  /* The cursor is advanced with a paren-aware walker that respects     */
-  /* string literals, so forms whose values contain ( or ) are handled  */
-  /* correctly.                                                         */
-  /* ------------------------------------------------------------------ */
-  {
-    char *src_path = module_name_to_path(mod_name);
-    FILE *sf = src_path ? fopen(src_path, "r") : NULL;
-    if (sf) {
-      fseek(sf, 0, SEEK_END);
-      long fsz = ftell(sf);
-      rewind(sf);
-      char *src_buf = malloc(fsz + 1);
-      if (src_buf && fsz > 0) {
-        fread(src_buf, 1, fsz, sf);
-        src_buf[fsz] = '\0';
-        fclose(sf);
-        harvest_source_for_module(ctx->cg.env, mod_name, src_path, src_buf);
-        free(src_buf);
-      } else {
-        if (src_buf)
-          free(src_buf);
-        fclose(sf);
-      }
-    }
-    free(src_path);
-  }
+  /* The compiled exports retain their source ASTs, including docstrings. */
+  char *src_path = module_name_to_path(mod_name);
+  if (src_path)
+    harvest_source_for_module(ctx->cg.env, mod_name, src_path);
+  free(src_path);
 
   if (announce)
     printf("Imported %d symbol(s) from '%s'.\n", count, mod_name);
@@ -4914,13 +4737,12 @@ static char *repl_source_module_name(const char *source) {
   return NULL;
 }
 
-#if !defined(_WIN32)
 static bool repl_make_parent_directories(char *path) {
   for (char *p = path + 1; *p; ++p) {
     if (*p != '/')
       continue;
     *p = '\0';
-    if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+    if (monad_mkdir(path) != 0 && errno != EEXIST) {
       *p = '/';
       return false;
     }
@@ -4967,7 +4789,26 @@ static bool repl_remember_source_directory(const char *path) {
   ++g_repl_source_directory_count;
   return true;
 }
+
+/* Creates a new private directory and returns its path. */
+static char *repl_create_source_directory(void) {
+#if defined(_WIN32)
+  char *directory = _tempnam(NULL, "monad-repl-source-");
+  if (!directory)
+    return NULL;
+  for (char *p = directory; *p; ++p)
+    if (*p == '\\')
+      *p = '/';
+  if (_mkdir(directory) == 0)
+    return directory;
+#else
+  char *directory = strdup("/tmp/monad-repl-source-XXXXXX");
+  if (directory && mkdtemp(directory))
+    return directory;
 #endif
+  free(directory);
+  return NULL;
+}
 
 static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
   char *module_name = repl_source_module_name(source);
@@ -4977,15 +4818,8 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
                         "REPL source-unit input requires a module declaration");
     return false;
   }
-#if defined(_WIN32)
-  (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
-                      MON_DIAG_UNSUPPORTED_COMMAND_PLATFORM, NULL, 0, 0, 0, 0,
-                      "REPL source-unit paste is not available on Windows");
-  free(module_name);
-  return false;
-#else
-  char directory[] = "/tmp/monad-repl-source-XXXXXX";
-  if (!mkdtemp(directory)) {
+  char *directory = repl_create_source_directory();
+  if (!directory) {
     (void)mon_diag_emit(stderr, &ctx->cg.diagnostic_policy,
                         MON_DIAG_REPL_SOURCE_UNIT_CREATE_FAILED, NULL, 0, 0, 0,
                         0, strerror(errno));
@@ -5003,6 +4837,7 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
     free(path);
     free(module_name);
     repl_remove_tree(directory);
+    free(directory);
     return false;
   }
   for (size_t i = 0; i < strlen(module_name); ++i)
@@ -5039,9 +4874,12 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
                         "could not allocate temporary module search path");
   }
   if (ok) {
-    snprintf(search, search_size, old_path && *old_path ? "%s:%s" : "%s",
-             directory, old_path);
-    setenv("MONAD_MODULE_PATH", search, 1);
+    if (old_path && *old_path)
+      snprintf(search, search_size, "%s%c%s", directory, MONAD_PATH_SEPARATOR,
+               old_path);
+    else
+      snprintf(search, search_size, "%s", directory);
+    monad_setenv("MONAD_MODULE_PATH", search);
     size_t import_size = strlen(module_name) + 9;
     char *import_source = malloc(import_size);
     if (!import_source) {
@@ -5060,9 +4898,9 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
     }
   }
   if (saved_path)
-    setenv("MONAD_MODULE_PATH", saved_path, 1);
+    monad_setenv("MONAD_MODULE_PATH", saved_path);
   else
-    unsetenv("MONAD_MODULE_PATH");
+    monad_unsetenv("MONAD_MODULE_PATH");
   free(saved_path);
   free(search);
   free(relative);
@@ -5072,8 +4910,8 @@ static bool repl_eval_source_unit(REPLContext *ctx, const char *source) {
     ok = repl_remember_source_directory(directory);
   if (!ok)
     repl_remove_tree(directory);
+  free(directory);
   return ok;
-#endif
 }
 
 /// API
@@ -5373,7 +5211,6 @@ void repl_dispose(REPLContext *ctx) {
     types_persistent_state_destroy(ctx->types_state);
     ctx->types_state = NULL;
   }
-#if !defined(_WIN32)
   for (size_t i = 0; i < g_repl_source_directory_count; ++i) {
     repl_remove_tree(g_repl_source_directories[i]);
     free(g_repl_source_directories[i]);
@@ -5381,7 +5218,6 @@ void repl_dispose(REPLContext *ctx) {
   free(g_repl_source_directories);
   g_repl_source_directories = NULL;
   g_repl_source_directory_count = 0;
-#endif
 }
 
 int cmp_entry(const void *a, const void *b) {
@@ -5700,7 +5536,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       while (end > fpath && isspace((unsigned char)*end))
         *end-- = '\0';
 
-      FILE *f = fopen(fpath, "r");
+      FILE *f = fopen(fpath, "rb");
       if (!f) {
         char message[768];
         snprintf(message, sizeof(message), "cannot open REPL source file '%s'",
@@ -5771,7 +5607,7 @@ bool repl_eval_source(REPLContext *ctx, const char *line,
       }
 
       /* ---- re-open for the actual load loop ---- */
-      FILE *f2 = fopen(fpath, "r");
+      FILE *f2 = fopen(fpath, "rb");
       if (!f2) {
         char message[768];
         snprintf(message, sizeof(message),
@@ -7333,6 +7169,33 @@ static bool repl_line_is_blank_or_comment(const char *line) {
   return *p == '\0' || *p == ';';
 }
 
+/* Reports whether more of a pasted source unit follows within a moment. */
+static bool repl_more_input_arrives(void) {
+#if defined(_WIN32)
+  HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+  DWORD kind = GetFileType(input);
+  if (kind == FILE_TYPE_CHAR)
+    return WaitForSingleObject(input, 100) == WAIT_OBJECT_0;
+  if (kind != FILE_TYPE_PIPE)
+    return true;
+  for (int waited = 0; waited <= 100; waited += 10) {
+    DWORD available = 0;
+    /* A closed pipe has an end of input to read. */
+    if (!PeekNamedPipe(input, NULL, 0, NULL, &available, NULL) || available)
+      return true;
+    Sleep(10);
+  }
+  return false;
+#else
+  struct pollfd pending = {STDIN_FILENO, POLLIN | POLLHUP, 0};
+  int ready;
+  do {
+    ready = poll(&pending, 1, 100);
+  } while (ready < 0 && errno == EINTR);
+  return ready > 0 && (pending.revents & POLLIN);
+#endif
+}
+
 #if !defined(_WIN32)
 static MonadControlServer *g_repl_control = NULL;
 
@@ -8139,6 +8002,7 @@ int repl_attach(uint64_t pid, const MonDiagnosticPolicy *diagnostic_policy) {
 #endif
 }
 
+#if !defined(_WIN32)
 static void repl_normalize_process_name(const char *source, char *normalized,
                                         size_t capacity) {
   size_t used = 0;
@@ -8148,6 +8012,7 @@ static void repl_normalize_process_name(const char *source, char *normalized,
       normalized[used++] = (char)tolower(*p);
   normalized[used] = 0;
 }
+#endif
 
 static bool
 repl_emit_connect_diagnostic(const MonDiagnosticPolicy *diagnostic_policy,
@@ -8467,14 +8332,8 @@ int repl_run(const MonDiagnosticPolicy *diagnostic_policy) {
 
     free(line);
 
-#if !defined(_WIN32)
     if (source_unit_mode) {
-      struct pollfd pending = {STDIN_FILENO, POLLIN | POLLHUP, 0};
-      int ready;
-      do {
-        ready = poll(&pending, 1, 100);
-      } while (ready < 0 && errno == EINTR);
-      if (ready > 0 && (pending.revents & POLLIN))
+      if (repl_more_input_arrives())
         continue;
       bool ok = repl_eval_source_unit(&ctx, accum);
       prompt = ok ? prompt_ok : prompt_error;
@@ -8484,7 +8343,6 @@ int repl_run(const MonDiagnosticPolicy *diagnostic_policy) {
       source_unit_mode = false;
       continue;
     }
-#endif
 
     WispInputStatus input_status = wisp_classify_input(accum, blank_terminator);
     if (input_status == WISP_INPUT_INCOMPLETE) {

@@ -49,14 +49,14 @@ module Compiler.Alloc.Symbolic where
 
 ;;; I. Free, uninterpreted runtime expressions
 
-data Symbol :: Set
-  OldVirtual : ValueId → Symbol
-  InputParameter : ParamId → Symbol
-  IntegerAtom : AgdaInt → Symbol
-  Applied : Operation → List Symbol → Symbol
+data SymbolicValue :: Set
+  OldVirtual : ValueId → SymbolicValue
+  InputParameter : ParamId → SymbolicValue
+  IntegerAtom : AgdaInt → SymbolicValue
+  Applied : Operation → List SymbolicValue → SymbolicValue
 
 | Mutually structural recursion follows the tree of symbolic arguments.
-symbol-equal? : Symbol → Symbol → Bool
+symbol-equal? : SymbolicValue → SymbolicValue → Bool
 symbol-equal? (OldVirtual x) (OldVirtual y) = _≡ᵇ_ x y
 symbol-equal? (InputParameter x) (InputParameter y) = _≡ᵇ_ x y
 symbol-equal? (IntegerAtom x) (IntegerAtom y) = integer-equal? x y
@@ -68,23 +68,23 @@ symbol-equal? _ _ = False
 integer-equal? : AgdaInt → AgdaInt → Bool
 integer-equal? left right = (= left right)
 
-symbols-equal? : List Symbol → List Symbol → Bool
+symbols-equal? : List SymbolicValue → List SymbolicValue → Bool
 symbols-equal? [] [] = True
 symbols-equal? (a ∷ rest) (b ∷ others) =
   _∧_ (symbol-equal? a b) (symbols-equal? rest others)
 symbols-equal? _ _ = False
 
-virtual-symbol : VOperand → Symbol
+virtual-symbol : VOperand → SymbolicValue
 virtual-symbol (VRegister virtual) = OldVirtual virtual
 virtual-symbol (VParameter param) = InputParameter param
 virtual-symbol (VImmediate value) = IntegerAtom value
 
-virtual-symbols : List VOperand → List Symbol
+virtual-symbols : List VOperand → List SymbolicValue
 virtual-symbols [] = []
 virtual-symbols (head ∷ rest) =
   (virtual-symbol head) ∷ (virtual-symbols rest)
 
-expected-instruction-symbol : VInstruction → Symbol
+expected-instruction-symbol : VInstruction → SymbolicValue
 expected-instruction-symbol (VMove _ source) =
   virtual-symbol source
 expected-instruction-symbol (VApply _ operation operands) =
@@ -108,21 +108,21 @@ terminator-inputs _ = []
 ;;; II. Distinct register file and spill-slot store
 
 data RegisterSymbolCell :: Set
-  RegisterContents : PhysId → Symbol → RegisterSymbolCell
+  RegisterContents : PhysId → SymbolicValue → RegisterSymbolCell
 
 register-symbol-id : RegisterSymbolCell → PhysId
 register-symbol-id (RegisterContents id _) = id
 
-register-symbol-value : RegisterSymbolCell → Symbol
+register-symbol-value : RegisterSymbolCell → SymbolicValue
 register-symbol-value (RegisterContents _ value) = value
 
 data SlotSymbolCell :: Set
-  SlotContents : SlotId → Symbol → SlotSymbolCell
+  SlotContents : SlotId → SymbolicValue → SlotSymbolCell
 
 slot-symbol-id : SlotSymbolCell → SlotId
 slot-symbol-id (SlotContents id _) = id
 
-slot-symbol-value : SlotSymbolCell → Symbol
+slot-symbol-value : SlotSymbolCell → SymbolicValue
 slot-symbol-value (SlotContents _ value) = value
 
 data SymbolState :: Set
@@ -140,21 +140,22 @@ empty-symbol-state = SymbolsIn [] []
 make-symbol-state : List RegisterSymbolCell → List SlotSymbolCell → SymbolState
 make-symbol-state registers slots = SymbolsIn registers slots
 
-lookup-register-symbol : PhysId → List RegisterSymbolCell → Maybe Symbol
+lookup-register-symbol : PhysId → List RegisterSymbolCell →
+                         Maybe SymbolicValue
 lookup-register-symbol _ [] = Nothing
 lookup-register-symbol wanted (entry ∷ rest) =
   (if (_≡ᵇ_ wanted (register-symbol-id entry))
     (Just (register-symbol-value entry))
     (lookup-register-symbol wanted rest))
 
-lookup-slot-symbol : SlotId → List SlotSymbolCell → Maybe Symbol
+lookup-slot-symbol : SlotId → List SlotSymbolCell → Maybe SymbolicValue
 lookup-slot-symbol _ [] = Nothing
 lookup-slot-symbol wanted (entry ∷ rest) =
   (if (_≡ᵇ_ wanted (slot-symbol-id entry))
     (Just (slot-symbol-value entry))
     (lookup-slot-symbol wanted rest))
 
-replace-register-symbol : PhysId → Symbol → List RegisterSymbolCell →
+replace-register-symbol : PhysId → SymbolicValue → List RegisterSymbolCell →
                           List RegisterSymbolCell
 replace-register-symbol physical value [] =
   RegisterContents physical value ∷ []
@@ -163,7 +164,7 @@ replace-register-symbol physical value (entry ∷ rest) =
     (RegisterContents physical value ∷ rest)
     (entry ∷ replace-register-symbol physical value rest))
 
-replace-slot-symbol : SlotId → Symbol → List SlotSymbolCell →
+replace-slot-symbol : SlotId → SymbolicValue → List SlotSymbolCell →
                       List SlotSymbolCell
 replace-slot-symbol id value [] = SlotContents id value ∷ []
 replace-slot-symbol id value (entry ∷ rest) =
@@ -171,18 +172,18 @@ replace-slot-symbol id value (entry ∷ rest) =
     (SlotContents id value ∷ rest)
     (entry ∷ replace-slot-symbol id value rest))
 
-read-symbol-register : PhysId → SymbolState → Maybe Symbol
+read-symbol-register : PhysId → SymbolState → Maybe SymbolicValue
 read-symbol-register id state =
   lookup-register-symbol id (symbol-registers state)
 
-read-symbol-slot : SlotId → SymbolState → Maybe Symbol
+read-symbol-slot : SlotId → SymbolState → Maybe SymbolicValue
 read-symbol-slot id state = lookup-slot-symbol id (symbol-slots state)
 
-write-symbol-register : PhysId → Symbol → SymbolState → SymbolState
+write-symbol-register : PhysId → SymbolicValue → SymbolState → SymbolState
 write-symbol-register physical value (SymbolsIn registers slots) =
   make-symbol-state (replace-register-symbol physical value registers) slots
 
-write-symbol-slot : SlotId → Symbol → SymbolState → SymbolState
+write-symbol-slot : SlotId → SymbolicValue → SymbolState → SymbolState
 write-symbol-slot id value state =
   make-symbol-state (symbol-registers state)
     (replace-slot-symbol id value (symbol-slots state))
@@ -206,7 +207,7 @@ seed-register virtual physical state =
     | Nothing = Right (write-symbol-register physical (OldVirtual virtual) state)
     | Just previous = seed-register-existing virtual physical state previous
 
-seed-register-existing : ValueId → PhysId → SymbolState → Symbol →
+seed-register-existing : ValueId → PhysId → SymbolState → SymbolicValue →
                         Either SymbolError SymbolState
 seed-register-existing virtual physical state previous =
   if (symbol-equal? previous (OldVirtual virtual))
@@ -220,7 +221,7 @@ seed-slot virtual slot state =
     | Nothing = Right (write-symbol-slot slot (OldVirtual virtual) state)
     | Just previous = seed-slot-existing virtual slot state previous
 
-seed-slot-existing : ValueId → SlotId → SymbolState → Symbol →
+seed-slot-existing : ValueId → SlotId → SymbolState → SymbolicValue →
                      Either SymbolError SymbolState
 seed-slot-existing virtual slot state previous =
   if (symbol-equal? previous (OldVirtual virtual))
@@ -249,7 +250,7 @@ seed-operands homes (head ∷ rest) state =
 ;;; IV. Interpret one physical operand without implicit undef
 
 read-machine-operand : MachineOperand → SymbolState →
-                       Either SymbolError Symbol
+                       Either SymbolError SymbolicValue
 read-machine-operand (ReadParameter id) _ = Right (InputParameter id)
 read-machine-operand (ReadImmediate value) _ = Right (IntegerAtom value)
 read-machine-operand (ReadPhysical physical) state =
@@ -258,7 +259,7 @@ read-machine-operand (ReadPhysical physical) state =
     | Just result = Right result
 
 read-machine-operands : List MachineOperand → SymbolState →
-                        Either SymbolError (List Symbol)
+                        Either SymbolError (List SymbolicValue)
 read-machine-operands [] _ = Right []
 read-machine-operands (head ∷ rest) state =
   read-machine-operand head state
@@ -303,7 +304,7 @@ execute-fragment (instruction ∷ rest) state =
 
 ;;; VI. Observe the exact virtual destination home
 
-read-home-symbol : Home → SymbolState → Either SymbolError Symbol
+read-home-symbol : Home → SymbolState → Either SymbolError SymbolicValue
 read-home-symbol (RegisterHome _ physical) state =
   read-symbol-register physical state
     | Nothing = Left (MissingRegisterContents physical)
@@ -332,14 +333,14 @@ check-symbolic-instruction homes instruction fragment =
                       | Right result =
                           check-symbolic-instruction-result instruction result
 
-check-symbolic-instruction-result : VInstruction → Symbol →
+check-symbolic-instruction-result : VInstruction → SymbolicValue →
                                     Either SymbolError ()
 check-symbolic-instruction-result instruction actual =
   check-symbolic-instruction-equality instruction actual
     (symbol-equal? actual (expected-instruction-symbol instruction))
 
 check-symbolic-instruction-equality :
-                                      VInstruction → Symbol → Bool →
+                                      VInstruction → SymbolicValue → Bool →
                                       Either SymbolError ()
 check-symbolic-instruction-equality _ _ True = Right ()
 check-symbolic-instruction-equality instruction _ False =
@@ -348,7 +349,7 @@ check-symbolic-instruction-equality instruction _ False =
 
 ;;; VII. A selector after its own preparation must equal the source
 
-expected-terminator-selector : VTerminator → Maybe Symbol
+expected-terminator-selector : VTerminator → Maybe SymbolicValue
 expected-terminator-selector (VBranch operand _ _) =
   Just (virtual-symbol operand)
 expected-terminator-selector (VSwitch operand _ _) =
@@ -384,7 +385,8 @@ check-symbolic-terminator homes source preparation emitted =
                             | Right actual =
                                 check-symbolic-selector expected actual
 
-check-symbolic-selector : Symbol → Symbol → Either SymbolError ()
+check-symbolic-selector : SymbolicValue → SymbolicValue →
+                          Either SymbolError ()
 check-symbolic-selector expected actual =
   check-symbolic-selector-equality
     (symbol-equal? actual expected)
@@ -397,7 +399,7 @@ check-symbolic-selector-equality False = Left WrongSymbolicSelector
 ;;; VIII. Observable abstract traces for canaries
 
 data SymbolObservation :: Set
-  SymbolicAccepted : Symbol → SymbolObservation
+  SymbolicAccepted : SymbolicValue → SymbolObservation
   SymbolicRejected : SymbolError → SymbolObservation
 
 observe-symbolic-fragment : List Home → VInstruction →

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,15 @@ ROOT = Path(__file__).resolve().parents[3]
 def load_core_runner():
     from src.testing import core_runner
     return core_runner
+
+
+def copy_builtin_modules(core):
+    """Supply the implicit Builtin.Nat import without an installed Core."""
+    source = ROOT / "core"
+    shutil.copy2(source / "Primitive.mon", core)
+    shutil.copytree(source / "prelude", core / "prelude")
+    shutil.copytree(source / "Syntax" / "Agda", core / "Syntax" / "Agda")
+    shutil.copytree(source / "Text", core / "Text")
 
 
 class CoreRunnerDiscoveryTests(unittest.TestCase):
@@ -170,6 +180,7 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
                 "  assert-eq 1 2 \"dependency tests must stay disabled\"\n",
                 encoding="utf-8",
             )
+            copy_builtin_modules(core)
             active = core / "Active.mon"
             active.write_text(
                 "import Dependency\n"
@@ -220,6 +231,7 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
                 "  assert-eq (twice 1) 12 \"owner default method\"\n",
                 encoding="utf-8",
             )
+            copy_builtin_modules(core)
             consumer = core / "Consumer.mon"
             consumer.write_text(
                 "import DefaultOwner\n"
@@ -299,12 +311,11 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
             real_module.write_text("(module List [])\n\ntests\n  assert-eq 1 1 \"sentinel\"\n", encoding="utf-8")
             (core / ".#List.mon").symlink_to("missing-lock-target")
 
-            original_core_root = runner_mod.CORE_ROOT
-            runner_mod.CORE_ROOT = core
-            try:
+            with mock.patch.object(runner_mod, "CORE_ROOT", core), \
+                    mock.patch.object(
+                        runner_mod, "classify_core_source", return_value="native"
+                    ):
                 modules = runner_mod.discover_modules()
-            finally:
-                runner_mod.CORE_ROOT = original_core_root
 
         self.assertEqual(modules, [compile_only, real_module])
 
@@ -347,6 +358,9 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
             output = root / "materialized"
 
             with mock.patch.object(runner_mod, "CORE_ROOT", core), \
+                    mock.patch.object(
+                        runner_mod, "classify_core_source", return_value="native"
+                    ), \
                     mock.patch.dict(
                         runner_mod.os.environ, {"MONAD_CORE_TEST_FILTER": ""}
                     ):

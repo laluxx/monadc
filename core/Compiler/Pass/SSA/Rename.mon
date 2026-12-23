@@ -471,7 +471,7 @@ rename-work (S workFuel) analysis plan (MoreRenameWork (VisitBlock (S depthFuel)
                     (VisitBlock depthFuel child outgoing)
                     (map
                       (lambda (next) (VisitBlock depthFuel next outgoing))
-                      childRest ++ pending)
+                      childRest ++ pending))
                   (result ∷ blocks)
                   (reverse-phi-edges blockEdges ++ edges)
                   (insertⁿ block visited)

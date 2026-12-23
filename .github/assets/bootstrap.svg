@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 210" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">Bootstrap progress</title>
+  <desc id="d">Three of four milestones are reached. Self-hosting is not.</desc>
+  <rect width="1280" height="210" rx="20" fill="#faf8f2"/>
+  <path d="M170 70H797" stroke="#28483a" stroke-width="5"/><path d="M797 70H1110" stroke="#b9b3a3" stroke-width="5" stroke-dasharray="4 12" stroke-linecap="round"/>
+  <circle cx="170" cy="70" r="25" fill="#28483a"/><path d="M160 71l7 8 14-17" fill="none" stroke="#faf8f2" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="170" y="128" text-anchor="middle" font-size="21" font-weight="600" fill="#12241c">Driver</text><text text-anchor="middle" font-size="16" fill="#4c6358"><tspan x="170" y="154">LLVM builds the</tspan><tspan x="170" y="175">Monad-written driver</tspan></text>
+  <circle cx="483" cy="70" r="25" fill="#28483a"/><path d="M473 71l7 8 14-17" fill="none" stroke="#faf8f2" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="483" y="128" text-anchor="middle" font-size="21" font-weight="600" fill="#12241c">Runnable ELF</text><text text-anchor="middle" font-size="16" fill="#4c6358"><tspan x="483" y="154">The driver encodes</tspan><tspan x="483" y="175">and links a program</tspan></text>
+  <circle cx="797" cy="70" r="25" fill="#28483a"/><path d="M787 71l7 8 14-17" fill="none" stroke="#faf8f2" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="797" y="128" text-anchor="middle" font-size="21" font-weight="600" fill="#12241c">No toolchain</text><text text-anchor="middle" font-size="16" fill="#4c6358"><tspan x="797" y="154">It recompiles with</tspan><tspan x="797" y="175">an empty PATH</tspan></text>
+  <circle cx="1110" cy="70" r="23" fill="#faf8f2" stroke="#b9b3a3" stroke-width="4"/>
+  <text x="1110" y="128" text-anchor="middle" font-size="21" font-weight="600" fill="#12241c">Self-hosting</text><text text-anchor="middle" font-size="16" fill="#4c6358"><tspan x="1110" y="154">It compiles its</tspan><tspan x="1110" y="175">own source</tspan></text>
+</svg>

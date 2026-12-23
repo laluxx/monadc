@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" role="img" aria-labelledby="t d">
+  <title id="t">Monad</title>
+  <desc id="d">The Monad wordmark beside one function written twice: with parentheses and with indentation.</desc>
+  <style>
+    .mono { font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace; font-size: 23px; }
+    .sans { font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .p { fill: #ff8a5c; animation: paren 7s ease-in-out infinite; }
+    .k { fill: #8fd3ae; } .v { fill: #faf8f2; } .t { fill: #e9c46a; }
+    @keyframes paren { 0%, 40% { opacity: 1 } 55%, 85% { opacity: .12 } 100% { opacity: 1 } }
+    @media (prefers-reduced-motion: reduce) { .p { animation: none } }
+  </style>
+  <rect width="1280" height="420" rx="20" fill="#12241c"/>
+  <path d="M0 330C220 250 380 420 640 340S1060 230 1280 320V400a20 20 0 0 1-20 20H20a20 20 0 0 1-20-20z" fill="#1a3328"/>
+
+  <g transform="translate(64 84)">
+    <text class="sans" x="-6" y="112" font-size="136" font-weight="700" letter-spacing="-5" fill="#faf8f2">Monad</text>
+    <text class="sans" y="176" font-size="27" fill="#cfe3d7">A functional systems language</text>
+    <text class="sans" y="212" font-size="27" fill="#cfe3d7">with as many parentheses as you like.</text>
+  </g>
+
+  <g transform="translate(676 58)">
+    <rect width="540" height="132" rx="12" fill="#0c1913"/>
+    <text class="mono" x="28" y="56"><tspan class="p">(</tspan><tspan class="k">define</tspan> <tspan class="p">(</tspan><tspan class="v">square</tspan> <tspan class="p">[</tspan><tspan class="v">x ::</tspan> <tspan class="t">Int</tspan><tspan class="p">]</tspan> <tspan class="v">-&gt;</tspan> <tspan class="t">Int</tspan><tspan class="p">)</tspan></text>
+    <text class="mono" x="56" y="94"><tspan class="p">(</tspan><tspan class="v">* x x</tspan><tspan class="p">))</tspan></text>
+  </g>
+  <g transform="translate(676 230)">
+    <rect width="540" height="132" rx="12" fill="#0c1913"/>
+    <text class="mono" x="28" y="56"><tspan class="k">define</tspan> <tspan class="v">square ::</tspan> <tspan class="t">Int</tspan> <tspan class="v">-&gt;</tspan> <tspan class="t">Int</tspan></text>
+    <text class="mono" x="56" y="94"><tspan class="v">x -&gt; x * x</tspan></text>
+  </g>
+</svg>

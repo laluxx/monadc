@@ -66,6 +66,10 @@ instance Eq String
   (eq? x y) => (= x y)
 
 
+instance Eq Symbol
+  (eq? x y) => (= x y)
+
+
 | Float is special: the compiler already lowers '=' to primitive IEEE
 | comparison *inside the Eq Float instance* (as in the original Core).
 | Placing a Float '=' in an independent helper requires an Eq Float dictionary
@@ -77,6 +81,7 @@ instance Eq Float
 
 
 tests
+
 
   :int-instance:
   assert-eq (eq? 1 1)     True  "Eq Int eq? true"
@@ -101,6 +106,11 @@ tests
   assert-eq (eq?     "alpha" "beta") False "Eq String eq? false"
   assert-eq (not-eq? "alpha" "beta") True  "Eq String not-eq? true"
   :string-instance:
+
+  :symbol-instance:
+  assert-eq (eq? 'alice 'alice) True "Eq Symbol eq? true"
+  assert-eq (eq? 'alice 'bob) False "Eq Symbol eq? false"
+  :symbol-instance:
 
   :float-lawful-eq:
   ;;; IEEE NaNs and infinities are generated inside native Monad test cases.

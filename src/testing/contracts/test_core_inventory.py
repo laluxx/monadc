@@ -36,6 +36,22 @@ class CoreInventoryContract(unittest.TestCase):
             "non-native",
         )
 
+    def test_manifest_separates_research_sources_and_test_fixtures(self):
+        self.assertEqual(
+            classify_core_source(Path("Logic/Derivation/Admissibility.mon")),
+            "non-native",
+        )
+        self.assertEqual(
+            classify_core_source(Path("prelude/Test/BindingSyntax.mon")),
+            "fixture",
+        )
+        self.assertEqual(
+            classify_core_source(Path("tests/concrete_plan_search_demo.mon")),
+            "non-native",
+        )
+        self.assertEqual(classify_core_source(Path("Mat.mon")), "non-native")
+        self.assertEqual(classify_core_source(Path("Mat4.mon")), "native")
+
 
 if __name__ == "__main__":
     unittest.main()

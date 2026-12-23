@@ -218,7 +218,6 @@ find-nonvolatile-entry : RegisterBinding → List RegisterBinding →
                          Maybe GPR
 find-nonvolatile-entry (BindPhysical _ r) rest =
   find-nonvolatile-result r rest (not (is-caller-saved? r))
-find-nonvolatile-entry _ rest = find-nonvolatile rest
 
 find-nonvolatile-result : GPR → List RegisterBinding → Bool → Maybe GPR
 find-nonvolatile-result r _ True = Just r

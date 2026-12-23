@@ -15,6 +15,7 @@
 #ifndef MONADC_EMIT_INTERNAL_H
 #define MONADC_EMIT_INTERNAL_H
 
+#include "../printf_format.h"
 #include "ir.h"
 #include "runtime_abi.h"
 #include "machine.h"
@@ -68,12 +69,12 @@ typedef struct native_writer_t {
 
 bool native_put(native_writer_t *w, const char *s);
 bool native_printf(native_writer_t *w, const char *fmt, ...)
-    __attribute__((format(printf, 2, 3)));
+    __attribute__((format(MONAD_PRINTF, 2, 3)));
 bool native_writer_reserve(native_writer_t *w, size_t extra);
 void native_writer_free(native_writer_t *w);
 
 void native_set_err(char *err, size_t err_len, const char *fmt, ...)
-    __attribute__((format(printf, 3, 4)));
+    __attribute__((format(MONAD_PRINTF, 3, 4)));
 
 #define NATIVE_UNKNOWN_ERR "unsupported or unknown operation shape"
 #define NATIVE_OOM "native IR VM: out of memory"

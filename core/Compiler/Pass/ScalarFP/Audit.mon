@@ -1,0 +1,506 @@
+;;; Audit.mon --- independent physical frame and call-envelope admission
+;;; This deliberately does not pretend to prove floating arithmetic.
+;;; It checks an untrusted machine proposal against the original source:
+;;; ownership of each typed scalar/vector access, actual call order, exact
+;;; aligned outgoing reservations, one balanced frame, and no writes to
+;;; callee-saved GPRs. The source verifier checks lexical representation
+;;; separately. Code emission happens only after both gates succeed.
+
+import Builtin.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Data.Either
+import Compiler.IR.ScalarFP
+import Compiler.IR.QwordVector
+import Compiler.IR.FloatConvert
+import Compiler.IR.Vector256
+import Compiler.Target.X64.PointerMemory
+import Compiler.IR.ScalarFPTypes
+import Compiler.Target.X64.ABI
+import Compiler.Target.X64.SSE2
+import Compiler.Target.X64.VariadicABI
+import Compiler.Target.X64.ScalarABI
+import Compiler.Target.X64.EncodingFields
+import Compiler.Support.Bytes
+import Compiler.Target.X64.PackedSSE2
+import Compiler.Target.X64.WideVector
+import Compiler.Target.X64.QwordVector
+import Compiler.Target.X64.FloatConvert
+import Compiler.Target.X64.TypedWord
+import Compiler.Pass.ScalarFP.Check
+import Compiler.Pass.ScalarFP.Lower
+import Compiler.Pass.ScalarFP.MemoryAudit
+
+module Compiler.Pass.ScalarFP.Audit where
+
+data ScalarAuditError :: Set
+  ScalarAuditWrongPrologue : ScalarAuditError
+  ScalarAuditWrongEpilogue : ScalarAuditError
+  ScalarAuditMemoryOrRegister : Nat → ScalarAuditError
+  ScalarAuditUnexpectedFrame : Nat → ScalarAuditError
+  ScalarAuditReservation : Nat → ScalarAuditError
+  ScalarAuditCallOrder : Nat → String → ScalarAuditError
+  ScalarAuditUnfinishedCall : ScalarAuditError
+  ScalarAuditMissingCall : ScalarAuditError
+  ScalarAuditExternalSchedule : ScalarAuditError
+
+data ScalarStackSlot :: Set
+  ScalarSlot : Nat → Nat → ScalarStackSlot
+
+| Reconstruct the ABI writes from the signature, independent of the
+| lowerer's actual machine stream. Stack scratch loads and register
+| assignments are ordered so no live argument can be overwritten.
+data ScalarStageStep :: Set
+  StageWordRead : GPR → ScalarStageStep
+  StageVectorRead : Nat → XMM → ScalarStageStep
+  StageWordStore : Nat → ScalarStageStep
+  StageVectorStore : Nat → Nat → ScalarStageStep
+
+data ScalarCallState :: Set
+  ScalarIdle : ScalarCallState
+  ScalarStaging : Nat → List ScalarStackSlot → ScalarCallState
+  ScalarReturned : Nat → ScalarCallState
+  ScalarAlignedStaging : Nat → List ScalarStackSlot → ScalarCallState
+  ScalarCheckedStaging : Nat → Bool → List ScalarStackSlot → List ScalarStageStep → ScalarCallState
+  ScalarAlignedReturned : Nat → ScalarCallState
+  ScalarWideReturned : Nat → Bool → ScalarCallState
+  ScalarNeedWideResult : ScalarCallState
+
+data ScalarFrameBounds :: Set
+  ScalarBounds : List ScalarType → Nat → List ScalarStackSlot → ScalarFrameBounds
+
+scalar-typed-stack-slots : List ScalarType → List ScalarLocation → List ScalarStackSlot
+scalar-typed-stack-slots (representation ∷ rest) (ScalarStack index ∷ locations) =
+  ScalarSlot index (scalar-type-bytes representation) ∷ scalar-typed-stack-slots rest locations
+scalar-typed-stack-slots (_ ∷ rest) (_ ∷ locations) = scalar-typed-stack-slots rest locations
+scalar-typed-stack-slots _ _ = []
+
+scalar-parameter-slots : List ScalarType → List ScalarStackSlot
+scalar-parameter-slots params =
+  scalar-typed-stack-slots params (scalar-argument-locations (scalar-classify params))
+
+scalar-audit-bounds : ScalarContext → ScalarFrameBounds
+scalar-audit-bounds context =
+  let params = scalar-context-params context in
+  let locals = scalar-context-locals context in
+  let plan = scalar-home-plan params locals in
+  ScalarBounds (params ++ locals) (scalar-home-stride plan)
+    (scalar-parameter-slots params)
+
+scalar-frame-home? : List ScalarType → Nat → Nat → Nat → Bool
+scalar-frame-home? homes stride width magnitude
+  | not (nat-leq? width stride) -> False
+  | otherwise ->
+      divide-positive magnitude stride
+        | Divided (S index) Z =
+            scalar-at index homes
+              | Nothing = False
+              | Just representation = nat-equal? width (scalar-type-bytes representation)
+        | _ = False
+
+scalar-exact-stack-slot? : List ScalarStackSlot → Nat → Nat → Bool
+scalar-exact-stack-slot? [] _ _ = False
+scalar-exact-stack-slot? (ScalarSlot index bytes ∷ rest) width offset
+  | nat-equal? width bytes and nat-equal? offset (nat-mul 8 index) -> True
+  | otherwise -> scalar-exact-stack-slot? rest width offset
+
+scalar-incoming-slot? : List ScalarStackSlot → Nat → Nat → Bool
+scalar-incoming-slot? slots width offset =
+  nat-leq? 16 offset and scalar-exact-stack-slot? slots width (nat-sub offset 16)
+
+scalar-outgoing-slot? : ScalarCallState → Nat → Nat → Bool
+scalar-outgoing-slot? (ScalarStaging size slots) width offset =
+  nat-leq? (nat-add offset width) size and scalar-exact-stack-slot? slots width offset
+scalar-outgoing-slot? (ScalarAlignedStaging size slots) width offset =
+  nat-leq? (nat-add offset width) size and scalar-exact-stack-slot? slots width offset
+scalar-outgoing-slot? (ScalarCheckedStaging size _ slots _) width offset =
+  nat-leq? (nat-add offset width) size and scalar-exact-stack-slot? slots width offset
+scalar-outgoing-slot? _ _ _ = False
+
+| A packed memory operand must occupy a full vector home, not two
+| adjacent scalar homes. Scalar accesses cannot alias a vector home.
+scalar-address-owned? : ScalarFrameBounds → ScalarCallState → Bool → Nat → EffectiveAddress → Bool
+scalar-address-owned? (ScalarBounds homes stride _) _ _ width (BaseAddress RBP (negsuc negative)) =
+  scalar-frame-home? homes stride width (S negative)
+scalar-address-owned? (ScalarBounds _ _ slots) _ False width (BaseAddress RBP (pos offset)) =
+  scalar-incoming-slot? slots width offset
+scalar-address-owned? _ state True width (BaseAddress RSP (pos offset)) =
+  scalar-outgoing-slot? state width offset
+scalar-address-owned? _ _ _ _ _ = False
+
+scalar-fp-source-owned? : ScalarFrameBounds → ScalarCallState → FPWidth → FPSource → Bool
+scalar-fp-source-owned? _ _ _ (XMMSource _) = True
+scalar-fp-source-owned? bounds state width (FPMemorySource address) =
+  scalar-address-owned? bounds state False (fp-byte-width width) address
+
+scalar-sse-owned? : ScalarFrameBounds → ScalarCallState → SSEInstruction → Bool
+scalar-sse-owned? bounds state (ScalarMove width _ source) = scalar-fp-source-owned? bounds state width source
+scalar-sse-owned? bounds state (ScalarStore width address _) = scalar-address-owned? bounds state True (fp-byte-width width) address
+scalar-sse-owned? bounds state (ScalarArithmetic width _ _ source) = scalar-fp-source-owned? bounds state width source
+scalar-sse-owned? bounds state (ScalarSqrt width _ source) = scalar-fp-source-owned? bounds state width source
+scalar-sse-owned? bounds state (ScalarUCompare width _ source) = scalar-fp-source-owned? bounds state width source
+scalar-sse-owned? _ _ (ScalarBitsIn _ _ register) = is-caller-saved? register
+scalar-sse-owned? _ _ (ScalarBitsOut _ register _) = is-caller-saved? register
+scalar-sse-owned? _ _ (ScalarFromSigned64 _ _ register) = is-caller-saved? register
+scalar-sse-owned? _ _ (ScalarTruncateSigned64 _ register _) = is-caller-saved? register
+scalar-sse-owned? bounds state (ScalarWiden32 _ source) = scalar-fp-source-owned? bounds state Binary32 source
+scalar-sse-owned? bounds state (ScalarNarrow64 _ source) = scalar-fp-source-owned? bounds state Binary64 source
+
+scalar-packed-owned? : ScalarFrameBounds → ScalarCallState → PackedInstruction → Bool
+scalar-packed-owned? bounds state (PackedLoad _ address) = scalar-address-owned? bounds state False 16 address
+scalar-packed-owned? bounds state (PackedStore address _) = scalar-address-owned? bounds state True 16 address
+scalar-packed-owned? _ _ _ = True
+
+scalar-wide-owned? : ScalarFrameBounds → ScalarCallState → WideInstruction → Bool
+scalar-wide-owned? bounds state (WideLoad address) = scalar-address-owned? bounds state False 32 address
+scalar-wide-owned? bounds state (WideStore address) = scalar-address-owned? bounds state True 32 address
+scalar-wide-owned? bounds state (WideArithmetic _ _ left right) =
+  scalar-address-owned? bounds state False 32 left and scalar-address-owned? bounds state False 32 right
+scalar-wide-owned? bounds state (WideIntegerMask _ left right) =
+  scalar-address-owned? bounds state False 32 left and scalar-address-owned? bounds state False 32 right
+scalar-wide-owned? bounds state (WideFloatingMask _ left right) =
+  scalar-address-owned? bounds state False 32 left and scalar-address-owned? bounds state False 32 right
+scalar-wide-owned? bounds state (WideImmediateShift _ address _) = scalar-address-owned? bounds state False 32 address
+scalar-wide-owned? bounds state (WideSquareRoot address) = scalar-address-owned? bounds state False 32 address
+scalar-wide-owned? bounds state (WideLaneShuffle address _) = scalar-address-owned? bounds state False 32 address
+scalar-wide-owned? bounds state (WideQwordPermute address _) = scalar-address-owned? bounds state False 32 address
+scalar-wide-owned? bounds state (WidePrivateGather table offsets) =
+  scalar-address-owned? bounds state False 32 table and scalar-address-owned? bounds state False 32 offsets
+scalar-wide-owned? bounds state (WideFold _ address) = scalar-address-owned? bounds state False 32 address
+scalar-wide-owned? bounds state (WideBitSelect mask yes no) =
+  scalar-address-owned? bounds state False 32 mask and scalar-address-owned? bounds state False 32 yes and
+  scalar-address-owned? bounds state False 32 no
+
+| Unlike generic legacy word moves, raw external-memory macros must
+| use the actual representation of every private input, not just width.
+| This prevents an integer home from masquerading as a pointer home.
+scalar-exact-home-type? : ScalarFrameBounds → ScalarType → EffectiveAddress → Bool
+scalar-exact-home-type? (ScalarBounds homes stride _) representation (BaseAddress RBP (negsuc magnitude))
+  | nat-equal? stride 0 -> False
+  | otherwise ->
+      divide-positive (S magnitude) stride
+        | Divided (S index) Z =
+            scalar-at index homes
+              | Just actual = scalar-type=? actual representation
+              | Nothing = False
+        | _ = False
+scalar-exact-home-type? _ _ _ = False
+
+scalar-pointer-owned? : ScalarFrameBounds → PointerMachine → Bool
+scalar-pointer-owned? bounds (PointerAddressOf _ _ base index) =
+  scalar-exact-home-type? bounds ScalarPtr base and scalar-exact-home-type? bounds ScalarI64 index
+scalar-pointer-owned? bounds (PointerRead _ base) = scalar-exact-home-type? bounds ScalarPtr base
+scalar-pointer-owned? bounds (PointerWrite representation base value) =
+  scalar-exact-home-type? bounds ScalarPtr base and scalar-exact-home-type? bounds representation value
+scalar-pointer-owned? bounds (PointerReadSmall _ _ base) = scalar-exact-home-type? bounds ScalarPtr base
+scalar-pointer-owned? bounds (PointerWriteSmall _ base value) =
+  scalar-exact-home-type? bounds ScalarPtr base and scalar-exact-home-type? bounds ScalarI64 value
+scalar-pointer-owned? bounds (PointerGatherQWords _ base offsets) =
+  scalar-exact-home-type? bounds ScalarPtr base and scalar-exact-home-type? bounds (ScalarVector256 I64x4) offsets
+
+scalar-variadic-homes-owned? : ScalarFrameBounds → List ScalarType → List EffectiveAddress → Bool
+scalar-variadic-homes-owned? _ [] [] = True
+scalar-variadic-homes-owned? bounds (representation ∷ types) (home ∷ homes) =
+  scalar-exact-home-type? bounds representation home and scalar-variadic-homes-owned? bounds types homes
+scalar-variadic-homes-owned? _ _ _ = False
+
+scalar-variadic-target-owned? : ScalarFrameBounds → Maybe EffectiveAddress → Bool
+scalar-variadic-target-owned? _ Nothing = True
+scalar-variadic-target-owned? bounds (Just home) = scalar-exact-home-type? bounds ScalarPtr home
+
+scalar-machine-owned? : ScalarFrameBounds → ScalarCallState → ScalarMachine → Bool
+scalar-machine-owned? bounds ScalarIdle (ScalarVariadicInvoke _ target named tail homes) =
+  scalar-variadic-types? (named ++ tail) and nat-leq? (length (named ++ tail)) 256 and
+  scalar-variadic-target-owned? bounds target and scalar-variadic-homes-owned? bounds (named ++ tail) homes
+scalar-machine-owned? _ ScalarIdle (ScalarVAInit frame named) =
+  scalar-variadic-types? named and nat-leq? frame 1048368
+scalar-machine-owned? bounds ScalarIdle (ScalarVARead representation cursor) =
+  scalar-vaarg-type? representation and scalar-exact-home-type? bounds ScalarPtr cursor
+scalar-machine-owned? bounds ScalarIdle (ScalarVACopyHomes destination source) =
+  scalar-exact-home-type? bounds ScalarPtr destination and scalar-exact-home-type? bounds ScalarPtr source
+scalar-machine-owned? _ ScalarIdle (ScalarCodeAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarGOTCodeAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarDataAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarGOTDataAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarDataRead _ _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarGOTDataRead _ _) = True
+scalar-machine-owned? bounds ScalarIdle (ScalarDataWrite _ representation home) =
+  pointer-home? representation home and scalar-exact-home-type? bounds representation home
+scalar-machine-owned? bounds ScalarIdle (ScalarGOTDataWrite _ representation home) =
+  pointer-home? representation home and scalar-exact-home-type? bounds representation home
+scalar-machine-owned? _ ScalarIdle (ScalarTLSDataAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarTLSIEDataAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarTLSGDDataAddress _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarTLSDataRead _ _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarTLSIEDataRead _ _) = True
+scalar-machine-owned? _ ScalarIdle (ScalarTLSGDDataRead _ _) = True
+scalar-machine-owned? bounds ScalarIdle (ScalarTLSDataWrite _ representation home) =
+  pointer-home? representation home and scalar-exact-home-type? bounds representation home
+scalar-machine-owned? bounds ScalarIdle (ScalarTLSIEDataWrite _ representation home) =
+  pointer-home? representation home and scalar-exact-home-type? bounds representation home
+scalar-machine-owned? bounds ScalarIdle (ScalarTLSGDDataWrite _ representation home) =
+  pointer-home? representation home and scalar-exact-home-type? bounds representation home
+scalar-machine-owned? bounds ScalarIdle (ScalarExternalMemory instruction) =
+  pointer-machine-shape? instruction and scalar-pointer-owned? bounds instruction
+scalar-machine-owned? bounds state (ScalarSSE instruction) = scalar-sse-owned? bounds state instruction
+scalar-machine-owned? bounds state (ScalarPacked instruction) = scalar-packed-owned? bounds state instruction
+scalar-machine-owned? bounds state (ScalarWide instruction) =
+  wide-instruction-admitted? instruction and scalar-wide-owned? bounds state instruction
+scalar-machine-owned? bounds state (ScalarWideAssign producer destination) =
+  wide-producer? producer and wide-instruction-admitted? producer and scalar-wide-owned? bounds state producer and
+  wide-address? destination and scalar-address-owned? bounds state True 32 destination
+| Architectural moves are whole-width and cannot alias a scalar home.
+| Both clearing operations are forbidden during live outgoing staging.
+scalar-machine-owned? bounds state (ScalarYMMRead _ address) =
+  scalar-address-owned? bounds state False 32 address
+scalar-machine-owned? bounds state (ScalarYMMWrite address _) =
+  scalar-address-owned? bounds state True 32 address
+scalar-machine-owned? _ ScalarIdle ScalarYMMToPair = True
+scalar-machine-owned? _ ScalarIdle ScalarClearUpper = True
+scalar-machine-owned? bounds ScalarIdle (ScalarPopcountHome _ address) =
+  scalar-address-owned? bounds ScalarIdle False 8 address
+scalar-machine-owned? bounds state (ScalarLoadWord register address) =
+  is-caller-saved? register and scalar-address-owned? bounds state False 8 address
+scalar-machine-owned? bounds state (ScalarStoreWord address register) =
+  is-caller-saved? register and scalar-address-owned? bounds state True 8 address
+scalar-machine-owned? _ ScalarIdle (ScalarFusedNarrow form _) = fused-narrow? form
+scalar-machine-owned? bounds ScalarIdle (ScalarFusedWide _ left right addend) =
+  scalar-address-owned? bounds ScalarIdle False 32 left and
+  scalar-address-owned? bounds ScalarIdle False 32 right and scalar-address-owned? bounds ScalarIdle False 32 addend
+scalar-machine-owned? bounds ScalarIdle (ScalarFusedWideAssign _ left right addend dest) =
+  scalar-address-owned? bounds ScalarIdle False 32 left and scalar-address-owned? bounds ScalarIdle False 32 right and
+  scalar-address-owned? bounds ScalarIdle False 32 addend and scalar-address-owned? bounds ScalarIdle True 32 dest
+scalar-machine-owned? bounds ScalarIdle (ScalarQwordBinary width _ left right) =
+  qword-home? width left and qword-home? width right and
+  scalar-exact-home-type? bounds (qword-scalar-type width) left and
+  scalar-exact-home-type? bounds (qword-scalar-type width) right
+scalar-machine-owned? bounds ScalarIdle (ScalarQwordDivideConstant width _ operand bits) =
+  qword-home? width operand and qword-literal? width bits and
+  scalar-exact-home-type? bounds (qword-scalar-type width) operand
+scalar-machine-owned? bounds ScalarIdle (ScalarConvertHome kind width source) =
+  convert-private-home? source and scalar-exact-home-type? bounds (scalar-convert-input width kind) source
+scalar-machine-owned? bounds ScalarIdle (ScalarQwordConvert width kind source) =
+  qword-home? width source and scalar-exact-home-type? bounds (qword-convert-input width kind) source
+scalar-machine-owned? bounds ScalarIdle (ScalarTrigHome width _ source) =
+  convert-private-home? source and scalar-exact-home-type? bounds (scalar-float-type width) source
+scalar-machine-owned? _ ScalarIdle (ScalarConstantDivision _ bits) = fits-unsigned? 8 bits
+scalar-machine-owned? _ _ (ScalarWordInstruction instruction) = typed-word-instruction-admitted? instruction
+scalar-machine-owned? _ _ (ScalarWordBits value) = fits-unsigned? 8 value
+scalar-machine-owned? _ _ (ScalarPredicateWord _) = True
+scalar-machine-owned? _ _ _ = False
+
+scalar-source-call-order : List ScalarExpression → List String
+scalar-source-call-order [] = []
+scalar-source-call-order (ScalarCall name _ ∷ rest) = name ∷ scalar-source-call-order rest
+scalar-source-call-order (ScalarIndirectCall prototype _ _ ∷ rest) = prototype ∷ scalar-source-call-order rest
+scalar-source-call-order (_ ∷ rest) = scalar-source-call-order rest
+
+scalar-call-size : List ScalarSignature → String → Maybe Nat
+scalar-call-size signatures name =
+  scalar-find-signature name signatures
+    | Nothing = Nothing
+    | Just signature = Just (scalar-outgoing-size (scalar-classify (scalar-signature-params signature)))
+
+| Argument staging is deliberately a closed set of moves. A wide local
+| macro may implicitly clear upper halves and is never legal here.
+scalar-stage-steps : List ScalarType → List ScalarLocation → List ScalarStageStep
+scalar-stage-steps [] [] = []
+scalar-stage-steps (_ ∷ types) (ScalarGPR reg ∷ locations) =
+  StageWordRead reg ∷ scalar-stage-steps types locations
+scalar-stage-steps (representation ∷ types) (ScalarXMM reg ∷ locations) =
+  StageVectorRead (scalar-type-bytes representation) reg ∷ scalar-stage-steps types locations
+scalar-stage-steps (representation ∷ types) (ScalarYMM reg ∷ locations) =
+  StageVectorRead (scalar-type-bytes representation) reg ∷ scalar-stage-steps types locations
+scalar-stage-steps (ScalarI64 ∷ types) (ScalarStack slot ∷ locations) =
+  [StageWordRead RAX,StageWordStore (nat-mul 8 slot)] ++ scalar-stage-steps types locations
+scalar-stage-steps (ScalarPtr ∷ types) (ScalarStack slot ∷ locations) =
+  [StageWordRead RAX,StageWordStore (nat-mul 8 slot)] ++ scalar-stage-steps types locations
+scalar-stage-steps (representation ∷ types) (ScalarStack slot ∷ locations) =
+  let width = scalar-type-bytes representation in
+  [StageVectorRead width XMM15,StageVectorStore width (nat-mul 8 slot)] ++ scalar-stage-steps types locations
+scalar-stage-steps _ _ = []
+
+scalar-expected-stage : List ScalarType → List ScalarStageStep
+scalar-expected-stage params = scalar-stage-steps params (scalar-argument-locations (scalar-classify params))
+
+| Each source must be a typed local home, never an incoming stack slot or
+| an uninitialised outgoing area. Ownership and the following shape check
+| have separate duties: width/scope versus exact destination ordering.
+scalar-stage-match? : ScalarStageStep → ScalarMachine → Bool
+scalar-stage-match? (StageWordRead expected) (ScalarLoadWord actual (BaseAddress RBP (negsuc _))) =
+  register=? expected actual
+scalar-stage-match? (StageVectorRead bytes expected) (ScalarSSE (ScalarMove width actual (FPMemorySource (BaseAddress RBP (negsuc _))))) =
+  nat-equal? bytes (fp-byte-width width) and xmm-equal? expected actual
+scalar-stage-match? (StageVectorRead 16 expected) (ScalarPacked (PackedLoad actual (BaseAddress RBP (negsuc _)))) =
+  xmm-equal? expected actual
+scalar-stage-match? (StageVectorRead 32 expected) (ScalarYMMRead actual (BaseAddress RBP (negsuc _))) =
+  xmm-equal? expected actual
+scalar-stage-match? (StageWordStore expected) (ScalarStoreWord (BaseAddress RSP (pos actual)) RAX) =
+  nat-equal? expected actual
+scalar-stage-match? (StageVectorStore bytes expected) (ScalarSSE (ScalarStore width (BaseAddress RSP (pos actual)) XMM15)) =
+  nat-equal? bytes (fp-byte-width width) and nat-equal? expected actual
+scalar-stage-match? (StageVectorStore 16 expected) (ScalarPacked (PackedStore (BaseAddress RSP (pos actual)) XMM15)) =
+  nat-equal? expected actual
+scalar-stage-match? (StageVectorStore 32 expected) (ScalarYMMWrite (BaseAddress RSP (pos actual)) XMM15) =
+  nat-equal? expected actual
+scalar-stage-match? _ _ = False
+
+scalar-staging-operation? : ScalarMachine → Bool
+scalar-staging-operation? (ScalarLoadWord _ _) = True
+scalar-staging-operation? (ScalarStoreWord _ _) = True
+scalar-staging-operation? (ScalarSSE (ScalarMove _ _ _)) = True
+scalar-staging-operation? (ScalarSSE (ScalarStore _ _ _)) = True
+scalar-staging-operation? (ScalarPacked (PackedLoad _ _)) = True
+scalar-staging-operation? (ScalarPacked (PackedStore _ _)) = True
+scalar-staging-operation? (ScalarYMMRead _ _) = True
+scalar-staging-operation? (ScalarYMMWrite _ _) = True
+scalar-staging-operation? _ = False
+
+scalar-staging-state? : ScalarCallState → Bool
+scalar-staging-state? (ScalarStaging _ _) = True
+scalar-staging-state? (ScalarAlignedStaging _ _) = True
+scalar-staging-state? (ScalarCheckedStaging _ _ _ _) = True
+scalar-staging-state? _ = False
+
+scalar-after-call : ScalarSignature → Nat → Bool → ScalarCallState
+scalar-after-call signature size aligned
+  | scalar-wide? (scalar-signature-result signature) -> ScalarWideReturned size aligned
+  | aligned -> ScalarAlignedReturned size
+  | otherwise -> ScalarReturned size
+
+scalar-audit-machine-tail : List ScalarSignature → ScalarFrameBounds → Nat → ScalarCallState →
+                            List String → List ScalarMachine → Either ScalarAuditError ()
+scalar-audit-machine-tail _ _ _ ScalarIdle [] [(ScalarLeaveFrame)] = Right ()
+scalar-audit-machine-tail _ _ _ ScalarIdle (_ ∷ _) [(ScalarLeaveFrame)] = Left ScalarAuditMissingCall
+scalar-audit-machine-tail _ _ _ _ _ [] = Left ScalarAuditWrongEpilogue
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarEnterFrame _ ∷ _) = Left (ScalarAuditUnexpectedFrame ordinal)
+scalar-audit-machine-tail _ _ _ _ _ (ScalarLeaveFrame ∷ _) = Left ScalarAuditUnfinishedCall
+scalar-audit-machine-tail signatures bounds ordinal ScalarIdle (name ∷ calls) (ScalarReserveStack size ∷ rest)
+  | nat-less? 1048576 size -> Left (ScalarAuditReservation ordinal)
+  | otherwise ->
+      scalar-find-signature name signatures
+        | Nothing = Left (ScalarAuditCallOrder ordinal name)
+        | Just signature =
+            let params = scalar-signature-params signature in
+            let expected = scalar-outgoing-size (scalar-classify params) in
+            (nat-equal? size expected and not (scalar-wide-stack? (scalar-classify params)))
+              | False = Left (ScalarAuditReservation ordinal)
+              | True =
+                  scalar-audit-machine-tail signatures bounds (S ordinal)
+                    (ScalarCheckedStaging size False (scalar-parameter-slots params) (scalar-expected-stage params)) (name ∷ calls) rest
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarReserveStack _ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal ScalarIdle (name ∷ calls) (ScalarReserveAlignedStack size ∷ rest)
+  | not (scalar-valid-wide-reserve? size) -> Left (ScalarAuditReservation ordinal)
+  | otherwise ->
+      scalar-find-signature name signatures
+        | Nothing = Left (ScalarAuditCallOrder ordinal name)
+        | Just signature =
+            let params = scalar-signature-params signature in
+            let plan = scalar-classify params in
+            (scalar-wide-stack? plan and nat-equal? size (scalar-outgoing-size plan))
+              | False = Left (ScalarAuditReservation ordinal)
+              | True =
+                  scalar-audit-machine-tail signatures bounds (S ordinal)
+                    (ScalarCheckedStaging size True (scalar-parameter-slots params) (scalar-expected-stage params)) (name ∷ calls) rest
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarReserveAlignedStack _ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarCheckedStaging size aligned _ []) (name ∷ calls) (ScalarDirectCall target ∷ rest)
+  | not (primStringEquality name target) -> Left (ScalarAuditCallOrder ordinal target)
+  | otherwise ->
+      scalar-find-signature target signatures
+        | Nothing = Left (ScalarAuditCallOrder ordinal target)
+        | Just signature
+          | nat-equal? size (scalar-outgoing-size (scalar-classify (scalar-signature-params signature))) ->
+              scalar-audit-machine-tail signatures bounds (S ordinal) (scalar-after-call signature size aligned) calls rest
+          | otherwise -> Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarCheckedStaging size aligned _ []) (name ∷ calls) (ScalarIndirectTarget prototype home ∷ rest)
+  | not (primStringEquality name prototype) -> Left (ScalarAuditCallOrder ordinal prototype)
+  | not (scalar-exact-home-type? bounds ScalarPtr home) -> Left (ScalarAuditMemoryOrRegister ordinal)
+  | otherwise ->
+      scalar-find-signature prototype signatures
+        | Nothing = Left (ScalarAuditCallOrder ordinal prototype)
+        | Just signature
+          | nat-equal? size (scalar-outgoing-size (scalar-classify (scalar-signature-params signature))) ->
+              scalar-audit-machine-tail signatures bounds (S ordinal) (scalar-after-call signature size aligned) calls rest
+          | otherwise -> Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarIndirectTarget prototype _ ∷ _) =
+  Left (ScalarAuditCallOrder ordinal prototype)
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarDirectCall target ∷ _) =
+  Left (ScalarAuditCallOrder ordinal target)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarReturned size) calls (ScalarReleaseStack released ∷ rest)
+  | nat-equal? size released ->
+      scalar-audit-machine-tail signatures bounds (S ordinal) ScalarIdle calls rest
+  | otherwise -> Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarWideReturned size False) calls (ScalarReleaseStack released ∷ rest)
+  | nat-equal? size released ->
+      scalar-audit-machine-tail signatures bounds (S ordinal) ScalarNeedWideResult calls rest
+  | otherwise -> Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarReleaseStack _ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarAlignedReturned size) calls (ScalarReleaseAlignedStack released ∷ rest)
+  | nat-equal? size released ->
+      scalar-audit-machine-tail signatures bounds (S ordinal) ScalarIdle calls rest
+  | otherwise -> Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarWideReturned size True) calls (ScalarReleaseAlignedStack released ∷ rest)
+  | nat-equal? size released ->
+      scalar-audit-machine-tail signatures bounds (S ordinal) ScalarNeedWideResult calls rest
+  | otherwise -> Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarReleaseAlignedStack _ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal (ScalarReturned _) _ (_ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal (ScalarAlignedReturned _) _ (_ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal (ScalarWideReturned _ _) _ (_ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal ScalarNeedWideResult calls (ScalarYMMToPair ∷ rest) =
+  scalar-audit-machine-tail signatures bounds (S ordinal) ScalarIdle calls rest
+scalar-audit-machine-tail signatures bounds ordinal ScalarNeedWideResult calls (ScalarYMMCaptureHome address ∷ rest)
+  | not (scalar-address-owned? bounds ScalarIdle True 32 address) -> Left (ScalarAuditMemoryOrRegister ordinal)
+  | otherwise -> scalar-audit-machine-tail signatures bounds (S ordinal) ScalarIdle calls rest
+scalar-audit-machine-tail _ _ ordinal ScalarNeedWideResult _ (_ ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail _ _ ordinal _ _ (ScalarYMMToPair ∷ _) = Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal (ScalarCheckedStaging size aligned slots (expected ∷ pending)) calls (instruction ∷ rest)
+  | not (scalar-stage-match? expected instruction) -> Left (ScalarAuditReservation ordinal)
+  | not (scalar-machine-owned? bounds (ScalarCheckedStaging size aligned slots pending) instruction) ->
+      Left (ScalarAuditMemoryOrRegister ordinal)
+  | otherwise ->
+      scalar-audit-machine-tail signatures bounds (S ordinal)
+        (ScalarCheckedStaging size aligned slots pending) calls rest
+scalar-audit-machine-tail _ _ ordinal (ScalarCheckedStaging _ _ _ []) _ (_ ∷ _) =
+  Left (ScalarAuditReservation ordinal)
+scalar-audit-machine-tail signatures bounds ordinal state calls (instruction ∷ rest)
+  | scalar-staging-state? state and not (scalar-staging-operation? instruction) -> Left (ScalarAuditReservation ordinal)
+  | not (scalar-machine-owned? bounds state instruction) -> Left (ScalarAuditMemoryOrRegister ordinal)
+  | otherwise -> scalar-audit-machine-tail signatures bounds (S ordinal) state calls rest
+
+scalar-audit-checked : List ScalarSignature → ScalarFunction → ScalarContext → Nat →
+                       List ScalarMachine → Either ScalarAuditError ()
+scalar-audit-checked signatures source context bytes instructions
+  | not (nat-equal? bytes (scalar-home-frame-bytes (scalar-home-plan (scalar-context-params context) (scalar-context-locals context)))) ->
+      Left ScalarAuditWrongPrologue
+  | otherwise ->
+      scalar-audit-machine-tail signatures (scalar-audit-bounds context) 1 ScalarIdle (scalar-source-call-order (scalar-expressions source)) instructions
+        | Left err = Left err
+        | Right _ =
+            let plan = scalar-home-plan (scalar-context-params context) (scalar-context-locals context) in
+            (if (and (external-effects=? (external-source-effects plan (scalar-expressions source))
+                         (external-machine-effects instructions))
+                     (external-arguments-match? plan (scalar-expressions source) instructions))
+                (Right ())
+                (Left ScalarAuditExternalSchedule))
+
+audit-scalar-machine : List ScalarSignature → ScalarFunction → List ScalarMachine →
+                       Either ScalarAuditError ()
+audit-scalar-machine signatures source (ScalarEnterFrame bytes ∷ ScalarVASave ordinary ∷ instructions)
+  | not (scalar-variadic? source and nat-equal? bytes (variadic-frame-size True ordinary)) -> Left ScalarAuditWrongPrologue
+  | otherwise ->
+      scalar-check-function signatures source
+        | Left _ = Left ScalarAuditWrongPrologue
+        | Right checked = scalar-audit-checked signatures source (scalar-checked-context checked) ordinary instructions
+audit-scalar-machine signatures source (ScalarEnterFrame bytes ∷ instructions)
+  | scalar-variadic? source -> Left ScalarAuditWrongPrologue
+  | otherwise ->
+      scalar-check-function signatures source
+        | Left _ = Left ScalarAuditWrongPrologue
+        | Right checked = scalar-audit-checked signatures source (scalar-checked-context checked) bytes instructions
+audit-scalar-machine _ _ _ = Left ScalarAuditWrongPrologue

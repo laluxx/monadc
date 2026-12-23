@@ -28,6 +28,7 @@
 #ifndef MONAD_DEBUGGER_H
 #define MONAD_DEBUGGER_H
 
+#include "printf_format.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -38,7 +39,7 @@ extern "C" {
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define DBG_PRINTF_LIKE(fmt_index, first_arg) \
-       __attribute__((format(printf, fmt_index, first_arg)))
+       __attribute__((format(MONAD_PRINTF, fmt_index, first_arg)))
 #else
 #  define DBG_PRINTF_LIKE(fmt_index, first_arg)
 #endif

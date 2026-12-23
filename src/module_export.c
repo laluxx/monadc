@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static char *dup(const char *s) {
+static char *copy_text(const char *s) {
     if (!s) return NULL;
     char *r = malloc(strlen(s) + 1);
     strcpy(r, s);
@@ -27,7 +27,7 @@ char *manifest_mangle(const char *module_name, const char *local_name) {
 
 ExportManifest *manifest_create(const char *module_name) {
     ExportManifest *m = calloc(1, sizeof(ExportManifest));
-    m->module_name = dup(module_name);
+    m->module_name = copy_text(module_name);
     m->entry_capacity = 8;
     m->entries = malloc(sizeof(ExportEntry) * m->entry_capacity);
     return m;
@@ -64,8 +64,8 @@ void manifest_add_var(ExportManifest *m, const char *local_name,
                       int arr_size, int arr_elem_kind) {
     ExportEntry *e = new_entry(m);
     e->kind         = EXPORT_ENTRY_VAR;
-    e->local_name   = dup(local_name);
-    e->mangled_name = dup(mangled_name);
+    e->local_name   = copy_text(local_name);
+    e->mangled_name = copy_text(mangled_name);
     e->type_kind    = type_kind;
     e->arr_size     = arr_size;
     e->arr_elem_kind = arr_elem_kind;
@@ -76,14 +76,14 @@ void manifest_add_func(ExportManifest *m, const char *local_name,
                        ExportParamDesc *params, int param_count) {
     ExportEntry *e = new_entry(m);
     e->kind         = EXPORT_ENTRY_FUNC;
-    e->local_name   = dup(local_name);
-    e->mangled_name = dup(mangled_name);
+    e->local_name   = copy_text(local_name);
+    e->mangled_name = copy_text(mangled_name);
     e->type_kind    = ret_kind;
     e->param_count  = param_count;
     if (param_count > 0) {
         e->params = malloc(sizeof(ExportParamDesc) * param_count);
         for (int i = 0; i < param_count; i++) {
-            e->params[i].name      = dup(params[i].name);
+            e->params[i].name      = copy_text(params[i].name);
             e->params[i].type_kind = params[i].type_kind;
         }
     }

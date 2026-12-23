@@ -976,9 +976,13 @@ bool build_link_executable(BuildContext *build_ctx, const char *output_name,
   char *runtime_archive = build_runtime_archive_path();
   char *live_archive = build_live_archive_path(runtime_archive);
   char llvm_flags[1024] = "";
-  FILE *llvm_pipe = popen("(llvm-config --ldflags; llvm-config --libs core "
-                          "orcjit native passes; llvm-config --system-libs)",
-                          "r");
+  /* Only the live compiler/JIT archive refers to LLVM. */
+  FILE *llvm_pipe =
+      live_archive
+          ? popen("(llvm-config --ldflags && llvm-config --libs core "
+                  "orcjit native passes && llvm-config --system-libs)",
+                  "r")
+          : NULL;
   if (llvm_pipe) {
     size_t used = fread(llvm_flags, 1, sizeof(llvm_flags) - 1, llvm_pipe);
     pclose(llvm_pipe);
@@ -1001,7 +1005,12 @@ bool build_link_executable(BuildContext *build_ctx, const char *output_name,
   strcat(cmd, llvm_flags);
   strcat(cmd, " -lm -lgmp");
   if (live_archive)
+#if defined(_WIN32)
+    /* -rdynamic is an ELF option; the MinGW gcc rejects it. */
+    strcat(cmd, " -lreadline -lclang");
+#else
     strcat(cmd, " -lreadline -lclang -rdynamic");
+#endif
   strcat(cmd, host_no_pie_flag);
   free(live_archive);
   free(runtime_archive);

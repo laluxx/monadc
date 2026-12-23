@@ -23,8 +23,21 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from optimize_cycle37 import R64, rex, modrm, run, MASK64
+from optimize_cycle39 import MASK64, run
 from optimize_cycle41 import WRAPPER
+
+R64 = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi',
+       'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
+
+
+def rex(w=0, r=0, x=0, b=0):
+    return 0x40 | (w << 3) | (((r >> 3) & 1) << 2) | \
+        (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+
+
+def modrm(mod, reg, rm):
+    return ((mod & 3) << 6) | ((reg & 7) << 3) | (rm & 7)
+
 
 SHIFT = {'rol': 0, 'ror': 1, 'shl': 4, 'shr': 5, 'sar': 7}
 DIVISION = ('sq', 'sr', 'uq', 'ur')

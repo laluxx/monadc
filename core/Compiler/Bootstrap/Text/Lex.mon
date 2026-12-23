@@ -137,71 +137,75 @@ block-close? depth opened (c ∷ rest) at =
   else skip-block (S depth) opened (c ∷ rest) at
 
 
-;;; IV. Lexical driver; recursive calls consume >=1 scalar
+;;; IV. One-step lexical decisions; only the driver recurses
+
+data LexStep :: Set
+  SkipLex : List Char → TextPosition → LexStep
+  EmitLex : TextTokenKind → TextPosition → TextPosition → List Char → LexStep
+
+lex-minus-step : List Char → TextPosition → TextPosition → LexStep
+lex-minus-step [] begin after = EmitLex MinusToken begin after []
+lex-minus-step (c ∷ rest) begin after =
+  if scalar-code c == 62
+  then EmitLex (PunctuationToken Arrow) begin
+              (next-scalar after 62) rest
+  else if scalar-code c == 45
+       then skip-line rest (next-scalar after 45)
+         | Run suffix at = SkipLex suffix at
+       else EmitLex MinusToken begin after (c ∷ rest)
+
+lex-open-block-step : List Char → TextPosition → TextPosition →
+                      Either TextFrontendError LexStep
+lex-open-block-step [] begin _ = Left (UnexpectedScalar begin 123)
+lex-open-block-step (c ∷ rest) begin after =
+  if scalar-code c == 45
+  then skip-block 1 begin rest (next-scalar after 45)
+    | Left err = Left err
+    | Right (Run suffix at) = Right (SkipLex suffix at)
+  else Left (UnexpectedScalar begin 123)
+
+lex-step : Char → List Char → TextPosition → Nat →
+           Either TextFrontendError LexStep
+lex-step c rest at code =
+  if layout? code then Right (SkipLex rest (next-scalar at code))
+  else if identifier-first? code then
+    collect-word rest (next-scalar at code) [c]
+      | CollectedWord name suffix finish =
+          Right (EmitLex (WordToken (primStringFromList name))
+                         at finish suffix)
+  else if ascii-digit? code then
+    collect-digits rest (next-scalar at code) (code - 48)
+      | CollectedDigits value suffix finish =
+          Right (EmitLex (NumberToken value) at finish suffix)
+  else if code == 58 then
+    Right (EmitLex (PunctuationToken Colon) at (next-scalar at code) rest)
+  else if code == 61 then
+    Right (EmitLex (PunctuationToken Equals) at (next-scalar at code) rest)
+  else if code == 40 then
+    Right (EmitLex (PunctuationToken LeftParen) at (next-scalar at code) rest)
+  else if code == 41 then
+    Right (EmitLex (PunctuationToken RightParen) at (next-scalar at code) rest)
+  else if code == 44 then
+    Right (EmitLex (PunctuationToken Comma) at (next-scalar at code) rest)
+  else if code == 59 then
+    Right (EmitLex (PunctuationToken Semicolon) at (next-scalar at code) rest)
+  else if code == 45 then
+    Right (lex-minus-step rest at (next-scalar at code))
+  else if code == 123 then
+    lex-open-block-step rest at (next-scalar at code)
+  else Left (UnexpectedScalar at code)
 
 lex-chars : List Char → TextPosition →
             Either TextFrontendError (List TextToken)
 lex-chars [] _ = Right []
 lex-chars (c ∷ rest) at =
-  lex-character c rest at (scalar-code c)
-
-lex-character : Char → List Char → TextPosition → Nat →
-                Either TextFrontendError (List TextToken)
-lex-character c rest at code =
-  if layout? code then lex-chars rest (next-scalar at code)
-  else if identifier-first? code then
-    collect-word rest (next-scalar at code) [c]
-      | CollectedWord name suffix finish =
-          lex-emit (WordToken (primStringFromList name))
-                   at finish suffix
-  else if ascii-digit? code then
-    collect-digits rest (next-scalar at code) (code - 48)
-      | CollectedDigits value suffix finish =
-          lex-emit (NumberToken value) at finish suffix
-  else if code == 58 then
-    lex-emit (PunctuationToken Colon) at (next-scalar at code) rest
-  else if code == 61 then
-    lex-emit (PunctuationToken Equals) at (next-scalar at code) rest
-  else if code == 40 then
-    lex-emit (PunctuationToken LeftParen) at (next-scalar at code) rest
-  else if code == 41 then
-    lex-emit (PunctuationToken RightParen) at (next-scalar at code) rest
-  else if code == 44 then
-    lex-emit (PunctuationToken Comma) at (next-scalar at code) rest
-  else if code == 59 then
-    lex-emit (PunctuationToken Semicolon) at (next-scalar at code) rest
-  else if code == 45 then lex-minus rest (next-scalar at code)
-  else if code == 123 then lex-open-block rest at (next-scalar at code)
-  else Left (UnexpectedScalar at code)
-
-lex-emit : TextTokenKind → TextPosition → TextPosition → List Char →
-           Either TextFrontendError (List TextToken)
-lex-emit kind first last rest =
-  lex-chars rest last
+  lex-step c rest at (scalar-code c)
     | Left error = Left error
-    | Right tokens = Right (Token kind (Between first last) ∷ tokens)
-
-lex-minus : List Char → TextPosition → TextPosition →
-            Either TextFrontendError (List TextToken)
-lex-minus [] begin after = lex-emit MinusToken begin after []
-lex-minus (c ∷ rest) begin after =
-  if scalar-code c == 62
-  then lex-emit (PunctuationToken Arrow) begin
-                (next-scalar after 62) rest
-  else if scalar-code c == 45
-       then skip-line rest (next-scalar after 45)
-         | Run suffix at = lex-chars suffix at
-       else lex-emit MinusToken begin after (c ∷ rest)
-
-lex-open-block : List Char → TextPosition → TextPosition →
-                 Either TextFrontendError (List TextToken)
-lex-open-block [] begin _ = Left (UnexpectedScalar begin 123)
-lex-open-block (c ∷ rest) begin after =
-  if scalar-code c == 45
-  then skip-block 1 begin rest (next-scalar after 45)
-    | Left err = Left err
-    | Right (Run suffix at) = lex-chars suffix at
-  else Left (UnexpectedScalar begin 123)
+    | Right (SkipLex suffix next) = lex-chars suffix next
+    | Right (EmitLex kind first last suffix) =
+        lex-chars suffix last
+          | Left error = Left error
+          | Right tokens = Right (Token kind (Between first last) ∷ tokens)
 
 lex-monad-text : String → Either TextFrontendError (List TextToken)
 lex-monad-text text = lex-chars (primStringToList text) (At 0 1 1)

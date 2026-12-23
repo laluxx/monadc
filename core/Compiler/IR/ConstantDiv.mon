@@ -1,0 +1,196 @@
+;;; ConstantDiv.mon --- integer division semantics and exact reciprocal plans.
+;;; Divisor payloads are ordinary 64-bit words. Signed operations interpret
+;;; them in two's complement, truncate toward zero, and retain AMD64 #DE
+;;; for zero and the signed minimum/-1 quotient AND remainder.
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Maybe
+import Data.Nat
+import Data.Maybe
+import Compiler.IR.Operation
+import Compiler.Support.Bytes
+
+module Compiler.IR.ConstantDiv where
+
+data ConstantDivKind :: Set
+  ConstantUnsignedQuot : ConstantDivKind
+  ConstantUnsignedRem : ConstantDivKind
+  ConstantSignedQuot : ConstantDivKind
+  ConstantSignedRem : ConstantDivKind
+
+constant-div-kind : Operation → Maybe ConstantDivKind
+constant-div-kind WordUnsignedQuot = Just ConstantUnsignedQuot
+constant-div-kind WordUnsignedRem = Just ConstantUnsignedRem
+constant-div-kind WordSignedQuot = Just ConstantSignedQuot
+constant-div-kind WordSignedRem = Just ConstantSignedRem
+constant-div-kind _ = Nothing
+
+constant-signed? : ConstantDivKind → Bool
+constant-signed? ConstantSignedQuot = True
+constant-signed? ConstantSignedRem = True
+constant-signed? _ = False
+
+constant-remainder? : ConstantDivKind → Bool
+constant-remainder? ConstantUnsignedRem = True
+constant-remainder? ConstantSignedRem = True
+constant-remainder? _ = False
+
+magic-modulus : Nat
+magic-modulus = 18446744073709551616
+
+magic-max : Nat
+magic-max = 18446744073709551615
+
+magic-sign : Nat
+magic-sign = 9223372036854775808
+
+constant-negative? : ConstantDivKind → Nat → Bool
+constant-negative? kind bits = constant-signed? kind and nat-leq? magic-sign bits
+
+constant-magnitude : ConstantDivKind → Nat → Nat
+constant-magnitude kind bits
+  | constant-negative? kind bits -> nat-sub magic-modulus bits
+  | otherwise -> bits
+
+constant-negate-word : Nat → Nat
+constant-negate-word 0 = 0
+constant-negate-word value = nat-sub magic-modulus value
+
+constant-traps? : ConstantDivKind → Nat → Nat → Bool
+constant-traps? kind value divisor =
+  nat-equal? divisor 0 or
+  (constant-signed? kind and nat-equal? value magic-sign and nat-equal? divisor magic-max)
+
+constant-result-sign? : ConstantDivKind → Nat → Nat → Bool
+constant-result-sign? kind value divisor
+  | constant-remainder? kind -> constant-negative? kind value
+  | constant-negative? kind value -> not (constant-negative? kind divisor)
+  | otherwise -> constant-negative? kind divisor
+
+constant-unsigned-result : ConstantDivKind → Division → Nat
+constant-unsigned-result kind (Divided quotient remainder)
+  | constant-remainder? kind -> remainder
+  | otherwise -> quotient
+
+| Mathematical source oracle. Nothing is an architecturally trapping
+| division or an invalid word, NOT an arbitrary zero result.
+constant-div-model : ConstantDivKind → Nat → Nat → Maybe Nat
+constant-div-model kind value divisor
+  | not (fits-unsigned? 8 value and fits-unsigned? 8 divisor) -> Nothing
+  | constant-traps? kind value divisor -> Nothing
+  | otherwise ->
+      let magnitude = constant-unsigned-result kind (divide-positive
+        (constant-magnitude kind value) (constant-magnitude kind divisor)) in
+      if constant-result-sign? kind value divisor
+      then Just (constant-negate-word magnitude)
+      else Just magnitude
+
+;;; Granlund-Montgomery unsigned plan, constructed with arbitrary Nat
+;;; arithmetic. No host 128-bit overflow or masked 64-bit shift.
+data MagicPlan :: Set
+  MagicIdentity : MagicPlan
+  MagicShift : Nat → MagicPlan
+  MagicMultiply : Nat → Nat → MagicPlan
+  MagicAddMultiply : Nat → Nat → MagicPlan
+  MagicHardware : MagicPlan
+
+magic-power : Nat → Nat
+magic-power Z = 1
+magic-power (S power) = nat-mul 2 (magic-power power)
+
+magic-log-loop : Nat → Nat → Nat → Nat → Nat
+magic-log-loop Z _ _ exponent = exponent
+magic-log-loop (S fuel) divisor power exponent
+  | nat-leq? divisor power -> exponent
+  | otherwise -> magic-log-loop fuel divisor (nat-mul 2 power) (S exponent)
+
+magic-ceil-log : Nat → Nat
+magic-ceil-log divisor = magic-log-loop 64 divisor 1 0
+
+magic-ceiling-quotient : Nat → Nat → Nat
+magic-ceiling-quotient numerator divisor =
+  divide-positive numerator divisor
+    | Divided quotient 0 = quotient
+    | Divided quotient _ = S quotient
+
+| Certificate: M*d >= P, M*d < P+d, maxword*(M*d-P) < P.
+| For every 0 <= n < 2^64 the latter implies n*M/P differs
+| from n/d by less than 1/d, so floor(n*M/P)=floor(n/d).
+| Direct uses P=2^(64+s). Add uses M=2^64+m, P=2^(65+s)
+| and floor((n+mulhi(n,m))/2) followed by s logical shifts.
+magic-reciprocal-valid? : Nat → Nat → Nat → Bool
+magic-reciprocal-valid? divisor multiplier power =
+  let product = nat-mul divisor multiplier in
+  nat-leq? power product and
+  nat-less? product (nat-add power divisor) and
+  nat-less? (nat-mul magic-max (nat-sub product power)) power
+
+magic-plan-valid? : Nat → MagicPlan → Bool
+magic-plan-valid? divisor MagicIdentity = nat-equal? divisor 1
+magic-plan-valid? divisor (MagicShift shift)
+  | nat-less? 63 shift -> False
+  | otherwise -> nat-equal? divisor (magic-power shift)
+magic-plan-valid? divisor (MagicMultiply multiplier post)
+  | not (nat-leq? 2 divisor and nat-leq? divisor magic-max and
+         nat-leq? post 63 and nat-less? 0 multiplier and nat-less? multiplier magic-modulus) -> False
+  | otherwise -> magic-reciprocal-valid? divisor multiplier (magic-power (nat-add 64 post))
+magic-plan-valid? divisor (MagicAddMultiply multiplier post)
+  | not (nat-leq? 2 divisor and nat-leq? divisor magic-max and
+         nat-leq? post 63 and nat-less? 0 multiplier and nat-less? multiplier magic-modulus) -> False
+  | otherwise -> magic-reciprocal-valid? divisor (nat-add magic-modulus multiplier) (magic-power (nat-add 65 post))
+magic-plan-valid? _ MagicHardware = True
+
+magic-multiply-proposal : Nat → Nat → MagicPlan
+magic-multiply-proposal divisor log =
+  let post = nat-sub log 1 in
+  let power = magic-power (nat-add 64 post) in
+  let direct = magic-ceiling-quotient power divisor in
+  if magic-plan-valid? divisor (MagicMultiply direct post)
+  then MagicMultiply direct post
+  else
+    let extended = magic-ceiling-quotient (nat-mul 2 power) divisor in
+    MagicAddMultiply (nat-sub extended magic-modulus) post
+
+magic-proposal : Nat → MagicPlan
+magic-proposal divisor
+  | not (nat-leq? 1 divisor and nat-leq? divisor magic-max) -> MagicHardware
+  | nat-equal? divisor 1 -> MagicIdentity
+  | otherwise ->
+      let log = magic-ceil-log divisor in
+      if nat-equal? divisor (magic-power log)
+      then MagicShift log
+      else magic-multiply-proposal divisor log
+
+magic-plan : Nat → MagicPlan
+magic-plan divisor =
+  let proposal = magic-proposal divisor in
+  if magic-plan-valid? divisor proposal then proposal else MagicHardware
+
+constant-div-plan : ConstantDivKind → Nat → MagicPlan
+constant-div-plan kind bits
+  | not (fits-unsigned? 8 bits) -> MagicHardware
+  | nat-equal? bits 0 -> MagicHardware
+  | constant-signed? kind and nat-equal? bits magic-max -> MagicHardware
+  | otherwise -> magic-plan (constant-magnitude kind bits)
+
+;;; Independent arithmetic interpretation of accepted reciprocal plans.
+magic-high-product : Nat → Nat → Nat
+magic-high-product left right = quotient-of (divide-positive (nat-mul left right) magic-modulus)
+
+magic-shift-value : Nat → Nat → Nat
+magic-shift-value value shift = quotient-of (divide-positive value (magic-power shift))
+
+magic-quotient-model : Nat → Nat → MagicPlan → Maybe Nat
+magic-quotient-model value divisor plan
+  | not (nat-less? value magic-modulus and magic-plan-valid? divisor plan) -> Nothing
+  | otherwise -> magic-quotient-plan value divisor plan
+
+magic-quotient-plan : Nat → Nat → MagicPlan → Maybe Nat
+magic-quotient-plan value _ MagicIdentity = Just value
+magic-quotient-plan value _ (MagicShift shift) = Just (magic-shift-value value shift)
+magic-quotient-plan value _ (MagicMultiply multiplier post) =
+  Just (magic-shift-value (magic-high-product value multiplier) post)
+magic-quotient-plan value _ (MagicAddMultiply multiplier post) =
+  let high = magic-high-product value multiplier in
+  Just (magic-shift-value (nat-add high (magic-shift-value (nat-sub value high) 1)) post)
+magic-quotient-plan _ _ MagicHardware = Nothing
