@@ -202,16 +202,44 @@ check-declaration-name declaration =
 check-full-name : String → Either TextFrontendError ()
 check-full-name name =
   check-declaration-name-valid?
-    (valid-module-name? name and
+    (valid-full-name? (name-before-types name) and
      not (reserved-identifier? name) and
      not (builtin-name? name))
     name
+
+valid-full-name? : String → Bool
+valid-full-name? name =
+  (or (valid-module-name? name) (symbol-name? (last-segment name)))
+
+| `_++_`, whose arguments go where the lines are, and the empty list.
+symbol-name? : String → Bool
+symbol-name? "[]" = True
+symbol-name? name =
+  primStringToList name
+    | (first ∷ (second ∷ (third ∷ rest))) =
+        (and (nat-equal? (primCharToNat first) 95) (ends-in-line? (second ∷ (third ∷ rest))))
+    | _ = False
+
+ends-in-line? : List Char → Bool
+ends-in-line? [] = False
+ends-in-line? (last ∷ []) = nat-equal? (primCharToNat last) 95
+ends-in-line? (first ∷ rest) =
+  (and (not (nat-equal? (primCharToNat first) 32)) (ends-in-line? rest))
+
+| A copy of a declaration with parameters has its types after a space.
+name-before-types : String → String
+name-before-types name = primStringFromList (chars-before-space (primStringToList name))
+
+chars-before-space : List Char → List Char
+chars-before-space [] = []
+chars-before-space (c ∷ rest) =
+  (if (nat-equal? (primCharToNat c) 32) [] (c ∷ chars-before-space rest))
 
 check-declaration-name-result :
   String → Either TextFrontendError ()
 check-declaration-name-result name =
   check-declaration-name-valid?
-    (valid-term-name? name and
+    ((valid-term-name? name or symbol-name? name) and
      not (reserved-identifier? name) and
      not (builtin-name? name))
     name
@@ -303,13 +331,21 @@ names-of-constructors (first ∷ rest) =
 
 | A type without constructors has no value to compile, and a capital keeps
 | a constructor apart from a pattern variable.
-check-data-list : List TextData → Either TextFrontendError ()
-check-data-list [] = Right ()
-check-data-list (Data name [] _ ∷ _) = Left (UnsupportedRuntimeType name)
-check-data-list (Data name constructors _ ∷ rest) =
+check-data-list : List String → List TextData → Either TextFrontendError ()
+check-data-list _ [] = Right ()
+check-data-list _ (Data name [] _ _ ∷ _) = Left (UnsupportedRuntimeType name)
+check-data-list declared (Data name constructors fields _ ∷ rest) =
   bad-capital-name (name ∷ constructors)
     | Just bad = Left (ForbiddenSourceFeature bad)
-    | Nothing = check-data-list rest
+    | Nothing =
+        (if (all-field-types? declared fields)
+            (check-data-list declared rest)
+            (Left (UnsupportedRuntimeType name)))
+
+all-field-types? : List String → List (List String) → Bool
+all-field-types? _ [] = True
+all-field-types? declared (fields ∷ rest) =
+  (and (all-runtime-types? declared fields) (all-field-types? declared rest))
 
 bad-capital-name : List String → Maybe String
 bad-capital-name [] = Nothing
@@ -318,8 +354,9 @@ bad-capital-name (name ∷ rest) =
 
 constructor-name? : String → Bool
 constructor-name? name =
-  (and (capital-name? name)
-       (and (valid-module-name? name) (not (reserved-identifier? name))))
+  (or (symbol-name? (last-segment (name-before-types name)))
+      (and (capital-name? (name-before-types name))
+           (and (valid-module-name? (name-before-types name)) (not (reserved-identifier? name)))))
 
 
 data ResolvedTextModule :: Set
@@ -340,7 +377,7 @@ check-module-name-valid? :
 check-module-name-valid? False _ =
   Left (ForbiddenSourceFeature "invalid module path")
 check-module-name-valid? True moduleValue =
-  check-data-list (module-types moduleValue)
+  check-data-list (names-of-types (module-types moduleValue)) (module-types moduleValue)
     | Left error = Left error
     | Right _ =
         first-repeat (names-of-types (module-types moduleValue))

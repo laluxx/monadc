@@ -119,9 +119,11 @@ accum-uses (Accum uses _) = uses
 accum-defs : StepAccum → List Nat
 accum-defs (Accum _ defs) = defs
 
+| A union inserts its left operand into its right one, so the few new names go
+| on the left. The result is the same sorted set either way.
 accumulate-step : StepAccum → StepFact → StepAccum
 accumulate-step (Accum uses defs) (Step reads writes) =
-  Accum (uses ∪ (reads ∖ defs)) (defs ∪ writes)
+  Accum ((reads ∖ defs) ∪ uses) (writes ∪ defs)
 
 accumulate-steps : StepAccum → List StepFact → StepAccum
 accumulate-steps facts [] = facts

@@ -97,9 +97,14 @@ token-span (Token _ span) = span
 
 | Comparisons and Boolean literals produce Boolean64, everything else
 | Signed64 unless a declaration says otherwise. Lowering keeps them apart.
-| A conditional carries its test, then the two arms. The last two come only
-| from the pattern matcher: a constructor with its type and position, and
+| A conditional carries its test, then the two arms. The rest come only
+| from the pattern matcher: a constructed value with its constructor, type,
+| position, field types and fields; a field of a variable, with its index and
+| type; the position of a variable's constructor; a constructor with its type and position, and
 | a test that a variable has the value of an expression of its own type.
+| Two come only from the reader: a match inside an expression, which becomes a
+| function of its own, and guards with their results, which stand only where a
+| clause has its body. When no guard holds, the next clause is tried.
 data TextExpression :: Set
   NumberExpression : Int → TextSpan → TextExpression
   BooleanExpression : Bool → TextSpan → TextExpression
@@ -114,6 +119,12 @@ data TextExpression :: Set
                   TextExpression
   ConstructorExpression : String → Int → TextSpan → TextExpression
   TestExpression : String → TextExpression → TextSpan → TextExpression
+  ConstructExpression : String → String → Nat → List String →
+                        List TextExpression → TextSpan → TextExpression
+  FieldExpression : String → Nat → String → TextSpan → TextExpression
+  TagExpression : String → TextSpan → TextExpression
+  MatchExpression : TextExpression → List TextClause → TextSpan → TextExpression
+  GuardedExpression : List TextExpression → List TextExpression → TextSpan → TextExpression
 
 expression-span : TextExpression → TextSpan
 expression-span (NumberExpression _ span) = span
@@ -125,6 +136,11 @@ expression-span (ConditionalExpression _ _ _ span) = span
 expression-span (LetExpression _ _ _ span) = span
 expression-span (ConstructorExpression _ _ span) = span
 expression-span (TestExpression _ _ span) = span
+expression-span (ConstructExpression _ _ _ _ _ span) = span
+expression-span (FieldExpression _ _ _ span) = span
+expression-span (TagExpression _ span) = span
+expression-span (MatchExpression _ _ span) = span
+expression-span (GuardedExpression _ _ span) = span
 
 
 | Clauses exist only between the parser and the pattern matcher.
@@ -133,6 +149,7 @@ data TextPattern :: Set
   NamePattern : String → TextSpan → TextPattern
   NumberPattern : Int → TextSpan → TextPattern
   BooleanPattern : Bool → TextSpan → TextPattern
+  ConstructorPattern : String → List TextPattern → TextSpan → TextPattern
 
 data TextClause :: Set
   Clause : List TextPattern → TextExpression → TextSpan → TextClause
@@ -141,15 +158,19 @@ data TextClause :: Set
 data TextFunction :: Set
   Function : String → List String → List TextClause → TextSpan → TextFunction
 
-| An enumeration and its constructors, in declaration order.
+| A type, its constructors in declaration order, and the types of the fields
+| of each. A constructor beyond the end of the last list has no fields.
 data TextData :: Set
-  Data : String → List String → TextSpan → TextData
+  Data : String → List String → List (List String) → TextSpan → TextData
 
 data-name : TextData → String
-data-name (Data name _ _) = name
+data-name (Data name _ _ _) = name
 
 data-constructors : TextData → List String
-data-constructors (Data _ constructors _) = constructors
+data-constructors (Data _ constructors _ _) = constructors
+
+data-fields : TextData → List (List String)
+data-fields (Data _ _ fields _) = fields
 
 
 data TextDefinition :: Set

@@ -1,0 +1,71 @@
+:TEST-ID tests.codegen.control-flow.match-below-else
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A match on the lines below a trailing else belongs to that branch: it does not run, or decide the result, when the condition holds.
+:TEST-EXPECT compile, run, stdout
+:TEST-MENU branches/control-flow/match-below-else
+:TEST-MENU-PATH codegen/branches/control-flow/match-below-else
+:TEST-SECTION codegen
+:TEST-EXPECT-STDOUT-B64 MTAwIDUgMSAuCjEwMCA1IDEgLgoxMDAgNyAuCjEgLgo=
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Maybe
+
+
+look : Nat → Maybe Nat
+look 0 = Nothing
+look n = Just n
+
+
+whole : Bool → Nat → Nat
+whole stop n =
+  if stop then 100 else
+    look n
+      | Nothing = 1
+      | Just m = m
+
+in-branch : Bool → Nat → Nat
+in-branch stop n =
+  look 3
+    | Nothing = 0
+    | Just _ =
+        if stop then 100 else
+          look n
+            | Nothing = 1
+            | Just m = m
+
+plain : Bool → Nat → Nat
+plain stop n =
+  if stop then 100 else
+    nat-add n 2
+
+| Reading the lines twice made this take two to the length of the list.
+walk : List Nat → Nat
+walk [] = 1
+walk (n ∷ rest) =
+  look n
+    | Nothing = 0
+    | Just _ =
+        if nat-equal? n 9 then 0 else
+          look (walk rest)
+            | Nothing = 0
+            | Just m = m
+
+numbers : List Nat → String
+numbers [] = "."
+numbers (n ∷ rest) = primStringAppend (primShowNat n) (primStringAppend " " (numbers rest))
+
+many : Nat → List Nat
+many 0 = []
+many (S n) = 1 ∷ many n
+
+
+show (numbers ((whole True 5) ∷ ((whole False 5) ∷ ((whole False 0) ∷ []))))
+show (numbers ((in-branch True 5) ∷ ((in-branch False 5) ∷ ((in-branch False 0) ∷ []))))
+show (numbers ((plain True 5) ∷ ((plain False 5) ∷ [])))
+show (numbers ((walk (many 60)) ∷ []))

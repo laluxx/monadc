@@ -422,26 +422,26 @@ static-check-linked-text entry geometry text =
 
 | The readback API receives ORIGINAL inputs, not candidate placement
 | claims. Recreate inventory, aligned geometry and object contents.
-verify-static-executable : String → List StaticInput → ByteVector → Either StaticLinkError ()
-verify-static-executable entry inputs file =
+verify-static-executable : Bool → String → List StaticInput → ByteVector → Either StaticLinkError ()
+verify-static-executable heap entry inputs file =
   prepare-static-layout entry inputs
     | Left err = Left err
     | Right geometry =
-        read-static-linux-image file
+        read-static-linux-image heap file
           | Left err = Left (StaticEnvelopeFailure err)
           | Right text = static-check-linked-text entry geometry text
 
-link-static-executable : String → List StaticInput → Either StaticLinkError StaticExecutable
-link-static-executable entry inputs =
+link-static-executable : Bool → String → List StaticInput → Either StaticLinkError StaticExecutable
+link-static-executable heap entry inputs =
   prepare-static-layout entry inputs
     | Left err = Left err
     | Right geometry =
         static-relocate entry geometry
           | Left err = Left err
           | Right text =
-              write-static-linux-image text
+              write-static-linux-image heap text
                 | Left err = Left (StaticEnvelopeFailure err)
                 | Right file =
-                    verify-static-executable entry inputs file
+                    verify-static-executable heap entry inputs file
                       | Left err = Left err
                       | Right _ = Right (LinkedStaticImage entry geometry file)

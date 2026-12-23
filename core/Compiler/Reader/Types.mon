@@ -1,0 +1,206 @@
+;;; Types.mon --- Types with parameters, and what makes two of them equal
+
+;;; Commentary:
+
+| A type as written: a name with its arguments, or a variable. Inference adds
+| open types, which stand for one type that is not known yet. The later stages
+| know only plain names, so a type is finally spelled out as one name, such as
+| `List (Maybe Signed64)`. No name in a source has a space, so the spelling is
+| never that of another type.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Maybe
+import Compiler.Bootstrap.Text.Syntax
+
+module Compiler.Reader.Types where
+
+
+;;; I. Types
+
+data SourceType :: Set
+  NamedType : String → List SourceType → SourceType
+  TypeVariable : String → SourceType
+  OpenType : Nat → SourceType
+
+plain-type : String → SourceType
+plain-type name = NamedType name []
+
+| Nothing depends on a type that stays open, so any type will do for it.
+type-spelling : SourceType → String
+type-spelling (NamedType name arguments) =
+  primStringAppend name (argument-spellings arguments)
+type-spelling (TypeVariable name) = name
+type-spelling (OpenType _) = "Signed64"
+
+argument-spellings : List SourceType → String
+argument-spellings [] = ""
+argument-spellings (first ∷ rest) =
+  primStringAppend (primStringAppend " " (operand-spelling first)) (argument-spellings rest)
+
+operand-spelling : SourceType → String
+operand-spelling (NamedType name (first ∷ rest)) =
+  primStringAppend "(" (primStringAppend (type-spelling (NamedType name (first ∷ rest))) ")")
+operand-spelling typ = type-spelling typ
+
+type-spellings : List SourceType → List String
+type-spellings [] = []
+type-spellings (first ∷ rest) = (type-spelling first ∷ type-spellings rest)
+
+type-depth : SourceType → Nat
+type-depth (NamedType _ arguments) = S (deepest-type arguments 0)
+type-depth _ = 1
+
+deepest-type : List SourceType → Nat → Nat
+deepest-type [] depth = depth
+deepest-type (first ∷ rest) depth =
+  deepest-type rest (larger depth (type-depth first))
+
+larger : Nat → Nat → Nat
+larger left right = (if (nat-leq? left right) right left)
+
+
+;;; II. Variables
+
+data TypeBinding :: Set
+  BindType : String → SourceType → TypeBinding
+
+| Variables without a binding stay.
+substitute-type : List TypeBinding → SourceType → SourceType
+substitute-type bindings (NamedType name arguments) =
+  NamedType name (substitute-types bindings arguments)
+substitute-type bindings (TypeVariable name) = bound-type name bindings
+substitute-type _ (OpenType index) = OpenType index
+
+substitute-types : List TypeBinding → List SourceType → List SourceType
+substitute-types _ [] = []
+substitute-types bindings (first ∷ rest) =
+  (substitute-type bindings first ∷ substitute-types bindings rest)
+
+bound-type : String → List TypeBinding → SourceType
+bound-type name [] = TypeVariable name
+bound-type name (BindType variable typ ∷ rest) =
+  (if (primStringEquality name variable) typ (bound-type name rest))
+
+bind-types : List String → List SourceType → List TypeBinding
+bind-types (name ∷ names) (typ ∷ types) = (BindType name typ ∷ bind-types names types)
+bind-types _ _ = []
+
+| A name that a binder introduces is a variable, however it is spelled.
+name-variables : List String → SourceType → SourceType
+name-variables names (NamedType name []) =
+  (if (type-name-in? name names) (TypeVariable name) (NamedType name []))
+name-variables names (NamedType name (first ∷ rest)) =
+  NamedType name (name-all-variables names (first ∷ rest))
+name-variables _ typ = typ
+
+name-all-variables : List String → List SourceType → List SourceType
+name-all-variables _ [] = []
+name-all-variables names (first ∷ rest) =
+  (name-variables names first ∷ name-all-variables names rest)
+
+type-name-in? : String → List String → Bool
+type-name-in? _ [] = False
+type-name-in? name (first ∷ rest) =
+  (or (primStringEquality name first) (type-name-in? name rest))
+
+| The variables of types, each once, in the order they first occur.
+variables-of : List SourceType → List String
+variables-of types = reverse-bootstrap-list (variables-onto [] types)
+
+variables-onto : List String → List SourceType → List String
+variables-onto found [] = found
+variables-onto found (first ∷ rest) =
+  variables-onto (variables-in found first) rest
+
+variables-in : List String → SourceType → List String
+variables-in found (NamedType _ arguments) = variables-onto found arguments
+variables-in found (TypeVariable name) =
+  (if (type-name-in? name found) found (name ∷ found))
+variables-in found (OpenType _) = found
+
+
+;;; III. Equality of types with open parts
+
+data TypeSolution :: Set
+  SolvedType : Nat → SourceType → TypeSolution
+
+settled : List TypeSolution → SourceType → SourceType
+settled solutions (NamedType name arguments) =
+  NamedType name (settled-all solutions arguments)
+settled _ (TypeVariable name) = TypeVariable name
+settled solutions (OpenType index) =
+  settled-open solutions index (solution-of index solutions)
+
+settled-open : List TypeSolution → Nat → Maybe SourceType → SourceType
+settled-open _ index Nothing = OpenType index
+settled-open solutions _ (Just typ) = settled solutions typ
+
+settled-all : List TypeSolution → List SourceType → List SourceType
+settled-all _ [] = []
+settled-all solutions (first ∷ rest) =
+  (settled solutions first ∷ settled-all solutions rest)
+
+solution-of : Nat → List TypeSolution → Maybe SourceType
+solution-of _ [] = Nothing
+solution-of index (SolvedType solved typ ∷ rest) =
+  (if (nat-equal? index solved) (Just typ) (solution-of index rest))
+
+| The solutions that make both types equal, or nothing.
+unify : List TypeSolution → SourceType → SourceType → Maybe (List TypeSolution)
+unify solutions left right =
+  unify-settled solutions (settled solutions left) (settled solutions right)
+
+unify-settled : List TypeSolution → SourceType → SourceType →
+                Maybe (List TypeSolution)
+unify-settled solutions (OpenType left) (OpenType right) =
+  (if (nat-equal? left right)
+      (Just solutions)
+      (Just (SolvedType left (OpenType right) ∷ solutions)))
+unify-settled solutions (OpenType index) typ = solve-type solutions index typ
+unify-settled solutions typ (OpenType index) = solve-type solutions index typ
+unify-settled solutions (TypeVariable left) (TypeVariable right) =
+  (if (primStringEquality left right) (Just solutions) Nothing)
+unify-settled solutions (NamedType left lefts) (NamedType right rights) =
+  (if (primStringEquality left right) (unify-all solutions lefts rights) Nothing)
+unify-settled _ _ _ = Nothing
+
+unify-all : List TypeSolution → List SourceType → List SourceType →
+            Maybe (List TypeSolution)
+unify-all solutions [] [] = Just solutions
+unify-all solutions (left ∷ lefts) (right ∷ rights) =
+  unify solutions left right
+    | Nothing = Nothing
+    | Just more = unify-all more lefts rights
+unify-all _ _ _ = Nothing
+
+| No type contains itself.
+solve-type : List TypeSolution → Nat → SourceType → Maybe (List TypeSolution)
+solve-type solutions index typ =
+  (if (open-in? index typ) Nothing (Just (SolvedType index typ ∷ solutions)))
+
+open-in? : Nat → SourceType → Bool
+open-in? index (NamedType _ arguments) = open-in-any? index arguments
+open-in? _ (TypeVariable _) = False
+open-in? index (OpenType other) = nat-equal? index other
+
+open-in-any? : Nat → List SourceType → Bool
+open-in-any? _ [] = False
+open-in-any? index (first ∷ rest) =
+  (or (open-in? index first) (open-in-any? index rest))
+
+
+;;; IV. Declarations with such types
+
+| A name, its type chain, and its clauses in source order.
+data SourceFunction :: Set
+  FunctionOf : String → List SourceType → List TextClause → TextSpan → SourceFunction
+
+| A type, its parameters, its constructors, and the types of their fields.
+data SourceData :: Set
+  DataOf : String → List String → List String → List (List SourceType) → TextSpan → SourceData

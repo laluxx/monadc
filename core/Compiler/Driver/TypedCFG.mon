@@ -77,14 +77,18 @@ compile-cfg-objects feature sources =
     | Right checked = cfg-compile-many feature (cfg-signatures sources) checked
 
 compile-cfg-executable : FPFeature → String → List TypedCFGFunction → Either CFGCompileError StaticExecutable
-compile-cfg-executable feature entry sources =
+compile-cfg-executable = compile-cfg-image False
+
+| With a heap segment when the first argument says so.
+compile-cfg-image : Bool → FPFeature → String → List TypedCFGFunction → Either CFGCompileError StaticExecutable
+compile-cfg-image heap feature entry sources =
   scalar-check-entry entry (cfg-signatures sources)
     | Left err = Left (CFGCompileEntry err)
     | Right _ =
         compile-cfg-objects feature sources
           | Left err = Left err
           | Right objects =
-              link-static-executable entry objects
+              link-static-executable heap entry objects
                 | Left err = Left (CFGCompileLink err)
                 | Right image = Right image
 
@@ -96,6 +100,6 @@ verify-cfg-executable feature entry sources bytes =
         compile-cfg-objects feature sources
           | Left err = Left err
           | Right objects =
-              verify-static-executable entry objects bytes
+              verify-static-executable False entry objects bytes
                 | Left err = Left (CFGCompileLink err)
                 | Right _ = Right ()

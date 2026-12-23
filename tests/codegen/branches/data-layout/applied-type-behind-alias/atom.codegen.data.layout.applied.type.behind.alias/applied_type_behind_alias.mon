@@ -1,0 +1,36 @@
+:TEST-ID tests.codegen.data-layout.applied-type-behind-alias
+:TEST-TIER regression
+:TEST-STATUS active
+:TEST-CONTEXT monadc.context.language.runtime-codegen-corpus
+:TEST-PURPOSE A Maybe taken out of a list of Maybes is unwrapped, also where its type is known through an alias of another module.
+:TEST-EXPECT compile, run, stdout
+:TEST-MENU branches/data-layout/applied-type-behind-alias
+:TEST-MENU-PATH codegen/branches/data-layout/applied-type-behind-alias
+:TEST-SECTION codegen
+:TEST-EXPECT-STDOUT-B64 bm9uZQp3b3JkIDcKbm9uZQpub25lCg==
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.List
+import Data.Maybe
+import Builtin.String
+import Compiler.IR.Operation
+import Compiler.IR.ScalarFPTypes
+import Compiler.IR.ScalarFP
+import Compiler.Pass.ScalarFP.LowBitSpecialize
+import Compiler.Pass.ScalarFP.ConstantDiv
+
+
+grown : List (Maybe ScalarExpression) → List (Maybe ScalarExpression)
+grown origins = (origins ++ [Nothing]) ++ [Just (ScalarBits ScalarI64 7)]
+
+told : Maybe ScalarExpression → String
+told Nothing = "none"
+told (Just (ScalarBits _ n)) = primStringAppend "word " (primShowNat n)
+told (Just _) = "other"
+
+
+show (told (lowbit-origin (grown []) (FPLocal 0)))
+show (told (lowbit-origin (grown []) (FPLocal 1)))
+show (told (lowbit-origin (grown []) (FPLocal 2)))
+show (told (lowbit-match [] (grown []) Add (FPLocal 0) (FPLocal 1)))
