@@ -1,7 +1,17 @@
 {
-  "modules": 128,
-  "lexed": 128,
-  "parsed": 0,
+  "modules": 135,
+  "lexed": 135,
+  "parsed": 135,
   "resolved": 0,
-  "compiled": 0
+  "compiled": 0,
+  "needs": {
+    "Constructors with fields": 58,
+    "Types with parameters": 22,
+    "Nested patterns": 15,
+    "Other forms": 12,
+    "Type aliases": 11,
+    "Type classes": 9,
+    "Strings, lists and lambdas": 5,
+    "Waiting for an import": 3
+  }
 }
