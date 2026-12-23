@@ -125,9 +125,10 @@ compiles with an empty `PATH`.
 [reader written in Monad](core/Compiler/Reader), then compiles a small part of it on
 Linux x86-64: imports, functions over `Signed64`, `Boolean64`, and data types
 whose constructors have fields, recursion, operators, `if`, `let`, and nested
-patterns. Values with fields live on a 1 GiB heap that is never freed; a program
-that fills it traps. The compiler's own source also needs type parameters, type
-aliases, type classes, and strings.
+patterns, and types with parameters, compiled once for each type they are used
+at. Values with fields live on a 1 GiB heap that is never freed; a program that
+fills it traps. The compiler's own source also needs lists and strings with their
+own notation, matches inside expressions, and functions as values.
 
 Self-hosting is counted, not claimed. CI compiles each of the compiler's own
 modules with the native backend and fails if the recorded count is wrong. The

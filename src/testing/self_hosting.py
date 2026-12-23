@@ -28,12 +28,13 @@ CHART = ROOT / ".github" / "assets" / "self-hosting.svg"
 # Each stage a module can clear, in order, and the message of the next one.
 STAGES = ("lexed", "parsed", "resolved", "compiled")
 # A fault in an imported module leaves this one unresolved.
-REJECTS = {"import ": 2, "lexer:": 0, "parser:": 1, "surface:": 2, "resolver:": 2, "lowering:": 3, "native:": 3}
+# An operator that nothing declares is met while parsing, but is not a syntax error.
+REJECTS = {"import ": 2, "lexer:": 0, "parser: in '": 2, "parser:": 1, "surface:": 2, "resolver:": 2, "lowering:": 3, "native:": 3}
 
 
 # What a module needs next, by a part of the message that rejects it.
 NEEDS = (("Waiting for an import", r"^import "),
-         ("Types with parameters", r"type without parameters|data type with parameters"),
+         ("Types with parameters", r"a parameter that is a type|data type of this kind"),
          ("Nested patterns", r"as a pattern"), ("Strings, lists and lambdas", r"expected expression;|named '\+\+'"),
          ("Type aliases", r"type aliases"), ("Type classes", r"type classes|instances"))
 
