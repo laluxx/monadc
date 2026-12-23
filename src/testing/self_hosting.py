@@ -32,9 +32,9 @@ REJECTS = {"import ": 2, "lexer:": 0, "parser:": 1, "surface:": 2, "resolver:": 
 
 
 # What a module needs next, by a part of the message that rejects it.
-NEEDS = (("Waiting for an import", r"^import "), ("Constructors with fields", r"expected [A-Z][\w-]*;"),
+NEEDS = (("Waiting for an import", r"^import "),
          ("Types with parameters", r"type without parameters|data type with parameters"),
-         ("Nested patterns", r"as a pattern"), ("Strings, lists and lambdas", r"expected expression;"),
+         ("Nested patterns", r"as a pattern"), ("Strings, lists and lambdas", r"expected expression;|named '\+\+'"),
          ("Type aliases", r"type aliases"), ("Type classes", r"type classes|instances"))
 
 
