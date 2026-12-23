@@ -78,7 +78,7 @@ lambda calculus, raylib games, a Vulkan triangle.
 ## How It Compiles
 
 <p align="center">
-  <img src=".github/assets/pipeline.svg" width="100%" alt="Two compiler routes: the full language through LLVM, and the Signed64 subset through a backend written in Monad">
+  <img src=".github/assets/pipeline.svg" width="100%" alt="Two compiler routes: the full language through LLVM, and a word-sized subset through a backend written in Monad">
 </p>
 
 The second route is Monad compiling with its own encoder, ELF writer, and static
@@ -87,8 +87,11 @@ linker. No assembler or external linker touches the program:
 ```haskell
 module Example where
 
+isEven : Signed64 -> Boolean64
+isEven n = if equal(n, 0) then true else not(isEven(sub(n, 1)))
+
 answer : Signed64 -> Signed64
-answer x = add(mul(x, 2), 2)
+answer x = let twice = mul(x, 2) in if isEven(x) then add(twice, 2) else twice
 
 main : Signed64
 main = answer(20)
@@ -106,9 +109,10 @@ compiles with an empty `PATH`.
   <img src=".github/assets/bootstrap.svg" width="100%" alt="Bootstrap progress: driver, runnable ELF, and toolchain-free recompilation are done; self-hosting is not">
 </p>
 
-**It is not self-hosting.** The backend accepts a small textual subset of
-`Signed64` functions, calls, and arithmetic on Linux x86-64. Its own source needs
-recursive data, lists, strings, pattern matching, and imports.
+**It is not self-hosting.** The backend accepts a small textual subset on
+Linux x86-64: functions over `Signed64` and `Boolean64` with calls, recursion,
+arithmetic, `if`, and `let`. Its own source needs recursive data, lists,
+strings, pattern matching, and imports.
 
 ## Repository Layout
 
