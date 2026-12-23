@@ -11,7 +11,7 @@
 |   declaration := data | definition
 |   data := 'data' name '::' 'Set' (name ':' name)*
 |   definition := name ':' type ('->' type)* clause+
-|   clause := name pattern* '=' expression ';'?
+|   clause := name pattern* '=' expression
 |   pattern := name | '_' | 'true' | 'false' | decimal | '-' decimal
 |   expression := decimal | '-' decimal | identifier
 |               | identifier '(' expressions-separated-by-comma ')'
@@ -51,7 +51,12 @@ punctuation=? Arrow Arrow = True
 punctuation=? LeftParen LeftParen = True
 punctuation=? RightParen RightParen = True
 punctuation=? Comma Comma = True
-punctuation=? Semicolon Semicolon = True
+punctuation=? LeftBracket LeftBracket = True
+punctuation=? RightBracket RightBracket = True
+punctuation=? LeftBrace LeftBrace = True
+punctuation=? RightBrace RightBrace = True
+punctuation=? Bar Bar = True
+punctuation=? Cons Cons = True
 punctuation=? _ _ = False
 
 token-punctuation? : TextPunctuation → TextToken → Bool
@@ -396,7 +401,7 @@ parse-clause fuel name reversed start tokens =
               let finish = span-end (expression-span body) in
               parse-clauses fuel name
                 (Clause patterns body (Between (span-start start) finish) ∷ reversed)
-                finish (consume-semicolon remainder)
+                finish remainder
 
 data ParsedDefinition :: Set
   DefinitionRead : TextFunction → List TextToken → ParsedDefinition
@@ -423,10 +428,6 @@ parse-definition fuel tokens =
                             (Function name types clauses
                               (Between (span-start start) finish))
                             remainder)
-
-consume-semicolon : List TextToken → List TextToken
-consume-semicolon (Token (PunctuationToken Semicolon) _ ∷ rest) = rest
-consume-semicolon rest = rest
 
 data ParsedConstructors :: Set
   ConstructorsRead : List String → List TextToken → ParsedConstructors

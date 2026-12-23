@@ -41,6 +41,8 @@ text-error-message (MalformedNumber place) =
   at-position place "malformed number"
 text-error-message (UnterminatedComment place) =
   at-position place "this comment never ends"
+text-error-message (UnterminatedString place) =
+  at-position place "this string does not end on its line"
 text-error-message (MissingToken _ wanted) =
   join-words ["the file ends where ", wanted, " was expected"]
 text-error-message (UnexpectedToken span wanted) =

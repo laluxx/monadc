@@ -6,14 +6,16 @@
 
 ;;; Commentary:
 
-| Consume the Unicode scalar stream using the canonical Agda String/Char
-| primitives. Restrict identifiers to ASCII intentionally; preserve scalar
-| locations and reject all unsupported punctuation. No token is silently
-| discarded except layout or explicitly recognised comments.
+| Read Monad's own notation: a name is any run of scalars up to layout, a
+| bracket, a comma, a semicolon or a quote, so `nat-leq?`, `_++_` and
+| `Builtin.List` are single words. A run is then classified as a number,
+| as reserved punctuation such as `→` and `∷`, or as a word. Scalar
+| locations are kept, and only layout and comments are dropped.
 |
-| Nested {- ... -} comments and -- line comments are supported. A negative
-| literal is lexed as MinusToken then NumberToken, so the parser owns the
-| choice between a unary sign and a type arrow. No host regex/IO parser.
+| Comments are the ones the C reader accepts: `;` and `--` to the end of the
+| line, `| ` prose and `:key` headers in the first column, everything from
+| `;;; Commentary:` to `;;; Code:`, and nested {- ... -} blocks. A negative
+| literal is a MinusToken then a NumberToken; the parser joins them.
 
 ;;; Code:
 
@@ -23,6 +25,7 @@ import Builtin.Bool
 import Builtin.Char
 import Builtin.String
 import Builtin.List
+import Data.Maybe
 import Data.Either
 import Compiler.Bootstrap.Text.Syntax
 
@@ -40,11 +43,15 @@ ascii-letter? n =
 ascii-digit? : Nat → Bool
 ascii-digit? n = (and (nat-leq? 48 n) (nat-leq? n 57))
 
-identifier-first? : Nat → Bool
-identifier-first? n = ascii-letter? n or n == 95
-
-identifier-later? : Nat → Bool
-identifier-later? n = identifier-first? n or ascii-digit? n or n == 46
+| Scalars that end a run and stand for themselves.
+delimiter? : Nat → Bool
+delimiter? n =
+  (or (layout? n)
+      (or (or (nat-equal? n 40) (nat-equal? n 41))
+          (or (or (nat-equal? n 91) (nat-equal? n 93))
+              (or (or (nat-equal? n 123) (nat-equal? n 125))
+                  (or (nat-equal? n 44)
+                      (or (nat-equal? n 59) (nat-equal? n 34)))))))
 
 layout? : Nat → Bool
 layout? n = n == 32 or n == 9 or n == 10 or n == 13
@@ -71,28 +78,24 @@ run-position (Run _ position) = position
 ;;; II. Consume a bounded prefix; a failed character is never lost
 
 | The lexer returns the unconsumed suffix as well as the collected token.
-| Avoid `read-identifier`'s text-only API when identifying the suffix.
 data LexWord :: Set
   CollectedWord : List Char → List Char → TextPosition → LexWord
 
-collect-word : List Char → TextPosition → List Char → LexWord
-collect-word [] at reversed = CollectedWord (reverse-bootstrap-list reversed) [] at
-collect-word (c ∷ rest) at reversed =
-  if identifier-later? (scalar-code c)
-  then collect-word rest (next-scalar at (scalar-code c)) (c ∷ reversed)
-  else CollectedWord (reverse-bootstrap-list reversed) (c ∷ rest) at
+collect-run : List Char → TextPosition → List Char → LexWord
+collect-run [] at reversed = CollectedWord (reverse-bootstrap-list reversed) [] at
+collect-run (c ∷ rest) at reversed =
+  if delimiter? (scalar-code c)
+  then CollectedWord (reverse-bootstrap-list reversed) (c ∷ rest) at
+  else collect-run rest (next-scalar at (scalar-code c)) (c ∷ reversed)
 
+all-digits? : List Char → Bool
+all-digits? [] = True
+all-digits? (c ∷ rest) = ascii-digit? (scalar-code c) and all-digits? rest
 
-data LexDigits :: Set
-  CollectedDigits : Nat → List Char → TextPosition → LexDigits
-
-collect-digits : List Char → TextPosition → Nat → LexDigits
-collect-digits [] at n = CollectedDigits n [] at
-collect-digits (c ∷ rest) at n =
-  if ascii-digit? (scalar-code c)
-  then collect-digits rest (next-scalar at (scalar-code c))
-                      (n * 10 + (scalar-code c - 48))
-  else CollectedDigits n (c ∷ rest) at
+digits-value : List Char → Nat → Nat
+digits-value [] n = n
+digits-value (c ∷ rest) n =
+  digits-value rest (nat-add (nat-mul n 10) (nat-sub (scalar-code c) 48))
 
 
 ;;; III. Explicit comments, including nested block comments
@@ -143,57 +146,206 @@ data LexStep :: Set
   SkipLex : List Char → TextPosition → LexStep
   EmitLex : TextTokenKind → TextPosition → TextPosition → List Char → LexStep
 
-lex-minus-step : List Char → TextPosition → TextPosition → LexStep
-lex-minus-step [] begin after = EmitLex MinusToken begin after []
-lex-minus-step (c ∷ rest) begin after =
-  if scalar-code c == 62
-  then EmitLex (PunctuationToken Arrow) begin
-              (next-scalar after 62) rest
-  else if scalar-code c == 45
-       then skip-line rest (next-scalar after 45)
-         | Run suffix at = SkipLex suffix at
-       else EmitLex MinusToken begin after (c ∷ rest)
+| What a complete run means, given its first scalar and the rest of it.
+classify-run : List Char → TextPosition → TextPosition → List Char →
+               Either TextFrontendError LexStep
+classify-run [] origin _ _ = Left (UnexpectedScalar origin 0)
+classify-run (first ∷ rest) origin finish suffix =
+  if ascii-digit? (scalar-code first)
+  then classify-number (first ∷ rest) origin finish suffix
+  else classify-symbol (scalar-code first) rest (primStringFromList (first ∷ rest))
+    origin finish suffix
+
+| A run such as `64-bit` starts with a digit without being a number. It
+| stays a word, which no declaration or variable may be named.
+classify-number : List Char → TextPosition → TextPosition → List Char →
+                  Either TextFrontendError LexStep
+classify-number digits origin finish suffix =
+  Right (EmitLex (number-kind digits) origin finish suffix)
+
+number-kind : List Char → TextTokenKind
+number-kind digits =
+  if all-digits? digits then NumberToken (digits-value digits 0)
+  else if hexadecimal? digits then
+    NumberToken (hexadecimal-value (drop-two digits) 0)
+  else WordToken (primStringFromList digits)
+
+hexadecimal? : List Char → Bool
+hexadecimal? (zeroDigit ∷ mark ∷ first ∷ rest) =
+  (and (and (nat-equal? (scalar-code zeroDigit) 48) (nat-equal? (scalar-code mark) 120))
+       (all-hexadecimal? (first ∷ rest)))
+hexadecimal? _ = False
+
+drop-two : List Char → List Char
+drop-two (_ ∷ _ ∷ rest) = rest
+drop-two chars = chars
+
+all-hexadecimal? : List Char → Bool
+all-hexadecimal? [] = True
+all-hexadecimal? (c ∷ rest) =
+  (and (nat-leq? (hexadecimal-digit (scalar-code c)) 15) (all-hexadecimal? rest))
+
+| Sixteen stands for a scalar that is no hexadecimal digit.
+hexadecimal-digit : Nat → Nat
+hexadecimal-digit n =
+  if ascii-digit? n then nat-sub n 48
+  else if (and (nat-leq? 97 n) (nat-leq? n 102)) then nat-sub n 87
+  else if (and (nat-leq? 65 n) (nat-leq? n 70)) then nat-sub n 55
+  else 16
+
+hexadecimal-value : List Char → Nat → Nat
+hexadecimal-value [] n = n
+hexadecimal-value (c ∷ rest) n =
+  hexadecimal-value rest (nat-add (nat-mul n 16) (hexadecimal-digit (scalar-code c)))
+
+classify-symbol : Nat → List Char → String → TextPosition → TextPosition →
+                  List Char → Either TextFrontendError LexStep
+classify-symbol 45 (digit ∷ digits) text origin finish suffix =
+  if ascii-digit? (scalar-code digit) and all-digits? digits
+  then Right (EmitLex MinusToken origin (next-scalar origin 45)
+    (Builtin.List._++_ (digit ∷ digits) suffix))
+  else Right (EmitLex (word-kind text) origin finish suffix)
+classify-symbol 58 (second ∷ []) text origin finish suffix =
+  if nat-equal? (scalar-code second) 58
+  then Right (EmitLex (PunctuationToken Colon) origin (next-scalar origin 58)
+    (second ∷ suffix))
+  else Right (EmitLex (word-kind text) origin finish suffix)
+classify-symbol _ _ text origin finish suffix =
+  Right (EmitLex (word-kind text) origin finish suffix)
+
+word-kind : String → TextTokenKind
+word-kind text =
+  if primStringEquality text ":" then PunctuationToken Colon
+  else if primStringEquality text "=" then PunctuationToken Equals
+  else if primStringEquality text "→" then PunctuationToken Arrow
+  else if primStringEquality text "->" then PunctuationToken Arrow
+  else if primStringEquality text "|" then PunctuationToken Bar
+  else if primStringEquality text "∷" then PunctuationToken Cons
+  else if primStringEquality text "-" then MinusToken
+  else WordToken text
+
+lex-run-step : List Char → TextPosition → Either TextFrontendError LexStep
+lex-run-step chars at =
+  collect-run chars at []
+    | CollectedWord run suffix finish = classify-run run at finish suffix
+
+
+| Strings hold their decoded text. An unknown escape is an error, so none
+| reaches a program as something else.
+lex-string : TextPosition → List Char → TextPosition → List Char →
+             Either TextFrontendError LexStep
+lex-string origin [] _ _ = Left (UnterminatedString origin)
+lex-string origin (c ∷ rest) at reversed =
+  lex-string-scalar origin c rest (next-scalar at (scalar-code c)) reversed
+    (scalar-code c)
+
+lex-string-scalar : TextPosition → Char → List Char → TextPosition →
+                    List Char → Nat → Either TextFrontendError LexStep
+lex-string-scalar origin c rest at reversed code =
+  if nat-equal? code 34 then
+    Right (EmitLex
+      (StringToken (primStringFromList (reverse-bootstrap-list reversed)))
+      origin at rest)
+  else if nat-equal? code 10 then Left (UnterminatedString origin)
+  else if nat-equal? code 92 then lex-escape origin rest at reversed
+  else lex-string origin rest at (c ∷ reversed)
+
+lex-escape : TextPosition → List Char → TextPosition → List Char →
+             Either TextFrontendError LexStep
+lex-escape origin [] _ _ = Left (UnterminatedString origin)
+lex-escape origin (c ∷ rest) at reversed =
+  escaped-scalar (scalar-code c)
+    | Nothing = Left (UnexpectedScalar at (scalar-code c))
+    | Just text =
+        lex-string origin rest (next-scalar at (scalar-code c))
+          (Builtin.List._++_ (primStringToList text) reversed)
+
+escaped-scalar : Nat → Maybe String
+escaped-scalar code =
+  if nat-equal? code 110 then Just "\n"
+  else if nat-equal? code 116 then Just "\t"
+  else if nat-equal? code 114 then Just "\r"
+  else if nat-equal? code 34 then Just "\""
+  else if nat-equal? code 92 then Just "\\"
+  else Nothing
+
+
+| Dashes that begin a run: a comment, or an ordinary run.
+lex-minus-step : Char → List Char → TextPosition →
+                 Either TextFrontendError LexStep
+lex-minus-step dash (second ∷ rest) origin =
+  if nat-equal? (scalar-code second) 45
+  then Right (skipped-line rest origin)
+  else lex-run-step (dash ∷ second ∷ rest) origin
+lex-minus-step dash [] origin = lex-run-step (dash ∷ []) origin
+
+skipped-line : List Char → TextPosition → LexStep
+skipped-line chars at =
+  skip-line chars at
+    | Run suffix next = SkipLex suffix next
+
+| `;;; Commentary:` hides everything up to `;;; Code:`.
+lex-semicolon-step : List Char → TextPosition → LexStep
+lex-semicolon-step chars at =
+  if starts-with? (primStringToList ";;; Commentary:") chars
+  then skip-commentary chars at
+  else skipped-line chars at
+
+skip-commentary : List Char → TextPosition → LexStep
+skip-commentary [] at = SkipLex [] at
+skip-commentary (c ∷ rest) at =
+  if starts-with? (primStringToList ";;; Code:") (c ∷ rest)
+  then skipped-line (c ∷ rest) at
+  else skip-line (c ∷ rest) at
+    | Run suffix next = skip-commentary suffix next
+
+starts-with? : List Char → List Char → Bool
+starts-with? [] _ = True
+starts-with? _ [] = False
+starts-with? (wanted ∷ more) (c ∷ rest) =
+  nat-equal? (scalar-code wanted) (scalar-code c) and starts-with? more rest
+
+| First-column prose (`| text`) and headers (`:author name`).
+column-one-comment? : TextPosition → Nat → List Char → Bool
+column-one-comment? (At _ _ 1) 124 [] = True
+column-one-comment? (At _ _ 1) 124 (next ∷ _) = layout? (scalar-code next)
+column-one-comment? (At _ _ 1) 58 (next ∷ _) = ascii-letter? (scalar-code next)
+column-one-comment? _ _ _ = False
 
 lex-open-block-step : List Char → TextPosition → TextPosition →
                       Either TextFrontendError LexStep
-lex-open-block-step [] begin _ = Left (UnexpectedScalar begin 123)
-lex-open-block-step (c ∷ rest) begin after =
-  if scalar-code c == 45
-  then skip-block 1 begin rest (next-scalar after 45)
+lex-open-block-step [] origin after =
+  Right (EmitLex (PunctuationToken LeftBrace) origin after [])
+lex-open-block-step (c ∷ rest) origin after =
+  if nat-equal? (scalar-code c) 45
+  then skip-block 1 origin rest (next-scalar after 45)
     | Left err = Left err
     | Right (Run suffix at) = Right (SkipLex suffix at)
-  else Left (UnexpectedScalar begin 123)
+  else Right (EmitLex (PunctuationToken LeftBrace) origin after (c ∷ rest))
+
+emit-mark : TextPunctuation → List Char → TextPosition → Nat →
+            Either TextFrontendError LexStep
+emit-mark mark rest at code =
+  Right (EmitLex (PunctuationToken mark) at (next-scalar at code) rest)
 
 lex-step : Char → List Char → TextPosition → Nat →
            Either TextFrontendError LexStep
 lex-step c rest at code =
   if layout? code then Right (SkipLex rest (next-scalar at code))
-  else if identifier-first? code then
-    collect-word rest (next-scalar at code) [c]
-      | CollectedWord name suffix finish =
-          Right (EmitLex (WordToken (primStringFromList name))
-                         at finish suffix)
-  else if ascii-digit? code then
-    collect-digits rest (next-scalar at code) (code - 48)
-      | CollectedDigits value suffix finish =
-          Right (EmitLex (NumberToken value) at finish suffix)
-  else if code == 58 then
-    Right (EmitLex (PunctuationToken Colon) at (next-scalar at code) rest)
-  else if code == 61 then
-    Right (EmitLex (PunctuationToken Equals) at (next-scalar at code) rest)
-  else if code == 40 then
-    Right (EmitLex (PunctuationToken LeftParen) at (next-scalar at code) rest)
-  else if code == 41 then
-    Right (EmitLex (PunctuationToken RightParen) at (next-scalar at code) rest)
-  else if code == 44 then
-    Right (EmitLex (PunctuationToken Comma) at (next-scalar at code) rest)
-  else if code == 59 then
-    Right (EmitLex (PunctuationToken Semicolon) at (next-scalar at code) rest)
-  else if code == 45 then
-    Right (lex-minus-step rest at (next-scalar at code))
-  else if code == 123 then
+  else if column-one-comment? at code rest then Right (skipped-line rest at)
+  else if nat-equal? code 59 then Right (lex-semicolon-step (c ∷ rest) at)
+  else if nat-equal? code 45 then lex-minus-step c rest at
+  else if nat-equal? code 34 then
+    lex-string at rest (next-scalar at code) []
+  else if nat-equal? code 40 then emit-mark LeftParen rest at code
+  else if nat-equal? code 41 then emit-mark RightParen rest at code
+  else if nat-equal? code 91 then emit-mark LeftBracket rest at code
+  else if nat-equal? code 93 then emit-mark RightBracket rest at code
+  else if nat-equal? code 125 then emit-mark RightBrace rest at code
+  else if nat-equal? code 44 then emit-mark Comma rest at code
+  else if nat-equal? code 123 then
     lex-open-block-step rest at (next-scalar at code)
-  else Left (UnexpectedScalar at code)
+  else lex-run-step (c ∷ rest) at
 
 lex-chars : List Char → TextPosition →
             Either TextFrontendError (List TextToken)
