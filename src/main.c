@@ -7371,6 +7371,26 @@ done:
 #endif
 }
 
+/* Exports a resource path that stays valid in child processes which start in
+ * another directory. */
+static void export_resource_path(const char *variable, const char *path) {
+  char absolute[4096];
+#if defined(_WIN32)
+  bool relative = path[0] != '/' && path[0] != '\\' && path[1] != ':';
+#else
+  bool relative = path[0] != '/';
+#endif
+  if (relative && host_realpath(path, absolute)) {
+#if defined(_WIN32)
+    for (char *p = absolute; *p; ++p)
+      if (*p == '\\')
+        *p = '/';
+#endif
+    path = absolute;
+  }
+  monad_setenv(variable, path);
+}
+
 int main(int argc, char **argv) {
   if (argc > 0)
     g_program_path = argv[0];
@@ -7382,13 +7402,13 @@ int main(int argc, char **argv) {
   if (!getenv("MONAD_RUNTIME_LIB")) {
     char *runtime = runtime_archive_path();
     if (runtime && file_exists(runtime))
-      monad_setenv("MONAD_RUNTIME_LIB", runtime);
+      export_resource_path("MONAD_RUNTIME_LIB", runtime);
     free(runtime);
   }
   if (!getenv("MONAD_CORE")) {
     char *core = monad_core_dir();
     if (core && dir_exists(core))
-      monad_setenv("MONAD_CORE", core);
+      export_resource_path("MONAD_CORE", core);
     free(core);
   }
 
