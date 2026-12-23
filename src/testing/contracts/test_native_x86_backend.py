@@ -583,6 +583,78 @@ sum (Link x rest) = x + sum rest
                     self.assertFalse([segment for segment in segments if segment[1] & 3 == 3])
                     self.assertEqual(subprocess.run([str(output)], timeout=30).returncode, status)
 
+    LISTS = """data List (A : Set) :: Set
+  End : List A
+  Link : A → List A → List A
+data Maybe a = Nothing | Just a
+upto : Signed64 → List Signed64
+upto 0 = End
+upto n = Link n (upto (n - 1))
+same : List A → List A
+same End = End
+same (Link x r) = Link x (same r)
+sum : List Signed64 → Signed64
+sum End = 0
+sum (Link x r) = x + sum r
+size : {A : Set} → List A → Signed64
+size End = 0
+size (Link _ r) = 1 + size r
+append : List a → List a → List a
+append End other = other
+append (Link x r) other = Link x (append r other)
+first : List a → Maybe a
+first End = Nothing
+first (Link x _) = Just x
+or-else : Maybe a → a → a
+or-else Nothing x = x
+or-else (Just x) _ = x
+"""
+
+    def test_types_with_parameters_run_natively(self):
+        programs = {
+            "sum": (self.LISTS, 'sum (append (upto 3) (same (upto 8)))', 42),
+            "nested": (self.LISTS, 'size (append (Link (upto 3) End) (Link End (Link (upto 1) End))) * 10 + sum (or-else (first (Link (upto 4) End)) End)', 40),
+            "truth": (self.LISTS, 'if or-else (first (Link true End)) false then size (Link false (Link true End)) else 9', 2),
+            "empty": (self.LISTS, 'size End + or-else Nothing 5', 5),
+            "let": (self.LISTS, 'let none = End in let one = Link 4 none in sum one + size (append none one)', 5),
+            "pair": (self.LISTS + 'data Pair (A B : Set) :: Set\n  Two : A → B → Pair A B\ndata Either e a = Left e | Right (List a)\nswap : Pair a b → Pair b a\nswap (Two x y) = Two y x\nleft : Pair a b → a\nleft (Two x _) = x\nzip : List a → List b → List (Pair a b)\nzip (Link x r) (Link y s) = Link (Two x y) (zip r s)\nzip _ _ = End\neither : Either Signed64 a → Signed64\neither (Left n) = n\neither (Right l) = size l\n', 'let z = zip (upto 9) (Link true (Link false End)) in size z + (if left (swap (left (Two (Two 1 true) 3))) then 10 else 20) + either (Right (Link 1 End))', 13),
+            "mutual": (self.LISTS + 'data Tree a = Node a (List (Tree a))\ntotal : Tree Signed64 → Signed64\ntotal (Node n kids) = n + totals kids\ntotals : List (Tree Signed64) → Signed64\ntotals End = 0\ntotals (Link t r) = total t + totals r\n', 'total (Node 1 (Link (Node 2 End) (Link (Node 3 End) End)))', 6),
+            "shadow": (self.LISTS + 'other : Signed64 → Signed64\nother size = size + 1\n', 'other (size (upto 4))', 5),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-parameters-") as td:
+            for name, (declarations, body, status) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, status)
+
+    def test_misused_parameters_are_rejected(self):
+        programs = {
+            "mixed": (self.LISTS, 'size (Link 1 (Link true End))', 'different type'),
+            "wrongarg": (self.LISTS, 'sum (Link true End)', 'different type'),
+            "generic": (self.LISTS + 'bad : a → b\nbad x = x\n', '1', 'different type'),
+            "genericNumber": (self.LISTS + 'bad : a → a\nbad x = 1\n', '1', 'different type'),
+            "genericUnknown": (self.LISTS + 'bad : a → a\nbad x = missing x\n', '1', "'missing'"),
+            "endless": (self.LISTS + 'grow : a → Signed64\ngrow x = grow (Link x End)\n', 'grow 1', 'endless types'),
+            "endlessType": (self.LISTS + 'data Bad a = Bad1 (Bad (List a)) | Bad2\nf : Bad Signed64 → Signed64\nf _ = 1\n', 'f Bad2', 'endless types'),
+            "count": (self.LISTS + 'f : List → Signed64\nf _ = 1\n', 'f End', 'List'),
+            "count2": (self.LISTS + 'f : List Signed64 Signed64 → Signed64\nf _ = 1\n', '1', 'List'),
+            "function": (self.LISTS + 'f : (a → b) → a → b\nf g x = g x\n', '1', 'not a function'),
+            "undeclared": ('f : Shade → Signed64\nf _ = 1\n', '1', "'f'"),
+            "result": ('data Box a :: Set\n  Boxed : a → Box Signed64\n', '1', 'Box a'),
+            "twice": (self.LISTS + 'size : Signed64 → Signed64\nsize x = x\n', '1', 'declared twice'),
+            "missing": (self.LISTS + 'f : Maybe a → Signed64\nf Nothing = 1\n', 'f (Just 1)', 'unmatched'),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-parameters-") as td:
+            for name, (declarations, body, reason) in programs.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(
+                        Path(td), f"module Poly where\n{declarations}main : Signed64\nmain = {body}\n", name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
     def test_source_notation_is_read_as_monad(self):
         accepted = """;;; Notation.mon --- header
 

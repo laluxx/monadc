@@ -202,10 +202,19 @@ check-declaration-name declaration =
 check-full-name : String → Either TextFrontendError ()
 check-full-name name =
   check-declaration-name-valid?
-    (valid-module-name? name and
+    (valid-module-name? (name-before-types name) and
      not (reserved-identifier? name) and
      not (builtin-name? name))
     name
+
+| A copy of a declaration with parameters has its types after a space.
+name-before-types : String → String
+name-before-types name = primStringFromList (chars-before-space (primStringToList name))
+
+chars-before-space : List Char → List Char
+chars-before-space [] = []
+chars-before-space (c ∷ rest) =
+  (if (nat-equal? (primCharToNat c) 32) [] (c ∷ chars-before-space rest))
 
 check-declaration-name-result :
   String → Either TextFrontendError ()
@@ -326,8 +335,8 @@ bad-capital-name (name ∷ rest) =
 
 constructor-name? : String → Bool
 constructor-name? name =
-  (and (capital-name? name)
-       (and (valid-module-name? name) (not (reserved-identifier? name))))
+  (and (capital-name? (name-before-types name))
+       (and (valid-module-name? (name-before-types name)) (not (reserved-identifier? name))))
 
 
 data ResolvedTextModule :: Set

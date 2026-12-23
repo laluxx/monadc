@@ -1,0 +1,615 @@
+;;; Instances.mon --- One copy of each declaration for each type it is used at
+
+;;; Commentary:
+
+| The later stages compile types without parameters. This one infers the type
+| arguments of each use, starting from the declarations that have none, and
+| copies a declaration once for each choice of arguments that occurs.
+|
+| Nothing later trusts the inference. The copies go through the same checks as
+| a program without parameters, so a wrong argument is an error there and can
+| never be a wrong program. A declaration with parameters is also checked here,
+| on its own, with its variables equal only to themselves: it must be right for
+| every type and not only for those it is used at.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Int
+import Data.Nat
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Data.Maybe
+import Data.Either
+import Compiler.IR.Operation
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Bootstrap.Text.Match
+import Compiler.Reader.Types
+
+module Compiler.Reader.Instances where
+
+
+;;; I. What names mean
+
+data Declarations :: Set
+  DeclaredAll : List SourceData → List SourceFunction → Declarations
+
+find-function : String → List SourceFunction → Maybe SourceFunction
+find-function _ [] = Nothing
+find-function name (FunctionOf owner chain clauses span ∷ rest) =
+  (if (primStringEquality name owner)
+      (Just (FunctionOf owner chain clauses span))
+      (find-function name rest))
+
+find-data : String → List SourceData → Maybe SourceData
+find-data _ [] = Nothing
+find-data name (DataOf owner parameters constructors fields span ∷ rest) =
+  (if (primStringEquality name owner)
+      (Just (DataOf owner parameters constructors fields span))
+      (find-data name rest))
+
+| The type that declares a constructor.
+constructor-owner : String → List SourceData → Maybe SourceData
+constructor-owner _ [] = Nothing
+constructor-owner name (DataOf owner parameters constructors fields span ∷ rest) =
+  (if (type-name-in? name constructors)
+      (Just (DataOf owner parameters constructors fields span))
+      (constructor-owner name rest))
+
+parameter-types : List String → List SourceType
+parameter-types [] = []
+parameter-types (name ∷ rest) = (TypeVariable name ∷ parameter-types rest)
+
+| A constructor is a function from its fields to its type.
+constructor-chain : String → SourceData → List SourceType
+constructor-chain name (DataOf owner parameters constructors fields _) =
+  Builtin.List._++_ (fields-of name constructors fields)
+    (NamedType owner (parameter-types parameters) ∷ [])
+
+fields-of : String → List String → List (List SourceType) → List SourceType
+fields-of name (constructor ∷ rest) (fields ∷ others) =
+  (if (primStringEquality name constructor) fields (fields-of name rest others))
+fields-of _ _ _ = []
+
+chain-of : Declarations → String → Maybe (List SourceType)
+chain-of (DeclaredAll types functions) name =
+  constructor-owner name types
+    | Just owner = Just (constructor-chain name owner)
+    | Nothing = function-chain (find-function name functions)
+
+function-chain : Maybe SourceFunction → Maybe (List SourceType)
+function-chain Nothing = Nothing
+function-chain (Just (FunctionOf _ chain _ _)) = Just chain
+
+chain-arguments : List SourceType → List SourceType
+chain-arguments [] = []
+chain-arguments (_ ∷ []) = []
+chain-arguments (first ∷ rest) = (first ∷ chain-arguments rest)
+
+chain-result : List SourceType → SourceType
+chain-result [] = plain-type "Signed64"
+chain-result (only ∷ []) = only
+chain-result (_ ∷ rest) = chain-result rest
+
+
+;;; II. Inference
+
+| One use of a declaration with parameters.
+data CopyUse :: Set
+  UseCopy : String → List SourceType → CopyUse
+
+| The next open type, what is known of the earlier ones, the uses so far, last
+| first, and the first error.
+data Inference :: Set
+  Inferring : Nat → List TypeSolution → List CopyUse → Maybe TextFrontendError → Inference
+
+data LocalType :: Set
+  HasType : String → SourceType → LocalType
+
+| A clause's names with their types.
+data MatchedTypes :: Set
+  Matching : List LocalType → Inference → MatchedTypes
+
+fault : TextFrontendError → Inference → Inference
+fault problem (Inferring next solutions uses Nothing) =
+  Inferring next solutions uses (Just problem)
+fault _ inference = inference
+
+expect : TextSpan → SourceType → SourceType → Inference → Inference
+expect span actual wanted (Inferring next solutions uses problem) =
+  expected span next solutions uses problem (unify solutions actual wanted)
+
+expected : TextSpan → Nat → List TypeSolution → List CopyUse → Maybe TextFrontendError →
+           Maybe (List TypeSolution) → Inference
+expected _ next _ uses problem (Just solutions) = Inferring next solutions uses problem
+expected span next solutions uses problem Nothing =
+  fault (MismatchedRuntimeType span) (Inferring next solutions uses problem)
+
+next-open : Inference → Nat
+next-open (Inferring next _ _ _) = next
+
+skip-open : Nat → Inference → Inference
+skip-open count (Inferring next solutions uses problem) =
+  Inferring (nat-add next count) solutions uses problem
+
+open-types : List String → Nat → List SourceType
+open-types [] _ = []
+open-types (_ ∷ rest) next = (OpenType next ∷ open-types rest (S next))
+
+local-type : String → List LocalType → Maybe SourceType
+local-type _ [] = Nothing
+local-type name (HasType local typ ∷ rest) =
+  (if (primStringEquality name local) (Just typ) (local-type name rest))
+
+| The type of a name at one use, with an open type for each parameter.
+data NameUse :: Set
+  NameAt : List SourceType → Inference → NameUse
+
+use-name : String → List SourceType → Inference → NameUse
+use-name name chain inference =
+  use-variables name chain (variables-of chain) inference
+
+use-variables : String → List SourceType → List String → Inference → NameUse
+use-variables _ chain [] inference = NameAt chain inference
+use-variables name chain (first ∷ rest) (Inferring next solutions uses problem) =
+  let arguments = open-types (first ∷ rest) next in
+  NameAt (substitute-types (bind-types (first ∷ rest) arguments) chain)
+    (skip-open (length (first ∷ rest))
+      (Inferring next solutions (UseCopy name arguments ∷ uses) problem))
+
+infer : Declarations → String → List LocalType → SourceType → TextExpression → Inference →
+        Inference
+infer _ _ _ wanted (NumberExpression _ span) inference =
+  expect span (plain-type "Signed64") wanted inference
+infer _ _ _ wanted (BooleanExpression _ span) inference =
+  expect span (plain-type "Boolean64") wanted inference
+infer declared owner locals wanted (VariableExpression name span) inference =
+  local-type name locals
+    | Just typ = expect span typ wanted inference
+    | Nothing = infer-name declared owner locals wanted name [] span inference
+infer declared owner locals wanted (ApplyExpression name arguments span) inference =
+  infer-name declared owner locals wanted name arguments span inference
+infer declared owner locals wanted (PrimitiveExpression operation arguments span) inference =
+  infer-numbers declared owner locals arguments
+    (expect span (operation-type operation) wanted inference)
+infer declared owner locals wanted (ConditionalExpression test yes no _) inference =
+  infer declared owner locals wanted no
+    (infer declared owner locals wanted yes
+      (infer declared owner locals (plain-type "Boolean64") test inference))
+infer declared owner locals wanted (LetExpression name value body _) inference =
+  infer-let declared owner locals wanted name (OpenType (next-open inference)) value body
+    (skip-open 1 inference)
+infer _ _ _ _ _ inference = inference
+
+infer-let : Declarations → String → List LocalType → SourceType → String → SourceType →
+            TextExpression → TextExpression → Inference → Inference
+infer-let declared owner locals wanted name typ value body inference =
+  infer declared owner (HasType name typ ∷ locals) wanted body
+    (infer declared owner locals typ value inference)
+
+operation-type : Operation → SourceType
+operation-type Less = plain-type "Boolean64"
+operation-type Equal = plain-type "Boolean64"
+operation-type _ = plain-type "Signed64"
+
+infer-numbers : Declarations → String → List LocalType → List TextExpression → Inference → Inference
+infer-numbers _ _ _ [] inference = inference
+infer-numbers declared owner locals (first ∷ rest) inference =
+  infer-numbers declared owner locals rest
+    (infer declared owner locals (plain-type "Signed64") first inference)
+
+infer-name : Declarations → String → List LocalType → SourceType → String →
+             List TextExpression → TextSpan → Inference → Inference
+infer-name declared owner locals wanted name arguments span inference =
+  chain-of declared name
+    | Nothing =
+        infer-arguments declared owner locals [] arguments
+          (fault (UnresolvedTextFunction owner name) inference)
+    | Just chain =
+        infer-call declared owner locals wanted name arguments span (use-name name chain inference)
+
+infer-call : Declarations → String → List LocalType → SourceType → String →
+             List TextExpression → TextSpan → NameUse → Inference
+infer-call declared owner locals wanted name arguments span (NameAt chain inference) =
+  infer-arguments declared owner locals (chain-arguments chain) arguments
+    (check-count name (length (chain-arguments chain)) (length arguments)
+      (expect span (chain-result chain) wanted inference))
+
+check-count : String → Nat → Nat → Inference → Inference
+check-count name wanted actual inference =
+  (if (nat-equal? wanted actual)
+      inference
+      (fault (CallArityMismatch name wanted actual) inference))
+
+| Arguments past the declared ones are read too: every use must be found.
+infer-arguments : Declarations → String → List LocalType → List SourceType →
+                  List TextExpression → Inference → Inference
+infer-arguments _ _ _ _ [] inference = inference
+infer-arguments declared owner locals (typ ∷ types) (first ∷ rest) inference =
+  infer-arguments declared owner locals types rest
+    (infer declared owner locals typ first inference)
+infer-arguments declared owner locals [] (first ∷ rest) inference =
+  infer-arguments declared owner locals [] rest
+    (infer declared owner locals (OpenType (next-open inference)) first
+      (skip-open 1 inference))
+
+
+;;; III. Patterns
+
+infer-patterns : Declarations → List SourceType → List TextPattern → MatchedTypes →
+                 MatchedTypes
+infer-patterns _ _ [] matched = matched
+infer-patterns declared (typ ∷ types) (first ∷ rest) matched =
+  infer-patterns declared types rest (infer-pattern declared typ first matched)
+infer-patterns declared [] (first ∷ rest) (Matching locals inference) =
+  infer-patterns declared [] rest
+    (infer-pattern declared (OpenType (next-open inference)) first
+      (Matching locals (skip-open 1 inference)))
+
+infer-pattern : Declarations → SourceType → TextPattern → MatchedTypes → MatchedTypes
+infer-pattern _ _ (WildcardPattern _) matched = matched
+infer-pattern _ typ (NumberPattern _ span) (Matching locals inference) =
+  Matching locals (expect span (plain-type "Signed64") typ inference)
+infer-pattern _ typ (BooleanPattern _ span) (Matching locals inference) =
+  Matching locals (expect span (plain-type "Boolean64") typ inference)
+infer-pattern (DeclaredAll types functions) typ (NamePattern name span) (Matching locals inference) =
+  constructor-owner name types
+    | Just owner =
+        infer-fields (DeclaredAll types functions) typ name [] span locals
+          (use-name name (constructor-chain name owner) inference)
+    | Nothing = Matching (HasType name typ ∷ locals) inference
+infer-pattern (DeclaredAll types functions) typ (ConstructorPattern name fields span) (Matching locals inference) =
+  constructor-owner name types
+    | Just owner =
+        infer-fields (DeclaredAll types functions) typ name fields span locals
+          (use-name name (constructor-chain name owner) inference)
+    | Nothing =
+        infer-patterns (DeclaredAll types functions) [] fields
+          (Matching locals (fault (UnknownConstructor name span) inference))
+
+infer-fields : Declarations → SourceType → String → List TextPattern → TextSpan →
+               List LocalType → NameUse → MatchedTypes
+infer-fields declared typ name fields span locals (NameAt chain inference) =
+  infer-patterns declared (chain-arguments chain) fields
+    (Matching locals
+      (check-count name (length (chain-arguments chain)) (length fields)
+        (expect span (chain-result chain) typ inference)))
+
+infer-clauses : Declarations → String → List SourceType → List TextClause → Inference → Inference
+infer-clauses _ _ _ [] inference = inference
+infer-clauses declared owner chain (Clause patterns body _ ∷ rest) inference =
+  infer-clauses declared owner chain rest
+    (infer-body declared owner (chain-result chain) body
+      (infer-patterns declared (chain-arguments chain) patterns (Matching [] inference)))
+
+infer-body : Declarations → String → SourceType → TextExpression → MatchedTypes → Inference
+infer-body declared owner result body (Matching locals inference) =
+  infer declared owner locals result body inference
+
+start-inference : Inference
+start-inference = Inferring 0 [] [] Nothing
+
+| The uses in source order, with every type known.
+known-uses : Inference → List CopyUse
+known-uses (Inferring _ solutions uses _) = known-uses-onto solutions [] uses
+
+known-uses-onto : List TypeSolution → List CopyUse → List CopyUse → List CopyUse
+known-uses-onto _ done [] = done
+known-uses-onto solutions done (UseCopy name arguments ∷ rest) =
+  known-uses-onto solutions
+    (UseCopy name (closed-types (settled-all solutions arguments)) ∷ done) rest
+
+closed-types : List SourceType → List SourceType
+closed-types [] = []
+closed-types (first ∷ rest) = (closed-type first ∷ closed-types rest)
+
+closed-type : SourceType → SourceType
+closed-type (NamedType name arguments) = NamedType name (closed-types arguments)
+closed-type (TypeVariable name) = TypeVariable name
+closed-type (OpenType _) = plain-type "Signed64"
+
+
+;;; IV. Names of copies
+
+copy-name : String → List SourceType → String
+copy-name name arguments = type-spelling (NamedType name arguments)
+
+| Renaming meets the uses in the order in which inference met them. A name
+| without parameters has no use, so the next use is of this name or of a later.
+data CopiedExpression :: Set
+  CopiedBody : TextExpression → List CopyUse → CopiedExpression
+
+data CopiedExpressions :: Set
+  CopiedBodies : List TextExpression → List CopyUse → CopiedExpressions
+
+data CopiedPattern :: Set
+  CopiedMatch : TextPattern → List CopyUse → CopiedPattern
+
+data CopiedPatterns :: Set
+  CopiedMatches : List TextPattern → List CopyUse → CopiedPatterns
+
+data CopiedName :: Set
+  CopiedTo : String → List CopyUse → CopiedName
+
+copied-name : String → List CopyUse → CopiedName
+copied-name name [] = CopiedTo name []
+copied-name name (UseCopy used arguments ∷ rest) =
+  (if (primStringEquality name used)
+      (CopiedTo (copy-name name arguments) rest)
+      (CopiedTo name (UseCopy used arguments ∷ rest)))
+
+copy-expression : List String → TextExpression → List CopyUse → CopiedExpression
+copy-expression bound (VariableExpression name span) uses =
+  (if (type-name-in? name bound)
+      (CopiedBody (VariableExpression name span) uses)
+      (copied-variable span (copied-name name uses)))
+copy-expression bound (ApplyExpression name arguments span) uses =
+  copied-call bound arguments span (copied-name name uses)
+copy-expression bound (PrimitiveExpression operation arguments span) uses =
+  copied-primitive operation span (copy-expressions bound arguments uses)
+copy-expression bound (ConditionalExpression test yes no span) uses =
+  copied-conditional span (copy-expressions bound (test ∷ (yes ∷ (no ∷ []))) uses)
+copy-expression bound (LetExpression name value body span) uses =
+  copied-let bound name body span (copy-expression bound value uses)
+copy-expression _ expression uses = CopiedBody expression uses
+
+copied-variable : TextSpan → CopiedName → CopiedExpression
+copied-variable span (CopiedTo name uses) = CopiedBody (VariableExpression name span) uses
+
+copied-call : List String → List TextExpression → TextSpan → CopiedName → CopiedExpression
+copied-call bound arguments span (CopiedTo name uses) =
+  copied-arguments name span (copy-expressions bound arguments uses)
+
+copied-arguments : String → TextSpan → CopiedExpressions → CopiedExpression
+copied-arguments name span (CopiedBodies arguments uses) =
+  CopiedBody (ApplyExpression name arguments span) uses
+
+copied-primitive : Operation → TextSpan → CopiedExpressions → CopiedExpression
+copied-primitive operation span (CopiedBodies arguments uses) =
+  CopiedBody (PrimitiveExpression operation arguments span) uses
+
+copied-conditional : TextSpan → CopiedExpressions → CopiedExpression
+copied-conditional span (CopiedBodies (test ∷ (yes ∷ (no ∷ _))) uses) =
+  CopiedBody (ConditionalExpression test yes no span) uses
+copied-conditional span (CopiedBodies _ uses) = CopiedBody (NumberExpression (pos 0) span) uses
+
+copied-let : List String → String → TextExpression → TextSpan → CopiedExpression → CopiedExpression
+copied-let bound name body span (CopiedBody value uses) =
+  copied-let-body name value span (copy-expression (name ∷ bound) body uses)
+
+copied-let-body : String → TextExpression → TextSpan → CopiedExpression → CopiedExpression
+copied-let-body name value span (CopiedBody body uses) =
+  CopiedBody (LetExpression name value body span) uses
+
+copy-expressions : List String → List TextExpression → List CopyUse → CopiedExpressions
+copy-expressions _ [] uses = CopiedBodies [] uses
+copy-expressions bound (first ∷ rest) uses =
+  copied-first bound rest (copy-expression bound first uses)
+
+copied-first : List String → List TextExpression → CopiedExpression → CopiedExpressions
+copied-first bound rest (CopiedBody first uses) =
+  copied-both first (copy-expressions bound rest uses)
+
+copied-both : TextExpression → CopiedExpressions → CopiedExpressions
+copied-both first (CopiedBodies rest uses) = CopiedBodies (first ∷ rest) uses
+
+copy-pattern : TextPattern → List CopyUse → CopiedPattern
+copy-pattern (NamePattern name span) uses =
+  (if (capital-name? name)
+      (copied-match-name span (copied-name name uses))
+      (CopiedMatch (NamePattern name span) uses))
+copy-pattern (ConstructorPattern name fields span) uses =
+  copied-match-fields fields span (copied-name name uses)
+copy-pattern pattern uses = CopiedMatch pattern uses
+
+copied-match-name : TextSpan → CopiedName → CopiedPattern
+copied-match-name span (CopiedTo name uses) = CopiedMatch (NamePattern name span) uses
+
+copied-match-fields : List TextPattern → TextSpan → CopiedName → CopiedPattern
+copied-match-fields fields span (CopiedTo name uses) =
+  copied-match name span (copy-patterns fields uses)
+
+copied-match : String → TextSpan → CopiedPatterns → CopiedPattern
+copied-match name span (CopiedMatches fields uses) =
+  CopiedMatch (ConstructorPattern name fields span) uses
+
+copy-patterns : List TextPattern → List CopyUse → CopiedPatterns
+copy-patterns [] uses = CopiedMatches [] uses
+copy-patterns (first ∷ rest) uses = copied-first-pattern rest (copy-pattern first uses)
+
+copied-first-pattern : List TextPattern → CopiedPattern → CopiedPatterns
+copied-first-pattern rest (CopiedMatch first uses) =
+  copied-both-patterns first (copy-patterns rest uses)
+
+copied-both-patterns : TextPattern → CopiedPatterns → CopiedPatterns
+copied-both-patterns first (CopiedMatches rest uses) = CopiedMatches (first ∷ rest) uses
+
+| The names that patterns bind, which hide declarations. A capital is a constructor.
+pattern-names : List TextPattern → List String
+pattern-names [] = []
+pattern-names (NamePattern name _ ∷ rest) =
+  (if (capital-name? name) (pattern-names rest) (name ∷ pattern-names rest))
+pattern-names (ConstructorPattern _ fields _ ∷ rest) =
+  Builtin.List._++_ (pattern-names fields) (pattern-names rest)
+pattern-names (_ ∷ rest) = pattern-names rest
+
+copy-clauses : List TextClause → List CopyUse → List TextClause
+copy-clauses [] _ = []
+copy-clauses (Clause patterns body span ∷ rest) uses =
+  copied-clause (pattern-names patterns) body span rest (copy-patterns patterns uses)
+
+copied-clause : List String → TextExpression → TextSpan → List TextClause → CopiedPatterns →
+                List TextClause
+copied-clause bound body span rest (CopiedMatches patterns uses) =
+  copied-clause-body patterns span rest (copy-expression bound body uses)
+
+copied-clause-body : List TextPattern → TextSpan → List TextClause → CopiedExpression →
+                     List TextClause
+copied-clause-body patterns span rest (CopiedBody body uses) =
+  (Clause patterns body span ∷ copy-clauses rest uses)
+
+
+;;; V. Every copy
+
+| Copies made, last first, the types that they mention, and the names of all
+| copies asked for.
+data CopiedProgram :: Set
+  CopiedAll : List TextFunction → List SourceType → List String → CopiedProgram
+
+| Types can grow at each step of a recursion, which then never ends.
+deepest-allowed : Nat
+deepest-allowed = 24
+
+copy-functions : Declarations → List CopyUse → List CopyUse → CopiedProgram →
+                 Either TextFrontendError CopiedProgram
+copy-functions _ [] [] copied = Right copied
+copy-functions declared [] later copied =
+  copy-functions declared (reverse-bootstrap-list later) [] copied
+copy-functions declared (UseCopy name arguments ∷ rest) later (CopiedAll functions types names) =
+  copy-new declared name arguments rest later (CopiedAll functions types names)
+    (type-name-in? (copy-name name arguments) names)
+
+copy-new : Declarations → String → List SourceType → List CopyUse → List CopyUse →
+           CopiedProgram → Bool → Either TextFrontendError CopiedProgram
+copy-new declared _ _ rest later copied True = copy-functions declared rest later copied
+copy-new declared name arguments rest later copied False =
+  (if (nat-less? deepest-allowed (deepest-type arguments 0))
+      (Left (ForbiddenSourceFeature (primStringAppend "endless types in " name)))
+      (copy-named declared name arguments rest later copied))
+
+copy-named : Declarations → String → List SourceType → List CopyUse → List CopyUse →
+             CopiedProgram → Either TextFrontendError CopiedProgram
+copy-named (DeclaredAll types functions) name arguments rest later (CopiedAll copied mentioned names) =
+  let known = (copy-name name arguments ∷ names) in
+  find-function name functions
+    | Just function =
+        copy-function (DeclaredAll types functions) function arguments rest later
+          (CopiedAll copied mentioned known)
+    | Nothing =
+        copy-functions (DeclaredAll types functions) rest later
+          (CopiedAll copied (constructed-type name arguments types mentioned) known)
+
+constructed-type : String → List SourceType → List SourceData → List SourceType → List SourceType
+constructed-type name arguments types mentioned =
+  constructor-owner name types
+    | Nothing = mentioned
+    | Just (DataOf owner _ _ _ _) = (NamedType owner arguments ∷ mentioned)
+
+copy-function : Declarations → SourceFunction → List SourceType → List CopyUse → List CopyUse →
+                CopiedProgram → Either TextFrontendError CopiedProgram
+copy-function declared (FunctionOf name chain clauses span) arguments rest later copied =
+  let types = substitute-types (bind-types (variables-of chain) arguments) chain in
+  let uses = known-uses (infer-clauses declared name types clauses start-inference) in
+  add-copy declared
+    (Function (copy-name name arguments) (type-spellings types) (copy-clauses clauses uses) span)
+    types rest (Builtin.List._++_ (reverse-bootstrap-list uses) later) copied
+
+add-copy : Declarations → TextFunction → List SourceType → List CopyUse → List CopyUse →
+           CopiedProgram → Either TextFrontendError CopiedProgram
+add-copy declared function types rest later (CopiedAll functions mentioned names) =
+  copy-functions declared rest later
+    (CopiedAll (function ∷ functions) (Builtin.List._++_ types mentioned) names)
+
+
+;;; VI. Every type
+
+copy-types : List SourceData → List SourceType → List String → List TextData →
+             Either TextFrontendError (List TextData)
+copy-types _ [] _ copied = Right (reverse-bootstrap-list copied)
+copy-types declared (NamedType name arguments ∷ rest) names copied =
+  copy-type declared name arguments rest names copied (find-data name declared)
+copy-types declared (_ ∷ rest) names copied = copy-types declared rest names copied
+
+copy-type : List SourceData → String → List SourceType → List SourceType → List String →
+            List TextData → Maybe SourceData → Either TextFrontendError (List TextData)
+copy-type declared _ _ rest names copied Nothing = copy-types declared rest names copied
+copy-type declared name arguments rest names copied (Just typ) =
+  (if (type-name-in? (copy-name name arguments) names)
+      (copy-types declared rest names copied)
+      (copy-new-type declared (copy-name name arguments) arguments rest names copied typ))
+
+copy-new-type : List SourceData → String → List SourceType → List SourceType → List String →
+                List TextData → SourceData → Either TextFrontendError (List TextData)
+copy-new-type declared full arguments rest names copied (DataOf _ parameters constructors fields span) =
+  (if (nat-less? deepest-allowed (deepest-type arguments 0))
+      (Left (ForbiddenSourceFeature (primStringAppend "endless types in " full)))
+      (if (nat-equal? (length parameters) (length arguments))
+          (add-type declared full arguments rest names copied constructors span
+            (substitute-fields (bind-types parameters arguments) fields))
+          (Left (UnsupportedRuntimeType full))))
+
+add-type : List SourceData → String → List SourceType → List SourceType → List String →
+           List TextData → List String → TextSpan → List (List SourceType) →
+           Either TextFrontendError (List TextData)
+add-type declared full arguments rest names copied constructors span fields =
+  copy-types declared (Builtin.List._++_ (all-fields fields) (Builtin.List._++_ arguments rest))
+    (full ∷ names)
+    (Data full (copy-names constructors arguments) (field-spellings fields) span ∷ copied)
+
+copy-names : List String → List SourceType → List String
+copy-names [] _ = []
+copy-names (name ∷ rest) arguments = (copy-name name arguments ∷ copy-names rest arguments)
+
+substitute-fields : List TypeBinding → List (List SourceType) → List (List SourceType)
+substitute-fields _ [] = []
+substitute-fields bindings (fields ∷ rest) =
+  (substitute-types bindings fields ∷ substitute-fields bindings rest)
+
+field-spellings : List (List SourceType) → List (List String)
+field-spellings [] = []
+field-spellings (fields ∷ rest) = (type-spellings fields ∷ field-spellings rest)
+
+all-fields : List (List SourceType) → List SourceType
+all-fields [] = []
+all-fields (fields ∷ rest) = Builtin.List._++_ fields (all-fields rest)
+
+
+;;; VII. A whole program
+
+| Types without parameters are kept, used or not.
+plain-types : List SourceData → List SourceType
+plain-types [] = []
+plain-types (DataOf name [] _ _ _ ∷ rest) = (plain-type name ∷ plain-types rest)
+plain-types (_ ∷ rest) = plain-types rest
+
+plain-uses : List SourceFunction → List CopyUse
+plain-uses [] = []
+plain-uses (FunctionOf name chain _ _ ∷ rest) =
+  (if (no-names? (variables-of chain))
+      (UseCopy name [] ∷ plain-uses rest)
+      (plain-uses rest))
+
+no-names? : List String → Bool
+no-names? [] = True
+no-names? (_ ∷ _) = False
+
+check-generic : Declarations → List SourceFunction → Maybe TextFrontendError
+check-generic _ [] = Nothing
+check-generic declared (FunctionOf name chain clauses _ ∷ rest) =
+  (if (no-names? (variables-of chain))
+      (check-generic declared rest)
+      (generic-error declared rest (infer-clauses declared name chain clauses start-inference)))
+
+generic-error : Declarations → List SourceFunction → Inference → Maybe TextFrontendError
+generic-error _ _ (Inferring _ _ _ (Just problem)) = Just problem
+generic-error declared rest _ = check-generic declared rest
+
+| The types and functions of a program without parameters.
+data PlainProgram :: Set
+  Plain : List TextData → List TextFunction → PlainProgram
+
+plain-program : List SourceData → List SourceFunction → Either TextFrontendError PlainProgram
+plain-program types functions =
+  check-generic (DeclaredAll types functions) functions
+    | Just problem = Left problem
+    | Nothing =
+        copy-functions (DeclaredAll types functions) (plain-uses functions) [] (CopiedAll [] [] [])
+          | Left problem = Left problem
+          | Right copied = plain-types-of types copied
+
+plain-types-of : List SourceData → CopiedProgram → Either TextFrontendError PlainProgram
+plain-types-of types (CopiedAll functions mentioned _) =
+  copy-types types (Builtin.List._++_ (plain-types types) mentioned) [] []
+    | Left problem = Left problem
+    | Right copied = Right (Plain copied (reverse-bootstrap-list functions))

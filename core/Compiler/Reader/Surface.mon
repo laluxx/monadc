@@ -35,6 +35,8 @@ import Compiler.Reader.Layout
 import Compiler.Reader.Expression
 import Compiler.Reader.Declaration
 import Compiler.Reader.Modules
+import Compiler.Reader.Types
+import Compiler.Reader.Instances
 
 module Compiler.Reader.Surface where
 
@@ -240,20 +242,88 @@ surface-all done (expr ∷ rest) =
 
 ;;; V. Types and patterns
 
-type-chain : Expr → Either TextFrontendError (List String)
-type-chain (Atom placed) = Right (word placed ∷ [])
+| A chain of types, with `{A : Set} →` before it or not. The names that the
+| braces introduce are variables.
+type-chain : Expr → Either TextFrontendError (List SourceType)
+type-chain (Chain (first ∷ (Operator arrow ∷ rest))) =
+  (if (braced? first)
+      (bound-chain (braced-names first) (type-parts [] rest))
+      (type-parts [] (first ∷ (Operator arrow ∷ rest))))
 type-chain (Chain parts) = type-parts [] parts
-type-chain expr = Left (UnsupportedForm (expr-span expr) "a type without parameters")
+type-chain expr = type-parts [] (expr ∷ [])
 
-type-parts : List String → List Expr → Either TextFrontendError (List String)
-type-parts done (Atom placed ∷ []) =
-  Right (reverse-bootstrap-list (word placed ∷ done))
-type-parts done (Atom placed ∷ (Operator arrow ∷ rest)) =
-  if arrow? arrow then type-parts (word placed ∷ done) rest
-  else Left (UnexpectedToken (placed-span arrow) "type after ->")
-type-parts _ (part ∷ _) =
-  Left (UnsupportedForm (expr-span part) "a type without parameters")
+bound-chain : List String → Either TextFrontendError (List SourceType) →
+              Either TextFrontendError (List SourceType)
+bound-chain _ (Left error) = Left error
+bound-chain names (Right types) = Right (name-all-variables names types)
+
+braced? : Expr → Bool
+braced? (Bracket bracket _) = word? "{" bracket
+braced? (Call (Atom placed) (first ∷ _)) = (and (word? "∀" placed) (braced? first))
+braced? (Call (Bracket bracket _) _) = word? "{" bracket
+braced? _ = False
+
+braced-names : Expr → List String
+braced-names (Bracket _ parts) = binder-names parts
+braced-names (Call (Atom _) arguments) = all-braced-names arguments
+braced-names (Call first rest) =
+  Builtin.List._++_ (braced-names first) (all-braced-names rest)
+braced-names _ = []
+
+all-braced-names : List Expr → List String
+all-braced-names [] = []
+all-braced-names (first ∷ rest) =
+  Builtin.List._++_ (braced-names first) (all-braced-names rest)
+
+| The names before the colon in `A B : Set`, or all without one.
+binder-names : List Expr → List String
+binder-names (Chain (first ∷ _) ∷ []) = atom-names (first ∷ [])
+binder-names parts = atom-names parts
+
+atom-names : List Expr → List String
+atom-names [] = []
+atom-names (Atom placed ∷ rest) = (word placed ∷ atom-names rest)
+atom-names (Call (Atom placed) arguments ∷ rest) =
+  (word placed ∷ (Builtin.List._++_ (atom-names arguments) (atom-names rest)))
+atom-names (_ ∷ rest) = atom-names rest
+
+type-parts : List SourceType → List Expr → Either TextFrontendError (List SourceType)
+type-parts done (part ∷ []) =
+  surface-type part
+    | Left error = Left error
+    | Right typ = Right (reverse-bootstrap-list (typ ∷ done))
+type-parts done (part ∷ (Operator arrow ∷ rest)) =
+  surface-type part
+    | Left error = Left error
+    | Right typ = after-arrow (arrow? arrow) arrow (typ ∷ done) rest
+type-parts _ (part ∷ _) = Left (UnsupportedForm (expr-span part) "a type")
 type-parts _ [] = Left (MissingToken (At 0 1 1) "type after ->")
+
+after-arrow : Bool → Placed → List SourceType → List Expr →
+              Either TextFrontendError (List SourceType)
+after-arrow True _ done rest = type-parts done rest
+after-arrow False arrow _ _ = Left (UnexpectedToken (placed-span arrow) "type after ->")
+
+surface-type : Expr → Either TextFrontendError SourceType
+surface-type (Atom placed) = Right (plain-type (word placed))
+surface-type (Call (Atom placed) arguments) =
+  surface-types [] arguments
+    | Left error = Left error
+    | Right types = Right (NamedType (word placed) types)
+surface-type (Bracket bracket (Chain parts ∷ [])) =
+  Left (UnsupportedForm (placed-span bracket) "a type that is not a function")
+surface-type (Bracket bracket (only ∷ [])) =
+  (if (word? "(" bracket)
+      (surface-type only)
+      (Left (UnsupportedForm (placed-span bracket) "a type")))
+surface-type expr = Left (UnsupportedForm (expr-span expr) "a type")
+
+surface-types : List SourceType → List Expr → Either TextFrontendError (List SourceType)
+surface-types done [] = Right (reverse-bootstrap-list done)
+surface-types done (first ∷ rest) =
+  surface-type first
+    | Left error = Left error
+    | Right typ = surface-types (typ ∷ done) rest
 
 patterns : List TextPattern → List Expr →
            Either TextFrontendError (List TextPattern)
@@ -316,39 +386,74 @@ matched-clause name done placed body rest (Right matched) =
 
 | Constructors and the types of their fields.
 data Constructors :: Set
-  ConstructorsOf : List String → List (List String) → Constructors
+  ConstructorsOf : List String → List (List SourceType) → Constructors
 
-constructors-of : String → List Decl → Either TextFrontendError Constructors
-constructors-of _ [] = Right (ConstructorsOf [] [])
-constructors-of typ (Note _ ∷ rest) = constructors-of typ rest
-constructors-of typ (Signature (Atom placed) chain ∷ rest) =
-  constructor-types typ (type-chain chain) (expr-span chain)
+with-constructor : Placed → List SourceType → Either TextFrontendError Constructors →
+                   Either TextFrontendError Constructors
+with-constructor _ _ (Left error) = Left error
+with-constructor placed fields (Right (ConstructorsOf names others)) =
+  Right (ConstructorsOf (word placed ∷ names) (fields ∷ others))
+
+constructors-of : SourceType → List String → List Decl → Either TextFrontendError Constructors
+constructors-of _ _ [] = Right (ConstructorsOf [] [])
+constructors-of typ parameters (Note _ ∷ rest) = constructors-of typ parameters rest
+constructors-of typ parameters (Signature (Atom placed) chain ∷ rest) =
+  constructor-types typ (bound-chain parameters (type-chain chain)) (expr-span chain)
     | Left error = Left error
-    | Right fields =
-        constructors-of typ rest
-          | Left error = Left error
-          | Right (ConstructorsOf names others) =
-              Right (ConstructorsOf (word placed ∷ names) (fields ∷ others))
-constructors-of typ _ =
-  Left (UnsupportedForm (Between (At 0 1 1) (At 0 1 1)) (primStringAppend "only constructors in " typ))
+    | Right fields = with-constructor placed fields (constructors-of typ parameters rest)
+constructors-of typ _ _ =
+  Left (UnsupportedForm (Between (At 0 1 1) (At 0 1 1))
+    (primStringAppend "only constructors in " (type-spelling typ)))
 
 | All but the last type of the chain, which must be the constructor's own.
-constructor-types : String → Either TextFrontendError (List String) → TextSpan →
-                    Either TextFrontendError (List String)
+constructor-types : SourceType → Either TextFrontendError (List SourceType) → TextSpan →
+                    Either TextFrontendError (List SourceType)
 constructor-types _ (Left error) _ = Left error
 constructor-types typ (Right types) span =
-  if primStringEquality typ (last-type types) then Right (all-but-last types)
-  else Left (UnexpectedToken span (primStringAppend typ " as the constructor's result"))
+  if primStringEquality (type-spelling typ) (type-spelling (last-type types))
+  then Right (all-but-last types)
+  else Left (UnexpectedToken span (primStringAppend (type-spelling typ) " as the constructor's result"))
 
-last-type : List String → String
-last-type [] = ""
+last-type : List SourceType → SourceType
+last-type [] = plain-type ""
 last-type (typ ∷ []) = typ
 last-type (_ ∷ rest) = last-type rest
 
-all-but-last : List String → List String
+all-but-last : List SourceType → List SourceType
 all-but-last [] = []
 all-but-last (_ ∷ []) = []
 all-but-last (typ ∷ rest) = (typ ∷ (all-but-last rest))
+
+| The constructors of a sum, such as `Nothing | Just a`.
+cases-of : List String → List Expr → Either TextFrontendError Constructors
+cases-of _ [] = Right (ConstructorsOf [] [])
+cases-of parameters (Atom placed ∷ rest) =
+  with-constructor placed [] (cases-of parameters rest)
+cases-of parameters (Call (Atom placed) fields ∷ rest) =
+  surface-types [] fields
+    | Left error = Left error
+    | Right types =
+        with-constructor placed (name-all-variables parameters types) (cases-of parameters rest)
+cases-of _ (case ∷ _) = Left (UnsupportedForm (expr-span case) "a constructor before its fields")
+
+| The parameters of a type: `a`, or `(A : Set)`, which may name more than one.
+data Parameters :: Set
+  ParametersAre : List String → Parameters
+  ParameterWrong : Expr → Parameters
+
+parameters-of : List String → List Expr → Parameters
+parameters-of done [] = ParametersAre (reverse-bootstrap-list done)
+parameters-of done (Atom placed ∷ rest) = parameters-of (word placed ∷ done) rest
+parameters-of done (Bracket bracket (Chain (names ∷ (colon ∷ (kind ∷ []))) ∷ []) ∷ rest) =
+  (if (and (type-kind? kind) (word? "(" bracket))
+      (parameters-of (reverse-bootstrap-onto (atom-names (names ∷ [])) done) rest)
+      (ParameterWrong (Bracket bracket (add-expr names []))))
+parameters-of _ (other ∷ _) = ParameterWrong other
+
+type-kind? : Expr → Bool
+type-kind? (Atom placed) = (or (word? "Set" placed) (word? "Type" placed))
+type-kind? (Call (Atom placed) _) = word? "Set" placed
+type-kind? _ = False
 
 
 ;;; VII. Modules
@@ -418,36 +523,58 @@ module-body source (Signature (Atom placed) typ ∷ rest) =
     | Left error = Rejected error
     | Right chain = function-body source placed chain (clauses-of (word placed) [] rest)
 module-body source (Family (Atom placed) (Atom kind) constructors ∷ rest) =
-  constructors-of (word placed) constructors
-    | Left error = Rejected error
-    | Right (ConstructorsOf names fields) =
-        module-body (with-data source (Data (word placed) names fields (placed-span placed))) rest
+  data-body source placed [] rest (constructors-of (plain-type (word placed)) [] constructors)
+module-body source (Family (Call (Atom placed) names) (Atom kind) constructors ∷ rest) =
+  family-body source placed constructors rest (parameters-of [] names)
+module-body source (Sum (Atom placed) cases ∷ rest) =
+  data-body source placed [] rest (cases-of [] cases)
+module-body source (Sum (Call (Atom placed) names) cases ∷ rest) =
+  sum-body source placed cases rest (parameters-of [] names)
 module-body _ (Equation head _ ∷ _) =
   Rejected (UnexpectedToken (expr-span head) "a type declaration before this")
 module-body _ (decl ∷ _) = Unsupported (decl-name decl)
 
-with-data : SourceModule → TextData → SourceModule
+family-body : SourceModule → Placed → List Decl → List Decl → Parameters → Surfaced
+family-body _ _ _ _ (ParameterWrong expr) =
+  Rejected (UnsupportedForm (expr-span expr) "a parameter that is a type")
+family-body source placed constructors rest (ParametersAre names) =
+  data-body source placed names rest
+    (constructors-of (NamedType (word placed) (parameter-types names)) names constructors)
+
+sum-body : SourceModule → Placed → List Expr → List Decl → Parameters → Surfaced
+sum-body _ _ _ _ (ParameterWrong expr) =
+  Rejected (UnsupportedForm (expr-span expr) "a parameter that is a type")
+sum-body source placed cases rest (ParametersAre names) =
+  data-body source placed names rest (cases-of names cases)
+
+data-body : SourceModule → Placed → List String → List Decl →
+            Either TextFrontendError Constructors → Surfaced
+data-body _ _ _ _ (Left error) = Rejected error
+data-body source placed parameters rest (Right (ConstructorsOf names fields)) =
+  module-body (with-data source (DataOf (word placed) parameters names fields (placed-span placed))) rest
+
+with-data : SourceModule → SourceData → SourceModule
 with-data (Source name exports imports types functions) typ =
   Source name exports imports (typ ∷ types) functions
 
-with-function : SourceModule → TextFunction → SourceModule
+with-function : SourceModule → SourceFunction → SourceModule
 with-function (Source name exports imports types functions) function =
   Source name exports imports types (function ∷ functions)
 
-function-body : SourceModule → Placed → List String →
+function-body : SourceModule → Placed → List SourceType →
                 Either TextFrontendError Clauses → Surfaced
 function-body _ _ _ (Left error) = Rejected error
 function-body _ placed _ (Right (ClausesOf [] _)) =
   Rejected (UnexpectedToken (placed-span placed) "type declaration must match the definition")
 function-body source placed chain (Right (ClausesOf clauses rest)) =
   module-body
-    (with-function source (Function (word placed) chain clauses (placed-span placed))) rest
+    (with-function source (FunctionOf (word placed) chain clauses (placed-span placed))) rest
 
 decl-name : Decl → String
 decl-name (Import _) = "an import after a declaration"
 decl-name (Signature _ _) = "this signature"
-decl-name (Family _ _ _) = "a data type with parameters"
-decl-name (Sum _ _) = "a sum written with ="
+decl-name (Family _ _ _) = "a data type of this kind"
+decl-name (Sum _ _) = "this sum"
 decl-name (Alias _ _) = "type aliases"
 decl-name (Fixity _) = "operator declarations"
 decl-name (Procedure _ _ _) = "define"
