@@ -13547,6 +13547,75 @@ static char *wisp_expand_guarded_subject_layout(ArityTable *at,
   return sb_take(&result);
 }
 
+/* `if c then a else` can end its line and leave the branch to the indented
+ * lines below. Those lines belong to the else branch and to nothing else: read
+ * again as statements of their own they would run whatever the condition is.
+ * Gives the end of the lines, or NULL when the branch is on the line itself. */
+static const char *wisp_inline_else_block_end(const char *inline_else,
+                                              const char *line_end,
+                                              int if_indent) {
+  const char *value = inline_else + strlen("else");
+  while (value < line_end && isspace((unsigned char)*value))
+    value++;
+  if (value < line_end && *value != ';')
+    return NULL;
+  const char *end = NULL;
+  const char *line = *line_end == '\n' ? line_end + 1 : line_end;
+  while (*line) {
+    const char *stop = line;
+    while (*stop && *stop != '\n')
+      stop++;
+    const char *text = line;
+    while (text < stop && isspace((unsigned char)*text))
+      text++;
+    const char *after = *stop == '\n' ? stop + 1 : stop;
+    if (text < stop && *text != ';') {
+      if (measure_indent(line) <= if_indent)
+        break;
+      end = after;
+    }
+    line = after;
+  }
+  return end;
+}
+
+static char *wisp_expand_inline_else_block(ArityTable *at,
+                                           const char *condition_start,
+                                           const char *then_kw,
+                                           const char *inline_else,
+                                           const char *line_end,
+                                           const char *block_end) {
+  char *condition_raw = wisp_trim_range_dup(condition_start, then_kw - 1);
+  char *then_raw = wisp_trim_range_dup(then_kw + 4, inline_else);
+  char *else_raw =
+      strndup(line_end + 1, (size_t)(block_end - line_end - 1));
+  char *condition = wisp_expand_condition_snippet(at, condition_raw);
+  char *then_expr = wisp_expand_expr_snippet(at, then_raw);
+  char *else_expr = wisp_expand_layout_sequence(at, else_raw);
+  char *condition_form = wisp_wrap_expr(condition);
+  char *then_form = wisp_wrap_expr(then_expr);
+  char *else_form = wisp_wrap_expr(else_expr);
+  SB conditional;
+  sb_init(&conditional);
+  sb_puts(&conditional, "(if ");
+  sb_puts(&conditional, condition_form);
+  sb_putc(&conditional, ' ');
+  sb_puts(&conditional, then_form);
+  sb_putc(&conditional, ' ');
+  sb_puts(&conditional, else_form);
+  sb_putc(&conditional, ')');
+  free(condition_raw);
+  free(then_raw);
+  free(else_raw);
+  free(condition);
+  free(then_expr);
+  free(else_expr);
+  free(condition_form);
+  free(then_form);
+  free(else_form);
+  return sb_take(&conditional);
+}
+
 static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
   WispProtectedBracket *protected_matches = NULL;
   size_t protected_match_count = 0;
@@ -13961,7 +14030,15 @@ static char *wisp_expand_layout_sequence(ArityTable *at, const char *src) {
       const char *inline_else = then_kw ? wisp_find_top_level_boolean_operator(
                                               then_kw + 4, line_end, "else")
                                         : NULL;
-      if (inline_else) {
+      const char *else_block_end =
+          inline_else ? wisp_inline_else_block_end(inline_else, line_end,
+                                                   if_indent)
+                      : NULL;
+      if (else_block_end) {
+        statement = wisp_expand_inline_else_block(
+            at, text + 3, then_kw, inline_else, line_end, else_block_end);
+        statement_end = else_block_end;
+      } else if (inline_else) {
         statement = wisp_expand_expr_snippet(at, text);
         statement_end = *line_end == '\n' ? line_end + 1 : line_end;
       } else if (then_kw) {
