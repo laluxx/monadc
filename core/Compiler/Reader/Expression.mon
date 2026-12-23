@@ -30,7 +30,8 @@ module Compiler.Reader.Expression where
 
 
 | `Chain` alternates operands and operators. `Bracket` holds the parts that
-| commas separate.
+| commas separate. `Match` is a subject and the `|` lines below it. `Wrong`
+| keeps the trees that did not fit, so an error knows where it is.
 data Expr :: Set
   Atom : Placed → Expr
   Operator : Placed → Expr
@@ -39,7 +40,10 @@ data Expr :: Set
   Choice : Expr → Expr → Expr → Expr
   Lambda : List Expr → Expr → Expr
   Bracket : Placed → List Expr → Expr
-  Wrong : String → Expr
+  Binding : Expr → Expr → Expr → Expr
+  Match : Expr → List Expr → Expr
+  Alternative : Expr → Expr → Expr
+  Wrong : String → List Tree → Expr
 
 | What was read, and the trees after it.
 data Reading :: Set
@@ -57,7 +61,9 @@ word? text placed = primStringEquality text (word placed)
 | These end an expression that is not inside its own brackets.
 stops? : Placed → Bool
 stops? placed =
-  (or (word? "then" placed) (or (word? "else" placed) (word? "," placed)))
+  (or (word? "=" placed)
+      (or (word? "," placed)
+          (or (word? "then" placed) (or (word? "else" placed) (word? "in" placed)))))
 
 operator? : Placed → Bool
 operator? placed =
@@ -95,15 +101,26 @@ member-scalar? n (c ∷ rest) =
 ;;; II. One line of thought
 
 | Inside an expression a line break is only a space: the trees of the lines
-| below follow those of the line above.
+| below follow those of the line above. Only a line that starts with `|`
+| stays whole, because its indentation says which subject it belongs to.
 spread : List Tree → List Tree
 spread trees = reverse-bootstrap-list (spread-onto [] trees)
 
 spread-onto : List Tree → List Tree → List Tree
 spread-onto done [] = done
-spread-onto done (Line _ items inner ∷ rest) =
-  spread-onto (spread-onto (spread-onto done items) inner) rest
+spread-onto done (Line column items inner ∷ rest) =
+  spread-line done column items inner rest
 spread-onto done (tree ∷ rest) = spread-onto (add-tree tree done) rest
+
+spread-line : List Tree → Nat → List Tree → List Tree → List Tree → List Tree
+spread-line done column items inner rest =
+  (if (bar-first? items)
+      (spread-onto (add-tree (Line column items inner) done) rest)
+      (spread-onto (spread-onto (spread-onto done items) inner) rest))
+
+bar-first? : List Tree → Bool
+bar-first? (Leaf placed ∷ _) = word? "|" placed
+bar-first? _ = False
 
 
 ;;; III. Reading
@@ -117,8 +134,47 @@ read-chain : List Expr → List Expr → List Tree → Reading
 read-chain parts call [] = Read (chained parts call) []
 read-chain parts call (Leaf placed ∷ rest) = read-word parts call placed rest
 read-chain parts call (Group bracket inner _ ∷ rest) =
-  read-chain parts (add-syntax (bracketed bracket (spread inner)) call) rest
-read-chain parts call (_ ∷ rest) = read-chain parts call rest
+  read-chain parts (add-expr (bracketed bracket (spread inner)) call) rest
+read-chain parts call (Line column items inner ∷ rest) =
+  read-alternatives (chained parts call) [] (add-tree (Line column items inner) rest)
+
+| The `|` lines of one subject. Each is a pattern, `=`, and a value that may
+| have alternatives of its own.
+read-alternatives : Expr → List Expr → List Tree → Reading
+read-alternatives subject done (Line _ items inner ∷ rest) =
+  read-alternatives subject
+    (add-expr (alternative (without-first (spread-line-parts items inner))) done) rest
+read-alternatives subject done rest =
+  Read (Match subject (reverse-bootstrap-list done)) rest
+
+spread-line-parts : List Tree → List Tree → List Tree
+spread-line-parts items inner =
+  reverse-bootstrap-list (spread-onto (spread-onto [] items) inner)
+
+without-first : List Tree → List Tree
+without-first [] = []
+without-first (_ ∷ rest) = rest
+
+alternative : List Tree → Expr
+alternative trees = alternative-pattern (read-chain [] [] trees)
+
+alternative-pattern : Reading → Expr
+alternative-pattern (Read pattern trees) =
+  (if (next-word? "=" trees)
+      (whole (alternative-value pattern (read-chain [] [] (without-first trees))))
+      (Wrong "expected '='" trees))
+
+alternative-value : Expr → Reading → Reading
+alternative-value pattern (Read value rest) = Read (Alternative pattern value) rest
+
+next-word? : String → List Tree → Bool
+next-word? text (Leaf placed ∷ _) = word? text placed
+next-word? _ _ = False
+
+| The expression when nothing is left over.
+whole : Reading → Expr
+whole (Read expr []) = expr
+whole (Read _ rest) = Wrong "unexpected" rest
 
 read-word : List Expr → List Expr → Placed → List Tree → Reading
 read-word parts call placed rest =
@@ -136,48 +192,70 @@ read-plain-word : List Expr → List Expr → Placed → List Tree → Reading
 read-plain-word parts call placed rest =
   (if (word? "λ" placed)
       (last-operand parts call (read-function [] rest))
+      (read-binding-word parts call placed rest))
+
+read-binding-word : List Expr → List Expr → Placed → List Tree → Reading
+read-binding-word parts call placed rest =
+  (if (word? "let" placed)
+      (last-operand parts call (binding-name (read-chain [] [] rest)))
       (read-operand-word parts call placed rest))
 
 read-operand-word : List Expr → List Expr → Placed → List Tree → Reading
 read-operand-word parts call placed rest =
   (if (operator? placed)
-      (read-chain (add-syntax (Operator placed) (add-operand call parts)) [] rest)
-      (read-chain parts (add-syntax (Atom placed) call) rest))
+      (read-chain (add-expr (Operator placed) (add-operand call parts)) [] rest)
+      (read-chain parts (add-expr (Atom placed) call) rest))
 
 | A choice or a function reaches as far right as it can, so it is the last
 | argument of the operand it stands in.
 last-operand : List Expr → List Expr → Reading → Reading
-last-operand parts call (Read syntax rest) =
-  Read (chained parts (add-syntax syntax call)) rest
+last-operand parts call (Read expr rest) =
+  Read (chained parts (add-expr expr call)) rest
 
 read-choice : List Tree → Reading
 read-choice trees = choice-condition (read-chain [] [] trees)
 
 choice-condition : Reading → Reading
-choice-condition (Read condition (Leaf placed ∷ rest)) =
-  (if (word? "then" placed)
-      (choice-yes condition (read-chain [] [] rest))
-      (Read (Wrong "expected 'then'") (add-tree (Leaf placed) rest)))
-choice-condition (Read _ rest) = Read (Wrong "expected 'then'") rest
+choice-condition (Read condition trees) =
+  (if (next-word? "then" trees)
+      (choice-yes condition (read-chain [] [] (without-first trees)))
+      (missing "expected 'then'" trees))
 
 choice-yes : Expr → Reading → Reading
-choice-yes condition (Read yes (Leaf placed ∷ rest)) =
-  (if (word? "else" placed)
-      (choice-no condition yes (read-chain [] [] rest))
-      (Read (Wrong "expected 'else'") (add-tree (Leaf placed) rest)))
-choice-yes _ (Read _ rest) = Read (Wrong "expected 'else'") rest
+choice-yes condition (Read yes trees) =
+  (if (next-word? "else" trees)
+      (choice-no condition yes (read-chain [] [] (without-first trees)))
+      (missing "expected 'else'" trees))
 
 choice-no : Expr → Expr → Reading → Reading
 choice-no condition yes (Read no rest) = Read (Choice condition yes no) rest
 
+binding-name : Reading → Reading
+binding-name (Read name trees) =
+  (if (next-word? "=" trees)
+      (binding-value name (read-chain [] [] (without-first trees)))
+      (missing "expected '='" trees))
+
+binding-value : Expr → Reading → Reading
+binding-value name (Read value trees) =
+  (if (next-word? "in" trees)
+      (binding-body name value (read-chain [] [] (without-first trees)))
+      (missing "expected 'in'" trees))
+
+binding-body : Expr → Expr → Reading → Reading
+binding-body name value (Read body rest) = Read (Binding name value body) rest
+
+missing : String → List Tree → Reading
+missing message trees = Read (Wrong message trees) []
+
 read-function : List Expr → List Tree → Reading
-read-function parameters [] = Read (Wrong "expected '→'") []
+read-function parameters [] = missing "expected '→'" []
 read-function parameters (Leaf placed ∷ rest) =
   (if (arrow? placed)
       (function-body parameters (read-chain [] [] rest))
-      (read-function (add-syntax (Atom placed) parameters) rest))
+      (read-function (add-expr (Atom placed) parameters) rest))
 read-function parameters (Group bracket inner _ ∷ rest) =
-  read-function (add-syntax (bracketed bracket (spread inner)) parameters) rest
+  read-function (add-expr (bracketed bracket (spread inner)) parameters) rest
 read-function parameters (_ ∷ rest) = read-function parameters rest
 
 arrow? : Placed → Bool
@@ -194,24 +272,23 @@ bracketed bracket trees = read-parts bracket [] (read-chain [] [] trees)
 
 read-parts : Placed → List Expr → Reading → Expr
 read-parts bracket done (Read part []) =
-  Bracket bracket (reverse-bootstrap-list (add-syntax part done))
-read-parts bracket done (Read part (Leaf placed ∷ rest)) =
-  (if (word? "," placed)
-      (read-parts bracket (add-syntax part done) (read-chain [] [] rest))
-      (Wrong "expected ',' or a closing bracket"))
-read-parts _ _ _ = Wrong "expected ',' or a closing bracket"
+  Bracket bracket (reverse-bootstrap-list (add-expr part done))
+read-parts bracket done (Read part trees) =
+  (if (next-word? "," trees)
+      (read-parts bracket (add-expr part done) (read-chain [] [] (without-first trees)))
+      (Wrong "expected ',' or a closing bracket" trees))
 
-add-syntax : Expr → List Expr → List Expr
-add-syntax syntax rest = syntax ∷ rest
+add-expr : Expr → List Expr → List Expr
+add-expr expr rest = expr ∷ rest
 
 | Nothing between two operators leaves nothing in the chain, which is how a
 | section such as `(+ 1)` stays visible.
 add-operand : List Expr → List Expr → List Expr
 add-operand [] parts = parts
-add-operand call parts = add-syntax (called (reverse-bootstrap-list call)) parts
+add-operand call parts = add-expr (called (reverse-bootstrap-list call)) parts
 
 called : List Expr → Expr
-called [] = Wrong "expected an expression"
+called [] = Wrong "expected an expression" []
 called (only ∷ []) = only
 called (function ∷ arguments) = Call function arguments
 
@@ -219,7 +296,7 @@ chained : List Expr → List Expr → Expr
 chained parts call = one-chain (reverse-bootstrap-list (add-operand call parts))
 
 one-chain : List Expr → Expr
-one-chain [] = Wrong "expected an expression"
+one-chain [] = Wrong "expected an expression" []
 one-chain (only ∷ []) = only
 one-chain parts = Chain parts
 
@@ -230,21 +307,27 @@ join : List String → String
 join [] = ""
 join (text ∷ rest) = primStringAppend text (join rest)
 
-show-syntax : Expr → String
-show-syntax (Atom placed) = word placed
-show-syntax (Operator placed) = word placed
-show-syntax (Call function arguments) =
-  join ("(" ∷ (show-syntax function ∷ (show-each arguments ∷ (")" ∷ []))))
-show-syntax (Chain parts) = join ("<" ∷ (show-each parts ∷ (" >" ∷ [])))
-show-syntax (Choice condition yes no) =
+show-expr : Expr → String
+show-expr (Atom placed) = word placed
+show-expr (Operator placed) = word placed
+show-expr (Call function arguments) =
+  join ("(" ∷ (show-expr function ∷ (show-each arguments ∷ (")" ∷ []))))
+show-expr (Chain parts) = join ("<" ∷ (show-each parts ∷ (" >" ∷ [])))
+show-expr (Choice condition yes no) =
   join ("(if" ∷ (show-each (condition ∷ (yes ∷ (no ∷ []))) ∷ (")" ∷ [])))
-show-syntax (Lambda parameters body) =
+show-expr (Lambda parameters body) =
   join ("(λ" ∷ (show-each parameters ∷ (" →" ∷ (show-each (body ∷ []) ∷ (")" ∷ [])))))
-show-syntax (Bracket bracket parts) =
+show-expr (Bracket bracket parts) =
   join (word bracket ∷ (show-each parts ∷ (" ]" ∷ [])))
-show-syntax (Wrong message) = join ("{" ∷ (message ∷ ("}" ∷ [])))
+show-expr (Binding name value body) =
+  join ("(let" ∷ (show-each (name ∷ (value ∷ (body ∷ []))) ∷ (")" ∷ [])))
+show-expr (Match subject alternatives) =
+  join ("(match " ∷ (show-expr subject ∷ (show-each alternatives ∷ (")" ∷ []))))
+show-expr (Alternative pattern value) =
+  join ("(|" ∷ (show-each (pattern ∷ (value ∷ [])) ∷ (")" ∷ [])))
+show-expr (Wrong message _) = join ("{" ∷ (message ∷ ("}" ∷ [])))
 
 show-each : List Expr → String
 show-each [] = ""
-show-each (syntax ∷ rest) =
-  primStringAppend " " (primStringAppend (show-syntax syntax) (show-each rest))
+show-each (expr ∷ rest) =
+  primStringAppend " " (primStringAppend (show-expr expr) (show-each rest))
