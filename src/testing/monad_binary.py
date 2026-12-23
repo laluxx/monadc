@@ -79,3 +79,14 @@ def resolve_runtime_archive(monad_binary: Path | None = None) -> Path:
         if candidate.exists():
             return candidate
     return binary.parent / "libmonad.a"
+
+
+def sanitizer_flags():
+    """Return the sanitizer flags this host's C compiler can link.
+
+    MSYS2 ships no AddressSanitizer for UCRT64. Undefined-behavior checks
+    still work there because a trap needs no runtime library.
+    """
+    if os.name == "nt":
+        return ["-fsanitize=undefined", "-fsanitize-trap=undefined"]
+    return ["-fsanitize=address,undefined"]
