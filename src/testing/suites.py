@@ -158,17 +158,23 @@ def run_suite(suite: Suite) -> int:
     UI.row("suite", suite.name)
     UI.row("contracts", str(len(suite.commands)))
     started = time.perf_counter_ns()
+    # Run every contract even after a failure, so one run reports them all.
+    failed: list[str] = []
     UI.section("Contracts")
     for index, command in enumerate(suite.commands, start=1):
-        code = run_command(command, index, len(suite.commands))
-        if code:
-            return code
+        if run_command(command, index, len(suite.commands)):
+            failed.append(command[-1])
     elapsed_ns = time.perf_counter_ns() - started
     UI.section("Summary")
     UI.row("contracts", str(len(suite.commands)))
-    UI.row("passed", str(len(suite.commands)), UI.paint(UI.theme.success, UI.mark("ok")))
-    UI.row("failed", "0", UI.dim(UI.glyph("·", "-")))
+    UI.row("passed", str(len(suite.commands) - len(failed)),
+           UI.paint(UI.theme.success, UI.mark("ok")))
+    UI.row("failed", str(len(failed)), UI.dim(UI.glyph("·", "-")))
     UI.row("wall", format_duration_ns(elapsed_ns))
+    if failed:
+        for name in failed:
+            UI.fail(name)
+        return 1
     UI.ok(f"{suite.name} green · {len(suite.commands)} contracts · {format_duration_ns(elapsed_ns)}")
     return 0
 
