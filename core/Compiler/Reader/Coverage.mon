@@ -14,6 +14,7 @@
 import Builtin.Nat
 import Builtin.Bool
 import Builtin.List
+import Data.Maybe
 import Builtin.String
 import Compiler.Bootstrap.Text.Syntax
 import Compiler.Reader.Scan
@@ -41,8 +42,18 @@ faults (decl ∷ rest) = with-fault (fault decl) (faults rest)
 with-fault : String → List String → List String
 with-fault text rest = (if (primStringEquality text "") rest (text ∷ rest))
 
-report : List Decl → String
-report decls = counted (length decls) (faults decls)
+| A bracket without its partner is one more fault of the file.
+report : List Placed → String
+report placed =
+  report-on (declarations (arrange placed)) (bracket-fault (unpaired [] placed))
+
+report-on : List Decl → String → String
+report-on decls bracket = counted (length decls) (with-fault bracket (faults decls))
+
+bracket-fault : Maybe Placed → String
+bracket-fault Nothing = ""
+bracket-fault (Just placed) =
+  join ("line " ∷ (primShowNat (placed-line placed) ∷ (": no partner for " ∷ (word placed ∷ []))))
 
 counted : Nat → List String → String
 counted total found =
@@ -61,7 +72,7 @@ define coverage-file :: String -io-> I64
       show (primStringAppend path ": cannot read")
       (I64 1)
     else
-      def answer (report (declarations (arrange (placed-of (place (scan (primStringToList source)))))))
+      def answer (report (placed-of (place (scan (primStringToList source)))))
       show (primStringAppend path (primStringAppend ": " answer))
       (I64 0)
 

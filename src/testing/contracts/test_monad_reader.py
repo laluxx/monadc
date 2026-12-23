@@ -182,6 +182,23 @@ class MonadReaderContracts(unittest.TestCase):
         self.assertEqual([line.split(":")[0].rsplit("/", 1)[-1] for line in faulty], [])
         self.assertEqual(sum(": faults " in line for line in lines), len(modules))
 
+    def test_a_bracket_without_its_partner_is_a_fault(self):
+        program = self.work / "brackets"
+        self.build(ROOT / "core/Compiler/Reader/Coverage.mon", program)
+        cases = {"x = (": "(", "x = (1": "(", "x = (1]": "]", "x = 1)": ")", "x = f [1, (2]": "]",
+                 "x = (1\n\ny = 2": "(", "x = #{1)": ")", "x = {1": "{",
+                 "x = (f [1, 2] {3})": None, "x = #{1}": None, 'x = "("  ; (': None, "| prose (\nx = 1": None}
+        for index, (text, bracket) in enumerate(cases.items()):
+            with self.subTest(text):
+                path = self.work / f"bracket{index}.mon"
+                path.write_text(text + "\n", encoding="utf-8")
+                output = subprocess.run([str(program), str(path)], text=True, capture_output=True, timeout=30).stdout
+                self.assertIn(": faults ", output)
+                if bracket is None:
+                    self.assertNotIn("no partner", output)
+                else:
+                    self.assertIn(f"no partner for {bracket}", output)
+
 
 if __name__ == "__main__":
     unittest.main()
