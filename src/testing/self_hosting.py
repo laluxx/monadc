@@ -85,29 +85,52 @@ def measure() -> tuple[dict[str, int], dict[str, tuple[int, str]]]:
     return counts, detail
 
 
+DONE, MISSING = "#28483a", "#c8402f"
+
+
 def chart(counts: dict[str, int]) -> str:
-    total, width, rows = counts["modules"], 520, []
+    total, left, width, rows = counts["modules"], 210, 850, []
     for index, stage in enumerate(STAGES):
-        y, count = 62 + index * 34, counts[stage]
+        y, count = 92 + index * 42, counts[stage]
+        color = DONE if count == total else MISSING
         rows.append(
-            f'  <text x="24" y="{y + 13}">{stage}</text>\n'
-            f'  <rect x="120" y="{y}" width="{width}" height="16" rx="8" fill="#8884"/>\n'
-            f'  <rect x="120" y="{y}" width="{width * count / total:.1f}" height="16" rx="8" fill="#2f9e6e"/>\n'
-            f'  <text x="{140 + width}" y="{y + 13}">{count} / {total}</text>\n')
-    title = f"Self-hosting progress: {counts['compiled']} of {total} compiler modules compile natively"
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 206" role="img" aria-label="{title}">\n'
-            f'  <title>{title}</title>\n'
-            '  <style>text{font:14px ui-monospace,SFMono-Regular,Menlo,monospace;fill:#57606a}'
-            '.t{font-weight:600}@media(prefers-color-scheme:dark){text{fill:#9da7b1}}</style>\n'
-            f'  <text class="t" x="24" y="34">Compiler modules the native backend accepts</text>\n'
+            f'  <text x="60" y="{y + 16}" font-size="20" font-weight="600" fill="#12241c">{stage.capitalize()}</text>\n'
+            f'  <rect x="{left}" y="{y}" width="{width}" height="20" rx="10" fill="{color}" fill-opacity=".18"/>\n'
+            + (f'  <rect x="{left}" y="{y}" width="{max(20, width * count / total):.1f}" height="20" rx="10" fill="{color}"/>\n' if count else "")
+            + f'  <text x="1220" y="{y + 16}" text-anchor="end" font-size="20" font-weight="600" fill="{color}">{count} / {total}</text>\n')
+    complete = counts["compiled"] == total
+    status = "Every module compiles" if complete else "Not self-hosting yet"
+    title = f"{status}: {counts['compiled']} of {total} compiler modules compile natively"
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 280" role="img" aria-labelledby="t" '
+            "font-family=\"system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif\">\n"
+            f'  <title id="t">{title}</title>\n'
+            '  <rect width="1280" height="280" rx="20" fill="#faf8f2"/>\n'
+            '  <text x="60" y="54" font-size="24" font-weight="600" fill="#12241c">The compiler\'s own modules, compiled by itself</text>\n'
+            f'  <rect x="960" y="26" width="260" height="40" rx="20" fill="{DONE if complete else MISSING}"/>\n'
+            f'  <text x="1090" y="53" text-anchor="middle" font-size="19" font-weight="600" fill="#faf8f2">{status}</text>\n'
             + "".join(rows) + "</svg>\n")
+
+
+def claim() -> int:
+    """Fail until the recorded counts say that every module compiles."""
+    counts = json.loads(RECORD.read_text(encoding="utf-8"))
+    for stage in STAGES:
+        print(f"{stage:9} {counts[stage]:4} / {counts['modules']}")
+    if counts["compiled"] == counts["modules"]:
+        return 0
+    print(f"self-hosting: not yet; {counts['modules'] - counts['compiled']} of the compiler's "
+          "own modules do not compile natively", file=sys.stderr)
+    return 1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--update", action="store_true", help="record the current counts and redraw the chart")
     parser.add_argument("--detail", action="store_true", help="print what stopped each module")
+    parser.add_argument("--claim", action="store_true", help="fail unless every module is recorded as compiling")
     options = parser.parse_args()
+    if options.claim:
+        return claim()
     counts, detail = measure()
     for stage in STAGES:
         print(f"{stage:9} {counts[stage]:4} / {counts['modules']}")

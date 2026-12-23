@@ -6,7 +6,8 @@
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://github.com/laluxx/monadc/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Linux%20CMake&label=Linux" alt="Linux build status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Windows%20MSYS2%20UCRT64%20CMake&label=Windows" alt="Windows build status"></a>
-  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20128%20modules&amp;label=self-hosted&amp;color=b9b3a3" alt="Compiler modules that compile natively"></a>
+  <a href="https://github.com/laluxx/monadc/actions/workflows/self-hosted.yml"><img src="https://github.com/laluxx/monadc/actions/workflows/self-hosted.yml/badge.svg?branch=main" alt="Self-hosting status"></a>
+  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20128%20modules&amp;label=native%20modules&amp;color=c8402f" alt="Compiler modules that compile natively"></a>
   <a href="https://github.com/laluxx/monadc/releases"><img src="https://img.shields.io/github/v/release/laluxx/monadc?color=28483a" alt="Latest release"></a>
   <a href="https://github.com/laluxx/monadc/commits/main"><img src="https://img.shields.io/github/last-commit/laluxx/monadc?color=28483a" alt="Last commit"></a>
 </p>
@@ -125,7 +126,9 @@ calls, recursion, arithmetic, `if`, `let`, and pattern-matching clauses. Its own
 source needs constructors with fields, lists, strings, and imports.
 
 Self-hosting is counted, not claimed. CI compiles each of the compiler's own
-modules with the native backend and fails if the recorded count is wrong:
+modules with the native backend and fails if the recorded count is wrong. The
+separate **Self-hosted** check stays red until every module compiles and the
+rebuilt compiler can build itself again:
 
 <p align="center">
   <img src=".github/assets/self-hosting.svg" width="100%" alt="How many of the compiler's own modules the native backend lexes, parses, resolves, and compiles">
