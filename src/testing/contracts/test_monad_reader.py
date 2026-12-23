@@ -10,6 +10,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from src.testing.self_hosting import closure
+
 ROOT = Path(__file__).resolve().parents[3]
 MONAD = Path(os.environ.get("MONAD_BINARY", ROOT / "build" / "bin" / "monad"))
 # Generated tail calls still use stack, so the largest sources need more.
@@ -27,21 +29,51 @@ EXPRESSIONS = {
     "f x (g y) [1, 2, 3] -1": "(f x ( (g y) ] [ 1 2 3 ] -1)",
     "λ x y → x ∷ rest": "(λ x y → < x ∷ rest >)",
     "a + b * c - d": "< a + b * c - d >",
-    "if a\\n then if b then c else d\\n else (e or not f)": "(if a (if b c d) ( < e or (not f) > ])",
+    "if a\n then if b then c else d\n else (e or not f)": "(if a (if b c d) ( < e or (not f) > ])",
     "(+ 1)": "( < + 1 > ]",
     "f () (a, b)": "(f ( ] ( a b ])",
     "if a then b": "{expected 'else'}",
     "if a else b": "{expected 'then'}",
     "let a = f b in a + a": "(let a (f b) < a + a >)",
-    "find a\\n  | Nothing = b\\n  | Just c =\\n      find d\\n        | Nothing = e\\n        | Just g = h c":
+    "find a\n  | Nothing = b\n  | Just c =\n      find d\n        | Nothing = e\n        | Just g = h c":
         "(match (find a) (| Nothing b) (| (Just c) (match (find d) (| Nothing e) (| (Just g) (h c)))))",
+    "if a + 1 = b then (c = d) else e": "(if < a + 1 = b > ( < c = d > ] e)",
+    "(= a b)": "( (= a b) ]",
     "λ x": "{expected '→'}",
+}
+# Declarations and the lines below them, and what each reads as.
+DECLARATIONS = {
+    "f : Nat → Nat": "(signature f < Nat → Nat >)",
+    "f (S n) = n + 1": "(equation (f ( (S n) ]) < n + 1 >)",
+    "f x =\n  g x\n    | Nothing = 0\n    | Just y = y":
+        "(equation (f x) (match (g x) (| Nothing 0) (| (Just y) y)))",
+    "f x | x > 0 = a\n    | otherwise = b":
+        "(equation (f x) (match - (| < x > 0 > a) (| otherwise b)))",
+    "data T :: Set\n  A : T\n  B : T → T": "(family T Set (signature A T) (signature B < T → T >))",
+    "data T\n  = A\n  | B Nat": "(sum T A (B Nat))",
+    "type T a = List a": "(alias (T a) (List a))",
+    "infixl 6 _+_ _-_": "(fixity (infixl 6 _+_ _-_))",
+    "define f :: I64 -io-> I64\n  x ->\n    show x\n    (I64 2)":
+        "(define f < I64 -io-> I64 > (equation x (block - (show x) ( (I64 2) ])))",
+    "define f :: A\n  x ->\n    if x then\n      show x\n      1\n    else 2":
+        "(define f A (equation x (if x (block - (show x) 1) 2)))",
+    "class Eq a => Ord a where\n  type K a\n  | Some prose.\n  less :: a -> Bool\n  less x -> t":
+        "(class < (Eq a) => (Ord a) > (alias (K a) -) (note) (signature less < a -> Bool >) (equation (less x) t))",
+    "instance Eq Int\n  (eq? x y) => (= x y)":
+        "(instance (Eq Int) (equation ( (eq? x y) ] ( (= x y) ]))",
+    "tests\n  assert-eq (f 1) 2 \"m\"": '(tests (assert-eq ( (f 1) ] 2 "m"))',
+    "define f :: A\n  x y | x = y -> 1\n  | otherwise -> 2":
+        "(define f A (equation (x y) (match - (| < x = y > 1))) (equation - (match - (| otherwise 2))))",
+    # A mistake stays in its own declaration.
+    "f = if a then\ng = 1": "(equation f {expected 'else'}) (equation g 1)",
 }
 SHOW_EXPRESSIONS = """module ShowExpressions
 import Builtin.String
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 import Compiler.Reader.Expression
+import Compiler.Reader.Block
+import Compiler.Reader.Declaration
 
 placed-of : Placement → List Placed
 placed-of (Placements placed _) = placed
@@ -52,6 +84,12 @@ shown (Read expr _) = primStringAppend (show-expr expr) " ..."
 
 try : String → String
 try text = shown (expression (arrange (placed-of (place (scan (primStringToList text))))))
+
+trees : String → List Tree
+trees text = arrange (placed-of (place (scan (primStringToList text))))
+
+try-decls : String → String
+try-decls text = show-decls (declarations (trees text))
 
 """
 
@@ -112,13 +150,38 @@ class MonadReaderContracts(unittest.TestCase):
         broken = {texts[index] for index, line in enumerate(lines) if "broken" in line}
         self.assertEqual(broken, {'"open', '"open\\', "-| open", "-|"})
 
-    def test_expressions_read_as_written(self):
-        source, program = self.work / "ShowExpressions.mon", self.work / "show"
-        source.write_text(SHOW_EXPRESSIONS + "".join(
-            f'show (try "{text}")\n' for text in EXPRESSIONS), encoding="utf-8")
+    def show(self, name, function, cases):
+        source, program = self.work / f"{name}.mon", self.work / name
+        quoted = (text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") for text in cases)
+        source.write_text(SHOW_EXPRESSIONS.replace("ShowExpressions", name) + "".join(
+            f'show ({function} "{text}")\n' for text in quoted), encoding="utf-8")
         self.build(source, program)
         result = subprocess.run([str(program)], text=True, capture_output=True, timeout=30)
-        self.assertEqual(result.stdout.splitlines(), list(EXPRESSIONS.values()), result.stderr)
+        self.assertEqual([line.strip() for line in result.stdout.splitlines()],
+                         list(cases.values()), result.stderr)
+
+    def test_expressions_read_as_written(self):
+        self.show("ShowExpressions", "try", EXPRESSIONS)
+
+    def test_declarations_read_as_written(self):
+        self.show("ShowDeclarations", "try-decls", DECLARATIONS)
+
+    def test_every_compiler_module_reads_without_a_fault(self):
+        program = self.work / "coverage"
+        self.build(ROOT / "core/Compiler/Reader/Coverage.mon", program)
+        modules = list(map(str, closure()))
+        groups = [modules[start:start + 16] for start in range(0, len(modules), 16)]
+
+        def run(group):
+            return subprocess.run([str(program), *group], text=True, capture_output=True,
+                                  timeout=120, preexec_fn=raise_stack_limit).stdout.splitlines()
+
+        with ThreadPoolExecutor(min(3, os.cpu_count() or 1)) as pool:
+            lines = [line for output in pool.map(run, groups) for line in output]
+        faulty = [line for line in lines if ": faults " in line and ": faults 0 of " not in line]
+        # Producer.mon still has forms without a grammar; the list may only shrink.
+        self.assertEqual([line.split(":")[0].rsplit("/", 1)[-1] for line in faulty], ["Producer.mon"])
+        self.assertEqual(sum(": faults " in line for line in lines), len(modules))
 
 
 if __name__ == "__main__":

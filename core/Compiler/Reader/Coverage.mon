@@ -19,6 +19,7 @@ import Compiler.Bootstrap.Text.Syntax
 import Compiler.Reader.Scan
 import Compiler.Reader.Layout
 import Compiler.Reader.Expression
+import Compiler.Reader.Block
 import Compiler.Reader.Declaration
 
 module Compiler.Reader.Coverage
