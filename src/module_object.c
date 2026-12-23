@@ -174,6 +174,26 @@ typedef struct {
     size_t size;
 } ObjectPart;
 
+/* Windows refuses to replace a file that another process is reading. When a
+ * concurrent compiler has already published these same bytes, nothing is
+ * left to do. */
+static bool already_published(const char *path, const ObjectPart *parts,
+                              size_t part_count) {
+    unsigned char *bytes = NULL;
+    size_t size = 0, offset = 0;
+    if (!read_payload(path, &bytes, &size)) return false;
+    bool same = true;
+    for (size_t i = 0; same && i < part_count; i++) {
+        same = parts[i].size <= size - offset &&
+            (parts[i].size == 0 ||
+             memcmp(bytes + offset, parts[i].bytes, parts[i].size) == 0);
+        offset += same ? parts[i].size : 0;
+    }
+    same = same && offset == size;
+    free(bytes);
+    return same;
+}
+
 /* Writes the parts beside output_path, verifies the result, and only then
  * replaces the previous artifact. */
 static bool publish_object(const char *output_path, mode_t mode,
@@ -198,8 +218,9 @@ static bool publish_object(const char *output_path, mode_t mode,
         if (fclose(out) != 0) good = false;
     }
     good = good && monad_object_verify(temporary);
-    good = good && monad_replace_file(temporary, output_path) == 0;
-    if (!good) unlink(temporary);
+    bool replaced = good && monad_replace_file(temporary, output_path) == 0;
+    if (!replaced) unlink(temporary);
+    good = replaced || (good && already_published(output_path, parts, part_count));
     free(temporary);
     return good;
 }
