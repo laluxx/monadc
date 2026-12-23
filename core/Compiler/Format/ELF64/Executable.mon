@@ -32,11 +32,20 @@ static-max-text = 16777216
 static-program-header-size : Nat
 static-program-header-size = 56
 
-static-program-header-count : Nat
-static-program-header-count = 2
+| Text and stack, and a heap when the program allocates.
+static-program-header-count : Bool → Nat
+static-program-header-count heap = (if heap 3 2)
 
-static-header-prefix-size : Nat
-static-header-prefix-size = 176
+static-header-prefix-size : Bool → Nat
+static-header-prefix-size heap = (if heap 232 176)
+
+| The heap is zero-filled by the loader and takes no space in the file. It
+| starts far above the largest text.
+static-heap-address : Nat
+static-heap-address = 268435456
+
+static-heap-size : Nat
+static-heap-size = 1073741824
 
 static-gnu-stack-type : Nat
 static-gnu-stack-type = 1685382481
@@ -47,16 +56,17 @@ data ExecutableEnvelopeError :: Set
   ExecutableHeaderMismatch : ExecutableEnvelopeError
   ExecutableLoadMismatch : ExecutableEnvelopeError
   ExecutableStackMismatch : ExecutableEnvelopeError
+  ExecutableHeapMismatch : ExecutableEnvelopeError
   ExecutableHeaderPaddingMismatch : ExecutableEnvelopeError
   ExecutableByteFailure : ByteError → ExecutableEnvelopeError
 
-static-linux-header : ByteVector
-static-linux-header =
+static-linux-header : Bool → ByteVector
+static-linux-header heap =
   elf-ident ++
     constant-u16 2 ++ constant-u16 62 ++ constant-u32 1 ++
     constant-u64 static-code-address ++ constant-u64 64 ++ constant-u64 0 ++
     constant-u32 0 ++ constant-u16 64 ++
-    constant-u16 static-program-header-size ++ constant-u16 static-program-header-count ++
+    constant-u16 static-program-header-size ++ constant-u16 (static-program-header-count heap) ++
     constant-u16 0 ++ constant-u16 0 ++ constant-u16 0
 
 static-load-header : Nat → Either ExecutableEnvelopeError ByteVector
@@ -74,12 +84,19 @@ static-stack-header =
     constant-u64 0 ++ constant-u64 0 ++ constant-u64 0 ++
     constant-u64 0 ++ constant-u64 0 ++ constant-u64 16
 
+static-heap-header : Bool → ByteVector
+static-heap-header False = []
+static-heap-header True =
+  constant-u32 1 ++ constant-u32 6 ++ constant-u64 0 ++
+    constant-u64 static-heap-address ++ constant-u64 static-heap-address ++
+    constant-u64 0 ++ constant-u64 static-heap-size ++ constant-u64 static-page-size
+
 static-text-length-valid? : Nat → Bool
 static-text-length-valid? size =
   nat-less? 0 size and nat-leq? size static-max-text
 
-write-static-linux-image : ByteVector → Either ExecutableEnvelopeError ByteVector
-write-static-linux-image text
+write-static-linux-image : Bool → ByteVector → Either ExecutableEnvelopeError ByteVector
+write-static-linux-image heap text
   | not (static-text-length-valid? (length text)) ->
       Left (ExecutableTextOutOfRange (length text))
   | not (valid-octets? text) -> Left ExecutableNonOctets
@@ -87,22 +104,22 @@ write-static-linux-image text
       static-load-header (nat-add static-page-size (length text))
         | Left err = Left err
         | Right phdr =
-            let headers = static-linux-header ++ phdr ++ static-stack-header in
-            if nat-equal? (length headers) static-header-prefix-size
-            then Right (headers ++ zero-bytes (nat-sub static-page-size static-header-prefix-size) ++ text)
+            let headers = static-linux-header heap ++ phdr ++ static-stack-header ++ static-heap-header heap in
+            if nat-equal? (length headers) (static-header-prefix-size heap)
+            then Right (headers ++ zero-bytes (nat-sub static-page-size (static-header-prefix-size heap)) ++ text)
             else Left ExecutableHeaderMismatch
 
 ;;; Read bytes at fixed ELF64 field offsets independently of serialization.
 ;;; No optimistic parsing of arbitrary ELF binaries or hidden sections.
 
-static-header-valid? : ByteVector → Bool
-static-header-valid? file =
+static-header-valid? : Bool → ByteVector → Bool
+static-header-valid? heap file =
   byte-vector=? (take-octets 16 file) elf-ident and
   field-is 16 2 2 file and field-is 18 2 62 file and field-is 20 4 1 file and
   field-is 24 8 static-code-address file and field-is 32 8 64 file and
   field-is 40 8 0 file and field-is 48 4 0 file and field-is 52 2 64 file and
   field-is 54 2 static-program-header-size file and
-  field-is 56 2 static-program-header-count file and
+  field-is 56 2 (static-program-header-count heap) file and
   field-is 58 2 0 file and field-is 60 2 0 file and field-is 62 2 0 file
 
 static-load-valid? : ByteVector → Bool
@@ -118,17 +135,26 @@ static-stack-valid? file =
   field-is 128 8 0 file and field-is 136 8 0 file and field-is 144 8 0 file and
   field-is 152 8 0 file and field-is 160 8 0 file and field-is 168 8 16 file
 
-read-static-linux-image : ByteVector → Either ExecutableEnvelopeError ByteVector
-read-static-linux-image file
+static-heap-valid? : Bool → ByteVector → Bool
+static-heap-valid? False _ = True
+static-heap-valid? True file =
+  field-is 176 4 1 file and field-is 180 4 6 file and
+  field-is 184 8 0 file and field-is 192 8 static-heap-address file and
+  field-is 200 8 static-heap-address file and field-is 208 8 0 file and
+  field-is 216 8 static-heap-size file and field-is 224 8 static-page-size file
+
+read-static-linux-image : Bool → ByteVector → Either ExecutableEnvelopeError ByteVector
+read-static-linux-image heap file
   | not (nat-less? static-page-size (length file)) ->
       Left (ExecutableTextOutOfRange 0)
   | not (static-text-length-valid? (nat-sub (length file) static-page-size)) ->
       Left (ExecutableTextOutOfRange (nat-sub (length file) static-page-size))
   | not (valid-octets? file) -> Left ExecutableNonOctets
-  | not (static-header-valid? file) -> Left ExecutableHeaderMismatch
+  | not (static-header-valid? heap file) -> Left ExecutableHeaderMismatch
   | not (static-load-valid? file) -> Left ExecutableLoadMismatch
   | not (static-stack-valid? file) -> Left ExecutableStackMismatch
-  | not (slice-zero? static-header-prefix-size
-      (nat-sub static-page-size static-header-prefix-size) file) ->
+  | not (static-heap-valid? heap file) -> Left ExecutableHeapMismatch
+  | not (slice-zero? (static-header-prefix-size heap)
+      (nat-sub static-page-size (static-header-prefix-size heap)) file) ->
       Left ExecutableHeaderPaddingMismatch
   | otherwise -> Right (drop-octets static-page-size file)

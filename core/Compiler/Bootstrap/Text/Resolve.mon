@@ -303,13 +303,21 @@ names-of-constructors (first ∷ rest) =
 
 | A type without constructors has no value to compile, and a capital keeps
 | a constructor apart from a pattern variable.
-check-data-list : List TextData → Either TextFrontendError ()
-check-data-list [] = Right ()
-check-data-list (Data name [] _ ∷ _) = Left (UnsupportedRuntimeType name)
-check-data-list (Data name constructors _ ∷ rest) =
+check-data-list : List String → List TextData → Either TextFrontendError ()
+check-data-list _ [] = Right ()
+check-data-list _ (Data name [] _ _ ∷ _) = Left (UnsupportedRuntimeType name)
+check-data-list declared (Data name constructors fields _ ∷ rest) =
   bad-capital-name (name ∷ constructors)
     | Just bad = Left (ForbiddenSourceFeature bad)
-    | Nothing = check-data-list rest
+    | Nothing =
+        (if (all-field-types? declared fields)
+            (check-data-list declared rest)
+            (Left (UnsupportedRuntimeType name)))
+
+all-field-types? : List String → List (List String) → Bool
+all-field-types? _ [] = True
+all-field-types? declared (fields ∷ rest) =
+  (and (all-runtime-types? declared fields) (all-field-types? declared rest))
 
 bad-capital-name : List String → Maybe String
 bad-capital-name [] = Nothing
@@ -340,7 +348,7 @@ check-module-name-valid? :
 check-module-name-valid? False _ =
   Left (ForbiddenSourceFeature "invalid module path")
 check-module-name-valid? True moduleValue =
-  check-data-list (module-types moduleValue)
+  check-data-list (names-of-types (module-types moduleValue)) (module-types moduleValue)
     | Left error = Left error
     | Right _ =
         first-repeat (names-of-types (module-types moduleValue))

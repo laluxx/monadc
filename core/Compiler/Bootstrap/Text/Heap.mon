@@ -1,0 +1,102 @@
+;;; Heap.mon --- The heap of a native program
+
+;;; Commentary:
+
+| Cells are cut from one zero-filled segment, one after another, and never
+| freed. The segment's first word counts the bytes in use after it. These are
+| ordinary functions of the typed control-flow graph, so they are checked,
+| lowered and audited like the functions of the program.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Int
+import Builtin.Bool
+import Builtin.List
+import Builtin.String
+import Compiler.IR.Operation
+import Compiler.IR.RuntimeHIR
+import Compiler.IR.TypedWord
+import Compiler.IR.ScalarFP
+import Compiler.IR.TypedCFG
+import Compiler.Format.ELF64.Executable
+import Compiler.Bootstrap.Text.Symbol
+
+module Compiler.Bootstrap.Text.Heap where
+
+
+uses-heap? : List RuntimeFunction → Bool
+uses-heap? [] = False
+uses-heap? (function ∷ rest) =
+  (or (heap-foreign? (runtime-foreigns function)) (uses-heap? rest))
+
+heap-foreign? : List RuntimeForeign → Bool
+heap-foreign? [] = False
+heap-foreign? (foreign ∷ rest) =
+  (or (primStringEquality (foreign-name foreign) (symbol-of "$allocate"))
+      (or (primStringEquality (foreign-name foreign) (symbol-of "$tag")) (heap-foreign? rest)))
+
+word : Nat → TypedCFGStep
+word value = CFGValue (ScalarBits ScalarI64 value)
+
+add-words : ScalarOperand → ScalarOperand → TypedCFGStep
+add-words left right = CFGValue (ScalarWordBinary Add left right)
+
+allocate-block : TypedCFGBlock
+allocate-block =
+  CFGBlock []
+    ((word static-heap-address) ∷
+      ((CFGValue (ScalarPointerFromWord (FPLocal 0))) ∷
+        ((CFGValue (ScalarPointerLoad ScalarI64 (FPLocal 1))) ∷
+          ((word 8) ∷
+            ((add-words (FPLocal 0) (FPLocal 2)) ∷
+              ((add-words (FPLocal 4) (FPLocal 3)) ∷
+                ((add-words (FPLocal 2) (FPParameter 0)) ∷
+                  ((word (nat-sub static-heap-size 8)) ∷
+                    ((CFGValue (ScalarWordCompare WordULE (FPLocal 6) (FPLocal 7))) ∷
+                      ((CFGValue (ScalarPointerStore ScalarI64 (FPLocal 1) (FPLocal 6))) ∷ []))))))))))
+    (CFGBranch (FPLocal 8) (CFGEdge 1 ((FPLocal 5) ∷ [])) (CFGEdge 2 []))
+
+| Traps when the segment is full.
+allocate-function : TypedCFGFunction
+allocate-function =
+  CFGDefinition (symbol-of "$allocate") (ScalarI64 ∷ []) []
+    (allocate-block ∷ ((CFGBlock (ScalarI64 ∷ []) [] (CFGReturn (FPParameter 1))) ∷
+      ((CFGBlock [] [] CFGTrap) ∷ []))) ScalarI64
+
+| A constructor without fields is its position, below every address.
+tag-function : TypedCFGFunction
+tag-function =
+  CFGDefinition (symbol-of "$tag") (ScalarI64 ∷ []) []
+    ((CFGBlock [] ((word 4096) ∷ ((CFGValue (ScalarWordCompare WordULT (FPParameter 0) (FPLocal 0))) ∷ []))
+        (CFGBranch (FPLocal 1) (CFGEdge 1 []) (CFGEdge 2 []))) ∷
+      ((CFGBlock [] [] (CFGReturn (FPParameter 0))) ∷
+        ((CFGBlock []
+          ((CFGValue (ScalarPointerFromWord (FPParameter 0))) ∷
+            ((CFGValue (ScalarPointerLoad ScalarI64 (FPLocal 0))) ∷ []))
+          (CFGReturn (FPLocal 1))) ∷ []))) ScalarI64
+
+field-address : List TypedCFGStep → List TypedCFGStep
+field-address rest =
+  ((add-words (FPParameter 0) (FPParameter 1)) ∷
+    ((CFGValue (ScalarPointerFromWord (FPLocal 0))) ∷ rest))
+
+load-function : String → TypedCFGFunction
+load-function name =
+  CFGDefinition (symbol-of name) (ScalarI64 ∷ (ScalarI64 ∷ [])) []
+    ((CFGBlock [] (field-address ((CFGValue (ScalarPointerLoad ScalarI64 (FPLocal 1))) ∷ []))
+      (CFGReturn (FPLocal 2))) ∷ []) ScalarI64
+
+| Gives the cell back, so that one store follows another.
+store-function : String → TypedCFGFunction
+store-function name =
+  CFGDefinition (symbol-of name) (ScalarI64 ∷ (ScalarI64 ∷ (ScalarI64 ∷ []))) []
+    ((CFGBlock [] (field-address ((CFGValue (ScalarPointerStore ScalarI64 (FPLocal 1) (FPParameter 2))) ∷ []))
+      (CFGReturn (FPParameter 0))) ∷ []) ScalarI64
+
+heap-functions : List TypedCFGFunction
+heap-functions =
+  (allocate-function ∷ (tag-function ∷
+    ((load-function "$load") ∷ ((load-function "$load-truth") ∷
+      ((store-function "$store") ∷ ((store-function "$store-truth") ∷ []))))))
