@@ -7,6 +7,11 @@
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
 #ifdef RT_STRING
 #undef RT_STRING
 #endif
@@ -23,6 +28,262 @@
 #include "runtime.h"
 
 static uint64_t rt_hash_value(RuntimeValue *v);
+
+#ifdef _WIN32
+/* Core's System.Posix modules speak the Linux x86-64 system-call ABI. These
+ * functions give the same calls the same meaning on Windows. A call Windows
+ * cannot serve returns -ENOSYS, which Core reports like any other failure. */
+enum { LINUX_ENOTTY = 25, LINUX_ENOSYS = 38, LINUX_ENOTEMPTY = 39 };
+
+static int64_t host_errno_result(int64_t result) {
+  if (result >= 0)
+    return result;
+  return errno == ENOTEMPTY ? -LINUX_ENOTEMPTY : -(int64_t)errno;
+}
+
+static HANDLE host_file_handle(int64_t descriptor) {
+  return descriptor < 0 ? INVALID_HANDLE_VALUE
+                        : (HANDLE)_get_osfhandle((int)descriptor);
+}
+
+static bool host_handle_is_directory(HANDLE handle) {
+  BY_HANDLE_FILE_INFORMATION information;
+  return GetFileInformationByHandle(handle, &information) &&
+         (information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Bytes pass through untranslated, unlike the C library's text mode. */
+static int64_t host_transfer(int64_t descriptor, void *buffer, uint64_t size,
+                             bool writing) {
+  HANDLE handle = host_file_handle(descriptor);
+  if (handle == INVALID_HANDLE_VALUE)
+    return -EBADF;
+  DWORD request = size > 0x40000000 ? 0x40000000 : (DWORD)size;
+  DWORD done = 0;
+  if (writing ? WriteFile(handle, buffer, request, &done, NULL)
+              : ReadFile(handle, buffer, request, &done, NULL))
+    return done;
+  switch (GetLastError()) {
+  case ERROR_BROKEN_PIPE:
+  case ERROR_NO_DATA:
+    return writing ? -EPIPE : 0;
+  case ERROR_HANDLE_EOF:
+    return 0;
+  case ERROR_ACCESS_DENIED:
+    return -EBADF;
+  default:
+    return -EIO;
+  }
+}
+
+static int64_t host_open(const char *path, int64_t flags, int64_t mode) {
+  if (flags & 65536 /* O_DIRECTORY */) {
+    DWORD attributes = GetFileAttributesA(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+      return -ENOENT;
+    if (!(attributes & FILE_ATTRIBUTE_DIRECTORY))
+      return -ENOTDIR;
+    HANDLE handle = CreateFileA(
+        path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (handle == INVALID_HANDLE_VALUE)
+      return -EACCES;
+    int descriptor = _open_osfhandle((intptr_t)handle, _O_RDONLY);
+    if (descriptor < 0)
+      CloseHandle(handle);
+    return host_errno_result(descriptor);
+  }
+  if (flags & 1024 /* O_APPEND */) {
+    /* Append access alone makes Windows put every write at the end. */
+    DWORD disposition = !(flags & 64)  ? OPEN_EXISTING
+                        : (flags & 128) ? CREATE_NEW
+                                        : OPEN_ALWAYS;
+    HANDLE handle = CreateFileA(
+        path,
+        FILE_APPEND_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE |
+            ((flags & 3) == 2 ? GENERIC_READ : 0),
+        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, disposition,
+        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+      DWORD error = GetLastError();
+      return error == ERROR_FILE_EXISTS      ? -EEXIST
+             : error == ERROR_ACCESS_DENIED ? -EACCES
+                                            : -ENOENT;
+    }
+    int descriptor =
+        _open_osfhandle((intptr_t)handle, _O_BINARY | _O_APPEND);
+    if (descriptor < 0)
+      CloseHandle(handle);
+    return host_errno_result(descriptor);
+  }
+  int host_flags = _O_BINARY | (int)(flags & 3);
+  if (flags & 64)
+    host_flags |= _O_CREAT;
+  if (flags & 128)
+    host_flags |= _O_EXCL;
+  if (flags & 512)
+    host_flags |= _O_TRUNC;
+  if (flags & 524288)
+    host_flags |= _O_NOINHERIT;
+  return host_errno_result(
+      _open(path, host_flags, (mode & 0200) ? _S_IREAD | _S_IWRITE : _S_IREAD));
+}
+
+/* Writes the Linux x86-64 struct stat: eighteen 64-bit words, where the mode
+ * and owner share the fourth. */
+static int64_t host_stat(int result, const struct _stat64 *status,
+                         int64_t *linux_stat) {
+  if (result != 0)
+    return host_errno_result(-1);
+  memset(linux_stat, 0, 18 * sizeof(*linux_stat));
+  linux_stat[0] = status->st_dev;
+  linux_stat[1] = status->st_ino;
+  linux_stat[2] = status->st_nlink;
+  linux_stat[3] = status->st_mode;
+  linux_stat[6] = status->st_size;
+  linux_stat[7] = 4096;
+  linux_stat[8] = (status->st_size + 511) / 512;
+  linux_stat[9] = status->st_atime;
+  linux_stat[11] = status->st_mtime;
+  linux_stat[13] = status->st_ctime;
+  return 0;
+}
+
+static int64_t host_sync(int64_t descriptor) {
+  HANDLE handle = host_file_handle(descriptor);
+  if (handle == INVALID_HANDLE_VALUE)
+    return -EBADF;
+  /* Windows cannot flush a directory; it journals the entries itself. */
+  if (host_handle_is_directory(handle))
+    return 0;
+  return host_errno_result(_commit((int)descriptor));
+}
+
+static int64_t host_fcntl(int64_t descriptor, int64_t command, int64_t value) {
+  HANDLE handle = host_file_handle(descriptor);
+  DWORD information = 0;
+  if (handle == INVALID_HANDLE_VALUE)
+    return -EBADF;
+  if (command == 1 /* F_GETFD */)
+    return GetHandleInformation(handle, &information)
+               ? !(information & HANDLE_FLAG_INHERIT)
+               : -EBADF;
+  if (command == 2 /* F_SETFD */)
+    return SetHandleInformation(handle, HANDLE_FLAG_INHERIT,
+                                (value & 1) ? 0 : HANDLE_FLAG_INHERIT)
+               ? 0
+               : -EBADF;
+  return -LINUX_ENOSYS;
+}
+
+__attribute__((used)) int64_t monad_serve_host_syscall(int64_t number,
+                                                       int64_t a, int64_t b,
+                                                       int64_t c, int64_t d,
+                                                       int64_t e, int64_t f) {
+  struct _stat64 status;
+  const char *path = (const char *)(intptr_t)a;
+  void *memory = (void *)(intptr_t)b;
+  (void)d;
+  (void)e;
+  (void)f;
+  switch (number) {
+  case 0:
+    return host_transfer(a, memory, (uint64_t)c, false);
+  case 1:
+    return host_transfer(a, memory, (uint64_t)c, true);
+  case 2:
+    return host_open(path, b, c);
+  case 3:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_errno_result(_close((int)a));
+  case 5:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_stat(_fstat64((int)a, &status), &status, memory);
+  case 6:
+    return host_stat(_stat64(path, &status), &status, memory);
+  case 8:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_errno_result(_lseeki64((int)a, b, (int)c));
+  case 16:
+    return -LINUX_ENOTTY;
+  case 21:
+    /* Windows has no execute permission to test. */
+    return host_errno_result(_access(path, (int)(b & 6)));
+  case 22:
+    return host_errno_result(
+        _pipe((int *)(intptr_t)a, 65536, _O_BINARY | _O_NOINHERIT));
+  case 32:
+    return host_file_handle(a) == INVALID_HANDLE_VALUE
+               ? -EBADF
+               : host_errno_result(_dup((int)a));
+  case 33:
+    if (host_file_handle(a) == INVALID_HANDLE_VALUE)
+      return -EBADF;
+    return _dup2((int)a, (int)b) == 0 ? b : host_errno_result(-1);
+  case 39:
+    return _getpid();
+  case 60:
+    _exit((int)a);
+  case 72:
+    return host_fcntl(a, b, c);
+  case 74:
+  case 75:
+    return host_sync(a);
+  case 77:
+    if (host_file_handle(a) == INVALID_HANDLE_VALUE)
+      return -EBADF;
+    return -(int64_t)_chsize_s((int)a, b);
+  case 82:
+    if (monad_replace_file(path, memory) == 0)
+      return 0;
+    return GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES ? -ENOENT
+                                                               : -EACCES;
+  case 83:
+    return host_errno_result(_mkdir(path));
+  case 84:
+    return host_errno_result(_rmdir(path));
+  case 87:
+    return host_errno_result(_unlink(path));
+  case 90:
+    return host_errno_result(
+        _chmod(path, (b & 0200) ? _S_IREAD | _S_IWRITE : _S_IREAD));
+  default:
+    return -LINUX_ENOSYS;
+  }
+}
+
+/* Programs write "\n", and System.Posix bypasses the C library, so both paths
+ * must leave the bytes alone. */
+__attribute__((constructor)) static void host_use_exact_output(void) {
+  _setmode(_fileno(stdout), _O_BINARY);
+  _setmode(_fileno(stderr), _O_BINARY);
+}
+
+/* Moves the Linux system-call registers into a Windows call. The caller is
+ * inline assembly, so the stack may not be aligned on entry. */
+__asm__(".text\n"
+        ".globl monad_host_syscall\n"
+        "monad_host_syscall:\n"
+        "  pushq %rbp\n"
+        "  movq %rsp, %rbp\n"
+        "  andq $-16, %rsp\n"
+        "  subq $64, %rsp\n"
+        "  movq %r10, 32(%rsp)\n"
+        "  movq %r8, 40(%rsp)\n"
+        "  movq %r9, 48(%rsp)\n"
+        "  movq %rdx, %r9\n"
+        "  movq %rsi, %r8\n"
+        "  movq %rdi, %rdx\n"
+        "  movq %rax, %rcx\n"
+        "  call monad_serve_host_syscall\n"
+        "  movq %rbp, %rsp\n"
+        "  popq %rbp\n"
+        "  ret\n");
+#endif
 
 typedef struct RuntimeProof {
   uint64_t seal;
