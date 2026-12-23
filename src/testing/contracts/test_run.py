@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -72,15 +73,15 @@ class TestRunnerFormattingTests(unittest.TestCase):
 
     def test_make_exposes_timestamp_policy(self):
         off = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "--timestamps", "off", "help"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "--timestamps", "off", "help"],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
         elapsed = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "--timestamps", "elapsed", "help"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "--timestamps", "elapsed", "help"],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
         invalid = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "--timestamps", "bogus", "help"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "--timestamps", "bogus", "help"],
             cwd=ROOT, text=True, capture_output=True, check=False,
         )
         self.assertEqual(off.returncode, 0, off.stderr)
@@ -156,11 +157,11 @@ class TestRunnerFormattingTests(unittest.TestCase):
     def test_make_keeps_unicode_glyphs_when_term_is_dumb(self):
         env = {**os.environ, "TERM": "dumb", "NO_COLOR": "1"}
         rich = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "--glyphs", "unicode", "help"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "--glyphs", "unicode", "help"],
             cwd=ROOT, env=env, text=True, capture_output=True, check=False,
         )
         plain = subprocess.run(
-            [str(ROOT / "make"), "--no-color", "--glyphs", "ascii", "help"],
+            [sys.executable, str(ROOT / "make"), "--no-color", "--glyphs", "ascii", "help"],
             cwd=ROOT, env=env, text=True, capture_output=True, check=False,
         )
         self.assertEqual(rich.returncode, 0, rich.stderr)

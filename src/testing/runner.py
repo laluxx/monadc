@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .core_inventory import resolve_import
-from .monad_binary import resolve_monad_binary
+from .monad_binary import generated_executable, resolve_monad_binary
 from src.tooling.console import Console, color_enabled, format_duration_ns
 
 
@@ -1156,7 +1156,8 @@ def run_case(case: TestCase, tmpdir: Path) -> tuple[bool, str, str]:
     result = run_monad([str(fixture), *compile_flags, "-o", str(exe)])
     if result.returncode != 0:
         return False, "compile failed", result.stdout
-    if not exe.is_file() or not (exe.stat().st_mode & 0o111):
+    exe = generated_executable(exe)
+    if not exe.is_file() or not os.access(exe, os.X_OK):
         return False, f"expected executable at {exe}", result.stdout
 
     if "run" not in expect and expected_stdout is None and not (stdout_path and stdout_path.exists()):
