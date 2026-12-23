@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -12,6 +13,15 @@ ROOT = Path(__file__).resolve().parents[3]
 def load_core_runner():
     from src.testing import core_runner
     return core_runner
+
+
+def copy_builtin_modules(core):
+    """Supply the implicit Builtin.Nat import without an installed Core."""
+    source = ROOT / "core"
+    shutil.copy2(source / "Primitive.mon", core)
+    shutil.copytree(source / "prelude", core / "prelude")
+    shutil.copytree(source / "Syntax" / "Agda", core / "Syntax" / "Agda")
+    shutil.copytree(source / "Text", core / "Text")
 
 
 class CoreRunnerDiscoveryTests(unittest.TestCase):
@@ -170,6 +180,7 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
                 "  assert-eq 1 2 \"dependency tests must stay disabled\"\n",
                 encoding="utf-8",
             )
+            copy_builtin_modules(core)
             active = core / "Active.mon"
             active.write_text(
                 "import Dependency\n"
@@ -220,6 +231,7 @@ class CoreRunnerDiscoveryTests(unittest.TestCase):
                 "  assert-eq (twice 1) 12 \"owner default method\"\n",
                 encoding="utf-8",
             )
+            copy_builtin_modules(core)
             consumer = core / "Consumer.mon"
             consumer.write_text(
                 "import DefaultOwner\n"
