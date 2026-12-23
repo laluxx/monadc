@@ -6,6 +6,8 @@
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://github.com/laluxx/monadc/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Linux%20CMake&label=Linux" alt="Linux build status"></a>
   <a href="https://github.com/laluxx/monadc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/check-runs/laluxx/monadc/main?nameFilter=Windows%20MSYS2%20UCRT64%20CMake&label=Windows" alt="Windows build status"></a>
+  <a href="#how-it-compiles"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Flaluxx%2Fmonadc%2Fmain%2Fsrc%2Ftesting%2Fself_hosting.json&amp;query=%24.compiled&amp;suffix=%20of%20128%20modules&amp;label=self-hosted&amp;color=b9b3a3" alt="Compiler modules that compile natively"></a>
+  <a href="https://github.com/laluxx/monadc/releases"><img src="https://img.shields.io/github/v/release/laluxx/monadc?color=28483a" alt="Latest release"></a>
   <a href="https://github.com/laluxx/monadc/commits/main"><img src="https://img.shields.io/github/last-commit/laluxx/monadc?color=28483a" alt="Last commit"></a>
 </p>
 
@@ -24,6 +26,9 @@ backend, are written in Monad. It is experimental, and the language still
 changes.
 
 ## Quick Start
+
+[Releases](https://github.com/laluxx/monadc/releases) carry a Linux x86-64 build
+for Ubuntu 26.04. Everywhere else, build from source:
 
 ```sh
 git clone --recurse-submodules https://github.com/laluxx/monadc
@@ -90,11 +95,16 @@ module Example where
 isEven : Signed64 -> Boolean64
 isEven n = if equal(n, 0) then true else not(isEven(sub(n, 1)))
 
-answer : Signed64 -> Signed64
-answer x = let twice = mul(x, 2) in if isEven(x) then add(twice, 2) else twice
+data Rounding :: Set
+  Up : Rounding
+  Down : Rounding
+
+double : Signed64 -> Rounding -> Signed64
+double x Down = mul(x, 2)
+double x Up = let twice = mul(x, 2) in if isEven(x) then add(twice, 2) else twice
 
 main : Signed64
-main = answer(20)
+main = double(20, Up)
 ```
 
 ```sh
@@ -110,9 +120,20 @@ compiles with an empty `PATH`.
 </p>
 
 **It is not self-hosting.** The backend accepts a small textual subset on
-Linux x86-64: functions over `Signed64` and `Boolean64` with calls, recursion,
-arithmetic, `if`, and `let`. Its own source needs recursive data, lists,
-strings, pattern matching, and imports.
+Linux x86-64: functions over `Signed64`, `Boolean64`, and enumerations, with
+calls, recursion, arithmetic, `if`, `let`, and pattern-matching clauses. Its own
+source needs constructors with fields, lists, strings, and imports.
+
+Self-hosting is counted, not claimed. CI compiles each of the compiler's own
+modules with the native backend and fails if the recorded count is wrong:
+
+<p align="center">
+  <img src=".github/assets/self-hosting.svg" width="100%" alt="How many of the compiler's own modules the native backend lexes, parses, resolves, and compiles">
+</p>
+
+```sh
+python3 -m src.testing.self_hosting --detail   # what stops each module
+```
 
 ## Repository Layout
 
