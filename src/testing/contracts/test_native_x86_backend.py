@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import platform
+import signal
 import struct
 import subprocess
 import sys
@@ -402,6 +403,31 @@ main = if and(or(true, spin(0)), not(and(false, spin(0)))) then 7 else 9
                     self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
                     self.assertEqual(
                         subprocess.run([str(output)], timeout=10).returncode, value & 255)
+
+    def test_division_runs_and_traps_natively(self):
+        least = -(1 << 63)
+        cases = {"div(same(85), 2)": 42, "rem(same(85), 43)": 42,
+                 # Truncation toward zero; the remainder follows the dividend.
+                 "div(same(-7), 2)": -3, "rem(same(-7), 2)": -1,
+                 "div(same(7), same(-2))": -3, "rem(same(7), same(-2))": 1,
+                 f"bitAnd(div(same({least}), 3), 255)": -(-least // 3),
+                 # A guard must keep the division from running early.
+                 "if equal(same(0), 0) then 3 else div(5, same(0))": 3}
+        # An unused division still traps, as does the one overflowing quotient.
+        faults = ["div(1, same(0))", "rem(1, same(0))", f"div(same({least}), same(-1))",
+                  "let unused = div(1, same(0)) in 5"]
+        program = ("module Divide where\nsame : Signed64 -> Signed64\n"
+                   "same x = x\nmain : Signed64\nmain = {}\n")
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-division-") as td:
+            expected = [(body, value & 255) for body, value in cases.items()]
+            expected += [(body, -signal.SIGFPE) for body in faults]
+            for index, (body, status) in enumerate(expected):
+                with self.subTest(body):
+                    built, output = self.compile_source(
+                        Path(td), program.format(body), f"divide{index}")
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, status)
 
     def test_booleans_and_integers_do_not_mix(self):
         bodies = {"result": "less(1, 2)", "test": "if add(1, 2) then 1 else 2",

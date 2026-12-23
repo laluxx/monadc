@@ -99,6 +99,8 @@ primitive-by-name name =
   else if primStringEquality name "bitAnd" then Just BitAnd
   else if primStringEquality name "bitOr" then Just BitOr
   else if primStringEquality name "bitXor" then Just BitXor
+  else if primStringEquality name "div" then Just WordSignedQuot
+  else if primStringEquality name "rem" then Just WordSignedRem
   else if primStringEquality name "less" then Just Less
   else if primStringEquality name "equal" then Just Equal
   else Nothing

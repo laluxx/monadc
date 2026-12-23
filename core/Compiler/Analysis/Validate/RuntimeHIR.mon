@@ -66,6 +66,10 @@ primitive-signature Signed64 BitOr =
   Just (WordSignature [Signed64, Signed64] Signed64)
 primitive-signature Signed64 BitXor =
   Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 WordSignedQuot =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 WordSignedRem =
+  Just (WordSignature [Signed64, Signed64] Signed64)
 primitive-signature Unsigned64 BitAnd =
   Just (WordSignature [Unsigned64, Unsigned64] Unsigned64)
 primitive-signature Unsigned64 BitOr =
@@ -169,7 +173,7 @@ data RuntimeValidationScope :: Set
 primitive-operands-match-signature? : Maybe PrimitiveSignature → Operation → RuntimeValidationScope → List RuntimeAtom → Bool
 primitive-operands-match-signature? Nothing _ _ _ = False
 primitive-operands-match-signature? (Just signature) operation (RuntimeScope parameters locals _) operands =
-  and (word-primitive? operation)
+  and (effect-word-primitive? operation)
     (runtime-atoms-have-types? parameters locals
       (signature-arguments signature) operands)
 

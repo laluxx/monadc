@@ -285,6 +285,67 @@ wires-equal? (x ∷ xs) (y ∷ ys) =
   x == y and wires-equal? xs ys
 wires-equal? _ _ = False
 
+| Restoring division, one dividend bit per round from the top. The partial
+| remainder stays below the divisor, at most 2^63, so doubling it fits.
+data WireDivision :: Set
+  WiresDivided : List Nat → List Nat → WireDivision
+
+quotient-wires : WireDivision → Wires
+quotient-wires (WiresDivided quotient _) = quotient
+
+remainder-wires : WireDivision → Wires
+remainder-wires (WiresDivided _ remainder) = remainder
+
+divide-wires-steps : List Nat → List Nat → List Nat → List Nat → WireDivision
+divide-wires-steps [] _ quotient partial = WiresDivided quotient partial
+divide-wires-steps (bit ∷ dividend) divisor quotient partial =
+  divide-wires-round dividend divisor quotient (bit ∷ drop-last-bit partial)
+
+divide-wires-round : List Nat → List Nat → List Nat → List Nat → WireDivision
+divide-wires-round dividend divisor quotient partial =
+  (if (unsigned-less-high-first (reverse-wires partial) (reverse-wires divisor))
+    (divide-wires-steps dividend divisor (0 ∷ quotient) partial)
+    (divide-wires-steps dividend divisor (1 ∷ quotient)
+      (subtract-wires partial divisor)))
+
+negate-wires-when : Wire → Wires → Wires
+negate-wires-when 1 bits = negate-wires bits
+negate-wires-when _ bits = bits
+
+magnitude-wires : Wires → Wires
+magnitude-wires x = negate-wires-when (highest-bit x) x
+
+divide-wires : Wires → Wires → WireDivision
+divide-wires x y =
+  divide-wires-steps (reverse-wires (magnitude-wires x)) (magnitude-wires y)
+    [] (zero-wires circuit-width)
+
+| A quotient whose sign disagrees with its operands overflowed.
+signed-quotient-wires : Wires → Wires → Maybe Wires
+signed-quotient-wires x y =
+  (if (wires-equal? y (zero-wires circuit-width))
+    Nothing
+    (fitting-quotient-wires (wire-xor (highest-bit x) (highest-bit y))
+      (quotient-wires (divide-wires x y))))
+
+fitting-quotient-wires : Wire → Wires → Maybe Wires
+fitting-quotient-wires 1 magnitude = Just (negate-wires magnitude)
+fitting-quotient-wires _ magnitude =
+  nonnegative-wires (highest-bit magnitude) magnitude
+
+nonnegative-wires : Wire → Wires → Maybe Wires
+nonnegative-wires 0 bits = Just bits
+nonnegative-wires _ _ = Nothing
+
+| The machine computes both results at once, so an overflowing quotient
+| faults the remainder too.
+signed-remainder-wires : Wires → Wires → Maybe Wires
+signed-remainder-wires x y =
+  signed-quotient-wires x y
+    | Nothing = Nothing
+    | Just _ = Just (negate-wires-when (highest-bit x)
+        (remainder-wires (divide-wires x y)))
+
 boolean-wires : Bool → Wires
 boolean-wires True = one-wires
 boolean-wires False = zero-wires circuit-width
@@ -308,6 +369,8 @@ circuit-primitive Equal (x ∷ y ∷ []) =
   Just (boolean-wires (wires-equal? x y))
 circuit-primitive Less (x ∷ y ∷ []) =
   Just (boolean-wires (signed-less-wires x y))
+circuit-primitive WordSignedQuot (x ∷ y ∷ []) = signed-quotient-wires x y
+circuit-primitive WordSignedRem (x ∷ y ∷ []) = signed-remainder-wires x y
 circuit-primitive _ _ = Nothing
 
 checked-circuit-inputs : List Word64 → Either CircuitFault (List Wires)

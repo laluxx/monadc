@@ -14,7 +14,8 @@
 |
 | The parser accepts positive and negative mathematical integers, but the
 | frontend rejects literals outside [-2^63, 2^63-1] before lowering.
-| The operation set excludes division, pointer arithmetic and proof erasure.
+| Division traps on a zero divisor and on an unrepresentable quotient.
+| The operation set excludes pointer arithmetic and proof erasure.
 | Foreign declarations are introduced only for resolved module-local calls.
 
 ;;; Code:
