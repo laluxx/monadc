@@ -58,6 +58,14 @@ primitive-signature Signed64 Mul =
   Just (WordSignature [Signed64, Signed64] Signed64)
 primitive-signature Signed64 Negate =
   Just (WordSignature [Signed64] Signed64)
+| Bitwise operations act on the two's-complement pattern, so either sign
+| convention is meaningful; both operands and the result share it.
+primitive-signature Signed64 BitAnd =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 BitOr =
+  Just (WordSignature [Signed64, Signed64] Signed64)
+primitive-signature Signed64 BitXor =
+  Just (WordSignature [Signed64, Signed64] Signed64)
 primitive-signature Unsigned64 BitAnd =
   Just (WordSignature [Unsigned64, Unsigned64] Unsigned64)
 primitive-signature Unsigned64 BitOr =

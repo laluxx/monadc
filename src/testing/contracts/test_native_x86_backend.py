@@ -388,6 +388,21 @@ main = if and(or(true, spin(0)), not(and(false, spin(0)))) then 7 else 9
                     self.assertEqual(
                         subprocess.run([str(output)], timeout=10).returncode, status)
 
+    def test_word_operations_run_natively(self):
+        # Exit statuses keep the low byte, enough to tell these patterns apart.
+        cases = {"bitAnd(same(-6), 251)": -6 & 251, "bitOr(same(6), 9)": 6 | 9,
+                 "bitXor(same(-1), -43)": -1 ^ -43, "bitAnd(same(-256), same(-1))": 0,
+                 "bitXor(bitOr(same(80), 5), bitAnd(same(12), 10))": (80 | 5) ^ (12 & 10)}
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-words-") as td:
+            for index, (body, value) in enumerate(cases.items()):
+                with self.subTest(body):
+                    built, output = self.compile_source(
+                        Path(td), "module Words where\nsame : Signed64 -> Signed64\n"
+                        f"same x = x\nmain : Signed64\nmain = {body}\n", f"words{index}")
+                    self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+                    self.assertEqual(
+                        subprocess.run([str(output)], timeout=10).returncode, value & 255)
+
     def test_booleans_and_integers_do_not_mix(self):
         bodies = {"result": "less(1, 2)", "test": "if add(1, 2) then 1 else 2",
                   "number": "if 1 then 1 else 2", "operand": "add(true, 1)",
