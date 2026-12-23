@@ -1216,6 +1216,15 @@ void rt_list_append(RuntimeList *list, RuntimeValue *value) {
   }
 }
 
+/* Append after `end`, the wrapper of a list's last cell or the still empty
+ * list itself, and return the new last wrapper. Loops that build a list keep
+ * it, so their length does not make each step slower. */
+static RuntimeList *rt_list_append_end(RuntimeList *end, RuntimeValue *value) {
+  rt_list_append(end, value);
+  RuntimeValue *tail = end && end->cell ? end->cell->tail_val : NULL;
+  return tail && tail->type == RT_LIST ? tail->data.list_val : end;
+}
+
 ///  Pure lazy append
 
 typedef struct {
@@ -1270,8 +1279,9 @@ RuntimeList *rt_list_copy(RuntimeList *src) {
   RuntimeList *out = heap_list_wrapper();
   out->cell = NULL;
   RuntimeList *cur = src;
+  RuntimeList *end = out;
   while (!rt_list_is_empty_list(cur)) {
-    rt_list_append(out, rt_list_car(cur));
+    end = rt_list_append_end(end, rt_list_car(cur));
     cur = rt_list_cdr(cur);
   }
   return out;
@@ -1280,8 +1290,9 @@ RuntimeList *rt_list_copy(RuntimeList *src) {
 RuntimeList *rt_make_list(int64_t n, RuntimeValue *fill_val) {
   RuntimeList *out = heap_list_wrapper();
   out->cell = NULL;
+  RuntimeList *end = out;
   for (int64_t i = 0; i < n; i++)
-    rt_list_append(out, fill_val);
+    end = rt_list_append_end(end, fill_val);
   return out;
 }
 
@@ -1403,8 +1414,9 @@ RuntimeList *rt_list_take(RuntimeList *list, int64_t n) {
   RuntimeList *out = heap_list_wrapper();
   out->cell = NULL;
   RuntimeList *cur = list;
+  RuntimeList *end = out;
   for (int64_t i = 0; i < n && !rt_list_is_empty_list(cur); i++) {
-    rt_list_append(out, rt_list_car(cur));
+    end = rt_list_append_end(end, rt_list_car(cur));
     cur = rt_list_cdr(cur);
   }
   return out;
@@ -1476,8 +1488,9 @@ RuntimeList *rt_string_to_list(const char *s) {
   RuntimeList *result = rt_list_new();
   if (!s)
     return result;
+  RuntimeList *end = result;
   for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-    rt_list_append(result, rt_value_char((char)*p));
+    end = rt_list_append_end(end, rt_value_char((char)*p));
   return result;
 }
 
@@ -1760,6 +1773,7 @@ RuntimeList *primStringToList(const char *text) {
   if (!characters || !text)
     return characters;
   const unsigned char *cursor = (const unsigned char *)text;
+  RuntimeList *end = characters;
   while (*cursor) {
     uint32_t scalar = 0;
     size_t width = 0;
@@ -1768,7 +1782,7 @@ RuntimeList *primStringToList(const char *text) {
     void *character = core_unicode_scalar(scalar);
     if (!character)
       return characters;
-    rt_list_append(characters, rt_value_opaque(character));
+    end = rt_list_append_end(end, rt_value_opaque(character));
     cursor += width;
   }
   return characters;
@@ -2627,10 +2641,11 @@ RuntimeList *rt_map_keys(RuntimeMap *m) {
   out->cell = NULL;
   if (!m)
     return out;
+  RuntimeList *end = out;
   for (size_t i = 0; i < m->capacity; i++) {
     RuntimeMapEntry *e = &m->buckets[i];
     if (e->key && e != MAP_TOMBSTONE)
-      rt_list_append(out, e->key);
+      end = rt_list_append_end(end, e->key);
   }
   return out;
 }
@@ -2640,10 +2655,11 @@ RuntimeList *rt_map_vals(RuntimeMap *m) {
   out->cell = NULL;
   if (!m)
     return out;
+  RuntimeList *end = out;
   for (size_t i = 0; i < m->capacity; i++) {
     RuntimeMapEntry *e = &m->buckets[i];
     if (e->key && e != MAP_TOMBSTONE)
-      rt_list_append(out, e->val);
+      end = rt_list_append_end(end, e->val);
   }
   return out;
 }
@@ -3069,10 +3085,11 @@ RuntimeList *rt_set_seq(RuntimeSet *s) {
                            rt_set_count(s));
     return range;
   }
+  RuntimeList *end = out;
   for (size_t i = 0; i < s->capacity; i++) {
     RuntimeValue *v = s->buckets[i];
     if (v && v != TOMBSTONE) {
-      rt_list_append(out, v);
+      end = rt_list_append_end(end, v);
     }
   }
   return out;
@@ -3166,11 +3183,12 @@ RuntimeList *rt_set_map(RuntimeSet *s, void *env, RT_UnaryFn fn) {
   out->cell = NULL;
   if (!s)
     return out;
+  RuntimeList *end = out;
   for (size_t i = 0; i < s->capacity; i++) {
     RuntimeValue *v = s->buckets[i];
     if (v && v != TOMBSTONE) {
       RuntimeValue *_a[] = {v};
-      rt_list_append(out, fn(env, 1, _a));
+      end = rt_list_append_end(end, fn(env, 1, _a));
     }
   }
   return out;
@@ -4427,13 +4445,14 @@ RuntimeList *rt_list_zip(RuntimeList *a, RuntimeList *b) {
   RuntimeList *out = heap_list_wrapper();
   out->cell = NULL;
   RuntimeList *ca = a, *cb = b;
+  RuntimeList *end = out;
   while (!rt_list_is_empty_list(ca) && !rt_list_is_empty_list(cb)) {
     // each element is a 2-element list: (a_i b_i)
     RuntimeList *pair = heap_list_wrapper();
     pair->cell = NULL;
     rt_list_append(pair, rt_list_car(ca));
     rt_list_append(pair, rt_list_car(cb));
-    rt_list_append(out, rt_value_list(pair));
+    end = rt_list_append_end(end, rt_value_list(pair));
     ca = rt_list_cdr(ca);
     cb = rt_list_cdr(cb);
   }
@@ -4455,10 +4474,11 @@ RuntimeList *rt_list_zipwith(RuntimeList *a, RuntimeList *b, void *env,
   RuntimeList *out = heap_list_wrapper();
   out->cell = NULL;
   RuntimeList *ca = a, *cb = b;
+  RuntimeList *end = out;
   while (!rt_list_is_empty_list(ca) && !rt_list_is_empty_list(cb)) {
     RuntimeValue *_a[] = {rt_list_car(ca), rt_list_car(cb)};
     RuntimeValue *val = fn(env, 2, _a);
-    rt_list_append(out, val);
+    end = rt_list_append_end(end, val);
     ca = rt_list_cdr(ca);
     cb = rt_list_cdr(cb);
   }
@@ -4548,13 +4568,14 @@ static RuntimeValue *rt_matrix_generate_level(const int64_t *dimensions,
   RuntimeList *items = rt_list_new();
   if (!items)
     return rt_value_nil();
+  RuntimeList *end = items;
   for (int64_t index = 0; index < dimensions[axis]; index++) {
     indices[axis] = rt_value_int(index);
     RuntimeValue *item =
         rt_matrix_generate_level(dimensions, rank, axis + 1, callback, indices);
     if (!item)
       return rt_value_nil();
-    rt_list_append(items, item);
+    end = rt_list_append_end(end, item);
   }
   return rt_value_list(items);
 }
