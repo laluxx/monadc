@@ -93,19 +93,19 @@ linker. No assembler or external linker touches the program:
 ```haskell
 module Example where
 
-isEven : Signed64 -> Boolean64
-isEven n = if equal(n, 0) then true else not(isEven(sub(n, 1)))
+isEven : Signed64 → Boolean64
+isEven n = if n == 0 then true else not (isEven (n - 1))
 
 data Rounding :: Set
   Up : Rounding
   Down : Rounding
 
-double : Signed64 -> Rounding -> Signed64
-double x Down = mul(x, 2)
-double x Up = let twice = mul(x, 2) in if isEven(x) then add(twice, 2) else twice
+double : Signed64 → Rounding → Signed64
+double x Down = x * 2
+double x Up = let twice = x * 2 in if isEven x then twice + 2 else twice
 
 main : Signed64
-main = double(20, Up)
+main = double 20 Up
 ```
 
 ```sh
@@ -120,10 +120,11 @@ compiles with an empty `PATH`.
   <img src=".github/assets/bootstrap.svg" width="100%" alt="Bootstrap progress: driver, runnable ELF, and toolchain-free recompilation are done; self-hosting is not">
 </p>
 
-**It is not self-hosting.** The backend accepts a small textual subset on
-Linux x86-64: functions over `Signed64`, `Boolean64`, and enumerations, with
-calls, recursion, arithmetic, `if`, `let`, and pattern-matching clauses. Its own
-source needs constructors with fields, lists, strings, and imports.
+**It is not self-hosting.** The backend reads all of Monad with a
+[reader written in Monad](core/Compiler/Reader), then compiles a small part of it on
+Linux x86-64: imports, functions over `Signed64`, `Boolean64`, and enumerations,
+recursion, operators, `if`, `let`, and pattern-matching clauses. Its own source
+also needs constructors with fields, type parameters, lists, and strings.
 
 Self-hosting is counted, not claimed. CI compiles each of the compiler's own
 modules with the native backend and fails if the recorded count is wrong. The
@@ -131,7 +132,7 @@ separate **Self-hosted** check stays red until every module compiles and the
 rebuilt compiler can build itself again:
 
 <p align="center">
-  <img src=".github/assets/self-hosting.svg" width="100%" alt="How many of the compiler's own modules the native backend lexes, parses, resolves, and compiles">
+  <img src=".github/assets/self-hosting.svg" width="100%" alt="How many of the compiler's own modules the native backend lexes, parses, resolves, and compiles, and what stops the rest">
 </p>
 
 ```sh
