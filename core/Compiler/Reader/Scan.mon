@@ -1,0 +1,291 @@
+;;; Scan.mon --- Source text as an exact sequence of lexemes
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader lexical total lossless
+
+;;; Commentary:
+
+| Scanning is total and loses nothing. Every text has a scan, and putting
+| the lexemes back together gives the text:
+|
+|     render (scan s) = s        for every s
+|
+| The argument is one step long. `next-lexeme` cuts a nonempty text into a
+| nonempty lexeme and a rest, and every cut is made by `cut-while`,
+| `cut-line` or a sibling, each of which moves characters from the front of
+| the rest to the end of the lexeme and does nothing else. So the lexemes so
+| far, followed by the rest, always spell the original text. The rest
+| shrinks at each step, which is also why scanning ends.
+|
+| Nothing here can fail. Text no rule accepts, such as a string that is
+| never closed, becomes a `Broken` lexeme that still holds its characters.
+| Reporting it is a later reader's business; losing it is nobody's.
+|
+| A name is any run of characters up to layout, a bracket, a quote mark or
+| a comment. Telling numbers, operators and keywords apart is left to the
+| grammar, which knows where each may stand.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+
+module Compiler.Reader.Scan where
+
+
+;;; I. Lexemes
+
+data LexemeKind :: Set
+  Blank : LexemeKind
+  Newline : LexemeKind
+  Comment : LexemeKind
+  Header : LexemeKind
+  Opening : LexemeKind
+  Closing : LexemeKind
+  Mark : LexemeKind
+  Name : LexemeKind
+  Text : LexemeKind
+  Character : LexemeKind
+  Broken : LexemeKind
+
+| A kind and the exact characters it covers.
+data Lexeme :: Set
+  Lex : LexemeKind → String → Lexeme
+
+lexeme-kind : Lexeme → LexemeKind
+lexeme-kind (Lex kind _) = kind
+
+lexeme-text : Lexeme → String
+lexeme-text (Lex _ text) = text
+
+| Trivia separates lexemes without being part of the program.
+trivia-kind? : LexemeKind → Bool
+trivia-kind? Blank = True
+trivia-kind? Newline = True
+trivia-kind? Comment = True
+trivia-kind? Header = True
+trivia-kind? _ = False
+
+render : List Lexeme → List Char
+render lexemes = render-onto (reverse-bootstrap-list lexemes) []
+
+render-onto : List Lexeme → List Char → List Char
+render-onto [] done = done
+render-onto (Lex _ text ∷ earlier) done =
+  render-onto earlier (put-before (reverse-bootstrap-list (primStringToList text)) done)
+
+put-before : List Char → List Char → List Char
+put-before [] done = done
+put-before (c ∷ rest) done = put-before rest (c ∷ done)
+
+
+;;; II. Cuts: a reversed front and the untouched rest
+
+data Cut :: Set
+  Cutting : List Char → List Char → Cut
+
+scalar : Char → Nat
+scalar = primCharToNat
+
+blank? : Nat → Bool
+blank? n = (or (nat-equal? n 32) (or (nat-equal? n 9) (nat-equal? n 13)))
+
+line-feed? : Nat → Bool
+line-feed? n = nat-equal? n 10
+
+letter? : Nat → Bool
+letter? n =
+  (or (and (nat-leq? 65 n) (nat-leq? n 90))
+      (and (nat-leq? 97 n) (nat-leq? n 122)))
+
+opening? : Nat → Bool
+opening? n =
+  (or (nat-equal? n 40) (or (nat-equal? n 91) (nat-equal? n 123)))
+
+closing? : Nat → Bool
+closing? n =
+  (or (nat-equal? n 41) (or (nat-equal? n 93) (nat-equal? n 125)))
+
+| A comma, a backquote, and the four corner brackets of quotation.
+mark? : Nat → Bool
+mark? n =
+  (or (nat-equal? n 44)
+      (or (nat-equal? n 96) (and (nat-leq? 8988 n) (nat-leq? n 8991))))
+
+| A semicolon, a bullet, and the arcs that draw control flow in margins.
+comment-start? : Nat → Bool
+comment-start? n =
+  (or (nat-equal? n 59)
+      (or (nat-equal? n 8226) (and (nat-leq? 9581 n) (nat-leq? n 9584))))
+
+ends-name? : Nat → Bool
+ends-name? n =
+  (or (or (blank? n) (line-feed? n))
+      (or (or (opening? n) (closing? n))
+          (or (nat-equal? n 34) (or (mark? n) (comment-start? n)))))
+
+cut-blanks : List Char → List Char → Cut
+cut-blanks front [] = Cutting front []
+cut-blanks front (c ∷ rest) =
+  (if (blank? (scalar c)) (cut-blanks (c ∷ front) rest) (Cutting front (c ∷ rest)))
+
+cut-name : List Char → List Char → Cut
+cut-name front [] = Cutting front []
+cut-name front (c ∷ rest) =
+  (if (ends-name? (scalar c)) (Cutting front (c ∷ rest)) (cut-name (c ∷ front) rest))
+
+| Everything before the line feed, which stays in the rest.
+cut-line : List Char → List Char → Cut
+cut-line front [] = Cutting front []
+cut-line front (c ∷ rest) =
+  (if (line-feed? (scalar c)) (Cutting front (c ∷ rest)) (cut-line (c ∷ front) rest))
+
+| Everything, including line feeds, up to a line that starts `;;; Code:`.
+cut-commentary : Bool → List Char → List Char → Cut
+cut-commentary _ front [] = Cutting front []
+cut-commentary line-start front (c ∷ rest) =
+  if line-start and spells? ";;; Code:" (c ∷ rest)
+  then Cutting front (c ∷ rest)
+  else cut-commentary (line-feed? (scalar c)) (c ∷ front) rest
+
+spells? : String → List Char → Bool
+spells? wanted chars = prefix-of? (primStringToList wanted) chars
+
+prefix-of? : List Char → List Char → Bool
+prefix-of? [] _ = True
+prefix-of? _ [] = False
+prefix-of? (wanted ∷ more) (c ∷ rest) =
+  nat-equal? (scalar wanted) (scalar c) and prefix-of? more rest
+
+
+;;; III. One lexeme
+
+data Step :: Set
+  Stepping : LexemeKind → List Char → List Char → Step
+
+stepping : LexemeKind → Cut → Step
+stepping kind (Cutting front rest) = Stepping kind front rest
+
+| A string runs to its closing quote, across lines if need be. A backslash
+| protects the character after it.
+string-step : List Char → List Char → Step
+string-step front [] = Stepping Broken front []
+string-step front (c ∷ rest) = string-character (scalar c) c front rest
+
+string-character : Nat → Char → List Char → List Char → Step
+string-character code c front rest =
+  if nat-equal? code 34 then Stepping Text (c ∷ front) rest
+  else if nat-equal? code 92 then string-escape-step c front rest
+  else string-step (c ∷ front) rest
+
+string-escape-step : Char → List Char → List Char → Step
+string-escape-step slash front [] = Stepping Broken (slash ∷ front) []
+string-escape-step slash front (c ∷ rest) =
+  string-step (c ∷ (slash ∷ front)) rest
+
+| `-|` opens a comment that `|-` closes.
+block-step : List Char → List Char → Step
+block-step front [] = Stepping Broken front []
+block-step front (c ∷ rest) =
+  if spells? "|-" (c ∷ rest)
+  then finish-block (c ∷ front) rest
+  else block-step (c ∷ front) rest
+
+finish-block : List Char → List Char → Step
+finish-block front [] = Stepping Comment front []
+finish-block front (dash ∷ rest) = Stepping Comment (dash ∷ front) rest
+
+| A quote starts a character such as 'a' or '\n'. Otherwise it quotes the
+| expression after it and stands alone.
+quote-step : Char → List Char → Step
+quote-step tick (slash ∷ c ∷ close ∷ rest) =
+  if nat-equal? (scalar slash) 92 and nat-equal? (scalar close) 39
+  then Stepping Character (close ∷ (c ∷ (slash ∷ (tick ∷ [])))) rest
+  else plain-character tick (slash ∷ (c ∷ (close ∷ rest)))
+quote-step tick rest = plain-character tick rest
+
+plain-character : Char → List Char → Step
+plain-character tick (c ∷ close ∷ rest) =
+  if nat-equal? (scalar close) 39 and not (line-feed? (scalar c))
+  then Stepping Character (close ∷ (c ∷ (tick ∷ []))) rest
+  else Stepping Mark (tick ∷ []) (c ∷ (close ∷ rest))
+plain-character tick rest = Stepping Mark (tick ∷ []) rest
+
+| `#` joins the bracket or quote after it; anywhere else it is a letter.
+hash-step : Char → List Char → Step
+hash-step hash [] = Stepping Name (hash ∷ []) []
+hash-step hash (c ∷ rest) =
+  if opening? (scalar c) then Stepping Opening (c ∷ (hash ∷ [])) rest
+  else if nat-equal? (scalar c) 39 then Stepping Mark (c ∷ (hash ∷ [])) rest
+  else stepping Name (cut-name (hash ∷ []) (c ∷ rest))
+
+| Prose (`| text`), headers (`:author name`) and commentary are comments
+| only at the very start of a line.
+line-start-step : Nat → Char → List Char → Step
+line-start-step code c rest =
+  if nat-equal? code 124 and prose-follows? rest then
+    stepping Comment (cut-line (c ∷ []) rest)
+  else if nat-equal? code 58 and letter-follows? rest then
+    stepping Header (cut-line (c ∷ []) rest)
+  else if spells? ";;; Commentary:" (c ∷ rest) then
+    stepping Comment (cut-commentary False (c ∷ []) rest)
+  else inner-step code c rest
+
+prose-follows? : List Char → Bool
+prose-follows? [] = True
+prose-follows? (c ∷ _) = blank? (scalar c) or line-feed? (scalar c)
+
+letter-follows? : List Char → Bool
+letter-follows? [] = False
+letter-follows? (c ∷ _) = letter? (scalar c)
+
+inner-step : Nat → Char → List Char → Step
+inner-step code c rest =
+  if line-feed? code then Stepping Newline (c ∷ []) rest
+  else if blank? code then stepping Blank (cut-blanks (c ∷ []) rest)
+  else if comment-start? code then stepping Comment (cut-line (c ∷ []) rest)
+  else if nat-equal? code 34 then string-step (c ∷ []) rest
+  else if nat-equal? code 39 then quote-step c rest
+  else if nat-equal? code 35 then hash-step c rest
+  else if opening? code then Stepping Opening (c ∷ []) rest
+  else if closing? code then Stepping Closing (c ∷ []) rest
+  else if mark? code then Stepping Mark (c ∷ []) rest
+  else if spells? "-|" (c ∷ rest) then open-block c rest
+  else stepping Name (cut-name (c ∷ []) rest)
+
+open-block : Char → List Char → Step
+open-block dash [] = Stepping Name (dash ∷ []) []
+open-block dash (bar ∷ rest) = block-step (bar ∷ (dash ∷ [])) rest
+
+next-lexeme : Bool → Char → List Char → Step
+next-lexeme line-start c rest =
+  (if line-start (line-start-step (scalar c) c rest) (inner-step (scalar c) c rest))
+
+
+;;; IV. The whole text
+
+scan : List Char → List Lexeme
+scan source = scan-onto [] True source
+
+scan-onto : List Lexeme → Bool → List Char → List Lexeme
+scan-onto done _ [] = reverse-bootstrap-list done
+scan-onto done line-start (c ∷ rest) =
+  scan-step done (next-lexeme line-start c rest)
+
+| A lexeme leaves the reader at the start of a line when its last
+| character, the first of the reversed front, is a line feed.
+scan-step : List Lexeme → Step → List Lexeme
+scan-step done (Stepping kind front rest) =
+  scan-onto (Lex kind (primStringFromList (reverse-bootstrap-list front)) ∷ done)
+    (ends-line? front)
+    rest
+
+ends-line? : List Char → Bool
+ends-line? [] = False
+ends-line? (c ∷ _) = line-feed? (scalar c)

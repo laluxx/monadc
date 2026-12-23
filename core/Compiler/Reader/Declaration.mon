@@ -1,0 +1,511 @@
+;;; Declaration.mon --- Declarations, one for each line at the margin
+
+:author Laluxx
+:version 0.1.0
+:keywords compiler reader declaration grammar
+
+;;; Commentary:
+
+| Each line at the margin is one declaration and owns the lines indented
+| below it. So a mistake in one never changes how the next one reads.
+|
+| A few words open a declaration of their own kind. Any other line is a
+| signature if it has a `:` outside brackets, and an equation if it has `=`.
+
+;;; Code:
+
+import Builtin.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Builtin.String
+import Compiler.Bootstrap.Text.Syntax
+import Compiler.Reader.Scan
+import Compiler.Reader.Layout
+import Compiler.Reader.Expression
+
+module Compiler.Reader.Declaration where
+
+
+| `Family` lists constructors with their types and `Sum` separates them with
+| bars. `Marked` is a declaration behind a word such as `primitive`, `Note` a
+| line of prose between methods, and `Statement` an expression at the margin.
+| `ModuleHead` keeps its `where`, which says which dialect follows.
+| `Unread` keeps a form that this grammar does not cover yet.
+data Decl :: Set
+  ModuleHead : List Tree → Decl
+  Import : Expr → Decl
+  Signature : Expr → Expr → Decl
+  Equation : Expr → Expr → Decl
+  Family : Expr → Expr → List Decl → Decl
+  Sum : Expr → List Expr → Decl
+  Alias : Expr → Expr → Decl
+  Fixity : Expr → Decl
+  Procedure : Expr → Expr → List Decl → Decl
+  Class : Expr → List Decl → Decl
+  Instance : Expr → List Decl → Decl
+  Tests : List Expr → Decl
+  Include : List Tree → Decl
+  Marked : Placed → Decl → Decl
+  Note : List Tree → Decl
+  Statement : Expr → Decl
+  Record : Expr → Expr → List Decl → Decl
+  Fields : List Decl → Decl
+  Mutual : List Decl → Decl
+  Where : Decl → List Decl → Decl
+  Unread : List Tree → Decl
+
+
+;;; I. Separators
+
+types? : Placed → Bool
+types? placed = (or (word? ":" placed) (word? "::" placed))
+
+typed-or-equal? : Placed → Bool
+typed-or-equal? placed = (or (types? placed) (word? "=" placed))
+
+typed-equal-or-bar? : Placed → Bool
+typed-equal-or-bar? placed = (or (typed-or-equal? placed) (bar? placed))
+
+where? : Placed → Bool
+where? placed = word? "where" placed
+
+
+;;; II. Declarations
+
+declarations : List Tree → List Decl
+declarations [] = []
+declarations (line ∷ rest) = declaration line ∷ declarations rest
+
+| What the first word of a line opens. `OpensOther` marks the forms of the
+| other dialects, for which there is no grammar here yet.
+data Opened :: Set
+  OpensModule : Opened
+  OpensImport : Opened
+  OpensData : Opened
+  OpensAlias : Opened
+  OpensFixity : Opened
+  OpensDefinition : Opened
+  OpensClass : Opened
+  OpensInstance : Opened
+  OpensTests : Opened
+  OpensInclude : Opened
+  OpensMarked : Opened
+  OpensNote : Opened
+  OpensRecord : Opened
+  OpensMutual : Opened
+  OpensOther : Opened
+  OpensNothing : Opened
+
+opened : String → Opened
+opened "module" = OpensModule
+opened "import" = OpensImport
+opened "data" = OpensData
+opened "type" = OpensAlias
+opened "infix" = OpensFixity
+opened "infixl" = OpensFixity
+opened "infixr" = OpensFixity
+opened "define" = OpensDefinition
+opened "class" = OpensClass
+opened "instance" = OpensInstance
+opened "tests" = OpensTests
+opened "include" = OpensInclude
+opened "method" = OpensMarked
+opened "primitive" = OpensMarked
+opened "pattern" = OpensMarked
+opened "opaque" = OpensMarked
+opened "law" = OpensMarked
+opened "|" = OpensNote
+opened "record" = OpensRecord
+opened "layout" = OpensOther
+opened "mutual" = OpensMutual
+opened "open" = OpensOther
+opened _ = OpensNothing
+
+declaration : Tree → Decl
+declaration (Line _ (Leaf placed ∷ items) inner) =
+  opened-line (opened (word placed)) (Leaf placed) items inner
+declaration (Line _ items inner) =
+  plain-declaration (spread-line-parts items inner)
+declaration tree = Unread (add-tree tree [])
+
+opened-line : Opened → Tree → List Tree → List Tree → Decl
+opened-line OpensModule _ items inner =
+  ModuleHead (spread-line-parts items inner)
+opened-line OpensImport _ items inner =
+  Import (read-whole (spread-line-parts items inner))
+opened-line OpensData _ items inner = read-data items inner
+opened-line OpensAlias _ items inner =
+  read-alias (divide equals? (spread-line-parts items inner))
+opened-line OpensFixity first items inner =
+  Fixity (read-whole (add-tree first (spread-line-parts items inner)))
+opened-line OpensDefinition _ items inner =
+  read-definition (divide types? items) items inner
+opened-line OpensClass _ items inner =
+  Class (read-whole (before-where items)) (clauses inner)
+opened-line OpensInstance _ items inner =
+  Instance (read-whole (before-where items)) (clauses inner)
+opened-line OpensTests _ items inner = Tests (block (with-line items inner))
+opened-line OpensInclude _ items inner = Include (spread-line-parts items inner)
+opened-line OpensMarked first items inner =
+  marked first (read-marked items inner)
+opened-line OpensNote first items inner =
+  note-or-guard (divide defines? items) (add-tree first (spread-line-parts items inner))
+opened-line OpensRecord _ items inner = read-record (divide typed-or-where? items) inner
+opened-line OpensMutual _ items inner = Mutual (declarations (with-line items inner))
+opened-line OpensOther first items inner =
+  Unread (add-tree first (spread-line-parts items inner))
+opened-line OpensNothing first items inner =
+  with-local (split-where [] (add-tree first items) inner)
+
+| A line, the lines below it, and the declarations under its `where`.
+data Local :: Set
+  Locals : List Tree → List Tree → List Tree → Local
+
+split-where : List Tree → List Tree → List Tree → Local
+split-where _ items inner = where-on-line (divide where? items) items inner
+
+where-on-line : Division → List Tree → List Tree → Local
+where-on-line (Divide before (_ ∷ after)) _ inner =
+  Locals before [] (with-line-before after inner)
+where-on-line _ items inner = where-below items [] inner
+
+where-below : List Tree → List Tree → List Tree → Local
+where-below items done [] = Locals items (reverse-bootstrap-list done) []
+where-below items done (Line column (Leaf placed ∷ after) inner ∷ rest) =
+  (if (where? placed)
+      (Locals items (reverse-bootstrap-list done)
+        (with-line-before after (Builtin.List._++_ inner rest)))
+      (where-below items (add-tree (Line column (add-tree (Leaf placed) after) inner) done) rest))
+where-below items done (tree ∷ rest) = where-below items (add-tree tree done) rest
+
+with-line-before : List Tree → List Tree → List Tree
+with-line-before [] inner = inner
+with-line-before items inner = add-tree (Line 1 items []) inner
+
+with-local : Local → Decl
+with-local (Locals items inner []) = plain-declaration (spread-line-parts items inner)
+with-local (Locals items inner locals) =
+  Where (plain-declaration (spread-line-parts items inner)) (declarations locals)
+
+typed-or-where? : Placed → Bool
+typed-or-where? placed = (or (types? placed) (where? placed))
+
+read-record : Division → List Tree → Decl
+read-record (Divide head []) inner = Record (read-whole head) Empty (record-lines inner)
+read-record (Divide head (separator ∷ kind)) inner =
+  Record (read-whole head)
+    (if (typing-word? separator) (read-head (before-where kind)) Empty)
+    (record-lines inner)
+
+| Inside a record `constructor` names it and `field` opens its fields.
+record-lines : List Tree → List Decl
+record-lines [] = []
+record-lines (Line column (Leaf placed ∷ items) inner ∷ rest) =
+  record-line placed (Line column (add-tree (Leaf placed) items) inner) items inner ∷ record-lines rest
+record-lines (tree ∷ rest) = declaration tree ∷ record-lines rest
+
+record-line : Placed → Tree → List Tree → List Tree → Decl
+record-line placed line items inner =
+  (if (word? "field" placed)
+      (Fields (declarations (with-line-before items inner)))
+      (record-constructor placed line items))
+
+record-constructor : Placed → Tree → List Tree → Decl
+record-constructor placed line items =
+  (if (word? "constructor" placed)
+      (Marked placed (Statement (read-whole items)))
+      (declaration line))
+
+| A marked declaration may have clauses below it, like a definition.
+read-marked : List Tree → List Tree → Decl
+read-marked items inner =
+  (if (or (empty-lines? inner) (and (continues? inner) (not (bar-line? inner))))
+      (plain-declaration (spread-line-parts items inner))
+      (read-definition (divide types? items) items inner))
+
+empty-lines? : List Tree → Bool
+empty-lines? [] = True
+empty-lines? _ = False
+
+marked : Tree → Decl → Decl
+marked (Leaf placed) decl = Marked placed decl
+marked _ decl = decl
+
+before-where : List Tree → List Tree
+before-where trees = before-division (divide where? trees)
+
+before-division : Division → List Tree
+before-division (Divide before _) = before
+
+read-alias : Division → Decl
+read-alias (Divide head []) = Alias (read-whole head) Empty
+read-alias (Divide head (_ ∷ value)) = Alias (read-whole head) (read-whole value)
+
+| A constructor's type may hold `=`, and an equation's value may hold `:`
+| only in brackets, so the first separator decides.
+plain-declaration : List Tree → Decl
+plain-declaration trees = divided-declaration trees (divide typed-equal-or-bar? trees)
+
+divided-declaration : List Tree → Division → Decl
+divided-declaration trees (Divide _ []) = clauses-only trees (expression trees)
+divided-declaration _ (Divide head (separator ∷ value)) =
+  (if (typing-word? separator)
+      (Signature (read-whole head) (read-whole value))
+      (equation (bar-tree? separator) (read-head head) (add-tree separator value)))
+
+equation : Bool → Expr → List Tree → Decl
+equation True head trees = Equation head (Match Empty (guards trees))
+equation False head trees = Equation head (read-whole (without-first trees))
+
+bar-tree? : Tree → Bool
+bar-tree? (Leaf placed) = bar? placed
+bar-tree? _ = False
+
+| An equation may leave out `=` when `|` lines give its value.
+clauses-only : List Tree → Reading → Decl
+clauses-only _ (Read (Match head alternatives) []) =
+  Equation head (Match Empty alternatives)
+clauses-only _ (Read expr rest) = Statement (whole (Read expr rest))
+
+
+;;; III. Definitions and their clauses
+
+| `define name :: type`, or `define [name :: type]`, with clauses below.
+read-definition : Division → List Tree → List Tree → Decl
+read-definition (Divide head (_ ∷ typ)) _ inner =
+  typed-definition (read-whole head) typ inner
+read-definition _ items inner = Procedure (read-whole items) Empty (clauses inner)
+
+| The type may stand below the name, and goes on while lines start with an
+| arrow.
+typed-definition : Expr → List Tree → List Tree → Decl
+typed-definition head [] (line ∷ rest) =
+  typed-definition head (spread (add-tree line [])) rest
+typed-definition head typ (Line column items below ∷ rest) =
+  (if (arrow-first? items)
+      (typed-definition head
+        (Builtin.List._++_ typ (spread (add-tree (Line column items below) []))) rest)
+      (Procedure head (read-whole typ) (clauses (add-tree (Line column items below) rest))))
+typed-definition head typ inner = Procedure head (read-whole typ) (clauses inner)
+
+arrow-first? : List Tree → Bool
+arrow-first? (Leaf placed ∷ _) = (and (defines? placed) (not (equals? placed)))
+arrow-first? _ = False
+
+| A bar line with an arrow is a guard; without one it is prose.
+note-or-guard : Division → List Tree → Decl
+note-or-guard (Divide _ []) trees = Note trees
+note-or-guard _ trees = Equation Empty (Match Empty (guards trees))
+
+clauses : List Tree → List Decl
+clauses [] = []
+clauses (line ∷ rest) = clause line ∷ clauses rest
+
+| A clause may have several lines below its arrow; other declarations inside
+| a class or instance read as they do at the margin.
+clause : Tree → Decl
+clause (Line column (Leaf placed ∷ items) inner) =
+  opened-clause (opened (word placed)) (Leaf placed) column items inner
+clause (Line _ items inner) =
+  divided-clause (divide clause-separator? items) items inner
+clause tree = Unread (add-tree tree [])
+
+opened-clause : Opened → Tree → Nat → List Tree → List Tree → Decl
+opened-clause OpensNothing first _ items inner =
+  divided-clause (divide clause-separator? (add-tree first items)) (add-tree first items) inner
+opened-clause _ first column items inner =
+  declaration (Line column (add-tree first items) inner)
+
+clause-separator? : Placed → Bool
+clause-separator? placed =
+  (or (types? placed) (or (defines? placed) (bar? placed)))
+
+divided-clause : Division → List Tree → List Tree → Decl
+divided-clause (Divide _ []) items inner = guarded-clause (body items inner)
+divided-clause (Divide head (separator ∷ value)) _ inner =
+  (if (typing-word? separator)
+      (Signature (read-whole head) (read-whole (spread-line-parts value inner)))
+      (clause-equation (bar-tree? separator) (read-head head) (add-tree separator value) inner))
+
+| Guards below a head without an arrow give the clause its value.
+guarded-clause : Expr → Decl
+guarded-clause (Match Empty guards) = Equation Empty (Match Empty guards)
+guarded-clause (Match head guards) = Equation head (Match Empty guards)
+guarded-clause expr = Statement expr
+
+clause-equation : Bool → Expr → List Tree → List Tree → Decl
+clause-equation True head trees inner =
+  Equation head (Match Empty (guards (spread-line-parts trees inner)))
+clause-equation False head trees inner =
+  Equation head (body (without-first trees) inner)
+
+typing-word? : Tree → Bool
+typing-word? (Leaf placed) = types? placed
+typing-word? _ = False
+
+with-line : List Tree → List Tree → List Tree
+with-line [] inner = inner
+with-line items inner = add-tree (Line 1 items inner) []
+
+
+;;; IV. Data
+
+read-data : List Tree → List Tree → Decl
+read-data items inner = data-head items inner (divide typed-or-equal? items)
+
+| The head may go on below until `::`.
+data-head : List Tree → List Tree → Division → Decl
+data-head items (Line _ more below ∷ rest) (Divide _ []) =
+  (if (divided? (divide double-colon? more))
+      (read-data (Builtin.List._++_ items more) (Builtin.List._++_ below rest))
+      (read-family (add-tree (Line 1 more below) rest) (Divide items [])))
+data-head _ inner division = read-family inner division
+
+double-colon? : Placed → Bool
+double-colon? placed = word? "::" placed
+
+read-family : List Tree → Division → Decl
+read-family inner (Divide head (separator ∷ kind)) =
+  (if (next-word? "=" (add-tree separator []))
+      (Sum (read-whole head) (read-cases [] [] (spread-bars kind inner)))
+      (family (read-whole head) kind inner))
+read-family inner (Divide head []) =
+  sum-below (read-whole head) (divide equals? (spread-bars [] inner))
+
+| The kind may stand on the first line below.
+family : Expr → List Tree → List Tree → Decl
+family head [] (kind ∷ constructors) =
+  Family head (read-whole (spread (add-tree kind []))) (declarations constructors)
+family head kind constructors =
+  Family head (read-whole kind) (declarations constructors)
+
+sum-below : Expr → Division → Decl
+sum-below head (Divide [] (_ ∷ cases)) = Sum head (read-cases [] [] cases)
+sum-below head (Divide trees _) = Family head (Wrong "expected a kind" trees) []
+
+| Here every bar separates cases, also at the start of a line.
+spread-bars : List Tree → List Tree → List Tree
+spread-bars items inner =
+  reverse-bootstrap-list (spread-bars-onto (spread-bars-onto [] items) inner)
+
+spread-bars-onto : List Tree → List Tree → List Tree
+spread-bars-onto done [] = done
+spread-bars-onto done (Line _ items inner ∷ rest) =
+  spread-bars-onto (spread-bars-onto (spread-bars-onto done items) inner) rest
+spread-bars-onto done (tree ∷ rest) = spread-bars-onto (add-tree tree done) rest
+
+read-cases : List Expr → List Tree → List Tree → List Expr
+read-cases done one [] =
+  reverse-bootstrap-list (add-expr (read-whole (reverse-bootstrap-list one)) done)
+read-cases done one (tree ∷ rest) =
+  (if (next-word? "|" (add-tree tree []))
+      (read-cases (add-expr (read-whole (reverse-bootstrap-list one)) done) [] rest)
+      (read-cases done (add-tree tree one) rest))
+
+
+;;; V. Showing what was read
+
+show-decl : Decl → String
+show-decl (ModuleHead _) = "(module)"
+show-decl (Import name) = tagged "import" (add-expr name [])
+show-decl (Signature name typ) = tagged "signature" (add-expr name (add-expr typ []))
+show-decl (Equation head value) = tagged "equation" (add-expr head (add-expr value []))
+show-decl (Family head kind constructors) =
+  join ("(family " ∷ (show-expr head ∷ (" " ∷ (show-expr kind ∷ (show-decls constructors ∷ (")" ∷ []))))))
+show-decl (Sum head cases) = tagged "sum" (add-expr head cases)
+show-decl (Alias head value) = tagged "alias" (add-expr head (add-expr value []))
+show-decl (Fixity fixity) = tagged "fixity" (add-expr fixity [])
+show-decl (Procedure head typ body) =
+  join ("(define " ∷ (show-expr head ∷ (" " ∷ (show-expr typ ∷ (show-decls body ∷ (")" ∷ []))))))
+show-decl (Class head methods) =
+  join ("(class " ∷ (show-expr head ∷ (show-decls methods ∷ (")" ∷ []))))
+show-decl (Instance head methods) =
+  join ("(instance " ∷ (show-expr head ∷ (show-decls methods ∷ (")" ∷ []))))
+show-decl (Tests lines) = tagged "tests" lines
+show-decl (Include _) = "(include)"
+show-decl (Marked mark decl) =
+  join ("(" ∷ (word mark ∷ (" " ∷ (show-decl decl ∷ (")" ∷ [])))))
+show-decl (Note _) = "(note)"
+show-decl (Statement expr) = tagged "do" (add-expr expr [])
+show-decl (Record head kind lines) =
+  join ("(record " ∷ (show-expr head ∷ (" " ∷ (show-expr kind ∷ (show-decls lines ∷ (")" ∷ []))))))
+show-decl (Fields fields) = join ("(fields" ∷ (show-decls fields ∷ (")" ∷ [])))
+show-decl (Mutual decls) = join ("(mutual" ∷ (show-decls decls ∷ (")" ∷ [])))
+show-decl (Where decl locals) =
+  join ("(where " ∷ (show-decl decl ∷ (show-decls locals ∷ (")" ∷ []))))
+show-decl (Unread _) = "{unread}"
+
+tagged : String → List Expr → String
+tagged tag parts = join ("(" ∷ (tag ∷ (show-each parts ∷ (")" ∷ []))))
+
+show-decls : List Decl → String
+show-decls [] = ""
+show-decls (decl ∷ rest) =
+  primStringAppend " " (primStringAppend (show-decl decl) (show-decls rest))
+
+
+;;; VI. Faults
+
+| The first thing in a declaration that did not read, with its line, or an
+| empty string.
+fault : Decl → String
+fault (Unread trees) = positioned "no grammar for this form" trees
+fault (ModuleHead _) = ""
+fault (Import name) = expr-fault name
+fault (Fixity fixity) = expr-fault fixity
+fault (Signature name typ) = first-fault (add-expr name (add-expr typ []))
+fault (Equation head value) = first-fault (add-expr head (add-expr value []))
+fault (Alias head value) = first-fault (add-expr head (add-expr value []))
+fault (Sum head cases) = first-fault (add-expr head cases)
+fault (Family head kind constructors) =
+  or-else (first-fault (add-expr head (add-expr kind []))) (decls-fault constructors)
+fault (Procedure head typ body) =
+  or-else (first-fault (add-expr head (add-expr typ []))) (decls-fault body)
+fault (Class head methods) = or-else (expr-fault head) (decls-fault methods)
+fault (Instance head methods) = or-else (expr-fault head) (decls-fault methods)
+fault (Tests lines) = first-fault lines
+fault (Include _) = ""
+fault (Marked _ decl) = fault decl
+fault (Note _) = ""
+fault (Statement expr) = expr-fault expr
+fault (Record head kind lines) =
+  or-else (first-fault (add-expr head (add-expr kind []))) (decls-fault lines)
+fault (Fields fields) = decls-fault fields
+fault (Mutual decls) = decls-fault decls
+fault (Where decl locals) = or-else (fault decl) (decls-fault locals)
+
+decls-fault : List Decl → String
+decls-fault [] = ""
+decls-fault (decl ∷ rest) = or-else (fault decl) (decls-fault rest)
+
+or-else : String → String → String
+or-else first other = (if (primStringEquality first "") other first)
+
+first-fault : List Expr → String
+first-fault [] = ""
+first-fault (expr ∷ rest) = or-else (expr-fault expr) (first-fault rest)
+
+expr-fault : Expr → String
+expr-fault (Atom _) = ""
+expr-fault (Operator _) = ""
+expr-fault (Call head arguments) = first-fault (add-expr head arguments)
+expr-fault (Chain parts) = first-fault parts
+expr-fault (Choice condition yes no) =
+  first-fault (add-expr condition (add-expr yes (add-expr no [])))
+expr-fault (Lambda parameters body) = first-fault (add-expr body parameters)
+expr-fault (Bracket _ parts) = first-fault parts
+expr-fault (Binding name value body) =
+  first-fault (add-expr name (add-expr value (add-expr body [])))
+expr-fault (Match subject alternatives) = first-fault (add-expr subject alternatives)
+expr-fault (Alternative pattern value) = first-fault (add-expr pattern (add-expr value []))
+expr-fault (Block first lines) = first-fault (add-expr first lines)
+expr-fault Empty = ""
+expr-fault (Wrong message trees) = positioned message trees
+
+positioned : String → List Tree → String
+positioned message (Leaf (Place _ _ line column lexeme) ∷ _) =
+  join (primShowNat line ∷ (":" ∷ (primShowNat column ∷ (": " ∷ (message ∷ (" at " ∷ (lexeme-text lexeme ∷ [])))))))
+positioned message (Group placed _ _ ∷ _) = positioned message (add-tree (Leaf placed) [])
+positioned message (Line _ (item ∷ _) _ ∷ _) = positioned message (add-tree item [])
+positioned message _ = message

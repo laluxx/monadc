@@ -80,3 +80,6 @@ text-error-message (MissingClause name span) =
 text-error-message (UnreachableClause name span) =
   at-span span
     (primStringAppend "earlier clauses already cover this one of " (quoted name))
+text-error-message (UnsupportedForm span wanted) =
+  at-span span
+    (join-words ["expected ", wanted, "; the native backend supports nothing else here yet"])

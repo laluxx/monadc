@@ -5017,6 +5017,14 @@ def command_repl_tests(args: list[str], ctx: AppContext) -> int:
     )
 
 
+def command_reader(args: list[str], ctx: AppContext) -> int:
+    if args:
+        die("reader: no arguments are supported")
+    binary = build_project("debug", jobs=ctx.jobs)
+    return run_python_module("unittest", ["src.testing.contracts.test_monad_reader"],
+                             env={"MONAD_BINARY": str(binary)})
+
+
 def command_bytecode_tests(args: list[str], ctx: AppContext) -> int:
     if args:
         die("bytecode: no arguments are supported")
@@ -10915,6 +10923,10 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "repl", "Quality", "./make repl",
         "Run the focused REPL contract suite.", command_repl_tests,
+    ),
+    CommandSpec(
+        "reader", "Quality", "./make reader",
+        "Check the Monad-written reader on every Monad file in the repository.", command_reader,
     ),
     CommandSpec(
         "bytecode", "Quality", "./make bytecode",
