@@ -175,7 +175,7 @@ class NativeBootstrapCompilerContracts(unittest.TestCase):
             [str(self.compiler), str(ROOT / "core/Compiler/Driver/Cli.mon"), "-o", str(stage_two)],
             text=True, capture_output=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("outside the textual word subset", result.stdout)
+        self.assertIn("parser: expected a module", result.stdout)
         self.assertFalse(stage_two.exists())
 
 

@@ -17,9 +17,9 @@
 |   main : Signed64
 |   main = leaf(41)
 |
-| All tokens carry Unicode scalar source offsets for diagnostics. This
-| sublanguage accepts ASCII identifiers only; rejecting unsupported Unicode
-| rather than case-folding it preserves nominal identity. The text frontend
+| All tokens carry Unicode scalar source offsets for diagnostics. The lexer
+| reads any Monad name, and the resolver admits ASCII ones only; rejecting
+| the others rather than case-folding them preserves nominal identity. The text frontend
 | must be run against an original, fully annotated Core-backed manifest.
 
 ;;; Code:
@@ -69,12 +69,18 @@ data TextPunctuation :: Set
   LeftParen : TextPunctuation
   RightParen : TextPunctuation
   Comma : TextPunctuation
-  Semicolon : TextPunctuation
+  LeftBracket : TextPunctuation
+  RightBracket : TextPunctuation
+  LeftBrace : TextPunctuation
+  RightBrace : TextPunctuation
+  Bar : TextPunctuation
+  Cons : TextPunctuation
 
 
 data TextTokenKind :: Set
   WordToken : String → TextTokenKind
   NumberToken : Nat → TextTokenKind
+  StringToken : String → TextTokenKind
   MinusToken : TextTokenKind
   PunctuationToken : TextPunctuation → TextTokenKind
 
@@ -91,7 +97,9 @@ token-span (Token _ span) = span
 
 | Comparisons and Boolean literals produce Boolean64, everything else
 | Signed64 unless a declaration says otherwise. Lowering keeps them apart.
-| A conditional carries its test, then the two arms.
+| A conditional carries its test, then the two arms. The last two come only
+| from the pattern matcher: a constructor with its type and position, and
+| a test that a variable has the value of an expression of its own type.
 data TextExpression :: Set
   NumberExpression : Int → TextSpan → TextExpression
   BooleanExpression : Bool → TextSpan → TextExpression
@@ -104,6 +112,8 @@ data TextExpression :: Set
                           TextExpression → TextSpan → TextExpression
   LetExpression : String → TextExpression → TextExpression → TextSpan →
                   TextExpression
+  ConstructorExpression : String → Int → TextSpan → TextExpression
+  TestExpression : String → TextExpression → TextSpan → TextExpression
 
 expression-span : TextExpression → TextSpan
 expression-span (NumberExpression _ span) = span
@@ -113,6 +123,33 @@ expression-span (PrimitiveExpression _ _ span) = span
 expression-span (ApplyExpression _ _ span) = span
 expression-span (ConditionalExpression _ _ _ span) = span
 expression-span (LetExpression _ _ _ span) = span
+expression-span (ConstructorExpression _ _ span) = span
+expression-span (TestExpression _ _ span) = span
+
+
+| Clauses exist only between the parser and the pattern matcher.
+data TextPattern :: Set
+  WildcardPattern : TextSpan → TextPattern
+  NamePattern : String → TextSpan → TextPattern
+  NumberPattern : Int → TextSpan → TextPattern
+  BooleanPattern : Bool → TextSpan → TextPattern
+
+data TextClause :: Set
+  Clause : List TextPattern → TextExpression → TextSpan → TextClause
+
+| A name, its type chain, and its clauses in source order.
+data TextFunction :: Set
+  Function : String → List String → List TextClause → TextSpan → TextFunction
+
+| An enumeration and its constructors, in declaration order.
+data TextData :: Set
+  Data : String → List String → TextSpan → TextData
+
+data-name : TextData → String
+data-name (Data name _ _) = name
+
+data-constructors : TextData → List String
+data-constructors (Data _ constructors _) = constructors
 
 
 data TextDefinition :: Set
@@ -121,7 +158,7 @@ data TextDefinition :: Set
 
 | The type chain (third field) is retained as spellings, not silently
 | converted to machine ABI types by the parser. The elaborator rejects
-| anything other than Signed64 and Boolean64.
+| anything other than Signed64, Boolean64, and declared data types.
 definition-name : TextDefinition → String
 definition-name (Definition name _ _ _ _) = name
 
@@ -139,19 +176,23 @@ definition-span (Definition _ _ _ _ span) = span
 
 
 data TextModule :: Set
-  Module : String → List TextDefinition → TextModule
+  Module : String → List TextData → List TextDefinition → TextModule
 
 module-name : TextModule → String
-module-name (Module name _) = name
+module-name (Module name _ _) = name
 
 module-definitions : TextModule → List TextDefinition
-module-definitions (Module _ definitions) = definitions
+module-definitions (Module _ _ definitions) = definitions
+
+module-types : TextModule → List TextData
+module-types (Module _ types _) = types
 
 
 data TextFrontendError :: Set
   UnexpectedScalar : TextPosition → Nat → TextFrontendError
   MalformedNumber : TextPosition → TextFrontendError
   UnterminatedComment : TextPosition → TextFrontendError
+  UnterminatedString : TextPosition → TextFrontendError
   MissingToken : TextPosition → String → TextFrontendError
   UnexpectedToken : TextSpan → String → TextFrontendError
   ExcessiveExpressionDepth : TextSpan → TextFrontendError
@@ -166,6 +207,9 @@ data TextFrontendError :: Set
   LiteralOutOfRange : TextSpan → TextFrontendError
   MismatchedRuntimeType : TextSpan → TextFrontendError
   ForbiddenSourceFeature : String → TextFrontendError
+  UnknownConstructor : String → TextSpan → TextFrontendError
+  MissingClause : String → TextSpan → TextFrontendError
+  UnreachableClause : String → TextSpan → TextFrontendError
 
 
 ;;; Parse constructs are deliberately detached from kernel judgments.

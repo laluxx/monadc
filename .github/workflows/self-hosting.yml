@@ -1,0 +1,43 @@
+name: Self-hosting progress
+
+# Passing means the recorded progress is accurate, not that Monad is
+# self-hosting. The count is in src/testing/self_hosting.json.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  progress:
+    name: Self-hosting progress
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build python3 pkg-config \
+            llvm-dev libclang-dev libreadline-dev libgmp-dev
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          cmake --build build --parallel
+
+      - name: Compile the compiler's own modules with its native backend
+        run: |
+          set -o pipefail
+          MONAD_BINARY="$PWD/build/monad" python3 -m src.testing.self_hosting --detail \
+            | tee self-hosting.txt
+          { echo '```'; head -4 self-hosting.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
