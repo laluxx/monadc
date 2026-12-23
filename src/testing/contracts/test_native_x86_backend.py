@@ -487,6 +487,51 @@ main = add(sign(-9223372036854775808), add(sign(-1), sign(1)))
                     self.assertIn(reason, built.stdout + built.stderr)
                     self.assertFalse(output.exists())
 
+    def test_source_notation_is_read_as_monad(self):
+        accepted = """;;; Notation.mon --- header
+
+:author Nobody
+:version 1.0.0
+
+;;; Commentary:
+
+ Prose with "an open quote, 9 → symbols ∷ and (unbalanced [ brackets.
+
+;;; Code:
+
+module Notation where
+
+| Prose in the first column; answer = 1.
+answer : Signed64 → Signed64  -- both arrows are one token
+answer 0x1F = 0x2a ; the rest of the line is a comment: answer _ = 1
+answer _ = 0 {- a {- nested -} block -}
+main : Signed64
+main = answer(31)
+"""
+        def program(body, declarations=""):
+            return f"module Notation where\n{declarations}main : Signed64\nmain = {body}\n"
+        rejected = {
+            "openString": (program('"open'), "line 3, column 8: this string does not end"),
+            "badEscape": (program(r'"\q"'), "lexer: line 3"),
+            "string": (program('"text"'), "expected expression"),
+            "openBlock": (program("1 {- open"), "line 3, column 10: this comment never ends"),
+            "digitWord": (program("64-bit"), "nothing is named '64-bit'"),
+            "digitName": (program("1", "9lives : Signed64\n9lives = 1\n"), "9lives"),
+            "badHexadecimal": (program("0xfg"), "nothing is named '0xfg'"),
+            "hugeHexadecimal": (program("0x8000000000000000"), "does not fit"),
+            "bracket": (program("[1]"), "expected expression"),
+        }
+        with tempfile.TemporaryDirectory(prefix="monadc-owned-notation-") as td:
+            built, output = self.compile_source(Path(td), accepted, "notation")
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            self.assertEqual(subprocess.run([str(output)], timeout=10).returncode, 42)
+            for name, (source, reason) in rejected.items():
+                with self.subTest(name):
+                    built, output = self.compile_source(Path(td), source, name)
+                    self.assertNotEqual(built.returncode, 0)
+                    self.assertIn(reason, built.stdout + built.stderr)
+                    self.assertFalse(output.exists())
+
     def test_word_operations_run_natively(self):
         # Exit statuses keep the low byte, enough to tell these patterns apart.
         cases = {"bitAnd(same(-6), 251)": -6 & 251, "bitOr(same(6), 9)": 6 | 9,

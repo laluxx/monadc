@@ -17,9 +17,9 @@
 |   main : Signed64
 |   main = leaf(41)
 |
-| All tokens carry Unicode scalar source offsets for diagnostics. This
-| sublanguage accepts ASCII identifiers only; rejecting unsupported Unicode
-| rather than case-folding it preserves nominal identity. The text frontend
+| All tokens carry Unicode scalar source offsets for diagnostics. The lexer
+| reads any Monad name, and the resolver admits ASCII ones only; rejecting
+| the others rather than case-folding them preserves nominal identity. The text frontend
 | must be run against an original, fully annotated Core-backed manifest.
 
 ;;; Code:
@@ -69,12 +69,18 @@ data TextPunctuation :: Set
   LeftParen : TextPunctuation
   RightParen : TextPunctuation
   Comma : TextPunctuation
-  Semicolon : TextPunctuation
+  LeftBracket : TextPunctuation
+  RightBracket : TextPunctuation
+  LeftBrace : TextPunctuation
+  RightBrace : TextPunctuation
+  Bar : TextPunctuation
+  Cons : TextPunctuation
 
 
 data TextTokenKind :: Set
   WordToken : String → TextTokenKind
   NumberToken : Nat → TextTokenKind
+  StringToken : String → TextTokenKind
   MinusToken : TextTokenKind
   PunctuationToken : TextPunctuation → TextTokenKind
 
@@ -186,6 +192,7 @@ data TextFrontendError :: Set
   UnexpectedScalar : TextPosition → Nat → TextFrontendError
   MalformedNumber : TextPosition → TextFrontendError
   UnterminatedComment : TextPosition → TextFrontendError
+  UnterminatedString : TextPosition → TextFrontendError
   MissingToken : TextPosition → String → TextFrontendError
   UnexpectedToken : TextSpan → String → TextFrontendError
   ExcessiveExpressionDepth : TextSpan → TextFrontendError

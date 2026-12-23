@@ -4,8 +4,8 @@
   <text class="t" x="24" y="34">Compiler modules the native backend accepts</text>
   <text x="24" y="75">lexed</text>
   <rect x="120" y="62" width="520" height="16" rx="8" fill="#8884"/>
-  <rect x="120" y="62" width="0.0" height="16" rx="8" fill="#2f9e6e"/>
-  <text x="660" y="75">0 / 128</text>
+  <rect x="120" y="62" width="520.0" height="16" rx="8" fill="#2f9e6e"/>
+  <text x="660" y="75">128 / 128</text>
   <text x="24" y="109">parsed</text>
   <rect x="120" y="96" width="520" height="16" rx="8" fill="#8884"/>
   <rect x="120" y="96" width="0.0" height="16" rx="8" fill="#2f9e6e"/>
