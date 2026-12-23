@@ -94,7 +94,7 @@ shown? _ name (Source _ (Only names) _ _ _) = in-names? name names
 
 type-shown? : String → List String → List TextData → Bool
 type-shown? _ _ [] = False
-type-shown? name names (Data typ constructors _ ∷ rest) =
+type-shown? name names (Data typ constructors _ _ ∷ rest) =
   (if (in-names? name constructors)
       (in-names? typ names)
       (type-shown? name names rest))
@@ -176,9 +176,14 @@ own-name (Within main here _) name = full-name main (source-name here) name
 
 rename-data : Scope → List TextData → List TextData
 rename-data _ [] = []
-rename-data scope (Data name constructors span ∷ rest) =
-  ((Data (own-name scope name) (own-names scope constructors) span) ∷
+rename-data scope (Data name constructors fields span ∷ rest) =
+  ((Data (own-name scope name) (own-names scope constructors) (rename-fields scope fields) span) ∷
     (rename-data scope rest))
+
+rename-fields : Scope → List (List String) → List (List String)
+rename-fields _ [] = []
+rename-fields scope (types ∷ rest) =
+  ((rename-types scope types) ∷ (rename-fields scope rest))
 
 rename-functions : Scope → List TextFunction → List TextFunction
 rename-functions _ [] = []
@@ -203,6 +208,8 @@ rename-pattern scope (NamePattern name span) =
   (if (constructor-pattern? scope name)
       (NamePattern (meaning scope ConstructorName name) span)
       (NamePattern name span))
+rename-pattern scope (ConstructorPattern name fields span) =
+  ConstructorPattern (meaning scope ConstructorName name) (rename-patterns scope fields) span
 rename-pattern _ pattern = pattern
 
 constructor-pattern? : Scope → String → Bool
@@ -215,6 +222,8 @@ bound-names scope (NamePattern name _ ∷ rest) =
   (if (constructor-pattern? scope name)
       (bound-names scope rest)
       (name ∷ bound-names scope rest))
+bound-names scope (ConstructorPattern _ fields _ ∷ rest) =
+  Builtin.List._++_ (bound-names scope fields) (bound-names scope rest)
 bound-names scope (_ ∷ rest) = bound-names scope rest
 
 | Bound names hide declarations.

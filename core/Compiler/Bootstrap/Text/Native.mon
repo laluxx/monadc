@@ -10,6 +10,7 @@ import Compiler.Reader.Modules
 import Compiler.Bootstrap.Text.Resolve
 import Compiler.Bootstrap.Text.Lower
 import Compiler.Bootstrap.Text.Symbol
+import Compiler.Bootstrap.Text.Heap
 import Compiler.Bootstrap.Text.Report
 import Compiler.IR.RuntimeHIR
 import Compiler.IR.TypedCFG
@@ -58,12 +59,17 @@ native-text-functions (source ∷ rest) =
 
 native-text-image : LoweredTextModule → Either String ByteVector
 native-text-image lowered =
-  native-text-functions (symbol-functions (lowered-functions lowered))
+  let sources = symbol-functions (lowered-functions lowered) in
+  native-text-functions sources
     | Left message = Left message
-    | Right functions =
-        compile-cfg-executable LegacySSE2 "main" functions
-          | Left err = Left (native-cfg-error err)
-          | Right image = Right (static-executable-bytes image)
+    | Right functions = native-image (uses-heap? sources) functions
+
+native-image : Bool → List TypedCFGFunction → Either String ByteVector
+native-image heap functions =
+  compile-cfg-image heap LegacySSE2 "main"
+    (if heap (Builtin.List._++_ functions heap-functions) functions)
+    | Left err = Left (native-cfg-error err)
+    | Right image = Right (static-executable-bytes image)
 
 
 | Read one module. `imported` is the name it is imported by, or "" for the
@@ -86,6 +92,7 @@ named-source imported (Surface source) =
 | Valid Monad that the backend lacks is not a syntax error.
 error-stage : TextFrontendError → String
 error-stage (UnsupportedForm _ _) = "surface: "
+error-stage (UnresolvedTextFunction _ _) = "resolver: "
 error-stage _ = "parser: "
 
 located : String → String → String

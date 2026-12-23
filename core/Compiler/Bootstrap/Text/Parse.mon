@@ -467,7 +467,7 @@ parse-data start tokens =
                 | Left error = Left error
                 | Right (ConstructorsRead constructors remaining) =
                     Right (DataRead
-                      (Data name constructors
+                      (Data name constructors []
                         (Between (span-start start) (span-end finish)))
                       remaining)
 

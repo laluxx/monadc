@@ -260,7 +260,19 @@ patterns : List TextPattern → List Expr →
 patterns done [] = Right (reverse-bootstrap-list done)
 patterns done (Atom placed ∷ rest) =
   patterns (atom-pattern (word placed) (placed-span placed) ∷ done) rest
-patterns _ (expr ∷ _) = Left (UnsupportedForm (expr-span expr) "a name or number as a pattern")
+patterns done (Bracket bracket (only ∷ []) ∷ rest) =
+  if word? "(" bracket then bracket-pattern done bracket only rest
+  else Left (UnsupportedForm (placed-span bracket) "a name, number or constructor as a pattern")
+patterns _ (expr ∷ _) = Left (UnsupportedForm (expr-span expr) "a name, number or constructor as a pattern")
+
+bracket-pattern : List TextPattern → Placed → Expr → List Expr →
+                  Either TextFrontendError (List TextPattern)
+bracket-pattern done _ (Call (Atom placed) arguments) rest =
+  patterns [] arguments
+    | Left error = Left error
+    | Right fields =
+        patterns ((ConstructorPattern (word placed) fields (placed-span placed)) ∷ done) rest
+bracket-pattern done _ only rest = patterns done (only ∷ rest)
 
 atom-pattern : String → TextSpan → TextPattern
 atom-pattern name span = number-pattern name span (number-of name)
@@ -302,18 +314,41 @@ matched-clause name done placed body rest (Right matched) =
     | Right value =
         clauses-of name (Clause matched value (placed-span placed) ∷ done) rest
 
-| The constructors of an enumeration; each must have the type's own name.
-constructors-of : String → List String → List Decl →
-                  Either TextFrontendError (List String)
-constructors-of _ done [] = Right (reverse-bootstrap-list done)
-constructors-of typ done (Signature (Atom placed) (Atom result) ∷ rest) =
-  if word? typ result then constructors-of typ (word placed ∷ done) rest
-  else Left (UnsupportedForm (placed-span result) typ)
-constructors-of typ _ (Signature _ result ∷ _) =
-  Left (UnsupportedForm (expr-span result) typ)
-constructors-of typ done (Note _ ∷ rest) = constructors-of typ done rest
-constructors-of typ _ _ =
+| Constructors and the types of their fields.
+data Constructors :: Set
+  ConstructorsOf : List String → List (List String) → Constructors
+
+constructors-of : String → List Decl → Either TextFrontendError Constructors
+constructors-of _ [] = Right (ConstructorsOf [] [])
+constructors-of typ (Note _ ∷ rest) = constructors-of typ rest
+constructors-of typ (Signature (Atom placed) chain ∷ rest) =
+  constructor-types typ (type-chain chain) (expr-span chain)
+    | Left error = Left error
+    | Right fields =
+        constructors-of typ rest
+          | Left error = Left error
+          | Right (ConstructorsOf names others) =
+              Right (ConstructorsOf (word placed ∷ names) (fields ∷ others))
+constructors-of typ _ =
   Left (UnsupportedForm (Between (At 0 1 1) (At 0 1 1)) (primStringAppend "only constructors in " typ))
+
+| All but the last type of the chain, which must be the constructor's own.
+constructor-types : String → Either TextFrontendError (List String) → TextSpan →
+                    Either TextFrontendError (List String)
+constructor-types _ (Left error) _ = Left error
+constructor-types typ (Right types) span =
+  if primStringEquality typ (last-type types) then Right (all-but-last types)
+  else Left (UnexpectedToken span (primStringAppend typ " as the constructor's result"))
+
+last-type : List String → String
+last-type [] = ""
+last-type (typ ∷ []) = typ
+last-type (_ ∷ rest) = last-type rest
+
+all-but-last : List String → List String
+all-but-last [] = []
+all-but-last (_ ∷ []) = []
+all-but-last (typ ∷ rest) = (typ ∷ (all-but-last rest))
 
 
 ;;; VII. Modules
@@ -383,10 +418,10 @@ module-body source (Signature (Atom placed) typ ∷ rest) =
     | Left error = Rejected error
     | Right chain = function-body source placed chain (clauses-of (word placed) [] rest)
 module-body source (Family (Atom placed) (Atom kind) constructors ∷ rest) =
-  constructors-of (word placed) [] constructors
+  constructors-of (word placed) constructors
     | Left error = Rejected error
-    | Right names =
-        module-body (with-data source (Data (word placed) names (placed-span placed))) rest
+    | Right (ConstructorsOf names fields) =
+        module-body (with-data source (Data (word placed) names fields (placed-span placed))) rest
 module-body _ (Equation head _ ∷ _) =
   Rejected (UnexpectedToken (expr-span head) "a type declaration before this")
 module-body _ (decl ∷ _) = Unsupported (decl-name decl)
