@@ -32,6 +32,7 @@ import Data.Nat
 import Builtin.Bool
 import Builtin.Char
 import Builtin.List
+import Data.Maybe
 import Builtin.String
 import Compiler.Bootstrap.Text.Syntax
 import Compiler.Reader.Scan
@@ -45,6 +46,9 @@ module Compiler.Reader.Layout where
 | and column counted from one, and the lexeme.
 data Placed :: Set
   Place : List Lexeme → Bool → Nat → Nat → Lexeme → Placed
+
+placed-line : Placed → Nat
+placed-line (Place _ _ line _ _) = line
 
 placed-lexeme : Placed → Lexeme
 placed-lexeme (Place _ _ _ _ lexeme) = lexeme
@@ -188,7 +192,43 @@ arrange-top done (Arrange lines (stray ∷ rest)) =
     (arrange-lines 0 [] rest)
 
 
-;;; III. Back to lexemes
+;;; III. Brackets
+
+| The text of a lexeme, without the trivia before it.
+word : Placed → String
+word placed = lexeme-text (placed-lexeme placed)
+
+| The first bracket without its partner, given the open ones, innermost
+| first. A tree keeps such a bracket, so only this says that it is a fault.
+unpaired : List Placed → List Placed → Maybe Placed
+unpaired [] [] = Nothing
+unpaired (open-one ∷ _) [] = Just open-one
+unpaired open-ones (placed ∷ rest) =
+  (if (opens? placed)
+      (unpaired (placed ∷ open-ones) rest)
+      (if (closes? placed)
+          (unpaired-close open-ones placed rest)
+          (unpaired open-ones rest)))
+
+unpaired-close : List Placed → Placed → List Placed → Maybe Placed
+unpaired-close [] close _ = Just close
+unpaired-close (open-one ∷ outer) close rest =
+  (if (partners? (word open-one) (word close)) (unpaired outer rest) (Just close))
+
+| `#{` and `#(` end as `{` and `(` do.
+partners? : String → String → Bool
+partners? left right =
+  if primStringEquality right ")" then either-word? left "(" "#("
+  else if primStringEquality right "]" then either-word? left "[" "#["
+  else if primStringEquality right "}" then either-word? left "{" "#{"
+  else False
+
+either-word? : String → String → String → Bool
+either-word? text one other =
+  (or (primStringEquality text one) (primStringEquality text other))
+
+
+;;; IV. Back to lexemes
 
 flatten : List Tree → List Placed
 flatten trees = reverse-bootstrap-list (flatten-onto [] trees)

@@ -61,8 +61,6 @@ data Division :: Set
 
 ;;; I. Words
 
-word : Placed → String
-word placed = lexeme-text (placed-lexeme placed)
 
 word? : String → Placed → Bool
 word? text placed = primStringEquality text (word placed)
