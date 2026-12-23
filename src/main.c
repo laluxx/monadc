@@ -7389,7 +7389,7 @@ static int compile_owned_x86_64(CompilerFlags *flags) {
     free(temporary);
   }
   {
-    char *arguments[] = {compiler, flags->input_file, "-o", output, NULL};
+    char *arguments[] = {compiler, flags->input_file, "-o", output, core, NULL};
     status = host_process_run(compiler, arguments);
     if (status < 0) {
       emit_driver_error(flags, MON_DIAG_INVALID_COMMAND_INVOCATION,

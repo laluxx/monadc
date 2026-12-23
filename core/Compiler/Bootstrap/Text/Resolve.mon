@@ -90,7 +90,13 @@ char-name-start? n =
 
 char-name-continue? : Nat → Bool
 char-name-continue? n =
-  (or (char-name-start? n) (ascii-digit? n))
+  (or (char-name-start? n)
+      (or (ascii-digit? n) (or (name-mark? n) (nat-leq? 128 n))))
+
+| `!`, `'`, `-` and `?`, as in `empty?` and `add-one`.
+name-mark? : Nat → Bool
+name-mark? n =
+  (or (or (nat-equal? n 33) (nat-equal? n 39)) (or (nat-equal? n 45) (nat-equal? n 63)))
 
 | Qualified module names are intentionally not accepted as term binders.
 | This rejects a lexical `foo.bar` where the binder namespace expects `foo`.
@@ -189,7 +195,17 @@ check-one-declaration declared declaration =
 
 check-declaration-name : TextDefinition → Either TextFrontendError ()
 check-declaration-name declaration =
-  check-declaration-name-result (definition-name declaration)
+  check-full-name (definition-name declaration)
+
+| An imported declaration has its module's name before it. The linker has
+| checked the names in the source, where a dot is not allowed.
+check-full-name : String → Either TextFrontendError ()
+check-full-name name =
+  check-declaration-name-valid?
+    (valid-module-name? name and
+     not (reserved-identifier? name) and
+     not (builtin-name? name))
+    name
 
 check-declaration-name-result :
   String → Either TextFrontendError ()
@@ -303,7 +319,7 @@ bad-capital-name (name ∷ rest) =
 constructor-name? : String → Bool
 constructor-name? name =
   (and (capital-name? name)
-       (and (valid-term-name? name) (not (reserved-identifier? name))))
+       (and (valid-module-name? name) (not (reserved-identifier? name))))
 
 
 data ResolvedTextModule :: Set

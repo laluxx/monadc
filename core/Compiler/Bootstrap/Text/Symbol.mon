@@ -1,0 +1,67 @@
+;;; Symbol.mon --- Object-file symbols for Monad names
+
+;;; Commentary:
+
+| A symbol has only ASCII letters, digits, `_`, `.` and `$`. Any other
+| character of a name, and `$` itself, becomes its code between two `$`, so
+| `add-one` is `add$45$one`. Different names never get the same symbol.
+
+;;; Code:
+
+import Builtin.Nat
+import Data.Nat
+import Builtin.Bool
+import Builtin.Char
+import Builtin.List
+import Builtin.String
+import Compiler.IR.RuntimeHIR
+
+module Compiler.Bootstrap.Text.Symbol where
+
+
+symbol-of : String → String
+symbol-of name = primStringFromList (symbol-chars (primStringToList name))
+
+symbol-chars : List Char → List Char
+symbol-chars [] = []
+symbol-chars (c ∷ rest) =
+  (if (plain-code? (primCharToNat c))
+      (c ∷ symbol-chars rest)
+      (coded-char (primCharToNat c) (symbol-chars rest)))
+
+coded-char : Nat → List Char → List Char
+coded-char code rest =
+  Builtin.List._++_ (primStringToList (primStringAppend "$" (primStringAppend (primShowNat code) "$"))) rest
+
+plain-code? : Nat → Bool
+plain-code? n =
+  (or (or (within? 48 57 n) (within? 65 90 n))
+      (or (within? 97 122 n) (or (nat-equal? n 95) (nat-equal? n 46))))
+
+within? : Nat → Nat → Nat → Bool
+within? first last n = (and (nat-leq? first n) (nat-leq? n last))
+
+
+| Declarations, calls and the signatures of called functions change together.
+symbol-functions : List RuntimeFunction → List RuntimeFunction
+symbol-functions [] = []
+symbol-functions (HFunction owner entry parameters foreigns result blocks ∷ rest) =
+  ((HFunction (symbol-of owner) entry parameters (symbol-foreigns foreigns) result (symbol-blocks blocks)) ∷
+    (symbol-functions rest))
+
+symbol-foreigns : List RuntimeForeign → List RuntimeForeign
+symbol-foreigns [] = []
+symbol-foreigns (ForeignWord name arguments result ∷ rest) =
+  ((ForeignWord (symbol-of name) arguments result) ∷ (symbol-foreigns rest))
+
+symbol-blocks : List RuntimeBlock → List RuntimeBlock
+symbol-blocks [] = []
+symbol-blocks (HBlock name parameters code terminator ∷ rest) =
+  ((HBlock name parameters (symbol-code code) terminator) ∷ (symbol-blocks rest))
+
+symbol-code : List RuntimeInstruction → List RuntimeInstruction
+symbol-code [] = []
+symbol-code (HCall binder target atoms ∷ rest) =
+  ((HCall binder (symbol-of target) atoms) ∷ (symbol-code rest))
+symbol-code (HPrimitive binder operation atoms ∷ rest) =
+  ((HPrimitive binder operation atoms) ∷ (symbol-code rest))
