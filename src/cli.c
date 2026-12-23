@@ -294,7 +294,7 @@ static bool cli_create_temp_file(char *path, size_t capacity) {
 
 static char *git_config(const char *key) {
   char cmd[256];
-  snprintf(cmd, sizeof(cmd), "git config --global %s 2>/dev/null", key);
+  snprintf(cmd, sizeof(cmd), "git config --global %s 2>" MONAD_NULL_DEVICE, key);
   FILE *p = popen(cmd, "r");
   if (!p)
     return NULL;

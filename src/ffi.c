@@ -1152,7 +1152,7 @@ bool ffi_parse_header(FFIContext *ctx, const char *header_path,
     }
     if (!resource_found) {
       /* Try to find via clang --print-resource-dir at runtime */
-      FILE *pp = popen("clang --print-resource-dir 2>/dev/null", "r");
+      FILE *pp = popen("clang --print-resource-dir 2>" MONAD_NULL_DEVICE, "r");
       if (pp) {
         char rdir[256] = {0};
         if (fgets(rdir, sizeof(rdir), pp)) {
